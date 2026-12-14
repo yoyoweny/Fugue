@@ -1,7 +1,13 @@
 import {
   computeOutputReserve,
   computeTriggerThreshold,
-  type EventEnvelope
+  type AgentEngineType,
+  type AgentInstanceSummary,
+  type EventEnvelope,
+  type ProjectWorkspace,
+  type ProviderCredentialStatus,
+  type ProviderFamily,
+  type WorkspaceIsolationMode
 } from '@consumagent/protocol';
 import {
   DaemonGatewayClient,
@@ -53,6 +59,30 @@ function clampSweetSpot(
   const reserve = computeOutputReserve({ maxOutputTokens });
   const minValid = Math.min(maxContextWindow, reserve + 4_096);
   return Math.min(maxContextWindow, Math.max(minValid, Math.round(effectiveContextLimit)));
+}
+
+function maskApiKey(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  if (trimmed.length <= 4) {
+    return '****';
+  }
+  return `****${trimmed.slice(-4)}`;
+}
+
+function defaultProviderCredentials(): ProviderCredentialStatus[] {
+  return [
+    { provider: 'openai-compat', configured: false, source: 'none' },
+    { provider: 'anthropic', configured: false, source: 'none' },
+    { provider: 'gemini', configured: false, source: 'none' }
+  ];
+}
+
+export interface CreateWorkbenchAgentInput {
+  displayName: string;
+  engineType: AgentEngineType;
+  modelId: string;
+  projectId?: string;
+  isolationMode?: WorkspaceIsolationMode;
 }
 
 /**
@@ -131,13 +161,41 @@ export class WorkbenchStore {
 
     try {
       await client.ping();
-      const projects = await client.listProjects();
+      const [projects, modelRes, credRes, bridgeRes] = await Promise.all([
+        client.listProjects(),
+        client.listModelProfiles().catch(() => ({ models: this.state.models })),
+        client
+          .listProviderCredentials()
+          .catch(() => ({ credentials: defaultProviderCredentials() })),
+        client.listBridgeStatus().catch(() => ({ bridges: [] }))
+      ]);
+
       if (projects.length === 0) {
         this.setState((prev) => ({
           ...prev,
           connectionMode: 'live',
           daemonInfo: resolved.connection,
-          connectionNote: `Connected to local daemon on 127.0.0.1:${resolved.connection.port} (no projects registered yet; showing workspace shell).`
+          connectionNote: `Connected to local daemon on 127.0.0.1:${resolved.connection.port} — register your first local workspace to begin.`,
+          projects: [],
+          agents: [],
+          collabGroups: [],
+          collabMembers: [],
+          tasks: [],
+          boardMessages: [],
+          messages: [],
+          diffs: [],
+          approvals: [],
+          inspectorTurns: [],
+          compactions: [],
+          models: modelRes.models.length > 0 ? modelRes.models : prev.models,
+          providerCredentials:
+            credRes.credentials.length > 0 ? credRes.credentials : defaultProviderCredentials(),
+          bridgeStatuses: bridgeRes.bridges,
+          kbCollections: [],
+          kbDocuments: [],
+          activeProjectId: '',
+          activeAgentId: '',
+          selectedInspectorTurnId: undefined
         }));
         return;
       }
@@ -147,10 +205,9 @@ export class WorkbenchStore {
         return;
       }
 
-      const [agents, collabGroups, modelRes, kbCollections] = await Promise.all([
+      const [agents, collabGroups, kbCollections] = await Promise.all([
         client.listAgents(activeProject.projectId),
         client.listCollabGroups(activeProject.projectId),
-        client.listModelProfiles().catch(() => ({ models: this.state.models })),
         client.listKbCollections({ projectId: activeProject.projectId }).catch(() => [])
       ]);
 
@@ -183,6 +240,9 @@ export class WorkbenchStore {
         tasks: groupTaskLists.flat(),
         boardMessages: groupBoardLists.flat(),
         models: modelRes.models.length > 0 ? modelRes.models : prev.models,
+        providerCredentials:
+          credRes.credentials.length > 0 ? credRes.credentials : defaultProviderCredentials(),
+        bridgeStatuses: bridgeRes.bridges,
         kbCollections,
         kbDocuments: kbDocLists.flat(),
         messages: [],
@@ -440,6 +500,182 @@ export class WorkbenchStore {
     }));
   }
 
+  async registerProject(name: string, workspaceRoot: string): Promise<ProjectWorkspace> {
+    const cleanName = name.trim();
+    const cleanRoot = workspaceRoot.trim();
+    if (!cleanName || !cleanRoot) {
+      throw new Error('Project name and workspace folder path are required.');
+    }
+
+    let created: ProjectWorkspace;
+    if (this.state.connectionMode === 'live' && this.client) {
+      created = await this.client.registerProject(cleanName, cleanRoot);
+    } else {
+      created = {
+        projectId: `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name: cleanName,
+        workspaceRoot: cleanRoot,
+        createdAt: Date.now()
+      };
+    }
+
+    this.setState((prev) => ({
+      ...prev,
+      projects: [
+        ...prev.projects.filter((p) => p.projectId !== created.projectId),
+        created
+      ],
+      activeProjectId: created.projectId,
+      activeAgentId:
+        prev.agents.find((a) => a.projectId === created.projectId)?.agentId ?? '',
+      selectedInspectorTurnId: undefined,
+      statusBanner: `Registered workspace "${created.name}" (${created.workspaceRoot}).`
+    }));
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      await this.refreshLiveProject(created.projectId);
+      this.connectProjectStream(created.projectId);
+    }
+
+    return created;
+  }
+
+  async createAgent(input: CreateWorkbenchAgentInput): Promise<AgentInstanceSummary> {
+    const projectId = input.projectId ?? this.state.activeProjectId;
+    const cleanName = input.displayName.trim();
+    const cleanModelId = input.modelId.trim();
+    if (!projectId) {
+      throw new Error('Register or select a Project Workspace before creating an agent.');
+    }
+    if (!cleanName || !cleanModelId) {
+      throw new Error('Agent display name and model ID are required.');
+    }
+
+    let created: AgentInstanceSummary;
+    if (this.state.connectionMode === 'live' && this.client) {
+      created = await this.client.createAgent({
+        projectId,
+        displayName: cleanName,
+        engineType: input.engineType,
+        modelId: cleanModelId,
+        ...(input.isolationMode ? { isolationMode: input.isolationMode } : {})
+      });
+    } else {
+      created = {
+        agentId: `agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        projectId,
+        displayName: cleanName,
+        engineType: input.engineType,
+        modelId: cleanModelId,
+        isolationMode: input.isolationMode ?? 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: Date.now()
+      };
+    }
+
+    this.setState((prev) => ({
+      ...prev,
+      agents: [...prev.agents.filter((a) => a.agentId !== created.agentId), created],
+      activeProjectId: created.projectId,
+      activeAgentId: created.agentId,
+      activeTab: 'chat',
+      statusBanner: `Created ${created.displayName} (${created.engineType} · ${created.modelId}).`
+    }));
+
+    return created;
+  }
+
+  async setProviderCredential(
+    provider: ProviderFamily,
+    apiKey: string,
+    baseUrl?: string
+  ): Promise<void> {
+    const cleanKey = apiKey.trim();
+    const cleanBaseUrl = baseUrl?.trim() || undefined;
+    if (!cleanKey) {
+      throw new Error('API key must be non-empty.');
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      await this.client.setProviderCredential({
+        provider,
+        apiKey: cleanKey,
+        ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
+      });
+      await this.refreshRuntimeSettings();
+      this.setState((prev) => ({
+        ...prev,
+        statusBanner: `Saved ${provider} API credential to local 0o600 vault.`
+      }));
+      return;
+    }
+
+    const updatedStatus: ProviderCredentialStatus = {
+      provider,
+      configured: true,
+      source: 'vault',
+      maskedHint: maskApiKey(cleanKey),
+      ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
+    };
+
+    this.setState((prev) => {
+      const exists = prev.providerCredentials.some((c) => c.provider === provider);
+      const nextCreds = exists
+        ? prev.providerCredentials.map((c) => (c.provider === provider ? updatedStatus : c))
+        : [...prev.providerCredentials, updatedStatus];
+      return {
+        ...prev,
+        providerCredentials: nextCreds,
+        statusBanner: `Updated ${provider} credential (${updatedStatus.maskedHint}) in demo state.`
+      };
+    });
+  }
+
+  async clearProviderCredential(provider: ProviderFamily): Promise<void> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      await this.client.clearProviderCredential({ provider });
+      await this.refreshRuntimeSettings();
+      this.setState((prev) => ({
+        ...prev,
+        statusBanner: `Cleared ${provider} credential from local vault.`
+      }));
+      return;
+    }
+
+    this.setState((prev) => ({
+      ...prev,
+      providerCredentials: prev.providerCredentials.map((c) =>
+        c.provider === provider
+          ? { provider, configured: false, source: 'none' }
+          : c
+      ),
+      statusBanner: `Cleared ${provider} credential in demo state.`
+    }));
+  }
+
+  async refreshRuntimeSettings(): Promise<void> {
+    if (this.state.connectionMode !== 'live' || !this.client) {
+      return;
+    }
+    const client = this.client;
+    const [credRes, bridgeRes, modelRes] = await Promise.all([
+      client.listProviderCredentials().catch(() => undefined),
+      client.listBridgeStatus().catch(() => undefined),
+      client.listModelProfiles().catch(() => undefined)
+    ]);
+
+    this.setState((prev) => ({
+      ...prev,
+      providerCredentials: credRes?.credentials ?? prev.providerCredentials,
+      bridgeStatuses: bridgeRes?.bridges ?? prev.bridgeStatuses,
+      models: modelRes && modelRes.models.length > 0 ? modelRes.models : prev.models
+    }));
+  }
+
+  applyEnvelope(envelope: EventEnvelope): void {
+    this.ingestEnvelope(envelope);
+  }
+
   ingestEnvelope(envelope: EventEnvelope): void {
     this.setState((prev) => ({
       ...prev,
@@ -633,6 +869,45 @@ export class WorkbenchStore {
             ...prev.tasks.filter((t) => t.taskId !== payload.task.taskId),
             payload.task
           ]
+        }));
+        break;
+      }
+      case 'bridge.fallback': {
+        const agentMessages = this.state.messages.filter(
+          (m) => m.projectId === envelope.projectId && m.agentId === envelope.agentId
+        );
+        const currentTurn = agentMessages[agentMessages.length - 1]?.turn ?? 1;
+        const noticeMsg: ChatTurnMessage = {
+          id: `fallback-${envelope.runId}-${envelope.seq}`,
+          projectId: envelope.projectId,
+          agentId: envelope.agentId,
+          role: 'system',
+          kind: 'bridge_fallback',
+          turn: currentTurn,
+          text: `Automatic fallback from ${payload.fromEngine} to native model ${payload.toModelId} (${payload.reason}): ${payload.detail}`,
+          fallbackNotice: {
+            fromEngine: payload.fromEngine,
+            toModelId: payload.toModelId,
+            reason: payload.reason,
+            detail: payload.detail
+          },
+          createdAt: envelope.timestamp
+        };
+
+        this.setState((prev) => ({
+          ...prev,
+          messages: [...prev.messages, noticeMsg],
+          bridgeStatuses: prev.bridgeStatuses.map((b) =>
+            b.engineType === payload.fromEngine
+              ? {
+                  ...b,
+                  quotaExhausted:
+                    payload.reason === 'quota_exhausted' ? true : b.quotaExhausted,
+                  detail: payload.detail
+                }
+              : b
+          ),
+          statusBanner: `Bridge fallback (${payload.fromEngine} → ${payload.toModelId}, ${payload.reason}): ${payload.detail}`
         }));
         break;
       }

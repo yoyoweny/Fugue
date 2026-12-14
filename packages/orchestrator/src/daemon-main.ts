@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { ExternalRuntimeBridge } from '@consumagent/bridges';
+import { CodexBridge, OpenCodeBridge } from '@consumagent/bridges';
 import {
   HashEmbeddingProvider,
   KnowledgeIngestionPipeline,
@@ -12,7 +12,7 @@ import {
   SqliteTemporalKnowledgeEngine,
   type EmbeddingProvider
 } from '@consumagent/knowledge';
-import type { ModelProfile, ModelProviderAdapter } from '@consumagent/protocol';
+import type { ModelProviderAdapter } from '@consumagent/protocol';
 import { createProviderAdapter, ModelRegistry } from '@consumagent/providers';
 import { createCoreToolSet } from '@consumagent/tools';
 import { FileTier0AnchorStore, JsonlTraceRecorder } from '@consumagent/trace';
@@ -26,10 +26,12 @@ import {
   OrchestratorValidationError,
   StallWatchdog
 } from './orchestrator.js';
+import { LocalProviderVault } from './provider-vault.js';
 import {
   AgentSessionHost,
   type BridgedAgentEngineType,
-  type ProviderResolver
+  type ProviderResolver,
+  type SessionBridge
 } from './session-host.js';
 import { OrchestratorStore } from './store.js';
 
@@ -43,7 +45,7 @@ export interface StartLocalDaemonOverrides {
   /** Optional custom provider or per-agent resolver for native inference turns. */
   provider?: ModelProviderAdapter | ProviderResolver;
   /** Optional pre-configured external bridges (`bridge:opencode`, `bridge:codex`). */
-  bridges?: Partial<Record<BridgedAgentEngineType, ExternalRuntimeBridge>>;
+  bridges?: Partial<Record<BridgedAgentEngineType, SessionBridge>>;
   /** Optional custom EmbeddingProvider for the temporal knowledge engine. */
   embedder?: EmbeddingProvider;
   /** Optional SSE heartbeat interval override (ms). */
@@ -61,6 +63,7 @@ export interface RunningLocalDaemon {
   store: OrchestratorStore;
   orchestrator: LocalWorkspaceOrchestrator;
   modelRegistry: ModelRegistry;
+  providerVault: LocalProviderVault;
   knowledgeStore: SqliteKnowledgeStore;
   knowledgeEngine: SqliteTemporalKnowledgeEngine;
   knowledgeIngestion: KnowledgeIngestionPipeline;
@@ -103,32 +106,6 @@ function parseAllowedOrigins(raw: string | undefined): readonly string[] {
   return parsed.length > 0 ? parsed : DEFAULT_ALLOWED_ORIGINS;
 }
 
-function resolveApiKeyFromEnv(model: ModelProfile, env: DaemonEnv): string | undefined {
-  const generic = env.CONSUMAGENT_API_KEY?.trim();
-  switch (model.provider) {
-    case 'anthropic':
-      return env.ANTHROPIC_API_KEY?.trim() || generic;
-    case 'gemini':
-      return env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim() || generic;
-    case 'openai-compat': {
-      switch (model.dialect) {
-        case 'deepseek-reasoning':
-          return env.DEEPSEEK_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || generic;
-        case 'qwen-compatible':
-          return env.DASHSCOPE_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || generic;
-        case 'glm-compatible':
-          return env.ZHIPU_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || generic;
-        case 'minimax-compatible':
-          return env.MINIMAX_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || generic;
-        default:
-          return env.OPENAI_API_KEY?.trim() || generic;
-      }
-    }
-    default:
-      return generic;
-  }
-}
-
 function resolveEmbedderFromEnv(env: DaemonEnv): EmbeddingProvider {
   const embedBaseUrl = env.CONSUMAGENT_EMBEDDING_BASE_URL?.trim();
   const embedModel = env.CONSUMAGENT_EMBEDDING_MODEL?.trim();
@@ -166,6 +143,7 @@ export async function startLocalDaemonFromEnv(
 
   await mkdir(dataDir, { recursive: true });
 
+  const providerVault = new LocalProviderVault({ dataDir, env });
   const store = new OrchestratorStore(path.join(dataDir, 'orchestrator.sqlite'));
   const orchestrator = new LocalWorkspaceOrchestrator({ store });
   const modelRegistry = new ModelRegistry();
@@ -187,10 +165,11 @@ export async function startLocalDaemonFromEnv(
   const trace = new JsonlTraceRecorder({ baseDir: path.join(dataDir, 'traces') });
 
   const defaultProviderResolver: ProviderResolver = (_agent, model) => {
-    const apiKey = resolveApiKeyFromEnv(model, env);
-    return createProviderAdapter(model, {
-      ...(apiKey !== undefined ? { apiKey } : {})
-    });
+    const credential = providerVault.resolveAuthForModel(model);
+    if (!credential) {
+      throw new OrchestratorValidationError(`No API key configured for ${model.id}. Set a provider credential first.`);
+    }
+    return createProviderAdapter(model, credential);
   };
 
   const sessionHost = new AgentSessionHost({
@@ -201,7 +180,12 @@ export async function startLocalDaemonFromEnv(
     modelRegistry,
     baseTools: () => createCoreToolSet(),
     provider: overrides.provider ?? defaultProviderResolver,
-    ...(overrides.bridges !== undefined ? { bridges: overrides.bridges } : {}),
+    bridges: overrides.bridges ?? {
+      'bridge:codex': new CodexBridge({ model: 'gpt-6.3-astra', reasoningEffort: 'auto' }),
+      'bridge:opencode': new OpenCodeBridge()
+    },
+    enableBridgeFallbackToNative: true,
+    fallbackModelId: 'gpt-4.1',
     autoStartOnWakeup: overrides.autoStartOnWakeup ?? true
   });
 
@@ -216,6 +200,7 @@ export async function startLocalDaemonFromEnv(
     allowedOrigins,
     watchdog,
     sessionHost,
+    providerVault,
     modelRegistry,
     knowledgeEngine,
     knowledgeStore,
@@ -279,6 +264,7 @@ export async function startLocalDaemonFromEnv(
     store,
     orchestrator,
     modelRegistry,
+    providerVault,
     knowledgeStore,
     knowledgeEngine,
     knowledgeIngestion,

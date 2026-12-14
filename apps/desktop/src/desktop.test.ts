@@ -680,4 +680,212 @@ describe('Demo Workbench Snapshot & WorkbenchStore', () => {
 
     store.dispose();
   });
+
+  it('handles bridge.fallback envelopes in applyEnvelope by appending notice and updating statusBanner', () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const initialMsgCount = store
+      .getSnapshot()
+      .messages.filter((m) => m.agentId === 'agent-be-6').length;
+
+    const fallbackEnvelope = createEventEnvelope({
+      projectId: 'proj-checkout-core',
+      agentId: 'agent-be-6',
+      runId: 'run-codex-77',
+      seq: 99,
+      payload: {
+        type: 'bridge.fallback',
+        fromEngine: 'bridge:codex',
+        toModelId: 'claude-sonnet-4-5',
+        reason: 'quota_exhausted',
+        detail: 'ChatGPT.app Codex weekly quota reached; continuing seamlessly on claude-sonnet-4-5.'
+      }
+    });
+
+    store.applyEnvelope(fallbackEnvelope);
+
+    const state = store.getSnapshot();
+    const agentMsgs = state.messages.filter((m) => m.agentId === 'agent-be-6');
+    expect(agentMsgs).toHaveLength(initialMsgCount + 1);
+    const latest = agentMsgs[agentMsgs.length - 1];
+    expect(latest?.role).toBe('system');
+    expect(latest?.kind).toBe('bridge_fallback');
+    expect(latest?.fallbackNotice).toEqual({
+      fromEngine: 'bridge:codex',
+      toModelId: 'claude-sonnet-4-5',
+      reason: 'quota_exhausted',
+      detail: 'ChatGPT.app Codex weekly quota reached; continuing seamlessly on claude-sonnet-4-5.'
+    });
+    expect(state.statusBanner).toContain('bridge:codex');
+    expect(state.statusBanner).toContain('claude-sonnet-4-5');
+    expect(
+      state.bridgeStatuses.find((b) => b.engineType === 'bridge:codex')?.quotaExhausted
+    ).toBe(true);
+
+    store.dispose();
+  });
+
+  it('supports registering projects, creating agents, and masking provider credentials in WorkbenchStore', async () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+
+    const project = await store.registerProject('Dogfood Repo', '/workspaces/dogfood-repo');
+    expect(store.getSnapshot().activeProjectId).toBe(project.projectId);
+
+    const agent = await store.createAgent({
+      displayName: 'Codex Daily Driver',
+      engineType: 'bridge:codex',
+      modelId: 'claude-sonnet-4-5'
+    });
+    expect(agent.projectId).toBe(project.projectId);
+    expect(agent.engineType).toBe('bridge:codex');
+    expect(store.getSnapshot().activeAgentId).toBe(agent.agentId);
+
+    await store.setProviderCredential('gemini', 'demo-test-token-9876', 'https://example.invalid/v1');
+    const geminiCred = store
+      .getSnapshot()
+      .providerCredentials.find((c) => c.provider === 'gemini');
+    expect(geminiCred).toEqual({
+      provider: 'gemini',
+      configured: true,
+      source: 'vault',
+      maskedHint: '****9876',
+      baseUrl: 'https://example.invalid/v1'
+    });
+
+    await store.clearProviderCredential('gemini');
+    const clearedCred = store
+      .getSnapshot()
+      .providerCredentials.find((c) => c.provider === 'gemini');
+    expect(clearedCred?.configured).toBe(false);
+    expect(clearedCred?.source).toBe('none');
+
+    store.dispose();
+  });
+});
+
+describe('DaemonGatewayClient Day-1 setup & settings RPCs', () => {
+  const TEST_TOKEN = 'b'.repeat(64);
+
+  it('invokes registerProject, createAgent, provider credential RPCs, and listBridgeStatus', async () => {
+    const calls: Array<{ method: string; params: unknown }> = [];
+
+    const mockFetch: FetchFn = async (_input, init) => {
+      const req = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params?: unknown;
+      };
+      calls.push({ method: req.method, params: req.params });
+
+      let result: unknown;
+      switch (req.method) {
+        case 'project.register':
+          result = {
+            projectId: 'proj-live-1',
+            name: 'Local Repo',
+            workspaceRoot: '/workspaces/local-repo',
+            createdAt: 100
+          };
+          break;
+        case 'agent.create':
+          result = {
+            agentId: 'agent-live-1',
+            projectId: 'proj-live-1',
+            displayName: 'Codex Lead',
+            engineType: 'bridge:codex',
+            modelId: 'claude-sonnet-4-5',
+            isolationMode: 'shared_tree',
+            lifecycleState: 'WAITING',
+            createdAt: 101
+          };
+          break;
+        case 'provider.setCredential':
+          result = {
+            provider: 'anthropic',
+            configured: true,
+            source: 'vault',
+            maskedHint: '****4321'
+          };
+          break;
+        case 'provider.listCredentials':
+          result = {
+            credentials: [
+              {
+                provider: 'anthropic',
+                configured: true,
+                source: 'vault',
+                maskedHint: '****4321'
+              }
+            ]
+          };
+          break;
+        case 'provider.clearCredential':
+          result = { ok: true };
+          break;
+        case 'bridge.listStatus':
+          result = {
+            bridges: [
+              {
+                engineType: 'bridge:codex',
+                available: true,
+                binaryOrEndpoint: '/opt/homebrew/bin/codex',
+                model: 'gpt-6.3-astra',
+                reasoningEffort: 'auto',
+                quotaExhausted: false
+              }
+            ]
+          };
+          break;
+        default:
+          result = null;
+      }
+
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    };
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:54321',
+      daemonToken: TEST_TOKEN,
+      fetchImpl: mockFetch
+    });
+
+    const project = await client.registerProject('Local Repo', '/workspaces/local-repo');
+    expect(project.projectId).toBe('proj-live-1');
+
+    const agent = await client.createAgent({
+      projectId: 'proj-live-1',
+      displayName: 'Codex Lead',
+      engineType: 'bridge:codex',
+      modelId: 'claude-sonnet-4-5'
+    });
+    expect(agent.agentId).toBe('agent-live-1');
+    expect(agent.engineType).toBe('bridge:codex');
+
+    const saved = await client.setProviderCredential({
+      provider: 'anthropic',
+      apiKey: 'demo-anthropic-key-4321'
+    });
+    expect(saved.maskedHint).toBe('****4321');
+
+    const credList = await client.listProviderCredentials();
+    expect(credList.credentials).toHaveLength(1);
+
+    const cleared = await client.clearProviderCredential({ provider: 'anthropic' });
+    expect(cleared.ok).toBe(true);
+
+    const bridges = await client.listBridgeStatus();
+    expect(bridges.bridges[0]?.model).toBe('gpt-6.3-astra');
+    expect(bridges.bridges[0]?.reasoningEffort).toBe('auto');
+
+    expect(calls.map((c) => c.method)).toEqual([
+      'project.register',
+      'agent.create',
+      'provider.setCredential',
+      'provider.listCredentials',
+      'provider.clearCredential',
+      'bridge.listStatus'
+    ]);
+  });
 });

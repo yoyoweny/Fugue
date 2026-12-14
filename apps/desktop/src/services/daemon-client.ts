@@ -1,7 +1,9 @@
 import type {
+  AgentEngineType,
   AgentInstanceSummary,
   BlackboardTask,
   BoardMessage,
+  BridgeListStatusRpcResult,
   CollabGroup,
   CollabGroupMember,
   CollabListBoardMessagesRpcParams,
@@ -24,6 +26,10 @@ import type {
   ModelProfile,
   ModelUpdateSweetSpotRpcParams,
   ProjectWorkspace,
+  ProviderClearCredentialRpcParams,
+  ProviderCredentialStatus,
+  ProviderListCredentialsRpcResult,
+  ProviderSetCredentialRpcParams,
   SessionAbortRpcParams,
   SessionAbortRpcResult,
   SessionApproveToolRpcParams,
@@ -31,7 +37,8 @@ import type {
   SessionSendRpcParams,
   SessionSendRpcResult,
   SessionSubscribeRpcParams,
-  SessionSubscribeRpcResult
+  SessionSubscribeRpcResult,
+  WorkspaceIsolationMode
 } from '@consumagent/protocol';
 import type { EnvelopeSubscriber } from '../index';
 
@@ -113,6 +120,17 @@ export interface SubscribeEventsOptions {
   autoReconnect?: boolean;
   reconnectDelayMs?: number;
   maxReconnectAttempts?: number;
+}
+
+export interface CreateAgentRpcParams {
+  agentId?: string;
+  projectId: string;
+  displayName: string;
+  engineType?: AgentEngineType;
+  modelId: string;
+  isolationMode?: WorkspaceIsolationMode;
+  worktreePath?: string;
+  worktreeBranch?: string;
 }
 
 export interface EventStreamSubscription {
@@ -506,6 +524,35 @@ export class DaemonGatewayClient {
 
   listAgents(projectId: string, signal?: AbortSignal): Promise<AgentInstanceSummary[]> {
     return this.call('agent.list', { projectId }, signal);
+  }
+
+  createAgent(
+    params: CreateAgentRpcParams,
+    signal?: AbortSignal
+  ): Promise<AgentInstanceSummary> {
+    return this.call('agent.create', params, signal);
+  }
+
+  listProviderCredentials(signal?: AbortSignal): Promise<ProviderListCredentialsRpcResult> {
+    return this.call('provider.listCredentials', undefined, signal);
+  }
+
+  setProviderCredential(
+    params: ProviderSetCredentialRpcParams,
+    signal?: AbortSignal
+  ): Promise<ProviderCredentialStatus> {
+    return this.call('provider.setCredential', params, signal);
+  }
+
+  clearProviderCredential(
+    params: ProviderClearCredentialRpcParams,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean }> {
+    return this.call('provider.clearCredential', params, signal);
+  }
+
+  listBridgeStatus(signal?: AbortSignal): Promise<BridgeListStatusRpcResult> {
+    return this.call('bridge.listStatus', undefined, signal);
   }
 
   listCollabGroups(

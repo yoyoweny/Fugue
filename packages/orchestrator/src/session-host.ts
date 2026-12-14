@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { BridgeDispatchParams, ExternalRuntimeBridge } from '@consumagent/bridges';
+import {
+  classifyBridgeFailureReason,
+  type BridgeDispatchParams,
+  type BridgeFailureReason,
+  type ExternalRuntimeBridge
+} from '@consumagent/bridges';
 import {
   NativeRuntimeKernel,
   type AgentRunInput,
@@ -17,6 +22,7 @@ import {
   type AgentInstanceSummary,
   type AgentLifecycleState,
   type AnchoredStateCard,
+  type BridgeStatusSummary,
   type CanonicalMessage,
   type EventEnvelope,
   type FileLeaseCoordinator,
@@ -91,6 +97,15 @@ export interface AgentRunSummary {
 
 export type BridgedAgentEngineType = Exclude<AgentEngineType, 'native'>;
 
+export interface SessionBridge extends ExternalRuntimeBridge {
+  isQuotaExhausted?(): boolean;
+  resetQuotaStatus?(): void;
+  getResolvedBinaryPath?(): string;
+  getBaseUrl?(): string;
+  getConfiguredModel?(): string;
+  getConfiguredReasoningEffort?(): string;
+}
+
 export interface ModelProfileLookup {
   get(id: string): ModelProfile | undefined;
 }
@@ -112,7 +127,13 @@ export interface AgentSessionHostOptions {
   /** Optional per-agent AgentRuntime factory (takes precedence over default NativeRuntimeKernel builder). */
   runtimeFactory?: AgentRuntimeFactory;
   /** Optional external runtime bridges (e.g. `bridge:opencode`, `bridge:codex`) for hybrid orchestration. */
-  bridges?: Partial<Record<BridgedAgentEngineType, ExternalRuntimeBridge>>;
+  bridges?: Partial<Record<BridgedAgentEngineType, SessionBridge>>;
+  /** Allow native recovery before any substantive assistant output. Default: true. */
+  enableBridgeFallbackToNative?: boolean;
+  /** Time before retrying a quota-exhausted bridge. Default: 15 minutes. */
+  bridgeCooldownMs?: number;
+  /** Native profile to use when a bridge-specific model ID has no registered profile. */
+  fallbackModelId?: string;
   /** Resolve ModelProfile dynamically per agent. */
   resolveModel?: ModelProfileResolver;
   /** ModelRegistry, map, or record of modelId -> ModelProfile used when resolveModel is omitted. */
@@ -145,7 +166,51 @@ export interface AgentSessionHostOptions {
   now?: () => number;
 }
 
+interface RunContext {
+  project: ProjectWorkspace;
+  agent: AgentInstanceSummary;
+  session: AgentSessionState;
+  runId: string;
+  controller: AbortController;
+  params: SessionSendRpcParams;
+  effectiveWorkspaceRoot: string;
+  groupId?: string;
+  collabGroupSnapshot?: string;
+}
+
+interface NativeRun {
+  model: ModelProfile;
+  runtime: AgentRuntime;
+  allowedTiers: AccessClearanceTier[];
+}
+
+interface BridgeFailure {
+  reason: BridgeFailureReason;
+  detail: string;
+}
+
+function bridgeFailure(detail: string): BridgeFailure {
+  // Codex may have classified stderr that is absent from the public error message.
+  for (const reason of ['quota_exhausted', 'rate_limited', 'unavailable'] as const) {
+    if (detail.startsWith(`[BRIDGE_FALLBACK:${reason}]`)) return { reason, detail };
+  }
+  return { reason: classifyBridgeFailureReason(detail), detail };
+}
+
+// Limit classification to dispatch errors. Trace and event-store failures must never replay a prompt.
+async function* bridgeStream(
+  bridge: SessionBridge,
+  params: BridgeDispatchParams
+): AsyncIterable<EventEnvelope | { error: unknown }> {
+  try {
+    yield* bridge.dispatchPrompt(params);
+  } catch (error) {
+    yield { error };
+  }
+}
+
 interface ActiveRunState {
+  nativeRunId?: string;
   readonly runId: string;
   readonly projectId: string;
   readonly controller: AbortController;
@@ -349,7 +414,12 @@ export class AgentSessionHost {
   private readonly provider?: ModelProviderAdapter | ProviderResolver;
   private readonly staticRuntime?: AgentRuntime;
   private readonly runtimeFactory?: AgentRuntimeFactory;
-  private readonly bridges = new Map<BridgedAgentEngineType, ExternalRuntimeBridge>();
+  private readonly bridges = new Map<BridgedAgentEngineType, SessionBridge>();
+  private readonly cooldownUntil = new Map<BridgedAgentEngineType, number>();
+  private readonly nowFn: () => number;
+  private readonly enableBridgeFallbackToNative: boolean;
+  private readonly bridgeCooldownMs: number;
+  private readonly fallbackModelId?: string;
   private readonly resolveModelFn?: ModelProfileResolver;
   private readonly externalModelRegistry?: ModelProfileLookup;
   private readonly modelRegistry = new Map<string, ModelProfile>();
@@ -373,6 +443,10 @@ export class AgentSessionHost {
 
   constructor(options: AgentSessionHostOptions) {
     this.orchestrator = options.orchestrator;
+    this.nowFn = options.now ?? Date.now;
+    this.enableBridgeFallbackToNative = options.enableBridgeFallbackToNative ?? true;
+    this.bridgeCooldownMs = options.bridgeCooldownMs ?? 15 * 60 * 1000;
+    this.fallbackModelId = options.fallbackModelId;
     this.fileLease =
       options.fileLease ??
       new InMemoryFileLeaseCoordinator(options.now ? { now: options.now } : {});
@@ -449,8 +523,47 @@ export class AgentSessionHost {
     this.modelRegistry.set(profile.id, profile);
   }
 
-  registerBridge(bridge: ExternalRuntimeBridge): void {
+  registerBridge(bridge: SessionBridge): void {
+    this.cooldownUntil.delete(bridge.engineType);
     this.bridges.set(bridge.engineType, bridge);
+  }
+
+  resetBridgeFallback(engineType?: BridgedAgentEngineType): void {
+    for (const engine of engineType ? [engineType] : this.bridges.keys()) {
+      this.cooldownUntil.delete(engine);
+      this.bridges.get(engine)?.resetQuotaStatus?.();
+    }
+  }
+
+  private quotaExhausted(engine: BridgedAgentEngineType, bridge: SessionBridge): boolean {
+    const until = this.cooldownUntil.get(engine);
+    if (until !== undefined) {
+      if (this.nowFn() < until) return true;
+      // Clear the bridge's sticky quota flag once, allowing a fresh attempt after expiry.
+      this.resetBridgeFallback(engine);
+    }
+    return bridge.isQuotaExhausted?.() ?? false;
+  }
+
+  async listBridgeStatuses(): Promise<BridgeStatusSummary[]> {
+    return Promise.all([...this.bridges].map(async ([engineType, bridge]) => {
+      const status: BridgeStatusSummary = { engineType, available: false };
+      try {
+        const binaryOrEndpoint = bridge.getResolvedBinaryPath?.() ?? bridge.getBaseUrl?.();
+        const model = bridge.getConfiguredModel?.();
+        const reasoningEffort = bridge.getConfiguredReasoningEffort?.();
+        if (binaryOrEndpoint !== undefined) status.binaryOrEndpoint = binaryOrEndpoint;
+        if (model !== undefined) status.model = model;
+        if (reasoningEffort !== undefined) status.reasoningEffort = reasoningEffort;
+        status.quotaExhausted = this.quotaExhausted(engineType, bridge);
+        status.available = await bridge.isAvailable();
+        if (status.quotaExhausted) status.detail = 'Bridge quota exhausted.';
+        else if (!status.available) status.detail = 'Bridge unavailable.';
+      } catch {
+        status.detail = 'Bridge status probe failed.';
+      }
+      return status;
+    }));
   }
 
   setAgentModelProfile(agentId: string, profile: ModelProfile): void {
@@ -697,7 +810,11 @@ export class AgentSessionHost {
     if (!session || !session.activeRun) {
       return { ok: true, aborted: false };
     }
-    if (params.runId !== undefined && session.activeRun.runId !== params.runId) {
+    if (
+      params.runId !== undefined &&
+      session.activeRun.runId !== params.runId &&
+      session.activeRun.nativeRunId !== params.runId
+    ) {
       return { ok: true, aborted: false };
     }
 
@@ -858,21 +975,20 @@ export class AgentSessionHost {
         ? agent.worktreePath
         : project.workspaceRoot;
 
-    // Route non-native agents (e.g. 'bridge:opencode' / 'bridge:codex') to ExternalRuntimeBridge.
+    const context: RunContext = {
+      project, agent, session, runId, controller, params, effectiveWorkspaceRoot, groupId, collabGroupSnapshot
+    };
     if (agent.engineType !== 'native') {
-      return this.executeBridgeRun({
-        project,
-        agent,
-        session,
-        runId,
-        controller,
-        params,
-        effectiveWorkspaceRoot,
-        ...(groupId !== undefined ? { groupId } : {})
-      });
+      return this.executeBridgeRun(context, agent.engineType);
     }
+    return this.executeNativeRun(context, await this.prepareNativeRun(context));
+  }
 
-    const model = await this.resolveModel(agent);
+  private async prepareNativeRun(
+    { project, agent, controller }: RunContext,
+    fallbackModelId?: string
+  ): Promise<NativeRun> {
+    const model = await this.resolveModel(agent, fallbackModelId);
     const allowedTiers = this.resolveAllowedTiersForAgent(
       project.projectId,
       agent.agentId,
@@ -894,6 +1010,16 @@ export class AgentSessionHost {
       trace: this.trace
     });
 
+    return { runtime, model, allowedTiers };
+  }
+
+  private async executeNativeRun(
+    context: RunContext,
+    { runtime, model, allowedTiers }: NativeRun
+  ): Promise<AgentRunSummary> {
+    const {
+      project, agent, session, runId, controller, params, effectiveWorkspaceRoot, groupId, collabGroupSnapshot
+    } = context;
     const drainInboxMessages: InboxMessageDrainer = async () => {
       if (session.inbox.length === 0) {
         return [];
@@ -995,155 +1121,186 @@ export class AgentSessionHost {
     };
   }
 
-  private async executeBridgeRun(input: {
-    project: ProjectWorkspace;
-    agent: AgentInstanceSummary;
-    session: AgentSessionState;
-    runId: string;
-    controller: AbortController;
-    params: SessionSendRpcParams;
-    effectiveWorkspaceRoot: string;
-    groupId?: string;
-  }): Promise<AgentRunSummary> {
-    const {
-      project,
-      agent,
-      session,
-      runId,
-      controller,
-      params,
-      effectiveWorkspaceRoot,
-      groupId
-    } = input;
-
-    const engineType = agent.engineType as BridgedAgentEngineType;
-    const bridge = this.bridges.get(engineType);
-    if (!bridge) {
-      throw new OrchestratorValidationError(
-        `No ExternalRuntimeBridge registered for engineType "${engineType}" (agent "${agent.agentId}").`
-      );
+  private async bridgePreflight(
+    engine: BridgedAgentEngineType,
+    bridge: SessionBridge | undefined,
+    signal: AbortSignal
+  ): Promise<BridgeFailure | undefined> {
+    if (!bridge) return { reason: 'unavailable', detail: 'Bridge is not registered.' };
+    if (this.quotaExhausted(engine, bridge)) {
+      return { reason: 'quota_exhausted', detail: 'Bridge quota exhausted or cooling down.' };
     }
+    // isAvailable has no signal parameter. Let session.abort release the agent immediately.
+    let onAbort!: () => void;
+    const aborted = new Promise<boolean>((resolve) => {
+      onAbort = () => resolve(false);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      if (await Promise.race([bridge.isAvailable(), aborted])) return undefined;
+    } catch {
+      // A failed health check is treated like an unavailable bridge.
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+    return { reason: 'unavailable', detail: 'Bridge availability check failed.' };
+  }
 
-    const baseTurn =
-      session.messages.reduce(
-        (maxTurn, msg) => (msg.turnIndex > maxTurn ? msg.turnIndex : maxTurn),
-        0
-      ) + 1;
+  private async prepareFallback(
+    context: RunContext,
+    engine: BridgedAgentEngineType,
+    failure: BridgeFailure,
+    hasAssistantText: boolean
+  ): Promise<NativeRun | undefined> {
+    if (context.controller.signal.aborted || failure.reason === 'error') return undefined;
+    if (failure.reason === 'quota_exhausted' && !this.cooldownUntil.has(engine)) {
+      this.cooldownUntil.set(engine, this.nowFn() + this.bridgeCooldownMs);
+    }
+    if (!this.enableBridgeFallbackToNative || hasAssistantText) return undefined;
+    try {
+      return await this.prepareNativeRun(context, this.fallbackModelId);
+    } catch {
+      // No usable native model/provider. Preserve the original bridge result or error.
+      return undefined;
+    }
+  }
 
-    session.messages.push({
+  private async executeBridgeRun(
+    context: RunContext,
+    engineType: BridgedAgentEngineType
+  ): Promise<AgentRunSummary> {
+    const { project, agent, session, runId, controller, params, effectiveWorkspaceRoot, groupId } = context;
+    const bridge = this.bridges.get(engineType);
+    const scope = { projectId: project.projectId, agentId: agent.agentId, runId, groupId };
+    const recordedEvents: EventEnvelope[] = [];
+    const record = async (payload: EventEnvelope['payload'], timestamp?: number, eventGroup = groupId) => {
+      const event = this.orchestrator.recordEvent({ ...scope, groupId: eventGroup, payload, timestamp });
+      recordedEvents.push(event);
+      await this.trace.appendEvent(event);
+    };
+
+    let endedPaused = false;
+    let nativeCompleted = false;
+    let finished = false;
+    let assistantText = '';
+    let retry: { native: NativeRun; failure: BridgeFailure } | undefined;
+    const baseTurn = session.messages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
+    const userMessage: CanonicalMessage = {
       id: `${runId}_msg_user_${baseTurn}`,
       role: 'user',
       turnIndex: baseTurn,
       blocks: [{ type: 'text', text: params.prompt }],
-      createdAt: Date.now()
-    });
-
-    const bridgeParams: BridgeDispatchParams = {
-      projectId: project.projectId,
-      agentId: agent.agentId,
-      ...(groupId !== undefined ? { groupId } : {}),
-      runId,
-      initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
-      workspaceRoot: effectiveWorkspaceRoot,
-      prompt: params.prompt,
-      signal: controller.signal
+      createdAt: this.nowFn()
     };
 
     await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
-
-    const recordedEvents: EventEnvelope[] = [];
-    let finalState: AgentLifecycleState = 'WAITING';
-    let endedPaused = false;
-    let sawTerminalFinish = false;
-    let accumulatedAssistantText = '';
-
     try {
-      for await (const env of bridge.dispatchPrompt(bridgeParams)) {
-        if (env.payload.type === 'message.delta' && env.payload.channel === 'text') {
-          accumulatedAssistantText += env.payload.delta;
-        } else if (env.payload.type === 'tool.approval_required') {
-          await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
-        } else if (
-          env.payload.type === 'tool.started' ||
-          env.payload.type === 'turn.llm_request'
-        ) {
-          await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
-        } else if (env.payload.type === 'run.paused') {
-          endedPaused = true;
-          finalState = 'PAUSED';
-          await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'PAUSED');
-        } else if (env.payload.type === 'run.finished') {
-          sawTerminalFinish = true;
-        }
-
-        const recorded = this.orchestrator.recordEvent({
-          projectId: project.projectId,
-          agentId: agent.agentId,
-          runId,
-          payload: env.payload,
-          timestamp: env.timestamp,
-          ...(env.groupId !== undefined
-            ? { groupId: env.groupId }
-            : groupId !== undefined
-              ? { groupId }
-              : {})
-        });
-        await this.trace.appendEvent(recorded);
-        recordedEvents.push(recorded);
-
-        if (controller.signal.aborted && sawTerminalFinish) {
-          break;
+      if (this.enableBridgeFallbackToNative && !controller.signal.aborted) {
+        const failure = await this.bridgePreflight(engineType, bridge, controller.signal);
+        if (failure) {
+          const native = await this.prepareFallback(context, engineType, failure, false);
+          if (native) retry = { native, failure };
         }
       }
-    } catch (err) {
-      if (controller.signal.aborted) {
-        if (!sawTerminalFinish) {
-          const abortedEnv = this.orchestrator.recordEvent({
-            projectId: project.projectId,
-            agentId: agent.agentId,
-            runId,
-            payload: {
-              type: 'run.finished',
-              status: 'aborted',
-              totalUsage: {
-                inputTokens: 0,
-                cacheReadTokens: 0,
-                cacheWriteTokens: 0,
-                outputTokens: 0
-              }
-            },
-            ...(groupId !== undefined ? { groupId } : {})
-          });
-          await this.trace.appendEvent(abortedEnv);
-          recordedEvents.push(abortedEnv);
+
+      if (!retry && !controller.signal.aborted) {
+        if (!bridge) {
+          throw new OrchestratorValidationError(
+            `No ExternalRuntimeBridge registered for engineType "${engineType}" (agent "${agent.agentId}").`
+          );
         }
-      } else {
-        throw err;
+        session.messages.push(userMessage);
+        const bridgeParams: BridgeDispatchParams = {
+          ...scope,
+          initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
+          workspaceRoot: effectiveWorkspaceRoot,
+          prompt: params.prompt,
+          signal: controller.signal
+        };
+
+        for await (const env of bridgeStream(bridge, bridgeParams)) {
+          const abortedFrame = !('error' in env) &&
+            env.payload.type === 'run.finished' && env.payload.status === 'aborted';
+          if (controller.signal.aborted && !abortedFrame) break;
+          const failure = 'error' in env
+            ? bridgeFailure(env.error instanceof Error ? env.error.message : String(env.error))
+            : env.payload.type === 'run.finished' && env.payload.status === 'failed'
+              ? bridgeFailure(env.payload.error ?? '')
+              : undefined;
+          if (failure) {
+            const native = await this.prepareFallback(context, engineType, failure, !!assistantText.trim());
+            if (controller.signal.aborted) break;
+            if (native) {
+              // Suppress the failed terminal frame so subscribers see a single final outcome.
+              retry = { native, failure };
+              break;
+            }
+          }
+          if ('error' in env) throw env.error;
+
+          const payload = env.payload;
+          if (payload.type === 'message.delta' && payload.channel === 'text') {
+            assistantText += payload.delta;
+          } else if (payload.type === 'tool.approval_required') {
+            await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
+          } else if (payload.type === 'tool.started' || payload.type === 'turn.llm_request') {
+            await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+          } else if (payload.type === 'run.paused') {
+            endedPaused = true;
+            await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'PAUSED');
+          }
+          await record(payload, env.timestamp, env.groupId);
+          if (payload.type === 'run.finished') {
+            finished = true;
+            break;
+          }
+        }
+      }
+
+      if (!finished && controller.signal.aborted) {
+        retry = undefined;
+        endedPaused = false;
+        await record({
+          type: 'run.finished',
+          status: 'aborted',
+          totalUsage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }
+        });
+      }
+      if (retry) {
+        const nativeRunId = recordedEvents.length ? `${runId}_fallback` : runId;
+        if (session.activeRun) session.activeRun.nativeRunId = nativeRunId;
+        await record({
+          type: 'bridge.fallback',
+          fromEngine: engineType,
+          toModelId: retry.native.model.id,
+          ...retry.failure
+        });
+        // NativeRuntimeKernel appends the prompt itself. Retain only prior turns.
+        if (session.messages.at(-1) === userMessage) session.messages.pop();
+        const result = await this.executeNativeRun({ ...context, runId: nativeRunId }, retry.native);
+        nativeCompleted = true;
+        return { ...result, runId, events: [...recordedEvents, ...result.events] };
       }
     } finally {
-      if (accumulatedAssistantText.length > 0) {
+      if (!retry && assistantText.length > 0) {
         session.messages.push({
           id: `${runId}_msg_assistant_${baseTurn}`,
           role: 'assistant',
           turnIndex: baseTurn,
-          blocks: [{ type: 'text', text: accumulatedAssistantText }],
-          createdAt: Date.now()
+          blocks: [{ type: 'text', text: assistantText }],
+          createdAt: this.nowFn()
         });
       }
-      if (!endedPaused) {
-        finalState = 'WAITING';
+      if (!endedPaused && !nativeCompleted) {
         await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING');
       }
     }
 
     return {
-      projectId: project.projectId,
-      agentId: agent.agentId,
-      runId,
-      ...(groupId !== undefined ? { groupId } : {}),
+      ...scope,
       events: recordedEvents,
       messages: cloneCanonicalMessages(session.messages),
-      finalLifecycleState: finalState
+      finalLifecycleState: endedPaused ? 'PAUSED' : 'WAITING'
     };
   }
 
@@ -1184,7 +1341,7 @@ export class AgentSessionHost {
     return { project, agent };
   }
 
-  private async resolveModel(agent: AgentInstanceSummary): Promise<ModelProfile> {
+  private async resolveModel(agent: AgentInstanceSummary, fallbackModelId?: string): Promise<ModelProfile> {
     const explicit = this.agentModelOverrides.get(agent.agentId);
     if (explicit) {
       return explicit;
@@ -1192,13 +1349,10 @@ export class AgentSessionHost {
     if (this.resolveModelFn) {
       return this.resolveModelFn(agent);
     }
-    const fromLocalRegistry = this.modelRegistry.get(agent.modelId);
-    if (fromLocalRegistry) {
-      return fromLocalRegistry;
-    }
-    const fromExternalRegistry = this.externalModelRegistry?.get(agent.modelId);
-    if (fromExternalRegistry) {
-      return fromExternalRegistry;
+    for (const id of [agent.modelId, fallbackModelId]) {
+      if (!id) continue;
+      const profile = this.modelRegistry.get(id) ?? this.externalModelRegistry?.get(id);
+      if (profile) return profile;
     }
     throw new OrchestratorNotFoundError(
       `No ModelProfile resolved for agent "${agent.agentId}" (modelId="${agent.modelId}").`

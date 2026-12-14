@@ -49,6 +49,7 @@ dist/
 build/
 out/
 target/
+apps/desktop/src-tauri/resources/daemon.mjs
 .turbo/
 coverage/
 *.tsbuildinfo

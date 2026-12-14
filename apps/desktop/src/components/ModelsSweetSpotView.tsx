@@ -10,6 +10,7 @@ import {
 export interface ModelsSweetSpotViewProps {
   models: ModelProfile[];
   onChangeSweetSpot: (modelId: string, effectiveContextLimit: number) => void;
+  onOpenSettings?: () => void;
 }
 
 function trustDomainMeta(domain: ModelTrustDomain | undefined): {
@@ -31,7 +32,8 @@ function trustDomainMeta(domain: ModelTrustDomain | undefined): {
 
 export function ModelsSweetSpotView({
   models,
-  onChangeSweetSpot
+  onChangeSweetSpot,
+  onOpenSettings
 }: ModelsSweetSpotViewProps) {
   return (
     <div className="stack-md">
@@ -46,7 +48,14 @@ export function ModelsSweetSpotView({
               triggers at <code className="mono">TriggerThreshold = effectiveContextLimit - outputReserve</code>.
             </p>
           </div>
-          <span className="pill pill-cyan mono">{models.length} models</span>
+          <div className="row-wrap">
+            <span className="pill pill-cyan mono">{models.length} models</span>
+            {onOpenSettings && (
+              <button type="button" className="btn btn-primary" onClick={onOpenSettings}>
+                API Keys &amp; Bridges
+              </button>
+            )}
+          </div>
         </div>
       </section>
 

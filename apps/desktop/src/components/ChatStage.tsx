@@ -8,6 +8,7 @@ import type {
 import { parseCitations } from '../state/inspector-metrics';
 
 export interface ChatStageProps {
+  hasProject?: boolean;
   activeAgent?: AgentInstanceSummary;
   activeMembership?: CollabGroupMember;
   messages: ChatTurnMessage[];
@@ -17,6 +18,9 @@ export interface ChatStageProps {
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
   onResolveApproval: (callId: string, approved: boolean, feedback?: string) => void;
   onSelectAgent: (agentId: string) => void;
+  onOpenNewProject: () => void;
+  onOpenNewAgent: () => void;
+  onOpenSettings: () => void;
 }
 
 function renderCitedText(
@@ -63,6 +67,7 @@ function renderUnifiedDiff(diffText: string) {
 }
 
 export function ChatStage({
+  hasProject = true,
   activeAgent,
   activeMembership,
   messages,
@@ -71,7 +76,10 @@ export function ChatStage({
   onSendPrompt,
   onOpenCitation,
   onResolveApproval,
-  onSelectAgent
+  onSelectAgent,
+  onOpenNewProject,
+  onOpenNewAgent,
+  onOpenSettings
 }: ChatStageProps) {
   const [draft, setDraft] = useState('');
   const [feedbackByCallId, setFeedbackByCallId] = useState<Record<string, string>>({});
@@ -102,6 +110,35 @@ export function ChatStage({
 
   return (
     <div className="chat-layout">
+      {!activeAgent && (
+        <section className="card">
+          <div className="stack-sm">
+            <h2 className="section-title">Welcome to ConsumAgent Workbench</h2>
+            <p className="secondary">
+              Attach a local Git repository, configure a native API key or verify your ChatGPT.app
+              Codex subscription bridge (<code className="mono">gpt-6.3-astra</code> with automatic
+              native fallback), and create your first agent to start coding.
+            </p>
+            <div className="row-wrap">
+              <button type="button" className="btn btn-primary" onClick={onOpenNewProject}>
+                + Register Local Project
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={onOpenNewAgent}
+                disabled={!hasProject}
+              >
+                + Create First Agent
+              </button>
+              <button type="button" className="btn" onClick={onOpenSettings}>
+                Settings: API Keys &amp; Bridges
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
       {activeAgent && (
         <section className="card">
           <div className="card-header">
@@ -215,36 +252,71 @@ export function ChatStage({
               </p>
             </div>
           ) : (
-            messages.map((msg) => (
-              <article key={msg.id} className="msg-bubble" data-role={msg.role}>
-                <div className="msg-header">
-                  <span className="row-wrap">
-                    <strong>{msg.role === 'user' ? 'User' : activeAgent?.displayName ?? 'Agent'}</strong>
-                    <span className="mono">Turn #{msg.turn}</span>
-                    {msg.streaming && <span className="pill pill-emerald">Streaming 60fps</span>}
-                  </span>
-                  <span className="mono">
-                    {new Date(msg.createdAt).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit'
-                    })}
-                  </span>
-                </div>
+            messages.map((msg) => {
+              if (msg.kind === 'bridge_fallback' || msg.fallbackNotice) {
+                const notice = msg.fallbackNotice;
+                return (
+                  <article
+                    key={msg.id}
+                    className="msg-bubble msg-fallback-notice"
+                    data-role="system"
+                    data-kind="bridge_fallback"
+                  >
+                    <div className="msg-header">
+                      <span className="row-wrap">
+                        <span className="pill pill-amber">Bridge Fallback</span>
+                        {notice && (
+                          <>
+                            <span className="mono" style={{ color: 'var(--text-primary)' }}>
+                              {notice.fromEngine} → {notice.toModelId}
+                            </span>
+                            <span className="pill mono">{notice.reason}</span>
+                          </>
+                        )}
+                      </span>
+                      <span className="mono">
+                        {new Date(msg.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit'
+                        })}
+                      </span>
+                    </div>
+                    <p className="secondary">{notice ? notice.detail : msg.text}</p>
+                  </article>
+                );
+              }
 
-                {msg.thinking && (
-                  <details className="thinking-disclosure">
-                    <summary>Reasoning &amp; Context Trace ({msg.thinking.length} chars)</summary>
-                    <p className="mono">{msg.thinking}</p>
-                  </details>
-                )}
+              return (
+                <article key={msg.id} className="msg-bubble" data-role={msg.role}>
+                  <div className="msg-header">
+                    <span className="row-wrap">
+                      <strong>{msg.role === 'user' ? 'User' : activeAgent?.displayName ?? 'Agent'}</strong>
+                      <span className="mono">Turn #{msg.turn}</span>
+                      {msg.streaming && <span className="pill pill-emerald">Streaming 60fps</span>}
+                    </span>
+                    <span className="mono">
+                      {new Date(msg.createdAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit'
+                      })}
+                    </span>
+                  </div>
 
-                <div className="msg-body">
-                  {msg.role === 'assistant'
-                    ? renderCitedText(msg.text, onOpenCitation)
-                    : msg.text}
-                </div>
-              </article>
-            ))
+                  {msg.thinking && (
+                    <details className="thinking-disclosure">
+                      <summary>Reasoning &amp; Context Trace ({msg.thinking.length} chars)</summary>
+                      <p className="mono">{msg.thinking}</p>
+                    </details>
+                  )}
+
+                  <div className="msg-body">
+                    {msg.role === 'assistant'
+                      ? renderCitedText(msg.text, onOpenCitation)
+                      : msg.text}
+                  </div>
+                </article>
+              );
+            })
           )}
         </div>
       </section>

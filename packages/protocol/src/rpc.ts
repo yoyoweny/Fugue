@@ -1,10 +1,11 @@
+import type { AgentEngineType } from './collaboration.js';
 import type { EventEnvelope } from './events.js';
 import type {
   AccessClearanceTier,
   KnowledgeScope,
   TemporalDocStatus
 } from './knowledge.js';
-import type { ModelProfile } from './models.js';
+import type { ModelProfile, ProviderFamily } from './models.js';
 
 export interface DaemonHandshakeBeacon {
   port: number;
@@ -164,4 +165,40 @@ export interface KbReadSectionRpcParams {
   sectionId: string;
   projectId?: string;
   allowedTiers?: AccessClearanceTier[];
+}
+
+export interface ProviderCredentialStatus {
+  provider: ProviderFamily;
+  configured: boolean;
+  source: 'vault' | 'env' | 'none';
+  maskedHint?: string;
+  baseUrl?: string;
+}
+
+export interface ProviderListCredentialsRpcResult {
+  credentials: ProviderCredentialStatus[];
+}
+
+export interface ProviderSetCredentialRpcParams {
+  provider: ProviderFamily;
+  apiKey: string;
+  baseUrl?: string;
+}
+
+export interface ProviderClearCredentialRpcParams {
+  provider: ProviderFamily;
+}
+
+export interface BridgeStatusSummary {
+  engineType: Exclude<AgentEngineType, 'native'>;
+  available: boolean;
+  binaryOrEndpoint?: string;
+  model?: string;
+  reasoningEffort?: string;
+  quotaExhausted?: boolean;
+  detail?: string;
+}
+
+export interface BridgeListStatusRpcResult {
+  bridges: BridgeStatusSummary[];
 }

@@ -1,4 +1,4 @@
-import type { BlackboardTask, BoardMessage } from './collaboration.js';
+import type { AgentEngineType, BlackboardTask, BoardMessage } from './collaboration.js';
 import type { AnchoredStateCard } from './context.js';
 import type { TokenUsage } from './messages.js';
 
@@ -63,7 +63,14 @@ export type AgentEventPayload =
     }
   | { type: 'context.healed'; turn: number; recoveryDetail: string }
   | { type: 'collab.board_posted'; groupId: string; message: BoardMessage }
-  | { type: 'collab.task_updated'; groupId: string; task: BlackboardTask };
+  | { type: 'collab.task_updated'; groupId: string; task: BlackboardTask }
+  | {
+      type: 'bridge.fallback';
+      fromEngine: Exclude<AgentEngineType, 'native'>;
+      toModelId: string;
+      reason: 'quota_exhausted' | 'rate_limited' | 'unavailable' | 'error';
+      detail: string;
+    };
 
 export interface EventEnvelope<T extends AgentEventPayload = AgentEventPayload> {
   projectId: string;

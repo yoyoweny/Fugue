@@ -18,6 +18,8 @@ export interface SidebarProps {
   pendingApprovalAgentIds: ReadonlySet<string>;
   onSelectProject: (projectId: string) => void;
   onSelectAgent: (agentId: string) => void;
+  onOpenNewProject: () => void;
+  onOpenNewAgent: () => void;
 }
 
 function formatEngineBadge(engineType: AgentEngineType): { label: string; className: string } {
@@ -40,7 +42,9 @@ export function Sidebar({
   tasks,
   pendingApprovalAgentIds,
   onSelectProject,
-  onSelectAgent
+  onSelectAgent,
+  onOpenNewProject,
+  onOpenNewAgent
 }: SidebarProps) {
   const projectAgents = agents.filter((a) => a.projectId === activeProjectId);
   const projectGroups = collabGroups.filter((g) => g.projectId === activeProjectId);
@@ -57,32 +61,50 @@ export function Sidebar({
   return (
     <nav className="wb-sidebar" aria-label="Workspaces and agent topology">
       <section className="sidebar-section">
-        <h2 className="sidebar-heading">
-          <span>Project Workspaces</span>
-          <span className="mono">{projects.length}</span>
-        </h2>
-        <ul className="project-list" role="list">
-          {projects.map((project) => {
-            const count = agents.filter((a) => a.projectId === project.projectId).length;
-            const isCurrent = project.projectId === activeProjectId;
-            return (
-              <li key={project.projectId}>
-                <button
-                  type="button"
-                  className="project-btn"
-                  aria-current={isCurrent ? 'true' : undefined}
-                  onClick={() => onSelectProject(project.projectId)}
-                >
-                  <span className="project-title-row">
-                    <span className="project-name">{project.name}</span>
-                    <span className="pill mono">{count}</span>
-                  </span>
-                  <span className="project-path mono">{project.workspaceRoot}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+        <div className="sidebar-heading">
+          <h2>
+            <span>Project Workspaces</span>
+          </h2>
+          <div className="row-wrap" style={{ gap: '0.35rem' }}>
+            <span className="mono">{projects.length}</span>
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              onClick={onOpenNewProject}
+              aria-label="Register new project workspace"
+            >
+              + Project
+            </button>
+          </div>
+        </div>
+        {projects.length === 0 ? (
+          <p className="muted">
+            No workspaces registered yet. Click <strong>+ Project</strong> to attach a local repo.
+          </p>
+        ) : (
+          <ul className="project-list" role="list">
+            {projects.map((project) => {
+              const count = agents.filter((a) => a.projectId === project.projectId).length;
+              const isCurrent = project.projectId === activeProjectId;
+              return (
+                <li key={project.projectId}>
+                  <button
+                    type="button"
+                    className="project-btn"
+                    aria-current={isCurrent ? 'true' : undefined}
+                    onClick={() => onSelectProject(project.projectId)}
+                  >
+                    <span className="project-title-row">
+                      <span className="project-name">{project.name}</span>
+                      <span className="pill mono">{count}</span>
+                    </span>
+                    <span className="project-path mono">{project.workspaceRoot}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
 
       <section className="sidebar-section">
@@ -166,10 +188,21 @@ export function Sidebar({
       </section>
 
       <section className="sidebar-section">
-        <h2 className="sidebar-heading">
-          <span>Standalone Chats</span>
-          <span className="pill mono">{standaloneAgents.length} · 0 noise</span>
-        </h2>
+        <div className="sidebar-heading">
+          <h2>Standalone Chats</h2>
+          <div className="row-wrap" style={{ gap: '0.35rem' }}>
+            <span className="pill mono">{standaloneAgents.length} · 0 noise</span>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={onOpenNewAgent}
+              disabled={!activeProjectId}
+              aria-label="Create new agent"
+            >
+              + Agent
+            </button>
+          </div>
+        </div>
 
         <ul className="agent-list" role="list">
           {standaloneAgents.map((agent) => {

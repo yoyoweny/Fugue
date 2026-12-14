@@ -390,6 +390,16 @@
     }
   }
 
+  .btn-xs {
+    min-block-size: 24px;
+    min-inline-size: 24px;
+    padding-inline: 0.5rem;
+    padding-block: 0.15rem;
+    font-size: 0.72rem;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+
   /* Sidebar Sections */
   .sidebar-section {
     display: flex;
@@ -401,12 +411,19 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: var(--space-2);
     font-size: 0.72rem;
     font-weight: 650;
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--text-muted);
     padding-inline: var(--space-1);
+
+    & h2 {
+      font-size: inherit;
+      font-weight: inherit;
+      letter-spacing: inherit;
+    }
   }
 
   .project-list,
@@ -594,6 +611,12 @@
   .msg-bubble[data-role='user'] {
     background: color-mix(in oklch, var(--accent-cyan) 7%, var(--bg-surface-1));
     border-color: color-mix(in oklch, var(--accent-cyan) 24%, var(--border-subtle));
+  }
+
+  .msg-fallback-notice {
+    background: color-mix(in oklch, var(--accent-amber) 8%, var(--bg-surface-1));
+    border-color: color-mix(in oklch, var(--accent-amber) 42%, transparent);
+    border-inline-start: 3px solid var(--accent-amber);
   }
 
   .msg-header {
@@ -996,6 +1019,25 @@
     inline-size: min(720px, calc(100vw - 2rem));
     max-block-size: calc(100dvh - 3rem);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  }
+
+  dialog.wb-dialog-wide {
+    inline-size: min(820px, calc(100vw - 2rem));
+  }
+
+  .dialog-error {
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-sm);
+    background: var(--accent-rose-soft);
+    border: 1px solid color-mix(in oklch, var(--accent-rose) 48%, transparent);
+    color: #fecdd3;
+    font-size: 0.82rem;
+  }
+
+  .settings-input-row {
+    display: flex;
+    gap: var(--space-3);
+    flex-wrap: wrap;
   }
 
   dialog.wb-dialog[open] {

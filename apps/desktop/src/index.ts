@@ -12,6 +12,7 @@ export {
   DaemonHttpError,
   DaemonRpcError,
   resolveDaemonConnection,
+  type CreateAgentRpcParams,
   type DaemonConnectionInfo,
   type DaemonGatewayClientOptions,
   type EventStreamStatus,
@@ -53,6 +54,7 @@ export {
 
 export {
   createDemoWorkbenchSnapshot,
+  type BridgeFallbackNotice,
   type ChatTurnMessage,
   type InspectorCompactionRecord,
   type InspectorTurnTelemetry,
@@ -62,4 +64,9 @@ export {
   type WorkbenchTabId
 } from './state/demo-data';
 
-export { WorkbenchStore, type ActiveCitationModal, type WorkbenchState } from './state/workbench-store';
+export {
+  WorkbenchStore,
+  type ActiveCitationModal,
+  type CreateWorkbenchAgentInput,
+  type WorkbenchState
+} from './state/workbench-store';

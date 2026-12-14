@@ -1,29 +1,41 @@
 import type {
+  AgentEngineType,
   AgentInstanceSummary,
   AnchoredStateCard,
   BlackboardTask,
   BoardMessage,
+  BridgeStatusSummary,
   CollabGroup,
   CollabGroupMember,
   KnowledgeCollection,
   KnowledgeDocumentMeta,
   ModelProfile,
   ProjectWorkspace,
+  ProviderCredentialStatus,
   RedactedRequestSnapshot,
   TokenUsage
 } from '@consumagent/protocol';
 
 export type WorkbenchTabId = 'chat' | 'collab' | 'knowledge' | 'models';
 
+export interface BridgeFallbackNotice {
+  fromEngine: Exclude<AgentEngineType, 'native'>;
+  toModelId: string;
+  reason: 'quota_exhausted' | 'rate_limited' | 'unavailable' | 'error';
+  detail: string;
+}
+
 export interface ChatTurnMessage {
   id: string;
   agentId: string;
   projectId: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
+  kind?: 'chat' | 'bridge_fallback';
   turn: number;
   thinking?: string;
   text: string;
   streaming?: boolean;
+  fallbackNotice?: BridgeFallbackNotice;
   createdAt: number;
 }
 
@@ -102,6 +114,8 @@ export interface WorkbenchDataset {
   diffs: MultiAgentDiffCard[];
   approvals: PendingToolApproval[];
   models: ModelProfile[];
+  providerCredentials: ProviderCredentialStatus[];
+  bridgeStatuses: BridgeStatusSummary[];
   kbCollections: KnowledgeCollection[];
   kbDocuments: KnowledgeDocumentMeta[];
   kbExcerpts: Record<string, KnowledgeDocumentExcerpt>;
@@ -1184,6 +1198,47 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
     }
   ];
 
+  const providerCredentials: ProviderCredentialStatus[] = [
+    {
+      provider: 'openai-compat',
+      configured: true,
+      source: 'env',
+      maskedHint: '****9a4f',
+      baseUrl: 'https://api.openai.com/v1'
+    },
+    {
+      provider: 'anthropic',
+      configured: true,
+      source: 'vault',
+      maskedHint: '****3c1e'
+    },
+    {
+      provider: 'gemini',
+      configured: false,
+      source: 'none'
+    }
+  ];
+
+  const bridgeStatuses: BridgeStatusSummary[] = [
+    {
+      engineType: 'bridge:codex',
+      available: true,
+      binaryOrEndpoint: '/opt/homebrew/bin/codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'auto',
+      quotaExhausted: false,
+      detail: 'Authenticated via ChatGPT.app Codex subscription; auto-falls back to native model if weekly quota is exhausted.'
+    },
+    {
+      engineType: 'bridge:opencode',
+      available: true,
+      binaryOrEndpoint: 'http://127.0.0.1:4096',
+      model: 'gpt-4.1',
+      quotaExhausted: false,
+      detail: 'Local OpenCode ACP bridge ready.'
+    }
+  ];
+
   return {
     projects,
     agents,
@@ -1195,6 +1250,8 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
     diffs,
     approvals,
     models,
+    providerCredentials,
+    bridgeStatuses,
     kbCollections,
     kbDocuments,
     kbExcerpts,

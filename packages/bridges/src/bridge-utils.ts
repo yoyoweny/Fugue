@@ -4,7 +4,7 @@ import {
   type EventEnvelope,
   type TokenUsage
 } from '@consumagent/protocol';
-import type { BridgeDispatchParams } from './types.js';
+import type { BridgeDispatchParams, BridgeFailureReason } from './types.js';
 
 export interface SseEvent {
   event?: string;
@@ -92,6 +92,7 @@ export function parseUsageObject(raw: unknown): TokenUsage | undefined {
   const cacheWrite =
     readFiniteNumber(raw, [
       'cacheWriteTokens',
+      'cache_write_input_tokens',
       'cache_creation_input_tokens',
       'cacheCreationInputTokens'
     ]) ??
@@ -100,6 +101,7 @@ export function parseUsageObject(raw: unknown): TokenUsage | undefined {
   const reasoning =
     readFiniteNumber(raw, [
       'reasoningTokens',
+      'reasoning_output_tokens',
       'reasoning_tokens',
       'thoughtsTokenCount',
       'reasoning'
@@ -148,6 +150,76 @@ export function isAbortError(err: unknown): boolean {
     return err.name === 'AbortError' || /abort/i.test(err.message);
   }
   return false;
+}
+
+const QUOTA_EXHAUSTED_PATTERNS: readonly RegExp[] = [
+  /weekly\s+(?:usage\s+)?limit/i,
+  /usage\s+limit/i,
+  /insufficient_quota/i,
+  /\bquota\b/i,
+  /limit\s+(?:has\s+been\s+)?reached/i,
+  /try\s+again\s+in\b/i,
+  /out\s+of\s+(?:credits|usage|quota)/i,
+  /exceeded\s+your\s+current\s+quota/i,
+  /周额度|额度已用完|额度耗尽|使用上限/
+];
+
+const RATE_LIMITED_PATTERNS: readonly RegExp[] = [
+  /\b429\b/,
+  /rate[\s_-]?limit(?:ed|ing)?/i,
+  /too\s+many\s+requests/i,
+  /throttl(?:ed|ing)/i,
+  /限流|请求过于频繁/
+];
+
+const UNAVAILABLE_PATTERNS: readonly RegExp[] = [
+  /\bENOENT\b/,
+  /\bECONNREFUSED\b/,
+  /\bEHOSTUNREACH\b/,
+  /command\s+not\s+found/i,
+  /\bnot\s+found\b/i,
+  /\bunauthorized\b/i,
+  /\b401\b/,
+  /not\s+logged\s+in/i,
+  /authentication\s+required/i,
+  /login\s+required/i,
+  /service\s+unavailable/i,
+  /\b503\b/,
+  /不可用|未登录|未找到/
+];
+
+/**
+ * Classifies an external bridge error message into a canonical failure reason
+ * used by Layer 2 `AgentSessionHost` to trigger automatic native fallback.
+ */
+export function classifyBridgeFailureReason(message: string): BridgeFailureReason {
+  if (!message || message.trim().length === 0) {
+    return 'error';
+  }
+  if (QUOTA_EXHAUSTED_PATTERNS.some((pattern) => pattern.test(message))) {
+    return 'quota_exhausted';
+  }
+  if (RATE_LIMITED_PATTERNS.some((pattern) => pattern.test(message))) {
+    return 'rate_limited';
+  }
+  if (UNAVAILABLE_PATTERNS.some((pattern) => pattern.test(message))) {
+    return 'unavailable';
+  }
+  return 'error';
+}
+
+export function formatBridgeErrorWithFallbackTag(
+  detail: string,
+  reason: BridgeFailureReason
+): string {
+  if (reason === 'error') {
+    return detail;
+  }
+  const tag = `[BRIDGE_FALLBACK:${reason}]`;
+  if (detail.startsWith(tag)) {
+    return detail;
+  }
+  return `${tag} ${detail}`;
 }
 
 /**

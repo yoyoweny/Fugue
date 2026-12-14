@@ -2,6 +2,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
   type KeyboardEvent
 } from 'react';
@@ -11,6 +12,11 @@ import { CollabTopologyView } from './components/CollabTopologyView';
 import { HarnessInspectorDrawer } from './components/HarnessInspectorDrawer';
 import { KnowledgeManagerView } from './components/KnowledgeManagerView';
 import { ModelsSweetSpotView } from './components/ModelsSweetSpotView';
+import {
+  CreateAgentDialog,
+  RegisterProjectDialog,
+  RuntimeSettingsDialog
+} from './components/SetupDialogs';
 import { Sidebar } from './components/Sidebar';
 import type { WorkbenchTabId } from './state/demo-data';
 import { WorkbenchStore } from './state/workbench-store';
@@ -30,6 +36,9 @@ export function App() {
   const store = storeRef.current;
 
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const [projectDialogOpen, setProjectDialogOpen] = useState(false);
+  const [agentDialogOpen, setAgentDialogOpen] = useState(false);
+  const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
 
   useEffect(() => {
     void store.bootstrap();
@@ -184,6 +193,14 @@ export function App() {
 
           <button
             type="button"
+            className="btn"
+            onClick={() => setSettingsDialogOpen(true)}
+          >
+            API Keys &amp; Bridges
+          </button>
+
+          <button
+            type="button"
             className={state.inspectorOpen ? 'btn btn-primary' : 'btn'}
             aria-expanded={state.inspectorOpen}
             onClick={() => store.toggleInspector()}
@@ -205,6 +222,8 @@ export function App() {
           pendingApprovalAgentIds={pendingApprovalAgentIds}
           onSelectProject={(projectId) => store.selectProject(projectId)}
           onSelectAgent={(agentId) => store.selectAgent(agentId)}
+          onOpenNewProject={() => setProjectDialogOpen(true)}
+          onOpenNewAgent={() => setAgentDialogOpen(true)}
         />
 
         <main className="wb-stage">
@@ -254,6 +273,7 @@ export function App() {
 
             {state.activeTab === 'chat' && (
               <ChatStage
+                hasProject={Boolean(activeProject)}
                 activeAgent={activeAgent}
                 activeMembership={activeMembership}
                 messages={agentMessages}
@@ -269,6 +289,9 @@ export function App() {
                   void store.resolveToolApproval(callId, approved, feedback);
                 }}
                 onSelectAgent={(agentId) => store.selectAgent(agentId)}
+                onOpenNewProject={() => setProjectDialogOpen(true)}
+                onOpenNewAgent={() => setAgentDialogOpen(true)}
+                onOpenSettings={() => setSettingsDialogOpen(true)}
               />
             )}
 
@@ -310,6 +333,7 @@ export function App() {
                 onChangeSweetSpot={(modelId, limit) => {
                   void store.updateModelSweetSpot(modelId, limit);
                 }}
+                onOpenSettings={() => setSettingsDialogOpen(true)}
               />
             )}
           </div>
@@ -332,6 +356,38 @@ export function App() {
         documents={state.kbDocuments}
         excerpts={state.kbExcerpts}
         onClose={() => store.closeCitation()}
+      />
+
+      <RegisterProjectDialog
+        open={projectDialogOpen}
+        onClose={() => setProjectDialogOpen(false)}
+        onSubmit={async (name, workspaceRoot) => {
+          await store.registerProject(name, workspaceRoot);
+        }}
+      />
+
+      <CreateAgentDialog
+        open={agentDialogOpen}
+        projectName={activeProject?.name}
+        models={state.models}
+        bridgeStatuses={state.bridgeStatuses}
+        onClose={() => setAgentDialogOpen(false)}
+        onSubmit={async (input) => {
+          await store.createAgent(input);
+        }}
+      />
+
+      <RuntimeSettingsDialog
+        open={settingsDialogOpen}
+        credentials={state.providerCredentials}
+        bridges={state.bridgeStatuses}
+        connectionMode={state.connectionMode}
+        onClose={() => setSettingsDialogOpen(false)}
+        onSaveCredential={(provider, apiKey, baseUrl) =>
+          store.setProviderCredential(provider, apiKey, baseUrl)
+        }
+        onClearCredential={(provider) => store.clearProviderCredential(provider)}
+        onRefresh={() => store.refreshRuntimeSettings()}
       />
     </div>
   );

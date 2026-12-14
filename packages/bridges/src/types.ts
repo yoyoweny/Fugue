@@ -2,6 +2,8 @@ import type { AgentEngineType, EventEnvelope } from '@consumagent/protocol';
 
 export type ExternalBridgeEngineType = Exclude<AgentEngineType, 'native'>;
 
+export type BridgeFailureReason = 'quota_exhausted' | 'rate_limited' | 'unavailable' | 'error';
+
 export interface BridgeFetchRequestInit {
   method?: string;
   headers?: Record<string, string>;

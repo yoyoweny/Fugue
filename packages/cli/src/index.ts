@@ -389,6 +389,8 @@ export function formatEventLine(envelope: EventEnvelope): string {
       return `${prefix} collab.board_posted group=${payload.groupId} msgSeq=${payload.message.msgSeq}`;
     case 'collab.task_updated':
       return `${prefix} collab.task_updated group=${payload.groupId} task=${payload.task.taskId} status=${payload.task.status}`;
+    case 'bridge.fallback':
+      return `${prefix} bridge.fallback from=${payload.fromEngine} to=${payload.toModelId} reason=${payload.reason} detail=${JSON.stringify(payload.detail)}`;
   }
 }
 

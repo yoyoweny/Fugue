@@ -10,6 +10,8 @@ import {
   validateSweetSpotConfig,
   type AccessClearanceTier,
   type AgentLifecycleState,
+  type BridgeListStatusRpcResult,
+  type BridgeStatusSummary,
   type DaemonHandshakeBeacon,
   type EventEnvelope,
   type JsonRpcErrorFrame,
@@ -19,6 +21,8 @@ import {
   type KnowledgeScope,
   type ModelListProfilesRpcResult,
   type ModelProfile,
+  type ProviderCredentialStatus,
+  type ProviderListCredentialsRpcResult,
   type SessionAbortRpcParams,
   type SessionAbortRpcResult,
   type SessionApproveToolRpcParams,
@@ -29,6 +33,7 @@ import {
   type TemporalDocStatus
 } from '@consumagent/protocol';
 import type { ModelRegistry } from '@consumagent/providers';
+import { requireProvider, type LocalProviderVault } from './provider-vault.js';
 import {
   CrossProjectIsolationError,
   OrchestratorNotFoundError,
@@ -45,6 +50,7 @@ import {
 export type RpcMethodHandler = (params: Record<string, unknown>) => unknown | Promise<unknown>;
 
 export interface GatewaySessionController {
+  listBridgeStatuses?(): Promise<BridgeStatusSummary[]>;
   sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
   resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;
   abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult>;
@@ -71,6 +77,7 @@ export interface LocalDaemonGatewayOptions {
   watchdog?: StallWatchdog;
   /** Optional Layer-2/3 session host enabling `session.send`, `session.approveTool`, and `session.abort` RPCs. */
   sessionHost?: GatewaySessionController;
+  providerVault?: LocalProviderVault;
   /** Optional ModelRegistry enabling `model.listProfiles` and `model.updateSweetSpot` RPCs. */
   modelRegistry?: ModelRegistry;
   /** Optional SqliteTemporalKnowledgeEngine enabling `kb.search`, `kb.history`, `kb.readSection`, and KB management RPCs. */
@@ -281,6 +288,7 @@ export class LocalDaemonGateway {
   private readonly orchestrator: LocalWorkspaceOrchestrator;
   private readonly watchdog: StallWatchdog;
   private readonly sessionHost?: GatewaySessionController;
+  private readonly providerVault?: LocalProviderVault;
   private readonly modelRegistry?: ModelRegistry;
   private readonly knowledgeEngine?: SqliteTemporalKnowledgeEngine;
   private readonly knowledgeStore?: SqliteKnowledgeStore;
@@ -307,6 +315,7 @@ export class LocalDaemonGateway {
     this.orchestrator = orchestrator;
     this.watchdog = options.watchdog ?? new StallWatchdog(orchestrator);
     this.sessionHost = options.sessionHost;
+    this.providerVault = options.providerVault;
     this.modelRegistry = options.modelRegistry;
     this.knowledgeEngine = options.knowledgeEngine;
     this.knowledgeStore = options.knowledgeStore;
@@ -466,14 +475,18 @@ export class LocalDaemonGateway {
     this.registerMethod('project.register', async (params) => {
       const name = String(params.name ?? '');
       const workspaceRoot = String(params.workspaceRoot ?? '');
+      if (workspaceRoot) this.providerVault?.assertOutsideWorkspace(workspaceRoot);
       return this.orchestrator.registerProject(name, workspaceRoot);
     });
 
     this.registerMethod('project.list', async () => this.orchestrator.listProjects());
 
-    this.registerMethod('agent.create', async (params) =>
-      this.orchestrator.createAgent(params as unknown as CreateAgentParams)
-    );
+    this.registerMethod('agent.create', async (params) => {
+      if (typeof params.worktreePath === 'string' && params.worktreePath) {
+        this.providerVault?.assertOutsideWorkspace(params.worktreePath);
+      }
+      return this.orchestrator.createAgent(params as unknown as CreateAgentParams);
+    });
 
     this.registerMethod('agent.list', async (params) => {
       const projectId = String(params.projectId ?? '');
@@ -630,6 +643,49 @@ export class LocalDaemonGateway {
           ...(runId !== undefined ? { runId } : {})
         };
         return sessionHost.abortAgent(abortParams);
+      });
+    }
+
+    if (sessionHost?.listBridgeStatuses) {
+      const listStatuses = sessionHost.listBridgeStatuses.bind(sessionHost);
+      this.registerMethod('bridge.listStatus', async (): Promise<BridgeListStatusRpcResult> => ({
+        bridges: await listStatuses()
+      }));
+    }
+
+    const vault = this.providerVault;
+    if (vault) {
+      const checkVaultLocation = () => {
+        for (const project of this.orchestrator.store.listProjects()) {
+          vault.assertOutsideWorkspace(project.workspaceRoot);
+          for (const agent of this.orchestrator.store.listProjectAgents(project.projectId)) {
+            if (agent.worktreePath) vault.assertOutsideWorkspace(agent.worktreePath);
+          }
+        }
+      };
+      this.registerMethod('provider.listCredentials', (): ProviderListCredentialsRpcResult => ({
+        credentials: vault.listStatuses()
+      }));
+      this.registerMethod('provider.setCredential', (params): Promise<ProviderCredentialStatus> => {
+        const provider = requireProvider(params.provider);
+        const apiKey = readRpcRequiredString(params, 'apiKey');
+        let baseUrl: string | undefined;
+        if (params.baseUrl !== undefined && params.baseUrl !== null) {
+          if (typeof params.baseUrl !== 'string') {
+            throw new OrchestratorValidationError('RPC parameter "baseUrl" must be a string.');
+          }
+          const trimmed = params.baseUrl.trim();
+          if (trimmed.length > 0) {
+            baseUrl = trimmed;
+          }
+        }
+        checkVaultLocation();
+        return vault.setCredential({ provider, apiKey, ...(baseUrl !== undefined ? { baseUrl } : {}) });
+      });
+      this.registerMethod('provider.clearCredential', (params) => {
+        const provider = requireProvider(params.provider);
+        checkVaultLocation();
+        return vault.clearCredential(provider);
       });
     }
 

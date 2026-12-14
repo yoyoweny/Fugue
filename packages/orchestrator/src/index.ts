@@ -47,6 +47,7 @@ export {
   type ModelProfileLookup,
   type ModelProfileResolver,
   type ProviderResolver,
+  type SessionBridge,
   type ToolSetFactory
 } from './session-host.js';
 
@@ -64,6 +65,12 @@ export {
   type RemoveWorktreeParams,
   type WorktreeInfo
 } from './worktree-manager.js';
+
+export {
+  LocalProviderVault,
+  type LocalProviderVaultOptions,
+  type ResolvedProviderAuth
+} from './provider-vault.js';
 
 export {
   DEFAULT_ALLOWED_ORIGINS,

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -101,6 +101,147 @@ pub fn parse_handshake_beacon(line: &str) -> Option<DaemonHandshakeBeacon> {
     }
 }
 
+/// Parses version directory names like `v22.14.0` or `22.13.1` into `(major, minor, patch)`.
+pub fn parse_node_semver(dir_name: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = dir_name.trim().strip_prefix('v').unwrap_or(dir_name.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let patch_raw = parts.next().unwrap_or("0");
+    let patch_digits: String = patch_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let patch = if patch_digits.is_empty() {
+        0
+    } else {
+        patch_digits.parse::<u32>().ok().unwrap_or(0)
+    };
+    Some((major, minor, patch))
+}
+
+fn pick_best_versioned_node(base_dir: &Path, relative_bin: &[&str]) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(base_dir).ok()?;
+    let mut candidates: Vec<((bool, u32, u32, u32), PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some((major, minor, patch)) = parse_node_semver(name_str) else {
+            continue;
+        };
+
+        let mut bin_path = entry.path();
+        for segment in relative_bin {
+            bin_path.push(segment);
+        }
+        if bin_path.is_file() {
+            candidates.push(((major >= 22, major, minor, patch), bin_path));
+        }
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, path)| path)
+}
+
+/// Resolves the Node.js (>=22) binary path even when launched from macOS Finder without an
+/// interactive login shell `PATH`.
+pub fn resolve_node_binary() -> String {
+    if let Ok(explicit) = std::env::var("CONSUMAGENT_NODE_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    let static_candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node"];
+    for candidate in static_candidates {
+        if Path::new(candidate).is_file() {
+            return candidate.to_string();
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let home_dir = PathBuf::from(home);
+
+        let volta = home_dir.join(".volta").join("bin").join("node");
+        if volta.is_file() {
+            return volta.to_string_lossy().into_owned();
+        }
+
+        let nvm_versions = home_dir.join(".nvm").join("versions").join("node");
+        if let Some(best_nvm) = pick_best_versioned_node(&nvm_versions, &["bin", "node"]) {
+            return best_nvm.to_string_lossy().into_owned();
+        }
+
+        let fnm_versions = home_dir.join(".fnm").join("node-versions");
+        if let Some(best_fnm) =
+            pick_best_versioned_node(&fnm_versions, &["installation", "bin", "node"])
+        {
+            return best_fnm.to_string_lossy().into_owned();
+        }
+
+        let asdf = home_dir.join(".asdf").join("shims").join("node");
+        if asdf.is_file() {
+            return asdf.to_string_lossy().into_owned();
+        }
+    }
+
+    let macports = Path::new("/opt/local/bin/node");
+    if macports.is_file() {
+        return macports.to_string_lossy().into_owned();
+    }
+
+    "node".to_string()
+}
+
+#[cfg(unix)]
+fn build_enriched_unix_path(node_program: &str) -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut push_unique = |dir: String| {
+        if !dir.is_empty() && !dirs.iter().any(|existing| existing == &dir) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(parent) = Path::new(node_program).parent() {
+        if parent.is_dir() {
+            push_unique(parent.to_string_lossy().into_owned());
+        }
+    }
+
+    for common in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+        if Path::new(common).is_dir() {
+            push_unique(common.to_string());
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let home_dir = PathBuf::from(home);
+        for rel in [
+            vec![".local", "bin"],
+            vec![".volta", "bin"],
+            vec![".asdf", "shims"],
+            vec![".npm-global", "bin"],
+        ] {
+            let mut p = home_dir.clone();
+            for seg in rel {
+                p.push(seg);
+            }
+            if p.is_dir() {
+                push_unique(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    if let Ok(existing_path) = std::env::var("PATH") {
+        for segment in existing_path.split(':') {
+            push_unique(segment.to_string());
+        }
+    }
+
+    dirs.join(":")
+}
+
 struct SidecarLaunchSpec {
     program: String,
     args: Vec<String>,
@@ -119,12 +260,7 @@ fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarL
         }
     }
 
-    let node_bin = std::env::var("CONSUMAGENT_NODE_BIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "node".to_string());
-
+    let node_bin = resolve_node_binary();
     let mut candidates: Vec<(PathBuf, Vec<String>)> = Vec::new();
 
     if let Ok(script_path) = std::env::var("CONSUMAGENT_DAEMON_SCRIPT") {
@@ -134,7 +270,10 @@ fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarL
         }
     }
 
+    // 1. Packaged Tauri 2 resource_dir single-file daemon bundle
     if let Ok(resource_dir) = app_handle.path().resource_dir() {
+        candidates.push((resource_dir.join("daemon.mjs"), Vec::new()));
+        candidates.push((resource_dir.join("resources").join("daemon.mjs"), Vec::new()));
         candidates.push((resource_dir.join("daemon.js"), Vec::new()));
         candidates.push((resource_dir.join("cli").join("daemon.js"), Vec::new()));
         candidates.push((
@@ -143,6 +282,7 @@ fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarL
         ));
     }
 
+    // 2. Monorepo dev fallback paths (orchestrator daemon-main.js prioritized first)
     if let Ok(cwd) = std::env::current_dir() {
         for base in [
             cwd.clone(),
@@ -150,6 +290,21 @@ fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarL
             cwd.join("..").join(".."),
             cwd.join("..").join("..").join(".."),
         ] {
+            candidates.push((
+                base.join("packages")
+                    .join("orchestrator")
+                    .join("dist")
+                    .join("daemon-main.js"),
+                Vec::new(),
+            ));
+            candidates.push((
+                base.join("apps")
+                    .join("desktop")
+                    .join("src-tauri")
+                    .join("resources")
+                    .join("daemon.mjs"),
+                Vec::new(),
+            ));
             candidates.push((
                 base.join("packages").join("cli").join("dist").join("daemon.js"),
                 Vec::new(),
@@ -176,9 +331,27 @@ fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarL
     }
 
     Err(
-        "ConsumAgent sidecar daemon entrypoint not found (set CONSUMAGENT_DAEMON_SCRIPT or build @consumagent/cli)."
+        "ConsumAgent sidecar daemon entrypoint not found (bundle daemon.mjs or build @consumagent/orchestrator)."
             .to_string(),
     )
+}
+
+fn resolve_persistent_data_dir(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CONSUMAGENT_DATA_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            let _ = std::fs::create_dir_all(&path);
+            return Some(path);
+        }
+    }
+
+    if let Ok(app_data_dir) = app_handle.path().app_data_dir() {
+        let _ = std::fs::create_dir_all(&app_data_dir);
+        return Some(app_data_dir);
+    }
+
+    None
 }
 
 fn spawn_sidecar_daemon(
@@ -196,6 +369,18 @@ fn spawn_sidecar_daemon(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+
+    if let Some(data_dir) = resolve_persistent_data_dir(app_handle) {
+        command.env("CONSUMAGENT_DATA_DIR", data_dir);
+    }
+
+    #[cfg(unix)]
+    {
+        let enriched_path = build_enriched_unix_path(&spec.program);
+        if !enriched_path.is_empty() {
+            command.env("PATH", enriched_path);
+        }
+    }
 
     if let Some(dir) = spec.working_dir {
         command.current_dir(dir);
@@ -341,7 +526,9 @@ mod tests {
         let token_a = generate_daemon_token().expect("token A");
         let token_b = generate_daemon_token().expect("token B");
         assert_eq!(token_a.len(), 64);
-        assert!(token_a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(token_a
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_ne!(token_a, token_b);
     }
 
@@ -355,11 +542,22 @@ mod tests {
                 status: "ready".to_string()
             })
         );
-        assert_eq!(parse_handshake_beacon(r#"{"port":0,"status":"ready"}"#), None);
+        assert_eq!(
+            parse_handshake_beacon(r#"{"port":0,"status":"ready"}"#),
+            None
+        );
         assert_eq!(
             parse_handshake_beacon(r#"{"port":54321,"status":"starting"}"#),
             None
         );
         assert_eq!(parse_handshake_beacon("plain log line"), None);
+    }
+
+    #[test]
+    fn parses_node_semver_directories() {
+        assert_eq!(parse_node_semver("v22.14.0"), Some((22, 14, 0)));
+        assert_eq!(parse_node_semver("v23.1.2-nightly"), Some((23, 1, 2)));
+        assert_eq!(parse_node_semver("20.18.1"), Some((20, 18, 1)));
+        assert_eq!(parse_node_semver("default"), None);
     }
 }

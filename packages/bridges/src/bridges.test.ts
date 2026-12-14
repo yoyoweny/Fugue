@@ -4,9 +4,14 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EventEnvelope } from '@consumagent/protocol';
 import {
+  classifyBridgeFailureReason,
   CodexBridge,
   createExternalBridge,
+  DEFAULT_CODEX_MODEL,
+  MACOS_CHATGPT_CODEX_BINARY_PATH,
   OpenCodeBridge,
+  resolveCodexBinaryPath,
+  selectDynamicReasoningEffort,
   type BridgeDispatchParams,
   type BridgeFetchLike,
   type BridgeFetchRequestInit,
@@ -338,6 +343,72 @@ describe('@consumagent/bridges OpenCodeBridge', () => {
 });
 
 describe('@consumagent/bridges CodexBridge', () => {
+  it('auto-detects macOS ChatGPT.app Codex binary with correct priority and exposes query accessors', () => {
+    // 1. Explicit binaryPath always wins
+    expect(
+      resolveCodexBinaryPath({
+        binaryPath: '/custom/bin/codex',
+        env: { CONSUMAGENT_CODEX_BIN: '/env/bin/codex' },
+        platform: 'darwin',
+        existsSyncImpl: () => true
+      })
+    ).toBe('/custom/bin/codex');
+
+    // 2. CONSUMAGENT_CODEX_BIN overrides auto-detection
+    expect(
+      resolveCodexBinaryPath({
+        env: { CONSUMAGENT_CODEX_BIN: '/env/bin/codex' },
+        platform: 'darwin',
+        existsSyncImpl: () => true
+      })
+    ).toBe('/env/bin/codex');
+
+    // 3. macOS Finder launch auto-detects ChatGPT.app bundled Codex CLI when present
+    const macBridge = new CodexBridge({
+      env: { CONSUMAGENT_CODEX_BIN: '' },
+      platform: 'darwin',
+      existsSyncImpl: (filePath) => filePath === MACOS_CHATGPT_CODEX_BINARY_PATH
+    });
+    expect(macBridge.getResolvedBinaryPath()).toBe(MACOS_CHATGPT_CODEX_BINARY_PATH);
+    expect(macBridge.getConfiguredModel()).toBe(DEFAULT_CODEX_MODEL);
+    expect(macBridge.getConfiguredReasoningEffort()).toBe('auto');
+
+    // 4. Falls back to 'codex' on non-darwin or when ChatGPT.app binary is absent
+    const linuxBridge = new CodexBridge({
+      env: { CONSUMAGENT_CODEX_BIN: '' },
+      platform: 'linux',
+      existsSyncImpl: () => true
+    });
+    expect(linuxBridge.getResolvedBinaryPath()).toBe('codex');
+
+    const macMissingBridge = new CodexBridge({
+      env: { CONSUMAGENT_CODEX_BIN: '' },
+      platform: 'darwin',
+      existsSyncImpl: () => false
+    });
+    expect(macMissingBridge.getResolvedBinaryPath()).toBe('codex');
+  });
+
+  it('selects dynamic reasoning effort (medium / high / max) based on prompt complexity', () => {
+    expect(selectDynamicReasoningEffort('Fix typo in README.md')).toBe('medium');
+    expect(selectDynamicReasoningEffort('把变量名 foo 重命名为 bar')).toBe('medium');
+    expect(selectDynamicReasoningEffort('给 src/index.ts 补个导出')).toBe('medium');
+
+    expect(
+      selectDynamicReasoningEffort('Implement AnthropicAdapter with prompt caching and SSE tests')
+    ).toBe('high');
+    expect(selectDynamicReasoningEffort('新增文件搜索工具并补全单元测试')).toBe('high');
+
+    expect(
+      selectDynamicReasoningEffort('设计多 Agent 并发死锁排查与跨层协议全面重构方案')
+    ).toBe('max');
+    expect(
+      selectDynamicReasoningEffort(
+        'Perform a deep security audit and major refactor of the distributed deadlock handler'
+      )
+    ).toBe('max');
+  });
+
   it('supports injectable availabilityCheck and default --version CLI probe', async () => {
     const customBridge = new CodexBridge({
       availabilityCheck: async () => true
@@ -376,6 +447,7 @@ describe('@consumagent/bridges CodexBridge', () => {
 
       queueMicrotask(() => {
         const payload = [
+          '2026-12-14T14:10:00Z WARN codex_core::config: falling back to workspace defaults',
           'Not a JSON banner line from CLI',
           JSON.stringify({ type: 'thread.started', thread_id: 'thr_01' }),
           JSON.stringify({ type: 'turn.started' }),
@@ -414,7 +486,13 @@ describe('@consumagent/bridges CodexBridge', () => {
           }),
           JSON.stringify({
             type: 'turn.completed',
-            usage: { input_tokens: 1400, cached_input_tokens: 950, output_tokens: 180 }
+            usage: {
+              input_tokens: 15080,
+              cached_input_tokens: 11008,
+              cache_write_input_tokens: 120,
+              output_tokens: 55,
+              reasoning_output_tokens: 18
+            }
           })
         ].join('\n');
 
@@ -431,7 +509,11 @@ describe('@consumagent/bridges CodexBridge', () => {
 
     const bridge = new CodexBridge({
       binaryPath: 'codex',
-      extraArgs: ['--model', 'o3'],
+      extraArgs: ['--skip-git-repo-check'],
+      env: {
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        ALL_PROXY: 'socks5://127.0.0.1:7891'
+      },
       spawnImpl
     });
 
@@ -447,17 +529,33 @@ describe('@consumagent/bridges CodexBridge', () => {
       })
     );
 
-    // 1. Verify spawn invocation, cwd, detached process group, and non-interactive env
+    // 1. Verify spawn invocation, managed flags, cwd, detached process group, and preserved proxy + non-interactive env
     expect(spawnCalls).toHaveLength(1);
     const call = spawnCalls[0]!;
     expect(call.command).toBe('codex');
-    expect(call.args).toEqual(['exec', '--json', '--model', 'o3', 'Run tests and patch src/fix.ts']);
+    expect(call.args).toEqual([
+      'exec',
+      '--json',
+      '-m',
+      'gpt-6.3-astra',
+      '-c',
+      'approval_policy="never"',
+      '-c',
+      'model_reasoning_effort="high"',
+      '-s',
+      'workspace-write',
+      '--ephemeral',
+      '--skip-git-repo-check',
+      'Run tests and patch src/fix.ts'
+    ]);
     expect(call.options.cwd).toBe('/workspace/demo-codex');
     expect(call.options.detached).toBe(process.platform !== 'win32');
     expect(call.options.env?.CI).toBe('true');
     expect(call.options.env?.GIT_TERMINAL_PROMPT).toBe('0');
     expect(call.options.env?.npm_config_yes).toBe('true');
     expect(call.options.env?.FORCE_COLOR).toBe('0');
+    expect(call.options.env?.HTTPS_PROXY).toBe('http://127.0.0.1:7890');
+    expect(call.options.env?.ALL_PROXY).toBe('socks5://127.0.0.1:7891');
 
     // 2. Verify EventEnvelope scoping & monotonic seq starting at 11
     for (let i = 0; i < events.length; i += 1) {
@@ -507,11 +605,118 @@ describe('@consumagent/bridges CodexBridge', () => {
       type: 'run.finished',
       status: 'completed',
       totalUsage: {
-        inputTokens: 1400,
-        cacheReadTokens: 950,
-        cacheWriteTokens: 0,
-        outputTokens: 180
+        inputTokens: 15080,
+        cacheReadTokens: 11008,
+        cacheWriteTokens: 120,
+        outputTokens: 55,
+        reasoningTokens: 18
       }
+    });
+  });
+
+  it('classifies quota exhaustion, rate limits, and unavailability, and tracks isQuotaExhausted() / resetQuotaStatus()', async () => {
+    expect(classifyBridgeFailureReason("You've hit your weekly usage limit. Try again in 2 days.")).toBe(
+      'quota_exhausted'
+    );
+    expect(classifyBridgeFailureReason('Error 429: insufficient_quota exceeded')).toBe(
+      'quota_exhausted'
+    );
+    expect(classifyBridgeFailureReason('Usage limit reached for gpt-6.3-astra')).toBe(
+      'quota_exhausted'
+    );
+    expect(classifyBridgeFailureReason('HTTP 429 Too Many Requests: rate limit exceeded')).toBe(
+      'rate_limited'
+    );
+    expect(classifyBridgeFailureReason('spawn codex ENOENT')).toBe('unavailable');
+    expect(classifyBridgeFailureReason('401 Unauthorized: user not logged in')).toBe('unavailable');
+    expect(classifyBridgeFailureReason('SyntaxError: unexpected token')).toBe('error');
+
+    let invocationCount = 0;
+    const bridge = new CodexBridge({
+      binaryPath: 'codex',
+      reasoningEffort: 'auto',
+      spawnImpl: () => {
+        invocationCount += 1;
+        const handle = createMockChildProcess(88800 + invocationCount);
+        queueMicrotask(() => {
+          if (invocationCount === 1) {
+            handle.stdout.write(
+              `${JSON.stringify({
+                type: 'turn.failed',
+                error: { message: 'Weekly usage limit reached. Try again in 3 days.' }
+              })}\n`
+            );
+            handle.emitClose(1);
+          } else {
+            handle.stdout.write(
+              `${JSON.stringify({
+                type: 'item.completed',
+                item: { id: 'm1', type: 'agent_message', text: 'Recovered after reset' }
+              })}\n`
+            );
+            handle.emitClose(0);
+          }
+        });
+        return handle.child;
+      }
+    });
+
+    expect(bridge.isQuotaExhausted()).toBe(false);
+
+    // 1st run hits weekly quota exhaustion -> sets isQuotaExhausted() & prefixes [BRIDGE_FALLBACK:quota_exhausted]
+    const firstEvents = await collectEnvelopes(
+      bridge.dispatchPrompt({
+        projectId: 'p1',
+        agentId: 'a1',
+        runId: 'r_quota_1',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Fix typo in README.md'
+      })
+    );
+    expect(bridge.isQuotaExhausted()).toBe(true);
+    const firstFinish = firstEvents[firstEvents.length - 1]?.payload;
+    expect(firstFinish?.type).toBe('run.finished');
+    if (firstFinish?.type === 'run.finished') {
+      expect(firstFinish.status).toBe('failed');
+      expect(firstFinish.error).toMatch(/^\[BRIDGE_FALLBACK:quota_exhausted\] /);
+    }
+
+    // 2nd run while exhausted short-circuits without spawning a doomed subprocess
+    const blockedEvents = await collectEnvelopes(
+      bridge.dispatchPrompt({
+        projectId: 'p1',
+        agentId: 'a1',
+        runId: 'r_quota_2',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Another task'
+      })
+    );
+    expect(invocationCount).toBe(1);
+    const blockedFinish = blockedEvents[blockedEvents.length - 1]?.payload;
+    expect(blockedFinish?.type).toBe('run.finished');
+    if (blockedFinish?.type === 'run.finished') {
+      expect(blockedFinish.status).toBe('failed');
+      expect(blockedFinish.error).toMatch(/^\[BRIDGE_FALLBACK:quota_exhausted\] /);
+    }
+
+    // After resetQuotaStatus(), bridge resumes normal execution
+    bridge.resetQuotaStatus();
+    expect(bridge.isQuotaExhausted()).toBe(false);
+
+    const recoveredEvents = await collectEnvelopes(
+      bridge.dispatchPrompt({
+        projectId: 'p1',
+        agentId: 'a1',
+        runId: 'r_quota_3',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Fix typo in README.md'
+      })
+    );
+    expect(invocationCount).toBe(2);
+    expect(bridge.isQuotaExhausted()).toBe(false);
+    expect(recoveredEvents[recoveredEvents.length - 1]?.payload).toMatchObject({
+      type: 'run.finished',
+      status: 'completed'
     });
   });
 
@@ -575,6 +780,7 @@ describe('@consumagent/bridges CodexBridge', () => {
     expect(failLast?.type).toBe('run.finished');
     if (failLast?.type === 'run.finished') {
       expect(failLast.status).toBe('failed');
+      expect(failLast.error).toMatch(/^\[BRIDGE_FALLBACK:unavailable\] /);
       expect(failLast.error).toContain('exited with code 2');
       expect(failLast.error).toContain('Authentication required');
     }

@@ -1,15 +1,18 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import type { EventEnvelope } from '@consumagent/protocol';
 import {
   addUsage,
   BridgeEventSequencer,
+  classifyBridgeFailureReason,
   createEmptyUsage,
+  formatBridgeErrorWithFallbackTag,
   formatErrorMessage,
   isRecord,
   parseUsageObject,
   truncatePreview
 } from './bridge-utils.js';
-import type { BridgeDispatchParams, ExternalRuntimeBridge } from './types.js';
+import type { BridgeDispatchParams, BridgeFailureReason, ExternalRuntimeBridge } from './types.js';
 
 export type SpawnLike = (
   command: string,
@@ -19,20 +22,43 @@ export type SpawnLike = (
 
 export type ProcessGroupKiller = (pid: number | undefined) => void;
 
+export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'max' | 'auto';
+export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+export type CodexApprovalPolicy = 'never' | 'on-request';
+
+/**
+ * Standard public macOS application bundle location for the bundled Codex CLI binary.
+ * Used as an automatic fallback when launched from macOS Finder without a shell `PATH`.
+ */
+export const MACOS_CHATGPT_CODEX_BINARY_PATH =
+  '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+
+export const DEFAULT_CODEX_MODEL = 'gpt-6.3-astra';
+
 export interface CodexBridgeOptions {
-  /** Path or executable name of the official Codex CLI (default: 'codex'). */
+  /** Path or executable name of the official Codex CLI (auto-detected when omitted). */
   binaryPath?: string;
-  /** Subcommand flags placed before `extraArgs` and prompt (default: ['exec', '--json']). */
+  /** Target Codex model passed via `-m <model>` (default: 'gpt-6.3-astra'). */
+  model?: string;
+  /** Reasoning effort policy passed via `-c model_reasoning_effort=...` (default: 'auto'). */
+  reasoningEffort?: CodexReasoningEffort;
+  /** Sandbox permission mode passed via `-s <sandboxMode>` (default: 'workspace-write'). */
+  sandboxMode?: CodexSandboxMode;
+  /** Approval policy passed via `-c approval_policy=...` (default: 'never'). */
+  approvalPolicy?: CodexApprovalPolicy;
+  /** Whether to pass `--ephemeral` so runs do not pollute user CLI history (default: true). */
+  ephemeral?: boolean;
+  /** Subcommand flags placed before managed flags, `extraArgs`, and prompt (default: ['exec', '--json']). */
   baseArgs?: readonly string[];
-  /** Optional extra CLI arguments forwarded before the prompt (e.g., ['--model', 'o3']). */
+  /** Optional extra CLI arguments forwarded before the prompt. */
   extraArgs?: readonly string[];
-  /** Model label recorded in `run.started` (default: 'codex-cli'). */
+  /** Optional model label recorded in `run.started` (defaults to `model`). */
   modelId?: string;
   /** Execution timeout in milliseconds (default: 600_000). */
   timeoutMs?: number;
   /** Availability probe timeout in milliseconds (default: 5_000). */
   availabilityTimeoutMs?: number;
-  /** Optional extra environment variables merged with non-interactive defaults. */
+  /** Optional extra environment variables merged with current `process.env` (preserving proxy vars) and non-interactive defaults. */
   env?: Record<string, string>;
   /** Optional injectable `spawn` implementation for offline tests without a real binary. */
   spawnImpl?: SpawnLike;
@@ -40,6 +66,10 @@ export interface CodexBridgeOptions {
   availabilityCheck?: () => Promise<boolean>;
   /** Optional injectable process-group terminator (defaults to POSIX `process.kill(-pid, 'SIGKILL')`). */
   killProcessGroupImpl?: ProcessGroupKiller;
+  /** Optional platform override used for deterministic cross-platform binary resolution tests. */
+  platform?: NodeJS.Platform;
+  /** Optional `fs.existsSync` override used for deterministic binary detection tests. */
+  existsSyncImpl?: (filePath: string) => boolean;
 }
 
 export const CODEX_NON_INTERACTIVE_ENV: Readonly<Record<string, string>> = {
@@ -50,12 +80,98 @@ export const CODEX_NON_INTERACTIVE_ENV: Readonly<Record<string, string>> = {
   NO_COLOR: '1'
 };
 
-const DEFAULT_BINARY_PATH = 'codex';
+const DEFAULT_BINARY_FALLBACK = 'codex';
 const DEFAULT_BASE_ARGS: readonly string[] = ['exec', '--json'];
-const DEFAULT_MODEL_ID = 'codex-cli';
+const DEFAULT_REASONING_EFFORT: CodexReasoningEffort = 'auto';
+const DEFAULT_SANDBOX_MODE: CodexSandboxMode = 'workspace-write';
+const DEFAULT_APPROVAL_POLICY: CodexApprovalPolicy = 'never';
 const DEFAULT_TIMEOUT_MS = 600_000;
 const DEFAULT_AVAILABILITY_TIMEOUT_MS = 5_000;
 const MAX_STDERR_CAPTURE_CHARS = 4_096;
+
+const MAX_COMPLEXITY_PATTERNS: readonly RegExp[] = [
+  /\b(?:architect(?:ure|ural)?|deadlock|race\s+condition|concurren(?:cy|t)|major\s+refactor|full\s+refactor|large[\s-]scale\s+refactor|red[\s-]?team|security\s+audit|deep\s+audit|code\s+audit|notariz(?:e|ation)|cross[\s-]layer|distributed|migration\s+plan|root\s+cause|memory\s+leak)\b/i,
+  /架构设计|系统架构|重构整个|大重构|全面重构|深度审计|安全审计|红队|并发死锁|死锁|竞态|跨层协议|内存泄漏|公证签名|打包调试|根因分析/
+];
+
+const MEDIUM_SIMPLE_PATTERNS: readonly RegExp[] = [
+  /\b(?:typo|rename|comment|docstring|format|lint|bump\s+version|fix\s+import|missing\s+import|add\s+export|one[\s-]line|single[\s-]line|small\s+(?:fix|tweak|change|edit)|quick\s+(?:fix|check)|tweak|copy\s+change)\b/i,
+  /错别字|重命名|改名|补注释|加注释|格式化|微调|小改|单点修改|改一下文案|改文案|改个变量名|补个导出|导出类型|顺手改|改一行/
+];
+
+const HIGH_WORK_PATTERNS: readonly RegExp[] = [
+  /\b(?:implement|build|create|design|refactor|debug|investigate|integrate|adapter|pipeline|multi[\s-]file|protocol|patch|test|tests|feature|endpoint)\b/i,
+  /实现|开发|重构|设计|排查|调试|集成|适配器|多文件|协议|修复|新增|测试|功能/
+];
+
+/**
+ * Selects dynamic Codex reasoning effort (`medium` | `high` | `max`) based on task complexity:
+ * - `medium`: short, localized, single-point fixes/renames/typos
+ * - `high`: standard feature implementation, bug fixes, and multi-file work
+ * - `max`: architecture design, concurrency/deadlock analysis, major refactors, deep audits
+ */
+export function selectDynamicReasoningEffort(prompt: string): 'medium' | 'high' | 'max' {
+  const trimmed = prompt.trim();
+  if (trimmed.length === 0) {
+    return 'medium';
+  }
+
+  if (
+    trimmed.length >= 1_200 ||
+    MAX_COMPLEXITY_PATTERNS.some((pattern) => pattern.test(trimmed))
+  ) {
+    return 'max';
+  }
+
+  if (
+    trimmed.length <= 240 &&
+    MEDIUM_SIMPLE_PATTERNS.some((pattern) => pattern.test(trimmed)) &&
+    !/\b(?:multi[\s-]file|refactor|architect(?:ure)?)\b|多文件|重构|架构/i.test(trimmed)
+  ) {
+    return 'medium';
+  }
+
+  if (trimmed.length <= 50 && !HIGH_WORK_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return 'medium';
+  }
+
+  return 'high';
+}
+
+export interface ResolveCodexBinaryOptions {
+  binaryPath?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  existsSyncImpl?: (filePath: string) => boolean;
+}
+
+/**
+ * Resolves the Codex CLI executable path with Finder-safe macOS auto-detection:
+ * 1. Explicit `binaryPath` option
+ * 2. `CONSUMAGENT_CODEX_BIN` environment variable
+ * 3. Bundled macOS ChatGPT.app binary when `platform === 'darwin'` and the file exists
+ * 4. Fallback to `'codex'` on `PATH`
+ */
+export function resolveCodexBinaryPath(options: ResolveCodexBinaryOptions = {}): string {
+  const explicit = options.binaryPath?.trim();
+  if (explicit && explicit.length > 0) {
+    return explicit;
+  }
+
+  const sourceEnv = options.env ?? process.env;
+  const envBin = sourceEnv.CONSUMAGENT_CODEX_BIN?.trim();
+  if (envBin && envBin.length > 0) {
+    return envBin;
+  }
+
+  const platform = options.platform ?? process.platform;
+  const checkExists = options.existsSyncImpl ?? existsSync;
+  if (platform === 'darwin' && checkExists(MACOS_CHATGPT_CODEX_BINARY_PATH)) {
+    return MACOS_CHATGPT_CODEX_BINARY_PATH;
+  }
+
+  return DEFAULT_BINARY_FALLBACK;
+}
 
 /**
  * Terminates a detached child process together with its entire POSIX process group
@@ -231,14 +347,20 @@ function extractFileChangeMetadata(item: Record<string, unknown>): {
 
 /**
  * External runtime bridge for the official Codex CLI non-interactive JSONL stream
- * (`codex exec --json`). Spawns inside an isolated POSIX process group (`detached: true`)
- * and terminates the entire process tree on abort or timeout.
+ * (`codex exec --json`). Supports macOS ChatGPT.app CLI auto-detection, dynamic
+ * reasoning effort scaling, weekly quota exhaustion tracking with `[BRIDGE_FALLBACK:<reason>]`
+ * tagging, and POSIX process-group cleanup (`detached: true` + `process.kill(-pid, 'SIGKILL')`).
  * Never reads third-party private credential files.
  */
 export class CodexBridge implements ExternalRuntimeBridge {
   readonly engineType = 'bridge:codex' as const;
 
   private readonly binaryPath: string;
+  private readonly model: string;
+  private readonly reasoningEffort: CodexReasoningEffort;
+  private readonly sandboxMode: CodexSandboxMode;
+  private readonly approvalPolicy: CodexApprovalPolicy;
+  private readonly ephemeral: boolean;
   private readonly baseArgs: readonly string[];
   private readonly extraArgs: readonly string[];
   private readonly modelId: string;
@@ -248,25 +370,74 @@ export class CodexBridge implements ExternalRuntimeBridge {
   private readonly spawnImpl: SpawnLike;
   private readonly availabilityCheck?: () => Promise<boolean>;
   private readonly killProcessGroupImpl: ProcessGroupKiller;
+  private quotaExhausted = false;
 
   constructor(options: CodexBridgeOptions = {}) {
-    this.binaryPath = options.binaryPath?.trim() || DEFAULT_BINARY_PATH;
+    this.extraEnv = options.env ? { ...options.env } : {};
+    this.binaryPath = resolveCodexBinaryPath({
+      binaryPath: options.binaryPath,
+      env: { ...process.env, ...this.extraEnv },
+      platform: options.platform,
+      existsSyncImpl: options.existsSyncImpl
+    });
+    this.model = options.model?.trim() || DEFAULT_CODEX_MODEL;
+    this.reasoningEffort = options.reasoningEffort ?? DEFAULT_REASONING_EFFORT;
+    this.sandboxMode = options.sandboxMode ?? DEFAULT_SANDBOX_MODE;
+    this.approvalPolicy = options.approvalPolicy ?? DEFAULT_APPROVAL_POLICY;
+    this.ephemeral = options.ephemeral ?? true;
     this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_BASE_ARGS];
     this.extraArgs = options.extraArgs ? [...options.extraArgs] : [];
-    this.modelId = options.modelId?.trim() || DEFAULT_MODEL_ID;
+    this.modelId = options.modelId?.trim() || this.model;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.availabilityTimeoutMs = options.availabilityTimeoutMs ?? DEFAULT_AVAILABILITY_TIMEOUT_MS;
-    this.extraEnv = options.env ? { ...options.env } : {};
     this.spawnImpl = options.spawnImpl ?? ((cmd, args, opts) => spawn(cmd, args, opts));
     this.availabilityCheck = options.availabilityCheck;
     this.killProcessGroupImpl = options.killProcessGroupImpl ?? killBridgeProcessGroup;
   }
 
+  getResolvedBinaryPath(): string {
+    return this.binaryPath;
+  }
+
+  getConfiguredModel(): string {
+    return this.model;
+  }
+
+  getConfiguredReasoningEffort(): CodexReasoningEffort {
+    return this.reasoningEffort;
+  }
+
+  isQuotaExhausted(): boolean {
+    return this.quotaExhausted;
+  }
+
+  resetQuotaStatus(): void {
+    this.quotaExhausted = false;
+  }
+
   private buildEnv(): NodeJS.ProcessEnv {
+    // Preserve full host environment (including ALL_PROXY / HTTPS_PROXY / HTTP_PROXY)
+    // while layering non-interactive guardrails and optional caller overrides.
     return {
       ...process.env,
       ...CODEX_NON_INTERACTIVE_ENV,
       ...this.extraEnv
+    };
+  }
+
+  private classifyAndTrackFailure(detail: string, extraContext?: string): {
+    reason: BridgeFailureReason;
+    formattedError: string;
+  } {
+    const combined =
+      extraContext && extraContext.trim().length > 0 ? `${detail}\n${extraContext}` : detail;
+    const reason = classifyBridgeFailureReason(combined);
+    if (reason === 'quota_exhausted') {
+      this.quotaExhausted = true;
+    }
+    return {
+      reason,
+      formattedError: formatBridgeErrorWithFallbackTag(detail, reason)
     };
   }
 
@@ -337,8 +508,40 @@ export class CodexBridge implements ExternalRuntimeBridge {
       return;
     }
 
+    if (this.quotaExhausted) {
+      yield sequencer.next({
+        type: 'run.finished',
+        status: 'failed',
+        totalUsage: { ...totalUsage },
+        error: formatBridgeErrorWithFallbackTag(
+          'Codex CLI weekly quota is currently marked exhausted; call resetQuotaStatus() before retrying.',
+          'quota_exhausted'
+        )
+      });
+      return;
+    }
+
+    const resolvedEffort =
+      this.reasoningEffort === 'auto'
+        ? selectDynamicReasoningEffort(params.prompt)
+        : this.reasoningEffort;
+
+    const managedArgs: string[] = [
+      '-m',
+      this.model,
+      '-c',
+      `approval_policy="${this.approvalPolicy}"`,
+      '-c',
+      `model_reasoning_effort="${resolvedEffort}"`,
+      '-s',
+      this.sandboxMode
+    ];
+    if (this.ephemeral) {
+      managedArgs.push('--ephemeral');
+    }
+
     const isWindows = process.platform === 'win32';
-    const spawnArgs = [...this.baseArgs, ...this.extraArgs, params.prompt];
+    const spawnArgs = [...this.baseArgs, ...managedArgs, ...this.extraArgs, params.prompt];
     const spawnOptions: SpawnOptions = {
       cwd: params.workspaceRoot,
       env: this.buildEnv(),
@@ -351,11 +554,14 @@ export class CodexBridge implements ExternalRuntimeBridge {
     try {
       child = this.spawnImpl(this.binaryPath, spawnArgs, spawnOptions);
     } catch (err) {
+      const { formattedError } = this.classifyAndTrackFailure(
+        `Failed to spawn Codex CLI (${this.binaryPath}): ${formatErrorMessage(err)}`
+      );
       yield sequencer.next({
         type: 'run.finished',
         status: 'failed',
         totalUsage: { ...totalUsage },
-        error: `Failed to spawn Codex CLI (${this.binaryPath}): ${formatErrorMessage(err)}`
+        error: formattedError
       });
       return;
     }
@@ -484,7 +690,7 @@ export class CodexBridge implements ExternalRuntimeBridge {
         try {
           parsed = JSON.parse(line);
         } catch {
-          // Malformed or non-JSON log line on stdout: skip safely without crashing.
+          // Malformed or non-JSON log line (e.g. codex-cli WARN noise): skip safely without crashing.
           continue;
         }
 
@@ -725,21 +931,26 @@ export class CodexBridge implements ExternalRuntimeBridge {
       }
 
       if (spawnError !== undefined) {
+        const { formattedError } = this.classifyAndTrackFailure(
+          `Codex CLI process error: ${spawnError}`,
+          stderrCapture
+        );
         yield sequencer.next({
           type: 'run.finished',
           status: 'failed',
           totalUsage: { ...totalUsage },
-          error: `Codex CLI process error: ${spawnError}`
+          error: formattedError
         });
         return;
       }
 
       if (streamError !== undefined) {
+        const { formattedError } = this.classifyAndTrackFailure(streamError, stderrCapture);
         yield sequencer.next({
           type: 'run.finished',
           status: 'failed',
           totalUsage: { ...totalUsage },
-          error: streamError
+          error: formattedError
         });
         return;
       }
@@ -750,11 +961,12 @@ export class CodexBridge implements ExternalRuntimeBridge {
           stderrTrimmed.length > 0
             ? `Codex CLI exited with code ${exitCode}: ${truncatePreview(stderrTrimmed, 300)}`
             : `Codex CLI exited with code ${exitCode}`;
+        const { formattedError } = this.classifyAndTrackFailure(detail, stderrTrimmed);
         yield sequencer.next({
           type: 'run.finished',
           status: 'failed',
           totalUsage: { ...totalUsage },
-          error: detail
+          error: formattedError
         });
         return;
       }
@@ -784,6 +996,7 @@ export class CodexBridge implements ExternalRuntimeBridge {
         });
       }
 
+      this.quotaExhausted = false;
       yield sequencer.next({
         type: 'run.finished',
         status: 'completed',

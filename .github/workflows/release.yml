@@ -6,8 +6,16 @@ on:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
+      release_mode:
+        description: 'Build mode: preview (artifact-only DMG/MSI, no Apple signing required) or release (signed/notarized GitHub Release)'
+        required: false
+        default: preview
+        type: choice
+        options:
+          - preview
+          - release
       draft:
-        description: 'Publish as a draft GitHub Release'
+        description: 'Publish as a draft GitHub Release (release mode only)'
         required: false
         default: true
         type: boolean
@@ -43,31 +51,42 @@ jobs:
       - name: Build all workspace packages
         run: pnpm build
 
+      - name: Bundle desktop sidecar daemon
+        run: pnpm --filter @consumagent/desktop bundle:daemon
+
       - name: Typecheck all workspace packages
         run: pnpm typecheck
 
       - name: Run unit and integration tests
         run: pnpm test
 
-  release-tauri:
-    name: Build & Sign (${{ matrix.label }})
+  build-installers:
+    name: Build Installer (${{ matrix.label }})
     needs: pre-release-verify
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: macOS Apple Silicon (.dmg)
+            artifact_name: consumagent-macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin --bundles dmg,app
+            bundle_glob: apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - label: macOS Intel (.dmg)
+            artifact_name: consumagent-macos-x64
             os: macos-latest
             target: x86_64-apple-darwin
             args: --target x86_64-apple-darwin --bundles dmg,app
+            bundle_glob: apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
           - label: Windows x64 (.msi / .exe)
+            artifact_name: consumagent-windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             args: --target x86_64-pc-windows-msvc --bundles msi,nsis
+            bundle_glob: |
+              apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+              apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -98,10 +117,22 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build TypeScript workspace & desktop web bundle
-        run: pnpm build
+      - name: Build TypeScript workspace, desktop web bundle & sidecar daemon
+        run: |
+          pnpm build
+          pnpm --filter @consumagent/desktop bundle:daemon
 
-      - name: Build Tauri 2 installer (macOS Developer ID signing & notarytool notarization via Secrets)
+      - name: Build Tauri 2 preview installer (unsigned/ad-hoc, zero Apple Secret friction)
+        if: github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preview'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          args: ${{ matrix.args }}
+
+      - name: Build & sign Tauri 2 release installer (Apple Developer ID & notarytool via Secrets)
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release')
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -109,7 +140,7 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          # Apple xcrun notarytool credentials (App-Specific Password or API Key in GitHub Secrets)
+          # Apple xcrun notarytool credentials (App-Specific Password in GitHub Secrets)
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -124,3 +155,11 @@ jobs:
           releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || true }}
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Upload installer artifacts for direct download
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.bundle_glob }}
+          if-no-files-found: warn
+          retention-days: 14
