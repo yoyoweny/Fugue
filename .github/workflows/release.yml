@@ -48,11 +48,11 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.platforms }}" == "macos-arm64" ]]; then
             cat <<'EOF' >> "$GITHUB_OUTPUT"
-          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"}]}
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"}]}
           EOF
           else
             cat <<'EOF' >> "$GITHUB_OUTPUT"
-          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"macos-x64","label":"macOS Intel (.dmg)","artifact_name":"fugue-macos-x64","os":"macos-latest","target":"x86_64-apple-darwin","args":"--target x86_64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.msi / .exe)","artifact_name":"fugue-windows-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","args":"--target x86_64-pc-windows-msvc --bundles msi,nsis","bundle_glob":"apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi\napps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"}]}
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"macos-x64","label":"macOS Intel (.dmg)","artifact_name":"fugue-macos-x64","os":"macos-15","target":"x86_64-apple-darwin","args":"--target x86_64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.msi / .exe)","artifact_name":"fugue-windows-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","args":"--target x86_64-pc-windows-msvc --bundles msi,nsis","bundle_glob":"apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi\napps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"}]}
           EOF
           fi
 
@@ -175,7 +175,7 @@ jobs:
 
       - name: Notarize, staple & verify macOS DMG and App bundle
         if: >-
-          matrix.os == 'macos-latest' &&
+          startsWith(matrix.os, 'macos-') &&
           (github.event_name == 'push' || inputs.release_mode != 'preview')
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
