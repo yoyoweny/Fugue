@@ -594,7 +594,9 @@ export class WorkbenchStore {
           projectSettingsProjectId: null,
           selectedInspectorTurnId: undefined
         }));
-        this.connectProjectStream(GENERAL_PROJECT_ID);
+        if (standaloneAgents.length > 0) {
+          this.connectProjectStream(GENERAL_PROJECT_ID);
+        }
         return;
       }
 

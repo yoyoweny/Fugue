@@ -13,7 +13,7 @@ Fugue（赋格）is a transparent, zero-black-box multi-project, multi-agent des
    - **Active Agent (`Boolean(activeAgent)`)**: Full conversation or team topology stage with borderless elevated bottom composer and contextual `⌘I` Harness Inspector drawer.
 3. **Silent-When-Healthy Status**: Never show a green "Engine ready" badge for local daemon IPC. The sidebar footer displays only `Settings` when healthy and ready; subtle inline status appears exclusively when zero models are configured (`No model configured`, clickable to Model Providers) or when local service connectivity degrades.
 4. **Borderless Tonal Hierarchy**: Eliminate nested rounded-border card cages. Separate regions via calibrated luminance steps (`--surface-canvas`, `--surface-rail`, `--surface-elevated`, `--surface-field`), generous whitespace, optical alignment, and crisp typography.
-5. **Native macOS Overlay Fusion**: Full-height seamless sidebar extending directly underneath native macOS traffic lights (`titleBarStyle: "Overlay"`, `hiddenTitle: true`, `core:window:allow-start-dragging`)—eliminating double titlebars.
+5. **Native macOS Overlay Fusion**: Full-height seamless sidebar extending directly underneath native macOS traffic lights (`titleBarStyle: "Overlay"`, `hiddenTitle: true`, `core:window:allow-start-dragging`) with a unified `40px` top chrome band centered on the traffic lights and a fixed, non-teleporting top-left toolbar (`SidebarSimple` toggle + collapsed `NotePencil` quick chat).
 
 ## 2. Three-Layer Token Architecture
 

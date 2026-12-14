@@ -69,16 +69,11 @@ export function HarnessInspectorDrawer({
       aria-label={m.inspector.title}
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-rail)]"
     >
-      {/* Header matching 52px macOS drag chrome height */}
-      <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 px-4">
-        <div className="min-w-0 flex flex-col">
-          <h2 className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
-            {m.inspector.title}
-          </h2>
-          <span className="truncate text-[11px] text-[var(--ink-muted)]">
-            {m.inspector.subtitle}
-          </span>
-        </div>
+      {/* Header matching 40px macOS Overlay top chrome height */}
+      <div className="flex h-[40px] shrink-0 items-center justify-between gap-2 px-4">
+        <h2 className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
+          {m.inspector.title}
+        </h2>
         <button
           type="button"
           aria-label={m.common.close}
@@ -88,6 +83,9 @@ export function HarnessInspectorDrawer({
           <X size={15} weight="regular" aria-hidden="true" />
         </button>
       </div>
+      <p className="px-4 pb-2 text-[11.5px] text-[var(--ink-muted)] truncate">
+        {m.inspector.subtitle}
+      </p>
 
       <Tabs.Root
         value={activeTab}

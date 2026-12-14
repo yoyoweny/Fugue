@@ -49,6 +49,7 @@ import { requireProvider, type LocalProviderVault } from './provider-vault.js';
 import type { RuntimeSettingsStore, StoredBridgeEngineType } from './runtime-config.js';
 import {
   CrossProjectIsolationError,
+  GENERAL_WORKSPACE_PROJECT_ID,
   OrchestratorNotFoundError,
   OrchestratorValidationError,
   StallWatchdog,
@@ -1392,7 +1393,7 @@ export class LocalDaemonGateway {
     }
 
     if (req.method === 'GET' && parsedUrl.pathname === '/events') {
-      this.handleSseRequest(req, res, parsedUrl, corsHeaders);
+      await this.handleSseRequest(req, res, parsedUrl, corsHeaders);
       return;
     }
 
@@ -1542,12 +1543,12 @@ export class LocalDaemonGateway {
   // Scoped SSE Streaming & Gap-Free lastSeenSeq Catch-Up Replay
   // ---------------------------------------------------------------------------
 
-  private handleSseRequest(
+  private async handleSseRequest(
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
     corsHeaders: Record<string, string>
-  ): void {
+  ): Promise<void> {
     const projectId = url.searchParams.get('projectId')?.trim();
     if (!projectId) {
       writeJson(
@@ -1559,7 +1560,10 @@ export class LocalDaemonGateway {
       return;
     }
 
-    const project = this.orchestrator.store.getProject(projectId);
+    let project = this.orchestrator.store.getProject(projectId);
+    if (!project && projectId === GENERAL_WORKSPACE_PROJECT_ID && this.generalWorkspaceRoot) {
+      project = await this.orchestrator.ensureGeneralWorkspace(this.generalWorkspaceRoot);
+    }
     if (!project) {
       writeJson(
         res,

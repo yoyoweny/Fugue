@@ -42,7 +42,7 @@ Unlike opaque black-box agent wrappers, Fugue exposes the full agent harness (sw
 ## Brand Commitments
 
 - **Name**: Fugue / 赋格
-- **Mark**: Minimalist 3-voice counterpoint icon (`apps/desktop/src-tauri/icons/*`)
+- **Mark**: Softened Swiss curved-shoulder diagonal-cut `F` monogram (`H2`, matte porcelain-white squircle + solid obsidian mark in `apps/desktop/src-tauri/icons/*` & `FugueMark.tsx`)
 - **Voice**: Calm, transparent, direct, zero marketing hype or patronizing onboarding copy.
 - **Standing Visual Benchmark (Canon)**: Sits alongside **Antigravity**, **Codex**, **Grok Build**, and **Claude Desktop** at **Linear / Raycast** macOS native craft level — borderless tonal surface hierarchy, macOS Overlay sidebar fusion, crisp sans typography, Phosphor iconography, Tailwind + Radix accessible primitives, zero smuggled quirk.
 - **Anti-reference**: Explicitly rejects nested rounded-border card cages ("框框叠框框"), double titlebars on macOS, fake green daemon-liveness badges, and generic default-blue admin dashboards.

@@ -325,7 +325,11 @@ export function App() {
   );
 
   const showInspectorDrawer = Boolean(activeAgent && state.inspectorOpen);
-  const collapsedStageLeftPad = !state.sidebarOpen ? (macOverlay ? 'pl-[82px]' : 'pl-4') : 'pl-7';
+  const stageHeaderLeftPad = state.sidebarOpen
+    ? 'pl-7'
+    : macOverlay
+      ? 'pl-[150px]'
+      : 'pl-[84px]';
   const isBootingDesktop = isTauriEnvironment() && state.connectionMode === 'connecting';
 
   if (isBootingDesktop) {
@@ -341,10 +345,40 @@ export function App() {
 
   return (
     <div
-      className="fg-shell-grid"
+      className="fg-shell-grid relative"
       data-sidebar-open={state.sidebarOpen ? 'true' : 'false'}
       data-inspector-open={showInspectorDrawer ? 'true' : 'false'}
     >
+      {/* Fixed macOS Overlay Top-Left Toolbar (never teleports when sidebar collapses) */}
+      <div
+        className={`fg-no-drag fixed top-[6px] z-30 flex items-center gap-1 ${
+          macOverlay ? 'left-[78px]' : 'left-3'
+        }`}
+      >
+        <button
+          type="button"
+          aria-pressed={state.sidebarOpen}
+          aria-label={m.topbar.toggleSidebar}
+          title={`${m.topbar.toggleSidebar} (⌘B)`}
+          onClick={() => store.toggleSidebar()}
+          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+        >
+          <SidebarSimple size={16} weight="regular" aria-hidden="true" />
+        </button>
+
+        {!state.sidebarOpen && (
+          <button
+            type="button"
+            aria-label={m.sidebar.newChat}
+            title={`${m.sidebar.newChat} (⌘N)`}
+            onClick={handleNewStandaloneChat}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+          >
+            <NotePencil size={16} weight="regular" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
       <Sidebar
         locale={locale}
         isOpen={state.sidebarOpen}
@@ -360,7 +394,6 @@ export function App() {
         hasAnyActiveModel={hasAnyActiveModel}
         connectionMode={state.connectionMode}
         streamStatus={state.streamStatus}
-        onToggleSidebar={() => store.toggleSidebar()}
         onSelectProject={(projectId) => {
           store.selectProject(projectId);
           store.setActiveMainView('chat');
@@ -385,27 +418,18 @@ export function App() {
         }}
         onOpenSettings={() => openSettings('general')}
         onOpenProviders={() => openSettings('providers')}
+        onRetryConnection={() => {
+          void store.bootstrap();
+        }}
       />
 
       <main className="relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)]">
-        {/* Seamless macOS Overlay drag & context bar */}
+        {/* Seamless 40px macOS Overlay drag & context bar (exact traffic-light centerline) */}
         <header
           data-tauri-drag-region
-          className={`fg-drag-region flex h-[52px] shrink-0 items-center justify-between gap-3 pr-6 ${collapsedStageLeftPad}`}
+          className={`fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-3 pr-5 ${stageHeaderLeftPad}`}
         >
           <div className="fg-no-drag flex min-w-0 items-center gap-2.5">
-            {!state.sidebarOpen && (
-              <button
-                type="button"
-                aria-label={m.topbar.toggleSidebar}
-                title={`${m.topbar.toggleSidebar} (⌘B)`}
-                onClick={() => store.toggleSidebar()}
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-              >
-                <SidebarSimple size={16} weight="regular" aria-hidden="true" />
-              </button>
-            )}
-
             {activeAgent && (
               <div className="flex min-w-0 items-baseline gap-2.5">
                 <h1 className="truncate text-[14.5px] font-semibold tracking-[-0.012em] text-[var(--ink-primary)]">

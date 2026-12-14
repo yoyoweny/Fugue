@@ -8,7 +8,6 @@ import {
   NotePencil,
   PencilSimple,
   Plus,
-  SidebarSimple,
   Trash,
   UsersThree,
   WarningCircle,
@@ -39,7 +38,6 @@ export interface SidebarProps {
   hasAnyActiveModel: boolean;
   connectionMode: 'connecting' | 'live' | 'demo';
   streamStatus: EventStreamStatus;
-  onToggleSidebar: () => void;
   onSelectProject: (projectId: string) => void;
   onSelectAgent: (agentId: string) => void;
   onNewStandaloneChat: () => void;
@@ -51,6 +49,7 @@ export interface SidebarProps {
   onOpenCollab: (agentId?: string) => void;
   onOpenSettings: () => void;
   onOpenProviders: () => void;
+  onRetryConnection: () => void;
 }
 
 export function Sidebar({
@@ -68,7 +67,6 @@ export function Sidebar({
   hasAnyActiveModel,
   connectionMode,
   streamStatus,
-  onToggleSidebar,
   onSelectProject,
   onSelectAgent,
   onNewStandaloneChat,
@@ -79,7 +77,8 @@ export function Sidebar({
   onDeleteAgent,
   onOpenCollab,
   onOpenSettings,
-  onOpenProviders
+  onOpenProviders,
+  onRetryConnection
 }: SidebarProps) {
   const m = getMessages(locale);
 
@@ -216,12 +215,8 @@ export function Sidebar({
   };
 
   // Silent-when-healthy footer status: NEVER display fake "Engine ready" green dot.
-  const serviceIssue =
-    connectionMode === 'connecting'
-      ? { text: m.sidebar.serviceConnecting, tone: 'amber' as const }
-      : connectionMode === 'live' && streamStatus === 'error'
-        ? { text: m.sidebar.serviceDisconnected, tone: 'rose' as const }
-        : null;
+  // Surface an actionable retry link only if an active live stream genuinely disconnects.
+  const isConnectionLost = connectionMode === 'live' && streamStatus === 'error';
 
   return (
     <nav
@@ -231,11 +226,11 @@ export function Sidebar({
         isOpen ? '' : 'invisible pointer-events-none'
       }`}
     >
-      {/* Fused macOS Overlay Header inside Sidebar */}
+      {/* Fused 40px macOS Overlay Header aligned with traffic lights & fixed toggle */}
       <div
         data-tauri-drag-region
-        className={`fg-drag-region flex h-[52px] shrink-0 items-center justify-between pr-3 ${
-          macOverlay ? 'pl-[78px]' : 'pl-4'
+        className={`fg-drag-region flex h-[40px] shrink-0 items-center pr-3 ${
+          macOverlay ? 'pl-[114px]' : 'pl-[46px]'
         }`}
       >
         <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
@@ -244,20 +239,10 @@ export function Sidebar({
             Fugue
           </span>
         </div>
-
-        <button
-          type="button"
-          aria-label={m.topbar.toggleSidebar}
-          title={`${m.topbar.toggleSidebar} (⌘B)`}
-          onClick={onToggleSidebar}
-          className="fg-no-drag inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-        >
-          <SidebarSimple size={15} weight="regular" aria-hidden="true" />
-        </button>
       </div>
 
       {/* Primary Action: Borderless Ghost New Chat */}
-      <div className="px-3 pb-3">
+      <div className="px-3 pt-1.5 pb-3">
         <button
           type="button"
           onClick={onNewStandaloneChat}
@@ -482,15 +467,17 @@ export function Sidebar({
           <span>{m.sidebar.settings}</span>
         </button>
 
-        {serviceIssue ? (
-          <span
-            className={`inline-flex items-center gap-1.5 px-1.5 text-[11.5px] ${
-              serviceIssue.tone === 'rose' ? 'text-[var(--tone-rose)]' : 'text-[var(--tone-amber)]'
-            }`}
+        {isConnectionLost ? (
+          <button
+            type="button"
+            onClick={onRetryConnection}
+            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] transition-colors cursor-pointer"
           >
             <WarningCircle size={13} weight="fill" aria-hidden="true" />
-            <span className="truncate max-w-[118px]">{serviceIssue.text}</span>
-          </span>
+            <span>
+              {m.sidebar.connectionLost} · {m.sidebar.retryConnection}
+            </span>
+          </button>
         ) : !hasAnyActiveModel ? (
           <button
             type="button"

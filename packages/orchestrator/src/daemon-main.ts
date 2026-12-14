@@ -324,6 +324,9 @@ export async function startLocalDaemonFromEnv(
     hasPendingApprovals: (groupId) => sessionHost.hasPendingApprovalsForGroup(groupId)
   });
 
+  const generalWorkspaceRoot = path.join(dataDir, 'general-workspace');
+  await orchestrator.ensureGeneralWorkspace(generalWorkspaceRoot);
+
   const gateway = new LocalDaemonGateway(orchestrator, {
     ...(daemonToken !== undefined ? { daemonToken } : {}),
     port,
@@ -333,7 +336,7 @@ export async function startLocalDaemonFromEnv(
     providerVault,
     runtimeSettings,
     configureBridge,
-    generalWorkspaceRoot: path.join(dataDir, 'general-workspace'),
+    generalWorkspaceRoot,
     ...(overrides.fetchProviderModelsImpl !== undefined
       ? { fetchProviderModelsImpl: overrides.fetchProviderModelsImpl }
       : {}),

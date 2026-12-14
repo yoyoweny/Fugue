@@ -711,6 +711,23 @@ describe('Stage 4 desktop RPCs', () => {
     expect(bridgeFactorySpy).not.toHaveBeenCalled();
     expect(probeSpy).not.toHaveBeenCalled();
 
+    // 1b. Cold-start SSE subscription against hidden __general__ MUST succeed (HTTP 200, never 404)
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(
+      `${daemon.started.baseUrl}/events?projectId=${encodeURIComponent(GENERAL_WORKSPACE_PROJECT_ID)}&lastSeenSeq=0`,
+      {
+        headers: {
+          Authorization: `Bearer ${daemon.started.token}`,
+          Origin: 'tauri://localhost'
+        },
+        signal: sseAbort.signal
+      }
+    );
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+    sseAbort.abort();
+    await sseRes.body?.cancel().catch(() => {});
+
     // 2. Explicit opt-in via bridge.configure triggers instantiation and single probe
     const enabledRes = await rpc('bridge.configure', {
       engineType: 'bridge:codex',

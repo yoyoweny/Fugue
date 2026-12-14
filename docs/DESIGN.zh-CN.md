@@ -13,7 +13,7 @@ Fugue（赋格）是一款透明、零黑盒的多项目多 Agent 桌面工作�
    - **活跃 Agent 态（`Boolean(activeAgent)`）**：呈现无缝顶栏、阅读宽度对话流、无边框悬浮底部输入框（顶沿内嵌 2px 甜品区上下文色带），以及按需呼出的 `⌘I` 透视抽屉。
 3. **静默即健康（消除假绿灯）**：彻底移除面向工程师的底层进程「引擎已就绪」绿点。服务与模型均就绪时侧栏底部保持静默（仅保留左下角 `⚙ 设置`）；仅在未接入模型（可点击直达设置）或本地服务连接异常时呈现轻提示。
 4. **无边框色调层级**：彻底废除卡片套卡片与 1px 边框围栏，纯靠明暗面差（`--surface-canvas` / `--surface-rail` / `--surface-elevated` / `--surface-field`）、呼吸留白与字阶立起结构。
-5. **macOS 原生 Overlay 融合窗口**：侧栏全高无缝延伸至 macOS 红黄绿窗口按钮下方（`titleBarStyle: "Overlay"`、`hiddenTitle: true`、`core:window:allow-start-dragging`），彻底消除双标题栏割裂感。
+5. **macOS 原生 Overlay 融合窗口**：侧栏全高无缝延伸至 macOS 红黄绿窗口按钮下方（`titleBarStyle: "Overlay"`、`hiddenTitle: true`、`core:window:allow-start-dragging`），统一 `40px` 顶栏高度与红黄绿三点垂直居中对齐，并固定左上角工具组位置（侧栏展开/收起零位移，收起态自动配对新建对话入口）。
 
 ## 2. 三层 Design Token 体系
 
