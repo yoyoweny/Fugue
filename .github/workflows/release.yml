@@ -36,9 +36,25 @@ jobs:
   pre-release-verify:
     name: Hygiene, Build, Typecheck & Tests
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute build matrix
+        id: set-matrix
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.platforms }}" == "macos-arm64" ]]; then
+            cat <<'EOF' >> "$GITHUB_OUTPUT"
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"consumagent-macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"}]}
+          EOF
+          else
+            cat <<'EOF' >> "$GITHUB_OUTPUT"
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"consumagent-macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"macos-x64","label":"macOS Intel (.dmg)","artifact_name":"consumagent-macos-x64","os":"macos-latest","target":"x86_64-apple-darwin","args":"--target x86_64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.msi / .exe)","artifact_name":"consumagent-windows-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","args":"--target x86_64-pc-windows-msvc --bundles msi,nsis","bundle_glob":"apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi\napps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"}]}
+          EOF
+          fi
 
       - name: Open-source secret & privacy hygiene check
         run: bash scripts/check-hygiene.sh
@@ -74,36 +90,7 @@ jobs:
     needs: pre-release-verify
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - id: macos-arm64
-            label: macOS Apple Silicon (.dmg)
-            artifact_name: consumagent-macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin --bundles dmg,app
-            bundle_glob: apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-          - id: macos-x64
-            label: macOS Intel (.dmg)
-            artifact_name: consumagent-macos-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            args: --target x86_64-apple-darwin --bundles dmg,app
-            bundle_glob: apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
-          - id: windows-x64
-            label: Windows x64 (.msi / .exe)
-            artifact_name: consumagent-windows-x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            args: --target x86_64-pc-windows-msvc --bundles msi,nsis
-            bundle_glob: |
-              apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-              apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-
-    if: >-
-      github.event_name == 'push' ||
-      inputs.platforms == 'all' ||
-      inputs.platforms == matrix.id
+      matrix: ${{ fromJSON(needs.pre-release-verify.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
