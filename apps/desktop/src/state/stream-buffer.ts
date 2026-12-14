@@ -1,4 +1,4 @@
-import type { EventEnvelope } from '@consumagent/protocol';
+import type { EventEnvelope } from '@fugue/protocol';
 
 export type StreamDeltaChannel = 'text' | 'thinking';
 

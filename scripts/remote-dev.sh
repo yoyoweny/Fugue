@@ -17,7 +17,7 @@ set +a
 : "${REMOTE_DEV_HOST:?REMOTE_DEV_HOST must be set in .env.local}"
 : "${REMOTE_DEV_USER:?REMOTE_DEV_USER must be set in .env.local}"
 REMOTE_DEV_PORT="${REMOTE_DEV_PORT:-22}"
-REMOTE_DEV_DIR="${REMOTE_DEV_DIR:-/opt/consumagent}"
+REMOTE_DEV_DIR="${REMOTE_DEV_DIR:-/opt/fugue}"
 
 TARGET_HOST="$REMOTE_DEV_HOST"
 if ! ssh -p "$REMOTE_DEV_PORT" -o BatchMode=yes -o ConnectTimeout=4 "${REMOTE_DEV_USER}@${TARGET_HOST}" "true" 2>/dev/null; then

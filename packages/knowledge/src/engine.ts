@@ -6,7 +6,7 @@ import {
   type KnowledgeDocumentMeta,
   type KnowledgeScope,
   type TemporalDocStatus
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import { estimateTextTokens } from './chunker.js';
 import {
   embedSingleQuery,
@@ -125,7 +125,7 @@ function summarizeSnippet(text: string, maxChars = 140): string {
  * Online temporal hybrid knowledge retrieval engine combining:
  * 1. Hard SQL pre-filtering (global+project workspace isolation, clearance ACL, temporal routing)
  * 2. Dual-channel parallel recall (SQLite FTS5 BM25 Top-30 + vector cosine KNN Top-30)
- * 3. Reciprocal Rank Fusion (RRF via @consumagent/protocol computeRrfScore) + optional Reranker
+ * 3. Reciprocal Rank Fusion (RRF via @fugue/protocol computeRrfScore) + optional Reranker
  * 4. Lossless section expansion (`readSection`), lineage timeline & diff, and compact Tier-0 catalog map.
  */
 export class SqliteTemporalKnowledgeEngine implements TemporalKnowledgeEngine {

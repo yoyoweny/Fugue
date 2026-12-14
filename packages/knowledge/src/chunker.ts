@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { TemporalDocStatus } from '@consumagent/protocol';
+import type { TemporalDocStatus } from '@fugue/protocol';
 
 export interface ChunkerOptions {
   /** Minimum preferred tokens before proactively splitting at a block boundary (default: 400). */

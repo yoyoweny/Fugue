@@ -1,5 +1,5 @@
 {
-  "name": "consumagent-monorepo",
+  "name": "fugue-monorepo",
   "version": "0.1.0",
   "private": true,
   "description": "Transparent, zero-black-box AI Agent Harness & multi-project orchestration workbench",

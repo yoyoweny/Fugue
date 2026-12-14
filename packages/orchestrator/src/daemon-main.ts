@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { CodexBridge, OpenCodeBridge } from '@consumagent/bridges';
+import { CodexBridge, OpenCodeBridge } from '@fugue/bridges';
 import {
   HashEmbeddingProvider,
   KnowledgeIngestionPipeline,
@@ -11,11 +11,11 @@ import {
   SqliteKnowledgeStore,
   SqliteTemporalKnowledgeEngine,
   type EmbeddingProvider
-} from '@consumagent/knowledge';
-import type { ModelProviderAdapter } from '@consumagent/protocol';
-import { createProviderAdapter, ModelRegistry } from '@consumagent/providers';
-import { createCoreToolSet } from '@consumagent/tools';
-import { FileTier0AnchorStore, JsonlTraceRecorder } from '@consumagent/trace';
+} from '@fugue/knowledge';
+import type { ModelProviderAdapter } from '@fugue/protocol';
+import { createProviderAdapter, ModelRegistry } from '@fugue/providers';
+import { createCoreToolSet } from '@fugue/tools';
+import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 import {
   DEFAULT_ALLOWED_ORIGINS,
   LocalDaemonGateway,
@@ -83,13 +83,13 @@ function parsePort(raw: string | undefined): number {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
     throw new OrchestratorValidationError(
-      `Invalid CONSUMAGENT_DAEMON_PORT: "${raw}" (expected integer 0..65535).`
+      `Invalid FUGUE_DAEMON_PORT: "${raw}" (expected integer 0..65535).`
     );
   }
   const port = Number.parseInt(trimmed, 10);
   if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
     throw new OrchestratorValidationError(
-      `CONSUMAGENT_DAEMON_PORT out of range (0..65535): ${port}.`
+      `FUGUE_DAEMON_PORT out of range (0..65535): ${port}.`
     );
   }
   return port;
@@ -107,13 +107,13 @@ function parseAllowedOrigins(raw: string | undefined): readonly string[] {
 }
 
 function resolveEmbedderFromEnv(env: DaemonEnv): EmbeddingProvider {
-  const embedBaseUrl = env.CONSUMAGENT_EMBEDDING_BASE_URL?.trim();
-  const embedModel = env.CONSUMAGENT_EMBEDDING_MODEL?.trim();
-  const embedDimRaw = env.CONSUMAGENT_EMBEDDING_DIM?.trim();
+  const embedBaseUrl = env.FUGUE_EMBEDDING_BASE_URL?.trim();
+  const embedModel = env.FUGUE_EMBEDDING_MODEL?.trim();
+  const embedDimRaw = env.FUGUE_EMBEDDING_DIM?.trim();
   if (embedBaseUrl && embedModel && embedDimRaw && /^\d+$/.test(embedDimRaw)) {
     const dimensions = Number.parseInt(embedDimRaw, 10);
     if (dimensions > 0) {
-      const apiKey = env.CONSUMAGENT_EMBEDDING_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
+      const apiKey = env.FUGUE_EMBEDDING_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
       return new OpenAICompatEmbeddingProvider({
         modelId: embedModel,
         dimensions,
@@ -126,20 +126,20 @@ function resolveEmbedderFromEnv(env: DaemonEnv): EmbeddingProvider {
 }
 
 /**
- * Bootstraps the complete headless ConsumAgent Sidecar daemon from environment
- * variables (`CONSUMAGENT_DAEMON_TOKEN`, `CONSUMAGENT_DAEMON_PORT`,
- * `CONSUMAGENT_ALLOWED_ORIGINS`, `CONSUMAGENT_DATA_DIR`), binding strictly to
+ * Bootstraps the complete headless Fugue Sidecar daemon from environment
+ * variables (`FUGUE_DAEMON_TOKEN`, `FUGUE_DAEMON_PORT`,
+ * `FUGUE_ALLOWED_ORIGINS`, `FUGUE_DATA_DIR`), binding strictly to
  * `127.0.0.1` and emitting a single-line JSON `DaemonHandshakeBeacon` on ready.
  */
 export async function startLocalDaemonFromEnv(
   env: DaemonEnv = process.env,
   overrides: StartLocalDaemonOverrides = {}
 ): Promise<RunningLocalDaemon> {
-  const daemonToken = env.CONSUMAGENT_DAEMON_TOKEN?.trim() || undefined;
-  const port = parsePort(env.CONSUMAGENT_DAEMON_PORT);
-  const allowedOrigins = parseAllowedOrigins(env.CONSUMAGENT_ALLOWED_ORIGINS);
-  const rawDataDir = env.CONSUMAGENT_DATA_DIR?.trim();
-  const dataDir = path.resolve(rawDataDir && rawDataDir.length > 0 ? rawDataDir : path.join(homedir(), '.consumagent'));
+  const daemonToken = env.FUGUE_DAEMON_TOKEN?.trim() || undefined;
+  const port = parsePort(env.FUGUE_DAEMON_PORT);
+  const allowedOrigins = parseAllowedOrigins(env.FUGUE_ALLOWED_ORIGINS);
+  const rawDataDir = env.FUGUE_DATA_DIR?.trim();
+  const dataDir = path.resolve(rawDataDir && rawDataDir.length > 0 ? rawDataDir : path.join(homedir(), '.fugue'));
 
   await mkdir(dataDir, { recursive: true });
 
@@ -297,7 +297,7 @@ if (isExecutedDirectly()) {
     watchdogIntervalMs: 30_000
   }).catch((err: unknown) => {
     const detail = err instanceof Error ? err.stack ?? err.message : String(err);
-    process.stderr.write(`[consumagent-daemon] fatal startup error: ${detail}\n`);
+    process.stderr.write(`[fugue-daemon] fatal startup error: ${detail}\n`);
     process.exit(1);
   });
 }

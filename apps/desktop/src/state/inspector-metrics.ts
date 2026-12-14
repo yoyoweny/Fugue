@@ -6,7 +6,7 @@ import {
   type ModifiedFileLedgerEntry,
   type RuledOutHypothesisEntry,
   type TokenUsage
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 // -----------------------------------------------------------------------------
 // 1. Inline Knowledge Citation Parser (`[[cite:docId#Lstart-Lend]]`)

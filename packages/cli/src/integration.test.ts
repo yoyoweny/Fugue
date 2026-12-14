@@ -2,17 +2,17 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { NativeRuntimeKernel, type ApprovalRequest } from '@consumagent/core';
-import type { EventEnvelope } from '@consumagent/protocol';
+import { NativeRuntimeKernel, type ApprovalRequest } from '@fugue/core';
+import type { EventEnvelope } from '@fugue/protocol';
 import {
   ApiKeyAuth,
   ModelRegistry,
   OpenAICompatAdapter,
   type FetchLike,
   type FetchRequestInit
-} from '@consumagent/providers';
-import { createCoreToolSet } from '@consumagent/tools';
-import { FileTier0AnchorStore, JsonlTraceRecorder, REDACTED_VALUE } from '@consumagent/trace';
+} from '@fugue/providers';
+import { createCoreToolSet } from '@fugue/tools';
+import { FileTier0AnchorStore, JsonlTraceRecorder, REDACTED_VALUE } from '@fugue/trace';
 import { runCli } from './index.js';
 
 const FAKE_TEST_BEARER_TOKEN = 'test-ephemeral-bearer-token-e2e-001';
@@ -121,9 +121,9 @@ interface CapturedRequest {
   body: Record<string, unknown>;
 }
 
-describe('ConsumAgent Stage 1 real end-to-end integration', () => {
+describe('Fugue Stage 1 real end-to-end integration', () => {
   it('fixes a real workspace bug across 4 SSE turns using OpenAICompatAdapter, CoreToolSet, JsonlTraceRecorder, FileTier0AnchorStore, and NativeRuntimeKernel', async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'consumagent-e2e-'));
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'fugue-e2e-'));
     const workspaceRoot = path.join(tmpRoot, 'workspace');
     const traceRoot = path.join(tmpRoot, 'trace-data');
 
@@ -385,7 +385,7 @@ describe('ConsumAgent Stage 1 real end-to-end integration', () => {
   });
 
   it('wires real CLI live flags (--model, --sweet-spot, --api-key-env, --trace-dir, --auto-approve) and denies mutating tools when --auto-approve is absent', async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'consumagent-cli-live-'));
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'fugue-cli-live-'));
     const workspaceRoot = path.join(tmpRoot, 'workspace');
     const traceRoot = path.join(tmpRoot, 'traces');
 

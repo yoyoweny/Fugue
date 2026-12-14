@@ -13,7 +13,7 @@ import {
   type Tier0AnchorStore,
   type ToolExecutionResult,
   type TraceRecorder
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   buildToolDiffMetadata,
   DEFAULT_DIFF_PREVIEW_CHARS,
@@ -396,7 +396,7 @@ describe('Stage 4 Harness Runtime Inspector telemetry pipeline', () => {
               newString: 'return a + b;'
             })
           };
-          // 2. edit_file with ConsumAgent native target/replacement (ok)
+          // 2. edit_file with Fugue native target/replacement (ok)
           yield { type: 'tool_call_start', index: 1, callId: 'c_edit_native', toolName: 'edit_file' };
           yield {
             type: 'tool_call_args_delta',

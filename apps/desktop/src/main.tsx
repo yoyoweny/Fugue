@@ -5,7 +5,7 @@ import './styles/workbench.css';
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
-  throw new Error('ConsumAgent Workbench root container (#root) not found.');
+  throw new Error('Fugue Workbench root container (#root) not found.');
 }
 
 createRoot(rootElement).render(

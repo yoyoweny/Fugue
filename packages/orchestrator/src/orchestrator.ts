@@ -13,7 +13,7 @@ import type {
   ProjectWorkspace,
   TaskStatus,
   WorkspaceIsolationMode
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import { OrchestratorStore, type OrchestratorStoreOptions } from './store.js';
 
 export class CrossProjectIsolationError extends Error {

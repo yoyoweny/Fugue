@@ -6,7 +6,7 @@ import type {
   ProviderStreamChunk,
   SystemPromptSegment,
   ToolDefinition
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   AnthropicAdapter,
   ApiKeyAuth,
@@ -63,7 +63,7 @@ async function collectChunks(
   return results;
 }
 
-describe('@consumagent/providers ModelRegistry & ApiKeyAuth', () => {
+describe('@fugue/providers ModelRegistry & ApiKeyAuth', () => {
   it('preloads mainstream international and domestic models and validates sweet-spot limits', () => {
     const registry = new ModelRegistry();
     const ids = new Set(registry.list().map((profile) => profile.id));
@@ -144,10 +144,10 @@ describe('@consumagent/providers ModelRegistry & ApiKeyAuth', () => {
 
     const customHeaderAuth = new ApiKeyAuth('demo-custom-key-002', {
       headerName: 'x-api-key',
-      extraHeaders: { 'X-Client-Name': 'consumagent' }
+      extraHeaders: { 'X-Client-Name': 'fugue' }
     });
     await expect(customHeaderAuth.resolveHeaders()).resolves.toEqual({
-      'X-Client-Name': 'consumagent',
+      'X-Client-Name': 'fugue',
       'x-api-key': 'demo-custom-key-002'
     });
 
@@ -164,7 +164,7 @@ describe('@consumagent/providers ModelRegistry & ApiKeyAuth', () => {
   });
 });
 
-describe('@consumagent/providers sanitizeToolSchemas', () => {
+describe('@fugue/providers sanitizeToolSchemas', () => {
   it('produces byte-identical JSON regardless of input key ordering and cleans incompatible dialect fields', () => {
     const toolOrderA: ToolDefinition = {
       name: 'read_file',
@@ -290,7 +290,7 @@ describe('@consumagent/providers sanitizeToolSchemas', () => {
   });
 });
 
-describe('@consumagent/providers OpenAICompatAdapter', () => {
+describe('@fugue/providers OpenAICompatAdapter', () => {
   const registry = new ModelRegistry();
 
   it('emits redacted request_snapshot first, injects stream_options, and parses fragmented SSE with thinking, tool_calls, and cached usage', async () => {
@@ -657,7 +657,7 @@ describe('@consumagent/providers OpenAICompatAdapter', () => {
   });
 });
 
-describe('@consumagent/providers AnthropicAdapter', () => {
+describe('@fugue/providers AnthropicAdapter', () => {
   const registry = new ModelRegistry();
 
   it('injects prompt-caching breakpoints, redacts x-api-key, round-trips thinking signatures, and parses fragmented SSE', async () => {
@@ -986,7 +986,7 @@ describe('@consumagent/providers AnthropicAdapter', () => {
   });
 });
 
-describe('@consumagent/providers createProviderAdapter', () => {
+describe('@fugue/providers createProviderAdapter', () => {
   const registry = new ModelRegistry();
 
   it('routes openai-compat, anthropic, and gemini models to their matching adapters with forwarded options', async () => {
@@ -1098,7 +1098,7 @@ describe('@consumagent/providers createProviderAdapter', () => {
   });
 });
 
-describe('@consumagent/providers GeminiAdapter', () => {
+describe('@fugue/providers GeminiAdapter', () => {
   const registry = new ModelRegistry();
 
   it('redacts x-goog-api-key and URL key param, round-trips thoughtSignature, maps tools & systemInstruction, and parses SSE + usageMetadata', async () => {
@@ -1427,7 +1427,7 @@ describe('@consumagent/providers GeminiAdapter', () => {
   });
 });
 
-describe('@consumagent/providers createProviderAdapter', () => {
+describe('@fugue/providers createProviderAdapter', () => {
   const registry = new ModelRegistry();
 
   it('routes openai-compat, anthropic, and gemini models to their matching adapters with forwarded options', async () => {

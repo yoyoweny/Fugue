@@ -3,8 +3,8 @@ import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { BridgeDispatchParams, ExternalRuntimeBridge } from '@consumagent/bridges';
-import type { IngestDocumentResult, KnowledgeSectionContent } from '@consumagent/knowledge';
+import type { BridgeDispatchParams, ExternalRuntimeBridge } from '@fugue/bridges';
+import type { IngestDocumentResult, KnowledgeSectionContent } from '@fugue/knowledge';
 import {
   createEventEnvelope,
   type BoardMessage,
@@ -21,8 +21,8 @@ import {
   type ProviderStreamChunk,
   type SessionAbortRpcResult,
   type SessionSendRpcResult
-} from '@consumagent/protocol';
-import { ModelRegistry } from '@consumagent/providers';
+} from '@fugue/protocol';
+import { ModelRegistry } from '@fugue/providers';
 import {
   AgentSessionHost,
   LocalDaemonGateway,
@@ -490,10 +490,10 @@ describe('Stage 4 hybrid external bridge orchestration, desktop RPCs, and Sideca
 
     const daemon = await startLocalDaemonFromEnv(
       {
-        CONSUMAGENT_DAEMON_TOKEN: preSharedToken,
-        CONSUMAGENT_DAEMON_PORT: '0',
-        CONSUMAGENT_ALLOWED_ORIGINS: 'tauri://localhost,http://127.0.0.1:5173',
-        CONSUMAGENT_DATA_DIR: dataDir
+        FUGUE_DAEMON_TOKEN: preSharedToken,
+        FUGUE_DAEMON_PORT: '0',
+        FUGUE_ALLOWED_ORIGINS: 'tauri://localhost,http://127.0.0.1:5173',
+        FUGUE_DATA_DIR: dataDir
       },
       {
         emitBeaconToStdout: false,
@@ -503,7 +503,7 @@ describe('Stage 4 hybrid external bridge orchestration, desktop RPCs, and Sideca
     );
     daemonsToStop.push(daemon);
 
-    // Verify Sidecar beacon & persistent SQLite files inside CONSUMAGENT_DATA_DIR
+    // Verify Sidecar beacon & persistent SQLite files inside FUGUE_DATA_DIR
     expect(daemon.started.token).toBe(preSharedToken);
     expect(daemon.started.port).toBeGreaterThan(0);
     expect(capturedBeacons).toHaveLength(1);

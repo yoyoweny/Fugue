@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    consumagent_desktop_lib::run();
+    fugue_desktop_lib::run();
 }

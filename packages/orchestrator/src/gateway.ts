@@ -5,7 +5,7 @@ import type {
   KnowledgeIngestionPipeline,
   SqliteKnowledgeStore,
   SqliteTemporalKnowledgeEngine
-} from '@consumagent/knowledge';
+} from '@fugue/knowledge';
 import {
   validateSweetSpotConfig,
   type AccessClearanceTier,
@@ -31,8 +31,8 @@ import {
   type SessionSendRpcResult,
   type SessionSubscribeRpcResult,
   type TemporalDocStatus
-} from '@consumagent/protocol';
-import type { ModelRegistry } from '@consumagent/providers';
+} from '@fugue/protocol';
+import type { ModelRegistry } from '@fugue/providers';
 import { requireProvider, type LocalProviderVault } from './provider-vault.js';
 import {
   CrossProjectIsolationError,

@@ -7,7 +7,7 @@ import {
   type AnchoredStateCard,
   type EventEnvelope,
   type SessionGoalAnchor
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   FileTier0AnchorStore,
   JsonlTraceRecorder,
@@ -32,7 +32,7 @@ afterEach(async () => {
   }
 });
 
-describe('@consumagent/trace redactSensitiveData', () => {
+describe('@fugue/trace redactSensitiveData', () => {
   it('recursively redacts sensitive fields while preserving telemetry token metrics and input immutability', () => {
     const original = {
       headers: {
@@ -97,9 +97,9 @@ describe('@consumagent/trace redactSensitiveData', () => {
   });
 });
 
-describe('@consumagent/trace JsonlTraceRecorder', () => {
+describe('@fugue/trace JsonlTraceRecorder', () => {
   it('appends redacted events and raw records to <baseDir>/<projectId>/<agentId>/<runId>.jsonl and replays them with readAll()', async () => {
-    const baseDir = await makeTempDir('consumagent-trace-jsonl-');
+    const baseDir = await makeTempDir('fugue-trace-jsonl-');
     const recorder = new JsonlTraceRecorder({
       baseDir,
       projectId: 'proj_alpha',
@@ -197,7 +197,7 @@ describe('@consumagent/trace JsonlTraceRecorder', () => {
   });
 
   it('rejects path-traversal identifiers in trace locators', async () => {
-    const baseDir = await makeTempDir('consumagent-trace-guard-');
+    const baseDir = await makeTempDir('fugue-trace-guard-');
     const recorder = new JsonlTraceRecorder({ baseDir });
 
     expect(() =>
@@ -210,10 +210,10 @@ describe('@consumagent/trace JsonlTraceRecorder', () => {
   });
 });
 
-describe('@consumagent/trace FileTier0AnchorStore', () => {
+describe('@fugue/trace FileTier0AnchorStore', () => {
   it('persists and reloads session-goal-anchor.json per project/session and reads workspace AGENTS.md', async () => {
-    const baseDir = await makeTempDir('consumagent-anchors-');
-    const workspaceRoot = await makeTempDir('consumagent-workspace-');
+    const baseDir = await makeTempDir('fugue-anchors-');
+    const workspaceRoot = await makeTempDir('fugue-workspace-');
 
     const store = new FileTier0AnchorStore(baseDir);
 
@@ -260,9 +260,9 @@ describe('@consumagent/trace FileTier0AnchorStore', () => {
   });
 
   it('loads hierarchical AGENTS.md top-down with relative path headers, deduplicates symlinks, and blocks escapes', async () => {
-    const baseDir = await makeTempDir('consumagent-hier-anchors-');
-    const workspaceRoot = await makeTempDir('consumagent-hier-ws-');
-    const outsideDir = await makeTempDir('consumagent-hier-out-');
+    const baseDir = await makeTempDir('fugue-hier-anchors-');
+    const workspaceRoot = await makeTempDir('fugue-hier-ws-');
+    const outsideDir = await makeTempDir('fugue-hier-out-');
     const store = new FileTier0AnchorStore(baseDir);
 
     // Build nested monorepo structure:
@@ -356,7 +356,7 @@ describe('@consumagent/trace FileTier0AnchorStore', () => {
   });
 
   it('atomically persists and reloads Tier-2 AnchoredStateCard (state-card.json) per project/session', async () => {
-    const baseDir = await makeTempDir('consumagent-state-cards-');
+    const baseDir = await makeTempDir('fugue-state-cards-');
     const store = new FileTier0AnchorStore(baseDir);
 
     // Missing state card returns undefined
@@ -420,7 +420,7 @@ describe('@consumagent/trace FileTier0AnchorStore', () => {
   });
 
   it('persists, isolates, and idempotently clears Tier-0 collab-group-snapshot.md per (projectId, agentId)', async () => {
-    const baseDir = await makeTempDir('consumagent-collab-anchors-');
+    const baseDir = await makeTempDir('fugue-collab-anchors-');
     const store = new FileTier0AnchorStore(baseDir);
 
     // Standalone agent not in any CollabGroup MUST load as undefined

@@ -4,7 +4,7 @@ import {
   type BridgeDispatchParams,
   type BridgeFailureReason,
   type ExternalRuntimeBridge
-} from '@consumagent/bridges';
+} from '@fugue/bridges';
 import {
   NativeRuntimeKernel,
   type AgentRunInput,
@@ -13,8 +13,8 @@ import {
   type ApprovalHandler,
   type ApprovalRequest,
   type RuntimeKernelOptions
-} from '@consumagent/core';
-import { createKnowledgeTools, type TemporalKnowledgeEngine } from '@consumagent/knowledge';
+} from '@fugue/core';
+import { createKnowledgeTools, type TemporalKnowledgeEngine } from '@fugue/knowledge';
 import {
   resolveAllowedClearanceTiers,
   type AccessClearanceTier,
@@ -41,7 +41,7 @@ import {
   type SessionSendRpcResult,
   type Tier0AnchorStore,
   type TraceRecorder
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import { createCollaborationTools } from './collab-tools.js';
 import { InMemoryFileLeaseCoordinator } from './file-lease.js';
 import {

@@ -24,7 +24,7 @@ const sampleModel: ModelProfile = {
   }
 };
 
-describe('@consumagent/protocol core invariants', () => {
+describe('@fugue/protocol core invariants', () => {
   it('computes exact sweet-spot TriggerThreshold without arbitrary percentage discounts', () => {
     validateSweetSpotConfig(sampleModel);
     expect(computeTriggerThreshold(sampleModel)).toBe(512_000 - 16_384);

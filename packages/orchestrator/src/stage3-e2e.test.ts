@@ -7,7 +7,7 @@ import {
   KnowledgeIngestionPipeline,
   SqliteKnowledgeStore,
   SqliteTemporalKnowledgeEngine
-} from '@consumagent/knowledge';
+} from '@fugue/knowledge';
 import type {
   AgentInstanceSummary,
   EventEnvelope,
@@ -23,9 +23,9 @@ import type {
   SessionApproveToolRpcResult,
   SessionSendRpcResult,
   ToolExecutionContext
-} from '@consumagent/protocol';
-import { createCoreToolSet } from '@consumagent/tools';
-import { FileTier0AnchorStore, JsonlTraceRecorder } from '@consumagent/trace';
+} from '@fugue/protocol';
+import { createCoreToolSet } from '@fugue/tools';
+import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 import {
   AgentSessionHost,
   CrossProjectIsolationError,

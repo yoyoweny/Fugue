@@ -18,7 +18,7 @@ import type {
   RuledOutHypothesisEntry,
   SessionGoalAnchor,
   Tier0AnchorStore
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export interface FileTier0AnchorStoreOptions {
   baseDir: string;

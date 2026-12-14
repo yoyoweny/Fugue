@@ -1,4 +1,4 @@
-import type { ProviderDialect, ToolDefinition } from '@consumagent/protocol';
+import type { ProviderDialect, ToolDefinition } from '@fugue/protocol';
 
 type JsonObject = Record<string, unknown>;
 

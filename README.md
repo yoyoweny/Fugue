@@ -1,10 +1,10 @@
 **English** | [简体中文](./README.zh-CN.md)
 
-# ConsumAgent
+# Fugue
 
 **A transparent, zero-black-box AI Agent Harness & multi-project, multi-agent orchestration workbench.**
 
-ConsumAgent is built from first principles—without black-box agent frameworks—to unify heterogeneous LLM providers (OpenAI, Anthropic, Google Gemini, DeepSeek, Qwen, MiniMax, GLM, and local endpoints) alongside sanctioned external agent runtimes into a single, deeply inspectable cross-platform desktop and CLI environment.
+Fugue is built from first principles—without black-box agent frameworks—to unify heterogeneous LLM providers (OpenAI, Anthropic, Google Gemini, DeepSeek, Qwen, MiniMax, GLM, and local endpoints) alongside sanctioned external agent runtimes into a single, deeply inspectable cross-platform desktop and CLI environment.
 
 ---
 

@@ -146,7 +146,7 @@ fn pick_best_versioned_node(base_dir: &Path, relative_bin: &[&str]) -> Option<Pa
 /// Resolves the Node.js (>=22) binary path even when launched from macOS Finder without an
 /// interactive login shell `PATH`.
 pub fn resolve_node_binary() -> String {
-    if let Ok(explicit) = std::env::var("CONSUMAGENT_NODE_BIN") {
+    if let Ok(explicit) = std::env::var("FUGUE_NODE_BIN") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -249,7 +249,7 @@ struct SidecarLaunchSpec {
 }
 
 fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarLaunchSpec, String> {
-    if let Ok(bin_path) = std::env::var("CONSUMAGENT_DAEMON_BIN") {
+    if let Ok(bin_path) = std::env::var("FUGUE_DAEMON_BIN") {
         let trimmed = bin_path.trim();
         if !trimmed.is_empty() {
             return Ok(SidecarLaunchSpec {
@@ -263,7 +263,7 @@ fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarL
     let node_bin = resolve_node_binary();
     let mut candidates: Vec<(PathBuf, Vec<String>)> = Vec::new();
 
-    if let Ok(script_path) = std::env::var("CONSUMAGENT_DAEMON_SCRIPT") {
+    if let Ok(script_path) = std::env::var("FUGUE_DAEMON_SCRIPT") {
         let trimmed = script_path.trim();
         if !trimmed.is_empty() {
             candidates.push((PathBuf::from(trimmed), Vec::new()));
@@ -331,13 +331,13 @@ fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarL
     }
 
     Err(
-        "ConsumAgent sidecar daemon entrypoint not found (bundle daemon.mjs or build @consumagent/orchestrator)."
+        "Fugue sidecar daemon entrypoint not found (bundle daemon.mjs or build @fugue/orchestrator)."
             .to_string(),
     )
 }
 
 fn resolve_persistent_data_dir(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("CONSUMAGENT_DATA_DIR") {
+    if let Ok(explicit) = std::env::var("FUGUE_DATA_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             let path = PathBuf::from(trimmed);
@@ -363,15 +363,15 @@ fn spawn_sidecar_daemon(
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
-        .env("CONSUMAGENT_DAEMON_TOKEN", daemon_token)
-        .env("CONSUMAGENT_DAEMON_PORT", "0")
-        .env("CONSUMAGENT_ALLOWED_ORIGINS", ALLOWED_ORIGINS)
+        .env("FUGUE_DAEMON_TOKEN", daemon_token)
+        .env("FUGUE_DAEMON_PORT", "0")
+        .env("FUGUE_ALLOWED_ORIGINS", ALLOWED_ORIGINS)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
 
     if let Some(data_dir) = resolve_persistent_data_dir(app_handle) {
-        command.env("CONSUMAGENT_DATA_DIR", data_dir);
+        command.env("FUGUE_DATA_DIR", data_dir);
     }
 
     #[cfg(unix)]
@@ -393,7 +393,7 @@ fn spawn_sidecar_daemon(
 
     let mut child = command.spawn().map_err(|err| {
         format!(
-            "Failed to spawn ConsumAgent daemon sidecar ({}): {err}",
+            "Failed to spawn Fugue daemon sidecar ({}): {err}",
             spec.program
         )
     })?;
@@ -508,7 +508,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![get_daemon_connection])
         .build(tauri::generate_context!())
-        .expect("Failed to build ConsumAgent Tauri application");
+        .expect("Failed to build Fugue Tauri application");
 
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::Exit = event {

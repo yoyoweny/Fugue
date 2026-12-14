@@ -1,10 +1,10 @@
 [English](./README.md) | **简体中文**
 
-# ConsumAgent
+# Fugue（赋格）
 
 **零黑盒框架、全链路可透视的 AI Agent Harness 核心运行时与多项目多智能体协同工作台。**
 
-ConsumAgent 从第一性原理正向构建（拒绝引入重度黑盒 Agent 框架），将国内外异构大模型接口（OpenAI、Anthropic、Google Gemini、DeepSeek、千问 Qwen、MiniMax、智谱 GLM 及本地推理端点）与合规外部运行时桥接统一收纳进一套完全透明、可逐帧观测、可量化调优的跨平台桌面端与 CLI 环境。
+Fugue（赋格）从第一性原理正向构建（拒绝引入重度黑盒 Agent 框架），将国内外异构大模型接口（OpenAI、Anthropic、Google Gemini、DeepSeek、千问 Qwen、MiniMax、智谱 GLM 及本地推理端点）与合规外部运行时桥接统一收纳进一套完全透明、可逐帧观测、可量化调优的跨平台桌面端与 CLI 环境。
 
 ---
 

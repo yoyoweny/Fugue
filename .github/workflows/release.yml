@@ -48,11 +48,11 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.platforms }}" == "macos-arm64" ]]; then
             cat <<'EOF' >> "$GITHUB_OUTPUT"
-          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"consumagent-macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"}]}
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"}]}
           EOF
           else
             cat <<'EOF' >> "$GITHUB_OUTPUT"
-          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"consumagent-macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"macos-x64","label":"macOS Intel (.dmg)","artifact_name":"consumagent-macos-x64","os":"macos-latest","target":"x86_64-apple-darwin","args":"--target x86_64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.msi / .exe)","artifact_name":"consumagent-windows-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","args":"--target x86_64-pc-windows-msvc --bundles msi,nsis","bundle_glob":"apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi\napps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"}]}
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"macos-x64","label":"macOS Intel (.dmg)","artifact_name":"fugue-macos-x64","os":"macos-latest","target":"x86_64-apple-darwin","args":"--target x86_64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.msi / .exe)","artifact_name":"fugue-windows-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","args":"--target x86_64-pc-windows-msvc --bundles msi,nsis","bundle_glob":"apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi\napps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"}]}
           EOF
           fi
 
@@ -77,7 +77,7 @@ jobs:
         run: pnpm build
 
       - name: Bundle desktop sidecar daemon
-        run: pnpm --filter @consumagent/desktop bundle:daemon
+        run: pnpm --filter @fugue/desktop bundle:daemon
 
       - name: Typecheck all workspace packages
         run: pnpm typecheck
@@ -123,7 +123,7 @@ jobs:
       - name: Build TypeScript workspace, desktop web bundle & sidecar daemon
         run: |
           pnpm build
-          pnpm --filter @consumagent/desktop bundle:daemon
+          pnpm --filter @fugue/desktop bundle:daemon
 
       - name: Build Tauri 2 unsigned preview installer
         if: github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preview'
@@ -167,8 +167,8 @@ jobs:
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
-          releaseName: 'ConsumAgent ${{ github.ref_name }}'
-          releaseBody: 'Cross-platform ConsumAgent desktop release built, signed, and notarized via GitHub Actions.'
+          releaseName: 'Fugue ${{ github.ref_name }}'
+          releaseBody: 'Cross-platform Fugue desktop release built, signed, and notarized via GitHub Actions.'
           releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || true }}
           prerelease: false
           args: ${{ matrix.args }}

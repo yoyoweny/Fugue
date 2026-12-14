@@ -1,4 +1,4 @@
-import type { EventEnvelope, TokenUsage } from '@consumagent/protocol';
+import type { EventEnvelope, TokenUsage } from '@fugue/protocol';
 import {
   addUsage,
   BridgeEventSequencer,

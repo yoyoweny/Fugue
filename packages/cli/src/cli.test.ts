@@ -3,7 +3,7 @@ import {
   createEventEnvelope,
   type EventEnvelope,
   type PostToolVerificationHook
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   CliUsageError,
   createHeadlessRuntime,
@@ -18,7 +18,7 @@ import {
   runCli
 } from './index.js';
 
-describe('@consumagent/cli headless entrypoint', () => {
+describe('@fugue/cli headless entrypoint', () => {
   it('parses --workspace, --prompt, --mock, --model, --base-url, --api-key-env, --sweet-spot, --trace-dir, and --auto-approve', () => {
     const parsed = parseCliArgs(
       [

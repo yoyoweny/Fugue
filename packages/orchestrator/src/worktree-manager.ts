@@ -355,7 +355,7 @@ export class GitWorktreeManager {
 
   constructor(options: GitWorktreeManagerOptions = {}) {
     this.defaultWorktreeBaseDir =
-      options.worktreeBaseDir ?? join(tmpdir(), 'consumagent-worktrees');
+      options.worktreeBaseDir ?? join(tmpdir(), 'fugue-worktrees');
   }
 
   private async resolveVerifiedRepoRoot(workspaceRoot: string): Promise<string> {
@@ -575,7 +575,7 @@ export class GitWorktreeManager {
     if (params.deleteBranch && branchToDelete) {
       if (!branchToDelete.startsWith('ca/')) {
         throw new WorktreeScopeError(
-          `Refusing to delete non-ConsumAgent branch "${branchToDelete}". Only ca/* branches may be auto-deleted.`
+          `Refusing to delete non-Fugue branch "${branchToDelete}". Only ca/* branches may be auto-deleted.`
         );
       }
       const deleteFlag = params.force ? '-D' : '-d';

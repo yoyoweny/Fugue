@@ -11,14 +11,14 @@ import {
   type SessionGoalAnchor,
   type TokenUsage,
   type ToolCallContentBlock
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import type { DynamicTokenEstimator } from '../token-estimator.js';
 
 export const DEFAULT_TIER2_TAIL_BUDGET_RATIO = 0.25;
 export const MAX_REHYDRATED_FILES = 3;
 
 const MERGER_SYSTEM_PROMPT = [
-  'You are the ConsumAgent Tier-2 Incremental State Card Merger.',
+  'You are the Fugue Tier-2 Incremental State Card Merger.',
   'Your job is to incrementally merge the previous AnchoredStateCard (if present) with the newly overflowed conversation turns (DeltaTurns) into an updated 7-slot JSON AnchoredStateCard.',
   'CRITICAL ANTI-DRIFT RULES:',
   '1. NEVER summarize-of-summaries destructively. Carry forward ALL prior architectural decisions, modified file paths & changed symbols, ruled-out failed hypotheses/fixes, and verbatim user directives.',

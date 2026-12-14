@@ -9,14 +9,14 @@ import {
   type ApprovalHandler,
   type RuntimeKernelDependencies,
   type RuntimeKernelOptions
-} from '@consumagent/core';
+} from '@fugue/core';
 import {
   computeTriggerThreshold,
   type EventEnvelope,
   type PostToolVerificationHook,
   type SystemPromptSegment
-} from '@consumagent/protocol';
-import type { FetchLike } from '@consumagent/providers';
+} from '@fugue/protocol';
+import type { FetchLike } from '@fugue/providers';
 import { createLiveRuntime } from './live-runtime.js';
 import { createMockRuntimeDependencies } from './mock-demo.js';
 
@@ -78,7 +78,7 @@ export function getCliBanner(): string {
     effectiveContextLimit: 512_000,
     maxOutputTokens: 16_384
   });
-  return `ConsumAgent CLI v0.1.0 (default 512K sweet-spot trigger: ${sampleThreshold} tokens)`;
+  return `Fugue CLI v0.1.0 (default 512K sweet-spot trigger: ${sampleThreshold} tokens)`;
 }
 
 export function getCliUsage(): string {
@@ -86,8 +86,8 @@ export function getCliUsage(): string {
     getCliBanner(),
     '',
     'Usage:',
-    '  consumagent --mock [--workspace <dir>] [--prompt <text>] [--model <id>]',
-    '  consumagent --workspace <dir> --prompt <text> [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--sweet-spot <tokens>] [--trace-dir <dir>] [--auto-approve]',
+    '  fugue --mock [--workspace <dir>] [--prompt <text>] [--model <id>]',
+    '  fugue --workspace <dir> --prompt <text> [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--sweet-spot <tokens>] [--trace-dir <dir>] [--auto-approve]',
     '',
     'Options:',
     '  -w, --workspace <dir>       Target workspace directory (defaults to current working directory)',

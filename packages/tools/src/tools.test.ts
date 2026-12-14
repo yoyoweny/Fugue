@@ -47,11 +47,11 @@ async function waitForCondition(
   return predicate();
 }
 
-describe('@consumagent/tools sandboxed tool engine', () => {
+describe('@fugue/tools sandboxed tool engine', () => {
   let fixture: TestFixture;
 
   beforeEach(async () => {
-    const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'consumagent-tools-'));
+    const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'fugue-tools-'));
     const workspaceRoot = path.join(rootTmp, 'workspace');
     const outsideDir = path.join(rootTmp, 'outside');
     const artifactDir = path.join(rootTmp, 'artifacts');

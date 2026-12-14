@@ -5,7 +5,7 @@ import type {
   SandboxedTool,
   ToolExecutionContext,
   ToolExecutionResult
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   atomicWriteFile,
   withMutationLock,

@@ -1,4 +1,4 @@
-import type { SandboxedTool } from '@consumagent/protocol';
+import type { SandboxedTool } from '@fugue/protocol';
 import { createEditFileTool } from './edit-file.js';
 import { createReadFileTool } from './read-file.js';
 import { createRunShellTool } from './run-shell.js';
@@ -23,7 +23,7 @@ export type {
   ToolExecutionContext,
   ToolExecutionResult,
   VerificationHookResult
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export {
   assertPathInSandbox,

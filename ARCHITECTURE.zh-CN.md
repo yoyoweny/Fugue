@@ -1,6 +1,6 @@
 [English](./ARCHITECTURE.md) | **简体中文**
 
-# ConsumAgent 系统技术架构与底层工程规范 (v5.0 Deep-Dive)
+# Fugue（赋格）系统技术架构与底层工程规范 (v5.0 Deep-Dive)
 
 > **文档定位**：本文不是功能梗概，而是面向系统架构师与核心开发者的**完整底层工程说明书**。阅读本文应当能够彻底看清：每一层进程如何通信、数据存在哪张表、流式状态机如何流转、不同大模型协议差异如何抹平、上下文如何精确计数与增量压缩、多项目多 Agent 如何并发防冲突，以及企业级时态 RAG 知识库从文档切片、向量化、双索引落盘到混合检索重排的每一步实现细节。  
 > **原创性与理念边界**：在长程上下文治理与多智能体工作区交互上，本系统吸收了 **Claude Code** 与 **Google Antigravity** 的高维工程思路启发，但**绝非照搬任何现成实现**；所有协议、存储模型、防漂移合并算法与时态混合检索引擎均为面向异构多模型场景**从零独立正向设计**。
@@ -318,7 +318,7 @@ stateDiagram-v2
   * **冷区置换**：对早于 `currentTurn - 6` 的历史 `tool_result`，若正文超过 `3,000` 字符（典型如读取了 600 行源码、大段 `grep` 列表或编译日志），系统检查其是否已落盘至 `.trace/artifacts/<callId>.log`，随后将内存消息中的正文置换为紧凑引用桩：
     ```text
     [Archived Tool Output | tool=read_file | path=src/core/engine.ts | lines=1-480 (18,420 chars)]
-    Head Preview: 1: import { EventEnvelope } from '@consumagent/protocol'; ...
+    Head Preview: 1: import { EventEnvelope } from '@fugue/protocol'; ...
     Tail Preview: 480: export default RuntimeKernel;
     -> Full output preserved at .trace/artifacts/call_9f82a.log. Re-invoke read_file with exact line range if needed.
     ```
@@ -591,7 +591,7 @@ CREATE VIRTUAL TABLE kb_chunks_vec USING vec0(
 ## 9. Monorepo 代码仓库目录映射
 
 ```text
-ConsumAgent/
+Fugue/
 ├── README.md / README.zh-CN.md             # 项目总览 (默认英文 / 可切换简体中文)
 ├── ARCHITECTURE.md / ARCHITECTURE.zh-CN.md # 系统技术架构与底层工程规范 (中英双语)
 ├── ROADMAP.md / ROADMAP.zh-CN.md           # 分阶段研发演进路线图 (中英双语)

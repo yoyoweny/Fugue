@@ -5,8 +5,8 @@ export type {
   ProviderStopReason,
   ProviderStreamChunk,
   SystemPromptSegment
-} from '@consumagent/protocol';
-export { ContextOverflowError } from '@consumagent/protocol';
+} from '@fugue/protocol';
+export { ContextOverflowError } from '@fugue/protocol';
 
 export { BUILTIN_MODEL_PROFILES, ModelRegistry } from './model-registry.js';
 export { ApiKeyAuth, type ApiKeyAuthConfig, type ApiKeyAuthOptions } from './auth.js';

@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { EventEnvelope, TraceRecorder } from '@consumagent/protocol';
+import type { EventEnvelope, TraceRecorder } from '@fugue/protocol';
 import { redactSensitiveData } from './redact.js';
 
 export interface TraceRunLocator {

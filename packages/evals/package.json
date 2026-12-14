@@ -1,5 +1,5 @@
 {
-  "name": "@consumagent/evals",
+  "name": "@fugue/evals",
   "version": "0.1.0",
   "license": "Apache-2.0",
   "type": "module",
@@ -10,8 +10,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@consumagent/orchestrator": "workspace:*",
-    "@consumagent/protocol": "workspace:*",
-    "@consumagent/trace": "workspace:*"
+    "@fugue/orchestrator": "workspace:*",
+    "@fugue/protocol": "workspace:*",
+    "@fugue/trace": "workspace:*"
   }
 }

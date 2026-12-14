@@ -4,7 +4,7 @@ import type {
   SandboxedTool,
   ToolExecutionContext,
   ToolExecutionResult
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import { assertPathInSandbox, SandboxViolationError } from './sandbox.js';
 import { computeSha256, formatNumberedLines, splitFileLines } from './utils.js';
 

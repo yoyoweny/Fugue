@@ -5,7 +5,7 @@ import type {
   CollabGroup,
   CollabGroupMember,
   ProjectWorkspace
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export interface SidebarProps {
   projects: ProjectWorkspace[];

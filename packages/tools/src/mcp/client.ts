@@ -5,7 +5,7 @@ import type {
   McpServerConfig,
   McpToolCallResult,
   McpToolDescriptor
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import type { SpawnFn } from '../process-group.js';
 import {
   createMcpTransport,
@@ -17,7 +17,7 @@ import {
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 export const DEFAULT_MCP_CLIENT_INFO: Readonly<{ name: string; version: string }> = {
-  name: 'consumagent',
+  name: 'fugue',
   version: '0.1.0'
 };
 

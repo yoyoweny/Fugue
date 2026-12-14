@@ -1,4 +1,4 @@
-import type { DaemonHandshakeBeacon, EventEnvelope } from '@consumagent/protocol';
+import type { DaemonHandshakeBeacon, EventEnvelope } from '@fugue/protocol';
 
 export interface DesktopGatewayConnectionConfig {
   beacon: DaemonHandshakeBeacon;

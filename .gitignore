@@ -29,7 +29,7 @@ oauth*.json
 # ============================================================================
 # 3. Runtime Databases, Session Traces & User Artifacts (NEVER COMMIT)
 # ============================================================================
-.consumagent/
+.fugue/
 .trace/
 traces/
 *.jsonl

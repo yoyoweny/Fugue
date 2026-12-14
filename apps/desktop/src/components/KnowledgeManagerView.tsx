@@ -5,7 +5,7 @@ import type {
   KnowledgeDocumentMeta,
   KnowledgeScope,
   TemporalDocStatus
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export interface KnowledgeManagerViewProps {
   activeProjectId: string;

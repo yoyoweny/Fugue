@@ -16,7 +16,7 @@ import {
   type ToolExecutionResult,
   type ToolResultContentBlock,
   type TraceRecorder
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   canonicalizeJson,
   computeToolFingerprint,
@@ -176,7 +176,7 @@ describe('DynamicTokenEstimator', () => {
     expect(estimator.alpha).toBe(1.05);
     expect(estimator.estimateRaw('')).toBe(0);
 
-    const proseRaw = estimator.estimateRaw('hello world from consumagent runtime');
+    const proseRaw = estimator.estimateRaw('hello world from fugue runtime');
     const codeRaw = estimator.estimateRaw('const x = { a: [1, 2], b: () => ({}) };');
     const cjkRaw = estimator.estimateRaw('透明无黑盒多智能体协作运行时内核架构');
 
@@ -261,16 +261,16 @@ describe('DynamicTokenEstimator', () => {
     const rawOnlyMessages = estimator.estimateMessagesRaw(messages);
     const rawWithPromptAndTools = estimator.estimateMessagesRaw(
       messages,
-      'You are ConsumAgent.',
+      'You are Fugue.',
       tools
     );
     expect(rawWithPromptAndTools).toBeGreaterThan(rawOnlyMessages);
 
-    const calibratedBefore = estimator.estimateMessages(messages, 'You are ConsumAgent.', tools);
+    const calibratedBefore = estimator.estimateMessages(messages, 'You are Fugue.', tools);
     expect(calibratedBefore).toBe(Math.ceil(rawWithPromptAndTools * 1.05));
 
     estimator.calibrate(100, 200);
-    const calibratedAfter = estimator.estimateMessages(messages, 'You are ConsumAgent.', tools);
+    const calibratedAfter = estimator.estimateMessages(messages, 'You are Fugue.', tools);
     expect(calibratedAfter).toBeGreaterThan(calibratedBefore);
   });
 });

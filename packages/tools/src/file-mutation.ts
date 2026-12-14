@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import type { ToolExecutionContext } from '@consumagent/protocol';
+import type { ToolExecutionContext } from '@fugue/protocol';
 import { sanitizePathSegment } from './utils.js';
 
 const inProcessFileLocks = new Map<string, Promise<void>>();
@@ -66,7 +66,7 @@ export async function atomicWriteFile(
   mode?: number
 ): Promise<void> {
   const dir = path.dirname(targetPath);
-  const tempPath = path.join(dir, `.consumagent-tmp-${process.pid}-${randomUUID()}`);
+  const tempPath = path.join(dir, `.fugue-tmp-${process.pid}-${randomUUID()}`);
   try {
     if (mode !== undefined) {
       await fs.writeFile(tempPath, data, { mode });

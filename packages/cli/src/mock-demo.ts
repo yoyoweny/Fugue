@@ -9,12 +9,12 @@ import type {
   Tier0AnchorStore,
   ToolExecutionResult,
   TraceRecorder
-} from '@consumagent/protocol';
-import type { RuntimeKernelDependencies } from '@consumagent/core';
+} from '@fugue/protocol';
+import type { RuntimeKernelDependencies } from '@fugue/core';
 
 export const DEFAULT_MOCK_MODEL: ModelProfile = {
-  id: 'consumagent-mock-reasoner',
-  displayName: 'ConsumAgent Offline Mock Reasoner',
+  id: 'fugue-mock-reasoner',
+  displayName: 'Fugue Offline Mock Reasoner',
   provider: 'anthropic',
   dialect: 'anthropic-messages',
   maxContextWindow: 1_000_000,
@@ -46,8 +46,8 @@ class OfflineMockProvider implements ModelProviderAdapter {
 
     yield {
       type: 'request_snapshot',
-      url: 'mock://consumagent/v1/messages',
-      headers: { 'x-consumagent-mode': 'offline-mock' },
+      url: 'mock://fugue/v1/messages',
+      headers: { 'x-fugue-mode': 'offline-mock' },
       body: {
         model: request.model.id,
         messageCount: request.messages.length,
@@ -218,7 +218,7 @@ function createMockTools(): SandboxedTool[] {
       const target = String(args['path'] ?? 'package.json');
       return {
         ok: true,
-        output: `[mock] ${target}: { "name": "consumagent-monorepo", "type": "module", "node": ">=22" }`
+        output: `[mock] ${target}: { "name": "fugue-monorepo", "type": "module", "node": ">=22" }`
       };
     }
   };
@@ -251,7 +251,7 @@ function createMockTools(): SandboxedTool[] {
 }
 
 /**
- * Factory creating fully in-memory offline mock dependencies implementing `@consumagent/protocol`
+ * Factory creating fully in-memory offline mock dependencies implementing `@fugue/protocol`
  * contracts for `--mock` end-to-end CLI demonstrations without disk or network side effects.
  */
 export function createMockRuntimeDependencies(options?: {

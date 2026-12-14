@@ -16,7 +16,7 @@ import {
   type ToolExecutionResult,
   type ToolResultContentBlock,
   type TraceRecorder
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   assembleContextSegments,
   DynamicTokenEstimator,
@@ -348,7 +348,7 @@ describe('Stage 2 Four-Tier Anti-Drift Context Engine & PostToolVerificationHook
       agentId: 'agent_stage2',
       runId: 'run_stage2_multi_compact',
       sessionId: 'sess_stage2_multi_compact',
-      workspaceRoot: '/workspace/consumagent',
+      workspaceRoot: '/workspace/fugue',
       activeSubPath: 'packages/core',
       model: tightModel,
       userPrompt: 'Execute a 5-step long-horizon refactoring without losing constraints.',

@@ -10,7 +10,7 @@ import type {
   EventEnvelope,
   JsonRpcResponse,
   ToolExecutionContext
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   CrossProjectIsolationError,
   GitWorktreeManager,
@@ -121,7 +121,7 @@ afterEach(async () => {
   }
 });
 
-describe('@consumagent/orchestrator Layer 2 engine', () => {
+describe('@fugue/orchestrator Layer 2 engine', () => {
   it('initializes all 8 SQLite WAL tables and enforces hard cross-project isolation', async () => {
     const root = await makeTempDir('ca-orch-iso-');
     const dbPath = join(root, 'state', 'orchestrator.sqlite');
@@ -682,9 +682,9 @@ describe('@consumagent/orchestrator Layer 2 engine', () => {
 
     // Initialize a real temporary Git repository with local author config (CI/VPS safe)
     await runGitCmd(repoDir, ['init']);
-    await runGitCmd(repoDir, ['config', 'user.name', 'ConsumAgent Test']);
-    await runGitCmd(repoDir, ['config', 'user.email', 'test@consumagent.local']);
-    await writeFile(join(repoDir, 'README.md'), '# ConsumAgent Repo\n', 'utf8');
+    await runGitCmd(repoDir, ['config', 'user.name', 'Fugue Test']);
+    await runGitCmd(repoDir, ['config', 'user.email', 'test@fugue.local']);
+    await writeFile(join(repoDir, 'README.md'), '# Fugue Repo\n', 'utf8');
     await writeFile(join(repoDir, 'shared.ts'), 'export const VERSION = "1.0.0";\n', 'utf8');
     await runGitCmd(repoDir, ['add', '.']);
     await runGitCmd(repoDir, ['commit', '-m', 'initial commit']);

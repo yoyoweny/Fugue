@@ -14,7 +14,7 @@ import type {
   ProviderCredentialStatus,
   ProviderFamily,
   WorkspaceIsolationMode
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import type { CreateWorkbenchAgentInput } from '../state/workbench-store';
 
 function useNativeModalDialog(
@@ -161,7 +161,7 @@ export function RegisterProjectDialog({
                 className="text-input"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g., ConsumAgent Core"
+                placeholder="e.g., Fugue Core"
                 required
                 autoFocus
               />

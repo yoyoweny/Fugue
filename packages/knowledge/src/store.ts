@@ -8,7 +8,7 @@ import type {
   KnowledgeDocumentMeta,
   KnowledgeScope,
   TemporalDocStatus
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import type { ParsedSection, StructuredChunk } from './chunker.js';
 import { l2Normalize, quantizeInt8 } from './embedding.js';
 

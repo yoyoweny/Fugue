@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent, type KeyboardEvent } from 'react';
-import type { AgentInstanceSummary, CollabGroupMember } from '@consumagent/protocol';
+import type { AgentInstanceSummary, CollabGroupMember } from '@fugue/protocol';
 import type {
   ChatTurnMessage,
   MultiAgentDiffCard,
@@ -113,7 +113,7 @@ export function ChatStage({
       {!activeAgent && (
         <section className="card">
           <div className="stack-sm">
-            <h2 className="section-title">Welcome to ConsumAgent Workbench</h2>
+            <h2 className="section-title">Welcome to Fugue Workbench</h2>
             <p className="secondary">
               Attach a local Git repository, configure a native API key or verify your ChatGPT.app
               Codex subscription bridge (<code className="mono">gpt-6.3-astra</code> with automatic

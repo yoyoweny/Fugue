@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, type DialogHTMLAttributes } from 'react';
-import type { KnowledgeDocumentMeta } from '@consumagent/protocol';
+import type { KnowledgeDocumentMeta } from '@fugue/protocol';
 import type { KnowledgeDocumentExcerpt } from '../state/demo-data';
 import type { ActiveCitationModal } from '../state/workbench-store';
 

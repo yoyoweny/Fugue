@@ -2,7 +2,7 @@ import type {
   FileLeaseAcquireParams,
   FileLeaseCoordinator,
   FileLeaseHandle
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export class FileLeaseAbortedError extends Error {
   readonly projectId: string;

@@ -100,11 +100,11 @@ class InstrumentedFileLease implements FileLeaseCoordinator {
   }
 }
 
-describe('@consumagent/tools Stage 3: write_file & FileLease integration', () => {
+describe('@fugue/tools Stage 3: write_file & FileLease integration', () => {
   let fixture: Stage3Fixture;
 
   beforeEach(async () => {
-    const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'consumagent-tools-s3-'));
+    const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'fugue-tools-s3-'));
     const workspaceRoot = path.join(rootTmp, 'workspace');
     const outsideDir = path.join(rootTmp, 'outside');
     const artifactDir = path.join(rootTmp, 'artifacts');

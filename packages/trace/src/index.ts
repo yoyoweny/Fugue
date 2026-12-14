@@ -3,7 +3,7 @@ export type {
   SessionGoalAnchor,
   Tier0AnchorStore,
   TraceRecorder
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export { isSensitiveKey, REDACTED_VALUE, redactSensitiveData } from './redact.js';
 export {

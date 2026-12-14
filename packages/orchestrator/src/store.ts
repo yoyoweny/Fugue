@@ -15,7 +15,7 @@ import {
   type ProjectWorkspace,
   type TaskStatus,
   type WorkspaceIsolationMode
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export interface OrchestratorStoreOptions {
   /** SQLite database file path or ':memory:' for in-memory storage. */

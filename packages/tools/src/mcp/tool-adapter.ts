@@ -5,7 +5,7 @@ import type {
   SandboxedTool,
   ToolExecutionContext,
   ToolExecutionResult
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import type { SpawnFn } from '../process-group.js';
 import { McpClient } from './client.js';
 import {
@@ -180,7 +180,7 @@ export function adaptMcpToolDescriptor(
 
 /**
  * Discovers tools from a connected `McpClient` (or adapts provided descriptors)
- * and bridges them into deterministic ConsumAgent `SandboxedTool` instances.
+ * and bridges them into deterministic Fugue `SandboxedTool` instances.
  */
 export async function createMcpSandboxedTools(
   client: McpClient,

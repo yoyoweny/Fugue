@@ -5,7 +5,7 @@ import {
   resolveAllowedClearanceTiers,
   type ModelTrustDomain,
   type ToolExecutionContext
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   chunkMarkdownDocument,
@@ -28,9 +28,9 @@ function makeToolCtx(projectId = 'proj_alpha'): ToolExecutionContext {
     projectId,
     agentId: 'agent_kb_test',
     runId: 'run_kb_001',
-    workspaceRoot: '/tmp/consumagent-kb-test',
-    artifactDir: '/tmp/consumagent-kb-test/.artifacts',
-    snapshotDir: '/tmp/consumagent-kb-test/.snapshots'
+    workspaceRoot: '/tmp/fugue-kb-test',
+    artifactDir: '/tmp/fugue-kb-test/.artifacts',
+    snapshotDir: '/tmp/fugue-kb-test/.snapshots'
   };
 }
 
@@ -54,7 +54,7 @@ class CountingEmbeddingProvider implements EmbeddingProvider {
   }
 }
 
-describe('@consumagent/knowledge (Layer 3D Temporal Hybrid RAG)', () => {
+describe('@fugue/knowledge (Layer 3D Temporal Hybrid RAG)', () => {
   const openStores: SqliteKnowledgeStore[] = [];
 
   const trackStore = (store: SqliteKnowledgeStore): SqliteKnowledgeStore => {
@@ -737,7 +737,7 @@ describe('@consumagent/knowledge (Layer 3D Temporal Hybrid RAG)', () => {
     expect(vectors[0]![0]!).toBeLessThan(vectors[1]![0]!);
 
     // Verify file-backed SQLite WAL persistence across close + reopen
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'consumagent-kb-wal-'));
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fugue-kb-wal-'));
     const dbPath = path.join(tmpDir, 'knowledge.sqlite');
     try {
       const embedder = new HashEmbeddingProvider({ dimensions: 64 });

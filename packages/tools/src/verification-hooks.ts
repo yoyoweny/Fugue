@@ -4,7 +4,7 @@ import type {
   ToolExecutionContext,
   ToolExecutionResult,
   VerificationHookResult
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   createNonInteractiveEnv,
   killProcessGroup,

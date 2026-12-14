@@ -5,7 +5,7 @@ import {
   resolveAllowedClearanceTiers,
   type ModelProfile,
   type ModelTrustDomain
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export interface ModelsSweetSpotViewProps {
   models: ModelProfile[];

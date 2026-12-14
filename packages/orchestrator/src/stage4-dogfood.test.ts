@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { BridgeDispatchParams } from '@consumagent/bridges';
+import type { BridgeDispatchParams } from '@fugue/bridges';
 import {
   createEventEnvelope,
   type EventEnvelope,
@@ -10,8 +10,8 @@ import {
   type JsonRpcResponse,
   type ModelProviderAdapter,
   type ProviderStreamChunk
-} from '@consumagent/protocol';
-import { ModelRegistry } from '@consumagent/providers';
+} from '@fugue/protocol';
+import { ModelRegistry } from '@fugue/providers';
 import {
   AgentSessionHost,
   LocalProviderVault,
@@ -307,7 +307,7 @@ describe('LocalProviderVault', () => {
         Authorization: `Bearer ${key}`
       });
     }
-    const generic = new LocalProviderVault({ dataDir, env: { CONSUMAGENT_API_KEY: 'demo-generic' } });
+    const generic = new LocalProviderVault({ dataDir, env: { FUGUE_API_KEY: 'demo-generic' } });
     expect(generic.resolveAuth('openai-compat')?.source).toBe('env');
     expect(generic.resolveAuth('anthropic')).toBeUndefined();
   });
@@ -333,7 +333,7 @@ describe('Stage 4 desktop RPCs', () => {
     const dataDir = await tempDir();
     const workspace = await tempDir();
     const { bridge } = codex({ exhausted: true });
-    const daemon = await startLocalDaemonFromEnv({ CONSUMAGENT_DATA_DIR: dataDir }, {
+    const daemon = await startLocalDaemonFromEnv({ FUGUE_DATA_DIR: dataDir }, {
       emitBeaconToStdout: false,
       bridges: {
         'bridge:codex': bridge,

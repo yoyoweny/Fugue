@@ -3,7 +3,7 @@ import {
   type AgentEventPayload,
   type EventEnvelope,
   type TokenUsage
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import type { BridgeDispatchParams, BridgeFailureReason } from './types.js';
 
 export interface SseEvent {

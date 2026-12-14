@@ -1,5 +1,5 @@
 {
-  "name": "@consumagent/core",
+  "name": "@fugue/core",
   "version": "0.1.0",
   "license": "Apache-2.0",
   "type": "module",
@@ -10,10 +10,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@consumagent/knowledge": "workspace:*",
-    "@consumagent/protocol": "workspace:*",
-    "@consumagent/providers": "workspace:*",
-    "@consumagent/tools": "workspace:*",
-    "@consumagent/trace": "workspace:*"
+    "@fugue/knowledge": "workspace:*",
+    "@fugue/protocol": "workspace:*",
+    "@fugue/providers": "workspace:*",
+    "@fugue/tools": "workspace:*",
+    "@fugue/trace": "workspace:*"
   }
 }

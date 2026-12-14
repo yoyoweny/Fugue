@@ -1,4 +1,4 @@
-import type { ModelProfile } from '@consumagent/protocol';
+import type { ModelProfile } from '@fugue/protocol';
 import type {
   InspectorCompactionRecord,
   InspectorTurnTelemetry

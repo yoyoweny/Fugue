@@ -1,6 +1,6 @@
 **English** | [简体中文](./ROADMAP.zh-CN.md)
 
-# ConsumAgent Engineering Roadmap (v5.0)
+# Fugue Engineering Roadmap (v5.0)
 
 > **Architectural Baseline**: Milestones follow the 3-Layer Core + Subordinate Subsystems architecture defined in [ARCHITECTURE.md](./ARCHITECTURE.md).  
 > **Engineering & Security Rules**: All implementation, secret hygiene, and remote build workflows strictly follow [AGENTS.md](./AGENTS.md).

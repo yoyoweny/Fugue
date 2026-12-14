@@ -1,4 +1,4 @@
-import { validateSweetSpotConfig, type ModelProfile } from '@consumagent/protocol';
+import { validateSweetSpotConfig, type ModelProfile } from '@fugue/protocol';
 
 /**
  * Curated built-in specifications for mainstream international and domestic models.

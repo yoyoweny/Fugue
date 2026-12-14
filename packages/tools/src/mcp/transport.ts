@@ -3,7 +3,7 @@ import type {
   McpStdioTransportConfig,
   McpStreamableHttpTransportConfig,
   McpTransportConfig
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   createNonInteractiveEnv,
   killProcessGroup,

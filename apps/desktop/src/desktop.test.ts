@@ -4,7 +4,7 @@ import {
   type AnchoredStateCard,
   type EventEnvelope,
   type ModelProfile
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   DaemonGatewayClient,
   DaemonHttpError,

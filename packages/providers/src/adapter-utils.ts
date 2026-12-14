@@ -1,4 +1,4 @@
-import type { InferenceRequest } from '@consumagent/protocol';
+import type { InferenceRequest } from '@fugue/protocol';
 
 export interface FetchRequestInit {
   method?: string;

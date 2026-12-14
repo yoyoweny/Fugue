@@ -1,23 +1,23 @@
 {
-  "name": "@consumagent/cli",
+  "name": "@fugue/cli",
   "version": "0.1.0",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "consumagent": "./dist/index.js"
+    "fugue": "./dist/index.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@consumagent/core": "workspace:*",
-    "@consumagent/orchestrator": "workspace:*",
-    "@consumagent/protocol": "workspace:*",
-    "@consumagent/providers": "workspace:*",
-    "@consumagent/tools": "workspace:*",
-    "@consumagent/trace": "workspace:*"
+    "@fugue/core": "workspace:*",
+    "@fugue/orchestrator": "workspace:*",
+    "@fugue/protocol": "workspace:*",
+    "@fugue/providers": "workspace:*",
+    "@fugue/tools": "workspace:*",
+    "@fugue/trace": "workspace:*"
   }
 }

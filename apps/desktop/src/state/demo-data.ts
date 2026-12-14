@@ -14,7 +14,7 @@ import type {
   ProviderCredentialStatus,
   RedactedRequestSnapshot,
   TokenUsage
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export type WorkbenchTabId = 'chat' | 'collab' | 'knowledge' | 'models';
 

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { TemporalKnowledgeEngine } from '@consumagent/knowledge';
+import type { TemporalKnowledgeEngine } from '@fugue/knowledge';
 import {
   computeTriggerThreshold,
   ContextOverflowError,
@@ -30,7 +30,7 @@ import {
   type ToolExecutionContext,
   type ToolResultContentBlock,
   type TraceRecorder
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   assembleContextSegments,
   computeSegmentCacheBreakpoints,
@@ -54,7 +54,7 @@ import {
 import { DynamicTokenEstimator } from './token-estimator.js';
 
 export const DEFAULT_SYSTEM_PROMPT = [
-  'You are ConsumAgent, a transparent, zero-black-box AI engineering assistant.',
+  'You are Fugue, a transparent, zero-black-box AI engineering assistant.',
   'Use the registered sandboxed tools carefully, inspect errors thoroughly before retrying, and adhere strictly to workspace rules and user constraints.'
 ].join('\n');
 
@@ -599,7 +599,7 @@ function appendDoomLoopReminder(block: ToolResultContentBlock): ToolResultConten
 /**
  * Layer 3 Native Agent Runtime Kernel.
  *
- * Implements an unbounded streaming turn loop strictly against `@consumagent/protocol`
+ * Implements an unbounded streaming turn loop strictly against `@fugue/protocol`
  * contracts with:
  * - Zero hard turn or cost caps
  * - 4-segment byte-aligned prompt-caching prefix assembly (`systemSegments`)

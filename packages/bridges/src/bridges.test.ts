@@ -2,7 +2,7 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { EventEnvelope } from '@consumagent/protocol';
+import type { EventEnvelope } from '@fugue/protocol';
 import {
   classifyBridgeFailureReason,
   CodexBridge,
@@ -88,14 +88,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('@consumagent/bridges OpenCodeBridge', () => {
+describe('@fugue/bridges OpenCodeBridge', () => {
   it('probes health via public HTTP endpoint with optional auth and returns false on error', async () => {
     const captured: Array<{ url: string; init?: BridgeFetchRequestInit }> = [];
     const okBridge = new OpenCodeBridge({
       baseUrl: 'http://127.0.0.1:4096/',
       healthPath: '/global/health',
       apiKey: 'demo-opencode-token-001',
-      authHeaders: { 'X-Client': 'consumagent' },
+      authHeaders: { 'X-Client': 'fugue' },
       fetchImpl: async (url, init) => {
         captured.push({ url, init });
         return new Response(JSON.stringify({ healthy: true }), { status: 200 });
@@ -105,7 +105,7 @@ describe('@consumagent/bridges OpenCodeBridge', () => {
     await expect(okBridge.isAvailable()).resolves.toBe(true);
     expect(captured[0]?.url).toBe('http://127.0.0.1:4096/global/health');
     expect(captured[0]?.init?.headers?.Authorization).toBe('Bearer demo-opencode-token-001');
-    expect(captured[0]?.init?.headers?.['X-Client']).toBe('consumagent');
+    expect(captured[0]?.init?.headers?.['X-Client']).toBe('fugue');
 
     const downBridge = new OpenCodeBridge({
       fetchImpl: async () => new Response('Unavailable', { status: 503 })
@@ -342,22 +342,22 @@ describe('@consumagent/bridges OpenCodeBridge', () => {
   });
 });
 
-describe('@consumagent/bridges CodexBridge', () => {
+describe('@fugue/bridges CodexBridge', () => {
   it('auto-detects macOS ChatGPT.app Codex binary with correct priority and exposes query accessors', () => {
     // 1. Explicit binaryPath always wins
     expect(
       resolveCodexBinaryPath({
         binaryPath: '/custom/bin/codex',
-        env: { CONSUMAGENT_CODEX_BIN: '/env/bin/codex' },
+        env: { FUGUE_CODEX_BIN: '/env/bin/codex' },
         platform: 'darwin',
         existsSyncImpl: () => true
       })
     ).toBe('/custom/bin/codex');
 
-    // 2. CONSUMAGENT_CODEX_BIN overrides auto-detection
+    // 2. FUGUE_CODEX_BIN overrides auto-detection
     expect(
       resolveCodexBinaryPath({
-        env: { CONSUMAGENT_CODEX_BIN: '/env/bin/codex' },
+        env: { FUGUE_CODEX_BIN: '/env/bin/codex' },
         platform: 'darwin',
         existsSyncImpl: () => true
       })
@@ -365,7 +365,7 @@ describe('@consumagent/bridges CodexBridge', () => {
 
     // 3. macOS Finder launch auto-detects ChatGPT.app bundled Codex CLI when present
     const macBridge = new CodexBridge({
-      env: { CONSUMAGENT_CODEX_BIN: '' },
+      env: { FUGUE_CODEX_BIN: '' },
       platform: 'darwin',
       existsSyncImpl: (filePath) => filePath === MACOS_CHATGPT_CODEX_BINARY_PATH
     });
@@ -375,14 +375,14 @@ describe('@consumagent/bridges CodexBridge', () => {
 
     // 4. Falls back to 'codex' on non-darwin or when ChatGPT.app binary is absent
     const linuxBridge = new CodexBridge({
-      env: { CONSUMAGENT_CODEX_BIN: '' },
+      env: { FUGUE_CODEX_BIN: '' },
       platform: 'linux',
       existsSyncImpl: () => true
     });
     expect(linuxBridge.getResolvedBinaryPath()).toBe('codex');
 
     const macMissingBridge = new CodexBridge({
-      env: { CONSUMAGENT_CODEX_BIN: '' },
+      env: { FUGUE_CODEX_BIN: '' },
       platform: 'darwin',
       existsSyncImpl: () => false
     });
@@ -814,7 +814,7 @@ describe('@consumagent/bridges CodexBridge', () => {
   });
 });
 
-describe('@consumagent/bridges createExternalBridge factory', () => {
+describe('@fugue/bridges createExternalBridge factory', () => {
   it('routes engineType to OpenCodeBridge or CodexBridge via positional and object inputs', () => {
     const oc1 = createExternalBridge('bridge:opencode', { baseUrl: 'http://127.0.0.1:4096' });
     expect(oc1).toBeInstanceOf(OpenCodeBridge);

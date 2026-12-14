@@ -7,8 +7,8 @@ import type {
   ProviderCredentialStatus,
   ProviderFamily,
   ProviderSetCredentialRpcParams
-} from '@consumagent/protocol';
-import { ApiKeyAuth } from '@consumagent/providers';
+} from '@fugue/protocol';
+import { ApiKeyAuth } from '@fugue/providers';
 import { OrchestratorValidationError } from './orchestrator.js';
 
 export interface LocalProviderVaultOptions {
@@ -172,7 +172,7 @@ export class LocalProviderVault {
       const key = env[name]?.trim();
       if (key) return key;
     }
-    return env.CONSUMAGENT_API_KEY?.trim();
+    return env.FUGUE_API_KEY?.trim();
   }
 
   private status(provider: ProviderFamily): ProviderCredentialStatus {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { TemporalKnowledgeEngine } from '@consumagent/knowledge';
+import type { TemporalKnowledgeEngine } from '@fugue/knowledge';
 import type {
   AccessClearanceTier,
   CanonicalMessage,
@@ -17,7 +17,7 @@ import type {
   ToolExecutionContext,
   ToolExecutionResult,
   TraceRecorder
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import { assembleContextSegments, NativeRuntimeKernel } from './index.js';
 
 const stage3Model: ModelProfile = {

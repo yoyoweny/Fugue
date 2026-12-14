@@ -1,4 +1,4 @@
-import type { AuthStrategy, ModelProfile, ModelProviderAdapter } from '@consumagent/protocol';
+import type { AuthStrategy, ModelProfile, ModelProviderAdapter } from '@fugue/protocol';
 import type { FetchLike } from './adapter-utils.js';
 import { AnthropicAdapter } from './anthropic-adapter.js';
 import { ApiKeyAuth } from './auth.js';

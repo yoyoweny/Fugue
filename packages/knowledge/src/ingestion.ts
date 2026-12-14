@@ -3,7 +3,7 @@ import type {
   AccessClearanceTier,
   KnowledgeDocumentMeta,
   TemporalDocStatus
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   chunkMarkdownDocument,
   type ChunkDocumentContext,

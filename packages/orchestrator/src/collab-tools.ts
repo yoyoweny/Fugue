@@ -4,7 +4,7 @@ import type {
   TaskStatus,
   ToolExecutionContext,
   ToolExecutionResult
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   CrossProjectIsolationError,
   type LocalWorkspaceOrchestrator

@@ -160,12 +160,13 @@ export function App() {
         <div className="wb-brand">
           <div className="wb-logo-mark" aria-hidden="true">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <circle cx="12" cy="12" r="8.2" stroke="#38d9e8" strokeWidth="2.4" />
-              <circle cx="12" cy="12" r="3.1" fill="#fbbf24" />
+              <path d="M4 7.5H20" stroke="#38d9e8" strokeWidth="2.1" strokeLinecap="round" />
+              <path d="M7 12H18.5" stroke="#e2e8f0" strokeWidth="2.1" strokeLinecap="round" />
+              <path d="M4 16.5H15.5" stroke="#fbbf24" strokeWidth="2.1" strokeLinecap="round" />
             </svg>
           </div>
           <div className="stack-sm" style={{ gap: '0px' }}>
-            <span className="wb-brand-title">ConsumAgent Workbench</span>
+            <span className="wb-brand-title">Fugue</span>
             <span className="wb-brand-sub">{state.connectionNote}</span>
           </div>
         </div>

@@ -6,7 +6,7 @@ import type {
   CollabGroup,
   CollabGroupMember,
   TaskStatus
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 
 export interface CollabTopologyViewProps {
   projectAgents: AgentInstanceSummary[];
@@ -84,7 +84,7 @@ export function CollabTopologyView({
         <section className="card">
           <h2 className="section-title">No Active Ad-Hoc CollabGroup</h2>
           <p className="secondary">
-            ConsumAgent follows &ldquo;Standalone by Default, Ad-Hoc Team Formation by Natural-Language
+            Fugue follows &ldquo;Standalone by Default, Ad-Hoc Team Formation by Natural-Language
             Intent&rdquo;. All {projectAgents.length} agents in this project are currently running as
             isolated conversational peers with zero group roster overhead.
           </p>

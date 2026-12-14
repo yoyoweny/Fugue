@@ -134,7 +134,7 @@ afterEach(async () => {
   }
 });
 
-describe('@consumagent/tools Stage 4: Standard MCP Client Integration', () => {
+describe('@fugue/tools Stage 4: Standard MCP Client Integration', () => {
   describe('StdioMcpTransport & McpClient', () => {
     it('completes initialize handshake, caches capabilities, paginates tools/list, and correlates out-of-order tools/call responses', async () => {
       const delayedCallReplies: Array<{ id: number; text: string }> = [];
@@ -347,7 +347,7 @@ describe('@consumagent/tools Stage 4: Standard MCP Client Integration', () => {
         return;
       }
 
-      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'consumagent-mcp-stdio-'));
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fugue-mcp-stdio-'));
       tempDirs.push(tmpDir);
 
       const pidFile = path.join(tmpDir, 'mcp-grandchild.pid');

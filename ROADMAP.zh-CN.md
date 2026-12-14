@@ -1,6 +1,6 @@
 [English](./ROADMAP.md) | **简体中文**
 
-# ConsumAgent 分阶段研发演进路线图 (ROADMAP v5.0)
+# Fugue（赋格）分阶段研发演进路线图 (ROADMAP v5.0)
 
 > **架构基准**：所有阶段严格围绕 [ARCHITECTURE.zh-CN.md](./ARCHITECTURE.zh-CN.md) 定义的「三层主干 + 从属子系统 + 外围评测」架构推进。  
 > **工程与开源安全规范**：所有代码实现、密钥脱敏与远程构建分工严格遵循 [AGENTS.zh-CN.md](./AGENTS.zh-CN.md)。

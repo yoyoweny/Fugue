@@ -1,4 +1,4 @@
-import type { AuthStrategy } from '@consumagent/protocol';
+import type { AuthStrategy } from '@fugue/protocol';
 
 export interface ApiKeyAuthOptions {
   /** HTTP header name carrying the API key (default: 'Authorization'). */

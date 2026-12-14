@@ -1,9 +1,9 @@
 **English** | [简体中文](./ARCHITECTURE.zh-CN.md)
 
-# ConsumAgent System Architecture & Low-Level Engineering Specification (v5.0 Deep-Dive)
+# Fugue System Architecture & Low-Level Engineering Specification (v5.0 Deep-Dive)
 
 > **Scope of This Document**: Rather than a high-level feature summary, this document serves as a **complete low-level systems engineering specification**. It details exact IPC handshakes, SQLite schemas, streaming state-machine transitions, cross-vendor LLM protocol normalizations, token calibration and incremental state-card compaction algorithms, multi-project concurrency locks, and the full end-to-end RAG pipeline (structure-aware chunking, embedding queuing, embedded dual indexing, temporal version lineage routing, and Reciprocal Rank Fusion).  
-> **Originality & Conceptual Lineage**: ConsumAgent draws high-level conceptual inspiration from **Claude Code** and **Google Antigravity** for long-horizon context governance and multi-agent workspace ergonomics, while **never copying or porting any existing implementation**. Every protocol, database schema, compaction merger, and temporal hybrid retrieval engine is **engineered independently from first principles** for heterogeneous multi-vendor models.
+> **Originality & Conceptual Lineage**: Fugue draws high-level conceptual inspiration from **Claude Code** and **Google Antigravity** for long-horizon context governance and multi-agent workspace ergonomics, while **never copying or porting any existing implementation**. Every protocol, database schema, compaction merger, and temporal hybrid retrieval engine is **engineered independently from first principles** for heterogeneous multi-vendor models.
 
 ---
 
@@ -427,7 +427,7 @@ flowchart TB
 
 #### 2. Storage Engine & Exact Memory Footprint Budget (Why App Launch Never Lags)
 
-Desktop AI clients lag when they bundle standalone vector databases (Chroma, Qdrant, Milvus) or local Python PyTorch processes consuming `1.5 GB – 3 GB` RAM idle. ConsumAgent unifies relational metadata, lexical inverted search, and vector KNN inside a **single embedded SQLite (WAL) file using built-in `FTS5` + lightweight C extension `sqlite-vec`**:
+Desktop AI clients lag when they bundle standalone vector databases (Chroma, Qdrant, Milvus) or local Python PyTorch processes consuming `1.5 GB – 3 GB` RAM idle. Fugue unifies relational metadata, lexical inverted search, and vector KNN inside a **single embedded SQLite (WAL) file using built-in `FTS5` + lightweight C extension `sqlite-vec`**:
 
 * **Concrete Resource Footprint Calculation**:
   * For a large enterprise corpus of **5,000 policy/spec documents** (~**100,000 chunks**) indexed at `1024` dimensions:
@@ -560,7 +560,7 @@ Drives Layer 2/3 externally and grades `.jsonl` traces across three benchmark su
 ## 9. Monorepo Directory Mapping
 
 ```text
-ConsumAgent/
+Fugue/
 ├── README.md / README.zh-CN.md             # Project Overview (English default / Switchable Chinese)
 ├── ARCHITECTURE.md / ARCHITECTURE.zh-CN.md # Deep-Dive System Architecture Spec (Bilingual)
 ├── ROADMAP.md / ROADMAP.zh-CN.md           # Phased Engineering Roadmap (Bilingual)

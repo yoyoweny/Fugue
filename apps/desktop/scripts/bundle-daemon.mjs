@@ -19,14 +19,14 @@ if (!existsSync(entryPoint)) {
 await mkdir(outDir, { recursive: true });
 
 /**
- * Resolves internal `@consumagent/*` workspace imports directly to their TypeScript sources
+ * Resolves internal `@fugue/*` workspace imports directly to their TypeScript sources
  * so bundling succeeds cleanly regardless of pnpm hoisting or prior dist build order.
  */
 const workspaceSourcePlugin = {
-  name: 'consumagent-workspace-source',
+  name: 'fugue-workspace-source',
   setup(build) {
-    build.onResolve({ filter: /^@consumagent\/[a-z0-9-]+$/ }, (args) => {
-      const pkgName = args.path.slice('@consumagent/'.length);
+    build.onResolve({ filter: /^@fugue\/[a-z0-9-]+$/ }, (args) => {
+      const pkgName = args.path.slice('@fugue/'.length);
       const srcIndex = path.resolve(repoRoot, 'packages', pkgName, 'src', 'index.ts');
       if (existsSync(srcIndex)) {
         return { path: srcIndex };
@@ -49,7 +49,7 @@ await esbuild.build({
   logLevel: 'info',
   plugins: [workspaceSourcePlugin],
   banner: {
-    js: '// ConsumAgent bundled single-file local daemon sidecar (ESM, Node >=22).'
+    js: '// Fugue bundled single-file local daemon sidecar (ESM, Node >=22).'
   }
 });
 

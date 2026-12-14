@@ -20,7 +20,7 @@ importers:
 
   apps/desktop:
     dependencies:
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
       '@tauri-apps/api':
@@ -51,88 +51,88 @@ importers:
 
   packages/bridges:
     dependencies:
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../protocol
 
   packages/cli:
     dependencies:
-      '@consumagent/core':
+      '@fugue/core':
         specifier: workspace:*
         version: link:../core
-      '@consumagent/orchestrator':
+      '@fugue/orchestrator':
         specifier: workspace:*
         version: link:../orchestrator
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@consumagent/providers':
+      '@fugue/providers':
         specifier: workspace:*
         version: link:../providers
-      '@consumagent/tools':
+      '@fugue/tools':
         specifier: workspace:*
         version: link:../tools
-      '@consumagent/trace':
+      '@fugue/trace':
         specifier: workspace:*
         version: link:../trace
 
   packages/core:
     dependencies:
-      '@consumagent/knowledge':
+      '@fugue/knowledge':
         specifier: workspace:*
         version: link:../knowledge
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@consumagent/providers':
+      '@fugue/providers':
         specifier: workspace:*
         version: link:../providers
-      '@consumagent/tools':
+      '@fugue/tools':
         specifier: workspace:*
         version: link:../tools
-      '@consumagent/trace':
+      '@fugue/trace':
         specifier: workspace:*
         version: link:../trace
 
   packages/evals:
     dependencies:
-      '@consumagent/orchestrator':
+      '@fugue/orchestrator':
         specifier: workspace:*
         version: link:../orchestrator
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@consumagent/trace':
+      '@fugue/trace':
         specifier: workspace:*
         version: link:../trace
 
   packages/knowledge:
     dependencies:
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../protocol
 
   packages/orchestrator:
     dependencies:
-      '@consumagent/bridges':
+      '@fugue/bridges':
         specifier: workspace:*
         version: link:../bridges
-      '@consumagent/core':
+      '@fugue/core':
         specifier: workspace:*
         version: link:../core
-      '@consumagent/knowledge':
+      '@fugue/knowledge':
         specifier: workspace:*
         version: link:../knowledge
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@consumagent/providers':
+      '@fugue/providers':
         specifier: workspace:*
         version: link:../providers
-      '@consumagent/tools':
+      '@fugue/tools':
         specifier: workspace:*
         version: link:../tools
-      '@consumagent/trace':
+      '@fugue/trace':
         specifier: workspace:*
         version: link:../trace
 
@@ -140,19 +140,19 @@ importers:
 
   packages/providers:
     dependencies:
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../protocol
 
   packages/tools:
     dependencies:
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../protocol
 
   packages/trace:
     dependencies:
-      '@consumagent/protocol':
+      '@fugue/protocol':
         specifier: workspace:*
         version: link:../protocol
 

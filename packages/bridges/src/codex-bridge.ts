@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import type { EventEnvelope } from '@consumagent/protocol';
+import type { EventEnvelope } from '@fugue/protocol';
 import {
   addUsage,
   BridgeEventSequencer,
@@ -148,7 +148,7 @@ export interface ResolveCodexBinaryOptions {
 /**
  * Resolves the Codex CLI executable path with Finder-safe macOS auto-detection:
  * 1. Explicit `binaryPath` option
- * 2. `CONSUMAGENT_CODEX_BIN` environment variable
+ * 2. `FUGUE_CODEX_BIN` environment variable
  * 3. Bundled macOS ChatGPT.app binary when `platform === 'darwin'` and the file exists
  * 4. Fallback to `'codex'` on `PATH`
  */
@@ -159,7 +159,7 @@ export function resolveCodexBinaryPath(options: ResolveCodexBinaryOptions = {}):
   }
 
   const sourceEnv = options.env ?? process.env;
-  const envBin = sourceEnv.CONSUMAGENT_CODEX_BIN?.trim();
+  const envBin = sourceEnv.FUGUE_CODEX_BIN?.trim();
   if (envBin && envBin.length > 0) {
     return envBin;
   }

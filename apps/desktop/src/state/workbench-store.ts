@@ -8,7 +8,7 @@ import {
   type ProviderCredentialStatus,
   type ProviderFamily,
   type WorkspaceIsolationMode
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   DaemonGatewayClient,
   resolveDaemonConnection,
@@ -110,7 +110,7 @@ export class WorkbenchStore {
     this.state = {
       ...initialDataset,
       connectionMode: 'demo',
-      connectionNote: 'Initializing ConsumAgent Workbench...',
+      connectionNote: 'Initializing Fugue Workbench...',
       streamStatus: 'closed',
       lastSeenSeqByProject: {},
       activeProjectId: firstProject?.projectId ?? '',

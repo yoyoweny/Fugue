@@ -7,7 +7,7 @@ import {
   type ProviderStopReason,
   type ProviderStreamChunk,
   type TokenUsage
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   extractErrorSummary,
   isContextOverflowResponse,

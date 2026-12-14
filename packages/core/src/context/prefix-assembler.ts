@@ -2,7 +2,7 @@ import type {
   AnchoredStateCard,
   SessionGoalAnchor,
   SystemPromptSegment
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import type { DynamicTokenEstimator } from '../token-estimator.js';
 
 export interface AssembleContextSegmentsParams {

@@ -7,7 +7,7 @@ import {
   type SandboxedTool,
   type ToolExecutionContext,
   type ToolExecutionResult
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import type { TemporalKnowledgeEngine } from './engine.js';
 
 export interface KnowledgeToolBindingOptions {
@@ -473,7 +473,7 @@ export function createKnowledgeTools(
 
 /**
  * Creates the 3 orthogonal read-only Agent knowledge tools securely bound to a `ModelTrustDomain`
- * via `@consumagent/protocol`'s `resolveAllowedClearanceTiers`.
+ * via `@fugue/protocol`'s `resolveAllowedClearanceTiers`.
  * Clearance tiers are captured in the tool closure and cannot be escalated by LLM tool arguments.
  */
 export function createKnowledgeToolsForTrustDomain(

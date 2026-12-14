@@ -1,4 +1,4 @@
-import type { CanonicalMessage, ContentBlock, ToolDefinition } from '@consumagent/protocol';
+import type { CanonicalMessage, ContentBlock, ToolDefinition } from '@fugue/protocol';
 
 export const DEFAULT_TOKEN_ALPHA = 1.05;
 export const DEFAULT_TOKEN_SMOOTHING = 0.7;

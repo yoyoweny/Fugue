@@ -43,11 +43,11 @@ async function waitForCondition(
   return predicate();
 }
 
-describe('@consumagent/tools Stage 2: CommandVerificationHook & SnapshotManager', () => {
+describe('@fugue/tools Stage 2: CommandVerificationHook & SnapshotManager', () => {
   let fixture: Stage2Fixture;
 
   beforeEach(async () => {
-    const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'consumagent-tools-s2-'));
+    const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'fugue-tools-s2-'));
     const workspaceRoot = path.join(rootTmp, 'workspace');
     const artifactDir = path.join(rootTmp, 'artifacts');
     const snapshotDir = path.join(rootTmp, 'snapshots');

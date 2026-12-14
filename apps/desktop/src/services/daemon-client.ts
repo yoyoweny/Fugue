@@ -39,7 +39,7 @@ import type {
   SessionSubscribeRpcParams,
   SessionSubscribeRpcResult,
   WorkspaceIsolationMode
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import type { EnvelopeSubscriber } from '../index';
 
 export type FetchFn = (
@@ -237,7 +237,7 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Authenticated HTTP JSON-RPC 2.0 + Streaming SSE client for the local loopback ConsumAgent daemon.
+ * Authenticated HTTP JSON-RPC 2.0 + Streaming SSE client for the local loopback Fugue daemon.
  * Never exposes tokens in query strings; always transmits `Authorization: Bearer <token>`.
  */
 export class DaemonGatewayClient {

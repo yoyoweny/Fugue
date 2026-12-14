@@ -1,4 +1,4 @@
-import type { AgentEngineType, EventEnvelope } from '@consumagent/protocol';
+import type { AgentEngineType, EventEnvelope } from '@fugue/protocol';
 
 export type ExternalBridgeEngineType = Exclude<AgentEngineType, 'native'>;
 
@@ -31,7 +31,7 @@ export interface BridgeDispatchParams {
 
 /**
  * Wraps sanctioned public protocols of external agent runtimes (e.g., OpenCode Server/ACP, Codex CLI)
- * into the unified ConsumAgent EventEnvelope stream without reading private credential files.
+ * into the unified Fugue EventEnvelope stream without reading private credential files.
  */
 export interface ExternalRuntimeBridge {
   readonly engineType: ExternalBridgeEngineType;

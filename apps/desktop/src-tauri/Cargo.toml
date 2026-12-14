@@ -1,13 +1,13 @@
 [package]
-name = "consumagent-desktop"
+name = "fugue-desktop"
 version = "0.1.0"
-description = "ConsumAgent Desktop Workbench — transparent multi-agent orchestration and harness runtime inspector"
-authors = ["ConsumAgent Contributors"]
+description = "Fugue Desktop Workbench — transparent multi-agent orchestration and harness runtime inspector"
+authors = ["Fugue Contributors"]
 license = "Apache-2.0"
 edition = "2021"
 
 [lib]
-name = "consumagent_desktop_lib"
+name = "fugue_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

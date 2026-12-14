@@ -3,12 +3,12 @@ import {
   NativeRuntimeKernel,
   type ApprovalHandler,
   type RuntimeKernelDependencies
-} from '@consumagent/core';
+} from '@fugue/core';
 import type {
   ModelProfile,
   ModelProviderAdapter,
   PostToolVerificationHook
-} from '@consumagent/protocol';
+} from '@fugue/protocol';
 import {
   AnthropicAdapter,
   ApiKeyAuth,
@@ -16,9 +16,9 @@ import {
   ModelRegistry,
   OpenAICompatAdapter,
   type FetchLike
-} from '@consumagent/providers';
-import { createCoreToolSet } from '@consumagent/tools';
-import { FileTier0AnchorStore, JsonlTraceRecorder } from '@consumagent/trace';
+} from '@fugue/providers';
+import { createCoreToolSet } from '@fugue/tools';
+import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 
 export const DEFAULT_LIVE_MODEL_ID = 'gpt-4.1';
 
