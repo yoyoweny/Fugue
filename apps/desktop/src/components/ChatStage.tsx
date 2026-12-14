@@ -6,6 +6,13 @@ import {
   type FormEvent,
   type KeyboardEvent
 } from 'react';
+import {
+  ArrowRight,
+  ArrowUp,
+  CaretDown,
+  GitBranch,
+  WarningCircle
+} from '@phosphor-icons/react';
 import type {
   AgentEngineType,
   AgentInstanceSummary,
@@ -31,7 +38,7 @@ import { MarkdownContent } from './MarkdownContent';
 
 export interface ChatStageProps {
   locale: EffectiveLocale;
-  activeAgent?: AgentInstanceSummary;
+  activeAgent: AgentInstanceSummary;
   projectAgents: AgentInstanceSummary[];
   enabledModels: ProviderModelConfigItem[];
   enabledBridges: BridgeStatusSummary[];
@@ -68,27 +75,19 @@ function summarizeToolIntent(
         : undefined;
 
   if (locale === 'zh-CN') {
-    if (command) {
-      return { headline: '运行终端命令', preview: command };
-    }
+    if (command) return { headline: '运行终端命令', preview: command };
     if (path && (toolName.includes('edit') || toolName.includes('write'))) {
       return { headline: `修改文件 ${path}` };
     }
-    if (path) {
-      return { headline: `${toolName} · ${path}` };
-    }
+    if (path) return { headline: `${toolName} · ${path}` };
     return { headline: `执行操作 ${toolName}` };
   }
 
-  if (command) {
-    return { headline: 'Run terminal command', preview: command };
-  }
+  if (command) return { headline: 'Run terminal command', preview: command };
   if (path && (toolName.includes('edit') || toolName.includes('write'))) {
     return { headline: `Modify file ${path}` };
   }
-  if (path) {
-    return { headline: `${toolName} · ${path}` };
-  }
+  if (path) return { headline: `${toolName} · ${path}` };
   return { headline: `Run ${toolName}` };
 }
 
@@ -151,18 +150,14 @@ export function ChatStage({
     if (messages.length > 0) {
       scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [activeAgent?.agentId, messages.length]);
+  }, [activeAgent.agentId, messages.length]);
 
   const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
-  const activeModelProfile = models.find((model) => model.id === activeAgent?.modelId);
+  const activeModelProfile = models.find((model) => model.id === activeAgent.modelId);
   const showEffortSelector =
-    Boolean(activeAgent) &&
-    (activeAgent?.engineType === 'bridge:codex' ||
-      Boolean(activeModelProfile?.capabilities.thinking));
+    activeAgent.engineType === 'bridge:codex' || Boolean(activeModelProfile?.capabilities.thinking);
 
-  const isInProject =
-    Boolean(activeAgent) && activeAgent?.projectId !== GENERAL_PROJECT_ID;
-
+  const isInProject = activeAgent.projectId !== GENERAL_PROJECT_ID;
   const showSlashMenu = draft.startsWith('/') && !draft.includes(' ') && !draft.includes('\n');
 
   const submitDraft = () => {
@@ -193,11 +188,9 @@ export function ChatStage({
     if (isComposingRef.current || native.isComposing || native.keyCode === 229) {
       return;
     }
-
     if (event.key !== 'Enter') {
       return;
     }
-
     if (sendShortcut === 'enter') {
       if (!event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
@@ -210,9 +203,6 @@ export function ChatStage({
   };
 
   const handleModelSelectionChange = (encoded: string) => {
-    if (!activeAgent) {
-      return;
-    }
     const sep = encoded.indexOf('::');
     if (sep < 0) {
       return;
@@ -222,41 +212,38 @@ export function ChatStage({
     void onUpdateAgentConfig(activeAgent.agentId, { engineType, modelId });
   };
 
-  const currentSelectorValue = activeAgent
-    ? buildEngineModelKey(activeAgent.engineType, activeAgent.modelId)
-    : enabledBridges[0]
-      ? buildEngineModelKey(
-          enabledBridges[0].engineType,
-          enabledBridges[0].model ?? enabledModels[0]?.modelId ?? 'gpt-4.1'
-        )
-      : enabledModels[0]
-        ? buildEngineModelKey('native', enabledModels[0].modelId)
-        : '';
+  const currentSelectorValue = buildEngineModelKey(activeAgent.engineType, activeAgent.modelId);
 
   const currentSelectionIncluded =
-    !activeAgent ||
     (activeAgent.engineType === 'native' &&
       enabledModels.some((item) => item.modelId === activeAgent.modelId)) ||
     (activeAgent.engineType !== 'native' &&
       enabledBridges.some((b) => b.engineType === activeAgent.engineType));
 
-  const fillPct = latestGauge ? Math.round(latestGauge.fillPercent) : 0;
-  const ringRadius = 5.5;
-  const ringCircumference = 2 * Math.PI * ringRadius;
-  const ringDashOffset = ringCircumference * (1 - Math.min(100, fillPct) / 100);
+  const fillPct = latestGauge ? Math.min(100, Math.round(latestGauge.fillPercent)) : 0;
+  const horizonColor =
+    latestGauge?.status === 'compacting'
+      ? 'var(--tone-rose)'
+      : latestGauge?.status === 'approaching'
+        ? 'var(--tone-amber)'
+        : 'var(--accent)';
 
   return (
     <>
-      <div className="fg-stage-scroll">
-        <div className="fg-column">
+      <div className="flex-1 min-h-0 overflow-y-auto px-6 pt-4 pb-8">
+        <div className="mx-auto max-w-[740px]">
           {messages.length > 0 && (
-            <div className="fg-messages">
+            <div className="flex flex-col gap-7">
               {messages.map((msg) => {
                 if (msg.kind === 'bridge_fallback' || msg.fallbackNotice) {
                   const notice = msg.fallbackNotice;
                   return (
-                    <div key={msg.id} className="fg-fallback-divider" role="status">
-                      <span className="fg-dot" data-state="AWAITING_APPROVAL" aria-hidden="true" />
+                    <div
+                      key={msg.id}
+                      role="status"
+                      className="flex items-center gap-2.5 rounded-lg bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--tone-amber)]"
+                    >
+                      <WarningCircle size={15} weight="fill" className="shrink-0" aria-hidden="true" />
                       <span>
                         {notice
                           ? m.chat.fallbackBanner(
@@ -272,17 +259,19 @@ export function ChatStage({
 
                 if (msg.role === 'user') {
                   return (
-                    <div key={msg.id} className="fg-msg-user-wrap">
-                      <article className="fg-msg-user">{msg.text}</article>
+                    <div key={msg.id} className="flex justify-end">
+                      <article className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-[var(--surface-user)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--ink-primary)]">
+                        {msg.text}
+                      </article>
                     </div>
                   );
                 }
 
                 return (
-                  <article key={msg.id} className="fg-msg-assistant">
-                    <div className="fg-msg-meta">
-                      <span className="fg-msg-author">
-                        {activeAgent?.displayName ?? 'Fugue'}
+                  <article key={msg.id} className="flex flex-col gap-2">
+                    <div className="flex items-center gap-2.5 text-[12px] text-[var(--ink-muted)]">
+                      <span className="font-medium text-[var(--ink-secondary)]">
+                        {activeAgent.displayName}
                       </span>
                       <span>
                         {new Date(msg.createdAt).toLocaleTimeString([], {
@@ -291,7 +280,7 @@ export function ChatStage({
                         })}
                       </span>
                       {msg.streaming && (
-                        <span className="fg-streaming-tag">
+                        <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent)]">
                           <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
                           <span>{m.chat.streaming}</span>
                         </span>
@@ -299,9 +288,13 @@ export function ChatStage({
                     </div>
 
                     {msg.thinking && (
-                      <details className="fg-thinking">
-                        <summary>{m.chat.thinkingSummary(msg.thinking.length)}</summary>
-                        <pre className="mono">{msg.thinking}</pre>
+                      <details className="my-0.5 border-l-2 border-[var(--edge-subtle)] pl-3">
+                        <summary className="cursor-pointer select-none text-[12.5px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]">
+                          {m.chat.thinkingSummary(msg.thinking.length)}
+                        </summary>
+                        <pre className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-secondary)]">
+                          {msg.thinking}
+                        </pre>
                       </details>
                     )}
 
@@ -318,7 +311,7 @@ export function ChatStage({
           )}
 
           {pendingApprovals.length > 0 && (
-            <section className="fg-inline-stack" aria-label={m.approval.title}>
+            <section className="mt-6 flex flex-col gap-3" aria-label={m.approval.title}>
               {pendingApprovals.map((approval) => {
                 const feedbackId = `approval-feedback-${approval.callId}`;
                 const feedbackValue = feedbackByCallId[approval.callId] ?? '';
@@ -328,19 +321,22 @@ export function ChatStage({
                 const intent = summarizeToolIntent(approval.toolName, approval.args, locale);
 
                 return (
-                  <article key={approval.callId} className="fg-approval-card">
-                    <div className="fg-approval-head">
-                      <div className="fg-approval-title">
+                  <article
+                    key={approval.callId}
+                    className="flex flex-col gap-3 rounded-xl bg-[var(--surface-elevated)] p-4 shadow-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--ink-primary)]">
                         <span className="fg-dot" data-state="AWAITING_APPROVAL" aria-hidden="true" />
                         <span>{m.approval.requestedBy(requester)}</span>
                         <span>{intent.headline}</span>
                       </div>
 
-                      {approval.agentId !== activeAgent?.agentId && (
+                      {approval.agentId !== activeAgent.agentId && (
                         <button
                           type="button"
-                          className="fg-btn fg-btn-sm"
                           onClick={() => onSelectAgent(approval.agentId)}
+                          className="rounded-md bg-[var(--surface-field)] px-2.5 py-1 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
                         >
                           {m.approval.switchToAgent}
                         </button>
@@ -348,18 +344,23 @@ export function ChatStage({
                     </div>
 
                     {intent.preview && (
-                      <pre className="fg-approval-command mono">{intent.preview}</pre>
+                      <pre className="overflow-x-auto rounded-lg bg-[var(--surface-code)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)]">
+                        {intent.preview}
+                      </pre>
                     )}
 
-                    <details className="fg-thinking">
-                      <summary>{m.approval.viewArgs}</summary>
-                      <pre className="mono">{JSON.stringify(approval.args, null, 2)}</pre>
+                    <details className="border-l-2 border-[var(--edge-subtle)] pl-3">
+                      <summary className="cursor-pointer select-none text-[12px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]">
+                        {m.approval.viewArgs}
+                      </summary>
+                      <pre className="mt-1.5 overflow-x-auto font-mono text-[11.5px] text-[var(--ink-secondary)]">
+                        {JSON.stringify(approval.args, null, 2)}
+                      </pre>
                     </details>
 
                     <input
                       id={feedbackId}
                       type="text"
-                      className="fg-input"
                       aria-label={m.approval.feedbackPlaceholder}
                       placeholder={m.approval.feedbackPlaceholder}
                       value={feedbackValue}
@@ -369,20 +370,21 @@ export function ChatStage({
                           [approval.callId]: e.target.value
                         }))
                       }
+                      className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
                     />
 
-                    <div className="fg-row">
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        className="fg-btn fg-btn-sm fg-btn-primary"
                         onClick={() => onResolveApproval(approval.callId, true)}
+                        className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
                       >
                         {m.approval.approve}
                       </button>
                       <button
                         type="button"
-                        className="fg-btn fg-btn-sm"
                         onClick={() => onResolveApproval(approval.callId, false, feedbackValue)}
+                        className="rounded-lg bg-[var(--surface-field)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                       >
                         {m.approval.reject}
                       </button>
@@ -394,33 +396,37 @@ export function ChatStage({
           )}
 
           {diffs.length > 0 && (
-            <section className="fg-inline-stack" aria-label={m.chat.changesTitle(diffs.length)}>
-              <span className="fg-muted">{m.chat.changesTitle(diffs.length)}</span>
+            <section className="mt-6 flex flex-col gap-2.5" aria-label={m.chat.changesTitle(diffs.length)}>
+              <span className="text-[12px] font-medium text-[var(--ink-muted)]">
+                {m.chat.changesTitle(diffs.length)}
+              </span>
               {diffs.map((diff) => (
-                <details key={diff.id} className="fg-diff-card">
-                  <summary className="fg-diff-summary">
-                    <span className="fg-row" style={{ gap: '8px', minWidth: 0 }}>
-                      <span className="mono" style={{ fontSize: '12.5px', fontWeight: 560 }}>
+                <details
+                  key={diff.id}
+                  className="overflow-hidden rounded-xl bg-[var(--surface-code)]"
+                >
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-[var(--surface-hover)] transition-colors">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span className="truncate font-mono text-[12.5px] font-medium text-[var(--ink-primary)]">
                         {diff.filePath}
                       </span>
-                      <span className="fg-muted" style={{ fontSize: '12px' }}>
+                      <span className="shrink-0 text-[12px] text-[var(--ink-muted)]">
                         {diff.agentLabel}
                       </span>
                       {diff.branchName && (
-                        <span className="fg-subtle-tag mono">{diff.branchName}</span>
+                        <span className="shrink-0 rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                          {diff.branchName}
+                        </span>
                       )}
                     </span>
-                    <span className="fg-diff-stats mono">
-                      <span className="fg-stat-add">+{diff.additions}</span>
-                      <span className="fg-stat-del">-{diff.deletions}</span>
+                    <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[12px]">
+                      <span className="text-[var(--tone-emerald)]">+{diff.additions}</span>
+                      <span className="text-[var(--tone-rose)]">-{diff.deletions}</span>
                     </span>
                   </summary>
-                  <div className="fg-diff-body mono">
+                  <div className="overflow-x-auto px-3.5 pb-3 pt-1 font-mono text-[12px] leading-relaxed">
                     {diff.summary && (
-                      <p
-                        className="fg-muted"
-                        style={{ marginBottom: '8px', fontFamily: 'var(--font-sans)' }}
-                      >
+                      <p className="mb-2 font-sans text-[12.5px] text-[var(--ink-secondary)]">
                         {diff.summary}
                       </p>
                     )}
@@ -435,125 +441,172 @@ export function ChatStage({
         </div>
       </div>
 
-      {/* Pinned Floating Bottom Composer */}
-      <div className="fg-composer-dock">
-        <form className="fg-composer-card" onSubmit={handleSubmit}>
-          {showSlashMenu && (
-            <div className="fg-slash-menu" role="listbox" aria-label="Quick commands">
+      {/* Borderless Elevated Bottom Composer */}
+      <div className="shrink-0 px-6 pt-2 pb-5">
+        <div className="mx-auto max-w-[740px]">
+          {!hasAnyActiveModel ? (
+            <div className="flex items-center justify-between gap-4 rounded-2xl bg-[var(--surface-elevated)] px-4 py-3.5 shadow-[var(--shadow-composer)]">
+              <span className="text-[13px] text-[var(--ink-secondary)]">
+                {m.composer.noModelsHint}
+              </span>
               <button
                 type="button"
-                className="fg-slash-item"
-                onClick={() => {
-                  setDraft(
-                    locale === 'zh-CN'
-                      ? '请拉上项目内的伙伴组成协作组，分工完成：'
-                      : 'Team up with peers in this workspace to: '
-                  );
-                  composerRef.current?.focus();
-                }}
+                onClick={onOpenSettings}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
               >
-                {m.composer.slashTeamHint}
-              </button>
-              <button
-                type="button"
-                className="fg-slash-item"
-                onClick={() => {
-                  setDraft('');
-                  onNewStandaloneChat();
-                }}
-              >
-                {m.composer.slashNewHint}
+                <span>{m.composer.goToSettings}</span>
+                <ArrowRight size={13} weight="regular" aria-hidden="true" />
               </button>
             </div>
-          )}
+          ) : (
+            <form
+              onSubmit={handleSubmit}
+              className="relative overflow-hidden rounded-2xl bg-[var(--surface-elevated)] px-4 pt-3.5 pb-2.5 shadow-[var(--shadow-composer)]"
+            >
+              {/* Flush 2px sweet-spot context horizon */}
+              {latestGauge && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-[var(--surface-hover)]"
+                >
+                  <div
+                    className="h-full transition-[width] duration-200"
+                    style={{ width: `${fillPct}%`, backgroundColor: horizonColor }}
+                  />
+                </div>
+              )}
 
-          <label htmlFor={composerId} className="visually-hidden">
-            {m.composer.placeholderEnter}
-          </label>
-          <textarea
-            ref={composerRef}
-            id={composerId}
-            className="fg-composer-textarea"
-            rows={2}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onCompositionStart={() => {
-              isComposingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              isComposingRef.current = false;
-            }}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              sendShortcut === 'enter'
-                ? m.composer.placeholderEnter
-                : m.composer.placeholderModEnter
-            }
-          />
-
-          <div className="fg-composer-bar">
-            <div className="fg-composer-controls">
-              {hasAnyActiveModel ? (
-                <>
-                  <select
-                    className="fg-compact-select"
-                    aria-label={m.composer.modelAndEffort}
-                    value={currentSelectorValue}
-                    disabled={!activeAgent}
-                    onChange={(e) => handleModelSelectionChange(e.target.value)}
-                  >
-                    {!currentSelectionIncluded && activeAgent && (
-                      <option
-                        value={buildEngineModelKey(activeAgent.engineType, activeAgent.modelId)}
-                      >
-                        {activeAgent.modelId}
-                      </option>
-                    )}
-                    {enabledBridges.map((bridge) => {
-                      const bridgeModel = bridge.model ?? enabledModels[0]?.modelId ?? 'gpt-4.1';
-                      return (
-                        <option
-                          key={bridge.engineType}
-                          value={buildEngineModelKey(bridge.engineType, bridgeModel)}
-                        >
-                          {formatEngineLabel(bridge.engineType, locale)} · {bridgeModel}
-                        </option>
+              {showSlashMenu && (
+                <div
+                  role="listbox"
+                  aria-label="Quick commands"
+                  className="mb-2 flex flex-col gap-0.5 rounded-xl bg-[var(--surface-field)] p-1.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraft(
+                        locale === 'zh-CN'
+                          ? '请拉上项目内的伙伴组成协作组，分工完成：'
+                          : 'Team up with peers in this workspace to: '
                       );
-                    })}
-                    {enabledModels.map((model) => (
-                      <option
-                        key={model.modelId}
-                        value={buildEngineModelKey('native', model.modelId)}
-                      >
-                        {model.displayName}
-                      </option>
-                    ))}
-                  </select>
+                      composerRef.current?.focus();
+                    }}
+                    className="rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  >
+                    {m.composer.slashTeamHint}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraft('');
+                      onNewStandaloneChat();
+                    }}
+                    className="rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  >
+                    {m.composer.slashNewHint}
+                  </button>
+                </div>
+              )}
 
-                  {showEffortSelector && activeAgent && (
+              <label htmlFor={composerId} className="sr-only">
+                {m.composer.placeholderEnter}
+              </label>
+              <textarea
+                ref={composerRef}
+                id={composerId}
+                rows={2}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false;
+                }}
+                onKeyDown={handleKeyDown}
+                placeholder={
+                  sendShortcut === 'enter'
+                    ? m.composer.placeholderEnter
+                    : m.composer.placeholderModEnter
+                }
+                className="w-full max-h-[180px] min-h-[44px] resize-none bg-transparent text-[14px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+              />
+
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <div className="relative inline-flex items-center">
                     <select
-                      className="fg-compact-select"
-                      aria-label={m.composer.effortPrefix}
-                      value={reasoningEffort}
-                      onChange={(e) =>
-                        void onUpdateAgentConfig(activeAgent.agentId, {
-                          reasoningEffort: e.target.value as ReasoningEffortLevel
-                        })
-                      }
+                      aria-label={m.composer.modelAndEffort}
+                      value={currentSelectorValue}
+                      onChange={(e) => handleModelSelectionChange(e.target.value)}
+                      className="max-w-[220px] appearance-none truncate rounded-lg bg-[var(--surface-field)] py-1 pl-2.5 pr-7 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
                     >
-                      {EFFORT_LEVELS.map((level) => (
-                        <option key={level} value={level}>
-                          {m.composer.effortPrefix}: {formatEffortLabel(level, locale)}
+                      {!currentSelectionIncluded && (
+                        <option
+                          value={buildEngineModelKey(activeAgent.engineType, activeAgent.modelId)}
+                        >
+                          {activeAgent.modelId}
+                        </option>
+                      )}
+                      {enabledBridges.map((bridge) => {
+                        const bridgeModel = bridge.model ?? enabledModels[0]?.modelId ?? 'gpt-4.1';
+                        return (
+                          <option
+                            key={bridge.engineType}
+                            value={buildEngineModelKey(bridge.engineType, bridgeModel)}
+                          >
+                            {formatEngineLabel(bridge.engineType, locale)} · {bridgeModel}
+                          </option>
+                        );
+                      })}
+                      {enabledModels.map((model) => (
+                        <option
+                          key={model.modelId}
+                          value={buildEngineModelKey('native', model.modelId)}
+                        >
+                          {model.displayName}
                         </option>
                       ))}
                     </select>
+                    <CaretDown
+                      size={11}
+                      weight="bold"
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-2 text-[var(--ink-muted)]"
+                    />
+                  </div>
+
+                  {showEffortSelector && (
+                    <div className="relative inline-flex items-center">
+                      <select
+                        aria-label={m.composer.effortPrefix}
+                        value={reasoningEffort}
+                        onChange={(e) =>
+                          void onUpdateAgentConfig(activeAgent.agentId, {
+                            reasoningEffort: e.target.value as ReasoningEffortLevel
+                          })
+                        }
+                        className="appearance-none rounded-lg px-2.5 py-1 pr-6 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer bg-transparent"
+                      >
+                        {EFFORT_LEVELS.map((level) => (
+                          <option key={level} value={level}>
+                            {m.composer.effortPrefix}: {formatEffortLabel(level, locale)}
+                          </option>
+                        ))}
+                      </select>
+                      <CaretDown
+                        size={11}
+                        weight="bold"
+                        aria-hidden="true"
+                        className="pointer-events-none absolute right-1.5 text-[var(--ink-muted)]"
+                      />
+                    </div>
                   )}
 
-                  {isInProject && activeAgent && (
+                  {isInProject && (
                     <button
                       type="button"
-                      className="fg-icon-btn"
-                      style={{ minBlockSize: '24px', fontSize: '12px' }}
                       aria-pressed={activeAgent.isolationMode === 'git_worktree'}
                       title={
                         activeAgent.isolationMode === 'git_worktree'
@@ -569,86 +622,53 @@ export function ChatStage({
                           isolationMode: nextMode
                         });
                       }}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] transition-colors cursor-pointer ${
+                        activeAgent.isolationMode === 'git_worktree'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
                     >
-                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                        <circle cx="4.5" cy="4" r="1.5" stroke="currentColor" strokeWidth="1.3" />
-                        <circle cx="4.5" cy="12" r="1.5" stroke="currentColor" strokeWidth="1.3" />
-                        <circle cx="11.5" cy="6.5" r="1.5" stroke="currentColor" strokeWidth="1.3" />
-                        <path
-                          d="M4.5 5.5V10.5M4.5 6.5C7 6.5 8 6.5 10 6.5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                        />
-                      </svg>
+                      <GitBranch size={13} weight="regular" aria-hidden="true" />
                       <span>{m.composer.worktreeToggle}</span>
                     </button>
                   )}
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="fg-composer-hint-link"
-                  onClick={onOpenSettings}
-                >
-                  <span>{m.composer.noModelsHint}</span>
-                </button>
-              )}
-            </div>
+                </div>
 
-            <div className="fg-row" style={{ gap: '8px' }}>
-              {activeAgent && latestGauge && (
-                <button
-                  type="button"
-                  className="fg-context-ring-btn mono"
-                  title={m.composer.contextRingTitle(
-                    fillPct,
-                    latestGauge.estimatedInputTokens.toLocaleString(),
-                    latestGauge.triggerThreshold.toLocaleString()
+                <div className="flex items-center gap-2.5">
+                  {latestGauge && (
+                    <button
+                      type="button"
+                      title={m.composer.contextRingTitle(
+                        fillPct,
+                        latestGauge.estimatedInputTokens.toLocaleString(),
+                        latestGauge.triggerThreshold.toLocaleString()
+                      )}
+                      onClick={onOpenInspector}
+                      className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 font-mono text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                    >
+                      <span
+                        className="inline-block h-1.5 w-1.5 rounded-full"
+                        style={{ backgroundColor: horizonColor }}
+                        aria-hidden="true"
+                      />
+                      <span>{fillPct}%</span>
+                    </button>
                   )}
-                  onClick={onOpenInspector}
-                >
-                  <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
-                    <circle
-                      cx="8"
-                      cy="8"
-                      r={ringRadius}
-                      fill="none"
-                      stroke="var(--border-strong)"
-                      strokeWidth="2"
-                    />
-                    <circle
-                      cx="8"
-                      cy="8"
-                      r={ringRadius}
-                      fill="none"
-                      stroke={
-                        latestGauge.status === 'compacting'
-                          ? 'var(--tone-rose)'
-                          : latestGauge.status === 'approaching'
-                            ? 'var(--tone-amber)'
-                            : 'var(--accent)'
-                      }
-                      strokeWidth="2"
-                      strokeDasharray={ringCircumference}
-                      strokeDashoffset={ringDashOffset}
-                      strokeLinecap="round"
-                      transform="rotate(-90 8 8)"
-                    />
-                  </svg>
-                  <span>{fillPct}%</span>
-                </button>
-              )}
 
-              <button
-                type="submit"
-                className="fg-send-btn"
-                disabled={!draft.trim()}
-              >
-                <span>{m.composer.send}</span>
-              </button>
-            </div>
-          </div>
-        </form>
+                  <button
+                    type="submit"
+                    disabled={!draft.trim()}
+                    aria-label={m.composer.send}
+                    title={m.composer.send}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <ArrowUp size={15} weight="bold" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+        </div>
       </div>
     </>
   );

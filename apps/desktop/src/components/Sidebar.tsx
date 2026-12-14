@@ -1,4 +1,19 @@
 import { useState, type KeyboardEvent } from 'react';
+import {
+  CaretDown,
+  CaretRight,
+  Check,
+  FolderSimple,
+  GearSix,
+  NotePencil,
+  PencilSimple,
+  Plus,
+  SidebarSimple,
+  Trash,
+  UsersThree,
+  WarningCircle,
+  X
+} from '@phosphor-icons/react';
 import type {
   AgentInstanceSummary,
   CollabGroup,
@@ -7,9 +22,12 @@ import type {
 } from '@fugue/protocol';
 import { formatLifecycleState, getMessages, type EffectiveLocale } from '../i18n';
 import type { EventStreamStatus } from '../services/daemon-client';
+import { FugueMark } from './ui/FugueMark';
 
 export interface SidebarProps {
   locale: EffectiveLocale;
+  isOpen: boolean;
+  macOverlay: boolean;
   projects: ProjectWorkspace[];
   standaloneChats: AgentInstanceSummary[];
   getProjectAgents: (projectId: string) => AgentInstanceSummary[];
@@ -18,8 +36,10 @@ export interface SidebarProps {
   collabGroups: CollabGroup[];
   collabMembers: CollabGroupMember[];
   pendingApprovalAgentIds: ReadonlySet<string>;
+  hasAnyActiveModel: boolean;
   connectionMode: 'connecting' | 'live' | 'demo';
   streamStatus: EventStreamStatus;
+  onToggleSidebar: () => void;
   onSelectProject: (projectId: string) => void;
   onSelectAgent: (agentId: string) => void;
   onNewStandaloneChat: () => void;
@@ -30,10 +50,13 @@ export interface SidebarProps {
   onDeleteAgent: (agentId: string) => Promise<void>;
   onOpenCollab: (agentId?: string) => void;
   onOpenSettings: () => void;
+  onOpenProviders: () => void;
 }
 
 export function Sidebar({
   locale,
+  isOpen,
+  macOverlay,
   projects,
   standaloneChats,
   getProjectAgents,
@@ -42,8 +65,10 @@ export function Sidebar({
   collabGroups,
   collabMembers,
   pendingApprovalAgentIds,
+  hasAnyActiveModel,
   connectionMode,
   streamStatus,
+  onToggleSidebar,
   onSelectProject,
   onSelectAgent,
   onNewStandaloneChat,
@@ -53,7 +78,8 @@ export function Sidebar({
   onRenameAgent,
   onDeleteAgent,
   onOpenCollab,
-  onOpenSettings
+  onOpenSettings,
+  onOpenProviders
 }: SidebarProps) {
   const m = getMessages(locale);
 
@@ -97,96 +123,88 @@ export function Sidebar({
     return (
       <li
         key={agent.agentId}
-        className="fg-thread-row"
-        data-active={isActive ? 'true' : 'false'}
+        className={`group flex items-center gap-1 rounded-lg pr-1 transition-colors ${
+          isActive
+            ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+            : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+        }`}
       >
         {isRenaming ? (
           <input
             type="text"
-            className="fg-thread-rename-input"
             aria-label={m.sidebar.renameChat}
             value={renameDraft}
             autoFocus
             onChange={(e) => setRenameDraft(e.target.value)}
             onBlur={() => commitRename(agent.agentId)}
             onKeyDown={(e) => handleRenameKeyDown(e, agent.agentId)}
+            className="mx-1.5 my-0.5 flex-1 min-w-0 rounded-md bg-[var(--surface-elevated)] px-2 py-1 text-[12.5px] text-[var(--ink-primary)] outline-2 outline-[var(--accent)]"
           />
         ) : (
           <>
             <button
               type="button"
-              className="fg-thread-btn"
               aria-current={isActive ? 'true' : undefined}
               onClick={() => {
                 setConfirmDeleteId(null);
                 onSelectAgent(agent.agentId);
               }}
               title={`${agent.displayName} · ${formatLifecycleState(visualState, locale)}`}
+              className="flex flex-1 min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-[13px] cursor-pointer"
             >
               <span className="fg-dot" data-state={visualState} aria-hidden="true" />
-              <span className="fg-thread-title">{agent.displayName}</span>
-              {prefix && <span className="fg-thread-tag">{prefix}</span>}
+              <span className={`flex-1 truncate ${isActive ? 'font-medium' : 'font-normal'}`}>
+                {agent.displayName}
+              </span>
+              {prefix && (
+                <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">{prefix}</span>
+              )}
             </button>
 
-            <div className="fg-thread-actions">
+            <div className="hidden shrink-0 items-center gap-0.5 group-hover:inline-flex group-focus-within:inline-flex">
               {isConfirmingDelete ? (
                 <>
                   <button
                     type="button"
-                    className="fg-thread-mini-btn"
-                    style={{ color: 'var(--tone-rose)' }}
                     aria-label={m.common.delete}
                     title={m.common.delete}
                     onClick={() => {
                       setConfirmDeleteId(null);
                       void onDeleteAgent(agent.agentId);
                     }}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--tone-rose)] hover:bg-[var(--surface-elevated)] cursor-pointer"
                   >
-                    ✓
+                    <Check size={13} weight="bold" aria-hidden="true" />
                   </button>
                   <button
                     type="button"
-                    className="fg-thread-mini-btn"
                     aria-label={m.common.cancel}
                     title={m.common.cancel}
                     onClick={() => setConfirmDeleteId(null)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
                   >
-                    ✕
+                    <X size={13} weight="regular" aria-hidden="true" />
                   </button>
                 </>
               ) : (
                 <>
                   <button
                     type="button"
-                    className="fg-thread-mini-btn"
                     aria-label={m.sidebar.renameChat}
                     title={m.common.rename}
                     onClick={() => beginRename(agent)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
                   >
-                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="M11.5 2.5L13.5 4.5L5.5 12.5H3.5V10.5L11.5 2.5Z"
-                        stroke="currentColor"
-                        strokeWidth="1.3"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
+                    <PencilSimple size={13} weight="regular" aria-hidden="true" />
                   </button>
                   <button
                     type="button"
-                    className="fg-thread-mini-btn"
                     aria-label={m.sidebar.deleteChat}
                     title={m.common.delete}
                     onClick={() => setConfirmDeleteId(agent.agentId)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--tone-rose)] cursor-pointer"
                   >
-                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5"
-                        stroke="currentColor"
-                        strokeWidth="1.3"
-                        strokeLinecap="round"
-                      />
-                    </svg>
+                    <Trash size={13} weight="regular" aria-hidden="true" />
                   </button>
                 </>
               )}
@@ -197,279 +215,292 @@ export function Sidebar({
     );
   };
 
-  const engineStatusText =
-    connectionMode === 'live'
-      ? m.sidebar.engineReady
-      : connectionMode === 'connecting'
-        ? m.sidebar.engineConnecting
-        : m.sidebar.enginePreview;
-
-  const engineDotState =
-    connectionMode === 'live'
-      ? streamStatus === 'error'
-        ? 'error'
-        : 'connected'
-      : connectionMode === 'connecting'
-        ? 'AWAITING_APPROVAL'
-        : 'WAITING';
+  // Silent-when-healthy footer status: NEVER display fake "Engine ready" green dot.
+  const serviceIssue =
+    connectionMode === 'connecting'
+      ? { text: m.sidebar.serviceConnecting, tone: 'amber' as const }
+      : connectionMode === 'live' && streamStatus === 'error'
+        ? { text: m.sidebar.serviceDisconnected, tone: 'rose' as const }
+        : null;
 
   return (
-    <nav className="fg-sidebar" aria-label={m.sidebar.projectsSection}>
-      <div className="fg-sidebar-top">
+    <nav
+      aria-label={m.sidebar.projectsSection}
+      aria-hidden={!isOpen}
+      className={`flex min-h-0 flex-col overflow-hidden bg-[var(--surface-rail)] select-none ${
+        isOpen ? '' : 'invisible pointer-events-none'
+      }`}
+    >
+      {/* Fused macOS Overlay Header inside Sidebar */}
+      <div
+        data-tauri-drag-region
+        className={`fg-drag-region flex h-[52px] shrink-0 items-center justify-between pr-3 ${
+          macOverlay ? 'pl-[78px]' : 'pl-4'
+        }`}
+      >
+        <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
+          <FugueMark size={15} />
+          <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+            Fugue
+          </span>
+        </div>
+
         <button
           type="button"
-          className="fg-btn fg-btn-sm fg-sidebar-new-btn"
-          onClick={onNewStandaloneChat}
+          aria-label={m.topbar.toggleSidebar}
+          title={`${m.topbar.toggleSidebar} (⌘B)`}
+          onClick={onToggleSidebar}
+          className="fg-no-drag inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
         >
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path
-              d="M8 3V13M3 8H13"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-            />
-          </svg>
-          <span>{m.sidebar.newChat}</span>
+          <SidebarSimple size={15} weight="regular" aria-hidden="true" />
         </button>
       </div>
 
-      <div className="fg-sidebar-scroll">
+      {/* Primary Action: Borderless Ghost New Chat */}
+      <div className="px-3 pb-3">
+        <button
+          type="button"
+          onClick={onNewStandaloneChat}
+          className="flex w-full items-center justify-between rounded-lg bg-[var(--surface-hover)] px-2.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+        >
+          <span className="inline-flex items-center gap-2">
+            <NotePencil size={15} weight="regular" aria-hidden="true" />
+            <span>{m.sidebar.newChat}</span>
+          </span>
+          <span className="font-mono text-[11px] text-[var(--ink-muted)]">⌘N</span>
+        </button>
+      </div>
+
+      {/* Scrollable Navigation Tree */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-4 flex flex-col gap-5">
         {/* Standalone Chats */}
-        <section className="fg-ws-group">
-          <div className="fg-sidebar-section-head">
+        <section className="flex flex-col gap-1">
+          <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium tracking-[0.03em] text-[var(--ink-muted)]">
             <span>{m.sidebar.chatsSection}</span>
           </div>
           {standaloneChats.length === 0 ? (
-            <p className="fg-muted" style={{ paddingInline: '8px', fontSize: '12px' }}>
+            <p className="px-2.5 py-1 text-[12px] text-[var(--ink-muted)]">
               {m.sidebar.emptyChats}
             </p>
           ) : (
-            <ul className="fg-thread-list" role="list">
+            <ul className="flex flex-col gap-0.5" role="list">
               {standaloneChats.map((agent) => renderThreadRow(agent))}
             </ul>
           )}
         </section>
 
-        {/* Projects */}
-        <section className="fg-ws-group">
-          <div className="fg-sidebar-section-head">
+        {/* Local Projects */}
+        <section className="flex flex-col gap-1">
+          <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium tracking-[0.03em] text-[var(--ink-muted)]">
             <span>{m.sidebar.projectsSection}</span>
             <button
               type="button"
-              className="fg-thread-mini-btn"
               aria-label={m.sidebar.addProject}
               title={m.sidebar.addProject}
               onClick={onAddProject}
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
             >
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path
-                  d="M8 3.5V12.5M3.5 8H12.5"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                />
-              </svg>
+              <Plus size={13} weight="bold" aria-hidden="true" />
             </button>
           </div>
 
           {projects.length === 0 ? (
-            <p className="fg-muted" style={{ paddingInline: '8px', fontSize: '12px' }}>
+            <button
+              type="button"
+              onClick={onAddProject}
+              className="px-2.5 py-1 text-left text-[12px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)] transition-colors cursor-pointer"
+            >
               {m.sidebar.noProjects}
-            </p>
+            </button>
           ) : (
-            projects.map((project) => {
-              const isActiveProject = project.projectId === activeProjectId;
-              const isCollapsed = collapsedProjects[project.projectId] ?? !isActiveProject;
-              const projectAgents = getProjectAgents(project.projectId);
-              const projectGroups = collabGroups.filter((g) => g.projectId === project.projectId);
+            <div className="flex flex-col gap-1">
+              {projects.map((project) => {
+                const isActiveProject = project.projectId === activeProjectId;
+                const isCollapsed = collapsedProjects[project.projectId] ?? !isActiveProject;
+                const projectAgents = getProjectAgents(project.projectId);
+                const projectGroups = collabGroups.filter((g) => g.projectId === project.projectId);
 
-              const memberByAgentId = new Map<string, CollabGroupMember>();
-              for (const member of collabMembers) {
-                if (projectGroups.some((g) => g.groupId === member.groupId)) {
-                  memberByAgentId.set(member.agentId, member);
+                const memberByAgentId = new Map<string, CollabGroupMember>();
+                for (const member of collabMembers) {
+                  if (projectGroups.some((g) => g.groupId === member.groupId)) {
+                    memberByAgentId.set(member.agentId, member);
+                  }
                 }
-              }
-              const ungroupedAgents = projectAgents.filter((a) => !memberByAgentId.has(a.agentId));
+                const ungroupedAgents = projectAgents.filter((a) => !memberByAgentId.has(a.agentId));
 
-              return (
-                <div key={project.projectId} className="fg-ws-group">
-                  <div
-                    className="fg-ws-row"
-                    data-active={isActiveProject ? 'true' : 'false'}
-                  >
-                    <button
-                      type="button"
-                      className="fg-ws-header"
-                      aria-expanded={!isCollapsed}
-                      title={project.workspaceRoot}
-                      onClick={() => {
-                        if (!isActiveProject) {
-                          onSelectProject(project.projectId);
-                          setCollapsedProjects((prev) => ({
-                            ...prev,
-                            [project.projectId]: false
-                          }));
-                        } else {
-                          setCollapsedProjects((prev) => ({
-                            ...prev,
-                            [project.projectId]: !isCollapsed
-                          }));
-                        }
-                      }}
+                return (
+                  <div key={project.projectId} className="flex flex-col gap-0.5">
+                    <div
+                      className={`group flex items-center gap-0.5 rounded-lg pr-1 transition-colors ${
+                        isActiveProject
+                          ? 'text-[var(--ink-primary)]'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
                     >
-                      <span aria-hidden="true" style={{ fontSize: '11px', opacity: 0.7 }}>
-                        {isCollapsed ? '▸' : '▾'}
-                      </span>
-                      <span className="fg-ws-name">{project.name}</span>
-                    </button>
+                      <button
+                        type="button"
+                        aria-expanded={!isCollapsed}
+                        title={project.workspaceRoot}
+                        onClick={() => {
+                          if (!isActiveProject) {
+                            onSelectProject(project.projectId);
+                            setCollapsedProjects((prev) => ({
+                              ...prev,
+                              [project.projectId]: false
+                            }));
+                          } else {
+                            setCollapsedProjects((prev) => ({
+                              ...prev,
+                              [project.projectId]: !isCollapsed
+                            }));
+                          }
+                        }}
+                        className="flex flex-1 min-w-0 items-center gap-1.5 px-2 py-1.5 text-left text-[13px] font-medium cursor-pointer"
+                      >
+                        {isCollapsed ? (
+                          <CaretRight size={12} weight="bold" className="shrink-0 opacity-60" aria-hidden="true" />
+                        ) : (
+                          <CaretDown size={12} weight="bold" className="shrink-0 opacity-60" aria-hidden="true" />
+                        )}
+                        <FolderSimple size={14} weight="regular" className="shrink-0 opacity-75" aria-hidden="true" />
+                        <span className="truncate">{project.name}</span>
+                      </button>
 
-                    <div className="fg-ws-actions">
-                      <button
-                        type="button"
-                        className="fg-thread-mini-btn"
-                        aria-label={m.sidebar.newProjectAgent}
-                        title={m.sidebar.newProjectAgent}
-                        onClick={() => onCreateProjectAgent(project.projectId)}
-                      >
-                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                          <path
-                            d="M8 3.5V12.5M3.5 8H12.5"
-                            stroke="currentColor"
-                            strokeWidth="1.4"
-                            strokeLinecap="round"
-                          />
-                        </svg>
-                      </button>
-                      <button
-                        type="button"
-                        className="fg-thread-mini-btn"
-                        aria-label={m.sidebar.projectSettings}
-                        title={m.sidebar.projectSettings}
-                        onClick={() => onOpenProjectSettings(project.projectId)}
-                      >
-                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                          <circle cx="8" cy="8" r="2.2" stroke="currentColor" strokeWidth="1.3" />
-                          <path
-                            d="M8 2V3.2M8 12.8V14M14 8H12.8M3.2 8H2M12.24 3.76L11.39 4.61M4.61 11.39L3.76 12.24M12.24 12.24L11.39 11.39M4.61 4.61L3.76 3.76"
-                            stroke="currentColor"
-                            strokeWidth="1.3"
-                            strokeLinecap="round"
-                          />
-                        </svg>
-                      </button>
+                      <div className="hidden shrink-0 items-center gap-0.5 group-hover:inline-flex group-focus-within:inline-flex">
+                        <button
+                          type="button"
+                          aria-label={m.sidebar.newProjectAgent}
+                          title={m.sidebar.newProjectAgent}
+                          onClick={() => onCreateProjectAgent(project.projectId)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          <Plus size={13} weight="bold" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={m.sidebar.projectSettings}
+                          title={m.sidebar.projectSettings}
+                          onClick={() => onOpenProjectSettings(project.projectId)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          <GearSix size={13} weight="regular" aria-hidden="true" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
 
-                  {!isCollapsed && (
-                    <div style={{ paddingInlineStart: '10px' }}>
-                      {projectGroups.map((group) => {
-                        const members = collabMembers.filter((mem) => mem.groupId === group.groupId);
-                        const groupExpanded = expandedGroups[group.groupId] ?? false;
-                        const anyWorking = members.some((mem) => {
-                          const ag = projectAgents.find((a) => a.agentId === mem.agentId);
-                          return ag?.lifecycleState === 'WORKING';
-                        });
-                        return (
-                          <div key={group.groupId} className="fg-stack-sm" style={{ gap: '2px' }}>
-                            <div className="fg-row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
-                              <button
-                                type="button"
-                                className="fg-team-summary"
-                                onClick={() => onOpenCollab(members[0]?.agentId)}
-                              >
-                                <span
-                                  className="fg-row"
-                                  style={{ gap: '6px', minWidth: 0, flexWrap: 'nowrap' }}
+                    {!isCollapsed && (
+                      <div className="pl-2.5 flex flex-col gap-0.5">
+                        {projectGroups.map((group) => {
+                          const members = collabMembers.filter((mem) => mem.groupId === group.groupId);
+                          const groupExpanded = expandedGroups[group.groupId] ?? false;
+                          const anyWorking = members.some((mem) => {
+                            const ag = projectAgents.find((a) => a.agentId === mem.agentId);
+                            return ag?.lifecycleState === 'WORKING';
+                          });
+                          return (
+                            <div key={group.groupId} className="flex flex-col gap-0.5">
+                              <div className="flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenCollab(members[0]?.agentId)}
+                                  className="flex flex-1 min-w-0 items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                                 >
-                                  <span
-                                    className="fg-dot"
-                                    data-state={anyWorking ? 'WORKING' : 'WAITING'}
-                                    aria-hidden="true"
-                                  />
-                                  <span className="fg-thread-title">{group.name}</span>
-                                </span>
-                                <span className="fg-thread-tag">
-                                  {m.sidebar.teamBadge(members.length)}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                className="fg-thread-mini-btn"
-                                aria-label={groupExpanded ? m.common.collapse : m.common.expand}
-                                aria-expanded={groupExpanded}
-                                onClick={() =>
-                                  setExpandedGroups((prev) => ({
-                                    ...prev,
-                                    [group.groupId]: !groupExpanded
-                                  }))
-                                }
-                              >
-                                {groupExpanded ? '▾' : '▸'}
-                              </button>
-                            </div>
-
-                            {groupExpanded && (
-                              <ul
-                                className="fg-thread-list"
-                                role="list"
-                                style={{ paddingInlineStart: '8px' }}
-                              >
-                                {members.map((member) => {
-                                  const agent = projectAgents.find(
-                                    (a) => a.agentId === member.agentId
-                                  );
-                                  if (!agent) {
-                                    return null;
+                                  <span className="flex min-w-0 items-center gap-2">
+                                    <span
+                                      className="fg-dot"
+                                      data-state={anyWorking ? 'WORKING' : 'WAITING'}
+                                      aria-hidden="true"
+                                    />
+                                    <UsersThree size={13} weight="regular" className="shrink-0 opacity-75" aria-hidden="true" />
+                                    <span className="truncate">{group.name}</span>
+                                  </span>
+                                  <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">
+                                    {m.sidebar.teamBadge(members.length)}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={groupExpanded ? m.common.collapse : m.common.expand}
+                                  aria-expanded={groupExpanded}
+                                  onClick={() =>
+                                    setExpandedGroups((prev) => ({
+                                      ...prev,
+                                      [group.groupId]: !groupExpanded
+                                    }))
                                   }
-                                  const tag =
-                                    group.leadAgentId === agent.agentId
-                                      ? m.sidebar.leadRole
-                                      : undefined;
-                                  return renderThreadRow(agent, tag);
-                                })}
-                              </ul>
-                            )}
-                          </div>
-                        );
-                      })}
+                                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                >
+                                  {groupExpanded ? (
+                                    <CaretDown size={11} weight="bold" aria-hidden="true" />
+                                  ) : (
+                                    <CaretRight size={11} weight="bold" aria-hidden="true" />
+                                  )}
+                                </button>
+                              </div>
 
-                      {ungroupedAgents.length > 0 && (
-                        <ul className="fg-thread-list" role="list">
-                          {ungroupedAgents.map((agent) => renderThreadRow(agent))}
-                        </ul>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })
+                              {groupExpanded && (
+                                <ul className="flex flex-col gap-0.5 pl-2.5" role="list">
+                                  {members.map((member) => {
+                                    const agent = projectAgents.find((a) => a.agentId === member.agentId);
+                                    if (!agent) {
+                                      return null;
+                                    }
+                                    const tag =
+                                      group.leadAgentId === agent.agentId ? m.sidebar.leadRole : undefined;
+                                    return renderThreadRow(agent, tag);
+                                  })}
+                                </ul>
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {ungroupedAgents.length > 0 && (
+                          <ul className="flex flex-col gap-0.5" role="list">
+                            {ungroupedAgents.map((agent) => renderThreadRow(agent))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </section>
       </div>
 
-      <div className="fg-sidebar-footer">
+      {/* Silent-When-Healthy Sidebar Footer */}
+      <div className="shrink-0 px-3 py-3 flex items-center justify-between gap-2">
         <button
           type="button"
-          className="fg-sidebar-nav-btn"
           title={`${m.sidebar.settings} (⌘,)`}
           onClick={onOpenSettings}
+          className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
         >
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <circle cx="8" cy="8" r="2.2" stroke="currentColor" strokeWidth="1.35" />
-            <path
-              d="M8 1.8V3.1M8 12.9V14.2M14.2 8H12.9M3.1 8H1.8M12.38 3.62L11.46 4.54M4.54 11.46L3.62 12.38M12.38 12.38L11.46 11.46M4.54 4.54L3.62 3.62"
-              stroke="currentColor"
-              strokeWidth="1.35"
-              strokeLinecap="round"
-            />
-          </svg>
+          <GearSix size={15} weight="regular" aria-hidden="true" />
           <span>{m.sidebar.settings}</span>
         </button>
 
-        <div className="fg-engine-status" title={engineStatusText}>
-          <span className="fg-dot" data-state={engineDotState} aria-hidden="true" />
-          <span>{engineStatusText}</span>
-        </div>
+        {serviceIssue ? (
+          <span
+            className={`inline-flex items-center gap-1.5 px-1.5 text-[11.5px] ${
+              serviceIssue.tone === 'rose' ? 'text-[var(--tone-rose)]' : 'text-[var(--tone-amber)]'
+            }`}
+          >
+            <WarningCircle size={13} weight="fill" aria-hidden="true" />
+            <span className="truncate max-w-[118px]">{serviceIssue.text}</span>
+          </span>
+        ) : !hasAnyActiveModel ? (
+          <button
+            type="button"
+            onClick={onOpenProviders}
+            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] text-[var(--tone-amber)] hover:bg-[var(--tone-amber-soft)] transition-colors cursor-pointer"
+          >
+            <span className="fg-dot" data-state="AWAITING_APPROVAL" aria-hidden="true" />
+            <span>{m.sidebar.noModelStatus}</span>
+          </button>
+        ) : null}
       </div>
     </nav>
   );

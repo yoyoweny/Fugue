@@ -1,31 +1,40 @@
 [English](./DESIGN.md) | **简体中文**
 
-# Fugue（赋格）UI/UE 交互与视觉设计规范 (v1)
+# Fugue（赋格）桌面端设计系统（v0.2.0 · Studio Standard）
 
-Fugue 桌面端遵循 **复调极简主义（Polyphonic Minimalism）** 与主流 AI 工具一致的肌肉记忆：冷启动不偷偷探测本机环境、不堆砌引导介绍；点击「新对话」直接开启空白会话而无需选择目录；所有模型提供商、桥接工具、上下文甜品区与知识库均按自然直觉归位。
+Fugue（赋格）是一款透明、零黑盒的多项目多 Agent 桌面工作台。`v0.2.0` 视觉与交互体系全面采用 **Studio Standard（Operate 模式）**——对标 Antigravity、Codex、Grok Build、Claude Desktop 与 Linear 的当代无框 macOS 桌面端水准，实现零学习成本、诚实状态反馈与克制明净的色调层级。
 
----
+## 1. 核心设计原则
 
-## 1. 空间架构
+1. **信任优先、冷启动零探测**：首次启动绝不在后台静默扫描本机 CLI 或软件。本地桥接（`Codex CLI`、`OpenCode`）默认保持关闭，仅当用户在「设置 → 模型提供商」主动点击启用并检测后才会探测与挂载。
+2. **主画布严格三态（诚实状态机）**：
+   - **未接入模型态（`!hasAnyActiveModel && !activeAgent`）**：居中无框极简引导，提供唯一主操作「配置模型提供商」并直达模型提供商页，**绝不显示聊天输入框**。
+   - **有模型未选中态（`hasAnyActiveModel && !activeAgent`）**：安静开放留白，提供轻量内联入口（`新建对话`、`添加本地项目`），**绝不悬浮无主输入框**。
+   - **活跃 Agent 态（`Boolean(activeAgent)`）**：呈现无缝顶栏、阅读宽度对话流、无边框悬浮底部输入框（顶沿内嵌 2px 甜品区上下文色带），以及按需呼出的 `⌘I` 透视抽屉。
+3. **静默即健康（消除假绿灯）**：彻底移除面向工程师的底层进程「引擎已就绪」绿点。服务与模型均就绪时侧栏底部保持静默（仅保留左下角 `⚙ 设置`）；仅在未接入模型（可点击直达设置）或本地服务连接异常时呈现轻提示。
+4. **无边框色调层级**：彻底废除卡片套卡片与 1px 边框围栏，纯靠明暗面差（`--surface-canvas` / `--surface-rail` / `--surface-elevated` / `--surface-field`）、呼吸留白与字阶立起结构。
+5. **macOS 原生 Overlay 融合窗口**：侧栏全高无缝延伸至 macOS 红黄绿窗口按钮下方（`titleBarStyle: "Overlay"`、`hiddenTitle: true`、`core:window:allow-start-dragging`），彻底消除双标题栏割裂感。
 
-- **极简顶栏（`40px`）**：仅保留侧边栏折叠钮（`Cmd/Ctrl+B`）、品牌标识，以及仅在存在待审批操作时出现的柔和提醒胶囊；顶栏右侧不放设置图标，也不常驻透视按钮或端口号。
-- **左侧边栏（`248px`，可收起）**：
-  - **顶部主动作**：`+ 新对话` 直接在后台通用空间（`__general__`）开启干净空白对话，绝不弹目录选择框。
-  - **独立对话**：安静排列，仅保留极小状态点、标题及悬停重命名/删除微交互。
-  - **项目区**：顶部右侧 `+` 调用系统原生文件夹选择器挂载本地仓库；悬停项目行出现 `+`（在该项目下新建 Agent）和 `⚙`（打开**项目设置弹窗**管理项目专属知识库 `scope: 'project'`）；项目下的协作组折叠收纳。
-  - **左下角底部**：全球 AI 工具通用的 **`⚙ 设置`** 入口（`Cmd/Ctrl+,`）与静默引擎微灯。
-- **居中主画布（`760px` 阅读列）**：
-  - **空态 / 首屏**：极简留白画布 + 底部固定悬浮输入框，无大段自我介绍文字、无引导按钮墙、无未配置前的本地工具探测提示；若尚未启用任何模型，仅在输入区底部以极轻小字提示前往设置添加提供商。
-  - **活跃会话顶条（`44px`）**：展示当前对话名、项目标签（及独立分支徽标）、仅在成团时出现的 `对话 | 团队` 切换，以及**仅属于当前活跃 Agent 的「透视（`Cmd/Ctrl+I`）」按钮**（未选中或未创建 Agent 时完全不出现）。
-  - **永久底部悬浮输入区**：支持 `/` 快捷指令、`Enter` 发送 / `Shift+Enter` 换行（内置中文输入法 `isComposing` 防误触保护）、已启用模型与思考深度一体化选择器、Worktree 隔离开关及点击展开当前 Agent 透视的上下文微环。
-- **统一设置弹窗（`SettingsDialog`）**：标准左导航 + 右内容，**仅保留 3 个清爽模块**：
-  1. **通用**：外观主题（跟随系统 / 浅色 / 深色）、界面语言（跟随系统 / 简体中文 / English）、发送快捷键（`Enter` / `⌘+Enter`）。
-  2. **模型提供商（统一聚合）**：在同一列表收纳 OpenAI、DeepSeek、Anthropic Claude、Google Gemini、自定义兼容接口、Codex CLI、OpenCode 与官方 OAuth 预留位。API 提供商支持填写 Base URL / Key 后**拉取模型**及手动添加模型 ID，每个模型配简洁开关和独立 **`⚙` 微调弹窗**（配置单模型的最大上下文、甜品区触发阈值、最大输出与信任密级）；Codex CLI / OpenCode 默认未启用，仅在用户主动点击**「检测并启用」**后才探测本机状态。
-  3. **全局知识库**：集中管理对所有项目生效的全局知识（`scope: 'global'`）。
+## 2. 三层 Design Token 体系
 
----
+定义于 [apps/desktop/src/styles/workbench.css](../apps/desktop/src/styles/workbench.css)，基于 Tailwind CSS v4（`@tailwindcss/vite`）与原生 `light-dark()`（默认跟随系统外观，支持显式 `data-theme` 切换）：
 
-## 2. 视觉系统与精致微交互
+| 语义 Token | 浅色模式 | 深色模式 | 用途 |
+|---|---|---|---|
+| `--surface-canvas` | `#FAFAFB` | `#0E0F12` | 主画布底面 |
+| `--surface-rail` | `#F1F2F5` | `#141519` | 全高侧栏、透视抽屉、设置左栏 |
+| `--surface-elevated` | `#FFFFFF` | `#191B22` | 悬浮输入框、弹窗主体、审批面板 |
+| `--surface-field` | `#EBEDF2` | `#20232C` | 无边框内凹输入框、选择器、轻量标签 |
+| `--surface-code` | `#F3F4F7` | `#12141A` | 代码块与统一 Diff 审阅区 |
+| `--ink-primary` | `#111318` | `#F2F3F6` | 主正文与标题（对比度 >15:1） |
+| `--ink-secondary` | `#4A5160` | `#9EA4B2` | 辅助说明文本（对比度 >6.5:1） |
+| `--ink-muted` | `#646B7B` | `#7D8496` | 元数据与标签（满足 WCAG AA ≥4.6:1） |
+| `--accent` | `#4F5BD5` | `#7281FF` | 主按钮、聚焦环与上下文水位强调色 |
 
-- **自适应浅/深双主题（默认跟随系统）**：基于 `<meta name="color-scheme" content="light dark">` 与 CSS `light-dark()` 令牌驱动，无闪烁首屏加载。
-- **跟手触感反馈**：统一 `140ms cubic-bezier(0.2, 0, 0, 1)` 悬停高亮、微按压反馈、物理拨动开关（Switch）与悬停显隐微图标动效，同时完整适配 `prefers-reduced-motion`。
+语义色（`--tone-emerald`、`--tone-amber`、`--tone-rose`）严格限定于真实运行态（执行中、待审批、压缩阈值、错误告警），绝不作装饰用途。
+
+## 3. 组件原语与图标规范
+
+- **统一图标库**：全面采用 `@phosphor-icons/react`（笔画粗细统一，装饰性图标标注 `aria-hidden="true"`）；手写矢量仅保留三声部对位品牌徽标 `FugueMark`。
+- **无障碍原语**：使用 `@radix-ui/react-dialog`（`DialogShell`）、`@radix-ui/react-switch`（`Switch`）与 `@radix-ui/react-tabs`（Agent 透视抽屉），保证焦点陷阱、ESC 关闭与 Portal 层级不裁剪。
+- **排版与交互默认**：无衬线系统字体栈 + `tabular-nums` 等宽数字；默认跟随系统主题与语言（`zh-CN` / `en`）、`Enter` 发送（内置中文输入法选词保护，`Shift+Enter` 换行）；全局快捷键 `⌘B` 侧栏、`⌘N` 新对话、`⌘I` 透视、`⌘,` 设置。

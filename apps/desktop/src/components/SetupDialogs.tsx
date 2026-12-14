@@ -1,12 +1,7 @@
-import {
-  useEffect,
-  useId,
-  useRef,
-  useState,
-  type DialogHTMLAttributes,
-  type FormEvent
-} from 'react';
+import { useId, useState, type FormEvent } from 'react';
+import { FolderOpen } from '@phosphor-icons/react';
 import { getMessages, type EffectiveLocale } from '../i18n';
+import { DialogShell } from './ui/DialogShell';
 
 export interface RegisterProjectDialogProps {
   locale: EffectiveLocale;
@@ -24,8 +19,6 @@ export function RegisterProjectDialog({
   onSubmit
 }: RegisterProjectDialogProps) {
   const m = getMessages(locale);
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
   const nameId = useId();
   const pathId = useId();
 
@@ -33,59 +26,6 @@ export function RegisterProjectDialog({
   const [workspaceRoot, setWorkspaceRoot] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-    if (open && !dialog.open) {
-      dialog.showModal();
-    } else if (!open && dialog.open) {
-      dialog.close();
-    }
-  }, [open]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-
-    const handleClose = () => {
-      dialog.returnValue = '';
-      onClose();
-    };
-    dialog.addEventListener('close', handleClose);
-
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      const isOutside = (e: PointerEvent) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      const onPointerDown = (e: PointerEvent) => {
-        pressedOutside = isOutside(e);
-      };
-      const onPointerUp = (e: PointerEvent) => {
-        if (pressedOutside && isOutside(e)) {
-          dialog.close();
-        }
-        pressedOutside = false;
-      };
-      dialog.addEventListener('pointerdown', onPointerDown);
-      dialog.addEventListener('pointerup', onPointerUp);
-      return () => {
-        dialog.removeEventListener('close', handleClose);
-        dialog.removeEventListener('pointerdown', onPointerDown);
-        dialog.removeEventListener('pointerup', onPointerUp);
-      };
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-    };
-  }, [onClose]);
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -104,98 +44,92 @@ export function RegisterProjectDialog({
   };
 
   return (
-    <dialog
-      ref={dialogRef}
-      className="fg-dialog"
-      aria-labelledby={titleId}
-      {...({ closedby: 'any' } as unknown as DialogHTMLAttributes<HTMLDialogElement>)}
+    <DialogShell
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) {
+          onClose();
+        }
+      }}
+      title={m.dialogs.openProjectTitle}
+      description={m.dialogs.openProjectSubtitle}
+      closeLabel={m.common.close}
+      size="sm"
     >
-      {open && (
-        <>
-          <div className="fg-dialog-header">
-            <div className="fg-stack-sm" style={{ gap: '3px' }}>
-              <h1 id={titleId} className="fg-dialog-title">
-                {m.dialogs.openProjectTitle}
-              </h1>
-              <p className="fg-muted">{m.dialogs.openProjectSubtitle}</p>
-            </div>
-            <form method="dialog">
-              <button
-                type="submit"
-                className="fg-icon-btn"
-                value="cancel"
-                aria-label={m.common.close}
-              >
-                ✕
-              </button>
-            </form>
+      <form onSubmit={handleSubmit} className="flex flex-1 flex-col gap-4 overflow-y-auto px-6 pb-6">
+        <div className="h-px bg-[var(--edge-whisper)]" />
+
+        {error && (
+          <div
+            role="alert"
+            className="rounded-lg bg-[var(--tone-rose-soft)] px-3 py-2 text-[12.5px] text-[var(--tone-rose)]"
+          >
+            {error}
           </div>
+        )}
 
-          <form className="fg-dialog-body" onSubmit={handleSubmit}>
-            {error && (
-              <div role="alert" className="fg-error-banner">
-                {error}
-              </div>
-            )}
+        {onPickNativeFolder && (
+          <button
+            type="button"
+            onClick={() => void onPickNativeFolder()}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--surface-field)] px-3.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+          >
+            <FolderOpen size={15} weight="regular" aria-hidden="true" />
+            <span>{m.dialogs.pickFromOs}</span>
+          </button>
+        )}
 
-            {onPickNativeFolder && (
-              <button
-                type="button"
-                className="fg-btn"
-                onClick={() => void onPickNativeFolder()}
-              >
-                {m.dialogs.pickFromOs}
-              </button>
-            )}
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={pathId} className="text-[12px] font-medium text-[var(--ink-secondary)]">
+            {m.dialogs.folderPathLabel}
+          </label>
+          <input
+            id={pathId}
+            type="text"
+            value={workspaceRoot}
+            onChange={(e) => setWorkspaceRoot(e.target.value)}
+            placeholder={m.dialogs.folderPathPlaceholder}
+            required
+            autoFocus
+            className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+          />
+          <span className="text-[11.5px] text-[var(--ink-muted)]">
+            {m.dialogs.folderPathHint}
+          </span>
+        </div>
 
-            <div className="fg-stack-sm">
-              <label htmlFor={pathId} style={{ fontSize: '12.5px', fontWeight: 550 }}>
-                {m.dialogs.folderPathLabel}
-              </label>
-              <input
-                id={pathId}
-                type="text"
-                className="fg-input mono"
-                value={workspaceRoot}
-                onChange={(e) => setWorkspaceRoot(e.target.value)}
-                placeholder={m.dialogs.folderPathPlaceholder}
-                required
-                autoFocus
-              />
-              <span className="fg-muted" style={{ fontSize: '11.5px' }}>
-                {m.dialogs.folderPathHint}
-              </span>
-            </div>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={nameId} className="text-[12px] font-medium text-[var(--ink-secondary)]">
+            {m.dialogs.projectNameLabel}
+          </label>
+          <input
+            id={nameId}
+            type="text"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={m.dialogs.projectNamePlaceholder}
+            className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+          />
+        </div>
 
-            <div className="fg-stack-sm">
-              <label htmlFor={nameId} style={{ fontSize: '12.5px', fontWeight: 550 }}>
-                {m.dialogs.projectNameLabel}
-              </label>
-              <input
-                id={nameId}
-                type="text"
-                className="fg-input"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder={m.dialogs.projectNamePlaceholder}
-              />
-            </div>
-
-            <div className="fg-row" style={{ justifyContent: 'flex-end', marginTop: '4px' }}>
-              <button type="button" className="fg-btn" onClick={onClose} disabled={submitting}>
-                {m.common.cancel}
-              </button>
-              <button
-                type="submit"
-                className="fg-btn fg-btn-primary"
-                disabled={submitting || !workspaceRoot.trim()}
-              >
-                {submitting ? m.dialogs.openingProject : m.dialogs.openProjectSubmit}
-              </button>
-            </div>
-          </form>
-        </>
-      )}
-    </dialog>
+        <div className="flex items-center justify-end gap-2 pt-2">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={submitting}
+            className="rounded-lg bg-[var(--surface-field)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+          >
+            {m.common.cancel}
+          </button>
+          <button
+            type="submit"
+            disabled={submitting || !workspaceRoot.trim()}
+            className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          >
+            {submitting ? m.dialogs.openingProject : m.dialogs.openProjectSubmit}
+          </button>
+        </div>
+      </form>
+    </DialogShell>
   );
 }

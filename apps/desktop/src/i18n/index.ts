@@ -59,11 +59,20 @@ export interface Messages {
     teamBadge: (count: number) => string;
     leadRole: string;
     settings: string;
-    engineReady: string;
-    engineConnecting: string;
-    enginePreview: string;
+    noModelStatus: string;
+    serviceConnecting: string;
+    serviceDisconnected: string;
     renameChat: string;
     deleteChat: string;
+  };
+  stage: {
+    setupTitle: string;
+    setupDesc: string;
+    setupCta: string;
+    idleTitle: string;
+    idleNewChat: string;
+    idleAddProject: string;
+    needModelBanner: string;
   };
   chat: {
     viewChat: string;
@@ -287,16 +296,25 @@ const ZH_CN: Messages = {
     addProject: '添加本地项目',
     newProjectAgent: '在此项目新建 Agent',
     projectSettings: '项目设置与知识库',
-    noProjects: '点击右侧 + 添加本地项目',
+    noProjects: '点击 + 导入本地项目',
     emptyChats: '暂无独立对话',
     teamBadge: (count) => `${count} 人协作`,
     leadRole: '主控',
     settings: '设置',
-    engineReady: '引擎已就绪',
-    engineConnecting: '连接中…',
-    enginePreview: '预览模式',
+    noModelStatus: '未接入模型',
+    serviceConnecting: '正在连接本地服务…',
+    serviceDisconnected: '本地服务已断开',
     renameChat: '重命名',
     deleteChat: '删除'
+  },
+  stage: {
+    setupTitle: '连接你的第一个模型',
+    setupDesc: '配置 OpenAI、DeepSeek、Claude、Gemini 接口，或在设置中手动启用本地 Codex CLI。',
+    setupCta: '配置模型提供商',
+    idleTitle: '选择一个对话，或从左侧开始',
+    idleNewChat: '新建对话',
+    idleAddProject: '添加本地项目',
+    needModelBanner: '请先在下方启用至少一个模型，随后即可发起对话。'
   },
   chat: {
     viewChat: '对话',
@@ -529,11 +547,20 @@ const EN: Messages = {
     teamBadge: (count) => `${count} in team`,
     leadRole: 'Lead',
     settings: 'Settings',
-    engineReady: 'Engine ready',
-    engineConnecting: 'Connecting…',
-    enginePreview: 'Preview mode',
+    noModelStatus: 'No model configured',
+    serviceConnecting: 'Connecting to local service…',
+    serviceDisconnected: 'Local service disconnected',
     renameChat: 'Rename',
     deleteChat: 'Delete'
+  },
+  stage: {
+    setupTitle: 'Connect your first model',
+    setupDesc: 'Add OpenAI, DeepSeek, Claude, or Gemini credentials, or opt in to local Codex CLI in Settings.',
+    setupCta: 'Configure Model Providers',
+    idleTitle: 'Select a conversation, or start a new one',
+    idleNewChat: 'New Chat',
+    idleAddProject: 'Add Local Project',
+    needModelBanner: 'Enable at least one model below before starting a conversation.'
   },
   chat: {
     viewChat: 'Chat',

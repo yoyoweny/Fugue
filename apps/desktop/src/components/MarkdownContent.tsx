@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { Check, Copy } from '@phosphor-icons/react';
 import { parseCitations } from '../state/inspector-metrics';
 
 export interface MarkdownContentProps {
@@ -232,8 +233,17 @@ function CodeBlock({
     <div className="md-code-block">
       <div className="md-code-header">
         <span className="md-code-lang mono">{lang || 'text'}</span>
-        <button type="button" className="md-copy-btn" onClick={handleCopy}>
-          {copied ? copiedLabel : copyLabel}
+        <button
+          type="button"
+          className="md-copy-btn inline-flex items-center gap-1"
+          onClick={handleCopy}
+        >
+          {copied ? (
+            <Check size={12} weight="bold" aria-hidden="true" />
+          ) : (
+            <Copy size={12} weight="regular" aria-hidden="true" />
+          )}
+          <span>{copied ? copiedLabel : copyLabel}</span>
         </button>
       </div>
       <pre className="md-code-pre mono">

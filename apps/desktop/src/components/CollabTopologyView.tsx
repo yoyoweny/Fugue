@@ -1,4 +1,5 @@
 import { useId, useState, type FormEvent } from 'react';
+import { ChatText, PaperPlaneRight, UsersThree } from '@phosphor-icons/react';
 import type {
   AgentInstanceSummary,
   BlackboardTask,
@@ -72,10 +73,14 @@ export function CollabTopologyView({
 
   if (!activeGroup) {
     return (
-      <section className="fg-panel-card" style={{ padding: '24px' }}>
-        <h2 style={{ fontSize: '16px', fontWeight: 600 }}>{m.collab.noTeamTitle}</h2>
-        <p className="fg-secondary">{m.collab.noTeamBody}</p>
-      </section>
+      <div className="flex flex-col gap-2 py-8">
+        <h2 className="text-[16px] font-semibold text-[var(--ink-primary)]">
+          {m.collab.noTeamTitle}
+        </h2>
+        <p className="max-w-[520px] text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
+          {m.collab.noTeamBody}
+        </p>
+      </div>
     );
   }
 
@@ -90,143 +95,194 @@ export function CollabTopologyView({
   ];
 
   return (
-    <div className="fg-stack-md" style={{ gap: '18px' }}>
-      <section className="fg-panel-card" style={{ padding: '16px' }}>
-        <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-          <div className="fg-stack-sm" style={{ gap: '4px' }}>
-            <h2 style={{ fontSize: '16px', fontWeight: 600 }}>{activeGroup.name}</h2>
-            <p className="fg-secondary">{activeGroup.sharedGoal}</p>
+    <div className="flex flex-col gap-7">
+      {/* Group Overview & Member Switcher */}
+      <section className="flex flex-col gap-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center gap-2">
+              <UsersThree size={16} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+              <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+                {activeGroup.name}
+              </h2>
+            </div>
+            <p className="text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
+              {activeGroup.sharedGoal}
+            </p>
           </div>
           {activeGroup.leadAgentId && (
-            <span className="fg-subtle-tag mono">
+            <span className="rounded-md bg-[var(--surface-field)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-secondary)]">
               {m.collab.leadLabel}: @{aliasByAgentId.get(activeGroup.leadAgentId) ?? activeGroup.leadAgentId}
             </span>
           )}
         </div>
 
-        <div className="fg-row" style={{ gap: '6px' }}>
+        <div className="flex flex-wrap items-center gap-1.5">
           {groupMembers.map((member) => {
             const agent = projectAgents.find((a) => a.agentId === member.agentId);
             return (
               <button
                 key={member.agentId}
                 type="button"
-                className="fg-btn fg-btn-sm"
-                onClick={() => onSelectAgent(member.agentId)}
                 title={member.roleDirective}
+                onClick={() => onSelectAgent(member.agentId)}
+                className="inline-flex items-center gap-2 rounded-lg bg-[var(--surface-field)] px-2.5 py-1.5 text-[12px] text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
               >
                 <span
                   className="fg-dot"
                   data-state={agent?.lifecycleState ?? 'WAITING'}
                   aria-hidden="true"
                 />
-                <span className="mono">@{member.memberAlias}</span>
-                {member.focusScope && <span className="fg-muted">· {member.focusScope}</span>}
+                <span className="font-mono font-medium">@{member.memberAlias}</span>
+                {member.focusScope && (
+                  <span className="text-[var(--ink-muted)]">· {member.focusScope}</span>
+                )}
               </button>
             );
           })}
         </div>
       </section>
 
-      <section className="fg-kanban-3">
+      <div className="h-px bg-[var(--edge-whisper)]" />
+
+      {/* Flat Three-Column Tonal Kanban (zero 1px borders) */}
+      <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
         {columns.map((col) => (
-          <div key={col.key} className="fg-kanban-col">
-            <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-              <strong style={{ fontSize: '12.5px' }}>{col.label}</strong>
-              <span className="fg-muted mono">{col.items.length}</span>
+          <div key={col.key} className="flex flex-col gap-2.5 rounded-xl bg-[var(--surface-rail)] p-3.5">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                {col.label}
+              </span>
+              <span className="font-mono text-[11.5px] text-[var(--ink-muted)]">
+                {col.items.length}
+              </span>
             </div>
 
             {col.items.length === 0 ? (
-              <p className="fg-muted" style={{ fontSize: '12px' }}>
+              <p className="px-1 py-2 text-[12px] text-[var(--ink-muted)]">
                 {m.collab.noTasksInCol}
               </p>
             ) : (
-              col.items.map((task) => {
-                const assigneeAlias = task.assigneeAgentId
-                  ? aliasByAgentId.get(task.assigneeAgentId) ?? task.assigneeAgentId
-                  : '—';
-                return (
-                  <article key={task.taskId} className="fg-task-item">
-                    <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                      <strong style={{ fontSize: '13px', fontWeight: 560 }}>{task.title}</strong>
-                      <span className="fg-subtle-tag mono">@{assigneeAlias}</span>
-                    </div>
-                    <p className="fg-muted" style={{ fontSize: '12px' }}>
-                      {task.briefContext}
-                    </p>
-                    <div className="fg-row" style={{ gap: '4px' }}>
-                      {task.status === 'blocked' && (
-                        <span className="fg-subtle-tag" data-tone="amber">
-                          {m.collab.blockedTag}
+              <div className="flex flex-col gap-2">
+                {col.items.map((task) => {
+                  const assigneeAlias = task.assigneeAgentId
+                    ? aliasByAgentId.get(task.assigneeAgentId) ?? task.assigneeAgentId
+                    : '—';
+                  return (
+                    <article
+                      key={task.taskId}
+                      className="flex flex-col gap-1.5 rounded-lg bg-[var(--surface-elevated)] px-3 py-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <strong className="text-[12.5px] font-semibold leading-snug text-[var(--ink-primary)]">
+                          {task.title}
+                        </strong>
+                        <span className="shrink-0 rounded-md bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                          @{assigneeAlias}
                         </span>
-                      )}
-                      {task.dependsOn.map((dep) => (
-                        <span key={dep} className="fg-subtle-tag mono">
-                          {m.collab.dependsOn}: {dep}
-                        </span>
-                      ))}
-                    </div>
-                    {task.deliverableSummary && (
-                      <p className="fg-secondary" style={{ fontSize: '12px' }}>
-                        {task.deliverableSummary}
+                      </div>
+                      <p className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                        {task.briefContext}
                       </p>
-                    )}
-                  </article>
-                );
-              })
+                      {(task.status === 'blocked' || task.dependsOn.length > 0) && (
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          {task.status === 'blocked' && (
+                            <span className="rounded-md bg-[var(--tone-amber-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--tone-amber)]">
+                              {m.collab.blockedTag}
+                            </span>
+                          )}
+                          {task.dependsOn.map((dep) => (
+                            <span
+                              key={dep}
+                              className="rounded-md bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-muted)]"
+                            >
+                              {m.collab.dependsOn}: {dep}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {task.deliverableSummary && (
+                        <p className="text-[12px] text-[var(--ink-secondary)]">
+                          {task.deliverableSummary}
+                        </p>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
             )}
           </div>
         ))}
       </section>
 
-      <section className="fg-panel-card" style={{ padding: '16px' }}>
-        <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-          <strong style={{ fontSize: '13.5px' }}>{m.collab.boardTitle}</strong>
-          <span className="fg-muted" style={{ fontSize: '12px' }}>
-            {m.collab.boardHint}
-          </span>
+      <div className="h-px bg-[var(--edge-whisper)]" />
+
+      {/* Team Feed */}
+      <section className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ChatText size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+            <h3 className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+              {m.collab.boardTitle}
+            </h3>
+          </div>
+          <span className="text-[12px] text-[var(--ink-muted)]">{m.collab.boardHint}</span>
         </div>
 
-        <div className="fg-stack-sm">
+        <div className="flex flex-col gap-1.5">
           {groupBoard.map((post) => {
             const authorLabel = post.authorAgentId
               ? `@${aliasByAgentId.get(post.authorAgentId) ?? post.authorAgentId}`
               : m.collab.humanLabel;
             return (
-              <article key={post.msgSeq} className="fg-task-item">
-                <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                  <span className="mono" style={{ fontSize: '12px', fontWeight: 580 }}>
+              <article
+                key={post.msgSeq}
+                className="flex flex-col gap-1 rounded-lg bg-[var(--surface-rail)] px-3.5 py-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-[12px] font-semibold text-[var(--ink-primary)]">
                     {authorLabel}
                   </span>
-                  <div className="fg-row" style={{ gap: '4px' }}>
-                    {post.mentions.map((target) => (
-                      <span key={target} className="fg-subtle-tag mono">
-                        @{target}
-                      </span>
-                    ))}
-                  </div>
+                  {post.mentions.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {post.mentions.map((target) => (
+                        <span
+                          key={target}
+                          className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--accent)]"
+                        >
+                          @{target}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <p className="fg-secondary">{post.content}</p>
+                <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                  {post.content}
+                </p>
               </article>
             );
           })}
         </div>
 
-        <form className="fg-row" onSubmit={handleBoardSubmit}>
-          <label htmlFor={boardInputId} className="visually-hidden">
+        <form onSubmit={handleBoardSubmit} className="flex items-center gap-2">
+          <label htmlFor={boardInputId} className="sr-only">
             {m.collab.boardPlaceholder}
           </label>
           <input
             id={boardInputId}
             type="text"
-            className="fg-input"
-            style={{ flex: 1, minInlineSize: '220px' }}
             value={boardDraft}
             onChange={(e) => setBoardDraft(e.target.value)}
             placeholder={m.collab.boardPlaceholder}
+            className="flex-1 min-w-[200px] rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
           />
-          <button type="submit" className="fg-btn fg-btn-primary" disabled={!boardDraft.trim()}>
-            {m.collab.post}
+          <button
+            type="submit"
+            disabled={!boardDraft.trim()}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          >
+            <PaperPlaneRight size={13} weight="fill" aria-hidden="true" />
+            <span>{m.collab.post}</span>
           </button>
         </form>
       </section>

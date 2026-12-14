@@ -1,4 +1,5 @@
 import { useId, useMemo, useState } from 'react';
+import { ArrowUpRight, Books, MagnifyingGlass } from '@phosphor-icons/react';
 import type {
   KnowledgeCollection,
   KnowledgeDocumentMeta,
@@ -86,36 +87,47 @@ export function KnowledgeManagerView({
   );
 
   return (
-    <div className="fg-stack-md">
-      <div className="fg-stack-sm" style={{ gap: '2px' }}>
-        <strong style={{ fontSize: '14px' }}>
-          {scopeMode === 'global' ? m.kb.globalTitle : m.kb.projectTitle}
-        </strong>
-        <span className="fg-muted">
+    <div className="flex flex-col gap-6">
+      {/* Header */}
+      <div className="flex flex-col gap-1">
+        <div className="flex items-center gap-2">
+          <Books size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+          <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+            {scopeMode === 'global' ? m.kb.globalTitle : m.kb.projectTitle}
+          </h3>
+        </div>
+        <p className="text-[12.5px] text-[var(--ink-muted)]">
           {scopeMode === 'global' ? m.kb.globalSubtitle : m.kb.projectSubtitle}
-        </span>
+        </p>
       </div>
 
-      <div className="fg-filter-row">
-        <div style={{ flex: 1, minInlineSize: '200px' }}>
-          <label htmlFor={searchId} className="visually-hidden">
+      {/* Flat Search & Status Filter */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative flex-1 min-w-[200px]">
+          <MagnifyingGlass
+            size={14}
+            weight="regular"
+            aria-hidden="true"
+            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--ink-muted)]"
+          />
+          <label htmlFor={searchId} className="sr-only">
             {m.kb.searchPlaceholder}
           </label>
           <input
             id={searchId}
             type="search"
-            className="fg-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={m.kb.searchPlaceholder}
+            className="w-full rounded-lg bg-[var(--surface-field)] py-2 pl-8 pr-3 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
           />
         </div>
 
         <select
-          className="fg-select"
           aria-label={m.kb.statusAll}
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value as 'all' | TemporalDocStatus)}
+          className="rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
         >
           <option value="all">{m.kb.statusAll}</option>
           <option value="active">{m.kb.statusActive}</option>
@@ -123,96 +135,120 @@ export function KnowledgeManagerView({
         </select>
       </div>
 
+      {/* Authorized Collections Strip (flat tonal tiles, zero nested boxes) */}
       {visibleCollections.length > 0 && (
-        <div className="fg-row" style={{ gap: '8px' }}>
-          {visibleCollections.map((col) => {
-            const count = documents.filter((d) => d.collectionId === col.collectionId).length;
-            return (
-              <div
-                key={col.collectionId}
-                className="fg-panel-card"
-                style={{ minInlineSize: '190px', flex: '1 1 200px', gap: '4px' }}
-              >
-                <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                  <strong style={{ fontSize: '12.5px' }}>{col.name}</strong>
-                  <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
-                    {count}
+        <section className="flex flex-col gap-2">
+          <span className="text-[12px] font-medium text-[var(--ink-muted)]">
+            {m.kb.collectionsTitle}
+          </span>
+          <div className="flex flex-wrap gap-2">
+            {visibleCollections.map((col) => {
+              const count = documents.filter((d) => d.collectionId === col.collectionId).length;
+              return (
+                <div
+                  key={col.collectionId}
+                  className="flex min-w-[190px] flex-1 flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                      {col.name}
+                    </span>
+                    <span className="font-mono text-[11px] text-[var(--ink-muted)]">{count}</span>
+                  </div>
+                  <span className="text-[11px] text-[var(--ink-muted)]">
+                    {formatAccessTier(col.defaultTier, locale)}
                   </span>
                 </div>
-                <span className="fg-muted" style={{ fontSize: '11.5px' }}>
-                  {formatAccessTier(col.defaultTier, locale)}
-                </span>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        </section>
       )}
 
-      <div className="fg-stack-sm">
-        <strong className="fg-muted" style={{ fontSize: '12px' }}>
+      <div className="h-px bg-[var(--edge-whisper)]" />
+
+      {/* Document Version Lineage Timeline */}
+      <section className="flex flex-col gap-4">
+        <span className="text-[12px] font-medium text-[var(--ink-muted)]">
           {m.kb.timelineTitle(lineages.length)}
-        </strong>
+        </span>
 
         {lineages.length === 0 ? (
-          <div className="fg-panel-card">
-            <p className="fg-muted">{m.kb.emptyResults}</p>
-          </div>
+          <p className="py-2 text-[12.5px] text-[var(--ink-muted)]">{m.kb.emptyResults}</p>
         ) : (
-          lineages.map(({ lineageId, revisions }) => {
-            const latest = revisions[revisions.length - 1];
-            const col = latest ? collectionById.get(latest.collectionId) : undefined;
-            return (
-              <article key={lineageId} className="fg-panel-card">
-                <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                  <div className="fg-row" style={{ gap: '6px' }}>
-                    <strong style={{ fontSize: '13.5px' }}>{latest?.title ?? lineageId}</strong>
-                    {col && <span className="fg-subtle-tag">{col.name}</span>}
-                  </div>
-                  <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
-                    {m.kb.revisionsCount(revisions.length)}
-                  </span>
-                </div>
-
-                <div className="fg-stack-sm" style={{ gap: '6px' }}>
-                  {revisions.map((doc) => (
-                    <div key={doc.docId} className="fg-task-item">
-                      <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                        <div className="fg-row" style={{ gap: '6px' }}>
-                          <span
-                            className="fg-subtle-tag mono"
-                            data-tone={doc.status === 'active' ? 'emerald' : 'amber'}
-                          >
-                            {doc.version} ·{' '}
-                            {doc.status === 'active' ? m.kb.statusActive : m.kb.statusSuperseded}
-                          </span>
-                          <span className="fg-subtle-tag">
-                            {formatAccessTier(doc.accessTier, locale)}
-                          </span>
-                          <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
-                            {doc.effectiveFrom} → {doc.effectiveUntil ?? m.kb.untilPresent}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          className="fg-btn fg-btn-sm"
-                          onClick={() => onInspectDocument(doc.docId)}
-                        >
-                          {m.kb.inspectSource}
-                        </button>
-                      </div>
-                      {doc.changeSummary && (
-                        <p className="fg-secondary" style={{ fontSize: '12px' }}>
-                          {doc.changeSummary}
-                        </p>
+          <div className="flex flex-col gap-5">
+            {lineages.map(({ lineageId, revisions }, idx) => {
+              const latest = revisions[revisions.length - 1];
+              const col = latest ? collectionById.get(latest.collectionId) : undefined;
+              return (
+                <div key={lineageId} className="flex flex-col gap-2.5">
+                  {idx > 0 && <div className="mb-1 h-px bg-[var(--edge-whisper)]" />}
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <strong className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                        {latest?.title ?? lineageId}
+                      </strong>
+                      {col && (
+                        <span className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]">
+                          {col.name}
+                        </span>
                       )}
                     </div>
-                  ))}
+                    <span className="font-mono text-[11.5px] text-[var(--ink-muted)]">
+                      {m.kb.revisionsCount(revisions.length)}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-col gap-1">
+                    {revisions.map((doc) => (
+                      <div
+                        key={doc.docId}
+                        className="flex flex-col gap-1.5 rounded-lg bg-[var(--surface-rail)] px-3 py-2.5 transition-colors hover:bg-[var(--surface-hover)]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] font-medium ${
+                                doc.status === 'active'
+                                  ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+                                  : 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+                              }`}
+                            >
+                              {doc.version} ·{' '}
+                              {doc.status === 'active' ? m.kb.statusActive : m.kb.statusSuperseded}
+                            </span>
+                            <span className="rounded-md bg-[var(--surface-field)] px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)]">
+                              {formatAccessTier(doc.accessTier, locale)}
+                            </span>
+                            <span className="font-mono text-[11.5px] text-[var(--ink-muted)]">
+                              {doc.effectiveFrom} → {doc.effectiveUntil ?? m.kb.untilPresent}
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => onInspectDocument(doc.docId)}
+                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+                          >
+                            <span>{m.kb.inspectSource}</span>
+                            <ArrowUpRight size={13} weight="regular" aria-hidden="true" />
+                          </button>
+                        </div>
+
+                        {doc.changeSummary && (
+                          <p className="text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
+                            {doc.changeSummary}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </article>
-            );
-          })
+              );
+            })}
+          </div>
         )}
-      </div>
+      </section>
     </div>
   );
 }

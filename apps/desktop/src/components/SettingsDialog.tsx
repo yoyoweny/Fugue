@@ -1,11 +1,16 @@
+import { useEffect, useMemo, useState } from 'react';
 import {
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-  type DialogHTMLAttributes
-} from 'react';
+  ArrowClockwise,
+  Books,
+  Cpu,
+  GearSix,
+  Key,
+  Plug,
+  SlidersHorizontal,
+  Terminal,
+  Trash,
+  X
+} from '@phosphor-icons/react';
 import type {
   BridgeConfigureRpcParams,
   BridgeStatusSummary,
@@ -29,9 +34,15 @@ import {
 import type { SendShortcutPreference, ThemePreference } from '../state/workbench-store';
 import { KnowledgeManagerView } from './KnowledgeManagerView';
 import { ModelConfigModal } from './ModelConfigModal';
+import { DialogShell } from './ui/DialogShell';
+import { Switch } from './ui/Switch';
+
+export type SettingsSection = 'general' | 'providers' | 'global-kb';
 
 export interface SettingsDialogProps {
   open: boolean;
+  initialSection?: SettingsSection;
+  notice?: string | null;
   locale: EffectiveLocale;
   themePreference: ThemePreference;
   localePreference: LocalePreference;
@@ -57,8 +68,6 @@ export interface SettingsDialogProps {
   onConfigureBridge: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
   onInspectDocument: (docId: string) => void;
 }
-
-type SettingsSection = 'general' | 'providers' | 'global-kb';
 
 type ProviderSelectionId =
   | 'openai'
@@ -120,6 +129,8 @@ const EFFORT_LEVELS: readonly ReasoningEffortLevel[] = ['auto', 'low', 'medium',
 
 export function SettingsDialog({
   open,
+  initialSection = 'general',
+  notice = null,
   locale,
   themePreference,
   localePreference,
@@ -142,10 +153,8 @@ export function SettingsDialog({
   onInspectDocument
 }: SettingsDialogProps) {
   const m = getMessages(locale);
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
 
-  const [section, setSection] = useState<SettingsSection>('general');
+  const [section, setSection] = useState<SettingsSection>(initialSection);
   const [selectedProvider, setSelectedProvider] = useState<ProviderSelectionId>('openai');
 
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
@@ -159,66 +168,17 @@ export function SettingsDialog({
 
   const [editingModel, setEditingModel] = useState<ProviderModelConfigItem | null>(null);
 
-  // Local bridge draft controls
   const [bridgeModelDrafts, setBridgeModelDrafts] = useState<Record<string, string>>({});
   const [bridgeEffortDrafts, setBridgeEffortDrafts] = useState<Record<string, ReasoningEffortLevel>>({});
   const [bridgeFallbackDrafts, setBridgeFallbackDrafts] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
+    if (open) {
+      setSection(initialSection);
+      setError(null);
+      setFetchStatusNote(null);
     }
-    if (open && !dialog.open) {
-      dialog.showModal();
-    } else if (!open && dialog.open) {
-      dialog.close();
-    }
-  }, [open]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-    const handleClose = () => {
-      dialog.returnValue = '';
-      onClose();
-    };
-    dialog.addEventListener('close', handleClose);
-
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      const isTopMost = () => {
-        const openDialogs = document.querySelectorAll('dialog[open]');
-        return openDialogs[openDialogs.length - 1] === dialog;
-      };
-      const isOutside = (e: PointerEvent) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      const onPointerDown = (e: PointerEvent) => {
-        pressedOutside = isTopMost() && isOutside(e);
-      };
-      const onPointerUp = (e: PointerEvent) => {
-        if (pressedOutside && isTopMost() && isOutside(e)) {
-          dialog.close();
-        }
-        pressedOutside = false;
-      };
-      dialog.addEventListener('pointerdown', onPointerDown);
-      dialog.addEventListener('pointerup', onPointerUp);
-      return () => {
-        dialog.removeEventListener('close', handleClose);
-        dialog.removeEventListener('pointerdown', onPointerDown);
-        dialog.removeEventListener('pointerup', onPointerUp);
-      };
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-    };
-  }, [onClose]);
+  }, [open, initialSection]);
 
   const activePreset = API_PRESETS.find((p) => p.id === selectedProvider);
   const activeCredential = activePreset
@@ -264,13 +224,9 @@ export function SettingsDialog({
   );
 
   const handleSaveCredential = async () => {
-    if (!activePreset) {
-      return;
-    }
+    if (!activePreset) return;
     const apiKey = activeKeyDraft.trim();
-    if (!apiKey) {
-      return;
-    }
+    if (!apiKey) return;
     setError(null);
     setBusyKey(true);
     try {
@@ -288,9 +244,7 @@ export function SettingsDialog({
   };
 
   const handleClearCredential = async () => {
-    if (!activePreset) {
-      return;
-    }
+    if (!activePreset) return;
     setError(null);
     setBusyKey(true);
     try {
@@ -304,9 +258,7 @@ export function SettingsDialog({
   };
 
   const handleFetchModels = async () => {
-    if (!activePreset) {
-      return;
-    }
+    if (!activePreset) return;
     setError(null);
     setFetchStatusNote(null);
     setFetchingModels(true);
@@ -326,12 +278,12 @@ export function SettingsDialog({
     }
   };
 
-  const handleToggleModel = async (item: ProviderModelConfigItem) => {
+  const handleToggleModel = async (item: ProviderModelConfigItem, nextEnabled: boolean) => {
     setError(null);
     try {
       await onUpdateModelConfig({
         modelId: item.modelId,
-        enabled: !item.enabled,
+        enabled: nextEnabled,
         displayName: item.displayName,
         provider: item.provider,
         dialect: item.dialect,
@@ -347,13 +299,9 @@ export function SettingsDialog({
   };
 
   const handleAddManualModel = async () => {
-    if (!activePreset) {
-      return;
-    }
+    if (!activePreset) return;
     const modelId = manualModelDraft.trim();
-    if (!modelId) {
-      return;
-    }
+    if (!modelId) return;
     setError(null);
     try {
       await onUpdateModelConfig({
@@ -412,628 +360,708 @@ export function SettingsDialog({
     }
   };
 
+  const navItems: { id: SettingsSection; label: string; icon: typeof SlidersHorizontal }[] = [
+    { id: 'general', label: m.settings.navGeneral, icon: SlidersHorizontal },
+    { id: 'providers', label: m.settings.navProviders, icon: Cpu },
+    { id: 'global-kb', label: m.settings.navGlobalKb, icon: Books }
+  ];
+
   return (
     <>
-      <dialog
-        ref={dialogRef}
-        className="fg-dialog fg-dialog-wide"
-        aria-labelledby={titleId}
-        {...({ closedby: 'any' } as unknown as DialogHTMLAttributes<HTMLDialogElement>)}
+      <DialogShell
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) onClose();
+        }}
+        title={m.settings.title}
+        closeLabel={m.common.close}
+        size="wide"
+        hideHeader
       >
-        {open && (
-          <>
-            <div className="fg-dialog-header">
-              <h1 id={titleId} className="fg-dialog-title">
-                {m.settings.title}
-              </h1>
-              <form method="dialog">
+        <div className="grid h-full min-h-0 grid-cols-[192px_minmax(0,1fr)]">
+          {/* Seamless Left Settings Rail (luminance separation, zero border) */}
+          <nav
+            role="tablist"
+            aria-label={m.settings.title}
+            className="flex flex-col gap-1 bg-[var(--surface-rail)] px-3 py-5"
+          >
+            <div className="px-2.5 pb-3 text-[13px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+              {m.settings.title}
+            </div>
+            {navItems.map(({ id, label, icon: Icon }) => {
+              const selected = section === id;
+              return (
                 <button
-                  type="submit"
-                  className="fg-icon-btn"
-                  value="close"
-                  aria-label={m.common.close}
-                  autoFocus
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setSection(id)}
+                  className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                  }`}
                 >
-                  ✕
+                  <Icon size={15} weight={selected ? 'fill' : 'regular'} aria-hidden="true" />
+                  <span>{label}</span>
                 </button>
-              </form>
+              );
+            })}
+          </nav>
+
+          {/* Flat Right Detail Workspace */}
+          <div className="flex min-w-0 min-h-0 flex-col bg-[var(--surface-elevated)]">
+            <div className="flex items-center justify-between px-7 pt-5 pb-3 shrink-0">
+              <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+                {section === 'general'
+                  ? m.settings.navGeneral
+                  : section === 'providers'
+                    ? m.settings.navProviders
+                    : m.settings.navGlobalKb}
+              </h2>
+              <button
+                type="button"
+                aria-label={m.common.close}
+                onClick={onClose}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+              >
+                <X size={15} weight="regular" aria-hidden="true" />
+              </button>
             </div>
 
-            <div className="fg-settings-layout">
-              <nav className="fg-settings-nav" role="tablist" aria-label={m.settings.title}>
-                <button
-                  type="button"
-                  role="tab"
-                  className="fg-settings-nav-btn"
-                  aria-selected={section === 'general'}
-                  onClick={() => setSection('general')}
+            <div className="flex-1 min-h-0 overflow-y-auto px-7 pb-7 pt-2 flex flex-col gap-5">
+              {notice && section === 'providers' && (
+                <div
+                  role="status"
+                  className="rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--accent)]"
                 >
-                  {m.settings.navGeneral}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="fg-settings-nav-btn"
-                  aria-selected={section === 'providers'}
-                  onClick={() => setSection('providers')}
+                  {notice}
+                </div>
+              )}
+
+              {error && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--tone-rose)]"
                 >
-                  {m.settings.navProviders}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="fg-settings-nav-btn"
-                  aria-selected={section === 'global-kb'}
-                  onClick={() => setSection('global-kb')}
-                >
-                  {m.settings.navGlobalKb}
-                </button>
-              </nav>
+                  {error}
+                </div>
+              )}
 
-              <div className="fg-settings-content">
-                {error && (
-                  <div role="alert" className="fg-error-banner">
-                    {error}
-                  </div>
-                )}
-
-                {section === 'general' && (
-                  <>
-                    <div className="fg-setting-row">
-                      <div className="fg-stack-sm" style={{ gap: '2px' }}>
-                        <strong style={{ fontSize: '13.5px' }}>{m.settings.appearanceLabel}</strong>
-                        <span className="fg-muted">{m.settings.appearanceHint}</span>
-                      </div>
-                      <div className="fg-segmented" role="group" aria-label={m.settings.appearanceLabel}>
-                        {(
-                          [
-                            { id: 'system', label: m.settings.themeSystem },
-                            { id: 'light', label: m.settings.themeLight },
-                            { id: 'dark', label: m.settings.themeDark }
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            className="fg-seg-btn"
-                            aria-selected={themePreference === opt.id}
-                            onClick={() => onChangeTheme(opt.id)}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
+              {/* General Section — Flat Borderless Rows */}
+              {section === 'general' && (
+                <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
+                  <div className="flex flex-wrap items-center justify-between gap-4 py-4 first:pt-1">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                        {m.settings.appearanceLabel}
+                      </span>
+                      <span className="text-[12px] text-[var(--ink-muted)]">
+                        {m.settings.appearanceHint}
+                      </span>
                     </div>
-
-                    <div className="fg-setting-row">
-                      <div className="fg-stack-sm" style={{ gap: '2px' }}>
-                        <strong style={{ fontSize: '13.5px' }}>{m.settings.languageLabel}</strong>
-                        <span className="fg-muted">{m.settings.languageHint}</span>
-                      </div>
-                      <div className="fg-segmented" role="group" aria-label={m.settings.languageLabel}>
-                        {(
-                          [
-                            { id: 'system', label: m.settings.langSystem },
-                            { id: 'zh-CN', label: m.settings.langZh },
-                            { id: 'en', label: m.settings.langEn }
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            className="fg-seg-btn"
-                            aria-selected={localePreference === opt.id}
-                            onClick={() => onChangeLocale(opt.id)}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="fg-setting-row" style={{ borderBlockEnd: 0 }}>
-                      <div className="fg-stack-sm" style={{ gap: '2px' }}>
-                        <strong style={{ fontSize: '13.5px' }}>{m.settings.sendKeyLabel}</strong>
-                        <span className="fg-muted">{m.settings.sendKeyHint}</span>
-                      </div>
-                      <select
-                        className="fg-select"
-                        aria-label={m.settings.sendKeyLabel}
-                        value={sendShortcut}
-                        onChange={(e) => onChangeSendShortcut(e.target.value as SendShortcutPreference)}
-                      >
-                        <option value="enter">{m.settings.sendEnter}</option>
-                        <option value="mod-enter">{m.settings.sendModEnter}</option>
-                      </select>
-                    </div>
-                  </>
-                )}
-
-                {section === 'providers' && (
-                  <div className="fg-providers-layout">
-                    {/* Unified Provider Directory */}
-                    <div className="fg-provider-list">
-                      <div>
-                        <div className="fg-provider-group-label">{m.settings.providersGroupApi}</div>
-                        {API_PRESETS.map((preset) => {
-                          const cred = credentials.find((c) => c.provider === preset.family);
-                          const display =
-                            preset.id === 'custom' ? m.settings.providerCustomName : preset.label;
-                          return (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              className="fg-provider-item"
-                              aria-selected={selectedProvider === preset.id}
-                              onClick={() => {
-                                setError(null);
-                                setFetchStatusNote(null);
-                                setSelectedProvider(preset.id);
-                              }}
-                            >
-                              <span>{display}</span>
-                              {cred?.configured && (
-                                <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      <div>
-                        <div className="fg-provider-group-label">{m.settings.providersGroupCli}</div>
-                        {(['bridge:codex', 'bridge:opencode'] as const).map((engineType) => {
-                          const bridge = bridges.find((b) => b.engineType === engineType);
-                          const label = engineType === 'bridge:codex' ? 'Codex CLI' : 'OpenCode';
-                          return (
-                            <button
-                              key={engineType}
-                              type="button"
-                              className="fg-provider-item"
-                              aria-selected={selectedProvider === engineType}
-                              onClick={() => {
-                                setError(null);
-                                setFetchStatusNote(null);
-                                setSelectedProvider(engineType);
-                              }}
-                            >
-                              <span>{label}</span>
-                              {bridge?.enabled && (
-                                <span
-                                  className="fg-dot"
-                                  data-state={
-                                    bridge.quotaExhausted
-                                      ? 'AWAITING_APPROVAL'
-                                      : bridge.available
-                                        ? 'WORKING'
-                                        : 'PAUSED'
-                                  }
-                                  aria-hidden="true"
-                                />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      <div>
-                        <div className="fg-provider-group-label">{m.settings.providersGroupOauth}</div>
+                    <div
+                      role="group"
+                      aria-label={m.settings.appearanceLabel}
+                      className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-field)] p-0.5"
+                    >
+                      {(
+                        [
+                          { id: 'system', label: m.settings.themeSystem },
+                          { id: 'light', label: m.settings.themeLight },
+                          { id: 'dark', label: m.settings.themeDark }
+                        ] as const
+                      ).map((opt) => (
                         <button
+                          key={opt.id}
                           type="button"
-                          className="fg-provider-item"
-                          aria-selected={selectedProvider === 'oauth'}
-                          onClick={() => {
-                            setError(null);
-                            setFetchStatusNote(null);
-                            setSelectedProvider('oauth');
-                          }}
+                          aria-pressed={themePreference === opt.id}
+                          onClick={() => onChangeTheme(opt.id)}
+                          className={`rounded-md px-3 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                            themePreference === opt.id
+                              ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                              : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                          }`}
                         >
-                          <span>{m.settings.providerOauthName}</span>
+                          {opt.label}
                         </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                        {m.settings.languageLabel}
+                      </span>
+                      <span className="text-[12px] text-[var(--ink-muted)]">
+                        {m.settings.languageHint}
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label={m.settings.languageLabel}
+                      className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-field)] p-0.5"
+                    >
+                      {(
+                        [
+                          { id: 'system', label: m.settings.langSystem },
+                          { id: 'zh-CN', label: m.settings.langZh },
+                          { id: 'en', label: m.settings.langEn }
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={localePreference === opt.id}
+                          onClick={() => onChangeLocale(opt.id)}
+                          className={`rounded-md px-3 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                            localePreference === opt.id
+                              ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                              : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                        {m.settings.sendKeyLabel}
+                      </span>
+                      <span className="text-[12px] text-[var(--ink-muted)]">
+                        {m.settings.sendKeyHint}
+                      </span>
+                    </div>
+                    <select
+                      aria-label={m.settings.sendKeyLabel}
+                      value={sendShortcut}
+                      onChange={(e) => onChangeSendShortcut(e.target.value as SendShortcutPreference)}
+                      className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <option value="enter">{m.settings.sendEnter}</option>
+                      <option value="mod-enter">{m.settings.sendModEnter}</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {/* Unified Model Providers — Flat Master-Detail (ZERO nested card cages) */}
+              {section === 'providers' && (
+                <div className="grid grid-cols-[172px_minmax(0,1fr)] gap-7 min-h-0">
+                  {/* Provider Directory */}
+                  <div className="flex flex-col gap-4">
+                    <div className="flex flex-col gap-0.5">
+                      <div className="px-2 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
+                        {m.settings.providersGroupApi}
                       </div>
+                      {API_PRESETS.map((preset) => {
+                        const cred = credentials.find((c) => c.provider === preset.family);
+                        const presetConfigured = Boolean(
+                          cred?.configured &&
+                            (preset.family !== 'openai-compat' ||
+                              (preset.id === 'deepseek'
+                                ? Boolean(cred.baseUrl?.toLowerCase().includes('deepseek'))
+                                : preset.id === 'openai'
+                                  ? !cred.baseUrl || cred.baseUrl.toLowerCase().includes('openai.com')
+                                  : Boolean(
+                                      cred.baseUrl &&
+                                        !cred.baseUrl.toLowerCase().includes('openai.com') &&
+                                        !cred.baseUrl.toLowerCase().includes('deepseek')
+                                    )))
+                        );
+                        const display =
+                          preset.id === 'custom' ? m.settings.providerCustomName : preset.label;
+                        const selected = selectedProvider === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            aria-selected={selected}
+                            onClick={() => {
+                              setError(null);
+                              setFetchStatusNote(null);
+                              setSelectedProvider(preset.id);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                                : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                            }`}
+                          >
+                            <span className="truncate">{display}</span>
+                            {presetConfigured && (
+                              <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
 
-                    {/* Provider Detail Pane */}
-                    <div className="fg-stack-md">
-                      {activePreset && (
-                        <>
-                          <div className="fg-panel-card">
-                            <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                              <strong style={{ fontSize: '14px' }}>
+                    <div className="flex flex-col gap-0.5">
+                      <div className="px-2 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
+                        {m.settings.providersGroupCli}
+                      </div>
+                      {(['bridge:codex', 'bridge:opencode'] as const).map((engineType) => {
+                        const bridge = bridges.find((b) => b.engineType === engineType);
+                        const label = engineType === 'bridge:codex' ? 'Codex CLI' : 'OpenCode';
+                        const selected = selectedProvider === engineType;
+                        return (
+                          <button
+                            key={engineType}
+                            type="button"
+                            aria-selected={selected}
+                            onClick={() => {
+                              setError(null);
+                              setFetchStatusNote(null);
+                              setSelectedProvider(engineType);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                                : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                            }`}
+                          >
+                            <span className="truncate">{label}</span>
+                            {bridge?.enabled && (
+                              <span
+                                className="fg-dot"
+                                data-state={
+                                  bridge.quotaExhausted
+                                    ? 'AWAITING_APPROVAL'
+                                    : bridge.available
+                                      ? 'WORKING'
+                                      : 'PAUSED'
+                                }
+                                aria-hidden="true"
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-col gap-0.5">
+                      <div className="px-2 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
+                        {m.settings.providersGroupOauth}
+                      </div>
+                      <button
+                        type="button"
+                        aria-selected={selectedProvider === 'oauth'}
+                        onClick={() => {
+                          setError(null);
+                          setFetchStatusNote(null);
+                          setSelectedProvider('oauth');
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                          selectedProvider === 'oauth'
+                            ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                            : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                        }`}
+                      >
+                        <span className="truncate">{m.settings.providerOauthName}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Provider Detail — Pure Open Typographic Flow */}
+                  <div className="flex min-w-0 flex-col gap-6">
+                    {activePreset && (
+                      <>
+                        <section className="flex flex-col gap-4">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-2">
+                              <Key size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+                              <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
                                 {activePreset.id === 'custom'
                                   ? m.settings.providerCustomName
                                   : activePreset.label}
-                              </strong>
-                              {activeCredential?.configured ? (
-                                <span className="fg-subtle-tag" data-tone="emerald">
-                                  {m.settings.configured}
-                                  {activeCredential.maskedHint
-                                    ? ` · ${activeCredential.maskedHint}`
-                                    : ''}
-                                </span>
-                              ) : (
-                                <span className="fg-subtle-tag">{m.settings.notConfigured}</span>
-                              )}
+                              </h3>
                             </div>
-
-                            <div className="fg-stack-sm">
-                              <label style={{ fontSize: '12px', fontWeight: 540 }}>
-                                {m.settings.baseUrlLabel}
-                              </label>
-                              <input
-                                type="url"
-                                autoComplete="off"
-                                className="fg-input mono"
-                                value={activeBaseUrlValue}
-                                onChange={(e) =>
-                                  setUrlDrafts((prev) => ({
-                                    ...prev,
-                                    [activePreset.id]: e.target.value
-                                  }))
-                                }
-                                placeholder={activePreset.defaultBaseUrl || 'https://...'}
-                              />
-                            </div>
-
-                            <div className="fg-stack-sm">
-                              <label style={{ fontSize: '12px', fontWeight: 540 }}>
-                                {m.settings.apiKeyLabel}
-                              </label>
-                              <input
-                                type="password"
-                                autoComplete="off"
-                                className="fg-input mono"
-                                value={activeKeyDraft}
-                                onChange={(e) =>
-                                  setKeyDrafts((prev) => ({
-                                    ...prev,
-                                    [activePreset.id]: e.target.value
-                                  }))
-                                }
-                                placeholder={
-                                  activeCredential?.configured
-                                    ? m.settings.apiKeyPlaceholderRotate
-                                    : m.settings.apiKeyPlaceholderNew
-                                }
-                              />
-                            </div>
-
-                            <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                              <button
-                                type="button"
-                                className="fg-btn fg-btn-sm"
-                                disabled={fetchingModels}
-                                onClick={() => void handleFetchModels()}
-                              >
-                                {fetchingModels
-                                  ? m.settings.fetchingModels
-                                  : m.settings.fetchModels}
-                              </button>
-
-                              <div className="fg-row" style={{ gap: '6px' }}>
-                                {activeCredential?.configured && (
-                                  <button
-                                    type="button"
-                                    className="fg-btn fg-btn-sm fg-btn-danger"
-                                    disabled={busyKey}
-                                    onClick={() => void handleClearCredential()}
-                                  >
-                                    {m.settings.clearCredential}
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="fg-btn fg-btn-sm fg-btn-primary"
-                                  disabled={busyKey || !activeKeyDraft.trim()}
-                                  onClick={() => void handleSaveCredential()}
-                                >
-                                  {busyKey ? m.common.saving : m.settings.saveCredential}
-                                </button>
-                              </div>
-                            </div>
-
-                            {fetchStatusNote && (
-                              <span className="fg-muted" style={{ fontSize: '12px' }}>
-                                {fetchStatusNote}
+                            {activeCredential?.configured ? (
+                              <span className="text-[12px] font-medium text-[var(--tone-emerald)]">
+                                {m.settings.configured}
+                                {activeCredential.maskedHint ? ` · ${activeCredential.maskedHint}` : ''}
+                              </span>
+                            ) : (
+                              <span className="text-[12px] text-[var(--ink-muted)]">
+                                {m.settings.notConfigured}
                               </span>
                             )}
                           </div>
 
-                          <div className="fg-panel-card">
-                            <strong style={{ fontSize: '13px' }}>{m.settings.modelsListTitle}</strong>
+                          <div className="flex flex-col gap-1.5">
+                            <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                              {m.settings.baseUrlLabel}
+                            </label>
+                            <input
+                              type="url"
+                              autoComplete="off"
+                              value={activeBaseUrlValue}
+                              onChange={(e) =>
+                                setUrlDrafts((prev) => ({
+                                  ...prev,
+                                  [activePreset.id]: e.target.value
+                                }))
+                              }
+                              placeholder={activePreset.defaultBaseUrl || 'https://...'}
+                              className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                            />
+                          </div>
 
-                            {providerModelsList.length === 0 ? (
-                              <p className="fg-muted">{m.settings.noModelsYet}</p>
-                            ) : (
-                              <div className="fg-stack-sm">
-                                {providerModelsList.map((item) => (
-                                  <div key={item.modelId} className="fg-model-row">
-                                    <div
-                                      className="fg-stack-sm"
-                                      style={{ gap: '1px', minWidth: 0, flex: 1 }}
-                                    >
-                                      <strong
-                                        style={{
-                                          fontSize: '12.5px',
-                                          overflow: 'hidden',
-                                          textOverflow: 'ellipsis',
-                                          whiteSpace: 'nowrap'
-                                        }}
-                                      >
-                                        {item.displayName}
-                                      </strong>
-                                      <span className="fg-muted mono" style={{ fontSize: '11px' }}>
-                                        {item.modelId} ·{' '}
-                                        {Math.round(item.maxContextWindow / 1000)}K
-                                      </span>
-                                    </div>
+                          <div className="flex flex-col gap-1.5">
+                            <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                              {m.settings.apiKeyLabel}
+                            </label>
+                            <input
+                              type="password"
+                              autoComplete="off"
+                              value={activeKeyDraft}
+                              onChange={(e) =>
+                                setKeyDrafts((prev) => ({
+                                  ...prev,
+                                  [activePreset.id]: e.target.value
+                                }))
+                              }
+                              placeholder={
+                                activeCredential?.configured
+                                  ? m.settings.apiKeyPlaceholderRotate
+                                  : m.settings.apiKeyPlaceholderNew
+                              }
+                              className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                            />
+                          </div>
 
-                                    <div className="fg-row" style={{ gap: '8px', flexWrap: 'nowrap' }}>
-                                      <button
-                                        type="button"
-                                        className="fg-icon-btn"
-                                        style={{ minBlockSize: '26px', minInlineSize: '26px' }}
-                                        aria-label={m.settings.modelSettingsTitle(item.displayName)}
-                                        title={m.settings.modelSettingsTitle(item.displayName)}
-                                        onClick={() => setEditingModel(item)}
-                                      >
-                                        <svg
-                                          width="13"
-                                          height="13"
-                                          viewBox="0 0 16 16"
-                                          fill="none"
-                                          aria-hidden="true"
-                                        >
-                                          <circle
-                                            cx="8"
-                                            cy="8"
-                                            r="2.2"
-                                            stroke="currentColor"
-                                            strokeWidth="1.3"
-                                          />
-                                          <path
-                                            d="M8 2V3.2M8 12.8V14M14 8H12.8M3.2 8H2M12.24 3.76L11.39 4.61M4.61 11.39L3.76 12.24M12.24 12.24L11.39 11.39M4.61 4.61L3.76 3.76"
-                                            stroke="currentColor"
-                                            strokeWidth="1.3"
-                                            strokeLinecap="round"
-                                          />
-                                        </svg>
-                                      </button>
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              disabled={fetchingModels}
+                              onClick={() => void handleFetchModels()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                            >
+                              <ArrowClockwise
+                                size={13}
+                                weight="regular"
+                                className={fetchingModels ? 'animate-spin' : ''}
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {fetchingModels ? m.settings.fetchingModels : m.settings.fetchModels}
+                              </span>
+                            </button>
 
-                                      <button
-                                        type="button"
-                                        role="switch"
-                                        className="fg-switch"
-                                        aria-checked={item.enabled}
-                                        aria-label={`${item.displayName} ${item.enabled ? m.common.enabled : m.common.disabled}`}
-                                        onClick={() => void handleToggleModel(item)}
-                                      >
-                                        <span className="fg-switch-thumb" aria-hidden="true" />
-                                      </button>
-                                    </div>
+                            <div className="flex items-center gap-2">
+                              {activeCredential?.configured && (
+                                <button
+                                  type="button"
+                                  disabled={busyKey}
+                                  onClick={() => void handleClearCredential()}
+                                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
+                                >
+                                  <Trash size={13} weight="regular" aria-hidden="true" />
+                                  <span>{m.settings.clearCredential}</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busyKey || !activeKeyDraft.trim()}
+                                onClick={() => void handleSaveCredential()}
+                                className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                              >
+                                {busyKey ? m.common.saving : m.settings.saveCredential}
+                              </button>
+                            </div>
+                          </div>
+
+                          {fetchStatusNote && (
+                            <p className="text-[12px] text-[var(--ink-muted)]">{fetchStatusNote}</p>
+                          )}
+                        </section>
+
+                        <div className="h-px bg-[var(--edge-whisper)]" />
+
+                        {/* Flat Borderless Models List */}
+                        <section className="flex flex-col gap-3">
+                          <h4 className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                            {m.settings.modelsListTitle}
+                          </h4>
+
+                          {providerModelsList.length === 0 ? (
+                            <p className="text-[12.5px] text-[var(--ink-muted)]">
+                              {m.settings.noModelsYet}
+                            </p>
+                          ) : (
+                            <div className="flex flex-col gap-0.5">
+                              {providerModelsList.map((item) => (
+                                <div
+                                  key={item.modelId}
+                                  className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2 hover:bg-[var(--surface-hover)] transition-colors"
+                                >
+                                  <div className="min-w-0 flex-1 flex flex-col">
+                                    <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                                      {item.displayName}
+                                    </span>
+                                    <span className="truncate font-mono text-[11px] text-[var(--ink-muted)]">
+                                      {item.modelId} · {Math.round(item.maxContextWindow / 1000)}K
+                                    </span>
                                   </div>
-                                ))}
-                              </div>
+
+                                  <div className="flex shrink-0 items-center gap-2.5">
+                                    <button
+                                      type="button"
+                                      aria-label={m.settings.modelSettingsTitle(item.displayName)}
+                                      title={m.settings.modelSettingsTitle(item.displayName)}
+                                      onClick={() => setEditingModel(item)}
+                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                                    >
+                                      <GearSix size={14} weight="regular" aria-hidden="true" />
+                                    </button>
+                                    <Switch
+                                      checked={item.enabled}
+                                      onCheckedChange={(checked) => void handleToggleModel(item, checked)}
+                                      ariaLabel={`${item.displayName} ${item.enabled ? m.common.enabled : m.common.disabled}`}
+                                    />
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="flex items-center gap-2 pt-1">
+                            <input
+                              type="text"
+                              value={manualModelDraft}
+                              onChange={(e) => setManualModelDraft(e.target.value)}
+                              placeholder={m.settings.manualModelPlaceholder}
+                              className="flex-1 min-w-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                            />
+                            <button
+                              type="button"
+                              disabled={!manualModelDraft.trim()}
+                              onClick={() => void handleAddManualModel()}
+                              className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                            >
+                              {m.settings.addManualModel}
+                            </button>
+                          </div>
+                        </section>
+                      </>
+                    )}
+
+                    {/* Opt-In Local CLI Bridges (Strict Zero Unsolicited Probing) */}
+                    {activeBridgeType && (
+                      <section className="flex flex-col gap-4">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2">
+                            <Terminal size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+                            <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                              {activeBridgeType === 'bridge:codex' ? 'Codex CLI' : 'OpenCode'}
+                            </h3>
+                          </div>
+                          {activeBridge?.enabled ? (
+                            <span
+                              className={`text-[12px] font-medium ${
+                                activeBridge.quotaExhausted
+                                  ? 'text-[var(--tone-amber)]'
+                                  : activeBridge.available
+                                    ? 'text-[var(--tone-emerald)]'
+                                    : 'text-[var(--tone-rose)]'
+                              }`}
+                            >
+                              {activeBridge.quotaExhausted
+                                ? m.common.quotaExhausted
+                                : activeBridge.available
+                                  ? m.common.ready
+                                  : m.common.unavailable}
+                            </span>
+                          ) : (
+                            <span className="text-[12px] text-[var(--ink-muted)]">
+                              {m.common.disabled}
+                            </span>
+                          )}
+                        </div>
+
+                        {!activeBridge?.enabled ? (
+                          <>
+                            <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                              {m.settings.bridgeOptInDesc}
+                            </p>
+                            <div>
+                              <button
+                                type="button"
+                                disabled={busyBridge}
+                                onClick={() =>
+                                  void handleConfigureBridgeAction(activeBridgeType, true, true)
+                                }
+                                className="rounded-lg bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors cursor-pointer"
+                              >
+                                {busyBridge ? m.settings.detecting : m.settings.detectAndEnable}
+                              </button>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            {activeBridge.detail && (
+                              <p className="font-mono text-[12px] text-[var(--ink-muted)]">
+                                {activeBridge.detail}
+                              </p>
                             )}
 
-                            <div className="fg-row" style={{ gap: '6px' }}>
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                                {m.settings.bridgeModelLabel}
+                              </label>
                               <input
                                 type="text"
-                                className="fg-input mono"
-                                style={{ flex: 1, minInlineSize: '180px' }}
-                                value={manualModelDraft}
-                                onChange={(e) => setManualModelDraft(e.target.value)}
-                                placeholder={m.settings.manualModelPlaceholder}
-                              />
-                              <button
-                                type="button"
-                                className="fg-btn fg-btn-sm"
-                                disabled={!manualModelDraft.trim()}
-                                onClick={() => void handleAddManualModel()}
-                              >
-                                {m.settings.addManualModel}
-                              </button>
-                            </div>
-                          </div>
-                        </>
-                      )}
-
-                      {activeBridgeType && (
-                        <div className="fg-panel-card">
-                          <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                            <strong style={{ fontSize: '14px' }}>
-                              {activeBridgeType === 'bridge:codex' ? 'Codex CLI' : 'OpenCode'}
-                            </strong>
-                            {activeBridge?.enabled ? (
-                              <span
-                                className="fg-subtle-tag"
-                                data-tone={
-                                  activeBridge.quotaExhausted
-                                    ? 'amber'
-                                    : activeBridge.available
-                                      ? 'emerald'
-                                      : 'rose'
+                                value={
+                                  bridgeModelDrafts[activeBridgeType] ??
+                                  activeBridge.model ??
+                                  (activeBridgeType === 'bridge:codex' ? 'gpt-6.3-astra' : '')
                                 }
-                              >
-                                {activeBridge.quotaExhausted
-                                  ? m.common.quotaExhausted
-                                  : activeBridge.available
-                                    ? m.common.ready
-                                    : m.common.unavailable}
-                              </span>
-                            ) : (
-                              <span className="fg-subtle-tag">{m.common.disabled}</span>
-                            )}
-                          </div>
+                                onChange={(e) =>
+                                  setBridgeModelDrafts((prev) => ({
+                                    ...prev,
+                                    [activeBridgeType]: e.target.value
+                                  }))
+                                }
+                                className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)]"
+                              />
+                            </div>
 
-                          {!activeBridge?.enabled ? (
-                            <>
-                              <p className="fg-secondary">{m.settings.bridgeOptInDesc}</p>
-                              <div>
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                                {m.settings.bridgeEffortLabel}
+                              </label>
+                              <select
+                                value={
+                                  bridgeEffortDrafts[activeBridgeType] ??
+                                  ((activeBridge.reasoningEffort as ReasoningEffortLevel | undefined) ??
+                                    'auto')
+                                }
+                                onChange={(e) =>
+                                  setBridgeEffortDrafts((prev) => ({
+                                    ...prev,
+                                    [activeBridgeType]: e.target.value as ReasoningEffortLevel
+                                  }))
+                                }
+                                className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
+                              >
+                                {EFFORT_LEVELS.map((lvl) => (
+                                  <option key={lvl} value={lvl}>
+                                    {formatEffortLabel(lvl, locale)}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                                {m.settings.bridgeFallbackLabel}
+                              </label>
+                              <select
+                                value={
+                                  bridgeFallbackDrafts[activeBridgeType] ??
+                                  activeBridge.fallbackModelId ??
+                                  ''
+                                }
+                                onChange={(e) =>
+                                  setBridgeFallbackDrafts((prev) => ({
+                                    ...prev,
+                                    [activeBridgeType]: e.target.value
+                                  }))
+                                }
+                                className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
+                              >
+                                <option value="">{m.settings.bridgeFallbackNone}</option>
+                                {enabledNativeModels.map((item) => (
+                                  <option key={item.modelId} value={item.modelId}>
+                                    {item.displayName} ({item.modelId})
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <div className="flex items-center gap-2">
                                 <button
                                   type="button"
-                                  className="fg-btn fg-btn-primary"
                                   disabled={busyBridge}
                                   onClick={() =>
                                     void handleConfigureBridgeAction(activeBridgeType, true, true)
                                   }
+                                  className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
                                 >
-                                  {busyBridge
-                                    ? m.settings.detecting
-                                    : m.settings.detectAndEnable}
+                                  {busyBridge ? m.settings.detecting : m.settings.recheckBridge}
                                 </button>
-                              </div>
-                            </>
-                          ) : (
-                            <>
-                              {activeBridge.detail && (
-                                <p className="fg-muted">{activeBridge.detail}</p>
-                              )}
-
-                              <div className="fg-stack-sm">
-                                <label style={{ fontSize: '12px', fontWeight: 540 }}>
-                                  {m.settings.bridgeModelLabel}
-                                </label>
-                                <input
-                                  type="text"
-                                  className="fg-input mono"
-                                  value={
-                                    bridgeModelDrafts[activeBridgeType] ??
-                                    activeBridge.model ??
-                                    (activeBridgeType === 'bridge:codex' ? 'gpt-6.3-astra' : '')
-                                  }
-                                  onChange={(e) =>
-                                    setBridgeModelDrafts((prev) => ({
-                                      ...prev,
-                                      [activeBridgeType]: e.target.value
-                                    }))
-                                  }
-                                />
-                              </div>
-
-                              <div className="fg-stack-sm">
-                                <label style={{ fontSize: '12px', fontWeight: 540 }}>
-                                  {m.settings.bridgeEffortLabel}
-                                </label>
-                                <select
-                                  className="fg-select"
-                                  value={
-                                    bridgeEffortDrafts[activeBridgeType] ??
-                                    ((activeBridge.reasoningEffort as ReasoningEffortLevel) || 'auto')
-                                  }
-                                  onChange={(e) =>
-                                    setBridgeEffortDrafts((prev) => ({
-                                      ...prev,
-                                      [activeBridgeType]: e.target.value as ReasoningEffortLevel
-                                    }))
-                                  }
-                                >
-                                  {EFFORT_LEVELS.map((level) => (
-                                    <option key={level} value={level}>
-                                      {formatEffortLabel(level, locale)}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-
-                              <div className="fg-stack-sm">
-                                <label style={{ fontSize: '12px', fontWeight: 540 }}>
-                                  {m.settings.bridgeFallbackLabel}
-                                </label>
-                                <select
-                                  className="fg-select"
-                                  value={
-                                    bridgeFallbackDrafts[activeBridgeType] ??
-                                    activeBridge.fallbackModelId ??
-                                    ''
-                                  }
-                                  onChange={(e) =>
-                                    setBridgeFallbackDrafts((prev) => ({
-                                      ...prev,
-                                      [activeBridgeType]: e.target.value
-                                    }))
-                                  }
-                                >
-                                  <option value="">{m.settings.bridgeFallbackNone}</option>
-                                  {enabledNativeModels.map((item) => (
-                                    <option key={item.modelId} value={item.modelId}>
-                                      {item.displayName} ({item.modelId})
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-
-                              <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                                <div className="fg-row" style={{ gap: '6px' }}>
-                                  <button
-                                    type="button"
-                                    className="fg-btn fg-btn-sm"
-                                    disabled={busyBridge}
-                                    onClick={() =>
-                                      void handleConfigureBridgeAction(activeBridgeType, true, true)
-                                    }
-                                  >
-                                    {m.settings.recheckBridge}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="fg-btn fg-btn-sm fg-btn-danger"
-                                    disabled={busyBridge}
-                                    onClick={() =>
-                                      void handleConfigureBridgeAction(
-                                        activeBridgeType,
-                                        false,
-                                        false
-                                      )
-                                    }
-                                  >
-                                    {m.common.disable}
-                                  </button>
-                                </div>
-
                                 <button
                                   type="button"
-                                  className="fg-btn fg-btn-sm fg-btn-primary"
                                   disabled={busyBridge}
                                   onClick={() =>
-                                    void handleConfigureBridgeAction(activeBridgeType, true, false)
+                                    void handleConfigureBridgeAction(activeBridgeType, false, false)
                                   }
+                                  className="rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
                                 >
-                                  {m.settings.bridgeSaveConfig}
+                                  {m.common.disable}
                                 </button>
                               </div>
-                            </>
-                          )}
-                        </div>
-                      )}
 
-                      {selectedProvider === 'oauth' && (
-                        <div className="fg-panel-card">
-                          <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                            <strong style={{ fontSize: '14px' }}>{m.settings.providerOauthName}</strong>
-                            <span className="fg-subtle-tag">{m.common.comingSoon}</span>
+                              <button
+                                type="button"
+                                disabled={busyBridge}
+                                onClick={() =>
+                                  void handleConfigureBridgeAction(activeBridgeType, true, false)
+                                }
+                                className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors cursor-pointer"
+                              >
+                                {m.settings.bridgeSaveConfig}
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </section>
+                    )}
+
+                    {/* Official OAuth Placeholder */}
+                    {selectedProvider === 'oauth' && (
+                      <section className="flex flex-col gap-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2">
+                            <Plug size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+                            <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                              {m.settings.providerOauthName}
+                            </h3>
                           </div>
-                          <p className="fg-secondary">{m.settings.providerOauthDesc}</p>
+                          <span className="text-[12px] text-[var(--ink-muted)]">
+                            {m.common.comingSoon}
+                          </span>
                         </div>
-                      )}
-                    </div>
+                        <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                          {m.settings.providerOauthDesc}
+                        </p>
+                      </section>
+                    )}
                   </div>
-                )}
+                </div>
+              )}
 
-                {section === 'global-kb' && (
-                  <KnowledgeManagerView
-                    locale={locale}
-                    scopeMode="global"
-                    collections={collections}
-                    documents={documents}
-                    onInspectDocument={onInspectDocument}
-                  />
-                )}
-              </div>
+              {/* Global Knowledge Base */}
+              {section === 'global-kb' && (
+                <KnowledgeManagerView
+                  locale={locale}
+                  scopeMode="global"
+                  collections={collections}
+                  documents={documents}
+                  onInspectDocument={onInspectDocument}
+                />
+              )}
             </div>
-          </>
-        )}
-      </dialog>
+          </div>
+        </div>
+      </DialogShell>
 
       <ModelConfigModal
         locale={locale}

@@ -1,12 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  ArrowRight,
+  FolderPlus,
+  NotePencil,
+  SidebarSimple,
+  SlidersHorizontal,
+  Sparkle
+} from '@phosphor-icons/react';
 import { ChatStage } from './components/ChatStage';
 import { CitationDialog } from './components/CitationDialog';
 import { CollabTopologyView } from './components/CollabTopologyView';
 import { HarnessInspectorDrawer } from './components/HarnessInspectorDrawer';
 import { ProjectSettingsDialog } from './components/ProjectSettingsDialog';
-import { SettingsDialog } from './components/SettingsDialog';
+import { SettingsDialog, type SettingsSection } from './components/SettingsDialog';
 import { RegisterProjectDialog } from './components/SetupDialogs';
 import { Sidebar } from './components/Sidebar';
+import { FugueMark } from './components/ui/FugueMark';
 import { getMessages, resolveEffectiveLocale } from './i18n';
 import { pickWorkspaceDirectory } from './services/daemon-client';
 import { computeSweetSpotGauge } from './state/inspector-metrics';
@@ -16,6 +25,14 @@ function isTauriEnvironment(): boolean {
   return (
     typeof window !== 'undefined' &&
     ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
+  );
+}
+
+function isMacOverlayWindow(): boolean {
+  return (
+    isTauriEnvironment() &&
+    typeof navigator !== 'undefined' &&
+    /Mac/i.test(navigator.userAgent)
   );
 }
 
@@ -29,6 +46,10 @@ export function App() {
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
+  const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
+
+  const macOverlay = useMemo(() => isMacOverlayWindow(), []);
 
   const locale = useMemo(
     () => resolveEffectiveLocale(state.localePreference),
@@ -80,7 +101,44 @@ export function App() {
   const isStandaloneActive =
     !activeAgent || activeAgent.projectId === GENERAL_PROJECT_ID;
 
-  // Global keyboard shortcuts (Cmd/Ctrl+B sidebar, Cmd/Ctrl+I active-agent inspector, Cmd/Ctrl+, settings)
+  const enabledModels = store.listEnabledModels();
+  const enabledBridges = useMemo(
+    () => state.bridgeStatuses.filter((b) => b.enabled),
+    [state.bridgeStatuses]
+  );
+  const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
+
+  const openSettings = useCallback(
+    (section: SettingsSection = 'general', notice: string | null = null) => {
+      setSettingsSection(section);
+      setSettingsNotice(notice);
+      setSettingsDialogOpen(true);
+    },
+    []
+  );
+
+  const handleNewStandaloneChat = useCallback(() => {
+    if (!hasAnyActiveModel) {
+      openSettings('providers', m.stage.needModelBanner);
+      return;
+    }
+    store.setActiveMainView('chat');
+    void store.createStandaloneChat();
+  }, [hasAnyActiveModel, openSettings, m.stage.needModelBanner, store]);
+
+  const handleCreateProjectAgent = useCallback(
+    (projectId: string) => {
+      if (!hasAnyActiveModel) {
+        openSettings('providers', m.stage.needModelBanner);
+        return;
+      }
+      store.setActiveMainView('chat');
+      void store.createProjectAgent(projectId);
+    },
+    [hasAnyActiveModel, openSettings, m.stage.needModelBanner, store]
+  );
+
+  // Global keyboard shortcuts (Cmd/Ctrl+B sidebar, Cmd/Ctrl+N new chat, Cmd/Ctrl+I inspector, Cmd/Ctrl+, settings)
   useEffect(() => {
     const handleGlobalKey = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.altKey) {
@@ -90,6 +148,9 @@ export function App() {
       if (key === 'b') {
         event.preventDefault();
         store.toggleSidebar();
+      } else if (key === 'n') {
+        event.preventDefault();
+        handleNewStandaloneChat();
       } else if (key === 'i') {
         if (activeAgent) {
           event.preventDefault();
@@ -97,14 +158,20 @@ export function App() {
         }
       } else if (event.key === ',') {
         event.preventDefault();
-        setSettingsDialogOpen((prev) => !prev);
+        setSettingsDialogOpen((prev) => {
+          if (!prev) {
+            setSettingsSection('general');
+            setSettingsNotice(null);
+          }
+          return !prev;
+        });
       }
     };
     window.addEventListener('keydown', handleGlobalKey);
     return () => {
       window.removeEventListener('keydown', handleGlobalKey);
     };
-  }, [store, activeAgent]);
+  }, [store, activeAgent, handleNewStandaloneChat]);
 
   const handleAddProjectFlow = useCallback(async () => {
     if (isTauriEnvironment()) {
@@ -194,13 +261,6 @@ export function App() {
     [pendingApprovals]
   );
 
-  const enabledModels = store.listEnabledModels();
-  const enabledBridges = useMemo(
-    () => state.bridgeStatuses.filter((b) => b.enabled),
-    [state.bridgeStatuses]
-  );
-  const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
-
   const activeModel = useMemo(
     () => state.models.find((model) => model.id === activeAgent?.modelId),
     [state.models, activeAgent]
@@ -253,263 +313,296 @@ export function App() {
   const handleSendFromStage = useCallback(
     async (prompt: string) => {
       if (!hasAnyActiveModel) {
-        setSettingsDialogOpen(true);
+        openSettings('providers', m.stage.needModelBanner);
         return;
       }
       if (!activeAgent) {
-        await store.createStandaloneChat();
+        return;
       }
       await store.sendChatMessage(prompt);
     },
-    [hasAnyActiveModel, activeAgent, store]
+    [hasAnyActiveModel, openSettings, m.stage.needModelBanner, activeAgent, store]
   );
 
   const showInspectorDrawer = Boolean(activeAgent && state.inspectorOpen);
+  const collapsedStageLeftPad = !state.sidebarOpen ? (macOverlay ? 'pl-[82px]' : 'pl-4') : 'pl-7';
+  const isBootingDesktop = isTauriEnvironment() && state.connectionMode === 'connecting';
+
+  if (isBootingDesktop) {
+    return (
+      <div
+        data-tauri-drag-region
+        className="fg-drag-region flex h-[100dvh] w-full items-center justify-center bg-[var(--surface-canvas)]"
+      >
+        <FugueMark size={24} className="text-[var(--ink-muted)] opacity-50" />
+      </div>
+    );
+  }
 
   return (
-    <div className="fg-shell">
-      <header className="fg-topbar">
-        <div className="fg-topbar-left">
-          <button
-            type="button"
-            className="fg-icon-btn"
-            aria-pressed={state.sidebarOpen}
-            aria-label={m.topbar.toggleSidebar}
-            title={`${m.topbar.toggleSidebar} (⌘B)`}
-            onClick={() => store.toggleSidebar()}
-          >
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <rect
-                x="1.5"
-                y="2.5"
-                width="13"
-                height="11"
-                rx="2"
-                stroke="currentColor"
-                strokeWidth="1.35"
-              />
-              <path d="M5.5 2.5V13.5" stroke="currentColor" strokeWidth="1.35" />
-            </svg>
-          </button>
-
-          <span className="fg-brand-mark">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M4 7.5H20" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
-              <path
-                d="M7 12H18.5"
-                stroke="var(--accent)"
-                strokeWidth="2.1"
-                strokeLinecap="round"
-              />
-              <path d="M4 16.5H15.5" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
-            </svg>
-            <span>Fugue</span>
-          </span>
-        </div>
-
-        <div className="fg-topbar-right">
-          {pendingApprovals.length > 0 && (
-            <button
-              type="button"
-              className="fg-approval-pill"
-              onClick={() => {
-                const first = pendingApprovals[0];
-                if (first) {
-                  store.selectAgent(first.agentId);
-                }
-                store.setActiveMainView('chat');
-              }}
-            >
-              <span className="fg-dot" data-state="AWAITING_APPROVAL" aria-hidden="true" />
-              <span>{m.topbar.pendingApprovalCount(pendingApprovals.length)}</span>
-            </button>
-          )}
-        </div>
-      </header>
-
-      <div
-        className="fg-body"
-        data-sidebar-open={state.sidebarOpen ? 'true' : 'false'}
-        data-inspector-open={showInspectorDrawer ? 'true' : 'false'}
-      >
-        <Sidebar
-          locale={locale}
-          projects={realProjects}
-          standaloneChats={standaloneChats}
-          getProjectAgents={(projectId) => store.getProjectAgents(projectId)}
-          activeProjectId={state.activeProjectId}
-          activeAgentId={state.activeAgentId}
-          collabGroups={state.collabGroups}
-          collabMembers={state.collabMembers}
-          pendingApprovalAgentIds={pendingApprovalAgentIds}
-          connectionMode={state.connectionMode}
-          streamStatus={state.streamStatus}
-          onSelectProject={(projectId) => {
-            store.selectProject(projectId);
-            store.setActiveMainView('chat');
-          }}
-          onSelectAgent={(agentId) => {
+    <div
+      className="fg-shell-grid"
+      data-sidebar-open={state.sidebarOpen ? 'true' : 'false'}
+      data-inspector-open={showInspectorDrawer ? 'true' : 'false'}
+    >
+      <Sidebar
+        locale={locale}
+        isOpen={state.sidebarOpen}
+        macOverlay={macOverlay}
+        projects={realProjects}
+        standaloneChats={standaloneChats}
+        getProjectAgents={(projectId) => store.getProjectAgents(projectId)}
+        activeProjectId={state.activeProjectId}
+        activeAgentId={state.activeAgentId}
+        collabGroups={state.collabGroups}
+        collabMembers={state.collabMembers}
+        pendingApprovalAgentIds={pendingApprovalAgentIds}
+        hasAnyActiveModel={hasAnyActiveModel}
+        connectionMode={state.connectionMode}
+        streamStatus={state.streamStatus}
+        onToggleSidebar={() => store.toggleSidebar()}
+        onSelectProject={(projectId) => {
+          store.selectProject(projectId);
+          store.setActiveMainView('chat');
+        }}
+        onSelectAgent={(agentId) => {
+          store.selectAgent(agentId);
+          store.setActiveMainView('chat');
+        }}
+        onNewStandaloneChat={handleNewStandaloneChat}
+        onAddProject={() => {
+          void handleAddProjectFlow();
+        }}
+        onCreateProjectAgent={handleCreateProjectAgent}
+        onOpenProjectSettings={(projectId) => store.openProjectSettings(projectId)}
+        onRenameAgent={(agentId, displayName) => store.renameAgent(agentId, displayName)}
+        onDeleteAgent={(agentId) => store.deleteAgent(agentId)}
+        onOpenCollab={(agentId) => {
+          if (agentId) {
             store.selectAgent(agentId);
-            store.setActiveMainView('chat');
-          }}
-          onNewStandaloneChat={() => {
-            void store.createStandaloneChat();
-          }}
-          onAddProject={() => {
-            void handleAddProjectFlow();
-          }}
-          onCreateProjectAgent={(projectId) => {
-            void store.createProjectAgent(projectId);
-          }}
-          onOpenProjectSettings={(projectId) => store.openProjectSettings(projectId)}
-          onRenameAgent={(agentId, displayName) => store.renameAgent(agentId, displayName)}
-          onDeleteAgent={(agentId) => store.deleteAgent(agentId)}
-          onOpenCollab={(agentId) => {
-            if (agentId) {
-              store.selectAgent(agentId);
-            }
-            store.setActiveMainView('collab');
-          }}
-          onOpenSettings={() => setSettingsDialogOpen(true)}
-        />
+          }
+          store.setActiveMainView('collab');
+        }}
+        onOpenSettings={() => openSettings('general')}
+        onOpenProviders={() => openSettings('providers')}
+      />
 
-        <main className="fg-stage">
-          {activeAgent && (
-            <div className="fg-stage-bar">
-              <div className="fg-context-left">
-                <span className="fg-context-title">{activeAgent.displayName}</span>
-                <span className="fg-context-meta">
-                  · {isStandaloneActive ? m.chat.standaloneLabel : activeProject?.name}
+      <main className="relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)]">
+        {/* Seamless macOS Overlay drag & context bar */}
+        <header
+          data-tauri-drag-region
+          className={`fg-drag-region flex h-[52px] shrink-0 items-center justify-between gap-3 pr-6 ${collapsedStageLeftPad}`}
+        >
+          <div className="fg-no-drag flex min-w-0 items-center gap-2.5">
+            {!state.sidebarOpen && (
+              <button
+                type="button"
+                aria-label={m.topbar.toggleSidebar}
+                title={`${m.topbar.toggleSidebar} (⌘B)`}
+                onClick={() => store.toggleSidebar()}
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+              >
+                <SidebarSimple size={16} weight="regular" aria-hidden="true" />
+              </button>
+            )}
+
+            {activeAgent && (
+              <div className="flex min-w-0 items-baseline gap-2.5">
+                <h1 className="truncate text-[14.5px] font-semibold tracking-[-0.012em] text-[var(--ink-primary)]">
+                  {activeAgent.displayName}
+                </h1>
+                <span className="shrink-0 text-[12.5px] text-[var(--ink-muted)]">
+                  {isStandaloneActive ? m.chat.standaloneLabel : activeProject?.name}
                 </span>
                 {activeAgent.isolationMode === 'git_worktree' && (
-                  <span className="fg-subtle-tag mono">
+                  <span className="shrink-0 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
                     {m.chat.isolatedBranch(activeAgent.worktreeBranch ?? 'worktree')}
                   </span>
                 )}
               </div>
+            )}
+          </div>
 
-              <div className="fg-row" style={{ gap: '8px' }}>
-                {projectGroups.length > 0 && (
-                  <div
-                    className="fg-segmented"
-                    role="tablist"
-                    aria-label="Conversation or Team View"
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      className="fg-seg-btn"
-                      aria-selected={state.activeMainView === 'chat'}
-                      onClick={() => store.setActiveMainView('chat')}
-                    >
-                      {m.chat.viewChat}
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      className="fg-seg-btn"
-                      aria-selected={state.activeMainView === 'collab'}
-                      onClick={() => store.setActiveMainView('collab')}
-                    >
-                      {m.chat.viewTeam(teamCompletedCount, activeGroupTasks.length)}
-                    </button>
-                  </div>
-                )}
+          <div className="fg-no-drag flex shrink-0 items-center gap-2">
+            {pendingApprovals.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const first = pendingApprovals[0];
+                  if (first) {
+                    store.selectAgent(first.agentId);
+                  }
+                  store.setActiveMainView('chat');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--tone-amber-soft)] px-2.5 py-1 text-[12px] font-medium text-[var(--tone-amber)] hover:brightness-105 transition cursor-pointer"
+              >
+                <span className="fg-dot" data-state="AWAITING_APPROVAL" aria-hidden="true" />
+                <span>{m.topbar.pendingApprovalCount(pendingApprovals.length)}</span>
+              </button>
+            )}
 
+            {activeAgent && projectGroups.length > 0 && (
+              <div
+                role="tablist"
+                aria-label="Conversation or Team View"
+                className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-rail)] p-0.5"
+              >
                 <button
                   type="button"
-                  className="fg-icon-btn"
-                  aria-expanded={state.inspectorOpen}
-                  title={`${m.chat.inspectorBtn} (⌘I)`}
-                  onClick={() => store.toggleInspector()}
+                  role="tab"
+                  aria-selected={state.activeMainView === 'chat'}
+                  onClick={() => store.setActiveMainView('chat')}
+                  className="rounded-md px-2.5 py-1 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors cursor-pointer aria-selected:bg-[var(--surface-elevated)] aria-selected:text-[var(--ink-primary)]"
                 >
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <path
-                      d="M2.5 11.5L6 7.5L9 9.5L13.5 4.5"
-                      stroke="currentColor"
-                      strokeWidth="1.4"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                  <span>
-                    {state.inspectorOpen ? m.chat.inspectorBtnActive : m.chat.inspectorBtn}
-                  </span>
+                  {m.chat.viewChat}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={state.activeMainView === 'collab'}
+                  onClick={() => store.setActiveMainView('collab')}
+                  className="rounded-md px-2.5 py-1 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors cursor-pointer aria-selected:bg-[var(--surface-elevated)] aria-selected:text-[var(--ink-primary)]"
+                >
+                  {m.chat.viewTeam(teamCompletedCount, activeGroupTasks.length)}
                 </button>
               </div>
-            </div>
-          )}
+            )}
 
-          {activeAgent && state.activeMainView === 'collab' ? (
-            <div className="fg-stage-scroll">
-              <div className="fg-column-wide">
-                <CollabTopologyView
-                  locale={locale}
-                  projectAgents={projectAgents}
-                  groups={projectGroups}
-                  members={state.collabMembers}
-                  tasks={state.tasks}
-                  boardMessages={state.boardMessages}
-                  onSelectAgent={(agentId) => {
-                    store.selectAgent(agentId);
-                    store.setActiveMainView('chat');
-                  }}
-                  onPostBoardMessage={(groupId, content, mentions) => {
-                    void store.postHumanBoardMessage(groupId, content, mentions);
-                  }}
-                />
+            {activeAgent && (
+              <button
+                type="button"
+                aria-expanded={state.inspectorOpen}
+                title={`${m.chat.inspectorBtn} (⌘I)`}
+                onClick={() => store.toggleInspector()}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                  state.inspectorOpen
+                    ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                    : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <SlidersHorizontal size={14} weight="regular" aria-hidden="true" />
+                <span>{state.inspectorOpen ? m.chat.inspectorBtnActive : m.chat.inspectorBtn}</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Strict 3-State Stage Machine */}
+        {!activeAgent ? (
+          !hasAnyActiveModel ? (
+            /* State 1: Unconfigured — zero models enabled (NO chat composer) */
+            <section className="flex flex-1 flex-col items-center justify-center px-8 pb-16 text-center">
+              <div className="flex max-w-[440px] flex-col items-center gap-4">
+                <FugueMark size={26} className="text-[var(--ink-muted)]" />
+                <h2 className="text-balance text-[20px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+                  {m.stage.setupTitle}
+                </h2>
+                <p className="text-balance text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
+                  {m.stage.setupDesc}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openSettings('providers')}
+                  className="mt-2 inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+                >
+                  <Sparkle size={14} weight="fill" aria-hidden="true" />
+                  <span>{m.stage.setupCta}</span>
+                  <ArrowRight size={14} weight="regular" aria-hidden="true" />
+                </button>
               </div>
-            </div>
+            </section>
           ) : (
-            <ChatStage
-              locale={locale}
-              activeAgent={activeAgent}
-              projectAgents={projectAgents}
-              enabledModels={enabledModels}
-              enabledBridges={enabledBridges}
-              models={state.models}
-              sendShortcut={state.sendShortcut}
-              reasoningEffort={
-                activeAgent
-                  ? (state.reasoningEffortByAgent[activeAgent.agentId] ?? 'auto')
-                  : 'auto'
-              }
-              latestGauge={latestGauge}
-              messages={agentMessages}
-              diffs={agentDiffs}
-              approvals={projectApprovals}
-              onSendPrompt={(prompt) => {
-                void handleSendFromStage(prompt);
-              }}
-              onOpenCitation={(docId, startLine, endLine) =>
-                store.openCitation(docId, startLine, endLine)
-              }
-              onResolveApproval={(callId, approved, feedback) => {
-                void store.resolveToolApproval(callId, approved, feedback);
-              }}
-              onSelectAgent={(agentId) => store.selectAgent(agentId)}
-              onOpenSettings={() => setSettingsDialogOpen(true)}
-              onOpenInspector={() => store.toggleInspector(true)}
-              onNewStandaloneChat={() => {
-                void store.createStandaloneChat();
-              }}
-              onUpdateAgentConfig={(agentId, patch) => store.updateAgentConfig(agentId, patch)}
-            />
-          )}
-        </main>
-
-        {showInspectorDrawer && (
-          <HarnessInspectorDrawer
+            /* State 2: Ready & Idle — models exist, no active chat/Agent selected (NO chat composer) */
+            <section className="flex flex-1 flex-col items-center justify-center px-8 pb-16 text-center">
+              <div className="flex max-w-[380px] flex-col items-center gap-5">
+                <FugueMark size={24} className="text-[var(--ink-muted)] opacity-60" />
+                <p className="text-[14px] text-[var(--ink-secondary)]">{m.stage.idleTitle}</p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleNewStandaloneChat}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                  >
+                    <NotePencil size={15} weight="regular" aria-hidden="true" />
+                    <span>{m.stage.idleNewChat}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleAddProjectFlow()}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[13px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                  >
+                    <FolderPlus size={15} weight="regular" aria-hidden="true" />
+                    <span>{m.stage.idleAddProject}</span>
+                  </button>
+                </div>
+              </div>
+            </section>
+          )
+        ) : state.activeMainView === 'collab' ? (
+          /* State 3a: Active Project Team Topology */
+          <div className="flex-1 overflow-y-auto px-7 pt-3 pb-10">
+            <div className="mx-auto max-w-[980px]">
+              <CollabTopologyView
+                locale={locale}
+                projectAgents={projectAgents}
+                groups={projectGroups}
+                members={state.collabMembers}
+                tasks={state.tasks}
+                boardMessages={state.boardMessages}
+                onSelectAgent={(agentId) => {
+                  store.selectAgent(agentId);
+                  store.setActiveMainView('chat');
+                }}
+                onPostBoardMessage={(groupId, content, mentions) => {
+                  void store.postHumanBoardMessage(groupId, content, mentions);
+                }}
+              />
+            </div>
+          </div>
+        ) : (
+          /* State 3b: Active Agent Conversation Stage */
+          <ChatStage
             locale={locale}
-            turns={agentInspectorTurns}
-            selectedTurnId={state.selectedInspectorTurnId}
-            compactions={agentCompactions}
-            activeModel={activeModel}
-            onSelectTurn={(turnId) => store.selectInspectorTurn(turnId)}
-            onClose={() => store.toggleInspector(false)}
+            activeAgent={activeAgent}
+            projectAgents={projectAgents}
+            enabledModels={enabledModels}
+            enabledBridges={enabledBridges}
+            models={state.models}
+            sendShortcut={state.sendShortcut}
+            reasoningEffort={state.reasoningEffortByAgent[activeAgent.agentId] ?? 'auto'}
+            latestGauge={latestGauge}
+            messages={agentMessages}
+            diffs={agentDiffs}
+            approvals={projectApprovals}
+            onSendPrompt={(prompt) => {
+              void handleSendFromStage(prompt);
+            }}
+            onOpenCitation={(docId, startLine, endLine) =>
+              store.openCitation(docId, startLine, endLine)
+            }
+            onResolveApproval={(callId, approved, feedback) => {
+              void store.resolveToolApproval(callId, approved, feedback);
+            }}
+            onSelectAgent={(agentId) => store.selectAgent(agentId)}
+            onOpenSettings={() => openSettings('providers')}
+            onOpenInspector={() => store.toggleInspector(true)}
+            onNewStandaloneChat={handleNewStandaloneChat}
+            onUpdateAgentConfig={(agentId, patch) => store.updateAgentConfig(agentId, patch)}
           />
         )}
-      </div>
+      </main>
+
+      {showInspectorDrawer && (
+        <HarnessInspectorDrawer
+          locale={locale}
+          turns={agentInspectorTurns}
+          selectedTurnId={state.selectedInspectorTurnId}
+          compactions={agentCompactions}
+          activeModel={activeModel}
+          onSelectTurn={(turnId) => store.selectInspectorTurn(turnId)}
+          onClose={() => store.toggleInspector(false)}
+        />
+      )}
 
       <CitationDialog
         locale={locale}
@@ -555,6 +648,8 @@ export function App() {
 
       <SettingsDialog
         open={settingsDialogOpen}
+        initialSection={settingsSection}
+        notice={settingsNotice}
         locale={locale}
         themePreference={state.themePreference}
         localePreference={state.localePreference}
@@ -565,7 +660,10 @@ export function App() {
         fetchedModelsByProvider={state.fetchedModelsByProvider}
         collections={state.kbCollections}
         documents={state.kbDocuments}
-        onClose={() => setSettingsDialogOpen(false)}
+        onClose={() => {
+          setSettingsDialogOpen(false);
+          setSettingsNotice(null);
+        }}
         onChangeTheme={(pref) => store.setThemePreference(pref)}
         onChangeLocale={(pref) => store.setLocalePreference(pref)}
         onChangeSendShortcut={(pref) => store.setSendShortcut(pref)}

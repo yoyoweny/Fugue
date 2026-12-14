@@ -1,0 +1,74 @@
+import * as Dialog from '@radix-ui/react-dialog';
+import { X } from '@phosphor-icons/react';
+import type { ReactNode } from 'react';
+
+export interface DialogShellProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description?: string;
+  closeLabel: string;
+  size?: 'sm' | 'md' | 'wide';
+  /** Hide default header when the dialog renders its own integrated two-pane chrome (e.g. Settings). */
+  hideHeader?: boolean;
+  headerExtra?: ReactNode;
+  children: ReactNode;
+}
+
+const SIZE_CLASSES: Record<NonNullable<DialogShellProps['size']>, string> = {
+  sm: 'w-[min(460px,calc(100vw-32px))] max-h-[min(84dvh,640px)]',
+  md: 'w-[min(600px,calc(100vw-32px))] max-h-[min(84dvh,720px)]',
+  wide: 'w-[min(880px,calc(100vw-32px))] h-[min(82dvh,660px)]'
+};
+
+export function DialogShell({
+  open,
+  onOpenChange,
+  title,
+  description,
+  closeLabel,
+  size = 'md',
+  hideHeader = false,
+  headerExtra,
+  children
+}: DialogShellProps) {
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fg-radix-overlay" />
+        <Dialog.Content
+          className={`fg-radix-content ${SIZE_CLASSES[size]}`}
+          aria-describedby={description ? undefined : undefined}
+        >
+          {hideHeader ? (
+            <Dialog.Title className="sr-only">{title}</Dialog.Title>
+          ) : (
+            <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-4 shrink-0">
+              <div className="min-w-0 flex flex-col gap-1">
+                <Dialog.Title className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)] truncate">
+                  {title}
+                </Dialog.Title>
+                {description && (
+                  <Dialog.Description className="text-[12.5px] text-[var(--ink-muted)] leading-snug">
+                    {description}
+                  </Dialog.Description>
+                )}
+                {headerExtra}
+              </div>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label={closeLabel}
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                >
+                  <X size={15} weight="regular" aria-hidden="true" />
+                </button>
+              </Dialog.Close>
+            </div>
+          )}
+          {children}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}

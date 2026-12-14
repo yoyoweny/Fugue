@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "product": "Fugue",
+  "mode": "operate",
+  "direction": "canon",
+  "seedReference": "seed:64f914f1dbe89ca7",
+  "benchmarkPeers": [
+    "Antigravity",
+    "Codex",
+    "Grok Build",
+    "Claude Desktop",
+    "Linear"
+  ],
+  "stack": {
+    "css": "tailwindcss@4",
+    "primitives": [
+      "@radix-ui/react-dialog",
+      "@radix-ui/react-switch",
+      "@radix-ui/react-tabs"
+    ],
+    "icons": "@phosphor-icons/react"
+  },
+  "tokens": {
+    "light": {
+      "surfaceCanvas": "#FAFAFB",
+      "surfaceRail": "#F1F2F5",
+      "surfaceElevated": "#FFFFFF",
+      "surfaceField": "#EBEDF2",
+      "inkPrimary": "#111318",
+      "inkSecondary": "#4A5160",
+      "inkMuted": "#646B7B",
+      "accent": "#4F5BD5"
+    },
+    "dark": {
+      "surfaceCanvas": "#0E0F12",
+      "surfaceRail": "#141519",
+      "surfaceElevated": "#191B22",
+      "surfaceField": "#20232C",
+      "inkPrimary": "#F2F3F6",
+      "inkSecondary": "#9EA4B2",
+      "inkMuted": "#7D8496",
+      "accent": "#7281FF"
+    }
+  }
+}

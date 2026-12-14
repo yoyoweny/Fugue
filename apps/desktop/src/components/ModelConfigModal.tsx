@@ -1,11 +1,4 @@
-import {
-  useEffect,
-  useId,
-  useRef,
-  useState,
-  type DialogHTMLAttributes,
-  type FormEvent
-} from 'react';
+import { useEffect, useId, useState, type FormEvent } from 'react';
 import {
   computeOutputReserve,
   computeTriggerThreshold,
@@ -14,6 +7,7 @@ import {
   type ProviderModelConfigItem
 } from '@fugue/protocol';
 import { formatTrustDomain, getMessages, type EffectiveLocale } from '../i18n';
+import { DialogShell } from './ui/DialogShell';
 
 export interface ModelConfigModalProps {
   locale: EffectiveLocale;
@@ -36,8 +30,10 @@ export function ModelConfigModal({
   onSave
 }: ModelConfigModalProps) {
   const m = getMessages(locale);
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
+  const maxCtxId = useId();
+  const sweetSpotId = useId();
+  const maxOutId = useId();
+  const trustId = useId();
 
   const [maxContextWindow, setMaxContextWindow] = useState(128_000);
   const [effectiveContextLimit, setEffectiveContextLimit] = useState(96_000);
@@ -53,58 +49,6 @@ export function ModelConfigModal({
       setTrustDomain(model.trustDomain);
     }
   }, [model]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-    if (model && !dialog.open) {
-      dialog.showModal();
-    } else if (!model && dialog.open) {
-      dialog.close();
-    }
-  }, [model]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-    const handleClose = () => {
-      dialog.returnValue = '';
-      onClose();
-    };
-    dialog.addEventListener('close', handleClose);
-
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      const isOutside = (e: PointerEvent) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      const onPointerDown = (e: PointerEvent) => {
-        pressedOutside = isOutside(e);
-      };
-      const onPointerUp = (e: PointerEvent) => {
-        if (pressedOutside && isOutside(e)) {
-          dialog.close();
-        }
-        pressedOutside = false;
-      };
-      dialog.addEventListener('pointerdown', onPointerDown);
-      dialog.addEventListener('pointerup', onPointerUp);
-      return () => {
-        dialog.removeEventListener('close', handleClose);
-        dialog.removeEventListener('pointerdown', onPointerDown);
-        dialog.removeEventListener('pointerup', onPointerUp);
-      };
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-    };
-  }, [onClose]);
 
   const safeMaxWindow = Math.max(8_192, maxContextWindow);
   const safeOutput = Math.max(1_024, Math.min(safeMaxWindow - 4_096, maxOutputTokens));
@@ -142,116 +86,113 @@ export function ModelConfigModal({
   };
 
   return (
-    <dialog
-      ref={dialogRef}
-      className="fg-dialog"
-      style={{ inlineSize: 'min(480px, calc(100vw - 32px))' }}
-      aria-labelledby={titleId}
-      {...({ closedby: 'any' } as unknown as DialogHTMLAttributes<HTMLDialogElement>)}
+    <DialogShell
+      open={Boolean(model)}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) {
+          onClose();
+        }
+      }}
+      title={model ? m.settings.modelSettingsTitle(model.displayName) : ''}
+      description={model?.modelId}
+      closeLabel={m.common.close}
+      size="sm"
     >
       {model && (
-        <>
-          <div className="fg-dialog-header">
-            <div className="fg-stack-sm" style={{ gap: '2px' }}>
-              <h1 id={titleId} className="fg-dialog-title">
-                {m.settings.modelSettingsTitle(model.displayName)}
-              </h1>
-              <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
-                {model.modelId}
-              </span>
-            </div>
-            <form method="dialog">
-              <button
-                type="submit"
-                className="fg-icon-btn"
-                value="cancel"
-                aria-label={m.common.close}
-              >
-                ✕
-              </button>
-            </form>
+        <form onSubmit={handleSubmit} className="flex flex-1 flex-col gap-4 overflow-y-auto px-6 pb-6">
+          <div className="h-px bg-[var(--edge-whisper)]" />
+
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={maxCtxId} className="text-[12px] font-medium text-[var(--ink-secondary)]">
+              {m.settings.maxContextLabel}
+            </label>
+            <input
+              id={maxCtxId}
+              type="number"
+              min={8192}
+              step={4096}
+              value={maxContextWindow}
+              onChange={(e) => setMaxContextWindow(Number(e.target.value) || 8192)}
+              className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)]"
+            />
           </div>
 
-          <form className="fg-dialog-body" onSubmit={handleSubmit}>
-            <div className="fg-stack-sm">
-              <label style={{ fontSize: '12.5px', fontWeight: 550 }}>
-                {m.settings.maxContextLabel}
+          <div className="flex flex-col gap-2">
+            <div className="flex items-baseline justify-between gap-2">
+              <label htmlFor={sweetSpotId} className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                {m.settings.sweetSpotLabel}
               </label>
-              <input
-                type="number"
-                min={8192}
-                step={4096}
-                className="fg-input mono"
-                value={maxContextWindow}
-                onChange={(e) => setMaxContextWindow(Number(e.target.value) || 8192)}
-              />
-            </div>
-
-            <div className="fg-stack-sm">
-              <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                <label style={{ fontSize: '12.5px', fontWeight: 550 }}>
-                  {m.settings.sweetSpotLabel}
-                </label>
-                <span className="fg-muted mono" style={{ fontSize: '12px' }}>
-                  {clampedSweetSpot.toLocaleString()}
-                </span>
-              </div>
-              <input
-                type="range"
-                className="fg-slider"
-                min={minSweetSpot}
-                max={safeMaxWindow}
-                step={4096}
-                value={clampedSweetSpot}
-                onChange={(e) => setEffectiveContextLimit(Number(e.target.value))}
-              />
-              <span className="fg-muted" style={{ fontSize: '11.5px' }}>
-                {m.settings.triggerPreview(triggerThreshold.toLocaleString())}
+              <span className="font-mono text-[12px] font-medium text-[var(--ink-primary)]">
+                {clampedSweetSpot.toLocaleString()}
               </span>
             </div>
+            <input
+              id={sweetSpotId}
+              type="range"
+              min={minSweetSpot}
+              max={safeMaxWindow}
+              step={4096}
+              value={clampedSweetSpot}
+              onChange={(e) => setEffectiveContextLimit(Number(e.target.value))}
+              className="w-full cursor-pointer accent-[var(--accent)]"
+            />
+            <span className="text-[11.5px] text-[var(--ink-muted)]">
+              {m.settings.triggerPreview(triggerThreshold.toLocaleString())}
+            </span>
+          </div>
 
-            <div className="fg-stack-sm">
-              <label style={{ fontSize: '12.5px', fontWeight: 550 }}>
-                {m.settings.maxOutputLabel}
-              </label>
-              <input
-                type="number"
-                min={1024}
-                step={1024}
-                className="fg-input mono"
-                value={maxOutputTokens}
-                onChange={(e) => setMaxOutputTokens(Number(e.target.value) || 4096)}
-              />
-            </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={maxOutId} className="text-[12px] font-medium text-[var(--ink-secondary)]">
+              {m.settings.maxOutputLabel}
+            </label>
+            <input
+              id={maxOutId}
+              type="number"
+              min={1024}
+              step={1024}
+              value={maxOutputTokens}
+              onChange={(e) => setMaxOutputTokens(Number(e.target.value) || 4096)}
+              className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)]"
+            />
+          </div>
 
-            <div className="fg-stack-sm">
-              <label style={{ fontSize: '12.5px', fontWeight: 550 }}>
-                {m.settings.trustDomainLabel}
-              </label>
-              <select
-                className="fg-select"
-                value={trustDomain}
-                onChange={(e) => setTrustDomain(e.target.value as ModelTrustDomain)}
-              >
-                {TRUST_DOMAINS.map((td) => (
-                  <option key={td} value={td}>
-                    {formatTrustDomain(td, locale)}
-                  </option>
-                ))}
-              </select>
-            </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={trustId} className="text-[12px] font-medium text-[var(--ink-secondary)]">
+              {m.settings.trustDomainLabel}
+            </label>
+            <select
+              id={trustId}
+              value={trustDomain}
+              onChange={(e) => setTrustDomain(e.target.value as ModelTrustDomain)}
+              className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
+            >
+              {TRUST_DOMAINS.map((td) => (
+                <option key={td} value={td}>
+                  {formatTrustDomain(td, locale)}
+                </option>
+              ))}
+            </select>
+          </div>
 
-            <div className="fg-row" style={{ justifyContent: 'flex-end', marginTop: '4px' }}>
-              <button type="button" className="fg-btn" onClick={onClose} disabled={saving}>
-                {m.common.cancel}
-              </button>
-              <button type="submit" className="fg-btn fg-btn-primary" disabled={saving}>
-                {saving ? m.common.saving : m.common.save}
-              </button>
-            </div>
-          </form>
-        </>
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="rounded-lg bg-[var(--surface-field)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+            >
+              {m.common.cancel}
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors cursor-pointer"
+            >
+              {saving ? m.common.saving : m.common.save}
+            </button>
+          </div>
+        </form>
       )}
-    </dialog>
+    </DialogShell>
   );
 }

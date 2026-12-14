@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import * as Tabs from '@radix-ui/react-tabs';
+import { X } from '@phosphor-icons/react';
 import type { ModelProfile } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../i18n';
 import type {
@@ -55,124 +57,145 @@ export function HarnessInspectorDrawer({
     ? computeStateCardDiff(latestCompaction.previousStateCard, latestCompaction.stateCard)
     : undefined;
 
+  const gaugeColor =
+    gauge?.status === 'compacting'
+      ? 'bg-[var(--tone-rose)]'
+      : gauge?.status === 'approaching'
+        ? 'bg-[var(--tone-amber)]'
+        : 'bg-[var(--accent)]';
+
   return (
-    <aside className="fg-inspector" aria-label={m.inspector.title}>
-      <div className="fg-inspector-header">
-        <div className="fg-stack-sm" style={{ gap: '2px' }}>
-          <strong style={{ fontSize: '13.5px', fontWeight: 600 }}>{m.inspector.title}</strong>
-          <span className="fg-muted" style={{ fontSize: '11.5px' }}>
+    <aside
+      aria-label={m.inspector.title}
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-rail)]"
+    >
+      {/* Header matching 52px macOS drag chrome height */}
+      <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 px-4">
+        <div className="min-w-0 flex flex-col">
+          <h2 className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
+            {m.inspector.title}
+          </h2>
+          <span className="truncate text-[11px] text-[var(--ink-muted)]">
             {m.inspector.subtitle}
           </span>
         </div>
         <button
           type="button"
-          className="fg-icon-btn"
           aria-label={m.common.close}
           onClick={onClose}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
         >
-          ✕
+          <X size={15} weight="regular" aria-hidden="true" />
         </button>
       </div>
 
-      <div className="fg-inspector-tabs" role="tablist" aria-label={m.inspector.title}>
-        <button
-          type="button"
-          role="tab"
-          className="fg-tab-underline"
-          aria-selected={activeTab === 'memory'}
-          onClick={() => setActiveTab('memory')}
+      <Tabs.Root
+        value={activeTab}
+        onValueChange={(value) => setActiveTab(value as InspectorTab)}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <Tabs.List
+          aria-label={m.inspector.title}
+          className="flex shrink-0 items-center gap-4 border-b border-[var(--edge-whisper)] px-4"
         >
-          {m.inspector.tabMemory}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="fg-tab-underline"
-          aria-selected={activeTab === 'request'}
-          onClick={() => setActiveTab('request')}
-        >
-          {m.inspector.tabRequest}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="fg-tab-underline"
-          aria-selected={activeTab === 'trace'}
-          onClick={() => setActiveTab('trace')}
-        >
-          {m.inspector.tabTrace}
-        </button>
-      </div>
+          <Tabs.Trigger
+            value="memory"
+            className="relative pb-2.5 pt-1 text-[12.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] data-[state=active]:text-[var(--ink-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-[2px] data-[state=active]:after:bg-[var(--accent)] cursor-pointer"
+          >
+            {m.inspector.tabMemory}
+          </Tabs.Trigger>
+          <Tabs.Trigger
+            value="request"
+            className="relative pb-2.5 pt-1 text-[12.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] data-[state=active]:text-[var(--ink-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-[2px] data-[state=active]:after:bg-[var(--accent)] cursor-pointer"
+          >
+            {m.inspector.tabRequest}
+          </Tabs.Trigger>
+          <Tabs.Trigger
+            value="trace"
+            className="relative pb-2.5 pt-1 text-[12.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] data-[state=active]:text-[var(--ink-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-[2px] data-[state=active]:after:bg-[var(--accent)] cursor-pointer"
+          >
+            {m.inspector.tabTrace}
+          </Tabs.Trigger>
+        </Tabs.List>
 
-      <div className="fg-inspector-scroll">
-        {!selectedTurn || !gauge ? (
-          <div className="fg-panel-card">
-            <p className="fg-secondary">{m.inspector.empty}</p>
-          </div>
-        ) : (
-          <>
-            {activeTab === 'memory' && (
-              <>
-                <section className="fg-panel-card">
-                  <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                    <strong style={{ fontSize: '12.5px' }}>{m.inspector.contextBudget}</strong>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4">
+          {!selectedTurn || !gauge ? (
+            <p className="py-4 text-[12.5px] leading-relaxed text-[var(--ink-muted)]">
+              {m.inspector.empty}
+            </p>
+          ) : (
+            <>
+              <Tabs.Content value="memory" className="flex flex-col gap-5 outline-none">
+                {/* Sweet-Spot Gauge (borderless tonal progress + 2-col metrics) */}
+                <section className="flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                      {m.inspector.contextBudget}
+                    </span>
                     <span
-                      className="fg-subtle-tag mono"
-                      data-tone={
+                      className={`rounded-md px-2 py-0.5 font-mono text-[11.5px] font-medium ${
                         gauge.status === 'compacting'
-                          ? 'rose'
+                          ? 'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]'
                           : gauge.status === 'approaching'
-                            ? 'amber'
-                            : 'emerald'
-                      }
+                            ? 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+                            : 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+                      }`}
                     >
                       {gauge.fillPercent}%
                     </span>
                   </div>
 
                   <div
-                    className="fg-gauge-track"
                     role="progressbar"
                     aria-label={m.inspector.contextBudget}
                     aria-valuemin={0}
                     aria-valuemax={gauge.triggerThreshold}
                     aria-valuenow={gauge.estimatedInputTokens}
+                    className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-field)]"
                   >
                     <div
-                      className="fg-gauge-fill"
-                      data-status={gauge.status}
+                      className={`h-full rounded-full transition-[width] duration-200 ${gaugeColor}`}
                       style={{ inlineSize: `${gauge.fillPercent}%` }}
                     />
                   </div>
 
-                  <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
+                  <span className="font-mono text-[11.5px] text-[var(--ink-muted)]">
                     {m.inspector.usedOfTrigger(
                       gauge.estimatedInputTokens.toLocaleString(),
                       gauge.triggerThreshold.toLocaleString()
                     )}
                   </span>
 
-                  <div className="fg-kv-grid">
-                    <div className="fg-kv-cell">
-                      <span className="fg-kv-label">{m.inspector.headroom}</span>
-                      <span className="fg-kv-value mono">
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
+                      <span className="text-[11px] text-[var(--ink-muted)]">
+                        {m.inspector.headroom}
+                      </span>
+                      <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
                         {gauge.remainingHeadroom.toLocaleString()}
                       </span>
                     </div>
-                    <div className="fg-kv-cell">
-                      <span className="fg-kv-label">{m.inspector.calibration}</span>
-                      <span className="fg-kv-value mono">
+                    <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
+                      <span className="text-[11px] text-[var(--ink-muted)]">
+                        {m.inspector.calibration}
+                      </span>
+                      <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
                         {selectedTurn.calibrationFactor.toFixed(3)}
                       </span>
                     </div>
                   </div>
                 </section>
 
-                <section className="fg-panel-card">
-                  <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                    <strong style={{ fontSize: '12.5px' }}>{m.inspector.compactionHistory}</strong>
+                <div className="h-px bg-[var(--edge-whisper)]" />
+
+                {/* 7-Slot Compaction Diff */}
+                <section className="flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                      {m.inspector.compactionHistory}
+                    </span>
                     {compactionDiff && (
-                      <span className="fg-subtle-tag mono">
+                      <span className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
                         {m.inspector.compactionGen(
                           compactionDiff.previousGeneration,
                           compactionDiff.nextGeneration
@@ -182,20 +205,22 @@ export function HarnessInspectorDrawer({
                   </div>
 
                   {!latestCompaction || !compactionDiff ? (
-                    <p className="fg-muted">{m.inspector.noCompactions}</p>
+                    <p className="text-[12.5px] text-[var(--ink-muted)]">
+                      {m.inspector.noCompactions}
+                    </p>
                   ) : (
-                    <div className="fg-stack-sm" style={{ gap: '8px' }}>
-                      <div className="fg-row mono" style={{ fontSize: '11.5px' }}>
-                        <span className="fg-subtle-tag" data-tone="emerald">
+                    <div className="flex flex-col gap-3">
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                        <span className="rounded-md bg-[var(--tone-emerald-soft)] px-1.5 py-0.5 text-[var(--tone-emerald)]">
                           +{compactionDiff.totalAdded}
                         </span>
-                        <span className="fg-subtle-tag" data-tone="amber">
+                        <span className="rounded-md bg-[var(--tone-amber-soft)] px-1.5 py-0.5 text-[var(--tone-amber)]">
                           ~{compactionDiff.totalChanged}
                         </span>
-                        <span className="fg-subtle-tag" data-tone="rose">
+                        <span className="rounded-md bg-[var(--tone-rose-soft)] px-1.5 py-0.5 text-[var(--tone-rose)]">
                           -{compactionDiff.totalRemoved}
                         </span>
-                        <span className="fg-muted">
+                        <span className="text-[var(--ink-muted)]">
                           {m.inspector.tokensSaved(
                             latestCompaction.beforeTokens.toLocaleString(),
                             latestCompaction.afterTokens.toLocaleString()
@@ -203,21 +228,23 @@ export function HarnessInspectorDrawer({
                         </span>
                       </div>
 
-                      <div className="fg-stack-sm mono" style={{ fontSize: '11.5px' }}>
-                        <span style={{ fontWeight: 600 }}>{m.inspector.slotNames.goal}</span>
+                      <div className="flex flex-col gap-1 font-mono text-[11.5px]">
+                        <span className="font-sans font-semibold text-[var(--ink-secondary)]">
+                          {m.inspector.slotNames.goal}
+                        </span>
                         {compactionDiff.slot1_goalAndHardConstraintsRef.added.map((line) => (
-                          <span key={line} className="fg-stat-add">
+                          <span key={line} className="text-[var(--tone-emerald)]">
                             + {line}
                           </span>
                         ))}
                         {compactionDiff.slot1_goalAndHardConstraintsRef.removed.map((line) => (
-                          <span key={line} className="fg-stat-del">
+                          <span key={line} className="text-[var(--tone-rose)]">
                             - {line}
                           </span>
                         ))}
                         {compactionDiff.slot1_goalAndHardConstraintsRef.added.length === 0 &&
                           compactionDiff.slot1_goalAndHardConstraintsRef.removed.length === 0 && (
-                            <span className="fg-muted">
+                            <span className="text-[var(--ink-muted)]">
                               {m.inspector.preservedCount(
                                 compactionDiff.slot1_goalAndHardConstraintsRef.unchangedCount
                               )}
@@ -225,31 +252,37 @@ export function HarnessInspectorDrawer({
                           )}
                       </div>
 
-                      <div className="fg-stack-sm mono" style={{ fontSize: '11.5px' }}>
-                        <span style={{ fontWeight: 600 }}>{m.inspector.slotNames.files}</span>
+                      <div className="flex flex-col gap-1 font-mono text-[11.5px]">
+                        <span className="font-sans font-semibold text-[var(--ink-secondary)]">
+                          {m.inspector.slotNames.files}
+                        </span>
                         {compactionDiff.slot3_modifiedFilesLedger.added.map((entry) => (
-                          <span key={entry.path} className="fg-stat-add">
+                          <span key={entry.path} className="text-[var(--tone-emerald)]">
                             + {entry.path}: {entry.changeSummary}
                           </span>
                         ))}
                         {compactionDiff.slot3_modifiedFilesLedger.changed.map((entry) => (
-                          <span key={entry.path} style={{ color: 'var(--tone-amber)' }}>
+                          <span key={entry.path} className="text-[var(--tone-amber)]">
                             ~ {entry.path}: {entry.after.changeSummary}
                           </span>
                         ))}
                       </div>
 
-                      <div className="fg-stack-sm mono" style={{ fontSize: '11.5px' }}>
-                        <span style={{ fontWeight: 600 }}>{m.inspector.slotNames.focus}</span>
-                        <span className="fg-secondary">
+                      <div className="flex flex-col gap-1 font-mono text-[11.5px]">
+                        <span className="font-sans font-semibold text-[var(--ink-secondary)]">
+                          {m.inspector.slotNames.focus}
+                        </span>
+                        <span className="text-[var(--ink-secondary)]">
                           {compactionDiff.slot6_currentActiveFocus.after}
                         </span>
                       </div>
 
-                      <div className="fg-stack-sm mono" style={{ fontSize: '11.5px' }}>
-                        <span style={{ fontWeight: 600 }}>{m.inspector.slotNames.nextSteps}</span>
+                      <div className="flex flex-col gap-1 font-mono text-[11.5px]">
+                        <span className="font-sans font-semibold text-[var(--ink-secondary)]">
+                          {m.inspector.slotNames.nextSteps}
+                        </span>
                         {compactionDiff.slot7_pendingNextSteps.added.map((step) => (
-                          <span key={step} className="fg-stat-add">
+                          <span key={step} className="text-[var(--tone-emerald)]">
                             + {step}
                           </span>
                         ))}
@@ -257,18 +290,21 @@ export function HarnessInspectorDrawer({
                     </div>
                   )}
                 </section>
-              </>
-            )}
+              </Tabs.Content>
 
-            {activeTab === 'request' && (
-              <>
-                <section className="fg-panel-card">
-                  <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                    <strong style={{ fontSize: '12.5px' }}>{m.inspector.cacheHit}</strong>
+              <Tabs.Content value="request" className="flex flex-col gap-5 outline-none">
+                <section className="flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                      {m.inspector.cacheHit}
+                    </span>
                     {cacheMetrics && (
                       <span
-                        className="fg-subtle-tag mono"
-                        data-tone={cacheMetrics.cacheHitPercent >= 75 ? 'emerald' : 'amber'}
+                        className={`rounded-md px-2 py-0.5 font-mono text-[11.5px] font-medium ${
+                          cacheMetrics.cacheHitPercent >= 75
+                            ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+                            : 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+                        }`}
                       >
                         {cacheMetrics.cacheHitPercent}%
                       </span>
@@ -276,42 +312,55 @@ export function HarnessInspectorDrawer({
                   </div>
 
                   {cacheMetrics ? (
-                    <div className="fg-kv-grid">
-                      <div className="fg-kv-cell">
-                        <span className="fg-kv-label">{m.inspector.cacheRead}</span>
-                        <span className="fg-kv-value mono">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
+                        <span className="text-[11px] text-[var(--ink-muted)]">
+                          {m.inspector.cacheRead}
+                        </span>
+                        <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
                           {cacheMetrics.cacheReadTokens.toLocaleString()}
                         </span>
                       </div>
-                      <div className="fg-kv-cell">
-                        <span className="fg-kv-label">{m.inspector.cacheWrite}</span>
-                        <span className="fg-kv-value mono">
+                      <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
+                        <span className="text-[11px] text-[var(--ink-muted)]">
+                          {m.inspector.cacheWrite}
+                        </span>
+                        <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
                           {cacheMetrics.cacheWriteTokens.toLocaleString()}
                         </span>
                       </div>
-                      <div className="fg-kv-cell">
-                        <span className="fg-kv-label">{m.inspector.ttft}</span>
-                        <span className="fg-kv-value mono">
+                      <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
+                        <span className="text-[11px] text-[var(--ink-muted)]">
+                          {m.inspector.ttft}
+                        </span>
+                        <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
                           {cacheMetrics.ttftMs !== null ? `${cacheMetrics.ttftMs} ms` : '—'}
                         </span>
                       </div>
-                      <div className="fg-kv-cell">
-                        <span className="fg-kv-label">{m.inspector.outputTokens}</span>
-                        <span className="fg-kv-value mono">
+                      <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
+                        <span className="text-[11px] text-[var(--ink-muted)]">
+                          {m.inspector.outputTokens}
+                        </span>
+                        <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
                           {cacheMetrics.outputTokens.toLocaleString()}
                         </span>
                       </div>
                     </div>
                   ) : (
-                    <p className="fg-muted">—</p>
+                    <span className="text-[12.5px] text-[var(--ink-muted)]">—</span>
                   )}
 
                   {selectedTurn.cacheBreakpoints.length > 0 && (
-                    <div className="fg-stack-sm" style={{ gap: '4px' }}>
-                      <span className="fg-kv-label">{m.inspector.breakpoints}</span>
-                      <div className="fg-row" style={{ gap: '4px' }}>
+                    <div className="flex flex-col gap-1.5 pt-1">
+                      <span className="text-[11px] text-[var(--ink-muted)]">
+                        {m.inspector.breakpoints}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
                         {selectedTurn.cacheBreakpoints.map((bp) => (
-                          <span key={bp} className="fg-subtle-tag mono">
+                          <span
+                            key={bp}
+                            className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]"
+                          >
                             BP-{bp + 1}
                           </span>
                         ))}
@@ -320,58 +369,53 @@ export function HarnessInspectorDrawer({
                   )}
                 </section>
 
-                <section className="fg-panel-card">
-                  <strong style={{ fontSize: '12.5px' }}>{m.inspector.rawRequest}</strong>
+                <div className="h-px bg-[var(--edge-whisper)]" />
+
+                <section className="flex flex-col gap-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                    {m.inspector.rawRequest}
+                  </span>
                   {selectedTurn.requestSnapshot ? (
-                    <pre
-                      className="mono"
-                      style={{
-                        fontSize: '11.5px',
-                        lineHeight: 1.45,
-                        background: 'var(--bg-inset)',
-                        padding: '10px',
-                        borderRadius: '6px',
-                        maxBlockSize: '280px',
-                        overflow: 'auto',
-                        color: 'var(--text-secondary)'
-                      }}
-                    >
+                    <pre className="max-h-[290px] overflow-auto rounded-xl bg-[var(--surface-code)] p-3 font-mono text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
                       {JSON.stringify(selectedTurn.requestSnapshot, null, 2)}
                     </pre>
                   ) : (
-                    <p className="fg-muted">{m.inspector.noRequestSnapshot}</p>
+                    <p className="text-[12.5px] text-[var(--ink-muted)]">
+                      {m.inspector.noRequestSnapshot}
+                    </p>
                   )}
                 </section>
-              </>
-            )}
+              </Tabs.Content>
 
-            {activeTab === 'trace' && (
-              <section className="fg-panel-card">
-                <strong style={{ fontSize: '12.5px' }}>{m.inspector.turnTimeline}</strong>
-                <div className="fg-stack-sm">
+              <Tabs.Content value="trace" className="flex flex-col gap-2 outline-none">
+                <span className="pb-1 text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                  {m.inspector.turnTimeline}
+                </span>
+                <div className="flex flex-col gap-1">
                   {sortedTurns.map((t) => {
                     const isSelected = t.id === selectedTurn.id;
                     return (
                       <button
                         key={t.id}
                         type="button"
-                        className="fg-task-item"
-                        style={{
-                          textAlign: 'start',
-                          cursor: 'pointer',
-                          borderColor: isSelected ? 'var(--accent)' : undefined
-                        }}
                         onClick={() => onSelectTurn(t.id)}
+                        className={`flex flex-col gap-0.5 rounded-lg px-3 py-2 text-left transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-[var(--surface-active)]'
+                            : 'hover:bg-[var(--surface-hover)]'
+                        }`}
                       >
-                        <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                          <strong className="mono" style={{ fontSize: '12px' }}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[12px] font-medium text-[var(--ink-primary)]">
                             #{t.turn} · {t.modelId}
-                          </strong>
-                          <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
-                            {t.ttftMs !== undefined ? `${t.ttftMs}ms` : ''}
                           </span>
+                          {t.ttftMs !== undefined && (
+                            <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                              {t.ttftMs}ms
+                            </span>
+                          )}
                         </div>
-                        <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
+                        <span className="font-mono text-[11px] text-[var(--ink-muted)]">
                           {t.estimatedInputTokens.toLocaleString()} in
                           {t.usage ? ` / ${t.usage.outputTokens.toLocaleString()} out` : ''}
                         </span>
@@ -379,11 +423,11 @@ export function HarnessInspectorDrawer({
                     );
                   })}
                 </div>
-              </section>
-            )}
-          </>
-        )}
-      </div>
+              </Tabs.Content>
+            </>
+          )}
+        </div>
+      </Tabs.Root>
     </aside>
   );
 }

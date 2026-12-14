@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, type DialogHTMLAttributes } from 'react';
+import { BookOpenText, ClockCounterClockwise } from '@phosphor-icons/react';
 import type { KnowledgeDocumentMeta } from '@fugue/protocol';
 import { formatAccessTier, getMessages, type EffectiveLocale } from '../i18n';
 import type { KnowledgeDocumentExcerpt } from '../state/demo-data';
 import type { ActiveCitationModal } from '../state/workbench-store';
+import { DialogShell } from './ui/DialogShell';
 
 export interface CitationDialogProps {
   locale: EffectiveLocale;
@@ -20,61 +21,6 @@ export function CitationDialog({
   onClose
 }: CitationDialogProps) {
   const m = getMessages(locale);
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-    if (citation && !dialog.open) {
-      dialog.showModal();
-    } else if (!citation && dialog.open) {
-      dialog.close();
-    }
-  }, [citation]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) {
-      return;
-    }
-
-    const handleClose = () => {
-      dialog.returnValue = '';
-      onClose();
-    };
-    dialog.addEventListener('close', handleClose);
-
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      const isOutside = (e: PointerEvent) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      const onPointerDown = (e: PointerEvent) => {
-        pressedOutside = isOutside(e);
-      };
-      const onPointerUp = (e: PointerEvent) => {
-        if (pressedOutside && isOutside(e)) {
-          dialog.close();
-        }
-        pressedOutside = false;
-      };
-      dialog.addEventListener('pointerdown', onPointerDown);
-      dialog.addEventListener('pointerup', onPointerUp);
-      return () => {
-        dialog.removeEventListener('close', handleClose);
-        dialog.removeEventListener('pointerdown', onPointerDown);
-        dialog.removeEventListener('pointerup', onPointerUp);
-      };
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-    };
-  }, [onClose]);
 
   const doc = citation ? documents.find((d) => d.docId === citation.docId) : undefined;
   const excerpt = citation ? excerpts[citation.docId] : undefined;
@@ -84,138 +30,164 @@ export function CitationDialog({
         .sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom))
     : [];
 
+  const lineRangeTag = citation
+    ? `${citation.docId}#L${citation.startLine}${
+        citation.endLine > citation.startLine ? `-L${citation.endLine}` : ''
+      }`
+    : '';
+
   return (
-    <dialog
-      ref={dialogRef}
-      className="fg-dialog"
-      style={{ inlineSize: 'min(640px, calc(100vw - 32px))' }}
-      aria-labelledby={titleId}
-      {...({ closedby: 'any' } as unknown as DialogHTMLAttributes<HTMLDialogElement>)}
+    <DialogShell
+      open={Boolean(citation)}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) {
+          onClose();
+        }
+      }}
+      title={citation ? (doc ? doc.title : m.citation.titleFallback(citation.docId)) : ''}
+      closeLabel={m.common.close}
+      size="md"
+      headerExtra={
+        citation ? (
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            <span className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+              {lineRangeTag}
+            </span>
+            {doc && (
+              <>
+                <span
+                  className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-medium ${
+                    doc.status === 'active'
+                      ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+                      : 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+                  }`}
+                >
+                  {doc.version} · {doc.status === 'active' ? m.kb.statusActive : m.kb.statusSuperseded}
+                </span>
+                <span className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]">
+                  {formatAccessTier(doc.accessTier, locale)}
+                </span>
+              </>
+            )}
+          </div>
+        ) : undefined
+      }
     >
       {citation && (
-        <>
-          <div className="fg-dialog-header">
-            <div className="fg-stack-sm" style={{ gap: '6px' }}>
-              <h1 id={titleId} className="fg-dialog-title">
-                {doc ? doc.title : m.citation.titleFallback(citation.docId)}
-              </h1>
-              <div className="fg-row" style={{ gap: '6px' }}>
-                <span className="fg-subtle-tag mono">
-                  {citation.docId}#L{citation.startLine}
-                  {citation.endLine > citation.startLine ? `-L${citation.endLine}` : ''}
-                </span>
-                {doc && (
-                  <>
-                    <span
-                      className="fg-subtle-tag"
-                      data-tone={doc.status === 'active' ? 'emerald' : 'amber'}
-                    >
-                      {doc.version} · {doc.status === 'active' ? m.kb.statusActive : m.kb.statusSuperseded}
-                    </span>
-                    <span className="fg-subtle-tag">
-                      {formatAccessTier(doc.accessTier, locale)}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-            <form method="dialog">
-              <button
-                type="submit"
-                className="fg-icon-btn"
-                value="close"
-                aria-label={m.common.close}
-                autoFocus
-              >
-                ✕
-              </button>
-            </form>
-          </div>
+        <div className="flex flex-1 min-h-0 flex-col gap-5 overflow-y-auto px-6 pb-6">
+          <div className="h-px bg-[var(--edge-whisper)]" />
 
-          <div className="fg-dialog-body">
-            {doc && (
-              <div className="fg-panel-card" style={{ gap: '4px' }}>
-                <span className="fg-muted mono" style={{ fontSize: '12px' }}>
+          {doc && (
+            <section className="flex flex-col gap-1.5">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 font-mono text-[11.5px] text-[var(--ink-muted)]">
+                <span>
                   {m.kb.effectiveWindow}: {doc.effectiveFrom} → {doc.effectiveUntil ?? m.kb.untilPresent}
                 </span>
-                <span className="fg-muted mono" style={{ fontSize: '12px' }}>
-                  {doc.sourceUri}
-                </span>
-                {doc.changeSummary && (
-                  <p className="fg-secondary" style={{ marginTop: '4px' }}>
-                    {doc.changeSummary}
-                  </p>
-                )}
+                <span className="truncate">{doc.sourceUri}</span>
               </div>
-            )}
+              {doc.changeSummary && (
+                <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                  {doc.changeSummary}
+                </p>
+              )}
+            </section>
+          )}
 
-            <section className="fg-stack-sm">
-              <strong style={{ fontSize: '13px' }}>
+          <section className="flex flex-col gap-2.5">
+            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--ink-primary)]">
+              <BookOpenText size={14} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+              <span>
                 {m.citation.sourceExcerpt}
                 {excerpt ? ` · ${excerpt.sectionPath}` : ''}
-              </strong>
-              {excerpt ? (
-                <div
-                  className="fg-panel-card"
-                  style={{ background: 'var(--bg-code)', padding: '8px' }}
-                >
-                  {excerpt.lines.map((line) => {
-                    const highlighted =
-                      line.lineNumber >= citation.startLine && line.lineNumber <= citation.endLine;
+              </span>
+            </div>
+
+            {excerpt ? (
+              <div className="overflow-x-auto rounded-xl bg-[var(--surface-code)] p-3 font-mono text-[12px] leading-relaxed">
+                {excerpt.lines.map((line) => {
+                  const highlighted =
+                    line.lineNumber >= citation.startLine && line.lineNumber <= citation.endLine;
+                  return (
+                    <div
+                      key={line.lineNumber}
+                      className={`grid grid-cols-[44px_minmax(0,1fr)] gap-2 rounded-md px-2 py-0.5 ${
+                        highlighted
+                          ? 'bg-[var(--accent-soft)] text-[var(--ink-primary)]'
+                          : 'text-[var(--ink-secondary)]'
+                      }`}
+                    >
+                      <span
+                        className={
+                          highlighted
+                            ? 'font-semibold text-[var(--accent)] select-none'
+                            : 'text-[var(--ink-muted)] select-none'
+                        }
+                      >
+                        L{line.lineNumber}
+                      </span>
+                      <span className="whitespace-pre-wrap break-words">{line.content}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-[12.5px] text-[var(--ink-muted)]">{m.citation.noLocalExcerpt}</p>
+            )}
+          </section>
+
+          {lineageDocs.length > 0 && (
+            <>
+              <div className="h-px bg-[var(--edge-whisper)]" />
+              <section className="flex flex-col gap-2.5">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                  <ClockCounterClockwise size={14} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+                  <span>{m.citation.versionLineage(lineageDocs.length)}</span>
+                </div>
+                <div className="flex flex-col gap-1">
+                  {lineageDocs.map((rev) => {
+                    const isCited = rev.docId === citation.docId;
                     return (
                       <div
-                        key={line.lineNumber}
-                        className="fg-excerpt-line"
-                        data-highlighted={highlighted ? 'true' : 'false'}
+                        key={rev.docId}
+                        className={`flex flex-col gap-1 rounded-lg px-3 py-2 ${
+                          isCited ? 'bg-[var(--surface-field)]' : ''
+                        }`}
                       >
-                        <span className="fg-muted">L{line.lineNumber}</span>
-                        <span>{line.content}</span>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] font-medium ${
+                                rev.status === 'active'
+                                  ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+                                  : 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+                              }`}
+                            >
+                              {rev.version}
+                            </span>
+                            <span className="font-mono text-[11.5px] text-[var(--ink-muted)]">
+                              {rev.effectiveFrom} → {rev.effectiveUntil ?? m.kb.untilPresent}
+                            </span>
+                          </div>
+                          {isCited && (
+                            <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                              {m.citation.citedBadge}
+                            </span>
+                          )}
+                        </div>
+                        {rev.changeSummary && (
+                          <p className="text-[12.5px] text-[var(--ink-secondary)]">
+                            {rev.changeSummary}
+                          </p>
+                        )}
                       </div>
                     );
                   })}
                 </div>
-              ) : (
-                <p className="fg-muted">{m.citation.noLocalExcerpt}</p>
-              )}
-            </section>
-
-            {lineageDocs.length > 0 && (
-              <section className="fg-stack-sm">
-                <strong style={{ fontSize: '13px' }}>
-                  {m.citation.versionLineage(lineageDocs.length)}
-                </strong>
-                <div className="fg-stack-sm">
-                  {lineageDocs.map((rev) => (
-                    <div key={rev.docId} className="fg-task-item">
-                      <div className="fg-row" style={{ justifyContent: 'space-between' }}>
-                        <div className="fg-row" style={{ gap: '6px' }}>
-                          <span
-                            className="fg-subtle-tag mono"
-                            data-tone={rev.status === 'active' ? 'emerald' : 'amber'}
-                          >
-                            {rev.version}
-                          </span>
-                          <span className="fg-muted mono" style={{ fontSize: '12px' }}>
-                            {rev.effectiveFrom} → {rev.effectiveUntil ?? m.kb.untilPresent}
-                          </span>
-                        </div>
-                        {rev.docId === citation.docId && (
-                          <span className="fg-subtle-tag">{m.citation.citedBadge}</span>
-                        )}
-                      </div>
-                      {rev.changeSummary && (
-                        <p className="fg-secondary" style={{ fontSize: '12.5px' }}>
-                          {rev.changeSummary}
-                        </p>
-                      )}
-                    </div>
-                  ))}
-                </div>
               </section>
-            )}
-          </div>
-        </>
+            </>
+          )}
+        </div>
       )}
-    </dialog>
+    </DialogShell>
   );
 }
