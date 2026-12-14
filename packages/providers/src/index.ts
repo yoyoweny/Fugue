@@ -2,6 +2,9 @@ export type {
   AuthStrategy,
   InferenceRequest,
   ModelProviderAdapter,
+  ProviderFetchedModelItem,
+  ProviderFetchModelsRpcParams,
+  ProviderFetchModelsRpcResult,
   ProviderStopReason,
   ProviderStreamChunk,
   SystemPromptSegment
@@ -36,3 +39,8 @@ export {
   type CreateProviderAdapterOptions,
   type ProviderAdapterModelTarget
 } from './factory.js';
+export {
+  fetchProviderModels,
+  inferOpenAICompatDialect,
+  type FetchProviderModelsOptions
+} from './model-fetcher.js';

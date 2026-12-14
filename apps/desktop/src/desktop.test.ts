@@ -9,6 +9,7 @@ import {
   DaemonGatewayClient,
   DaemonHttpError,
   DaemonRpcError,
+  GENERAL_PROJECT_ID,
   StreamDeltaBatcher,
   WorkbenchStore,
   computeCacheHitMetrics,
@@ -827,6 +828,7 @@ describe('DaemonGatewayClient Day-1 setup & settings RPCs', () => {
             bridges: [
               {
                 engineType: 'bridge:codex',
+                enabled: true,
                 available: true,
                 binaryOrEndpoint: '/opt/homebrew/bin/codex',
                 model: 'gpt-6.3-astra',
@@ -1033,6 +1035,7 @@ describe('Fugue v1 UX WorkbenchStore defaults & zero-friction ergonomics', () =>
   it('onboards a folder in 1 step via openProjectWithDefaultAgent and avoids duplicating on reopen', async () => {
     const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
 
+    // Trust-first default: bridges are disabled until explicitly opted in, so native model is chosen first.
     await store.openProjectWithDefaultAgent('/workspaces/my-new-service/');
     const snap1 = store.getSnapshot();
     const project = snap1.projects.find((p) => p.projectId === snap1.activeProjectId);
@@ -1041,8 +1044,8 @@ describe('Fugue v1 UX WorkbenchStore defaults & zero-friction ergonomics', () =>
 
     const createdAgent = snap1.agents.find((a) => a.agentId === snap1.activeAgentId);
     expect(createdAgent?.displayName).toBe('New Chat');
-    expect(createdAgent?.engineType).toBe('bridge:codex');
-    expect(createdAgent?.modelId).toBe('gpt-6.3-astra');
+    expect(createdAgent?.engineType).toBe('native');
+    expect(createdAgent?.modelId).toBe('claude-sonnet-4-5');
 
     // Reopening the same folder selects it without creating duplicate projects or agents.
     const projectCountBefore = snap1.projects.length;
@@ -1051,13 +1054,26 @@ describe('Fugue v1 UX WorkbenchStore defaults & zero-friction ergonomics', () =>
     expect(store.getSnapshot().projects).toHaveLength(projectCountBefore);
     expect(store.getSnapshot().agents).toHaveLength(agentCountBefore);
 
+    // After explicit opt-in to Codex bridge, new default project onboarding uses bridge:codex.
+    await store.configureBridge({
+      engineType: 'bridge:codex',
+      enabled: true,
+      model: 'gpt-6.3-astra',
+      probeNow: true
+    });
+    await store.openProjectWithDefaultAgent('/workspaces/codex-opted-in-service');
+    const optInSnap = store.getSnapshot();
+    const codexAgent = optInSnap.agents.find((a) => a.agentId === optInSnap.activeAgentId);
+    expect(codexAgent?.engineType).toBe('bridge:codex');
+    expect(codexAgent?.modelId).toBe('gpt-6.3-astra');
+
     store.dispose();
   });
 
   it('falls back to configured native model in openProjectWithDefaultAgent when Codex is unavailable', async () => {
     const dataset = createDemoWorkbenchSnapshot();
     dataset.bridgeStatuses = dataset.bridgeStatuses.map((b) =>
-      b.engineType === 'bridge:codex' ? { ...b, available: false } : b
+      b.engineType === 'bridge:codex' ? { ...b, enabled: false, available: false } : b
     );
     const store = new WorkbenchStore(dataset);
     store.setLocalePreference('zh-CN');
@@ -1113,5 +1129,265 @@ describe('Fugue v1 UX WorkbenchStore defaults & zero-friction ergonomics', () =>
     expect(afterDelete.activeAgentId.length).toBeGreaterThan(0);
 
     store.dispose();
+  });
+});
+
+describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges', () => {
+  const TEST_TOKEN = 'c'.repeat(64);
+
+  it('starts all bridges disabled (zero unsolicited detection) and supports opt-in configureBridge', async () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const initialBridges = store.getSnapshot().bridgeStatuses;
+    expect(initialBridges.length).toBeGreaterThanOrEqual(2);
+    for (const bridge of initialBridges) {
+      expect(bridge.enabled).toBe(false);
+      expect(bridge.available).toBe(false);
+    }
+
+    const enabled = await store.configureBridge({
+      engineType: 'bridge:codex',
+      enabled: true,
+      binaryPath: '/opt/homebrew/bin/codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'auto',
+      fallbackModelId: 'claude-sonnet-4-5',
+      probeNow: true
+    });
+    expect(enabled.enabled).toBe(true);
+    expect(enabled.available).toBe(true);
+    expect(enabled.fallbackModelId).toBe('claude-sonnet-4-5');
+
+    const disabled = await store.configureBridge({
+      engineType: 'bridge:codex',
+      enabled: false
+    });
+    expect(disabled.enabled).toBe(false);
+    expect(disabled.available).toBe(false);
+
+    store.dispose();
+  });
+
+  it('creates project-free standalone chats under GENERAL_PROJECT_ID without touching projects, and auto-creates on sendPrompt from empty state', async () => {
+    const emptyDataset = {
+      ...createDemoWorkbenchSnapshot(),
+      projects: [],
+      agents: [],
+      messages: [],
+      inspectorTurns: [],
+      compactions: [],
+      configuredModels: []
+    };
+    const store = new WorkbenchStore(emptyDataset);
+
+    expect(store.getSnapshot().activeProjectId).toBe('');
+    expect(store.getSnapshot().activeAgentId).toBe('');
+    expect(store.getSnapshot().inspectorOpen).toBe(false);
+    expect(store.getStandaloneChats()).toHaveLength(0);
+
+    // Sending directly from empty state creates a standalone chat cleanly without requiring a folder.
+    await store.sendPrompt('Explain zero-copy ring buffers in TypeScript');
+    const afterSend = store.getSnapshot();
+    expect(afterSend.projects).toHaveLength(0);
+    expect(afterSend.activeProjectId).toBe('');
+    expect(afterSend.activeAgentId.length).toBeGreaterThan(0);
+    expect(store.getStandaloneChats()).toHaveLength(1);
+    expect(store.getStandaloneChats()[0]?.projectId).toBe(GENERAL_PROJECT_ID);
+    expect(store.getStandaloneChats()[0]?.displayName).toBe('Explain zero-copy ring…');
+
+    // Explicit standalone chat + real project workspace stay cleanly separated.
+    await store.createStandaloneChat({ displayName: 'Second Scratchpad' });
+    expect(store.getStandaloneChats()).toHaveLength(2);
+    expect(store.getSnapshot().projects).toHaveLength(0);
+
+    const added = await store.addProjectWorkspace('/workspaces/real-repo', 'Real Repo');
+    expect(added?.name).toBe('Real Repo');
+    expect(store.getSnapshot().projects).toHaveLength(1);
+    expect(store.getSnapshot().projects.some((p) => p.projectId === GENERAL_PROJECT_ID)).toBe(false);
+
+    await store.createProjectAgent(added!.projectId, { displayName: 'Repo Coder' });
+    expect(store.getProjectAgents(added!.projectId)).toHaveLength(1);
+    expect(store.getStandaloneChats()).toHaveLength(2);
+
+    store.openProjectSettings(added!.projectId);
+    expect(store.getSnapshot().projectSettingsProjectId).toBe(added!.projectId);
+    store.openProjectSettings(null);
+    expect(store.getSnapshot().projectSettingsProjectId).toBeNull();
+
+    store.dispose();
+  });
+
+  it('fetches provider models (defaulting newly discovered to disabled) and updates per-model config + context budget', async () => {
+    const emptyDataset = {
+      ...createDemoWorkbenchSnapshot(),
+      configuredModels: []
+    };
+    const store = new WorkbenchStore(emptyDataset);
+
+    const fetched = await store.fetchProviderModels('gemini');
+    expect(fetched.provider).toBe('gemini');
+    expect(fetched.models.length).toBeGreaterThan(0);
+    expect(store.getSnapshot().fetchedModelsByProvider.gemini).toHaveLength(fetched.models.length);
+    // Newly discovered models start disabled until the user explicitly toggles them on.
+    expect(store.listEnabledModels()).toHaveLength(0);
+
+    await store.updateModelConfig({
+      modelId: 'gemini-2.5-pro',
+      enabled: true,
+      maxContextWindow: 1_048_576,
+      effectiveContextLimit: 256_000,
+      maxOutputTokens: 32_768
+    });
+
+    const enabledModels = store.listEnabledModels();
+    expect(enabledModels).toHaveLength(1);
+    expect(enabledModels[0]?.modelId).toBe('gemini-2.5-pro');
+    expect(enabledModels[0]?.effectiveContextLimit).toBe(256_000);
+    expect(
+      store.getSnapshot().models.find((m) => m.id === 'gemini-2.5-pro')?.effectiveContextLimit
+    ).toBe(256_000);
+
+    store.dispose();
+  });
+
+  it('invokes all 5 new v0.1.2 DaemonGatewayClient RPCs accurately', async () => {
+    const calls: Array<{ method: string; params: unknown }> = [];
+
+    const mockFetch: FetchFn = async (_input, init) => {
+      const req = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params?: unknown;
+      };
+      calls.push({ method: req.method, params: req.params });
+
+      let result: unknown;
+      switch (req.method) {
+        case 'provider.fetchModels':
+          result = {
+            provider: 'openai-compat',
+            source: 'remote',
+            models: [
+              {
+                id: 'gpt-4.1',
+                displayName: 'OpenAI GPT-4.1',
+                provider: 'openai-compat',
+                dialect: 'openai-standard',
+                maxContextWindow: 1_047_576,
+                effectiveContextLimit: 256_000,
+                maxOutputTokens: 32_768
+              }
+            ]
+          };
+          break;
+        case 'model.listConfigured':
+          result = {
+            models: [
+              {
+                modelId: 'gpt-4.1',
+                displayName: 'OpenAI GPT-4.1',
+                provider: 'openai-compat',
+                dialect: 'openai-standard',
+                enabled: true,
+                maxContextWindow: 1_047_576,
+                effectiveContextLimit: 256_000,
+                maxOutputTokens: 32_768,
+                trustDomain: 'public_cloud'
+              }
+            ]
+          };
+          break;
+        case 'model.updateConfig':
+          result = {
+            modelId: 'gpt-4.1',
+            displayName: 'OpenAI GPT-4.1',
+            provider: 'openai-compat',
+            dialect: 'openai-standard',
+            enabled: true,
+            maxContextWindow: 1_047_576,
+            effectiveContextLimit: 192_000,
+            maxOutputTokens: 32_768,
+            trustDomain: 'public_cloud'
+          };
+          break;
+        case 'bridge.configure':
+          result = {
+            engineType: 'bridge:codex',
+            enabled: true,
+            available: true,
+            binaryOrEndpoint: '/opt/homebrew/bin/codex',
+            model: 'gpt-6.3-astra',
+            reasoningEffort: 'auto'
+          };
+          break;
+        case 'chat.createStandalone':
+          result = {
+            agentId: 'chat-standalone-1',
+            projectId: GENERAL_PROJECT_ID,
+            displayName: 'New Chat',
+            engineType: 'native',
+            modelId: 'gpt-4.1',
+            isolationMode: 'shared_tree',
+            lifecycleState: 'WAITING',
+            createdAt: 200
+          };
+          break;
+        default:
+          result = null;
+      }
+
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    };
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:54321',
+      daemonToken: TEST_TOKEN,
+      fetchImpl: mockFetch
+    });
+
+    const fetched = await client.fetchProviderModels({
+      provider: 'openai-compat',
+      baseUrl: 'https://api.openai.com/v1'
+    });
+    expect(fetched.source).toBe('remote');
+    expect(fetched.models[0]?.id).toBe('gpt-4.1');
+
+    const configured = await client.listConfiguredModels();
+    expect(configured.models).toHaveLength(1);
+
+    const updatedModel = await client.updateModelConfig({
+      modelId: 'gpt-4.1',
+      enabled: true,
+      effectiveContextLimit: 192_000
+    });
+    expect(updatedModel.effectiveContextLimit).toBe(192_000);
+
+    const bridge = await client.configureBridge({
+      engineType: 'bridge:codex',
+      enabled: true,
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'auto',
+      probeNow: true
+    });
+    expect(bridge.enabled).toBe(true);
+    expect(bridge.available).toBe(true);
+
+    const standalone = await client.createStandaloneChat({
+      displayName: 'New Chat',
+      engineType: 'native',
+      modelId: 'gpt-4.1',
+      reasoningEffort: 'auto'
+    });
+    expect(standalone.projectId).toBe(GENERAL_PROJECT_ID);
+
+    expect(calls.map((c) => c.method)).toEqual([
+      'provider.fetchModels',
+      'model.listConfigured',
+      'model.updateConfig',
+      'bridge.configure',
+      'chat.createStandalone'
+    ]);
   });
 });

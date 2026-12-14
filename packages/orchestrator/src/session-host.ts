@@ -107,6 +107,13 @@ export interface SessionBridge extends ExternalRuntimeBridge {
   getConfiguredReasoningEffort?(): string;
 }
 
+export interface BridgeRegistrationMetadata {
+  binaryOrEndpoint?: string;
+  model?: string;
+  reasoningEffort?: string;
+  fallbackModelId?: string;
+}
+
 export interface ModelProfileLookup {
   get(id: string): ModelProfile | undefined;
 }
@@ -297,6 +304,8 @@ function isModelProfileLookup(
   return typeof (value as { get?: unknown }).get === 'function';
 }
 
+const ALL_BRIDGED_ENGINES: readonly BridgedAgentEngineType[] = ['bridge:codex', 'bridge:opencode'];
+
 const VALID_REASONING_EFFORTS = new Set<ReasoningEffortLevel>([
   'auto',
   'low',
@@ -450,11 +459,12 @@ export class AgentSessionHost {
   private readonly staticRuntime?: AgentRuntime;
   private readonly runtimeFactory?: AgentRuntimeFactory;
   private readonly bridges = new Map<BridgedAgentEngineType, SessionBridge>();
+  private readonly bridgeMetadata = new Map<BridgedAgentEngineType, BridgeRegistrationMetadata>();
   private readonly cooldownUntil = new Map<BridgedAgentEngineType, number>();
   private readonly nowFn: () => number;
   private readonly enableBridgeFallbackToNative: boolean;
   private readonly bridgeCooldownMs: number;
-  private readonly fallbackModelId?: string;
+  private fallbackModelId?: string;
   private readonly resolveModelFn?: ModelProfileResolver;
   private readonly externalModelRegistry?: ModelProfileLookup;
   private readonly modelRegistry = new Map<string, ModelProfile>();
@@ -559,9 +569,25 @@ export class AgentSessionHost {
     this.modelRegistry.set(profile.id, profile);
   }
 
-  registerBridge(bridge: SessionBridge): void {
+  registerBridge(bridge: SessionBridge, metadata?: BridgeRegistrationMetadata): void {
     this.cooldownUntil.delete(bridge.engineType);
     this.bridges.set(bridge.engineType, bridge);
+    if (metadata) {
+      this.bridgeMetadata.set(bridge.engineType, { ...metadata });
+    } else {
+      this.bridgeMetadata.delete(bridge.engineType);
+    }
+  }
+
+  unregisterBridge(engineType: BridgedAgentEngineType): void {
+    this.cooldownUntil.delete(engineType);
+    this.bridges.delete(engineType);
+    this.bridgeMetadata.delete(engineType);
+  }
+
+  setFallbackModelId(modelId: string | undefined): void {
+    const trimmed = modelId?.trim();
+    this.fallbackModelId = trimmed && trimmed.length > 0 ? trimmed : undefined;
   }
 
   resetBridgeFallback(engineType?: BridgedAgentEngineType): void {
@@ -581,25 +607,59 @@ export class AgentSessionHost {
     return bridge.isQuotaExhausted?.() ?? false;
   }
 
-  async listBridgeStatuses(): Promise<BridgeStatusSummary[]> {
-    return Promise.all([...this.bridges].map(async ([engineType, bridge]) => {
-      const status: BridgeStatusSummary = { engineType, available: false };
-      try {
-        const binaryOrEndpoint = bridge.getResolvedBinaryPath?.() ?? bridge.getBaseUrl?.();
-        const model = bridge.getConfiguredModel?.();
-        const reasoningEffort = bridge.getConfiguredReasoningEffort?.();
-        if (binaryOrEndpoint !== undefined) status.binaryOrEndpoint = binaryOrEndpoint;
-        if (model !== undefined) status.model = model;
-        if (reasoningEffort !== undefined) status.reasoningEffort = reasoningEffort;
-        status.quotaExhausted = this.quotaExhausted(engineType, bridge);
+  /**
+   * Probes a single bridge's status. Strictly never calls `isAvailable()` when the
+   * bridge is not registered (disabled) or when `probeNow === false`.
+   */
+  async probeBridgeStatus(
+    engineType: BridgedAgentEngineType,
+    probeNow = true
+  ): Promise<BridgeStatusSummary> {
+    const bridge = this.bridges.get(engineType);
+    if (!bridge) {
+      return {
+        engineType,
+        enabled: false,
+        available: false
+      };
+    }
+
+    const meta = this.bridgeMetadata.get(engineType);
+    const status: BridgeStatusSummary = {
+      engineType,
+      enabled: true,
+      available: false
+    };
+
+    try {
+      const binaryOrEndpoint =
+        bridge.getResolvedBinaryPath?.() ?? bridge.getBaseUrl?.() ?? meta?.binaryOrEndpoint;
+      const model = bridge.getConfiguredModel?.() ?? meta?.model;
+      const reasoningEffort = bridge.getConfiguredReasoningEffort?.() ?? meta?.reasoningEffort;
+      const fallbackModelId = meta?.fallbackModelId ?? this.fallbackModelId;
+
+      if (binaryOrEndpoint !== undefined) status.binaryOrEndpoint = binaryOrEndpoint;
+      if (model !== undefined) status.model = model;
+      if (reasoningEffort !== undefined) status.reasoningEffort = reasoningEffort;
+      if (fallbackModelId !== undefined) status.fallbackModelId = fallbackModelId;
+
+      status.quotaExhausted = this.quotaExhausted(engineType, bridge);
+      if (probeNow) {
         status.available = await bridge.isAvailable();
         if (status.quotaExhausted) status.detail = 'Bridge quota exhausted.';
         else if (!status.available) status.detail = 'Bridge unavailable.';
-      } catch {
-        status.detail = 'Bridge status probe failed.';
       }
-      return status;
-    }));
+    } catch {
+      status.detail = 'Bridge status probe failed.';
+    }
+
+    return status;
+  }
+
+  async listBridgeStatuses(): Promise<BridgeStatusSummary[]> {
+    return Promise.all(
+      ALL_BRIDGED_ENGINES.map((engineType) => this.probeBridgeStatus(engineType, true))
+    );
   }
 
   setAgentModelProfile(agentId: string, profile: ModelProfile): void {
@@ -1256,7 +1316,9 @@ export class AgentSessionHost {
     }
     if (!this.enableBridgeFallbackToNative || hasAssistantText) return undefined;
     try {
-      return await this.prepareNativeRun(context, this.fallbackModelId);
+      const preferredFallback =
+        this.bridgeMetadata.get(engine)?.fallbackModelId ?? this.fallbackModelId;
+      return await this.prepareNativeRun(context, preferredFallback);
     } catch {
       // No usable native model/provider. Preserve the original bridge result or error.
       return undefined;

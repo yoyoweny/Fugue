@@ -4,10 +4,19 @@ import {
   type AgentEngineType,
   type AgentInstanceSummary,
   type AgentUpdateConfigRpcParams,
+  type BridgeConfigureRpcParams,
+  type BridgeStatusSummary,
   type EventEnvelope,
+  type ModelProfile,
+  type ModelTrustDomain,
+  type ModelUpdateConfigRpcParams,
   type ProjectWorkspace,
   type ProviderCredentialStatus,
+  type ProviderDialect,
   type ProviderFamily,
+  type ProviderFetchModelsRpcResult,
+  type ProviderFetchedModelItem,
+  type ProviderModelConfigItem,
   type ReasoningEffortLevel,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
@@ -29,6 +38,8 @@ import {
   type WorkbenchTabId
 } from './demo-data';
 import { StreamDeltaBatcher, type StreamDeltaBatchFlush } from './stream-buffer';
+
+export const GENERAL_PROJECT_ID = '__general__';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 export type LocalePreference = 'system' | 'zh-CN' | 'en';
@@ -57,6 +68,8 @@ export interface WorkbenchState extends WorkbenchDataset {
   localePreference: LocalePreference;
   sendShortcut: SendShortcutPreference;
   reasoningEffortByAgent: Record<string, ReasoningEffortLevel>;
+  fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;
+  projectSettingsProjectId: string | null;
   selectedInspectorTurnId?: string;
   activeCitation: ActiveCitationModal | null;
   statusBanner?: string;
@@ -221,12 +234,190 @@ function defaultProviderCredentials(): ProviderCredentialStatus[] {
   ];
 }
 
+function defaultDisabledBridgeStatuses(): BridgeStatusSummary[] {
+  return [
+    {
+      engineType: 'bridge:codex',
+      enabled: false,
+      available: false,
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'auto',
+      quotaExhausted: false,
+      detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
+    },
+    {
+      engineType: 'bridge:opencode',
+      enabled: false,
+      available: false,
+      model: 'gpt-4.1',
+      quotaExhausted: false,
+      detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
+    }
+  ];
+}
+
+function inferTrustDomainFromBaseUrl(baseUrl?: string): ModelTrustDomain {
+  if (!baseUrl) {
+    return 'public_cloud';
+  }
+  const lower = baseUrl.toLowerCase();
+  if (
+    lower.includes('127.0.0.1') ||
+    lower.includes('localhost') ||
+    lower.includes('[::1]')
+  ) {
+    return 'private_local';
+  }
+  if (lower.includes('.internal') || lower.includes('.local')) {
+    return 'enterprise_lan';
+  }
+  return 'public_cloud';
+}
+
+function defaultDialectForProvider(provider: ProviderFamily): ProviderDialect {
+  if (provider === 'anthropic') {
+    return 'anthropic-messages';
+  }
+  if (provider === 'gemini') {
+    return 'gemini-native';
+  }
+  return 'openai-standard';
+}
+
+function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModelItem[] {
+  if (provider === 'anthropic') {
+    return [
+      {
+        id: 'claude-sonnet-4-5',
+        displayName: 'Anthropic Claude Sonnet 4.5',
+        provider: 'anthropic',
+        dialect: 'anthropic-messages',
+        maxContextWindow: 200_000,
+        effectiveContextLimit: 180_000,
+        maxOutputTokens: 16_384
+      },
+      {
+        id: 'claude-opus-4-1',
+        displayName: 'Anthropic Claude Opus 4.1',
+        provider: 'anthropic',
+        dialect: 'anthropic-messages',
+        maxContextWindow: 200_000,
+        effectiveContextLimit: 160_000,
+        maxOutputTokens: 16_384
+      }
+    ];
+  }
+  if (provider === 'gemini') {
+    return [
+      {
+        id: 'gemini-2.5-pro',
+        displayName: 'Google Gemini 2.5 Pro',
+        provider: 'gemini',
+        dialect: 'gemini-native',
+        maxContextWindow: 1_048_576,
+        effectiveContextLimit: 320_000,
+        maxOutputTokens: 65_536
+      },
+      {
+        id: 'gemini-2.5-flash',
+        displayName: 'Google Gemini 2.5 Flash',
+        provider: 'gemini',
+        dialect: 'gemini-native',
+        maxContextWindow: 1_048_576,
+        effectiveContextLimit: 256_000,
+        maxOutputTokens: 65_536
+      }
+    ];
+  }
+  return [
+    {
+      id: 'gpt-4.1',
+      displayName: 'OpenAI GPT-4.1',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 1_047_576,
+      effectiveContextLimit: 256_000,
+      maxOutputTokens: 32_768
+    },
+    {
+      id: 'o3',
+      displayName: 'OpenAI o3',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 200_000,
+      effectiveContextLimit: 160_000,
+      maxOutputTokens: 100_000
+    },
+    {
+      id: 'deepseek-reasoner',
+      displayName: 'DeepSeek Reasoner',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 104_000,
+      maxOutputTokens: 16_384
+    }
+  ];
+}
+
+function syncModelProfileFromConfig(
+  existingModels: readonly ModelProfile[],
+  config: ProviderModelConfigItem
+): ModelProfile[] {
+  const existing = existingModels.find((m) => m.id === config.modelId);
+  if (existing) {
+    return existingModels.map((m) =>
+      m.id === config.modelId
+        ? {
+            ...m,
+            displayName: config.displayName,
+            provider: config.provider,
+            dialect: config.dialect,
+            maxContextWindow: config.maxContextWindow,
+            effectiveContextLimit: config.effectiveContextLimit,
+            maxOutputTokens: config.maxOutputTokens,
+            trustDomain: config.trustDomain,
+            ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {})
+          }
+        : m
+    );
+  }
+  const created: ModelProfile = {
+    id: config.modelId,
+    displayName: config.displayName,
+    provider: config.provider,
+    dialect: config.dialect,
+    ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
+    maxContextWindow: config.maxContextWindow,
+    effectiveContextLimit: config.effectiveContextLimit,
+    maxOutputTokens: config.maxOutputTokens,
+    capabilities: {
+      tools: true,
+      thinking:
+        config.dialect === 'anthropic-messages' ||
+        config.dialect === 'gemini-native' ||
+        config.dialect === 'deepseek-reasoning',
+      vision: config.provider !== 'openai-compat' || config.dialect === 'openai-standard',
+      promptCaching: config.trustDomain !== 'private_local'
+    },
+    trustDomain: config.trustDomain
+  };
+  return [...existingModels, created];
+}
+
 export interface CreateWorkbenchAgentInput {
   displayName: string;
   engineType: AgentEngineType;
   modelId: string;
   projectId?: string;
   isolationMode?: WorkspaceIsolationMode;
+}
+
+export interface CreateStandaloneChatOptions {
+  displayName?: string;
+  engineType?: AgentEngineType;
+  modelId?: string;
+  reasoningEffort?: ReasoningEffortLevel;
 }
 
 export interface CreateNewChatOptions {
@@ -255,11 +446,15 @@ export class WorkbenchStore {
   private readonly listeners = new Set<StoreListener>();
   private client: DaemonGatewayClient | undefined;
   private activeSubscription: EventStreamSubscription | undefined;
+  private activeStreamProjectId: string | undefined;
   private readonly batcher: StreamDeltaBatcher;
   private demoStreamTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(initialDataset: WorkbenchDataset = createDemoWorkbenchSnapshot()) {
-    const firstProject = initialDataset.projects[0];
+    const visibleProjects = initialDataset.projects.filter(
+      (p) => p.projectId !== GENERAL_PROJECT_ID
+    );
+    const firstProject = visibleProjects[0];
     const firstAgent =
       initialDataset.agents.find((a) => a.projectId === firstProject?.projectId) ??
       initialDataset.agents[0];
@@ -269,11 +464,20 @@ export class WorkbenchStore {
 
     this.state = {
       ...initialDataset,
+      projects: visibleProjects,
+      bridgeStatuses:
+        initialDataset.bridgeStatuses.length > 0
+          ? initialDataset.bridgeStatuses
+          : defaultDisabledBridgeStatuses(),
+      configuredModels: initialDataset.configuredModels ?? [],
       connectionMode: 'demo',
       connectionNote: 'Initializing Fugue Workbench...',
       streamStatus: 'closed',
       lastSeenSeqByProject: {},
-      activeProjectId: firstProject?.projectId ?? '',
+      activeProjectId:
+        firstAgent?.projectId === GENERAL_PROJECT_ID
+          ? ''
+          : (firstProject?.projectId ?? ''),
       activeAgentId: firstAgent?.agentId ?? '',
       activeMainView: 'chat',
       activeTab: 'chat',
@@ -295,6 +499,8 @@ export class WorkbenchStore {
         'enter'
       ),
       reasoningEffortByAgent: readStoredReasoningMap(),
+      fetchedModelsByProvider: {},
+      projectSettingsProjectId: null,
       selectedInspectorTurnId: latestTurn?.id,
       activeCitation: null
     };
@@ -339,23 +545,33 @@ export class WorkbenchStore {
 
     try {
       await client.ping();
-      const [projects, modelRes, credRes, bridgeRes] = await Promise.all([
-        client.listProjects(),
-        client.listModelProfiles().catch(() => ({ models: this.state.models })),
-        client
-          .listProviderCredentials()
-          .catch(() => ({ credentials: defaultProviderCredentials() })),
-        client.listBridgeStatus().catch(() => ({ bridges: [] }))
-      ]);
+      const [rawProjects, standaloneAgents, modelRes, configuredModelsRes, credRes, bridgeRes] =
+        await Promise.all([
+          client.listProjects(),
+          client.listAgents(GENERAL_PROJECT_ID).catch(() => []),
+          client.listModelProfiles().catch(() => ({ models: this.state.models })),
+          client.listConfiguredModels().catch(() => ({ models: [] })),
+          client
+            .listProviderCredentials()
+            .catch(() => ({ credentials: defaultProviderCredentials() })),
+          client.listBridgeStatus().catch(() => ({ bridges: defaultDisabledBridgeStatuses() }))
+        ]);
+
+      const projects = rawProjects.filter((p) => p.projectId !== GENERAL_PROJECT_ID);
+      const bridgeStatuses =
+        bridgeRes.bridges.length > 0 ? bridgeRes.bridges : defaultDisabledBridgeStatuses();
+      const providerCredentials =
+        credRes.credentials.length > 0 ? credRes.credentials : defaultProviderCredentials();
 
       if (projects.length === 0) {
+        const firstStandalone = standaloneAgents[0];
         this.setState((prev) => ({
           ...prev,
           connectionMode: 'live',
           daemonInfo: resolved.connection,
-          connectionNote: `Connected to local daemon on 127.0.0.1:${resolved.connection.port} — register your first local workspace to begin.`,
+          connectionNote: `Connected to local daemon on 127.0.0.1:${resolved.connection.port}`,
           projects: [],
-          agents: [],
+          agents: standaloneAgents,
           collabGroups: [],
           collabMembers: [],
           tasks: [],
@@ -366,15 +582,19 @@ export class WorkbenchStore {
           inspectorTurns: [],
           compactions: [],
           models: modelRes.models.length > 0 ? modelRes.models : prev.models,
-          providerCredentials:
-            credRes.credentials.length > 0 ? credRes.credentials : defaultProviderCredentials(),
-          bridgeStatuses: bridgeRes.bridges,
+          configuredModels: configuredModelsRes.models,
+          fetchedModelsByProvider: {},
+          providerCredentials,
+          bridgeStatuses,
           kbCollections: [],
           kbDocuments: [],
           activeProjectId: '',
-          activeAgentId: '',
+          activeAgentId: firstStandalone?.agentId ?? '',
+          inspectorOpen: false,
+          projectSettingsProjectId: null,
           selectedInspectorTurnId: undefined
         }));
+        this.connectProjectStream(GENERAL_PROJECT_ID);
         return;
       }
 
@@ -383,8 +603,8 @@ export class WorkbenchStore {
         return;
       }
 
-      const [agents, collabGroups, kbCollections] = await Promise.all([
-        client.listAgents(activeProject.projectId),
+      const [projectAgentsLists, collabGroups, kbCollections] = await Promise.all([
+        Promise.all(projects.map((p) => client.listAgents(p.projectId).catch(() => []))),
         client.listCollabGroups(activeProject.projectId),
         client.listKbCollections({ projectId: activeProject.projectId }).catch(() => [])
       ]);
@@ -404,7 +624,9 @@ export class WorkbenchStore {
         kbCollections.map((c) => client.listKbDocuments({ collectionId: c.collectionId }).catch(() => []))
       );
 
-      const firstAgent = agents[0];
+      const allAgents = [...standaloneAgents, ...projectAgentsLists.flat()];
+      const activeProjectAgents = projectAgentsLists[0] ?? [];
+      const firstAgent = activeProjectAgents[0] ?? standaloneAgents[0];
 
       this.setState((prev) => ({
         ...prev,
@@ -412,15 +634,16 @@ export class WorkbenchStore {
         daemonInfo: resolved.connection,
         connectionNote: `Live daemon authenticated on 127.0.0.1:${resolved.connection.port}`,
         projects,
-        agents,
+        agents: allAgents,
         collabGroups,
         collabMembers: groupMembersLists.flat(),
         tasks: groupTaskLists.flat(),
         boardMessages: groupBoardLists.flat(),
         models: modelRes.models.length > 0 ? modelRes.models : prev.models,
-        providerCredentials:
-          credRes.credentials.length > 0 ? credRes.credentials : defaultProviderCredentials(),
-        bridgeStatuses: bridgeRes.bridges,
+        configuredModels: configuredModelsRes.models,
+        fetchedModelsByProvider: {},
+        providerCredentials,
+        bridgeStatuses,
         kbCollections,
         kbDocuments: kbDocLists.flat(),
         messages: [],
@@ -428,12 +651,15 @@ export class WorkbenchStore {
         approvals: [],
         inspectorTurns: [],
         compactions: [],
-        activeProjectId: activeProject.projectId,
+        activeProjectId:
+          firstAgent?.projectId === GENERAL_PROJECT_ID ? '' : activeProject.projectId,
         activeAgentId: firstAgent?.agentId ?? '',
+        inspectorOpen: false,
+        projectSettingsProjectId: null,
         selectedInspectorTurnId: undefined
       }));
 
-      this.connectProjectStream(activeProject.projectId);
+      this.connectProjectStream(activeProject.projectId || GENERAL_PROJECT_ID);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       this.client = undefined;
@@ -473,13 +699,34 @@ export class WorkbenchStore {
     const latestTurn = [...this.state.inspectorTurns]
       .filter((t) => t.agentId === agentId)
       .sort((a, b) => b.turn - a.turn)[0];
+    const nextProjectId = agent.projectId === GENERAL_PROJECT_ID ? '' : agent.projectId;
 
     this.setState((prev) => ({
       ...prev,
-      activeProjectId: agent.projectId,
+      activeProjectId: nextProjectId,
       activeAgentId: agentId,
       selectedInspectorTurnId: latestTurn?.id
     }));
+
+    if (this.client && this.state.connectionMode === 'live') {
+      this.connectProjectStream(agent.projectId);
+    }
+  }
+
+  openProjectSettings(projectId: string | null): void {
+    this.setState((prev) => ({ ...prev, projectSettingsProjectId: projectId }));
+  }
+
+  listEnabledModels(): ProviderModelConfigItem[] {
+    return this.state.configuredModels.filter((model) => model.enabled);
+  }
+
+  getStandaloneChats(): AgentInstanceSummary[] {
+    return this.state.agents.filter((agent) => agent.projectId === GENERAL_PROJECT_ID);
+  }
+
+  getProjectAgents(projectId: string): AgentInstanceSummary[] {
+    return this.state.agents.filter((agent) => agent.projectId === projectId);
   }
 
   setActiveTab(tab: WorkbenchTabId): void {
@@ -550,12 +797,19 @@ export class WorkbenchStore {
       return;
     }
 
-    const { activeProjectId, activeAgentId, connectionMode } = this.state;
-    if (!activeProjectId || !activeAgentId) {
+    if (!this.state.activeAgentId) {
+      await this.createStandaloneChat();
+    }
+
+    const { activeAgentId, connectionMode } = this.state;
+    if (!activeAgentId) {
       return;
     }
 
     const activeAgent = this.state.agents.find((a) => a.agentId === activeAgentId);
+    const targetProjectId =
+      activeAgent?.projectId || this.state.activeProjectId || GENERAL_PROJECT_ID;
+
     if (activeAgent && isGenericAgentTitle(activeAgent.displayName)) {
       const autoTitle = deriveAgentTitleFromPrompt(prompt, 24);
       if (autoTitle.length > 0) {
@@ -570,7 +824,7 @@ export class WorkbenchStore {
 
     const userMsg: ChatTurnMessage = {
       id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      projectId: activeProjectId,
+      projectId: targetProjectId,
       agentId: activeAgentId,
       role: 'user',
       turn: nextTurn,
@@ -587,9 +841,10 @@ export class WorkbenchStore {
     }));
 
     if (connectionMode === 'live' && this.client) {
+      this.connectProjectStream(targetProjectId);
       try {
         await this.client.sendSessionPrompt({
-          projectId: activeProjectId,
+          projectId: targetProjectId,
           agentId: activeAgentId,
           prompt,
           reasoningEffort
@@ -603,7 +858,7 @@ export class WorkbenchStore {
       return;
     }
 
-    this.simulateDemoStreamingTurn(activeProjectId, activeAgentId, nextTurn, prompt);
+    this.simulateDemoStreamingTurn(targetProjectId, activeAgentId, nextTurn, prompt);
   }
 
   async sendChatMessage(promptText: string): Promise<void> {
@@ -672,6 +927,9 @@ export class WorkbenchStore {
       ...prev,
       models: prev.models.map((m) =>
         m.id === modelId ? { ...m, effectiveContextLimit: clamped } : m
+      ),
+      configuredModels: prev.configuredModels.map((cm) =>
+        cm.modelId === modelId ? { ...cm, effectiveContextLimit: clamped } : cm
       )
     }));
 
@@ -815,6 +1073,87 @@ export class WorkbenchStore {
     return created;
   }
 
+  async addProjectWorkspace(
+    workspaceRoot: string,
+    name?: string
+  ): Promise<ProjectWorkspace | undefined> {
+    const trimmedRoot = workspaceRoot.trim();
+    if (!trimmedRoot) {
+      return undefined;
+    }
+
+    const normalizedTarget = normalizeWorkspacePath(trimmedRoot);
+    const existing = this.state.projects.find(
+      (project) => normalizeWorkspacePath(project.workspaceRoot) === normalizedTarget
+    );
+    if (existing) {
+      this.selectProject(existing.projectId);
+      return existing;
+    }
+
+    const derivedName = name?.trim() || extractFolderBasename(trimmedRoot);
+    return this.registerProject(derivedName, trimmedRoot);
+  }
+
+  async createStandaloneChat(options?: CreateStandaloneChatOptions): Promise<void> {
+    const defaults = this.resolveDefaultAgentSpec();
+    const displayName = options?.displayName?.trim() || this.getDefaultChatTitle();
+    const engineType = options?.engineType ?? defaults.engineType;
+    const modelId = options?.modelId?.trim() || defaults.modelId;
+    const reasoningEffort: ReasoningEffortLevel = options?.reasoningEffort ?? 'auto';
+
+    let created: AgentInstanceSummary;
+    if (this.state.connectionMode === 'live' && this.client) {
+      created = await this.client.createStandaloneChat({
+        displayName,
+        engineType,
+        modelId,
+        reasoningEffort
+      });
+    } else {
+      created = {
+        agentId: `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        projectId: GENERAL_PROJECT_ID,
+        displayName,
+        engineType,
+        modelId,
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: Date.now()
+      };
+    }
+
+    const nextEffortMap: Record<string, ReasoningEffortLevel> = {
+      ...this.state.reasoningEffortByAgent,
+      [created.agentId]: reasoningEffort
+    };
+    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
+
+    this.setState((prev) => ({
+      ...prev,
+      agents: [...prev.agents.filter((a) => a.agentId !== created.agentId), created],
+      projects: prev.projects.filter((p) => p.projectId !== GENERAL_PROJECT_ID),
+      reasoningEffortByAgent: nextEffortMap,
+      activeProjectId: '',
+      activeAgentId: created.agentId,
+      activeMainView: 'chat',
+      activeTab: 'chat',
+      selectedInspectorTurnId: undefined
+    }));
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      this.connectProjectStream(GENERAL_PROJECT_ID);
+    }
+  }
+
+  async createProjectAgent(projectId: string, options?: CreateNewChatOptions): Promise<void> {
+    const cleanProjectId = projectId.trim();
+    if (!cleanProjectId || cleanProjectId === GENERAL_PROJECT_ID) {
+      throw new Error('A valid local Project Workspace ID is required to create a project agent.');
+    }
+    await this.createNewChat(cleanProjectId, options);
+  }
+
   async openProjectWithDefaultAgent(workspaceRoot: string, name?: string): Promise<void> {
     const trimmedRoot = workspaceRoot.trim();
     if (!trimmedRoot) {
@@ -849,8 +1188,14 @@ export class WorkbenchStore {
 
   async createNewChat(projectId?: string, options?: CreateNewChatOptions): Promise<void> {
     const targetProjectId = projectId ?? this.state.activeProjectId;
-    if (!targetProjectId) {
-      throw new Error('Register or select a Project Workspace before creating a new chat.');
+    if (!targetProjectId || targetProjectId === GENERAL_PROJECT_ID) {
+      await this.createStandaloneChat({
+        displayName: options?.displayName,
+        engineType: options?.engineType,
+        modelId: options?.modelId,
+        reasoningEffort: options?.reasoningEffort
+      });
+      return;
     }
 
     const defaults = this.resolveDefaultAgentSpec();
@@ -955,13 +1300,20 @@ export class WorkbenchStore {
 
     this.setState((prev) => {
       const remainingAgents = prev.agents.filter((agent) => agent.agentId !== agentId);
-      const remainingProjectAgents = remainingAgents.filter(
-        (agent) => agent.projectId === prev.activeProjectId
+      const preferredBucketProjectId =
+        target.projectId === GENERAL_PROJECT_ID ? GENERAL_PROJECT_ID : prev.activeProjectId;
+      const sameBucketAgents = remainingAgents.filter(
+        (agent) => agent.projectId === preferredBucketProjectId
       );
-      const nextActiveAgentId =
+      const nextAgent =
         prev.activeAgentId === agentId
-          ? (remainingProjectAgents[0]?.agentId ?? '')
-          : prev.activeAgentId;
+          ? (sameBucketAgents[0] ?? remainingAgents[0])
+          : remainingAgents.find((a) => a.agentId === prev.activeAgentId);
+      const nextActiveAgentId = nextAgent?.agentId ?? '';
+      const nextActiveProjectId =
+        nextAgent?.projectId === GENERAL_PROJECT_ID
+          ? ''
+          : (nextAgent?.projectId ?? prev.activeProjectId);
       const latestTurn = [...prev.inspectorTurns]
         .filter((t) => t.agentId === nextActiveAgentId)
         .sort((a, b) => b.turn - a.turn)[0];
@@ -971,11 +1323,236 @@ export class WorkbenchStore {
         agents: remainingAgents,
         collabMembers: prev.collabMembers.filter((member) => member.agentId !== agentId),
         reasoningEffortByAgent: nextEffortMap,
+        activeProjectId: nextActiveProjectId,
         activeAgentId: nextActiveAgentId,
         selectedInspectorTurnId: latestTurn?.id,
         statusBanner: `Deleted agent "${target.displayName}".`
       };
     });
+  }
+
+  async fetchProviderModels(
+    provider: ProviderFamily,
+    apiKey?: string,
+    baseUrl?: string
+  ): Promise<ProviderFetchModelsRpcResult> {
+    const cleanKey = apiKey?.trim() || undefined;
+    const cleanBaseUrl = baseUrl?.trim() || undefined;
+
+    let result: ProviderFetchModelsRpcResult;
+    if (this.state.connectionMode === 'live' && this.client) {
+      result = await this.client.fetchProviderModels({
+        provider,
+        ...(cleanKey ? { apiKey: cleanKey } : {}),
+        ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
+      });
+    } else {
+      result = {
+        provider,
+        models: createDemoFetchedModels(provider),
+        source: 'catalog'
+      };
+    }
+
+    const trustDomain = inferTrustDomainFromBaseUrl(cleanBaseUrl);
+
+    this.setState((prev) => {
+      const existingById = new Map(prev.configuredModels.map((item) => [item.modelId, item]));
+      const mergedConfigured = [...prev.configuredModels];
+
+      for (const fetched of result.models) {
+        if (!existingById.has(fetched.id)) {
+          mergedConfigured.push({
+            modelId: fetched.id,
+            displayName: fetched.displayName,
+            provider: fetched.provider,
+            dialect: fetched.dialect,
+            enabled: false,
+            maxContextWindow: fetched.maxContextWindow,
+            effectiveContextLimit: fetched.effectiveContextLimit,
+            maxOutputTokens: fetched.maxOutputTokens,
+            trustDomain,
+            ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
+          });
+        }
+      }
+
+      return {
+        ...prev,
+        fetchedModelsByProvider: {
+          ...prev.fetchedModelsByProvider,
+          [provider]: result.models
+        },
+        configuredModels: mergedConfigured
+      };
+    });
+
+    return result;
+  }
+
+  async updateModelConfig(params: ModelUpdateConfigRpcParams): Promise<void> {
+    let saved: ProviderModelConfigItem;
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      saved = await this.client.updateModelConfig(params);
+    } else {
+      const existing = this.state.configuredModels.find((m) => m.modelId === params.modelId);
+      const profileFallback = this.state.models.find((m) => m.id === params.modelId);
+      const fetchedFallback = Object.values(this.state.fetchedModelsByProvider)
+        .flatMap((list) => list ?? [])
+        .find((item) => item.id === params.modelId);
+
+      const provider =
+        params.provider ??
+        existing?.provider ??
+        fetchedFallback?.provider ??
+        profileFallback?.provider ??
+        'openai-compat';
+      const maxContextWindow = Math.max(
+        4_096,
+        Math.round(
+          params.maxContextWindow ??
+            existing?.maxContextWindow ??
+            fetchedFallback?.maxContextWindow ??
+            profileFallback?.maxContextWindow ??
+            128_000
+        )
+      );
+      const maxOutputTokens = Math.max(
+        1_024,
+        Math.round(
+          params.maxOutputTokens ??
+            existing?.maxOutputTokens ??
+            fetchedFallback?.maxOutputTokens ??
+            profileFallback?.maxOutputTokens ??
+            16_384
+        )
+      );
+      const rawEffective =
+        params.effectiveContextLimit ??
+        existing?.effectiveContextLimit ??
+        fetchedFallback?.effectiveContextLimit ??
+        profileFallback?.effectiveContextLimit ??
+        Math.min(maxContextWindow, 128_000);
+      const effectiveContextLimit = clampSweetSpot(
+        rawEffective,
+        maxContextWindow,
+        maxOutputTokens
+      );
+
+      const resolvedBaseUrl =
+        params.baseUrl !== undefined
+          ? params.baseUrl.trim() || undefined
+          : existing?.baseUrl ?? profileFallback?.baseUrl;
+
+      saved = {
+        modelId: params.modelId,
+        displayName:
+          params.displayName?.trim() ||
+          existing?.displayName ||
+          fetchedFallback?.displayName ||
+          profileFallback?.displayName ||
+          params.modelId,
+        provider,
+        dialect:
+          params.dialect ??
+          existing?.dialect ??
+          fetchedFallback?.dialect ??
+          profileFallback?.dialect ??
+          defaultDialectForProvider(provider),
+        enabled: params.enabled ?? existing?.enabled ?? false,
+        maxContextWindow,
+        effectiveContextLimit,
+        maxOutputTokens,
+        trustDomain:
+          params.trustDomain ??
+          existing?.trustDomain ??
+          profileFallback?.trustDomain ??
+          inferTrustDomainFromBaseUrl(resolvedBaseUrl),
+        ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {})
+      };
+    }
+
+    this.setState((prev) => {
+      const exists = prev.configuredModels.some((item) => item.modelId === saved.modelId);
+      const nextConfigured = exists
+        ? prev.configuredModels.map((item) => (item.modelId === saved.modelId ? saved : item))
+        : [...prev.configuredModels, saved];
+      const nextModels = syncModelProfileFromConfig(prev.models, saved);
+
+      return {
+        ...prev,
+        configuredModels: nextConfigured,
+        models: nextModels
+      };
+    });
+  }
+
+  async configureBridge(params: BridgeConfigureRpcParams): Promise<BridgeStatusSummary> {
+    let updated: BridgeStatusSummary;
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      updated = await this.client.configureBridge(params);
+    } else {
+      const prev = this.state.bridgeStatuses.find((b) => b.engineType === params.engineType);
+      const model =
+        params.model?.trim() ||
+        prev?.model ||
+        (params.engineType === 'bridge:codex' ? 'gpt-6.3-astra' : 'gpt-4.1');
+      const reasoningEffort = params.reasoningEffort ?? prev?.reasoningEffort ?? 'auto';
+      const fallbackModelId = params.fallbackModelId ?? prev?.fallbackModelId;
+      const binaryOrEndpoint =
+        params.binaryPath?.trim() ||
+        params.endpointUrl?.trim() ||
+        prev?.binaryOrEndpoint ||
+        (params.engineType === 'bridge:codex'
+          ? '/opt/homebrew/bin/codex'
+          : 'http://127.0.0.1:4096');
+
+      if (!params.enabled) {
+        updated = {
+          engineType: params.engineType,
+          enabled: false,
+          available: false,
+          model,
+          reasoningEffort,
+          ...(fallbackModelId ? { fallbackModelId } : {}),
+          quotaExhausted: false,
+          detail: 'Disabled by user (strict opt-in).'
+        };
+      } else {
+        const probeNow = params.probeNow !== false;
+        updated = {
+          engineType: params.engineType,
+          enabled: true,
+          available: probeNow,
+          binaryOrEndpoint,
+          model,
+          reasoningEffort,
+          ...(fallbackModelId ? { fallbackModelId } : {}),
+          quotaExhausted: false,
+          detail: probeNow
+            ? `Opt-in ${params.engineType} enabled and verified.`
+            : `Opt-in ${params.engineType} enabled (probe skipped).`
+        };
+      }
+    }
+
+    this.setState((prev) => {
+      const exists = prev.bridgeStatuses.some((b) => b.engineType === updated.engineType);
+      const nextBridges = exists
+        ? prev.bridgeStatuses.map((b) => (b.engineType === updated.engineType ? updated : b))
+        : [...prev.bridgeStatuses, updated];
+      return {
+        ...prev,
+        bridgeStatuses: nextBridges,
+        statusBanner: updated.enabled
+          ? `Enabled ${updated.engineType} (${updated.available ? 'available' : 'unavailable'}).`
+          : `Disabled ${updated.engineType}.`
+      };
+    });
+
+    return updated;
   }
 
   async setProviderCredential(
@@ -1051,17 +1628,20 @@ export class WorkbenchStore {
       return;
     }
     const client = this.client;
-    const [credRes, bridgeRes, modelRes] = await Promise.all([
+    const [credRes, bridgeRes, modelRes, configuredRes] = await Promise.all([
       client.listProviderCredentials().catch(() => undefined),
       client.listBridgeStatus().catch(() => undefined),
-      client.listModelProfiles().catch(() => undefined)
+      client.listModelProfiles().catch(() => undefined),
+      client.listConfiguredModels().catch(() => undefined)
     ]);
 
     this.setState((prev) => ({
       ...prev,
       providerCredentials: credRes?.credentials ?? prev.providerCredentials,
-      bridgeStatuses: bridgeRes?.bridges ?? prev.bridgeStatuses,
-      models: modelRes && modelRes.models.length > 0 ? modelRes.models : prev.models
+      bridgeStatuses:
+        bridgeRes && bridgeRes.bridges.length > 0 ? bridgeRes.bridges : prev.bridgeStatuses,
+      models: modelRes && modelRes.models.length > 0 ? modelRes.models : prev.models,
+      configuredModels: configuredRes?.models ?? prev.configuredModels
     }));
   }
 
@@ -1312,6 +1892,7 @@ export class WorkbenchStore {
   dispose(): void {
     this.activeSubscription?.close();
     this.activeSubscription = undefined;
+    this.activeStreamProjectId = undefined;
     this.batcher.dispose();
     for (const timer of this.demoStreamTimers) {
       clearTimeout(timer);
@@ -1518,17 +2099,26 @@ export class WorkbenchStore {
         Promise.all(kbCollections.map((c) => client.listKbDocuments({ collectionId: c.collectionId }).catch(() => [])))
       ]);
 
-      this.setState((prev) => ({
-        ...prev,
-        agents,
-        collabGroups,
-        collabMembers: members.flat(),
-        tasks: tasks.flat(),
-        boardMessages: boardMessages.flat(),
-        kbCollections,
-        kbDocuments: docs.flat(),
-        activeAgentId: agents[0]?.agentId ?? ''
-      }));
+      this.setState((prev) => {
+        const preservedOtherAgents = prev.agents.filter((a) => a.projectId !== projectId);
+        const mergedAgents = [...preservedOtherAgents, ...agents];
+        return {
+          ...prev,
+          agents: mergedAgents,
+          collabGroups,
+          collabMembers: members.flat(),
+          tasks: tasks.flat(),
+          boardMessages: boardMessages.flat(),
+          kbCollections,
+          kbDocuments: docs.flat(),
+          activeAgentId:
+            prev.activeProjectId === projectId
+              ? (agents.find((a) => a.agentId === prev.activeAgentId)?.agentId ??
+                agents[0]?.agentId ??
+                '')
+              : prev.activeAgentId
+        };
+      });
     } catch (err) {
       this.setState((prev) => ({
         ...prev,
@@ -1538,10 +2128,14 @@ export class WorkbenchStore {
   }
 
   private connectProjectStream(projectId: string): void {
-    this.activeSubscription?.close();
     if (!this.client) {
       return;
     }
+    if (this.activeStreamProjectId === projectId && this.activeSubscription) {
+      return;
+    }
+    this.activeSubscription?.close();
+    this.activeStreamProjectId = projectId;
 
     const lastSeenSeq = this.state.lastSeenSeqByProject[projectId] ?? 0;
     this.activeSubscription = this.client.subscribeEvents({
@@ -1576,14 +2170,26 @@ export class WorkbenchStore {
   }
 
   private resolveDefaultAgentSpec(): { engineType: AgentEngineType; modelId: string } {
+    // Strictly opt-in: NEVER pick an external bridge unless the user explicitly enabled it.
     const codexBridge = this.state.bridgeStatuses.find(
       (bridge) =>
-        bridge.engineType === 'bridge:codex' && bridge.available && !bridge.quotaExhausted
+        bridge.engineType === 'bridge:codex' &&
+        bridge.enabled &&
+        bridge.available &&
+        !bridge.quotaExhausted
     );
     if (codexBridge) {
       return {
         engineType: 'bridge:codex',
         modelId: codexBridge.model?.trim() || 'gpt-6.3-astra'
+      };
+    }
+
+    const enabledModel = this.state.configuredModels.find((model) => model.enabled);
+    if (enabledModel) {
+      return {
+        engineType: 'native',
+        modelId: enabledModel.modelId
       };
     }
 

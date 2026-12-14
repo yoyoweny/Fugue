@@ -11,29 +11,31 @@ import type {
   AgentInstanceSummary,
   BridgeStatusSummary,
   ModelProfile,
-  ProviderCredentialStatus,
+  ProviderModelConfigItem,
   ReasoningEffortLevel,
   WorkspaceIsolationMode
 } from '@fugue/protocol';
-import { formatEngineLabel, formatEffortLabel, getMessages, type EffectiveLocale } from '../i18n';
+import { formatEffortLabel, formatEngineLabel, getMessages, type EffectiveLocale } from '../i18n';
 import type {
   ChatTurnMessage,
   MultiAgentDiffCard,
   PendingToolApproval
 } from '../state/demo-data';
 import type { SweetSpotGaugeMetrics } from '../state/inspector-metrics';
-import type { SendShortcutPreference, UpdateAgentConfigPatch } from '../state/workbench-store';
+import {
+  GENERAL_PROJECT_ID,
+  type SendShortcutPreference,
+  type UpdateAgentConfigPatch
+} from '../state/workbench-store';
 import { MarkdownContent } from './MarkdownContent';
 
 export interface ChatStageProps {
   locale: EffectiveLocale;
-  hasProject: boolean;
-  activeProjectId: string;
   activeAgent?: AgentInstanceSummary;
   projectAgents: AgentInstanceSummary[];
+  enabledModels: ProviderModelConfigItem[];
+  enabledBridges: BridgeStatusSummary[];
   models: ModelProfile[];
-  bridgeStatuses: BridgeStatusSummary[];
-  providerCredentials: ProviderCredentialStatus[];
   sendShortcut: SendShortcutPreference;
   reasoningEffort: ReasoningEffortLevel;
   latestGauge?: SweetSpotGaugeMetrics;
@@ -44,12 +46,9 @@ export interface ChatStageProps {
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
   onResolveApproval: (callId: string, approved: boolean, feedback?: string) => void;
   onSelectAgent: (agentId: string) => void;
-  onOpenProject: () => void;
-  onOpenPathDialog: () => void;
   onOpenSettings: () => void;
   onOpenInspector: () => void;
-  onOpenKnowledge: () => void;
-  onNewChat: () => void;
+  onNewStandaloneChat: () => void;
   onUpdateAgentConfig: (agentId: string, patch: UpdateAgentConfigPatch) => Promise<void>;
 }
 
@@ -118,12 +117,11 @@ function buildEngineModelKey(engineType: AgentEngineType, modelId: string): stri
 
 export function ChatStage({
   locale,
-  hasProject,
   activeAgent,
   projectAgents,
+  enabledModels,
+  enabledBridges,
   models,
-  bridgeStatuses,
-  providerCredentials,
   sendShortcut,
   reasoningEffort,
   latestGauge,
@@ -134,12 +132,9 @@ export function ChatStage({
   onOpenCitation,
   onResolveApproval,
   onSelectAgent,
-  onOpenProject,
-  onOpenPathDialog,
   onOpenSettings,
   onOpenInspector,
-  onOpenKnowledge,
-  onNewChat,
+  onNewStandaloneChat,
   onUpdateAgentConfig
 }: ChatStageProps) {
   const m = getMessages(locale);
@@ -152,34 +147,36 @@ export function ChatStage({
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
 
-  // Scroll gently when new turns arrive or active thread changes
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (messages.length > 0) {
+      scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
   }, [activeAgent?.agentId, messages.length]);
 
-  const codexBridge = bridgeStatuses.find((b) => b.engineType === 'bridge:codex');
-  const openCodeBridge = bridgeStatuses.find((b) => b.engineType === 'bridge:opencode');
-  const hasAnyKey = providerCredentials.some((c) => c.configured);
-
+  const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
   const activeModelProfile = models.find((model) => model.id === activeAgent?.modelId);
   const showEffortSelector =
-    activeAgent?.engineType === 'bridge:codex' || Boolean(activeModelProfile?.capabilities.thinking);
+    Boolean(activeAgent) &&
+    (activeAgent?.engineType === 'bridge:codex' ||
+      Boolean(activeModelProfile?.capabilities.thinking));
+
+  const isInProject =
+    Boolean(activeAgent) && activeAgent?.projectId !== GENERAL_PROJECT_ID;
 
   const showSlashMenu = draft.startsWith('/') && !draft.includes(' ') && !draft.includes('\n');
 
   const submitDraft = () => {
     const trimmed = draft.trim();
-    if (!trimmed || !activeAgent) {
+    if (!trimmed) {
       return;
     }
     if (trimmed === '/new') {
       setDraft('');
-      onNewChat();
+      onNewStandaloneChat();
       return;
     }
-    if (trimmed === '/kb') {
-      setDraft('');
-      onOpenKnowledge();
+    if (!hasAnyActiveModel) {
+      onOpenSettings();
       return;
     }
     onSendPrompt(trimmed);
@@ -225,108 +222,23 @@ export function ChatStage({
     void onUpdateAgentConfig(activeAgent.agentId, { engineType, modelId });
   };
 
-  // ---------------------------------------------------------------------------
-  // Empty / First-Run Onboarding Stage (No Workspace Open Yet)
-  // ---------------------------------------------------------------------------
-  if (!hasProject) {
-    const codexReady = Boolean(codexBridge?.available && !codexBridge.quotaExhausted);
-    const readinessText = codexReady
-      ? m.onboarding.codexReadyBanner(codexBridge?.model ?? 'gpt-6.3-astra')
-      : hasAnyKey
-        ? m.onboarding.apiReadyBanner
-        : m.onboarding.noCredentialsBanner;
-
-    return (
-      <div className="fg-stage-scroll">
-        <div className="fg-column">
-          <section className="fg-onboarding">
-            <div className="fg-onboarding-logo" aria-hidden="true">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-                <path d="M4 7.5H20" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
-                <path
-                  d="M7 12H18.5"
-                  stroke="var(--accent)"
-                  strokeWidth="2.1"
-                  strokeLinecap="round"
-                />
-                <path
-                  d="M4 16.5H15.5"
-                  stroke="currentColor"
-                  strokeWidth="2.1"
-                  strokeLinecap="round"
-                />
-              </svg>
-            </div>
-
-            <div className="fg-stack-sm" style={{ alignItems: 'center' }}>
-              <h1 className="fg-onboarding-title">{m.onboarding.headline}</h1>
-              <p className="fg-onboarding-sub">{m.onboarding.subtitle}</p>
-            </div>
-
-            <div className="fg-readiness-chip">
-              <span
-                className="fg-dot"
-                data-state={codexReady || hasAnyKey ? 'WORKING' : 'AWAITING_APPROVAL'}
-                aria-hidden="true"
-              />
-              <span>{readinessText}</span>
-              {!codexReady && !hasAnyKey && (
-                <button
-                  type="button"
-                  className="fg-icon-btn"
-                  style={{ color: 'var(--accent)', minBlockSize: '22px', paddingInline: '6px' }}
-                  onClick={onOpenSettings}
-                >
-                  {m.onboarding.configureNow}
-                </button>
-              )}
-            </div>
-
-            <div className="fg-onboarding-actions">
-              <button
-                type="button"
-                className="fg-btn fg-btn-primary"
-                onClick={onOpenProject}
-              >
-                {m.onboarding.openFolderPrimary}
-              </button>
-              <button type="button" className="fg-btn" onClick={onOpenPathDialog}>
-                {m.onboarding.enterPathFallback}
-              </button>
-              <button type="button" className="fg-btn" onClick={onOpenSettings}>
-                {m.onboarding.openSettings}
-              </button>
-            </div>
-
-            <div className="fg-stack-sm" style={{ inlineSize: '100%', maxWidth: '640px', marginTop: '8px' }}>
-              <span className="fg-muted">{m.onboarding.hintTry}</span>
-              <div className="fg-prompt-hints">
-                <div className="fg-prompt-hint-card">{m.onboarding.samplePrompt1}</div>
-                <div className="fg-prompt-hint-card">{m.onboarding.samplePrompt2}</div>
-                <div className="fg-prompt-hint-card">{m.onboarding.samplePrompt3}</div>
-              </div>
-            </div>
-          </section>
-        </div>
-      </div>
-    );
-  }
-
-  // ---------------------------------------------------------------------------
-  // Focused Conversation Canvas + Pinned Bottom Composer
-  // ---------------------------------------------------------------------------
   const currentSelectorValue = activeAgent
     ? buildEngineModelKey(activeAgent.engineType, activeAgent.modelId)
-    : '';
-  const fallbackNativeModelId = models[0]?.id ?? 'gpt-4.1';
-  const codexValue = buildEngineModelKey(
-    'bridge:codex',
-    activeAgent?.engineType === 'bridge:codex' ? activeAgent.modelId : fallbackNativeModelId
-  );
-  const openCodeValue = buildEngineModelKey(
-    'bridge:opencode',
-    activeAgent?.engineType === 'bridge:opencode' ? activeAgent.modelId : fallbackNativeModelId
-  );
+    : enabledBridges[0]
+      ? buildEngineModelKey(
+          enabledBridges[0].engineType,
+          enabledBridges[0].model ?? enabledModels[0]?.modelId ?? 'gpt-4.1'
+        )
+      : enabledModels[0]
+        ? buildEngineModelKey('native', enabledModels[0].modelId)
+        : '';
+
+  const currentSelectionIncluded =
+    !activeAgent ||
+    (activeAgent.engineType === 'native' &&
+      enabledModels.some((item) => item.modelId === activeAgent.modelId)) ||
+    (activeAgent.engineType !== 'native' &&
+      enabledBridges.some((b) => b.engineType === activeAgent.engineType));
 
   const fillPct = latestGauge ? Math.round(latestGauge.fillPercent) : 0;
   const ringRadius = 5.5;
@@ -337,22 +249,7 @@ export function ChatStage({
     <>
       <div className="fg-stage-scroll">
         <div className="fg-column">
-          {!activeAgent || messages.length === 0 ? (
-            <div className="fg-thread-empty">
-              <h2>{m.chat.emptyThreadTitle}</h2>
-              <p>{m.chat.emptyThreadHint}</p>
-              {!activeAgent && (
-                <button
-                  type="button"
-                  className="fg-btn fg-btn-primary"
-                  style={{ marginTop: '8px' }}
-                  onClick={onNewChat}
-                >
-                  {m.sidebar.newChat}
-                </button>
-              )}
-            </div>
-          ) : (
+          {messages.length > 0 && (
             <div className="fg-messages">
               {messages.map((msg) => {
                 if (msg.kind === 'bridge_fallback' || msg.fallbackNotice) {
@@ -384,7 +281,9 @@ export function ChatStage({
                 return (
                   <article key={msg.id} className="fg-msg-assistant">
                     <div className="fg-msg-meta">
-                      <span className="fg-msg-author">{activeAgent.displayName}</span>
+                      <span className="fg-msg-author">
+                        {activeAgent?.displayName ?? 'Fugue'}
+                      </span>
                       <span>
                         {new Date(msg.createdAt).toLocaleTimeString([], {
                           hour: '2-digit',
@@ -518,7 +417,10 @@ export function ChatStage({
                   </summary>
                   <div className="fg-diff-body mono">
                     {diff.summary && (
-                      <p className="fg-muted" style={{ marginBottom: '8px', fontFamily: 'var(--font-sans)' }}>
+                      <p
+                        className="fg-muted"
+                        style={{ marginBottom: '8px', fontFamily: 'var(--font-sans)' }}
+                      >
                         {diff.summary}
                       </p>
                     )}
@@ -557,17 +459,7 @@ export function ChatStage({
                 className="fg-slash-item"
                 onClick={() => {
                   setDraft('');
-                  onOpenKnowledge();
-                }}
-              >
-                {m.composer.slashKbHint}
-              </button>
-              <button
-                type="button"
-                className="fg-slash-item"
-                onClick={() => {
-                  setDraft('');
-                  onNewChat();
+                  onNewStandaloneChat();
                 }}
               >
                 {m.composer.slashNewHint}
@@ -583,7 +475,6 @@ export function ChatStage({
             id={composerId}
             className="fg-composer-textarea"
             rows={2}
-            disabled={!activeAgent}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onCompositionStart={() => {
@@ -594,43 +485,52 @@ export function ChatStage({
             }}
             onKeyDown={handleKeyDown}
             placeholder={
-              !activeAgent
-                ? m.composer.placeholderNoAgent
-                : sendShortcut === 'enter'
-                  ? m.composer.placeholderEnter
-                  : m.composer.placeholderModEnter
+              sendShortcut === 'enter'
+                ? m.composer.placeholderEnter
+                : m.composer.placeholderModEnter
             }
           />
 
           <div className="fg-composer-bar">
             <div className="fg-composer-controls">
-              {activeAgent && (
+              {hasAnyActiveModel ? (
                 <>
                   <select
                     className="fg-compact-select"
                     aria-label={m.composer.modelAndEffort}
                     value={currentSelectorValue}
+                    disabled={!activeAgent}
                     onChange={(e) => handleModelSelectionChange(e.target.value)}
                   >
-                    {(codexBridge || activeAgent.engineType === 'bridge:codex') && (
-                      <option value={codexValue}>
-                        Codex · {codexBridge?.model ?? 'gpt-6.3-astra'}
+                    {!currentSelectionIncluded && activeAgent && (
+                      <option
+                        value={buildEngineModelKey(activeAgent.engineType, activeAgent.modelId)}
+                      >
+                        {activeAgent.modelId}
                       </option>
                     )}
-                    {(openCodeBridge || activeAgent.engineType === 'bridge:opencode') && (
-                      <option value={openCodeValue}>OpenCode Bridge</option>
-                    )}
-                    {models.map((model) => (
+                    {enabledBridges.map((bridge) => {
+                      const bridgeModel = bridge.model ?? enabledModels[0]?.modelId ?? 'gpt-4.1';
+                      return (
+                        <option
+                          key={bridge.engineType}
+                          value={buildEngineModelKey(bridge.engineType, bridgeModel)}
+                        >
+                          {formatEngineLabel(bridge.engineType, locale)} · {bridgeModel}
+                        </option>
+                      );
+                    })}
+                    {enabledModels.map((model) => (
                       <option
-                        key={model.id}
-                        value={buildEngineModelKey('native', model.id)}
+                        key={model.modelId}
+                        value={buildEngineModelKey('native', model.modelId)}
                       >
                         {model.displayName}
                       </option>
                     ))}
                   </select>
 
-                  {showEffortSelector && (
+                  {showEffortSelector && activeAgent && (
                     <select
                       className="fg-compact-select"
                       aria-label={m.composer.effortPrefix}
@@ -649,44 +549,54 @@ export function ChatStage({
                     </select>
                   )}
 
-                  <button
-                    type="button"
-                    className="fg-icon-btn"
-                    style={{ minBlockSize: '24px', fontSize: '12px' }}
-                    aria-pressed={activeAgent.isolationMode === 'git_worktree'}
-                    title={
-                      activeAgent.isolationMode === 'git_worktree'
-                        ? m.composer.worktreeActive
-                        : m.composer.worktreeToggle
-                    }
-                    onClick={() => {
-                      const nextMode: WorkspaceIsolationMode =
+                  {isInProject && activeAgent && (
+                    <button
+                      type="button"
+                      className="fg-icon-btn"
+                      style={{ minBlockSize: '24px', fontSize: '12px' }}
+                      aria-pressed={activeAgent.isolationMode === 'git_worktree'}
+                      title={
                         activeAgent.isolationMode === 'git_worktree'
-                          ? 'shared_tree'
-                          : 'git_worktree';
-                      void onUpdateAgentConfig(activeAgent.agentId, {
-                        isolationMode: nextMode
-                      });
-                    }}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <circle cx="4.5" cy="4" r="1.5" stroke="currentColor" strokeWidth="1.3" />
-                      <circle cx="4.5" cy="12" r="1.5" stroke="currentColor" strokeWidth="1.3" />
-                      <circle cx="11.5" cy="6.5" r="1.5" stroke="currentColor" strokeWidth="1.3" />
-                      <path
-                        d="M4.5 5.5V10.5M4.5 6.5C7 6.5 8 6.5 10 6.5"
-                        stroke="currentColor"
-                        strokeWidth="1.3"
-                      />
-                    </svg>
-                    <span>{m.composer.worktreeToggle}</span>
-                  </button>
+                          ? m.composer.worktreeActive
+                          : m.composer.worktreeToggle
+                      }
+                      onClick={() => {
+                        const nextMode: WorkspaceIsolationMode =
+                          activeAgent.isolationMode === 'git_worktree'
+                            ? 'shared_tree'
+                            : 'git_worktree';
+                        void onUpdateAgentConfig(activeAgent.agentId, {
+                          isolationMode: nextMode
+                        });
+                      }}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <circle cx="4.5" cy="4" r="1.5" stroke="currentColor" strokeWidth="1.3" />
+                        <circle cx="4.5" cy="12" r="1.5" stroke="currentColor" strokeWidth="1.3" />
+                        <circle cx="11.5" cy="6.5" r="1.5" stroke="currentColor" strokeWidth="1.3" />
+                        <path
+                          d="M4.5 5.5V10.5M4.5 6.5C7 6.5 8 6.5 10 6.5"
+                          stroke="currentColor"
+                          strokeWidth="1.3"
+                        />
+                      </svg>
+                      <span>{m.composer.worktreeToggle}</span>
+                    </button>
+                  )}
                 </>
+              ) : (
+                <button
+                  type="button"
+                  className="fg-composer-hint-link"
+                  onClick={onOpenSettings}
+                >
+                  <span>{m.composer.noModelsHint}</span>
+                </button>
               )}
             </div>
 
             <div className="fg-row" style={{ gap: '8px' }}>
-              {latestGauge && (
+              {activeAgent && latestGauge && (
                 <button
                   type="button"
                   className="fg-context-ring-btn mono"
@@ -732,7 +642,7 @@ export function ChatStage({
               <button
                 type="submit"
                 className="fg-send-btn"
-                disabled={!draft.trim() || !activeAgent}
+                disabled={!draft.trim()}
               >
                 <span>{m.composer.send}</span>
               </button>

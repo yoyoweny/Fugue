@@ -2,31 +2,30 @@
 
 # Fugue UI/UE Design Specification (v1)
 
-Fugue's desktop interface follows **Polyphonic Minimalism**: multiple independent agents run quietly in their own lanes and weave together only when the user calls them into a team. The presentation layer puts **conversation, code review, and creative flow** at the center while keeping engineering telemetry, team coordination, and runtime tuning one click away through progressive disclosure.
+Fugue's desktop interface follows **Polyphonic Minimalism**: zero unsolicited probing, zero onboarding clutter, and mainstream AI workspace muscle memory. Independent chats start in one click without picking a folder, projects attach on demand, and every provider, bridge, model budget, and knowledge scope lives where users naturally expect it.
 
 ---
 
-## 1. Spatial Architecture (2+1 Progressive Shell)
+## 1. Spatial Architecture
 
-- **Compact Top Chrome (`40px`)**: Single-row header with sidebar toggle (`Cmd/Ctrl+B`), workspace switcher, and at most three quiet controls on the right: pending approval badge (visible only when an action awaits confirmation), **Inspector** toggle (`Cmd/Ctrl+I`, off by default), and **Settings** (`Cmd/Ctrl+,`).
-- **Workspace & Thread Sidebar (`248px`, collapsible)**: Groups threads by project workspace. Active teams (`CollabGroup`) collapse into a clean group row with member switcher; standalone chats stay completely quiet. Each thread row displays only a compact status indicator, title (with inline rename/delete), and subtle hover affordances. The bottom footer holds a single **Knowledge Base** entry and a quiet engine readiness dot.
-- **Focused Stage (`760px` reading column)**:
-  - **Context Strip (`44px`)**: Shows active thread title, workspace name (plus worktree branch if isolated), and a `Chat | Team` view toggle **only** when the active agent belongs to a collaboration group.
-  - **Conversation Stream**: Clean user messages and borderless Markdown assistant replies with syntax-tinted code blocks, copy buttons, inline `[cite]` badges opening provenance, single-line collapsible reasoning traces, inline human-readable tool approval cards, inline collapsible file diffs, and subtle system dividers for automatic model fallbacks.
-  - **Pinned Floating Composer**: Always anchored at the bottom of the stage. Supports `/` quick commands, `Enter` to send / `Shift+Enter` for newline (with full IME `isComposing` protection and configurable `Cmd/Ctrl+Enter`), unified **Model & Reasoning Effort** picker, worktree isolation toggle, and a subtle context sweet-spot ring that opens the Harness Inspector on click.
-- **On-Demand Harness Inspector (`380px`, hidden by default)**: Slides open from the right when requested, organized into three compact tabs: **Context & Memory** (sweet-spot gauge + 7-slot compaction diff), **Request & Cache** (prefix cache hit rate, TTFT, breakpoints, redacted payload), and **Trace** (turn timeline).
+- **Ultra-Clean Top Bar (`40px`)**: Contains only the sidebar toggle (`Cmd/Ctrl+B`), brand mark, and—only when tool calls await confirmation—a quiet pending-approval pill. No settings icon, no inspector button, and no port numbers live in the top chrome.
+- **Navigation Sidebar (`248px`, collapsible)**:
+  - **Top Action**: `+ New Chat` creates a clean standalone chat immediately (`__general__`) without opening a directory picker.
+  - **Standalone Chats**: Quiet thread list with status dot, inline rename, and inline delete confirmation.
+  - **Projects**: Dedicated section with `+` to attach a local repository via OS folder picker. Hovering a project row reveals `+` (new Agent inside that project) and `⚙` (Project Settings & Project Knowledge Base). Active teams (`CollabGroup`) collapse neatly under their project.
+  - **Bottom-Left Footer**: Standard `⚙ Settings` entry (`Cmd/Ctrl+,`) and a subtle engine readiness indicator.
+- **Focused Main Canvas (`760px` reading column)**:
+  - **Cold Start / Blank State**: Pure whitespace with a single pinned floating composer at the bottom. Zero marketing copy, zero onboarding cards, and zero unsolicited local-CLI detection banners. If no model is enabled yet, one quiet line under the composer links to Settings.
+  - **Active Chat Header (`44px`)**: Shows the active chat title, workspace badge (and worktree branch if isolated), `Chat | Team` toggle (only when teammates form a group), and the **Inspector** toggle (`Cmd/Ctrl+I`)—strictly scoped to the active Agent and hidden whenever no Agent is active.
+  - **Pinned Floating Composer**: Anchored to the bottom of the stage with `/` quick commands, `Enter` to send / `Shift+Enter` for newline (with CJK IME `isComposing` protection), unified enabled-model + reasoning-effort picker, worktree toggle, and a subtle context progress ring that opens the active Agent's Inspector.
+- **Unified Settings Modal (`SettingsDialog`)**: Standard left-nav + right-pane layout with exactly **3 sections**:
+  1. **General**: Appearance (`System` / `Light` / `Dark`), Language (`System` / `简体中文` / `English`), Send Shortcut (`Enter` / `Cmd/Ctrl+Enter`).
+  2. **Model Providers**: Unified list of API providers (OpenAI, DeepSeek, Anthropic Claude, Google Gemini, Custom OpenAI-Compatible) and opt-in local CLI bridges (Codex CLI, OpenCode), plus a reserved OAuth slot. API providers support `Base URL` + `API Key`, **Fetch Models**, manual model ID entry, per-model enable switches, and a per-model `⚙` modal for max context window, sweet-spot threshold, max output tokens, and trust tier. Local CLI bridges start disabled by default and probe local binaries only when the user clicks **Detect & Enable**.
+  3. **Global Knowledge Base**: Organization-wide (`scope: 'global'`) collections and version lineage inspection.
 
 ---
 
-## 2. Visual System & Dual Theme
+## 2. Visual System & Micro-Interactions
 
-- **Adaptive Color Scheme (`system` default)**: Follows OS light/dark preference natively via `<meta name="color-scheme" content="light dark">` and CSS `light-dark()` tokens, with explicit override (`System` / `Light` / `Dark`) in Settings.
-- **Restrained Neutral Surfaces**: Graphite dark (`#0d0f13` / `#13161b` / `#191d24`) and crisp warm-neutral light (`#f7f8fa` / `#ffffff` / `#eef1f6`), separated by hairline borders and generous whitespace rather than heavy card nesting.
-- **Single Brand Accent**: One calm indigo-blue accent (`#3b6cf6` light / `#7aa2ff` dark) for primary actions, active selections, and citations. Semantic colors (amber for approval, emerald for ready, rose for error) appear only as tiny dots or inline action strips—never rainbow pill walls.
-
----
-
-## 3. Zero-Friction Onboarding & Human-First Copy
-
-- **10-Second First Run**: Opening `Fugue.app` with zero projects displays a centered launch stage showing detected readiness (e.g., local Codex CLI or configured API keys) and a primary **Open Local Project Folder** action powered by the native OS directory picker (`pickWorkspaceDirectory()`), creating the project and first chat in one click.
-- **Bilingual i18n (`system` default)**: Auto-detects `zh-CN` vs `en` from `navigator.language` with manual switching in Settings. Internal runtime tokens (`WAITING`, `AWAITING_APPROVAL`, `127.0.0.1:port`, `ask_user Gate`, `EMA Calibration`) are translated into plain human language across both locales.
+- **Adaptive Dual Theme (`system` default)**: Follows OS light/dark preference natively via `<meta name="color-scheme" content="light dark">` and CSS `light-dark()` tokens, with explicit override in General Settings.
+- **Tactile Feedback**: Restrained `140ms cubic-bezier(0.2, 0, 0, 1)` hover, press (`scale(0.98)`), switch thumb, and hover-reveal micro-icon transitions, respecting `prefers-reduced-motion`.

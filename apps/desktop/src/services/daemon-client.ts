@@ -5,7 +5,9 @@ import type {
   AgentUpdateConfigRpcParams,
   BlackboardTask,
   BoardMessage,
+  BridgeConfigureRpcParams,
   BridgeListStatusRpcResult,
+  BridgeStatusSummary,
   CollabGroup,
   CollabGroupMember,
   CollabListBoardMessagesRpcParams,
@@ -24,13 +26,18 @@ import type {
   KnowledgeChunkHit,
   KnowledgeCollection,
   KnowledgeDocumentMeta,
+  ModelListConfiguredRpcResult,
   ModelListProfilesRpcResult,
   ModelProfile,
+  ModelUpdateConfigRpcParams,
   ModelUpdateSweetSpotRpcParams,
   ProjectWorkspace,
   ProviderClearCredentialRpcParams,
   ProviderCredentialStatus,
+  ProviderFetchModelsRpcParams,
+  ProviderFetchModelsRpcResult,
   ProviderListCredentialsRpcResult,
+  ProviderModelConfigItem,
   ProviderSetCredentialRpcParams,
   ReasoningEffortLevel,
   SessionAbortRpcParams,
@@ -139,6 +146,13 @@ export interface CreateAgentRpcParams {
   isolationMode?: WorkspaceIsolationMode;
   worktreePath?: string;
   worktreeBranch?: string;
+}
+
+export interface CreateStandaloneChatRpcParams {
+  displayName?: string;
+  engineType?: AgentEngineType;
+  modelId?: string;
+  reasoningEffort?: ReasoningEffortLevel;
 }
 
 export interface EventStreamSubscription {
@@ -552,6 +566,13 @@ export class DaemonGatewayClient {
     return this.call('agent.delete', { agentId }, signal);
   }
 
+  async createStandaloneChat(
+    params?: CreateStandaloneChatRpcParams,
+    signal?: AbortSignal
+  ): Promise<AgentInstanceSummary> {
+    return this.call('chat.createStandalone', params ?? {}, signal);
+  }
+
   listProviderCredentials(signal?: AbortSignal): Promise<ProviderListCredentialsRpcResult> {
     return this.call('provider.listCredentials', undefined, signal);
   }
@@ -570,8 +591,22 @@ export class DaemonGatewayClient {
     return this.call('provider.clearCredential', params, signal);
   }
 
+  async fetchProviderModels(
+    params: ProviderFetchModelsRpcParams,
+    signal?: AbortSignal
+  ): Promise<ProviderFetchModelsRpcResult> {
+    return this.call('provider.fetchModels', params, signal);
+  }
+
   listBridgeStatus(signal?: AbortSignal): Promise<BridgeListStatusRpcResult> {
     return this.call('bridge.listStatus', undefined, signal);
+  }
+
+  async configureBridge(
+    params: BridgeConfigureRpcParams,
+    signal?: AbortSignal
+  ): Promise<BridgeStatusSummary> {
+    return this.call('bridge.configure', params, signal);
   }
 
   listCollabGroups(
@@ -641,6 +676,17 @@ export class DaemonGatewayClient {
 
   listModelProfiles(signal?: AbortSignal): Promise<ModelListProfilesRpcResult> {
     return this.call('model.listProfiles', undefined, signal);
+  }
+
+  async listConfiguredModels(signal?: AbortSignal): Promise<ModelListConfiguredRpcResult> {
+    return this.call('model.listConfigured', undefined, signal);
+  }
+
+  async updateModelConfig(
+    params: ModelUpdateConfigRpcParams,
+    signal?: AbortSignal
+  ): Promise<ProviderModelConfigItem> {
+    return this.call('model.updateConfig', params, signal);
   }
 
   updateModelSweetSpot(

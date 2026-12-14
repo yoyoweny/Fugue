@@ -14,11 +14,14 @@ import {
 import { ModelRegistry } from '@fugue/providers';
 import {
   AgentSessionHost,
+  GENERAL_WORKSPACE_PROJECT_ID,
   LocalProviderVault,
   LocalWorkspaceOrchestrator,
   startLocalDaemonFromEnv,
   type AgentSessionHostOptions,
-  type SessionBridge
+  type BridgedAgentEngineType,
+  type SessionBridge,
+  type StoredBridgeConfig
 } from './index.js';
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -140,7 +143,10 @@ describe('Stage 4 bridge recovery', () => {
     expect(first.messages[0]?.blocks).toEqual([{ type: 'text', text: 'Continue' }]);
     expect(first.messages[1]?.blocks).toContainEqual({ type: 'text', text: 'Native reply' });
     expect(trace).toContainEqual(first.events[1]);
-    expect(await host.listBridgeStatuses()).toMatchObject([{ available: true, quotaExhausted: true }]);
+    expect(await host.listBridgeStatuses()).toMatchObject([
+      { engineType: 'bridge:codex', enabled: true, available: true, quotaExhausted: true },
+      { engineType: 'bridge:opencode', enabled: false, available: false }
+    ]);
 
     now += 499;
     const second = await run('second');
@@ -152,7 +158,10 @@ describe('Stage 4 bridge recovery', () => {
 
     host.resetBridgeFallback('bridge:codex');
     expect(reset).toHaveBeenCalledOnce();
-    expect(await host.listBridgeStatuses()).toMatchObject([{ quotaExhausted: false }]);
+    expect(await host.listBridgeStatuses()).toMatchObject([
+      { engineType: 'bridge:codex', enabled: true, quotaExhausted: false },
+      { engineType: 'bridge:opencode', enabled: false, available: false }
+    ]);
     await run('third');
     expect(dispatch).toHaveBeenCalledTimes(2);
     now += 500;
@@ -370,11 +379,11 @@ describe('Stage 4 desktop RPCs', () => {
       result: {
         bridges: [
           {
-            engineType: 'bridge:codex', available: true, binaryOrEndpoint: 'codex',
+            engineType: 'bridge:codex', enabled: true, available: true, binaryOrEndpoint: 'codex',
             model: 'gpt-6.3-astra', reasoningEffort: 'auto', quotaExhausted: true
           },
           {
-            engineType: 'bridge:opencode', available: false, binaryOrEndpoint: 'https://opencode.example',
+            engineType: 'bridge:opencode', enabled: true, available: false, binaryOrEndpoint: 'https://opencode.example',
             quotaExhausted: false, detail: expect.any(String)
           }
         ]
@@ -621,5 +630,242 @@ describe('Stage 4 desktop RPCs', () => {
       agentId: nativeAgent.agentId
     });
     expect(repeatDelete).toMatchObject({ result: { ok: false, agentId: nativeAgent.agentId } });
+  });
+
+  it('enforces zero cold-start bridge probing, opt-in bridge.configure, per-model config persistence, provider.fetchModels, and hidden __general__ standalone chat', async () => {
+    const dataDir = await tempDir();
+    const userProjectDir = await tempDir();
+
+    const probeSpy = vi.fn(async () => true);
+    const bridgeFactorySpy = vi.fn(
+      (engineType: BridgedAgentEngineType, cfg: StoredBridgeConfig): SessionBridge => ({
+        engineType,
+        isAvailable: probeSpy,
+        isQuotaExhausted: () => false,
+        getResolvedBinaryPath: () => cfg.binaryPath ?? 'codex',
+        getConfiguredModel: () => cfg.model ?? 'gpt-6.3-astra',
+        getConfiguredReasoningEffort: () => cfg.reasoningEffort ?? 'auto',
+        dispatchPrompt: codex().bridge.dispatchPrompt
+      })
+    );
+
+    const fetchModelsSpy = vi.fn(async (opts: { provider: 'openai-compat' | 'anthropic' | 'gemini'; apiKey: string; baseUrl?: string }) => ({
+      provider: opts.provider,
+      source: 'remote' as const,
+      models: [
+        {
+          id: 'custom-remote-coder-v1',
+          displayName: 'Custom Remote Coder v1',
+          provider: opts.provider,
+          dialect: 'openai-standard' as const,
+          maxContextWindow: 256_000,
+          effectiveContextLimit: 192_000,
+          maxOutputTokens: 16_384
+        }
+      ]
+    }));
+
+    const daemon = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dataDir },
+      {
+        emitBeaconToStdout: false,
+        sseHeartbeatMs: 0,
+        bridgeFactory: bridgeFactorySpy,
+        fetchProviderModelsImpl: fetchModelsSpy
+      }
+    );
+    cleanup.push(() => daemon.shutdown());
+
+    const rpc = async <T = unknown>(
+      method: string,
+      params: Record<string, unknown> = {}
+    ): Promise<JsonRpcResponse<T>> => {
+      const response = await fetch(`${daemon.started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${daemon.started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      expect(response.status).toBe(200);
+      const raw = await response.text();
+      expect(raw).not.toContain(savedKey);
+      return JSON.parse(raw) as JsonRpcResponse<T>;
+    };
+
+    // 1. Trust baseline: ZERO cold-start probing at startup and on bridge.listStatus!
+    expect(bridgeFactorySpy).not.toHaveBeenCalled();
+    expect(probeSpy).not.toHaveBeenCalled();
+    expect(await rpc('bridge.listStatus')).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        bridges: [
+          { engineType: 'bridge:codex', enabled: false, available: false },
+          { engineType: 'bridge:opencode', enabled: false, available: false }
+        ]
+      }
+    });
+    expect(bridgeFactorySpy).not.toHaveBeenCalled();
+    expect(probeSpy).not.toHaveBeenCalled();
+
+    // 2. Explicit opt-in via bridge.configure triggers instantiation and single probe
+    const enabledRes = await rpc('bridge.configure', {
+      engineType: 'bridge:codex',
+      enabled: true,
+      binaryPath: '/opt/custom/codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'high',
+      fallbackModelId: 'gpt-4.1',
+      probeNow: true
+    });
+    expect(enabledRes).toMatchObject({
+      result: {
+        engineType: 'bridge:codex',
+        enabled: true,
+        available: true,
+        binaryOrEndpoint: '/opt/custom/codex',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'high',
+        fallbackModelId: 'gpt-4.1',
+        quotaExhausted: false
+      }
+    });
+    expect(bridgeFactorySpy).toHaveBeenCalledTimes(1);
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+
+    // Settings file persisted with strict 0o600 permissions
+    const settingsFile = join(dataDir, 'runtime-settings.json');
+    expect((await stat(settingsFile)).mode & 0o777).toBe(0o600);
+
+    // Disabling restores enabled: false without probing again
+    const disabledRes = await rpc('bridge.configure', {
+      engineType: 'bridge:codex',
+      enabled: false
+    });
+    expect(disabledRes).toMatchObject({
+      result: { engineType: 'bridge:codex', enabled: false, available: false }
+    });
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+    expect(await rpc('bridge.listStatus')).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        bridges: [
+          { engineType: 'bridge:codex', enabled: false, available: false },
+          { engineType: 'bridge:opencode', enabled: false, available: false }
+        ]
+      }
+    });
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+
+    // 3. provider.fetchModels resolves vault key + model.updateConfig / model.listConfigured persist custom models
+    await rpc('provider.setCredential', { provider: 'openai-compat', apiKey: savedKey, baseUrl });
+    const fetched = await rpc('provider.fetchModels', { provider: 'openai-compat' });
+    expect(fetchModelsSpy).toHaveBeenCalledWith({
+      provider: 'openai-compat',
+      apiKey: savedKey,
+      baseUrl
+    });
+    expect(fetched).toMatchObject({
+      result: {
+        provider: 'openai-compat',
+        source: 'remote',
+        models: [{ id: 'custom-remote-coder-v1' }]
+      }
+    });
+
+    const configuredModel = await rpc('model.updateConfig', {
+      modelId: 'custom-remote-coder-v1',
+      displayName: 'Custom Remote Coder v1',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      enabled: true,
+      maxContextWindow: 256_000,
+      effectiveContextLimit: 192_000,
+      maxOutputTokens: 16_384,
+      trustDomain: 'private_local',
+      baseUrl
+    });
+    expect(configuredModel).toMatchObject({
+      result: {
+        modelId: 'custom-remote-coder-v1',
+        enabled: true,
+        effectiveContextLimit: 192_000,
+        trustDomain: 'private_local',
+        baseUrl
+      }
+    });
+
+    // Rejects invalid sweet spot exceeding maxContextWindow
+    expect(
+      await rpc('model.updateConfig', {
+        modelId: 'custom-remote-coder-v1',
+        effectiveContextLimit: 500_000
+      })
+    ).toHaveProperty('error');
+
+    expect(await rpc('model.listConfigured')).toMatchObject({
+      result: {
+        models: [
+          {
+            modelId: 'custom-remote-coder-v1',
+            enabled: true,
+            effectiveContextLimit: 192_000
+          }
+        ]
+      }
+    });
+    expect(daemon.modelRegistry.get('custom-remote-coder-v1')?.effectiveContextLimit).toBe(192_000);
+
+    // 4. Standalone zero-friction chat (chat.createStandalone) uses hidden __general__ workspace
+    const standalone = await rpc<{ agentId: string; projectId: string; displayName: string; modelId: string }>(
+      'chat.createStandalone',
+      { displayName: 'Quick Question', reasoningEffort: 'medium' }
+    );
+    expect(standalone).toMatchObject({
+      result: {
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Quick Question',
+        modelId: 'custom-remote-coder-v1'
+      }
+    });
+
+    // project.list MUST hide __general__, while agent.list({ projectId: '__general__' }) returns standalone chats
+    expect(await rpc('project.list')).toMatchObject({ result: [] });
+    expect(await rpc('agent.list', { projectId: GENERAL_WORKSPACE_PROJECT_ID })).toMatchObject({
+      result: [{ projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: 'Quick Question' }]
+    });
+
+    // Registering a real user project still keeps __general__ hidden from project.list
+    const realProj = await rpc<{ projectId: string }>('project.register', {
+      name: 'Real Repo',
+      workspaceRoot: userProjectDir
+    });
+    expect('result' in realProj).toBe(true);
+    expect(await rpc('project.list')).toMatchObject({
+      result: [{ name: 'Real Repo' }]
+    });
+
+    // Provider credential updates remain allowed even with __general__ workspace inside <dataDir>/general-workspace
+    expect(
+      await rpc('provider.setCredential', { provider: 'openai-compat', apiKey: savedKey, baseUrl })
+    ).toMatchObject({ result: { provider: 'openai-compat', configured: true, source: 'vault' } });
+
+    // Persisted model configuration survives daemon restart
+    await daemon.shutdown();
+    const restarted = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dataDir },
+      { emitBeaconToStdout: false, sseHeartbeatMs: 0, bridgeFactory: bridgeFactorySpy }
+    );
+    cleanup.push(() => restarted.shutdown());
+    expect(restarted.runtimeSettings.getConfiguredModel('custom-remote-coder-v1')?.effectiveContextLimit).toBe(
+      192_000
+    );
+    expect(restarted.modelRegistry.get('custom-remote-coder-v1')?.trustDomain).toBe('private_local');
+    // Still zero probes on restart since codex was disabled
+    expect(probeSpy).toHaveBeenCalledTimes(1);
   });
 });

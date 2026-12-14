@@ -7,6 +7,7 @@ export {
 
 export {
   CrossProjectIsolationError,
+  GENERAL_WORKSPACE_PROJECT_ID,
   LocalWorkspaceOrchestrator,
   OrchestratorNotFoundError,
   OrchestratorValidationError,
@@ -43,6 +44,7 @@ export {
   type AgentRuntimeFactory,
   type AgentRuntimeFactoryContext,
   type AgentSessionHostOptions,
+  type BridgeRegistrationMetadata,
   type BridgedAgentEngineType,
   type ModelProfileLookup,
   type ModelProfileResolver,
@@ -73,6 +75,14 @@ export {
 } from './provider-vault.js';
 
 export {
+  RuntimeSettingsStore,
+  type PersistedRuntimeSettings,
+  type RuntimeSettingsStoreOptions,
+  type StoredBridgeConfig,
+  type StoredBridgeEngineType
+} from './runtime-config.js';
+
+export {
   DEFAULT_ALLOWED_ORIGINS,
   LocalDaemonGateway,
   type GatewaySessionController,
@@ -83,6 +93,7 @@ export {
 
 export {
   startLocalDaemonFromEnv,
+  type DaemonBridgeFactory,
   type DaemonEnv,
   type RunningLocalDaemon,
   type StartLocalDaemonOverrides

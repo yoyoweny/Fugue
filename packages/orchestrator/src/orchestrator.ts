@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
+import { mkdir, realpath, stat } from 'node:fs/promises';
 import type {
   AgentEngineType,
   AgentEventPayload,
@@ -16,6 +16,8 @@ import type {
   WorkspaceIsolationMode
 } from '@fugue/protocol';
 import { OrchestratorStore, type OrchestratorStoreOptions } from './store.js';
+
+export const GENERAL_WORKSPACE_PROJECT_ID = '__general__';
 
 export class CrossProjectIsolationError extends Error {
   constructor(message: string) {
@@ -303,12 +305,42 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     });
   }
 
+  async ensureGeneralWorkspace(workspaceRoot: string): Promise<ProjectWorkspace> {
+    if (!workspaceRoot.trim()) {
+      throw new OrchestratorValidationError('General workspaceRoot must be non-empty.');
+    }
+    await mkdir(workspaceRoot, { recursive: true });
+    const canonicalRoot = await realpath(workspaceRoot);
+
+    return this.store.withTransaction(() => {
+      const existingById = this.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
+      if (existingById) {
+        return existingById;
+      }
+      const existingByPath = this.store.getProjectByWorkspaceRoot(canonicalRoot);
+      if (existingByPath) {
+        return existingByPath;
+      }
+      const project: ProjectWorkspace = {
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        name: 'General Workspace',
+        workspaceRoot: canonicalRoot,
+        createdAt: this.nowFn()
+      };
+      return this.store.insertProject(project);
+    });
+  }
+
   async getProject(projectId: string): Promise<ProjectWorkspace | undefined> {
     return this.store.getProject(projectId);
   }
 
-  async listProjects(): Promise<ProjectWorkspace[]> {
-    return this.store.listProjects();
+  async listProjects(options?: { includeGeneral?: boolean }): Promise<ProjectWorkspace[]> {
+    const all = this.store.listProjects();
+    if (options?.includeGeneral) {
+      return all;
+    }
+    return all.filter((project) => project.projectId !== GENERAL_WORKSPACE_PROJECT_ID);
   }
 
   // ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ import {
   type AgentEngineType,
   type AgentInstanceSummary,
   type AgentLifecycleState,
+  type BridgeConfigureRpcParams,
   type BridgeListStatusRpcResult,
   type BridgeStatusSummary,
   type DaemonHandshakeBeacon,
@@ -22,10 +23,16 @@ import {
   type JsonRpcResponse,
   type JsonRpcSuccess,
   type KnowledgeScope,
+  type ModelListConfiguredRpcResult,
   type ModelListProfilesRpcResult,
   type ModelProfile,
+  type ModelTrustDomain,
   type ProviderCredentialStatus,
+  type ProviderDialect,
+  type ProviderFamily,
+  type ProviderFetchModelsRpcResult,
   type ProviderListCredentialsRpcResult,
+  type ProviderModelConfigItem,
   type ReasoningEffortLevel,
   type SessionAbortRpcParams,
   type SessionAbortRpcResult,
@@ -37,8 +44,9 @@ import {
   type TemporalDocStatus,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
-import type { ModelRegistry } from '@fugue/providers';
+import { fetchProviderModels, type ModelRegistry } from '@fugue/providers';
 import { requireProvider, type LocalProviderVault } from './provider-vault.js';
+import type { RuntimeSettingsStore, StoredBridgeEngineType } from './runtime-config.js';
 import {
   CrossProjectIsolationError,
   OrchestratorNotFoundError,
@@ -85,6 +93,14 @@ export interface LocalDaemonGatewayOptions {
   /** Optional Layer-2/3 session host enabling `session.send`, `session.approveTool`, and `session.abort` RPCs. */
   sessionHost?: GatewaySessionController;
   providerVault?: LocalProviderVault;
+  /** Optional persistent runtime settings store for opt-in bridges and per-model configuration. */
+  runtimeSettings?: RuntimeSettingsStore;
+  /** Optional bridge lifecycle configurator enabling `bridge.configure` RPC. */
+  configureBridge?: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
+  /** Optional hidden directory backing standalone zero-friction chats (`projectId = '__general__'`). */
+  generalWorkspaceRoot?: string;
+  /** Optional override for `fetchProviderModels` used by `provider.fetchModels` RPC in offline tests. */
+  fetchProviderModelsImpl?: typeof fetchProviderModels;
   /** Optional ModelRegistry enabling `model.listProfiles` and `model.updateSweetSpot` RPCs. */
   modelRegistry?: ModelRegistry;
   /** Optional SqliteTemporalKnowledgeEngine enabling `kb.search`, `kb.history`, `kb.readSection`, and KB management RPCs. */
@@ -148,6 +164,28 @@ const VALID_AGENT_ENGINE_TYPES = new Set<AgentEngineType>([
   'bridge:codex'
 ]);
 const VALID_ISOLATION_MODES = new Set<WorkspaceIsolationMode>(['shared_tree', 'git_worktree']);
+const VALID_BRIDGED_ENGINES = new Set<StoredBridgeEngineType>(['bridge:codex', 'bridge:opencode']);
+const VALID_DIALECTS = new Set<ProviderDialect>([
+  'openai-standard',
+  'deepseek-reasoning',
+  'qwen-compatible',
+  'glm-compatible',
+  'minimax-compatible',
+  'anthropic-messages',
+  'gemini-native'
+]);
+const VALID_TRUST_DOMAINS = new Set<ModelTrustDomain>([
+  'private_local',
+  'enterprise_lan',
+  'public_cloud',
+  'external_bridge'
+]);
+
+function defaultDialectForProvider(provider: ProviderFamily): ProviderDialect {
+  if (provider === 'anthropic') return 'anthropic-messages';
+  if (provider === 'gemini') return 'gemini-native';
+  return 'openai-standard';
+}
 const ALL_CLEARANCE_TIERS: readonly AccessClearanceTier[] = [
   'public',
   'internal',
@@ -325,6 +363,12 @@ export class LocalDaemonGateway {
   private readonly watchdog: StallWatchdog;
   private readonly sessionHost?: GatewaySessionController;
   private readonly providerVault?: LocalProviderVault;
+  private readonly runtimeSettings?: RuntimeSettingsStore;
+  private readonly configureBridgeFn?: (
+    params: BridgeConfigureRpcParams
+  ) => Promise<BridgeStatusSummary>;
+  private readonly generalWorkspaceRoot?: string;
+  private readonly fetchProviderModelsImpl: typeof fetchProviderModels;
   private readonly modelRegistry?: ModelRegistry;
   private readonly knowledgeEngine?: SqliteTemporalKnowledgeEngine;
   private readonly knowledgeStore?: SqliteKnowledgeStore;
@@ -352,6 +396,10 @@ export class LocalDaemonGateway {
     this.watchdog = options.watchdog ?? new StallWatchdog(orchestrator);
     this.sessionHost = options.sessionHost;
     this.providerVault = options.providerVault;
+    this.runtimeSettings = options.runtimeSettings;
+    this.configureBridgeFn = options.configureBridge;
+    this.generalWorkspaceRoot = options.generalWorkspaceRoot;
+    this.fetchProviderModelsImpl = options.fetchProviderModelsImpl ?? fetchProviderModels;
     this.modelRegistry = options.modelRegistry;
     this.knowledgeEngine = options.knowledgeEngine;
     this.knowledgeStore = options.knowledgeStore;
@@ -732,12 +780,121 @@ export class LocalDaemonGateway {
       });
     }
 
+    if (this.generalWorkspaceRoot) {
+      const generalRoot = this.generalWorkspaceRoot;
+      this.registerMethod('chat.createStandalone', async (params): Promise<AgentInstanceSummary> => {
+        const rawDisplayName = readRpcOptionalString(params, 'displayName');
+        const displayName =
+          rawDisplayName && rawDisplayName.trim().length > 0 ? rawDisplayName.trim() : 'New Chat';
+        const rawEngineType = readRpcOptionalString(params, 'engineType');
+        if (
+          rawEngineType !== undefined &&
+          !VALID_AGENT_ENGINE_TYPES.has(rawEngineType as AgentEngineType)
+        ) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "engineType" must be native|bridge:opencode|bridge:codex, got "${rawEngineType}".`
+          );
+        }
+        const engineType = (rawEngineType as AgentEngineType | undefined) ?? 'native';
+        const rawModelId = readRpcOptionalString(params, 'modelId');
+        const configuredEnabled = this.runtimeSettings
+          ?.listConfiguredModels()
+          .find((item) => item.enabled);
+        const defaultModelId =
+          configuredEnabled?.modelId ?? this.modelRegistry?.list()[0]?.id ?? 'gpt-4.1';
+        const modelId =
+          rawModelId && rawModelId.trim().length > 0 ? rawModelId.trim() : defaultModelId;
+        const reasoningEffort = readRpcOptionalReasoningEffort(params);
+
+        const generalProject = await this.orchestrator.ensureGeneralWorkspace(generalRoot);
+        const created = await this.orchestrator.createAgent({
+          projectId: generalProject.projectId,
+          displayName,
+          engineType,
+          modelId
+        });
+        if (reasoningEffort !== undefined) {
+          this.sessionHost?.setAgentReasoningEffort?.(created.agentId, reasoningEffort);
+        }
+        return created;
+      });
+    }
+
     if (sessionHost?.listBridgeStatuses) {
       const listStatuses = sessionHost.listBridgeStatuses.bind(sessionHost);
       this.registerMethod('bridge.listStatus', async (): Promise<BridgeListStatusRpcResult> => ({
         bridges: await listStatuses()
       }));
     }
+
+    if (this.configureBridgeFn) {
+      const configureBridge = this.configureBridgeFn;
+      this.registerMethod('bridge.configure', async (params): Promise<BridgeStatusSummary> => {
+        const rawEngine = readRpcRequiredString(params, 'engineType');
+        if (!VALID_BRIDGED_ENGINES.has(rawEngine as StoredBridgeEngineType)) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "engineType" must be bridge:codex|bridge:opencode, got "${rawEngine}".`
+          );
+        }
+        if (typeof params.enabled !== 'boolean') {
+          throw new OrchestratorValidationError('RPC parameter "enabled" must be a boolean.');
+        }
+        const binaryPath = readRpcOptionalString(params, 'binaryPath');
+        const endpointUrl = readRpcOptionalString(params, 'endpointUrl');
+        const model = readRpcOptionalString(params, 'model');
+        const reasoningEffort = readRpcOptionalReasoningEffort(params);
+        const fallbackModelId = readRpcOptionalString(params, 'fallbackModelId');
+        let probeNow: boolean | undefined;
+        if (params.probeNow !== undefined && params.probeNow !== null) {
+          if (typeof params.probeNow !== 'boolean') {
+            throw new OrchestratorValidationError('RPC parameter "probeNow" must be a boolean.');
+          }
+          probeNow = params.probeNow;
+        }
+
+        const configParams: BridgeConfigureRpcParams = {
+          engineType: rawEngine as StoredBridgeEngineType,
+          enabled: params.enabled,
+          ...(binaryPath !== undefined && binaryPath.trim().length > 0
+            ? { binaryPath: binaryPath.trim() }
+            : {}),
+          ...(endpointUrl !== undefined && endpointUrl.trim().length > 0
+            ? { endpointUrl: endpointUrl.trim() }
+            : {}),
+          ...(model !== undefined && model.trim().length > 0 ? { model: model.trim() } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(fallbackModelId !== undefined && fallbackModelId.trim().length > 0
+            ? { fallbackModelId: fallbackModelId.trim() }
+            : {}),
+          ...(probeNow !== undefined ? { probeNow } : {})
+        };
+        return configureBridge(configParams);
+      });
+    }
+
+    this.registerMethod(
+      'provider.fetchModels',
+      async (params): Promise<ProviderFetchModelsRpcResult> => {
+        const provider = requireProvider(params.provider);
+        const rawKey = readRpcOptionalString(params, 'apiKey')?.trim();
+        const rawBaseUrl = readRpcOptionalString(params, 'baseUrl')?.trim();
+        const fallbackCred = this.providerVault?.resolveRawCredential(provider);
+        const apiKey = rawKey && rawKey.length > 0 ? rawKey : fallbackCred?.apiKey;
+        if (!apiKey) {
+          throw new OrchestratorValidationError(
+            `No API key provided or saved for provider "${provider}".`
+          );
+        }
+        const baseUrl =
+          rawBaseUrl && rawBaseUrl.length > 0 ? rawBaseUrl : fallbackCred?.baseUrl;
+
+        return this.fetchProviderModelsImpl({
+          provider,
+          apiKey,
+          ...(baseUrl !== undefined ? { baseUrl } : {})
+        });
+      }
+    );
 
     const vault = this.providerVault;
     if (vault) {
@@ -799,6 +956,144 @@ export class LocalDaemonGateway {
         });
         return modelRegistry.setEffectiveContextLimit(modelId, effectiveContextLimit);
       });
+    }
+
+    const runtimeSettings = this.runtimeSettings;
+    if (runtimeSettings) {
+      this.registerMethod('model.listConfigured', (): ModelListConfiguredRpcResult => ({
+        models: runtimeSettings.listConfiguredModels()
+      }));
+
+      if (modelRegistry) {
+        this.registerMethod(
+          'model.updateConfig',
+          async (params): Promise<ProviderModelConfigItem> => {
+            const modelId = readRpcRequiredString(params, 'modelId').trim();
+            const existingCfg = runtimeSettings.getConfiguredModel(modelId);
+            const existingProfile = modelRegistry.get(modelId);
+
+            const rawProvider = readRpcOptionalString(params, 'provider');
+            const provider = rawProvider
+              ? requireProvider(rawProvider)
+              : (existingCfg?.provider ?? existingProfile?.provider);
+            if (!provider) {
+              throw new OrchestratorValidationError(
+                `RPC parameter "provider" is required when configuring unknown model "${modelId}".`
+              );
+            }
+
+            const rawDialect = readRpcOptionalString(params, 'dialect');
+            if (rawDialect !== undefined && !VALID_DIALECTS.has(rawDialect as ProviderDialect)) {
+              throw new OrchestratorValidationError(`Unsupported model dialect: "${rawDialect}".`);
+            }
+            const dialect: ProviderDialect =
+              (rawDialect as ProviderDialect | undefined) ??
+              existingCfg?.dialect ??
+              existingProfile?.dialect ??
+              defaultDialectForProvider(provider);
+
+            const rawDisplayName = readRpcOptionalString(params, 'displayName');
+            const displayName =
+              rawDisplayName && rawDisplayName.trim().length > 0
+                ? rawDisplayName.trim()
+                : (existingCfg?.displayName ?? existingProfile?.displayName ?? modelId);
+
+            let enabled = existingCfg?.enabled ?? true;
+            if (params.enabled !== undefined && params.enabled !== null) {
+              if (typeof params.enabled !== 'boolean') {
+                throw new OrchestratorValidationError('RPC parameter "enabled" must be a boolean.');
+              }
+              enabled = params.enabled;
+            }
+
+            const maxContextWindow =
+              readRpcOptionalFiniteNumber(params, 'maxContextWindow') ??
+              existingCfg?.maxContextWindow ??
+              existingProfile?.maxContextWindow ??
+              128_000;
+            const maxOutputTokens =
+              readRpcOptionalFiniteNumber(params, 'maxOutputTokens') ??
+              existingCfg?.maxOutputTokens ??
+              existingProfile?.maxOutputTokens ??
+              16_384;
+            const effectiveContextLimit =
+              readRpcOptionalFiniteNumber(params, 'effectiveContextLimit') ??
+              existingCfg?.effectiveContextLimit ??
+              existingProfile?.effectiveContextLimit ??
+              Math.min(maxContextWindow, 128_000);
+
+            const rawTrustDomain = readRpcOptionalString(params, 'trustDomain');
+            if (
+              rawTrustDomain !== undefined &&
+              !VALID_TRUST_DOMAINS.has(rawTrustDomain as ModelTrustDomain)
+            ) {
+              throw new OrchestratorValidationError(
+                `Unsupported trustDomain: "${rawTrustDomain}".`
+              );
+            }
+            const trustDomain: ModelTrustDomain =
+              (rawTrustDomain as ModelTrustDomain | undefined) ??
+              existingCfg?.trustDomain ??
+              existingProfile?.trustDomain ??
+              'public_cloud';
+
+            let baseUrl: string | undefined = existingCfg?.baseUrl ?? existingProfile?.baseUrl;
+            if (params.baseUrl !== undefined) {
+              if (params.baseUrl === null) {
+                baseUrl = undefined;
+              } else if (typeof params.baseUrl === 'string') {
+                const trimmed = params.baseUrl.trim();
+                baseUrl = trimmed.length > 0 ? trimmed : undefined;
+              } else {
+                throw new OrchestratorValidationError('RPC parameter "baseUrl" must be a string.');
+              }
+            }
+
+            const nextProfile: ModelProfile = {
+              id: modelId,
+              displayName,
+              provider,
+              dialect,
+              maxContextWindow,
+              effectiveContextLimit,
+              maxOutputTokens,
+              capabilities: existingProfile?.capabilities ?? {
+                tools: true,
+                thinking:
+                  dialect === 'deepseek-reasoning' ||
+                  dialect === 'anthropic-messages' ||
+                  dialect === 'gemini-native',
+                vision: provider === 'anthropic' || provider === 'gemini',
+                promptCaching: true
+              },
+              ...(existingProfile?.pricingPerMillion
+                ? { pricingPerMillion: existingProfile.pricingPerMillion }
+                : {}),
+              trustDomain,
+              ...(baseUrl !== undefined ? { baseUrl } : {})
+            };
+
+            validateSweetSpotConfig(nextProfile);
+
+            const item: ProviderModelConfigItem = {
+              modelId,
+              displayName,
+              provider,
+              dialect,
+              enabled,
+              maxContextWindow,
+              effectiveContextLimit,
+              maxOutputTokens,
+              trustDomain,
+              ...(baseUrl !== undefined ? { baseUrl } : {})
+            };
+
+            const persisted = await runtimeSettings.upsertConfiguredModel(item);
+            modelRegistry.register(nextProfile);
+            return persisted;
+          }
+        );
+      }
     }
 
     const kbEngine = this.knowledgeEngine;

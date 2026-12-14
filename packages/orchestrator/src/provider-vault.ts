@@ -153,6 +153,26 @@ export class LocalProviderVault {
     return this.resolve(requireProvider(provider));
   }
 
+  /**
+   * Server-side internal credential resolver for outbound provider calls (e.g. `provider.fetchModels`).
+   * Never expose the returned `apiKey` over JSON-RPC or event logs.
+   */
+  resolveRawCredential(
+    provider: ProviderFamily
+  ): { apiKey: string; baseUrl?: string; source: 'vault' | 'env' } | undefined {
+    const verified = requireProvider(provider);
+    const saved = this.credentials[verified];
+    const apiKey = saved?.apiKey ?? this.envKey(verified);
+    if (!apiKey) {
+      return undefined;
+    }
+    return {
+      apiKey,
+      source: saved ? 'vault' : 'env',
+      ...(saved?.baseUrl ? { baseUrl: saved.baseUrl } : {})
+    };
+  }
+
   resolveAuthForModel(model: ModelProfile): ResolvedProviderAuth | undefined {
     return this.resolve(requireProvider(model.provider), model.dialect);
   }

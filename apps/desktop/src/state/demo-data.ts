@@ -12,6 +12,7 @@ import type {
   ModelProfile,
   ProjectWorkspace,
   ProviderCredentialStatus,
+  ProviderModelConfigItem,
   RedactedRequestSnapshot,
   TokenUsage
 } from '@fugue/protocol';
@@ -114,6 +115,7 @@ export interface WorkbenchDataset {
   diffs: MultiAgentDiffCard[];
   approvals: PendingToolApproval[];
   models: ModelProfile[];
+  configuredModels: ProviderModelConfigItem[];
   providerCredentials: ProviderCredentialStatus[];
   bridgeStatuses: BridgeStatusSummary[];
   kbCollections: KnowledgeCollection[];
@@ -1219,23 +1221,36 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
     }
   ];
 
+  const configuredModels: ProviderModelConfigItem[] = models.map((model) => ({
+    modelId: model.id,
+    displayName: model.displayName,
+    provider: model.provider,
+    dialect: model.dialect,
+    enabled: model.id === 'claude-sonnet-4-5' || model.id === 'gpt-4.1',
+    maxContextWindow: model.maxContextWindow,
+    effectiveContextLimit: model.effectiveContextLimit,
+    maxOutputTokens: model.maxOutputTokens,
+    trustDomain: model.trustDomain ?? 'public_cloud',
+    ...(model.baseUrl ? { baseUrl: model.baseUrl } : {})
+  }));
+
   const bridgeStatuses: BridgeStatusSummary[] = [
     {
       engineType: 'bridge:codex',
-      available: true,
-      binaryOrEndpoint: '/opt/homebrew/bin/codex',
+      enabled: false,
+      available: false,
       model: 'gpt-6.3-astra',
       reasoningEffort: 'auto',
       quotaExhausted: false,
-      detail: 'Authenticated via ChatGPT.app Codex subscription; auto-falls back to native model if weekly quota is exhausted.'
+      detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
     },
     {
       engineType: 'bridge:opencode',
-      available: true,
-      binaryOrEndpoint: 'http://127.0.0.1:4096',
+      enabled: false,
+      available: false,
       model: 'gpt-4.1',
       quotaExhausted: false,
-      detail: 'Local OpenCode ACP bridge ready.'
+      detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
     }
   ];
 
@@ -1250,6 +1265,7 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
     diffs,
     approvals,
     models,
+    configuredModels,
     providerCredentials,
     bridgeStatuses,
     kbCollections,

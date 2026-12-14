@@ -12,6 +12,7 @@ import {
   ApiKeyAuth,
   ContextOverflowError,
   createProviderAdapter,
+  fetchProviderModels,
   GeminiAdapter,
   ModelRegistry,
   OpenAICompatAdapter,
@@ -1098,6 +1099,282 @@ describe('@fugue/providers createProviderAdapter', () => {
   });
 });
 
+describe('@fugue/providers fetchProviderModels', () => {
+  it('fetches and normalizes OpenAI-compatible models (including DeepSeek Base URL normalization, dialect inference, dedupe, and preset merge)', async () => {
+    const capturedCalls: Array<{ url: string; init?: FetchRequestInit }> = [];
+
+    const result = await fetchProviderModels({
+      provider: 'openai-compat',
+      apiKey: 'demo-deepseek-fetch-key',
+      baseUrl: 'https://api.deepseek.com',
+      fetchImpl: async (url, init) => {
+        capturedCalls.push({ url, init });
+        return new Response(
+          JSON.stringify({
+            object: 'list',
+            data: [
+              { id: 'qwen-turbo' },
+              { id: 'deepseek-reasoner' },
+              { id: 'deepseek-reasoner' },
+              { id: 'deepseek-v3-custom' },
+              { id: 'glm-4-air' },
+              { id: 'MiniMax-Text-01' }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    });
+
+    expect(capturedCalls[0]?.url).toBe('https://api.deepseek.com/v1/models');
+    expect(capturedCalls[0]?.init?.method).toBe('GET');
+    expect(capturedCalls[0]?.init?.headers?.Authorization).toBe('Bearer demo-deepseek-fetch-key');
+
+    expect(result.provider).toBe('openai-compat');
+    expect(result.source).toBe('remote');
+    expect(result.warning).toBeUndefined();
+    expect(result.models.map((m) => m.id)).toEqual([
+      'MiniMax-Text-01',
+      'deepseek-reasoner',
+      'deepseek-v3-custom',
+      'glm-4-air',
+      'qwen-turbo'
+    ]);
+
+    const reasoner = result.models.find((m) => m.id === 'deepseek-reasoner');
+    expect(reasoner).toEqual({
+      id: 'deepseek-reasoner',
+      displayName: 'DeepSeek Reasoner',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 128_000,
+      maxOutputTokens: 16_384
+    });
+
+    const customDeepSeek = result.models.find((m) => m.id === 'deepseek-v3-custom');
+    expect(customDeepSeek).toEqual({
+      id: 'deepseek-v3-custom',
+      displayName: 'deepseek-v3-custom',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 96_000,
+      maxOutputTokens: 8_192
+    });
+
+    expect(result.models.find((m) => m.id === 'qwen-turbo')?.dialect).toBe('qwen-compatible');
+    expect(result.models.find((m) => m.id === 'glm-4-air')?.dialect).toBe('glm-compatible');
+    expect(result.models.find((m) => m.id === 'MiniMax-Text-01')?.dialect).toBe(
+      'minimax-compatible'
+    );
+
+    // Supports direct array payloads & stripping /chat/completions from pasted URLs
+    let arrayUrl = '';
+    const arrayResult = await fetchProviderModels({
+      provider: 'openai-compat',
+      apiKey: 'demo-custom-array-key',
+      baseUrl: 'https://custom-gateway.example.test/v1/chat/completions',
+      fetchImpl: async (url) => {
+        arrayUrl = url;
+        return new Response(JSON.stringify([{ id: 'my-custom-gpt' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+    });
+    expect(arrayUrl).toBe('https://custom-gateway.example.test/v1/models');
+    expect(arrayResult.models).toEqual([
+      {
+        id: 'my-custom-gpt',
+        displayName: 'my-custom-gpt',
+        provider: 'openai-compat',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 96_000,
+        maxOutputTokens: 8_192
+      }
+    ]);
+  });
+
+  it('fetches Anthropic /v1/models and merges built-in limits', async () => {
+    const capturedCalls: Array<{ url: string; init?: FetchRequestInit }> = [];
+
+    const result = await fetchProviderModels({
+      provider: 'anthropic',
+      apiKey: 'demo-anthropic-fetch-key',
+      baseUrl: 'https://api.anthropic.com/',
+      fetchImpl: async (url, init) => {
+        capturedCalls.push({ url, init });
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' },
+              { id: 'claude-haiku-4-5', display_name: 'Claude Haiku 4.5' }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    });
+
+    expect(capturedCalls[0]?.url).toBe('https://api.anthropic.com/v1/models');
+    expect(capturedCalls[0]?.init?.headers?.['x-api-key']).toBe('demo-anthropic-fetch-key');
+    expect(capturedCalls[0]?.init?.headers?.['anthropic-version']).toBe('2023-06-01');
+
+    expect(result.source).toBe('remote');
+    expect(result.models).toEqual([
+      {
+        id: 'claude-haiku-4-5',
+        displayName: 'Claude Haiku 4.5',
+        provider: 'anthropic',
+        dialect: 'anthropic-messages',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 96_000,
+        maxOutputTokens: 8_192
+      },
+      {
+        id: 'claude-sonnet-4-5',
+        displayName: 'Claude Sonnet 4.5',
+        provider: 'anthropic',
+        dialect: 'anthropic-messages',
+        maxContextWindow: 200_000,
+        effectiveContextLimit: 200_000,
+        maxOutputTokens: 64_000
+      }
+    ]);
+  });
+
+  it('fetches Gemini /v1beta/models, strips models/ prefix, skips non-generation models, and merges token limits', async () => {
+    const capturedCalls: Array<{ url: string; init?: FetchRequestInit }> = [];
+
+    const result = await fetchProviderModels({
+      provider: 'gemini',
+      apiKey: 'demo-gemini-fetch-key',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      fetchImpl: async (url, init) => {
+        capturedCalls.push({ url, init });
+        return new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-2.5-pro',
+                displayName: 'Gemini 2.5 Pro',
+                inputTokenLimit: 1_048_576,
+                outputTokenLimit: 65_536,
+                supportedGenerationMethods: ['generateContent', 'countTokens']
+              },
+              {
+                name: 'models/gemini-3.0-exp',
+                displayName: 'Gemini 3.0 Exp',
+                inputTokenLimit: 2_000_000,
+                outputTokenLimit: 65_536
+              },
+              {
+                name: 'models/text-embedding-004',
+                displayName: 'Text Embedding 004',
+                inputTokenLimit: 2_048,
+                outputTokenLimit: 1,
+                supportedGenerationMethods: ['embedContent']
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    });
+
+    expect(capturedCalls[0]?.url).toBe('https://generativelanguage.googleapis.com/v1beta/models');
+    expect(capturedCalls[0]?.init?.headers?.['x-goog-api-key']).toBe('demo-gemini-fetch-key');
+
+    expect(result.source).toBe('remote');
+    expect(result.models).toEqual([
+      {
+        id: 'gemini-2.5-pro',
+        displayName: 'Gemini 2.5 Pro',
+        provider: 'gemini',
+        dialect: 'gemini-native',
+        maxContextWindow: 1_048_576,
+        effectiveContextLimit: 256_000,
+        maxOutputTokens: 65_536
+      },
+      {
+        id: 'gemini-3.0-exp',
+        displayName: 'Gemini 3.0 Exp',
+        provider: 'gemini',
+        dialect: 'gemini-native',
+        maxContextWindow: 2_000_000,
+        effectiveContextLimit: 256_000,
+        maxOutputTokens: 65_536
+      }
+    ]);
+  });
+
+  it('falls back to provider catalog with warning on HTTP 404, and throws sanitized errors on 401 or timeout', async () => {
+    const fallbackResult = await fetchProviderModels({
+      provider: 'anthropic',
+      apiKey: 'demo-404-key',
+      baseUrl: 'https://legacy-proxy.example.test',
+      fetchImpl: async () => new Response('Not Found', { status: 404 })
+    });
+
+    expect(fallbackResult.source).toBe('catalog');
+    expect(fallbackResult.provider).toBe('anthropic');
+    expect(fallbackResult.warning).toContain('HTTP 404');
+    expect(fallbackResult.models.length).toBeGreaterThan(0);
+    expect(fallbackResult.models.every((m) => m.provider === 'anthropic')).toBe(true);
+
+    // HTTP 401 must throw sanitized ProviderHttpError without leaking the API key
+    const secretKey = 'demo-leaked-secret-credential-777';
+    try {
+      await fetchProviderModels({
+        provider: 'openai-compat',
+        apiKey: secretKey,
+        baseUrl: 'https://api.openai.com/v1',
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: { message: `Incorrect API key provided: ${secretKey}` }
+            }),
+            { status: 401, headers: { 'content-type': 'application/json' } }
+          )
+      });
+      expect.unreachable('Expected ProviderHttpError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ProviderHttpError);
+      if (err instanceof ProviderHttpError) {
+        expect(err.statusCode).toBe(401);
+        expect(err.message).not.toContain(secretKey);
+        expect(err.message).toContain('[REDACTED]');
+        expect(err.providerBody).not.toContain(secretKey);
+      }
+    }
+
+    // Timeout throws clear Error without hanging
+    await expect(
+      fetchProviderModels({
+        provider: 'gemini',
+        apiKey: 'demo-timeout-key',
+        timeoutMs: 20,
+        fetchImpl: async (_url, init) =>
+          await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new Error('The operation was aborted'));
+            });
+          })
+      })
+    ).rejects.toThrow(/timed out/i);
+
+    // Empty API key rejected cleanly
+    await expect(
+      fetchProviderModels({
+        provider: 'openai-compat',
+        apiKey: '   '
+      })
+    ).rejects.toThrow(/API key is required/i);
+  });
+});
+
 describe('@fugue/providers GeminiAdapter', () => {
   const registry = new ModelRegistry();
 
@@ -1536,5 +1813,281 @@ describe('@fugue/providers createProviderAdapter', () => {
       apiKeyQueryParam: 'demo-gemini-query-only'
     });
     expect(geminiAdapter).toBeInstanceOf(GeminiAdapter);
+  });
+});
+
+describe('@fugue/providers fetchProviderModels', () => {
+  it('fetches and normalizes OpenAI-compatible models (including DeepSeek Base URL normalization, dialect inference, dedupe, and preset merge)', async () => {
+    const capturedCalls: Array<{ url: string; init?: FetchRequestInit }> = [];
+
+    const result = await fetchProviderModels({
+      provider: 'openai-compat',
+      apiKey: 'demo-deepseek-fetch-key',
+      baseUrl: 'https://api.deepseek.com',
+      fetchImpl: async (url, init) => {
+        capturedCalls.push({ url, init });
+        return new Response(
+          JSON.stringify({
+            object: 'list',
+            data: [
+              { id: 'qwen-turbo' },
+              { id: 'deepseek-reasoner' },
+              { id: 'deepseek-reasoner' },
+              { id: 'deepseek-v3-custom' },
+              { id: 'glm-4-air' },
+              { id: 'MiniMax-Text-01' }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    });
+
+    expect(capturedCalls[0]?.url).toBe('https://api.deepseek.com/v1/models');
+    expect(capturedCalls[0]?.init?.method).toBe('GET');
+    expect(capturedCalls[0]?.init?.headers?.Authorization).toBe('Bearer demo-deepseek-fetch-key');
+
+    expect(result.provider).toBe('openai-compat');
+    expect(result.source).toBe('remote');
+    expect(result.warning).toBeUndefined();
+    expect(result.models.map((m) => m.id)).toEqual([
+      'MiniMax-Text-01',
+      'deepseek-reasoner',
+      'deepseek-v3-custom',
+      'glm-4-air',
+      'qwen-turbo'
+    ]);
+
+    const reasoner = result.models.find((m) => m.id === 'deepseek-reasoner');
+    expect(reasoner).toEqual({
+      id: 'deepseek-reasoner',
+      displayName: 'DeepSeek Reasoner',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 128_000,
+      maxOutputTokens: 16_384
+    });
+
+    const customDeepSeek = result.models.find((m) => m.id === 'deepseek-v3-custom');
+    expect(customDeepSeek).toEqual({
+      id: 'deepseek-v3-custom',
+      displayName: 'deepseek-v3-custom',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 96_000,
+      maxOutputTokens: 8_192
+    });
+
+    expect(result.models.find((m) => m.id === 'qwen-turbo')?.dialect).toBe('qwen-compatible');
+    expect(result.models.find((m) => m.id === 'glm-4-air')?.dialect).toBe('glm-compatible');
+    expect(result.models.find((m) => m.id === 'MiniMax-Text-01')?.dialect).toBe(
+      'minimax-compatible'
+    );
+
+    // Supports direct array payloads & stripping /chat/completions from pasted URLs
+    let arrayUrl = '';
+    const arrayResult = await fetchProviderModels({
+      provider: 'openai-compat',
+      apiKey: 'demo-custom-array-key',
+      baseUrl: 'https://custom-gateway.example.test/v1/chat/completions',
+      fetchImpl: async (url) => {
+        arrayUrl = url;
+        return new Response(JSON.stringify([{ id: 'my-custom-gpt' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+    });
+    expect(arrayUrl).toBe('https://custom-gateway.example.test/v1/models');
+    expect(arrayResult.models).toEqual([
+      {
+        id: 'my-custom-gpt',
+        displayName: 'my-custom-gpt',
+        provider: 'openai-compat',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 96_000,
+        maxOutputTokens: 8_192
+      }
+    ]);
+  });
+
+  it('fetches Anthropic /v1/models and merges built-in limits', async () => {
+    const capturedCalls: Array<{ url: string; init?: FetchRequestInit }> = [];
+
+    const result = await fetchProviderModels({
+      provider: 'anthropic',
+      apiKey: 'demo-anthropic-fetch-key',
+      baseUrl: 'https://api.anthropic.com/',
+      fetchImpl: async (url, init) => {
+        capturedCalls.push({ url, init });
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' },
+              { id: 'claude-haiku-4-5', display_name: 'Claude Haiku 4.5' }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    });
+
+    expect(capturedCalls[0]?.url).toBe('https://api.anthropic.com/v1/models');
+    expect(capturedCalls[0]?.init?.headers?.['x-api-key']).toBe('demo-anthropic-fetch-key');
+    expect(capturedCalls[0]?.init?.headers?.['anthropic-version']).toBe('2023-06-01');
+
+    expect(result.source).toBe('remote');
+    expect(result.models).toEqual([
+      {
+        id: 'claude-haiku-4-5',
+        displayName: 'Claude Haiku 4.5',
+        provider: 'anthropic',
+        dialect: 'anthropic-messages',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 96_000,
+        maxOutputTokens: 8_192
+      },
+      {
+        id: 'claude-sonnet-4-5',
+        displayName: 'Claude Sonnet 4.5',
+        provider: 'anthropic',
+        dialect: 'anthropic-messages',
+        maxContextWindow: 200_000,
+        effectiveContextLimit: 200_000,
+        maxOutputTokens: 64_000
+      }
+    ]);
+  });
+
+  it('fetches Gemini /v1beta/models, strips models/ prefix, skips non-generation models, and merges token limits', async () => {
+    const capturedCalls: Array<{ url: string; init?: FetchRequestInit }> = [];
+
+    const result = await fetchProviderModels({
+      provider: 'gemini',
+      apiKey: 'demo-gemini-fetch-key',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      fetchImpl: async (url, init) => {
+        capturedCalls.push({ url, init });
+        return new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-2.5-pro',
+                displayName: 'Gemini 2.5 Pro',
+                inputTokenLimit: 1_048_576,
+                outputTokenLimit: 65_536,
+                supportedGenerationMethods: ['generateContent', 'countTokens']
+              },
+              {
+                name: 'models/gemini-3.0-exp',
+                displayName: 'Gemini 3.0 Exp',
+                inputTokenLimit: 2_000_000,
+                outputTokenLimit: 65_536
+              },
+              {
+                name: 'models/text-embedding-004',
+                displayName: 'Text Embedding 004',
+                inputTokenLimit: 2_048,
+                outputTokenLimit: 1,
+                supportedGenerationMethods: ['embedContent']
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    });
+
+    expect(capturedCalls[0]?.url).toBe('https://generativelanguage.googleapis.com/v1beta/models');
+    expect(capturedCalls[0]?.init?.headers?.['x-goog-api-key']).toBe('demo-gemini-fetch-key');
+
+    expect(result.source).toBe('remote');
+    expect(result.models).toEqual([
+      {
+        id: 'gemini-2.5-pro',
+        displayName: 'Gemini 2.5 Pro',
+        provider: 'gemini',
+        dialect: 'gemini-native',
+        maxContextWindow: 1_048_576,
+        effectiveContextLimit: 256_000,
+        maxOutputTokens: 65_536
+      },
+      {
+        id: 'gemini-3.0-exp',
+        displayName: 'Gemini 3.0 Exp',
+        provider: 'gemini',
+        dialect: 'gemini-native',
+        maxContextWindow: 2_000_000,
+        effectiveContextLimit: 256_000,
+        maxOutputTokens: 65_536
+      }
+    ]);
+  });
+
+  it('falls back to provider catalog with warning on HTTP 404, and throws sanitized errors on 401 or timeout', async () => {
+    const fallbackResult = await fetchProviderModels({
+      provider: 'anthropic',
+      apiKey: 'demo-404-key',
+      baseUrl: 'https://legacy-proxy.example.test',
+      fetchImpl: async () => new Response('Not Found', { status: 404 })
+    });
+
+    expect(fallbackResult.source).toBe('catalog');
+    expect(fallbackResult.provider).toBe('anthropic');
+    expect(fallbackResult.warning).toContain('HTTP 404');
+    expect(fallbackResult.models.length).toBeGreaterThan(0);
+    expect(fallbackResult.models.every((m) => m.provider === 'anthropic')).toBe(true);
+
+    // HTTP 401 must throw sanitized ProviderHttpError without leaking the API key
+    const secretKey = 'demo-leaked-secret-credential-777';
+    try {
+      await fetchProviderModels({
+        provider: 'openai-compat',
+        apiKey: secretKey,
+        baseUrl: 'https://api.openai.com/v1',
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: { message: `Incorrect API key provided: ${secretKey}` }
+            }),
+            { status: 401, headers: { 'content-type': 'application/json' } }
+          )
+      });
+      expect.unreachable('Expected ProviderHttpError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ProviderHttpError);
+      if (err instanceof ProviderHttpError) {
+        expect(err.statusCode).toBe(401);
+        expect(err.message).not.toContain(secretKey);
+        expect(err.message).toContain('[REDACTED]');
+        expect(err.providerBody).not.toContain(secretKey);
+      }
+    }
+
+    // Timeout throws clear Error without hanging
+    await expect(
+      fetchProviderModels({
+        provider: 'gemini',
+        apiKey: 'demo-timeout-key',
+        timeoutMs: 20,
+        fetchImpl: async (_url, init) =>
+          await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new Error('The operation was aborted'));
+            });
+          })
+      })
+    ).rejects.toThrow(/timed out/i);
+
+    // Empty API key rejected cleanly
+    await expect(
+      fetchProviderModels({
+        provider: 'openai-compat',
+        apiKey: '   '
+      })
+    ).rejects.toThrow(/API key is required/i);
   });
 });

@@ -14,6 +14,7 @@ export {
   pickWorkspaceDirectory,
   resolveDaemonConnection,
   type CreateAgentRpcParams,
+  type CreateStandaloneChatRpcParams,
   type DaemonConnectionInfo,
   type DaemonGatewayClientOptions,
   type EventStreamStatus,
@@ -67,10 +68,12 @@ export {
 } from './state/demo-data';
 
 export {
+  GENERAL_PROJECT_ID,
   WorkbenchStore,
   type ActiveCitationModal,
   type ActiveMainView,
   type CreateNewChatOptions,
+  type CreateStandaloneChatOptions,
   type CreateWorkbenchAgentInput,
   type LocalePreference,
   type SendShortcutPreference,

@@ -7,52 +7,53 @@ import type {
 } from '@fugue/protocol';
 import { formatLifecycleState, getMessages, type EffectiveLocale } from '../i18n';
 import type { EventStreamStatus } from '../services/daemon-client';
-import type { ActiveMainView } from '../state/workbench-store';
 
 export interface SidebarProps {
   locale: EffectiveLocale;
   projects: ProjectWorkspace[];
+  standaloneChats: AgentInstanceSummary[];
+  getProjectAgents: (projectId: string) => AgentInstanceSummary[];
   activeProjectId: string;
-  agents: AgentInstanceSummary[];
   activeAgentId: string;
   collabGroups: CollabGroup[];
   collabMembers: CollabGroupMember[];
   pendingApprovalAgentIds: ReadonlySet<string>;
-  activeMainView: ActiveMainView;
   connectionMode: 'connecting' | 'live' | 'demo';
   streamStatus: EventStreamStatus;
-  daemonPort?: number;
   onSelectProject: (projectId: string) => void;
   onSelectAgent: (agentId: string) => void;
-  onNewChat: () => void;
-  onOpenProject: () => void;
+  onNewStandaloneChat: () => void;
+  onAddProject: () => void;
+  onCreateProjectAgent: (projectId: string) => void;
+  onOpenProjectSettings: (projectId: string) => void;
   onRenameAgent: (agentId: string, displayName: string) => Promise<void>;
   onDeleteAgent: (agentId: string) => Promise<void>;
   onOpenCollab: (agentId?: string) => void;
-  onOpenKnowledge: () => void;
+  onOpenSettings: () => void;
 }
 
 export function Sidebar({
   locale,
   projects,
+  standaloneChats,
+  getProjectAgents,
   activeProjectId,
-  agents,
   activeAgentId,
   collabGroups,
   collabMembers,
   pendingApprovalAgentIds,
-  activeMainView,
   connectionMode,
   streamStatus,
-  daemonPort,
   onSelectProject,
   onSelectAgent,
-  onNewChat,
-  onOpenProject,
+  onNewStandaloneChat,
+  onAddProject,
+  onCreateProjectAgent,
+  onOpenProjectSettings,
   onRenameAgent,
   onDeleteAgent,
   onOpenCollab,
-  onOpenKnowledge
+  onOpenSettings
 }: SidebarProps) {
   const m = getMessages(locale);
 
@@ -87,8 +88,7 @@ export function Sidebar({
   };
 
   const renderThreadRow = (agent: AgentInstanceSummary, prefix?: string) => {
-    const isActive =
-      agent.agentId === activeAgentId && activeMainView !== 'knowledge';
+    const isActive = agent.agentId === activeAgentId;
     const isRenaming = renamingAgentId === agent.agentId;
     const isConfirmingDelete = confirmDeleteId === agent.agentId;
     const needsApproval = pendingApprovalAgentIds.has(agent.agentId);
@@ -214,12 +214,12 @@ export function Sidebar({
         : 'WAITING';
 
   return (
-    <nav className="fg-sidebar" aria-label={m.sidebar.workspaces}>
+    <nav className="fg-sidebar" aria-label={m.sidebar.projectsSection}>
       <div className="fg-sidebar-top">
         <button
           type="button"
           className="fg-btn fg-btn-sm fg-sidebar-new-btn"
-          onClick={onNewChat}
+          onClick={onNewStandaloneChat}
         >
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path
@@ -231,179 +231,242 @@ export function Sidebar({
           </svg>
           <span>{m.sidebar.newChat}</span>
         </button>
-
-        <button
-          type="button"
-          className="fg-icon-btn"
-          aria-label={m.sidebar.openProject}
-          title={m.sidebar.openProject}
-          onClick={onOpenProject}
-        >
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path
-              d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z"
-              stroke="currentColor"
-              strokeWidth="1.3"
-            />
-          </svg>
-        </button>
       </div>
 
       <div className="fg-sidebar-scroll">
-        {projects.length === 0 ? (
-          <p className="fg-muted" style={{ paddingInline: '8px', lineHeight: 1.5 }}>
-            {m.sidebar.noWorkspaces}
-          </p>
-        ) : (
-          projects.map((project) => {
-            const isActiveProject = project.projectId === activeProjectId;
-            const isCollapsed = collapsedProjects[project.projectId] ?? !isActiveProject;
-            const projectAgents = agents.filter((a) => a.projectId === project.projectId);
-            const projectGroups = collabGroups.filter((g) => g.projectId === project.projectId);
+        {/* Standalone Chats */}
+        <section className="fg-ws-group">
+          <div className="fg-sidebar-section-head">
+            <span>{m.sidebar.chatsSection}</span>
+          </div>
+          {standaloneChats.length === 0 ? (
+            <p className="fg-muted" style={{ paddingInline: '8px', fontSize: '12px' }}>
+              {m.sidebar.emptyChats}
+            </p>
+          ) : (
+            <ul className="fg-thread-list" role="list">
+              {standaloneChats.map((agent) => renderThreadRow(agent))}
+            </ul>
+          )}
+        </section>
 
-            const memberByAgentId = new Map<string, CollabGroupMember>();
-            for (const member of collabMembers) {
-              if (projectGroups.some((g) => g.groupId === member.groupId)) {
-                memberByAgentId.set(member.agentId, member);
+        {/* Projects */}
+        <section className="fg-ws-group">
+          <div className="fg-sidebar-section-head">
+            <span>{m.sidebar.projectsSection}</span>
+            <button
+              type="button"
+              className="fg-thread-mini-btn"
+              aria-label={m.sidebar.addProject}
+              title={m.sidebar.addProject}
+              onClick={onAddProject}
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M8 3.5V12.5M3.5 8H12.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+
+          {projects.length === 0 ? (
+            <p className="fg-muted" style={{ paddingInline: '8px', fontSize: '12px' }}>
+              {m.sidebar.noProjects}
+            </p>
+          ) : (
+            projects.map((project) => {
+              const isActiveProject = project.projectId === activeProjectId;
+              const isCollapsed = collapsedProjects[project.projectId] ?? !isActiveProject;
+              const projectAgents = getProjectAgents(project.projectId);
+              const projectGroups = collabGroups.filter((g) => g.projectId === project.projectId);
+
+              const memberByAgentId = new Map<string, CollabGroupMember>();
+              for (const member of collabMembers) {
+                if (projectGroups.some((g) => g.groupId === member.groupId)) {
+                  memberByAgentId.set(member.agentId, member);
+                }
               }
-            }
-            const standaloneAgents = projectAgents.filter((a) => !memberByAgentId.has(a.agentId));
+              const ungroupedAgents = projectAgents.filter((a) => !memberByAgentId.has(a.agentId));
 
-            return (
-              <section key={project.projectId} className="fg-ws-group">
-                <button
-                  type="button"
-                  className="fg-ws-header"
-                  data-active={isActiveProject ? 'true' : 'false'}
-                  aria-expanded={!isCollapsed}
-                  title={project.workspaceRoot}
-                  onClick={() => {
-                    if (!isActiveProject) {
-                      onSelectProject(project.projectId);
-                      setCollapsedProjects((prev) => ({
-                        ...prev,
-                        [project.projectId]: false
-                      }));
-                    } else {
-                      setCollapsedProjects((prev) => ({
-                        ...prev,
-                        [project.projectId]: !isCollapsed
-                      }));
-                    }
-                  }}
-                >
-                  <span className="fg-ws-name">{project.name}</span>
-                  <span aria-hidden="true">{isCollapsed ? '›' : '⌄'}</span>
-                </button>
+              return (
+                <div key={project.projectId} className="fg-ws-group">
+                  <div
+                    className="fg-ws-row"
+                    data-active={isActiveProject ? 'true' : 'false'}
+                  >
+                    <button
+                      type="button"
+                      className="fg-ws-header"
+                      aria-expanded={!isCollapsed}
+                      title={project.workspaceRoot}
+                      onClick={() => {
+                        if (!isActiveProject) {
+                          onSelectProject(project.projectId);
+                          setCollapsedProjects((prev) => ({
+                            ...prev,
+                            [project.projectId]: false
+                          }));
+                        } else {
+                          setCollapsedProjects((prev) => ({
+                            ...prev,
+                            [project.projectId]: !isCollapsed
+                          }));
+                        }
+                      }}
+                    >
+                      <span aria-hidden="true" style={{ fontSize: '11px', opacity: 0.7 }}>
+                        {isCollapsed ? '▸' : '▾'}
+                      </span>
+                      <span className="fg-ws-name">{project.name}</span>
+                    </button>
 
-                {!isCollapsed && (
-                  <>
-                    {projectGroups.map((group) => {
-                      const members = collabMembers.filter((mem) => mem.groupId === group.groupId);
-                      const groupExpanded = expandedGroups[group.groupId] ?? false;
-                      const anyWorking = members.some((mem) => {
-                        const ag = projectAgents.find((a) => a.agentId === mem.agentId);
-                        return ag?.lifecycleState === 'WORKING';
-                      });
-                      return (
-                        <div key={group.groupId} className="fg-stack-sm" style={{ gap: '2px' }}>
-                          <div className="fg-row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
-                            <button
-                              type="button"
-                              className="fg-team-summary"
-                              onClick={() => onOpenCollab(members[0]?.agentId)}
-                            >
-                              <span
-                                className="fg-row"
-                                style={{ gap: '6px', minWidth: 0, flexWrap: 'nowrap' }}
+                    <div className="fg-ws-actions">
+                      <button
+                        type="button"
+                        className="fg-thread-mini-btn"
+                        aria-label={m.sidebar.newProjectAgent}
+                        title={m.sidebar.newProjectAgent}
+                        onClick={() => onCreateProjectAgent(project.projectId)}
+                      >
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path
+                            d="M8 3.5V12.5M3.5 8H12.5"
+                            stroke="currentColor"
+                            strokeWidth="1.4"
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="fg-thread-mini-btn"
+                        aria-label={m.sidebar.projectSettings}
+                        title={m.sidebar.projectSettings}
+                        onClick={() => onOpenProjectSettings(project.projectId)}
+                      >
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <circle cx="8" cy="8" r="2.2" stroke="currentColor" strokeWidth="1.3" />
+                          <path
+                            d="M8 2V3.2M8 12.8V14M14 8H12.8M3.2 8H2M12.24 3.76L11.39 4.61M4.61 11.39L3.76 12.24M12.24 12.24L11.39 11.39M4.61 4.61L3.76 3.76"
+                            stroke="currentColor"
+                            strokeWidth="1.3"
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+
+                  {!isCollapsed && (
+                    <div style={{ paddingInlineStart: '10px' }}>
+                      {projectGroups.map((group) => {
+                        const members = collabMembers.filter((mem) => mem.groupId === group.groupId);
+                        const groupExpanded = expandedGroups[group.groupId] ?? false;
+                        const anyWorking = members.some((mem) => {
+                          const ag = projectAgents.find((a) => a.agentId === mem.agentId);
+                          return ag?.lifecycleState === 'WORKING';
+                        });
+                        return (
+                          <div key={group.groupId} className="fg-stack-sm" style={{ gap: '2px' }}>
+                            <div className="fg-row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
+                              <button
+                                type="button"
+                                className="fg-team-summary"
+                                onClick={() => onOpenCollab(members[0]?.agentId)}
                               >
                                 <span
-                                  className="fg-dot"
-                                  data-state={anyWorking ? 'WORKING' : 'WAITING'}
-                                  aria-hidden="true"
-                                />
-                                <span className="fg-thread-title">{group.name}</span>
-                              </span>
-                              <span className="fg-thread-tag">
-                                {m.sidebar.teamBadge(members.length)}
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              className="fg-thread-mini-btn"
-                              aria-label={groupExpanded ? m.common.collapse : m.common.expand}
-                              aria-expanded={groupExpanded}
-                              onClick={() =>
-                                setExpandedGroups((prev) => ({
-                                  ...prev,
-                                  [group.groupId]: !groupExpanded
-                                }))
-                              }
-                            >
-                              {groupExpanded ? '⌄' : '›'}
-                            </button>
-                          </div>
-
-                          {groupExpanded && (
-                            <ul className="fg-thread-list" role="list" style={{ paddingInlineStart: '10px' }}>
-                              {members.map((member) => {
-                                const agent = projectAgents.find(
-                                  (a) => a.agentId === member.agentId
-                                );
-                                if (!agent) {
-                                  return null;
+                                  className="fg-row"
+                                  style={{ gap: '6px', minWidth: 0, flexWrap: 'nowrap' }}
+                                >
+                                  <span
+                                    className="fg-dot"
+                                    data-state={anyWorking ? 'WORKING' : 'WAITING'}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="fg-thread-title">{group.name}</span>
+                                </span>
+                                <span className="fg-thread-tag">
+                                  {m.sidebar.teamBadge(members.length)}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="fg-thread-mini-btn"
+                                aria-label={groupExpanded ? m.common.collapse : m.common.expand}
+                                aria-expanded={groupExpanded}
+                                onClick={() =>
+                                  setExpandedGroups((prev) => ({
+                                    ...prev,
+                                    [group.groupId]: !groupExpanded
+                                  }))
                                 }
-                                const tag =
-                                  group.leadAgentId === agent.agentId
-                                    ? m.sidebar.leadRole
-                                    : undefined;
-                                return renderThreadRow(agent, tag);
-                              })}
-                            </ul>
-                          )}
-                        </div>
-                      );
-                    })}
+                              >
+                                {groupExpanded ? '▾' : '▸'}
+                              </button>
+                            </div>
 
-                    {standaloneAgents.length === 0 && projectGroups.length === 0 ? (
-                      <p className="fg-muted" style={{ paddingInline: '8px', fontSize: '12px' }}>
-                        {m.sidebar.emptyChats}
-                      </p>
-                    ) : (
-                      <ul className="fg-thread-list" role="list">
-                        {standaloneAgents.map((agent) => renderThreadRow(agent))}
-                      </ul>
-                    )}
-                  </>
-                )}
-              </section>
-            );
-          })
-        )}
+                            {groupExpanded && (
+                              <ul
+                                className="fg-thread-list"
+                                role="list"
+                                style={{ paddingInlineStart: '8px' }}
+                              >
+                                {members.map((member) => {
+                                  const agent = projectAgents.find(
+                                    (a) => a.agentId === member.agentId
+                                  );
+                                  if (!agent) {
+                                    return null;
+                                  }
+                                  const tag =
+                                    group.leadAgentId === agent.agentId
+                                      ? m.sidebar.leadRole
+                                      : undefined;
+                                  return renderThreadRow(agent, tag);
+                                })}
+                              </ul>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {ungroupedAgents.length > 0 && (
+                        <ul className="fg-thread-list" role="list">
+                          {ungroupedAgents.map((agent) => renderThreadRow(agent))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </section>
       </div>
 
       <div className="fg-sidebar-footer">
         <button
           type="button"
           className="fg-sidebar-nav-btn"
-          aria-current={activeMainView === 'knowledge' ? 'page' : undefined}
-          onClick={onOpenKnowledge}
+          title={`${m.sidebar.settings} (⌘,)`}
+          onClick={onOpenSettings}
         >
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.2" stroke="currentColor" strokeWidth="1.35" />
             <path
-              d="M3 3.5C3 2.95 3.45 2.5 4 2.5H12.5V13.5H4C3.45 13.5 3 13.05 3 12.5V3.5Z"
+              d="M8 1.8V3.1M8 12.9V14.2M14.2 8H12.9M3.1 8H1.8M12.38 3.62L11.46 4.54M4.54 11.46L3.62 12.38M12.38 12.38L11.46 11.46M4.54 4.54L3.62 3.62"
               stroke="currentColor"
-              strokeWidth="1.3"
+              strokeWidth="1.35"
+              strokeLinecap="round"
             />
-            <path d="M5.5 2.5V13.5" stroke="currentColor" strokeWidth="1.2" />
           </svg>
-          <span>{m.sidebar.knowledgeBase}</span>
+          <span>{m.sidebar.settings}</span>
         </button>
 
-        <div
-          className="fg-engine-status"
-          title={daemonPort ? `127.0.0.1:${daemonPort}` : undefined}
-        >
+        <div className="fg-engine-status" title={engineStatusText}>
           <span className="fg-dot" data-state={engineDotState} aria-hidden="true" />
           <span>{engineStatusText}</span>
         </div>

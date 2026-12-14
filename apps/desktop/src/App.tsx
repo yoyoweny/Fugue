@@ -3,14 +3,14 @@ import { ChatStage } from './components/ChatStage';
 import { CitationDialog } from './components/CitationDialog';
 import { CollabTopologyView } from './components/CollabTopologyView';
 import { HarnessInspectorDrawer } from './components/HarnessInspectorDrawer';
-import { KnowledgeManagerView } from './components/KnowledgeManagerView';
+import { ProjectSettingsDialog } from './components/ProjectSettingsDialog';
 import { SettingsDialog } from './components/SettingsDialog';
 import { RegisterProjectDialog } from './components/SetupDialogs';
 import { Sidebar } from './components/Sidebar';
 import { getMessages, resolveEffectiveLocale } from './i18n';
 import { pickWorkspaceDirectory } from './services/daemon-client';
 import { computeSweetSpotGauge } from './state/inspector-metrics';
-import { WorkbenchStore } from './state/workbench-store';
+import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
 
 function isTauriEnvironment(): boolean {
   return (
@@ -60,7 +60,27 @@ export function App() {
     document.documentElement.lang = locale;
   }, [locale]);
 
-  // Global keyboard shortcuts (Cmd/Ctrl+B sidebar, Cmd/Ctrl+I inspector, Cmd/Ctrl+, settings)
+  const realProjects = useMemo(
+    () => state.projects.filter((p) => p.projectId !== GENERAL_PROJECT_ID),
+    [state.projects]
+  );
+
+  const standaloneChats = store.getStandaloneChats();
+
+  const activeAgent = useMemo(
+    () => state.agents.find((a) => a.agentId === state.activeAgentId),
+    [state.agents, state.activeAgentId]
+  );
+
+  const activeProject = useMemo(
+    () => state.projects.find((p) => p.projectId === (activeAgent?.projectId ?? state.activeProjectId)),
+    [state.projects, activeAgent, state.activeProjectId]
+  );
+
+  const isStandaloneActive =
+    !activeAgent || activeAgent.projectId === GENERAL_PROJECT_ID;
+
+  // Global keyboard shortcuts (Cmd/Ctrl+B sidebar, Cmd/Ctrl+I active-agent inspector, Cmd/Ctrl+, settings)
   useEffect(() => {
     const handleGlobalKey = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.altKey) {
@@ -71,8 +91,10 @@ export function App() {
         event.preventDefault();
         store.toggleSidebar();
       } else if (key === 'i') {
-        event.preventDefault();
-        store.toggleInspector();
+        if (activeAgent) {
+          event.preventDefault();
+          store.toggleInspector();
+        }
       } else if (event.key === ',') {
         event.preventDefault();
         setSettingsDialogOpen((prev) => !prev);
@@ -82,47 +104,41 @@ export function App() {
     return () => {
       window.removeEventListener('keydown', handleGlobalKey);
     };
-  }, [store]);
+  }, [store, activeAgent]);
 
-  const handleOpenProjectFlow = useCallback(async () => {
+  const handleAddProjectFlow = useCallback(async () => {
     if (isTauriEnvironment()) {
       const pickedPath = await pickWorkspaceDirectory();
       if (pickedPath) {
-        await store.openProjectWithDefaultAgent(pickedPath);
+        await store.addProjectWorkspace(pickedPath);
       }
       return;
     }
     setProjectDialogOpen(true);
   }, [store]);
 
-  const activeProject = useMemo(
-    () => state.projects.find((p) => p.projectId === state.activeProjectId),
-    [state.projects, state.activeProjectId]
-  );
+  const projectAgents = useMemo(() => {
+    const targetProjectId = activeAgent?.projectId ?? state.activeProjectId;
+    return targetProjectId ? store.getProjectAgents(targetProjectId) : [];
+  }, [store, activeAgent, state.activeProjectId, state.agents]);
 
-  const projectAgents = useMemo(
-    () => state.agents.filter((a) => a.projectId === state.activeProjectId),
-    [state.agents, state.activeProjectId]
-  );
-
-  const activeAgent = useMemo(
-    () => projectAgents.find((a) => a.agentId === state.activeAgentId),
-    [projectAgents, state.activeAgentId]
-  );
-
-  const projectGroups = useMemo(
-    () => state.collabGroups.filter((g) => g.projectId === state.activeProjectId),
-    [state.collabGroups, state.activeProjectId]
-  );
+  const projectGroups = useMemo(() => {
+    if (!activeAgent || activeAgent.projectId === GENERAL_PROJECT_ID) {
+      return [];
+    }
+    return state.collabGroups.filter((g) => g.projectId === activeAgent.projectId);
+  }, [state.collabGroups, activeAgent]);
 
   const activeMembership = useMemo(
     () =>
-      state.collabMembers.find(
-        (member) =>
-          member.agentId === state.activeAgentId &&
-          projectGroups.some((g) => g.groupId === member.groupId)
-      ),
-    [state.collabMembers, state.activeAgentId, projectGroups]
+      activeAgent
+        ? state.collabMembers.find(
+            (member) =>
+              member.agentId === activeAgent.agentId &&
+              projectGroups.some((g) => g.groupId === member.groupId)
+          )
+        : undefined,
+    [state.collabMembers, activeAgent, projectGroups]
   );
 
   const activeGroup = useMemo(() => {
@@ -133,34 +149,44 @@ export function App() {
   }, [activeMembership, projectGroups]);
 
   const activeGroupTasks = useMemo(
-    () =>
-      activeGroup
-        ? state.tasks.filter((t) => t.groupId === activeGroup.groupId)
-        : [],
+    () => (activeGroup ? state.tasks.filter((t) => t.groupId === activeGroup.groupId) : []),
     [state.tasks, activeGroup]
   );
 
   const agentMessages = useMemo(
     () =>
-      state.messages.filter(
-        (msg) => msg.projectId === state.activeProjectId && msg.agentId === state.activeAgentId
-      ),
-    [state.messages, state.activeProjectId, state.activeAgentId]
+      activeAgent
+        ? state.messages.filter(
+            (msg) =>
+              msg.projectId === activeAgent.projectId && msg.agentId === activeAgent.agentId
+          )
+        : [],
+    [state.messages, activeAgent]
   );
 
-  const projectDiffs = useMemo(
-    () => state.diffs.filter((d) => d.projectId === state.activeProjectId),
-    [state.diffs, state.activeProjectId]
+  const agentDiffs = useMemo(
+    () =>
+      activeAgent
+        ? state.diffs.filter(
+            (d) =>
+              d.projectId === activeAgent.projectId &&
+              (activeAgent.projectId !== GENERAL_PROJECT_ID || d.agentId === activeAgent.agentId)
+          )
+        : [],
+    [state.diffs, activeAgent]
   );
 
   const projectApprovals = useMemo(
-    () => state.approvals.filter((a) => a.projectId === state.activeProjectId),
-    [state.approvals, state.activeProjectId]
+    () =>
+      activeAgent
+        ? state.approvals.filter((a) => a.projectId === activeAgent.projectId)
+        : [],
+    [state.approvals, activeAgent]
   );
 
   const pendingApprovals = useMemo(
-    () => projectApprovals.filter((a) => a.status === 'pending'),
-    [projectApprovals]
+    () => state.approvals.filter((a) => a.status === 'pending'),
+    [state.approvals]
   );
 
   const pendingApprovalAgentIds = useMemo(
@@ -168,20 +194,26 @@ export function App() {
     [pendingApprovals]
   );
 
+  const enabledModels = store.listEnabledModels();
+  const enabledBridges = useMemo(
+    () => state.bridgeStatuses.filter((b) => b.enabled),
+    [state.bridgeStatuses]
+  );
+  const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
+
   const activeModel = useMemo(
     () => state.models.find((model) => model.id === activeAgent?.modelId),
     [state.models, activeAgent]
   );
 
   const agentInspectorTurns = useMemo(() => {
-    const exact = state.inspectorTurns.filter(
-      (t) => t.projectId === state.activeProjectId && t.agentId === state.activeAgentId
-    );
-    if (exact.length > 0) {
-      return exact;
+    if (!activeAgent) {
+      return [];
     }
-    return state.inspectorTurns.filter((t) => t.projectId === state.activeProjectId);
-  }, [state.inspectorTurns, state.activeProjectId, state.activeAgentId]);
+    return state.inspectorTurns.filter(
+      (t) => t.projectId === activeAgent.projectId && t.agentId === activeAgent.agentId
+    );
+  }, [state.inspectorTurns, activeAgent]);
 
   const latestTurn = useMemo(
     () => [...agentInspectorTurns].sort((a, b) => b.turn - a.turn)[0],
@@ -200,16 +232,39 @@ export function App() {
   }, [latestTurn, activeModel]);
 
   const agentCompactions = useMemo(() => {
-    const exact = state.compactions.filter(
-      (c) => c.projectId === state.activeProjectId && c.agentId === state.activeAgentId
-    );
-    if (exact.length > 0) {
-      return exact;
+    if (!activeAgent) {
+      return [];
     }
-    return state.compactions.filter((c) => c.projectId === state.activeProjectId);
-  }, [state.compactions, state.activeProjectId, state.activeAgentId]);
+    return state.compactions.filter(
+      (c) => c.projectId === activeAgent.projectId && c.agentId === activeAgent.agentId
+    );
+  }, [state.compactions, activeAgent]);
 
   const teamCompletedCount = activeGroupTasks.filter((t) => t.status === 'completed').length;
+
+  const settingsProject = useMemo(
+    () =>
+      state.projectSettingsProjectId
+        ? realProjects.find((p) => p.projectId === state.projectSettingsProjectId) ?? null
+        : null,
+    [realProjects, state.projectSettingsProjectId]
+  );
+
+  const handleSendFromStage = useCallback(
+    async (prompt: string) => {
+      if (!hasAnyActiveModel) {
+        setSettingsDialogOpen(true);
+        return;
+      }
+      if (!activeAgent) {
+        await store.createStandaloneChat();
+      }
+      await store.sendChatMessage(prompt);
+    },
+    [hasAnyActiveModel, activeAgent, store]
+  );
+
+  const showInspectorDrawer = Boolean(activeAgent && state.inspectorOpen);
 
   return (
     <div className="fg-shell">
@@ -250,31 +305,6 @@ export function App() {
             </svg>
             <span>Fugue</span>
           </span>
-
-          {state.projects.length > 0 ? (
-            <div className="fg-project-select-wrap">
-              <span aria-hidden="true">/</span>
-              <select
-                className="fg-project-select"
-                aria-label={m.topbar.selectProject}
-                value={state.activeProjectId}
-                onChange={(e) => {
-                  store.selectProject(e.target.value);
-                  store.setActiveMainView('chat');
-                }}
-              >
-                {state.projects.map((p) => (
-                  <option key={p.projectId} value={p.projectId}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : (
-            <span className="fg-muted" style={{ fontSize: '12px' }}>
-              {m.topbar.noProject}
-            </span>
-          )}
         </div>
 
         <div className="fg-topbar-right">
@@ -294,64 +324,26 @@ export function App() {
               <span>{m.topbar.pendingApprovalCount(pendingApprovals.length)}</span>
             </button>
           )}
-
-          <button
-            type="button"
-            className="fg-icon-btn"
-            aria-expanded={state.inspectorOpen}
-            title={`${m.topbar.inspector} (⌘I)`}
-            onClick={() => store.toggleInspector()}
-          >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                d="M2.5 11.5L6 7.5L9 9.5L13.5 4.5"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <span>{state.inspectorOpen ? m.topbar.inspectorOpen : m.topbar.inspector}</span>
-          </button>
-
-          <button
-            type="button"
-            className="fg-icon-btn"
-            aria-label={m.topbar.settings}
-            title={`${m.topbar.settings} (⌘,)`}
-            onClick={() => setSettingsDialogOpen(true)}
-          >
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <circle cx="8" cy="8" r="2.3" stroke="currentColor" strokeWidth="1.35" />
-              <path
-                d="M8 1.75V3.1M8 12.9V14.25M14.25 8H12.9M3.1 8H1.75M12.42 3.58L11.46 4.54M4.54 11.46L3.58 12.42M12.42 12.42L11.46 11.46M4.54 4.54L3.58 3.58"
-                stroke="currentColor"
-                strokeWidth="1.35"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
         </div>
       </header>
 
       <div
         className="fg-body"
         data-sidebar-open={state.sidebarOpen ? 'true' : 'false'}
-        data-inspector-open={state.inspectorOpen ? 'true' : 'false'}
+        data-inspector-open={showInspectorDrawer ? 'true' : 'false'}
       >
         <Sidebar
           locale={locale}
-          projects={state.projects}
+          projects={realProjects}
+          standaloneChats={standaloneChats}
+          getProjectAgents={(projectId) => store.getProjectAgents(projectId)}
           activeProjectId={state.activeProjectId}
-          agents={state.agents}
           activeAgentId={state.activeAgentId}
           collabGroups={state.collabGroups}
           collabMembers={state.collabMembers}
           pendingApprovalAgentIds={pendingApprovalAgentIds}
-          activeMainView={state.activeMainView}
           connectionMode={state.connectionMode}
           streamStatus={state.streamStatus}
-          daemonPort={state.daemonInfo?.port}
           onSelectProject={(projectId) => {
             store.selectProject(projectId);
             store.setActiveMainView('chat');
@@ -360,16 +352,16 @@ export function App() {
             store.selectAgent(agentId);
             store.setActiveMainView('chat');
           }}
-          onNewChat={() => {
-            if (state.activeProjectId) {
-              void store.createNewChat(state.activeProjectId);
-            } else {
-              void handleOpenProjectFlow();
-            }
+          onNewStandaloneChat={() => {
+            void store.createStandaloneChat();
           }}
-          onOpenProject={() => {
-            void handleOpenProjectFlow();
+          onAddProject={() => {
+            void handleAddProjectFlow();
           }}
+          onCreateProjectAgent={(projectId) => {
+            void store.createProjectAgent(projectId);
+          }}
+          onOpenProjectSettings={(projectId) => store.openProjectSettings(projectId)}
           onRenameAgent={(agentId, displayName) => store.renameAgent(agentId, displayName)}
           onDeleteAgent={(agentId) => store.deleteAgent(agentId)}
           onOpenCollab={(agentId) => {
@@ -378,138 +370,135 @@ export function App() {
             }
             store.setActiveMainView('collab');
           }}
-          onOpenKnowledge={() => store.setActiveMainView('knowledge')}
+          onOpenSettings={() => setSettingsDialogOpen(true)}
         />
 
         <main className="fg-stage">
-          {state.activeMainView === 'knowledge' ? (
-            <KnowledgeManagerView
-              locale={locale}
-              activeProjectId={state.activeProjectId}
-              collections={state.kbCollections}
-              documents={state.kbDocuments}
-              onBackToChat={() => store.setActiveMainView('chat')}
-              onInspectDocument={(docId) => {
-                const excerpt = state.kbExcerpts[docId];
-                const firstLine = excerpt?.lines[0]?.lineNumber ?? 1;
-                const lastLine =
-                  excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
-                store.openCitation(docId, firstLine, lastLine);
-              }}
-            />
-          ) : (
-            <>
-              {activeProject && activeAgent && (
-                <div className="fg-stage-bar">
-                  <div className="fg-context-left">
-                    <span className="fg-context-title">{activeAgent.displayName}</span>
-                    <span className="fg-context-meta">· {activeProject.name}</span>
-                    {activeAgent.isolationMode === 'git_worktree' && (
-                      <span className="fg-subtle-tag mono">
-                        {m.chat.isolatedBranch(activeAgent.worktreeBranch ?? 'worktree')}
-                      </span>
-                    )}
-                  </div>
+          {activeAgent && (
+            <div className="fg-stage-bar">
+              <div className="fg-context-left">
+                <span className="fg-context-title">{activeAgent.displayName}</span>
+                <span className="fg-context-meta">
+                  · {isStandaloneActive ? m.chat.standaloneLabel : activeProject?.name}
+                </span>
+                {activeAgent.isolationMode === 'git_worktree' && (
+                  <span className="fg-subtle-tag mono">
+                    {m.chat.isolatedBranch(activeAgent.worktreeBranch ?? 'worktree')}
+                  </span>
+                )}
+              </div>
 
-                  {projectGroups.length > 0 && (
-                    <div
-                      className="fg-segmented"
-                      role="tablist"
-                      aria-label="Conversation or Team View"
+              <div className="fg-row" style={{ gap: '8px' }}>
+                {projectGroups.length > 0 && (
+                  <div
+                    className="fg-segmented"
+                    role="tablist"
+                    aria-label="Conversation or Team View"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      className="fg-seg-btn"
+                      aria-selected={state.activeMainView === 'chat'}
+                      onClick={() => store.setActiveMainView('chat')}
                     >
-                      <button
-                        type="button"
-                        role="tab"
-                        className="fg-seg-btn"
-                        aria-selected={state.activeMainView === 'chat'}
-                        onClick={() => store.setActiveMainView('chat')}
-                      >
-                        {m.chat.viewChat}
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        className="fg-seg-btn"
-                        aria-selected={state.activeMainView === 'collab'}
-                        onClick={() => store.setActiveMainView('collab')}
-                      >
-                        {m.chat.viewTeam(teamCompletedCount, activeGroupTasks.length)}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {state.activeMainView === 'collab' && activeProject ? (
-                <div className="fg-stage-scroll">
-                  <div className="fg-column-wide">
-                    <CollabTopologyView
-                      locale={locale}
-                      projectAgents={projectAgents}
-                      groups={projectGroups}
-                      members={state.collabMembers}
-                      tasks={state.tasks}
-                      boardMessages={state.boardMessages}
-                      onSelectAgent={(agentId) => {
-                        store.selectAgent(agentId);
-                        store.setActiveMainView('chat');
-                      }}
-                      onPostBoardMessage={(groupId, content, mentions) => {
-                        void store.postHumanBoardMessage(groupId, content, mentions);
-                      }}
-                    />
+                      {m.chat.viewChat}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      className="fg-seg-btn"
+                      aria-selected={state.activeMainView === 'collab'}
+                      onClick={() => store.setActiveMainView('collab')}
+                    >
+                      {m.chat.viewTeam(teamCompletedCount, activeGroupTasks.length)}
+                    </button>
                   </div>
-                </div>
-              ) : (
-                <ChatStage
+                )}
+
+                <button
+                  type="button"
+                  className="fg-icon-btn"
+                  aria-expanded={state.inspectorOpen}
+                  title={`${m.chat.inspectorBtn} (⌘I)`}
+                  onClick={() => store.toggleInspector()}
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path
+                      d="M2.5 11.5L6 7.5L9 9.5L13.5 4.5"
+                      stroke="currentColor"
+                      strokeWidth="1.4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>
+                    {state.inspectorOpen ? m.chat.inspectorBtnActive : m.chat.inspectorBtn}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activeAgent && state.activeMainView === 'collab' ? (
+            <div className="fg-stage-scroll">
+              <div className="fg-column-wide">
+                <CollabTopologyView
                   locale={locale}
-                  hasProject={Boolean(activeProject)}
-                  activeProjectId={state.activeProjectId}
-                  activeAgent={activeAgent}
                   projectAgents={projectAgents}
-                  models={state.models}
-                  bridgeStatuses={state.bridgeStatuses}
-                  providerCredentials={state.providerCredentials}
-                  sendShortcut={state.sendShortcut}
-                  reasoningEffort={
-                    activeAgent
-                      ? (state.reasoningEffortByAgent[activeAgent.agentId] ?? 'auto')
-                      : 'auto'
-                  }
-                  latestGauge={latestGauge}
-                  messages={agentMessages}
-                  diffs={projectDiffs}
-                  approvals={projectApprovals}
-                  onSendPrompt={(prompt) => {
-                    void store.sendChatMessage(prompt);
+                  groups={projectGroups}
+                  members={state.collabMembers}
+                  tasks={state.tasks}
+                  boardMessages={state.boardMessages}
+                  onSelectAgent={(agentId) => {
+                    store.selectAgent(agentId);
+                    store.setActiveMainView('chat');
                   }}
-                  onOpenCitation={(docId, startLine, endLine) =>
-                    store.openCitation(docId, startLine, endLine)
-                  }
-                  onResolveApproval={(callId, approved, feedback) => {
-                    void store.resolveToolApproval(callId, approved, feedback);
+                  onPostBoardMessage={(groupId, content, mentions) => {
+                    void store.postHumanBoardMessage(groupId, content, mentions);
                   }}
-                  onSelectAgent={(agentId) => store.selectAgent(agentId)}
-                  onOpenProject={() => {
-                    void handleOpenProjectFlow();
-                  }}
-                  onOpenPathDialog={() => setProjectDialogOpen(true)}
-                  onOpenSettings={() => setSettingsDialogOpen(true)}
-                  onOpenInspector={() => store.toggleInspector(true)}
-                  onOpenKnowledge={() => store.setActiveMainView('knowledge')}
-                  onNewChat={() => {
-                    if (state.activeProjectId) {
-                      void store.createNewChat(state.activeProjectId);
-                    }
-                  }}
-                  onUpdateAgentConfig={(agentId, patch) => store.updateAgentConfig(agentId, patch)}
                 />
-              )}
-            </>
+              </div>
+            </div>
+          ) : (
+            <ChatStage
+              locale={locale}
+              activeAgent={activeAgent}
+              projectAgents={projectAgents}
+              enabledModels={enabledModels}
+              enabledBridges={enabledBridges}
+              models={state.models}
+              sendShortcut={state.sendShortcut}
+              reasoningEffort={
+                activeAgent
+                  ? (state.reasoningEffortByAgent[activeAgent.agentId] ?? 'auto')
+                  : 'auto'
+              }
+              latestGauge={latestGauge}
+              messages={agentMessages}
+              diffs={agentDiffs}
+              approvals={projectApprovals}
+              onSendPrompt={(prompt) => {
+                void handleSendFromStage(prompt);
+              }}
+              onOpenCitation={(docId, startLine, endLine) =>
+                store.openCitation(docId, startLine, endLine)
+              }
+              onResolveApproval={(callId, approved, feedback) => {
+                void store.resolveToolApproval(callId, approved, feedback);
+              }}
+              onSelectAgent={(agentId) => store.selectAgent(agentId)}
+              onOpenSettings={() => setSettingsDialogOpen(true)}
+              onOpenInspector={() => store.toggleInspector(true)}
+              onNewStandaloneChat={() => {
+                void store.createStandaloneChat();
+              }}
+              onUpdateAgentConfig={(agentId, patch) => store.updateAgentConfig(agentId, patch)}
+            />
           )}
         </main>
 
-        {state.inspectorOpen && (
+        {showInspectorDrawer && (
           <HarnessInspectorDrawer
             locale={locale}
             turns={agentInspectorTurns}
@@ -539,14 +528,28 @@ export function App() {
             ? async () => {
                 const picked = await pickWorkspaceDirectory();
                 if (picked) {
-                  await store.openProjectWithDefaultAgent(picked);
+                  await store.addProjectWorkspace(picked);
                   setProjectDialogOpen(false);
                 }
               }
             : undefined
         }
         onSubmit={async (name, workspaceRoot) => {
-          await store.openProjectWithDefaultAgent(workspaceRoot, name || undefined);
+          await store.addProjectWorkspace(workspaceRoot, name || undefined);
+        }}
+      />
+
+      <ProjectSettingsDialog
+        locale={locale}
+        project={settingsProject}
+        collections={state.kbCollections}
+        documents={state.kbDocuments}
+        onClose={() => store.openProjectSettings(null)}
+        onInspectDocument={(docId) => {
+          const excerpt = state.kbExcerpts[docId];
+          const firstLine = excerpt?.lines[0]?.lineNumber ?? 1;
+          const lastLine = excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
+          store.openCitation(docId, firstLine, lastLine);
         }}
       />
 
@@ -558,8 +561,10 @@ export function App() {
         sendShortcut={state.sendShortcut}
         credentials={state.providerCredentials}
         bridges={state.bridgeStatuses}
-        models={state.models}
-        connectionMode={state.connectionMode}
+        configuredModels={state.configuredModels}
+        fetchedModelsByProvider={state.fetchedModelsByProvider}
+        collections={state.kbCollections}
+        documents={state.kbDocuments}
         onClose={() => setSettingsDialogOpen(false)}
         onChangeTheme={(pref) => store.setThemePreference(pref)}
         onChangeLocale={(pref) => store.setLocalePreference(pref)}
@@ -568,8 +573,17 @@ export function App() {
           store.setProviderCredential(provider, apiKey, baseUrl)
         }
         onClearCredential={(provider) => store.clearProviderCredential(provider)}
-        onRefreshBridges={() => store.refreshRuntimeSettings()}
-        onChangeSweetSpot={(modelId, limit) => store.updateModelSweetSpot(modelId, limit)}
+        onFetchProviderModels={(provider, apiKey, baseUrl) =>
+          store.fetchProviderModels(provider, apiKey, baseUrl)
+        }
+        onUpdateModelConfig={(params) => store.updateModelConfig(params)}
+        onConfigureBridge={(params) => store.configureBridge(params)}
+        onInspectDocument={(docId) => {
+          const excerpt = state.kbExcerpts[docId];
+          const firstLine = excerpt?.lines[0]?.lineNumber ?? 1;
+          const lastLine = excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
+          store.openCitation(docId, firstLine, lastLine);
+        }}
       />
     </div>
   );

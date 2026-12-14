@@ -31,80 +31,66 @@ export interface Messages {
     copied: string;
     refresh: string;
     refreshing: string;
-    configure: string;
+    enable: string;
+    disable: string;
+    enabled: string;
+    disabled: string;
     ready: string;
     unavailable: string;
     quotaExhausted: string;
     untitledChat: string;
     expand: string;
     collapse: string;
+    comingSoon: string;
   };
   topbar: {
     toggleSidebar: string;
-    selectProject: string;
-    noProject: string;
     pendingApprovalCount: (count: number) => string;
-    inspector: string;
-    inspectorOpen: string;
-    settings: string;
   };
   sidebar: {
     newChat: string;
-    openProject: string;
-    workspaces: string;
-    noWorkspaces: string;
+    chatsSection: string;
+    projectsSection: string;
+    addProject: string;
+    newProjectAgent: string;
+    projectSettings: string;
+    noProjects: string;
+    emptyChats: string;
     teamBadge: (count: number) => string;
     leadRole: string;
-    standaloneChats: string;
-    emptyChats: string;
-    knowledgeBase: string;
+    settings: string;
     engineReady: string;
     engineConnecting: string;
     enginePreview: string;
     renameChat: string;
     deleteChat: string;
-    confirmDeleteChat: (name: string) => string;
-  };
-  onboarding: {
-    headline: string;
-    subtitle: string;
-    openFolderPrimary: string;
-    enterPathFallback: string;
-    openSettings: string;
-    codexReadyBanner: (model: string) => string;
-    apiReadyBanner: string;
-    noCredentialsBanner: string;
-    configureNow: string;
-    hintTry: string;
-    samplePrompt1: string;
-    samplePrompt2: string;
-    samplePrompt3: string;
   };
   chat: {
     viewChat: string;
     viewTeam: (done: number, total: number) => string;
     isolatedBranch: (branch: string) => string;
-    emptyThreadTitle: string;
-    emptyThreadHint: string;
+    inspectorBtn: string;
+    inspectorBtnActive: string;
+    standaloneLabel: string;
     you: string;
     streaming: string;
     thinkingSummary: (chars: number) => string;
     fallbackBanner: (fromLabel: string, toModel: string, detail?: string) => string;
     changesTitle: (count: number) => string;
-    viewDiff: string;
   };
   composer: {
     placeholderEnter: string;
     placeholderModEnter: string;
-    placeholderNoAgent: string;
+    noModelsHint: string;
+    goToSettings: string;
     modelAndEffort: string;
+    noModelOption: string;
     effortPrefix: string;
     worktreeToggle: string;
     worktreeActive: string;
     contextRingTitle: (pct: number, used: string, limit: string) => string;
     send: string;
     slashTeamHint: string;
-    slashKbHint: string;
     slashNewHint: string;
   };
   approval: {
@@ -154,9 +140,7 @@ export interface Messages {
   collab: {
     noTeamTitle: string;
     noTeamBody: string;
-    teamGoal: string;
     leadLabel: string;
-    membersTitle: string;
     colTodo: string;
     colDoing: string;
     colDone: string;
@@ -170,13 +154,11 @@ export interface Messages {
     humanLabel: string;
   };
   kb: {
-    title: string;
-    subtitle: string;
-    backToChat: string;
+    globalTitle: string;
+    globalSubtitle: string;
+    projectTitle: string;
+    projectSubtitle: string;
     searchPlaceholder: string;
-    scopeAll: string;
-    scopeGlobal: string;
-    scopeProject: string;
     statusAll: string;
     statusActive: string;
     statusSuperseded: string;
@@ -191,9 +173,8 @@ export interface Messages {
   settings: {
     title: string;
     navGeneral: string;
-    navModels: string;
-    navBridges: string;
-    navBudget: string;
+    navProviders: string;
+    navGlobalKb: string;
     appearanceLabel: string;
     appearanceHint: string;
     themeSystem: string;
@@ -208,25 +189,47 @@ export interface Messages {
     sendKeyHint: string;
     sendEnter: string;
     sendModEnter: string;
-    credentialsTitle: string;
-    credentialsHint: string;
-    configured: string;
-    notConfigured: string;
+    providersGroupApi: string;
+    providersGroupCli: string;
+    providersGroupOauth: string;
+    providerCustomName: string;
+    providerOauthName: string;
+    providerOauthDesc: string;
+    baseUrlLabel: string;
     apiKeyLabel: string;
     apiKeyPlaceholderNew: string;
     apiKeyPlaceholderRotate: string;
-    baseUrlLabel: string;
-    clearKey: string;
-    saveKey: string;
-    bridgesTitle: string;
-    bridgesHint: string;
-    noBridges: string;
-    budgetTitle: string;
-    budgetHint: string;
+    saveCredential: string;
+    clearCredential: string;
+    fetchModels: string;
+    fetchingModels: string;
+    fetchSuccess: (count: number, source: 'remote' | 'catalog') => string;
+    modelsListTitle: string;
+    noModelsYet: string;
+    manualModelPlaceholder: string;
+    addManualModel: string;
+    modelSettingsTitle: (name: string) => string;
+    maxContextLabel: string;
     sweetSpotLabel: string;
-    triggerAt: string;
-    outputReserve: string;
-    maxWindow: string;
+    maxOutputLabel: string;
+    trustDomainLabel: string;
+    triggerPreview: (tokens: string) => string;
+    bridgeOptInDesc: string;
+    detectAndEnable: string;
+    detecting: string;
+    recheckBridge: string;
+    bridgeModelLabel: string;
+    bridgeEffortLabel: string;
+    bridgeFallbackLabel: string;
+    bridgeFallbackNone: string;
+    bridgeSaveConfig: string;
+    configured: string;
+    notConfigured: string;
+  };
+  projectSettings: {
+    title: (name: string) => string;
+    workspacePath: string;
+    kbSectionTitle: string;
   };
   citation: {
     titleFallback: (docId: string) => string;
@@ -259,99 +262,85 @@ const ZH_CN: Messages = {
     rename: '重命名',
     copy: '复制',
     copied: '已复制',
-    refresh: '刷新检测',
+    refresh: '刷新',
     refreshing: '检测中…',
-    configure: '前往配置',
+    enable: '启用',
+    disable: '停用',
+    enabled: '已启用',
+    disabled: '未启用',
     ready: '已就绪',
-    unavailable: '未检测到',
-    quotaExhausted: '本周额度已满（将自动切换备用模型）',
+    unavailable: '不可用',
+    quotaExhausted: '本周额度已满（自动切换备用模型）',
     untitledChat: '新对话',
     expand: '展开',
-    collapse: '收起'
+    collapse: '收起',
+    comingSoon: '敬请期待'
   },
   topbar: {
     toggleSidebar: '切换侧边栏',
-    selectProject: '切换当前项目',
-    noProject: '未打开项目',
-    pendingApprovalCount: (count) => `${count} 项待确认`,
-    inspector: '透视',
-    inspectorOpen: '透视中',
-    settings: '设置'
+    pendingApprovalCount: (count) => `${count} 项待确认`
   },
   sidebar: {
     newChat: '新对话',
-    openProject: '打开项目',
-    workspaces: '项目工作区',
-    noWorkspaces: '暂无项目，点击上方打开本地文件夹即可开始。',
+    chatsSection: '对话',
+    projectsSection: '项目',
+    addProject: '添加本地项目',
+    newProjectAgent: '在此项目新建 Agent',
+    projectSettings: '项目设置与知识库',
+    noProjects: '点击右侧 + 添加本地项目',
+    emptyChats: '暂无独立对话',
     teamBadge: (count) => `${count} 人协作`,
     leadRole: '主控',
-    standaloneChats: '独立对话',
-    emptyChats: '暂无对话',
-    knowledgeBase: '知识库',
-    engineReady: '本地引擎已就绪',
-    engineConnecting: '正在连接引擎…',
+    settings: '设置',
+    engineReady: '引擎已就绪',
+    engineConnecting: '连接中…',
     enginePreview: '预览模式',
-    renameChat: '重命名对话',
-    deleteChat: '删除对话',
-    confirmDeleteChat: (name) => `确定删除对话「${name}」？`
-  },
-  onboarding: {
-    headline: 'Fugue · 赋格',
-    subtitle: '安静、透明的多智能体研发工作台。选择一个项目目录，直接开始思考与编码。',
-    openFolderPrimary: '选择本地项目文件夹',
-    enterPathFallback: '手动输入项目路径',
-    openSettings: '模型与密钥设置',
-    codexReadyBanner: (model) => `已检测到本机 Codex（${model}），选好目录即可开聊`,
-    apiReadyBanner: '已配置原生模型密钥，选好目录即可直接对话',
-    noCredentialsBanner: '尚未配置模型接入：连接本机 Codex 或填入一个 API 密钥即可开始',
-    configureNow: '立即配置',
-    hintTry: '打开项目后，你可以直接这样说：',
-    samplePrompt1: '帮我梳理这个仓库的目录结构和核心入口',
-    samplePrompt2: '拉起两位伙伴分工排查登录态失效并补充测试',
-    samplePrompt3: '根据项目知识库里的最新规范审查这段接口改动'
+    renameChat: '重命名',
+    deleteChat: '删除'
   },
   chat: {
     viewChat: '对话',
     viewTeam: (done, total) => `团队看板 ${done}/${total}`,
     isolatedBranch: (branch) => `独立分支 · ${branch}`,
-    emptyThreadTitle: '准备就绪',
-    emptyThreadHint: '在下方输入需求开始对话；也可以直接用自然语言点名项目内的其他伙伴组队协作。',
+    inspectorBtn: '透视',
+    inspectorBtnActive: '透视中',
+    standaloneLabel: '独立对话',
     you: '你',
     streaming: '生成中',
     thinkingSummary: (chars) => `思考过程（${chars} 字）`,
     fallbackBanner: (fromLabel, toModel, detail) =>
       `${fromLabel} 暂不可用或额度已满，已自动切换至 ${toModel} 继续${detail ? ` · ${detail}` : ''}`,
-    changesTitle: (count) => `文件改动审阅（${count}）`,
-    viewDiff: '查看变更'
+    changesTitle: (count) => `文件改动审阅（${count}）`
   },
   composer: {
-    placeholderEnter: '输入消息、需求或协作指令…（Enter 发送，Shift+Enter 换行，输入 / 查看快捷指令）',
-    placeholderModEnter: '输入消息、需求或协作指令…（⌘/Ctrl+Enter 发送，Enter 换行，输入 / 查看快捷指令）',
-    placeholderNoAgent: '请先在左侧选择或创建一个对话…',
-    modelAndEffort: '模型与推理深度',
+    placeholderEnter: '输入消息或指令…（Enter 发送，Shift+Enter 换行）',
+    placeholderModEnter: '输入消息或指令…（⌘/Ctrl+Enter 发送，Enter 换行）',
+    noModelsHint: '尚未启用模型 · 前往设置添加提供商',
+    goToSettings: '打开设置',
+    modelAndEffort: '模型选择',
+    noModelOption: '请先在设置中启用模型',
     effortPrefix: '思考',
-    worktreeToggle: '独立分支隔离',
+    worktreeToggle: '分支隔离',
     worktreeActive: '已开启 Worktree 分支隔离',
     contextRingTitle: (pct, used, limit) =>
-      `上下文已用 ${pct}%（${used} / 甜品区 ${limit}）· 点击打开透视`,
+      `上下文已用 ${pct}%（${used} / 甜品区 ${limit}）· 点击查看当前 Agent 透视`,
     send: '发送',
-    slashTeamHint: '/team 用自然语言组建多伙伴协作组',
-    slashKbHint: '/kb 检索当前项目或全局知识库',
-    slashNewHint: '/new 在当前项目开启一个新对话'
+    slashTeamHint: '/team 用自然语言组建协作组',
+    slashNewHint: '/new 开启一个新的空白对话'
   },
   approval: {
     title: '需要你的确认',
-    requestedBy: (agentName) => `${agentName} 请求执行以下操作：`,
+    requestedBy: (agentName) => `${agentName} 请求执行：`,
     viewArgs: '查看详细参数',
-    feedbackPlaceholder: '如果拒绝，可填写修正要求直接告诉它…',
+    feedbackPlaceholder: '如果拒绝，可填写修正要求告诉它…',
     approve: '允许执行',
     reject: '拒绝并指正',
     switchToAgent: '切到该成员'
   },
   inspector: {
-    title: '运行时透视',
-    subtitle: '零黑盒上下文、缓存与报文审计',
-    empty: '当前对话尚未产生模型调用记录。发送一条消息后即可查看实时上下文水位与缓存命中率。',
+    title: 'Agent 透视',
+    subtitle: '当前对话上下文、缓存与报文审计',
+    empty: '当前 Agent 尚未产生调用记录，发送一条消息后即可查看实时上下文水位与缓存命中率。',
     tabMemory: '上下文与记忆',
     tabRequest: '报文与缓存',
     tabTrace: '轮次追踪',
@@ -385,11 +374,8 @@ const ZH_CN: Messages = {
   },
   collab: {
     noTeamTitle: '当前暂无协作组',
-    noTeamBody:
-      'Fugue 默认让每个对话独立运行、互不干扰。当需要多人分工时，只需在任意对话里用自然语言点将（例如：“拉上前端和后端两个伙伴一起做登录重构”）即可自动组建。',
-    teamGoal: '协作目标',
-    leadLabel: '负责人',
-    membersTitle: '组内成员',
+    noTeamBody: '对话默认彼此独立。在任意项目对话中用自然语言点名其他伙伴，即可按需结组协作。',
+    leadLabel: '主控',
     colTodo: '待办',
     colDoing: '进行中',
     colDone: '已完成',
@@ -398,25 +384,23 @@ const ZH_CN: Messages = {
     dependsOn: '前置依赖',
     boardTitle: '组内协作沟通流',
     boardHint: '仅被 @点名 的成员会被精准唤醒',
-    boardPlaceholder: '在协作组中插话或 @某位成员（如 @lead 先补齐单元测试）…',
+    boardPlaceholder: '在协作组中插话或 @某位成员…',
     post: '发送',
-    humanLabel: '你（协调者）'
+    humanLabel: '你'
   },
   kb: {
-    title: '知识库',
-    subtitle: '全局与当前项目隔离存储，自动区分现行有效文档与历史修订版本',
-    backToChat: '返回对话',
+    globalTitle: '全局知识库',
+    globalSubtitle: '对所有项目与独立对话生效，自动区分现行文档与历史修订版本',
+    projectTitle: '项目专属知识库',
+    projectSubtitle: '仅对当前项目下的 Agent 生效',
     searchPlaceholder: '搜索文档标题、编号或变更摘要…',
-    scopeAll: '全部范围',
-    scopeGlobal: '全局通用',
-    scopeProject: '仅当前项目',
     statusAll: '全部版本',
     statusActive: '现行有效',
     statusSuperseded: '已被修订',
-    collectionsTitle: '已授权知识集合',
+    collectionsTitle: '知识集合',
     timelineTitle: (count) => `文档版本演变（${count}）`,
-    emptyResults: '没有符合当前筛选条件的知识文档。',
-    inspectSource: '查看原文与修订链',
+    emptyResults: '暂无匹配的文档。',
+    inspectSource: '查看原文',
     effectiveWindow: '生效时间',
     untilPresent: '至今',
     revisionsCount: (count) => `${count} 个版本`
@@ -424,9 +408,8 @@ const ZH_CN: Messages = {
   settings: {
     title: '设置',
     navGeneral: '通用',
-    navModels: '模型与密钥',
-    navBridges: '本地桥接',
-    navBudget: '上下文甜品区',
+    navProviders: '模型提供商',
+    navGlobalKb: '全局知识库',
     appearanceLabel: '外观主题',
     appearanceHint: '默认跟随系统浅色 / 深色外观自动切换',
     themeSystem: '跟随系统',
@@ -438,28 +421,52 @@ const ZH_CN: Messages = {
     langZh: '简体中文',
     langEn: 'English',
     sendKeyLabel: '发送快捷键',
-    sendKeyHint: '已内置中文输入法候选词确认保护，不会在选词时误发送',
+    sendKeyHint: '已内置中文输入法选词保护，不会误发送',
     sendEnter: 'Enter 发送 · Shift+Enter 换行',
     sendModEnter: '⌘/Ctrl+Enter 发送 · Enter 换行',
-    credentialsTitle: '大模型 API 密钥',
-    credentialsHint: '密钥仅加密保存在本机应用数据目录（0o600 权限），绝不会回传或明文展示。',
-    configured: '已配置',
-    notConfigured: '未配置',
+    providersGroupApi: 'API 接口',
+    providersGroupCli: '本地 CLI 桥接',
+    providersGroupOauth: '官方账号授权',
+    providerCustomName: '自定义兼容接口',
+    providerOauthName: '官方 OAuth 登录',
+    providerOauthDesc: '即将支持直接通过官方账号 OAuth 授权登录 ChatGPT / Claude 等服务。',
+    baseUrlLabel: 'Base URL',
     apiKeyLabel: 'API Key',
     apiKeyPlaceholderNew: '粘贴 API Key…',
-    apiKeyPlaceholderRotate: '输入新 Key 以覆盖更新…',
-    baseUrlLabel: '自定义接口地址（可选）',
-    clearKey: '清除密钥',
-    saveKey: '保存密钥',
-    bridgesTitle: '本地订阅桥接与额度状态',
-    bridgesHint: '支持直接复用本机 Codex 订阅或 OpenCode 服务；当周额度耗尽时自动接力至备用原生模型。',
-    noBridges: '暂未检测到桥接状态，连接本地引擎后可点击刷新检测。',
-    budgetTitle: '模型有效上下文甜品区',
-    budgetHint: '为每个模型设置最稳妥的上下文窗口上限，抵达阈值后将自动执行无漂移记忆压缩。',
-    sweetSpotLabel: '有效上下文甜品区',
-    triggerAt: '压缩触发阈值',
-    outputReserve: '输出预留',
-    maxWindow: '物理窗口上限'
+    apiKeyPlaceholderRotate: '输入新 Key 以更新（已加密保存）…',
+    saveCredential: '保存密钥',
+    clearCredential: '清除',
+    fetchModels: '拉取模型',
+    fetchingModels: '拉取中…',
+    fetchSuccess: (count, source) =>
+      source === 'remote' ? `已从接口拉取 ${count} 个模型` : `已加载目录预设 ${count} 个模型`,
+    modelsListTitle: '模型列表',
+    noModelsYet: '点击「拉取模型」获取列表，或下方手动添加模型 ID。',
+    manualModelPlaceholder: '手动输入模型 ID（如 deepseek-chat）…',
+    addManualModel: '添加模型',
+    modelSettingsTitle: (name) => `模型参数 · ${name}`,
+    maxContextLabel: '最大上下文窗口（Tokens）',
+    sweetSpotLabel: '甜品区触发上限（Effective Limit）',
+    maxOutputLabel: '最大输出预留（Max Output）',
+    trustDomainLabel: '信任域与知识密级策略',
+    triggerPreview: (tokens) => `当输入估算达到 ${tokens} tokens 时触发无漂移增量压缩`,
+    bridgeOptInDesc:
+      '默认处于关闭状态，软件绝不会在后台擅自扫描您的电脑。仅当您主动点击下方按钮后，才会检测本机安装情况与可用状态。',
+    detectAndEnable: '检测并启用',
+    detecting: '检测中…',
+    recheckBridge: '重新检测',
+    bridgeModelLabel: '默认模型 ID',
+    bridgeEffortLabel: '默认思考深度',
+    bridgeFallbackLabel: '周额度耗尽时自动回退模型',
+    bridgeFallbackNone: '不回退（仅提示）',
+    bridgeSaveConfig: '保存配置',
+    configured: '已配置',
+    notConfigured: '未配置'
+  },
+  projectSettings: {
+    title: (name) => `项目设置 · ${name}`,
+    workspacePath: '工作区目录',
+    kbSectionTitle: '项目专属知识库'
   },
   citation: {
     titleFallback: (docId) => `引用溯源 · ${docId}`,
@@ -469,15 +476,15 @@ const ZH_CN: Messages = {
     citedBadge: '本次引用'
   },
   dialogs: {
-    openProjectTitle: '打开本地项目文件夹',
-    openProjectSubtitle: '每个项目都拥有独立的沙箱隔离、会话记录与专属知识空间。',
+    openProjectTitle: '添加本地项目',
+    openProjectSubtitle: '每个项目拥有独立的沙箱隔离、Agent 列表与专属知识库。',
     projectNameLabel: '项目名称（可选）',
     projectNamePlaceholder: '留空则自动使用文件夹名称',
-    folderPathLabel: '本地文件夹绝对路径',
-    folderPathPlaceholder: '/path/to/your/project',
-    folderPathHint: '需指向本机已存在的目录。',
-    openProjectSubmit: '打开并开始对话',
-    openingProject: '正在打开…',
+    folderPathLabel: '本地文件夹路径',
+    folderPathPlaceholder: '~/Projects/my-app',
+    folderPathHint: '需指向本机已存在的文件夹。',
+    openProjectSubmit: '添加项目',
+    openingProject: '正在添加…',
     pickFromOs: '从访达选择文件夹…'
   }
 };
@@ -494,98 +501,83 @@ const EN: Messages = {
     copied: 'Copied',
     refresh: 'Refresh',
     refreshing: 'Checking…',
-    configure: 'Configure',
+    enable: 'Enable',
+    disable: 'Disable',
+    enabled: 'Enabled',
+    disabled: 'Disabled',
     ready: 'Ready',
     unavailable: 'Unavailable',
     quotaExhausted: 'Weekly quota reached (auto-fallback active)',
     untitledChat: 'New Chat',
     expand: 'Expand',
-    collapse: 'Collapse'
+    collapse: 'Collapse',
+    comingSoon: 'Coming soon'
   },
   topbar: {
     toggleSidebar: 'Toggle sidebar',
-    selectProject: 'Switch workspace',
-    noProject: 'No workspace',
-    pendingApprovalCount: (count) => `${count} pending`,
-    inspector: 'Inspector',
-    inspectorOpen: 'Inspecting',
-    settings: 'Settings'
+    pendingApprovalCount: (count) => `${count} pending`
   },
   sidebar: {
     newChat: 'New Chat',
-    openProject: 'Open Project',
-    workspaces: 'Workspaces',
-    noWorkspaces: 'No workspaces yet. Open a local folder to start.',
+    chatsSection: 'Chats',
+    projectsSection: 'Projects',
+    addProject: 'Add local project',
+    newProjectAgent: 'New Agent in this project',
+    projectSettings: 'Project settings & knowledge',
+    noProjects: 'Click + to add a local project',
+    emptyChats: 'No standalone chats yet',
     teamBadge: (count) => `${count} in team`,
     leadRole: 'Lead',
-    standaloneChats: 'Chats',
-    emptyChats: 'No chats yet',
-    knowledgeBase: 'Knowledge Base',
+    settings: 'Settings',
     engineReady: 'Engine ready',
     engineConnecting: 'Connecting…',
     enginePreview: 'Preview mode',
-    renameChat: 'Rename chat',
-    deleteChat: 'Delete chat',
-    confirmDeleteChat: (name) => `Delete "${name}"?`
-  },
-  onboarding: {
-    headline: 'Fugue',
-    subtitle: 'Calm, transparent multi-agent workspace. Pick a project folder and start building.',
-    openFolderPrimary: 'Open Local Project Folder',
-    enterPathFallback: 'Enter folder path',
-    openSettings: 'Models & API Keys',
-    codexReadyBanner: (model) => `Local Codex (${model}) detected — ready as soon as you open a folder`,
-    apiReadyBanner: 'Provider API key configured — open a folder to start chatting',
-    noCredentialsBanner: 'Connect local Codex or add one API key to get started',
-    configureNow: 'Configure',
-    hintTry: 'Once inside a workspace, try asking:',
-    samplePrompt1: 'Map out this repository architecture and key entry points',
-    samplePrompt2: 'Team up two agents to investigate auth issues and add tests',
-    samplePrompt3: 'Review these changes against our latest knowledge base policies'
+    renameChat: 'Rename',
+    deleteChat: 'Delete'
   },
   chat: {
     viewChat: 'Chat',
     viewTeam: (done, total) => `Team ${done}/${total}`,
     isolatedBranch: (branch) => `Branch · ${branch}`,
-    emptyThreadTitle: 'Ready when you are',
-    emptyThreadHint:
-      'Describe what you want to build below, or form an ad-hoc team anytime with natural language.',
+    inspectorBtn: 'Inspector',
+    inspectorBtnActive: 'Inspecting',
+    standaloneLabel: 'Standalone',
     you: 'You',
     streaming: 'Generating',
     thinkingSummary: (chars) => `Thought process (${chars} chars)`,
     fallbackBanner: (fromLabel, toModel, detail) =>
       `${fromLabel} hit quota or is unavailable — seamlessly switched to ${toModel}${detail ? ` · ${detail}` : ''}`,
-    changesTitle: (count) => `Modified Files (${count})`,
-    viewDiff: 'Review diff'
+    changesTitle: (count) => `Modified Files (${count})`
   },
   composer: {
-    placeholderEnter: 'Ask anything or coordinate teammates… (Enter to send, Shift+Enter for newline, / for commands)',
-    placeholderModEnter: 'Ask anything or coordinate teammates… (⌘/Ctrl+Enter to send, / for commands)',
-    placeholderNoAgent: 'Select or start a chat first…',
-    modelAndEffort: 'Model & reasoning effort',
+    placeholderEnter: 'Message Fugue… (Enter to send, Shift+Enter for newline)',
+    placeholderModEnter: 'Message Fugue… (⌘/Ctrl+Enter to send, Enter for newline)',
+    noModelsHint: 'No models enabled yet · Open Settings to add a provider',
+    goToSettings: 'Open Settings',
+    modelAndEffort: 'Model',
+    noModelOption: 'Enable a model in Settings',
     effortPrefix: 'Effort',
-    worktreeToggle: 'Isolated branch',
+    worktreeToggle: 'Worktree',
     worktreeActive: 'Git worktree isolation enabled',
     contextRingTitle: (pct, used, limit) =>
-      `Context ${pct}% (${used} / ${limit} sweet-spot) · Click to open Inspector`,
+      `Context ${pct}% (${used} / ${limit} sweet-spot) · Click to open Agent Inspector`,
     send: 'Send',
     slashTeamHint: '/team Form a team using natural language',
-    slashKbHint: '/kb Search workspace or global knowledge',
-    slashNewHint: '/new Start a fresh chat in this project'
+    slashNewHint: '/new Start a clean standalone chat'
   },
   approval: {
     title: 'Confirmation needed',
     requestedBy: (agentName) => `${agentName} wants to run:`,
     viewArgs: 'Inspect parameters',
-    feedbackPlaceholder: 'Optional note if you reject (tells the agent how to adjust)…',
+    feedbackPlaceholder: 'Optional note if you decline (guides the agent)…',
     approve: 'Allow',
     reject: 'Decline & guide',
     switchToAgent: 'Open chat'
   },
   inspector: {
-    title: 'Runtime Inspector',
-    subtitle: 'Transparent context, cache & payload audit',
-    empty: 'No turns recorded yet. Send a message to inspect context budget, cache hits, and payloads.',
+    title: 'Agent Inspector',
+    subtitle: 'Context budget, cache & payload audit for this Agent',
+    empty: 'No turns recorded for this Agent yet. Send a message to inspect live context usage and cache hit rate.',
     tabMemory: 'Context & Memory',
     tabRequest: 'Request & Cache',
     tabTrace: 'Trace',
@@ -620,10 +612,8 @@ const EN: Messages = {
   collab: {
     noTeamTitle: 'No active team yet',
     noTeamBody:
-      'Chats stay independent by default. Whenever you need parallel help, just ask any agent in plain language to team up with other chats in the project.',
-    teamGoal: 'Goal',
+      'Chats stay independent by default. Ask any Agent in plain language to team up with peers in the same project.',
     leadLabel: 'Lead',
-    membersTitle: 'Members',
     colTodo: 'To Do',
     colDoing: 'In Progress',
     colDone: 'Done',
@@ -637,20 +627,18 @@ const EN: Messages = {
     humanLabel: 'You'
   },
   kb: {
-    title: 'Knowledge Base',
-    subtitle: 'Scoped to workspace and organization, with automatic version history',
-    backToChat: 'Back to Chat',
+    globalTitle: 'Global Knowledge Base',
+    globalSubtitle: 'Available across all workspaces and chats with automatic version history',
+    projectTitle: 'Project Knowledge Base',
+    projectSubtitle: 'Scoped strictly to Agents inside this workspace',
     searchPlaceholder: 'Search titles, document IDs, or summaries…',
-    scopeAll: 'All scopes',
-    scopeGlobal: 'Organization',
-    scopeProject: 'This project',
     statusAll: 'All versions',
     statusActive: 'Active',
     statusSuperseded: 'Superseded',
-    collectionsTitle: 'Authorized Collections',
+    collectionsTitle: 'Collections',
     timelineTitle: (count) => `Version History (${count})`,
-    emptyResults: 'No documents match your filters.',
-    inspectSource: 'View source & history',
+    emptyResults: 'No matching documents.',
+    inspectSource: 'Inspect',
     effectiveWindow: 'Effective',
     untilPresent: 'present',
     revisionsCount: (count) => `${count} revisions`
@@ -658,16 +646,15 @@ const EN: Messages = {
   settings: {
     title: 'Settings',
     navGeneral: 'General',
-    navModels: 'Models & Keys',
-    navBridges: 'Local Bridges',
-    navBudget: 'Context Budget',
+    navProviders: 'Model Providers',
+    navGlobalKb: 'Global Knowledge',
     appearanceLabel: 'Appearance',
-    appearanceHint: 'Follows your system light or dark appearance by default',
+    appearanceHint: 'Follows your OS light or dark mode by default',
     themeSystem: 'System',
     themeLight: 'Light',
     themeDark: 'Dark',
     languageLabel: 'Language',
-    languageHint: 'Matches your system language by default',
+    languageHint: 'Matches your OS language by default',
     langSystem: 'System',
     langZh: '简体中文',
     langEn: 'English',
@@ -675,25 +662,52 @@ const EN: Messages = {
     sendKeyHint: 'IME composition protection prevents accidental sends while typing CJK characters',
     sendEnter: 'Enter to send · Shift+Enter for newline',
     sendModEnter: '⌘/Ctrl+Enter to send · Enter for newline',
-    credentialsTitle: 'Provider API Keys',
-    credentialsHint: 'Stored locally with 0o600 permissions and never echoed in plaintext.',
-    configured: 'Configured',
-    notConfigured: 'Not set',
+    providersGroupApi: 'API Providers',
+    providersGroupCli: 'Local CLI Bridges',
+    providersGroupOauth: 'Official OAuth',
+    providerCustomName: 'Custom OpenAI-Compatible',
+    providerOauthName: 'Official OAuth Sign-In',
+    providerOauthDesc: 'Direct OAuth sign-in for ChatGPT / Claude subscriptions is coming soon.',
+    baseUrlLabel: 'Base URL',
     apiKeyLabel: 'API Key',
     apiKeyPlaceholderNew: 'Paste API key…',
-    apiKeyPlaceholderRotate: 'Enter new key to replace…',
-    baseUrlLabel: 'Custom Base URL (optional)',
-    clearKey: 'Remove',
-    saveKey: 'Save key',
-    bridgesTitle: 'Local Bridges & Quota',
-    bridgesHint: 'Reuse your Codex subscription or OpenCode server with automatic native fallback.',
-    noBridges: 'No bridge telemetry yet. Refresh when connected to the local engine.',
-    budgetTitle: 'Model Context Sweet-Spots',
-    budgetHint: 'Set each model’s preferred context ceiling before drift-free compaction triggers.',
-    sweetSpotLabel: 'Effective context sweet-spot',
-    triggerAt: 'Compaction trigger',
-    outputReserve: 'Output reserve',
-    maxWindow: 'Max window'
+    apiKeyPlaceholderRotate: 'Enter new key to replace (stored encrypted)…',
+    saveCredential: 'Save Key',
+    clearCredential: 'Clear',
+    fetchModels: 'Fetch Models',
+    fetchingModels: 'Fetching…',
+    fetchSuccess: (count, source) =>
+      source === 'remote'
+        ? `Fetched ${count} models from endpoint`
+        : `Loaded ${count} catalog models`,
+    modelsListTitle: 'Models',
+    noModelsYet: 'Click Fetch Models or add a model ID below.',
+    manualModelPlaceholder: 'Add model ID manually (e.g. deepseek-chat)…',
+    addManualModel: 'Add',
+    modelSettingsTitle: (name) => `Model Tuning · ${name}`,
+    maxContextLabel: 'Max Context Window (Tokens)',
+    sweetSpotLabel: 'Effective Context Sweet-Spot',
+    maxOutputLabel: 'Max Output Reserve',
+    trustDomainLabel: 'Trust & Knowledge Clearance Policy',
+    triggerPreview: (tokens) =>
+      `Drift-free incremental compaction triggers at ~${tokens} input tokens`,
+    bridgeOptInDesc:
+      'Disabled by default — Fugue never scans your machine silently. Click Detect & Enable only when you want to connect this local CLI.',
+    detectAndEnable: 'Detect & Enable',
+    detecting: 'Detecting…',
+    recheckBridge: 'Re-check',
+    bridgeModelLabel: 'Default Model ID',
+    bridgeEffortLabel: 'Default Reasoning Effort',
+    bridgeFallbackLabel: 'Auto-Fallback Native Model',
+    bridgeFallbackNone: 'None (notify only)',
+    bridgeSaveConfig: 'Save Bridge Config',
+    configured: 'Configured',
+    notConfigured: 'Not configured'
+  },
+  projectSettings: {
+    title: (name) => `Project Settings · ${name}`,
+    workspacePath: 'Workspace Path',
+    kbSectionTitle: 'Project Knowledge Base'
   },
   citation: {
     titleFallback: (docId) => `Source · ${docId}`,
@@ -703,15 +717,15 @@ const EN: Messages = {
     citedBadge: 'Cited'
   },
   dialogs: {
-    openProjectTitle: 'Open Local Project Folder',
-    openProjectSubtitle: 'Each workspace keeps isolated files, chats, and project knowledge.',
+    openProjectTitle: 'Add Local Project',
+    openProjectSubtitle: 'Each workspace keeps isolated files, Agents, and project knowledge.',
     projectNameLabel: 'Project name (optional)',
     projectNamePlaceholder: 'Defaults to folder name',
     folderPathLabel: 'Local folder path',
-    folderPathPlaceholder: '/path/to/your/project',
+    folderPathPlaceholder: '~/Projects/my-app',
     folderPathHint: 'Must point to an existing local directory.',
-    openProjectSubmit: 'Open Workspace',
-    openingProject: 'Opening…',
+    openProjectSubmit: 'Add Project',
+    openingProject: 'Adding…',
     pickFromOs: 'Choose Folder…'
   }
 };
@@ -748,9 +762,9 @@ export function formatLifecycleState(state: AgentLifecycleState, locale: Effecti
 }
 
 export function formatEngineLabel(engine: AgentEngineType, locale: EffectiveLocale): string {
-  if (engine === 'bridge:codex') return 'Codex';
+  if (engine === 'bridge:codex') return 'Codex CLI';
   if (engine === 'bridge:opencode') return 'OpenCode';
-  return locale === 'zh-CN' ? '直连模型' : 'Direct API';
+  return locale === 'zh-CN' ? 'API 直连' : 'Direct API';
 }
 
 export function formatEffortLabel(effort: ReasoningEffortLevel, locale: EffectiveLocale): string {
@@ -790,7 +804,7 @@ export function formatTrustDomain(domain: ModelTrustDomain | undefined, locale: 
       case 'enterprise_lan':
         return '内网部署（可访问内部与公开文档）';
       case 'external_bridge':
-        return '本地订阅桥接';
+        return '本地 CLI 桥接';
       case 'public_cloud':
       default:
         return '公有云接口（自动屏蔽机密文档）';
@@ -802,7 +816,7 @@ export function formatTrustDomain(domain: ModelTrustDomain | undefined, locale: 
     case 'enterprise_lan':
       return 'Private LAN (internal & public)';
     case 'external_bridge':
-      return 'External local bridge';
+      return 'Local CLI bridge';
     case 'public_cloud':
     default:
       return 'Public cloud (confidential blocked)';

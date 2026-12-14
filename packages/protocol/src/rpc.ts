@@ -3,9 +3,10 @@ import type { EventEnvelope } from './events.js';
 import type {
   AccessClearanceTier,
   KnowledgeScope,
+  ModelTrustDomain,
   TemporalDocStatus
 } from './knowledge.js';
-import type { ModelProfile, ProviderFamily } from './models.js';
+import type { ModelProfile, ProviderDialect, ProviderFamily } from './models.js';
 
 export interface DaemonHandshakeBeacon {
   port: number;
@@ -195,16 +196,84 @@ export interface ProviderClearCredentialRpcParams {
 
 export interface BridgeStatusSummary {
   engineType: Exclude<AgentEngineType, 'native'>;
+  /** Bridges are strictly opt-in (false by default); zero local probing happens while disabled. */
+  enabled: boolean;
   available: boolean;
   binaryOrEndpoint?: string;
   model?: string;
   reasoningEffort?: string;
+  fallbackModelId?: string;
   quotaExhausted?: boolean;
   detail?: string;
 }
 
 export interface BridgeListStatusRpcResult {
   bridges: BridgeStatusSummary[];
+}
+
+export interface BridgeConfigureRpcParams {
+  engineType: Exclude<AgentEngineType, 'native'>;
+  enabled: boolean;
+  binaryPath?: string;
+  endpointUrl?: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffortLevel;
+  fallbackModelId?: string;
+  /** When enabling, optionally probe local availability immediately (default: true). */
+  probeNow?: boolean;
+}
+
+export interface ProviderFetchModelsRpcParams {
+  provider: ProviderFamily;
+  apiKey?: string;
+  baseUrl?: string;
+}
+
+export interface ProviderFetchedModelItem {
+  id: string;
+  displayName: string;
+  provider: ProviderFamily;
+  dialect: ProviderDialect;
+  maxContextWindow: number;
+  effectiveContextLimit: number;
+  maxOutputTokens: number;
+}
+
+export interface ProviderFetchModelsRpcResult {
+  provider: ProviderFamily;
+  models: ProviderFetchedModelItem[];
+  source: 'remote' | 'catalog';
+  warning?: string;
+}
+
+export interface ProviderModelConfigItem {
+  modelId: string;
+  displayName: string;
+  provider: ProviderFamily;
+  dialect: ProviderDialect;
+  enabled: boolean;
+  maxContextWindow: number;
+  effectiveContextLimit: number;
+  maxOutputTokens: number;
+  trustDomain: ModelTrustDomain;
+  baseUrl?: string;
+}
+
+export interface ModelListConfiguredRpcResult {
+  models: ProviderModelConfigItem[];
+}
+
+export interface ModelUpdateConfigRpcParams {
+  modelId: string;
+  enabled?: boolean;
+  displayName?: string;
+  provider?: ProviderFamily;
+  dialect?: ProviderDialect;
+  maxContextWindow?: number;
+  effectiveContextLimit?: number;
+  maxOutputTokens?: number;
+  trustDomain?: ModelTrustDomain;
+  baseUrl?: string;
 }
 
 export interface AgentUpdateConfigRpcParams {

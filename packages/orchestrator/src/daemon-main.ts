@@ -12,8 +12,17 @@ import {
   SqliteTemporalKnowledgeEngine,
   type EmbeddingProvider
 } from '@fugue/knowledge';
-import type { ModelProviderAdapter } from '@fugue/protocol';
-import { createProviderAdapter, ModelRegistry } from '@fugue/providers';
+import type {
+  BridgeConfigureRpcParams,
+  BridgeStatusSummary,
+  ModelProfile,
+  ModelProviderAdapter
+} from '@fugue/protocol';
+import {
+  createProviderAdapter,
+  type fetchProviderModels,
+  ModelRegistry
+} from '@fugue/providers';
 import { createCoreToolSet } from '@fugue/tools';
 import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 import {
@@ -27,8 +36,10 @@ import {
   StallWatchdog
 } from './orchestrator.js';
 import { LocalProviderVault } from './provider-vault.js';
+import { RuntimeSettingsStore, type StoredBridgeConfig } from './runtime-config.js';
 import {
   AgentSessionHost,
+  type BridgeRegistrationMetadata,
   type BridgedAgentEngineType,
   type ProviderResolver,
   type SessionBridge
@@ -36,6 +47,11 @@ import {
 import { OrchestratorStore } from './store.js';
 
 export type DaemonEnv = Readonly<Record<string, string | undefined>>;
+
+export type DaemonBridgeFactory = (
+  engineType: BridgedAgentEngineType,
+  config: StoredBridgeConfig
+) => SessionBridge;
 
 export interface StartLocalDaemonOverrides {
   /** Override whether the single-line JSON DaemonHandshakeBeacon is written to stdout (default: true). */
@@ -46,6 +62,10 @@ export interface StartLocalDaemonOverrides {
   provider?: ModelProviderAdapter | ProviderResolver;
   /** Optional pre-configured external bridges (`bridge:opencode`, `bridge:codex`). */
   bridges?: Partial<Record<BridgedAgentEngineType, SessionBridge>>;
+  /** Optional factory invoked when a bridge is enabled via persisted settings or `bridge.configure`. */
+  bridgeFactory?: DaemonBridgeFactory;
+  /** Optional override for `provider.fetchModels` in offline tests. */
+  fetchProviderModelsImpl?: typeof fetchProviderModels;
   /** Optional custom EmbeddingProvider for the temporal knowledge engine. */
   embedder?: EmbeddingProvider;
   /** Optional SSE heartbeat interval override (ms). */
@@ -64,6 +84,7 @@ export interface RunningLocalDaemon {
   orchestrator: LocalWorkspaceOrchestrator;
   modelRegistry: ModelRegistry;
   providerVault: LocalProviderVault;
+  runtimeSettings: RuntimeSettingsStore;
   knowledgeStore: SqliteKnowledgeStore;
   knowledgeEngine: SqliteTemporalKnowledgeEngine;
   knowledgeIngestion: KnowledgeIngestionPipeline;
@@ -144,9 +165,41 @@ export async function startLocalDaemonFromEnv(
   await mkdir(dataDir, { recursive: true });
 
   const providerVault = new LocalProviderVault({ dataDir, env });
+  const runtimeSettings = new RuntimeSettingsStore({ dataDir });
   const store = new OrchestratorStore(path.join(dataDir, 'orchestrator.sqlite'));
   const orchestrator = new LocalWorkspaceOrchestrator({ store });
   const modelRegistry = new ModelRegistry();
+
+  // Restore user-persisted model configurations (enablement, sweet spots, custom remote models).
+  for (const item of runtimeSettings.listConfiguredModels()) {
+    const existing = modelRegistry.get(item.modelId);
+    const restoredProfile: ModelProfile = {
+      id: item.modelId,
+      displayName: item.displayName,
+      provider: item.provider,
+      dialect: item.dialect,
+      maxContextWindow: item.maxContextWindow,
+      effectiveContextLimit: item.effectiveContextLimit,
+      maxOutputTokens: item.maxOutputTokens,
+      capabilities: existing?.capabilities ?? {
+        tools: true,
+        thinking:
+          item.dialect === 'deepseek-reasoning' ||
+          item.dialect === 'anthropic-messages' ||
+          item.dialect === 'gemini-native',
+        vision: item.provider === 'anthropic' || item.provider === 'gemini',
+        promptCaching: true
+      },
+      ...(existing?.pricingPerMillion ? { pricingPerMillion: existing.pricingPerMillion } : {}),
+      trustDomain: item.trustDomain,
+      ...(item.baseUrl !== undefined ? { baseUrl: item.baseUrl } : {})
+    };
+    try {
+      modelRegistry.register(restoredProfile);
+    } catch {
+      // Skip invalid persisted entry without blocking daemon startup.
+    }
+  }
 
   const knowledgeStore = new SqliteKnowledgeStore({
     dbPath: path.join(dataDir, 'knowledge.sqlite')
@@ -172,6 +225,37 @@ export async function startLocalDaemonFromEnv(
     return createProviderAdapter(model, credential);
   };
 
+  const defaultBridgeFactory: DaemonBridgeFactory = (engineType, cfg) => {
+    if (engineType === 'bridge:codex') {
+      return new CodexBridge({
+        ...(cfg.binaryPath !== undefined ? { binaryPath: cfg.binaryPath } : {}),
+        model: cfg.model ?? 'gpt-6.3-astra',
+        reasoningEffort: cfg.reasoningEffort ?? 'auto'
+      });
+    }
+    return new OpenCodeBridge({
+      ...(cfg.endpointUrl !== undefined ? { baseUrl: cfg.endpointUrl } : {}),
+      ...(cfg.model !== undefined ? { modelId: cfg.model } : {})
+    });
+  };
+  const bridgeFactory = overrides.bridgeFactory ?? defaultBridgeFactory;
+
+  const toBridgeMetadata = (
+    engineType: BridgedAgentEngineType,
+    cfg: StoredBridgeConfig
+  ): BridgeRegistrationMetadata => ({
+    ...(engineType === 'bridge:codex' && cfg.binaryPath !== undefined
+      ? { binaryOrEndpoint: cfg.binaryPath }
+      : {}),
+    ...(engineType === 'bridge:opencode'
+      ? { binaryOrEndpoint: cfg.endpointUrl ?? 'http://127.0.0.1:4096' }
+      : {}),
+    ...(cfg.model !== undefined ? { model: cfg.model } : {}),
+    ...(cfg.reasoningEffort !== undefined ? { reasoningEffort: cfg.reasoningEffort } : {}),
+    ...(cfg.fallbackModelId !== undefined ? { fallbackModelId: cfg.fallbackModelId } : {})
+  });
+
+  // Zero cold-start probing: ONLY register bridges that were explicitly overridden or previously opted-in (`enabled: true`).
   const sessionHost = new AgentSessionHost({
     orchestrator,
     knowledge: knowledgeEngine,
@@ -180,14 +264,60 @@ export async function startLocalDaemonFromEnv(
     modelRegistry,
     baseTools: () => createCoreToolSet(),
     provider: overrides.provider ?? defaultProviderResolver,
-    bridges: overrides.bridges ?? {
-      'bridge:codex': new CodexBridge({ model: 'gpt-6.3-astra', reasoningEffort: 'auto' }),
-      'bridge:opencode': new OpenCodeBridge()
-    },
+    ...(overrides.bridges !== undefined ? { bridges: overrides.bridges } : {}),
     enableBridgeFallbackToNative: true,
     fallbackModelId: 'gpt-4.1',
     autoStartOnWakeup: overrides.autoStartOnWakeup ?? true
   });
+
+  if (overrides.bridges === undefined) {
+    const persistedBridges = runtimeSettings.getBridgeConfigs();
+    for (const engineType of ['bridge:codex', 'bridge:opencode'] as const) {
+      const cfg = persistedBridges[engineType];
+      if (cfg.enabled) {
+        const instance = bridgeFactory(engineType, cfg);
+        sessionHost.registerBridge(instance, toBridgeMetadata(engineType, cfg));
+        if (cfg.fallbackModelId) {
+          sessionHost.setFallbackModelId(cfg.fallbackModelId);
+        }
+      }
+    }
+  }
+
+  const configureBridge = async (
+    params: BridgeConfigureRpcParams
+  ): Promise<BridgeStatusSummary> => {
+    const existing = runtimeSettings.getBridgeConfig(params.engineType);
+    if (!params.enabled) {
+      await runtimeSettings.setBridgeConfig(params.engineType, {
+        ...existing,
+        enabled: false
+      });
+      sessionHost.unregisterBridge(params.engineType);
+      return {
+        engineType: params.engineType,
+        enabled: false,
+        available: false
+      };
+    }
+
+    const nextConfig: StoredBridgeConfig = {
+      ...existing,
+      enabled: true,
+      ...(params.binaryPath !== undefined ? { binaryPath: params.binaryPath } : {}),
+      ...(params.endpointUrl !== undefined ? { endpointUrl: params.endpointUrl } : {}),
+      ...(params.model !== undefined ? { model: params.model } : {}),
+      ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
+      ...(params.fallbackModelId !== undefined ? { fallbackModelId: params.fallbackModelId } : {})
+    };
+    const saved = await runtimeSettings.setBridgeConfig(params.engineType, nextConfig);
+    const bridgeInstance = bridgeFactory(params.engineType, saved);
+    sessionHost.registerBridge(bridgeInstance, toBridgeMetadata(params.engineType, saved));
+    if (saved.fallbackModelId) {
+      sessionHost.setFallbackModelId(saved.fallbackModelId);
+    }
+    return sessionHost.probeBridgeStatus(params.engineType, params.probeNow !== false);
+  };
 
   const watchdog = new StallWatchdog(orchestrator, {
     cooldownMs: 30_000,
@@ -201,6 +331,12 @@ export async function startLocalDaemonFromEnv(
     watchdog,
     sessionHost,
     providerVault,
+    runtimeSettings,
+    configureBridge,
+    generalWorkspaceRoot: path.join(dataDir, 'general-workspace'),
+    ...(overrides.fetchProviderModelsImpl !== undefined
+      ? { fetchProviderModelsImpl: overrides.fetchProviderModelsImpl }
+      : {}),
     modelRegistry,
     knowledgeEngine,
     knowledgeStore,
@@ -265,6 +401,7 @@ export async function startLocalDaemonFromEnv(
     orchestrator,
     modelRegistry,
     providerVault,
+    runtimeSettings,
     knowledgeStore,
     knowledgeEngine,
     knowledgeIngestion,
