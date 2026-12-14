@@ -1,0 +1,70 @@
+export type MessageRole = 'system' | 'user' | 'assistant' | 'tool';
+
+export interface TextContentBlock {
+  type: 'text';
+  text: string;
+}
+
+/**
+ * Preserves cross-vendor reasoning blocks and cryptographic signatures
+ * (e.g., Anthropic thinking.signature, Gemini thoughtSignature, DeepSeek reasoning_content)
+ * for lossless multi-turn tool-call round-tripping.
+ */
+export interface ThinkingContentBlock {
+  type: 'thinking';
+  thinking: string;
+  providerOpaqueMeta?: {
+    signature?: string;
+    thoughtSignature?: string;
+    redactedPayload?: string;
+  };
+}
+
+export interface ToolCallContentBlock {
+  type: 'tool_call';
+  callId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  rawArgumentsJson?: string;
+}
+
+export interface ToolResultContentBlock {
+  type: 'tool_result';
+  callId: string;
+  toolName: string;
+  content: string;
+  isError: boolean;
+  archivedArtifactPath?: string;
+}
+
+export type ContentBlock =
+  | TextContentBlock
+  | ThinkingContentBlock
+  | ToolCallContentBlock
+  | ToolResultContentBlock;
+
+export interface CanonicalMessage {
+  id: string;
+  role: MessageRole;
+  turnIndex: number;
+  blocks: ContentBlock[];
+  createdAt: number;
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
+}
+
+export type PermissionTier = 'auto_allow' | 'ask_user' | 'deny';
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  defaultPermission: PermissionTier;
+  readOnly: boolean;
+}

@@ -1,0 +1,1056 @@
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  HashEmbeddingProvider,
+  KnowledgeIngestionPipeline,
+  SqliteKnowledgeStore,
+  SqliteTemporalKnowledgeEngine
+} from '@consumagent/knowledge';
+import type {
+  AgentInstanceSummary,
+  EventEnvelope,
+  FileLeaseAcquireParams,
+  FileLeaseCoordinator,
+  FileLeaseHandle,
+  InferenceRequest,
+  JsonRpcResponse,
+  ModelProfile,
+  ModelProviderAdapter,
+  ProviderStreamChunk,
+  SessionAbortRpcResult,
+  SessionApproveToolRpcResult,
+  SessionSendRpcResult,
+  ToolExecutionContext
+} from '@consumagent/protocol';
+import { createCoreToolSet } from '@consumagent/tools';
+import { FileTier0AnchorStore, JsonlTraceRecorder } from '@consumagent/trace';
+import {
+  AgentSessionHost,
+  CrossProjectIsolationError,
+  FileLeaseAbortedError,
+  InMemoryFileLeaseCoordinator,
+  LocalDaemonGateway,
+  LocalWorkspaceOrchestrator,
+  type AgentWakeupEvent
+} from './index.js';
+
+const tempDirs: string[] = [];
+const hostsToClose: AgentSessionHost[] = [];
+const gatewaysToStop: LocalDaemonGateway[] = [];
+const orchestratorsToClose: LocalWorkspaceOrchestrator[] = [];
+const kbStoresToClose: SqliteKnowledgeStore[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeModelProfile(overrides: Partial<ModelProfile> & { id: string }): ModelProfile {
+  return {
+    displayName: overrides.displayName ?? overrides.id,
+    provider: overrides.provider ?? 'openai-compat',
+    dialect: overrides.dialect ?? 'openai-standard',
+    maxContextWindow: overrides.maxContextWindow ?? 128_000,
+    effectiveContextLimit: overrides.effectiveContextLimit ?? 64_000,
+    maxOutputTokens: overrides.maxOutputTokens ?? 4_096,
+    capabilities: overrides.capabilities ?? {
+      tools: true,
+      thinking: false,
+      vision: false,
+      promptCaching: true
+    },
+    ...overrides
+  };
+}
+
+function textChunks(text: string): ProviderStreamChunk[] {
+  return [
+    { type: 'text_delta', delta: text },
+    {
+      type: 'usage',
+      usage: { inputTokens: 120, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 24 }
+    },
+    { type: 'done', stopReason: 'end_turn' }
+  ];
+}
+
+function toolCallChunks(
+  calls: Array<{ callId: string; toolName: string; args: Record<string, unknown> }>
+): ProviderStreamChunk[] {
+  const chunks: ProviderStreamChunk[] = [];
+  calls.forEach((call, index) => {
+    chunks.push({
+      type: 'tool_call_start',
+      index,
+      callId: call.callId,
+      toolName: call.toolName
+    });
+    chunks.push({
+      type: 'tool_call_args_delta',
+      index,
+      argsDelta: JSON.stringify(call.args)
+    });
+    chunks.push({ type: 'tool_call_end', index });
+  });
+  chunks.push({
+    type: 'usage',
+    usage: { inputTokens: 150, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 32 }
+  });
+  chunks.push({ type: 'done', stopReason: 'tool_calls' });
+  return chunks;
+}
+
+function createScriptedProvider(
+  respond: (req: InferenceRequest, callIndex: number) => ProviderStreamChunk[] | Promise<ProviderStreamChunk[]>
+): { adapter: ModelProviderAdapter; requests: InferenceRequest[] } {
+  const requests: InferenceRequest[] = [];
+  let callIndex = 0;
+  const adapter: ModelProviderAdapter = {
+    family: 'openai-compat',
+    async *streamInference(request: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+      const idx = callIndex;
+      callIndex += 1;
+      requests.push(request);
+      const chunks = await respond(request, idx);
+      for (const chunk of chunks) {
+        yield chunk;
+      }
+    }
+  };
+  return { adapter, requests };
+}
+
+function extractLastToolResultText(request: InferenceRequest, toolName: string): string | undefined {
+  for (let i = request.messages.length - 1; i >= 0; i -= 1) {
+    const msg = request.messages[i];
+    if (!msg) {
+      continue;
+    }
+    for (const block of msg.blocks) {
+      if (block.type === 'tool_result' && block.toolName === toolName) {
+        return block.content;
+      }
+    }
+  }
+  return undefined;
+}
+
+function flattenSegments(request: InferenceRequest): string {
+  return (request.systemSegments ?? []).map((s) => s.content).join('\n\n');
+}
+
+interface ParsedSseEvent {
+  id: number;
+  event: string;
+  data: EventEnvelope;
+}
+
+function parseSseFrames(buffer: string): { events: ParsedSseEvent[]; rest: string } {
+  const events: ParsedSseEvent[] = [];
+  const chunks = buffer.split('\n\n');
+  const rest = chunks.pop() ?? '';
+
+  for (const chunk of chunks) {
+    const lines = chunk.split('\n').filter((line) => line.trim().length > 0 && !line.startsWith(':'));
+    if (lines.length === 0) {
+      continue;
+    }
+    let id = 0;
+    let event = '';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('id:')) {
+        id = Number.parseInt(line.slice(3).trim(), 10);
+      } else if (line.startsWith('event:')) {
+        event = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length > 0) {
+      events.push({
+        id,
+        event,
+        data: JSON.parse(dataLines.join('\n')) as EventEnvelope
+      });
+    }
+  }
+
+  return { events, rest };
+}
+
+afterEach(async () => {
+  while (gatewaysToStop.length > 0) {
+    const gw = gatewaysToStop.pop();
+    if (gw) {
+      await gw.stop();
+    }
+  }
+  while (hostsToClose.length > 0) {
+    const host = hostsToClose.pop();
+    if (host) {
+      host.close();
+    }
+  }
+  while (kbStoresToClose.length > 0) {
+    const store = kbStoresToClose.pop();
+    if (store) {
+      store.close();
+    }
+  }
+  while (orchestratorsToClose.length > 0) {
+    const orch = orchestratorsToClose.pop();
+    if (orch) {
+      orch.close();
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('Stage 3 cross-layer end-to-end closure (Layer 2 <-> Layer 3)', () => {
+  it('runs real NativeRuntimeKernel for 10 agents (8 dynamic team + 2 zero-noise solo chat) with reactive wakeup & cross-project isolation', async () => {
+    const root = await makeTempDir('ca-stage3-e2e-team-');
+    const dirA = join(root, 'proj-a');
+    const dirB = join(root, 'proj-b');
+    const anchorsDir = join(root, 'anchors');
+    const tracesDir = join(root, 'traces');
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+
+    const wakeups: AgentWakeupEvent[] = [];
+    const orch = new LocalWorkspaceOrchestrator({
+      onWakeup: (ev) => {
+        wakeups.push(ev);
+      }
+    });
+    orchestratorsToClose.push(orch);
+
+    const projA = await orch.registerProject('Commerce App', dirA);
+    const projB = await orch.registerProject('Separate App', dirB);
+
+    const agentsA: AgentInstanceSummary[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      agentsA.push(
+        await orch.createAgent({
+          agentId: `agent_${i}`,
+          projectId: projA.projectId,
+          displayName: `Agent-${i}`,
+          modelId: 'cloud-coder'
+        })
+      );
+    }
+    const agentB = await orch.createAgent({
+      agentId: 'agent_b1',
+      projectId: projB.projectId,
+      displayName: 'Beta-Solo',
+      modelId: 'cloud-coder'
+    });
+
+    const cloudModel = makeModelProfile({ id: 'cloud-coder', trustDomain: 'public_cloud' });
+    const anchors = new FileTier0AnchorStore({ baseDir: anchorsDir });
+    const trace = new JsonlTraceRecorder({ baseDir: tracesDir });
+
+    const requestsByAgent = new Map<string, InferenceRequest[]>();
+    const makeTrackedProvider = (
+      agentId: string,
+      handler: (req: InferenceRequest, idx: number) => ProviderStreamChunk[]
+    ): ModelProviderAdapter => {
+      const { adapter, requests } = createScriptedProvider(handler);
+      requestsByAgent.set(agentId, requests);
+      return adapter;
+    };
+
+    const providerByAgent = new Map<string, ModelProviderAdapter>();
+
+    // Agent-3 (Lead) dynamically lists project agents, forms an 8-member group, assigns a task, and @mentions designer
+    providerByAgent.set(
+      'agent_3',
+      makeTrackedProvider('agent_3', (req, idx) => {
+        if (idx === 0) {
+          return toolCallChunks([
+            { callId: 'c_list', toolName: 'workspace_list_agents', args: {} }
+          ]);
+        }
+        if (idx === 1) {
+          return toolCallChunks([
+            {
+              callId: 'c_form',
+              toolName: 'collab_form_or_update_group',
+              args: {
+                name: '电商核心重构 8 人组',
+                sharedGoal: '并行交付结账重构，保留 9/10 号作为独立闲聊会话',
+                leadAgentId: 'agent_3',
+                members: [
+                  {
+                    agentId: 'agent_3',
+                    memberAlias: 'lead',
+                    roleDirective: '项目负责人：对齐需求、拆解任务与验收，不亲自写业务代码'
+                  },
+                  {
+                    agentId: 'agent_4',
+                    memberAlias: 'designer',
+                    roleDirective: '交互与视觉规范负责人',
+                    focusScope: 'docs/design/'
+                  },
+                  { agentId: 'agent_1', memberAlias: 'fe-1', roleDirective: '前端 1 号：结账页' },
+                  { agentId: 'agent_2', memberAlias: 'fe-2', roleDirective: '前端 2 号：订单页' },
+                  { agentId: 'agent_5', memberAlias: 'be-1', roleDirective: '后端 1 号：鉴权服务' },
+                  { agentId: 'agent_6', memberAlias: 'be-2', roleDirective: '后端 2 号：订单服务' },
+                  { agentId: 'agent_7', memberAlias: 'be-3', roleDirective: '后端 3 号：支付服务' },
+                  { agentId: 'agent_8', memberAlias: 'be-4', roleDirective: '后端 4 号：库存服务' }
+                ]
+              }
+            }
+          ]);
+        }
+        if (idx === 2) {
+          const formOutput = extractLastToolResultText(req, 'collab_form_or_update_group');
+          const parsed = JSON.parse(formOutput ?? '{}') as { group?: { groupId?: string } };
+          const groupId = parsed.group?.groupId ?? '';
+          return toolCallChunks([
+            {
+              callId: 'c_task',
+              toolName: 'collab_assign_task',
+              args: {
+                groupId,
+                title: '输出结账页交互规范',
+                briefContext: '定义移动端与桌面端结账组件契约',
+                acceptanceCriteria: '设计规范文档评审通过',
+                assigneeAgentId: '@designer'
+              }
+            },
+            {
+              callId: 'c_post',
+              toolName: 'collab_post_board',
+              args: {
+                groupId,
+                mentions: ['designer', 'agent_9'],
+                content: '@designer 请立即启动设计规范产出（组外 @agent_9 不应被打扰）'
+              }
+            }
+          ]);
+        }
+        return textChunks('已组建 8 人项目组并唤醒 @designer 启动设计规范。');
+      })
+    );
+
+    // Agent-4 (Designer) gets reactively auto-woken via AgentSessionHost
+    providerByAgent.set(
+      'agent_4',
+      makeTrackedProvider('agent_4', () => textChunks('收到任务与唤醒，开始输出结账页设计规范！'))
+    );
+
+    // Independent solo chat agents (Agent-9, Agent-10) and Project B agent
+    for (const soloId of ['agent_9', 'agent_10', 'agent_b1']) {
+      providerByAgent.set(
+        soloId,
+        makeTrackedProvider(soloId, () => textChunks(`Solo reply from ${soloId}`))
+      );
+    }
+
+    const sessionHost = new AgentSessionHost({
+      orchestrator: orch,
+      anchors,
+      trace,
+      modelRegistry: { [cloudModel.id]: cloudModel },
+      provider: (agent) => {
+        const adapter = providerByAgent.get(agent.agentId);
+        if (!adapter) {
+          throw new Error(`Unexpected model call for agent ${agent.agentId}`);
+        }
+        return adapter;
+      },
+      autoStartOnWakeup: true
+    });
+    hostsToClose.push(sessionHost);
+
+    // 1. Lead executes natural-language team formation & delegation through real NativeRuntimeKernel
+    const leadSummary = await sessionHost.runAgent({
+      projectId: projA.projectId,
+      agentId: 'agent_3',
+      prompt: '你做负责人拉上 1..8 号组 8 人开发组，留 9、10 号继续独立闲聊，并先唤醒设计开工。'
+    });
+    expect(leadSummary.finalLifecycleState).toBe('WAITING');
+
+    // 2. Wait for @designer (agent_4) reactive wakeup run to complete
+    await sessionHost.waitForAgentIdle('agent_4');
+    const designerReqs = requestsByAgent.get('agent_4') ?? [];
+    expect(designerReqs.length).toBeGreaterThanOrEqual(1);
+    const designerSystemText = flattenSegments(designerReqs[0]!);
+    expect(designerSystemText).toContain('Active Collaboration Group Snapshot');
+    expect(designerSystemText).toContain('电商核心重构 8 人组');
+    expect(designerSystemText).toContain('交互与视觉规范负责人');
+    expect(await anchors.loadCollabGroupSnapshot(projA.projectId, 'agent_4')).toContain(
+      '电商核心重构 8 人组'
+    );
+
+    // 3. Assert neither solo agent (agent_9 / agent_10) received any wakeup
+    expect(wakeups.some((w) => w.targetAgentId === 'agent_9' || w.targetAgentId === 'agent_10')).toBe(
+      false
+    );
+    expect(requestsByAgent.get('agent_9') ?? []).toHaveLength(0);
+    expect(requestsByAgent.get('agent_10') ?? []).toHaveLength(0);
+
+    // 4. Now chat directly with standalone solo agents 9 & 10 -> verify ZERO collab snapshot in real InferenceRequest.systemSegments!
+    await sessionHost.runAgent({
+      projectId: projA.projectId,
+      agentId: 'agent_9',
+      prompt: '随便聊聊今天的天气'
+    });
+    await sessionHost.runAgent({
+      projectId: projA.projectId,
+      agentId: 'agent_10',
+      prompt: '帮我查个算法概念'
+    });
+
+    for (const soloId of ['agent_9', 'agent_10']) {
+      const soloReqs = requestsByAgent.get(soloId) ?? [];
+      expect(soloReqs).toHaveLength(1);
+      const systemText = flattenSegments(soloReqs[0]!);
+      expect(systemText).not.toContain('Active Collaboration Group Snapshot');
+      expect(systemText).not.toContain('电商核心重构 8 人组');
+      expect(systemText).not.toContain('Group Roster');
+      expect(await anchors.loadCollabGroupSnapshot(projA.projectId, soloId)).toBeUndefined();
+    }
+
+    // 5. Cross-project isolation enforced at AgentSessionHost boundary
+    await expect(
+      sessionHost.runAgent({
+        projectId: projA.projectId,
+        agentId: agentB.agentId,
+        prompt: 'Attempt cross-project execution'
+      })
+    ).rejects.toThrow(CrossProjectIsolationError);
+
+    // Project B agent runs cleanly inside Project B with zero Project A leakage
+    await sessionHost.runAgent({
+      projectId: projB.projectId,
+      agentId: agentB.agentId,
+      prompt: 'Hello from Project B'
+    });
+    const betaReqs = requestsByAgent.get('agent_b1') ?? [];
+    expect(betaReqs).toHaveLength(1);
+    expect(flattenSegments(betaReqs[0]!)).not.toContain('电商核心重构 8 人组');
+  });
+
+  it('enforces ModelTrustDomain -> KB clearance ACL in real NativeRuntimeKernel + SqliteTemporalKnowledgeEngine', async () => {
+    const root = await makeTempDir('ca-stage3-e2e-kb-');
+    const projDir = join(root, 'workspace');
+    await mkdir(projDir, { recursive: true });
+
+    const kbStore = new SqliteKnowledgeStore({ dbPath: ':memory:' });
+    kbStoresToClose.push(kbStore);
+    const embedder = new HashEmbeddingProvider({ dimensions: 128 });
+    const pipeline = new KnowledgeIngestionPipeline({ store: kbStore, embedder });
+    const kbEngine = new SqliteTemporalKnowledgeEngine({ store: kbStore, embedder });
+
+    const orch = new LocalWorkspaceOrchestrator();
+    orchestratorsToClose.push(orch);
+    const project = await orch.registerProject('ACL Project', projDir);
+
+    // Create project KB collection and ingest 1 internal doc + 1 confidential doc
+    kbStore.createCollection({
+      collectionId: 'col_proj_sec',
+      name: 'Engineering & Executive Policies',
+      scope: 'project',
+      projectId: project.projectId,
+      defaultTier: 'internal',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+
+    await pipeline.ingestDocument({
+      collectionId: 'col_proj_sec',
+      lineageId: 'ENG-2026-01',
+      title: 'Engineering Latency SLA',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'internal',
+      sourceUri: 'docs/eng-sla.md',
+      content: [
+        '# Engineering Latency SLA',
+        '',
+        'All payment gateway endpoints must keep p99 latency under 120ms (code SLA-LAT-120).'
+      ].join('\n')
+    });
+
+    await pipeline.ingestDocument({
+      collectionId: 'col_proj_sec',
+      lineageId: 'CONF-2026-99',
+      title: 'Executive Secret Titan Roadmap',
+      version: 'v1.0',
+      effectiveFrom: '2026-02-01',
+      accessTier: 'confidential',
+      sourceUri: 'docs/secret-titan.md',
+      content: [
+        '# Executive Secret Titan Roadmap',
+        '',
+        'Confidential project codename PROJECT-TITAN-REDACTED is strictly for private local models.'
+      ].join('\n')
+    });
+
+    const publicCloudModel = makeModelProfile({
+      id: 'public-cloud-llm',
+      trustDomain: 'public_cloud'
+    });
+    const privateLocalModel = makeModelProfile({
+      id: 'private-local-llm',
+      trustDomain: 'private_local'
+    });
+
+    const cloudAgent = await orch.createAgent({
+      agentId: 'agent_cloud',
+      projectId: project.projectId,
+      displayName: 'Cloud-Assistant',
+      modelId: publicCloudModel.id
+    });
+    const localAgent = await orch.createAgent({
+      agentId: 'agent_local',
+      projectId: project.projectId,
+      displayName: 'Local-Confidential-Assistant',
+      modelId: privateLocalModel.id
+    });
+
+    const cloudProvider = createScriptedProvider((_req, idx) => {
+      if (idx === 0) {
+        return toolCallChunks([
+          {
+            callId: 'kb_c1',
+            toolName: 'kb_search',
+            args: { query: 'PROJECT-TITAN-REDACTED' }
+          },
+          {
+            callId: 'kb_c1_lineage',
+            toolName: 'kb_search',
+            args: { query: 'PROJECT-TITAN-REDACTED', lineageId: 'CONF-2026-99' }
+          },
+          {
+            callId: 'kb_c2',
+            toolName: 'kb_search',
+            args: { query: 'SLA-LAT-120' }
+          }
+        ]);
+      }
+      return textChunks('Cloud search completed.');
+    });
+
+    const localProvider = createScriptedProvider((_req, idx) => {
+      if (idx === 0) {
+        return toolCallChunks([
+          {
+            callId: 'kb_l1',
+            toolName: 'kb_search',
+            args: { query: 'PROJECT-TITAN-REDACTED' }
+          }
+        ]);
+      }
+      return textChunks('Private local search completed.');
+    });
+
+    const sessionHost = new AgentSessionHost({
+      orchestrator: orch,
+      knowledge: kbEngine,
+      modelRegistry: {
+        [publicCloudModel.id]: publicCloudModel,
+        [privateLocalModel.id]: privateLocalModel
+      },
+      provider: (agent) =>
+        agent.agentId === cloudAgent.agentId ? cloudProvider.adapter : localProvider.adapter
+    });
+    hostsToClose.push(sessionHost);
+
+    // 1. Public cloud model MUST NOT see confidential catalog entries or search chunks
+    const cloudSummary = await sessionHost.runAgent({
+      projectId: project.projectId,
+      agentId: cloudAgent.agentId,
+      prompt: 'Check PROJECT-TITAN-REDACTED and SLA-LAT-120'
+    });
+
+    const cloudSystemText = flattenSegments(cloudProvider.requests[0]!);
+    expect(cloudSystemText).toContain('Engineering Latency SLA');
+    expect(cloudSystemText).not.toContain('Executive Secret Titan Roadmap');
+    expect(cloudSystemText).not.toContain('CONF-2026-99');
+
+    const cloudToolResults = cloudSummary.messages.flatMap((m) =>
+      m.blocks.filter((b) => b.type === 'tool_result')
+    );
+    const cloudSecretResult = cloudToolResults.find((b) => b.callId === 'kb_c1');
+    const cloudLineageResult = cloudToolResults.find((b) => b.callId === 'kb_c1_lineage');
+    const cloudInternalResult = cloudToolResults.find((b) => b.callId === 'kb_c2');
+    expect(cloudSecretResult?.content).not.toContain('CONF-2026-99');
+    expect(cloudSecretResult?.content).not.toContain('Executive Secret Titan Roadmap');
+    expect(cloudSecretResult?.content).not.toContain('PROJECT-TITAN-REDACTED is strictly');
+    expect(cloudLineageResult?.content).toContain('No matching knowledge chunks found');
+    expect(cloudInternalResult?.content).toContain('SLA-LAT-120');
+    expect(cloudInternalResult?.content).toContain('[[cite:');
+
+    // 2. Private local model AUTOMATICALLY mounts confidential KB catalog and retrieves confidential chunk
+    const localSummary = await sessionHost.runAgent({
+      projectId: project.projectId,
+      agentId: localAgent.agentId,
+      prompt: 'Look up PROJECT-TITAN-REDACTED'
+    });
+
+    const localSystemText = flattenSegments(localProvider.requests[0]!);
+    expect(localSystemText).toContain('Engineering Latency SLA');
+    expect(localSystemText).toContain('Executive Secret Titan Roadmap');
+    expect(localSystemText).toContain('CONF-2026-99');
+
+    const localToolResults = localSummary.messages.flatMap((m) =>
+      m.blocks.filter((b) => b.type === 'tool_result')
+    );
+    const localSecretResult = localToolResults.find((b) => b.callId === 'kb_l1');
+    expect(localSecretResult?.content).toContain('PROJECT-TITAN-REDACTED');
+    expect(localSecretResult?.content).toContain('[[cite:');
+
+    // 3. Explicit agent clearance override takes precedence over trustDomain
+    sessionHost.setAgentClearanceOverride(localAgent.agentId, ['public']);
+    expect(
+      sessionHost.resolveAllowedTiersForAgent(project.projectId, localAgent.agentId, privateLocalModel)
+    ).toEqual(['public']);
+  });
+
+  it('serializes concurrent shared-tree file mutations via InMemoryFileLeaseCoordinator with FIFO ordering, AbortSignal, and OCC protection', async () => {
+    const workspaceRoot = await makeTempDir('ca-stage3-e2e-lease-');
+    const sharedFilePath = join(workspaceRoot, 'shared.ts');
+    await writeFile(sharedFilePath, 'export const count = 1;\nexport const mode = "init";\n', 'utf8');
+    const canonicalSharedPath = await realpath(sharedFilePath);
+
+    // Part A: Direct FIFO queue, idempotent release(), active lease introspection & AbortSignal test
+    const lease = new InMemoryFileLeaseCoordinator();
+    const order: string[] = [];
+
+    const h1 = await lease.acquire({
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      canonicalPath: canonicalSharedPath
+    });
+    order.push('acquired:1');
+
+    expect(lease.isLocked('proj_1', canonicalSharedPath)).toBe(true);
+    expect(lease.getActiveLease('proj_1', canonicalSharedPath)?.agentId).toBe('agent_1');
+
+    // Parallel lease in another project must NOT block
+    const otherProjHandle = await lease.acquire({
+      projectId: 'proj_2',
+      agentId: 'agent_other',
+      canonicalPath: canonicalSharedPath
+    });
+    expect(lease.listActiveLeases()).toHaveLength(2);
+    otherProjHandle.release();
+
+    // Queue agent_2 (will abort), agent_3, and agent_4 in FIFO order
+    const abort2 = new AbortController();
+    const p2 = lease.acquire({
+      projectId: 'proj_1',
+      agentId: 'agent_2',
+      canonicalPath: canonicalSharedPath,
+      signal: abort2.signal
+    });
+    const p3 = lease.acquire({
+      projectId: 'proj_1',
+      agentId: 'agent_3',
+      canonicalPath: canonicalSharedPath
+    });
+    const p4 = lease.acquire({
+      projectId: 'proj_1',
+      agentId: 'agent_4',
+      canonicalPath: canonicalSharedPath
+    });
+
+    expect(lease.getWaiterCount('proj_1', canonicalSharedPath)).toBe(3);
+
+    abort2.abort(new Error('user cancelled wait'));
+    await expect(p2).rejects.toThrow(FileLeaseAbortedError);
+    expect(lease.getWaiterCount('proj_1', canonicalSharedPath)).toBe(2);
+
+    // Release h1 twice (idempotency check) -> grants strictly to agent_3 next
+    h1.release();
+    const h3 = await p3;
+    order.push(`acquired:${h3.agentId}`);
+    h1.release(); // Second release on h1 MUST NOT disrupt h3!
+    expect(lease.getActiveLease('proj_1', canonicalSharedPath)?.agentId).toBe('agent_3');
+
+    h3.release();
+    const h4 = await p4;
+    order.push(`acquired:${h4.agentId}`);
+    h4.release();
+
+    expect(order).toEqual(['acquired:1', 'acquired:agent_3', 'acquired:agent_4']);
+    expect(lease.isLocked('proj_1', canonicalSharedPath)).toBe(false);
+    expect(lease.listActiveLeases()).toHaveLength(0);
+
+    // Part B: Real createCoreToolSet() concurrent edit_file serialized through InMemoryFileLeaseCoordinator
+    const tools = createCoreToolSet();
+    const readTool = tools.find((t) => t.definition.name === 'read_file')!;
+    const editTool = tools.find((t) => t.definition.name === 'edit_file')!;
+
+    let activeWriters = 0;
+    let maxObservedConcurrency = 0;
+    const timeline: string[] = [];
+
+    const instrumentedLease: FileLeaseCoordinator = {
+      acquire: (params: FileLeaseAcquireParams): Promise<FileLeaseHandle> => lease.acquire(params),
+      withLease: async <T>(params: FileLeaseAcquireParams, fn: () => Promise<T>): Promise<T> =>
+        lease.withLease(params, async () => {
+          activeWriters += 1;
+          maxObservedConcurrency = Math.max(maxObservedConcurrency, activeWriters);
+          timeline.push(`enter:${params.agentId}`);
+          try {
+            // Brief yield inside critical section so a concurrent caller overlaps if locking failed
+            await new Promise((r) => setTimeout(r, 20));
+            return await fn();
+          } finally {
+            timeline.push(`exit:${params.agentId}`);
+            activeWriters -= 1;
+          }
+        })
+    };
+
+    const makeCtx = (agentId: string, tracker: Map<string, string>): ToolExecutionContext => ({
+      projectId: 'proj_shared',
+      agentId,
+      runId: `run_${agentId}`,
+      workspaceRoot,
+      artifactDir: join(workspaceRoot, '.trace', 'artifacts'),
+      snapshotDir: join(workspaceRoot, '.trace', 'snapshots'),
+      fileHashTracker: tracker,
+      fileLease: instrumentedLease
+    });
+
+    const trackerA = new Map<string, string>();
+    const trackerB = new Map<string, string>();
+    const ctxA = makeCtx('agent_A', trackerA);
+    const ctxB = makeCtx('agent_B', trackerB);
+
+    // Both agents read initial version -> both hold the exact same initial SHA-256
+    expect((await readTool.execute({ path: 'shared.ts' }, ctxA)).ok).toBe(true);
+    expect((await readTool.execute({ path: 'shared.ts' }, ctxB)).ok).toBe(true);
+
+    // Both agents fire edit_file concurrently on shared.ts
+    const [editA, editB] = await Promise.all([
+      editTool.execute(
+        {
+          path: 'shared.ts',
+          target: 'export const count = 1;',
+          replacement: 'export const count = 2;'
+        },
+        ctxA
+      ),
+      editTool.execute(
+        {
+          path: 'shared.ts',
+          target: 'export const mode = "init";',
+          replacement: 'export const mode = "updated";'
+        },
+        ctxB
+      )
+    ]);
+
+    // Strictly serialized inside the lease (zero concurrent overlap!)
+    expect(maxObservedConcurrency).toBe(1);
+    expect(timeline).toHaveLength(4);
+    expect(timeline[0]?.startsWith('enter:')).toBe(true);
+    expect(timeline[1]).toBe(timeline[0]?.replace('enter:', 'exit:'));
+    expect(timeline[2]?.startsWith('enter:')).toBe(true);
+    expect(timeline[3]).toBe(timeline[2]?.replace('enter:', 'exit:'));
+    expect(timeline[0]).not.toBe(timeline[2]);
+
+    // Exactly one edit committed while the second saw STALE_FILE_STATE via OCC instead of silent overwrite
+    expect(Number(editA.ok) + Number(editB.ok)).toBe(1);
+    const failedIsA = !editA.ok;
+    const failedOutcome = failedIsA ? editA : editB;
+    const failedCtx = failedIsA ? ctxA : ctxB;
+    const retryArgs = failedIsA
+      ? {
+          path: 'shared.ts',
+          target: 'export const count = 1;',
+          replacement: 'export const count = 2;'
+        }
+      : {
+          path: 'shared.ts',
+          target: 'export const mode = "init";',
+          replacement: 'export const mode = "updated";'
+        };
+    expect(failedOutcome.output).toContain('STALE_FILE_STATE');
+
+    // The losing agent refreshes via read_file and cleanly applies its edit on top of the winner's commit
+    expect((await readTool.execute({ path: 'shared.ts' }, failedCtx)).ok).toBe(true);
+    const retryRes = await editTool.execute(retryArgs, failedCtx);
+    expect(retryRes.ok).toBe(true);
+
+    const finalContent = await readFile(sharedFilePath, 'utf8');
+    expect(finalContent).toContain('export const count = 2;');
+    expect(finalContent).toContain('export const mode = "updated";');
+  });
+
+  it('drives real NativeRuntimeKernel via LocalDaemonGateway (session.send / session.approveTool / session.abort) and replays gap-free SSE from lastSeenSeq', async () => {
+    const root = await makeTempDir('ca-stage3-e2e-gw-');
+    const workspaceDir = join(root, 'app-repo');
+    await mkdir(workspaceDir, { recursive: true });
+
+    const orch = new LocalWorkspaceOrchestrator();
+    orchestratorsToClose.push(orch);
+
+    const model = makeModelProfile({ id: 'gw-test-model', trustDomain: 'public_cloud' });
+    let runCounter = 0;
+
+    const { adapter } = createScriptedProvider((_req, idx) => {
+      // Run 1: Turn 0 triggers run_shell (ask_user -> approved via RPC); Turn 1 finishes normally.
+      if (runCounter === 1 && idx === 0) {
+        return toolCallChunks([
+          {
+            callId: 'call_shell_approve',
+            toolName: 'run_shell',
+            args: { command: 'echo stage3-approved-ok' }
+          }
+        ]);
+      }
+      if (runCounter === 1 && idx === 1) {
+        return textChunks('Command approved and executed successfully.');
+      }
+      // Run 2: Triggers run_shell (ask_user -> aborted via session.abort RPC).
+      return toolCallChunks([
+        {
+          callId: 'call_shell_abort',
+          toolName: 'run_shell',
+          args: { command: 'echo should-not-run' }
+        }
+      ]);
+    });
+
+    const sessionHost = new AgentSessionHost({
+      orchestrator: orch,
+      modelRegistry: { [model.id]: model },
+      baseTools: () => createCoreToolSet(),
+      provider: () => {
+        runCounter += 1;
+        return adapter;
+      }
+    });
+    hostsToClose.push(sessionHost);
+
+    const gateway = new LocalDaemonGateway(orch, {
+      sessionHost,
+      sseHeartbeatMs: 0
+    });
+    gatewaysToStop.push(gateway);
+    const started = await gateway.start();
+
+    const callRpc = async <T>(id: number, method: string, params?: Record<string, unknown>): Promise<T> => {
+      const res = await fetch(`${started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${started.token}`,
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params })
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as JsonRpcResponse<T>;
+      if (!('result' in body)) {
+        throw new Error(`RPC ${method} failed: ${JSON.stringify(body.error)}`);
+      }
+      return body.result;
+    };
+
+    const project = await callRpc<{ projectId: string }>(1, 'project.register', {
+      name: 'Gateway E2E Project',
+      workspaceRoot: workspaceDir
+    });
+    const agent = await callRpc<{ agentId: string }>(2, 'agent.create', {
+      projectId: project.projectId,
+      displayName: 'E2E-Runner',
+      modelId: model.id
+    });
+
+    // Record a pre-run baseline event at seq = 1
+    const preEvent = orch.recordEvent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: 'pre_run',
+      payload: { type: 'message.delta', turn: 0, channel: 'text', delta: 'baseline' }
+    });
+    expect(preEvent.seq).toBe(1);
+
+    // Connect live SSE stream #1 starting from lastSeenSeq = 0
+    const liveAbort = new AbortController();
+    const liveRes = await fetch(
+      `${started.baseUrl}/events?projectId=${project.projectId}&lastSeenSeq=0`,
+      {
+        headers: {
+          Authorization: `Bearer ${started.token}`,
+          Origin: 'tauri://localhost'
+        },
+        signal: liveAbort.signal
+      }
+    );
+    expect(liveRes.status).toBe(200);
+    const liveReader = liveRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let liveBuffer = '';
+    const liveEvents: ParsedSseEvent[] = [];
+
+    const waitForEvent = async (
+      predicate: (ev: ParsedSseEvent) => boolean
+    ): Promise<ParsedSseEvent> => {
+      while (true) {
+        const hit = liveEvents.find(predicate);
+        if (hit) {
+          return hit;
+        }
+        const { value, done } = await liveReader.read();
+        if (done) {
+          throw new Error('SSE stream ended before expected event arrived.');
+        }
+        liveBuffer += decoder.decode(value, { stream: true });
+        const parsed = parseSseFrames(liveBuffer);
+        liveBuffer = parsed.rest;
+        liveEvents.push(...parsed.events);
+      }
+    };
+
+    // 1. Trigger Run 1 via POST /rpc session.send
+    const sendResult = await callRpc<SessionSendRpcResult>(3, 'session.send', {
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Run echo command with approval'
+    });
+    expect(sendResult.accepted).toBe(true);
+    expect(sendResult.runId.length).toBeGreaterThan(0);
+
+    // 2. Wait for tool.approval_required over live SSE
+    const approvalEvent = await waitForEvent(
+      (ev) => ev.data.runId === sendResult.runId && ev.data.payload.type === 'tool.approval_required'
+    );
+    expect(orch.store.getAgent(agent.agentId)?.lifecycleState).toBe('AWAITING_APPROVAL');
+    expect(approvalEvent.data.payload.type).toBe('tool.approval_required');
+    const approvalCallId =
+      approvalEvent.data.payload.type === 'tool.approval_required'
+        ? approvalEvent.data.payload.callId
+        : '';
+    expect(approvalCallId).toBe('call_shell_approve');
+
+    // 3. Approve the tool via POST /rpc session.approveTool
+    const approveResult = await callRpc<SessionApproveToolRpcResult>(4, 'session.approveTool', {
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: sendResult.runId,
+      callId: approvalCallId,
+      approved: true
+    });
+    expect(approveResult).toEqual({
+      ok: true,
+      callId: 'call_shell_approve',
+      approved: true
+    });
+
+    // 4. Wait for run.finished (completed) on live SSE
+    const finishedEvent = await waitForEvent(
+      (ev) => ev.data.runId === sendResult.runId && ev.data.payload.type === 'run.finished'
+    );
+    expect(finishedEvent.data.payload.type).toBe('run.finished');
+    if (finishedEvent.data.payload.type === 'run.finished') {
+      expect(finishedEvent.data.payload.status).toBe('completed');
+    }
+    await sessionHost.waitForAgentIdle(agent.agentId);
+    expect(orch.store.getAgent(agent.agentId)?.lifecycleState).toBe('WAITING');
+
+    // 5. Reconnect with a fresh SSE client from lastSeenSeq=1 -> assert gap-free catch-up replay!
+    const latestSeqAfterRun1 = orch.getLatestEventSeq(project.projectId);
+    expect(latestSeqAfterRun1).toBeGreaterThan(1);
+
+    const replayAbort = new AbortController();
+    const replayRes = await fetch(
+      `${started.baseUrl}/events?projectId=${project.projectId}&lastSeenSeq=1`,
+      {
+        headers: {
+          Authorization: `Bearer ${started.token}`,
+          Origin: 'tauri://localhost'
+        },
+        signal: replayAbort.signal
+      }
+    );
+    expect(replayRes.status).toBe(200);
+    const replayReader = replayRes.body!.getReader();
+    let replayBuffer = '';
+    const replayed: ParsedSseEvent[] = [];
+    const expectedReplayCount = latestSeqAfterRun1 - 1;
+
+    while (replayed.length < expectedReplayCount) {
+      const { value, done } = await replayReader.read();
+      if (done) {
+        break;
+      }
+      replayBuffer += decoder.decode(value, { stream: true });
+      const parsed = parseSseFrames(replayBuffer);
+      replayBuffer = parsed.rest;
+      replayed.push(...parsed.events);
+    }
+
+    await replayReader.cancel().catch(() => {});
+    replayAbort.abort();
+
+    // Strictly monotonic contiguous seqs 2..latestSeq with zero gaps
+    const expectedSeqs = Array.from({ length: expectedReplayCount }, (_, i) => i + 2);
+    expect(replayed.map((e) => e.id)).toEqual(expectedSeqs);
+
+    const replayedTypes = replayed.map((e) => e.data.payload.type);
+    expect(replayedTypes).toContain('run.started');
+    expect(replayedTypes).toContain('tool.approval_required');
+    expect(replayedTypes).toContain('tool.started');
+    expect(replayedTypes).toContain('tool.finished');
+    expect(replayedTypes).toContain('run.finished');
+
+    const toolFinished = replayed.find((e) => e.data.payload.type === 'tool.finished');
+    expect(
+      toolFinished?.data.payload.type === 'tool.finished'
+        ? toolFinished.data.payload.outputPreview
+        : ''
+    ).toContain('stage3-approved-ok');
+
+    // 6. Trigger Run 2 and abort it cleanly while awaiting approval via POST /rpc session.abort
+    const sendResult2 = await callRpc<SessionSendRpcResult>(5, 'session.send', {
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Run a shell command that will be aborted'
+    });
+    expect(sendResult2.accepted).toBe(true);
+
+    await waitForEvent(
+      (ev) => ev.data.runId === sendResult2.runId && ev.data.payload.type === 'tool.approval_required'
+    );
+    expect(sessionHost.listPendingApprovals({ agentId: agent.agentId })).toHaveLength(1);
+
+    const abortResult = await callRpc<SessionAbortRpcResult>(6, 'session.abort', {
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: sendResult2.runId
+    });
+    expect(abortResult).toEqual({ ok: true, aborted: true });
+
+    const abortedFinished = await waitForEvent(
+      (ev) => ev.data.runId === sendResult2.runId && ev.data.payload.type === 'run.finished'
+    );
+    expect(abortedFinished.data.payload.type).toBe('run.finished');
+    if (abortedFinished.data.payload.type === 'run.finished') {
+      expect(abortedFinished.data.payload.status).toBe('aborted');
+    }
+
+    await sessionHost.waitForAgentIdle(agent.agentId);
+    expect(orch.store.getAgent(agent.agentId)?.lifecycleState).toBe('WAITING');
+    expect(sessionHost.listPendingApprovals({ agentId: agent.agentId })).toHaveLength(0);
+
+    await liveReader.cancel().catch(() => {});
+    liveAbort.abort();
+  });
+});

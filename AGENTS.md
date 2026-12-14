@@ -1,0 +1,15 @@
+**English** | [简体中文](./AGENTS.zh-CN.md)
+
+# AGENTS.md
+
+Global project boundaries (keep engineering reasoning and implementation autonomous):
+
+- **Open-Source Hygiene**: Never commit secrets, keys, certificates, private IPs/paths, databases, or `.trace/` logs. Use untracked `.env.local` or GitHub Secrets.
+- **Zero Local Build Artifacts**: Keep local workspace source-only. Offload dependency installs, builds, tests, and dev servers to the remote Linux host (`.env.local`) or GitHub Actions.
+- **Bilingual Docs**: Keep docs synchronized in English (`*.md`, default) and Simplified Chinese (`*.zh-CN.md`) with a line-1 language switcher.
+- **Architecture Alignment**: Respect the 3-layer core boundary and native harness design (no black-box agent frameworks). Align cross-layer protocol changes first.
+
+## On-Demand References (Read Only When Needed)
+- System architecture & layer specs: [ARCHITECTURE.md](./ARCHITECTURE.md)
+- Phased milestones: [ROADMAP.md](./ROADMAP.md)
+- Remote build, signing/notarization & dev workflow details: [docs/CONTRIBUTING.md](./docs/CONTRIBUTING.md)

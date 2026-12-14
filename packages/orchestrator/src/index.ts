@@ -1,0 +1,73 @@
+export {
+  OrchestratorStore,
+  type AgentActiveGroupMembership,
+  type OrchestratorStoreOptions,
+  type TaskUpdatePatch
+} from './store.js';
+
+export {
+  CrossProjectIsolationError,
+  LocalWorkspaceOrchestrator,
+  OrchestratorNotFoundError,
+  OrchestratorValidationError,
+  StallWatchdog,
+  type AgentWakeupEvent,
+  type AgentWakeupHandler,
+  type AgentWakeupReason,
+  type CreateAgentParams,
+  type CreateTaskParams,
+  type EventEnvelopeListener,
+  type FormOrUpdateCollabGroupParams,
+  type LocalWorkspaceOrchestratorOptions,
+  type PostBoardMessageParams,
+  type PostBoardMessageResult,
+  type StallWatchdogOptions,
+  type StallWatchdogPulse,
+  type UpdateTaskStatusParams,
+  type UpdateTaskStatusResult,
+  type WorkspaceOrchestrator
+} from './orchestrator.js';
+
+export { createCollaborationTools, type CollaborationToolScope } from './collab-tools.js';
+
+export {
+  FileLeaseAbortedError,
+  InMemoryFileLeaseCoordinator,
+  type ActiveFileLeaseInfo,
+  type InMemoryFileLeaseCoordinatorOptions
+} from './file-lease.js';
+
+export {
+  AgentSessionHost,
+  type AgentRunSummary,
+  type AgentRuntimeFactory,
+  type AgentRuntimeFactoryContext,
+  type AgentSessionHostOptions,
+  type ModelProfileResolver,
+  type ProviderResolver,
+  type ToolSetFactory
+} from './session-host.js';
+
+export {
+  GitWorktreeManager,
+  WorktreeGitError,
+  WorktreeScopeError,
+  assertWithinWorkspaceSandbox,
+  buildWorktreeBranchName,
+  type CreateWorktreeParams,
+  type GitWorktreeEntry,
+  type GitWorktreeManagerOptions,
+  type MergeConflictPreview,
+  type MergePreviewParams,
+  type RemoveWorktreeParams,
+  type WorktreeInfo
+} from './worktree-manager.js';
+
+export {
+  DEFAULT_ALLOWED_ORIGINS,
+  LocalDaemonGateway,
+  type GatewaySessionController,
+  type LocalDaemonGatewayOptions,
+  type RpcMethodHandler,
+  type StartedDaemonGateway
+} from './gateway.js';

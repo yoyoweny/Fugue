@@ -1,0 +1,209 @@
+import type { InferenceRequest } from '@consumagent/protocol';
+
+export interface FetchRequestInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+}
+
+export type FetchLike = (url: string, init?: FetchRequestInit) => Promise<Response>;
+
+export class ProviderHttpError extends Error {
+  readonly statusCode: number;
+  readonly providerBody: string;
+
+  constructor(message: string, statusCode: number, providerBody: string) {
+    super(message);
+    this.name = 'ProviderHttpError';
+    this.statusCode = statusCode;
+    this.providerBody = providerBody;
+  }
+}
+
+export interface SseEvent {
+  event?: string;
+  data: string;
+}
+
+const SENSITIVE_HEADER_PATTERNS: readonly RegExp[] = [
+  /authorization/i,
+  /api[-_]?key/i,
+  /secret/i,
+  /password/i,
+  /cookie/i,
+  /credential/i,
+  /(?:^|[-_])token$/i
+];
+
+const SENSITIVE_QUERY_PARAM_REGEX =
+  /([?&](?:key|api[_-]?key|token|access[_-]?token|secret|auth)=)[^&#]*/gi;
+
+const CONTEXT_OVERFLOW_PATTERNS: readonly RegExp[] = [
+  /context_length_exceeded/i,
+  /maximum context length/i,
+  /context (?:window|length|limit).*(?:exceed|limit|too long|overflow)/i,
+  /exceed.*context limit/i,
+  /(?:prompt|input|message|request)\s+(?:is\s+)?too\s+(?:long|large)/i,
+  /request_too_large/i,
+  /too many tokens/i,
+  /tokens?.*(?:exceed|limit|maximum)/i,
+  /exceeds?\s+the\s+maximum/i,
+  /payload\s+(?:size\s+)?(?:too large|exceeds)/i,
+  /range of input length should be/i,
+  /上下文长度|超出最大|超过最大长度|输入过长/
+];
+
+/**
+ * Determines whether a provider HTTP status + error body represents a context window overflow.
+ */
+export function isContextOverflowResponse(statusCode: number, bodyText: string): boolean {
+  if (statusCode === 413) {
+    return true;
+  }
+  if (statusCode !== 400) {
+    return false;
+  }
+  return CONTEXT_OVERFLOW_PATTERNS.some((pattern) => pattern.test(bodyText));
+}
+
+export function extractErrorSummary(bodyText: string, fallback: string): string {
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: { message?: unknown; code?: unknown };
+      message?: unknown;
+    };
+    if (typeof parsed.error?.message === 'string' && parsed.error.message.length > 0) {
+      return parsed.error.message;
+    }
+    if (typeof parsed.message === 'string' && parsed.message.length > 0) {
+      return parsed.message;
+    }
+  } catch {
+    // Non-JSON error body; fall back to trimmed raw text.
+  }
+  const trimmed = bodyText.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 300) : fallback;
+}
+
+export function redactSnapshotHeaders(headers: Record<string, string>): Record<string, string> {
+  const redacted: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const isSensitive = SENSITIVE_HEADER_PATTERNS.some((pattern) => pattern.test(key));
+    if (!isSensitive) {
+      redacted[key] = value;
+      continue;
+    }
+    const schemeMatch = /^(Bearer|Basic|Token)\s+.+$/i.exec(value);
+    redacted[key] = schemeMatch?.[1] ? `${schemeMatch[1]} [REDACTED]` : '[REDACTED]';
+  }
+  return redacted;
+}
+
+/**
+ * Redacts sensitive query string parameters (e.g., Gemini `?key=...`) in request snapshots.
+ */
+export function redactSnapshotUrl(url: string): string {
+  return url.replace(SENSITIVE_QUERY_PARAM_REGEX, '$1[REDACTED]');
+}
+
+/**
+ * Deterministically flattens `request.systemSegments` (when provided) into a single
+ * system prompt string in exact segment order, falling back to `request.systemPrompt`.
+ */
+export function resolveFlatSystemPrompt(
+  request: Pick<InferenceRequest, 'systemPrompt' | 'systemSegments'>
+): string | undefined {
+  if (request.systemSegments && request.systemSegments.length > 0) {
+    const parts = request.systemSegments
+      .map((segment) => segment.content)
+      .filter((content) => content.length > 0);
+    if (parts.length > 0) {
+      return parts.join('\n\n');
+    }
+  }
+  if (request.systemPrompt !== undefined && request.systemPrompt.length > 0) {
+    return request.systemPrompt;
+  }
+  return undefined;
+}
+
+/**
+ * Streaming WHATWG-compliant SSE parser safe across arbitrary UTF-8 and line chunk splits.
+ */
+export async function* readSseEvents(body: ReadableStream<Uint8Array>): AsyncIterable<SseEvent> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+
+  let lineBuffer = '';
+  let currentEvent: string | undefined;
+  let dataLines: string[] = [];
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value !== undefined) {
+        lineBuffer += decoder.decode(value, { stream: true });
+      }
+      if (done) {
+        lineBuffer += decoder.decode();
+      }
+
+      let newlineIdx = lineBuffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const rawLine = lineBuffer.slice(0, newlineIdx);
+        lineBuffer = lineBuffer.slice(newlineIdx + 1);
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
+        if (line.length === 0) {
+          if (dataLines.length > 0) {
+            const eventPayload: SseEvent = {
+              data: dataLines.join('\n'),
+              ...(currentEvent !== undefined ? { event: currentEvent } : {})
+            };
+            dataLines = [];
+            currentEvent = undefined;
+            yield eventPayload;
+          } else {
+            currentEvent = undefined;
+          }
+        } else if (line.startsWith('data:')) {
+          const afterColon = line.slice(5);
+          dataLines.push(afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon);
+        } else if (line.startsWith('event:')) {
+          const afterColon = line.slice(6);
+          currentEvent = (afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon).trim();
+        }
+        // Ignore SSE comments (': ...') and metadata lines ('id:', 'retry:')
+
+        newlineIdx = lineBuffer.indexOf('\n');
+      }
+
+      if (done) {
+        const trailingLine = lineBuffer.endsWith('\r') ? lineBuffer.slice(0, -1) : lineBuffer;
+        lineBuffer = '';
+
+        if (trailingLine.startsWith('data:')) {
+          const afterColon = trailingLine.slice(5);
+          dataLines.push(afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon);
+        } else if (trailingLine.startsWith('event:')) {
+          const afterColon = trailingLine.slice(6);
+          currentEvent = (afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon).trim();
+        }
+
+        if (dataLines.length > 0) {
+          const eventPayload: SseEvent = {
+            data: dataLines.join('\n'),
+            ...(currentEvent !== undefined ? { event: currentEvent } : {})
+          };
+          dataLines = [];
+          currentEvent = undefined;
+          yield eventPayload;
+        }
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}

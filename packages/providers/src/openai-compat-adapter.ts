@@ -1,0 +1,550 @@
+import {
+  ContextOverflowError,
+  type AuthStrategy,
+  type CanonicalMessage,
+  type InferenceRequest,
+  type ModelProviderAdapter,
+  type ProviderDialect,
+  type ProviderStopReason,
+  type ProviderStreamChunk,
+  type TokenUsage
+} from '@consumagent/protocol';
+import {
+  extractErrorSummary,
+  isContextOverflowResponse,
+  ProviderHttpError,
+  readSseEvents,
+  redactSnapshotHeaders,
+  redactSnapshotUrl,
+  resolveFlatSystemPrompt,
+  type FetchLike,
+  type FetchRequestInit
+} from './adapter-utils.js';
+import { canonicalizeJsonValue, sanitizeToolSchemas } from './schema-sanitizer.js';
+
+export { isContextOverflowResponse, ProviderHttpError, type FetchLike, type FetchRequestInit };
+
+export interface OpenAICompatAdapterOptions {
+  auth: AuthStrategy;
+  /** Default API base URL used when `request.model.baseUrl` is unset. */
+  baseUrl?: string;
+  /** Optional injectable fetch implementation for offline tests or custom transports. */
+  fetchImpl?: FetchLike;
+  /** Optional default headers merged into every outbound request. */
+  defaultHeaders?: Record<string, string>;
+}
+
+const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
+
+interface OpenAIToolCallDelta {
+  index?: number;
+  id?: string;
+  type?: string;
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
+interface OpenAIStreamChoice {
+  index?: number;
+  delta?: {
+    role?: string;
+    content?: string | null;
+    reasoning_content?: string | null;
+    reasoning?: string | null;
+    tool_calls?: OpenAIToolCallDelta[];
+  };
+  finish_reason?: string | null;
+}
+
+interface OpenAIUsagePayload {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  prompt_cache_hit_tokens?: number;
+  cache_creation_input_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
+    cache_creation_tokens?: number;
+  };
+  completion_tokens_details?: {
+    reasoning_tokens?: number;
+  };
+}
+
+interface OpenAISseChunkPayload {
+  choices?: OpenAIStreamChoice[];
+  usage?: OpenAIUsagePayload | null;
+  error?: {
+    message?: string;
+    type?: string;
+    code?: string | number;
+  };
+}
+
+interface ActiveToolCallState {
+  callId: string;
+  toolName: string;
+  started: boolean;
+  ended: boolean;
+  pendingArgs: string[];
+}
+
+function buildCompletionsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.replace(/\/+$/, '');
+  if (trimmed.endsWith('/chat/completions')) {
+    return trimmed;
+  }
+  return `${trimmed}/chat/completions`;
+}
+
+function shouldRoundTripReasoningContent(dialect: ProviderDialect): boolean {
+  return dialect === 'deepseek-reasoning' || dialect === 'glm-compatible';
+}
+
+function convertMessagesToOpenAI(
+  messages: readonly CanonicalMessage[],
+  systemPrompt: string | undefined,
+  dialect: ProviderDialect
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+
+  if (systemPrompt !== undefined && systemPrompt.length > 0) {
+    out.push({
+      role: 'system',
+      content: systemPrompt
+    });
+  }
+
+  let lastUserIndex = -1;
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i]?.role === 'user') {
+      lastUserIndex = i;
+    }
+  }
+
+  const preserveSubturnReasoning = shouldRoundTripReasoningContent(dialect);
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (!msg) {
+      continue;
+    }
+
+    if (msg.role === 'system' || msg.role === 'user') {
+      const textParts: string[] = [];
+      for (const block of msg.blocks) {
+        if (block.type === 'text') {
+          textParts.push(block.text);
+        }
+      }
+      out.push({
+        role: msg.role,
+        content: textParts.join('\n')
+      });
+      continue;
+    }
+
+    if (msg.role === 'tool') {
+      for (const block of msg.blocks) {
+        if (block.type === 'tool_result') {
+          out.push({
+            role: 'tool',
+            tool_call_id: block.callId,
+            content: block.content
+          });
+        }
+      }
+      continue;
+    }
+
+    // Assistant message
+    const textParts: string[] = [];
+    const thinkingParts: string[] = [];
+    const toolCalls: Array<Record<string, unknown>> = [];
+
+    for (const block of msg.blocks) {
+      if (block.type === 'text') {
+        textParts.push(block.text);
+      } else if (block.type === 'thinking') {
+        thinkingParts.push(block.thinking);
+      } else if (block.type === 'tool_call') {
+        toolCalls.push({
+          id: block.callId,
+          type: 'function',
+          function: {
+            name: block.toolName,
+            arguments:
+              block.rawArgumentsJson ?? JSON.stringify(canonicalizeJsonValue(block.args))
+          }
+        });
+      }
+    }
+
+    const textContent = textParts.join('\n');
+    const assistantMsg: Record<string, unknown> = {
+      role: 'assistant',
+      content: textContent.length > 0 ? textContent : toolCalls.length > 0 ? null : ''
+    };
+
+    if (toolCalls.length > 0) {
+      assistantMsg.tool_calls = toolCalls;
+    }
+
+    if (
+      preserveSubturnReasoning &&
+      thinkingParts.length > 0 &&
+      i > lastUserIndex &&
+      toolCalls.length > 0
+    ) {
+      assistantMsg.reasoning_content = thinkingParts.join('\n');
+    }
+
+    out.push(assistantMsg);
+  }
+
+  return out;
+}
+
+function mapFinishReason(reason: string): ProviderStopReason {
+  switch (reason) {
+    case 'stop':
+      return 'end_turn';
+    case 'tool_calls':
+    case 'function_call':
+      return 'tool_calls';
+    case 'length':
+    case 'max_tokens':
+      return 'max_tokens';
+    case 'stop_sequence':
+      return 'stop_sequence';
+    case 'content_filter':
+    case 'error':
+      return 'error';
+    default:
+      return 'end_turn';
+  }
+}
+
+function parseTokenUsage(raw: OpenAIUsagePayload): TokenUsage | undefined {
+  const hasPrompt = typeof raw.prompt_tokens === 'number' && Number.isFinite(raw.prompt_tokens);
+  const hasCompletion =
+    typeof raw.completion_tokens === 'number' && Number.isFinite(raw.completion_tokens);
+
+  if (!hasPrompt && !hasCompletion) {
+    return undefined;
+  }
+
+  const cacheReadTokens =
+    raw.prompt_tokens_details?.cached_tokens ?? raw.prompt_cache_hit_tokens ?? 0;
+  const cacheWriteTokens =
+    raw.prompt_tokens_details?.cache_creation_tokens ?? raw.cache_creation_input_tokens ?? 0;
+
+  const usage: TokenUsage = {
+    inputTokens: raw.prompt_tokens ?? 0,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens: raw.completion_tokens ?? 0
+  };
+
+  const reasoningTokens = raw.completion_tokens_details?.reasoning_tokens;
+  if (typeof reasoningTokens === 'number' && Number.isFinite(reasoningTokens)) {
+    usage.reasoningTokens = reasoningTokens;
+  }
+
+  return usage;
+}
+
+function flushToolCallClosures(
+  activeToolCalls: Map<number, ActiveToolCallState>
+): ProviderStreamChunk[] {
+  const chunks: ProviderStreamChunk[] = [];
+  const sortedIndices = Array.from(activeToolCalls.keys()).sort((a, b) => a - b);
+
+  for (const index of sortedIndices) {
+    const state = activeToolCalls.get(index);
+    if (!state || state.ended) {
+      continue;
+    }
+    if (!state.started && (state.callId || state.toolName || state.pendingArgs.length > 0)) {
+      state.started = true;
+      chunks.push({
+        type: 'tool_call_start',
+        index,
+        callId: state.callId || `call_${index}`,
+        toolName: state.toolName
+      });
+      for (const argsDelta of state.pendingArgs) {
+        chunks.push({
+          type: 'tool_call_args_delta',
+          index,
+          argsDelta
+        });
+      }
+      state.pendingArgs = [];
+    }
+    if (state.started) {
+      state.ended = true;
+      chunks.push({
+        type: 'tool_call_end',
+        index
+      });
+    }
+  }
+
+  return chunks;
+}
+
+/**
+ * OpenAI-compatible `/chat/completions` streaming adapter covering OpenAI,
+ * DeepSeek, Qwen, GLM, MiniMax, and compatible gateways.
+ */
+export class OpenAICompatAdapter implements ModelProviderAdapter {
+  readonly family = 'openai-compat' as const;
+
+  private readonly auth: AuthStrategy;
+  private readonly baseUrl?: string;
+  private readonly fetchImpl: FetchLike;
+  private readonly defaultHeaders: Record<string, string>;
+
+  constructor(options: OpenAICompatAdapterOptions) {
+    this.auth = options.auth;
+    this.baseUrl = options.baseUrl;
+    this.fetchImpl = options.fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
+    this.defaultHeaders = options.defaultHeaders ? { ...options.defaultHeaders } : {};
+  }
+
+  async *streamInference(request: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+    const url = buildCompletionsUrl(
+      this.baseUrl ?? request.model.baseUrl ?? DEFAULT_OPENAI_BASE_URL
+    );
+
+    const authHeaders = await this.auth.resolveHeaders();
+    const requestHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      ...this.defaultHeaders,
+      ...authHeaders
+    };
+
+    const sanitizedTools =
+      request.tools.length > 0 ? sanitizeToolSchemas(request.tools, request.model.dialect) : [];
+
+    const effectiveSystemPrompt = resolveFlatSystemPrompt(request);
+
+    const requestBody: Record<string, unknown> = {
+      model: request.model.id,
+      messages: convertMessagesToOpenAI(
+        request.messages,
+        effectiveSystemPrompt,
+        request.model.dialect
+      ),
+      stream: true,
+      stream_options: {
+        include_usage: true
+      }
+    };
+
+    if (sanitizedTools.length > 0) {
+      requestBody.tools = sanitizedTools.map((tool) => ({
+        type: 'function',
+        function: {
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.inputSchema
+        }
+      }));
+    }
+
+    if (request.temperature !== undefined) {
+      requestBody.temperature = request.temperature;
+    }
+
+    if (request.maxOutputTokens !== undefined) {
+      requestBody.max_tokens = request.maxOutputTokens;
+    }
+
+    const serializedBody = JSON.stringify(requestBody);
+
+    // Always emit a redacted request snapshot as the first frame for Inspector / Trace fidelity.
+    yield {
+      type: 'request_snapshot',
+      url: redactSnapshotUrl(url),
+      headers: redactSnapshotHeaders(requestHeaders),
+      body: JSON.parse(serializedBody) as Record<string, unknown>
+    };
+
+    const init: FetchRequestInit = {
+      method: 'POST',
+      headers: requestHeaders,
+      body: serializedBody
+    };
+    if (request.signal !== undefined) {
+      init.signal = request.signal;
+    }
+
+    const response = await this.fetchImpl(url, init);
+
+    if (!response.ok) {
+      const errorBody = await response.text().catch(() => '');
+      const summary = extractErrorSummary(errorBody, response.statusText || 'HTTP error');
+      if (isContextOverflowResponse(response.status, errorBody)) {
+        throw new ContextOverflowError(
+          `Provider context overflow (HTTP ${response.status}): ${summary}`,
+          response.status,
+          errorBody
+        );
+      }
+      throw new ProviderHttpError(
+        `Provider request failed (HTTP ${response.status}): ${summary}`,
+        response.status,
+        errorBody
+      );
+    }
+
+    if (!response.body) {
+      throw new Error('Provider returned an empty response body for streaming request');
+    }
+
+    const activeToolCalls = new Map<number, ActiveToolCallState>();
+    let finalStopReason: ProviderStopReason | undefined;
+
+    for await (const sseEvent of readSseEvents(response.body)) {
+      const trimmed = sseEvent.data.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      if (trimmed === '[DONE]') {
+        for (const chunk of flushToolCallClosures(activeToolCalls)) {
+          yield chunk;
+        }
+        break;
+      }
+
+      let parsed: OpenAISseChunkPayload;
+      try {
+        parsed = JSON.parse(trimmed) as OpenAISseChunkPayload;
+      } catch {
+        continue;
+      }
+
+      if (parsed.error && (!parsed.choices || parsed.choices.length === 0)) {
+        const message = parsed.error.message ?? 'Provider stream error';
+        if (isContextOverflowResponse(400, trimmed)) {
+          throw new ContextOverflowError(`Provider context overflow: ${message}`, 400, trimmed);
+        }
+        throw new ProviderHttpError(`Provider stream error: ${message}`, 400, trimmed);
+      }
+
+      const choice = parsed.choices?.[0];
+      if (choice) {
+        const delta = choice.delta;
+        if (delta) {
+          const reasoningDelta =
+            typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0
+              ? delta.reasoning_content
+              : typeof delta.reasoning === 'string' && delta.reasoning.length > 0
+                ? delta.reasoning
+                : undefined;
+
+          if (reasoningDelta !== undefined) {
+            yield {
+              type: 'thinking_delta',
+              delta: reasoningDelta
+            };
+          }
+
+          if (typeof delta.content === 'string' && delta.content.length > 0) {
+            yield {
+              type: 'text_delta',
+              delta: delta.content
+            };
+          }
+
+          if (Array.isArray(delta.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const index = typeof tc.index === 'number' ? tc.index : 0;
+              let state = activeToolCalls.get(index);
+              if (!state) {
+                state = {
+                  callId: '',
+                  toolName: '',
+                  started: false,
+                  ended: false,
+                  pendingArgs: []
+                };
+                activeToolCalls.set(index, state);
+              }
+
+              if (typeof tc.id === 'string' && tc.id.length > 0) {
+                state.callId = tc.id;
+              }
+              if (typeof tc.function?.name === 'string' && tc.function.name.length > 0) {
+                state.toolName = tc.function.name;
+              }
+
+              if (!state.started && state.toolName.length > 0) {
+                state.started = true;
+                yield {
+                  type: 'tool_call_start',
+                  index,
+                  callId: state.callId || `call_${index}`,
+                  toolName: state.toolName
+                };
+                for (const bufferedArgs of state.pendingArgs) {
+                  yield {
+                    type: 'tool_call_args_delta',
+                    index,
+                    argsDelta: bufferedArgs
+                  };
+                }
+                state.pendingArgs = [];
+              }
+
+              const argsDelta = tc.function?.arguments;
+              if (typeof argsDelta === 'string' && argsDelta.length > 0) {
+                if (state.started) {
+                  yield {
+                    type: 'tool_call_args_delta',
+                    index,
+                    argsDelta
+                  };
+                } else {
+                  state.pendingArgs.push(argsDelta);
+                }
+              }
+            }
+          }
+        }
+
+        if (typeof choice.finish_reason === 'string' && choice.finish_reason.length > 0) {
+          finalStopReason = mapFinishReason(choice.finish_reason);
+          for (const closingChunk of flushToolCallClosures(activeToolCalls)) {
+            yield closingChunk;
+          }
+        }
+      }
+
+      if (parsed.usage) {
+        const usage = parseTokenUsage(parsed.usage);
+        if (usage) {
+          yield {
+            type: 'usage',
+            usage
+          };
+        }
+      }
+    }
+
+    // Close any open tool calls if the provider ended the stream without [DONE] or finish_reason
+    for (const closingChunk of flushToolCallClosures(activeToolCalls)) {
+      yield closingChunk;
+    }
+
+    yield {
+      type: 'done',
+      stopReason: finalStopReason ?? (activeToolCalls.size > 0 ? 'tool_calls' : 'end_turn')
+    };
+  }
+}

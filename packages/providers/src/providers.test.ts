@@ -1,0 +1,1540 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  CanonicalMessage,
+  InferenceRequest,
+  ModelProfile,
+  ProviderStreamChunk,
+  SystemPromptSegment,
+  ToolDefinition
+} from '@consumagent/protocol';
+import {
+  AnthropicAdapter,
+  ApiKeyAuth,
+  ContextOverflowError,
+  createProviderAdapter,
+  GeminiAdapter,
+  ModelRegistry,
+  OpenAICompatAdapter,
+  ProviderHttpError,
+  sanitizeToolSchemas,
+  type FetchLike,
+  type FetchRequestInit
+} from './index.js';
+
+function createSseResponse(chunks: readonly string[], status = 200): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+      controller.close();
+    }
+  });
+  return new Response(stream, {
+    status,
+    headers: { 'content-type': 'text/event-stream; charset=utf-8' }
+  });
+}
+
+function createByteFragmentedSseResponse(fullPayload: string, byteChunkSize: number): Response {
+  const bytes = new TextEncoder().encode(fullPayload);
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let offset = 0; offset < bytes.length; offset += byteChunkSize) {
+        controller.enqueue(bytes.subarray(offset, offset + byteChunkSize));
+      }
+      controller.close();
+    }
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream; charset=utf-8' }
+  });
+}
+
+async function collectChunks(
+  stream: AsyncIterable<ProviderStreamChunk>
+): Promise<ProviderStreamChunk[]> {
+  const results: ProviderStreamChunk[] = [];
+  for await (const chunk of stream) {
+    results.push(chunk);
+  }
+  return results;
+}
+
+describe('@consumagent/providers ModelRegistry & ApiKeyAuth', () => {
+  it('preloads mainstream international and domestic models and validates sweet-spot limits', () => {
+    const registry = new ModelRegistry();
+    const ids = new Set(registry.list().map((profile) => profile.id));
+
+    for (const requiredId of [
+      'gpt-4.1',
+      'gpt-4o',
+      'deepseek-reasoner',
+      'qwen3-coder-plus',
+      'glm-4.5',
+      'MiniMax-M1',
+      'claude-sonnet-4-5',
+      'gemini-2.5-pro'
+    ]) {
+      expect(ids.has(requiredId)).toBe(true);
+    }
+
+    for (const profile of registry.list()) {
+      expect(profile.trustDomain).toBe('public_cloud');
+    }
+
+    const updated = registry.setEffectiveContextLimit('qwen3-coder-plus', 512_000);
+    expect(updated.effectiveContextLimit).toBe(512_000);
+    expect(registry.get('qwen3-coder-plus')?.effectiveContextLimit).toBe(512_000);
+
+    // Rejects limit above physical maxContextWindow without corrupting stored profile
+    expect(() => registry.setEffectiveContextLimit('qwen3-coder-plus', 1_500_000)).toThrow(
+      RangeError
+    );
+    expect(registry.get('qwen3-coder-plus')?.effectiveContextLimit).toBe(512_000);
+
+    // Rejects limit not exceeding outputReserve
+    expect(() => registry.setEffectiveContextLimit('deepseek-reasoner', 16_384)).toThrow(
+      RangeError
+    );
+
+    // Rejects unknown model id
+    expect(() => registry.setEffectiveContextLimit('unknown-model', 64_000)).toThrow(Error);
+  });
+
+  it('registers custom profiles and validates sweet-spot invariants on register()', () => {
+    const registry = new ModelRegistry([]);
+    const customModel: ModelProfile = {
+      id: 'local-coder-32b',
+      displayName: 'Local Coder 32B',
+      provider: 'openai-compat',
+      dialect: 'qwen-compatible',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      maxContextWindow: 65_536,
+      effectiveContextLimit: 48_000,
+      maxOutputTokens: 8_192,
+      capabilities: {
+        tools: true,
+        thinking: false,
+        vision: false,
+        promptCaching: false
+      }
+    };
+
+    registry.register(customModel);
+    expect(registry.get('local-coder-32b')?.effectiveContextLimit).toBe(48_000);
+
+    expect(() =>
+      registry.register({
+        ...customModel,
+        id: 'invalid-budget-model',
+        effectiveContextLimit: 100_000
+      })
+    ).toThrow(RangeError);
+  });
+
+  it('resolves Authorization Bearer header by default and supports custom headers', async () => {
+    const defaultAuth = new ApiKeyAuth('demo-bearer-credential-001');
+    expect(defaultAuth.kind).toBe('api_key');
+    await expect(defaultAuth.resolveHeaders()).resolves.toEqual({
+      Authorization: 'Bearer demo-bearer-credential-001'
+    });
+
+    const customHeaderAuth = new ApiKeyAuth('demo-custom-key-002', {
+      headerName: 'x-api-key',
+      extraHeaders: { 'X-Client-Name': 'consumagent' }
+    });
+    await expect(customHeaderAuth.resolveHeaders()).resolves.toEqual({
+      'X-Client-Name': 'consumagent',
+      'x-api-key': 'demo-custom-key-002'
+    });
+
+    const customPrefixAuth = new ApiKeyAuth({
+      apiKey: 'demo-token-003',
+      headerName: 'X-Custom-Auth',
+      prefix: 'Token'
+    });
+    await expect(customPrefixAuth.resolveHeaders()).resolves.toEqual({
+      'X-Custom-Auth': 'Token demo-token-003'
+    });
+
+    expect(() => new ApiKeyAuth('   ')).toThrow(Error);
+  });
+});
+
+describe('@consumagent/providers sanitizeToolSchemas', () => {
+  it('produces byte-identical JSON regardless of input key ordering and cleans incompatible dialect fields', () => {
+    const toolOrderA: ToolDefinition = {
+      name: 'read_file',
+      description: 'Read a file slice',
+      defaultPermission: 'auto_allow',
+      readOnly: true,
+      inputSchema: {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        $defs: {
+          LineNumber: {
+            type: 'integer',
+            minimum: 1
+          }
+        },
+        required: ['path', 'startLine'],
+        additionalProperties: false,
+        type: 'object',
+        properties: {
+          startLine: {
+            $ref: '#/$defs/LineNumber',
+            description: '1-based start line'
+          },
+          path: {
+            anyOf: [{ type: 'string' }, { type: 'null' }],
+            description: 'Relative file path',
+            examples: ['src/index.ts']
+          },
+          mode: {
+            const: 'utf8'
+          }
+        }
+      }
+    };
+
+    const toolOrderB: ToolDefinition = {
+      name: 'read_file',
+      description: 'Read a file slice',
+      defaultPermission: 'auto_allow',
+      readOnly: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mode: {
+            const: 'utf8'
+          },
+          path: {
+            examples: ['src/index.ts'],
+            description: 'Relative file path',
+            anyOf: [{ type: 'string' }, { type: 'null' }]
+          },
+          startLine: {
+            description: '1-based start line',
+            $ref: '#/$defs/LineNumber'
+          }
+        },
+        additionalProperties: false,
+        required: ['startLine', 'path'],
+        $defs: {
+          LineNumber: {
+            minimum: 1,
+            type: 'integer'
+          }
+        },
+        $schema: 'https://json-schema.org/draft/2020-12/schema'
+      }
+    };
+
+    const sanitizedA = sanitizeToolSchemas([toolOrderA], 'qwen-compatible');
+    const sanitizedB = sanitizeToolSchemas([toolOrderB], 'qwen-compatible');
+
+    expect(JSON.stringify(sanitizedA)).toBe(JSON.stringify(sanitizedB));
+
+    const schema = sanitizedA[0]?.inputSchema;
+    expect(schema).toBeDefined();
+    expect('$schema' in (schema ?? {})).toBe(false);
+    expect('$defs' in (schema ?? {})).toBe(false);
+    expect('additionalProperties' in (schema ?? {})).toBe(false);
+    expect(schema?.required).toEqual(['path', 'startLine']);
+
+    const props = schema?.properties as Record<string, Record<string, unknown>>;
+    expect(Object.keys(props)).toEqual(['mode', 'path', 'startLine']);
+    expect(props.path).toEqual({
+      description: 'Relative file path',
+      type: 'string'
+    });
+    expect(props.startLine).toEqual({
+      description: '1-based start line',
+      minimum: 1,
+      type: 'integer'
+    });
+    expect(props.mode).toEqual({
+      enum: ['utf8'],
+      type: 'string'
+    });
+  });
+
+  it('safely breaks recursive $ref cycles without overflowing the call stack', () => {
+    const recursiveTool: ToolDefinition = {
+      name: 'tree_query',
+      description: 'Query nested node tree',
+      defaultPermission: 'auto_allow',
+      readOnly: true,
+      inputSchema: {
+        type: 'object',
+        $defs: {
+          Node: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              child: { $ref: '#/$defs/Node' }
+            }
+          }
+        },
+        properties: {
+          root: { $ref: '#/$defs/Node' }
+        }
+      }
+    };
+
+    const [sanitized] = sanitizeToolSchemas([recursiveTool], 'gemini-native');
+    expect(sanitized?.inputSchema).toBeDefined();
+    expect(JSON.stringify(sanitized?.inputSchema)).not.toContain('$ref');
+  });
+});
+
+describe('@consumagent/providers OpenAICompatAdapter', () => {
+  const registry = new ModelRegistry();
+
+  it('emits redacted request_snapshot first, injects stream_options, and parses fragmented SSE with thinking, tool_calls, and cached usage', async () => {
+    const capturedCalls: Array<{ url: string; init?: FetchRequestInit }> = [];
+    const secretCredential = 'demo-live-credential-999';
+
+    const ssePayload = [
+      ': keep-alive comment\n\n',
+      'data: {"choices":[{"index":0,"delta":{"reasoning_content":"先检查目标文件内容"},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"reasoning_content":"，再定位导出符号。"},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"正在读取源码"},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_01","type":"function","function":{"name":"read_file","arguments":"{\\"pa"}}]},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\\":\\"src/index.ts\\"}"}}]},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_02","type":"function","function":{"name":"grep_code","arguments":"{\\"q\\":\\"ModelRegistry\\"}"}}]},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+      'data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":340,"prompt_tokens_details":{"cached_tokens":900},"completion_tokens_details":{"reasoning_tokens":180}}}\n\n',
+      'data: [DONE]\n\n'
+    ].join('');
+
+    const fetchImpl: FetchLike = async (url, init) => {
+      capturedCalls.push({ url, init });
+      // Split into tiny 13-byte chunks to cut across UTF-8 CJK characters and JSON boundaries!
+      return createByteFragmentedSseResponse(ssePayload, 13);
+    };
+
+    const adapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth(secretCredential),
+      fetchImpl
+    });
+
+    const model = registry.get('deepseek-reasoner');
+    expect(model).toBeDefined();
+
+    const messages: CanonicalMessage[] = [
+      {
+        id: 'm1',
+        role: 'user',
+        turnIndex: 0,
+        createdAt: 1_700_000_000_000,
+        blocks: [{ type: 'text', text: 'Inspect src/index.ts' }]
+      },
+      {
+        id: 'm2',
+        role: 'assistant',
+        turnIndex: 0,
+        createdAt: 1_700_000_000_100,
+        blocks: [
+          { type: 'thinking', thinking: 'Active sub-turn thought' },
+          {
+            type: 'tool_call',
+            callId: 'call_prev',
+            toolName: 'list_files',
+            args: { dir: 'src' }
+          }
+        ]
+      },
+      {
+        id: 'm3',
+        role: 'tool',
+        turnIndex: 0,
+        createdAt: 1_700_000_000_200,
+        blocks: [
+          {
+            type: 'tool_result',
+            callId: 'call_prev',
+            toolName: 'list_files',
+            content: 'index.ts',
+            isError: false
+          }
+        ]
+      }
+    ];
+
+    const request: InferenceRequest = {
+      model: model!,
+      systemPrompt: 'You are a careful software engineer.',
+      messages,
+      tools: [
+        {
+          name: 'read_file',
+          description: 'Read a workspace file',
+          defaultPermission: 'auto_allow',
+          readOnly: true,
+          inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: { type: 'string' }
+            },
+            required: ['path']
+          }
+        }
+      ],
+      temperature: 0.2,
+      maxOutputTokens: 4096
+    };
+
+    const chunks = await collectChunks(adapter.streamInference(request));
+
+    // 1. Verify outbound HTTP request
+    expect(capturedCalls).toHaveLength(1);
+    const call = capturedCalls[0]!;
+    expect(call.url).toBe('https://api.deepseek.com/v1/chat/completions');
+    expect(call.init?.headers?.Authorization).toBe(`Bearer ${secretCredential}`);
+
+    const sentBody = JSON.parse(call.init?.body ?? '{}') as Record<string, unknown>;
+    expect(sentBody.stream).toBe(true);
+    expect(sentBody.stream_options).toEqual({ include_usage: true });
+    expect(sentBody.max_tokens).toBe(4096);
+    const sentMessages = sentBody.messages as Array<Record<string, unknown>>;
+    expect(sentMessages[2]?.reasoning_content).toBe('Active sub-turn thought');
+
+    // 2. Verify first frame is redacted request_snapshot
+    const firstChunk = chunks[0];
+    expect(firstChunk?.type).toBe('request_snapshot');
+    if (firstChunk?.type === 'request_snapshot') {
+      expect(firstChunk.url).toBe('https://api.deepseek.com/v1/chat/completions');
+      expect(firstChunk.headers.Authorization).toBe('Bearer [REDACTED]');
+      expect(JSON.stringify(firstChunk)).not.toContain(secretCredential);
+      expect(firstChunk.body.stream_options).toEqual({ include_usage: true });
+    }
+
+    // 3. Verify thinking and text chunks survived UTF-8 byte splitting cleanly
+    const thinking = chunks
+      .filter((c): c is Extract<ProviderStreamChunk, { type: 'thinking_delta' }> => c.type === 'thinking_delta')
+      .map((c) => c.delta)
+      .join('');
+    expect(thinking).toBe('先检查目标文件内容，再定位导出符号。');
+
+    const text = chunks
+      .filter((c): c is Extract<ProviderStreamChunk, { type: 'text_delta' }> => c.type === 'text_delta')
+      .map((c) => c.delta)
+      .join('');
+    expect(text).toBe('正在读取源码');
+
+    // 4. Verify tool_call start/args/end assembly for both parallel tool calls
+    const starts = chunks.filter(
+      (c): c is Extract<ProviderStreamChunk, { type: 'tool_call_start' }> =>
+        c.type === 'tool_call_start'
+    );
+    expect(starts).toEqual([
+      { type: 'tool_call_start', index: 0, callId: 'call_01', toolName: 'read_file' },
+      { type: 'tool_call_start', index: 1, callId: 'call_02', toolName: 'grep_code' }
+    ]);
+
+    const tool0Args = chunks
+      .filter(
+        (c): c is Extract<ProviderStreamChunk, { type: 'tool_call_args_delta' }> =>
+          c.type === 'tool_call_args_delta' && c.index === 0
+      )
+      .map((c) => c.argsDelta)
+      .join('');
+    expect(JSON.parse(tool0Args)).toEqual({ path: 'src/index.ts' });
+
+    const ends = chunks.filter(
+      (c): c is Extract<ProviderStreamChunk, { type: 'tool_call_end' }> =>
+        c.type === 'tool_call_end'
+    );
+    expect(ends).toEqual([
+      { type: 'tool_call_end', index: 0 },
+      { type: 'tool_call_end', index: 1 }
+    ]);
+
+    // 5. Verify trailing usage chunk (including cached_tokens) arrived BEFORE final done chunk
+    const usageIndex = chunks.findIndex((c) => c.type === 'usage');
+    const doneIndex = chunks.findIndex((c) => c.type === 'done');
+    expect(usageIndex).toBeGreaterThan(0);
+    expect(doneIndex).toBe(chunks.length - 1);
+    expect(usageIndex).toBeLessThan(doneIndex);
+
+    expect(chunks[usageIndex]).toEqual({
+      type: 'usage',
+      usage: {
+        inputTokens: 1200,
+        cacheReadTokens: 900,
+        cacheWriteTokens: 0,
+        outputTokens: 340,
+        reasoningTokens: 180
+      }
+    });
+    expect(chunks[doneIndex]).toEqual({
+      type: 'done',
+      stopReason: 'tool_calls'
+    });
+  });
+
+  it('supports DeepSeek prompt_cache_hit_tokens usage fallback and standard stop finish_reason', async () => {
+    const fetchImpl: FetchLike = async () =>
+      createSseResponse([
+        'data: {"choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]}\n\n',
+        'data: {"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":20,"prompt_cache_hit_tokens":380}}\n\n',
+        'data: [DONE]\n\n'
+      ]);
+
+    const adapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('demo-key-cache-hit'),
+      fetchImpl
+    });
+
+    const model = registry.get('deepseek-chat')!;
+    const chunks = await collectChunks(
+      adapter.streamInference({
+        model,
+        messages: [
+          {
+            id: 'u1',
+            role: 'user',
+            turnIndex: 0,
+            createdAt: 1,
+            blocks: [{ type: 'text', text: 'Hi' }]
+          }
+        ],
+        tools: []
+      })
+    );
+
+    const usageChunk = chunks.find((c) => c.type === 'usage');
+    expect(usageChunk).toEqual({
+      type: 'usage',
+      usage: {
+        inputTokens: 500,
+        cacheReadTokens: 380,
+        cacheWriteTokens: 0,
+        outputTokens: 20
+      }
+    });
+    expect(chunks[chunks.length - 1]).toEqual({
+      type: 'done',
+      stopReason: 'end_turn'
+    });
+  });
+
+  it('throws ContextOverflowError on HTTP 413 and HTTP 400 context_length_exceeded responses', async () => {
+    const model = registry.get('gpt-4o')!;
+    const baseReq: InferenceRequest = {
+      model,
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          turnIndex: 0,
+          createdAt: 1,
+          blocks: [{ type: 'text', text: 'Very long context...' }]
+        }
+      ],
+      tools: []
+    };
+
+    const adapter413 = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('demo-key-413'),
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ error: { message: 'Request payload too large' } }), {
+          status: 413,
+          headers: { 'content-type': 'application/json' }
+        })
+    });
+
+    await expect(collectChunks(adapter413.streamInference(baseReq))).rejects.toThrow(
+      ContextOverflowError
+    );
+
+    const adapter400Overflow = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('demo-key-400-overflow'),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 'context_length_exceeded',
+              message: "This model's maximum context length is 128000 tokens."
+            }
+          }),
+          {
+            status: 400,
+            headers: { 'content-type': 'application/json' }
+          }
+        )
+    });
+
+    try {
+      await collectChunks(adapter400Overflow.streamInference(baseReq));
+      expect.unreachable('Expected ContextOverflowError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ContextOverflowError);
+      if (err instanceof ContextOverflowError) {
+        expect(err.statusCode).toBe(400);
+        expect(err.providerBody).toContain('context_length_exceeded');
+      }
+    }
+
+    // Non-overflow 400 error should NOT be misclassified as ContextOverflowError
+    const adapter400Other = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('demo-key-400-other'),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 'invalid_model',
+              message: 'Model parameter is malformed'
+            }
+          }),
+          {
+            status: 400,
+            headers: { 'content-type': 'application/json' }
+          }
+        )
+    });
+
+    await expect(collectChunks(adapter400Other.streamInference(baseReq))).rejects.toThrow(
+      ProviderHttpError
+    );
+  });
+
+  it('deterministically concatenates systemSegments in order and prefers them over systemPrompt', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fetchImpl: FetchLike = async (_url, init) => {
+      capturedBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+      return createSseResponse([
+        'data: {"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\n',
+        'data: [DONE]\n\n'
+      ]);
+    };
+
+    const adapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('demo-openai-segments-key'),
+      fetchImpl
+    });
+
+    const segments: SystemPromptSegment[] = [
+      { id: 'global_static', content: 'SEG1: Global Instructions', cacheable: true },
+      { id: 'tier0_anchors', content: 'SEG2: Project Rules & Goal', cacheable: true },
+      { id: 'tier2_state_card', content: 'SEG3: Compaction State Card', cacheable: true },
+      { id: 'dynamic_tail', content: 'SEG4: Active Workspace Status', cacheable: false }
+    ];
+
+    const model = registry.get('gpt-4.1')!;
+    await collectChunks(
+      adapter.streamInference({
+        model,
+        systemPrompt: 'Legacy flat prompt that should be overridden',
+        systemSegments: segments,
+        messages: [
+          {
+            id: 'u1',
+            role: 'user',
+            turnIndex: 0,
+            createdAt: 1,
+            blocks: [{ type: 'text', text: 'Proceed' }]
+          }
+        ],
+        tools: []
+      })
+    );
+
+    const messages = capturedBodies[0]?.messages as Array<Record<string, unknown>>;
+    expect(messages[0]).toEqual({
+      role: 'system',
+      content: [
+        'SEG1: Global Instructions',
+        'SEG2: Project Rules & Goal',
+        'SEG3: Compaction State Card',
+        'SEG4: Active Workspace Status'
+      ].join('\n\n')
+    });
+  });
+});
+
+describe('@consumagent/providers AnthropicAdapter', () => {
+  const registry = new ModelRegistry();
+
+  it('injects prompt-caching breakpoints, redacts x-api-key, round-trips thinking signatures, and parses fragmented SSE', async () => {
+    const capturedCalls: Array<{ url: string; init?: FetchRequestInit }> = [];
+    const secretKey = 'demo-anthropic-credential-001';
+
+    const ssePayload = [
+      'event: message_start\n',
+      'data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":120,"cache_creation_input_tokens":450,"cache_read_input_tokens":2800,"output_tokens":1}}}\n\n',
+      'event: content_block_start\n',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}\n\n',
+      'event: content_block_delta\n',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先分析项目协议"}}\n\n',
+      'event: content_block_delta\n',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"与缓存断点。"}}\n\n',
+      'event: content_block_delta\n',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_part_one_"}}\n\n',
+      'event: content_block_delta\n',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_part_two"}}\n\n',
+      'event: content_block_stop\n',
+      'data: {"type":"content_block_stop","index":0}\n\n',
+      'event: content_block_start\n',
+      'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\n',
+      'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"正在调用工具读取文件。"}}\n\n',
+      'event: content_block_stop\n',
+      'data: {"type":"content_block_stop","index":1}\n\n',
+      'event: content_block_start\n',
+      'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_01","name":"read_file","input":{}}}\n\n',
+      'event: content_block_delta\n',
+      'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":"}}\n\n',
+      'event: content_block_delta\n',
+      'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\\"src/anthropic-adapter.ts\\"}"}}\n\n',
+      'event: content_block_stop\n',
+      'data: {"type":"content_block_stop","index":2}\n\n',
+      'event: message_delta\n',
+      'data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":195}}\n\n',
+      'event: message_stop\n',
+      'data: {"type":"message_stop"}\n\n'
+    ].join('');
+
+    const fetchImpl: FetchLike = async (url, init) => {
+      capturedCalls.push({ url, init });
+      return createByteFragmentedSseResponse(ssePayload, 11);
+    };
+
+    const adapter = new AnthropicAdapter({
+      auth: new ApiKeyAuth(secretKey, { headerName: 'x-api-key' }),
+      fetchImpl,
+      thinkingBudgetTokens: 2048
+    });
+
+    const model = registry.get('claude-sonnet-4-5')!;
+    const systemSegments: SystemPromptSegment[] = [
+      { id: 'global_static', content: 'Core static prompt', cacheable: true },
+      { id: 'tier0_anchors', content: 'Tier-0 rules & anchor', cacheable: true },
+      { id: 'dynamic_tail', content: 'Ephemeral turn metadata', cacheable: false }
+    ];
+
+    const historyMessages: CanonicalMessage[] = [
+      {
+        id: 'u1',
+        role: 'user',
+        turnIndex: 0,
+        createdAt: 1,
+        blocks: [{ type: 'text', text: 'Inspect package layout' }]
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        turnIndex: 0,
+        createdAt: 2,
+        blocks: [
+          {
+            type: 'thinking',
+            thinking: 'Need to list files first.',
+            providerOpaqueMeta: { signature: 'sig_previous_turn_001' }
+          },
+          {
+            type: 'tool_call',
+            callId: 'toolu_prev',
+            toolName: 'list_files',
+            args: { b: 2, a: 1 }
+          }
+        ]
+      },
+      {
+        id: 't1',
+        role: 'tool',
+        turnIndex: 0,
+        createdAt: 3,
+        blocks: [
+          {
+            type: 'tool_result',
+            callId: 'toolu_prev',
+            toolName: 'list_files',
+            content: 'src/index.ts',
+            isError: false
+          }
+        ]
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        turnIndex: 1,
+        createdAt: 4,
+        blocks: [{ type: 'text', text: 'Now read anthropic-adapter.ts' }]
+      }
+    ];
+
+    const tools: ToolDefinition[] = [
+      {
+        name: 'list_files',
+        description: 'List directory entries',
+        defaultPermission: 'auto_allow',
+        readOnly: true,
+        inputSchema: {
+          type: 'object',
+          properties: { dir: { type: 'string' } }
+        }
+      },
+      {
+        name: 'read_file',
+        description: 'Read a file',
+        defaultPermission: 'auto_allow',
+        readOnly: true,
+        inputSchema: {
+          $schema: 'https://json-schema.org/draft/2020-12/schema',
+          type: 'object',
+          properties: { path: { type: 'string' } },
+          required: ['path']
+        }
+      }
+    ];
+
+    const chunks = await collectChunks(
+      adapter.streamInference({
+        model,
+        systemSegments,
+        messages: historyMessages,
+        tools,
+        maxOutputTokens: 4096
+      })
+    );
+
+    // 1. Verify outbound HTTP request URL, headers, prompt caching, and signature round-trip
+    expect(capturedCalls).toHaveLength(1);
+    const call = capturedCalls[0]!;
+    expect(call.url).toBe('https://api.anthropic.com/v1/messages');
+    expect(call.init?.headers?.['anthropic-version']).toBe('2023-06-01');
+    expect(call.init?.headers?.['x-api-key']).toBe(secretKey);
+
+    const sentBody = JSON.parse(call.init?.body ?? '{}') as Record<string, unknown>;
+    expect(sentBody.stream).toBe(true);
+    expect(sentBody.max_tokens).toBe(4096);
+    expect(sentBody.thinking).toEqual({ type: 'enabled', budget_tokens: 2048 });
+
+    // System segments cache_control breakpoints
+    expect(sentBody.system).toEqual([
+      { type: 'text', text: 'Core static prompt', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'Tier-0 rules & anchor', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'Ephemeral turn metadata' }
+    ]);
+
+    // Only the LAST sanitized tool carries cache_control: { type: 'ephemeral' }
+    const sentTools = sentBody.tools as Array<Record<string, unknown>>;
+    expect(sentTools).toHaveLength(2);
+    expect(sentTools[0]?.cache_control).toBeUndefined();
+    expect(sentTools[1]?.cache_control).toEqual({ type: 'ephemeral' });
+    expect('$schema' in ((sentTools[1]?.input_schema as Record<string, unknown>) ?? {})).toBe(false);
+
+    // Assistant thinking block + signature restored verbatim, and tool_result + user coalesced
+    const sentMessages = sentBody.messages as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    expect(sentMessages).toHaveLength(3);
+    expect(sentMessages[1]?.role).toBe('assistant');
+    expect(sentMessages[1]?.content[0]).toEqual({
+      type: 'thinking',
+      thinking: 'Need to list files first.',
+      signature: 'sig_previous_turn_001'
+    });
+    expect(sentMessages[1]?.content[1]).toEqual({
+      type: 'tool_use',
+      id: 'toolu_prev',
+      name: 'list_files',
+      input: { a: 1, b: 2 }
+    });
+    expect(sentMessages[2]?.role).toBe('user');
+    expect(sentMessages[2]?.content).toEqual([
+      {
+        type: 'tool_result',
+        tool_use_id: 'toolu_prev',
+        content: 'src/index.ts'
+      },
+      {
+        type: 'text',
+        text: 'Now read anthropic-adapter.ts'
+      }
+    ]);
+
+    // 2. Verify first frame is redacted request_snapshot
+    const snapshot = chunks[0];
+    expect(snapshot?.type).toBe('request_snapshot');
+    if (snapshot?.type === 'request_snapshot') {
+      expect(snapshot.headers['x-api-key']).toBe('[REDACTED]');
+      expect(JSON.stringify(snapshot)).not.toContain(secretKey);
+    }
+
+    // 3. Verify streamed thinking text + reassembled cryptographic signature
+    const thinkingChunks = chunks.filter(
+      (c): c is Extract<ProviderStreamChunk, { type: 'thinking_delta' }> =>
+        c.type === 'thinking_delta'
+    );
+    expect(thinkingChunks.map((c) => c.delta).join('')).toBe('先分析项目协议与缓存断点。');
+    expect(thinkingChunks.find((c) => c.providerOpaqueMeta?.signature)?.providerOpaqueMeta).toEqual(
+      { signature: 'sig_part_one_sig_part_two' }
+    );
+
+    // 4. Verify text and tool_use streaming
+    const text = chunks
+      .filter((c): c is Extract<ProviderStreamChunk, { type: 'text_delta' }> => c.type === 'text_delta')
+      .map((c) => c.delta)
+      .join('');
+    expect(text).toBe('正在调用工具读取文件。');
+
+    expect(chunks.find((c) => c.type === 'tool_call_start')).toEqual({
+      type: 'tool_call_start',
+      index: 0,
+      callId: 'toolu_01',
+      toolName: 'read_file'
+    });
+    const toolArgs = chunks
+      .filter(
+        (c): c is Extract<ProviderStreamChunk, { type: 'tool_call_args_delta' }> =>
+          c.type === 'tool_call_args_delta'
+      )
+      .map((c) => c.argsDelta)
+      .join('');
+    expect(JSON.parse(toolArgs)).toEqual({ path: 'src/anthropic-adapter.ts' });
+    expect(chunks.find((c) => c.type === 'tool_call_end')).toEqual({
+      type: 'tool_call_end',
+      index: 0
+    });
+
+    // 5. Verify cache token usage and terminal done chunk
+    expect(chunks.find((c) => c.type === 'usage')).toEqual({
+      type: 'usage',
+      usage: {
+        inputTokens: 120,
+        cacheReadTokens: 2800,
+        cacheWriteTokens: 450,
+        outputTokens: 195
+      }
+    });
+    expect(chunks[chunks.length - 1]).toEqual({
+      type: 'done',
+      stopReason: 'tool_calls'
+    });
+  });
+
+  it('throws ContextOverflowError on Anthropic HTTP 413 and HTTP 400 prompt-too-long responses', async () => {
+    const model = registry.get('claude-sonnet-4-5')!;
+    const req: InferenceRequest = {
+      model,
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          turnIndex: 0,
+          createdAt: 1,
+          blocks: [{ type: 'text', text: 'Oversized prompt' }]
+        }
+      ],
+      tools: []
+    };
+
+    const adapter413 = new AnthropicAdapter({
+      auth: new ApiKeyAuth('demo-ant-413', { headerName: 'x-api-key' }),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ type: 'error', error: { type: 'request_too_large', message: 'Request exceeds limit' } }),
+          { status: 413, headers: { 'content-type': 'application/json' } }
+        )
+    });
+    await expect(collectChunks(adapter413.streamInference(req))).rejects.toThrow(
+      ContextOverflowError
+    );
+
+    const adapter400Overflow = new AnthropicAdapter({
+      auth: new ApiKeyAuth('demo-ant-400', { headerName: 'x-api-key' }),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'invalid_request_error',
+              message: 'prompt is too long: 215432 tokens > 200000 maximum'
+            }
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } }
+        )
+    });
+    await expect(collectChunks(adapter400Overflow.streamInference(req))).rejects.toThrow(
+      ContextOverflowError
+    );
+
+    const adapter400Other = new AnthropicAdapter({
+      auth: new ApiKeyAuth('demo-ant-other', { headerName: 'x-api-key' }),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'invalid_request_error',
+              message: 'messages: roles must alternate between user and assistant'
+            }
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } }
+        )
+    });
+    await expect(collectChunks(adapter400Other.streamInference(req))).rejects.toThrow(
+      ProviderHttpError
+    );
+  });
+});
+
+describe('@consumagent/providers createProviderAdapter', () => {
+  const registry = new ModelRegistry();
+
+  it('routes openai-compat, anthropic, and gemini models to their matching adapters with forwarded options', async () => {
+    const capturedUrls: string[] = [];
+    const capturedHeaders: Array<Record<string, string> | undefined> = [];
+
+    const openaiModel = registry.get('deepseek-reasoner')!;
+    const openaiAdapter = createProviderAdapter(openaiModel, {
+      auth: new ApiKeyAuth('demo-factory-openai-key'),
+      baseUrl: 'https://proxy.example.test/openai/v1',
+      fetchImpl: async (url, init) => {
+        capturedUrls.push(url);
+        capturedHeaders.push(init?.headers);
+        return createSseResponse([
+          'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]);
+      }
+    });
+    expect(openaiAdapter).toBeInstanceOf(OpenAICompatAdapter);
+    expect(openaiAdapter.family).toBe('openai-compat');
+
+    await collectChunks(
+      openaiAdapter.streamInference({
+        model: openaiModel,
+        messages: [
+          { id: 'm1', role: 'user', turnIndex: 0, createdAt: 1, blocks: [{ type: 'text', text: 'hi' }] }
+        ],
+        tools: []
+      })
+    );
+    expect(capturedUrls[0]).toBe('https://proxy.example.test/openai/v1/chat/completions');
+    expect(capturedHeaders[0]?.Authorization).toBe('Bearer demo-factory-openai-key');
+
+    const anthropicModel = registry.get('claude-sonnet-4-5')!;
+    const anthropicAdapter = createProviderAdapter(anthropicModel, {
+      apiKey: 'demo-factory-anthropic-key',
+      baseUrl: 'https://proxy.example.test/anthropic',
+      fetchImpl: async (url, init) => {
+        capturedUrls.push(url);
+        capturedHeaders.push(init?.headers);
+        return createSseResponse([
+          'event: message_delta\n',
+          'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
+          'event: message_stop\n',
+          'data: {"type":"message_stop"}\n\n'
+        ]);
+      }
+    });
+    expect(anthropicAdapter).toBeInstanceOf(AnthropicAdapter);
+    expect(anthropicAdapter.family).toBe('anthropic');
+
+    await collectChunks(
+      anthropicAdapter.streamInference({
+        model: anthropicModel,
+        messages: [
+          { id: 'm2', role: 'user', turnIndex: 0, createdAt: 2, blocks: [{ type: 'text', text: 'hi' }] }
+        ],
+        tools: []
+      })
+    );
+    expect(capturedUrls[1]).toBe('https://proxy.example.test/anthropic/v1/messages');
+    expect(capturedHeaders[1]?.['x-api-key']).toBe('demo-factory-anthropic-key');
+
+    const geminiModel = registry.get('gemini-2.5-pro')!;
+    const geminiAdapter = createProviderAdapter({
+      model: geminiModel,
+      apiKey: 'demo-factory-gemini-key',
+      baseUrl: 'https://proxy.example.test/gemini/v1beta',
+      fetchImpl: async (url, init) => {
+        capturedUrls.push(url);
+        capturedHeaders.push(init?.headers);
+        return createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'
+        ]);
+      }
+    });
+    expect(geminiAdapter).toBeInstanceOf(GeminiAdapter);
+    expect(geminiAdapter.family).toBe('gemini');
+
+    await collectChunks(
+      geminiAdapter.streamInference({
+        model: geminiModel,
+        messages: [
+          { id: 'm3', role: 'user', turnIndex: 0, createdAt: 3, blocks: [{ type: 'text', text: 'hi' }] }
+        ],
+        tools: []
+      })
+    );
+    expect(capturedUrls[2]).toBe(
+      'https://proxy.example.test/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse'
+    );
+    expect(capturedHeaders[2]?.['x-goog-api-key']).toBe('demo-factory-gemini-key');
+  });
+
+  it('throws clear errors when auth/apiKey is missing for openai-compat or anthropic', () => {
+    const openaiModel = registry.get('gpt-4o')!;
+    const anthropicModel = registry.get('claude-sonnet-4-5')!;
+
+    expect(() => createProviderAdapter(openaiModel)).toThrow(Error);
+    expect(() => createProviderAdapter(anthropicModel)).toThrow(Error);
+
+    // Gemini supports query-param auth without an AuthStrategy header
+    const geminiModel = registry.get('gemini-2.5-flash')!;
+    const geminiAdapter = createProviderAdapter(geminiModel, {
+      apiKeyQueryParam: 'demo-gemini-query-only'
+    });
+    expect(geminiAdapter).toBeInstanceOf(GeminiAdapter);
+  });
+});
+
+describe('@consumagent/providers GeminiAdapter', () => {
+  const registry = new ModelRegistry();
+
+  it('redacts x-goog-api-key and URL key param, round-trips thoughtSignature, maps tools & systemInstruction, and parses SSE + usageMetadata', async () => {
+    const capturedCalls: Array<{ url: string; init?: FetchRequestInit }> = [];
+    const headerSecret = 'demo-gemini-header-cred-001';
+    const querySecret = 'demo-gemini-query-cred-002';
+
+    const ssePayload = [
+      'data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"先核对配置文件内容","thoughtSignature":"gem_sig_thought_01"}]}}],"usageMetadata":{"promptTokenCount":1600,"cachedContentTokenCount":1100,"candidatesTokenCount":10,"thoughtsTokenCount":60}}\n\n',
+      'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"我将调用工具读取配置文件。"}]}}]}\n\n',
+      'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc_01","name":"read_file","args":{"path":"tsconfig.base.json"}},"thoughtSignature":"gem_sig_fc_02"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1600,"cachedContentTokenCount":1100,"candidatesTokenCount":85,"thoughtsTokenCount":140}}\n\n'
+    ].join('');
+
+    const fetchImpl: FetchLike = async (url, init) => {
+      capturedCalls.push({ url, init });
+      return createByteFragmentedSseResponse(ssePayload, 13);
+    };
+
+    const adapter = new GeminiAdapter({
+      auth: new ApiKeyAuth(headerSecret, { headerName: 'x-goog-api-key' }),
+      apiKeyQueryParam: querySecret,
+      thinkingBudgetTokens: 1024,
+      fetchImpl
+    });
+
+    const model = registry.get('gemini-2.5-pro')!;
+    const systemSegments: SystemPromptSegment[] = [
+      { id: 'global_static', content: 'Gemini static system prompt', cacheable: true },
+      { id: 'tier0_anchors', content: 'Workspace rules', cacheable: true }
+    ];
+
+    const historyMessages: CanonicalMessage[] = [
+      {
+        id: 'u1',
+        role: 'user',
+        turnIndex: 0,
+        createdAt: 1,
+        blocks: [{ type: 'text', text: 'Check tsconfig' }]
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        turnIndex: 0,
+        createdAt: 2,
+        blocks: [
+          {
+            type: 'thinking',
+            thinking: 'Check root files first.',
+            providerOpaqueMeta: { thoughtSignature: 'gem_prev_sig_001' }
+          },
+          {
+            type: 'thinking',
+            thinking: '',
+            providerOpaqueMeta: { thoughtSignature: 'gem_prev_fc_sig_002' }
+          },
+          {
+            type: 'tool_call',
+            callId: 'fc_prev',
+            toolName: 'list_files',
+            args: { dir: '.' }
+          }
+        ]
+      },
+      {
+        id: 't1',
+        role: 'tool',
+        turnIndex: 0,
+        createdAt: 3,
+        blocks: [
+          {
+            type: 'tool_result',
+            callId: 'fc_prev',
+            toolName: 'list_files',
+            content: 'tsconfig.base.json',
+            isError: false
+          }
+        ]
+      }
+    ];
+
+    const tools: ToolDefinition[] = [
+      {
+        name: 'read_file',
+        description: 'Read a file from workspace',
+        defaultPermission: 'auto_allow',
+        readOnly: true,
+        inputSchema: {
+          $schema: 'https://json-schema.org/draft/2020-12/schema',
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            path: {
+              anyOf: [{ type: 'string' }, { type: 'null' }],
+              default: 'README.md'
+            }
+          },
+          required: ['path']
+        }
+      }
+    ];
+
+    const chunks = await collectChunks(
+      adapter.streamInference({
+        model,
+        systemSegments,
+        messages: historyMessages,
+        tools,
+        temperature: 0.1,
+        maxOutputTokens: 2048
+      })
+    );
+
+    // 1. Verify outbound URL, headers, systemInstruction, sanitized functionDeclarations, and thoughtSignature round-trip
+    expect(capturedCalls).toHaveLength(1);
+    const call = capturedCalls[0]!;
+    expect(call.url).toContain(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent'
+    );
+    expect(call.url).toContain('alt=sse');
+    expect(call.url).toContain(`key=${querySecret}`);
+    expect(call.init?.headers?.['x-goog-api-key']).toBe(headerSecret);
+
+    const sentBody = JSON.parse(call.init?.body ?? '{}') as Record<string, unknown>;
+    expect(sentBody.systemInstruction).toEqual({
+      parts: [{ text: 'Gemini static system prompt' }, { text: 'Workspace rules' }]
+    });
+    expect(sentBody.generationConfig).toEqual({
+      temperature: 0.1,
+      maxOutputTokens: 2048,
+      thinkingConfig: {
+        includeThoughts: true,
+        thinkingBudget: 1024
+      }
+    });
+
+    const sentTools = sentBody.tools as Array<{
+      functionDeclarations: Array<Record<string, unknown>>;
+    }>;
+    const declParams = sentTools[0]?.functionDeclarations[0]?.parameters as Record<string, unknown>;
+    expect('$schema' in declParams).toBe(false);
+    expect('additionalProperties' in declParams).toBe(false);
+    expect(declParams.properties).toEqual({ path: { type: 'string' } });
+
+    const sentContents = sentBody.contents as Array<{
+      role: string;
+      parts: Array<Record<string, unknown>>;
+    }>;
+    expect(sentContents[1]).toEqual({
+      role: 'model',
+      parts: [
+        {
+          thought: true,
+          text: 'Check root files first.',
+          thoughtSignature: 'gem_prev_sig_001'
+        },
+        {
+          functionCall: {
+            id: 'fc_prev',
+            name: 'list_files',
+            args: { dir: '.' }
+          },
+          thoughtSignature: 'gem_prev_fc_sig_002'
+        }
+      ]
+    });
+    expect(sentContents[2]).toEqual({
+      role: 'user',
+      parts: [
+        {
+          functionResponse: {
+            id: 'fc_prev',
+            name: 'list_files',
+            response: { output: 'tsconfig.base.json' }
+          }
+        }
+      ]
+    });
+
+    // 2. Verify first frame request_snapshot redacts BOTH x-goog-api-key and URL key query param
+    const snapshot = chunks[0];
+    expect(snapshot?.type).toBe('request_snapshot');
+    if (snapshot?.type === 'request_snapshot') {
+      expect(snapshot.headers['x-goog-api-key']).toBe('[REDACTED]');
+      expect(snapshot.url).toContain('key=[REDACTED]');
+      expect(JSON.stringify(snapshot)).not.toContain(headerSecret);
+      expect(JSON.stringify(snapshot)).not.toContain(querySecret);
+    }
+
+    // 3. Verify parsed thinking chunks & thoughtSignature preservation
+    const thinkingChunks = chunks.filter(
+      (c): c is Extract<ProviderStreamChunk, { type: 'thinking_delta' }> =>
+        c.type === 'thinking_delta'
+    );
+    expect(thinkingChunks).toEqual([
+      {
+        type: 'thinking_delta',
+        delta: '先核对配置文件内容',
+        providerOpaqueMeta: { thoughtSignature: 'gem_sig_thought_01' }
+      },
+      {
+        type: 'thinking_delta',
+        delta: '',
+        providerOpaqueMeta: { thoughtSignature: 'gem_sig_fc_02' }
+      }
+    ]);
+
+    // 4. Verify text and functionCall -> tool_call chunks
+    const text = chunks
+      .filter((c): c is Extract<ProviderStreamChunk, { type: 'text_delta' }> => c.type === 'text_delta')
+      .map((c) => c.delta)
+      .join('');
+    expect(text).toBe('我将调用工具读取配置文件。');
+
+    expect(chunks.find((c) => c.type === 'tool_call_start')).toEqual({
+      type: 'tool_call_start',
+      index: 0,
+      callId: 'fc_01',
+      toolName: 'read_file'
+    });
+    expect(chunks.find((c) => c.type === 'tool_call_args_delta')).toEqual({
+      type: 'tool_call_args_delta',
+      index: 0,
+      argsDelta: '{"path":"tsconfig.base.json"}'
+    });
+    expect(chunks.find((c) => c.type === 'tool_call_end')).toEqual({
+      type: 'tool_call_end',
+      index: 0
+    });
+
+    // 5. Verify final usageMetadata and STOP+functionCall -> tool_calls stopReason
+    expect(chunks.find((c) => c.type === 'usage')).toEqual({
+      type: 'usage',
+      usage: {
+        inputTokens: 1600,
+        cacheReadTokens: 1100,
+        cacheWriteTokens: 0,
+        outputTokens: 85,
+        reasoningTokens: 140
+      }
+    });
+    expect(chunks[chunks.length - 1]).toEqual({
+      type: 'done',
+      stopReason: 'tool_calls'
+    });
+  });
+
+  it('maps Gemini plain STOP without functionCall to end_turn and throws ContextOverflowError on overflow responses', async () => {
+    const model = registry.get('gemini-2.5-flash')!;
+    const req: InferenceRequest = {
+      model,
+      systemPrompt: 'Concise assistant',
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          turnIndex: 0,
+          createdAt: 1,
+          blocks: [{ type: 'text', text: 'Hello' }]
+        }
+      ],
+      tools: []
+    };
+
+    const adapterOk = new GeminiAdapter({
+      auth: new ApiKeyAuth('demo-gemini-ok', { headerName: 'x-goog-api-key' }),
+      fetchImpl: async () =>
+        createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hi there!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":25,"candidatesTokenCount":5}}\n\n'
+        ])
+    });
+
+    const okChunks = await collectChunks(adapterOk.streamInference(req));
+    expect(okChunks[okChunks.length - 1]).toEqual({
+      type: 'done',
+      stopReason: 'end_turn'
+    });
+
+    const adapter413 = new GeminiAdapter({
+      apiKeyQueryParam: 'demo-gemini-413',
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ error: { code: 413, message: 'Payload size exceeds limit' } }), {
+          status: 413,
+          headers: { 'content-type': 'application/json' }
+        })
+    });
+    await expect(collectChunks(adapter413.streamInference(req))).rejects.toThrow(
+      ContextOverflowError
+    );
+
+    const adapter400Overflow = new GeminiAdapter({
+      apiKeyQueryParam: 'demo-gemini-400',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              status: 'INVALID_ARGUMENT',
+              message:
+                'The input token count (1050000) exceeds the maximum number of tokens allowed (1048576).'
+            }
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } }
+        )
+    });
+    await expect(collectChunks(adapter400Overflow.streamInference(req))).rejects.toThrow(
+      ContextOverflowError
+    );
+
+    const adapter400Other = new GeminiAdapter({
+      apiKeyQueryParam: 'demo-gemini-other',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              status: 'INVALID_ARGUMENT',
+              message: 'API key not valid. Please pass a valid API key.'
+            }
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } }
+        )
+    });
+    await expect(collectChunks(adapter400Other.streamInference(req))).rejects.toThrow(
+      ProviderHttpError
+    );
+  });
+});
+
+describe('@consumagent/providers createProviderAdapter', () => {
+  const registry = new ModelRegistry();
+
+  it('routes openai-compat, anthropic, and gemini models to their matching adapters with forwarded options', async () => {
+    const capturedUrls: string[] = [];
+    const capturedHeaders: Array<Record<string, string> | undefined> = [];
+
+    const openaiModel = registry.get('deepseek-reasoner')!;
+    const openaiAdapter = createProviderAdapter(openaiModel, {
+      auth: new ApiKeyAuth('demo-factory-openai-key'),
+      baseUrl: 'https://proxy.example.test/openai/v1',
+      fetchImpl: async (url, init) => {
+        capturedUrls.push(url);
+        capturedHeaders.push(init?.headers);
+        return createSseResponse([
+          'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]);
+      }
+    });
+    expect(openaiAdapter).toBeInstanceOf(OpenAICompatAdapter);
+    expect(openaiAdapter.family).toBe('openai-compat');
+
+    await collectChunks(
+      openaiAdapter.streamInference({
+        model: openaiModel,
+        messages: [
+          { id: 'm1', role: 'user', turnIndex: 0, createdAt: 1, blocks: [{ type: 'text', text: 'hi' }] }
+        ],
+        tools: []
+      })
+    );
+    expect(capturedUrls[0]).toBe('https://proxy.example.test/openai/v1/chat/completions');
+    expect(capturedHeaders[0]?.Authorization).toBe('Bearer demo-factory-openai-key');
+
+    const anthropicModel = registry.get('claude-sonnet-4-5')!;
+    const anthropicAdapter = createProviderAdapter(anthropicModel, {
+      apiKey: 'demo-factory-anthropic-key',
+      baseUrl: 'https://proxy.example.test/anthropic',
+      fetchImpl: async (url, init) => {
+        capturedUrls.push(url);
+        capturedHeaders.push(init?.headers);
+        return createSseResponse([
+          'event: message_delta\n',
+          'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
+          'event: message_stop\n',
+          'data: {"type":"message_stop"}\n\n'
+        ]);
+      }
+    });
+    expect(anthropicAdapter).toBeInstanceOf(AnthropicAdapter);
+    expect(anthropicAdapter.family).toBe('anthropic');
+
+    await collectChunks(
+      anthropicAdapter.streamInference({
+        model: anthropicModel,
+        messages: [
+          { id: 'm2', role: 'user', turnIndex: 0, createdAt: 2, blocks: [{ type: 'text', text: 'hi' }] }
+        ],
+        tools: []
+      })
+    );
+    expect(capturedUrls[1]).toBe('https://proxy.example.test/anthropic/v1/messages');
+    expect(capturedHeaders[1]?.['x-api-key']).toBe('demo-factory-anthropic-key');
+
+    const geminiModel = registry.get('gemini-2.5-pro')!;
+    const geminiAdapter = createProviderAdapter({
+      model: geminiModel,
+      apiKey: 'demo-factory-gemini-key',
+      baseUrl: 'https://proxy.example.test/gemini/v1beta',
+      fetchImpl: async (url, init) => {
+        capturedUrls.push(url);
+        capturedHeaders.push(init?.headers);
+        return createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'
+        ]);
+      }
+    });
+    expect(geminiAdapter).toBeInstanceOf(GeminiAdapter);
+    expect(geminiAdapter.family).toBe('gemini');
+
+    await collectChunks(
+      geminiAdapter.streamInference({
+        model: geminiModel,
+        messages: [
+          { id: 'm3', role: 'user', turnIndex: 0, createdAt: 3, blocks: [{ type: 'text', text: 'hi' }] }
+        ],
+        tools: []
+      })
+    );
+    expect(capturedUrls[2]).toBe(
+      'https://proxy.example.test/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse'
+    );
+    expect(capturedHeaders[2]?.['x-goog-api-key']).toBe('demo-factory-gemini-key');
+  });
+
+  it('throws clear errors when auth/apiKey is missing for openai-compat or anthropic', () => {
+    const openaiModel = registry.get('gpt-4o')!;
+    const anthropicModel = registry.get('claude-sonnet-4-5')!;
+
+    expect(() => createProviderAdapter(openaiModel)).toThrow(Error);
+    expect(() => createProviderAdapter(anthropicModel)).toThrow(Error);
+
+    // Gemini supports query-param auth without an AuthStrategy header
+    const geminiModel = registry.get('gemini-2.5-flash')!;
+    const geminiAdapter = createProviderAdapter(geminiModel, {
+      apiKeyQueryParam: 'demo-gemini-query-only'
+    });
+    expect(geminiAdapter).toBeInstanceOf(GeminiAdapter);
+  });
+});

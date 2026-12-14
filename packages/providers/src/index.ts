@@ -1,0 +1,38 @@
+export type {
+  AuthStrategy,
+  InferenceRequest,
+  ModelProviderAdapter,
+  ProviderStopReason,
+  ProviderStreamChunk,
+  SystemPromptSegment
+} from '@consumagent/protocol';
+export { ContextOverflowError } from '@consumagent/protocol';
+
+export { BUILTIN_MODEL_PROFILES, ModelRegistry } from './model-registry.js';
+export { ApiKeyAuth, type ApiKeyAuthConfig, type ApiKeyAuthOptions } from './auth.js';
+export {
+  canonicalizeJsonValue,
+  sanitizeJsonSchema,
+  sanitizeToolSchemas
+} from './schema-sanitizer.js';
+export {
+  isContextOverflowResponse,
+  ProviderHttpError,
+  redactSnapshotHeaders,
+  redactSnapshotUrl,
+  resolveFlatSystemPrompt,
+  type FetchLike,
+  type FetchRequestInit
+} from './adapter-utils.js';
+export {
+  OpenAICompatAdapter,
+  type OpenAICompatAdapterOptions
+} from './openai-compat-adapter.js';
+export { AnthropicAdapter, type AnthropicAdapterOptions } from './anthropic-adapter.js';
+export { GeminiAdapter, type GeminiAdapterOptions } from './gemini-adapter.js';
+export {
+  createProviderAdapter,
+  type CreateProviderAdapterInput,
+  type CreateProviderAdapterOptions,
+  type ProviderAdapterModelTarget
+} from './factory.js';

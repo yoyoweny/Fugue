@@ -1,0 +1,907 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type {
+  AgentLifecycleState,
+  DaemonHandshakeBeacon,
+  EventEnvelope,
+  JsonRpcErrorFrame,
+  JsonRpcRequest,
+  JsonRpcResponse,
+  JsonRpcSuccess,
+  SessionAbortRpcParams,
+  SessionAbortRpcResult,
+  SessionApproveToolRpcParams,
+  SessionApproveToolRpcResult,
+  SessionSendRpcParams,
+  SessionSendRpcResult,
+  SessionSubscribeRpcResult
+} from '@consumagent/protocol';
+import {
+  CrossProjectIsolationError,
+  OrchestratorNotFoundError,
+  OrchestratorValidationError,
+  StallWatchdog,
+  type CreateAgentParams,
+  type CreateTaskParams,
+  type FormOrUpdateCollabGroupParams,
+  type LocalWorkspaceOrchestrator,
+  type PostBoardMessageParams,
+  type UpdateTaskStatusParams
+} from './orchestrator.js';
+
+export type RpcMethodHandler = (params: Record<string, unknown>) => unknown | Promise<unknown>;
+
+export interface GatewaySessionController {
+  sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
+  resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;
+  abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult>;
+}
+
+export interface LocalDaemonGatewayOptions {
+  /** Pre-generated 256-bit (or >= 32-char) token; randomly generated if omitted. */
+  daemonToken?: string;
+  /** Allowed browser/WebView Origin values. Rejects any other Origin with HTTP 403. */
+  allowedOrigins?: readonly string[];
+  /** When true, requests without an Origin header are also rejected with HTTP 403. Default: false. */
+  requireOriginHeader?: boolean;
+  /** Port to bind on 127.0.0.1. Default: 0 (OS-assigned random free port). */
+  port?: number;
+  /** Maximum JSON-RPC request body size in bytes. Default: 2 MiB. */
+  maxBodyBytes?: number;
+  /** SSE keep-alive comment interval in ms. Default: 15_000 (0 disables heartbeat timer). */
+  sseHeartbeatMs?: number;
+  /** Optional custom writer receiving the single-line JSON DaemonHandshakeBeacon on ready. */
+  beaconWriter?: (jsonLine: string) => void;
+  /** When true, writes the single-line DaemonHandshakeBeacon JSON to process.stdout on ready. */
+  emitBeaconToStdout?: boolean;
+  /** Optional StallWatchdog instance used by `collab.checkStalledGroups`. */
+  watchdog?: StallWatchdog;
+  /** Optional Layer-2/3 session host enabling `session.send`, `session.approveTool`, and `session.abort` RPCs. */
+  sessionHost?: GatewaySessionController;
+}
+
+export interface StartedDaemonGateway {
+  host: '127.0.0.1';
+  port: number;
+  baseUrl: string;
+  token: string;
+  beacon: DaemonHandshakeBeacon;
+}
+
+interface SseClient {
+  projectId: string;
+  res: ServerResponse;
+  highestSentSeq: number;
+  replaying: boolean;
+  buffer: EventEnvelope[];
+}
+
+export const DEFAULT_ALLOWED_ORIGINS: readonly string[] = [
+  'tauri://localhost',
+  'https://tauri.localhost',
+  'http://tauri.localhost'
+];
+
+const JSON_RPC_PARSE_ERROR = -32700;
+const JSON_RPC_INVALID_REQUEST = -32600;
+const JSON_RPC_METHOD_NOT_FOUND = -32601;
+const JSON_RPC_INVALID_PARAMS = -32602;
+const JSON_RPC_INTERNAL_ERROR = -32603;
+const JSON_RPC_DOMAIN_ERROR = -32000;
+
+function sha256Buffer(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+function constantTimeTokenEquals(expected: string, actual: string): boolean {
+  const a = sha256Buffer(expected);
+  const b = sha256Buffer(actual);
+  return timingSafeEqual(a, b);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseBearerToken(authHeader: string | undefined): string | undefined {
+  if (!authHeader) {
+    return undefined;
+  }
+  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+  return match?.[1];
+}
+
+function parseNonNegativeInt(raw: string | null | undefined): number | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function formatSseFrame(envelope: EventEnvelope): string {
+  return `id: ${envelope.seq}\nevent: ${envelope.payload.type}\ndata: ${JSON.stringify(envelope)}\n\n`;
+}
+
+function writeJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(payload, 'utf8'),
+    ...(extraHeaders ?? {})
+  });
+  res.end(payload);
+}
+
+function makeRpcSuccess<T>(id: string | number, result: T): JsonRpcSuccess<T> {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result
+  };
+}
+
+function makeRpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+  data?: unknown
+): JsonRpcErrorFrame {
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: {
+      code,
+      message,
+      ...(data !== undefined ? { data } : {})
+    }
+  };
+}
+
+/**
+ * Anti-CSWSH local loopback daemon gateway (`127.0.0.1:0`) exposing:
+ * - `POST /rpc`: JSON-RPC 2.0 router over Layer 2 orchestration operations
+ * - `GET /events?projectId=<id>&lastSeenSeq=<n>`: scoped SSE event stream with gap-free catch-up replay
+ *
+ * Security boundaries:
+ * - Binds exclusively to `127.0.0.1`.
+ * - Enforces startup 256-bit Bearer `daemonToken` via constant-time comparison (HTTP 403 on failure).
+ * - Enforces strict `Origin` allowlist & loopback `Host` header check (HTTP 403 on unauthorized Origin).
+ */
+export class LocalDaemonGateway {
+  private readonly orchestrator: LocalWorkspaceOrchestrator;
+  private readonly watchdog: StallWatchdog;
+  private readonly sessionHost?: GatewaySessionController;
+  private readonly daemonToken: string;
+  private readonly allowedOrigins: Set<string>;
+  private readonly requireOriginHeader: boolean;
+  private readonly requestedPort: number;
+  private readonly maxBodyBytes: number;
+  private readonly sseHeartbeatMs: number;
+  private readonly beaconWriter?: (jsonLine: string) => void;
+  private readonly emitBeaconToStdout: boolean;
+
+  private readonly methods = new Map<string, RpcMethodHandler>();
+  private readonly sseClients = new Set<SseClient>();
+  private server: Server | undefined;
+  private boundPort: number | undefined;
+  private unsubscribeOrchestratorEvents: (() => void) | undefined;
+  private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+
+  constructor(orchestrator: LocalWorkspaceOrchestrator, options: LocalDaemonGatewayOptions = {}) {
+    this.orchestrator = orchestrator;
+    this.watchdog = options.watchdog ?? new StallWatchdog(orchestrator);
+    this.sessionHost = options.sessionHost;
+
+    if (options.daemonToken !== undefined) {
+      if (options.daemonToken.trim().length < 32) {
+        throw new OrchestratorValidationError(
+          'daemonToken must be at least 32 characters (256-bit entropy recommended).'
+        );
+      }
+      this.daemonToken = options.daemonToken;
+    } else {
+      this.daemonToken = randomBytes(32).toString('hex');
+    }
+
+    const origins = options.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS;
+    this.allowedOrigins = new Set(origins.map((origin) => origin.trim()).filter(Boolean));
+    this.requireOriginHeader = options.requireOriginHeader ?? false;
+    this.requestedPort = options.port ?? 0;
+    this.maxBodyBytes = options.maxBodyBytes ?? 2 * 1024 * 1024;
+    this.sseHeartbeatMs = options.sseHeartbeatMs ?? 15_000;
+    this.beaconWriter = options.beaconWriter;
+    this.emitBeaconToStdout = options.emitBeaconToStdout ?? false;
+
+    this.registerBuiltinMethods();
+  }
+
+  get token(): string {
+    return this.daemonToken;
+  }
+
+  get port(): number | undefined {
+    return this.boundPort;
+  }
+
+  registerMethod(method: string, handler: RpcMethodHandler): void {
+    this.methods.set(method, handler);
+  }
+
+  async start(): Promise<StartedDaemonGateway> {
+    if (this.server && this.boundPort !== undefined) {
+      const beacon: DaemonHandshakeBeacon = { port: this.boundPort, status: 'ready' };
+      return {
+        host: '127.0.0.1',
+        port: this.boundPort,
+        baseUrl: `http://127.0.0.1:${this.boundPort}`,
+        token: this.daemonToken,
+        beacon
+      };
+    }
+
+    this.server = createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+
+    this.unsubscribeOrchestratorEvents = this.orchestrator.onEvent((envelope) => {
+      this.broadcastEvent(envelope);
+    });
+
+    if (this.sseHeartbeatMs > 0) {
+      this.heartbeatTimer = setInterval(() => {
+        for (const client of this.sseClients) {
+          if (!client.res.writableEnded) {
+            client.res.write(': keep-alive\n\n');
+          }
+        }
+      }, this.sseHeartbeatMs);
+      this.heartbeatTimer.unref();
+    }
+
+    const port = await new Promise<number>((resolvePort, rejectStart) => {
+      const srv = this.server;
+      if (!srv) {
+        rejectStart(new Error('HTTP server not initialized'));
+        return;
+      }
+      srv.once('error', rejectStart);
+      srv.listen(this.requestedPort, '127.0.0.1', () => {
+        srv.removeListener('error', rejectStart);
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') {
+          rejectStart(new Error('Unexpected non-TCP server address'));
+          return;
+        }
+        resolvePort((addr as AddressInfo).port);
+      });
+    });
+
+    this.boundPort = port;
+    const beacon: DaemonHandshakeBeacon = { port, status: 'ready' };
+    const beaconLine = `${JSON.stringify(beacon)}\n`;
+
+    if (this.beaconWriter) {
+      this.beaconWriter(beaconLine);
+    }
+    if (this.emitBeaconToStdout) {
+      process.stdout.write(beaconLine);
+    }
+
+    return {
+      host: '127.0.0.1',
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: this.daemonToken,
+      beacon
+    };
+  }
+
+  async stop(): Promise<void> {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+
+    if (this.unsubscribeOrchestratorEvents) {
+      this.unsubscribeOrchestratorEvents();
+      this.unsubscribeOrchestratorEvents = undefined;
+    }
+
+    for (const client of this.sseClients) {
+      if (!client.res.writableEnded) {
+        client.res.end();
+      }
+    }
+    this.sseClients.clear();
+
+    const srv = this.server;
+    this.server = undefined;
+    this.boundPort = undefined;
+
+    if (!srv) {
+      return;
+    }
+
+    await new Promise<void>((resolveClose) => {
+      srv.close(() => {
+        resolveClose();
+      });
+      srv.closeAllConnections();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Built-in JSON-RPC 2.0 Method Table
+  // ---------------------------------------------------------------------------
+
+  private registerBuiltinMethods(): void {
+    this.registerMethod('gateway.ping', () => ({
+      ok: true,
+      status: 'ready' as const,
+      timestamp: Date.now()
+    }));
+
+    this.registerMethod('project.register', async (params) => {
+      const name = String(params.name ?? '');
+      const workspaceRoot = String(params.workspaceRoot ?? '');
+      return this.orchestrator.registerProject(name, workspaceRoot);
+    });
+
+    this.registerMethod('project.list', async () => this.orchestrator.listProjects());
+
+    this.registerMethod('agent.create', async (params) =>
+      this.orchestrator.createAgent(params as unknown as CreateAgentParams)
+    );
+
+    this.registerMethod('agent.list', async (params) => {
+      const projectId = String(params.projectId ?? '');
+      return this.orchestrator.listProjectAgents(projectId);
+    });
+
+    this.registerMethod('agent.updateState', async (params) => {
+      const agentId = String(params.agentId ?? '');
+      const lifecycleState = String(params.lifecycleState ?? '') as AgentLifecycleState;
+      return this.orchestrator.updateAgentLifecycleState(agentId, lifecycleState);
+    });
+
+    this.registerMethod('agent.snapshot', async (params) => {
+      const agentId = String(params.agentId ?? '');
+      const snapshot = await this.orchestrator.buildGroupSnapshotForAgent(agentId);
+      return { snapshot: snapshot ?? null };
+    });
+
+    this.registerMethod('collab.formOrUpdateGroup', async (params) =>
+      this.orchestrator.formOrUpdateCollabGroup(params as unknown as FormOrUpdateCollabGroupParams)
+    );
+
+    this.registerMethod('collab.listGroups', async (params) => {
+      const projectId = String(params.projectId ?? '');
+      const status =
+        params.status === 'active' || params.status === 'archived' ? params.status : undefined;
+      return this.orchestrator.listProjectCollabGroups(projectId, status);
+    });
+
+    this.registerMethod('collab.listMembers', async (params) => {
+      const groupId = String(params.groupId ?? '');
+      return this.orchestrator.listCollabGroupMembers(groupId);
+    });
+
+    this.registerMethod('collab.createTask', async (params) =>
+      this.orchestrator.createTask(params as unknown as CreateTaskParams)
+    );
+
+    this.registerMethod('collab.updateTaskStatus', async (params) =>
+      this.orchestrator.updateTaskStatus(params as unknown as UpdateTaskStatusParams)
+    );
+
+    this.registerMethod('collab.listTasks', async (params) => {
+      const groupId = String(params.groupId ?? '');
+      return this.orchestrator.listGroupTasks(groupId);
+    });
+
+    this.registerMethod('collab.postBoard', async (params) =>
+      this.orchestrator.postBoardMessage(params as unknown as PostBoardMessageParams)
+    );
+
+    this.registerMethod('collab.readUnreadBoard', async (params) => {
+      const groupId = String(params.groupId ?? '');
+      const agentId = String(params.agentId ?? '');
+      const advanceCursor = params.advanceCursor !== false;
+      return this.orchestrator.readUnreadBoardMessages(groupId, agentId, advanceCursor);
+    });
+
+    this.registerMethod('collab.checkStalledGroups', async (params) => {
+      const projectId = typeof params.projectId === 'string' ? params.projectId : undefined;
+      return this.watchdog.checkStalledGroups(projectId);
+    });
+
+    this.registerMethod('session.subscribe', (params): SessionSubscribeRpcResult => {
+      const projectId = String(params.projectId ?? '');
+      const lastSeenSeq = typeof params.lastSeenSeq === 'number' ? params.lastSeenSeq : 0;
+      const limit = typeof params.limit === 'number' ? params.limit : undefined;
+      const events = this.orchestrator.listEventsSince(projectId, lastSeenSeq, limit);
+      const latestSeq = this.orchestrator.getLatestEventSeq(projectId);
+      return {
+        projectId,
+        lastSeenSeq,
+        latestSeq,
+        events
+      };
+    });
+
+    const sessionHost = this.sessionHost;
+    if (sessionHost) {
+      const readRequiredString = (params: Record<string, unknown>, field: string): string => {
+        const val = params[field];
+        if (typeof val !== 'string' || val.trim().length === 0) {
+          throw new OrchestratorValidationError(`RPC parameter "${field}" must be a non-empty string.`);
+        }
+        return val;
+      };
+
+      const readOptionalString = (
+        params: Record<string, unknown>,
+        field: string
+      ): string | undefined => {
+        const val = params[field];
+        if (val === undefined || val === null) {
+          return undefined;
+        }
+        if (typeof val !== 'string') {
+          throw new OrchestratorValidationError(`RPC parameter "${field}" must be a string.`);
+        }
+        return val;
+      };
+
+      this.registerMethod('session.send', async (params): Promise<SessionSendRpcResult> => {
+        const projectId = readRequiredString(params, 'projectId');
+        const agentId = readRequiredString(params, 'agentId');
+        const prompt = readRequiredString(params, 'prompt');
+        const runId = readOptionalString(params, 'runId');
+        const activeSubPath = readOptionalString(params, 'activeSubPath');
+        const compactFocus = readOptionalString(params, 'compactFocus');
+
+        let hardConstraints: string[] | undefined;
+        if (params.hardConstraints !== undefined && params.hardConstraints !== null) {
+          if (
+            !Array.isArray(params.hardConstraints) ||
+            !params.hardConstraints.every((item): item is string => typeof item === 'string')
+          ) {
+            throw new OrchestratorValidationError(
+              'RPC parameter "hardConstraints" must be an array of strings.'
+            );
+          }
+          hardConstraints = params.hardConstraints;
+        }
+
+        const sendParams: SessionSendRpcParams = {
+          projectId,
+          agentId,
+          prompt,
+          ...(runId !== undefined ? { runId } : {}),
+          ...(hardConstraints !== undefined ? { hardConstraints } : {}),
+          ...(activeSubPath !== undefined ? { activeSubPath } : {}),
+          ...(compactFocus !== undefined ? { compactFocus } : {})
+        };
+        return sessionHost.sendPrompt(sendParams);
+      });
+
+      this.registerMethod(
+        'session.approveTool',
+        async (params): Promise<SessionApproveToolRpcResult> => {
+          const projectId = readRequiredString(params, 'projectId');
+          const agentId = readRequiredString(params, 'agentId');
+          const runId = readRequiredString(params, 'runId');
+          const callId = readRequiredString(params, 'callId');
+          if (typeof params.approved !== 'boolean') {
+            throw new OrchestratorValidationError('RPC parameter "approved" must be a boolean.');
+          }
+          const feedback = readOptionalString(params, 'feedback');
+
+          const approveParams: SessionApproveToolRpcParams = {
+            projectId,
+            agentId,
+            runId,
+            callId,
+            approved: params.approved,
+            ...(feedback !== undefined ? { feedback } : {})
+          };
+          return sessionHost.resolveToolApproval(approveParams);
+        }
+      );
+
+      this.registerMethod('session.abort', async (params): Promise<SessionAbortRpcResult> => {
+        const projectId = readRequiredString(params, 'projectId');
+        const agentId = readRequiredString(params, 'agentId');
+        const runId = readOptionalString(params, 'runId');
+        const abortParams: SessionAbortRpcParams = {
+          projectId,
+          agentId,
+          ...(runId !== undefined ? { runId } : {})
+        };
+        return sessionHost.abortAgent(abortParams);
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // HTTP Request Pipeline & Anti-Hijack Security Checks
+  // ---------------------------------------------------------------------------
+
+  private validateOrigin(req: IncomingMessage): { ok: true; origin?: string } | { ok: false } {
+    const rawOrigin = req.headers.origin;
+    if (rawOrigin === undefined) {
+      if (this.requireOriginHeader) {
+        return { ok: false };
+      }
+      return { ok: true };
+    }
+
+    const origin = rawOrigin.trim();
+    if (!origin || !this.allowedOrigins.has(origin)) {
+      return { ok: false };
+    }
+    return { ok: true, origin };
+  }
+
+  private validateHostHeader(req: IncomingMessage): boolean {
+    const rawHost = req.headers.host;
+    if (!rawHost) {
+      return true;
+    }
+    const host = rawHost.trim().toLowerCase();
+    const portSuffix = this.boundPort !== undefined ? `:${this.boundPort}` : '';
+    if (
+      host === `127.0.0.1${portSuffix}` ||
+      host === `localhost${portSuffix}` ||
+      host === `[::1]${portSuffix}` ||
+      host === '127.0.0.1' ||
+      host === 'localhost'
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private validateAuth(req: IncomingMessage): boolean {
+    const candidate = parseBearerToken(req.headers.authorization);
+    if (!candidate) {
+      return false;
+    }
+    return constantTimeTokenEquals(this.daemonToken, candidate);
+  }
+
+  private buildCorsHeaders(origin?: string): Record<string, string> {
+    if (!origin) {
+      return {};
+    }
+    return {
+      'Access-Control-Allow-Origin': origin,
+      Vary: 'Origin'
+    };
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // 1. DNS rebinding host check
+    if (!this.validateHostHeader(req)) {
+      writeJson(res, 403, { error: 'FORBIDDEN_HOST', message: 'Invalid loopback Host header.' });
+      return;
+    }
+
+    // 2. Origin allowlist check (anti-CSWSH / anti-CSRF)
+    const originCheck = this.validateOrigin(req);
+    if (!originCheck.ok) {
+      writeJson(res, 403, {
+        error: 'FORBIDDEN_ORIGIN',
+        message: 'Origin is not permitted by local daemon gateway.'
+      });
+      return;
+    }
+
+    const corsHeaders = this.buildCorsHeaders(originCheck.origin);
+
+    // 3. Handle CORS preflight strictly for allowed Origins
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        ...corsHeaders,
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type, Last-Event-ID',
+        'Access-Control-Max-Age': '600'
+      });
+      res.end();
+      return;
+    }
+
+    // 4. Mandatory 256-bit Bearer daemonToken check
+    if (!this.validateAuth(req)) {
+      writeJson(
+        res,
+        403,
+        {
+          error: 'FORBIDDEN_TOKEN',
+          message: 'Missing or invalid daemon Bearer token.'
+        },
+        corsHeaders
+      );
+      return;
+    }
+
+    const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+    if (req.method === 'POST' && parsedUrl.pathname === '/rpc') {
+      await this.handleRpcRequest(req, res, corsHeaders);
+      return;
+    }
+
+    if (req.method === 'GET' && parsedUrl.pathname === '/events') {
+      this.handleSseRequest(req, res, parsedUrl, corsHeaders);
+      return;
+    }
+
+    writeJson(
+      res,
+      404,
+      {
+        error: 'NOT_FOUND',
+        message: `Unsupported endpoint: ${req.method ?? 'UNKNOWN'} ${parsedUrl.pathname}`
+      },
+      corsHeaders
+    );
+  }
+
+  private async readRequestBody(req: IncomingMessage): Promise<string> {
+    return new Promise<string>((resolveBody, rejectBody) => {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+
+      req.on('data', (chunk: Buffer | string) => {
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+        totalBytes += buf.byteLength;
+        if (totalBytes > this.maxBodyBytes) {
+          req.destroy();
+          rejectBody(new Error('PAYLOAD_TOO_LARGE'));
+          return;
+        }
+        chunks.push(buf);
+      });
+
+      req.on('end', () => {
+        resolveBody(Buffer.concat(chunks).toString('utf8'));
+      });
+
+      req.on('error', (err) => {
+        rejectBody(err);
+      });
+    });
+  }
+
+  private async handleRpcRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    corsHeaders: Record<string, string>
+  ): Promise<void> {
+    let rawBody: string;
+    try {
+      rawBody = await this.readRequestBody(req);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
+        writeJson(
+          res,
+          413,
+          makeRpcError(null, JSON_RPC_INVALID_REQUEST, 'Request body exceeds limit.'),
+          corsHeaders
+        );
+        return;
+      }
+      writeJson(
+        res,
+        400,
+        makeRpcError(null, JSON_RPC_PARSE_ERROR, 'Failed to read request body.'),
+        corsHeaders
+      );
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      writeJson(
+        res,
+        400,
+        makeRpcError(null, JSON_RPC_PARSE_ERROR, 'Invalid JSON payload.'),
+        corsHeaders
+      );
+      return;
+    }
+
+    if (
+      !isRecord(parsed) ||
+      parsed.jsonrpc !== '2.0' ||
+      typeof parsed.method !== 'string' ||
+      (typeof parsed.id !== 'string' && typeof parsed.id !== 'number')
+    ) {
+      writeJson(
+        res,
+        400,
+        makeRpcError(null, JSON_RPC_INVALID_REQUEST, 'Malformed JSON-RPC 2.0 request.'),
+        corsHeaders
+      );
+      return;
+    }
+
+    const rpcReq: JsonRpcRequest = {
+      jsonrpc: '2.0',
+      id: parsed.id,
+      method: parsed.method,
+      params: parsed.params
+    };
+
+    const handler = this.methods.get(rpcReq.method);
+    if (!handler) {
+      const response: JsonRpcResponse = makeRpcError(
+        rpcReq.id,
+        JSON_RPC_METHOD_NOT_FOUND,
+        `Method not found: ${rpcReq.method}`
+      );
+      writeJson(res, 200, response, corsHeaders);
+      return;
+    }
+
+    const paramsObj: Record<string, unknown> =
+      rpcReq.params === undefined ? {} : isRecord(rpcReq.params) ? rpcReq.params : {};
+    if (rpcReq.params !== undefined && !isRecord(rpcReq.params)) {
+      const response: JsonRpcResponse = makeRpcError(
+        rpcReq.id,
+        JSON_RPC_INVALID_PARAMS,
+        'JSON-RPC params must be an object when provided.'
+      );
+      writeJson(res, 200, response, corsHeaders);
+      return;
+    }
+
+    try {
+      const result = await handler(paramsObj);
+      const response: JsonRpcResponse = makeRpcSuccess(rpcReq.id, result);
+      writeJson(res, 200, response, corsHeaders);
+    } catch (err) {
+      const isDomainErr =
+        err instanceof CrossProjectIsolationError ||
+        err instanceof OrchestratorValidationError ||
+        err instanceof OrchestratorNotFoundError;
+      const code = isDomainErr ? JSON_RPC_DOMAIN_ERROR : JSON_RPC_INTERNAL_ERROR;
+      const message = err instanceof Error ? err.message : String(err);
+      const errorName = err instanceof Error ? err.name : 'Error';
+      const response: JsonRpcResponse = makeRpcError(rpcReq.id, code, message, {
+        errorType: errorName
+      });
+      writeJson(res, 200, response, corsHeaders);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Scoped SSE Streaming & Gap-Free lastSeenSeq Catch-Up Replay
+  // ---------------------------------------------------------------------------
+
+  private handleSseRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    corsHeaders: Record<string, string>
+  ): void {
+    const projectId = url.searchParams.get('projectId')?.trim();
+    if (!projectId) {
+      writeJson(
+        res,
+        400,
+        { error: 'MISSING_PROJECT_ID', message: 'Query parameter "projectId" is required.' },
+        corsHeaders
+      );
+      return;
+    }
+
+    const project = this.orchestrator.store.getProject(projectId);
+    if (!project) {
+      writeJson(
+        res,
+        404,
+        { error: 'PROJECT_NOT_FOUND', message: `Project not found: ${projectId}` },
+        corsHeaders
+      );
+      return;
+    }
+
+    const querySeq = parseNonNegativeInt(url.searchParams.get('lastSeenSeq'));
+    const rawHeaderLastEventId = req.headers['last-event-id'];
+    const headerSeq = parseNonNegativeInt(
+      Array.isArray(rawHeaderLastEventId) ? rawHeaderLastEventId[0] : rawHeaderLastEventId
+    );
+    const lastSeenSeq = Math.max(querySeq ?? 0, headerSeq ?? 0);
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      ...corsHeaders
+    });
+    res.flushHeaders();
+
+    const client: SseClient = {
+      projectId,
+      res,
+      highestSentSeq: lastSeenSeq,
+      replaying: true,
+      buffer: []
+    };
+    this.sseClients.add(client);
+
+    req.on('close', () => {
+      this.sseClients.delete(client);
+    });
+
+    // Replay backlog frames strictly > lastSeenSeq without dropping concurrent live events.
+    const backlog = this.orchestrator.listEventsSince(projectId, lastSeenSeq);
+    for (const env of backlog) {
+      if (res.writableEnded) {
+        this.sseClients.delete(client);
+        return;
+      }
+      if (env.seq > client.highestSentSeq) {
+        res.write(formatSseFrame(env));
+        client.highestSentSeq = env.seq;
+      }
+    }
+
+    // Drain any live events buffered during replay, deduplicating by monotonic seq.
+    client.replaying = false;
+    for (const buffered of client.buffer) {
+      if (res.writableEnded) {
+        this.sseClients.delete(client);
+        return;
+      }
+      if (buffered.seq > client.highestSentSeq) {
+        res.write(formatSseFrame(buffered));
+        client.highestSentSeq = buffered.seq;
+      }
+    }
+    client.buffer.length = 0;
+
+    // Emit an SSE comment confirming stream sync when backlog was empty.
+    if (backlog.length === 0 && !res.writableEnded) {
+      res.write(`: subscribed project=${projectId} afterSeq=${lastSeenSeq}\n\n`);
+    }
+  }
+
+  private broadcastEvent(envelope: EventEnvelope): void {
+    for (const client of this.sseClients) {
+      if (client.projectId !== envelope.projectId) {
+        continue;
+      }
+      if (client.res.writableEnded) {
+        this.sseClients.delete(client);
+        continue;
+      }
+      if (client.replaying) {
+        client.buffer.push(envelope);
+        continue;
+      }
+      if (envelope.seq > client.highestSentSeq) {
+        client.res.write(formatSseFrame(envelope));
+        client.highestSentSeq = envelope.seq;
+      }
+    }
+  }
+}

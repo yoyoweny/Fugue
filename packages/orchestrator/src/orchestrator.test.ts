@@ -1,0 +1,1019 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it } from 'vitest';
+import type {
+  AgentInstanceSummary,
+  DaemonHandshakeBeacon,
+  EventEnvelope,
+  JsonRpcResponse,
+  ToolExecutionContext
+} from '@consumagent/protocol';
+import {
+  CrossProjectIsolationError,
+  GitWorktreeManager,
+  LocalDaemonGateway,
+  LocalWorkspaceOrchestrator,
+  OrchestratorStore,
+  StallWatchdog,
+  WorktreeScopeError,
+  assertWithinWorkspaceSandbox,
+  buildWorktreeBranchName,
+  createCollaborationTools,
+  type AgentWakeupEvent
+} from './index.js';
+
+const execFileAsync = promisify(execFile);
+
+const tempDirsToCleanup: string[] = [];
+const orchestratorsToClose: LocalWorkspaceOrchestrator[] = [];
+const gatewaysToStop: LocalDaemonGateway[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirsToCleanup.push(dir);
+  return dir;
+}
+
+function makeToolCtx(projectId: string, agentId: string, workspaceRoot: string): ToolExecutionContext {
+  return {
+    projectId,
+    agentId,
+    runId: 'test_run_001',
+    workspaceRoot,
+    artifactDir: join(workspaceRoot, '.trace', 'artifacts'),
+    snapshotDir: join(workspaceRoot, '.trace', 'snapshots')
+  };
+}
+
+async function runGitCmd(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      LC_ALL: 'C'
+    }
+  });
+  return stdout.trim();
+}
+
+interface ParsedSseEvent {
+  id: number;
+  event: string;
+  data: EventEnvelope;
+}
+
+function parseSseFrames(buffer: string): { events: ParsedSseEvent[]; rest: string } {
+  const events: ParsedSseEvent[] = [];
+  const chunks = buffer.split('\n\n');
+  const rest = chunks.pop() ?? '';
+
+  for (const chunk of chunks) {
+    const lines = chunk.split('\n').filter((line) => line.trim().length > 0 && !line.startsWith(':'));
+    if (lines.length === 0) {
+      continue;
+    }
+    let id = 0;
+    let event = '';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('id:')) {
+        id = Number.parseInt(line.slice(3).trim(), 10);
+      } else if (line.startsWith('event:')) {
+        event = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length > 0) {
+      events.push({
+        id,
+        event,
+        data: JSON.parse(dataLines.join('\n')) as EventEnvelope
+      });
+    }
+  }
+
+  return { events, rest };
+}
+
+afterEach(async () => {
+  while (gatewaysToStop.length > 0) {
+    const gw = gatewaysToStop.pop();
+    if (gw) {
+      await gw.stop();
+    }
+  }
+  while (orchestratorsToClose.length > 0) {
+    const orch = orchestratorsToClose.pop();
+    if (orch) {
+      orch.close();
+    }
+  }
+  while (tempDirsToCleanup.length > 0) {
+    const dir = tempDirsToCleanup.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('@consumagent/orchestrator Layer 2 engine', () => {
+  it('initializes all 8 SQLite WAL tables and enforces hard cross-project isolation', async () => {
+    const root = await makeTempDir('ca-orch-iso-');
+    const dbPath = join(root, 'state', 'orchestrator.sqlite');
+    const dirA = join(root, 'project-a');
+    const dirB = join(root, 'project-b');
+    const symlinkA = join(root, 'project-a-link');
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    await symlink(dirA, symlinkA);
+
+    const store = new OrchestratorStore(dbPath);
+    const wakeups: AgentWakeupEvent[] = [];
+    const orch = new LocalWorkspaceOrchestrator({
+      store,
+      onWakeup: (ev) => {
+        wakeups.push(ev);
+      }
+    });
+    orchestratorsToClose.push(orch);
+
+    // Verify SQLite WAL mode and all 8 architectural tables exist
+    expect(store.getJournalMode().toLowerCase()).toBe('wal');
+    expect(store.listTableNames()).toEqual([
+      'agent_board_cursors',
+      'agents',
+      'blackboard_tasks',
+      'board_messages',
+      'collab_group_members',
+      'collab_groups',
+      'event_log',
+      'projects'
+    ]);
+
+    // Symlink canonicalization via fs.realpath maps alias back to the exact same project
+    const projA = await orch.registerProject('Project Alpha', dirA);
+    const projAViaLink = await orch.registerProject('Project Alpha', symlinkA);
+    const projB = await orch.registerProject('Project Beta', dirB);
+
+    expect(projAViaLink.projectId).toBe(projA.projectId);
+    expect(projA.workspaceRoot).toBe(await realpath(dirA));
+    expect(projB.projectId).not.toBe(projA.projectId);
+
+    const agentA = await orch.createAgent({
+      projectId: projA.projectId,
+      displayName: 'Alpha-Lead',
+      modelId: 'claude-sonnet-4'
+    });
+    const agentB = await orch.createAgent({
+      projectId: projB.projectId,
+      displayName: 'Beta-Dev',
+      modelId: 'claude-sonnet-4'
+    });
+
+    // Project A cannot enroll Project B's agent into a CollabGroup
+    await expect(
+      orch.formOrUpdateCollabGroup({
+        projectId: projA.projectId,
+        name: 'Illegal Cross-Project Team',
+        sharedGoal: 'Should fail hard isolation',
+        leadAgentId: agentA.agentId,
+        members: [
+          { agentId: agentA.agentId, memberAlias: 'lead', roleDirective: 'Lead project A' },
+          { agentId: agentB.agentId, memberAlias: 'intruder', roleDirective: 'From project B' }
+        ]
+      })
+    ).rejects.toThrow(CrossProjectIsolationError);
+
+    // Create valid group in Project A
+    const groupA = await orch.formOrUpdateCollabGroup({
+      projectId: projA.projectId,
+      name: 'Alpha Core Team',
+      sharedGoal: 'Ship Alpha safely',
+      leadAgentId: agentA.agentId,
+      members: [{ agentId: agentA.agentId, memberAlias: 'lead', roleDirective: 'Lead project A' }]
+    });
+
+    // Project A cannot mention or wake Project B's agent
+    await expect(
+      orch.postBoardMessage({
+        groupId: groupA.groupId,
+        authorAgentId: agentA.agentId,
+        mentions: [agentB.agentId],
+        content: 'Trying to wake Project B agent'
+      })
+    ).rejects.toThrow(CrossProjectIsolationError);
+
+    // Project B's agent cannot post into Project A's board
+    await expect(
+      orch.postBoardMessage({
+        groupId: groupA.groupId,
+        authorAgentId: agentB.agentId,
+        content: 'Cross-project board injection'
+      })
+    ).rejects.toThrow(CrossProjectIsolationError);
+
+    // Project A cannot assign Project B's agent to a task
+    await expect(
+      orch.createTask({
+        groupId: groupA.groupId,
+        title: 'Leaked Task',
+        briefContext: 'Should reject cross-project assignee',
+        acceptanceCriteria: 'Never created',
+        assigneeAgentId: agentB.agentId
+      })
+    ).rejects.toThrow(CrossProjectIsolationError);
+
+    expect(wakeups.filter((w) => w.targetAgentId === agentB.agentId)).toHaveLength(0);
+
+    // Verify independent per-project monotonic event seqs
+    const evA1 = orch.recordEvent({
+      projectId: projA.projectId,
+      agentId: agentA.agentId,
+      runId: 'run_a',
+      payload: { type: 'run.started', modelId: agentA.modelId, workspaceRoot: projA.workspaceRoot }
+    });
+    const evB1 = orch.recordEvent({
+      projectId: projB.projectId,
+      agentId: agentB.agentId,
+      runId: 'run_b',
+      payload: { type: 'run.started', modelId: agentB.modelId, workspaceRoot: projB.workspaceRoot }
+    });
+    expect(evA1.seq).toBe(1);
+    expect(evB1.seq).toBe(1);
+    expect(orch.listEventsSince(projA.projectId, 0).every((e) => e.projectId === projA.projectId)).toBe(true);
+    expect(orch.listEventsSince(projB.projectId, 0).every((e) => e.projectId === projB.projectId)).toBe(true);
+  });
+
+  it('supports 10 agents where 8 form a dynamic team (1 lead + 1 design + 2 FE + 4 BE) and 2 stay completely isolated solo chat agents', async () => {
+    const workspaceDir = await makeTempDir('ca-orch-10agents-');
+    const wakeups: AgentWakeupEvent[] = [];
+    const orch = new LocalWorkspaceOrchestrator({
+      onWakeup: (ev) => {
+        wakeups.push(ev);
+      }
+    });
+    orchestratorsToClose.push(orch);
+
+    const project = await orch.registerProject('E-Commerce Revamp', workspaceDir);
+
+    // Create 10 independent solo agents inside the same project
+    const agents: AgentInstanceSummary[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      agents.push(
+        await orch.createAgent({
+          agentId: `agent_${i}`,
+          projectId: project.projectId,
+          displayName: `Agent-${i}`,
+          modelId: 'gemini-2.5-pro'
+        })
+      );
+    }
+
+    // Before grouping: every single agent is independent and has zero board/roster snapshot
+    for (const agent of agents) {
+      expect(await orch.buildGroupSnapshotForAgent(agent.agentId)).toBeUndefined();
+    }
+
+    // Use the actual SandboxedTool primitives bound to Agent-3 (chosen as Lead by the user)
+    const leadTools = createCollaborationTools(orch, {
+      projectId: project.projectId,
+      agentId: 'agent_3'
+    });
+    expect(leadTools.map((t) => t.definition.name)).toEqual([
+      'workspace_list_agents',
+      'collab_form_or_update_group',
+      'collab_assign_task',
+      'collab_post_board'
+    ]);
+
+    const leadCtx = makeToolCtx(project.projectId, 'agent_3', project.workspaceRoot);
+
+    const listTool = leadTools.find((t) => t.definition.name === 'workspace_list_agents')!;
+    const listRes = await listTool.execute({}, leadCtx);
+    expect(listRes.ok).toBe(true);
+    const parsedList = JSON.parse(listRes.output) as { count: number };
+    expect(parsedList.count).toBe(10);
+
+    // Lead forms an 8-member CollabGroup (Agent-1..8), leaving Agent-9 & Agent-10 untouched
+    const formGroupTool = leadTools.find((t) => t.definition.name === 'collab_form_or_update_group')!;
+    const formRes = await formGroupTool.execute(
+      {
+        name: '电商改版 8 人项目组',
+        sharedGoal: '重构结账与订单核心链路，设计、前端与后端高效并行交付',
+        leadAgentId: 'agent_3',
+        members: [
+          {
+            agentId: 'agent_3',
+            memberAlias: 'lead',
+            roleDirective: '担任项目负责人，负责需求对齐、架构拆解与验收，不亲自写业务代码'
+          },
+          {
+            agentId: 'agent_4',
+            memberAlias: 'designer',
+            roleDirective: '负责 UI 视觉与交互设计规范产出',
+            focusScope: 'docs/design/'
+          },
+          {
+            agentId: 'agent_1',
+            memberAlias: 'fe-1',
+            roleDirective: '前端工程师 1 号，负责结账页与购物车视图',
+            focusScope: 'apps/web/checkout/'
+          },
+          {
+            agentId: 'agent_2',
+            memberAlias: 'fe-2',
+            roleDirective: '前端工程师 2 号，负责订单列表与售后视图',
+            focusScope: 'apps/web/orders/'
+          },
+          {
+            agentId: 'agent_5',
+            memberAlias: 'be-auth',
+            roleDirective: '后端工程师 1 号，负责身份鉴权服务',
+            focusScope: 'services/auth/'
+          },
+          {
+            agentId: 'agent_6',
+            memberAlias: 'be-order',
+            roleDirective: '后端工程师 2 号，负责订单核心服务',
+            focusScope: 'services/order/'
+          },
+          {
+            agentId: 'agent_7',
+            memberAlias: 'be-pay',
+            roleDirective: '后端工程师 3 号，负责支付网关与回调',
+            focusScope: 'services/payment/'
+          },
+          {
+            agentId: 'agent_8',
+            memberAlias: 'be-inventory',
+            roleDirective: '后端工程师 4 号，负责库存扣减与锁库服务',
+            focusScope: 'services/inventory/'
+          }
+        ]
+      },
+      leadCtx
+    );
+    expect(formRes.ok).toBe(true);
+    const { group } = JSON.parse(formRes.output) as { group: { groupId: string } };
+
+    // Assert all 8 grouped agents get tailored Tier-0 snapshots with free-form roleDirective
+    for (let i = 1; i <= 8; i += 1) {
+      const snapshot = await orch.buildGroupSnapshotForAgent(`agent_${i}`);
+      expect(snapshot).toBeDefined();
+      expect(snapshot).toContain('电商改版 8 人项目组');
+      expect(snapshot).toContain('Group Roster (8 members)');
+    }
+    const leadSnapshot = await orch.buildGroupSnapshotForAgent('agent_3');
+    expect(leadSnapshot).toContain('不亲自写业务代码');
+
+    // Assert the 2 solo chat agents (Agent-9 & Agent-10) remain 100% noise-free (undefined)
+    expect(await orch.buildGroupSnapshotForAgent('agent_9')).toBeUndefined();
+    expect(await orch.buildGroupSnapshotForAgent('agent_10')).toBeUndefined();
+
+    // Also verify collab_assign_task tool works end-to-end for task creation and completion
+    const assignTaskTool = leadTools.find((t) => t.definition.name === 'collab_assign_task')!;
+    const createTaskToolRes = await assignTaskTool.execute(
+      {
+        groupId: group.groupId,
+        title: '输出结账页设计规范',
+        briefContext: '完成结账流交互稿与组件 Token 定义',
+        contractRefs: ['docs/design/checkout-spec.md'],
+        acceptanceCriteria: '设计稿评审通过',
+        assigneeAgentId: '@designer'
+      },
+      leadCtx
+    );
+    expect(createTaskToolRes.ok).toBe(true);
+    const createdByTool = JSON.parse(createTaskToolRes.output) as {
+      task: { taskId: string; status: string; assigneeAgentId: string };
+    };
+    expect(createdByTool.task.status).toBe('ready');
+    expect(createdByTool.task.assigneeAgentId).toBe('agent_4');
+
+    const updateTaskToolRes = await assignTaskTool.execute(
+      {
+        groupId: group.groupId,
+        taskId: createdByTool.task.taskId,
+        status: 'completed',
+        deliverableSummary: '结账流设计规范已归档'
+      },
+      leadCtx
+    );
+    expect(updateTaskToolRes.ok).toBe(true);
+
+    // Even when board messages, tasks, and stray @agent_9 mentions happen in the 8-member group,
+    // the 2 solo chat agents NEVER receive any wakeup and their snapshot remains undefined!
+    wakeups.length = 0;
+    const postBoardTool = leadTools.find((t) => t.definition.name === 'collab_post_board')!;
+    const postRes = await postBoardTool.execute(
+      {
+        groupId: group.groupId,
+        mentions: ['designer', 'agent_9', 'agent_10'],
+        content: '请 @designer 先输出结账流设计规范（顺便提一句 @agent_9 不在组里不该被吵醒）'
+      },
+      leadCtx
+    );
+    expect(postRes.ok).toBe(true);
+
+    // Only designer (agent_4) should be woken up!
+    expect(wakeups.map((w) => w.targetAgentId)).toEqual(['agent_4']);
+    expect(wakeups.some((w) => w.targetAgentId === 'agent_9' || w.targetAgentId === 'agent_10')).toBe(
+      false
+    );
+    expect(await orch.buildGroupSnapshotForAgent('agent_9')).toBeUndefined();
+    expect(await orch.buildGroupSnapshotForAgent('agent_10')).toBeUndefined();
+  });
+
+  it('auto-unlocks downstream Task DAG dependencies, wakes only @mentioned members, and tracks incremental board cursors', async () => {
+    const workspaceDir = await makeTempDir('ca-orch-dag-');
+    const wakeups: AgentWakeupEvent[] = [];
+    const orch = new LocalWorkspaceOrchestrator({
+      onWakeup: (ev) => {
+        wakeups.push(ev);
+      }
+    });
+    orchestratorsToClose.push(orch);
+
+    const project = await orch.registerProject('DAG Demo', workspaceDir);
+    const lead = await orch.createAgent({ projectId: project.projectId, displayName: 'Lead', modelId: 'gpt-5' });
+    const designer = await orch.createAgent({ projectId: project.projectId, displayName: 'Designer', modelId: 'gpt-5' });
+    const beAuth = await orch.createAgent({ projectId: project.projectId, displayName: 'BE-Auth', modelId: 'gpt-5' });
+    const beOrder = await orch.createAgent({ projectId: project.projectId, displayName: 'BE-Order', modelId: 'gpt-5' });
+    const fe1 = await orch.createAgent({ projectId: project.projectId, displayName: 'FE-1', modelId: 'gpt-5' });
+    const fe2 = await orch.createAgent({ projectId: project.projectId, displayName: 'FE-2', modelId: 'gpt-5' });
+
+    const group = await orch.formOrUpdateCollabGroup({
+      projectId: project.projectId,
+      name: 'Checkout Squad',
+      sharedGoal: 'Deliver checkout pipeline',
+      leadAgentId: lead.agentId,
+      members: [
+        { agentId: lead.agentId, memberAlias: 'lead', roleDirective: 'Coordinate delivery' },
+        { agentId: designer.agentId, memberAlias: 'designer', roleDirective: 'UI spec' },
+        { agentId: beAuth.agentId, memberAlias: 'be-auth', roleDirective: 'Auth endpoints' },
+        { agentId: beOrder.agentId, memberAlias: 'be-order', roleDirective: 'Order endpoints' },
+        { agentId: fe1.agentId, memberAlias: 'fe-1', roleDirective: 'Checkout UI' },
+        { agentId: fe2.agentId, memberAlias: 'fe-2', roleDirective: 'Order history UI' }
+      ]
+    });
+
+    // Diamond DAG: T1 -> (T2, T3) -> T4
+    const t1 = await orch.createTask({
+      groupId: group.groupId,
+      title: 'T1: Checkout Design & API Contract',
+      briefContext: 'Define OpenAPI schema and Figma tokens',
+      contractRefs: ['docs/contracts/checkout-v1.yaml'],
+      acceptanceCriteria: 'Contract committed and reviewed',
+      assigneeAgentId: designer.agentId
+    });
+    const t2 = await orch.createTask({
+      groupId: group.groupId,
+      title: 'T2: Auth Token Verification Endpoint',
+      briefContext: 'Implement JWT validation for checkout',
+      acceptanceCriteria: 'Unit tests pass',
+      assigneeAgentId: beAuth.agentId,
+      dependsOn: [t1.taskId]
+    });
+    const t3 = await orch.createTask({
+      groupId: group.groupId,
+      title: 'T3: Order Creation Endpoint',
+      briefContext: 'Implement idempotent order creation',
+      acceptanceCriteria: 'Integration tests pass',
+      assigneeAgentId: beOrder.agentId,
+      dependsOn: [t1.taskId]
+    });
+    const t4 = await orch.createTask({
+      groupId: group.groupId,
+      title: 'T4: Checkout Frontend Integration',
+      briefContext: 'Wire checkout form to Auth + Order APIs',
+      acceptanceCriteria: 'E2E checkout flow passes',
+      assigneeAgentId: fe1.agentId,
+      dependsOn: [t2.taskId, t3.taskId]
+    });
+
+    expect(t1.status).toBe('ready');
+    expect(t2.status).toBe('pending');
+    expect(t3.status).toBe('pending');
+    expect(t4.status).toBe('pending');
+    // Only T1's assignee (designer) was woken initially
+    expect(wakeups.map((w) => [w.reason, w.targetAgentId])).toEqual([
+      ['task_assigned', designer.agentId]
+    ]);
+
+    wakeups.length = 0;
+
+    // Completing T1 unlocks T2 and T3 simultaneously, leaving T4 pending
+    const res1 = await orch.updateTaskStatus({
+      taskId: t1.taskId,
+      status: 'completed',
+      actorAgentId: designer.agentId,
+      deliverableSummary: 'Published checkout-v1.yaml'
+    });
+    expect(res1.unlockedTasks.map((t) => t.taskId).sort()).toEqual([t2.taskId, t3.taskId].sort());
+    expect(wakeups.map((w) => [w.reason, w.targetAgentId]).sort()).toEqual(
+      [
+        ['task_unlocked', beAuth.agentId],
+        ['task_unlocked', beOrder.agentId]
+      ].sort()
+    );
+    expect(orch.store.getTask(t4.taskId)?.status).toBe('pending');
+
+    wakeups.length = 0;
+
+    // Completing T2 alone must NOT unlock T4 yet (T3 still incomplete)
+    const res2 = await orch.updateTaskStatus({
+      taskId: t2.taskId,
+      status: 'completed',
+      actorAgentId: beAuth.agentId
+    });
+    expect(res2.unlockedTasks).toHaveLength(0);
+    expect(wakeups).toHaveLength(0);
+    expect(orch.store.getTask(t4.taskId)?.status).toBe('pending');
+
+    // Completing T3 completes all prerequisites of T4 -> unlocks T4 and wakes fe-1
+    const res3 = await orch.updateTaskStatus({
+      taskId: t3.taskId,
+      status: 'completed',
+      actorAgentId: beOrder.agentId
+    });
+    expect(res3.unlockedTasks.map((t) => t.taskId)).toEqual([t4.taskId]);
+    expect(orch.store.getTask(t4.taskId)?.status).toBe('ready');
+    expect(wakeups.map((w) => [w.reason, w.targetAgentId])).toEqual([
+      ['task_unlocked', fe1.agentId]
+    ]);
+
+    // Targeted @mention wakeups & incremental board cursor tracking
+    wakeups.length = 0;
+    const post1 = await orch.postBoardMessage({
+      groupId: group.groupId,
+      authorAgentId: beOrder.agentId,
+      content: 'Order API live at /v1/orders — @fe-1 ready for integration!'
+    });
+    // Self-mention / unmentioned peers (fe-2, lead, designer, be-auth) get ZERO wakeups
+    expect(post1.resolvedMentionAgentIds).toEqual([fe1.agentId]);
+    expect(wakeups.map((w) => [w.reason, w.targetAgentId])).toEqual([
+      ['board_mention', fe1.agentId]
+    ]);
+    expect(wakeups.some((w) => w.targetAgentId === fe2.agentId)).toBe(false);
+
+    const post2 = await orch.postBoardMessage({
+      groupId: group.groupId,
+      authorAgentId: lead.agentId,
+      mentions: ['fe-1', 'be-order'],
+      content: 'Please verify idempotency key header before merging.'
+    });
+
+    // Incremental read for fe-1 consumes [post1, post2] and advances cursor
+    const firstBatch = await orch.readUnreadBoardMessages(group.groupId, fe1.agentId);
+    expect(firstBatch.map((m) => m.msgSeq)).toEqual([post1.message.msgSeq, post2.message.msgSeq]);
+
+    // Immediate re-read yields empty list
+    expect(await orch.readUnreadBoardMessages(group.groupId, fe1.agentId)).toEqual([]);
+
+    // Posting a 3rd message yields ONLY the new message on next cursor read
+    const post3 = await orch.postBoardMessage({
+      groupId: group.groupId,
+      authorAgentId: designer.agentId,
+      content: '@fe-1 Updated spacing tokens.'
+    });
+    const secondBatch = await orch.readUnreadBoardMessages(group.groupId, fe1.agentId);
+    expect(secondBatch.map((m) => m.msgSeq)).toEqual([post3.message.msgSeq]);
+  });
+
+  it('detects stalled active groups via zero-token StallWatchdog and wakes only leadAgentId', async () => {
+    const workspaceDir = await makeTempDir('ca-orch-watchdog-');
+    const wakeups: AgentWakeupEvent[] = [];
+    const orch = new LocalWorkspaceOrchestrator({
+      onWakeup: (ev) => {
+        wakeups.push(ev);
+      }
+    });
+    orchestratorsToClose.push(orch);
+
+    const project = await orch.registerProject('Watchdog Project', workspaceDir);
+    const lead = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Lead',
+      modelId: 'deepseek-reasoner',
+      lifecycleState: 'WAITING'
+    });
+    const dev = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Dev',
+      modelId: 'deepseek-reasoner',
+      lifecycleState: 'WORKING'
+    });
+    const solo = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Solo-Chat',
+      modelId: 'deepseek-reasoner',
+      lifecycleState: 'WAITING'
+    });
+
+    const group = await orch.formOrUpdateCollabGroup({
+      projectId: project.projectId,
+      name: 'Backend Squad',
+      sharedGoal: 'Ship API v2',
+      leadAgentId: lead.agentId,
+      members: [
+        { agentId: lead.agentId, memberAlias: 'lead', roleDirective: 'Coordinate work' },
+        { agentId: dev.agentId, memberAlias: 'be-1', roleDirective: 'Write endpoints' }
+      ]
+    });
+
+    const task = await orch.createTask({
+      groupId: group.groupId,
+      title: 'Implement rate limiter',
+      briefContext: 'Add token bucket middleware',
+      acceptanceCriteria: 'Tests pass',
+      assigneeAgentId: dev.agentId
+    });
+    wakeups.length = 0;
+
+    let externalApprovalPending = false;
+    const watchdog = new StallWatchdog(orch, {
+      hasPendingApprovals: () => externalApprovalPending
+    });
+
+    // 1. Member is WORKING -> NOT stalled
+    expect(await watchdog.checkStalledGroups()).toHaveLength(0);
+
+    // 2. Member is AWAITING_APPROVAL -> NOT stalled
+    await orch.updateAgentLifecycleState(dev.agentId, 'AWAITING_APPROVAL');
+    expect(await watchdog.checkStalledGroups()).toHaveLength(0);
+
+    // 3. All members WAITING, but external approval queue pending -> NOT stalled
+    await orch.updateAgentLifecycleState(dev.agentId, 'WAITING');
+    externalApprovalPending = true;
+    expect(await watchdog.checkStalledGroups()).toHaveLength(0);
+
+    // 4. All members WAITING, zero approvals pending, task still incomplete -> STALLED!
+    externalApprovalPending = false;
+    const pulses = await watchdog.checkStalledGroups();
+    expect(pulses).toHaveLength(1);
+    expect(pulses[0]?.groupId).toBe(group.groupId);
+    expect(pulses[0]?.leadAgentId).toBe(lead.agentId);
+    expect(pulses[0]?.incompleteTasks.map((t) => t.taskId)).toEqual([task.taskId]);
+    expect(pulses[0]?.boardMessage.content).toContain(task.taskId);
+
+    // Exclusively lead received the stall_watchdog wakeup; dev and solo got nothing
+    expect(wakeups.map((w) => [w.reason, w.targetAgentId])).toEqual([
+      ['stall_watchdog', lead.agentId]
+    ]);
+    expect(wakeups.some((w) => w.targetAgentId === dev.agentId || w.targetAgentId === solo.agentId)).toBe(
+      false
+    );
+
+    // 5. Once all tasks complete, group is no longer stalled
+    await orch.updateTaskStatus({ taskId: task.taskId, status: 'completed' });
+    expect(await watchdog.checkStalledGroups()).toHaveLength(0);
+  });
+
+  it('manages isolated Git worktrees, runs in-memory merge-tree conflict preflight, and cleans up safely', async () => {
+    const tempBase = await makeTempDir('ca-orch-git-');
+    const repoDir = join(tempBase, 'repo');
+    const worktreesDir = join(tempBase, 'worktrees');
+    await mkdir(repoDir, { recursive: true });
+
+    // Initialize a real temporary Git repository with local author config (CI/VPS safe)
+    await runGitCmd(repoDir, ['init']);
+    await runGitCmd(repoDir, ['config', 'user.name', 'ConsumAgent Test']);
+    await runGitCmd(repoDir, ['config', 'user.email', 'test@consumagent.local']);
+    await writeFile(join(repoDir, 'README.md'), '# ConsumAgent Repo\n', 'utf8');
+    await writeFile(join(repoDir, 'shared.ts'), 'export const VERSION = "1.0.0";\n', 'utf8');
+    await runGitCmd(repoDir, ['add', '.']);
+    await runGitCmd(repoDir, ['commit', '-m', 'initial commit']);
+
+    // Verify sandbox helper blocks .git/hooks, .git/config, and parent traversal
+    await expect(assertWithinWorkspaceSandbox(repoDir, '.git/hooks/pre-commit')).rejects.toThrow(
+      WorktreeScopeError
+    );
+    await expect(assertWithinWorkspaceSandbox(repoDir, '.git/config')).rejects.toThrow(
+      WorktreeScopeError
+    );
+    await expect(assertWithinWorkspaceSandbox(repoDir, '../escape.txt')).rejects.toThrow(
+      WorktreeScopeError
+    );
+
+    const manager = new GitWorktreeManager({ worktreeBaseDir: worktreesDir });
+    expect(buildWorktreeBranchName('proj_alpha42', 'fe-1')).toBe('ca/alpha42/fe-1');
+
+    const wtFe = await manager.createWorktree({
+      projectId: 'proj_alpha42',
+      workspaceRoot: repoDir,
+      alias: 'fe-1'
+    });
+    const wtBe = await manager.createWorktree({
+      projectId: 'proj_alpha42',
+      workspaceRoot: repoDir,
+      alias: 'be-1'
+    });
+
+    expect(wtFe.branchName).toBe('ca/alpha42/fe-1');
+    expect(wtBe.branchName).toBe('ca/alpha42/be-1');
+
+    const listed = await manager.listWorktrees(repoDir);
+    expect(listed.length).toBe(3);
+
+    // 1. Clean (non-overlapping) edits across the two branches -> zero conflicts
+    await writeFile(join(wtFe.worktreePath, 'frontend.ts'), 'export const ui = true;\n', 'utf8');
+    await runGitCmd(wtFe.worktreePath, ['add', 'frontend.ts']);
+    await runGitCmd(wtFe.worktreePath, ['commit', '-m', 'add frontend module']);
+
+    await writeFile(join(wtBe.worktreePath, 'backend.ts'), 'export const api = true;\n', 'utf8');
+    await runGitCmd(wtBe.worktreePath, ['add', 'backend.ts']);
+    await runGitCmd(wtBe.worktreePath, ['commit', '-m', 'add backend module']);
+
+    const cleanPreview = await manager.previewMergeConflicts({
+      workspaceRoot: repoDir,
+      targetRef: wtFe.branchName,
+      sourceRef: wtBe.branchName
+    });
+    expect(cleanPreview.hasConflicts).toBe(false);
+    expect(cleanPreview.conflictingFiles).toEqual([]);
+
+    // 2. Conflicting edits to the same line of shared.ts -> detected purely in memory
+    await writeFile(join(wtFe.worktreePath, 'shared.ts'), 'export const VERSION = "2.0.0-fe";\n', 'utf8');
+    await runGitCmd(wtFe.worktreePath, ['add', 'shared.ts']);
+    await runGitCmd(wtFe.worktreePath, ['commit', '-m', 'fe bumps shared version']);
+
+    await writeFile(join(wtBe.worktreePath, 'shared.ts'), 'export const VERSION = "2.0.0-be";\n', 'utf8');
+    await runGitCmd(wtBe.worktreePath, ['add', 'shared.ts']);
+    await runGitCmd(wtBe.worktreePath, ['commit', '-m', 'be bumps shared version']);
+
+    const conflictPreview = await manager.previewMergeConflicts({
+      workspaceRoot: repoDir,
+      targetRef: wtFe.branchName,
+      sourceRef: wtBe.branchName
+    });
+    expect(conflictPreview.hasConflicts).toBe(true);
+    expect(conflictPreview.conflictingFiles).toContain('shared.ts');
+
+    // Main working tree must remain completely clean after in-memory merge-tree
+    expect(await runGitCmd(repoDir, ['status', '--porcelain'])).toBe('');
+
+    // Scope safety: refusing to remove main repo root or an unregistered directory
+    await expect(
+      manager.removeWorktree({ workspaceRoot: repoDir, worktreePath: repoDir })
+    ).rejects.toThrow(WorktreeScopeError);
+    await expect(
+      manager.removeWorktree({ workspaceRoot: repoDir, worktreePath: join(tempBase, 'unrelated') })
+    ).rejects.toThrow(WorktreeScopeError);
+
+    // Cleanly remove worktrees and delete ca/* branches
+    await manager.removeWorktree({
+      workspaceRoot: repoDir,
+      worktreePath: wtFe.worktreePath,
+      branchName: wtFe.branchName,
+      force: true,
+      deleteBranch: true
+    });
+    await manager.removeWorktree({
+      workspaceRoot: repoDir,
+      worktreePath: wtBe.worktreePath,
+      branchName: wtBe.branchName,
+      force: true,
+      deleteBranch: true
+    });
+
+    const afterCleanup = await manager.listWorktrees(repoDir);
+    expect(afterCleanup.length).toBe(1);
+  });
+
+  it('enforces anti-CSWSH 403 auth/Origin checks, serves JSON-RPC 2.0, and replays SSE events from lastSeenSeq', async () => {
+    const tempBase = await makeTempDir('ca-orch-gw-');
+    const dirA = join(tempBase, 'proj-a');
+    const dirB = join(tempBase, 'proj-b');
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+
+    const orch = new LocalWorkspaceOrchestrator();
+    orchestratorsToClose.push(orch);
+
+    const capturedBeacons: string[] = [];
+    const gateway = new LocalDaemonGateway(orch, {
+      sseHeartbeatMs: 0,
+      beaconWriter: (line) => {
+        capturedBeacons.push(line);
+      }
+    });
+    gatewaysToStop.push(gateway);
+
+    const started = await gateway.start();
+    expect(started.host).toBe('127.0.0.1');
+    expect(started.port).toBeGreaterThan(0);
+    expect(started.token.length).toBe(64);
+    expect(started.beacon).toEqual({ port: started.port, status: 'ready' });
+    expect(capturedBeacons).toHaveLength(1);
+    expect(JSON.parse(capturedBeacons[0]!) as DaemonHandshakeBeacon).toEqual({
+      port: started.port,
+      status: 'ready'
+    });
+
+    const rpcBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'gateway.ping' });
+
+    // 1. Missing Bearer token -> HTTP 403
+    const noTokenRes = await fetch(`${started.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: rpcBody
+    });
+    expect(noTokenRes.status).toBe(403);
+
+    // 2. Wrong Bearer token -> HTTP 403
+    const badTokenRes = await fetch(`${started.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer invalid-token-value'
+      },
+      body: rpcBody
+    });
+    expect(badTokenRes.status).toBe(403);
+
+    // 3. Valid Bearer token but unauthorized Origin (CSWSH defense) -> HTTP 403
+    const evilOriginRpc = await fetch(`${started.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${started.token}`,
+        Origin: 'https://evil-attacker.example'
+      },
+      body: rpcBody
+    });
+    expect(evilOriginRpc.status).toBe(403);
+
+    const nullOriginRpc = await fetch(`${started.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${started.token}`,
+        Origin: 'null'
+      },
+      body: rpcBody
+    });
+    expect(nullOriginRpc.status).toBe(403);
+
+    // 4. Valid Bearer token + allowed Origin on JSON-RPC 2.0 -> HTTP 200
+    const pingRes = await fetch(`${started.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${started.token}`,
+        Origin: 'tauri://localhost'
+      },
+      body: rpcBody
+    });
+    expect(pingRes.status).toBe(200);
+    const pingJson = (await pingRes.json()) as JsonRpcResponse<{ ok: boolean; status: string }>;
+    expect('result' in pingJson && pingJson.result.ok).toBe(true);
+
+    // Register two projects via RPC
+    const regProject = async (id: number, name: string, workspaceRoot: string) => {
+      const res = await fetch(`${started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${started.token}`,
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'project.register',
+          params: { name, workspaceRoot }
+        })
+      });
+      const data = (await res.json()) as JsonRpcResponse<{ projectId: string }>;
+      if (!('result' in data)) {
+        throw new Error(`RPC failed: ${JSON.stringify(data)}`);
+      }
+      return data.result;
+    };
+
+    const projA = await regProject(2, 'Gateway Proj A', dirA);
+    const projB = await regProject(3, 'Gateway Proj B', dirB);
+
+    // Emit 4 ordered events in Project A and 1 event in Project B
+    for (let turn = 1; turn <= 4; turn += 1) {
+      orch.recordEvent({
+        projectId: projA.projectId,
+        agentId: 'agent_a',
+        runId: 'run_a',
+        payload: { type: 'message.delta', turn, channel: 'text', delta: `chunk-${turn}` }
+      });
+    }
+    orch.recordEvent({
+      projectId: projB.projectId,
+      agentId: 'agent_b',
+      runId: 'run_b',
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'other-project-secret' }
+    });
+
+    // Verify RPC session.subscribe lastSeenSeq=2 returns missing frames [3, 4] only
+    const subRpcRes = await fetch(`${started.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${started.token}`,
+        Origin: 'tauri://localhost'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'session.subscribe',
+        params: { projectId: projA.projectId, lastSeenSeq: 2 }
+      })
+    });
+    expect(subRpcRes.status).toBe(200);
+    const subRpcJson = (await subRpcRes.json()) as JsonRpcResponse<{
+      latestSeq: number;
+      events: EventEnvelope[];
+    }>;
+    expect('result' in subRpcJson).toBe(true);
+    if ('result' in subRpcJson) {
+      expect(subRpcJson.result.latestSeq).toBe(4);
+      expect(subRpcJson.result.events.map((e) => e.seq)).toEqual([3, 4]);
+    }
+
+    // SSE security check: evil Origin and missing token -> HTTP 403
+    const evilSse = await fetch(
+      `${started.baseUrl}/events?projectId=${projA.projectId}&lastSeenSeq=2`,
+      {
+        headers: {
+          Authorization: `Bearer ${started.token}`,
+          Origin: 'https://evil-attacker.example'
+        }
+      }
+    );
+    expect(evilSse.status).toBe(403);
+
+    const noAuthSse = await fetch(
+      `${started.baseUrl}/events?projectId=${projA.projectId}&lastSeenSeq=2`
+    );
+    expect(noAuthSse.status).toBe(403);
+
+    // SSE reconnect catch-up (lastSeenSeq=2 -> replays seq 3 & 4, then streams live seq 5)
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(
+      `${started.baseUrl}/events?projectId=${projA.projectId}&lastSeenSeq=2`,
+      {
+        headers: {
+          Authorization: `Bearer ${started.token}`,
+          Origin: 'tauri://localhost'
+        },
+        signal: sseAbort.signal
+      }
+    );
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let rawBuffer = '';
+    const collected: ParsedSseEvent[] = [];
+
+    const readUntilCount = async (targetCount: number): Promise<void> => {
+      while (collected.length < targetCount) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        rawBuffer += decoder.decode(value, { stream: true });
+        const parsed = parseSseFrames(rawBuffer);
+        rawBuffer = parsed.rest;
+        collected.push(...parsed.events);
+      }
+    };
+
+    // Wait for backlog catch-up frames seq 3 and seq 4
+    await readUntilCount(2);
+    expect(collected.map((e) => e.id)).toEqual([3, 4]);
+
+    // Emit a live event in Project B (must NOT leak to Project A stream) and Project A seq 5
+    orch.recordEvent({
+      projectId: projB.projectId,
+      agentId: 'agent_b',
+      runId: 'run_b',
+      payload: { type: 'message.delta', turn: 2, channel: 'text', delta: 'isolated-project-b' }
+    });
+    orch.recordEvent({
+      projectId: projA.projectId,
+      agentId: 'agent_a',
+      runId: 'run_a',
+      payload: { type: 'message.delta', turn: 5, channel: 'text', delta: 'live-chunk-5' }
+    });
+
+    await readUntilCount(3);
+    expect(collected.map((e) => e.id)).toEqual([3, 4, 5]);
+    expect(collected.every((e) => e.data.projectId === projA.projectId)).toBe(true);
+
+    await reader.cancel().catch(() => {});
+    sseAbort.abort();
+  });
+});

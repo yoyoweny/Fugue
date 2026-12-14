@@ -1,0 +1,83 @@
+export {
+  buildContextualHeader,
+  buildContextualText,
+  chunkMarkdownDocument,
+  estimateTextTokens,
+  type ChunkDocumentContext,
+  type ChunkedDocumentResult,
+  type ChunkerOptions,
+  type ParsedSection,
+  type StructuredChunk
+} from './chunker.js';
+
+export {
+  cosineSimilarity,
+  EmbeddingProviderError,
+  embedSingleQuery,
+  HashEmbeddingProvider,
+  HttpRerankerProvider,
+  l2Normalize,
+  OpenAICompatEmbeddingProvider,
+  quantizeInt8,
+  type EmbeddingProvider,
+  type FetchLike,
+  type FetchRequestInit,
+  type HashEmbeddingProviderOptions,
+  type HttpRerankerOptions,
+  type OpenAICompatEmbeddingOptions,
+  type QuantizedInt8Vector,
+  type RerankCandidate,
+  type RerankResult,
+  type RerankerProvider
+} from './embedding.js';
+
+export {
+  escapeFts5Phrase,
+  extractFts5QueryTerms,
+  InProcessBlobVectorIndex,
+  SqliteKnowledgeStore,
+  type CandidateDocumentFilter,
+  type CatalogCollectionSummary,
+  type CatalogDocumentSummary,
+  type CreateCollectionInput,
+  type ExtractedQueryTerms,
+  type HydratedChunkRow,
+  type InsertDocumentTransactionParams,
+  type InsertDocumentTransactionResult,
+  type KnowledgeSectionContent,
+  type LexicalSearchHit,
+  type ReadSectionOptions,
+  type SqliteKnowledgeStoreOptions,
+  type VectorIndexBackend,
+  type VectorQuantizationMode,
+  type VectorSearchResult,
+  type VectorUpsertEntry
+} from './store.js';
+
+export {
+  computeContentSha256,
+  KnowledgeIngestionPipeline,
+  type IngestDocumentInput,
+  type IngestDocumentResult,
+  type KnowledgeIngestionPipelineOptions
+} from './ingestion.js';
+
+export {
+  SqliteTemporalKnowledgeEngine,
+  type LineageVersionComparison,
+  type SqliteTemporalKnowledgeEngineOptions,
+  type TemporalKnowledgeEngine,
+  type TemporalKnowledgeQuery,
+  type VersionSectionDiff
+} from './engine.js';
+
+export {
+  createKbHistoryTool,
+  createKbReadSectionTool,
+  createKbSearchTool,
+  createKnowledgeTools,
+  createKnowledgeToolsForTrustDomain,
+  resolveEffectiveClearanceTiers,
+  type KnowledgeToolBindingOptions,
+  type TrustDomainKnowledgeToolOptions
+} from './kb-tools.js';

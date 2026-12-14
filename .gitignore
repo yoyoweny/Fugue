@@ -1,0 +1,66 @@
+# ============================================================================
+# 1. Secrets, Credentials & Apple Signing Certificates (NEVER COMMIT)
+# ============================================================================
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+*.key
+*.cer
+*.crt
+*.der
+*.mobileprovision
+*secret*
+*credentials*.json
+auth.json
+oauth*.json
+
+# ============================================================================
+# 2. Private Remote Dev / Local Machine Configs (NEVER COMMIT)
+# ============================================================================
+.local/
+.dev-vps*
+*.local.json
+*.local.yaml
+*.local.md
+
+# ============================================================================
+# 3. Runtime Databases, Session Traces & User Artifacts (NEVER COMMIT)
+# ============================================================================
+.consumagent/
+.trace/
+traces/
+*.jsonl
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# ============================================================================
+# 4. Build Artifacts & Dependencies (Zero Local Build Artifacts Policy)
+# ============================================================================
+node_modules/
+.pnpm-store/
+dist/
+build/
+out/
+target/
+.turbo/
+coverage/
+*.tsbuildinfo
+*.dmg
+*.msi
+*.exe
+*.app/
+
+# ============================================================================
+# 5. OS & Editor Metadata
+# ============================================================================
+.DS_Store
+Thumbs.db
+.idea/
+*.swp

@@ -1,0 +1,1072 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import {
+  resolveAllowedClearanceTiers,
+  type ModelTrustDomain,
+  type ToolExecutionContext
+} from '@consumagent/protocol';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  chunkMarkdownDocument,
+  createKnowledgeTools,
+  createKnowledgeToolsForTrustDomain,
+  estimateTextTokens,
+  HashEmbeddingProvider,
+  KnowledgeIngestionPipeline,
+  OpenAICompatEmbeddingProvider,
+  resolveEffectiveClearanceTiers,
+  SqliteKnowledgeStore,
+  SqliteTemporalKnowledgeEngine,
+  type EmbeddingProvider,
+  type FetchRequestInit,
+  type RerankerProvider
+} from './index.js';
+
+function makeToolCtx(projectId = 'proj_alpha'): ToolExecutionContext {
+  return {
+    projectId,
+    agentId: 'agent_kb_test',
+    runId: 'run_kb_001',
+    workspaceRoot: '/tmp/consumagent-kb-test',
+    artifactDir: '/tmp/consumagent-kb-test/.artifacts',
+    snapshotDir: '/tmp/consumagent-kb-test/.snapshots'
+  };
+}
+
+class CountingEmbeddingProvider implements EmbeddingProvider {
+  readonly modelId: string;
+  readonly dimensions: number;
+  callCount = 0;
+  totalTextsEmbedded = 0;
+  private readonly inner: EmbeddingProvider;
+
+  constructor(inner: EmbeddingProvider) {
+    this.inner = inner;
+    this.modelId = inner.modelId;
+    this.dimensions = inner.dimensions;
+  }
+
+  async embedTexts(texts: readonly string[], signal?: AbortSignal): Promise<Float32Array[]> {
+    this.callCount += 1;
+    this.totalTextsEmbedded += texts.length;
+    return this.inner.embedTexts(texts, signal);
+  }
+}
+
+describe('@consumagent/knowledge (Layer 3D Temporal Hybrid RAG)', () => {
+  const openStores: SqliteKnowledgeStore[] = [];
+
+  const trackStore = (store: SqliteKnowledgeStore): SqliteKnowledgeStore => {
+    openStores.push(store);
+    return store;
+  };
+
+  afterEach(() => {
+    while (openStores.length > 0) {
+      const store = openStores.pop();
+      store?.close();
+    }
+  });
+
+  it('enforces temporal lineage transitions (v1.0 -> v2.0 -> v3.0): active-only default, asOfDate snapshots, and kb_history chain', async () => {
+    const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:' }));
+    const embedder = new HashEmbeddingProvider({ dimensions: 128 });
+    const pipeline = new KnowledgeIngestionPipeline({ store, embedder });
+    const engine = new SqliteTemporalKnowledgeEngine({ store, embedder });
+
+    store.createCollection({
+      collectionId: 'col_enterprise_policy',
+      name: '企业合规制度库',
+      scope: 'global',
+      defaultTier: 'internal',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+
+    const v1 = await pipeline.ingestDocument({
+      collectionId: 'col_enterprise_policy',
+      lineageId: 'POL-DATA-SEC',
+      title: '企业数据跨境合规管理办法',
+      version: 'v1.0',
+      effectiveFrom: '2025-01-01',
+      sourceUri: 'kb://policies/pol-data-sec-v1.md',
+      changeSummary: '初版发布：确立 72 小时报备制度',
+      content: [
+        '# 第一章 总则',
+        '本办法适用于全部业务线的数据出境活动。',
+        '',
+        '## 1.2 报备与豁免规则',
+        '研发测试数据跨境传输必须在 72 小时内完成人工纸质报备，暂不开放免评估通道。'
+      ].join('\n')
+    });
+
+    const v2 = await pipeline.ingestDocument({
+      collectionId: 'col_enterprise_policy',
+      lineageId: 'POL-DATA-SEC',
+      title: '企业数据跨境合规管理办法',
+      version: 'v2.0',
+      effectiveFrom: '2025-06-01',
+      sourceUri: 'kb://policies/pol-data-sec-v2.md',
+      changeSummary: '缩短报备时限至 48 小时并允许脱敏抽检',
+      content: [
+        '# 第一章 总则',
+        '本办法适用于全部业务线的数据出境活动与合作方接口。',
+        '',
+        '## 1.2 报备与豁免规则',
+        '研发测试脱敏数据跨境传输必须在 48 小时内线上备案，单批不超过 10 万条可简化审批。'
+      ].join('\n')
+    });
+
+    const v3 = await pipeline.ingestDocument({
+      collectionId: 'col_enterprise_policy',
+      lineageId: 'POL-DATA-SEC',
+      title: '企业数据跨境合规管理办法',
+      version: 'v3.0',
+      effectiveFrom: '2026-01-01',
+      sourceUri: 'kb://policies/pol-data-sec-v3.md',
+      changeSummary: '推行 24 小时电子报备与绿色通道豁免',
+      content: [
+        '# 第一章 总则',
+        '本办法适用于全部业务线的数据出境活动与 AI 模型推理调用。',
+        '',
+        '## 1.2 报备与豁免规则',
+        '研发测试脱敏数据跨境传输必须在 24 小时内电子报备；符合 SEC-2026-04 标准的场景可走绿色通道免予前置安全评估。'
+      ].join('\n')
+    });
+
+    // Verify atomic supersession links and half-open effective date windows
+    expect(v1.supersededDocId).toBeUndefined();
+    expect(v2.supersededDocId).toBe(v1.doc.docId);
+    expect(v3.supersededDocId).toBe(v2.doc.docId);
+
+    const v1Stored = store.getDocument(v1.doc.docId);
+    const v2Stored = store.getDocument(v2.doc.docId);
+    const v3Stored = store.getDocument(v3.doc.docId);
+
+    expect(v1Stored?.status).toBe('superseded');
+    expect(v1Stored?.effectiveUntil).toBe('2025-06-01');
+    expect(v2Stored?.status).toBe('superseded');
+    expect(v2Stored?.effectiveUntil).toBe('2026-01-01');
+    expect(v2Stored?.supersedesDocId).toBe(v1.doc.docId);
+    expect(v3Stored?.status).toBe('active');
+    expect(v3Stored?.effectiveUntil).toBeUndefined();
+    expect(v3Stored?.supersedesDocId).toBe(v2.doc.docId);
+
+    // Default active search: 100% of hits must be v3.0 (zero superseded leakage)
+    const activeHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal'],
+      query: '研发测试数据跨境传输报备时限'
+    });
+    expect(activeHits.length).toBeGreaterThan(0);
+    expect(activeHits.every((h) => h.citation.version === 'v3.0')).toBe(true);
+    expect(activeHits.every((h) => h.citation.status === 'active')).toBe(true);
+    expect(activeHits.some((h) => h.content.includes('24 小时'))).toBe(true);
+    expect(activeHits.some((h) => h.content.includes('72 小时') || h.content.includes('48 小时'))).toBe(false);
+
+    // Even searching a phrase unique to superseded v1.0 must NOT leak v1.0 in default active mode
+    const supersededLeakCheck = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal'],
+      query: '人工纸质报备 72 小时'
+    });
+    expect(supersededLeakCheck.every((h) => h.citation.version === 'v3.0')).toBe(true);
+
+    // Point-in-time historical snapshot: 2025-03-15 -> strictly v1.0
+    const asOfV1 = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal'],
+      query: '研发测试数据跨境传输报备',
+      asOfDate: '2025-03-15'
+    });
+    expect(asOfV1.length).toBeGreaterThan(0);
+    expect(asOfV1.every((h) => h.citation.version === 'v1.0')).toBe(true);
+    expect(asOfV1.some((h) => h.content.includes('72 小时'))).toBe(true);
+
+    // Exact transition boundary 2025-06-01 -> strictly v2.0 (half-open [effective_from, effective_until))
+    const asOfV2Boundary = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal'],
+      query: '研发测试脱敏数据跨境传输备案',
+      asOfDate: '2025-06-01'
+    });
+    expect(asOfV2Boundary.length).toBeGreaterThan(0);
+    expect(asOfV2Boundary.every((h) => h.citation.version === 'v2.0')).toBe(true);
+    expect(asOfV2Boundary.some((h) => h.content.includes('48 小时'))).toBe(true);
+
+    // Pre-existence date -> empty
+    const beforeV1 = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal'],
+      query: '研发测试数据跨境传输',
+      asOfDate: '2024-12-31'
+    });
+    expect(beforeV1).toEqual([]);
+
+    // Lineage history returns full chronological chain v1.0 -> v2.0 -> v3.0
+    const history = await engine.getLineageHistory('POL-DATA-SEC', ['public', 'internal'], 'proj_alpha');
+    expect(history.map((d) => d.version)).toEqual(['v1.0', 'v2.0', 'v3.0']);
+    expect(history[1]?.supersedesDocId).toBe(history[0]?.docId);
+    expect(history[2]?.supersedesDocId).toBe(history[1]?.docId);
+
+    // Verify kb_history tool renders lineage chain and section diff
+    const tools = createKnowledgeTools(engine, {
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal']
+    });
+    const kbHistory = tools.find((t) => t.definition.name === 'kb_history');
+    expect(kbHistory).toBeDefined();
+    const historyOut = await kbHistory!.execute(
+      { lineageId: 'POL-DATA-SEC', fromVersion: 'v1.0', toVersion: 'v3.0' },
+      makeToolCtx('proj_alpha')
+    );
+    expect(historyOut.ok).toBe(true);
+    expect(historyOut.output).toContain('v1.0');
+    expect(historyOut.output).toContain('v2.0');
+    expect(historyOut.output).toContain('v3.0');
+    expect(historyOut.output).toContain('Section Diff (v1.0 -> v3.0)');
+    expect(historyOut.output).toContain('[MODIFIED]');
+  });
+
+  it('enforces global sharing, strict cross-project isolation, and confidential ACL blocking across all entry points', async () => {
+    const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:' }));
+    const embedder = new HashEmbeddingProvider({ dimensions: 128 });
+    const pipeline = new KnowledgeIngestionPipeline({ store, embedder });
+    const engine = new SqliteTemporalKnowledgeEngine({ store, embedder });
+
+    store.createCollection({
+      collectionId: 'col_global',
+      name: '全局规范库',
+      scope: 'global',
+      defaultTier: 'public',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+    store.createCollection({
+      collectionId: 'col_proj_a',
+      name: 'Alpha 专属库',
+      scope: 'project',
+      projectId: 'proj_alpha',
+      defaultTier: 'internal',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+    store.createCollection({
+      collectionId: 'col_proj_b',
+      name: 'Beta 专属库',
+      scope: 'project',
+      projectId: 'proj_beta',
+      defaultTier: 'internal',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+
+    await pipeline.ingestDocument({
+      collectionId: 'col_global',
+      lineageId: 'GLB-API-STYLE',
+      title: '全局 REST 接口规范',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'public',
+      sourceUri: 'kb://global/rest.md',
+      content: '# REST 命名规范\n所有服务统一采用 GLOBAL-REST-99 错误码格式与 JSON 响应体。'
+    });
+
+    const alphaInternal = await pipeline.ingestDocument({
+      collectionId: 'col_proj_a',
+      lineageId: 'ALPHA-ARCH',
+      title: 'Alpha 支付架构',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'internal',
+      sourceUri: 'kb://alpha/arch.md',
+      content: '# 支付通道\nAlpha 项目采用 ALPHA-PAY-77 幂等令牌策略防止重复扣款。'
+    });
+
+    const alphaConfidential = await pipeline.ingestDocument({
+      collectionId: 'col_proj_a',
+      lineageId: 'ALPHA-SECRET-KEYS',
+      title: 'Alpha 机密风控阈值',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'confidential',
+      sourceUri: 'kb://alpha/confidential.md',
+      content: '# 机密风控参数\n内部反欺诈模型阈值为 CONF-RISK-9988，仅限内网私密模型访问。'
+    });
+
+    const betaInternal = await pipeline.ingestDocument({
+      collectionId: 'col_proj_b',
+      lineageId: 'BETA-ARCH',
+      title: 'Beta 仓储架构',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'internal',
+      sourceUri: 'kb://beta/arch.md',
+      content: '# 仓储同步\nBeta 项目独占使用 BETA-WMS-55 离线盘点协议。'
+    });
+
+    // Global doc is visible from both proj_alpha and proj_beta
+    const globalFromA = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public'],
+      query: 'GLOBAL-REST-99'
+    });
+    const globalFromB = await engine.search({
+      projectId: 'proj_beta',
+      allowedTiers: ['public'],
+      query: 'GLOBAL-REST-99'
+    });
+    expect(globalFromA[0]?.citation.lineageId).toBe('GLB-API-STYLE');
+    expect(globalFromB[0]?.citation.lineageId).toBe('GLB-API-STYLE');
+
+    // Cross-project hard isolation: proj_alpha cannot see BETA-WMS-55, and proj_beta cannot see ALPHA-PAY-77
+    const betaLeakInAlpha = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal', 'confidential'],
+      query: 'BETA-WMS-55 离线盘点协议'
+    });
+    expect(betaLeakInAlpha.some((h) => h.citation.lineageId === 'BETA-ARCH')).toBe(false);
+
+    const alphaLeakInBeta = await engine.search({
+      projectId: 'proj_beta',
+      allowedTiers: ['public', 'internal', 'confidential'],
+      query: 'ALPHA-PAY-77 幂等令牌'
+    });
+    expect(alphaLeakInBeta.some((h) => h.citation.lineageId === 'ALPHA-ARCH')).toBe(false);
+
+    // Confidential ACL enforcement for external cloud model (allowedTiers = ['public', 'internal'])
+    const blockedConfSearch = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal'],
+      query: 'CONF-RISK-9988 机密风控参数'
+    });
+    expect(blockedConfSearch.some((h) => h.citation.lineageId === 'ALPHA-SECRET-KEYS')).toBe(false);
+
+    // High-clearance local/intranet model CAN retrieve confidential docs
+    const allowedConfSearch = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal', 'confidential'],
+      query: 'CONF-RISK-9988 机密风控参数'
+    });
+    expect(allowedConfSearch[0]?.citation.lineageId).toBe('ALPHA-SECRET-KEYS');
+
+    // Direct kb_read_section attempt with guessed confidential docId/sectionId is ALSO hard-blocked
+    const confSectionId = allowedConfSearch[0]!.citation.sectionId;
+    const blockedDirectSection = await engine.readSection(alphaConfidential.doc.docId, confSectionId, {
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal']
+    });
+    expect(blockedDirectSection).toBeUndefined();
+
+    // Direct kb_read_section attempt across projects is hard-blocked
+    const betaSections = store.listDocumentSections(betaInternal.doc.docId);
+    const crossProjSection = await engine.readSection(
+      betaInternal.doc.docId,
+      betaSections[0]!.sectionId,
+      { projectId: 'proj_alpha', allowedTiers: ['public', 'internal', 'confidential'] }
+    );
+    expect(crossProjSection).toBeUndefined();
+
+    // Fail-closed on empty allowedTiers
+    const emptyTierHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: [],
+      query: 'ALPHA-PAY-77'
+    });
+    expect(emptyTierHits).toEqual([]);
+
+    // Tier-0 Catalog Map respects project boundary and confidential ACL without leakage
+    const catalogRestricted = await engine.buildCatalogMap('proj_alpha', ['public', 'internal']);
+    expect(catalogRestricted).toContain('GLB-API-STYLE');
+    expect(catalogRestricted).toContain('ALPHA-ARCH');
+    expect(catalogRestricted).not.toContain('ALPHA-SECRET-KEYS');
+    expect(catalogRestricted).not.toContain('BETA-ARCH');
+    expect(estimateTextTokens(catalogRestricted)).toBeLessThanOrEqual(400);
+
+    // Ensure alphaInternal doc itself is retrievable normally
+    const alphaHit = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal'],
+      query: 'ALPHA-PAY-77'
+    });
+    expect(alphaHit[0]?.citation.docId).toBe(alphaInternal.doc.docId);
+  });
+
+  it('fuses hyphenated exact clause codes (SEC-2026-04) via FTS5 with semantic synonyms via vector KNN using RRF', async () => {
+    const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:' }));
+    const embedder = new HashEmbeddingProvider({
+      dimensions: 128,
+      synonymGroups: [
+        ['跨境豁免', '出海免评估', '绿色免审通道']
+      ]
+    });
+    const pipeline = new KnowledgeIngestionPipeline({ store, embedder });
+    const engine = new SqliteTemporalKnowledgeEngine({ store, embedder });
+
+    store.createCollection({
+      collectionId: 'col_sec',
+      name: '安全合规库',
+      scope: 'global',
+      defaultTier: 'internal',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+
+    // Doc 1: Dual match — has BOTH exact code SEC-2026-04 AND semantic synonym concept "跨境豁免"
+    const dualDoc = await pipeline.ingestDocument({
+      collectionId: 'col_sec',
+      lineageId: 'CLAUSE-DUAL',
+      title: '数据出境实施细则',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      sourceUri: 'kb://sec/dual.md',
+      content: '# 第三章 审批豁免\n条款 SEC-2026-04 规定：脱敏研发样本适用跨境豁免机制，直接进入备案流程。'
+    });
+
+    // Doc 2: Semantic-only match — shares synonym concept ("跨境豁免"), NO SEC-2026-04 code
+    const semanticOnlyDoc = await pipeline.ingestDocument({
+      collectionId: 'col_sec',
+      lineageId: 'CLAUSE-SEMANTIC',
+      title: '测试环境脱敏指引',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      sourceUri: 'kb://sec/semantic.md',
+      content: '# 脱敏规则\n满足匿名化标准的日志可申请跨境豁免，无需重复提交人工复核材料。'
+    });
+
+    // Doc 3: Lexical-only match — mentions SEC-2026-04 in a budget table with zero exemption semantics
+    await pipeline.ingestDocument({
+      collectionId: 'col_sec',
+      lineageId: 'CLAUSE-LEXICAL',
+      title: '年度审计清单',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      sourceUri: 'kb://sec/lexical.md',
+      content: '# 审计编号索引\n年度抽检涵盖 SEC-2026-04 档案归档格式与纸质台账编号核对。'
+    });
+
+    // Doc 4: Near-miss hyphenated code SEC-2026-01 to confirm hyphenated phrase precision
+    await pipeline.ingestDocument({
+      collectionId: 'col_sec',
+      lineageId: 'CLAUSE-NEARMISS',
+      title: '旧编号目录',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      sourceUri: 'kb://sec/nearmiss.md',
+      content: '# 历史编号\n条款 SEC-2026-01 仅适用于机房门禁巡检与物理资产盘点。'
+    });
+
+    // 1. Hyphenated exact code lookup does NOT trigger FTS5 subtraction error and ignores SEC-2026-01
+    const exactCodeHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['internal'],
+      query: 'SEC-2026-04'
+    });
+    const exactLexicalIds = exactCodeHits
+      .filter((h) => h.lexicalRank !== undefined)
+      .map((h) => h.citation.lineageId);
+    expect(exactLexicalIds).toContain('CLAUSE-DUAL');
+    expect(exactLexicalIds).toContain('CLAUSE-LEXICAL');
+    expect(exactLexicalIds).not.toContain('CLAUSE-NEARMISS');
+
+    // 2. Pure semantic synonym query ("出海免评估" has zero lexical overlap with "跨境豁免")
+    const semanticHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['internal'],
+      query: '出海免评估'
+    });
+    expect(semanticHits.length).toBeGreaterThan(0);
+    const semanticLineages = semanticHits.slice(0, 2).map((h) => h.citation.lineageId);
+    expect(semanticLineages).toContain('CLAUSE-DUAL');
+    expect(semanticLineages).toContain('CLAUSE-SEMANTIC');
+    expect(semanticHits[0]?.vectorRank).toBeDefined();
+    expect(semanticHits[0]?.lexicalRank).toBeUndefined();
+
+    // 3. Hybrid query combining exact hyphenated code + synonym promotes dual-hit doc to #1 via RRF
+    const hybridHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['internal'],
+      query: 'SEC-2026-04 出海免评估'
+    });
+    expect(hybridHits[0]?.citation.docId).toBe(dualDoc.doc.docId);
+    expect(hybridHits[0]?.lexicalRank).toBeDefined();
+    expect(hybridHits[0]?.vectorRank).toBeDefined();
+    expect(hybridHits.some((h) => h.citation.docId === semanticOnlyDoc.doc.docId)).toBe(true);
+    expect(hybridHits[0]!.scoreRrf).toBeGreaterThan(hybridHits[1]!.scoreRrf);
+
+    // 4. Malformed FTS5 operator characters never throw SQLite syntax errors
+    const operatorQuery = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['internal'],
+      query: 'NOT -foo:bar "unclosed (baz)* ^OR'
+    });
+    expect(Array.isArray(operatorQuery)).toBe(true);
+
+    // 5. Optional Cross-Encoder Reranker overrides RRF ordering when configured
+    const mockReranker: RerankerProvider = {
+      modelId: 'mock-bge-reranker',
+      async rerank(_query, candidates, topK) {
+        // Deliberately promote CLAUSE-SEMANTIC chunk to top
+        const semanticCand = candidates.find((c) => c.content.includes('匿名化标准'));
+        const others = candidates.filter((c) => c.chunkId !== semanticCand?.chunkId);
+        const reordered = semanticCand ? [semanticCand, ...others] : candidates;
+        return reordered.slice(0, topK).map((c, idx) => ({
+          chunkId: c.chunkId,
+          score: 10 - idx
+        }));
+      }
+    };
+    const rerankedEngine = new SqliteTemporalKnowledgeEngine({
+      store,
+      embedder,
+      reranker: mockReranker
+    });
+    const rerankedHits = await rerankedEngine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['internal'],
+      query: 'SEC-2026-04 出海免评估',
+      topK: 3
+    });
+    expect(rerankedHits[0]?.citation.docId).toBe(semanticOnlyDoc.doc.docId);
+  });
+
+  it('chunks Markdown by AST heading tree, ignores # inside code fences, and duplicates table headers across split oversized tables', () => {
+    const tableHeader = '| 条款编号 | 违规行为描述 | 罚款标准 | 整改时限 |';
+    const tableSep = '| --- | --- | --- | --- |';
+    const tableRows = Array.from({ length: 18 }, (_, i) => {
+      const idx = String(i + 1).padStart(2, '0');
+      return `| PEN-${idx} | 未按规范执行第 ${idx} 类数据脱敏校验并直接导出原始明文明细表 | 人民币 ${(i + 1) * 5} 万元 | ${i + 1} 个工作日 |`;
+    });
+
+    const markdown = [
+      '# 第三章 违规与处罚',
+      '',
+      '## 3.1 自动化脚本校验示例',
+      '```bash',
+      '# This comment inside code fence must NOT become a Markdown H1 heading',
+      'echo "SEC-2026-04 check ok"',
+      '```',
+      '',
+      '## 3.2 详细处罚标准一览表',
+      tableHeader,
+      tableSep,
+      ...tableRows
+    ].join('\n');
+
+    const result = chunkMarkdownDocument(
+      markdown,
+      {
+        title: '数据安全问责办法',
+        version: 'v2.1',
+        status: 'active',
+        effectiveFrom: '2026-03-01'
+      },
+      { minTokens: 80, targetTokens: 110, maxTokens: 140, overlapTokens: 20 }
+    );
+
+    // Code fence '# This comment...' must NOT create a bogus section
+    expect(
+      result.sections.some((s) => s.heading.includes('This comment inside code fence'))
+    ).toBe(false);
+
+    // Breadcrumb hierarchy preserved accurately
+    const tableChunks = result.chunks.filter(
+      (c) => c.sectionPath === '第三章 违规与处罚 > 3.2 详细处罚标准一览表'
+    );
+    expect(tableChunks.length).toBeGreaterThanOrEqual(3);
+
+    // Every split chunk of the oversized table MUST contain the repeated header + separator row
+    for (const chunk of tableChunks) {
+      expect(chunk.rawContent).toContain(tableHeader);
+      expect(chunk.rawContent).toContain(tableSep);
+      expect(chunk.contextualText).toContain(
+        '[知识源: 数据安全问责办法 | 版本: v2.1 (status=active, effective=2026-03-01) | 章节: 第三章 违规与处罚 > 3.2 详细处罚标准一览表]'
+      );
+      expect(chunk.startLine).toBeGreaterThanOrEqual(9);
+      expect(chunk.endLine).toBeGreaterThanOrEqual(chunk.startLine);
+    }
+
+    // All 18 table data rows are preserved without loss across the split chunks
+    const combinedTableText = tableChunks.map((c) => c.rawContent).join('\n');
+    for (let i = 1; i <= 18; i += 1) {
+      const idx = String(i).padStart(2, '0');
+      expect(combinedTableText).toContain(`| PEN-${idx} |`);
+    }
+  });
+
+  it('skips unchanged documents via SHA-256 with zero embedding calls and expands full verbatim sections via kb_read_section', async () => {
+    const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:' }));
+    const countingEmbedder = new CountingEmbeddingProvider(
+      new HashEmbeddingProvider({ dimensions: 64 })
+    );
+    const pipeline = new KnowledgeIngestionPipeline({
+      store,
+      embedder: countingEmbedder,
+      chunkerOptions: { minTokens: 60, targetTokens: 90, maxTokens: 110, overlapTokens: 16 }
+    });
+    const engine = new SqliteTemporalKnowledgeEngine({ store, embedder: countingEmbedder });
+
+    store.createCollection({
+      collectionId: 'col_ops',
+      name: '运维手册',
+      scope: 'project',
+      projectId: 'proj_alpha',
+      defaultTier: 'internal',
+      embeddingModel: countingEmbedder.modelId,
+      embeddingDim: countingEmbedder.dimensions
+    });
+
+    const longSectionDoc = [
+      '# 灾备演练手册',
+      '',
+      '## 2.1 数据库主从切换完整步骤',
+      '步骤一：确认主库复制位点与 WAL 归档完整性，在控制台开启只读写入保护并记录唯一演练启动标记 DR-START-ALPHA，随后核对全部只读副本连接池状态。',
+      '',
+      '步骤二：在监控台验证备库回放延迟持续小于 100 毫秒，冻结非核心离线批量同步队列与定时报表任务，并在应急指挥群发布切流倒计时通知。',
+      '',
+      '步骤三：触发自动化故障切换脚本提升高优备库为新主库，刷新服务发现与连接池路由配置，按灰度批次逐个滚动重启无状态网关实例并检查错误率。',
+      '',
+      '步骤四：执行全链路读写探针与资金对账抽检，确认核心订单写入、库存扣减与审计日志无异常后解除维护窗口并登记收尾标记 DR-END-OMEGA。'
+    ].join('\n');
+
+    const first = await pipeline.ingestDocument({
+      collectionId: 'col_ops',
+      lineageId: 'OPS-DR-RUNBOOK',
+      title: '灾备演练手册',
+      version: 'v1.0',
+      effectiveFrom: '2026-02-01',
+      sourceUri: 'kb://ops/dr.md',
+      content: longSectionDoc
+    });
+
+    expect(first.status).toBe('ingested');
+    expect(first.chunkCount).toBeGreaterThanOrEqual(2);
+    const callsAfterFirst = countingEmbedder.callCount;
+    expect(callsAfterFirst).toBe(1);
+
+    // Re-ingest exact same content -> SHA-256 skip, zero extra embedding calls
+    const second = await pipeline.ingestDocument({
+      collectionId: 'col_ops',
+      lineageId: 'OPS-DR-RUNBOOK',
+      title: '灾备演练手册',
+      version: 'v1.0',
+      effectiveFrom: '2026-02-01',
+      sourceUri: 'kb://ops/dr.md',
+      content: longSectionDoc
+    });
+    expect(second.status).toBe('skipped_unchanged');
+    expect(second.doc.docId).toBe(first.doc.docId);
+    expect(countingEmbedder.callCount).toBe(callsAfterFirst);
+
+    // Search hits one chunk, then kb_read_section expands the ENTIRE verbatim section (start + end markers)
+    const tools = createKnowledgeTools(engine, {
+      projectId: 'proj_alpha',
+      allowedTiers: ['internal']
+    });
+    expect(tools.map((t) => t.definition.name)).toEqual([
+      'kb_search',
+      'kb_read_section',
+      'kb_history'
+    ]);
+    for (const tool of tools) {
+      expect(tool.definition.readOnly).toBe(true);
+      expect(tool.definition.defaultPermission).toBe('auto_allow');
+    }
+
+    const searchHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['internal'],
+      query: 'DR-START-ALPHA'
+    });
+    expect(searchHits.length).toBeGreaterThan(0);
+    const hitCitation = searchHits[0]!.citation;
+    expect(searchHits[0]!.content).toContain('DR-START-ALPHA');
+    expect(searchHits[0]!.content).not.toContain('DR-END-OMEGA');
+
+    const kbSearchTool = tools[0]!;
+    const kbSearchRes = await kbSearchTool.execute(
+      { query: 'DR-START-ALPHA', topK: 3 },
+      makeToolCtx('proj_alpha')
+    );
+    expect(kbSearchRes.ok).toBe(true);
+    expect(kbSearchRes.output).toContain(`[[cite:${hitCitation.docId}#L`);
+
+    const kbReadSectionTool = tools[1]!;
+    const fullSectionRes = await kbReadSectionTool.execute(
+      { docId: hitCitation.docId, sectionId: hitCitation.sectionId },
+      makeToolCtx('proj_alpha')
+    );
+    expect(fullSectionRes.ok).toBe(true);
+    expect(fullSectionRes.output).toContain('DR-START-ALPHA');
+    expect(fullSectionRes.output).toContain('DR-END-OMEGA');
+    expect(fullSectionRes.output).toContain('步骤二');
+    expect(fullSectionRes.output).toContain('步骤三');
+  });
+
+  it('batches OpenAICompatEmbeddingProvider requests at batchSize=32 and persists file-backed SQLite WAL database', async () => {
+    const batchSizesObserved: number[] = [];
+    const provider = new OpenAICompatEmbeddingProvider({
+      baseUrl: 'https://embeddings.example.invalid/v1',
+      apiKey: 'unit-test-bearer-token',
+      modelId: 'text-embedding-3-small',
+      dimensions: 4,
+      batchSize: 32,
+      fetchImpl: async (_url: string, init?: FetchRequestInit) => {
+        const parsed = JSON.parse(init?.body ?? '{}') as { input: string[] };
+        batchSizesObserved.push(parsed.input.length);
+        // Return items in reverse index order to verify sorting by `index`
+        const data = parsed.input
+          .map((_text, idx) => ({
+            index: idx,
+            embedding: [idx + 1, 2, 3, 4]
+          }))
+          .reverse();
+        return new Response(JSON.stringify({ data }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+
+    const inputs = Array.from({ length: 70 }, (_, i) => `chunk-${i}`);
+    const vectors = await provider.embedTexts(inputs);
+    expect(batchSizesObserved).toEqual([32, 32, 6]);
+    expect(vectors.length).toBe(70);
+    // Vector 0 had [1,2,3,4], vector 1 had [2,2,3,4] -> normalized v0[0] < v1[0]
+    expect(vectors[0]![0]!).toBeLessThan(vectors[1]![0]!);
+
+    // Verify file-backed SQLite WAL persistence across close + reopen
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'consumagent-kb-wal-'));
+    const dbPath = path.join(tmpDir, 'knowledge.sqlite');
+    try {
+      const embedder = new HashEmbeddingProvider({ dimensions: 64 });
+      const store1 = new SqliteKnowledgeStore({ dbPath });
+      expect(store1.journalMode.toLowerCase()).toBe('wal');
+
+      store1.createCollection({
+        collectionId: 'col_persist',
+        name: '持久化测试库',
+        scope: 'global',
+        defaultTier: 'public',
+        embeddingModel: embedder.modelId,
+        embeddingDim: embedder.dimensions
+      });
+      const pipeline1 = new KnowledgeIngestionPipeline({ store: store1, embedder });
+      await pipeline1.ingestDocument({
+        collectionId: 'col_persist',
+        lineageId: 'PERSIST-DOC-1',
+        title: 'WAL 持久化验证',
+        version: 'v1.0',
+        effectiveFrom: '2026-01-01',
+        sourceUri: 'kb://persist.md',
+        content: '# WAL 检查\n重启客户端后 WAL-PERSIST-2026 索引依然立即可查。'
+      });
+      store1.close();
+
+      const store2 = trackStore(new SqliteKnowledgeStore({ dbPath }));
+      const engine2 = new SqliteTemporalKnowledgeEngine({ store: store2, embedder });
+      const hits = await engine2.search({
+        projectId: 'proj_any',
+        allowedTiers: ['public'],
+        query: 'WAL-PERSIST-2026'
+      });
+      expect(hits.length).toBe(1);
+      expect(hits[0]?.citation.lineageId).toBe('PERSIST-DOC-1');
+    } finally {
+      // Close tracked stores before removing temp directory
+      while (openStores.length > 0) {
+        openStores.pop()?.close();
+      }
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces ModelTrustDomain ACL across kb_search, kb_read_section, kb_history, and buildCatalogMap via createKnowledgeToolsForTrustDomain', async () => {
+    const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:' }));
+    const embedder = new HashEmbeddingProvider({ dimensions: 128 });
+    const pipeline = new KnowledgeIngestionPipeline({ store, embedder });
+    const engine = new SqliteTemporalKnowledgeEngine({ store, embedder });
+
+    store.createCollection({
+      collectionId: 'col_td_proj',
+      name: '信任域测试项目库',
+      scope: 'project',
+      projectId: 'proj_alpha',
+      defaultTier: 'internal',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+
+    await pipeline.ingestDocument({
+      collectionId: 'col_td_proj',
+      lineageId: 'TD-PUBLIC-DOC',
+      title: '公开开发指引',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'public',
+      sourceUri: 'kb://td/public.md',
+      content: '# 公开规范\n开放接口遵循 PUB-OPEN-1100 约定。'
+    });
+
+    await pipeline.ingestDocument({
+      collectionId: 'col_td_proj',
+      lineageId: 'TD-INTERNAL-DOC',
+      title: '内部联调手册',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'internal',
+      sourceUri: 'kb://td/internal.md',
+      content: '# 内部联调\n内部灰度环境使用 INT-GRAY-2200 路由标记。'
+    });
+
+    const confIngest = await pipeline.ingestDocument({
+      collectionId: 'col_td_proj',
+      lineageId: 'TD-CONF-DOC',
+      title: '核心机密密钥轮换策略',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'confidential',
+      sourceUri: 'kb://td/confidential.md',
+      content: '# 机密轮换\n生产 HSM 主控轮换口令策略代号为 CONF-HSM-9944，严禁外泄至公有云模型。'
+    });
+
+    const confSectionId = store.listDocumentSections(confIngest.doc.docId)[0]!.sectionId;
+    const ctx = makeToolCtx('proj_alpha');
+
+    // 1. Restricted trust domains (public_cloud & external_bridge): zero confidential leakage
+    const restrictedDomains: ModelTrustDomain[] = ['public_cloud', 'external_bridge'];
+    for (const trustDomain of restrictedDomains) {
+      const tools = createKnowledgeToolsForTrustDomain(engine, {
+        projectId: 'proj_alpha',
+        trustDomain
+      });
+      const kbSearch = tools.find((t) => t.definition.name === 'kb_search')!;
+      const kbReadSection = tools.find((t) => t.definition.name === 'kb_read_section')!;
+      const kbHistory = tools.find((t) => t.definition.name === 'kb_history')!;
+
+      // Even if a rogue model injects allowedTiers/projectId in args, closure lock prevents escalation
+      const searchConf = await kbSearch.execute(
+        {
+          query: 'CONF-HSM-9944 机密轮换',
+          allowedTiers: ['public', 'internal', 'confidential']
+        },
+        ctx
+      );
+      expect(searchConf.ok).toBe(true);
+      expect(searchConf.output).not.toContain('TD-CONF-DOC');
+      expect(searchConf.output).not.toContain(confIngest.doc.docId);
+      expect(searchConf.output).not.toContain('生产 HSM 主控轮换口令策略');
+
+      // Public and internal docs remain accessible
+      const searchInternal = await kbSearch.execute({ query: 'INT-GRAY-2200' }, ctx);
+      expect(searchInternal.ok).toBe(true);
+      expect(searchInternal.output).toContain('TD-INTERNAL-DOC');
+      expect(searchInternal.output).toContain('内部灰度环境');
+
+      // Direct section expansion is blocked
+      const readConf = await kbReadSection.execute(
+        { docId: confIngest.doc.docId, sectionId: confSectionId },
+        ctx
+      );
+      expect(readConf.ok).toBe(false);
+      expect(readConf.output).toContain('SECTION_NOT_FOUND');
+
+      // Lineage history lookup is blocked
+      const historyConf = await kbHistory.execute({ lineageId: 'TD-CONF-DOC' }, ctx);
+      expect(historyConf.ok).toBe(false);
+      expect(historyConf.output).toContain('LINEAGE_NOT_FOUND');
+
+      // Catalog map hides confidential docs completely
+      const catalog = await engine.buildCatalogMap(
+        'proj_alpha',
+        resolveAllowedClearanceTiers(trustDomain)
+      );
+      expect(catalog).toContain('TD-PUBLIC-DOC');
+      expect(catalog).toContain('TD-INTERNAL-DOC');
+      expect(catalog).not.toContain('TD-CONF-DOC');
+      expect(catalog).not.toContain('核心机密密钥轮换策略');
+    }
+
+    // Attempting to escalate public_cloud via allowedTiersOverride is clamped to domain ceiling
+    expect(
+      resolveEffectiveClearanceTiers('public_cloud', ['public', 'internal', 'confidential'])
+    ).toEqual(['public', 'internal']);
+    const clampedTools = createKnowledgeToolsForTrustDomain(engine, {
+      projectId: 'proj_alpha',
+      trustDomain: 'public_cloud',
+      allowedTiersOverride: ['public', 'internal', 'confidential']
+    });
+    const clampedSearch = await clampedTools[0]!.execute({ query: 'CONF-HSM-9944' }, ctx);
+    expect(clampedSearch.ok).toBe(true);
+    expect(clampedSearch.output).not.toContain('TD-CONF-DOC');
+    expect(clampedSearch.output).not.toContain(confIngest.doc.docId);
+    expect(clampedSearch.output).not.toContain('生产 HSM 主控轮换口令策略');
+
+    // 2. Trusted domains (private_local & enterprise_lan): full confidential access works
+    const trustedDomains: ModelTrustDomain[] = ['private_local', 'enterprise_lan'];
+    for (const trustDomain of trustedDomains) {
+      const tools = createKnowledgeToolsForTrustDomain(engine, {
+        projectId: 'proj_alpha',
+        trustDomain
+      });
+      const kbSearch = tools.find((t) => t.definition.name === 'kb_search')!;
+      const kbReadSection = tools.find((t) => t.definition.name === 'kb_read_section')!;
+      const kbHistory = tools.find((t) => t.definition.name === 'kb_history')!;
+
+      const searchConf = await kbSearch.execute({ query: 'CONF-HSM-9944' }, ctx);
+      expect(searchConf.ok).toBe(true);
+      expect(searchConf.output).toContain('TD-CONF-DOC');
+      expect(searchConf.output).toContain('生产 HSM 主控轮换口令策略');
+
+      const readConf = await kbReadSection.execute(
+        { docId: confIngest.doc.docId, sectionId: confSectionId },
+        ctx
+      );
+      expect(readConf.ok).toBe(true);
+      expect(readConf.output).toContain('生产 HSM 主控轮换口令策略');
+
+      const historyConf = await kbHistory.execute({ lineageId: 'TD-CONF-DOC' }, ctx);
+      expect(historyConf.ok).toBe(true);
+      expect(historyConf.output).toContain('TD-CONF-DOC');
+
+      const catalog = await engine.buildCatalogMap(
+        'proj_alpha',
+        resolveAllowedClearanceTiers(trustDomain)
+      );
+      expect(catalog).toContain('TD-CONF-DOC');
+    }
+
+    // 3. Narrowing override works cleanly even on private_local
+    const narrowedTools = createKnowledgeToolsForTrustDomain(engine, {
+      projectId: 'proj_alpha',
+      trustDomain: 'private_local',
+      allowedTiersOverride: ['public']
+    });
+    const narrowedInternal = await narrowedTools[0]!.execute({ query: 'INT-GRAY-2200' }, ctx);
+    expect(narrowedInternal.ok).toBe(true);
+    expect(narrowedInternal.output).not.toContain('TD-INTERNAL-DOC');
+    expect(narrowedInternal.output).not.toContain('内部灰度环境');
+    const narrowedPublic = await narrowedTools[0]!.execute({ query: 'PUB-OPEN-1100' }, ctx);
+    expect(narrowedPublic.ok).toBe(true);
+    expect(narrowedPublic.output).toContain('TD-PUBLIC-DOC');
+    expect(narrowedPublic.output).toContain('开放接口遵循 PUB-OPEN-1100 约定');
+  });
+
+  it('produces 100% byte-identical buildCatalogMap output across repeated calls, tier orderings, and insertion timestamps', async () => {
+    const embedder = new HashEmbeddingProvider({ dimensions: 64 });
+
+    const seedStore = async (reverseOrder: boolean, baseTimestamp: number) => {
+      const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:' }));
+      const pipeline = new KnowledgeIngestionPipeline({ store, embedder });
+
+      const collections = [
+        {
+          collectionId: 'col_global_a',
+          name: '全局安全基线',
+          scope: 'global' as const,
+          defaultTier: 'public' as const,
+          embeddingModel: embedder.modelId,
+          embeddingDim: embedder.dimensions,
+          createdAt: baseTimestamp + 10
+        },
+        {
+          collectionId: 'col_global_b',
+          name: '全局研发标准',
+          scope: 'global' as const,
+          defaultTier: 'internal' as const,
+          embeddingModel: embedder.modelId,
+          embeddingDim: embedder.dimensions,
+          createdAt: baseTimestamp + 20
+        },
+        {
+          collectionId: 'col_proj_alpha',
+          name: 'Alpha 服务目录',
+          scope: 'project' as const,
+          projectId: 'proj_alpha',
+          defaultTier: 'internal' as const,
+          embeddingModel: embedder.modelId,
+          embeddingDim: embedder.dimensions,
+          createdAt: baseTimestamp + 30
+        }
+      ];
+
+      for (const col of reverseOrder ? [...collections].reverse() : collections) {
+        store.createCollection(col);
+      }
+
+      const docs = [
+        {
+          collectionId: 'col_global_a',
+          lineageId: 'GLB-SEC-01',
+          title: '密码学合规指南',
+          version: 'v1.0',
+          effectiveFrom: '2026-01-01',
+          accessTier: 'public' as const,
+          sourceUri: 'kb://global/sec01.md',
+          indexedAt: baseTimestamp + 101,
+          content: '# 总则\n通用加密基线。\n## 对称算法\n推荐使用 AES-256-GCM。'
+        },
+        {
+          collectionId: 'col_global_b',
+          lineageId: 'GLB-DEV-02',
+          title: '代码评审清单',
+          version: 'v2.0',
+          effectiveFrom: '2026-02-01',
+          accessTier: 'internal' as const,
+          sourceUri: 'kb://global/dev02.md',
+          indexedAt: baseTimestamp + 202,
+          content: '# 评审原则\n双人复核。\n## 错误处理\n禁止静默吞异常。'
+        },
+        {
+          collectionId: 'col_proj_alpha',
+          lineageId: 'ALPHA-DOC-01',
+          title: 'Alpha 接口契约',
+          version: 'v1.1',
+          effectiveFrom: '2026-02-15',
+          accessTier: 'internal' as const,
+          sourceUri: 'kb://alpha/api.md',
+          indexedAt: baseTimestamp + 303,
+          content: '# 网关协议\nJSON-RPC 2.0。\n## 限流配额\n单租户 QPS 限额。'
+        },
+        {
+          collectionId: 'col_proj_alpha',
+          lineageId: 'ALPHA-DOC-02',
+          title: 'Alpha 部署拓扑',
+          version: 'v1.0',
+          effectiveFrom: '2026-02-20',
+          accessTier: 'internal' as const,
+          sourceUri: 'kb://alpha/deploy.md',
+          indexedAt: baseTimestamp + 404,
+          content: '# 集群架构\n双活部署。'
+        }
+      ];
+
+      for (const doc of reverseOrder ? [...docs].reverse() : docs) {
+        await pipeline.ingestDocument(doc);
+      }
+
+      return new SqliteTemporalKnowledgeEngine({ store, embedder });
+    };
+
+    const engineA = await seedStore(false, 1_700_000_000_000);
+    const engineB = await seedStore(true, 1_999_999_999_000);
+
+    const map1 = await engineA.buildCatalogMap('proj_alpha', ['public', 'internal']);
+    const map2 = await engineA.buildCatalogMap('proj_alpha', ['internal', 'public', 'internal']);
+    const map3 = await engineB.buildCatalogMap('proj_alpha', ['public', 'internal']);
+
+    // 100% byte-identical across repeated calls, permuted tiers, and reversed insertion order + timestamps
+    expect(map1).toBe(map2);
+    expect(map1).toBe(map3);
+    expect(Buffer.from(map1, 'utf8').equals(Buffer.from(map3, 'utf8'))).toBe(true);
+
+    // Zero volatile timestamps leaked into Tier-0 Segment 2 prefix
+    expect(map1).not.toContain('1700000000');
+    expect(map1).not.toContain('1999999999');
+
+    // Deterministic lexical order of collections and lineages
+    expect(map1.indexOf('col_global_a')).toBeLessThan(map1.indexOf('col_global_b'));
+    expect(map1.indexOf('ALPHA-DOC-01')).toBeLessThan(map1.indexOf('ALPHA-DOC-02'));
+  });
+});

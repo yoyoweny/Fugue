@@ -1,0 +1,607 @@
+import {
+  ContextOverflowError,
+  type AuthStrategy,
+  type CanonicalMessage,
+  type InferenceRequest,
+  type ModelProviderAdapter,
+  type ProviderStopReason,
+  type ProviderStreamChunk,
+  type TokenUsage
+} from '@consumagent/protocol';
+import {
+  extractErrorSummary,
+  isContextOverflowResponse,
+  ProviderHttpError,
+  readSseEvents,
+  redactSnapshotHeaders,
+  redactSnapshotUrl,
+  type FetchLike,
+  type FetchRequestInit
+} from './adapter-utils.js';
+import { canonicalizeJsonValue, sanitizeToolSchemas } from './schema-sanitizer.js';
+
+export interface GeminiAdapterOptions {
+  /** Optional auth strategy (e.g. `ApiKeyAuth` with `x-goog-api-key` header). */
+  auth?: AuthStrategy;
+  /** Default API base URL (defaults to 'https://generativelanguage.googleapis.com/v1beta'). */
+  baseUrl?: string;
+  /** Optional API key passed via `?key=` query parameter (redacted in `request_snapshot`). */
+  apiKeyQueryParam?: string;
+  /** Optional injectable fetch implementation for offline tests or custom transports. */
+  fetchImpl?: FetchLike;
+  /** Optional default headers merged into every outbound request. */
+  defaultHeaders?: Record<string, string>;
+  /** Optional Gemini thinking budget tokens for thinking-capable models. */
+  thinkingBudgetTokens?: number;
+  /** Whether to request thought summaries in streaming output when thinkingConfig is active. */
+  includeThoughts?: boolean;
+}
+
+const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+
+interface GeminiPartPayload {
+  text?: string;
+  thought?: boolean;
+  thoughtSignature?: string;
+  functionCall?: {
+    id?: string;
+    name?: string;
+    args?: Record<string, unknown>;
+  };
+}
+
+interface GeminiCandidatePayload {
+  content?: {
+    role?: string;
+    parts?: GeminiPartPayload[];
+  };
+  finishReason?: string;
+}
+
+interface GeminiUsageMetadataPayload {
+  promptTokenCount?: number;
+  cachedContentTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  totalTokenCount?: number;
+}
+
+interface GeminiSseChunkPayload {
+  candidates?: GeminiCandidatePayload[];
+  usageMetadata?: GeminiUsageMetadataPayload;
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+  };
+}
+
+interface GeminiContentPayload {
+  role: 'user' | 'model';
+  parts: Array<Record<string, unknown>>;
+}
+
+function buildGeminiStreamUrl(
+  baseUrl: string,
+  modelId: string,
+  apiKeyQueryParam?: string
+): string {
+  const parsed = new URL(baseUrl);
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  if (!cleanPath.endsWith(':streamGenerateContent')) {
+    const cleanModelId = modelId.replace(/^models\//, '');
+    parsed.pathname = `${cleanPath}/models/${encodeURIComponent(cleanModelId)}:streamGenerateContent`;
+  }
+  parsed.searchParams.set('alt', 'sse');
+  if (
+    apiKeyQueryParam !== undefined &&
+    apiKeyQueryParam.trim().length > 0 &&
+    !parsed.searchParams.has('key')
+  ) {
+    parsed.searchParams.set('key', apiKeyQueryParam);
+  }
+  return parsed.toString();
+}
+
+function pushCoalescedGeminiContent(
+  contents: GeminiContentPayload[],
+  role: 'user' | 'model',
+  parts: Array<Record<string, unknown>>
+): void {
+  if (parts.length === 0) {
+    return;
+  }
+  const previous = contents[contents.length - 1];
+  if (previous && previous.role === role) {
+    previous.parts.push(...parts);
+    return;
+  }
+  contents.push({
+    role,
+    parts
+  });
+}
+
+function buildGeminiSystemInstruction(
+  request: InferenceRequest,
+  extraSystemTexts: readonly string[]
+): { parts: Array<{ text: string }> } | undefined {
+  const parts: Array<{ text: string }> = [];
+
+  if (request.systemSegments && request.systemSegments.length > 0) {
+    for (const segment of request.systemSegments) {
+      if (segment.content.length > 0) {
+        parts.push({ text: segment.content });
+      }
+    }
+  } else if (request.systemPrompt !== undefined && request.systemPrompt.length > 0) {
+    parts.push({ text: request.systemPrompt });
+  }
+
+  for (const text of extraSystemTexts) {
+    if (text.length > 0) {
+      parts.push({ text });
+    }
+  }
+
+  return parts.length > 0 ? { parts } : undefined;
+}
+
+function convertMessagesToGemini(messages: readonly CanonicalMessage[]): {
+  contents: GeminiContentPayload[];
+  inlineSystemTexts: string[];
+} {
+  const contents: GeminiContentPayload[] = [];
+  const inlineSystemTexts: string[] = [];
+
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      const textParts: string[] = [];
+      for (const block of msg.blocks) {
+        if (block.type === 'text' && block.text.length > 0) {
+          textParts.push(block.text);
+        }
+      }
+      if (textParts.length > 0) {
+        inlineSystemTexts.push(textParts.join('\n'));
+      }
+      continue;
+    }
+
+    if (msg.role === 'user') {
+      const parts: Array<Record<string, unknown>> = [];
+      for (const block of msg.blocks) {
+        if (block.type === 'text' && block.text.length > 0) {
+          parts.push({ text: block.text });
+        } else if (block.type === 'tool_result') {
+          parts.push({
+            functionResponse: {
+              ...(block.callId ? { id: block.callId } : {}),
+              name: block.toolName,
+              response: block.isError ? { error: block.content } : { output: block.content }
+            }
+          });
+        }
+      }
+      pushCoalescedGeminiContent(contents, 'user', parts);
+      continue;
+    }
+
+    if (msg.role === 'tool') {
+      const parts: Array<Record<string, unknown>> = [];
+      for (const block of msg.blocks) {
+        if (block.type === 'tool_result') {
+          parts.push({
+            functionResponse: {
+              ...(block.callId ? { id: block.callId } : {}),
+              name: block.toolName,
+              response: block.isError ? { error: block.content } : { output: block.content }
+            }
+          });
+        }
+      }
+      pushCoalescedGeminiContent(contents, 'user', parts);
+      continue;
+    }
+
+    // Assistant -> Gemini 'model' content with lossless thought + thoughtSignature preservation
+    const modelParts: Array<Record<string, unknown>> = [];
+    let pendingToolThoughtSignature: string | undefined;
+
+    for (let i = 0; i < msg.blocks.length; i += 1) {
+      const block = msg.blocks[i];
+      if (!block) {
+        continue;
+      }
+
+      if (block.type === 'thinking') {
+        const thoughtSignature = block.providerOpaqueMeta?.thoughtSignature;
+        if (block.thinking.length > 0) {
+          const thoughtPart: Record<string, unknown> = {
+            thought: true,
+            text: block.thinking
+          };
+          if (typeof thoughtSignature === 'string' && thoughtSignature.length > 0) {
+            thoughtPart.thoughtSignature = thoughtSignature;
+          }
+          modelParts.push(thoughtPart);
+        } else if (typeof thoughtSignature === 'string' && thoughtSignature.length > 0) {
+          const nextBlock = msg.blocks[i + 1];
+          if (nextBlock?.type === 'tool_call') {
+            pendingToolThoughtSignature = thoughtSignature;
+          } else {
+            modelParts.push({
+              thought: true,
+              text: '',
+              thoughtSignature
+            });
+          }
+        }
+      } else if (block.type === 'text') {
+        if (block.text.length > 0) {
+          modelParts.push({ text: block.text });
+        }
+      } else if (block.type === 'tool_call') {
+        const fcPart: Record<string, unknown> = {
+          functionCall: {
+            ...(block.callId ? { id: block.callId } : {}),
+            name: block.toolName,
+            args: canonicalizeJsonValue(block.args) as Record<string, unknown>
+          }
+        };
+        if (pendingToolThoughtSignature !== undefined) {
+          fcPart.thoughtSignature = pendingToolThoughtSignature;
+          pendingToolThoughtSignature = undefined;
+        }
+        modelParts.push(fcPart);
+      }
+    }
+
+    if (pendingToolThoughtSignature !== undefined) {
+      modelParts.push({
+        thought: true,
+        text: '',
+        thoughtSignature: pendingToolThoughtSignature
+      });
+    }
+
+    pushCoalescedGeminiContent(contents, 'model', modelParts);
+  }
+
+  return { contents, inlineSystemTexts };
+}
+
+function parseGeminiUsageMetadata(raw: GeminiUsageMetadataPayload): TokenUsage | undefined {
+  const hasPrompt =
+    typeof raw.promptTokenCount === 'number' && Number.isFinite(raw.promptTokenCount);
+  const hasCandidates =
+    typeof raw.candidatesTokenCount === 'number' && Number.isFinite(raw.candidatesTokenCount);
+  const hasCached =
+    typeof raw.cachedContentTokenCount === 'number' &&
+    Number.isFinite(raw.cachedContentTokenCount);
+  const hasThoughts =
+    typeof raw.thoughtsTokenCount === 'number' && Number.isFinite(raw.thoughtsTokenCount);
+
+  if (!hasPrompt && !hasCandidates && !hasCached && !hasThoughts) {
+    return undefined;
+  }
+
+  const usage: TokenUsage = {
+    inputTokens: raw.promptTokenCount ?? 0,
+    cacheReadTokens: raw.cachedContentTokenCount ?? 0,
+    cacheWriteTokens: 0,
+    outputTokens: raw.candidatesTokenCount ?? 0
+  };
+
+  if (typeof raw.thoughtsTokenCount === 'number' && Number.isFinite(raw.thoughtsTokenCount)) {
+    usage.reasoningTokens = raw.thoughtsTokenCount;
+  }
+
+  return usage;
+}
+
+function mapGeminiFinishReason(
+  rawReason: string | undefined,
+  sawToolCalls: boolean
+): ProviderStopReason {
+  if (!rawReason) {
+    return sawToolCalls ? 'tool_calls' : 'end_turn';
+  }
+  switch (rawReason) {
+    case 'STOP':
+      return sawToolCalls ? 'tool_calls' : 'end_turn';
+    case 'MAX_TOKENS':
+      return 'max_tokens';
+    case 'SAFETY':
+    case 'RECITATION':
+    case 'PROHIBITED_CONTENT':
+    case 'BLOCKLIST':
+    case 'SPII':
+    case 'MALFORMED_FUNCTION_CALL':
+    case 'UNEXPECTED_TOOL_CALL':
+    case 'LANGUAGE':
+    case 'OTHER':
+      return 'error';
+    default:
+      return sawToolCalls ? 'tool_calls' : 'end_turn';
+  }
+}
+
+/**
+ * Google Gemini native REST API (`/models/{modelId}:streamGenerateContent?alt=sse`)
+ * streaming adapter with:
+ * - Deterministic `systemInstruction` and sanitized `functionDeclarations`
+ * - Lossless `thought: true` + `thoughtSignature` multi-turn round-tripping
+ * - `usageMetadata` cache & reasoning token extraction
+ * - URL `?key=` and `x-goog-api-key` redaction in `request_snapshot`
+ * - Context overflow detection (`ContextOverflowError`)
+ */
+export class GeminiAdapter implements ModelProviderAdapter {
+  readonly family = 'gemini' as const;
+
+  private readonly auth?: AuthStrategy;
+  private readonly baseUrl?: string;
+  private readonly apiKeyQueryParam?: string;
+  private readonly fetchImpl: FetchLike;
+  private readonly defaultHeaders: Record<string, string>;
+  private readonly thinkingBudgetTokens?: number;
+  private readonly includeThoughts?: boolean;
+
+  constructor(options: GeminiAdapterOptions) {
+    this.auth = options.auth;
+    this.baseUrl = options.baseUrl;
+    this.apiKeyQueryParam = options.apiKeyQueryParam;
+    this.fetchImpl = options.fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
+    this.defaultHeaders = options.defaultHeaders ? { ...options.defaultHeaders } : {};
+    this.thinkingBudgetTokens = options.thinkingBudgetTokens;
+    this.includeThoughts = options.includeThoughts;
+  }
+
+  async *streamInference(request: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+    const url = buildGeminiStreamUrl(
+      this.baseUrl ?? request.model.baseUrl ?? DEFAULT_GEMINI_BASE_URL,
+      request.model.id,
+      this.apiKeyQueryParam
+    );
+
+    const authHeaders = this.auth ? await this.auth.resolveHeaders() : {};
+    const requestHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      ...this.defaultHeaders,
+      ...authHeaders
+    };
+
+    const { contents, inlineSystemTexts } = convertMessagesToGemini(request.messages);
+    const systemInstruction = buildGeminiSystemInstruction(request, inlineSystemTexts);
+    const sanitizedTools =
+      request.tools.length > 0 ? sanitizeToolSchemas(request.tools, request.model.dialect) : [];
+
+    const requestBody: Record<string, unknown> = {
+      contents
+    };
+
+    if (systemInstruction !== undefined) {
+      requestBody.systemInstruction = systemInstruction;
+    }
+
+    if (sanitizedTools.length > 0) {
+      requestBody.tools = [
+        {
+          functionDeclarations: sanitizedTools.map((tool) => ({
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.inputSchema
+          }))
+        }
+      ];
+    }
+
+    const generationConfig: Record<string, unknown> = {};
+    if (request.temperature !== undefined) {
+      generationConfig.temperature = request.temperature;
+    }
+    if (request.maxOutputTokens !== undefined) {
+      generationConfig.maxOutputTokens = request.maxOutputTokens;
+    }
+    if (
+      request.model.capabilities.thinking &&
+      (this.thinkingBudgetTokens !== undefined || this.includeThoughts !== undefined)
+    ) {
+      const thinkingConfig: Record<string, unknown> = {
+        includeThoughts: this.includeThoughts ?? true
+      };
+      if (this.thinkingBudgetTokens !== undefined) {
+        thinkingConfig.thinkingBudget = this.thinkingBudgetTokens;
+      }
+      generationConfig.thinkingConfig = thinkingConfig;
+    }
+
+    if (Object.keys(generationConfig).length > 0) {
+      requestBody.generationConfig = generationConfig;
+    }
+
+    const serializedBody = JSON.stringify(requestBody);
+
+    // Emit redacted request snapshot as the first frame (masking x-goog-api-key and ?key=)
+    yield {
+      type: 'request_snapshot',
+      url: redactSnapshotUrl(url),
+      headers: redactSnapshotHeaders(requestHeaders),
+      body: JSON.parse(serializedBody) as Record<string, unknown>
+    };
+
+    const init: FetchRequestInit = {
+      method: 'POST',
+      headers: requestHeaders,
+      body: serializedBody
+    };
+    if (request.signal !== undefined) {
+      init.signal = request.signal;
+    }
+
+    const response = await this.fetchImpl(url, init);
+
+    if (!response.ok) {
+      const errorBody = await response.text().catch(() => '');
+      const summary = extractErrorSummary(errorBody, response.statusText || 'HTTP error');
+      if (isContextOverflowResponse(response.status, errorBody)) {
+        throw new ContextOverflowError(
+          `Gemini context overflow (HTTP ${response.status}): ${summary}`,
+          response.status,
+          errorBody
+        );
+      }
+      throw new ProviderHttpError(
+        `Gemini request failed (HTTP ${response.status}): ${summary}`,
+        response.status,
+        errorBody
+      );
+    }
+
+    if (!response.body) {
+      throw new Error('Gemini returned an empty response body for streaming request');
+    }
+
+    let nextToolCallIndex = 0;
+    let sawToolCalls = false;
+    let rawFinishReason: string | undefined;
+    let latestUsage: TokenUsage | undefined;
+
+    for await (const sseEvent of readSseEvents(response.body)) {
+      const trimmed = sseEvent.data.trim();
+      if (trimmed.length === 0 || trimmed === '[DONE]') {
+        continue;
+      }
+
+      let parsed: GeminiSseChunkPayload;
+      try {
+        parsed = JSON.parse(trimmed) as GeminiSseChunkPayload;
+      } catch {
+        continue;
+      }
+
+      if (parsed.error && (!parsed.candidates || parsed.candidates.length === 0)) {
+        const errCode = typeof parsed.error.code === 'number' ? parsed.error.code : 400;
+        const message = parsed.error.message ?? 'Gemini stream error';
+        if (isContextOverflowResponse(errCode, trimmed)) {
+          throw new ContextOverflowError(
+            `Gemini context overflow (HTTP ${errCode}): ${message}`,
+            errCode,
+            trimmed
+          );
+        }
+        throw new ProviderHttpError(
+          `Gemini stream error (HTTP ${errCode}): ${message}`,
+          errCode,
+          trimmed
+        );
+      }
+
+      const candidate = parsed.candidates?.[0];
+      if (candidate) {
+        const parts = candidate.content?.parts;
+        if (Array.isArray(parts)) {
+          for (const part of parts) {
+            const thoughtSignature =
+              typeof part.thoughtSignature === 'string' && part.thoughtSignature.length > 0
+                ? part.thoughtSignature
+                : undefined;
+
+            if (part.thought === true) {
+              const thoughtText = typeof part.text === 'string' ? part.text : '';
+              if (thoughtText.length > 0 || thoughtSignature !== undefined) {
+                yield {
+                  type: 'thinking_delta',
+                  delta: thoughtText,
+                  ...(thoughtSignature !== undefined
+                    ? { providerOpaqueMeta: { thoughtSignature } }
+                    : {})
+                };
+              }
+              continue;
+            }
+
+            if (part.functionCall && typeof part.functionCall.name === 'string') {
+              if (thoughtSignature !== undefined) {
+                yield {
+                  type: 'thinking_delta',
+                  delta: '',
+                  providerOpaqueMeta: { thoughtSignature }
+                };
+              }
+              const index = nextToolCallIndex;
+              nextToolCallIndex += 1;
+              sawToolCalls = true;
+
+              const callId =
+                typeof part.functionCall.id === 'string' && part.functionCall.id.length > 0
+                  ? part.functionCall.id
+                  : `gemini_call_${index}`;
+
+              yield {
+                type: 'tool_call_start',
+                index,
+                callId,
+                toolName: part.functionCall.name
+              };
+
+              const argsJson = JSON.stringify(
+                canonicalizeJsonValue(part.functionCall.args ?? {})
+              );
+              yield {
+                type: 'tool_call_args_delta',
+                index,
+                argsDelta: argsJson
+              };
+
+              yield {
+                type: 'tool_call_end',
+                index
+              };
+              continue;
+            }
+
+            if (thoughtSignature !== undefined) {
+              yield {
+                type: 'thinking_delta',
+                delta: '',
+                providerOpaqueMeta: { thoughtSignature }
+              };
+            }
+
+            if (typeof part.text === 'string' && part.text.length > 0) {
+              yield {
+                type: 'text_delta',
+                delta: part.text
+              };
+            }
+          }
+        }
+
+        if (typeof candidate.finishReason === 'string' && candidate.finishReason.length > 0) {
+          rawFinishReason = candidate.finishReason;
+        }
+      }
+
+      if (parsed.usageMetadata) {
+        const parsedUsage = parseGeminiUsageMetadata(parsed.usageMetadata);
+        if (parsedUsage) {
+          latestUsage = parsedUsage;
+        }
+      }
+    }
+
+    if (latestUsage !== undefined) {
+      yield {
+        type: 'usage',
+        usage: latestUsage
+      };
+    }
+
+    yield {
+      type: 'done',
+      stopReason: mapGeminiFinishReason(rawFinishReason, sawToolCalls)
+    };
+  }
+}

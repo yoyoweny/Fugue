@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist"
+  },
+  "references": [
+    { "path": "../protocol" },
+    { "path": "../providers" },
+    { "path": "../tools" },
+    { "path": "../trace" },
+    { "path": "../core" },
+    { "path": "../orchestrator" }
+  ],
+  "include": ["src/**/*.ts"]
+}

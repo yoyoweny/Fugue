@@ -1,0 +1,24 @@
+{
+  "name": "consumagent-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Transparent, zero-black-box AI Agent Harness & multi-project orchestration workbench",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "security:scan": "bash scripts/check-hygiene.sh",
+    "remote:sync": "bash scripts/remote-dev.sh sync",
+    "remote:verify": "bash scripts/remote-dev.sh verify"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}
