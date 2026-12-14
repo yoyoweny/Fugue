@@ -1,4 +1,4 @@
-import type { AgentEngineType } from './collaboration.js';
+import type { AgentEngineType, WorkspaceIsolationMode } from './collaboration.js';
 import type { EventEnvelope } from './events.js';
 import type {
   AccessClearanceTier,
@@ -49,6 +49,8 @@ export interface SessionSubscribeRpcResult {
   events: EventEnvelope[];
 }
 
+export type ReasoningEffortLevel = 'auto' | 'low' | 'medium' | 'high' | 'max';
+
 export interface SessionSendRpcParams {
   projectId: string;
   agentId: string;
@@ -57,6 +59,8 @@ export interface SessionSendRpcParams {
   hardConstraints?: string[];
   activeSubPath?: string;
   compactFocus?: string;
+  /** Optional per-turn reasoning effort override (used by CodexBridge / reasoning models). */
+  reasoningEffort?: ReasoningEffortLevel;
 }
 
 export interface SessionSendRpcResult {
@@ -201,4 +205,22 @@ export interface BridgeStatusSummary {
 
 export interface BridgeListStatusRpcResult {
   bridges: BridgeStatusSummary[];
+}
+
+export interface AgentUpdateConfigRpcParams {
+  agentId: string;
+  displayName?: string;
+  engineType?: AgentEngineType;
+  modelId?: string;
+  isolationMode?: WorkspaceIsolationMode;
+  reasoningEffort?: ReasoningEffortLevel;
+}
+
+export interface AgentDeleteRpcParams {
+  agentId: string;
+}
+
+export interface AgentDeleteRpcResult {
+  ok: boolean;
+  agentId: string;
 }

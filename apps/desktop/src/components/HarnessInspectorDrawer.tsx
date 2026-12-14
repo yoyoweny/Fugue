@@ -1,4 +1,6 @@
+import { useState } from 'react';
 import type { ModelProfile } from '@fugue/protocol';
+import { getMessages, type EffectiveLocale } from '../i18n';
 import type {
   InspectorCompactionRecord,
   InspectorTurnTelemetry
@@ -10,6 +12,7 @@ import {
 } from '../state/inspector-metrics';
 
 export interface HarnessInspectorDrawerProps {
+  locale: EffectiveLocale;
   turns: InspectorTurnTelemetry[];
   selectedTurnId?: string;
   compactions: InspectorCompactionRecord[];
@@ -18,13 +21,10 @@ export interface HarnessInspectorDrawerProps {
   onClose: () => void;
 }
 
-const BREAKPOINT_LABELS: Record<number, string> = {
-  0: 'BP-1 Global Static',
-  1: 'BP-2 Tier-0 Anchors & KB',
-  2: 'BP-3 7-Slot State Card'
-};
+type InspectorTab = 'memory' | 'request' | 'trace';
 
 export function HarnessInspectorDrawer({
+  locale,
   turns,
   selectedTurnId,
   compactions,
@@ -32,9 +32,11 @@ export function HarnessInspectorDrawer({
   onSelectTurn,
   onClose
 }: HarnessInspectorDrawerProps) {
+  const m = getMessages(locale);
+  const [activeTab, setActiveTab] = useState<InspectorTab>('memory');
+
   const sortedTurns = [...turns].sort((a, b) => b.turn - a.turn);
-  const selectedTurn =
-    sortedTurns.find((t) => t.id === selectedTurnId) ?? sortedTurns[0];
+  const selectedTurn = sortedTurns.find((t) => t.id === selectedTurnId) ?? sortedTurns[0];
   const latestCompaction = compactions[0];
 
   const gauge = selectedTurn
@@ -54,300 +56,334 @@ export function HarnessInspectorDrawer({
     : undefined;
 
   return (
-    <aside className="wb-inspector" aria-label="Harness Runtime Inspector">
-      <div className="card-header">
-        <div className="stack-sm" style={{ gap: '2px' }}>
-          <h2 className="section-title">Harness Runtime Inspector</h2>
-          <span className="muted">Zero-black-box telemetry &amp; compaction audit</span>
+    <aside className="fg-inspector" aria-label={m.inspector.title}>
+      <div className="fg-inspector-header">
+        <div className="fg-stack-sm" style={{ gap: '2px' }}>
+          <strong style={{ fontSize: '13.5px', fontWeight: 600 }}>{m.inspector.title}</strong>
+          <span className="fg-muted" style={{ fontSize: '11.5px' }}>
+            {m.inspector.subtitle}
+          </span>
         </div>
-        <button type="button" className="btn" onClick={onClose} aria-label="Close inspector drawer">
-          Hide
+        <button
+          type="button"
+          className="fg-icon-btn"
+          aria-label={m.common.close}
+          onClick={onClose}
+        >
+          ✕
         </button>
       </div>
 
-      {sortedTurns.length > 0 && (
-        <div className="row-wrap">
-          {sortedTurns.slice(0, 6).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              className={t.id === selectedTurn?.id ? 'btn btn-primary mono' : 'btn mono'}
-              onClick={() => onSelectTurn(t.id)}
-            >
-              Turn #{t.turn}
-            </button>
-          ))}
-        </div>
-      )}
+      <div className="fg-inspector-tabs" role="tablist" aria-label={m.inspector.title}>
+        <button
+          type="button"
+          role="tab"
+          className="fg-tab-underline"
+          aria-selected={activeTab === 'memory'}
+          onClick={() => setActiveTab('memory')}
+        >
+          {m.inspector.tabMemory}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          className="fg-tab-underline"
+          aria-selected={activeTab === 'request'}
+          onClick={() => setActiveTab('request')}
+        >
+          {m.inspector.tabRequest}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          className="fg-tab-underline"
+          aria-selected={activeTab === 'trace'}
+          onClick={() => setActiveTab('trace')}
+        >
+          {m.inspector.tabTrace}
+        </button>
+      </div>
 
-      {!selectedTurn || !gauge ? (
-        <div className="card-subtle">
-          <p className="secondary">
-            No LLM turn telemetry captured for this agent yet. Send a turn or switch to an active
-            agent to inspect sweet-spot fill, prefix cache efficiency, and raw redacted payloads.
-          </p>
-        </div>
-      ) : (
-        <>
-          {/* 1. Live Sweet-Spot Fill Gauge */}
-          <section className="card-subtle stack-sm">
-            <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-              <h3 className="subsection-title">Sweet-Spot Fill Gauge</h3>
-              <span
-                className={
-                  gauge.status === 'compacting'
-                    ? 'pill pill-rose'
-                    : gauge.status === 'approaching'
-                      ? 'pill pill-amber'
-                      : 'pill pill-emerald'
-                }
-              >
-                {gauge.status} · {gauge.fillPercent}%
-              </span>
-            </div>
-
-            <div
-              className="gauge-track"
-              role="progressbar"
-              aria-label="Sweet-spot context budget fill"
-              aria-valuemin={0}
-              aria-valuemax={gauge.triggerThreshold}
-              aria-valuenow={gauge.estimatedInputTokens}
-            >
-              <div
-                className="gauge-fill"
-                data-status={gauge.status}
-                style={{ inlineSize: `${gauge.fillPercent}%` }}
-              />
-            </div>
-
-            <div className="row-wrap mono" style={{ justifyContent: 'space-between', fontSize: '0.76rem' }}>
-              <span>{gauge.estimatedInputTokens.toLocaleString()} est. in</span>
-              <span>/ {gauge.triggerThreshold.toLocaleString()} trigger</span>
-            </div>
-
-            <div className="metric-grid">
-              <div className="metric-tile">
-                <span className="metric-label">Headroom</span>
-                <span className="metric-value mono">
-                  {gauge.remainingHeadroom.toLocaleString()}
-                </span>
-              </div>
-              <div className="metric-tile">
-                <span className="metric-label">EMA Calibration α</span>
-                <span className="metric-value mono">
-                  {selectedTurn.calibrationFactor.toFixed(3)}
-                </span>
-              </div>
-            </div>
-          </section>
-
-          {/* 2. Prefix Cache Hit Rate & Latency */}
-          <section className="card-subtle stack-sm">
-            <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-              <h3 className="subsection-title">Prefix Cache &amp; Latency</h3>
-              {cacheMetrics && (
-                <span
-                  className={
-                    cacheMetrics.cacheHitPercent >= 75
-                      ? 'pill pill-emerald mono'
-                      : 'pill pill-amber mono'
-                  }
-                >
-                  {cacheMetrics.cacheHitPercent}% hit
-                </span>
-              )}
-            </div>
-
-            {cacheMetrics ? (
-              <>
-                <div className="metric-grid">
-                  <div className="metric-tile">
-                    <span className="metric-label">Cache Read Tokens</span>
-                    <span className="metric-value mono" style={{ color: 'var(--accent-emerald)' }}>
-                      {cacheMetrics.cacheReadTokens.toLocaleString()}
-                    </span>
-                  </div>
-                  <div className="metric-tile">
-                    <span className="metric-label">Cache Write Tokens</span>
-                    <span className="metric-value mono">
-                      {cacheMetrics.cacheWriteTokens.toLocaleString()}
-                    </span>
-                  </div>
-                  <div className="metric-tile">
-                    <span className="metric-label">TTFT</span>
-                    <span className="metric-value mono">
-                      {cacheMetrics.ttftMs !== null ? `${cacheMetrics.ttftMs} ms` : '—'}
-                    </span>
-                  </div>
-                  <div className="metric-tile">
-                    <span className="metric-label">Output Tokens</span>
-                    <span className="metric-value mono">
-                      {cacheMetrics.outputTokens.toLocaleString()}
-                    </span>
-                  </div>
-                </div>
-                <span className="muted mono">{cacheMetrics.latencySummary}</span>
-              </>
-            ) : (
-              <p className="muted">Waiting for turn.llm_response usage metrics...</p>
-            )}
-          </section>
-
-          {/* 3. Raw Redacted Request Snapshot & Cache Breakpoints */}
-          <section className="card-subtle stack-sm">
-            <h3 className="subsection-title">Redacted Outbound Request Snapshot</h3>
-            <div className="row-wrap">
-              {selectedTurn.cacheBreakpoints.map((bp) => (
-                <span key={bp} className="pill pill-cyan mono">
-                  {BREAKPOINT_LABELS[bp] ?? `BP-${bp + 1}`}
-                </span>
-              ))}
-            </div>
-            {selectedTurn.requestSnapshot ? (
-              <pre className="json-pre mono" style={{ maxBlockSize: '210px', overflowY: 'auto' }}>
-                {JSON.stringify(selectedTurn.requestSnapshot, null, 2)}
-              </pre>
-            ) : (
-              <p className="muted">No raw request snapshot attached to this turn.</p>
-            )}
-          </section>
-        </>
-      )}
-
-      {/* 4. 7-Slot AnchoredStateCard Compaction Diff Inspector */}
-      <section className="card-subtle stack-sm">
-        <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-          <h3 className="subsection-title">7-Slot State Card Compaction Diff</h3>
-          {compactionDiff && (
-            <span className="pill pill-violet mono">
-              Gen {compactionDiff.previousGeneration ?? 0} → {compactionDiff.nextGeneration}
-            </span>
-          )}
-        </div>
-
-        {!latestCompaction || !compactionDiff ? (
-          <p className="muted">No Tier-2 compaction events recorded for this agent yet.</p>
-        ) : (
-          <div className="stack-sm">
-            <div className="row-wrap mono" style={{ fontSize: '0.75rem' }}>
-              <span className="pill pill-emerald">+{compactionDiff.totalAdded} added</span>
-              <span className="pill pill-amber">~{compactionDiff.totalChanged} changed</span>
-              <span className="pill pill-rose">-{compactionDiff.totalRemoved} removed</span>
-              <span className="muted">
-                {latestCompaction.beforeTokens.toLocaleString()} →{' '}
-                {latestCompaction.afterTokens.toLocaleString()} tok
-              </span>
-            </div>
-
-            <div className="slot-diff-block mono">
-              <strong>Slot 1 · Goal &amp; Hard Constraints</strong>
-              {compactionDiff.slot1_goalAndHardConstraintsRef.added.map((line) => (
-                <span key={line} className="slot-diff-add">
-                  + {line}
-                </span>
-              ))}
-              {compactionDiff.slot1_goalAndHardConstraintsRef.removed.map((line) => (
-                <span key={line} className="slot-diff-rem">
-                  - {line}
-                </span>
-              ))}
-              {compactionDiff.slot1_goalAndHardConstraintsRef.added.length === 0 &&
-                compactionDiff.slot1_goalAndHardConstraintsRef.removed.length === 0 && (
-                  <span className="muted">
-                    {compactionDiff.slot1_goalAndHardConstraintsRef.unchangedCount} preserved verbatim
-                  </span>
-                )}
-            </div>
-
-            <div className="slot-diff-block mono">
-              <strong>Slot 2 · Architectural Consensus</strong>
-              {compactionDiff.slot2_architecturalConsensus.added.map((line) => (
-                <span key={line} className="slot-diff-add">
-                  + {line}
-                </span>
-              ))}
-              {compactionDiff.slot2_architecturalConsensus.removed.map((line) => (
-                <span key={line} className="slot-diff-rem">
-                  - {line}
-                </span>
-              ))}
-            </div>
-
-            <div className="slot-diff-block mono">
-              <strong>Slot 3 · Modified Files Ledger</strong>
-              {compactionDiff.slot3_modifiedFilesLedger.added.map((entry) => (
-                <span key={entry.path} className="slot-diff-add">
-                  + {entry.path}: {entry.changeSummary}
-                </span>
-              ))}
-              {compactionDiff.slot3_modifiedFilesLedger.changed.map((entry) => (
-                <span key={entry.path} className="slot-diff-chg">
-                  ~ {entry.path}: {entry.after.changeSummary}
-                </span>
-              ))}
-              {compactionDiff.slot3_modifiedFilesLedger.removed.map((entry) => (
-                <span key={entry.path} className="slot-diff-rem">
-                  - {entry.path}
-                </span>
-              ))}
-            </div>
-
-            <div className="slot-diff-block mono">
-              <strong>Slot 4 · Ruled-Out Hypotheses &amp; Fixes</strong>
-              {compactionDiff.slot4_ruledOutHypothesesAndFixes.added.map((entry) => (
-                <span key={entry.issue} className="slot-diff-add">
-                  + {entry.issue} → {entry.rootCauseOrResolution}
-                </span>
-              ))}
-              {compactionDiff.slot4_ruledOutHypothesesAndFixes.changed.map((entry) => (
-                <span key={entry.issue} className="slot-diff-chg">
-                  ~ {entry.issue} → {entry.after.rootCauseOrResolution}
-                </span>
-              ))}
-            </div>
-
-            <div className="slot-diff-block mono">
-              <strong>Slot 5 · Key User Directives (Verbatim)</strong>
-              <span className="muted">
-                {compactionDiff.slot5_keyUserDirectivesVerbatim.unchangedCount} anchored verbatim
-              </span>
-            </div>
-
-            <div className="slot-diff-block mono">
-              <strong>Slot 6 · Current Active Focus</strong>
-              {compactionDiff.slot6_currentActiveFocus.changed ? (
-                <>
-                  {compactionDiff.slot6_currentActiveFocus.before && (
-                    <span className="slot-diff-rem">
-                      - {compactionDiff.slot6_currentActiveFocus.before}
-                    </span>
-                  )}
-                  <span className="slot-diff-add">
-                    + {compactionDiff.slot6_currentActiveFocus.after}
-                  </span>
-                </>
-              ) : (
-                <span className="muted">{compactionDiff.slot6_currentActiveFocus.after}</span>
-              )}
-            </div>
-
-            <div className="slot-diff-block mono">
-              <strong>Slot 7 · Pending Next Steps</strong>
-              {compactionDiff.slot7_pendingNextSteps.added.map((step) => (
-                <span key={step} className="slot-diff-add">
-                  + {step}
-                </span>
-              ))}
-              {compactionDiff.slot7_pendingNextSteps.removed.map((step) => (
-                <span key={step} className="slot-diff-rem">
-                  - {step}
-                </span>
-              ))}
-            </div>
+      <div className="fg-inspector-scroll">
+        {!selectedTurn || !gauge ? (
+          <div className="fg-panel-card">
+            <p className="fg-secondary">{m.inspector.empty}</p>
           </div>
+        ) : (
+          <>
+            {activeTab === 'memory' && (
+              <>
+                <section className="fg-panel-card">
+                  <div className="fg-row" style={{ justifyContent: 'space-between' }}>
+                    <strong style={{ fontSize: '12.5px' }}>{m.inspector.contextBudget}</strong>
+                    <span
+                      className="fg-subtle-tag mono"
+                      data-tone={
+                        gauge.status === 'compacting'
+                          ? 'rose'
+                          : gauge.status === 'approaching'
+                            ? 'amber'
+                            : 'emerald'
+                      }
+                    >
+                      {gauge.fillPercent}%
+                    </span>
+                  </div>
+
+                  <div
+                    className="fg-gauge-track"
+                    role="progressbar"
+                    aria-label={m.inspector.contextBudget}
+                    aria-valuemin={0}
+                    aria-valuemax={gauge.triggerThreshold}
+                    aria-valuenow={gauge.estimatedInputTokens}
+                  >
+                    <div
+                      className="fg-gauge-fill"
+                      data-status={gauge.status}
+                      style={{ inlineSize: `${gauge.fillPercent}%` }}
+                    />
+                  </div>
+
+                  <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
+                    {m.inspector.usedOfTrigger(
+                      gauge.estimatedInputTokens.toLocaleString(),
+                      gauge.triggerThreshold.toLocaleString()
+                    )}
+                  </span>
+
+                  <div className="fg-kv-grid">
+                    <div className="fg-kv-cell">
+                      <span className="fg-kv-label">{m.inspector.headroom}</span>
+                      <span className="fg-kv-value mono">
+                        {gauge.remainingHeadroom.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="fg-kv-cell">
+                      <span className="fg-kv-label">{m.inspector.calibration}</span>
+                      <span className="fg-kv-value mono">
+                        {selectedTurn.calibrationFactor.toFixed(3)}
+                      </span>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="fg-panel-card">
+                  <div className="fg-row" style={{ justifyContent: 'space-between' }}>
+                    <strong style={{ fontSize: '12.5px' }}>{m.inspector.compactionHistory}</strong>
+                    {compactionDiff && (
+                      <span className="fg-subtle-tag mono">
+                        {m.inspector.compactionGen(
+                          compactionDiff.previousGeneration,
+                          compactionDiff.nextGeneration
+                        )}
+                      </span>
+                    )}
+                  </div>
+
+                  {!latestCompaction || !compactionDiff ? (
+                    <p className="fg-muted">{m.inspector.noCompactions}</p>
+                  ) : (
+                    <div className="fg-stack-sm" style={{ gap: '8px' }}>
+                      <div className="fg-row mono" style={{ fontSize: '11.5px' }}>
+                        <span className="fg-subtle-tag" data-tone="emerald">
+                          +{compactionDiff.totalAdded}
+                        </span>
+                        <span className="fg-subtle-tag" data-tone="amber">
+                          ~{compactionDiff.totalChanged}
+                        </span>
+                        <span className="fg-subtle-tag" data-tone="rose">
+                          -{compactionDiff.totalRemoved}
+                        </span>
+                        <span className="fg-muted">
+                          {m.inspector.tokensSaved(
+                            latestCompaction.beforeTokens.toLocaleString(),
+                            latestCompaction.afterTokens.toLocaleString()
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="fg-stack-sm mono" style={{ fontSize: '11.5px' }}>
+                        <span style={{ fontWeight: 600 }}>{m.inspector.slotNames.goal}</span>
+                        {compactionDiff.slot1_goalAndHardConstraintsRef.added.map((line) => (
+                          <span key={line} className="fg-stat-add">
+                            + {line}
+                          </span>
+                        ))}
+                        {compactionDiff.slot1_goalAndHardConstraintsRef.removed.map((line) => (
+                          <span key={line} className="fg-stat-del">
+                            - {line}
+                          </span>
+                        ))}
+                        {compactionDiff.slot1_goalAndHardConstraintsRef.added.length === 0 &&
+                          compactionDiff.slot1_goalAndHardConstraintsRef.removed.length === 0 && (
+                            <span className="fg-muted">
+                              {m.inspector.preservedCount(
+                                compactionDiff.slot1_goalAndHardConstraintsRef.unchangedCount
+                              )}
+                            </span>
+                          )}
+                      </div>
+
+                      <div className="fg-stack-sm mono" style={{ fontSize: '11.5px' }}>
+                        <span style={{ fontWeight: 600 }}>{m.inspector.slotNames.files}</span>
+                        {compactionDiff.slot3_modifiedFilesLedger.added.map((entry) => (
+                          <span key={entry.path} className="fg-stat-add">
+                            + {entry.path}: {entry.changeSummary}
+                          </span>
+                        ))}
+                        {compactionDiff.slot3_modifiedFilesLedger.changed.map((entry) => (
+                          <span key={entry.path} style={{ color: 'var(--tone-amber)' }}>
+                            ~ {entry.path}: {entry.after.changeSummary}
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="fg-stack-sm mono" style={{ fontSize: '11.5px' }}>
+                        <span style={{ fontWeight: 600 }}>{m.inspector.slotNames.focus}</span>
+                        <span className="fg-secondary">
+                          {compactionDiff.slot6_currentActiveFocus.after}
+                        </span>
+                      </div>
+
+                      <div className="fg-stack-sm mono" style={{ fontSize: '11.5px' }}>
+                        <span style={{ fontWeight: 600 }}>{m.inspector.slotNames.nextSteps}</span>
+                        {compactionDiff.slot7_pendingNextSteps.added.map((step) => (
+                          <span key={step} className="fg-stat-add">
+                            + {step}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
+
+            {activeTab === 'request' && (
+              <>
+                <section className="fg-panel-card">
+                  <div className="fg-row" style={{ justifyContent: 'space-between' }}>
+                    <strong style={{ fontSize: '12.5px' }}>{m.inspector.cacheHit}</strong>
+                    {cacheMetrics && (
+                      <span
+                        className="fg-subtle-tag mono"
+                        data-tone={cacheMetrics.cacheHitPercent >= 75 ? 'emerald' : 'amber'}
+                      >
+                        {cacheMetrics.cacheHitPercent}%
+                      </span>
+                    )}
+                  </div>
+
+                  {cacheMetrics ? (
+                    <div className="fg-kv-grid">
+                      <div className="fg-kv-cell">
+                        <span className="fg-kv-label">{m.inspector.cacheRead}</span>
+                        <span className="fg-kv-value mono">
+                          {cacheMetrics.cacheReadTokens.toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="fg-kv-cell">
+                        <span className="fg-kv-label">{m.inspector.cacheWrite}</span>
+                        <span className="fg-kv-value mono">
+                          {cacheMetrics.cacheWriteTokens.toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="fg-kv-cell">
+                        <span className="fg-kv-label">{m.inspector.ttft}</span>
+                        <span className="fg-kv-value mono">
+                          {cacheMetrics.ttftMs !== null ? `${cacheMetrics.ttftMs} ms` : '—'}
+                        </span>
+                      </div>
+                      <div className="fg-kv-cell">
+                        <span className="fg-kv-label">{m.inspector.outputTokens}</span>
+                        <span className="fg-kv-value mono">
+                          {cacheMetrics.outputTokens.toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="fg-muted">—</p>
+                  )}
+
+                  {selectedTurn.cacheBreakpoints.length > 0 && (
+                    <div className="fg-stack-sm" style={{ gap: '4px' }}>
+                      <span className="fg-kv-label">{m.inspector.breakpoints}</span>
+                      <div className="fg-row" style={{ gap: '4px' }}>
+                        {selectedTurn.cacheBreakpoints.map((bp) => (
+                          <span key={bp} className="fg-subtle-tag mono">
+                            BP-{bp + 1}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                <section className="fg-panel-card">
+                  <strong style={{ fontSize: '12.5px' }}>{m.inspector.rawRequest}</strong>
+                  {selectedTurn.requestSnapshot ? (
+                    <pre
+                      className="mono"
+                      style={{
+                        fontSize: '11.5px',
+                        lineHeight: 1.45,
+                        background: 'var(--bg-inset)',
+                        padding: '10px',
+                        borderRadius: '6px',
+                        maxBlockSize: '280px',
+                        overflow: 'auto',
+                        color: 'var(--text-secondary)'
+                      }}
+                    >
+                      {JSON.stringify(selectedTurn.requestSnapshot, null, 2)}
+                    </pre>
+                  ) : (
+                    <p className="fg-muted">{m.inspector.noRequestSnapshot}</p>
+                  )}
+                </section>
+              </>
+            )}
+
+            {activeTab === 'trace' && (
+              <section className="fg-panel-card">
+                <strong style={{ fontSize: '12.5px' }}>{m.inspector.turnTimeline}</strong>
+                <div className="fg-stack-sm">
+                  {sortedTurns.map((t) => {
+                    const isSelected = t.id === selectedTurn.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        className="fg-task-item"
+                        style={{
+                          textAlign: 'start',
+                          cursor: 'pointer',
+                          borderColor: isSelected ? 'var(--accent)' : undefined
+                        }}
+                        onClick={() => onSelectTurn(t.id)}
+                      >
+                        <div className="fg-row" style={{ justifyContent: 'space-between' }}>
+                          <strong className="mono" style={{ fontSize: '12px' }}>
+                            #{t.turn} · {t.modelId}
+                          </strong>
+                          <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
+                            {t.ttftMs !== undefined ? `${t.ttftMs}ms` : ''}
+                          </span>
+                        </div>
+                        <span className="fg-muted mono" style={{ fontSize: '11.5px' }}>
+                          {t.estimatedInputTokens.toLocaleString()} in
+                          {t.usage ? ` / ${t.usage.outputTokens.toLocaleString()} out` : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </>
         )}
-      </section>
+      </div>
     </aside>
   );
 }

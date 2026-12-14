@@ -1,6 +1,8 @@
 import type {
+  AgentDeleteRpcResult,
   AgentEngineType,
   AgentInstanceSummary,
+  AgentUpdateConfigRpcParams,
   BlackboardTask,
   BoardMessage,
   BridgeListStatusRpcResult,
@@ -30,6 +32,7 @@ import type {
   ProviderCredentialStatus,
   ProviderListCredentialsRpcResult,
   ProviderSetCredentialRpcParams,
+  ReasoningEffortLevel,
   SessionAbortRpcParams,
   SessionAbortRpcResult,
   SessionApproveToolRpcParams,
@@ -70,6 +73,11 @@ export interface ResolveDaemonConnectionOptions {
   /** Optional explicit fallback URL & token (e.g., remote preview dev env). */
   envBaseUrl?: string;
   envDaemonToken?: string;
+}
+
+export interface PickWorkspaceDirectoryOptions {
+  /** Optional injectable Tauri IPC invoker for deterministic tests. */
+  invokeTauri?: <T>(command: string) => Promise<T>;
 }
 
 export class DaemonHttpError extends Error {
@@ -533,6 +541,17 @@ export class DaemonGatewayClient {
     return this.call('agent.create', params, signal);
   }
 
+  async updateAgentConfig(
+    params: AgentUpdateConfigRpcParams,
+    signal?: AbortSignal
+  ): Promise<AgentInstanceSummary> {
+    return this.call('agent.updateConfig', params, signal);
+  }
+
+  async deleteAgent(agentId: string, signal?: AbortSignal): Promise<AgentDeleteRpcResult> {
+    return this.call('agent.delete', { agentId }, signal);
+  }
+
   listProviderCredentials(signal?: AbortSignal): Promise<ProviderListCredentialsRpcResult> {
     return this.call('provider.listCredentials', undefined, signal);
   }
@@ -598,8 +617,15 @@ export class DaemonGatewayClient {
     return this.call('session.subscribe', params, signal);
   }
 
-  sendPrompt(params: SessionSendRpcParams, signal?: AbortSignal): Promise<SessionSendRpcResult> {
+  sendSessionPrompt(
+    params: SessionSendRpcParams & { reasoningEffort?: ReasoningEffortLevel },
+    signal?: AbortSignal
+  ): Promise<SessionSendRpcResult> {
     return this.call('session.send', params, signal);
+  }
+
+  sendPrompt(params: SessionSendRpcParams, signal?: AbortSignal): Promise<SessionSendRpcResult> {
+    return this.sendSessionPrompt(params, signal);
   }
 
   approveTool(
@@ -785,4 +811,31 @@ export async function resolveDaemonConnection(
     mode: 'demo',
     reason: 'Running in browser preview without Tauri IPC; Interactive Demo Mode enabled.'
   };
+}
+
+/**
+ * Opens the native macOS/Windows folder picker via Tauri IPC (`pick_workspace_directory`).
+ * Returns the selected absolute directory path, or `null` if cancelled or running outside Tauri.
+ */
+export async function pickWorkspaceDirectory(
+  options: PickWorkspaceDirectoryOptions = {}
+): Promise<string | null> {
+  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+    return null;
+  }
+
+  try {
+    const selected = options.invokeTauri
+      ? await options.invokeTauri<string | null>('pick_workspace_directory')
+      : await (await import('@tauri-apps/api/core')).invoke<string | null>(
+          'pick_workspace_directory'
+        );
+    if (typeof selected === 'string') {
+      const trimmed = selected.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }

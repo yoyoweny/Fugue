@@ -812,6 +812,75 @@ describe('@fugue/bridges CodexBridge', () => {
       expect(timeoutLast.error).toContain('timed out');
     }
   });
+
+  it('supports per-turn dynamic model and reasoningEffort overrides on dispatchPrompt', async () => {
+    const capturedArgs: Array<readonly string[]> = [];
+
+    const spawnImpl: SpawnLike = (_cmd, args) => {
+      capturedArgs.push(args);
+      const handle = createMockChildProcess(66000 + capturedArgs.length);
+      queueMicrotask(() => {
+        handle.stdout.write(
+          `${JSON.stringify({
+            type: 'item.completed',
+            item: { id: 'm_override', type: 'agent_message', text: 'Done.' }
+          })}\n`
+        );
+        handle.emitClose(0);
+      });
+      return handle.child;
+    };
+
+    // Instance defaults to reasoningEffort: 'auto' and model: 'gpt-6.3-astra'
+    const autoBridge = new CodexBridge({
+      binaryPath: 'codex',
+      reasoningEffort: 'auto',
+      spawnImpl
+    });
+
+    // Turn 1: override reasoningEffort to 'max' and model to 'gpt-6.3-pro' on a trivial typo prompt
+    const turn1Events = await collectEnvelopes(
+      autoBridge.dispatchPrompt({
+        projectId: 'proj_dyn',
+        agentId: 'agent_dyn',
+        runId: 'run_dyn_1',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Fix typo in README.md',
+        model: 'gpt-6.3-pro',
+        reasoningEffort: 'max'
+      })
+    );
+
+    expect(turn1Events[0]?.payload).toEqual({
+      type: 'run.started',
+      modelId: 'gpt-6.3-pro',
+      workspaceRoot: '/workspace/demo'
+    });
+    const turn1Args = capturedArgs[0] ?? [];
+    expect(turn1Args).toContain('-m');
+    expect(turn1Args[turn1Args.indexOf('-m') + 1]).toBe('gpt-6.3-pro');
+    expect(turn1Args).toContain('model_reasoning_effort="max"');
+
+    // Turn 2: instance configured with fixed 'low' overridden back to 'auto' dynamically picks 'high'
+    const fixedLowBridge = new CodexBridge({
+      binaryPath: 'codex',
+      reasoningEffort: 'low',
+      spawnImpl
+    });
+    await collectEnvelopes(
+      fixedLowBridge.dispatchPrompt({
+        projectId: 'proj_dyn',
+        agentId: 'agent_dyn',
+        runId: 'run_dyn_2',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Implement new streaming RPC endpoint with unit tests',
+        reasoningEffort: 'auto'
+      })
+    );
+    const turn2Args = capturedArgs[1] ?? [];
+    expect(turn2Args).toContain('model_reasoning_effort="high"');
+    expect(turn2Args[turn2Args.indexOf('-m') + 1]).toBe(DEFAULT_CODEX_MODEL);
+  });
 });
 
 describe('@fugue/bridges createExternalBridge factory', () => {

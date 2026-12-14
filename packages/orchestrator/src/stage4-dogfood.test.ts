@@ -427,4 +427,199 @@ describe('Stage 4 desktop RPCs', () => {
     await expect(daemon.sessionHost.runAgent({ projectId, agentId, prompt: 'Again' })).rejects.toThrow('No API key');
     expect(inference).toHaveBeenCalledTimes(2);
   });
+
+  it('supports runtime agent.updateConfig, session.send reasoningEffort passthrough, and FK-safe agent.delete', async () => {
+    const dataDir = await tempDir();
+    const workspace = await tempDir();
+    const receivedDispatches: Array<
+      BridgeDispatchParams & { model?: string; reasoningEffort?: string }
+    > = [];
+
+    const codexBridge: SessionBridge = {
+      engineType: 'bridge:codex',
+      isAvailable: async () => true,
+      isQuotaExhausted: () => false,
+      getConfiguredModel: () => 'gpt-6.3-astra',
+      getConfiguredReasoningEffort: () => 'auto',
+      getResolvedBinaryPath: () => 'codex',
+      async *dispatchPrompt(params: BridgeDispatchParams): AsyncIterable<EventEnvelope> {
+        receivedDispatches.push(
+          params as BridgeDispatchParams & { model?: string; reasoningEffort?: string }
+        );
+        let seq = params.initialSeq ?? 0;
+        const next = (payload: EventEnvelope['payload']) =>
+          createEventEnvelope({
+            projectId: params.projectId,
+            agentId: params.agentId,
+            groupId: params.groupId,
+            runId: params.runId,
+            seq: ++seq,
+            payload
+          });
+        yield next({
+          type: 'run.started',
+          modelId: 'gpt-6.3-astra',
+          workspaceRoot: params.workspaceRoot
+        });
+        yield next({
+          type: 'message.delta',
+          turn: 1,
+          channel: 'text',
+          delta: 'Codex handled updated config'
+        });
+        yield next({ type: 'run.finished', status: 'completed', totalUsage });
+      }
+    };
+
+    const daemon = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dataDir },
+      {
+        emitBeaconToStdout: false,
+        sseHeartbeatMs: 0,
+        bridges: { 'bridge:codex': codexBridge }
+      }
+    );
+    cleanup.push(() => daemon.shutdown());
+
+    const rpc = async <T = unknown>(
+      method: string,
+      params: Record<string, unknown> = {}
+    ): Promise<JsonRpcResponse<T>> => {
+      const response = await fetch(`${daemon.started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${daemon.started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()) as JsonRpcResponse<T>;
+    };
+
+    const { projectId } = await daemon.orchestrator.registerProject('Fugue v1 UX', workspace);
+    const nativeAgent = await daemon.orchestrator.createAgent({
+      projectId,
+      displayName: 'New Chat',
+      engineType: 'native',
+      modelId: 'gpt-4.1'
+    });
+    const peerAgent = await daemon.orchestrator.createAgent({
+      projectId,
+      displayName: 'Peer',
+      engineType: 'native',
+      modelId: 'gpt-4.1'
+    });
+
+    // 1. agent.updateConfig rejects invalid fields
+    expect(
+      await rpc('agent.updateConfig', { agentId: nativeAgent.agentId, displayName: '   ' })
+    ).toHaveProperty('error');
+    expect(
+      await rpc('agent.updateConfig', { agentId: nativeAgent.agentId, reasoningEffort: 'turbo' })
+    ).toHaveProperty('error');
+    expect(
+      await rpc('agent.updateConfig', { agentId: 'nonexistent', displayName: 'Renamed' })
+    ).toHaveProperty('error');
+
+    // 2. Rename, switch native -> bridge:codex, change model to gpt-6.3-astra & set reasoningEffort='high'
+    const updatedRes = await rpc<{
+      agentId: string;
+      displayName: string;
+      engineType: string;
+      modelId: string;
+      isolationMode: string;
+    }>('agent.updateConfig', {
+      agentId: nativeAgent.agentId,
+      displayName: 'Codex Architect',
+      engineType: 'bridge:codex',
+      modelId: 'gpt-6.3-astra',
+      isolationMode: 'git_worktree',
+      reasoningEffort: 'high'
+    });
+    expect(updatedRes).toMatchObject({
+      result: {
+        agentId: nativeAgent.agentId,
+        displayName: 'Codex Architect',
+        engineType: 'bridge:codex',
+        modelId: 'gpt-6.3-astra',
+        isolationMode: 'git_worktree'
+      }
+    });
+    expect(daemon.sessionHost.getAgentReasoningEffort(nativeAgent.agentId)).toBe('high');
+
+    // 3. session.send inherits agent reasoningEffort ('high') & forwards model ('gpt-6.3-astra')
+    const firstSend = await rpc<{ accepted: boolean; runId: string }>('session.send', {
+      projectId,
+      agentId: nativeAgent.agentId,
+      prompt: 'Audit architecture'
+    });
+    expect(firstSend).toMatchObject({ result: { accepted: true } });
+    await daemon.sessionHost.waitForAgentIdle(nativeAgent.agentId);
+    expect(receivedDispatches).toHaveLength(1);
+    expect(receivedDispatches[0]?.model).toBe('gpt-6.3-astra');
+    expect(receivedDispatches[0]?.reasoningEffort).toBe('high');
+
+    // 4. Per-turn session.send reasoningEffort override ('max') forwards 'max' without overwriting default 'high'
+    const secondSend = await rpc<{ accepted: boolean; runId: string }>('session.send', {
+      projectId,
+      agentId: nativeAgent.agentId,
+      prompt: 'Deep concurrency review',
+      reasoningEffort: 'max'
+    });
+    expect(secondSend).toMatchObject({ result: { accepted: true } });
+    await daemon.sessionHost.waitForAgentIdle(nativeAgent.agentId);
+    expect(receivedDispatches).toHaveLength(2);
+    expect(receivedDispatches[1]?.model).toBe('gpt-6.3-astra');
+    expect(receivedDispatches[1]?.reasoningEffort).toBe('max');
+    expect(daemon.sessionHost.getAgentReasoningEffort(nativeAgent.agentId)).toBe('high');
+
+    // 5. Enroll agent as group lead, assign blackboard task, post board message & advance cursor, then delete via agent.delete
+    const group = await daemon.orchestrator.formOrUpdateCollabGroup({
+      projectId,
+      name: 'V1 UX Squad',
+      sharedGoal: 'Verify graceful FK cleanup on agent deletion',
+      leadAgentId: nativeAgent.agentId,
+      members: [
+        { agentId: nativeAgent.agentId, memberAlias: 'lead', roleDirective: 'Lead' },
+        { agentId: peerAgent.agentId, memberAlias: 'peer', roleDirective: 'Peer' }
+      ]
+    });
+    const task = await daemon.orchestrator.createTask({
+      groupId: group.groupId,
+      title: 'Polish composer',
+      briefContext: 'Inline model & reasoning switcher',
+      acceptanceCriteria: 'Works cleanly',
+      assigneeAgentId: nativeAgent.agentId
+    });
+    await daemon.orchestrator.postBoardMessage({
+      groupId: group.groupId,
+      authorAgentId: nativeAgent.agentId,
+      content: 'Starting composer refactor.'
+    });
+    await daemon.orchestrator.readUnreadBoardMessages(group.groupId, nativeAgent.agentId);
+
+    const deleteRes = await rpc<{ ok: boolean; agentId: string }>('agent.delete', {
+      agentId: nativeAgent.agentId
+    });
+    expect(deleteRes).toMatchObject({ result: { ok: true, agentId: nativeAgent.agentId } });
+
+    // Verify all FK references were gracefully nulled/cascaded and memory state cleared
+    expect(daemon.store.getAgent(nativeAgent.agentId)).toBeUndefined();
+    expect(daemon.store.getCollabGroup(group.groupId)?.leadAgentId).toBeUndefined();
+    expect(daemon.store.getTask(task.taskId)?.assigneeAgentId).toBeUndefined();
+    expect(daemon.store.listCollabGroupMembers(group.groupId).map((m) => m.agentId)).toEqual([
+      peerAgent.agentId
+    ]);
+    expect(daemon.store.listGroupBoardMessages(group.groupId)[0]?.authorAgentId).toBeUndefined();
+    expect(daemon.sessionHost.getAgentReasoningEffort(nativeAgent.agentId)).toBeUndefined();
+    expect(daemon.sessionHost.getAgentMessages(nativeAgent.agentId)).toEqual([]);
+
+    // Deleting an already-deleted / unknown agent returns { ok: false, agentId } cleanly
+    const repeatDelete = await rpc<{ ok: boolean; agentId: string }>('agent.delete', {
+      agentId: nativeAgent.agentId
+    });
+    expect(repeatDelete).toMatchObject({ result: { ok: false, agentId: nativeAgent.agentId } });
+  });
 });

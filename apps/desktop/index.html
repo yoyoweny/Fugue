@@ -3,10 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var saved = localStorage.getItem('fugue.pref.theme');
+        if (saved === 'light' || saved === 'dark') {
+          document.querySelector('meta[name="color-scheme"]').setAttribute('content', saved);
+          document.documentElement.dataset.theme = saved;
+        }
+      } catch (e) {}
+    </script>
     <meta
       name="description"
-      content="Fugue transparent multi-agent workbench, temporal knowledge manager, and harness runtime inspector."
+      content="Fugue — calm, transparent multi-agent workbench."
     />
     <title>Fugue</title>
   </head>

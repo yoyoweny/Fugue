@@ -165,9 +165,13 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
     const totalUsage = createEmptyUsage();
     const runStartMs = Date.now();
 
+    const trimmedOverrideModel = params.model?.trim();
+    const effectiveModelId =
+      trimmedOverrideModel && trimmedOverrideModel.length > 0 ? trimmedOverrideModel : this.modelId;
+
     yield sequencer.next({
       type: 'run.started',
-      modelId: this.modelId,
+      modelId: effectiveModelId,
       workspaceRoot: params.workspaceRoot
     });
 
@@ -195,6 +199,10 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
       runId: params.runId,
       directory: params.workspaceRoot,
       prompt: params.prompt,
+      ...(trimmedOverrideModel && trimmedOverrideModel.length > 0
+        ? { model: trimmedOverrideModel }
+        : {}),
+      ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
       stream: true
     };
 

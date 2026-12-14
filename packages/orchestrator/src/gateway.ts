@@ -9,6 +9,9 @@ import type {
 import {
   validateSweetSpotConfig,
   type AccessClearanceTier,
+  type AgentDeleteRpcResult,
+  type AgentEngineType,
+  type AgentInstanceSummary,
   type AgentLifecycleState,
   type BridgeListStatusRpcResult,
   type BridgeStatusSummary,
@@ -23,6 +26,7 @@ import {
   type ModelProfile,
   type ProviderCredentialStatus,
   type ProviderListCredentialsRpcResult,
+  type ReasoningEffortLevel,
   type SessionAbortRpcParams,
   type SessionAbortRpcResult,
   type SessionApproveToolRpcParams,
@@ -30,7 +34,8 @@ import {
   type SessionSendRpcParams,
   type SessionSendRpcResult,
   type SessionSubscribeRpcResult,
-  type TemporalDocStatus
+  type TemporalDocStatus,
+  type WorkspaceIsolationMode
 } from '@fugue/protocol';
 import type { ModelRegistry } from '@fugue/providers';
 import { requireProvider, type LocalProviderVault } from './provider-vault.js';
@@ -51,6 +56,8 @@ export type RpcMethodHandler = (params: Record<string, unknown>) => unknown | Pr
 
 export interface GatewaySessionController {
   listBridgeStatuses?(): Promise<BridgeStatusSummary[]>;
+  setAgentReasoningEffort?(agentId: string, effort: ReasoningEffortLevel | undefined): void;
+  cleanupAgentSession?(agentId: string): Promise<void> | void;
   sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
   resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;
   abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult>;
@@ -128,6 +135,19 @@ const VALID_CLEARANCE_TIERS = new Set<AccessClearanceTier>([
 ]);
 const VALID_KB_SCOPES = new Set<KnowledgeScope>(['global', 'project']);
 const VALID_TEMPORAL_STATUSES = new Set<TemporalDocStatus>(['active', 'superseded', 'archived']);
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffortLevel>([
+  'auto',
+  'low',
+  'medium',
+  'high',
+  'max'
+]);
+const VALID_AGENT_ENGINE_TYPES = new Set<AgentEngineType>([
+  'native',
+  'bridge:opencode',
+  'bridge:codex'
+]);
+const VALID_ISOLATION_MODES = new Set<WorkspaceIsolationMode>(['shared_tree', 'git_worktree']);
 const ALL_CLEARANCE_TIERS: readonly AccessClearanceTier[] = [
   'public',
   'internal',
@@ -193,6 +213,22 @@ function readRpcOptionalClearanceTiers(
     out.push(item as AccessClearanceTier);
   }
   return out;
+}
+
+function readRpcOptionalReasoningEffort(
+  params: Record<string, unknown>,
+  field = 'reasoningEffort'
+): ReasoningEffortLevel | undefined {
+  const val = readRpcOptionalString(params, field);
+  if (val === undefined) {
+    return undefined;
+  }
+  if (!VALID_REASONING_EFFORTS.has(val as ReasoningEffortLevel)) {
+    throw new OrchestratorValidationError(
+      `RPC parameter "${field}" must be one of auto|low|medium|high|max, got "${val}".`
+    );
+  }
+  return val as ReasoningEffortLevel;
 }
 
 function sha256Buffer(value: string): Buffer {
@@ -499,6 +535,54 @@ export class LocalDaemonGateway {
       return this.orchestrator.updateAgentLifecycleState(agentId, lifecycleState);
     });
 
+    this.registerMethod('agent.updateConfig', (params): AgentInstanceSummary => {
+      const agentId = readRpcRequiredString(params, 'agentId');
+      const displayName = readRpcOptionalString(params, 'displayName');
+      const rawEngineType = readRpcOptionalString(params, 'engineType');
+      if (
+        rawEngineType !== undefined &&
+        !VALID_AGENT_ENGINE_TYPES.has(rawEngineType as AgentEngineType)
+      ) {
+        throw new OrchestratorValidationError(
+          `RPC parameter "engineType" must be native|bridge:opencode|bridge:codex, got "${rawEngineType}".`
+        );
+      }
+      const modelId = readRpcOptionalString(params, 'modelId');
+      const rawIsolationMode = readRpcOptionalString(params, 'isolationMode');
+      if (
+        rawIsolationMode !== undefined &&
+        !VALID_ISOLATION_MODES.has(rawIsolationMode as WorkspaceIsolationMode)
+      ) {
+        throw new OrchestratorValidationError(
+          `RPC parameter "isolationMode" must be shared_tree|git_worktree, got "${rawIsolationMode}".`
+        );
+      }
+      const reasoningEffort = readRpcOptionalReasoningEffort(params);
+
+      const updated = this.orchestrator.updateAgentConfig({
+        agentId,
+        ...(displayName !== undefined ? { displayName } : {}),
+        ...(rawEngineType !== undefined ? { engineType: rawEngineType as AgentEngineType } : {}),
+        ...(modelId !== undefined ? { modelId } : {}),
+        ...(rawIsolationMode !== undefined
+          ? { isolationMode: rawIsolationMode as WorkspaceIsolationMode }
+          : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
+      });
+
+      if (reasoningEffort !== undefined) {
+        this.sessionHost?.setAgentReasoningEffort?.(updated.agentId, reasoningEffort);
+      }
+      return updated;
+    });
+
+    this.registerMethod('agent.delete', async (params): Promise<AgentDeleteRpcResult> => {
+      const agentId = readRpcRequiredString(params, 'agentId');
+      await this.sessionHost?.cleanupAgentSession?.(agentId);
+      const deleted = this.orchestrator.deleteAgent(agentId);
+      return { ok: deleted, agentId };
+    });
+
     this.registerMethod('agent.snapshot', async (params) => {
       const agentId = String(params.agentId ?? '');
       const snapshot = await this.orchestrator.buildGroupSnapshotForAgent(agentId);
@@ -583,6 +667,7 @@ export class LocalDaemonGateway {
         const runId = readRpcOptionalString(params, 'runId');
         const activeSubPath = readRpcOptionalString(params, 'activeSubPath');
         const compactFocus = readRpcOptionalString(params, 'compactFocus');
+        const reasoningEffort = readRpcOptionalReasoningEffort(params);
 
         let hardConstraints: string[] | undefined;
         if (params.hardConstraints !== undefined && params.hardConstraints !== null) {
@@ -604,7 +689,8 @@ export class LocalDaemonGateway {
           ...(runId !== undefined ? { runId } : {}),
           ...(hardConstraints !== undefined ? { hardConstraints } : {}),
           ...(activeSubPath !== undefined ? { activeSubPath } : {}),
-          ...(compactFocus !== undefined ? { compactFocus } : {})
+          ...(compactFocus !== undefined ? { compactFocus } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
         };
         return sessionHost.sendPrompt(sendParams);
       });

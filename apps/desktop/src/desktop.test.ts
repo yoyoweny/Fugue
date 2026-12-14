@@ -16,6 +16,7 @@ import {
   computeSweetSpotGauge,
   createDemoWorkbenchSnapshot,
   parseCitations,
+  pickWorkspaceDirectory,
   resolveDaemonConnection,
   type FetchFn,
   type FrameScheduler,
@@ -887,5 +888,230 @@ describe('DaemonGatewayClient Day-1 setup & settings RPCs', () => {
       'provider.clearCredential',
       'bridge.listStatus'
     ]);
+  });
+
+  it('invokes agent.updateConfig, agent.delete, session.send with reasoningEffort, and pickWorkspaceDirectory', async () => {
+    const calls: Array<{ method: string; params: unknown }> = [];
+
+    const mockFetch: FetchFn = async (_input, init) => {
+      const req = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params?: unknown;
+      };
+      calls.push({ method: req.method, params: req.params });
+
+      let result: unknown;
+      switch (req.method) {
+        case 'agent.updateConfig':
+          result = {
+            agentId: 'agent-1',
+            projectId: 'proj-1',
+            displayName: 'Renamed Agent',
+            engineType: 'bridge:codex',
+            modelId: 'gpt-6.3-astra',
+            isolationMode: 'git_worktree',
+            lifecycleState: 'WAITING',
+            createdAt: 100
+          };
+          break;
+        case 'agent.delete':
+          result = { ok: true, agentId: 'agent-1' };
+          break;
+        case 'session.send':
+          result = {
+            projectId: 'proj-1',
+            agentId: 'agent-1',
+            runId: 'run-42',
+            accepted: true
+          };
+          break;
+        default:
+          result = null;
+      }
+
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    };
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:54321',
+      daemonToken: TEST_TOKEN,
+      fetchImpl: mockFetch
+    });
+
+    const updated = await client.updateAgentConfig({
+      agentId: 'agent-1',
+      displayName: 'Renamed Agent',
+      engineType: 'bridge:codex',
+      modelId: 'gpt-6.3-astra',
+      reasoningEffort: 'high',
+      isolationMode: 'git_worktree'
+    });
+    expect(updated.displayName).toBe('Renamed Agent');
+
+    const sent = await client.sendSessionPrompt({
+      projectId: 'proj-1',
+      agentId: 'agent-1',
+      prompt: 'Audit auth flow',
+      reasoningEffort: 'max'
+    });
+    expect(sent.accepted).toBe(true);
+
+    const deleted = await client.deleteAgent('agent-1');
+    expect(deleted).toEqual({ ok: true, agentId: 'agent-1' });
+
+    expect(calls).toEqual([
+      {
+        method: 'agent.updateConfig',
+        params: {
+          agentId: 'agent-1',
+          displayName: 'Renamed Agent',
+          engineType: 'bridge:codex',
+          modelId: 'gpt-6.3-astra',
+          reasoningEffort: 'high',
+          isolationMode: 'git_worktree'
+        }
+      },
+      {
+        method: 'session.send',
+        params: {
+          projectId: 'proj-1',
+          agentId: 'agent-1',
+          prompt: 'Audit auth flow',
+          reasoningEffort: 'max'
+        }
+      },
+      {
+        method: 'agent.delete',
+        params: { agentId: 'agent-1' }
+      }
+    ]);
+
+    expect(await pickWorkspaceDirectory()).toBeNull();
+    expect(
+      await pickWorkspaceDirectory({
+        invokeTauri: async <T,>() => '/workspaces/picked-folder' as T
+      })
+    ).toBe('/workspaces/picked-folder');
+  });
+});
+
+describe('Fugue v1 UX WorkbenchStore defaults & zero-friction ergonomics', () => {
+  it('starts with inspector closed, sidebar open, system theme/locale, and enter send shortcut', () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const snap = store.getSnapshot();
+
+    expect(snap.inspectorOpen).toBe(false);
+    expect(snap.sidebarOpen).toBe(true);
+    expect(snap.activeMainView).toBe('chat');
+    expect(snap.themePreference).toBe('system');
+    expect(snap.localePreference).toBe('system');
+    expect(snap.sendShortcut).toBe('enter');
+
+    store.toggleSidebar();
+    expect(store.getSnapshot().sidebarOpen).toBe(false);
+    store.setSidebarOpen(true);
+    expect(store.getSnapshot().sidebarOpen).toBe(true);
+
+    store.setActiveMainView('knowledge');
+    expect(store.getSnapshot().activeMainView).toBe('knowledge');
+    expect(store.getSnapshot().activeTab).toBe('knowledge');
+
+    store.setThemePreference('light');
+    store.setLocalePreference('zh-CN');
+    store.setSendShortcut('mod-enter');
+    expect(store.getSnapshot().themePreference).toBe('light');
+    expect(store.getSnapshot().localePreference).toBe('zh-CN');
+    expect(store.getSnapshot().sendShortcut).toBe('mod-enter');
+
+    store.dispose();
+  });
+
+  it('onboards a folder in 1 step via openProjectWithDefaultAgent and avoids duplicating on reopen', async () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+
+    await store.openProjectWithDefaultAgent('/workspaces/my-new-service/');
+    const snap1 = store.getSnapshot();
+    const project = snap1.projects.find((p) => p.projectId === snap1.activeProjectId);
+    expect(project?.name).toBe('my-new-service');
+    expect(snap1.activeMainView).toBe('chat');
+
+    const createdAgent = snap1.agents.find((a) => a.agentId === snap1.activeAgentId);
+    expect(createdAgent?.displayName).toBe('New Chat');
+    expect(createdAgent?.engineType).toBe('bridge:codex');
+    expect(createdAgent?.modelId).toBe('gpt-6.3-astra');
+
+    // Reopening the same folder selects it without creating duplicate projects or agents.
+    const projectCountBefore = snap1.projects.length;
+    const agentCountBefore = snap1.agents.length;
+    await store.openProjectWithDefaultAgent('/workspaces/my-new-service');
+    expect(store.getSnapshot().projects).toHaveLength(projectCountBefore);
+    expect(store.getSnapshot().agents).toHaveLength(agentCountBefore);
+
+    store.dispose();
+  });
+
+  it('falls back to configured native model in openProjectWithDefaultAgent when Codex is unavailable', async () => {
+    const dataset = createDemoWorkbenchSnapshot();
+    dataset.bridgeStatuses = dataset.bridgeStatuses.map((b) =>
+      b.engineType === 'bridge:codex' ? { ...b, available: false } : b
+    );
+    const store = new WorkbenchStore(dataset);
+    store.setLocalePreference('zh-CN');
+
+    await store.openProjectWithDefaultAgent('/workspaces/native-only-app');
+    const snap = store.getSnapshot();
+    const agent = snap.agents.find((a) => a.agentId === snap.activeAgentId);
+    expect(agent?.displayName).toBe('新对话');
+    expect(agent?.engineType).toBe('native');
+    expect(agent?.modelId).toBe('claude-sonnet-4-5');
+
+    store.dispose();
+  });
+
+  it('supports createNewChat, first-prompt auto-titling, updateAgentConfig, and deleteAgent', async () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const initialCount = store.getSnapshot().agents.length;
+
+    await store.createNewChat(undefined, { reasoningEffort: 'high' });
+    const afterNew = store.getSnapshot();
+    expect(afterNew.agents).toHaveLength(initialCount + 1);
+    const chatAgentId = afterNew.activeAgentId;
+    expect(afterNew.reasoningEffortByAgent[chatAgentId]).toBe('high');
+    expect(afterNew.agents.find((a) => a.agentId === chatAgentId)?.displayName).toBe('New Chat');
+
+    // First prompt auto-titles generic 'New Chat' to a clean truncated <= 24-char summary.
+    await store.sendPrompt('Investigate OAuth token refresh race condition in worker\nSecond line');
+    const titledAgent = store.getSnapshot().agents.find((a) => a.agentId === chatAgentId);
+    expect(titledAgent?.displayName).toBe('Investigate OAuth token…');
+    expect((titledAgent?.displayName.length ?? 99)).toBeLessThanOrEqual(24);
+
+    // Updating agent config updates both agent metadata and reasoningEffortByAgent.
+    await store.updateAgentConfig(chatAgentId, {
+      displayName: 'OAuth Debugger',
+      engineType: 'native',
+      modelId: 'gpt-4.1',
+      reasoningEffort: 'medium',
+      isolationMode: 'git_worktree'
+    });
+    const updated = store.getSnapshot().agents.find((a) => a.agentId === chatAgentId);
+    expect(updated?.displayName).toBe('OAuth Debugger');
+    expect(updated?.engineType).toBe('native');
+    expect(updated?.modelId).toBe('gpt-4.1');
+    expect(updated?.isolationMode).toBe('git_worktree');
+    expect(store.getSnapshot().reasoningEffortByAgent[chatAgentId]).toBe('medium');
+
+    // Deleting the active agent removes it and falls back to another agent in the same project.
+    await store.deleteAgent(chatAgentId);
+    const afterDelete = store.getSnapshot();
+    expect(afterDelete.agents.some((a) => a.agentId === chatAgentId)).toBe(false);
+    expect(afterDelete.reasoningEffortByAgent[chatAgentId]).toBeUndefined();
+    expect(afterDelete.activeAgentId).not.toBe(chatAgentId);
+    expect(afterDelete.activeAgentId.length).toBeGreaterThan(0);
+
+    store.dispose();
   });
 });

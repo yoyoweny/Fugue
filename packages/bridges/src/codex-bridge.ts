@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import type { EventEnvelope } from '@fugue/protocol';
+import type { EventEnvelope, ReasoningEffortLevel } from '@fugue/protocol';
 import {
   addUsage,
   BridgeEventSequencer,
@@ -22,7 +22,7 @@ export type SpawnLike = (
 
 export type ProcessGroupKiller = (pid: number | undefined) => void;
 
-export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'max' | 'auto';
+export type CodexReasoningEffort = ReasoningEffortLevel;
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type CodexApprovalPolicy = 'never' | 'on-request';
 
@@ -493,9 +493,15 @@ export class CodexBridge implements ExternalRuntimeBridge {
     const totalUsage = createEmptyUsage();
     const runStartMs = Date.now();
 
+    const trimmedOverrideModel = params.model?.trim();
+    const effectiveModel =
+      trimmedOverrideModel && trimmedOverrideModel.length > 0 ? trimmedOverrideModel : this.model;
+    const effectiveModelId =
+      trimmedOverrideModel && trimmedOverrideModel.length > 0 ? trimmedOverrideModel : this.modelId;
+
     yield sequencer.next({
       type: 'run.started',
-      modelId: this.modelId,
+      modelId: effectiveModelId,
       workspaceRoot: params.workspaceRoot
     });
 
@@ -521,14 +527,15 @@ export class CodexBridge implements ExternalRuntimeBridge {
       return;
     }
 
+    const effectiveEffortConfig = params.reasoningEffort ?? this.reasoningEffort;
     const resolvedEffort =
-      this.reasoningEffort === 'auto'
+      effectiveEffortConfig === 'auto'
         ? selectDynamicReasoningEffort(params.prompt)
-        : this.reasoningEffort;
+        : effectiveEffortConfig;
 
     const managedArgs: string[] = [
       '-m',
-      this.model,
+      effectiveModel,
       '-c',
       `approval_policy="${this.approvalPolicy}"`,
       '-c',

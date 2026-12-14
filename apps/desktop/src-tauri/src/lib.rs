@@ -477,12 +477,29 @@ fn get_daemon_connection(
     guard.clone()
 }
 
+/// Non-blocking native OS folder picker IPC command (avoids AppKit main-thread deadlock on macOS).
+#[tauri::command]
+async fn pick_workspace_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = mpsc::channel::<Option<String>>();
+    app.dialog().file().pick_folder(move |folder| {
+        let selected = folder
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        let _ = tx.send(selected);
+    });
+    tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+        .await
+        .map_err(|err| format!("Failed to await folder dialog: {err}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let process_guard = Arc::new(DaemonProcessGuard::new(None));
     let cleanup_guard = Arc::clone(&process_guard);
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let connection_result = match generate_daemon_token() {
                 Ok(token) => match spawn_sidecar_daemon(app.handle(), &token) {
@@ -506,7 +523,10 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_daemon_connection])
+        .invoke_handler(tauri::generate_handler![
+            get_daemon_connection,
+            pick_workspace_directory
+        ])
         .build(tauri::generate_context!())
         .expect("Failed to build Fugue Tauri application");
 

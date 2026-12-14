@@ -1,38 +1,25 @@
 import { useEffect, useId, useRef, type DialogHTMLAttributes } from 'react';
 import type { KnowledgeDocumentMeta } from '@fugue/protocol';
+import { formatAccessTier, getMessages, type EffectiveLocale } from '../i18n';
 import type { KnowledgeDocumentExcerpt } from '../state/demo-data';
 import type { ActiveCitationModal } from '../state/workbench-store';
 
 export interface CitationDialogProps {
+  locale: EffectiveLocale;
   citation: ActiveCitationModal | null;
   documents: KnowledgeDocumentMeta[];
   excerpts: Record<string, KnowledgeDocumentExcerpt>;
   onClose: () => void;
 }
 
-function statusPillClass(status: KnowledgeDocumentMeta['status']): string {
-  if (status === 'active') return 'pill pill-emerald';
-  if (status === 'superseded') return 'pill pill-amber';
-  return 'pill';
-}
-
-function tierPillClass(tier: KnowledgeDocumentMeta['accessTier']): string {
-  if (tier === 'confidential') return 'pill pill-rose';
-  if (tier === 'internal') return 'pill pill-violet';
-  return 'pill pill-cyan';
-}
-
-/**
- * Accessible native modal `<dialog>` for knowledge provenance & version lineage inspection.
- * Uses `showModal()`, `closedby="any"`, and the pointer-coordinate fallback for browsers
- * without native `closedBy` support (per Modern Web Guidance).
- */
 export function CitationDialog({
+  locale,
   citation,
   documents,
   excerpts,
   onClose
 }: CitationDialogProps) {
+  const m = getMessages(locale);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
 
@@ -60,7 +47,6 @@ export function CitationDialog({
     };
     dialog.addEventListener('close', handleClose);
 
-    // Fallback light-dismiss when browser lacks native `closedBy` support.
     if (!('closedBy' in HTMLDialogElement.prototype)) {
       const isOutside = (e: PointerEvent) => {
         const r = dialog.getBoundingClientRect();
@@ -101,113 +87,130 @@ export function CitationDialog({
   return (
     <dialog
       ref={dialogRef}
-      className="wb-dialog"
+      className="fg-dialog"
+      style={{ inlineSize: 'min(640px, calc(100vw - 32px))' }}
       aria-labelledby={titleId}
       {...({ closedby: 'any' } as unknown as DialogHTMLAttributes<HTMLDialogElement>)}
     >
       {citation && (
         <>
-          <div className="dialog-header">
-            <div className="stack-sm" style={{ gap: '6px' }}>
-              <h1 id={titleId} className="dialog-title">
-                {doc ? doc.title : `Citation ${citation.docId}`}
+          <div className="fg-dialog-header">
+            <div className="fg-stack-sm" style={{ gap: '6px' }}>
+              <h1 id={titleId} className="fg-dialog-title">
+                {doc ? doc.title : m.citation.titleFallback(citation.docId)}
               </h1>
-              <div className="row-wrap">
-                <span className="pill pill-cyan mono">
+              <div className="fg-row" style={{ gap: '6px' }}>
+                <span className="fg-subtle-tag mono">
                   {citation.docId}#L{citation.startLine}
                   {citation.endLine > citation.startLine ? `-L${citation.endLine}` : ''}
                 </span>
                 {doc && (
                   <>
-                    <span className="pill mono">{doc.lineageId}</span>
-                    <span className="pill mono">{doc.version}</span>
-                    <span className={statusPillClass(doc.status)}>{doc.status}</span>
-                    <span className={tierPillClass(doc.accessTier)}>{doc.accessTier}</span>
+                    <span
+                      className="fg-subtle-tag"
+                      data-tone={doc.status === 'active' ? 'emerald' : 'amber'}
+                    >
+                      {doc.version} · {doc.status === 'active' ? m.kb.statusActive : m.kb.statusSuperseded}
+                    </span>
+                    <span className="fg-subtle-tag">
+                      {formatAccessTier(doc.accessTier, locale)}
+                    </span>
                   </>
                 )}
               </div>
             </div>
             <form method="dialog">
-              <button type="submit" className="btn" value="close" autoFocus>
-                Close
+              <button
+                type="submit"
+                className="fg-icon-btn"
+                value="close"
+                aria-label={m.common.close}
+                autoFocus
+              >
+                ✕
               </button>
             </form>
           </div>
 
-          <div className="dialog-body">
+          <div className="fg-dialog-body">
             {doc && (
-              <div className="card-subtle stack-sm" style={{ gap: '6px' }}>
-                <div className="row-wrap">
-                  <span className="muted">Effective window:</span>
-                  <span className="mono">
-                    {doc.effectiveFrom} → {doc.effectiveUntil ?? 'present'}
-                  </span>
-                </div>
-                <div className="row-wrap">
-                  <span className="muted">Source URI:</span>
-                  <span className="mono">{doc.sourceUri}</span>
-                </div>
-                {doc.changeSummary && <p className="secondary">{doc.changeSummary}</p>}
+              <div className="fg-panel-card" style={{ gap: '4px' }}>
+                <span className="fg-muted mono" style={{ fontSize: '12px' }}>
+                  {m.kb.effectiveWindow}: {doc.effectiveFrom} → {doc.effectiveUntil ?? m.kb.untilPresent}
+                </span>
+                <span className="fg-muted mono" style={{ fontSize: '12px' }}>
+                  {doc.sourceUri}
+                </span>
+                {doc.changeSummary && (
+                  <p className="fg-secondary" style={{ marginTop: '4px' }}>
+                    {doc.changeSummary}
+                  </p>
+                )}
               </div>
             )}
 
-            <section className="stack-sm">
-              <h2 className="subsection-title">
-                Cited Source Excerpt {excerpt ? `· ${excerpt.sectionPath}` : ''}
-              </h2>
+            <section className="fg-stack-sm">
+              <strong style={{ fontSize: '13px' }}>
+                {m.citation.sourceExcerpt}
+                {excerpt ? ` · ${excerpt.sectionPath}` : ''}
+              </strong>
               {excerpt ? (
-                <div className="card-subtle" style={{ background: 'var(--bg-inset)' }}>
+                <div
+                  className="fg-panel-card"
+                  style={{ background: 'var(--bg-code)', padding: '8px' }}
+                >
                   {excerpt.lines.map((line) => {
                     const highlighted =
                       line.lineNumber >= citation.startLine && line.lineNumber <= citation.endLine;
                     return (
                       <div
                         key={line.lineNumber}
-                        className="excerpt-line"
+                        className="fg-excerpt-line"
                         data-highlighted={highlighted ? 'true' : 'false'}
                       >
-                        <span className="muted">L{line.lineNumber}</span>
+                        <span className="fg-muted">L{line.lineNumber}</span>
                         <span>{line.content}</span>
                       </div>
                     );
                   })}
                 </div>
               ) : (
-                <p className="muted">
-                  Section excerpt not cached locally — live daemon supports full expansion via{' '}
-                  <code className="mono">kb.readSection</code>.
-                </p>
+                <p className="fg-muted">{m.citation.noLocalExcerpt}</p>
               )}
             </section>
 
             {lineageDocs.length > 0 && (
-              <section className="stack-sm">
-                <h2 className="subsection-title">
-                  Temporal Version Lineage ({lineageDocs.length} revisions)
-                </h2>
-                <ol className="timeline-list">
+              <section className="fg-stack-sm">
+                <strong style={{ fontSize: '13px' }}>
+                  {m.citation.versionLineage(lineageDocs.length)}
+                </strong>
+                <div className="fg-stack-sm">
                   {lineageDocs.map((rev) => (
-                    <li key={rev.docId} className="timeline-item">
-                      <span className={statusPillClass(rev.status)}>
-                        {rev.version} · {rev.status}
-                      </span>
-                      <div className="stack-sm" style={{ gap: '2px' }}>
-                        <div className="row-wrap">
-                          <span className="mono" style={{ fontWeight: 600 }}>
-                            {rev.docId}
+                    <div key={rev.docId} className="fg-task-item">
+                      <div className="fg-row" style={{ justifyContent: 'space-between' }}>
+                        <div className="fg-row" style={{ gap: '6px' }}>
+                          <span
+                            className="fg-subtle-tag mono"
+                            data-tone={rev.status === 'active' ? 'emerald' : 'amber'}
+                          >
+                            {rev.version}
                           </span>
-                          <span className="muted mono">
-                            {rev.effectiveFrom} → {rev.effectiveUntil ?? 'present'}
+                          <span className="fg-muted mono" style={{ fontSize: '12px' }}>
+                            {rev.effectiveFrom} → {rev.effectiveUntil ?? m.kb.untilPresent}
                           </span>
-                          {rev.docId === citation.docId && (
-                            <span className="pill pill-cyan">Cited</span>
-                          )}
                         </div>
-                        {rev.changeSummary && <p className="secondary">{rev.changeSummary}</p>}
+                        {rev.docId === citation.docId && (
+                          <span className="fg-subtle-tag">{m.citation.citedBadge}</span>
+                        )}
                       </div>
-                    </li>
+                      {rev.changeSummary && (
+                        <p className="fg-secondary" style={{ fontSize: '12.5px' }}>
+                          {rev.changeSummary}
+                        </p>
+                      )}
+                    </div>
                   ))}
-                </ol>
+                </div>
               </section>
             )}
           </div>

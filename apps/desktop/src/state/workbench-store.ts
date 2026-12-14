@@ -3,10 +3,12 @@ import {
   computeTriggerThreshold,
   type AgentEngineType,
   type AgentInstanceSummary,
+  type AgentUpdateConfigRpcParams,
   type EventEnvelope,
   type ProjectWorkspace,
   type ProviderCredentialStatus,
   type ProviderFamily,
+  type ReasoningEffortLevel,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
 import {
@@ -28,6 +30,11 @@ import {
 } from './demo-data';
 import { StreamDeltaBatcher, type StreamDeltaBatchFlush } from './stream-buffer';
 
+export type ThemePreference = 'system' | 'dark' | 'light';
+export type LocalePreference = 'system' | 'zh-CN' | 'en';
+export type SendShortcutPreference = 'enter' | 'mod-enter';
+export type ActiveMainView = 'chat' | 'collab' | 'knowledge';
+
 export interface ActiveCitationModal {
   docId: string;
   startLine: number;
@@ -42,14 +49,151 @@ export interface WorkbenchState extends WorkbenchDataset {
   lastSeenSeqByProject: Record<string, number>;
   activeProjectId: string;
   activeAgentId: string;
+  activeMainView: ActiveMainView;
   activeTab: WorkbenchTabId;
+  sidebarOpen: boolean;
   inspectorOpen: boolean;
+  themePreference: ThemePreference;
+  localePreference: LocalePreference;
+  sendShortcut: SendShortcutPreference;
+  reasoningEffortByAgent: Record<string, ReasoningEffortLevel>;
   selectedInspectorTurnId?: string;
   activeCitation: ActiveCitationModal | null;
   statusBanner?: string;
 }
 
 type StoreListener = () => void;
+
+const STORAGE_KEYS = {
+  theme: 'fugue.pref.theme',
+  locale: 'fugue.pref.locale',
+  sendShortcut: 'fugue.pref.sendShortcut',
+  reasoningEffortByAgent: 'fugue.pref.reasoningEffortByAgent'
+} as const;
+
+const VALID_THEMES: ReadonlySet<string> = new Set<ThemePreference>(['system', 'dark', 'light']);
+const VALID_LOCALES: ReadonlySet<string> = new Set<LocalePreference>(['system', 'zh-CN', 'en']);
+const VALID_SHORTCUTS: ReadonlySet<string> = new Set<SendShortcutPreference>([
+  'enter',
+  'mod-enter'
+]);
+const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set<ReasoningEffortLevel>([
+  'auto',
+  'low',
+  'medium',
+  'high',
+  'max'
+]);
+
+function getSafeStorage(): Storage | undefined {
+  try {
+    const storage = (globalThis as { localStorage?: Storage }).localStorage;
+    if (
+      storage &&
+      typeof storage.getItem === 'function' &&
+      typeof storage.setItem === 'function'
+    ) {
+      return storage;
+    }
+  } catch {
+    // Ignore restricted/unavailable localStorage in Node or hardened WebViews.
+  }
+  return undefined;
+}
+
+function readStoredPreference<T extends string>(
+  key: string,
+  validValues: ReadonlySet<string>,
+  fallback: T
+): T {
+  const storage = getSafeStorage();
+  if (!storage) {
+    return fallback;
+  }
+  try {
+    const raw = storage.getItem(key);
+    if (raw && validValues.has(raw)) {
+      return raw as T;
+    }
+  } catch {
+    // Ignore read failure.
+  }
+  return fallback;
+}
+
+function writeStoredValue(key: string, value: string): void {
+  const storage = getSafeStorage();
+  if (!storage) {
+    return;
+  }
+  try {
+    storage.setItem(key, value);
+  } catch {
+    // Ignore quota or privacy-mode storage errors.
+  }
+}
+
+function readStoredReasoningMap(): Record<string, ReasoningEffortLevel> {
+  const storage = getSafeStorage();
+  if (!storage) {
+    return {};
+  }
+  try {
+    const raw = storage.getItem(STORAGE_KEYS.reasoningEffortByAgent);
+    if (!raw) {
+      return {};
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Record<string, ReasoningEffortLevel> = {};
+    for (const [agentId, level] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof level === 'string' && VALID_REASONING_EFFORTS.has(level)) {
+        result[agentId] = level as ReasoningEffortLevel;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function normalizeWorkspacePath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  const stripped = trimmed.replace(/[\\/]+$/, '');
+  return stripped.length > 0 ? stripped : trimmed;
+}
+
+function extractFolderBasename(workspaceRoot: string): string {
+  const normalized = normalizeWorkspacePath(workspaceRoot);
+  const segments = normalized.split(/[\\/]+/).filter((segment) => segment.length > 0);
+  return segments[segments.length - 1] ?? 'Workspace';
+}
+
+function isGenericAgentTitle(displayName: string): boolean {
+  const trimmed = displayName.trim();
+  return (
+    trimmed.length === 0 ||
+    trimmed === 'New Chat' ||
+    trimmed === '新对话' ||
+    trimmed.startsWith('Chat ') ||
+    trimmed.startsWith('对话 ')
+  );
+}
+
+function deriveAgentTitleFromPrompt(prompt: string, maxChars = 24): string {
+  const firstNonEmptyLine =
+    prompt
+      .split(/\r?\n/)
+      .map((line) => line.replace(/\s+/g, ' ').trim())
+      .find((line) => line.length > 0) ?? prompt.replace(/\s+/g, ' ').trim();
+
+  if (firstNonEmptyLine.length <= maxChars) {
+    return firstNonEmptyLine;
+  }
+  return `${firstNonEmptyLine.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
 
 function clampSweetSpot(
   effectiveContextLimit: number,
@@ -85,6 +229,22 @@ export interface CreateWorkbenchAgentInput {
   isolationMode?: WorkspaceIsolationMode;
 }
 
+export interface CreateNewChatOptions {
+  displayName?: string;
+  engineType?: AgentEngineType;
+  modelId?: string;
+  reasoningEffort?: ReasoningEffortLevel;
+  isolationMode?: WorkspaceIsolationMode;
+}
+
+export interface UpdateAgentConfigPatch {
+  displayName?: string;
+  engineType?: AgentEngineType;
+  modelId?: string;
+  reasoningEffort?: ReasoningEffortLevel;
+  isolationMode?: WorkspaceIsolationMode;
+}
+
 /**
  * Reactive Desktop Workbench state engine supporting both:
  * - Live authenticated daemon mode (JSON-RPC 2.0 + gapless SSE + 60fps rAF stream coalescing)
@@ -115,8 +275,26 @@ export class WorkbenchStore {
       lastSeenSeqByProject: {},
       activeProjectId: firstProject?.projectId ?? '',
       activeAgentId: firstAgent?.agentId ?? '',
+      activeMainView: 'chat',
       activeTab: 'chat',
-      inspectorOpen: true,
+      sidebarOpen: true,
+      inspectorOpen: false,
+      themePreference: readStoredPreference<ThemePreference>(
+        STORAGE_KEYS.theme,
+        VALID_THEMES,
+        'system'
+      ),
+      localePreference: readStoredPreference<LocalePreference>(
+        STORAGE_KEYS.locale,
+        VALID_LOCALES,
+        'system'
+      ),
+      sendShortcut: readStoredPreference<SendShortcutPreference>(
+        STORAGE_KEYS.sendShortcut,
+        VALID_SHORTCUTS,
+        'enter'
+      ),
+      reasoningEffortByAgent: readStoredReasoningMap(),
       selectedInspectorTurnId: latestTurn?.id,
       activeCitation: null
     };
@@ -305,7 +483,28 @@ export class WorkbenchStore {
   }
 
   setActiveTab(tab: WorkbenchTabId): void {
-    this.setState((prev) => ({ ...prev, activeTab: tab }));
+    this.setState((prev) => ({
+      ...prev,
+      activeTab: tab,
+      activeMainView:
+        tab === 'chat' || tab === 'collab' || tab === 'knowledge' ? tab : prev.activeMainView
+    }));
+  }
+
+  setActiveMainView(view: ActiveMainView): void {
+    this.setState((prev) => ({
+      ...prev,
+      activeMainView: view,
+      activeTab: view
+    }));
+  }
+
+  setSidebarOpen(open: boolean): void {
+    this.setState((prev) => ({ ...prev, sidebarOpen: open }));
+  }
+
+  toggleSidebar(): void {
+    this.setState((prev) => ({ ...prev, sidebarOpen: !prev.sidebarOpen }));
   }
 
   toggleInspector(open?: boolean): void {
@@ -313,6 +512,21 @@ export class WorkbenchStore {
       ...prev,
       inspectorOpen: open !== undefined ? open : !prev.inspectorOpen
     }));
+  }
+
+  setThemePreference(pref: ThemePreference): void {
+    writeStoredValue(STORAGE_KEYS.theme, pref);
+    this.setState((prev) => ({ ...prev, themePreference: pref }));
+  }
+
+  setLocalePreference(pref: LocalePreference): void {
+    writeStoredValue(STORAGE_KEYS.locale, pref);
+    this.setState((prev) => ({ ...prev, localePreference: pref }));
+  }
+
+  setSendShortcut(pref: SendShortcutPreference): void {
+    writeStoredValue(STORAGE_KEYS.sendShortcut, pref);
+    this.setState((prev) => ({ ...prev, sendShortcut: pref }));
   }
 
   selectInspectorTurn(turnId: string): void {
@@ -330,8 +544,8 @@ export class WorkbenchStore {
     this.setState((prev) => ({ ...prev, activeCitation: null }));
   }
 
-  async sendChatMessage(promptText: string): Promise<void> {
-    const prompt = promptText.trim();
+  async sendPrompt(text: string): Promise<void> {
+    const prompt = text.trim();
     if (!prompt) {
       return;
     }
@@ -341,8 +555,18 @@ export class WorkbenchStore {
       return;
     }
 
+    const activeAgent = this.state.agents.find((a) => a.agentId === activeAgentId);
+    if (activeAgent && isGenericAgentTitle(activeAgent.displayName)) {
+      const autoTitle = deriveAgentTitleFromPrompt(prompt, 24);
+      if (autoTitle.length > 0) {
+        await this.renameAgent(activeAgentId, autoTitle).catch(() => undefined);
+      }
+    }
+
     const agentMessages = this.state.messages.filter((m) => m.agentId === activeAgentId);
     const nextTurn = (agentMessages[agentMessages.length - 1]?.turn ?? 0) + 1;
+    const reasoningEffort: ReasoningEffortLevel =
+      this.state.reasoningEffortByAgent[activeAgentId] ?? 'auto';
 
     const userMsg: ChatTurnMessage = {
       id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -364,10 +588,11 @@ export class WorkbenchStore {
 
     if (connectionMode === 'live' && this.client) {
       try {
-        await this.client.sendPrompt({
+        await this.client.sendSessionPrompt({
           projectId: activeProjectId,
           agentId: activeAgentId,
-          prompt
+          prompt,
+          reasoningEffort
         });
       } catch (err) {
         this.setState((prev) => ({
@@ -379,6 +604,10 @@ export class WorkbenchStore {
     }
 
     this.simulateDemoStreamingTurn(activeProjectId, activeAgentId, nextTurn, prompt);
+  }
+
+  async sendChatMessage(promptText: string): Promise<void> {
+    return this.sendPrompt(promptText);
   }
 
   async resolveToolApproval(callId: string, approved: boolean, feedback?: string): Promise<void> {
@@ -578,11 +807,175 @@ export class WorkbenchStore {
       agents: [...prev.agents.filter((a) => a.agentId !== created.agentId), created],
       activeProjectId: created.projectId,
       activeAgentId: created.agentId,
+      activeMainView: 'chat',
       activeTab: 'chat',
       statusBanner: `Created ${created.displayName} (${created.engineType} · ${created.modelId}).`
     }));
 
     return created;
+  }
+
+  async openProjectWithDefaultAgent(workspaceRoot: string, name?: string): Promise<void> {
+    const trimmedRoot = workspaceRoot.trim();
+    if (!trimmedRoot) {
+      throw new Error('Workspace folder path is required.');
+    }
+
+    const normalizedTarget = normalizeWorkspacePath(trimmedRoot);
+    const existingProject = this.state.projects.find(
+      (project) => normalizeWorkspacePath(project.workspaceRoot) === normalizedTarget
+    );
+
+    let projectId: string;
+    if (existingProject) {
+      projectId = existingProject.projectId;
+      this.selectProject(projectId);
+      if (this.client && this.state.connectionMode === 'live') {
+        await this.refreshLiveProject(projectId);
+      }
+    } else {
+      const derivedName = name?.trim() || extractFolderBasename(trimmedRoot);
+      const registered = await this.registerProject(derivedName, trimmedRoot);
+      projectId = registered.projectId;
+    }
+
+    const projectAgents = this.state.agents.filter((agent) => agent.projectId === projectId);
+    if (projectAgents.length === 0) {
+      await this.createNewChat(projectId);
+    }
+
+    this.setActiveMainView('chat');
+  }
+
+  async createNewChat(projectId?: string, options?: CreateNewChatOptions): Promise<void> {
+    const targetProjectId = projectId ?? this.state.activeProjectId;
+    if (!targetProjectId) {
+      throw new Error('Register or select a Project Workspace before creating a new chat.');
+    }
+
+    const defaults = this.resolveDefaultAgentSpec();
+    const displayName = options?.displayName?.trim() || this.getDefaultChatTitle();
+    const engineType = options?.engineType ?? defaults.engineType;
+    const modelId = options?.modelId?.trim() || defaults.modelId;
+    const reasoningEffort: ReasoningEffortLevel = options?.reasoningEffort ?? 'auto';
+
+    const created = await this.createAgent({
+      projectId: targetProjectId,
+      displayName,
+      engineType,
+      modelId,
+      ...(options?.isolationMode ? { isolationMode: options.isolationMode } : {})
+    });
+
+    const nextEffortMap: Record<string, ReasoningEffortLevel> = {
+      ...this.state.reasoningEffortByAgent,
+      [created.agentId]: reasoningEffort
+    };
+    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
+
+    this.setState((prev) => ({
+      ...prev,
+      reasoningEffortByAgent: nextEffortMap,
+      activeMainView: 'chat',
+      activeTab: 'chat'
+    }));
+  }
+
+  async renameAgent(agentId: string, displayName: string): Promise<void> {
+    const cleanName = displayName.trim();
+    if (!cleanName) {
+      return;
+    }
+    await this.updateAgentConfig(agentId, { displayName: cleanName });
+  }
+
+  async updateAgentConfig(agentId: string, patch: UpdateAgentConfigPatch): Promise<void> {
+    const existing = this.state.agents.find((agent) => agent.agentId === agentId);
+    if (!existing) {
+      return;
+    }
+
+    const cleanName = patch.displayName?.trim();
+    const cleanModelId = patch.modelId?.trim();
+    const nextEffortMap: Record<string, ReasoningEffortLevel> =
+      patch.reasoningEffort !== undefined
+        ? { ...this.state.reasoningEffortByAgent, [agentId]: patch.reasoningEffort }
+        : this.state.reasoningEffortByAgent;
+
+    if (patch.reasoningEffort !== undefined) {
+      writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
+    }
+
+    const optimistic: AgentInstanceSummary = {
+      ...existing,
+      ...(cleanName ? { displayName: cleanName } : {}),
+      ...(patch.engineType !== undefined ? { engineType: patch.engineType } : {}),
+      ...(cleanModelId ? { modelId: cleanModelId } : {}),
+      ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {})
+    };
+
+    this.setState((prev) => ({
+      ...prev,
+      agents: prev.agents.map((agent) => (agent.agentId === agentId ? optimistic : agent)),
+      reasoningEffortByAgent: nextEffortMap
+    }));
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const rpcParams: AgentUpdateConfigRpcParams = {
+        agentId,
+        ...(cleanName ? { displayName: cleanName } : {}),
+        ...(patch.engineType !== undefined ? { engineType: patch.engineType } : {}),
+        ...(cleanModelId ? { modelId: cleanModelId } : {}),
+        ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {}),
+        ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {})
+      };
+      const updated = await this.client.updateAgentConfig(rpcParams);
+      this.setState((prev) => ({
+        ...prev,
+        agents: prev.agents.map((agent) => (agent.agentId === agentId ? updated : agent))
+      }));
+    }
+  }
+
+  async deleteAgent(agentId: string): Promise<void> {
+    const target = this.state.agents.find((agent) => agent.agentId === agentId);
+    if (!target) {
+      return;
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      await this.client.deleteAgent(agentId);
+    }
+
+    const nextEffortMap: Record<string, ReasoningEffortLevel> = {
+      ...this.state.reasoningEffortByAgent
+    };
+    delete nextEffortMap[agentId];
+    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
+
+    this.setState((prev) => {
+      const remainingAgents = prev.agents.filter((agent) => agent.agentId !== agentId);
+      const remainingProjectAgents = remainingAgents.filter(
+        (agent) => agent.projectId === prev.activeProjectId
+      );
+      const nextActiveAgentId =
+        prev.activeAgentId === agentId
+          ? (remainingProjectAgents[0]?.agentId ?? '')
+          : prev.activeAgentId;
+      const latestTurn = [...prev.inspectorTurns]
+        .filter((t) => t.agentId === nextActiveAgentId)
+        .sort((a, b) => b.turn - a.turn)[0];
+
+      return {
+        ...prev,
+        agents: remainingAgents,
+        collabMembers: prev.collabMembers.filter((member) => member.agentId !== agentId),
+        reasoningEffortByAgent: nextEffortMap,
+        activeAgentId: nextActiveAgentId,
+        selectedInspectorTurnId: latestTurn?.id,
+        statusBanner: `Deleted agent "${target.displayName}".`
+      };
+    });
   }
 
   async setProviderCredential(
@@ -1165,6 +1558,56 @@ export class WorkbenchStore {
         }));
       }
     });
+  }
+
+  private getDefaultChatTitle(): string {
+    if (this.state.localePreference === 'zh-CN') {
+      return '新对话';
+    }
+    if (this.state.localePreference === 'en') {
+      return 'New Chat';
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.language === 'string') {
+      if (navigator.language.toLowerCase().startsWith('zh')) {
+        return '新对话';
+      }
+    }
+    return 'New Chat';
+  }
+
+  private resolveDefaultAgentSpec(): { engineType: AgentEngineType; modelId: string } {
+    const codexBridge = this.state.bridgeStatuses.find(
+      (bridge) =>
+        bridge.engineType === 'bridge:codex' && bridge.available && !bridge.quotaExhausted
+    );
+    if (codexBridge) {
+      return {
+        engineType: 'bridge:codex',
+        modelId: codexBridge.model?.trim() || 'gpt-6.3-astra'
+      };
+    }
+
+    const configuredProviders = new Set(
+      this.state.providerCredentials
+        .filter((cred) => cred.configured)
+        .map((cred) => cred.provider)
+    );
+    const configuredNativeModel = this.state.models.find((model) =>
+      configuredProviders.has(model.provider)
+    );
+    if (configuredNativeModel) {
+      return {
+        engineType: 'native',
+        modelId: configuredNativeModel.id
+      };
+    }
+
+    const fallbackModel =
+      this.state.models.find((model) => model.id === 'gpt-4.1') ?? this.state.models[0];
+    return {
+      engineType: 'native',
+      modelId: fallbackModel?.id ?? 'gpt-4.1'
+    };
   }
 
   private setState(updater: (prev: WorkbenchState) => WorkbenchState): void {

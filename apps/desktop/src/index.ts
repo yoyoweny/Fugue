@@ -11,6 +11,7 @@ export {
   DaemonGatewayClient,
   DaemonHttpError,
   DaemonRpcError,
+  pickWorkspaceDirectory,
   resolveDaemonConnection,
   type CreateAgentRpcParams,
   type DaemonConnectionInfo,
@@ -18,6 +19,7 @@ export {
   type EventStreamStatus,
   type EventStreamSubscription,
   type FetchFn,
+  type PickWorkspaceDirectoryOptions,
   type ResolveDaemonConnectionOptions,
   type ResolvedDaemonConnection,
   type SubscribeEventsOptions
@@ -67,6 +69,12 @@ export {
 export {
   WorkbenchStore,
   type ActiveCitationModal,
+  type ActiveMainView,
+  type CreateNewChatOptions,
   type CreateWorkbenchAgentInput,
+  type LocalePreference,
+  type SendShortcutPreference,
+  type ThemePreference,
+  type UpdateAgentConfigPatch,
   type WorkbenchState
 } from './state/workbench-store';

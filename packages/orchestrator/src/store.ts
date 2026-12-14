@@ -7,6 +7,7 @@ import {
   type AgentEventPayload,
   type AgentInstanceSummary,
   type AgentLifecycleState,
+  type AgentUpdateConfigRpcParams,
   type BlackboardTask,
   type BoardMessage,
   type CollabGroup,
@@ -554,6 +555,53 @@ export class OrchestratorStore {
         agentId
       );
     return this.getAgent(agentId);
+  }
+
+  updateAgentConfig(params: AgentUpdateConfigRpcParams): AgentInstanceSummary | undefined {
+    const existing = this.getAgent(params.agentId);
+    if (!existing) {
+      return undefined;
+    }
+
+    const nextDisplayName = params.displayName ?? existing.displayName;
+    const nextEngineType = params.engineType ?? existing.engineType;
+    const nextModelId = params.modelId ?? existing.modelId;
+    const nextIsolationMode = params.isolationMode ?? existing.isolationMode;
+
+    this.db
+      .prepare(
+        `UPDATE agents
+            SET display_name = ?,
+                engine_type = ?,
+                model_id = ?,
+                isolation_mode = ?
+          WHERE agent_id = ?`
+      )
+      .run(nextDisplayName, nextEngineType, nextModelId, nextIsolationMode, params.agentId);
+
+    return this.getAgent(params.agentId);
+  }
+
+  deleteAgent(agentId: string): boolean {
+    return this.withTransaction(() => {
+      if (!this.getAgent(agentId)) {
+        return false;
+      }
+      // Explicitly null/clean all referencing tables so deletion never trips FK constraints.
+      this.db
+        .prepare('UPDATE collab_groups SET lead_agent_id = NULL WHERE lead_agent_id = ?')
+        .run(agentId);
+      this.db
+        .prepare('UPDATE blackboard_tasks SET assignee_agent_id = NULL WHERE assignee_agent_id = ?')
+        .run(agentId);
+      this.db
+        .prepare('UPDATE board_messages SET author_agent_id = NULL WHERE author_agent_id = ?')
+        .run(agentId);
+      this.db.prepare('DELETE FROM agent_board_cursors WHERE agent_id = ?').run(agentId);
+      this.db.prepare('DELETE FROM collab_group_members WHERE agent_id = ?').run(agentId);
+      const res = this.db.prepare('DELETE FROM agents WHERE agent_id = ?').run(agentId);
+      return Number(res.changes) > 0;
+    });
   }
 
   // ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import type {
   AgentEventPayload,
   AgentInstanceSummary,
   AgentLifecycleState,
+  AgentUpdateConfigRpcParams,
   BlackboardTask,
   BoardMessage,
   CollabGroup,
@@ -157,6 +158,12 @@ export interface LocalWorkspaceOrchestratorOptions {
 }
 
 const INLINE_MENTION_REGEX = /(?:^|[\s(（【,，;；:：])@([A-Za-z0-9_.-]+)/g;
+const VALID_AGENT_ENGINE_TYPES = new Set<AgentEngineType>([
+  'native',
+  'bridge:opencode',
+  'bridge:codex'
+]);
+const VALID_ISOLATION_MODES = new Set<WorkspaceIsolationMode>(['shared_tree', 'git_worktree']);
 
 function normalizeMentionToken(raw: string): string {
   return raw.trim().replace(/^@+/, '');
@@ -379,6 +386,74 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       throw new OrchestratorNotFoundError(`Agent not found: ${agentId}`);
     }
     return updated;
+  }
+
+  updateAgentConfig(params: AgentUpdateConfigRpcParams): AgentInstanceSummary {
+    const agentId = params.agentId.trim();
+    if (!agentId) {
+      throw new OrchestratorValidationError('agentId must be non-empty.');
+    }
+
+    const existing = this.store.getAgent(agentId);
+    if (!existing) {
+      throw new OrchestratorNotFoundError(`Agent not found: ${agentId}`);
+    }
+
+    let displayName: string | undefined;
+    if (params.displayName !== undefined) {
+      const trimmed = params.displayName.trim();
+      if (!trimmed) {
+        throw new OrchestratorValidationError('Agent displayName must be non-empty.');
+      }
+      displayName = trimmed;
+    }
+
+    let engineType: AgentEngineType | undefined;
+    if (params.engineType !== undefined) {
+      if (!VALID_AGENT_ENGINE_TYPES.has(params.engineType)) {
+        throw new OrchestratorValidationError(`Unsupported agent engineType: ${String(params.engineType)}`);
+      }
+      engineType = params.engineType;
+    }
+
+    let modelId: string | undefined;
+    if (params.modelId !== undefined) {
+      const trimmed = params.modelId.trim();
+      if (!trimmed) {
+        throw new OrchestratorValidationError('Agent modelId must be non-empty.');
+      }
+      modelId = trimmed;
+    }
+
+    let isolationMode: WorkspaceIsolationMode | undefined;
+    if (params.isolationMode !== undefined) {
+      if (!VALID_ISOLATION_MODES.has(params.isolationMode)) {
+        throw new OrchestratorValidationError(
+          `Unsupported isolationMode: ${String(params.isolationMode)}`
+        );
+      }
+      isolationMode = params.isolationMode;
+    }
+
+    const updated = this.store.updateAgentConfig({
+      agentId,
+      ...(displayName !== undefined ? { displayName } : {}),
+      ...(engineType !== undefined ? { engineType } : {}),
+      ...(modelId !== undefined ? { modelId } : {}),
+      ...(isolationMode !== undefined ? { isolationMode } : {})
+    });
+    if (!updated) {
+      throw new OrchestratorNotFoundError(`Agent not found: ${agentId}`);
+    }
+    return updated;
+  }
+
+  deleteAgent(agentId: string): boolean {
+    const trimmed = agentId.trim();
+    if (!trimmed) {
+      return false;
+    }
+    return this.store.deleteAgent(trimmed);
   }
 
   // ---------------------------------------------------------------------------

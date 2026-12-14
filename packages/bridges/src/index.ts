@@ -1,3 +1,4 @@
+export type { ReasoningEffortLevel } from '@fugue/protocol';
 export type {
   BridgeDispatchParams,
   BridgeFailureReason,

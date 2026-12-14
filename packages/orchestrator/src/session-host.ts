@@ -31,6 +31,7 @@ import {
   type ModelProviderAdapter,
   type PostToolVerificationHook,
   type ProjectWorkspace,
+  type ReasoningEffortLevel,
   type SandboxedTool,
   type SessionAbortRpcParams,
   type SessionAbortRpcResult,
@@ -296,6 +297,40 @@ function isModelProfileLookup(
   return typeof (value as { get?: unknown }).get === 'function';
 }
 
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffortLevel>([
+  'auto',
+  'low',
+  'medium',
+  'high',
+  'max'
+]);
+
+const GENERIC_BRIDGE_MODEL_ALIASES = new Set<string>([
+  'codex-default',
+  'codex-cli',
+  'opencode-default',
+  'opencode/default'
+]);
+
+type ExtendedBridgeDispatchParams = BridgeDispatchParams & {
+  model?: string;
+  reasoningEffort?: ReasoningEffortLevel;
+};
+
+function resolveBridgeDispatchModel(
+  engineType: BridgedAgentEngineType,
+  modelId: string
+): string | undefined {
+  const trimmed = modelId.trim();
+  if (!trimmed || GENERIC_BRIDGE_MODEL_ALIASES.has(trimmed.toLowerCase())) {
+    return undefined;
+  }
+  if (engineType === 'bridge:codex') {
+    return trimmed;
+  }
+  return undefined;
+}
+
 function makeApprovalKey(
   projectId: string,
   agentId: string,
@@ -424,6 +459,7 @@ export class AgentSessionHost {
   private readonly externalModelRegistry?: ModelProfileLookup;
   private readonly modelRegistry = new Map<string, ModelProfile>();
   private readonly agentModelOverrides = new Map<string, ModelProfile>();
+  private readonly agentReasoningEfforts = new Map<string, ReasoningEffortLevel>();
   private readonly baseToolsOption?: SandboxedTool[] | ToolSetFactory;
   private readonly verificationHooks?: PostToolVerificationHook[];
   private readonly kernelOptions?: Omit<RuntimeKernelOptions, 'approvalHandler'>;
@@ -568,6 +604,66 @@ export class AgentSessionHost {
 
   setAgentModelProfile(agentId: string, profile: ModelProfile): void {
     this.agentModelOverrides.set(agentId, profile);
+  }
+
+  setAgentReasoningEffort(agentId: string, effort: ReasoningEffortLevel | undefined): void {
+    if (effort === undefined) {
+      this.agentReasoningEfforts.delete(agentId);
+      return;
+    }
+    if (!VALID_REASONING_EFFORTS.has(effort)) {
+      throw new OrchestratorValidationError(`Unsupported reasoningEffort: ${String(effort)}`);
+    }
+    this.agentReasoningEfforts.set(agentId, effort);
+  }
+
+  getAgentReasoningEffort(agentId: string): ReasoningEffortLevel | undefined {
+    return this.agentReasoningEfforts.get(agentId);
+  }
+
+  /**
+   * Aborts any in-flight run, rejects pending tool approvals, and clears all
+   * in-memory session state and disk collab snapshots for a deleted agent.
+   */
+  async cleanupAgentSession(agentId: string): Promise<void> {
+    const trimmed = agentId.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    const agent = this.orchestrator.store.getAgent(trimmed);
+    const session = this.sessions.get(trimmed);
+    const activeRun = session?.activeRun;
+
+    if (activeRun) {
+      activeRun.controller.abort(new Error('Agent session deleted'));
+    }
+
+    for (const [key, entry] of this.pendingApprovals.entries()) {
+      if (entry.request.agentId !== trimmed) {
+        continue;
+      }
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.cleanupAbort?.();
+        entry.resolve({ approved: false, feedback: 'Agent deleted.' });
+      }
+      this.pendingApprovals.delete(key);
+    }
+
+    if (activeRun) {
+      await activeRun.promise.catch(() => {});
+    }
+
+    this.sessions.delete(trimmed);
+    this.agentModelOverrides.delete(trimmed);
+    this.agentClearanceOverrides.delete(trimmed);
+    this.agentReasoningEfforts.delete(trimmed);
+
+    const projectId = agent?.projectId ?? activeRun?.projectId;
+    if (projectId) {
+      await this.anchors.clearCollabGroupSnapshot?.(projectId, trimmed).catch(() => {});
+    }
   }
 
   setProjectClearanceOverride(
@@ -1106,7 +1202,9 @@ export class AgentSessionHost {
       this.cleanupPendingApprovalsForRun(project.projectId, agent.agentId, runId);
       if (!endedPaused) {
         finalState = 'WAITING';
-        await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING');
+        await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((err) => {
+          if (!(err instanceof OrchestratorNotFoundError)) throw err;
+        });
       }
     }
 
@@ -1210,12 +1308,19 @@ export class AgentSessionHost {
           );
         }
         session.messages.push(userMessage);
-        const bridgeParams: BridgeDispatchParams = {
+        const effectiveReasoningEffort =
+          params.reasoningEffort ?? this.agentReasoningEfforts.get(agent.agentId);
+        const dispatchModel = resolveBridgeDispatchModel(engineType, agent.modelId);
+        const bridgeParams: ExtendedBridgeDispatchParams = {
           ...scope,
           initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
           workspaceRoot: effectiveWorkspaceRoot,
           prompt: params.prompt,
-          signal: controller.signal
+          signal: controller.signal,
+          ...(dispatchModel !== undefined ? { model: dispatchModel } : {}),
+          ...(effectiveReasoningEffort !== undefined
+            ? { reasoningEffort: effectiveReasoningEffort }
+            : {})
         };
 
         for await (const env of bridgeStream(bridge, bridgeParams)) {
@@ -1292,7 +1397,9 @@ export class AgentSessionHost {
         });
       }
       if (!endedPaused && !nativeCompleted) {
-        await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING');
+        await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((err) => {
+          if (!(err instanceof OrchestratorNotFoundError)) throw err;
+        });
       }
     }
 
