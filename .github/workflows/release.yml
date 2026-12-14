@@ -7,13 +7,22 @@ on:
   workflow_dispatch:
     inputs:
       release_mode:
-        description: 'Build mode: preview (artifact-only DMG/MSI, no Apple signing required) or release (signed/notarized GitHub Release)'
+        description: 'Build mode: signed-preview (Apple signed & notarized artifact DMG), preview (unsigned artifact), or release (signed GitHub Release)'
         required: false
-        default: preview
+        default: signed-preview
         type: choice
         options:
+          - signed-preview
           - preview
           - release
+      platforms:
+        description: 'Target platforms to build (macos-arm64 is fastest for Apple Silicon dogfooding)'
+        required: false
+        default: macos-arm64
+        type: choice
+        options:
+          - macos-arm64
+          - all
       draft:
         description: 'Publish as a draft GitHub Release (release mode only)'
         required: false
@@ -67,19 +76,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon (.dmg)
+          - id: macos-arm64
+            label: macOS Apple Silicon (.dmg)
             artifact_name: consumagent-macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin --bundles dmg,app
             bundle_glob: apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-          - label: macOS Intel (.dmg)
+          - id: macos-x64
+            label: macOS Intel (.dmg)
             artifact_name: consumagent-macos-x64
             os: macos-latest
             target: x86_64-apple-darwin
             args: --target x86_64-apple-darwin --bundles dmg,app
             bundle_glob: apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
-          - label: Windows x64 (.msi / .exe)
+          - id: windows-x64
+            label: Windows x64 (.msi / .exe)
             artifact_name: consumagent-windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -88,6 +100,10 @@ jobs:
               apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
               apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
 
+    if: >-
+      github.event_name == 'push' ||
+      inputs.platforms == 'all' ||
+      inputs.platforms == matrix.id
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -122,7 +138,7 @@ jobs:
           pnpm build
           pnpm --filter @consumagent/desktop bundle:daemon
 
-      - name: Build Tauri 2 preview installer (unsigned/ad-hoc, zero Apple Secret friction)
+      - name: Build Tauri 2 unsigned preview installer
         if: github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preview'
         uses: tauri-apps/tauri-action@v0
         env:
@@ -131,30 +147,55 @@ jobs:
           projectPath: apps/desktop
           args: ${{ matrix.args }}
 
-      - name: Build & sign Tauri 2 release installer (Apple Developer ID & notarytool via Secrets)
+      - name: Build & notarize Tauri 2 signed preview installer (artifact only)
+        if: github.event_name == 'workflow_dispatch' && inputs.release_mode == 'signed-preview'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/desktop
+          args: ${{ matrix.args }}
+
+      - name: Build, sign & publish Tauri 2 GitHub Release installer
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release')
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Apple Developer ID Application certificate (base64-encoded .p12 in GitHub Secrets)
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          # Apple xcrun notarytool credentials (App-Specific Password in GitHub Secrets)
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # Optional Windows Authenticode signing credentials
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
           releaseName: 'ConsumAgent ${{ github.ref_name }}'
-          releaseBody: 'Cross-platform ConsumAgent desktop release built and verified via GitHub Actions.'
+          releaseBody: 'Cross-platform ConsumAgent desktop release built, signed, and notarized via GitHub Actions.'
           releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || true }}
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Verify macOS code signature & notarization staple
+        if: >-
+          matrix.os == 'macos-latest' &&
+          (github.event_name == 'push' || inputs.release_mode != 'preview')
+        shell: bash
+        run: |
+          DMG_PATH=$(ls apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -n 1)
+          echo "Validating signed & notarized DMG: $DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+          codesign --verify --deep --strict --verbose=2 apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app
 
       - name: Upload installer artifacts for direct download
         uses: actions/upload-artifact@v4
