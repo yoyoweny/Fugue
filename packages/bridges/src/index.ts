@@ -1,24 +1,21 @@
-import type { AgentEngineType, EventEnvelope } from '@consumagent/protocol';
+export type {
+  BridgeDispatchParams,
+  BridgeFetchLike,
+  BridgeFetchRequestInit,
+  ExternalBridgeEngineType,
+  ExternalRuntimeBridge
+} from './types.js';
 
-export interface BridgeDispatchParams {
-  projectId: string;
-  agentId: string;
-  /** Optional collaboration group scope when this bridged agent participates in a CollabGroup. */
-  groupId?: string;
-  runId: string;
-  /** Optional starting event sequence offset for monotonic EventEnvelope alignment (default: 0). */
-  initialSeq?: number;
-  workspaceRoot: string;
-  prompt: string;
-  signal?: AbortSignal;
-}
-
-/**
- * Wraps sanctioned public protocols of external agent runtimes (e.g., OpenCode Server/ACP, Codex CLI)
- * into the unified ConsumAgent EventEnvelope stream without reading private credential files.
- */
-export interface ExternalRuntimeBridge {
-  readonly engineType: Exclude<AgentEngineType, 'native'>;
-  isAvailable(): Promise<boolean>;
-  dispatchPrompt(params: BridgeDispatchParams): AsyncIterable<EventEnvelope>;
-}
+export { OpenCodeBridge, type OpenCodeBridgeOptions } from './opencode-bridge.js';
+export {
+  CODEX_NON_INTERACTIVE_ENV,
+  CodexBridge,
+  killBridgeProcessGroup,
+  type CodexBridgeOptions,
+  type ProcessGroupKiller,
+  type SpawnLike
+} from './codex-bridge.js';
+export {
+  createExternalBridge,
+  type CreateExternalBridgeInput
+} from './factory.js';

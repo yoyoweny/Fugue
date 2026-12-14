@@ -1,0 +1,683 @@
+import { describe, expect, it } from 'vitest';
+import {
+  createEventEnvelope,
+  type AnchoredStateCard,
+  type EventEnvelope,
+  type ModelProfile
+} from '@consumagent/protocol';
+import {
+  DaemonGatewayClient,
+  DaemonHttpError,
+  DaemonRpcError,
+  StreamDeltaBatcher,
+  WorkbenchStore,
+  computeCacheHitMetrics,
+  computeStateCardDiff,
+  computeSweetSpotGauge,
+  createDemoWorkbenchSnapshot,
+  parseCitations,
+  resolveDaemonConnection,
+  type FetchFn,
+  type FrameScheduler,
+  type StreamDeltaBatchFlush
+} from './index';
+
+function createManualFrameScheduler(): {
+  scheduler: FrameScheduler;
+  scheduledCount: () => number;
+  cancelledHandles: number[];
+  runNextFrame: () => void;
+} {
+  let nextHandle = 1;
+  let scheduled = 0;
+  const callbacks = new Map<number, () => void>();
+  const cancelledHandles: number[] = [];
+
+  const scheduler: FrameScheduler = {
+    schedule(cb) {
+      scheduled += 1;
+      const handle = nextHandle++;
+      callbacks.set(handle, cb);
+      return handle;
+    },
+    cancel(handle) {
+      if (callbacks.delete(handle)) {
+        cancelledHandles.push(handle);
+      }
+    }
+  };
+
+  return {
+    scheduler,
+    scheduledCount: () => scheduled,
+    cancelledHandles,
+    runNextFrame: () => {
+      const entries = Array.from(callbacks.entries());
+      callbacks.clear();
+      for (const [, cb] of entries) {
+        cb();
+      }
+    }
+  };
+}
+
+function makeChunkedStream(chunks: string[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+      controller.close();
+    }
+  });
+}
+
+describe('StreamDeltaBatcher (60fps rAF coalescing)', () => {
+  it('coalesces concurrent deltas by (agentId, turn, channel) and preserves flush ordering', () => {
+    const manual = createManualFrameScheduler();
+    const flushes: StreamDeltaBatchFlush[][] = [];
+    const batcher = new StreamDeltaBatcher({
+      scheduler: manual.scheduler,
+      onFlush: (batches) => flushes.push(batches)
+    });
+
+    batcher.push({
+      projectId: 'proj-a',
+      agentId: 'agent-1',
+      turn: 1,
+      channel: 'thinking',
+      delta: 'Plan ',
+      seq: 10
+    });
+    batcher.push({
+      projectId: 'proj-a',
+      agentId: 'agent-2',
+      turn: 3,
+      channel: 'text',
+      delta: 'Hello ',
+      seq: 11
+    });
+    batcher.push({
+      projectId: 'proj-a',
+      agentId: 'agent-1',
+      turn: 1,
+      channel: 'thinking',
+      delta: 'verified.',
+      seq: 12
+    });
+    batcher.push({
+      projectId: 'proj-a',
+      agentId: 'agent-2',
+      turn: 3,
+      channel: 'text',
+      delta: 'world!',
+      seq: 13
+    });
+    batcher.push({
+      projectId: 'proj-a',
+      agentId: 'agent-1',
+      turn: 1,
+      channel: 'text',
+      delta: 'Done.',
+      seq: 14
+    });
+
+    // Only a single rAF frame should have been scheduled for all 5 deltas.
+    expect(manual.scheduledCount()).toBe(1);
+    expect(batcher.pendingCount()).toBe(3);
+    expect(flushes).toHaveLength(0);
+
+    manual.runNextFrame();
+
+    expect(flushes).toHaveLength(1);
+    const frame = flushes[0];
+    expect(frame).toEqual([
+      {
+        projectId: 'proj-a',
+        agentId: 'agent-1',
+        turn: 1,
+        channel: 'thinking',
+        delta: 'Plan verified.',
+        frameCount: 2,
+        lastSeq: 12
+      },
+      {
+        projectId: 'proj-a',
+        agentId: 'agent-2',
+        turn: 3,
+        channel: 'text',
+        delta: 'Hello world!',
+        frameCount: 2,
+        lastSeq: 13
+      },
+      {
+        projectId: 'proj-a',
+        agentId: 'agent-1',
+        turn: 1,
+        channel: 'text',
+        delta: 'Done.',
+        frameCount: 1,
+        lastSeq: 14
+      }
+    ]);
+    expect(batcher.pendingCount()).toBe(0);
+  });
+
+  it('supports pushEnvelope filtering, flushNow cancellation, ring cap, and dispose', () => {
+    const manual = createManualFrameScheduler();
+    const received: StreamDeltaBatchFlush[] = [];
+    const batcher = new StreamDeltaBatcher({
+      scheduler: manual.scheduler,
+      maxPendingBuckets: 2,
+      onFlush: (batches) => received.push(...batches)
+    });
+
+    const nonDelta = createEventEnvelope({
+      projectId: 'proj-a',
+      agentId: 'agent-1',
+      runId: 'run-1',
+      seq: 1,
+      payload: { type: 'run.started', modelId: 'gpt-4.1', workspaceRoot: '/ws' }
+    });
+    expect(batcher.pushEnvelope(nonDelta)).toBe(false);
+
+    const deltaA = createEventEnvelope({
+      projectId: 'proj-a',
+      agentId: 'agent-1',
+      runId: 'run-1',
+      seq: 2,
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'A' }
+    });
+    const deltaB = createEventEnvelope({
+      projectId: 'proj-a',
+      agentId: 'agent-2',
+      runId: 'run-1',
+      seq: 3,
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'B' }
+    });
+    const deltaC = createEventEnvelope({
+      projectId: 'proj-a',
+      agentId: 'agent-3',
+      runId: 'run-1',
+      seq: 4,
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'C' }
+    });
+
+    expect(batcher.pushEnvelope(deltaA)).toBe(true);
+    expect(batcher.pushEnvelope(deltaB)).toBe(true);
+    // Exceeds maxPendingBuckets=2 -> evicts oldest bucket (agent-1)
+    expect(batcher.pushEnvelope(deltaC)).toBe(true);
+    expect(batcher.pendingCount()).toBe(2);
+
+    const flushed = batcher.flushNow();
+    expect(manual.cancelledHandles).toHaveLength(1);
+    expect(flushed.map((b) => b.agentId)).toEqual(['agent-2', 'agent-3']);
+    expect(received.map((b) => b.delta)).toEqual(['B', 'C']);
+
+    batcher.dispose();
+    batcher.push({
+      projectId: 'proj-a',
+      agentId: 'agent-9',
+      turn: 1,
+      channel: 'text',
+      delta: 'ignored'
+    });
+    expect(batcher.pendingCount()).toBe(0);
+  });
+});
+
+describe('parseCitations', () => {
+  it('parses range citations, single-line citations, adjacent citations, and plain text', () => {
+    expect(parseCitations('')).toEqual([]);
+    expect(parseCitations('Plain text without citations.')).toEqual([
+      { type: 'text', text: 'Plain text without citations.' }
+    ]);
+
+    const parsed = parseCitations(
+      'Rule [[cite:doc-sec-v3#L45-L62]] and [[cite:pol/pci.v2#L18]][[cite:spec-1#L9-L4]] apply.'
+    );
+    expect(parsed).toEqual([
+      { type: 'text', text: 'Rule ' },
+      {
+        type: 'citation',
+        raw: '[[cite:doc-sec-v3#L45-L62]]',
+        docId: 'doc-sec-v3',
+        startLine: 45,
+        endLine: 62,
+        label: 'doc-sec-v3#L45-L62'
+      },
+      { type: 'text', text: ' and ' },
+      {
+        type: 'citation',
+        raw: '[[cite:pol/pci.v2#L18]]',
+        docId: 'pol/pci.v2',
+        startLine: 18,
+        endLine: 18,
+        label: 'pol/pci.v2#L18'
+      },
+      {
+        type: 'citation',
+        raw: '[[cite:spec-1#L9-L4]]',
+        docId: 'spec-1',
+        startLine: 9,
+        endLine: 9,
+        label: 'spec-1#L9'
+      },
+      { type: 'text', text: ' apply.' }
+    ]);
+
+    // Malformed markers stay intact as plain text.
+    const malformed = parseCitations('Keep [[cite:missing-line]] and [[cite:doc#L0-L5]] literal.');
+    expect(malformed).toEqual([
+      { type: 'text', text: 'Keep [[cite:missing-line]] and [[cite:doc#L0-L5]] literal.' }
+    ]);
+  });
+});
+
+describe('computeSweetSpotGauge & computeCacheHitMetrics', () => {
+  const sampleModel: ModelProfile = {
+    id: 'claude-sonnet-4-5',
+    displayName: 'Claude Sonnet 4.5',
+    provider: 'anthropic',
+    dialect: 'anthropic-messages',
+    maxContextWindow: 200_000,
+    effectiveContextLimit: 116_384,
+    maxOutputTokens: 16_384,
+    capabilities: { tools: true, thinking: true, vision: true, promptCaching: true }
+  };
+
+  it('computes optimal, approaching, and compacting sweet-spot gauge states', () => {
+    // triggerThreshold = 116_384 - 16_384 = 100_000
+    const optimal = computeSweetSpotGauge(50_000, sampleModel);
+    expect(optimal.triggerThreshold).toBe(100_000);
+    expect(optimal.outputReserve).toBe(16_384);
+    expect(optimal.fillRatio).toBeCloseTo(0.5, 5);
+    expect(optimal.fillPercent).toBe(50);
+    expect(optimal.remainingHeadroom).toBe(50_000);
+    expect(optimal.overflowTokens).toBe(0);
+    expect(optimal.status).toBe('optimal');
+
+    const approaching = computeSweetSpotGauge(82_000, sampleModel);
+    expect(approaching.status).toBe('approaching');
+    expect(approaching.remainingHeadroom).toBe(18_000);
+
+    const compacting = computeSweetSpotGauge(105_000, sampleModel);
+    expect(compacting.status).toBe('compacting');
+    expect(compacting.fillPercent).toBe(100);
+    expect(compacting.remainingHeadroom).toBe(0);
+    expect(compacting.overflowTokens).toBe(5_000);
+  });
+
+  it('computes prefix cache hit ratios, write tokens, and latency bands safely', () => {
+    const fast = computeCacheHitMetrics(
+      {
+        inputTokens: 100_000,
+        cacheReadTokens: 86_400,
+        cacheWriteTokens: 4_200,
+        outputTokens: 1_500,
+        reasoningTokens: 300
+      },
+      380
+    );
+    expect(fast.cacheHitRatio).toBeCloseTo(0.864, 5);
+    expect(fast.cacheHitPercent).toBe(86.4);
+    expect(fast.cacheWriteTokens).toBe(4_200);
+    expect(fast.uncachedInputTokens).toBe(13_600);
+    expect(fast.latencyBand).toBe('fast');
+    expect(fast.latencySummary).toBe('380 ms TTFT (fast)');
+
+    const empty = computeCacheHitMetrics({
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0
+    });
+    expect(empty.cacheHitRatio).toBe(0);
+    expect(empty.latencyBand).toBe('unknown');
+    expect(empty.ttftMs).toBeNull();
+
+    const slow = computeCacheHitMetrics(
+      { inputTokens: 10_000, cacheReadTokens: 2_500, cacheWriteTokens: 7_500, outputTokens: 200 },
+      2_450
+    );
+    expect(slow.latencyBand).toBe('slow');
+  });
+});
+
+describe('computeStateCardDiff (7-slot AnchoredStateCard)', () => {
+  const prevCard: AnchoredStateCard = {
+    compactionGeneration: 1,
+    slot1_goalAndHardConstraintsRef: ['Goal A', 'Deprecated constraint'],
+    slot2_architecturalConsensus: ['Consensus 1'],
+    slot3_modifiedFilesLedger: [
+      { path: 'src/a.ts', symbolsChanged: ['fnA'], changeSummary: 'Initial impl' },
+      { path: 'src/b.ts', symbolsChanged: ['fnB'], changeSummary: 'Helper' },
+      { path: 'src/removed.ts', symbolsChanged: ['oldFn'], changeSummary: 'Temp hack' }
+    ],
+    slot4_ruledOutHypothesesAndFixes: [
+      { issue: 'Race 1', failedAttempt: 'Mutex', rootCauseOrResolution: 'Pending' },
+      { issue: 'Stale cache', failedAttempt: 'TTL 10s', rootCauseOrResolution: 'Cleared' }
+    ],
+    slot5_keyUserDirectivesVerbatim: ['Never modify outside apps/desktop/**'],
+    slot6_currentActiveFocus: 'Building daemon client',
+    slot7_pendingNextSteps: ['Write SSE parser', 'Add unit tests']
+  };
+
+  const nextCard: AnchoredStateCard = {
+    compactionGeneration: 2,
+    slot1_goalAndHardConstraintsRef: ['Goal A', 'Zero local build artifacts'],
+    slot2_architecturalConsensus: ['Consensus 1', 'Use rAF delta batcher'],
+    slot3_modifiedFilesLedger: [
+      { path: 'src/a.ts', symbolsChanged: ['fnA', 'fnA2'], changeSummary: 'Added reconnect' },
+      { path: 'src/b.ts', symbolsChanged: ['fnB'], changeSummary: 'Helper' },
+      { path: 'src/c.ts', symbolsChanged: ['fnC'], changeSummary: 'Added gauge' }
+    ],
+    slot4_ruledOutHypothesesAndFixes: [
+      { issue: 'Race 1', failedAttempt: 'Mutex', rootCauseOrResolution: 'Fixed via monotonic seq' },
+      { issue: 'Split UTF-8', failedAttempt: 'String concat', rootCauseOrResolution: 'Use TextDecoder stream:true' }
+    ],
+    slot5_keyUserDirectivesVerbatim: [
+      'Never modify outside apps/desktop/**',
+      'Keep demo mode rich'
+    ],
+    slot6_currentActiveFocus: 'Verifying Vitest suite',
+    slot7_pendingNextSteps: ['Add unit tests', 'Run check-hygiene.sh']
+  };
+
+  it('computes exact added, removed, and changed diffs across all 7 slots', () => {
+    const diff = computeStateCardDiff(prevCard, nextCard);
+    expect(diff.previousGeneration).toBe(1);
+    expect(diff.nextGeneration).toBe(2);
+    expect(diff.hasAnyDiff).toBe(true);
+
+    expect(diff.slot1_goalAndHardConstraintsRef).toEqual({
+      added: ['Zero local build artifacts'],
+      removed: ['Deprecated constraint'],
+      unchangedCount: 1
+    });
+    expect(diff.slot2_architecturalConsensus).toEqual({
+      added: ['Use rAF delta batcher'],
+      removed: [],
+      unchangedCount: 1
+    });
+    expect(diff.slot3_modifiedFilesLedger.added.map((e) => e.path)).toEqual(['src/c.ts']);
+    expect(diff.slot3_modifiedFilesLedger.removed.map((e) => e.path)).toEqual(['src/removed.ts']);
+    expect(diff.slot3_modifiedFilesLedger.changed.map((e) => e.path)).toEqual(['src/a.ts']);
+    expect(diff.slot3_modifiedFilesLedger.unchangedCount).toBe(1);
+
+    expect(diff.slot4_ruledOutHypothesesAndFixes.added.map((e) => e.issue)).toEqual(['Split UTF-8']);
+    expect(diff.slot4_ruledOutHypothesesAndFixes.removed.map((e) => e.issue)).toEqual(['Stale cache']);
+    expect(diff.slot4_ruledOutHypothesesAndFixes.changed.map((e) => e.issue)).toEqual(['Race 1']);
+
+    expect(diff.slot5_keyUserDirectivesVerbatim).toEqual({
+      added: ['Keep demo mode rich'],
+      removed: [],
+      unchangedCount: 1
+    });
+    expect(diff.slot6_currentActiveFocus).toEqual({
+      changed: true,
+      before: 'Building daemon client',
+      after: 'Verifying Vitest suite'
+    });
+    expect(diff.slot7_pendingNextSteps).toEqual({
+      added: ['Run check-hygiene.sh'],
+      removed: ['Write SSE parser'],
+      unchangedCount: 1
+    });
+  });
+
+  it('treats all entries as added when previousCard is undefined', () => {
+    const initial = computeStateCardDiff(undefined, nextCard);
+    expect(initial.previousGeneration).toBeNull();
+    expect(initial.slot6_currentActiveFocus).toEqual({
+      changed: true,
+      before: null,
+      after: 'Verifying Vitest suite'
+    });
+    expect(initial.slot3_modifiedFilesLedger.added).toHaveLength(3);
+    expect(initial.totalRemoved).toBe(0);
+  });
+});
+
+describe('DaemonGatewayClient & resolveDaemonConnection', () => {
+  const TEST_TOKEN = 'a'.repeat(64);
+
+  it('sends authenticated JSON-RPC 2.0 POST /rpc requests and propagates 403 & RPC errors', async () => {
+    const capturedRequests: Array<{ url: string; auth: string | null; body: unknown }> = [];
+
+    const mockFetch: FetchFn = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : input.toString();
+      const headers = new Headers(init?.headers);
+      const parsedBody = init?.body
+        ? (JSON.parse(String(init.body)) as { id?: number | string; method?: string })
+        : undefined;
+      capturedRequests.push({
+        url,
+        auth: headers.get('Authorization'),
+        body: parsedBody
+      });
+
+      if (parsedBody?.method === 'project.list') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: parsedBody.id,
+            result: [{ projectId: 'proj-1', name: 'Demo', workspaceRoot: '/ws', createdAt: 1 }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (parsedBody?.method === 'forbidden.test') {
+        return new Response(
+          JSON.stringify({ error: 'FORBIDDEN_TOKEN', message: 'Invalid daemon Bearer token.' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: parsedBody?.id ?? null,
+          error: { code: -32601, message: 'Method not found' }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const client = new DaemonGatewayClient({
+      beacon: { port: 54321, status: 'ready' },
+      daemonToken: TEST_TOKEN,
+      fetchImpl: mockFetch
+    });
+
+    const projects = await client.listProjects();
+    expect(projects).toHaveLength(1);
+    expect(projects[0]?.projectId).toBe('proj-1');
+    expect(capturedRequests[0]?.url).toBe('http://127.0.0.1:54321/rpc');
+    expect(capturedRequests[0]?.auth).toBe(`Bearer ${TEST_TOKEN}`);
+
+    await expect(client.call('forbidden.test')).rejects.toMatchObject({
+      name: 'DaemonHttpError',
+      status: 403,
+      errorCode: 'FORBIDDEN_TOKEN'
+    });
+    await expect(client.call('forbidden.test')).rejects.toBeInstanceOf(DaemonHttpError);
+
+    await expect(client.call('unknown.method')).rejects.toBeInstanceOf(DaemonRpcError);
+  });
+
+  it('parses split multi-chunk SSE frames gaplessly with Last-Event-ID reconnect and deduplication', async () => {
+    const env1 = createEventEnvelope({
+      projectId: 'proj-x',
+      agentId: 'agent-1',
+      runId: 'run-1',
+      seq: 6,
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'chunk-1' }
+    });
+    const env2 = createEventEnvelope({
+      projectId: 'proj-x',
+      agentId: 'agent-1',
+      runId: 'run-1',
+      seq: 7,
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'chunk-2' }
+    });
+    const env3 = createEventEnvelope({
+      projectId: 'proj-x',
+      agentId: 'agent-1',
+      runId: 'run-1',
+      seq: 8,
+      payload: { type: 'run.finished', status: 'completed', totalUsage: { inputTokens: 100, cacheReadTokens: 80, cacheWriteTokens: 0, outputTokens: 20 } }
+    });
+
+    const frame1 = `id: 6\nevent: message.delta\ndata: ${JSON.stringify(env1)}\n\n`;
+    const frame2 = `id: 7\nevent: message.delta\ndata: ${JSON.stringify(env2)}\n\n`;
+    const frame3 = `id: 8\nevent: run.finished\ndata: ${JSON.stringify(env3)}\n\n`;
+
+    const seenRequests: Array<{ url: string; auth: string | null; lastEventId: string | null }> = [];
+    let callCount = 0;
+
+    const mockFetch: FetchFn = async (input, init) => {
+      callCount += 1;
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : input.toString();
+      const headers = new Headers(init?.headers);
+      seenRequests.push({
+        url,
+        auth: headers.get('Authorization'),
+        lastEventId: headers.get('Last-Event-ID')
+      });
+
+      if (callCount === 1) {
+        // Deliberately split mid-JSON across chunks and include keep-alive comments.
+        const splitAt = Math.floor(frame1.length / 2);
+        return new Response(
+          makeChunkedStream([
+            ': keep-alive\n\n',
+            frame1.slice(0, splitAt),
+            frame1.slice(splitAt) + frame2.slice(0, 18),
+            frame2.slice(18)
+          ]),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+        );
+      }
+
+      // Second connection replays duplicate seq 7 (must be ignored) + new seq 8.
+      return new Response(makeChunkedStream([frame2, frame3]), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' }
+      });
+    };
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:54321',
+      daemonToken: TEST_TOKEN,
+      fetchImpl: mockFetch,
+      defaultReconnectDelayMs: 5,
+      defaultMaxReconnectAttempts: 1
+    });
+
+    const received: EventEnvelope[] = [];
+    const sub = client.subscribeEvents({
+      projectId: 'proj-x',
+      lastSeenSeq: 5,
+      onEnvelope: (env) => received.push(env),
+      reconnectDelayMs: 5,
+      maxReconnectAttempts: 1
+    });
+
+    await sub.done;
+
+    expect(received.map((e) => e.seq)).toEqual([6, 7, 8]);
+    expect(sub.getLastSeenSeq()).toBe(8);
+    expect(seenRequests).toHaveLength(2);
+    expect(seenRequests[0]).toEqual({
+      url: 'http://127.0.0.1:54321/events?projectId=proj-x&lastSeenSeq=5',
+      auth: `Bearer ${TEST_TOKEN}`,
+      lastEventId: '5'
+    });
+    expect(seenRequests[1]).toEqual({
+      url: 'http://127.0.0.1:54321/events?projectId=proj-x&lastSeenSeq=7',
+      auth: `Bearer ${TEST_TOKEN}`,
+      lastEventId: '7'
+    });
+  });
+
+  it('stops cleanly on HTTP 403 SSE rejection without retrying', async () => {
+    let attempts = 0;
+    const mockFetch: FetchFn = async () => {
+      attempts += 1;
+      return new Response(
+        JSON.stringify({ error: 'FORBIDDEN_TOKEN', message: 'Rejected token' }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:54321',
+      daemonToken: 'wrong-token',
+      fetchImpl: mockFetch
+    });
+
+    const errors: Error[] = [];
+    const sub = client.subscribeEvents({
+      projectId: 'proj-x',
+      onEnvelope: () => undefined,
+      onError: (err) => errors.push(err),
+      reconnectDelayMs: 1,
+      maxReconnectAttempts: 3
+    });
+
+    await sub.done;
+    expect(attempts).toBe(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(DaemonHttpError);
+    expect((errors[0] as DaemonHttpError).status).toBe(403);
+  });
+
+  it('resolves Tauri IPC connection when available and falls back cleanly to demo mode in Node', async () => {
+    const demo = await resolveDaemonConnection();
+    expect(demo.mode).toBe('demo');
+
+    const live = await resolveDaemonConnection({
+      invokeTauri: async <T,>() =>
+        ({
+          port: 49152,
+          daemonToken: TEST_TOKEN,
+          baseUrl: 'http://127.0.0.1:49152'
+        }) as T
+    });
+    expect(live).toEqual({
+      mode: 'live',
+      source: 'tauri-ipc',
+      connection: {
+        port: 49152,
+        daemonToken: TEST_TOKEN,
+        baseUrl: 'http://127.0.0.1:49152'
+      }
+    });
+  });
+});
+
+describe('Demo Workbench Snapshot & WorkbenchStore', () => {
+  it('models 2 isolated projects, 10 Project A agents (8 grouped + 2 standalone), and updates state reactively', async () => {
+    const snapshot = createDemoWorkbenchSnapshot();
+    expect(snapshot.projects).toHaveLength(2);
+    const projectAAgents = snapshot.agents.filter((a) => a.projectId === 'proj-checkout-core');
+    expect(projectAAgents).toHaveLength(10);
+    expect(snapshot.collabMembers.filter((m) => m.groupId === 'grp-checkout-revamp')).toHaveLength(8);
+
+    const store = new WorkbenchStore(snapshot);
+    await store.updateModelSweetSpot('gpt-4.1', 512_000);
+    const updatedModel = store.getSnapshot().models.find((m) => m.id === 'gpt-4.1');
+    expect(updatedModel?.effectiveContextLimit).toBe(512_000);
+
+    await store.resolveToolApproval('call-opencode-test-42', true);
+    const resolvedApproval = store
+      .getSnapshot()
+      .approvals.find((a) => a.callId === 'call-opencode-test-42');
+    expect(resolvedApproval?.status).toBe('approved');
+
+    store.dispose();
+  });
+});

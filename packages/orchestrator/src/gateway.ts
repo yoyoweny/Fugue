@@ -1,22 +1,34 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type {
-  AgentLifecycleState,
-  DaemonHandshakeBeacon,
-  EventEnvelope,
-  JsonRpcErrorFrame,
-  JsonRpcRequest,
-  JsonRpcResponse,
-  JsonRpcSuccess,
-  SessionAbortRpcParams,
-  SessionAbortRpcResult,
-  SessionApproveToolRpcParams,
-  SessionApproveToolRpcResult,
-  SessionSendRpcParams,
-  SessionSendRpcResult,
-  SessionSubscribeRpcResult
+  KnowledgeIngestionPipeline,
+  SqliteKnowledgeStore,
+  SqliteTemporalKnowledgeEngine
+} from '@consumagent/knowledge';
+import {
+  validateSweetSpotConfig,
+  type AccessClearanceTier,
+  type AgentLifecycleState,
+  type DaemonHandshakeBeacon,
+  type EventEnvelope,
+  type JsonRpcErrorFrame,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type JsonRpcSuccess,
+  type KnowledgeScope,
+  type ModelListProfilesRpcResult,
+  type ModelProfile,
+  type SessionAbortRpcParams,
+  type SessionAbortRpcResult,
+  type SessionApproveToolRpcParams,
+  type SessionApproveToolRpcResult,
+  type SessionSendRpcParams,
+  type SessionSendRpcResult,
+  type SessionSubscribeRpcResult,
+  type TemporalDocStatus
 } from '@consumagent/protocol';
+import type { ModelRegistry } from '@consumagent/providers';
 import {
   CrossProjectIsolationError,
   OrchestratorNotFoundError,
@@ -59,6 +71,18 @@ export interface LocalDaemonGatewayOptions {
   watchdog?: StallWatchdog;
   /** Optional Layer-2/3 session host enabling `session.send`, `session.approveTool`, and `session.abort` RPCs. */
   sessionHost?: GatewaySessionController;
+  /** Optional ModelRegistry enabling `model.listProfiles` and `model.updateSweetSpot` RPCs. */
+  modelRegistry?: ModelRegistry;
+  /** Optional SqliteTemporalKnowledgeEngine enabling `kb.search`, `kb.history`, `kb.readSection`, and KB management RPCs. */
+  knowledgeEngine?: SqliteTemporalKnowledgeEngine;
+  /** Optional SqliteKnowledgeStore enabling `kb.createCollection` and fallback KB metadata management RPCs. */
+  knowledgeStore?: SqliteKnowledgeStore;
+  /** Optional KnowledgeIngestionPipeline enabling `kb.ingestDocument` RPC. */
+  knowledgeIngestion?: KnowledgeIngestionPipeline;
+  /** Default embedding model ID used by `kb.createCollection` when omitted by caller. Default: `'hash-embed-v1'`. */
+  defaultEmbeddingModel?: string;
+  /** Default embedding dimension used by `kb.createCollection` when omitted by caller. Default: `128`. */
+  defaultEmbeddingDim?: number;
 }
 
 export interface StartedDaemonGateway {
@@ -89,6 +113,80 @@ const JSON_RPC_METHOD_NOT_FOUND = -32601;
 const JSON_RPC_INVALID_PARAMS = -32602;
 const JSON_RPC_INTERNAL_ERROR = -32603;
 const JSON_RPC_DOMAIN_ERROR = -32000;
+
+const VALID_CLEARANCE_TIERS = new Set<AccessClearanceTier>([
+  'public',
+  'internal',
+  'confidential'
+]);
+const VALID_KB_SCOPES = new Set<KnowledgeScope>(['global', 'project']);
+const VALID_TEMPORAL_STATUSES = new Set<TemporalDocStatus>(['active', 'superseded', 'archived']);
+const ALL_CLEARANCE_TIERS: readonly AccessClearanceTier[] = [
+  'public',
+  'internal',
+  'confidential'
+];
+
+function readRpcRequiredString(params: Record<string, unknown>, field: string): string {
+  const val = params[field];
+  if (typeof val !== 'string' || val.trim().length === 0) {
+    throw new OrchestratorValidationError(`RPC parameter "${field}" must be a non-empty string.`);
+  }
+  return val;
+}
+
+function readRpcOptionalString(
+  params: Record<string, unknown>,
+  field: string
+): string | undefined {
+  const val = params[field];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (typeof val !== 'string') {
+    throw new OrchestratorValidationError(`RPC parameter "${field}" must be a string.`);
+  }
+  return val;
+}
+
+function readRpcOptionalFiniteNumber(
+  params: Record<string, unknown>,
+  field: string
+): number | undefined {
+  const val = params[field];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new OrchestratorValidationError(`RPC parameter "${field}" must be a finite number.`);
+  }
+  return val;
+}
+
+function readRpcOptionalClearanceTiers(
+  params: Record<string, unknown>,
+  field = 'allowedTiers'
+): AccessClearanceTier[] | undefined {
+  const val = params[field];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (!Array.isArray(val) || val.length === 0) {
+    throw new OrchestratorValidationError(
+      `RPC parameter "${field}" must be a non-empty array of clearance tiers.`
+    );
+  }
+  const out: AccessClearanceTier[] = [];
+  for (const item of val) {
+    if (typeof item !== 'string' || !VALID_CLEARANCE_TIERS.has(item as AccessClearanceTier)) {
+      throw new OrchestratorValidationError(
+        `Invalid clearance tier in "${field}": ${String(item)}`
+      );
+    }
+    out.push(item as AccessClearanceTier);
+  }
+  return out;
+}
 
 function sha256Buffer(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
@@ -183,6 +281,12 @@ export class LocalDaemonGateway {
   private readonly orchestrator: LocalWorkspaceOrchestrator;
   private readonly watchdog: StallWatchdog;
   private readonly sessionHost?: GatewaySessionController;
+  private readonly modelRegistry?: ModelRegistry;
+  private readonly knowledgeEngine?: SqliteTemporalKnowledgeEngine;
+  private readonly knowledgeStore?: SqliteKnowledgeStore;
+  private readonly knowledgeIngestion?: KnowledgeIngestionPipeline;
+  private readonly defaultEmbeddingModel: string;
+  private readonly defaultEmbeddingDim: number;
   private readonly daemonToken: string;
   private readonly allowedOrigins: Set<string>;
   private readonly requireOriginHeader: boolean;
@@ -203,6 +307,12 @@ export class LocalDaemonGateway {
     this.orchestrator = orchestrator;
     this.watchdog = options.watchdog ?? new StallWatchdog(orchestrator);
     this.sessionHost = options.sessionHost;
+    this.modelRegistry = options.modelRegistry;
+    this.knowledgeEngine = options.knowledgeEngine;
+    this.knowledgeStore = options.knowledgeStore;
+    this.knowledgeIngestion = options.knowledgeIngestion;
+    this.defaultEmbeddingModel = options.defaultEmbeddingModel ?? 'hash-embed-v1';
+    this.defaultEmbeddingDim = options.defaultEmbeddingDim ?? 128;
 
     if (options.daemonToken !== undefined) {
       if (options.daemonToken.trim().length < 32) {
@@ -422,6 +532,16 @@ export class LocalDaemonGateway {
       return this.orchestrator.readUnreadBoardMessages(groupId, agentId, advanceCursor);
     });
 
+    this.registerMethod('collab.listBoardMessages', (params) => {
+      const groupId = readRpcRequiredString(params, 'groupId');
+      const afterSeq = readRpcOptionalFiniteNumber(params, 'afterSeq');
+      const limit = readRpcOptionalFiniteNumber(params, 'limit');
+      return this.orchestrator.listGroupBoardMessages(groupId, {
+        ...(afterSeq !== undefined ? { afterSeq } : {}),
+        ...(limit !== undefined ? { limit } : {})
+      });
+    });
+
     this.registerMethod('collab.checkStalledGroups', async (params) => {
       const projectId = typeof params.projectId === 'string' ? params.projectId : undefined;
       return this.watchdog.checkStalledGroups(projectId);
@@ -443,35 +563,13 @@ export class LocalDaemonGateway {
 
     const sessionHost = this.sessionHost;
     if (sessionHost) {
-      const readRequiredString = (params: Record<string, unknown>, field: string): string => {
-        const val = params[field];
-        if (typeof val !== 'string' || val.trim().length === 0) {
-          throw new OrchestratorValidationError(`RPC parameter "${field}" must be a non-empty string.`);
-        }
-        return val;
-      };
-
-      const readOptionalString = (
-        params: Record<string, unknown>,
-        field: string
-      ): string | undefined => {
-        const val = params[field];
-        if (val === undefined || val === null) {
-          return undefined;
-        }
-        if (typeof val !== 'string') {
-          throw new OrchestratorValidationError(`RPC parameter "${field}" must be a string.`);
-        }
-        return val;
-      };
-
       this.registerMethod('session.send', async (params): Promise<SessionSendRpcResult> => {
-        const projectId = readRequiredString(params, 'projectId');
-        const agentId = readRequiredString(params, 'agentId');
-        const prompt = readRequiredString(params, 'prompt');
-        const runId = readOptionalString(params, 'runId');
-        const activeSubPath = readOptionalString(params, 'activeSubPath');
-        const compactFocus = readOptionalString(params, 'compactFocus');
+        const projectId = readRpcRequiredString(params, 'projectId');
+        const agentId = readRpcRequiredString(params, 'agentId');
+        const prompt = readRpcRequiredString(params, 'prompt');
+        const runId = readRpcOptionalString(params, 'runId');
+        const activeSubPath = readRpcOptionalString(params, 'activeSubPath');
+        const compactFocus = readRpcOptionalString(params, 'compactFocus');
 
         let hardConstraints: string[] | undefined;
         if (params.hardConstraints !== undefined && params.hardConstraints !== null) {
@@ -501,14 +599,14 @@ export class LocalDaemonGateway {
       this.registerMethod(
         'session.approveTool',
         async (params): Promise<SessionApproveToolRpcResult> => {
-          const projectId = readRequiredString(params, 'projectId');
-          const agentId = readRequiredString(params, 'agentId');
-          const runId = readRequiredString(params, 'runId');
-          const callId = readRequiredString(params, 'callId');
+          const projectId = readRpcRequiredString(params, 'projectId');
+          const agentId = readRpcRequiredString(params, 'agentId');
+          const runId = readRpcRequiredString(params, 'runId');
+          const callId = readRpcRequiredString(params, 'callId');
           if (typeof params.approved !== 'boolean') {
             throw new OrchestratorValidationError('RPC parameter "approved" must be a boolean.');
           }
-          const feedback = readOptionalString(params, 'feedback');
+          const feedback = readRpcOptionalString(params, 'feedback');
 
           const approveParams: SessionApproveToolRpcParams = {
             projectId,
@@ -523,15 +621,226 @@ export class LocalDaemonGateway {
       );
 
       this.registerMethod('session.abort', async (params): Promise<SessionAbortRpcResult> => {
-        const projectId = readRequiredString(params, 'projectId');
-        const agentId = readRequiredString(params, 'agentId');
-        const runId = readOptionalString(params, 'runId');
+        const projectId = readRpcRequiredString(params, 'projectId');
+        const agentId = readRpcRequiredString(params, 'agentId');
+        const runId = readRpcOptionalString(params, 'runId');
         const abortParams: SessionAbortRpcParams = {
           projectId,
           agentId,
           ...(runId !== undefined ? { runId } : {})
         };
         return sessionHost.abortAgent(abortParams);
+      });
+    }
+
+    const modelRegistry = this.modelRegistry;
+    if (modelRegistry) {
+      this.registerMethod('model.listProfiles', (): ModelListProfilesRpcResult => ({
+        models: modelRegistry.list()
+      }));
+
+      this.registerMethod('model.updateSweetSpot', (params): ModelProfile => {
+        const modelId = readRpcRequiredString(params, 'modelId');
+        const effectiveContextLimit = readRpcOptionalFiniteNumber(params, 'effectiveContextLimit');
+        if (effectiveContextLimit === undefined) {
+          throw new OrchestratorValidationError(
+            'RPC parameter "effectiveContextLimit" must be a finite number.'
+          );
+        }
+        const existing = modelRegistry.get(modelId);
+        if (!existing) {
+          throw new OrchestratorNotFoundError(`Unknown model profile: ${modelId}`);
+        }
+        validateSweetSpotConfig({
+          ...existing,
+          effectiveContextLimit
+        });
+        return modelRegistry.setEffectiveContextLimit(modelId, effectiveContextLimit);
+      });
+    }
+
+    const kbEngine = this.knowledgeEngine;
+    const kbStore = this.knowledgeStore;
+    const kbIngestion = this.knowledgeIngestion;
+
+    if (kbEngine || kbStore) {
+      this.registerMethod('kb.listCollections', async (params) => {
+        const rawScope = readRpcOptionalString(params, 'scope');
+        if (rawScope !== undefined && !VALID_KB_SCOPES.has(rawScope as KnowledgeScope)) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "scope" must be "global" or "project", got "${rawScope}".`
+          );
+        }
+        const projectId = readRpcOptionalString(params, 'projectId');
+        const filter = {
+          ...(rawScope !== undefined ? { scope: rawScope as KnowledgeScope } : {}),
+          ...(projectId !== undefined ? { projectId } : {})
+        };
+        if (kbEngine) {
+          return kbEngine.listCollections(filter);
+        }
+        return kbStore!.listCollections(filter);
+      });
+
+      this.registerMethod('kb.listDocuments', async (params) => {
+        const collectionId = readRpcRequiredString(params, 'collectionId');
+        const rawStatus = readRpcOptionalString(params, 'status');
+        if (
+          rawStatus !== undefined &&
+          !VALID_TEMPORAL_STATUSES.has(rawStatus as TemporalDocStatus)
+        ) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "status" must be "active", "superseded", or "archived", got "${rawStatus}".`
+          );
+        }
+        const allowedTiers = readRpcOptionalClearanceTiers(params, 'allowedTiers');
+        const options = {
+          ...(rawStatus !== undefined ? { status: rawStatus as TemporalDocStatus } : {}),
+          ...(allowedTiers !== undefined ? { allowedTiers } : {})
+        };
+        if (kbEngine) {
+          return kbEngine.listDocuments(collectionId, options);
+        }
+        return kbStore!.listDocuments(collectionId, options);
+      });
+
+      this.registerMethod('kb.deleteDocument', async (params) => {
+        const docId = readRpcRequiredString(params, 'docId');
+        const deleted = kbEngine
+          ? await kbEngine.deleteDocument(docId)
+          : kbStore!.deleteDocument(docId);
+        return { ok: true, docId, deleted };
+      });
+
+      this.registerMethod('kb.deleteCollection', async (params) => {
+        const collectionId = readRpcRequiredString(params, 'collectionId');
+        const deleted = kbEngine
+          ? await kbEngine.deleteCollection(collectionId)
+          : kbStore!.deleteCollection(collectionId);
+        return { ok: true, collectionId, deleted };
+      });
+    }
+
+    if (kbStore) {
+      this.registerMethod('kb.createCollection', (params) => {
+        const name = readRpcRequiredString(params, 'name');
+        const rawScope = readRpcRequiredString(params, 'scope');
+        if (!VALID_KB_SCOPES.has(rawScope as KnowledgeScope)) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "scope" must be "global" or "project", got "${rawScope}".`
+          );
+        }
+        const scope = rawScope as KnowledgeScope;
+        const projectId = readRpcOptionalString(params, 'projectId');
+        if (scope === 'project' && (!projectId || projectId.trim().length === 0)) {
+          throw new OrchestratorValidationError(
+            'RPC parameter "projectId" is required when creating a project-scoped collection.'
+          );
+        }
+        const rawTier = readRpcRequiredString(params, 'defaultTier');
+        if (!VALID_CLEARANCE_TIERS.has(rawTier as AccessClearanceTier)) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "defaultTier" must be "public", "internal", or "confidential", got "${rawTier}".`
+          );
+        }
+        const collectionId =
+          readRpcOptionalString(params, 'collectionId')?.trim() ||
+          `col_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const embeddingModel =
+          readRpcOptionalString(params, 'embeddingModel')?.trim() || this.defaultEmbeddingModel;
+        const embeddingDim =
+          readRpcOptionalFiniteNumber(params, 'embeddingDim') ?? this.defaultEmbeddingDim;
+
+        return kbStore.createCollection({
+          collectionId,
+          name,
+          scope,
+          ...(projectId !== undefined ? { projectId } : {}),
+          defaultTier: rawTier as AccessClearanceTier,
+          embeddingModel,
+          embeddingDim: Math.floor(embeddingDim)
+        });
+      });
+    }
+
+    if (kbIngestion) {
+      this.registerMethod('kb.ingestDocument', async (params) => {
+        const collectionId = readRpcRequiredString(params, 'collectionId');
+        const lineageId = readRpcRequiredString(params, 'lineageId');
+        const title = readRpcRequiredString(params, 'title');
+        const version = readRpcRequiredString(params, 'version');
+        const effectiveFrom = readRpcRequiredString(params, 'effectiveFrom');
+        const rawTier = readRpcRequiredString(params, 'accessTier');
+        if (!VALID_CLEARANCE_TIERS.has(rawTier as AccessClearanceTier)) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "accessTier" must be "public", "internal", or "confidential", got "${rawTier}".`
+          );
+        }
+        const sourceUri = readRpcRequiredString(params, 'sourceUri');
+        const content = readRpcRequiredString(params, 'content');
+        const changeSummary = readRpcOptionalString(params, 'changeSummary');
+
+        return kbIngestion.ingestDocument({
+          collectionId,
+          lineageId,
+          title,
+          version,
+          effectiveFrom,
+          accessTier: rawTier as AccessClearanceTier,
+          sourceUri,
+          content,
+          ...(changeSummary !== undefined ? { changeSummary } : {})
+        });
+      });
+    }
+
+    if (kbEngine) {
+      this.registerMethod('kb.search', async (params) => {
+        const projectId = readRpcRequiredString(params, 'projectId');
+        const query = readRpcRequiredString(params, 'query');
+        const allowedTiers = readRpcOptionalClearanceTiers(params, 'allowedTiers') ?? [
+          ...ALL_CLEARANCE_TIERS
+        ];
+        const rawScope = readRpcOptionalString(params, 'scope');
+        if (rawScope !== undefined && !VALID_KB_SCOPES.has(rawScope as KnowledgeScope)) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "scope" must be "global" or "project", got "${rawScope}".`
+          );
+        }
+        const lineageId = readRpcOptionalString(params, 'lineageId');
+        const asOfDate = readRpcOptionalString(params, 'asOfDate');
+        const topK = readRpcOptionalFiniteNumber(params, 'topK');
+
+        return kbEngine.search({
+          projectId,
+          query,
+          allowedTiers,
+          ...(rawScope !== undefined ? { scope: rawScope as KnowledgeScope } : {}),
+          ...(lineageId !== undefined ? { lineageId } : {}),
+          ...(asOfDate !== undefined ? { asOfDate } : {}),
+          ...(topK !== undefined ? { topK } : {})
+        });
+      });
+
+      this.registerMethod('kb.history', async (params) => {
+        const lineageId = readRpcRequiredString(params, 'lineageId');
+        const projectId = readRpcOptionalString(params, 'projectId');
+        const allowedTiers = readRpcOptionalClearanceTiers(params, 'allowedTiers') ?? [
+          ...ALL_CLEARANCE_TIERS
+        ];
+        return kbEngine.getLineageHistory(lineageId, allowedTiers, projectId);
+      });
+
+      this.registerMethod('kb.readSection', async (params) => {
+        const docId = readRpcRequiredString(params, 'docId');
+        const sectionId = readRpcRequiredString(params, 'sectionId');
+        const projectId = readRpcOptionalString(params, 'projectId');
+        const allowedTiers = readRpcOptionalClearanceTiers(params, 'allowedTiers');
+        const section = await kbEngine.readSection(docId, sectionId, {
+          ...(projectId !== undefined ? { projectId } : {}),
+          ...(allowedTiers !== undefined ? { allowedTiers } : {})
+        });
+        return section ?? null;
       });
     }
   }
@@ -780,7 +1089,8 @@ export class LocalDaemonGateway {
       const isDomainErr =
         err instanceof CrossProjectIsolationError ||
         err instanceof OrchestratorValidationError ||
-        err instanceof OrchestratorNotFoundError;
+        err instanceof OrchestratorNotFoundError ||
+        err instanceof RangeError;
       const code = isDomainErr ? JSON_RPC_DOMAIN_ERROR : JSON_RPC_INTERNAL_ERROR;
       const message = err instanceof Error ? err.message : String(err);
       const errorName = err instanceof Error ? err.name : 'Error';

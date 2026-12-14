@@ -1,4 +1,17 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+
+export type SpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions
+) => ChildProcess;
+
+export interface SpawnIsolatedProcessOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  stdio?: ['pipe' | 'ignore', 'pipe', 'pipe'];
+  spawnImpl?: SpawnFn;
+}
 
 export const NON_INTERACTIVE_ENV: Readonly<Record<string, string>> = {
   CI: 'true',
@@ -50,6 +63,24 @@ export function killProcessGroup(pid: number | undefined): void {
   }
 }
 
+export function spawnIsolatedProcess(
+  command: string,
+  args: readonly string[],
+  options?: SpawnIsolatedProcessOptions
+): ChildProcess {
+  const isWindows = process.platform === 'win32';
+  const spawnFn: SpawnFn =
+    options?.spawnImpl ?? ((cmd, spawnArgs, opts) => spawn(cmd, spawnArgs, opts));
+
+  return spawnFn(command, [...args], {
+    cwd: options?.cwd,
+    env: options?.env ?? createNonInteractiveEnv(),
+    detached: !isWindows,
+    windowsHide: isWindows,
+    stdio: options?.stdio ?? ['pipe', 'pipe', 'pipe']
+  });
+}
+
 export function spawnIsolatedShellCommand(
   command: string,
   cwd: string,
@@ -61,11 +92,9 @@ export function spawnIsolatedShellCommand(
     : '/bin/sh';
   const shellArgs = isWindows ? ['/d', '/s', '/c', command] : ['-c', command];
 
-  return spawn(shellExecutable, shellArgs, {
+  return spawnIsolatedProcess(shellExecutable, shellArgs, {
     cwd,
     env,
-    detached: !isWindows,
-    windowsHide: isWindows,
     stdio: ['ignore', 'pipe', 'pipe']
   });
 }

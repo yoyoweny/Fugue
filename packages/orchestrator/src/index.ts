@@ -43,6 +43,8 @@ export {
   type AgentRuntimeFactory,
   type AgentRuntimeFactoryContext,
   type AgentSessionHostOptions,
+  type BridgedAgentEngineType,
+  type ModelProfileLookup,
   type ModelProfileResolver,
   type ProviderResolver,
   type ToolSetFactory
@@ -71,3 +73,10 @@ export {
   type RpcMethodHandler,
   type StartedDaemonGateway
 } from './gateway.js';
+
+export {
+  startLocalDaemonFromEnv,
+  type DaemonEnv,
+  type RunningLocalDaemon,
+  type StartLocalDaemonOverrides
+} from './daemon-main.js';

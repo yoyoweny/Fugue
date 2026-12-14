@@ -1069,4 +1069,230 @@ describe('@consumagent/knowledge (Layer 3D Temporal Hybrid RAG)', () => {
     expect(map1.indexOf('col_global_a')).toBeLessThan(map1.indexOf('col_global_b'));
     expect(map1.indexOf('ALPHA-DOC-01')).toBeLessThan(map1.indexOf('ALPHA-DOC-02'));
   });
+
+  it('supports listCollections, listDocuments (status + ACL fail-closed), and atomic deleteDocument / deleteCollection purging FTS5 and vector indexes', async () => {
+    const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:' }));
+    const embedder = new HashEmbeddingProvider({
+      dimensions: 64,
+      synonymGroups: [['删库验证概念', '清理测试同义词']]
+    });
+    const pipeline = new KnowledgeIngestionPipeline({ store, embedder });
+    const engine = new SqliteTemporalKnowledgeEngine({ store, embedder });
+
+    // 1. listCollections ordering (collection_id ASC) & scope/projectId filtering
+    store.createCollection({
+      collectionId: 'col_z_global',
+      name: '全局规范 Z',
+      scope: 'global',
+      defaultTier: 'public',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+    store.createCollection({
+      collectionId: 'col_a_global',
+      name: '全局规范 A',
+      scope: 'global',
+      defaultTier: 'internal',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+    store.createCollection({
+      collectionId: 'col_b_alpha',
+      name: 'Alpha 专属库',
+      scope: 'project',
+      projectId: 'proj_alpha',
+      defaultTier: 'internal',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+    store.createCollection({
+      collectionId: 'col_c_beta',
+      name: 'Beta 专属库',
+      scope: 'project',
+      projectId: 'proj_beta',
+      defaultTier: 'internal',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+
+    // Strict collection_id ASC ordering (project col_b_alpha sorts before global col_z_global)
+    expect((await engine.listCollections()).map((c) => c.collectionId)).toEqual([
+      'col_a_global',
+      'col_b_alpha',
+      'col_c_beta',
+      'col_z_global'
+    ]);
+    // projectId without scope -> global + that project only
+    expect(
+      (await engine.listCollections({ projectId: 'proj_alpha' })).map((c) => c.collectionId)
+    ).toEqual(['col_a_global', 'col_b_alpha', 'col_z_global']);
+    // scope='global' -> global collections only
+    expect((await engine.listCollections({ scope: 'global' })).map((c) => c.collectionId)).toEqual([
+      'col_a_global',
+      'col_z_global'
+    ]);
+    // scope='project' + projectId -> exact project collection only
+    expect(
+      (await engine.listCollections({ scope: 'project', projectId: 'proj_alpha' })).map(
+        (c) => c.collectionId
+      )
+    ).toEqual(['col_b_alpha']);
+    // scope='project' without projectId -> all project collections
+    expect((await engine.listCollections({ scope: 'project' })).map((c) => c.collectionId)).toEqual([
+      'col_b_alpha',
+      'col_c_beta'
+    ]);
+
+    // 2. listDocuments deterministic ordering (lineage_id ASC, effective_from DESC, doc_id ASC) + status & ACL filtering
+    await pipeline.ingestDocument({
+      collectionId: 'col_b_alpha',
+      lineageId: 'LIN-B',
+      title: 'Beta 子规范',
+      version: 'v1.0',
+      effectiveFrom: '2026-01-10',
+      accessTier: 'public',
+      sourceUri: 'kb://alpha/lin-b.md',
+      content: '# 保留文档\n保留检索标记 KEEP-TOK-111 用于确认局部删除不影响其他文档。'
+    });
+    const linAv1 = await pipeline.ingestDocument({
+      collectionId: 'col_b_alpha',
+      lineageId: 'LIN-A',
+      title: 'Alpha 核心规范',
+      version: 'v1.0',
+      effectiveFrom: '2025-01-01',
+      accessTier: 'internal',
+      sourceUri: 'kb://alpha/lin-a-v1.md',
+      content: '# 初版规则\n旧版临时条款。'
+    });
+    const linAv2 = await pipeline.ingestDocument({
+      collectionId: 'col_b_alpha',
+      lineageId: 'LIN-A',
+      title: 'Alpha 核心规范',
+      version: 'v2.0',
+      effectiveFrom: '2026-02-01',
+      accessTier: 'internal',
+      sourceUri: 'kb://alpha/lin-a-v2.md',
+      content: '# 待删文档\n精准编号 DROP-TOK-999 配合删库验证概念测试原子索引清理。'
+    });
+    await pipeline.ingestDocument({
+      collectionId: 'col_b_alpha',
+      lineageId: 'LIN-C',
+      title: 'Alpha 机密规则',
+      version: 'v1.0',
+      effectiveFrom: '2026-03-01',
+      accessTier: 'confidential',
+      sourceUri: 'kb://alpha/lin-c.md',
+      content: '# 机密条款\n仅内部私密模型可见。'
+    });
+
+    const allDocs = await engine.listDocuments('col_b_alpha');
+    expect(allDocs.map((d) => `${d.lineageId}@${d.version}`)).toEqual([
+      'LIN-A@v2.0',
+      'LIN-A@v1.0',
+      'LIN-B@v1.0',
+      'LIN-C@v1.0'
+    ]);
+
+    const activeDocs = await engine.listDocuments('col_b_alpha', { status: 'active' });
+    expect(activeDocs.map((d) => `${d.lineageId}@${d.version}`)).toEqual([
+      'LIN-A@v2.0',
+      'LIN-B@v1.0',
+      'LIN-C@v1.0'
+    ]);
+
+    const supersededDocs = await engine.listDocuments('col_b_alpha', { status: 'superseded' });
+    expect(supersededDocs.map((d) => d.docId)).toEqual([linAv1.doc.docId]);
+
+    const filteredAclDocs = await engine.listDocuments('col_b_alpha', {
+      status: 'active',
+      allowedTiers: ['public', 'internal']
+    });
+    expect(filteredAclDocs.map((d) => `${d.lineageId}@${d.version}`)).toEqual([
+      'LIN-A@v2.0',
+      'LIN-B@v1.0'
+    ]);
+
+    // Empty allowedTiers MUST fail-closed and return []
+    expect(await engine.listDocuments('col_b_alpha', { allowedTiers: [] })).toEqual([]);
+
+    // 3. Verify linAv2 is recalled by BOTH lexical FTS5 and semantic vector before deletion
+    const preLexHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal', 'confidential'],
+      query: 'DROP-TOK-999'
+    });
+    expect(preLexHits[0]?.citation.docId).toBe(linAv2.doc.docId);
+    expect(preLexHits[0]?.lexicalRank).toBeDefined();
+
+    const preVecHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal', 'confidential'],
+      query: '清理测试同义词'
+    });
+    expect(preVecHits[0]?.citation.docId).toBe(linAv2.doc.docId);
+    expect(preVecHits[0]?.vectorRank).toBeDefined();
+
+    // 4. deleteDocument atomically removes metadata, sections, chunks, FTS5 postings, and vector BLOBs
+    expect(await engine.deleteDocument(linAv2.doc.docId)).toBe(true);
+    expect(await engine.deleteDocument(linAv2.doc.docId)).toBe(false);
+    expect(await engine.deleteDocument('doc_nonexistent_id')).toBe(false);
+
+    expect(store.getDocument(linAv2.doc.docId)).toBeUndefined();
+    expect(store.countChunksByDocId(linAv2.doc.docId)).toBe(0);
+    expect(store.countSectionsByDocId(linAv2.doc.docId)).toBe(0);
+
+    // Raw FTS5 index has ZERO ghost postings for deleted doc
+    const ghostFtsRows = store.database
+      .prepare('SELECT rowid FROM kb_chunks_fts WHERE kb_chunks_fts MATCH ?')
+      .all('"DROP-TOK-999"');
+    expect(ghostFtsRows).toEqual([]);
+
+    // Neither lexical search nor semantic vector search can recall deleted doc
+    const postDelLex = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal', 'confidential'],
+      query: 'DROP-TOK-999'
+    });
+    expect(postDelLex.some((h) => h.citation.docId === linAv2.doc.docId)).toBe(false);
+
+    const postDelVec = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal', 'confidential'],
+      query: '清理测试同义词'
+    });
+    expect(postDelVec.some((h) => h.citation.docId === linAv2.doc.docId)).toBe(false);
+
+    // Remaining doc in same collection is unaffected
+    const keepHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal', 'confidential'],
+      query: 'KEEP-TOK-111'
+    });
+    expect(keepHits[0]?.citation.lineageId).toBe('LIN-B');
+
+    // 5. deleteCollection atomically purges all documents, FTS5 entries, and vector rows for the collection
+    expect(await engine.deleteCollection('col_b_alpha')).toBe(true);
+    expect(await engine.deleteCollection('col_b_alpha')).toBe(false);
+    expect(await engine.deleteCollection('col_nonexistent_id')).toBe(false);
+
+    expect(store.getCollection('col_b_alpha')).toBeUndefined();
+    expect(await engine.listDocuments('col_b_alpha')).toEqual([]);
+
+    const ghostKeepFts = store.database
+      .prepare('SELECT rowid FROM kb_chunks_fts WHERE kb_chunks_fts MATCH ?')
+      .all('"KEEP-TOK-111"');
+    expect(ghostKeepFts).toEqual([]);
+
+    const remainingVecRow = store.database
+      .prepare('SELECT COUNT(*) AS cnt FROM kb_chunks_vec')
+      .get();
+    expect(Number(remainingVecRow?.['cnt'])).toBe(0);
+
+    const postColDelHits = await engine.search({
+      projectId: 'proj_alpha',
+      allowedTiers: ['public', 'internal', 'confidential'],
+      query: 'KEEP-TOK-111'
+    });
+    expect(postColDelHits).toEqual([]);
+  });
 });

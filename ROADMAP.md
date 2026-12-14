@@ -70,14 +70,14 @@ Deliver the Layer 2 Daemon Gateway and orchestration backbone enabling strict in
 Ship the Tauri 2 desktop workbench with live runtime inspection, heterogeneous external engine bridging, and automated signed/notarized installers.
 
 ### Deliverables
-- [ ] **Tauri 2 + React Desktop App (`apps/desktop`)**:
+- [x] **Tauri 2 + React Desktop App (`apps/desktop`)**:
   * Multi-project workspace switcher and intra-project multi-agent collaboration topology view.
   * Streaming chat, unified multi-agent Diff review & human approval cards, model sweet-spot configuration UI, and Global/Project Knowledge Base management with clickable version-citation cards.
   * **Harness Runtime Inspector Drawer**: Live sweet-spot fill gauge, cache hit metrics, raw per-turn JSON payload viewer, and compaction diff inspector.
-- [ ] **Peer External Bridges & MCP (`packages/bridges`, `packages/tools`)**:
+- [x] **Peer External Bridges & MCP (`packages/bridges`, `packages/tools`)**:
   * `OpenCode Bridge` and `Codex Bridge` via public service/CLI protocols, enabling hybrid collaboration alongside Native Kernel agents within the same project.
   * Standard MCP Client integration.
-- [ ] **Cloud Release Pipeline (`.github/workflows/release.yml`)**: Automated Apple `Developer ID` signing + notarization producing macOS `.dmg` and Windows `.msi`/`.exe` releases.
+- [x] **Cloud Release Pipeline (`.github/workflows/release.yml`)**: Automated Apple `Developer ID` signing + notarization producing macOS `.dmg` and Windows `.msi`/`.exe` releases.
 
 ---
 

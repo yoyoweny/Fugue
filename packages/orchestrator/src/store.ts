@@ -958,6 +958,16 @@ export class OrchestratorStore {
     return rows.map(toBoardMessage);
   }
 
+  /**
+   * Read-only group board history query (never mutates any agent's read cursor).
+   */
+  listGroupBoardMessages(
+    groupId: string,
+    options?: { afterSeq?: number; limit?: number }
+  ): BoardMessage[] {
+    return this.listBoardMessages(groupId, options);
+  }
+
   getAgentBoardCursor(groupId: string, agentId: string): number {
     const row = this.db
       .prepare(

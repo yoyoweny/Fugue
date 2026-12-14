@@ -6,6 +6,7 @@
   },
   "references": [
     { "path": "../protocol" },
+    { "path": "../providers" },
     { "path": "../core" },
     { "path": "../bridges" },
     { "path": "../knowledge" },

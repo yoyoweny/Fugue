@@ -86,6 +86,16 @@ export interface HydratedChunkRow {
   citation: KnowledgeCitation;
 }
 
+export interface ListCollectionsFilter {
+  scope?: KnowledgeScope;
+  projectId?: string;
+}
+
+export interface ListDocumentsOptions {
+  status?: TemporalDocStatus;
+  allowedTiers?: readonly AccessClearanceTier[];
+}
+
 export interface CreateCollectionInput {
   collectionId: string;
   name: string;
@@ -722,7 +732,7 @@ export class SqliteKnowledgeStore {
     return row ? mapCollectionRow(row) : undefined;
   }
 
-  listCollections(filter?: { projectId?: string; scope?: KnowledgeScope }): KnowledgeCollection[] {
+  listCollections(filter?: ListCollectionsFilter): KnowledgeCollection[] {
     const clauses: string[] = [];
     const params: SqlBindValue[] = [];
 
@@ -741,14 +751,42 @@ export class SqliteKnowledgeStore {
 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
-      .prepare(`SELECT * FROM kb_collections ${whereSql} ORDER BY scope ASC, collection_id ASC`)
+      .prepare(`SELECT * FROM kb_collections ${whereSql} ORDER BY collection_id ASC`)
       .all(...params);
     return rows.map((row) => mapCollectionRow(row));
   }
 
+  listDocuments(collectionId: string, options?: ListDocumentsOptions): KnowledgeDocumentMeta[] {
+    const clauses: string[] = ['collection_id = ?'];
+    const params: SqlBindValue[] = [collectionId];
+
+    if (options?.status !== undefined) {
+      clauses.push('status = ?');
+      params.push(options.status);
+    }
+
+    if (options?.allowedTiers !== undefined) {
+      const tiers = [...new Set(options.allowedTiers)].sort();
+      if (tiers.length === 0) {
+        return [];
+      }
+      clauses.push(`access_tier IN (${makePlaceholders(tiers.length)})`);
+      params.push(...tiers);
+    }
+
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM kb_documents
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY lineage_id ASC, effective_from DESC, doc_id ASC
+      `)
+      .all(...params);
+    return rows.map((row) => mapDocumentRow(row));
+  }
+
   deleteCollection(collectionId: string): boolean {
     return this.transaction(() => {
-      // Explicitly delete child chunks first so kb_chunks_ad triggers keep FTS5 synchronized
+      // Explicitly delete child chunks & sections first so kb_chunks_ad triggers keep FTS5 synchronized
       const docRows = this.db
         .prepare('SELECT doc_id FROM kb_documents WHERE collection_id = ?')
         .all(collectionId);
@@ -756,6 +794,7 @@ export class SqliteKnowledgeStore {
         const docId = asString(row['doc_id'], 'doc_id');
         this.vectorBackend.deleteByDocId(this.db, docId);
         this.db.prepare('DELETE FROM kb_chunks WHERE doc_id = ?').run(docId);
+        this.db.prepare('DELETE FROM kb_sections WHERE doc_id = ?').run(docId);
       }
       const res = this.db
         .prepare('DELETE FROM kb_collections WHERE collection_id = ?')

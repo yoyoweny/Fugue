@@ -2,8 +2,10 @@ import {
   computeRrfScore,
   type AccessClearanceTier,
   type KnowledgeChunkHit,
+  type KnowledgeCollection,
   type KnowledgeDocumentMeta,
-  type KnowledgeScope
+  type KnowledgeScope,
+  type TemporalDocStatus
 } from '@consumagent/protocol';
 import { estimateTextTokens } from './chunker.js';
 import {
@@ -14,6 +16,8 @@ import {
 } from './embedding.js';
 import type {
   KnowledgeSectionContent,
+  ListCollectionsFilter,
+  ListDocumentsOptions,
   ReadSectionOptions,
   SqliteKnowledgeStore
 } from './store.js';
@@ -72,6 +76,13 @@ export interface TemporalKnowledgeEngine {
     allowedTiers: readonly AccessClearanceTier[],
     projectId?: string
   ): Promise<LineageVersionComparison | undefined>;
+  listCollections?(filter?: ListCollectionsFilter): Promise<KnowledgeCollection[]>;
+  listDocuments?(
+    collectionId: string,
+    options?: ListDocumentsOptions
+  ): Promise<KnowledgeDocumentMeta[]>;
+  deleteDocument?(docId: string): Promise<boolean>;
+  deleteCollection?(collectionId: string): Promise<boolean>;
 }
 
 export interface SqliteTemporalKnowledgeEngineOptions {
@@ -529,5 +540,30 @@ export class SqliteTemporalKnowledgeEngine implements TemporalKnowledgeEngine {
     }
 
     return lines.join('\n');
+  }
+
+  async listCollections(filter?: {
+    scope?: KnowledgeScope;
+    projectId?: string;
+  }): Promise<KnowledgeCollection[]> {
+    return this.store.listCollections(filter);
+  }
+
+  async listDocuments(
+    collectionId: string,
+    options?: {
+      status?: TemporalDocStatus;
+      allowedTiers?: readonly AccessClearanceTier[];
+    }
+  ): Promise<KnowledgeDocumentMeta[]> {
+    return this.store.listDocuments(collectionId, options);
+  }
+
+  async deleteDocument(docId: string): Promise<boolean> {
+    return this.store.deleteDocument(docId);
+  }
+
+  async deleteCollection(collectionId: string): Promise<boolean> {
+    return this.store.deleteCollection(collectionId);
   }
 }

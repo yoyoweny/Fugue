@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { TemporalKnowledgeEngine } from '@consumagent/knowledge';
 import {
+  computeTriggerThreshold,
   ContextOverflowError,
   createEventEnvelope,
   validateSweetSpotConfig,
@@ -17,6 +18,7 @@ import {
   type ModelProviderAdapter,
   type PostToolVerificationHook,
   type ProviderStopReason,
+  type RedactedRequestSnapshot,
   type SandboxedTool,
   type SessionGoalAnchor,
   type SystemPromptSegment,
@@ -59,6 +61,7 @@ export const DEFAULT_SYSTEM_PROMPT = [
 const ARCHIVED_STUB_PREFIX = '[Archived Tool Output |';
 const COMPACT_RESUME_PREFIX = '[Session compacted into Tier-2 Anchored State Card';
 const DEFAULT_OUTPUT_PREVIEW_CHARS = 400;
+export const DEFAULT_DIFF_PREVIEW_CHARS = 1_500;
 const DEFAULT_TIER1_HOT_TURNS = 6;
 const DEFAULT_TIER1_ARCHIVE_CHAR_THRESHOLD = 3_000;
 const EMERGENCY_ARCHIVE_CHAR_THRESHOLD = 300;
@@ -194,6 +197,8 @@ export interface RuntimeKernelOptions {
   tier2TailBudgetRatio?: number;
   /** Maximum characters included in tool.finished.outputPreview (default: 400). */
   outputPreviewChars?: number;
+  /** Maximum characters included in tool.finished.diffPreview for edit_file/write_file (default: 1500). */
+  diffPreviewChars?: number;
   /** Number of recent turns kept hot during Tier-1 archival (default: 6). */
   tier1HotTurns?: number;
   /** Character threshold above which cold tool outputs are stubbed in Tier-1 (default: 3000). */
@@ -336,6 +341,142 @@ function cloneSegmentsSnapshot(segments: readonly SystemPromptSegment[]): System
     content: segment.content,
     cacheable: segment.cacheable
   }));
+}
+
+function cloneAnchoredStateCard(card: AnchoredStateCard): AnchoredStateCard {
+  return {
+    compactionGeneration: card.compactionGeneration,
+    slot1_goalAndHardConstraintsRef: [...card.slot1_goalAndHardConstraintsRef],
+    slot2_architecturalConsensus: [...card.slot2_architecturalConsensus],
+    slot3_modifiedFilesLedger: card.slot3_modifiedFilesLedger.map((entry) => ({
+      path: entry.path,
+      symbolsChanged: [...entry.symbolsChanged],
+      changeSummary: entry.changeSummary
+    })),
+    slot4_ruledOutHypothesesAndFixes: card.slot4_ruledOutHypothesesAndFixes.map((entry) => ({
+      issue: entry.issue,
+      failedAttempt: entry.failedAttempt,
+      rootCauseOrResolution: entry.rootCauseOrResolution
+    })),
+    slot5_keyUserDirectivesVerbatim: [...card.slot5_keyUserDirectivesVerbatim],
+    slot6_currentActiveFocus: card.slot6_currentActiveFocus,
+    slot7_pendingNextSteps: [...card.slot7_pendingNextSteps]
+  };
+}
+
+function pickStringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === 'string') {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function splitDiffLines(text: string): string[] {
+  if (text.length === 0) {
+    return [];
+  }
+  const normalized = text.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+  return lines;
+}
+
+function truncateDiffPreview(diff: string, maxChars: number): string {
+  if (diff.length <= maxChars) {
+    return diff;
+  }
+  const suffix = '\n... [diff truncated]';
+  const budget = Math.max(32, maxChars - suffix.length);
+  return `${diff.slice(0, budget)}${suffix}`;
+}
+
+/**
+ * Generates bounded unified diff metadata (`filePath` and `diffPreview`) for successful
+ * `edit_file` and `write_file` invocations to feed Layer 1 Diff Review panels directly.
+ */
+export function buildToolDiffMetadata(
+  toolName: string,
+  args: Record<string, unknown>,
+  maxChars: number = DEFAULT_DIFF_PREVIEW_CHARS
+): { filePath?: string; diffPreview?: string } {
+  if (toolName !== 'edit_file' && toolName !== 'write_file') {
+    return {};
+  }
+
+  const rawPath = pickStringArg(args, ['path', 'filePath', 'file_path']);
+  if (rawPath === undefined || rawPath.trim().length === 0) {
+    return {};
+  }
+  const filePath = rawPath.trim();
+
+  if (toolName === 'edit_file') {
+    const oldText = pickStringArg(args, ['oldString', 'old_string', 'target']);
+    const newText = pickStringArg(args, ['newString', 'new_string', 'replacement']);
+    if (oldText === undefined && newText === undefined) {
+      return { filePath };
+    }
+
+    const oldLines = splitDiffLines(oldText ?? '');
+    const newLines = splitDiffLines(newText ?? '');
+    const diffLines: string[] = [
+      `--- a/${filePath}`,
+      `+++ b/${filePath}`,
+      `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
+      ...oldLines.map((line) => `-${line}`),
+      ...newLines.map((line) => `+${line}`)
+    ];
+    return {
+      filePath,
+      diffPreview: truncateDiffPreview(diffLines.join('\n'), maxChars)
+    };
+  }
+
+  const content = pickStringArg(args, ['content', 'text']);
+  if (content === undefined) {
+    return { filePath };
+  }
+
+  const newLines = splitDiffLines(content);
+  const diffLines: string[] = [
+    `--- a/${filePath}`,
+    `+++ b/${filePath}`,
+    `@@ -0,0 +1,${newLines.length} @@`,
+    ...newLines.map((line) => `+${line}`)
+  ];
+  return {
+    filePath,
+    diffPreview: truncateDiffPreview(diffLines.join('\n'), maxChars)
+  };
+}
+
+function buildToolFinishedPayload(
+  outcome: ToolCallExecutionOutcome,
+  previewChars: number,
+  diffPreviewChars: number
+): Extract<AgentEventPayload, { type: 'tool.finished' }> {
+  const ok = !outcome.toolResult.isError;
+  const diffMeta = ok
+    ? buildToolDiffMetadata(outcome.call.toolName, outcome.call.args, diffPreviewChars)
+    : {};
+
+  return {
+    type: 'tool.finished',
+    callId: outcome.call.callId,
+    toolName: outcome.call.toolName,
+    ok,
+    outputPreview: truncatePreview(outcome.toolResult.content, previewChars),
+    ...(outcome.toolResult.archivedArtifactPath !== undefined
+      ? { archivedArtifactPath: outcome.toolResult.archivedArtifactPath }
+      : {}),
+    durationMs: outcome.durationMs,
+    ...(diffMeta.filePath !== undefined ? { filePath: diffMeta.filePath } : {}),
+    ...(diffMeta.diffPreview !== undefined ? { diffPreview: diffMeta.diffPreview } : {})
+  };
 }
 
 function buildArchivedStub(
@@ -509,6 +650,8 @@ export class NativeRuntimeKernel implements AgentRuntime {
     );
     const previousCard =
       input.previousCard ?? (await this.deps.anchors.loadStateCard?.(input.projectId, sessionId));
+    const priorCardSnapshot =
+      previousCard !== undefined ? cloneAnchoredStateCard(previousCard) : undefined;
 
     const beforeSegments = assembleContextSegments({
       globalStaticPrompt,
@@ -579,7 +722,8 @@ export class NativeRuntimeKernel implements AgentRuntime {
         type: 'context.compacted',
         beforeTokens,
         afterTokens,
-        stateCard: mergeResult.stateCard
+        stateCard: cloneAnchoredStateCard(mergeResult.stateCard),
+        ...(priorCardSnapshot !== undefined ? { previousStateCard: priorCardSnapshot } : {})
       }
     });
     await this.deps.trace.appendEvent(event);
@@ -630,6 +774,8 @@ export class NativeRuntimeKernel implements AgentRuntime {
     const artifactDir = this.resolveArtifactDir(input);
     const snapshotDir = this.resolveSnapshotDir(input);
     const previewChars = this.options.outputPreviewChars ?? DEFAULT_OUTPUT_PREVIEW_CHARS;
+    const diffPreviewChars = this.options.diffPreviewChars ?? DEFAULT_DIFF_PREVIEW_CHARS;
+    const triggerThreshold = computeTriggerThreshold(input.model);
     const tier1HotTurns = this.options.tier1HotTurns ?? DEFAULT_TIER1_HOT_TURNS;
     const tier1CharThreshold =
       this.options.tier1ArchiveCharThreshold ?? DEFAULT_TIER1_ARCHIVE_CHAR_THRESHOLD;
@@ -761,7 +907,12 @@ export class NativeRuntimeKernel implements AgentRuntime {
         beforeTokens: number;
         tailBudgetRatio: number;
         forceCompact: boolean;
-      }): Promise<{ compacted: boolean; afterTokens: number; stateCard?: AnchoredStateCard }> => {
+      }): Promise<{
+        compacted: boolean;
+        afterTokens: number;
+        stateCard?: AnchoredStateCard;
+        previousStateCard?: AnchoredStateCard;
+      }> => {
         const split = findSafeCompactionSplit(messages, {
           model: input.model,
           tokenEstimator,
@@ -775,6 +926,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
         ) {
           return { compacted: false, afterTokens: params.beforeTokens };
         }
+
+        const priorCardSnapshot =
+          currentStateCard !== undefined ? cloneAnchoredStateCard(currentStateCard) : undefined;
 
         const mergeResult = await stateCardMerger.merge({
           model: input.model,
@@ -817,7 +971,8 @@ export class NativeRuntimeKernel implements AgentRuntime {
         return {
           compacted: true,
           afterTokens,
-          stateCard: currentStateCard
+          stateCard: cloneAnchoredStateCard(currentStateCard),
+          ...(priorCardSnapshot !== undefined ? { previousStateCard: priorCardSnapshot } : {})
         };
       };
 
@@ -877,7 +1032,10 @@ export class NativeRuntimeKernel implements AgentRuntime {
               type: 'context.compacted',
               beforeTokens: preTurnTokens,
               afterTokens: compactOutcome.afterTokens,
-              stateCard: compactOutcome.stateCard
+              stateCard: compactOutcome.stateCard,
+              ...(compactOutcome.previousStateCard !== undefined
+                ? { previousStateCard: compactOutcome.previousStateCard }
+                : {})
             });
           }
         }
@@ -909,13 +1067,20 @@ export class NativeRuntimeKernel implements AgentRuntime {
           const estimatedInputTokens =
             rawEstimatedTokens === 0 ? 0 : Math.ceil(rawEstimatedTokens * tokenEstimator.alpha);
 
-          yield await emit({
+          const buildLlmRequestPayload = (
+            requestSnapshot?: RedactedRequestSnapshot
+          ): Extract<AgentEventPayload, { type: 'turn.llm_request' }> => ({
             type: 'turn.llm_request',
             turn,
             estimatedInputTokens,
             calibrationFactor: tokenEstimator.alpha,
-            cacheBreakpoints: [...sysCtx.breakpoints]
+            cacheBreakpoints: [...sysCtx.breakpoints],
+            modelId: input.model.id,
+            effectiveContextLimit: input.model.effectiveContextLimit,
+            triggerThreshold,
+            ...(requestSnapshot !== undefined ? { requestSnapshot } : {})
           });
+          let llmRequestEmitted = false;
 
           const inferenceRequest: InferenceRequest = {
             model: input.model,
@@ -944,8 +1109,18 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 return;
               }
 
+              if (chunk.type !== 'request_snapshot' && !llmRequestEmitted) {
+                llmRequestEmitted = true;
+                yield await emit(buildLlmRequestPayload());
+              }
+
               switch (chunk.type) {
                 case 'request_snapshot': {
+                  const snapshot: RedactedRequestSnapshot = {
+                    url: chunk.url,
+                    headers: { ...chunk.headers },
+                    body: { ...chunk.body }
+                  };
                   await this.deps.trace.appendRawRecord?.({
                     type: 'request_snapshot',
                     projectId: input.projectId,
@@ -953,10 +1128,14 @@ export class NativeRuntimeKernel implements AgentRuntime {
                     runId: input.runId,
                     turn,
                     timestamp: Date.now(),
-                    url: chunk.url,
-                    headers: chunk.headers,
-                    body: chunk.body
+                    url: snapshot.url,
+                    headers: snapshot.headers,
+                    body: snapshot.body
                   });
+                  if (!llmRequestEmitted) {
+                    llmRequestEmitted = true;
+                    yield await emit(buildLlmRequestPayload(snapshot));
+                  }
                   break;
                 }
                 case 'thinking_delta': {
@@ -1067,6 +1246,12 @@ export class NativeRuntimeKernel implements AgentRuntime {
               }
             }
 
+            // Ensure turn.llm_request is emitted even if provider yielded zero chunks
+            if (!llmRequestEmitted) {
+              llmRequestEmitted = true;
+              yield await emit(buildLlmRequestPayload());
+            }
+
             // Inference succeeded — break out of Tier-3 healing loop
             break;
           } catch (err) {
@@ -1077,6 +1262,11 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 totalUsage: { ...totalUsage }
               });
               return;
+            }
+
+            if (!llmRequestEmitted) {
+              llmRequestEmitted = true;
+              yield await emit(buildLlmRequestPayload());
             }
 
             if (err instanceof ContextOverflowError && healAttempt < MAX_OVERFLOW_HEAL_ATTEMPTS) {
@@ -1116,7 +1306,10 @@ export class NativeRuntimeKernel implements AgentRuntime {
                   type: 'context.compacted',
                   beforeTokens: beforeHealTokens,
                   afterTokens: emergencyCompact.afterTokens,
-                  stateCard: emergencyCompact.stateCard
+                  stateCard: emergencyCompact.stateCard,
+                  ...(emergencyCompact.previousStateCard !== undefined
+                    ? { previousStateCard: emergencyCompact.previousStateCard }
+                    : {})
                 });
                 yield await emit({
                   type: 'context.healed',
@@ -1294,17 +1487,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
           }
 
           for (const outcome of outcomes) {
-            yield await emit({
-              type: 'tool.finished',
-              callId: outcome.call.callId,
-              toolName: outcome.call.toolName,
-              ok: !outcome.toolResult.isError,
-              outputPreview: truncatePreview(outcome.toolResult.content, previewChars),
-              ...(outcome.toolResult.archivedArtifactPath !== undefined
-                ? { archivedArtifactPath: outcome.toolResult.archivedArtifactPath }
-                : {}),
-              durationMs: outcome.durationMs
-            });
+            yield await emit(
+              buildToolFinishedPayload(outcome, previewChars, diffPreviewChars)
+            );
 
             const doomAction = doomLoop.observe(
               outcome.call.toolName,
@@ -1455,17 +1640,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
               }
             }
 
-            yield await emit({
-              type: 'tool.finished',
-              callId: outcome.call.callId,
-              toolName: outcome.call.toolName,
-              ok: !outcome.toolResult.isError,
-              outputPreview: truncatePreview(outcome.toolResult.content, previewChars),
-              ...(outcome.toolResult.archivedArtifactPath !== undefined
-                ? { archivedArtifactPath: outcome.toolResult.archivedArtifactPath }
-                : {}),
-              durationMs: outcome.durationMs
-            });
+            yield await emit(
+              buildToolFinishedPayload(outcome, previewChars, diffPreviewChars)
+            );
 
             const doomAction = doomLoop.observe(
               outcome.call.toolName,

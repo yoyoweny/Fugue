@@ -70,14 +70,14 @@
 交付完整的 Tauri 2 跨平台桌面客户端、实时运行时透视面板、异构外部引擎混编桥接与云端签名公证发布流水线。
 
 ### 核心交付物
-- [ ] **Tauri 2 + React 桌面客户端（`apps/desktop`）**：
+- [x] **Tauri 2 + React 桌面客户端（`apps/desktop`）**：
   * 多项目工作区导航栏 + 同项目多 Agent 并发拓扑与协同动态看板。
   * 流式对话视图、多 Agent 统一 Diff 审阅与安全审批卡片、模型甜品区配置中心，以及全局/项目知识库挂载管理与带版本生效期的引用溯源卡片。
   * **右侧「Harness 运行时透视抽屉（Inspector）」**：实时查看甜品区填充水位、前缀缓存命中率、逐轮原始 JSON 报文与压缩前后对照。
-- [ ] **外部引擎桥接与 MCP 集成（`packages/bridges`, `packages/tools`）**：
+- [x] **外部引擎桥接与 MCP 集成（`packages/bridges`, `packages/tools`）**：
   * 通过公开服务/CLI 协议实现 `OpenCode Bridge` 与 `Codex Bridge`，支持在同一项目内与自研 Native Kernel 实例混编并发。
   * 接入标准 MCP Client。
-- [ ] **跨平台云端发布流水线（`.github/workflows/release.yml`）**：自动完成 Apple `Developer ID` 签名与官方公证，发布 macOS `.dmg` 与 Windows `.msi`/`.exe`。
+- [x] **跨平台云端发布流水线（`.github/workflows/release.yml`）**：自动完成 Apple `Developer ID` 签名与官方公证，发布 macOS `.dmg` 与 Windows `.msi`/`.exe`。
 
 ---
 

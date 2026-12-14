@@ -1,0 +1,901 @@
+import {
+  computeOutputReserve,
+  computeTriggerThreshold,
+  type EventEnvelope
+} from '@consumagent/protocol';
+import {
+  DaemonGatewayClient,
+  resolveDaemonConnection,
+  type DaemonConnectionInfo,
+  type EventStreamStatus,
+  type EventStreamSubscription
+} from '../services/daemon-client';
+import {
+  createDemoWorkbenchSnapshot,
+  type ChatTurnMessage,
+  type InspectorCompactionRecord,
+  type InspectorTurnTelemetry,
+  type MultiAgentDiffCard,
+  type PendingToolApproval,
+  type WorkbenchDataset,
+  type WorkbenchTabId
+} from './demo-data';
+import { StreamDeltaBatcher, type StreamDeltaBatchFlush } from './stream-buffer';
+
+export interface ActiveCitationModal {
+  docId: string;
+  startLine: number;
+  endLine: number;
+}
+
+export interface WorkbenchState extends WorkbenchDataset {
+  connectionMode: 'connecting' | 'live' | 'demo';
+  connectionNote: string;
+  daemonInfo?: DaemonConnectionInfo;
+  streamStatus: EventStreamStatus;
+  lastSeenSeqByProject: Record<string, number>;
+  activeProjectId: string;
+  activeAgentId: string;
+  activeTab: WorkbenchTabId;
+  inspectorOpen: boolean;
+  selectedInspectorTurnId?: string;
+  activeCitation: ActiveCitationModal | null;
+  statusBanner?: string;
+}
+
+type StoreListener = () => void;
+
+function clampSweetSpot(
+  effectiveContextLimit: number,
+  maxContextWindow: number,
+  maxOutputTokens: number
+): number {
+  const reserve = computeOutputReserve({ maxOutputTokens });
+  const minValid = Math.min(maxContextWindow, reserve + 4_096);
+  return Math.min(maxContextWindow, Math.max(minValid, Math.round(effectiveContextLimit)));
+}
+
+/**
+ * Reactive Desktop Workbench state engine supporting both:
+ * - Live authenticated daemon mode (JSON-RPC 2.0 + gapless SSE + 60fps rAF stream coalescing)
+ * - Interactive Demo Mode (rich 2-project, 10-agent squad + standalone simulation)
+ */
+export class WorkbenchStore {
+  private state: WorkbenchState;
+  private readonly listeners = new Set<StoreListener>();
+  private client: DaemonGatewayClient | undefined;
+  private activeSubscription: EventStreamSubscription | undefined;
+  private readonly batcher: StreamDeltaBatcher;
+  private demoStreamTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  constructor(initialDataset: WorkbenchDataset = createDemoWorkbenchSnapshot()) {
+    const firstProject = initialDataset.projects[0];
+    const firstAgent =
+      initialDataset.agents.find((a) => a.projectId === firstProject?.projectId) ??
+      initialDataset.agents[0];
+    const latestTurn = [...initialDataset.inspectorTurns]
+      .filter((t) => t.agentId === firstAgent?.agentId)
+      .sort((a, b) => b.turn - a.turn)[0];
+
+    this.state = {
+      ...initialDataset,
+      connectionMode: 'demo',
+      connectionNote: 'Initializing ConsumAgent Workbench...',
+      streamStatus: 'closed',
+      lastSeenSeqByProject: {},
+      activeProjectId: firstProject?.projectId ?? '',
+      activeAgentId: firstAgent?.agentId ?? '',
+      activeTab: 'chat',
+      inspectorOpen: true,
+      selectedInspectorTurnId: latestTurn?.id,
+      activeCitation: null
+    };
+
+    this.batcher = new StreamDeltaBatcher({
+      onFlush: (batches) => this.applyStreamBatches(batches)
+    });
+  }
+
+  subscribe = (listener: StoreListener): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  getSnapshot = (): WorkbenchState => this.state;
+
+  async bootstrap(): Promise<void> {
+    this.setState((prev) => ({
+      ...prev,
+      connectionMode: 'connecting',
+      connectionNote: 'Checking local Tauri daemon IPC handshake...'
+    }));
+
+    const resolved = await resolveDaemonConnection();
+    if (resolved.mode === 'demo') {
+      this.setState((prev) => ({
+        ...prev,
+        connectionMode: 'demo',
+        connectionNote: resolved.reason,
+        streamStatus: 'closed'
+      }));
+      return;
+    }
+
+    const client = new DaemonGatewayClient({
+      baseUrl: resolved.connection.baseUrl,
+      daemonToken: resolved.connection.daemonToken
+    });
+    this.client = client;
+
+    try {
+      await client.ping();
+      const projects = await client.listProjects();
+      if (projects.length === 0) {
+        this.setState((prev) => ({
+          ...prev,
+          connectionMode: 'live',
+          daemonInfo: resolved.connection,
+          connectionNote: `Connected to local daemon on 127.0.0.1:${resolved.connection.port} (no projects registered yet; showing workspace shell).`
+        }));
+        return;
+      }
+
+      const activeProject = projects[0];
+      if (!activeProject) {
+        return;
+      }
+
+      const [agents, collabGroups, modelRes, kbCollections] = await Promise.all([
+        client.listAgents(activeProject.projectId),
+        client.listCollabGroups(activeProject.projectId),
+        client.listModelProfiles().catch(() => ({ models: this.state.models })),
+        client.listKbCollections({ projectId: activeProject.projectId }).catch(() => [])
+      ]);
+
+      const groupMembersLists = await Promise.all(
+        collabGroups.map((g) => client.listCollabMembers(g.groupId).catch(() => []))
+      );
+      const groupTaskLists = await Promise.all(
+        collabGroups.map((g) => client.listGroupTasks(g.groupId).catch(() => []))
+      );
+      const groupBoardLists = await Promise.all(
+        collabGroups.map((g) =>
+          client.listBoardMessages({ groupId: g.groupId, limit: 100 }).catch(() => [])
+        )
+      );
+      const kbDocLists = await Promise.all(
+        kbCollections.map((c) => client.listKbDocuments({ collectionId: c.collectionId }).catch(() => []))
+      );
+
+      const firstAgent = agents[0];
+
+      this.setState((prev) => ({
+        ...prev,
+        connectionMode: 'live',
+        daemonInfo: resolved.connection,
+        connectionNote: `Live daemon authenticated on 127.0.0.1:${resolved.connection.port}`,
+        projects,
+        agents,
+        collabGroups,
+        collabMembers: groupMembersLists.flat(),
+        tasks: groupTaskLists.flat(),
+        boardMessages: groupBoardLists.flat(),
+        models: modelRes.models.length > 0 ? modelRes.models : prev.models,
+        kbCollections,
+        kbDocuments: kbDocLists.flat(),
+        messages: [],
+        diffs: [],
+        approvals: [],
+        inspectorTurns: [],
+        compactions: [],
+        activeProjectId: activeProject.projectId,
+        activeAgentId: firstAgent?.agentId ?? '',
+        selectedInspectorTurnId: undefined
+      }));
+
+      this.connectProjectStream(activeProject.projectId);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.client = undefined;
+      this.setState((prev) => ({
+        ...prev,
+        connectionMode: 'demo',
+        connectionNote: `Live daemon connection failed (${detail}); switched to Interactive Demo Mode.`
+      }));
+    }
+  }
+
+  selectProject(projectId: string): void {
+    const projectAgents = this.state.agents.filter((a) => a.projectId === projectId);
+    const nextAgentId = projectAgents[0]?.agentId ?? '';
+    const latestTurn = [...this.state.inspectorTurns]
+      .filter((t) => t.projectId === projectId && t.agentId === nextAgentId)
+      .sort((a, b) => b.turn - a.turn)[0];
+
+    this.setState((prev) => ({
+      ...prev,
+      activeProjectId: projectId,
+      activeAgentId: nextAgentId,
+      selectedInspectorTurnId: latestTurn?.id
+    }));
+
+    if (this.client && this.state.connectionMode === 'live') {
+      void this.refreshLiveProject(projectId);
+      this.connectProjectStream(projectId);
+    }
+  }
+
+  selectAgent(agentId: string): void {
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    if (!agent) {
+      return;
+    }
+    const latestTurn = [...this.state.inspectorTurns]
+      .filter((t) => t.agentId === agentId)
+      .sort((a, b) => b.turn - a.turn)[0];
+
+    this.setState((prev) => ({
+      ...prev,
+      activeProjectId: agent.projectId,
+      activeAgentId: agentId,
+      selectedInspectorTurnId: latestTurn?.id
+    }));
+  }
+
+  setActiveTab(tab: WorkbenchTabId): void {
+    this.setState((prev) => ({ ...prev, activeTab: tab }));
+  }
+
+  toggleInspector(open?: boolean): void {
+    this.setState((prev) => ({
+      ...prev,
+      inspectorOpen: open !== undefined ? open : !prev.inspectorOpen
+    }));
+  }
+
+  selectInspectorTurn(turnId: string): void {
+    this.setState((prev) => ({ ...prev, selectedInspectorTurnId: turnId }));
+  }
+
+  openCitation(docId: string, startLine: number, endLine: number): void {
+    this.setState((prev) => ({
+      ...prev,
+      activeCitation: { docId, startLine, endLine }
+    }));
+  }
+
+  closeCitation(): void {
+    this.setState((prev) => ({ ...prev, activeCitation: null }));
+  }
+
+  async sendChatMessage(promptText: string): Promise<void> {
+    const prompt = promptText.trim();
+    if (!prompt) {
+      return;
+    }
+
+    const { activeProjectId, activeAgentId, connectionMode } = this.state;
+    if (!activeProjectId || !activeAgentId) {
+      return;
+    }
+
+    const agentMessages = this.state.messages.filter((m) => m.agentId === activeAgentId);
+    const nextTurn = (agentMessages[agentMessages.length - 1]?.turn ?? 0) + 1;
+
+    const userMsg: ChatTurnMessage = {
+      id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      projectId: activeProjectId,
+      agentId: activeAgentId,
+      role: 'user',
+      turn: nextTurn,
+      text: prompt,
+      createdAt: Date.now()
+    };
+
+    this.setState((prev) => ({
+      ...prev,
+      messages: [...prev.messages, userMsg],
+      agents: prev.agents.map((a) =>
+        a.agentId === activeAgentId ? { ...a, lifecycleState: 'WORKING' } : a
+      )
+    }));
+
+    if (connectionMode === 'live' && this.client) {
+      try {
+        await this.client.sendPrompt({
+          projectId: activeProjectId,
+          agentId: activeAgentId,
+          prompt
+        });
+      } catch (err) {
+        this.setState((prev) => ({
+          ...prev,
+          statusBanner: `Failed to send prompt: ${err instanceof Error ? err.message : String(err)}`
+        }));
+      }
+      return;
+    }
+
+    this.simulateDemoStreamingTurn(activeProjectId, activeAgentId, nextTurn, prompt);
+  }
+
+  async resolveToolApproval(callId: string, approved: boolean, feedback?: string): Promise<void> {
+    const approval = this.state.approvals.find((a) => a.callId === callId);
+    if (!approval || approval.status !== 'pending') {
+      return;
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      await this.client.approveTool({
+        projectId: approval.projectId,
+        agentId: approval.agentId,
+        runId: approval.runId,
+        callId: approval.callId,
+        approved,
+        ...(feedback?.trim() ? { feedback: feedback.trim() } : {})
+      });
+    }
+
+    const trimmedFeedback = feedback?.trim();
+    this.setState((prev) => ({
+      ...prev,
+      approvals: prev.approvals.map((a) =>
+        a.callId === callId
+          ? {
+              ...a,
+              status: approved ? 'approved' : 'rejected',
+              ...(trimmedFeedback ? { feedback: trimmedFeedback } : {})
+            }
+          : a
+      ),
+      agents: prev.agents.map((ag) =>
+        ag.agentId === approval.agentId
+          ? { ...ag, lifecycleState: approved ? 'WORKING' : 'WAITING' }
+          : ag
+      ),
+      tasks: prev.tasks.map((task) =>
+        task.assigneeAgentId === approval.agentId && task.status === 'blocked'
+          ? {
+              ...task,
+              status: approved ? 'in_progress' : 'blocked',
+              deliverableSummary: approved
+                ? 'Tool approval granted — running verification tests.'
+                : `Rejected with steering feedback: ${trimmedFeedback || 'revise command'}`
+            }
+          : task
+      ),
+      statusBanner: approved
+        ? `Approved ${approval.toolName} (${approval.callId}).`
+        : `Rejected ${approval.toolName} with steering feedback.`
+    }));
+  }
+
+  async updateModelSweetSpot(modelId: string, requestedLimit: number): Promise<void> {
+    const model = this.state.models.find((m) => m.id === modelId);
+    if (!model) {
+      return;
+    }
+    const clamped = clampSweetSpot(requestedLimit, model.maxContextWindow, model.maxOutputTokens);
+
+    this.setState((prev) => ({
+      ...prev,
+      models: prev.models.map((m) =>
+        m.id === modelId ? { ...m, effectiveContextLimit: clamped } : m
+      )
+    }));
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      try {
+        const updated = await this.client.updateModelSweetSpot({
+          modelId,
+          effectiveContextLimit: clamped
+        });
+        this.setState((prev) => ({
+          ...prev,
+          models: prev.models.map((m) => (m.id === modelId ? updated : m))
+        }));
+      } catch (err) {
+        this.setState((prev) => ({
+          ...prev,
+          statusBanner: `Sweet-spot update rejected: ${err instanceof Error ? err.message : String(err)}`
+        }));
+      }
+    }
+  }
+
+  async postHumanBoardMessage(groupId: string, content: string, mentions: string[]): Promise<void> {
+    const trimmed = content.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.postBoardMessage({
+        groupId,
+        mentions,
+        content: trimmed
+      });
+      this.setState((prev) => ({
+        ...prev,
+        boardMessages: [...prev.boardMessages, res.message]
+      }));
+      return;
+    }
+
+    const nextSeq =
+      this.state.boardMessages.reduce((max, item) => Math.max(max, item.msgSeq), 0) + 1;
+    const msg = {
+      msgSeq: nextSeq,
+      groupId,
+      mentions,
+      content: trimmed,
+      createdAt: Date.now()
+    };
+
+    this.setState((prev) => ({
+      ...prev,
+      boardMessages: [...prev.boardMessages, msg]
+    }));
+  }
+
+  ingestEnvelope(envelope: EventEnvelope): void {
+    this.setState((prev) => ({
+      ...prev,
+      lastSeenSeqByProject: {
+        ...prev.lastSeenSeqByProject,
+        [envelope.projectId]: Math.max(
+          prev.lastSeenSeqByProject[envelope.projectId] ?? 0,
+          envelope.seq
+        )
+      }
+    }));
+
+    if (this.batcher.pushEnvelope(envelope)) {
+      return;
+    }
+
+    const { payload } = envelope;
+
+    switch (payload.type) {
+      case 'run.started': {
+        this.setState((prev) => ({
+          ...prev,
+          agents: prev.agents.map((a) =>
+            a.agentId === envelope.agentId ? { ...a, lifecycleState: 'WORKING' } : a
+          )
+        }));
+        break;
+      }
+      case 'run.paused': {
+        this.setState((prev) => ({
+          ...prev,
+          agents: prev.agents.map((a) =>
+            a.agentId === envelope.agentId
+              ? {
+                  ...a,
+                  lifecycleState:
+                    payload.reason === 'approval_pending' ? 'AWAITING_APPROVAL' : 'PAUSED'
+                }
+              : a
+          )
+        }));
+        break;
+      }
+      case 'run.finished': {
+        this.batcher.flushNow();
+        this.setState((prev) => ({
+          ...prev,
+          agents: prev.agents.map((a) =>
+            a.agentId === envelope.agentId ? { ...a, lifecycleState: 'WAITING' } : a
+          ),
+          messages: prev.messages.map((m) =>
+            m.agentId === envelope.agentId && m.streaming ? { ...m, streaming: false } : m
+          )
+        }));
+        break;
+      }
+      case 'turn.llm_request': {
+        const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
+        const model = this.state.models.find((m) => m.id === (payload.modelId ?? agent?.modelId));
+        const effectiveContextLimit =
+          payload.effectiveContextLimit ?? model?.effectiveContextLimit ?? 180_000;
+        const triggerThreshold =
+          payload.triggerThreshold ??
+          (model ? computeTriggerThreshold(model) : Math.max(1, effectiveContextLimit - 16_384));
+
+        const telemetry: InspectorTurnTelemetry = {
+          id: `${envelope.runId}-turn-${payload.turn}`,
+          projectId: envelope.projectId,
+          agentId: envelope.agentId,
+          turn: payload.turn,
+          modelId: payload.modelId ?? agent?.modelId ?? 'unknown',
+          estimatedInputTokens: payload.estimatedInputTokens,
+          calibrationFactor: payload.calibrationFactor,
+          effectiveContextLimit,
+          triggerThreshold,
+          cacheBreakpoints: payload.cacheBreakpoints,
+          requestSnapshot: payload.requestSnapshot,
+          timestamp: envelope.timestamp
+        };
+
+        this.setState((prev) => ({
+          ...prev,
+          inspectorTurns: [...prev.inspectorTurns, telemetry],
+          selectedInspectorTurnId:
+            prev.activeAgentId === envelope.agentId ? telemetry.id : prev.selectedInspectorTurnId
+        }));
+        break;
+      }
+      case 'turn.llm_response': {
+        this.setState((prev) => {
+          const turns = [...prev.inspectorTurns];
+          for (let i = turns.length - 1; i >= 0; i -= 1) {
+            const candidate = turns[i];
+            if (
+              candidate &&
+              candidate.agentId === envelope.agentId &&
+              candidate.turn === payload.turn
+            ) {
+              turns[i] = {
+                ...candidate,
+                usage: payload.usage,
+                stopReason: payload.stopReason,
+                ttftMs: payload.ttftMs,
+                totalLatencyMs: payload.totalLatencyMs
+              };
+              break;
+            }
+          }
+          return { ...prev, inspectorTurns: turns };
+        });
+        break;
+      }
+      case 'tool.approval_required': {
+        const approval: PendingToolApproval = {
+          callId: payload.callId,
+          projectId: envelope.projectId,
+          agentId: envelope.agentId,
+          runId: envelope.runId,
+          toolName: payload.toolName,
+          args: payload.args,
+          requestedAt: envelope.timestamp,
+          status: 'pending'
+        };
+        this.setState((prev) => ({
+          ...prev,
+          approvals: [
+            ...prev.approvals.filter((a) => a.callId !== payload.callId),
+            approval
+          ]
+        }));
+        break;
+      }
+      case 'tool.finished': {
+        if (payload.diffPreview && payload.filePath) {
+          const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
+          const lines = payload.diffPreview.split('\n');
+          const additions = lines.filter((l) => l.startsWith('+') && !l.startsWith('+++')).length;
+          const deletions = lines.filter((l) => l.startsWith('-') && !l.startsWith('---')).length;
+          const diffCard: MultiAgentDiffCard = {
+            id: `diff-${payload.callId}`,
+            projectId: envelope.projectId,
+            agentId: envelope.agentId,
+            agentLabel: agent?.displayName ?? envelope.agentId,
+            branchName: agent?.worktreeBranch,
+            filePath: payload.filePath,
+            toolName: payload.toolName,
+            summary: payload.outputPreview.slice(0, 140),
+            diffPreview: payload.diffPreview,
+            additions,
+            deletions,
+            timestamp: envelope.timestamp
+          };
+          this.setState((prev) => ({
+            ...prev,
+            diffs: [diffCard, ...prev.diffs]
+          }));
+        }
+        break;
+      }
+      case 'context.compacted': {
+        const record: InspectorCompactionRecord = {
+          id: `cmp-${envelope.runId}-${envelope.seq}`,
+          projectId: envelope.projectId,
+          agentId: envelope.agentId,
+          beforeTokens: payload.beforeTokens,
+          afterTokens: payload.afterTokens,
+          previousStateCard: payload.previousStateCard,
+          stateCard: payload.stateCard,
+          timestamp: envelope.timestamp
+        };
+        this.setState((prev) => ({
+          ...prev,
+          compactions: [record, ...prev.compactions]
+        }));
+        break;
+      }
+      case 'collab.board_posted': {
+        this.setState((prev) => ({
+          ...prev,
+          boardMessages: [
+            ...prev.boardMessages.filter((m) => m.msgSeq !== payload.message.msgSeq),
+            payload.message
+          ].sort((a, b) => a.msgSeq - b.msgSeq)
+        }));
+        break;
+      }
+      case 'collab.task_updated': {
+        this.setState((prev) => ({
+          ...prev,
+          tasks: [
+            ...prev.tasks.filter((t) => t.taskId !== payload.task.taskId),
+            payload.task
+          ]
+        }));
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  dispose(): void {
+    this.activeSubscription?.close();
+    this.activeSubscription = undefined;
+    this.batcher.dispose();
+    for (const timer of this.demoStreamTimers) {
+      clearTimeout(timer);
+    }
+    this.demoStreamTimers.clear();
+  }
+
+  private applyStreamBatches(batches: StreamDeltaBatchFlush[]): void {
+    if (batches.length === 0) {
+      return;
+    }
+
+    this.setState((prev) => {
+      const nextMessages = [...prev.messages];
+
+      for (const batch of batches) {
+        const idx = nextMessages.findIndex(
+          (m) =>
+            m.role === 'assistant' &&
+            m.projectId === batch.projectId &&
+            m.agentId === batch.agentId &&
+            m.turn === batch.turn
+        );
+
+        if (idx === -1) {
+          nextMessages.push({
+            id: `stream-${batch.agentId}-${batch.turn}`,
+            projectId: batch.projectId,
+            agentId: batch.agentId,
+            role: 'assistant',
+            turn: batch.turn,
+            thinking: batch.channel === 'thinking' ? batch.delta : undefined,
+            text: batch.channel === 'text' ? batch.delta : '',
+            streaming: true,
+            createdAt: Date.now()
+          });
+        } else {
+          const current = nextMessages[idx];
+          if (!current) {
+            continue;
+          }
+          nextMessages[idx] = {
+            ...current,
+            thinking:
+              batch.channel === 'thinking'
+                ? `${current.thinking ?? ''}${batch.delta}`
+                : current.thinking,
+            text: batch.channel === 'text' ? `${current.text}${batch.delta}` : current.text,
+            streaming: true
+          };
+        }
+      }
+
+      return { ...prev, messages: nextMessages };
+    });
+  }
+
+  private simulateDemoStreamingTurn(
+    projectId: string,
+    agentId: string,
+    turn: number,
+    prompt: string
+  ): void {
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    const model = this.state.models.find((m) => m.id === agent?.modelId) ?? this.state.models[0];
+    const effectiveLimit = model?.effectiveContextLimit ?? 180_000;
+    const triggerThreshold = model ? computeTriggerThreshold(model) : 163_616;
+    const priorTurn = [...this.state.inspectorTurns]
+      .filter((t) => t.agentId === agentId)
+      .sort((a, b) => b.turn - a.turn)[0];
+    const estimatedInputTokens = Math.min(
+      Math.round(triggerThreshold * 0.94),
+      (priorTurn?.estimatedInputTokens ?? 42_000) + Math.max(1_240, prompt.length * 14)
+    );
+
+    const turnId = `demo-turn-${agentId}-${turn}-${Date.now()}`;
+    const newTelemetry: InspectorTurnTelemetry = {
+      id: turnId,
+      projectId,
+      agentId,
+      turn,
+      modelId: model?.id ?? 'claude-sonnet-4-5',
+      estimatedInputTokens,
+      calibrationFactor: 1.028,
+      effectiveContextLimit: effectiveLimit,
+      triggerThreshold,
+      cacheBreakpoints: [0, 1, 2],
+      timestamp: Date.now(),
+      requestSnapshot: {
+        url: `${model?.baseUrl ?? 'https://api.anthropic.com/v1'}/messages`,
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer [REDACTED]'
+        },
+        body: {
+          model: model?.id ?? 'claude-sonnet-4-5',
+          stream: true,
+          cache_breakpoints: [0, 1, 2],
+          user_prompt_preview: prompt.slice(0, 120)
+        }
+      }
+    };
+
+    this.setState((prev) => ({
+      ...prev,
+      inspectorTurns: [...prev.inspectorTurns, newTelemetry],
+      selectedInspectorTurnId: turnId
+    }));
+
+    const thinkingChunks = [
+      'Checking Tier-0 anchors and active KB temporal filter (status=active)... ',
+      'Segment 1-3 prefix cache aligned; estimating token headroom under sweet-spot budget.'
+    ];
+    const citationRef =
+      projectId === 'proj-telemetry-sdk'
+        ? '[[cite:doc-tel-spec-v1#L18-L32]]'
+        : '[[cite:doc-sec-v3#L42-L58]]';
+
+    const replyChunks = [
+      'Acknowledged — running inside isolated project scope `',
+      projectId,
+      '` with 60fps rAF stream batching.\n\n',
+      'Per the active governing specification ',
+      citationRef,
+      ', every state mutation stays strictly bounded by the configured sweet-spot trigger (',
+      `${triggerThreshold.toLocaleString()} tokens`,
+      ') while preserving prefix-cache byte alignment across turns.'
+    ];
+
+    let delay = 40;
+    for (const chunk of thinkingChunks) {
+      const timer = setTimeout(() => {
+        this.demoStreamTimers.delete(timer);
+        this.batcher.push({ projectId, agentId, turn, channel: 'thinking', delta: chunk });
+      }, delay);
+      this.demoStreamTimers.add(timer);
+      delay += 55;
+    }
+
+    for (const chunk of replyChunks) {
+      const timer = setTimeout(() => {
+        this.demoStreamTimers.delete(timer);
+        this.batcher.push({ projectId, agentId, turn, channel: 'text', delta: chunk });
+      }, delay);
+      this.demoStreamTimers.add(timer);
+      delay += 45;
+    }
+
+    const doneTimer = setTimeout(() => {
+      this.demoStreamTimers.delete(doneTimer);
+      this.batcher.flushNow();
+      const cacheReadTokens = Math.round(estimatedInputTokens * 0.875);
+      this.setState((prev) => ({
+        ...prev,
+        agents: prev.agents.map((a) =>
+          a.agentId === agentId ? { ...a, lifecycleState: 'WAITING' } : a
+        ),
+        messages: prev.messages.map((m) =>
+          m.agentId === agentId && m.turn === turn && m.role === 'assistant'
+            ? { ...m, streaming: false }
+            : m
+        ),
+        inspectorTurns: prev.inspectorTurns.map((t) =>
+          t.id === turnId
+            ? {
+                ...t,
+                usage: {
+                  inputTokens: estimatedInputTokens,
+                  cacheReadTokens,
+                  cacheWriteTokens: 1_920,
+                  outputTokens: 312,
+                  reasoningTokens: 118
+                },
+                stopReason: 'end_turn',
+                ttftMs: 340,
+                totalLatencyMs: 1_180
+              }
+            : t
+        )
+      }));
+    }, delay + 50);
+    this.demoStreamTimers.add(doneTimer);
+  }
+
+  private async refreshLiveProject(projectId: string): Promise<void> {
+    const client = this.client;
+    if (!client) {
+      return;
+    }
+    try {
+      const [agents, collabGroups, kbCollections] = await Promise.all([
+        client.listAgents(projectId),
+        client.listCollabGroups(projectId),
+        client.listKbCollections({ projectId }).catch(() => [])
+      ]);
+      const [members, tasks, boardMessages, docs] = await Promise.all([
+        Promise.all(collabGroups.map((g) => client.listCollabMembers(g.groupId).catch(() => []))),
+        Promise.all(collabGroups.map((g) => client.listGroupTasks(g.groupId).catch(() => []))),
+        Promise.all(
+          collabGroups.map((g) =>
+            client.listBoardMessages({ groupId: g.groupId, limit: 100 }).catch(() => [])
+          )
+        ),
+        Promise.all(kbCollections.map((c) => client.listKbDocuments({ collectionId: c.collectionId }).catch(() => [])))
+      ]);
+
+      this.setState((prev) => ({
+        ...prev,
+        agents,
+        collabGroups,
+        collabMembers: members.flat(),
+        tasks: tasks.flat(),
+        boardMessages: boardMessages.flat(),
+        kbCollections,
+        kbDocuments: docs.flat(),
+        activeAgentId: agents[0]?.agentId ?? ''
+      }));
+    } catch (err) {
+      this.setState((prev) => ({
+        ...prev,
+        statusBanner: `Failed to sync project ${projectId}: ${err instanceof Error ? err.message : String(err)}`
+      }));
+    }
+  }
+
+  private connectProjectStream(projectId: string): void {
+    this.activeSubscription?.close();
+    if (!this.client) {
+      return;
+    }
+
+    const lastSeenSeq = this.state.lastSeenSeqByProject[projectId] ?? 0;
+    this.activeSubscription = this.client.subscribeEvents({
+      projectId,
+      lastSeenSeq,
+      onEnvelope: (envelope) => this.ingestEnvelope(envelope),
+      onStatusChange: (streamStatus) => {
+        this.setState((prev) => ({ ...prev, streamStatus }));
+      },
+      onError: (err) => {
+        this.setState((prev) => ({
+          ...prev,
+          statusBanner: `Daemon event stream warning: ${err.message}`
+        }));
+      }
+    });
+  }
+
+  private setState(updater: (prev: WorkbenchState) => WorkbenchState): void {
+    this.state = updater(this.state);
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+}

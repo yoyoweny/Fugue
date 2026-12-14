@@ -1,4 +1,10 @@
 import type { EventEnvelope } from './events.js';
+import type {
+  AccessClearanceTier,
+  KnowledgeScope,
+  TemporalDocStatus
+} from './knowledge.js';
+import type { ModelProfile } from './models.js';
 
 export interface DaemonHandshakeBeacon {
   port: number;
@@ -83,4 +89,79 @@ export interface SessionAbortRpcParams {
 export interface SessionAbortRpcResult {
   ok: boolean;
   aborted: boolean;
+}
+
+export interface CollabListBoardMessagesRpcParams {
+  groupId: string;
+  afterSeq?: number;
+  limit?: number;
+}
+
+export interface ModelListProfilesRpcResult {
+  models: ModelProfile[];
+}
+
+export interface ModelUpdateSweetSpotRpcParams {
+  modelId: string;
+  effectiveContextLimit: number;
+}
+
+export interface KbListCollectionsRpcParams {
+  scope?: KnowledgeScope;
+  projectId?: string;
+}
+
+export interface KbCreateCollectionRpcParams {
+  collectionId?: string;
+  name: string;
+  scope: KnowledgeScope;
+  projectId?: string;
+  defaultTier: AccessClearanceTier;
+  embeddingModel?: string;
+  embeddingDim?: number;
+}
+
+export interface KbListDocumentsRpcParams {
+  collectionId: string;
+  status?: TemporalDocStatus;
+  allowedTiers?: AccessClearanceTier[];
+}
+
+export interface KbIngestDocumentRpcParams {
+  collectionId: string;
+  lineageId: string;
+  title: string;
+  version: string;
+  effectiveFrom: string;
+  accessTier: AccessClearanceTier;
+  sourceUri: string;
+  content: string;
+  changeSummary?: string;
+}
+
+export interface KbDeleteDocumentRpcParams {
+  docId: string;
+}
+
+export interface KbSearchRpcParams {
+  projectId: string;
+  query: string;
+  allowedTiers?: AccessClearanceTier[];
+  scope?: KnowledgeScope;
+  lineageId?: string;
+  asOfDate?: string;
+  topK?: number;
+}
+
+export interface KbHistoryRpcParams {
+  lineageId: string;
+  projectId?: string;
+  allowedTiers?: AccessClearanceTier[];
+}
+
+export interface KbReadSectionRpcParams {
+  docId: string;
+  sectionId: string;
+  projectId?: string;
+  allowedTiers?: AccessClearanceTier[];
 }

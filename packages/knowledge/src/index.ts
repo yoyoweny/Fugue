@@ -46,6 +46,8 @@ export {
   type InsertDocumentTransactionResult,
   type KnowledgeSectionContent,
   type LexicalSearchHit,
+  type ListCollectionsFilter,
+  type ListDocumentsOptions,
   type ReadSectionOptions,
   type SqliteKnowledgeStoreOptions,
   type VectorIndexBackend,

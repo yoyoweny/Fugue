@@ -9,6 +9,15 @@ export type {
   FileLeaseAcquireParams,
   FileLeaseCoordinator,
   FileLeaseHandle,
+  McpContentItem,
+  McpInitializeResult,
+  McpServerCapabilities,
+  McpServerConfig,
+  McpStdioTransportConfig,
+  McpStreamableHttpTransportConfig,
+  McpToolCallResult,
+  McpToolDescriptor,
+  McpTransportConfig,
   PostToolVerificationHook,
   SandboxedTool,
   ToolExecutionContext,
@@ -67,6 +76,48 @@ export {
   type SnapshotRecord,
   type SnapshotTargetMapping
 } from './snapshot-manager.js';
+
+export {
+  createMcpTransport,
+  DEFAULT_MCP_TRANSPORT_TIMEOUT_MS,
+  McpJsonRpcError,
+  McpTransportError,
+  StdioMcpTransport,
+  StreamableHttpMcpTransport,
+  type CreateMcpTransportOptions,
+  type FetchFn,
+  type JsonRpcErrorObject,
+  type JsonRpcId,
+  type JsonRpcNotificationMessage,
+  type JsonRpcRequestMessage,
+  type JsonRpcResponseMessage,
+  type McpFetchRequestInit,
+  type McpRequestOptions,
+  type McpTransport,
+  type McpTransportErrorCode,
+  type StdioMcpTransportOptions,
+  type StreamableHttpMcpTransportOptions
+} from './mcp/transport.js';
+
+export {
+  DEFAULT_MCP_CLIENT_INFO,
+  MCP_PROTOCOL_VERSION,
+  McpClient,
+  type McpClientOptions
+} from './mcp/client.js';
+
+export {
+  adaptMcpToolDescriptor,
+  createMcpSandboxedTools,
+  formatMcpContentItems,
+  formatMcpToolName,
+  McpToolManager,
+  type CreateMcpSandboxedToolsOptions,
+  type McpToolManagerOptions,
+  type RegisteredMcpServer
+} from './mcp/tool-adapter.js';
+
+export { type SpawnFn } from './process-group.js';
 
 export function createCoreToolSet(): SandboxedTool[] {
   return [

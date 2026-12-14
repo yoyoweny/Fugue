@@ -2,6 +2,12 @@ import type { BlackboardTask, BoardMessage } from './collaboration.js';
 import type { AnchoredStateCard } from './context.js';
 import type { TokenUsage } from './messages.js';
 
+export interface RedactedRequestSnapshot {
+  url: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
 export type AgentEventPayload =
   | { type: 'run.started'; modelId: string; workspaceRoot: string }
   | { type: 'run.paused'; reason: 'doom_loop' | 'approval_pending' | 'user_requested'; detail: string }
@@ -12,6 +18,11 @@ export type AgentEventPayload =
       estimatedInputTokens: number;
       calibrationFactor: number;
       cacheBreakpoints: number[];
+      /** Optional telemetry fields consumed by Layer 1 Harness Runtime Inspector. */
+      modelId?: string;
+      effectiveContextLimit?: number;
+      triggerThreshold?: number;
+      requestSnapshot?: RedactedRequestSnapshot;
     }
   | { type: 'message.delta'; turn: number; channel: 'text' | 'thinking'; delta: string }
   | {
@@ -37,6 +48,9 @@ export type AgentEventPayload =
       outputPreview: string;
       archivedArtifactPath?: string;
       durationMs: number;
+      /** Optional unified diff & target path metadata for Layer 1 multi-agent Diff Review. */
+      filePath?: string;
+      diffPreview?: string;
     }
   | { type: 'context.archived'; archivedCallIds: string[]; reclaimedChars: number }
   | {
@@ -44,6 +58,8 @@ export type AgentEventPayload =
       beforeTokens: number;
       afterTokens: number;
       stateCard: AnchoredStateCard;
+      /** Optional prior 7-slot state card enabling exact before/after diffing in Harness Inspector. */
+      previousStateCard?: AnchoredStateCard;
     }
   | { type: 'context.healed'; turn: number; recoveryDetail: string }
   | { type: 'collab.board_posted'; groupId: string; message: BoardMessage }

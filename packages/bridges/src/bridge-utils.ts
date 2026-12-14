@@ -1,0 +1,323 @@
+import {
+  createEventEnvelope,
+  type AgentEventPayload,
+  type EventEnvelope,
+  type TokenUsage
+} from '@consumagent/protocol';
+import type { BridgeDispatchParams } from './types.js';
+
+export interface SseEvent {
+  event?: string;
+  data: string;
+}
+
+export interface CombinedAbortHandle {
+  signal: AbortSignal;
+  didTimeout: () => boolean;
+  cleanup: () => void;
+}
+
+export function createEmptyUsage(): TokenUsage {
+  return {
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0
+  };
+}
+
+export function addUsage(target: TokenUsage, delta: TokenUsage): void {
+  target.inputTokens += delta.inputTokens;
+  target.cacheReadTokens += delta.cacheReadTokens;
+  target.cacheWriteTokens += delta.cacheWriteTokens;
+  target.outputTokens += delta.outputTokens;
+  if (delta.reasoningTokens !== undefined) {
+    target.reasoningTokens = (target.reasoningTokens ?? 0) + delta.reasoningTokens;
+  }
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readFiniteNumber(obj: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes heterogeneous external runtime usage payloads (OpenAI, Anthropic,
+ * Codex JSONL, OpenCode ACP, camelCase) into canonical `TokenUsage`.
+ */
+export function parseUsageObject(raw: unknown): TokenUsage | undefined {
+  if (!isRecord(raw)) {
+    return undefined;
+  }
+
+  const promptDetails = isRecord(raw.prompt_tokens_details) ? raw.prompt_tokens_details : undefined;
+  const completionDetails = isRecord(raw.completion_tokens_details)
+    ? raw.completion_tokens_details
+    : undefined;
+  const cacheObj = isRecord(raw.cache) ? raw.cache : undefined;
+
+  const input = readFiniteNumber(raw, [
+    'inputTokens',
+    'input_tokens',
+    'prompt_tokens',
+    'promptTokenCount',
+    'input'
+  ]);
+  const output = readFiniteNumber(raw, [
+    'outputTokens',
+    'output_tokens',
+    'completion_tokens',
+    'candidatesTokenCount',
+    'output'
+  ]);
+  const cacheRead =
+    readFiniteNumber(raw, [
+      'cacheReadTokens',
+      'cache_read_input_tokens',
+      'cached_input_tokens',
+      'cachedContentTokenCount',
+      'prompt_cache_hit_tokens'
+    ]) ??
+    (promptDetails ? readFiniteNumber(promptDetails, ['cached_tokens']) : undefined) ??
+    (cacheObj ? readFiniteNumber(cacheObj, ['read']) : undefined);
+  const cacheWrite =
+    readFiniteNumber(raw, [
+      'cacheWriteTokens',
+      'cache_creation_input_tokens',
+      'cacheCreationInputTokens'
+    ]) ??
+    (promptDetails ? readFiniteNumber(promptDetails, ['cache_creation_tokens']) : undefined) ??
+    (cacheObj ? readFiniteNumber(cacheObj, ['write']) : undefined);
+  const reasoning =
+    readFiniteNumber(raw, [
+      'reasoningTokens',
+      'reasoning_tokens',
+      'thoughtsTokenCount',
+      'reasoning'
+    ]) ??
+    (completionDetails ? readFiniteNumber(completionDetails, ['reasoning_tokens']) : undefined);
+
+  if (
+    input === undefined &&
+    output === undefined &&
+    cacheRead === undefined &&
+    cacheWrite === undefined &&
+    reasoning === undefined
+  ) {
+    return undefined;
+  }
+
+  const usage: TokenUsage = {
+    inputTokens: input ?? 0,
+    cacheReadTokens: cacheRead ?? 0,
+    cacheWriteTokens: cacheWrite ?? 0,
+    outputTokens: output ?? 0
+  };
+  if (reasoning !== undefined) {
+    usage.reasoningTokens = reasoning;
+  }
+  return usage;
+}
+
+export function truncatePreview(text: string, maxChars = 400): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  const safeLimit = Math.max(16, maxChars);
+  return `${text.slice(0, safeLimit - 3)}...`;
+}
+
+export function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message;
+  }
+  return String(err);
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (err instanceof Error) {
+    return err.name === 'AbortError' || /abort/i.test(err.message);
+  }
+  return false;
+}
+
+/**
+ * Generates monotonically increasing EventEnvelopes starting from `initialSeq + 1`
+ * (matching Layer 2/3 `initialSeq` offset semantics) while preserving projectId,
+ * agentId, optional groupId, and runId.
+ */
+export class BridgeEventSequencer {
+  private seq: number;
+  private readonly params: Pick<BridgeDispatchParams, 'projectId' | 'agentId' | 'groupId' | 'runId'>;
+
+  constructor(params: Pick<BridgeDispatchParams, 'projectId' | 'agentId' | 'groupId' | 'runId' | 'initialSeq'>) {
+    this.seq = params.initialSeq ?? 0;
+    this.params = params;
+  }
+
+  next<T extends AgentEventPayload>(payload: T, timestamp?: number): EventEnvelope<T> {
+    this.seq += 1;
+    return createEventEnvelope({
+      projectId: this.params.projectId,
+      agentId: this.params.agentId,
+      ...(this.params.groupId !== undefined ? { groupId: this.params.groupId } : {}),
+      runId: this.params.runId,
+      seq: this.seq,
+      payload,
+      ...(timestamp !== undefined ? { timestamp } : {})
+    });
+  }
+}
+
+export function createCombinedAbortSignal(
+  userSignal?: AbortSignal,
+  timeoutMs?: number
+): CombinedAbortHandle {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const onUserAbort = (): void => {
+    controller.abort(userSignal?.reason ?? new Error('Aborted by caller'));
+  };
+
+  if (userSignal) {
+    if (userSignal.aborted) {
+      controller.abort(userSignal.reason ?? new Error('Aborted by caller'));
+    } else {
+      userSignal.addEventListener('abort', onUserAbort, { once: true });
+    }
+  }
+
+  if (timeoutMs !== undefined && timeoutMs > 0 && !controller.signal.aborted) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`Timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  }
+
+  const cleanup = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (userSignal) {
+      userSignal.removeEventListener('abort', onUserAbort);
+    }
+  };
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup
+  };
+}
+
+/**
+ * Streaming WHATWG-compliant SSE parser safe across arbitrary UTF-8 and line chunk splits.
+ */
+export async function* readSseEvents(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal
+): AsyncIterable<SseEvent> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+
+  let lineBuffer = '';
+  let currentEvent: string | undefined;
+  let dataLines: string[] = [];
+
+  const onAbort = (): void => {
+    void reader.cancel(signal?.reason).catch(() => undefined);
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        break;
+      }
+      const { done, value } = await reader.read();
+      if (value !== undefined) {
+        lineBuffer += decoder.decode(value, { stream: true });
+      }
+      if (done) {
+        lineBuffer += decoder.decode();
+      }
+
+      let newlineIdx = lineBuffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const rawLine = lineBuffer.slice(0, newlineIdx);
+        lineBuffer = lineBuffer.slice(newlineIdx + 1);
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
+        if (line.length === 0) {
+          if (dataLines.length > 0) {
+            const eventPayload: SseEvent = {
+              data: dataLines.join('\n'),
+              ...(currentEvent !== undefined ? { event: currentEvent } : {})
+            };
+            dataLines = [];
+            currentEvent = undefined;
+            yield eventPayload;
+          } else {
+            currentEvent = undefined;
+          }
+        } else if (line.startsWith('data:')) {
+          const afterColon = line.slice(5);
+          dataLines.push(afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon);
+        } else if (line.startsWith('event:')) {
+          const afterColon = line.slice(6);
+          currentEvent = (afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon).trim();
+        }
+
+        newlineIdx = lineBuffer.indexOf('\n');
+      }
+
+      if (done) {
+        const trailingLine = lineBuffer.endsWith('\r') ? lineBuffer.slice(0, -1) : lineBuffer;
+        lineBuffer = '';
+
+        if (trailingLine.startsWith('data:')) {
+          const afterColon = trailingLine.slice(5);
+          dataLines.push(afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon);
+        } else if (trailingLine.startsWith('event:')) {
+          const afterColon = trailingLine.slice(6);
+          currentEvent = (afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon).trim();
+        }
+
+        if (dataLines.length > 0) {
+          const eventPayload: SseEvent = {
+            data: dataLines.join('\n'),
+            ...(currentEvent !== undefined ? { event: currentEvent } : {})
+          };
+          dataLines = [];
+          currentEvent = undefined;
+          yield eventPayload;
+        }
+        break;
+      }
+    }
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    reader.releaseLock();
+  }
+}

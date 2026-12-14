@@ -1077,15 +1077,25 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     return this.store.readUnreadBoardMessages(groupId, agentId, advanceCursor);
   }
 
-  async listBoardMessages(
+  /**
+   * Read-only group board history query (does not advance any agent's board cursor).
+   */
+  listGroupBoardMessages(
     groupId: string,
-    opts?: { afterSeq?: number; limit?: number }
-  ): Promise<BoardMessage[]> {
+    options?: { afterSeq?: number; limit?: number }
+  ): BoardMessage[] {
     const group = this.store.getCollabGroup(groupId);
     if (!group) {
       throw new OrchestratorNotFoundError(`CollabGroup not found: ${groupId}`);
     }
-    return this.store.listBoardMessages(groupId, opts);
+    return this.store.listGroupBoardMessages(groupId, options);
+  }
+
+  async listBoardMessages(
+    groupId: string,
+    opts?: { afterSeq?: number; limit?: number }
+  ): Promise<BoardMessage[]> {
+    return this.listGroupBoardMessages(groupId, opts);
   }
 
   // ---------------------------------------------------------------------------

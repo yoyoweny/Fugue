@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { BridgeDispatchParams, ExternalRuntimeBridge } from '@consumagent/bridges';
 import {
   NativeRuntimeKernel,
   type AgentRunInput,
@@ -12,6 +13,7 @@ import { createKnowledgeTools, type TemporalKnowledgeEngine } from '@consumagent
 import {
   resolveAllowedClearanceTiers,
   type AccessClearanceTier,
+  type AgentEngineType,
   type AgentInstanceSummary,
   type AgentLifecycleState,
   type AnchoredStateCard,
@@ -87,6 +89,12 @@ export interface AgentRunSummary {
   finalLifecycleState: AgentLifecycleState;
 }
 
+export type BridgedAgentEngineType = Exclude<AgentEngineType, 'native'>;
+
+export interface ModelProfileLookup {
+  get(id: string): ModelProfile | undefined;
+}
+
 export interface AgentSessionHostOptions {
   orchestrator: LocalWorkspaceOrchestrator;
   /** Shared Layer-2 file lease coordinator; defaults to a fresh InMemoryFileLeaseCoordinator. */
@@ -103,10 +111,15 @@ export interface AgentSessionHostOptions {
   runtime?: AgentRuntime;
   /** Optional per-agent AgentRuntime factory (takes precedence over default NativeRuntimeKernel builder). */
   runtimeFactory?: AgentRuntimeFactory;
+  /** Optional external runtime bridges (e.g. `bridge:opencode`, `bridge:codex`) for hybrid orchestration. */
+  bridges?: Partial<Record<BridgedAgentEngineType, ExternalRuntimeBridge>>;
   /** Resolve ModelProfile dynamically per agent. */
   resolveModel?: ModelProfileResolver;
-  /** Static map or record of modelId -> ModelProfile used when resolveModel is omitted. */
-  modelRegistry?: ReadonlyMap<string, ModelProfile> | Record<string, ModelProfile>;
+  /** ModelRegistry, map, or record of modelId -> ModelProfile used when resolveModel is omitted. */
+  modelRegistry?:
+    | ModelProfileLookup
+    | ReadonlyMap<string, ModelProfile>
+    | Record<string, ModelProfile>;
   /** Base sandboxed tools (e.g. createCoreToolSet()); Layer-2 collab & KB tools are merged automatically. */
   baseTools?: SandboxedTool[] | ToolSetFactory;
   /** Optional post-tool verification hooks forwarded to default NativeRuntimeKernel instances. */
@@ -211,6 +224,12 @@ const NOOP_TRACE_RECORDER: TraceRecorder = {
     // Authoritative event persistence is performed by LocalWorkspaceOrchestrator.recordEvent.
   }
 };
+
+function isModelProfileLookup(
+  value: ModelProfileLookup | ReadonlyMap<string, ModelProfile> | Record<string, ModelProfile>
+): value is ModelProfileLookup {
+  return typeof (value as { get?: unknown }).get === 'function';
+}
 
 function makeApprovalKey(
   projectId: string,
@@ -330,7 +349,9 @@ export class AgentSessionHost {
   private readonly provider?: ModelProviderAdapter | ProviderResolver;
   private readonly staticRuntime?: AgentRuntime;
   private readonly runtimeFactory?: AgentRuntimeFactory;
+  private readonly bridges = new Map<BridgedAgentEngineType, ExternalRuntimeBridge>();
   private readonly resolveModelFn?: ModelProfileResolver;
+  private readonly externalModelRegistry?: ModelProfileLookup;
   private readonly modelRegistry = new Map<string, ModelProfile>();
   private readonly agentModelOverrides = new Map<string, ModelProfile>();
   private readonly baseToolsOption?: SandboxedTool[] | ToolSetFactory;
@@ -370,11 +391,21 @@ export class AgentSessionHost {
     this.autoStartOnWakeup = options.autoStartOnWakeup ?? false;
     this.onRunError = options.onRunError;
 
+    if (options.bridges) {
+      for (const [engineType, bridge] of Object.entries(options.bridges)) {
+        if (bridge) {
+          this.bridges.set(engineType as BridgedAgentEngineType, bridge);
+        }
+      }
+    }
+
     if (options.modelRegistry) {
       if (options.modelRegistry instanceof Map) {
         for (const [id, profile] of options.modelRegistry.entries()) {
           this.modelRegistry.set(id, profile);
         }
+      } else if (isModelProfileLookup(options.modelRegistry)) {
+        this.externalModelRegistry = options.modelRegistry;
       } else {
         for (const [id, profile] of Object.entries(options.modelRegistry)) {
           this.modelRegistry.set(id, profile);
@@ -416,6 +447,10 @@ export class AgentSessionHost {
 
   registerModelProfile(profile: ModelProfile): void {
     this.modelRegistry.set(profile.id, profile);
+  }
+
+  registerBridge(bridge: ExternalRuntimeBridge): void {
+    this.bridges.set(bridge.engineType, bridge);
   }
 
   setAgentModelProfile(agentId: string, profile: ModelProfile): void {
@@ -812,17 +847,36 @@ export class AgentSessionHost {
     controller: AbortController,
     params: SessionSendRpcParams
   ): Promise<AgentRunSummary> {
+    // Sync Tier-0 collab-group-snapshot.md (undefined for standalone solo agents -> zero noise).
+    const { groupId, snapshot: collabGroupSnapshot } = await this.syncAgentCollabSnapshot(
+      project.projectId,
+      agent.agentId
+    );
+
+    const effectiveWorkspaceRoot =
+      agent.isolationMode === 'git_worktree' && agent.worktreePath
+        ? agent.worktreePath
+        : project.workspaceRoot;
+
+    // Route non-native agents (e.g. 'bridge:opencode' / 'bridge:codex') to ExternalRuntimeBridge.
+    if (agent.engineType !== 'native') {
+      return this.executeBridgeRun({
+        project,
+        agent,
+        session,
+        runId,
+        controller,
+        params,
+        effectiveWorkspaceRoot,
+        ...(groupId !== undefined ? { groupId } : {})
+      });
+    }
+
     const model = await this.resolveModel(agent);
     const allowedTiers = this.resolveAllowedTiersForAgent(
       project.projectId,
       agent.agentId,
       model
-    );
-
-    // Sync Tier-0 collab-group-snapshot.md (undefined for standalone solo agents -> zero noise).
-    const { groupId, snapshot: collabGroupSnapshot } = await this.syncAgentCollabSnapshot(
-      project.projectId,
-      agent.agentId
     );
 
     const tools = await this.buildToolsForAgent(project, agent, model, allowedTiers);
@@ -839,11 +893,6 @@ export class AgentSessionHost {
       anchors: this.anchors,
       trace: this.trace
     });
-
-    const effectiveWorkspaceRoot =
-      agent.isolationMode === 'git_worktree' && agent.worktreePath
-        ? agent.worktreePath
-        : project.workspaceRoot;
 
     const drainInboxMessages: InboxMessageDrainer = async () => {
       if (session.inbox.length === 0) {
@@ -946,6 +995,158 @@ export class AgentSessionHost {
     };
   }
 
+  private async executeBridgeRun(input: {
+    project: ProjectWorkspace;
+    agent: AgentInstanceSummary;
+    session: AgentSessionState;
+    runId: string;
+    controller: AbortController;
+    params: SessionSendRpcParams;
+    effectiveWorkspaceRoot: string;
+    groupId?: string;
+  }): Promise<AgentRunSummary> {
+    const {
+      project,
+      agent,
+      session,
+      runId,
+      controller,
+      params,
+      effectiveWorkspaceRoot,
+      groupId
+    } = input;
+
+    const engineType = agent.engineType as BridgedAgentEngineType;
+    const bridge = this.bridges.get(engineType);
+    if (!bridge) {
+      throw new OrchestratorValidationError(
+        `No ExternalRuntimeBridge registered for engineType "${engineType}" (agent "${agent.agentId}").`
+      );
+    }
+
+    const baseTurn =
+      session.messages.reduce(
+        (maxTurn, msg) => (msg.turnIndex > maxTurn ? msg.turnIndex : maxTurn),
+        0
+      ) + 1;
+
+    session.messages.push({
+      id: `${runId}_msg_user_${baseTurn}`,
+      role: 'user',
+      turnIndex: baseTurn,
+      blocks: [{ type: 'text', text: params.prompt }],
+      createdAt: Date.now()
+    });
+
+    const bridgeParams: BridgeDispatchParams = {
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      ...(groupId !== undefined ? { groupId } : {}),
+      runId,
+      initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
+      workspaceRoot: effectiveWorkspaceRoot,
+      prompt: params.prompt,
+      signal: controller.signal
+    };
+
+    await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+
+    const recordedEvents: EventEnvelope[] = [];
+    let finalState: AgentLifecycleState = 'WAITING';
+    let endedPaused = false;
+    let sawTerminalFinish = false;
+    let accumulatedAssistantText = '';
+
+    try {
+      for await (const env of bridge.dispatchPrompt(bridgeParams)) {
+        if (env.payload.type === 'message.delta' && env.payload.channel === 'text') {
+          accumulatedAssistantText += env.payload.delta;
+        } else if (env.payload.type === 'tool.approval_required') {
+          await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
+        } else if (
+          env.payload.type === 'tool.started' ||
+          env.payload.type === 'turn.llm_request'
+        ) {
+          await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+        } else if (env.payload.type === 'run.paused') {
+          endedPaused = true;
+          finalState = 'PAUSED';
+          await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'PAUSED');
+        } else if (env.payload.type === 'run.finished') {
+          sawTerminalFinish = true;
+        }
+
+        const recorded = this.orchestrator.recordEvent({
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          runId,
+          payload: env.payload,
+          timestamp: env.timestamp,
+          ...(env.groupId !== undefined
+            ? { groupId: env.groupId }
+            : groupId !== undefined
+              ? { groupId }
+              : {})
+        });
+        await this.trace.appendEvent(recorded);
+        recordedEvents.push(recorded);
+
+        if (controller.signal.aborted && sawTerminalFinish) {
+          break;
+        }
+      }
+    } catch (err) {
+      if (controller.signal.aborted) {
+        if (!sawTerminalFinish) {
+          const abortedEnv = this.orchestrator.recordEvent({
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            runId,
+            payload: {
+              type: 'run.finished',
+              status: 'aborted',
+              totalUsage: {
+                inputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                outputTokens: 0
+              }
+            },
+            ...(groupId !== undefined ? { groupId } : {})
+          });
+          await this.trace.appendEvent(abortedEnv);
+          recordedEvents.push(abortedEnv);
+        }
+      } else {
+        throw err;
+      }
+    } finally {
+      if (accumulatedAssistantText.length > 0) {
+        session.messages.push({
+          id: `${runId}_msg_assistant_${baseTurn}`,
+          role: 'assistant',
+          turnIndex: baseTurn,
+          blocks: [{ type: 'text', text: accumulatedAssistantText }],
+          createdAt: Date.now()
+        });
+      }
+      if (!endedPaused) {
+        finalState = 'WAITING';
+        await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING');
+      }
+    }
+
+    return {
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId,
+      ...(groupId !== undefined ? { groupId } : {}),
+      events: recordedEvents,
+      messages: cloneCanonicalMessages(session.messages),
+      finalLifecycleState: finalState
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // Internal Builders & Guards
   // ---------------------------------------------------------------------------
@@ -991,9 +1192,13 @@ export class AgentSessionHost {
     if (this.resolveModelFn) {
       return this.resolveModelFn(agent);
     }
-    const fromRegistry = this.modelRegistry.get(agent.modelId);
-    if (fromRegistry) {
-      return fromRegistry;
+    const fromLocalRegistry = this.modelRegistry.get(agent.modelId);
+    if (fromLocalRegistry) {
+      return fromLocalRegistry;
+    }
+    const fromExternalRegistry = this.externalModelRegistry?.get(agent.modelId);
+    if (fromExternalRegistry) {
+      return fromExternalRegistry;
     }
     throw new OrchestratorNotFoundError(
       `No ModelProfile resolved for agent "${agent.agentId}" (modelId="${agent.modelId}").`

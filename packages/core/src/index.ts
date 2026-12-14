@@ -42,6 +42,8 @@ export {
 } from './context/state-card-merger.js';
 
 export {
+  buildToolDiffMetadata,
+  DEFAULT_DIFF_PREVIEW_CHARS,
   DEFAULT_SYSTEM_PROMPT,
   NativeRuntimeKernel,
   type AgentRunInput,
