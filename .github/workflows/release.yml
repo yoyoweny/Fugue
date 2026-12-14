@@ -173,16 +173,30 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
-      - name: Verify macOS code signature & notarization staple
+      - name: Notarize, staple & verify macOS DMG and App bundle
         if: >-
           matrix.os == 'macos-latest' &&
           (github.event_name == 'push' || inputs.release_mode != 'preview')
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
+          APP_PATH=$(ls -d apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app | head -n 1)
           DMG_PATH=$(ls apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -n 1)
-          echo "Validating signed & notarized DMG: $DMG_PATH"
+          echo "Validating notarized app bundle: $APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+          echo "Notarizing and stapling outer DMG: $DMG_PATH"
+          xcrun notarytool submit "$DMG_PATH" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$DMG_PATH"
           xcrun stapler validate "$DMG_PATH"
-          codesign --verify --deep --strict --verbose=2 apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app
+          codesign --verify --verbose=2 "$DMG_PATH"
 
       - name: Upload installer artifacts for direct download
         uses: actions/upload-artifact@v4
