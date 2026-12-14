@@ -42,6 +42,7 @@ sync_sources() {
     --exclude 'dist/' \
     --exclude 'build/' \
     --exclude 'target/' \
+    --exclude 'releases/' \
     --exclude '.trace/' \
     --exclude '*.db' \
     --exclude '*.sqlite*' \
