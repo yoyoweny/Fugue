@@ -1481,7 +1481,8 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
     await store.updateModelConfig({
       modelId: 'gpt-4.1',
       thinkingSupport: 'effort_levels',
-      supportedReasoningEfforts: ['low', 'high']
+      supportedReasoningEfforts: ['none', 'low', 'high'],
+      defaultReasoningEffort: 'high'
     });
     expect(
       resolveActiveThinkingCapability(
@@ -1490,7 +1491,11 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
         store.getSnapshot().models,
         store.getSnapshot().configuredModels
       )
-    ).toEqual({ mode: 'effort_levels', efforts: ['low', 'high'] });
+    ).toEqual({
+      mode: 'effort_levels',
+      efforts: ['none', 'low', 'high'],
+      defaultEffort: 'high'
+    });
 
     store.dispose();
   });

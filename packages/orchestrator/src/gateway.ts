@@ -8,6 +8,7 @@ import type {
 } from '@fugue/knowledge';
 import {
   DEFAULT_REASONING_EFFORTS,
+  normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
   validateSweetSpotConfig,
   type AccessClearanceTier,
@@ -168,7 +169,6 @@ const VALID_CLEARANCE_TIERS = new Set<AccessClearanceTier>([
 const VALID_KB_SCOPES = new Set<KnowledgeScope>(['global', 'project']);
 const VALID_TEMPORAL_STATUSES = new Set<TemporalDocStatus>(['active', 'superseded', 'archived']);
 const VALID_THINKING_SUPPORT = new Set<ThinkingSupportMode>(['none', 'always_on', 'effort_levels']);
-const VALID_EXPLICIT_EFFORTS = new Set<ExplicitReasoningEffort>(['low', 'medium', 'high', 'max']);
 const VALID_AGENT_ENGINE_TYPES = new Set<AgentEngineType>([
   'native',
   'bridge:opencode',
@@ -291,24 +291,39 @@ function readRpcOptionalSupportedEfforts(
   }
   if (!Array.isArray(val)) {
     throw new OrchestratorValidationError(
-      `RPC parameter "${field}" must be an array of low|medium|high|max.`
+      `RPC parameter "${field}" must be an array of explicit reasoning effort tiers.`
     );
   }
   const out: ExplicitReasoningEffort[] = [];
   for (const item of val) {
-    if (
-      typeof item !== 'string' ||
-      !VALID_EXPLICIT_EFFORTS.has(item as ExplicitReasoningEffort)
-    ) {
+    const normalized = normalizeExplicitReasoningEffort(item);
+    if (!normalized) {
       throw new OrchestratorValidationError(
         `Invalid reasoning effort tier in "${field}": ${String(item)}`
       );
     }
-    if (!out.includes(item as ExplicitReasoningEffort)) {
-      out.push(item as ExplicitReasoningEffort);
+    if (!out.includes(normalized)) {
+      out.push(normalized);
     }
   }
   return out;
+}
+
+function readRpcOptionalExplicitEffort(
+  params: Record<string, unknown>,
+  field = 'defaultReasoningEffort'
+): ExplicitReasoningEffort | undefined {
+  const val = readRpcOptionalString(params, field);
+  if (val === undefined) {
+    return undefined;
+  }
+  const normalized = normalizeExplicitReasoningEffort(val);
+  if (!normalized) {
+    throw new OrchestratorValidationError(
+      `Invalid reasoning effort value in "${field}": "${val}".`
+    );
+  }
+  return normalized;
 }
 
 function sha256Buffer(value: string): Buffer {
@@ -987,11 +1002,93 @@ export class LocalDaemonGateway {
         const baseUrl =
           rawBaseUrl && rawBaseUrl.length > 0 ? rawBaseUrl : fallbackCred?.baseUrl;
 
-        return this.fetchProviderModelsImpl({
+        const fetchedResult = await this.fetchProviderModelsImpl({
           provider,
           apiKey,
           ...(baseUrl !== undefined ? { baseUrl } : {})
         });
+
+        // Automatically refresh server-published capability/window metadata for already-saved models
+        // so re-fetching updates existing entries without wiping user enablement or sweet-spot choices.
+        if (this.runtimeSettings && this.modelRegistry) {
+          for (const fetched of fetchedResult.models) {
+            const existingCfg = this.runtimeSettings.getConfiguredModel(fetched.id);
+            if (!existingCfg || existingCfg.provider !== fetched.provider) {
+              continue;
+            }
+            const nextMaxContext = fetched.maxContextWindow;
+            const nextMaxOutput = fetched.maxOutputTokens;
+            const nextEffective = Math.min(existingCfg.effectiveContextLimit, nextMaxContext);
+            const nextThinkingSupport = fetched.thinkingSupport ?? existingCfg.thinkingSupport;
+            const nextSupportedEfforts =
+              nextThinkingSupport === 'effort_levels'
+                ? (fetched.supportedReasoningEfforts ?? existingCfg.supportedReasoningEfforts)
+                : undefined;
+            const nextDefaultEffort =
+              nextThinkingSupport === 'effort_levels'
+                ? (fetched.defaultReasoningEffort ?? existingCfg.defaultReasoningEffort)
+                : undefined;
+
+            const refreshedItem: ProviderModelConfigItem = {
+              ...existingCfg,
+              displayName: fetched.displayName || existingCfg.displayName,
+              dialect: fetched.dialect,
+              maxContextWindow: nextMaxContext,
+              effectiveContextLimit: nextEffective,
+              maxOutputTokens: nextMaxOutput,
+              ...(nextThinkingSupport !== undefined ? { thinkingSupport: nextThinkingSupport } : {}),
+              ...(nextSupportedEfforts !== undefined
+                ? { supportedReasoningEfforts: [...nextSupportedEfforts] }
+                : { supportedReasoningEfforts: undefined }),
+              ...(nextDefaultEffort !== undefined
+                ? { defaultReasoningEffort: nextDefaultEffort }
+                : { defaultReasoningEffort: undefined })
+            };
+
+            const existingProfile = this.modelRegistry.get(fetched.id);
+            const refreshedProfile: ModelProfile = {
+              id: refreshedItem.modelId,
+              displayName: refreshedItem.displayName,
+              provider: refreshedItem.provider,
+              dialect: refreshedItem.dialect,
+              maxContextWindow: refreshedItem.maxContextWindow,
+              effectiveContextLimit: refreshedItem.effectiveContextLimit,
+              maxOutputTokens: refreshedItem.maxOutputTokens,
+              capabilities: {
+                tools: existingProfile?.capabilities.tools ?? true,
+                thinking: (nextThinkingSupport ?? 'none') !== 'none',
+                vision:
+                  existingProfile?.capabilities.vision ??
+                  (refreshedItem.provider === 'anthropic' || refreshedItem.provider === 'gemini'),
+                promptCaching: existingProfile?.capabilities.promptCaching ?? true,
+                ...(nextThinkingSupport !== undefined
+                  ? { thinkingSupport: nextThinkingSupport }
+                  : {}),
+                ...(nextSupportedEfforts !== undefined
+                  ? { supportedReasoningEfforts: [...nextSupportedEfforts] }
+                  : {}),
+                ...(nextDefaultEffort !== undefined
+                  ? { defaultReasoningEffort: nextDefaultEffort }
+                  : {})
+              },
+              ...(existingProfile?.pricingPerMillion
+                ? { pricingPerMillion: existingProfile.pricingPerMillion }
+                : {}),
+              trustDomain: refreshedItem.trustDomain,
+              ...(refreshedItem.baseUrl !== undefined ? { baseUrl: refreshedItem.baseUrl } : {})
+            };
+
+            try {
+              validateSweetSpotConfig(refreshedProfile);
+              await this.runtimeSettings.upsertConfiguredModel(refreshedItem);
+              this.modelRegistry.register(refreshedProfile);
+            } catch {
+              // Keep existing valid persisted model if newly fetched bounds are inconsistent.
+            }
+          }
+        }
+
+        return fetchedResult;
       }
     );
 
@@ -1060,7 +1157,31 @@ export class LocalDaemonGateway {
     const runtimeSettings = this.runtimeSettings;
     if (runtimeSettings) {
       this.registerMethod('model.listConfigured', (): ModelListConfiguredRpcResult => ({
-        models: runtimeSettings.listConfiguredModels()
+        models: runtimeSettings.listConfiguredModels().map((item) => {
+          if (item.thinkingSupport !== undefined) {
+            return item;
+          }
+          const profile = modelRegistry?.get(item.modelId);
+          const inferred = inferModelThinkingCapabilities(item.modelId, item.provider, item.dialect);
+          const thinkingSupport =
+            profile?.capabilities.thinkingSupport ?? inferred.thinkingSupport;
+          const supportedReasoningEfforts =
+            thinkingSupport === 'effort_levels'
+              ? profile?.capabilities.supportedReasoningEfforts
+                ? [...profile.capabilities.supportedReasoningEfforts]
+                : inferred.supportedReasoningEfforts
+              : undefined;
+          const defaultReasoningEffort =
+            thinkingSupport === 'effort_levels'
+              ? (profile?.capabilities.defaultReasoningEffort ?? inferred.defaultReasoningEffort)
+              : undefined;
+          return {
+            ...item,
+            thinkingSupport,
+            ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
+            ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
+          };
+        })
       }));
 
       if (modelRegistry) {
@@ -1158,6 +1279,7 @@ export class LocalDaemonGateway {
               );
             }
             const explicitEfforts = readRpcOptionalSupportedEfforts(params);
+            const explicitDefaultEffort = readRpcOptionalExplicitEffort(params);
             const inferredThinking = inferModelThinkingCapabilities(modelId, provider, dialect);
 
             const thinkingSupport: ThinkingSupportMode =
@@ -1179,6 +1301,14 @@ export class LocalDaemonGateway {
                       : inferredThinking.supportedReasoningEfforts ?? [...DEFAULT_REASONING_EFFORTS]
                 : undefined;
 
+            const defaultReasoningEffort: ExplicitReasoningEffort | undefined =
+              thinkingSupport === 'effort_levels'
+                ? (explicitDefaultEffort ??
+                  existingCfg?.defaultReasoningEffort ??
+                  existingProfile?.capabilities.defaultReasoningEffort ??
+                  inferredThinking.defaultReasoningEffort)
+                : undefined;
+
             const nextProfile: ModelProfile = {
               id: modelId,
               displayName,
@@ -1195,7 +1325,8 @@ export class LocalDaemonGateway {
                   (provider === 'anthropic' || provider === 'gemini'),
                 promptCaching: existingProfile?.capabilities.promptCaching ?? true,
                 thinkingSupport,
-                ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {})
+                ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
+                ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
               },
               ...(existingProfile?.pricingPerMillion
                 ? { pricingPerMillion: existingProfile.pricingPerMillion }
@@ -1218,7 +1349,8 @@ export class LocalDaemonGateway {
               trustDomain,
               ...(baseUrl !== undefined ? { baseUrl } : {}),
               thinkingSupport,
-              ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {})
+              ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
+              ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
             };
 
             const persisted = await runtimeSettings.upsertConfiguredModel(item);

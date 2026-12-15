@@ -188,6 +188,12 @@ export async function startLocalDaemonFromEnv(
             ? [...existing.capabilities.supportedReasoningEfforts]
             : inferred.supportedReasoningEfforts ?? [...DEFAULT_REASONING_EFFORTS]
         : undefined;
+    const defaultReasoningEffort =
+      thinkingSupport === 'effort_levels'
+        ? (item.defaultReasoningEffort ??
+          existing?.capabilities.defaultReasoningEffort ??
+          inferred.defaultReasoningEffort)
+        : undefined;
     const restoredProfile: ModelProfile = {
       id: item.modelId,
       displayName: item.displayName,
@@ -204,7 +210,8 @@ export async function startLocalDaemonFromEnv(
           (item.provider === 'anthropic' || item.provider === 'gemini'),
         promptCaching: existing?.capabilities.promptCaching ?? true,
         thinkingSupport,
-        ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {})
+        ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
+        ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
       },
       ...(existing?.pricingPerMillion ? { pricingPerMillion: existing.pricingPerMillion } : {}),
       trustDomain: item.trustDomain,

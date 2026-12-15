@@ -2297,4 +2297,112 @@ describe('@fugue/providers capability-driven reasoningEffort forwarding', () => 
     );
     expect(geminiBodies[1]?.generationConfig).toBeUndefined();
   });
+
+  it('parses DeepSeek official GET /models effort.supported_levels, default_level, and context_window and forwards exact effort values including none/max', async () => {
+    const fetched = await fetchProviderModels({
+      provider: 'openai-compat',
+      apiKey: 'demo-ds-key',
+      baseUrl: 'https://api.deepseek.com',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            object: 'list',
+            data: [
+              {
+                id: 'deepseek-flash',
+                object: 'model',
+                owned_by: 'deepseek',
+                name: 'DeepSeek-V4.1-Flash',
+                context_window: 1_000_000,
+                max_output_tokens: 393_216,
+                effort: {
+                  supported_levels: ['low', 'high', 'max'],
+                  default_level: 'high'
+                }
+              },
+              {
+                id: 'deepseek-chat',
+                object: 'model',
+                owned_by: 'deepseek',
+                context_window: 128_000,
+                effort: {
+                  supported_levels: ['low', 'high'],
+                  default_level: 'low'
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    });
+
+    const flash = fetched.models.find((m) => m.id === 'deepseek-flash');
+    expect(flash).toEqual({
+      id: 'deepseek-flash',
+      displayName: 'DeepSeek-V4.1-Flash',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      maxContextWindow: 1_000_000,
+      effectiveContextLimit: 256_000,
+      maxOutputTokens: 393_216,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+      defaultReasoningEffort: 'high'
+    });
+
+    // Upstream `effort.supported_levels` overrides outdated builtin preset for deepseek-chat!
+    const chat = fetched.models.find((m) => m.id === 'deepseek-chat');
+    expect(chat?.thinkingSupport).toBe('effort_levels');
+    expect(chat?.supportedReasoningEfforts).toEqual(['none', 'low', 'high']);
+    expect(chat?.defaultReasoningEffort).toBe('low');
+
+    // OpenAICompatAdapter forwards 'none', 'low', 'high', and 'max' verbatim when listed
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const adapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('demo-ds-key'),
+      fetchImpl: async (_url, init) => {
+        sentBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]);
+      }
+    });
+    const flashProfile: ModelProfile = {
+      id: 'deepseek-flash',
+      displayName: 'DeepSeek-V4.1-Flash',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      maxContextWindow: 1_000_000,
+      effectiveContextLimit: 256_000,
+      maxOutputTokens: 393_216,
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+        defaultReasoningEffort: 'high'
+      }
+    };
+
+    for (const effort of ['default', 'none', 'low', 'high', 'max'] as const) {
+      await collectChunks(
+        adapter.streamInference({
+          model: flashProfile,
+          messages: userMessage,
+          tools: [],
+          reasoningEffort: effort
+        })
+      );
+    }
+    expect(sentBodies.map((b) => b.reasoning_effort)).toEqual([
+      undefined,
+      'none',
+      'low',
+      'high',
+      'max'
+    ]);
+  });
 });

@@ -1,9 +1,9 @@
 import { useEffect, useId, useState, type FormEvent } from 'react';
 import {
-  ALL_REASONING_EFFORTS,
   computeOutputReserve,
   computeTriggerThreshold,
   DEFAULT_REASONING_EFFORTS,
+  EXPLICIT_REASONING_EFFORTS,
   type ExplicitReasoningEffort,
   type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
@@ -30,6 +30,14 @@ const TRUST_DOMAINS: readonly ModelTrustDomain[] = [
   'enterprise_lan',
   'private_local',
   'external_bridge'
+];
+
+const MODAL_EFFORT_TIERS: readonly ExplicitReasoningEffort[] = [
+  'none',
+  'low',
+  'medium',
+  'high',
+  'max'
 ];
 
 export function ModelConfigModal({
@@ -79,7 +87,7 @@ export function ModelConfigModal({
         }
         return prev.filter((item) => item !== tier);
       }
-      return ALL_REASONING_EFFORTS.filter((item) => item === tier || prev.includes(item));
+      return EXPLICIT_REASONING_EFFORTS.filter((item) => item === tier || prev.includes(item));
     });
   };
 
@@ -112,7 +120,13 @@ export function ModelConfigModal({
         trustDomain,
         thinkingSupport,
         ...(thinkingSupport === 'effort_levels'
-          ? { supportedReasoningEfforts: supportedEfforts }
+          ? {
+              supportedReasoningEfforts: supportedEfforts,
+              ...(model.defaultReasoningEffort &&
+              supportedEfforts.includes(model.defaultReasoningEffort)
+                ? { defaultReasoningEffort: model.defaultReasoningEffort }
+                : {})
+            }
           : {}),
         ...(model.baseUrl ? { baseUrl: model.baseUrl } : {})
       });
@@ -235,7 +249,9 @@ export function ModelConfigModal({
                   {m.settings.thinkingTiersLabel}
                 </span>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {ALL_REASONING_EFFORTS.map((tier) => {
+                  {EXPLICIT_REASONING_EFFORTS.filter(
+                    (tier) => MODAL_EFFORT_TIERS.includes(tier) || supportedEfforts.includes(tier)
+                  ).map((tier) => {
                     const active = supportedEfforts.includes(tier);
                     return (
                       <button

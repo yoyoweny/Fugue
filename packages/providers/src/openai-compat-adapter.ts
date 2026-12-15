@@ -374,10 +374,16 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
       normalizedEffort !== undefined &&
       normalizedEffort !== 'default'
     ) {
-      const wireEffort =
-        normalizedEffort === 'max' && !thinkingSupport.efforts.includes('max')
-          ? 'high'
-          : normalizedEffort;
+      let wireEffort = normalizedEffort;
+      if (!thinkingSupport.efforts.includes(normalizedEffort)) {
+        if (normalizedEffort === 'max' && thinkingSupport.efforts.includes('high')) {
+          wireEffort = 'high';
+        } else if (normalizedEffort === 'xhigh' && thinkingSupport.efforts.includes('high')) {
+          wireEffort = 'high';
+        } else if (normalizedEffort === 'minimal' && thinkingSupport.efforts.includes('low')) {
+          wireEffort = 'low';
+        }
+      }
       requestBody.reasoning_effort = wireEffort;
     }
 

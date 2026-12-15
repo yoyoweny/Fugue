@@ -2,6 +2,7 @@ import type {
   AccessClearanceTier,
   AgentEngineType,
   AgentLifecycleState,
+  ExplicitReasoningEffort,
   ModelTrustDomain,
   ReasoningEffortLevel
 } from '@fugue/protocol';
@@ -851,30 +852,49 @@ export function formatEngineLabel(engine: AgentEngineType, locale: EffectiveLoca
   return locale === 'zh-CN' ? 'API 直连' : 'Direct API';
 }
 
-export function formatEffortLabel(effort: ReasoningEffortLevel, locale: EffectiveLocale): string {
+export function formatEffortLabel(
+  effort: ReasoningEffortLevel,
+  locale: EffectiveLocale,
+  defaultLevel?: ExplicitReasoningEffort
+): string {
+  if (effort === 'default') {
+    if (defaultLevel) {
+      const inner = formatEffortLabel(defaultLevel, locale);
+      return locale === 'zh-CN' ? `模型默认（${inner}）` : `Model default (${inner})`;
+    }
+    return locale === 'zh-CN' ? '模型默认' : 'Model default';
+  }
   if (locale === 'zh-CN') {
     switch (effort) {
-      case 'default':
-        return '模型默认';
+      case 'none':
+        return '关闭';
+      case 'minimal':
+        return '极低';
       case 'low':
         return '低';
       case 'medium':
         return '中';
       case 'high':
         return '高';
+      case 'xhigh':
+        return '超高';
       case 'max':
         return '极深';
     }
   }
   switch (effort) {
-    case 'default':
-      return 'Model default';
+    case 'none':
+      return 'Off';
+    case 'minimal':
+      return 'Minimal';
     case 'low':
       return 'Low';
     case 'medium':
       return 'Medium';
     case 'high':
       return 'High';
+    case 'xhigh':
+      return 'Very high';
     case 'max':
       return 'Max';
   }

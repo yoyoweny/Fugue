@@ -11,7 +11,14 @@ export type ProviderDialect =
   | 'anthropic-messages'
   | 'gemini-native';
 
-export type ExplicitReasoningEffort = 'low' | 'medium' | 'high' | 'max';
+export type ExplicitReasoningEffort =
+  | 'none'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max';
 
 /**
  * Canonical reasoning effort level across RPC, runtime kernel, native providers, and bridges.
@@ -20,6 +27,16 @@ export type ExplicitReasoningEffort = 'low' | 'medium' | 'high' | 'max';
 export type ReasoningEffortLevel = 'default' | ExplicitReasoningEffort;
 
 export type ThinkingSupportMode = 'none' | 'always_on' | 'effort_levels';
+
+export const EXPLICIT_REASONING_EFFORTS: readonly ExplicitReasoningEffort[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+] as const;
 
 export const DEFAULT_REASONING_EFFORTS: readonly ExplicitReasoningEffort[] = [
   'low',
@@ -34,6 +51,21 @@ export const ALL_REASONING_EFFORTS: readonly ExplicitReasoningEffort[] = [
   'max'
 ] as const;
 
+const VALID_EXPLICIT_EFFORT_SET: ReadonlySet<string> = new Set<string>(EXPLICIT_REASONING_EFFORTS);
+
+export function normalizeExplicitReasoningEffort(
+  value: unknown
+): ExplicitReasoningEffort | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (VALID_EXPLICIT_EFFORT_SET.has(normalized)) {
+    return normalized as ExplicitReasoningEffort;
+  }
+  return undefined;
+}
+
 /**
  * Normalizes persisted or external reasoning effort values (including legacy `'auto'`
  * from v0.1.x–v0.2.1 configs) into the canonical `ReasoningEffortLevel`.
@@ -46,15 +78,7 @@ export function normalizeReasoningEffort(value: unknown): ReasoningEffortLevel |
   if (normalized === 'default' || normalized === 'auto') {
     return 'default';
   }
-  if (
-    normalized === 'low' ||
-    normalized === 'medium' ||
-    normalized === 'high' ||
-    normalized === 'max'
-  ) {
-    return normalized;
-  }
-  return undefined;
+  return normalizeExplicitReasoningEffort(normalized);
 }
 
 export interface ModelCapabilities {
@@ -71,16 +95,19 @@ export interface ModelCapabilities {
   thinkingSupport?: ThinkingSupportMode;
   /** Exact explicit effort levels supported when `thinkingSupport === 'effort_levels'`. */
   supportedReasoningEfforts?: readonly ExplicitReasoningEffort[];
+  /** Optional server-declared default effort level (e.g., DeepSeek `effort.default_level`). */
+  defaultReasoningEffort?: ExplicitReasoningEffort;
 }
 
 export function resolveModelThinkingSupport(
   capabilities?: Pick<
     ModelCapabilities,
-    'thinking' | 'thinkingSupport' | 'supportedReasoningEfforts'
+    'thinking' | 'thinkingSupport' | 'supportedReasoningEfforts' | 'defaultReasoningEffort'
   >
 ): {
   mode: ThinkingSupportMode;
   efforts: readonly ExplicitReasoningEffort[];
+  defaultEffort?: ExplicitReasoningEffort;
 } {
   if (!capabilities) {
     return { mode: 'none', efforts: [] };
@@ -96,7 +123,13 @@ export function resolveModelThinkingSupport(
       capabilities.supportedReasoningEfforts && capabilities.supportedReasoningEfforts.length > 0
         ? capabilities.supportedReasoningEfforts
         : DEFAULT_REASONING_EFFORTS;
-    return { mode: 'effort_levels', efforts };
+    return {
+      mode: 'effort_levels',
+      efforts,
+      ...(capabilities.defaultReasoningEffort !== undefined
+        ? { defaultEffort: capabilities.defaultReasoningEffort }
+        : {})
+    };
   }
   if (capabilities.thinking) {
     return {
@@ -104,7 +137,10 @@ export function resolveModelThinkingSupport(
       efforts:
         capabilities.supportedReasoningEfforts && capabilities.supportedReasoningEfforts.length > 0
           ? capabilities.supportedReasoningEfforts
-          : DEFAULT_REASONING_EFFORTS
+          : DEFAULT_REASONING_EFFORTS,
+      ...(capabilities.defaultReasoningEffort !== undefined
+        ? { defaultEffort: capabilities.defaultReasoningEffort }
+        : {})
     };
   }
   return { mode: 'none', efforts: [] };

@@ -352,6 +352,7 @@ export function inferModelThinkingCapabilities(
   thinking: boolean;
   thinkingSupport: ThinkingSupportMode;
   supportedReasoningEfforts?: ExplicitReasoningEffort[];
+  defaultReasoningEffort?: ExplicitReasoningEffort;
 } {
   const trimmed = modelId.trim();
   const preset = BUILTIN_MODEL_PROFILES.find((p) => p.id === trimmed);
@@ -362,6 +363,9 @@ export function inferModelThinkingCapabilities(
       thinkingSupport: resolved.mode,
       ...(resolved.mode === 'effort_levels'
         ? { supportedReasoningEfforts: [...resolved.efforts] }
+        : {}),
+      ...(resolved.defaultEffort !== undefined
+        ? { defaultReasoningEffort: resolved.defaultEffort }
         : {})
     };
   }
@@ -404,6 +408,14 @@ export function inferModelThinkingCapabilities(
   }
 
   // OpenAI / OpenAI-compatible reasoning models
+  if (/(?:^|\/)deepseek-(?:flash|v4)(?:[-._]|$)/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+      defaultReasoningEffort: 'high'
+    };
+  }
   if (/(?:^|\/)gpt-6/.test(normalized) || /codex/.test(normalized)) {
     return {
       thinking: true,

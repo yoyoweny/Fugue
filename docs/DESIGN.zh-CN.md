@@ -1,6 +1,6 @@
 [English](./DESIGN.md) | **简体中文**
 
-# Fugue（赋格）桌面端设计系统（v0.2.2 · Studio Standard）
+# Fugue（赋格）桌面端设计系统（v0.2.3 · Studio Standard）
 
 Fugue（赋格）是一款透明、零黑盒的多项目多 Agent 桌面工作台。`v0.2.0` 视觉与交互体系全面采用 **Studio Standard（Operate 模式）**——对标 Antigravity、Codex、Grok Build、Claude Desktop 与 Linear 的当代无框 macOS 桌面端水准，实现零学习成本、诚实状态反馈与克制明净的色调层级。
 
@@ -12,7 +12,7 @@ Fugue（赋格）是一款透明、零黑盒的多项目多 Agent 桌面工作�
    - **有模型未选中态（`hasAnyActiveModel && !activeAgent && !newChatDraft`）**：安静开放留白，提供轻量内联入口（`新建对话`、`添加本地项目`），**绝不悬浮无主输入框**。
    - **新建对话草稿态（`Boolean(newChatDraft)`）**：在悬浮输入框正上方提供无边框单行上下文条（`归属项目：无项目 ▾`，仅当所选项目目录通过按需 `project.inspectGit` 确认为真实 Git 仓库时自动展开本地 `分支 ▾` 与 `分支隔离` 开关；普通目录自动隐藏假分支项）。发出第一条消息前绝不在侧栏残留空白会话。
    - **活跃 Agent 态（`Boolean(activeAgent)`）**：呈现无缝 `40px` 顶栏（锁定展示归属项目与分支徽章）、阅读宽度对话流、无边框悬浮底部输入框（顶沿内嵌 2px 甜品区上下文色带），以及按需呼出的 `⌘I` 透视抽屉。
-3. **按模型真实能力驱动思考档位（消除「自动」歧义）**：彻底移除含糊的「自动」选项与无效控件，严格依据模型 `ThinkingSupportMode` 渲染（`none` 隐藏；`always_on` 如 `deepseek-reasoner` 仅展示只读「深度思考」；`effort_levels` 仅展示「模型默认」+ 真实支持的显式档位），端到端真实透传至 OpenAI 兼容 / Anthropic / Gemini 原生接口及 Codex CLI，并支持在模型参数弹窗手动校准。
+3. **按模型真实能力驱动思考档位（消除「自动」歧义）**：彻底移除含糊的「自动」选项与无效控件。当上游 `/models` 接口直接返回思考能力元数据（如 DeepSeek 官方 `effort.supported_levels` 与 `effort.default_level`）时，优先直读并精确呈现服务端支持的档位（并在重新拉取模型时自动回刷已保存配置）；对不返回能力字段的厂商则回退内置规格表与模型参数弹窗手动校准，端到端真实透传至各原生接口及 Codex CLI。
 4. **静默即健康（消除假绿灯）**：彻底移除面向工程师的底层进程「引擎已就绪」绿点。服务与模型均就绪时侧栏底部保持静默（仅保留左下角 `⚙ 设置`）；仅在未接入模型（可点击直达设置）或本地服务连接异常时呈现轻提示。
 5. **无边框色调层级**：彻底废除卡片套卡片与 1px 边框围栏，纯靠明暗面差（`--surface-canvas` / `--surface-rail` / `--surface-elevated` / `--surface-field`）、呼吸留白与字阶立起结构。
 6. **macOS 原生 Overlay 融合窗口**：侧栏全高无缝延伸至 macOS 红黄绿窗口按钮下方（`titleBarStyle: "Overlay"`、`hiddenTitle: true`、`core:window:allow-start-dragging`），统一 `40px` 顶栏高度与红黄绿三点垂直居中对齐，并固定左上角工具组位置（侧栏展开/收起零位移，收起态自动配对新建对话入口）。

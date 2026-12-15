@@ -1061,5 +1061,76 @@ describe('Stage 4 desktop RPCs', () => {
     expect(
       daemon.modelRegistry.get('custom-proxy-reasoner')?.capabilities.supportedReasoningEfforts
     ).toEqual(['low', 'high']);
+
+    // Re-fetching provider models automatically backfills remote effort tiers onto already-enabled saved models
+    const backfillDaemon = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: await tempDir() },
+      {
+        emitBeaconToStdout: false,
+        sseHeartbeatMs: 0,
+        fetchProviderModelsImpl: async () => ({
+          provider: 'openai-compat',
+          source: 'remote',
+          models: [
+            {
+              id: 'deepseek-flash',
+              displayName: 'DeepSeek-V4.1-Flash',
+              provider: 'openai-compat',
+              dialect: 'deepseek-reasoning',
+              maxContextWindow: 1_000_000,
+              effectiveContextLimit: 256_000,
+              maxOutputTokens: 393_216,
+              thinkingSupport: 'effort_levels',
+              supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+              defaultReasoningEffort: 'high'
+            }
+          ]
+        })
+      }
+    );
+    cleanup.push(() => backfillDaemon.shutdown());
+    const backfillRpc = async <T = unknown>(
+      method: string,
+      params: Record<string, unknown> = {}
+    ): Promise<JsonRpcResponse<T>> => {
+      const response = await fetch(`${backfillDaemon.started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${backfillDaemon.started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      return (await response.json()) as JsonRpcResponse<T>;
+    };
+    await backfillRpc('provider.setCredential', {
+      provider: 'openai-compat',
+      apiKey: 'demo-ds-backfill-key',
+      baseUrl: 'https://api.deepseek.com'
+    });
+    // Simulate a legacy saved model before remote effort metadata existed
+    await backfillRpc('model.updateConfig', {
+      modelId: 'deepseek-flash',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      enabled: true,
+      thinkingSupport: 'none'
+    });
+    expect(
+      backfillDaemon.runtimeSettings.getConfiguredModel('deepseek-flash')?.thinkingSupport
+    ).toBe('none');
+
+    // Clicking "Fetch Models" backfills live server effort metadata while preserving enabled: true
+    await backfillRpc('provider.fetchModels', { provider: 'openai-compat' });
+    const refreshed = backfillDaemon.runtimeSettings.getConfiguredModel('deepseek-flash');
+    expect(refreshed?.enabled).toBe(true);
+    expect(refreshed?.thinkingSupport).toBe('effort_levels');
+    expect(refreshed?.supportedReasoningEfforts).toEqual(['none', 'low', 'high', 'max']);
+    expect(refreshed?.defaultReasoningEffort).toBe('high');
+    expect(refreshed?.maxContextWindow).toBe(1_000_000);
+    expect(
+      backfillDaemon.modelRegistry.get('deepseek-flash')?.capabilities.supportedReasoningEfforts
+    ).toEqual(['none', 'low', 'high', 'max']);
   });
 });

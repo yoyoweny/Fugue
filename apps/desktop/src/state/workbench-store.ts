@@ -404,6 +404,11 @@ function syncModelProfileFromConfig(
           : [...DEFAULT_REASONING_EFFORTS]
       : undefined;
 
+  const resolvedDefaultEffort =
+    resolvedMode === 'effort_levels'
+      ? (config.defaultReasoningEffort ?? existing?.capabilities.defaultReasoningEffort)
+      : undefined;
+
   if (existing) {
     return existingModels.map((m) =>
       m.id === config.modelId
@@ -421,7 +426,10 @@ function syncModelProfileFromConfig(
               thinkingSupport: resolvedMode,
               ...(resolvedEfforts !== undefined
                 ? { supportedReasoningEfforts: resolvedEfforts }
-                : { supportedReasoningEfforts: undefined })
+                : { supportedReasoningEfforts: undefined }),
+              ...(resolvedDefaultEffort !== undefined
+                ? { defaultReasoningEffort: resolvedDefaultEffort }
+                : { defaultReasoningEffort: undefined })
             },
             trustDomain: config.trustDomain,
             ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {})
@@ -444,7 +452,10 @@ function syncModelProfileFromConfig(
       vision: config.provider !== 'openai-compat' || config.dialect === 'openai-standard',
       promptCaching: config.trustDomain !== 'private_local',
       thinkingSupport: resolvedMode,
-      ...(resolvedEfforts !== undefined ? { supportedReasoningEfforts: resolvedEfforts } : {})
+      ...(resolvedEfforts !== undefined ? { supportedReasoningEfforts: resolvedEfforts } : {}),
+      ...(resolvedDefaultEffort !== undefined
+        ? { defaultReasoningEffort: resolvedDefaultEffort }
+        : {})
     },
     trustDomain: config.trustDomain
   };
@@ -454,6 +465,7 @@ function syncModelProfileFromConfig(
 export interface ResolvedThinkingCapability {
   mode: ThinkingSupportMode;
   efforts: readonly ExplicitReasoningEffort[];
+  defaultEffort?: ExplicitReasoningEffort;
 }
 
 /**
@@ -488,7 +500,13 @@ export function resolveActiveThinkingCapability(
       configured.supportedReasoningEfforts && configured.supportedReasoningEfforts.length > 0
         ? configured.supportedReasoningEfforts
         : DEFAULT_REASONING_EFFORTS;
-    return { mode: 'effort_levels', efforts };
+    return {
+      mode: 'effort_levels',
+      efforts,
+      ...(configured.defaultReasoningEffort !== undefined
+        ? { defaultEffort: configured.defaultReasoningEffort }
+        : {})
+    };
   }
 
   const profile = models.find((m) => m.id === modelId);
@@ -1780,11 +1798,13 @@ export class WorkbenchStore {
 
     this.setState((prev) => {
       const existingById = new Map(prev.configuredModels.map((item) => [item.modelId, item]));
-      const mergedConfigured = [...prev.configuredModels];
+      const mergedById = new Map(prev.configuredModels.map((item) => [item.modelId, item]));
+      let nextModels = prev.models;
 
       for (const fetched of result.models) {
-        if (!existingById.has(fetched.id)) {
-          mergedConfigured.push({
+        const existing = existingById.get(fetched.id);
+        if (!existing) {
+          const added: ProviderModelConfigItem = {
             modelId: fetched.id,
             displayName: fetched.displayName,
             provider: fetched.provider,
@@ -1800,8 +1820,41 @@ export class WorkbenchStore {
               : {}),
             ...(fetched.supportedReasoningEfforts !== undefined
               ? { supportedReasoningEfforts: [...fetched.supportedReasoningEfforts] }
+              : {}),
+            ...(fetched.defaultReasoningEffort !== undefined
+              ? { defaultReasoningEffort: fetched.defaultReasoningEffort }
               : {})
-          });
+          };
+          mergedById.set(fetched.id, added);
+          nextModels = syncModelProfileFromConfig(nextModels, added);
+        } else if (existing.provider === fetched.provider) {
+          // Backfill live server-published effort levels & context bounds onto already-saved models
+          const nextThinkingSupport = fetched.thinkingSupport ?? existing.thinkingSupport;
+          const nextSupportedEfforts =
+            nextThinkingSupport === 'effort_levels'
+              ? (fetched.supportedReasoningEfforts ?? existing.supportedReasoningEfforts)
+              : undefined;
+          const nextDefaultEffort =
+            nextThinkingSupport === 'effort_levels'
+              ? (fetched.defaultReasoningEffort ?? existing.defaultReasoningEffort)
+              : undefined;
+          const refreshed: ProviderModelConfigItem = {
+            ...existing,
+            displayName: fetched.displayName || existing.displayName,
+            dialect: fetched.dialect,
+            maxContextWindow: fetched.maxContextWindow,
+            effectiveContextLimit: Math.min(existing.effectiveContextLimit, fetched.maxContextWindow),
+            maxOutputTokens: fetched.maxOutputTokens,
+            ...(nextThinkingSupport !== undefined ? { thinkingSupport: nextThinkingSupport } : {}),
+            ...(nextSupportedEfforts !== undefined
+              ? { supportedReasoningEfforts: [...nextSupportedEfforts] }
+              : { supportedReasoningEfforts: undefined }),
+            ...(nextDefaultEffort !== undefined
+              ? { defaultReasoningEffort: nextDefaultEffort }
+              : { defaultReasoningEffort: undefined })
+          };
+          mergedById.set(fetched.id, refreshed);
+          nextModels = syncModelProfileFromConfig(nextModels, refreshed);
         }
       }
 
@@ -1811,7 +1864,8 @@ export class WorkbenchStore {
           ...prev.fetchedModelsByProvider,
           [provider]: result.models
         },
-        configuredModels: mergedConfigured
+        configuredModels: Array.from(mergedById.values()),
+        models: nextModels
       };
     });
 
@@ -1893,6 +1947,14 @@ export class WorkbenchStore {
                   : [...DEFAULT_REASONING_EFFORTS]
           : undefined;
 
+      const resolvedDefaultEffort =
+        resolvedThinkingSupport === 'effort_levels'
+          ? (params.defaultReasoningEffort ??
+            existing?.defaultReasoningEffort ??
+            fetchedFallback?.defaultReasoningEffort ??
+            profileFallback?.capabilities.defaultReasoningEffort)
+          : undefined;
+
       saved = {
         modelId: params.modelId,
         displayName:
@@ -1921,6 +1983,9 @@ export class WorkbenchStore {
         ...(resolvedThinkingSupport !== undefined ? { thinkingSupport: resolvedThinkingSupport } : {}),
         ...(resolvedSupportedEfforts !== undefined
           ? { supportedReasoningEfforts: resolvedSupportedEfforts }
+          : {}),
+        ...(resolvedDefaultEffort !== undefined
+          ? { defaultReasoningEffort: resolvedDefaultEffort }
           : {})
       };
     }

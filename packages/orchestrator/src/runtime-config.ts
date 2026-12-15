@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
   type AgentEngineType,
   type ExplicitReasoningEffort,
@@ -40,7 +41,6 @@ export interface RuntimeSettingsStoreOptions {
 
 const VALID_BRIDGES: readonly StoredBridgeEngineType[] = ['bridge:codex', 'bridge:opencode'];
 const VALID_THINKING_SUPPORT = new Set<ThinkingSupportMode>(['none', 'always_on', 'effort_levels']);
-const VALID_EXPLICIT_EFFORTS = new Set<ExplicitReasoningEffort>(['low', 'medium', 'high', 'max']);
 const VALID_PROVIDERS = new Set<ProviderFamily>(['openai-compat', 'anthropic', 'gemini']);
 const VALID_DIALECTS = new Set<ProviderDialect>([
   'openai-standard',
@@ -95,6 +95,9 @@ function cloneModelConfig(item: ProviderModelConfigItem): ProviderModelConfigIte
     ...(item.thinkingSupport !== undefined ? { thinkingSupport: item.thinkingSupport } : {}),
     ...(item.supportedReasoningEfforts !== undefined
       ? { supportedReasoningEfforts: [...item.supportedReasoningEfforts] }
+      : {}),
+    ...(item.defaultReasoningEffort !== undefined
+      ? { defaultReasoningEffort: item.defaultReasoningEffort }
       : {})
   };
 }
@@ -167,12 +170,11 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
       ? (obj.thinkingSupport as ThinkingSupportMode)
       : undefined;
   const supportedReasoningEfforts = Array.isArray(obj.supportedReasoningEfforts)
-    ? obj.supportedReasoningEfforts.filter(
-        (effort): effort is ExplicitReasoningEffort =>
-          typeof effort === 'string' &&
-          VALID_EXPLICIT_EFFORTS.has(effort as ExplicitReasoningEffort)
-      )
+    ? obj.supportedReasoningEfforts
+        .map((effort) => normalizeExplicitReasoningEffort(effort))
+        .filter((effort): effort is ExplicitReasoningEffort => effort !== undefined)
     : undefined;
+  const defaultReasoningEffort = normalizeExplicitReasoningEffort(obj.defaultReasoningEffort);
   return {
     modelId: obj.modelId.trim(),
     displayName: obj.displayName.trim(),
@@ -187,7 +189,8 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
     ...(thinkingSupport !== undefined ? { thinkingSupport } : {}),
     ...(supportedReasoningEfforts !== undefined && supportedReasoningEfforts.length > 0
       ? { supportedReasoningEfforts }
-      : {})
+      : {}),
+    ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
   };
 }
 

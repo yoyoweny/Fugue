@@ -1,6 +1,6 @@
 [package]
 name = "fugue-desktop"
-version = "0.2.2"
+version = "0.2.3"
 description = "Fugue Desktop Workbench — transparent multi-agent orchestration and harness runtime inspector"
 authors = ["Fugue Contributors"]
 license = "Apache-2.0"

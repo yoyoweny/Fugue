@@ -42,9 +42,12 @@ export interface GeminiAdapterOptions {
 
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const GEMINI_EFFORT_BUDGET_TOKENS: Readonly<Record<ExplicitReasoningEffort, number>> = {
+  none: 0,
+  minimal: 1_024,
   low: 2_048,
   medium: 8_192,
   high: 16_384,
+  xhigh: 20_480,
   max: 24_576
 };
 
@@ -428,10 +431,10 @@ export class GeminiAdapter implements ModelProviderAdapter {
         this.thinkingBudgetTokens !== undefined ||
         this.includeThoughts !== undefined)
     ) {
-      const thinkingConfig: Record<string, unknown> = {
-        includeThoughts: this.includeThoughts ?? true
-      };
       const resolvedBudget = effortBudget ?? this.thinkingBudgetTokens;
+      const thinkingConfig: Record<string, unknown> = {
+        includeThoughts: resolvedBudget === 0 ? false : (this.includeThoughts ?? true)
+      };
       if (resolvedBudget !== undefined) {
         thinkingConfig.thinkingBudget = resolvedBudget;
       }

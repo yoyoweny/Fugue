@@ -818,7 +818,12 @@ export function ChatStage({
                         >
                           {availableEffortOptions.map((level) => (
                             <option key={level} value={level}>
-                              {m.composer.effortPrefix}: {formatEffortLabel(level, locale)}
+                              {m.composer.effortPrefix}:{' '}
+                              {formatEffortLabel(
+                                level,
+                                locale,
+                                level === 'default' ? thinkingCapability.defaultEffort : undefined
+                              )}
                             </option>
                           ))}
                         </select>

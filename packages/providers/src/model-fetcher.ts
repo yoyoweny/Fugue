@@ -1,10 +1,13 @@
 import {
   computeOutputReserve,
+  normalizeExplicitReasoningEffort,
+  type ExplicitReasoningEffort,
   type ModelProfile,
   type ProviderDialect,
   type ProviderFamily,
   type ProviderFetchedModelItem,
-  type ProviderFetchModelsRpcResult
+  type ProviderFetchModelsRpcResult,
+  type ThinkingSupportMode
 } from '@fugue/protocol';
 import {
   extractErrorSummary,
@@ -175,6 +178,94 @@ function buildBuiltinIndex(): Map<string, ModelProfile> {
   return map;
 }
 
+function parseExplicitEffortList(raw: unknown): ExplicitReasoningEffort[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: ExplicitReasoningEffort[] = [];
+  for (const item of raw) {
+    const normalized = normalizeExplicitReasoningEffort(item);
+    if (normalized && !out.includes(normalized)) {
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts authoritative thinking / reasoning-effort metadata directly from an upstream
+ * `/models` entry when the provider publishes it (for example DeepSeek's official
+ * `effort: { supported_levels: ["low", "high", "max"], default_level: "high" }`,
+ * or compatible gateway variants under `capabilities.effort`, `reasoning`, or
+ * `supported_reasoning_efforts`). Returns `undefined` when the endpoint omits it so
+ * callers can fall back to built-in profiles and ID heuristics.
+ */
+function extractRemoteThinkingMetadata(
+  entry: Record<string, unknown>,
+  dialect: ProviderDialect
+):
+  | {
+      thinkingSupport: ThinkingSupportMode;
+      supportedReasoningEfforts?: ExplicitReasoningEffort[];
+      defaultReasoningEffort?: ExplicitReasoningEffort;
+    }
+  | undefined {
+  const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
+  const effortObj =
+    (isRecord(entry.effort) ? entry.effort : undefined) ??
+    (capabilities && isRecord(capabilities.effort) ? capabilities.effort : undefined) ??
+    (isRecord(entry.reasoning_effort) ? entry.reasoning_effort : undefined) ??
+    (isRecord(entry.reasoning) ? entry.reasoning : undefined) ??
+    (isRecord(entry.thinking) ? entry.thinking : undefined);
+
+  const rawLevels =
+    effortObj?.supported_levels ??
+    effortObj?.levels ??
+    effortObj?.supportedLevels ??
+    entry.supported_reasoning_efforts ??
+    entry.supportedReasoningEfforts ??
+    entry.effort_levels ??
+    entry.reasoning_effort_levels;
+
+  const parsedLevels = parseExplicitEffortList(rawLevels);
+  if (parsedLevels.length > 0) {
+    const defaultLevel = normalizeExplicitReasoningEffort(
+      effortObj?.default_level ??
+        effortObj?.defaultLevel ??
+        effortObj?.default ??
+        entry.default_reasoning_effort ??
+        entry.defaultReasoningEffort
+    );
+    // DeepSeek's `GET /models` documents `effort.supported_levels` as the thinking-enabled levels
+    // (excluding `none`, which disables thinking mode via `reasoning_effort: "none"`).
+    const includeOffToggle =
+      (dialect === 'deepseek-reasoning' || isRecord(entry.effort)) &&
+      !parsedLevels.includes('none');
+    const supportedReasoningEfforts: ExplicitReasoningEffort[] = includeOffToggle
+      ? ['none', ...parsedLevels]
+      : parsedLevels;
+
+    return {
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts,
+      ...(defaultLevel !== undefined ? { defaultReasoningEffort: defaultLevel } : {})
+    };
+  }
+
+  // Some providers explicitly declare a boolean thinking capability without effort tiers.
+  const explicitThinkingFlag =
+    typeof entry.supports_thinking === 'boolean'
+      ? entry.supports_thinking
+      : capabilities && typeof capabilities.thinking === 'boolean'
+        ? capabilities.thinking
+        : undefined;
+  if (explicitThinkingFlag === false) {
+    return { thinkingSupport: 'none' };
+  }
+
+  return undefined;
+}
+
 function buildCatalogModelsForProvider(provider: ProviderFamily): ProviderFetchedModelItem[] {
   return BUILTIN_MODEL_PROFILES.filter((profile) => profile.provider === provider)
     .map((profile): ProviderFetchedModelItem => {
@@ -194,6 +285,9 @@ function buildCatalogModelsForProvider(provider: ProviderFamily): ProviderFetche
         thinkingSupport: thinkingMeta.thinkingSupport,
         ...(thinkingMeta.supportedReasoningEfforts
           ? { supportedReasoningEfforts: thinkingMeta.supportedReasoningEfforts }
+          : {}),
+        ...(thinkingMeta.defaultReasoningEffort !== undefined
+          ? { defaultReasoningEffort: thinkingMeta.defaultReasoningEffort }
           : {})
       };
     })
@@ -230,6 +324,7 @@ function parseOpenAICompatModels(
     const preset = builtinById.get(id);
     const rawDisplayName = readNonEmptyString(entry, ['display_name', 'displayName', 'name']);
     const rawContextWindow = readPositiveInteger(entry, [
+      'context_window',
       'maxContextWindow',
       'context_length',
       'max_context_length',
@@ -244,18 +339,21 @@ function parseOpenAICompatModels(
     ]);
 
     const maxContextWindow =
-      preset?.maxContextWindow ?? rawContextWindow ?? DEFAULT_MAX_CONTEXT_WINDOW;
-    const maxOutputTokens = preset?.maxOutputTokens ?? rawMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS;
+      rawContextWindow ?? preset?.maxContextWindow ?? DEFAULT_MAX_CONTEXT_WINDOW;
+    const maxOutputTokens = rawMaxOutput ?? preset?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
     const effectiveContextLimit =
-      preset?.effectiveContextLimit ??
-      computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens);
+      rawContextWindow !== undefined
+        ? computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens)
+        : (preset?.effectiveContextLimit ??
+          computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens));
 
     const dialect: ProviderDialect =
       preset && preset.provider === 'openai-compat'
         ? preset.dialect
         : inferOpenAICompatDialect(id, baseUrl);
 
-    const thinkingMeta = inferModelThinkingCapabilities(id, 'openai-compat', dialect);
+    const remoteThinking = extractRemoteThinkingMetadata(entry, dialect);
+    const thinkingMeta = remoteThinking ?? inferModelThinkingCapabilities(id, 'openai-compat', dialect);
 
     deduped.set(id, {
       id,
@@ -268,6 +366,9 @@ function parseOpenAICompatModels(
       thinkingSupport: thinkingMeta.thinkingSupport,
       ...(thinkingMeta.supportedReasoningEfforts
         ? { supportedReasoningEfforts: thinkingMeta.supportedReasoningEfforts }
+        : {}),
+      ...(thinkingMeta.defaultReasoningEffort !== undefined
+        ? { defaultReasoningEffort: thinkingMeta.defaultReasoningEffort }
         : {})
     });
   }
@@ -308,7 +409,9 @@ function parseAnthropicModels(
       preset?.effectiveContextLimit ??
       computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens);
 
-    const thinkingMeta = inferModelThinkingCapabilities(id, 'anthropic', 'anthropic-messages');
+    const remoteThinking = extractRemoteThinkingMetadata(entry, 'anthropic-messages');
+    const thinkingMeta =
+      remoteThinking ?? inferModelThinkingCapabilities(id, 'anthropic', 'anthropic-messages');
 
     deduped.set(id, {
       id,
@@ -321,6 +424,9 @@ function parseAnthropicModels(
       thinkingSupport: thinkingMeta.thinkingSupport,
       ...(thinkingMeta.supportedReasoningEfforts
         ? { supportedReasoningEfforts: thinkingMeta.supportedReasoningEfforts }
+        : {}),
+      ...(thinkingMeta.defaultReasoningEffort !== undefined
+        ? { defaultReasoningEffort: thinkingMeta.defaultReasoningEffort }
         : {})
     });
   }
@@ -379,7 +485,9 @@ function parseGeminiModels(
       preset?.effectiveContextLimit ??
       computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens);
 
-    const thinkingMeta = inferModelThinkingCapabilities(id, 'gemini', 'gemini-native');
+    const remoteThinking = extractRemoteThinkingMetadata(entry, 'gemini-native');
+    const thinkingMeta =
+      remoteThinking ?? inferModelThinkingCapabilities(id, 'gemini', 'gemini-native');
 
     deduped.set(id, {
       id,
@@ -392,6 +500,9 @@ function parseGeminiModels(
       thinkingSupport: thinkingMeta.thinkingSupport,
       ...(thinkingMeta.supportedReasoningEfforts
         ? { supportedReasoningEfforts: thinkingMeta.supportedReasoningEfforts }
+        : {}),
+      ...(thinkingMeta.defaultReasoningEffort !== undefined
+        ? { defaultReasoningEffort: thinkingMeta.defaultReasoningEffort }
         : {})
     });
   }

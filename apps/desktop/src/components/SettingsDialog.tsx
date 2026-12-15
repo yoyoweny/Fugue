@@ -212,6 +212,9 @@ export function SettingsDialog({
         ...(item.thinkingSupport !== undefined ? { thinkingSupport: item.thinkingSupport } : {}),
         ...(item.supportedReasoningEfforts !== undefined
           ? { supportedReasoningEfforts: [...item.supportedReasoningEfforts] }
+          : {}),
+        ...(item.defaultReasoningEffort !== undefined
+          ? { defaultReasoningEffort: item.defaultReasoningEffort }
           : {})
       });
     }
@@ -299,6 +302,9 @@ export function SettingsDialog({
         ...(item.thinkingSupport !== undefined ? { thinkingSupport: item.thinkingSupport } : {}),
         ...(item.supportedReasoningEfforts !== undefined
           ? { supportedReasoningEfforts: [...item.supportedReasoningEfforts] }
+          : {}),
+        ...(item.defaultReasoningEffort !== undefined
+          ? { defaultReasoningEffort: item.defaultReasoningEffort }
           : {}),
         ...(item.baseUrl ? { baseUrl: item.baseUrl } : {})
       });

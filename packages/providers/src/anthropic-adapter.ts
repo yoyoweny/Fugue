@@ -41,9 +41,12 @@ const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
 const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
 const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' } as const;
 const ANTHROPIC_EFFORT_BUDGET_TOKENS: Readonly<Record<ExplicitReasoningEffort, number>> = {
+  none: 0,
+  minimal: 1_024,
   low: 2_048,
   medium: 8_192,
   high: 16_384,
+  xhigh: 24_576,
   max: 32_768
 };
 
@@ -448,7 +451,8 @@ export class AnthropicAdapter implements ModelProviderAdapter {
       normalizedEffort !== undefined &&
       normalizedEffort !== 'default'
     ) {
-      effectiveThinkingBudget = ANTHROPIC_EFFORT_BUDGET_TOKENS[normalizedEffort];
+      effectiveThinkingBudget =
+        normalizedEffort === 'none' ? 0 : ANTHROPIC_EFFORT_BUDGET_TOKENS[normalizedEffort];
     } else if (
       this.thinkingBudgetTokens !== undefined &&
       this.thinkingBudgetTokens > 0 &&

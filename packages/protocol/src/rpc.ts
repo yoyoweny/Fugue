@@ -269,6 +269,7 @@ export interface ProviderFetchedModelItem {
   maxOutputTokens: number;
   thinkingSupport?: ThinkingSupportMode;
   supportedReasoningEfforts?: ExplicitReasoningEffort[];
+  defaultReasoningEffort?: ExplicitReasoningEffort;
 }
 
 export interface ProviderFetchModelsRpcResult {
@@ -291,6 +292,7 @@ export interface ProviderModelConfigItem {
   baseUrl?: string;
   thinkingSupport?: ThinkingSupportMode;
   supportedReasoningEfforts?: ExplicitReasoningEffort[];
+  defaultReasoningEffort?: ExplicitReasoningEffort;
 }
 
 export interface ModelListConfiguredRpcResult {
@@ -310,6 +312,7 @@ export interface ModelUpdateConfigRpcParams {
   baseUrl?: string;
   thinkingSupport?: ThinkingSupportMode;
   supportedReasoningEfforts?: ExplicitReasoningEffort[];
+  defaultReasoningEffort?: ExplicitReasoningEffort;
 }
 
 export interface AgentUpdateConfigRpcParams {
