@@ -2837,4 +2837,380 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
 
     store.dispose();
   });
+
+  it('v0.3.2 P0 hotfix: single global SSE across 10 project switches, reader.cancel(), stale watchdog, RPC timeout, instant optimistic stop, and mid-run steering', async () => {
+    const encoder = new TextEncoder();
+
+    // 1. DaemonGatewayClient: subscribeAllEvents per-project seq dedup + reader.cancel() on close
+    let globalStreamCancelled = false;
+    const globalUrls: string[] = [];
+    const envProjA = createEventEnvelope({
+      projectId: 'proj-a',
+      agentId: 'agent-a',
+      runId: 'run-a',
+      seq: 2,
+      payload: { type: 'run.started', modelId: 'deepseek-flash', workspaceRoot: '/ws/a' }
+    });
+    const envProjB = createEventEnvelope({
+      projectId: 'proj-b',
+      agentId: 'agent-b',
+      runId: 'run-b',
+      seq: 1, // Lower than proj-a's seq=2; MUST NOT be dropped by per-project dedup
+      payload: { type: 'run.started', modelId: 'deepseek-flash', workspaceRoot: '/ws/b' }
+    });
+
+    const globalClient = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55111',
+      daemonToken: 'e'.repeat(64),
+      clientId: 'fugue_test_client',
+      defaultRpcTimeoutMs: 40,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/events')) {
+          globalUrls.push(url);
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `id: 2\nevent: run.started\ndata: ${JSON.stringify(envProjA)}\n\n` +
+                    `id: 1\nevent: run.started\ndata: ${JSON.stringify(envProjB)}\n\n`
+                )
+              );
+            },
+            cancel() {
+              globalStreamCancelled = true;
+            }
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        // Hanging RPC to verify timeout enforcement
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+    });
+
+    const crossProjectEvents: EventEnvelope[] = [];
+    const sub = globalClient.subscribeAllEvents({
+      onEnvelope: (env) => crossProjectEvents.push(env),
+      staleTimeoutMs: 0
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(globalUrls).toEqual(['http://127.0.0.1:55111/events?scope=all&clientId=fugue_test_client']);
+    expect(crossProjectEvents.map((e) => `${e.projectId}:${e.seq}`)).toEqual(['proj-a:2', 'proj-b:1']);
+
+    sub.close();
+    await sub.done;
+    expect(globalStreamCancelled).toBe(true);
+
+    // Verify RPC timeout rejects cleanly instead of hanging forever
+    await expect(globalClient.call('project.inspectGit', { projectId: 'proj-a' })).rejects.toThrow(
+      /timed out after 40ms/i
+    );
+
+    // 2. Stale-stream watchdog cancels a silent stalled SSE connection and reconnects automatically
+    let stallAttempts = 0;
+    let firstStalledCancelled = false;
+    const watchdogClient = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55112',
+      daemonToken: 'f'.repeat(64),
+      defaultReconnectDelayMs: 5,
+      fetchImpl: async () => {
+        stallAttempts += 1;
+        if (stallAttempts === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start() {
+                // Silent hang: never sends bytes or closes
+              },
+              cancel() {
+                firstStalledCancelled = true;
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+          );
+        }
+        return new Response(
+          makeChunkedStream([
+            `id: 1\nevent: run.started\ndata: ${JSON.stringify(envProjB)}\n\n`
+          ]),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+        );
+      }
+    });
+
+    const recoveredEvents: EventEnvelope[] = [];
+    const watchdogSub = watchdogClient.subscribeAllEvents({
+      onEnvelope: (env) => {
+        recoveredEvents.push(env);
+        watchdogSub.close();
+      },
+      staleTimeoutMs: 35,
+      reconnectDelayMs: 5,
+      maxReconnectAttempts: 2
+    });
+    await watchdogSub.done;
+    expect(firstStalledCancelled).toBe(true);
+    expect(stallAttempts).toBe(2);
+    expect(recoveredEvents).toHaveLength(1);
+
+    // 3. WorkbenchStore: 10 project switches keep EXACTLY 1 global SSE stream + instant optimistic stop + mid-run live steering
+    const sseOpenUrls: string[] = [];
+    let liveStreamCancelled = false;
+    const sentRpcCalls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+    let resolveHangingAbort: (() => void) | undefined;
+
+    const liveClient = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55113',
+      daemonToken: 'a'.repeat(64),
+      clientId: 'fugue_wb_single',
+      defaultRpcTimeoutMs: 5_000,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/events')) {
+          sseOpenUrls.push(url);
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(encoder.encode(': subscribed scope=all\n\n'));
+              },
+              cancel() {
+                liveStreamCancelled = true;
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+          );
+        }
+
+        const req = JSON.parse(String(init?.body)) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        sentRpcCalls.push({ method: req.method, params: req.params });
+
+        if (req.method === 'session.abort') {
+          // Simulate a congested/slow abort RPC that doesn't resolve immediately
+          await new Promise<void>((resolve) => {
+            resolveHangingAbort = resolve;
+          });
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { ok: true, aborted: true } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        let result: unknown = null;
+        switch (req.method) {
+          case 'gateway.ping':
+            result = { ok: true, status: 'ready', timestamp: 1 };
+            break;
+          case 'project.list':
+            result = [
+              { projectId: 'proj-1', name: 'Alpha', workspaceRoot: '/ws/alpha', createdAt: 1 },
+              { projectId: 'proj-2', name: 'Beta', workspaceRoot: '/ws/beta', createdAt: 2 }
+            ];
+            break;
+          case 'agent.list': {
+            const pId = String(req.params?.projectId ?? '');
+            if (pId === 'proj-1') {
+              result = [
+                {
+                  agentId: 'ag-1',
+                  projectId: 'proj-1',
+                  displayName: 'Alpha Agent',
+                  engineType: 'native',
+                  modelId: 'deepseek-flash',
+                  isolationMode: 'shared_tree',
+                  lifecycleState: 'WAITING',
+                  createdAt: 10
+                }
+              ];
+            } else if (pId === 'proj-2') {
+              result = [
+                {
+                  agentId: 'ag-2',
+                  projectId: 'proj-2',
+                  displayName: 'Beta Agent',
+                  engineType: 'native',
+                  modelId: 'deepseek-flash',
+                  isolationMode: 'shared_tree',
+                  lifecycleState: 'WAITING',
+                  createdAt: 11
+                }
+              ];
+            } else {
+              result = [];
+            }
+            break;
+          }
+          case 'session.getHistory':
+            result = {
+              projectId: req.params?.projectId,
+              agentId: req.params?.agentId,
+              latestSeq: 0,
+              messages: [],
+              inspectorTurns: [],
+              pendingApprovals: [],
+              pendingChoices: []
+            };
+            break;
+          case 'session.send':
+            result = {
+              projectId: req.params?.projectId,
+              agentId: req.params?.agentId,
+              runId: 'run-active-1',
+              accepted: true,
+              queued: true
+            };
+            break;
+          case 'collab.listGroups':
+          case 'collab.listMembers':
+          case 'collab.listTasks':
+          case 'collab.listBoardMessages':
+          case 'kb.listCollections':
+          case 'kb.listDocuments':
+            result = [];
+            break;
+          case 'model.listProfiles':
+          case 'model.listConfigured':
+            result = { models: [] };
+            break;
+          case 'provider.listCredentials':
+            result = { credentials: [], accounts: [] };
+            break;
+          case 'bridge.listStatus':
+            result = { bridges: [] };
+            break;
+          case 'permissions.getPolicy':
+            result = {
+              policy: {
+                mode: 'auto',
+                workspaceWritePolicy: 'auto',
+                allowSafeReadOnlyShell: true,
+                allowedCommandPrefixes: [],
+                deniedCommandPatterns: []
+              }
+            };
+            break;
+          case 'preferences.get':
+            result = {
+              preferences: {
+                customInstructions: '',
+                defaultExpandThinking: false,
+                desktopNotifications: true
+              }
+            };
+            break;
+          case 'mcp.listServers':
+            result = { servers: [], statuses: [] };
+            break;
+          case 'swarm.getSession':
+            result = { swarm: null };
+            break;
+          case 'workspace.gitDiff':
+            result = { isGitRepo: false, files: [] };
+            break;
+          default:
+            result = null;
+        }
+
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    await (
+      store as unknown as {
+        hydrateLiveSession: (
+          client: DaemonGatewayClient,
+          conn: { port: number; baseUrl: string; daemonToken: string },
+          source: 'env'
+        ) => Promise<void>;
+      }
+    ).hydrateLiveSession(
+      liveClient,
+      { port: 55113, baseUrl: 'http://127.0.0.1:55113', daemonToken: 'a'.repeat(64) },
+      'env'
+    );
+
+    // Switch projects 10 times -> MUST remain strictly 1 global SSE connection
+    for (let i = 0; i < 10; i += 1) {
+      store.selectProject(i % 2 === 0 ? 'proj-2' : 'proj-1');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(sseOpenUrls).toEqual(['http://127.0.0.1:55113/events?scope=all&clientId=fugue_wb_single']);
+
+    // Put ag-1 into WORKING state with an active streaming message
+    store.selectAgent('ag-1');
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: 'proj-1',
+        agentId: 'ag-1',
+        runId: 'run-active-1',
+        seq: 1,
+        payload: { type: 'run.started', modelId: 'deepseek-flash', workspaceRoot: '/ws/alpha' }
+      })
+    );
+    expect(store.getSnapshot().agents.find((a) => a.agentId === 'ag-1')?.lifecycleState).toBe(
+      'WORKING'
+    );
+
+    // Mid-run live steering: sendPrompt while WORKING dispatches session.send & deduplicates on echo
+    await store.sendPrompt('Check edge cases first');
+    const sendCall = sentRpcCalls.find((c) => c.method === 'session.send');
+    expect(sendCall?.params).toMatchObject({
+      projectId: 'proj-1',
+      agentId: 'ag-1',
+      prompt: 'Check edge cases first'
+    });
+    const steerClientMsgId = String(sendCall?.params?.clientMessageId ?? '');
+    expect(steerClientMsgId.length).toBeGreaterThan(0);
+    expect(store.getSnapshot().agents.find((a) => a.agentId === 'ag-1')?.lifecycleState).toBe(
+      'WORKING'
+    );
+    // Echoing back message.user with same clientMessageId MUST NOT duplicate bubble
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: 'proj-1',
+        agentId: 'ag-1',
+        runId: 'run-active-1',
+        seq: 2,
+        payload: {
+          type: 'message.user',
+          turn: 1,
+          messageId: steerClientMsgId,
+          text: 'Check edge cases first',
+          source: 'user'
+        }
+      })
+    );
+    expect(
+      store.getSnapshot().messages.filter((m) => m.agentId === 'ag-1' && m.role === 'user')
+    ).toHaveLength(1);
+
+    // Instant optimistic stop: clears WORKING & agentActivityById IMMEDIATELY while session.abort RPC is still pending!
+    const abortPromise = store.abortActiveRun('ag-1');
+    expect(store.getSnapshot().agents.find((a) => a.agentId === 'ag-1')?.lifecycleState).toBe(
+      'WAITING'
+    );
+    expect(store.getSnapshot().agentActivityById['ag-1']).toBeUndefined();
+
+    resolveHangingAbort?.();
+    await abortPromise;
+
+    store.dispose();
+    expect(liveStreamCancelled).toBe(true);
+  });
 });

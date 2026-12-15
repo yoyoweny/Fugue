@@ -287,6 +287,13 @@ interface ActiveRunState {
   promise: Promise<AgentRunSummary>;
 }
 
+interface PendingSteeringOptions {
+  reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: SessionSendRpcParams['permissionMode'];
+  swarmMode?: boolean;
+  clientMessageId?: string;
+}
+
 interface AgentSessionState {
   messages: CanonicalMessage[];
   readonly fileHashTracker: Map<string, string>;
@@ -294,6 +301,8 @@ interface AgentSessionState {
   readonly sessionAllowRules: Set<string>;
   readonly projectionCache: SessionProjectionCache;
   pendingSwarmWakeup?: boolean;
+  pendingSteeringFollowup?: boolean;
+  pendingSteeringOptions?: PendingSteeringOptions;
   activeRun?: ActiveRunState;
 }
 
@@ -960,6 +969,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     }
     session.inbox.length = 0;
     session.pendingSwarmWakeup = false;
+    session.pendingSteeringFollowup = false;
+    session.pendingSteeringOptions = undefined;
   }
 
   hasPendingHumanInteraction(agentIds: readonly string[]): boolean {
@@ -1491,11 +1502,54 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
 
     const session = this.getOrCreateSession(agent.agentId);
     if (session.activeRun) {
+      const activeRunId = session.activeRun.runId;
+      const nextTurnBase = session.messages.reduce(
+        (maxTurn, msg) => (msg.turnIndex > maxTurn ? msg.turnIndex : maxTurn),
+        0
+      );
+      const userMessageId =
+        params.clientMessageId?.trim() || `steer_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const now = this.nowFn();
+
+      session.inbox.push({
+        id: userMessageId,
+        role: 'user',
+        turnIndex: nextTurnBase + 1,
+        blocks: [{ type: 'text', text: prompt }],
+        createdAt: now
+      });
+      session.pendingSteeringFollowup = true;
+      session.pendingSteeringOptions = {
+        ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
+        ...(params.permissionMode !== undefined ? { permissionMode: params.permissionMode } : {}),
+        ...(params.swarmMode !== undefined ? { swarmMode: params.swarmMode } : {}),
+        ...(session.inbox.length === 1 ? { clientMessageId: userMessageId } : {})
+      };
+
+      const memberships = this.orchestrator.store.listActiveMembershipsForAgent(agent.agentId);
+      const groupId = memberships[0]?.group.groupId;
+      const userEvent = this.orchestrator.recordEvent({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        runId: activeRunId,
+        ...(groupId !== undefined ? { groupId } : {}),
+        timestamp: now,
+        payload: {
+          type: 'message.user',
+          messageId: userMessageId,
+          turn: nextTurnBase + 1,
+          text: prompt,
+          source: 'user'
+        }
+      });
+      await this.trace.appendEvent(userEvent).catch(() => {});
+
       return {
         projectId: project.projectId,
         agentId: agent.agentId,
-        runId: session.activeRun.runId,
-        accepted: false
+        runId: activeRunId,
+        accepted: true,
+        queued: true
       };
     }
 
@@ -1786,6 +1840,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       return { ok: true, aborted: false };
     }
 
+    session.pendingSteeringFollowup = false;
+    session.pendingSteeringOptions = undefined;
     session.activeRun.controller.abort(new Error('Run aborted via session.abort'));
     return { ok: true, aborted: true };
   }
@@ -1845,7 +1901,14 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   private triggerWakeupRun(
     project: ProjectWorkspace,
     agent: AgentInstanceSummary,
-    session: AgentSessionState
+    session: AgentSessionState,
+    options?: {
+      userMessageSource?: 'user' | 'wakeup';
+      clientMessageId?: string;
+      reasoningEffort?: ReasoningEffortLevel;
+      permissionMode?: SessionSendRpcParams['permissionMode'];
+      swarmMode?: boolean;
+    }
   ): void {
     if (session.activeRun || session.inbox.length === 0 || this.closed) {
       return;
@@ -1857,11 +1920,18 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       return;
     }
 
+    const clientMessageId =
+      options?.clientMessageId ?? (options?.userMessageSource === 'user' && drained.length === 1 ? drained[0]?.id : undefined);
+
     const run = this.launchRun(project, agent, {
       projectId: project.projectId,
       agentId: agent.agentId,
       prompt: combinedPrompt,
-      userMessageSource: 'wakeup'
+      userMessageSource: options?.userMessageSource ?? 'wakeup',
+      ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+      ...(options?.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options?.permissionMode !== undefined ? { permissionMode: options.permissionMode } : {}),
+      ...(options?.swarmMode !== undefined ? { swarmMode: options.swarmMode } : {})
     });
 
     void run.promise.catch((err) => {
@@ -1912,16 +1982,35 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         }
         this.runPromises.delete(runId);
 
-        // Drain any wakeup messages that arrived right as the previous run exited cleanly.
+        // Drain any queued steering or wakeup messages that arrived right as the previous run exited cleanly.
+        const wasSteering = Boolean(session.pendingSteeringFollowup);
+        const steeringOpts = session.pendingSteeringOptions;
         const shouldDrainWakeup =
-          (this.autoStartOnWakeup || Boolean(session.pendingSwarmWakeup)) &&
+          !controller.signal.aborted &&
+          (this.autoStartOnWakeup || Boolean(session.pendingSwarmWakeup) || wasSteering) &&
           !this.closed &&
           session.inbox.length > 0;
+        if (controller.signal.aborted) {
+          session.pendingSteeringFollowup = false;
+          session.pendingSteeringOptions = undefined;
+        }
         if (shouldDrainWakeup) {
           session.pendingSwarmWakeup = false;
+          session.pendingSteeringFollowup = false;
+          session.pendingSteeringOptions = undefined;
           const latestAgent = this.orchestrator.store.getAgent(agent.agentId);
           if (latestAgent && latestAgent.lifecycleState === 'WAITING') {
-            this.triggerWakeupRun(project, latestAgent, session);
+            this.triggerWakeupRun(
+              project,
+              latestAgent,
+              session,
+              wasSteering
+                ? {
+                    userMessageSource: 'user',
+                    ...(steeringOpts ?? {})
+                  }
+                : undefined
+            );
           }
         }
 
@@ -2099,6 +2188,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       if (session.inbox.length === 0) {
         return [];
       }
+      session.pendingSteeringFollowup = false;
+      session.pendingSteeringOptions = undefined;
       return session.inbox.splice(0, session.inbox.length);
     };
 

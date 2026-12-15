@@ -149,6 +149,7 @@ export interface Messages {
     placeholderModEnter: string;
     draftPlaceholderEnter: string;
     draftPlaceholderModEnter: string;
+    workingSteerPlaceholder: string;
     noModelsHint: string;
     goToSettings: string;
     modelAndEffort: string;
@@ -166,6 +167,7 @@ export interface Messages {
     worktreeDraftTooltip: string;
     contextRingTitle: (pct: number, used: string, limit: string) => string;
     send: string;
+    steer: string;
     stop: string;
     quickCommandsLabel: string;
     slashTeamHint: string;
@@ -832,6 +834,7 @@ const ZH_CN: Messages = {
     placeholderModEnter: '给当前 Agent 发消息…（⌘/Ctrl+Enter 发送）',
     draftPlaceholderEnter: '输入第一条消息开始新对话…',
     draftPlaceholderModEnter: '输入第一条消息开始新对话…（⌘/Ctrl+Enter 发送）',
+    workingSteerPlaceholder: '运行中 · 输入内容可直接插话引导…',
     noModelsHint: '尚未启用可用模型，请前往模型提供商配置',
     goToSettings: '前往配置',
     modelAndEffort: '切换模型',
@@ -850,6 +853,7 @@ const ZH_CN: Messages = {
     contextRingTitle: (pct, used, limit) =>
       `上下文已用 ${pct}%（${used} / 触发点 ${limit}）· 点击展开透视`,
     send: '发送',
+    steer: '插话引导',
     stop: '停止生成',
     quickCommandsLabel: '快捷指令',
     slashTeamHint: '/team 让当前项目内的 Agent 结组协作',
@@ -1535,6 +1539,7 @@ const EN: Messages = {
     placeholderModEnter: 'Message this Agent… (⌘/Ctrl+Enter to send)',
     draftPlaceholderEnter: 'Send a message to start a new conversation…',
     draftPlaceholderModEnter: 'Send a message to start a new conversation… (⌘/Ctrl+Enter)',
+    workingSteerPlaceholder: 'Working · type to steer or queue a follow-up…',
     noModelsHint: 'No active model yet — open Model Providers to enable one',
     goToSettings: 'Configure',
     modelAndEffort: 'Model',
@@ -1553,6 +1558,7 @@ const EN: Messages = {
     contextRingTitle: (pct, used, limit) =>
       `Context ${pct}% (${used} / ${limit} compaction trigger) · Click to inspect`,
     send: 'Send',
+    steer: 'Steer active run',
     stop: 'Stop generating',
     quickCommandsLabel: 'Quick commands',
     slashTeamHint: '/team Ask Agents in this project to collaborate',

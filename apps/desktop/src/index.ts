@@ -8,6 +8,9 @@ export interface DesktopGatewayConnectionConfig {
 export type EnvelopeSubscriber = (envelope: EventEnvelope) => void;
 
 export {
+  ABORT_RPC_TIMEOUT_MS,
+  DEFAULT_RPC_TIMEOUT_MS,
+  DEFAULT_SSE_STALE_TIMEOUT_MS,
   DaemonGatewayClient,
   DaemonHttpError,
   DaemonRpcError,
@@ -24,6 +27,7 @@ export {
   type PickWorkspaceDirectoryOptions,
   type ResolveDaemonConnectionOptions,
   type ResolvedDaemonConnection,
+  type SubscribeAllEventsOptions,
   type SubscribeEventsOptions
 } from './services/daemon-client';
 

@@ -99,6 +99,7 @@ import {
 import { StreamDeltaBatcher, type StreamDeltaBatchFlush } from './stream-buffer';
 
 export const GENERAL_PROJECT_ID = '__general__';
+const GLOBAL_SSE_SCOPE = '__all__';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 export type LocalePreference = 'system' | 'zh-CN' | 'en';
@@ -3250,12 +3251,10 @@ export class WorkbenchStore {
     }
 
     const activeAgent = this.state.agents.find((a) => a.agentId === activeAgentId);
-    if (
-      activeAgent &&
-      (activeAgent.lifecycleState === 'WORKING' || activeAgent.lifecycleState === 'AWAITING_APPROVAL')
-    ) {
+    if (activeAgent && activeAgent.lifecycleState === 'AWAITING_APPROVAL') {
       return;
     }
+    const isMidRunSteer = activeAgent?.lifecycleState === 'WORKING';
 
     const targetProjectId =
       activeAgent?.projectId || this.state.activeProjectId || GENERAL_PROJECT_ID;
@@ -3291,7 +3290,9 @@ export class WorkbenchStore {
 
     const runId = generateClientId('run');
     const clientMessageId = generateClientId('user');
-    this.promptByRunId.set(runId, prompt);
+    if (!isMidRunSteer) {
+      this.promptByRunId.set(runId, prompt);
+    }
 
     const startedAt = Date.now();
     const userMsg: ChatTurnMessage = {
@@ -3312,10 +3313,18 @@ export class WorkbenchStore {
       agents: prev.agents.map((a) =>
         a.agentId === activeAgentId ? { ...a, lifecycleState: 'WORKING' } : a
       ),
-      agentActivityById: {
-        ...prev.agentActivityById,
-        [activeAgentId]: { phase: 'connecting', startedAt }
-      }
+      agentActivityById: isMidRunSteer
+        ? {
+            ...prev.agentActivityById,
+            [activeAgentId]: prev.agentActivityById[activeAgentId] ?? {
+              phase: 'connecting',
+              startedAt
+            }
+          }
+        : {
+            ...prev.agentActivityById,
+            [activeAgentId]: { phase: 'connecting', startedAt }
+          }
     }));
 
     if (connectionMode === 'live' && this.client) {
@@ -3342,45 +3351,65 @@ export class WorkbenchStore {
             messages: prev.messages.filter((m) => m.id !== clientMessageId),
             statusBanner: detail
           }));
+        } else if (sendResult?.accepted && sendResult.runId && sendResult.runId !== runId) {
+          // Mid-run steering reuses the active run's runId on the daemon; align optimistic bubble runId.
+          const serverRunId = sendResult.runId;
+          this.setState((prev) => ({
+            ...prev,
+            messages: prev.messages.map((m) =>
+              m.id === clientMessageId ? { ...m, runId: serverRunId } : m
+            )
+          }));
         }
       } catch (err) {
         this.promptByRunId.delete(runId);
         const detail = err instanceof Error ? err.message : String(err);
         const classified = classifyRunError(detail);
-        this.setState((prev) => ({
-          ...prev,
-          agents: prev.agents.map((a) =>
-            a.agentId === activeAgentId ? { ...a, lifecycleState: 'WAITING' } : a
-          ),
-          agentActivityById: omitRecordKey(prev.agentActivityById, activeAgentId),
-          messages: [
-            ...prev.messages,
-            {
-              id: generateClientId('err'),
-              projectId: targetProjectId,
-              agentId: activeAgentId,
-              runId,
-              role: 'system',
-              kind: 'error',
-              turn: nextTurn,
-              text: detail,
-              errorDetail: detail,
-              isCredentialError: classified.isCredentialError,
-              errorCode: classified.errorCode,
-              failedPrompt: prompt,
-              createdAt: Date.now()
-            }
-          ],
-          statusBanner: `Failed to send prompt: ${detail}`
-        }));
-        if (classified.errorCode === 'auth_rejected') {
-          void this.refreshRuntimeSettings();
+        if (isMidRunSteer) {
+          // Keep the underlying active run intact if a steering RPC fails transiently.
+          this.setState((prev) => ({
+            ...prev,
+            messages: prev.messages.filter((m) => m.id !== clientMessageId),
+            statusBanner: `Failed to steer active run: ${detail}`
+          }));
+        } else {
+          this.setState((prev) => ({
+            ...prev,
+            agents: prev.agents.map((a) =>
+              a.agentId === activeAgentId ? { ...a, lifecycleState: 'WAITING' } : a
+            ),
+            agentActivityById: omitRecordKey(prev.agentActivityById, activeAgentId),
+            messages: [
+              ...prev.messages,
+              {
+                id: generateClientId('err'),
+                projectId: targetProjectId,
+                agentId: activeAgentId,
+                runId,
+                role: 'system',
+                kind: 'error',
+                turn: nextTurn,
+                text: detail,
+                errorDetail: detail,
+                isCredentialError: classified.isCredentialError,
+                errorCode: classified.errorCode,
+                failedPrompt: prompt,
+                createdAt: Date.now()
+              }
+            ],
+            statusBanner: `Failed to send prompt: ${detail}`
+          }));
+          if (classified.errorCode === 'auth_rejected') {
+            void this.refreshRuntimeSettings();
+          }
         }
       }
       return;
     }
 
-    this.simulateDemoStreamingTurn(targetProjectId, activeAgentId, nextTurn, prompt, runId);
+    if (!isMidRunSteer) {
+      this.simulateDemoStreamingTurn(targetProjectId, activeAgentId, nextTurn, prompt, runId);
+    }
   }
 
   async retryFailedMessage(errorMessageId: string, prompt: string): Promise<void> {
@@ -3437,76 +3466,16 @@ export class WorkbenchStore {
     if (!agent) {
       return;
     }
-    this.batcher.flushNow();
 
-    if (this.state.connectionMode === 'live' && this.client) {
-      try {
-        await this.client.abortSession({
-          projectId: agent.projectId,
-          agentId
-        });
-      } catch {
-        // Fall through to restore UI responsiveness if the run already terminated.
-      }
-      this.setState((prev) => {
-        const pendingForAgent = prev.pendingChoicesByAgent[agentId] ?? [];
-        const nextResolved = { ...prev.resolvedChoicesByCallId };
-        const now = Date.now();
-        for (const pending of pendingForAgent) {
-          if (!nextResolved[pending.callId]) {
-            nextResolved[pending.callId] = {
-              callId: pending.callId,
-              projectId: pending.projectId,
-              agentId: pending.agentId,
-              question: pending.question,
-              options: pending.options,
-              selectedOptionIds: [],
-              selectedLabels: [],
-              cancelled: true,
-              resolvedAt: now
-            };
-          }
-        }
-        return {
-          ...prev,
-          agents: prev.agents.map((a) =>
-            a.agentId === agentId ? { ...a, lifecycleState: 'WAITING' } : a
-          ),
-          agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
-          pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, agentId),
-          resolvedChoicesByCallId: nextResolved,
-          approvals: prev.approvals.map((a) =>
-            a.agentId === agentId && a.status === 'pending'
-              ? { ...a, status: 'rejected', feedback: 'Aborted by user.' }
-              : a
-          ),
-          messages: prev.messages.map((m) =>
-            m.agentId === agentId && (m.streaming || m.toolSteps?.some((s) => s.status === 'running'))
-              ? {
-                  ...m,
-                  streaming: false,
-                  ...(m.toolSteps
-                    ? {
-                        toolSteps: m.toolSteps.map((step) =>
-                          step.status === 'running'
-                            ? { ...step, status: 'failed' as const, ok: false, finishedAt: now }
-                            : step
-                        )
-                      }
-                    : {})
-                }
-              : m
-          )
-        };
-      });
-      return;
-    }
-
+    // Clear any local demo stream timers and flush buffered deltas before transitioning state.
     for (const timer of this.demoStreamTimers) {
       clearTimeout(timer);
     }
     this.demoStreamTimers.clear();
     this.batcher.flushNow();
+
+    // Instant optimistic stop (<16ms): restore UI responsiveness IMMEDIATELY before awaiting RPC
+    // so clicking Stop never freezes behind a congested or slow daemon socket.
     this.setState((prev) => {
       const pendingForAgent = prev.pendingChoicesByAgent[agentId] ?? [];
       const nextResolved = { ...prev.resolvedChoicesByCallId };
@@ -3558,6 +3527,18 @@ export class WorkbenchStore {
         )
       };
     });
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      try {
+        await this.client.abortSession({
+          projectId: agent.projectId,
+          agentId
+        });
+      } catch {
+        // Optimistic stop already restored UI responsiveness cleanly.
+      }
+      void this.hydrateAgentHistory(agent.projectId, agentId).catch(() => undefined);
+    }
   }
 
   async sendChatMessage(promptText: string, options?: { swarmMode?: boolean }): Promise<void> {
@@ -7081,19 +7062,25 @@ export class WorkbenchStore {
     if (!this.client) {
       return;
     }
-    if (this.activeStreamProjectId === projectId && this.activeSubscription) {
+    // Single multiplexed global SSE connection: switching projects NEVER tears down or opens
+    // extra WKWebView HTTP/1.1 connections (preventing 6-connection pool exhaustion).
+    if (this.activeSubscription && this.activeStreamProjectId === GLOBAL_SSE_SCOPE) {
       return;
     }
     this.activeSubscription?.close();
-    this.activeStreamProjectId = projectId;
+    this.activeStreamProjectId = GLOBAL_SSE_SCOPE;
 
-    const lastSeenSeq = Math.max(
-      this.state.lastSeenSeqByProject[projectId] ?? 0,
-      this.latestSeqByProject.get(projectId) ?? 0
-    );
-    this.activeSubscription = this.client.subscribeEvents({
-      projectId,
-      lastSeenSeq,
+    const mergedSeqByProject: Record<string, number> = {
+      ...this.state.lastSeenSeqByProject
+    };
+    for (const [projId, seq] of this.latestSeqByProject.entries()) {
+      mergedSeqByProject[projId] = Math.max(mergedSeqByProject[projId] ?? 0, seq);
+    }
+
+    this.activeSubscription = this.client.subscribeAllEvents({
+      fallbackProjectId: projectId || GENERAL_PROJECT_ID,
+      lastSeenSeqByProject: mergedSeqByProject,
+      maxReconnectAttempts: Number.POSITIVE_INFINITY,
       onEnvelope: (envelope) => this.ingestEnvelope(envelope),
       onStatusChange: (streamStatus) => {
         this.setState((prev) => ({ ...prev, streamStatus }));

@@ -1135,9 +1135,9 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     expect(estClaude.alpha).toBe(initialClaudeAlpha);
     host.close();
 
-    // 5. Incremental delta pruning bounds event_log without touching canonical session_messages
+    // 5. Incremental delta pruning bounds legacy event_log rows without touching canonical session_messages
     for (let i = 0; i < 2_100; i += 1) {
-      orch.recordEvent({
+      orch.store.appendEvent({
         projectId: project.projectId,
         agentId: agent.agentId,
         runId: 'run_r1',
@@ -1506,5 +1506,314 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     });
 
     host2.close();
+  });
+
+  it('supports GET /events?scope=all&clientId=<id> cross-project streaming, immediate prior-socket eviction, : ping heartbeat, ephemeral message.delta, and legacy startup pruning', async () => {
+    const tempBase = await makeTempDir('ca-v032-sse-');
+    const dirA = join(tempBase, 'projA');
+    const dirB = join(tempBase, 'projB');
+    const dbPath = join(tempBase, 'orchestrator.sqlite');
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+
+    const orch = new LocalWorkspaceOrchestrator({ dbPath });
+    const projA = await orch.registerProject('Global A', dirA);
+    const projB = await orch.registerProject('Global B', dirB);
+
+    const gateway = new LocalDaemonGateway(orch, {
+      sseHeartbeatMs: 60
+    });
+    const started = await gateway.start();
+    gatewaysToStop.push(gateway);
+
+    // 1. Open global SSE stream #1 with clientId=c1
+    const abort1 = new AbortController();
+    const res1 = await fetch(`${started.baseUrl}/events?scope=all&clientId=c1`, {
+      headers: {
+        Authorization: `Bearer ${started.token}`,
+        Origin: 'tauri://localhost'
+      },
+      signal: abort1.signal
+    });
+    expect(res1.status).toBe(200);
+    expect(gateway.activeSseClientCount).toBe(1);
+    const reader1 = res1.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Confirm initial subscription comment & `: ping` heartbeat arrive on stream #1
+    let sawPing = false;
+    let buf1 = '';
+    const collected1: ParsedSseEvent[] = [];
+    const deadline1 = Date.now() + 2_000;
+    while (!sawPing && Date.now() < deadline1) {
+      const { value, done } = await reader1.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      buf1 += chunk;
+      if (buf1.includes(': ping\n\n')) {
+        sawPing = true;
+      }
+      const parsed = parseSseFrames(buf1);
+      buf1 = parsed.rest;
+      collected1.push(...parsed.events);
+    }
+    expect(sawPing).toBe(true);
+
+    // Emit live events across BOTH Project A and Project B (including ephemeral message.delta)
+    orch.recordEvent({
+      projectId: projA.projectId,
+      agentId: 'agent_a',
+      runId: 'run_a',
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'hello-a' }
+    });
+    orch.recordEvent({
+      projectId: projB.projectId,
+      agentId: 'agent_b',
+      runId: 'run_b',
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'hello-b' }
+    });
+
+    while (collected1.length < 2) {
+      const { value, done } = await reader1.read();
+      if (done) break;
+      buf1 += decoder.decode(value, { stream: true });
+      const parsed = parseSseFrames(buf1);
+      buf1 = parsed.rest;
+      collected1.push(...parsed.events);
+    }
+    expect(collected1.map((e) => e.data.projectId)).toEqual([projA.projectId, projB.projectId]);
+    expect(collected1.map((e) => e.id)).toEqual([1, 1]);
+
+    // Ephemeral message.delta MUST NOT write rows into SQLite event_log
+    expect(orch.store.listAgentEvents(projA.projectId, 'agent_a')).toHaveLength(0);
+    expect(orch.store.listAgentEvents(projB.projectId, 'agent_b')).toHaveLength(0);
+
+    // 2. Open global SSE stream #2 with the SAME clientId=c1 -> must evict & destroy stream #1 immediately!
+    const abort2 = new AbortController();
+    const res2 = await fetch(`${started.baseUrl}/events?scope=all&clientId=c1`, {
+      headers: {
+        Authorization: `Bearer ${started.token}`,
+        Origin: 'tauri://localhost'
+      },
+      signal: abort2.signal
+    });
+    expect(res2.status).toBe(200);
+    expect(gateway.activeSseClientCount).toBe(1);
+
+    // Reading from evicted stream #1 must terminate cleanly (done or socket error) rather than hanging!
+    let stream1Ended = false;
+    try {
+      while (true) {
+        const { done } = await reader1.read();
+        if (done) {
+          stream1Ended = true;
+          break;
+        }
+      }
+    } catch {
+      stream1Ended = true;
+    }
+    expect(stream1Ended).toBe(true);
+
+    const reader2 = res2.body!.getReader();
+    await reader2.cancel().catch(() => {});
+    abort2.abort();
+    abort1.abort();
+
+    // 3. Startup legacy message.delta pruning (> 1,000 rows) preserves durable events & monotonic last_event_seq
+    orch.recordEvent({
+      projectId: projA.projectId,
+      agentId: 'agent_a',
+      runId: 'run_durable',
+      payload: { type: 'run.started', modelId: 'deepseek-reasoner', workspaceRoot: dirA }
+    });
+    for (let i = 0; i < 1_050; i += 1) {
+      orch.store.appendEvent({
+        projectId: projA.projectId,
+        agentId: 'agent_a',
+        runId: 'run_legacy',
+        payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 't' }
+      });
+    }
+    const seqBeforeRestart = orch.getLatestEventSeq(projA.projectId);
+    expect(seqBeforeRestart).toBeGreaterThanOrEqual(1_052);
+    await gateway.stop();
+    orch.close();
+
+    const reopenedStore = new OrchestratorStore({ dbPath });
+    const reopenedOrch = new LocalWorkspaceOrchestrator({ store: reopenedStore });
+    orchestratorsToClose.push(reopenedOrch);
+
+    // All legacy message.delta rows purged on startup; durable run.started kept; last_event_seq preserved!
+    const remaining = reopenedStore.listAgentEvents(projA.projectId, 'agent_a');
+    expect(remaining.some((e) => e.payload.type === 'message.delta')).toBe(false);
+    expect(remaining.some((e) => e.payload.type === 'run.started')).toBe(true);
+    expect(reopenedOrch.getLatestEventSeq(projA.projectId)).toBe(seqBeforeRestart);
+    reopenedStore.close();
+  });
+
+  it('supports mid-run live user steering via sendPrompt both mid-tool-loop and on final-turn follow-up without 409', async () => {
+    const tempBase = await makeTempDir('ca-v032-steer-');
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: ':memory:' });
+    orchestratorsToClose.push(orch);
+
+    const model: ModelProfile = {
+      id: 'claude-sonnet-4-5',
+      displayName: 'Claude Sonnet 4.5',
+      provider: 'anthropic',
+      dialect: 'anthropic-messages',
+      maxContextWindow: 200_000,
+      effectiveContextLimit: 180_000,
+      maxOutputTokens: 16_384,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: true },
+      trustDomain: 'public_cloud'
+    };
+
+    let releaseSlowTool!: () => void;
+    const slowToolGate = new Promise<void>((resolve) => {
+      releaseSlowTool = resolve;
+    });
+    let toolStartedResolve!: () => void;
+    const toolStarted = new Promise<void>((resolve) => {
+      toolStartedResolve = resolve;
+    });
+
+    const slowTool: SandboxedTool = {
+      definition: {
+        name: 'slow_inspect',
+        description: 'Waits for test gate before completing.',
+        inputSchema: { type: 'object' },
+        defaultPermission: 'auto_allow',
+        readOnly: true
+      },
+      async execute() {
+        toolStartedResolve();
+        await slowToolGate;
+        return { ok: true, output: 'slow-inspect-done' };
+      }
+    };
+
+    let releaseFinalTurn!: () => void;
+    const finalTurnGate = new Promise<void>((resolve) => {
+      releaseFinalTurn = resolve;
+    });
+    let finalTurnStartedResolve!: () => void;
+    const finalTurnStarted = new Promise<void>((resolve) => {
+      finalTurnStartedResolve = resolve;
+    });
+
+    const observedPromptsPerCall: string[][] = [];
+    let callIdx = 0;
+
+    const provider: ModelProviderAdapter = {
+      family: 'anthropic',
+      async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+        callIdx += 1;
+        observedPromptsPerCall.push(
+          req.messages
+            .filter((m) => m.role === 'user')
+            .map((m) =>
+              m.blocks
+                .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+                .map((b) => b.text)
+                .join('\n')
+            )
+        );
+        if (callIdx === 1) {
+          yield { type: 'tool_call_start', index: 0, callId: 'c_slow', toolName: 'slow_inspect' };
+          yield { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' };
+          yield { type: 'done', stopReason: 'tool_calls' };
+          return;
+        }
+        if (callIdx === 2) {
+          finalTurnStartedResolve();
+          await finalTurnGate;
+          yield { type: 'text_delta', delta: 'Applied mid-tool steering!' };
+          yield { type: 'done', stopReason: 'end_turn' };
+          return;
+        }
+        yield { type: 'text_delta', delta: 'Handled follow-up steering!' };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    };
+
+    const host = new AgentSessionHost({
+      orchestrator: orch,
+      modelRegistry: { [model.id]: model },
+      provider,
+      baseTools: () => [slowTool],
+      autoStartOnWakeup: false
+    });
+
+    const project = await orch.registerProject('Steer Project', tempBase);
+    const agent = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Steerable',
+      modelId: model.id
+    });
+
+    const userEvents: Array<{ messageId: string; text: string }> = [];
+    const unsub = orch.onEvent((env) => {
+      if (env.payload.type === 'message.user') {
+        userEvents.push({ messageId: env.payload.messageId, text: env.payload.text });
+      }
+    });
+
+    const firstSend = await host.sendPrompt({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Start long analysis'
+    });
+    expect(firstSend.accepted).toBe(true);
+    expect(firstSend.queued).toBeUndefined();
+
+    // Case A: Steer DURING active tool execution (before Turn 2 begins)
+    await toolStarted;
+    const midSteer = await host.sendPrompt({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Focus only on auth module',
+      clientMessageId: 'steer_mid_1'
+    });
+    expect(midSteer).toEqual({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: firstSend.runId,
+      accepted: true,
+      queued: true
+    });
+    expect(userEvents.some((e) => e.messageId === 'steer_mid_1')).toBe(true);
+
+    releaseSlowTool();
+    await finalTurnStarted;
+
+    // Turn 2 must have received the live mid-tool steering prompt!
+    expect(observedPromptsPerCall[1]).toContain('Focus only on auth module');
+
+    // Case B: Steer DURING the final turn -> automatically launches follow-up turn even with autoStartOnWakeup: false!
+    const followupSteer = await host.sendPrompt({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Now add unit tests too',
+      clientMessageId: 'steer_post_2'
+    });
+    expect(followupSteer.accepted).toBe(true);
+    expect(followupSteer.queued).toBe(true);
+
+    releaseFinalTurn();
+    await host.waitForAgentIdle(agent.agentId);
+
+    // Wait briefly if follow-up turn launched asynchronously right on run 1 completion
+    const deadline = Date.now() + 2_000;
+    while (callIdx < 3 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await host.waitForAgentIdle(agent.agentId);
+
+    expect(callIdx).toBe(3);
+    expect(observedPromptsPerCall[2]).toContain('Now add unit tests too');
+
+    unsub();
+    host.close();
   });
 });

@@ -962,8 +962,8 @@ export function ChatStage({
   onDraftEffortChange
 }: ChatStageProps) {
   const m = getMessages(locale);
-  const [draft, setDraft] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({});
+  const [submittingByKey, setSubmittingByKey] = useState<Record<string, boolean>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [feedbackByCallId, setFeedbackByCallId] = useState<Record<string, string>>({});
   const [argsOpenByCallId, setArgsOpenByCallId] = useState<Record<string, boolean>>({});
@@ -976,6 +976,46 @@ export function ChatStage({
   const composerId = useId();
 
   const isDraftMode = !activeAgent && Boolean(newChatDraft);
+  const composerKey = isDraftMode
+    ? newChatDraft?.projectId
+      ? `draft:project:${newChatDraft.projectId}`
+      : 'draft:standalone'
+    : activeAgent
+      ? `agent:${activeAgent.agentId}`
+      : 'idle';
+
+  const draft = draftsByKey[composerKey] ?? '';
+  const submitting = Boolean(submittingByKey[composerKey]);
+
+  const setDraftForKey = useCallback(
+    (targetKey: string, next: string | ((prev: string) => string)) => {
+      setDraftsByKey((prev) => {
+        const current = prev[targetKey] ?? '';
+        const resolved = typeof next === 'function' ? next(current) : next;
+        if (resolved === current) {
+          return prev;
+        }
+        if (resolved.length === 0) {
+          if (!(targetKey in prev)) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[targetKey];
+          return copy;
+        }
+        return { ...prev, [targetKey]: resolved };
+      });
+    },
+    []
+  );
+
+  const setDraft = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      setDraftForKey(composerKey, next);
+    },
+    [composerKey, setDraftForKey]
+  );
+
   const effectiveEngineType: AgentEngineType =
     activeAgent?.engineType ?? newChatDraft?.engineType ?? 'native';
   const effectiveModelId: string =
@@ -991,7 +1031,13 @@ export function ChatStage({
   );
   const isWorking = activeAgent?.lifecycleState === 'WORKING';
   const isAwaitingApproval = activeAgent?.lifecycleState === 'AWAITING_APPROVAL';
-  const isComposerLocked = Boolean(isWorking || isAwaitingApproval || submitting);
+  const isSendBlocked = Boolean(
+    isAwaitingApproval ||
+      activeAgentPendingApprovals.length > 0 ||
+      pendingChoices.length > 0 ||
+      submitting
+  );
+  const isComposerLocked = Boolean(isWorking || isSendBlocked);
   const [elapsedSec, setElapsedSec] = useState(0);
 
   useEffect(() => {
@@ -1127,7 +1173,7 @@ export function ChatStage({
     pendingChoices.length
   ]);
 
-  // Smoothly auto-grow composer textarea as the user types multi-line prompts.
+  // Smoothly auto-grow composer textarea as the user types multi-line prompts or switches chats.
   useEffect(() => {
     const el = composerRef.current;
     if (!el) {
@@ -1135,7 +1181,7 @@ export function ChatStage({
     }
     el.style.height = 'auto';
     el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
-  }, [draft]);
+  }, [draft, composerKey]);
 
   useEffect(() => {
     if (isDraftMode) {
@@ -1145,7 +1191,7 @@ export function ChatStage({
 
   useEffect(() => {
     setSubmitError(null);
-  }, [activeAgent?.agentId, isDraftMode]);
+  }, [composerKey]);
 
   const consumedInsertNonceRef = useRef<number | null>(null);
   useEffect(() => {
@@ -1161,7 +1207,8 @@ export function ChatStage({
     consumedInsertNonceRef.current = pendingComposerInsert.nonce;
     const snippet = pendingComposerInsert.text.trim();
     if (snippet) {
-      setDraft((prev) => {
+      const targetKey = `agent:${pendingComposerInsert.agentId}`;
+      setDraftForKey(targetKey, (prev) => {
         const existing = prev.trim();
         return existing ? `${prev.trimEnd()}\n\n${snippet}` : snippet;
       });
@@ -1176,7 +1223,7 @@ export function ChatStage({
       });
     }
     onConsumeComposerInsert?.();
-  }, [pendingComposerInsert, activeAgent, onConsumeComposerInsert]);
+  }, [pendingComposerInsert, activeAgent, onConsumeComposerInsert, setDraftForKey]);
 
   const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
   const thinkingCapability = resolveActiveThinkingCapability(
@@ -1201,12 +1248,13 @@ export function ChatStage({
 
   const triggerPromptSend = async (promptText: string, clearDraft: boolean) => {
     const trimmed = promptText.trim();
-    if (!trimmed || isComposerLocked) {
+    if (!trimmed || isSendBlocked) {
       return;
     }
+    const sendingKey = composerKey;
     if (trimmed === '/new') {
       if (clearDraft) {
-        setDraft('');
+        setDraftForKey(sendingKey, '');
       }
       setSubmitError(null);
       onNewStandaloneChat();
@@ -1217,16 +1265,23 @@ export function ChatStage({
       return;
     }
     setSubmitError(null);
-    setSubmitting(true);
+    setSubmittingByKey((prev) => ({ ...prev, [sendingKey]: true }));
     try {
       await onSendPrompt(trimmed);
       if (clearDraft) {
-        setDraft('');
+        setDraftForKey(sendingKey, '');
       }
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSubmitting(false);
+      setSubmittingByKey((prev) => {
+        if (!(sendingKey in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[sendingKey];
+        return copy;
+      });
     }
   };
 
@@ -1262,13 +1317,13 @@ export function ChatStage({
     if (sendShortcut === 'enter') {
       if (!event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
-        if (!isComposerLocked) {
+        if (!isSendBlocked) {
           void submitDraft();
         }
       }
     } else if ((event.metaKey || event.ctrlKey) && !event.shiftKey) {
       event.preventDefault();
-      if (!isComposerLocked) {
+      if (!isSendBlocked) {
         void submitDraft();
       }
     }
@@ -2377,13 +2432,15 @@ export function ChatStage({
                     ? m.composer.choiceBlockedPlaceholder
                     : isAwaitingApproval || activeAgentPendingApprovals.length > 0
                       ? m.approval.composerBlockedPlaceholder
-                      : isDraftMode
-                        ? sendShortcut === 'enter'
-                          ? m.composer.draftPlaceholderEnter
-                          : m.composer.draftPlaceholderModEnter
-                        : sendShortcut === 'enter'
-                          ? m.composer.placeholderEnter
-                          : m.composer.placeholderModEnter
+                      : isWorking && activeAgent
+                        ? m.composer.workingSteerPlaceholder
+                        : isDraftMode
+                          ? sendShortcut === 'enter'
+                            ? m.composer.draftPlaceholderEnter
+                            : m.composer.draftPlaceholderModEnter
+                          : sendShortcut === 'enter'
+                            ? m.composer.placeholderEnter
+                            : m.composer.placeholderModEnter
                 }
                 className="w-full max-h-[180px] min-h-[44px] resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
               />
@@ -2534,19 +2591,31 @@ export function ChatStage({
                   )}
 
                   {isWorking && activeAgent ? (
-                    <button
-                      type="button"
-                      onClick={() => onAbortRun?.(activeAgent.agentId)}
-                      aria-label={m.composer.stop}
-                      title={m.composer.stop}
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface-active)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] transition-colors cursor-pointer"
-                    >
-                      <Stop size={14} weight="fill" aria-hidden="true" />
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {draft.trim().length > 0 && !isSendBlocked && (
+                        <button
+                          type="submit"
+                          aria-label={m.composer.steer}
+                          title={m.composer.steer}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+                        >
+                          <ArrowUp size={15} weight="bold" aria-hidden="true" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onAbortRun?.(activeAgent.agentId)}
+                        aria-label={m.composer.stop}
+                        title={m.composer.stop}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface-active)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] transition-colors cursor-pointer"
+                      >
+                        <Stop size={14} weight="fill" aria-hidden="true" />
+                      </button>
+                    </div>
                   ) : (
                     <button
                       type="submit"
-                      disabled={!draft.trim() || isComposerLocked}
+                      disabled={!draft.trim() || isSendBlocked}
                       aria-label={m.composer.send}
                       title={m.composer.send}
                       className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"

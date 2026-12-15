@@ -632,7 +632,7 @@ export class AnthropicAdapter implements ModelProviderAdapter {
     let sawToolCalls = false;
     let finalStopReason: ProviderStopReason | undefined;
 
-    for await (const sseEvent of readSseEvents(response.body)) {
+    for await (const sseEvent of readSseEvents(response.body, { signal: request.signal })) {
       const trimmed = sseEvent.data.trim();
       if (trimmed.length === 0) {
         continue;

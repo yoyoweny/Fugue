@@ -24,13 +24,17 @@ export {
 } from './schema-sanitizer.js';
 export {
   createToolCallIdSanitizer,
+  DEFAULT_SSE_IDLE_TIMEOUT_MS,
   isContextOverflowResponse,
   ProviderHttpError,
+  readSseEvents,
   redactSnapshotHeaders,
   redactSnapshotUrl,
   resolveFlatSystemPrompt,
   type FetchLike,
-  type FetchRequestInit
+  type FetchRequestInit,
+  type ReadSseEventsOptions,
+  type SseEvent
 } from './adapter-utils.js';
 export {
   OpenAICompatAdapter,

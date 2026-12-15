@@ -178,24 +178,129 @@ export function resolveFlatSystemPrompt(
   return undefined;
 }
 
+export const DEFAULT_SSE_IDLE_TIMEOUT_MS = 120_000;
+
+export interface ReadSseEventsOptions {
+  /** Optional abort signal that immediately cancels the stream reader and terminates iteration. */
+  signal?: AbortSignal;
+  /** Maximum idle gap (ms) waiting for the next chunk before failing (default: 120_000; <= 0 disables). */
+  idleTimeoutMs?: number;
+}
+
+function createAbortError(message = 'Provider stream aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+type StreamChunkReadResult = Awaited<
+  ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>
+>;
+
+async function readChunkWithGuards(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal | undefined,
+  idleTimeoutMs: number
+): Promise<StreamChunkReadResult> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const useTimeout = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0;
+  if (!signal && !useTimeout) {
+    return reader.read();
+  }
+
+  const readPromise = reader.read();
+
+  return new Promise<StreamChunkReadResult>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const failAndCancel = (err: Error): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      // Suppress any late rejection from the abandoned read() call.
+      void readPromise.catch(() => undefined);
+      void reader.cancel().catch(() => undefined);
+      reject(err);
+    };
+
+    const onAbort = (): void => {
+      failAndCancel(createAbortError());
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (useTimeout) {
+      timer = setTimeout(() => {
+        failAndCancel(
+          new Error(`Provider SSE stream stalled with no data for ${idleTimeoutMs}ms.`)
+        );
+      }, idleTimeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+    }
+
+    readPromise.then(
+      (result) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(result);
+      },
+      (err) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
- * Streaming WHATWG-compliant SSE parser safe across arbitrary UTF-8 and line chunk splits.
+ * Streaming WHATWG-compliant SSE parser safe across arbitrary UTF-8 and line chunk splits,
+ * guarded by AbortSignal cancellation and per-chunk idle timeout.
  */
-export async function* readSseEvents(body: ReadableStream<Uint8Array>): AsyncIterable<SseEvent> {
+export async function* readSseEvents(
+  body: ReadableStream<Uint8Array>,
+  options: ReadSseEventsOptions = {}
+): AsyncIterable<SseEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
+  const signal = options.signal;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_SSE_IDLE_TIMEOUT_MS;
 
   let lineBuffer = '';
   let currentEvent: string | undefined;
   let dataLines: string[] = [];
+  let streamEnded = false;
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readChunkWithGuards(reader, signal, idleTimeoutMs);
       if (value !== undefined) {
         lineBuffer += decoder.decode(value, { stream: true });
       }
       if (done) {
+        streamEnded = true;
         lineBuffer += decoder.decode();
       }
 
@@ -254,6 +359,13 @@ export async function* readSseEvents(body: ReadableStream<Uint8Array>): AsyncIte
       }
     }
   } finally {
-    reader.releaseLock();
+    if (!streamEnded) {
+      await reader.cancel().catch(() => undefined);
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader may already be released after cancel.
+    }
   }
 }

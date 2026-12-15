@@ -161,13 +161,21 @@ export class DaemonRpcError extends Error {
   }
 }
 
+export const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+export const ABORT_RPC_TIMEOUT_MS = 3_500;
+export const DEFAULT_SSE_STALE_TIMEOUT_MS = 35_000;
+
 export interface DaemonGatewayClientOptions {
   baseUrl?: string;
   beacon?: DaemonHandshakeBeacon;
   daemonToken: string;
+  /** Optional stable per-client identifier used for server-side SSE socket eviction. */
+  clientId?: string;
   fetchImpl?: FetchFn;
   defaultReconnectDelayMs?: number;
   defaultMaxReconnectAttempts?: number;
+  defaultRpcTimeoutMs?: number;
+  defaultSseStaleTimeoutMs?: number;
 }
 
 export type EventStreamStatus = 'connecting' | 'connected' | 'reconnecting' | 'closed' | 'error';
@@ -175,12 +183,27 @@ export type EventStreamStatus = 'connecting' | 'connected' | 'reconnecting' | 'c
 export interface SubscribeEventsOptions {
   projectId: string;
   lastSeenSeq?: number;
+  clientId?: string;
   onEnvelope: EnvelopeSubscriber;
   onError?: (error: Error) => void;
   onStatusChange?: (status: EventStreamStatus) => void;
   autoReconnect?: boolean;
   reconnectDelayMs?: number;
   maxReconnectAttempts?: number;
+  staleTimeoutMs?: number;
+}
+
+export interface SubscribeAllEventsOptions {
+  lastSeenSeqByProject?: Readonly<Record<string, number>>;
+  /** Optional fallback projectId if connected to an older daemon without `scope=all`. */
+  fallbackProjectId?: string;
+  onEnvelope: EnvelopeSubscriber;
+  onError?: (error: Error) => void;
+  onStatusChange?: (status: EventStreamStatus) => void;
+  autoReconnect?: boolean;
+  reconnectDelayMs?: number;
+  maxReconnectAttempts?: number;
+  staleTimeoutMs?: number;
 }
 
 export interface CreateAgentRpcParams {
@@ -308,16 +331,27 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function generateDaemonClientId(): string {
+  const randomUuid = globalThis.crypto?.randomUUID?.();
+  if (randomUuid) {
+    return `fugue_${randomUuid.replace(/-/g, '').slice(0, 12)}`;
+  }
+  return `fugue_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 /**
  * Authenticated HTTP JSON-RPC 2.0 + Streaming SSE client for the local loopback Fugue daemon.
  * Never exposes tokens in query strings; always transmits `Authorization: Bearer <token>`.
  */
 export class DaemonGatewayClient {
   readonly baseUrl: string;
+  readonly clientId: string;
   private readonly daemonToken: string;
   private readonly fetchImpl: FetchFn;
   private readonly defaultReconnectDelayMs: number;
   private readonly defaultMaxReconnectAttempts: number;
+  private readonly defaultRpcTimeoutMs: number;
+  private readonly defaultSseStaleTimeoutMs: number;
   private nextRpcId = 1;
 
   constructor(options: DaemonGatewayClientOptions) {
@@ -325,17 +359,21 @@ export class DaemonGatewayClient {
       throw new Error('DaemonGatewayClient requires a non-empty `daemonToken`.');
     }
     this.baseUrl = normalizeBaseUrl(options);
+    this.clientId = options.clientId?.trim() || generateDaemonClientId();
     this.daemonToken = options.daemonToken;
     this.fetchImpl =
       options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.defaultReconnectDelayMs = options.defaultReconnectDelayMs ?? 1_500;
     this.defaultMaxReconnectAttempts = options.defaultMaxReconnectAttempts ?? 5;
+    this.defaultRpcTimeoutMs = options.defaultRpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    this.defaultSseStaleTimeoutMs = options.defaultSseStaleTimeoutMs ?? DEFAULT_SSE_STALE_TIMEOUT_MS;
   }
 
   async call<TResult = unknown, TParams = Record<string, unknown>>(
     method: string,
     params?: TParams,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs?: number
   ): Promise<TResult> {
     const requestId = this.nextRpcId++;
     const payload: JsonRpcRequest<TParams> = {
@@ -345,16 +383,51 @@ export class DaemonGatewayClient {
       ...(params !== undefined ? { params } : {})
     };
 
-    const response = await this.fetchImpl(`${this.baseUrl}/rpc`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${this.daemonToken}`
-      },
-      body: JSON.stringify(payload),
-      signal
-    });
+    const effectiveTimeoutMs = timeoutMs ?? this.defaultRpcTimeoutMs;
+    const useTimeout = Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0;
+    const controller = useTimeout ? new AbortController() : undefined;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const onCallerAbort = (): void => {
+      controller?.abort();
+    };
+    if (controller) {
+      if (signal?.aborted) {
+        controller.abort();
+      } else if (signal) {
+        signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, effectiveTimeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${this.daemonToken}`
+        },
+        body: JSON.stringify(payload),
+        signal: controller ? controller.signal : signal
+      });
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`Daemon RPC "${method}" timed out after ${effectiveTimeoutMs}ms.`);
+      }
+      throw err;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      signal?.removeEventListener('abort', onCallerAbort);
+    }
 
     if (!response.ok) {
       throw await this.buildHttpError(response, `Daemon RPC "${method}" failed`);
@@ -379,24 +452,114 @@ export class DaemonGatewayClient {
   }
 
   /**
+   * Opens a single multiplexed global SSE stream (`GET /events?scope=all&clientId=...`) covering
+   * ALL projects so switching projects never leaks WKWebView HTTP/1.1 connections.
+   * Gracefully falls back to `?projectId=...` if an older daemon returns HTTP 400.
+   */
+  subscribeAllEvents(options: SubscribeAllEventsOptions): EventStreamSubscription {
+    return this.openSseSubscription({
+      scope: 'all',
+      projectId: options.fallbackProjectId,
+      lastSeenSeqByProject: options.lastSeenSeqByProject,
+      clientId: this.clientId,
+      onEnvelope: options.onEnvelope,
+      onError: options.onError,
+      onStatusChange: options.onStatusChange,
+      autoReconnect: options.autoReconnect,
+      reconnectDelayMs: options.reconnectDelayMs,
+      maxReconnectAttempts: options.maxReconnectAttempts,
+      staleTimeoutMs: options.staleTimeoutMs
+    });
+  }
+
+  /**
    * Opens an authenticated SSE stream against `GET /events?projectId=...&lastSeenSeq=...`
    * using streaming `fetch` (allowing custom `Authorization: Bearer` headers unavailable on native EventSource).
    * Handles partial UTF-8/line chunks across frames, `Last-Event-ID`, monotonic `seq` deduplication,
-   * gapless reconnection replay, and clean `AbortController` teardown.
+   * gapless reconnection replay, stale-stream watchdog, and explicit `reader.cancel()` + `AbortController` teardown.
    */
   subscribeEvents(options: SubscribeEventsOptions): EventStreamSubscription {
+    return this.openSseSubscription({
+      scope: 'project',
+      projectId: options.projectId,
+      lastSeenSeq: options.lastSeenSeq,
+      clientId: options.clientId,
+      onEnvelope: options.onEnvelope,
+      onError: options.onError,
+      onStatusChange: options.onStatusChange,
+      autoReconnect: options.autoReconnect,
+      reconnectDelayMs: options.reconnectDelayMs,
+      maxReconnectAttempts: options.maxReconnectAttempts,
+      staleTimeoutMs: options.staleTimeoutMs
+    });
+  }
+
+  private openSseSubscription(options: {
+    scope: 'all' | 'project';
+    projectId?: string;
+    lastSeenSeq?: number;
+    lastSeenSeqByProject?: Readonly<Record<string, number>>;
+    clientId?: string;
+    onEnvelope: EnvelopeSubscriber;
+    onError?: (error: Error) => void;
+    onStatusChange?: (status: EventStreamStatus) => void;
+    autoReconnect?: boolean;
+    reconnectDelayMs?: number;
+    maxReconnectAttempts?: number;
+    staleTimeoutMs?: number;
+  }): EventStreamSubscription {
+    let useGlobalScope = options.scope === 'all';
     let cursor = Math.max(0, Math.floor(options.lastSeenSeq ?? 0));
+    const cursorByProject = new Map<string, number>();
+    if (options.lastSeenSeqByProject) {
+      for (const [projId, seq] of Object.entries(options.lastSeenSeqByProject)) {
+        if (typeof seq === 'number' && Number.isFinite(seq) && seq >= 0) {
+          cursorByProject.set(projId, Math.floor(seq));
+        }
+      }
+    }
+    if (options.projectId && cursor > 0) {
+      cursorByProject.set(
+        options.projectId,
+        Math.max(cursorByProject.get(options.projectId) ?? 0, cursor)
+      );
+    }
+
     let closed = false;
+    const subscriptionCloseController = new AbortController();
     let activeController: AbortController | undefined;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let staleTimer: ReturnType<typeof setTimeout> | undefined;
     const autoReconnect = options.autoReconnect ?? true;
     const reconnectDelayMs = options.reconnectDelayMs ?? this.defaultReconnectDelayMs;
     const maxReconnectAttempts = options.maxReconnectAttempts ?? this.defaultMaxReconnectAttempts;
+    const staleTimeoutMs = options.staleTimeoutMs ?? this.defaultSseStaleTimeoutMs;
+
+    const clearStaleTimer = (): void => {
+      if (staleTimer !== undefined) {
+        clearTimeout(staleTimer);
+        staleTimer = undefined;
+      }
+    };
+
+    const cancelActiveReader = (): void => {
+      const readerToCancel = activeReader;
+      activeReader = undefined;
+      if (readerToCancel) {
+        void readerToCancel.cancel().catch(() => undefined);
+      }
+    };
 
     const close = () => {
       if (closed) {
         return;
       }
       closed = true;
+      clearStaleTimer();
+      // CRITICAL for macOS WKWebView (NSURLSession): explicitly cancel the active stream reader
+      // BEFORE aborting fetch so WebKit immediately releases the HTTP/1.1 TCP socket slot.
+      cancelActiveReader();
+      subscriptionCloseController.abort();
       activeController?.abort();
       options.onStatusChange?.('closed');
     };
@@ -424,7 +587,7 @@ export class DaemonGatewayClient {
         try {
           envelope = JSON.parse(parsedEvent.data) as EventEnvelope;
         } catch {
-          if (headerSeq !== undefined && headerSeq > cursor) {
+          if (!useGlobalScope && headerSeq !== undefined && headerSeq > cursor) {
             cursor = headerSeq;
           }
           continue;
@@ -436,10 +599,23 @@ export class DaemonGatewayClient {
             : headerSeq;
 
         if (envelopeSeq !== undefined) {
-          if (envelopeSeq <= cursor) {
-            continue;
+          if (useGlobalScope) {
+            const projKey = envelope.projectId;
+            const prevProjSeq = cursorByProject.get(projKey) ?? 0;
+            if (envelopeSeq <= prevProjSeq) {
+              continue;
+            }
+            cursorByProject.set(projKey, envelopeSeq);
+            if (envelopeSeq > cursor) {
+              cursor = envelopeSeq;
+            }
+          } else {
+            if (envelopeSeq <= cursor) {
+              continue;
+            }
+            cursor = envelopeSeq;
+            cursorByProject.set(envelope.projectId, Math.max(cursorByProject.get(envelope.projectId) ?? 0, envelopeSeq));
           }
-          cursor = envelopeSeq;
         }
 
         options.onEnvelope(envelope);
@@ -457,20 +633,34 @@ export class DaemonGatewayClient {
       while (!closed) {
         const controller = new AbortController();
         activeController = controller;
+        let stalled = false;
         const isInitialConnect = !hasConnectedOnce && errorAttempts === 0 && eofAttempts === 0;
         options.onStatusChange?.(isInitialConnect ? 'connecting' : 'reconnecting');
 
         try {
-          const url = `${this.baseUrl}/events?projectId=${encodeURIComponent(
-            options.projectId
-          )}&lastSeenSeq=${cursor}`;
-
+          let url: string;
           const headers: Record<string, string> = {
             Authorization: `Bearer ${this.daemonToken}`,
             Accept: 'text/event-stream'
           };
-          if (cursor > 0) {
-            headers['Last-Event-ID'] = String(cursor);
+
+          if (useGlobalScope) {
+            url = `${this.baseUrl}/events?scope=all&clientId=${encodeURIComponent(
+              options.clientId ?? this.clientId
+            )}`;
+          } else {
+            const targetProjectId = options.projectId ?? '';
+            const projectCursor = Math.max(cursor, cursorByProject.get(targetProjectId) ?? 0);
+            cursor = projectCursor;
+            const clientSuffix = options.clientId
+              ? `&clientId=${encodeURIComponent(options.clientId)}`
+              : '';
+            url = `${this.baseUrl}/events?projectId=${encodeURIComponent(
+              targetProjectId
+            )}&lastSeenSeq=${projectCursor}${clientSuffix}`;
+            if (projectCursor > 0) {
+              headers['Last-Event-ID'] = String(projectCursor);
+            }
           }
 
           const response = await this.fetchImpl(url, {
@@ -480,9 +670,18 @@ export class DaemonGatewayClient {
           });
 
           if (!response.ok) {
+            // Graceful backward-compat fallback if an older daemon does not support `scope=all`.
+            if (useGlobalScope && response.status === 400 && options.projectId) {
+              useGlobalScope = false;
+              continue;
+            }
+
+            const streamDesc = useGlobalScope
+              ? 'global stream'
+              : `project "${options.projectId ?? ''}"`;
             const httpErr = await this.buildHttpError(
               response,
-              `Daemon SSE subscription failed for project "${options.projectId}"`
+              `Daemon SSE subscription failed for ${streamDesc}`
             );
             options.onStatusChange?.('error');
             options.onError?.(httpErr);
@@ -509,25 +708,54 @@ export class DaemonGatewayClient {
           options.onStatusChange?.('connected');
 
           const reader = response.body.getReader();
+          activeReader = reader;
           const decoder = new TextDecoder('utf-8');
           let buffer = '';
+          let streamFinishedNormally = false;
+
+          const armStaleWatchdog = (): void => {
+            clearStaleTimer();
+            if (!Number.isFinite(staleTimeoutMs) || staleTimeoutMs <= 0 || closed) {
+              return;
+            }
+            staleTimer = setTimeout(() => {
+              staleTimer = undefined;
+              if (closed) {
+                return;
+              }
+              stalled = true;
+              cancelActiveReader();
+              controller.abort();
+            }, staleTimeoutMs);
+            (staleTimer as { unref?: () => void }).unref?.();
+          };
 
           try {
             while (!closed) {
+              armStaleWatchdog();
               const { value, done: streamDone } = await reader.read();
+              clearStaleTimer();
               if (streamDone) {
+                streamFinishedNormally = true;
                 break;
               }
-              if (value) {
+              if (value && value.byteLength > 0) {
                 buffer += decoder.decode(value, { stream: true });
                 buffer = processSseChunk(buffer, false);
               }
             }
           } finally {
+            clearStaleTimer();
+            if (activeReader === reader) {
+              activeReader = undefined;
+            }
+            if (!streamFinishedNormally) {
+              await reader.cancel().catch(() => undefined);
+            }
             try {
               reader.releaseLock();
             } catch {
-              // Reader may already be released after abort.
+              // Reader may already be released after cancel/abort.
             }
           }
 
@@ -545,24 +773,36 @@ export class DaemonGatewayClient {
             return;
           }
 
-          if (Date.now() - connectedAt >= healthySessionThresholdMs) {
+          if (stalled || Date.now() - connectedAt >= healthySessionThresholdMs) {
             eofAttempts = 0;
           }
           eofAttempts += 1;
           if (eofAttempts > maxReconnectAttempts) {
             closed = true;
             options.onStatusChange?.('error');
+            const streamDesc = useGlobalScope
+              ? 'global stream'
+              : `project "${options.projectId ?? ''}"`;
             options.onError?.(
               new Error(
-                `Daemon SSE stream for project "${options.projectId}" closed unexpectedly after ${maxReconnectAttempts} reconnect attempt(s).`
+                `Daemon SSE stream for ${streamDesc} closed unexpectedly after ${maxReconnectAttempts} reconnect attempt(s).`
               )
             );
             return;
           }
 
-          await sleepAbortable(reconnectDelayMs, controller.signal);
+          await sleepAbortable(reconnectDelayMs, subscriptionCloseController.signal);
         } catch (err) {
-          if (closed || isAbortError(err)) {
+          if (closed) {
+            return;
+          }
+          if (stalled && autoReconnect) {
+            // Watchdog triggered on a silent stall: reconnect cleanly without counting as fatal abort.
+            errorAttempts = 0;
+            await sleepAbortable(Math.min(reconnectDelayMs, 500), subscriptionCloseController.signal);
+            continue;
+          }
+          if (isAbortError(err)) {
             return;
           }
           const error = err instanceof Error ? err : new Error(String(err));
@@ -581,7 +821,7 @@ export class DaemonGatewayClient {
             return;
           }
 
-          await sleepAbortable(reconnectDelayMs, controller.signal);
+          await sleepAbortable(reconnectDelayMs, subscriptionCloseController.signal);
         }
       }
     })();
@@ -598,7 +838,7 @@ export class DaemonGatewayClient {
   // ---------------------------------------------------------------------------
 
   ping(signal?: AbortSignal): Promise<{ ok: boolean; status: 'ready'; timestamp: number }> {
-    return this.call('gateway.ping', undefined, signal);
+    return this.call('gateway.ping', undefined, signal, 5_000);
   }
 
   listProjects(signal?: AbortSignal): Promise<ProjectWorkspace[]> {
@@ -610,7 +850,7 @@ export class DaemonGatewayClient {
   }
 
   inspectProjectGit(projectId: string, signal?: AbortSignal): Promise<ProjectInspectGitRpcResult> {
-    return this.call('project.inspectGit', { projectId }, signal);
+    return this.call('project.inspectGit', { projectId }, signal, 10_000);
   }
 
   renameProject(
@@ -772,7 +1012,7 @@ export class DaemonGatewayClient {
   }
 
   abortSession(params: SessionAbortRpcParams, signal?: AbortSignal): Promise<SessionAbortRpcResult> {
-    return this.call('session.abort', params, signal);
+    return this.call('session.abort', params, signal, ABORT_RPC_TIMEOUT_MS);
   }
 
   listModelProfiles(signal?: AbortSignal): Promise<ModelListProfilesRpcResult> {
@@ -932,14 +1172,18 @@ export class DaemonGatewayClient {
     params: WorkspaceRunCommandRpcParams,
     signal?: AbortSignal
   ): Promise<WorkspaceRunCommandRpcResult> {
-    return this.call('workspace.runCommand', params, signal);
+    const cmdTimeout = Math.max(
+      this.defaultRpcTimeoutMs,
+      (params.timeoutMs ?? this.defaultRpcTimeoutMs) + 5_000
+    );
+    return this.call('workspace.runCommand', params, signal, cmdTimeout);
   }
 
   runSideChat(
     params: SessionSideChatRpcParams,
     signal?: AbortSignal
   ): Promise<SessionSideChatRpcResult> {
-    return this.call('session.sideChat', params, signal);
+    return this.call('session.sideChat', params, signal, 120_000);
   }
 
   answerUserChoice(

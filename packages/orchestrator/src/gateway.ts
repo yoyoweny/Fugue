@@ -236,11 +236,15 @@ export interface StartedDaemonGateway {
 }
 
 interface SseClient {
-  projectId: string;
+  scope: 'all' | 'project';
+  projectId?: string;
+  clientId?: string;
+  req: IncomingMessage;
   res: ServerResponse;
-  highestSentSeq: number;
+  highestSentSeqByProject: Map<string, number>;
   replaying: boolean;
   buffer: EventEnvelope[];
+  closed: boolean;
 }
 
 export const DEFAULT_ALLOWED_ORIGINS: readonly string[] = [
@@ -656,6 +660,7 @@ export class LocalDaemonGateway {
 
   private readonly methods = new Map<string, RpcMethodHandler>();
   private readonly sseClients = new Set<SseClient>();
+  private readonly sseClientsByClientId = new Map<string, SseClient>();
   private server: Server | undefined;
   private boundPort: number | undefined;
   private unsubscribeOrchestratorEvents: (() => void) | undefined;
@@ -712,6 +717,10 @@ export class LocalDaemonGateway {
     return this.boundPort;
   }
 
+  get activeSseClientCount(): number {
+    return this.sseClients.size;
+  }
+
   registerMethod(method: string, handler: RpcMethodHandler): void {
     this.methods.set(method, handler);
   }
@@ -739,8 +748,19 @@ export class LocalDaemonGateway {
     if (this.sseHeartbeatMs > 0) {
       this.heartbeatTimer = setInterval(() => {
         for (const client of this.sseClients) {
-          if (!client.res.writableEnded) {
-            client.res.write(': keep-alive\n\n');
+          if (
+            client.closed ||
+            client.res.writableEnded ||
+            client.res.destroyed ||
+            client.req.socket?.destroyed
+          ) {
+            this.removeSseClient(client);
+            continue;
+          }
+          try {
+            client.res.write(': ping\n\n');
+          } catch {
+            this.removeSseClient(client, true);
           }
         }
       }, this.sseHeartbeatMs);
@@ -796,12 +816,11 @@ export class LocalDaemonGateway {
       this.unsubscribeOrchestratorEvents = undefined;
     }
 
-    for (const client of this.sseClients) {
-      if (!client.res.writableEnded) {
-        client.res.end();
-      }
+    for (const client of Array.from(this.sseClients)) {
+      this.removeSseClient(client, true);
     }
     this.sseClients.clear();
+    this.sseClientsByClientId.clear();
 
     const srv = this.server;
     this.server = undefined;
@@ -2930,8 +2949,49 @@ export class LocalDaemonGateway {
   }
 
   // ---------------------------------------------------------------------------
-  // Scoped SSE Streaming & Gap-Free lastSeenSeq Catch-Up Replay
+  // Scoped & Global Multiplexed SSE Streaming with clientId Slot Eviction
   // ---------------------------------------------------------------------------
+
+  private removeSseClient(client: SseClient, forceDestroySocket = false): void {
+    client.closed = true;
+    this.sseClients.delete(client);
+    if (client.clientId && this.sseClientsByClientId.get(client.clientId) === client) {
+      this.sseClientsByClientId.delete(client.clientId);
+    }
+    if (forceDestroySocket) {
+      try {
+        if (!client.res.writableEnded) {
+          client.res.end();
+        }
+      } catch {
+        // Ignore already-closed stream errors.
+      }
+      try {
+        client.req.socket?.destroy();
+      } catch {
+        // Ignore already-destroyed socket errors.
+      }
+    }
+  }
+
+  private writeSseEnvelope(client: SseClient, envelope: EventEnvelope): boolean {
+    if (client.closed || client.res.writableEnded || client.res.destroyed) {
+      this.removeSseClient(client);
+      return false;
+    }
+    const prevSeq = client.highestSentSeqByProject.get(envelope.projectId) ?? 0;
+    if (envelope.seq <= prevSeq) {
+      return true;
+    }
+    try {
+      client.res.write(formatSseFrame(envelope));
+      client.highestSentSeqByProject.set(envelope.projectId, envelope.seq);
+      return true;
+    } catch {
+      this.removeSseClient(client, true);
+      return false;
+    }
+  }
 
   private async handleSseRequest(
     req: IncomingMessage,
@@ -2939,29 +2999,48 @@ export class LocalDaemonGateway {
     url: URL,
     corsHeaders: Record<string, string>
   ): Promise<void> {
+    const rawScope = url.searchParams.get('scope')?.trim().toLowerCase();
+    const isGlobalScope = rawScope === 'all';
+    const rawClientId = url.searchParams.get('clientId')?.trim();
+    const clientId = rawClientId && rawClientId.length > 0 ? rawClientId : undefined;
     const projectId = url.searchParams.get('projectId')?.trim();
-    if (!projectId) {
+
+    if (!isGlobalScope && !projectId) {
       writeJson(
         res,
         400,
-        { error: 'MISSING_PROJECT_ID', message: 'Query parameter "projectId" is required.' },
+        {
+          error: 'MISSING_PROJECT_ID',
+          message: 'Query parameter "projectId" (or "scope=all") is required.'
+        },
         corsHeaders
       );
       return;
     }
 
-    let project = this.orchestrator.store.getProject(projectId);
-    if (!project && projectId === GENERAL_WORKSPACE_PROJECT_ID && this.generalWorkspaceRoot) {
-      project = await this.orchestrator.ensureGeneralWorkspace(this.generalWorkspaceRoot);
+    if (!isGlobalScope && projectId) {
+      let project = this.orchestrator.store.getProject(projectId);
+      if (!project && projectId === GENERAL_WORKSPACE_PROJECT_ID && this.generalWorkspaceRoot) {
+        project = await this.orchestrator.ensureGeneralWorkspace(this.generalWorkspaceRoot);
+      }
+      if (!project) {
+        writeJson(
+          res,
+          404,
+          { error: 'PROJECT_NOT_FOUND', message: `Project not found: ${projectId}` },
+          corsHeaders
+        );
+        return;
+      }
     }
-    if (!project) {
-      writeJson(
-        res,
-        404,
-        { error: 'PROJECT_NOT_FOUND', message: `Project not found: ${projectId}` },
-        corsHeaders
-      );
-      return;
+
+    // Immediately evict & destroy any previous SSE socket for the same clientId so
+    // macOS WKWebView (6-connection HTTP/1.1 pool limit) releases its slot immediately.
+    if (clientId) {
+      const prior = this.sseClientsByClientId.get(clientId);
+      if (prior) {
+        this.removeSseClient(prior, true);
+      }
     }
 
     const querySeq = parseNonNegativeInt(url.searchParams.get('lastSeenSeq'));
@@ -2980,69 +3059,89 @@ export class LocalDaemonGateway {
     });
     res.flushHeaders();
 
+    const highestSentSeqByProject = new Map<string, number>();
+    if (!isGlobalScope && projectId) {
+      highestSentSeqByProject.set(projectId, lastSeenSeq);
+    }
+
     const client: SseClient = {
-      projectId,
+      scope: isGlobalScope ? 'all' : 'project',
+      ...(!isGlobalScope && projectId ? { projectId } : {}),
+      ...(clientId !== undefined ? { clientId } : {}),
+      req,
       res,
-      highestSentSeq: lastSeenSeq,
-      replaying: true,
-      buffer: []
+      highestSentSeqByProject,
+      replaying: !isGlobalScope,
+      buffer: [],
+      closed: false
     };
     this.sseClients.add(client);
+    if (clientId) {
+      this.sseClientsByClientId.set(clientId, client);
+    }
 
-    req.on('close', () => {
-      this.sseClients.delete(client);
-    });
+    const onDisconnect = (): void => {
+      this.removeSseClient(client);
+    };
+    req.once('close', onDisconnect);
+    res.once('close', onDisconnect);
+    res.once('error', onDisconnect);
 
-    // Replay backlog frames strictly > lastSeenSeq without dropping concurrent live events.
-    const backlog = this.orchestrator.listEventsSince(projectId, lastSeenSeq);
-    for (const env of backlog) {
-      if (res.writableEnded) {
-        this.sseClients.delete(client);
-        return;
+    if (isGlobalScope) {
+      if (!res.writableEnded) {
+        try {
+          res.write(
+            `: subscribed scope=all${clientId ? ` clientId=${clientId}` : ''}\n\n`
+          );
+        } catch {
+          this.removeSseClient(client, true);
+        }
       }
-      if (env.seq > client.highestSentSeq) {
-        res.write(formatSseFrame(env));
-        client.highestSentSeq = env.seq;
+      return;
+    }
+
+    // Single-project mode: replay backlog frames strictly > lastSeenSeq without dropping concurrent live events.
+    const targetProjectId = projectId!;
+    const backlog = this.orchestrator.listEventsSince(targetProjectId, lastSeenSeq);
+    for (const env of backlog) {
+      if (!this.writeSseEnvelope(client, env)) {
+        return;
       }
     }
 
     // Drain any live events buffered during replay, deduplicating by monotonic seq.
     client.replaying = false;
     for (const buffered of client.buffer) {
-      if (res.writableEnded) {
-        this.sseClients.delete(client);
+      if (!this.writeSseEnvelope(client, buffered)) {
         return;
-      }
-      if (buffered.seq > client.highestSentSeq) {
-        res.write(formatSseFrame(buffered));
-        client.highestSentSeq = buffered.seq;
       }
     }
     client.buffer.length = 0;
 
     // Emit an SSE comment confirming stream sync when backlog was empty.
-    if (backlog.length === 0 && !res.writableEnded) {
-      res.write(`: subscribed project=${projectId} afterSeq=${lastSeenSeq}\n\n`);
+    if (backlog.length === 0 && !client.closed && !res.writableEnded) {
+      try {
+        res.write(`: subscribed project=${targetProjectId} afterSeq=${lastSeenSeq}\n\n`);
+      } catch {
+        this.removeSseClient(client, true);
+      }
     }
   }
 
   private broadcastEvent(envelope: EventEnvelope): void {
     for (const client of this.sseClients) {
-      if (client.projectId !== envelope.projectId) {
+      if (client.scope === 'project' && client.projectId !== envelope.projectId) {
         continue;
       }
-      if (client.res.writableEnded) {
-        this.sseClients.delete(client);
+      if (client.closed || client.res.writableEnded || client.res.destroyed) {
+        this.removeSseClient(client);
         continue;
       }
       if (client.replaying) {
         client.buffer.push(envelope);
         continue;
       }
-      if (envelope.seq > client.highestSentSeq) {
-        client.res.write(formatSseFrame(envelope));
-        client.highestSentSeq = envelope.seq;
-      }
+      this.writeSseEnvelope(client, envelope);
     }
   }
 }

@@ -529,7 +529,7 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
     const activeToolCalls = new Map<number, ActiveToolCallState>();
     let finalStopReason: ProviderStopReason | undefined;
 
-    for await (const sseEvent of readSseEvents(response.body)) {
+    for await (const sseEvent of readSseEvents(response.body, { signal: request.signal })) {
       const trimmed = sseEvent.data.trim();
       if (trimmed.length === 0) {
         continue;

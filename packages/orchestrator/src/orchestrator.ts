@@ -1363,11 +1363,20 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     if (!project) {
       throw new OrchestratorNotFoundError(`Project not found: ${params.projectId}`);
     }
-    const envelope = this.store.appendEvent({
-      ...params,
-      payload: scrubEventPayload(params.payload),
-      timestamp: params.timestamp ?? this.nowFn()
-    });
+    const scrubbed = scrubEventPayload(params.payload);
+    const timestamp = params.timestamp ?? this.nowFn();
+    const envelope =
+      scrubbed.type === 'message.delta'
+        ? (this.store.recordEphemeralDeltaEvent({
+            ...params,
+            payload: scrubbed,
+            timestamp
+          }) as EventEnvelope<T>)
+        : this.store.appendEvent({
+            ...params,
+            payload: scrubbed,
+            timestamp
+          });
     this.emitEvent(envelope);
     return envelope;
   }

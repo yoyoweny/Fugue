@@ -20,6 +20,7 @@ import {
   normalizeOpenAICompatBaseUrl,
   OpenAICompatAdapter,
   ProviderHttpError,
+  readSseEvents,
   redactKeyFragments,
   sanitizeToolSchemas,
   type FetchLike,
@@ -3510,5 +3511,66 @@ describe('@fugue/providers URL normalization, non-chat filtering, effort safety,
     );
     expect(oaiGemCallId).toMatch(validIdPattern);
     expect(oaiGemToolMsg?.tool_call_id).toBe(oaiGemCallId);
+  });
+
+  it('readSseEvents cancels immediately on AbortSignal and times out cleanly on a stalled stream', async () => {
+    // 1. Immediate cancellation on AbortSignal + underlying stream cancel() called
+    let abortedStreamCancelled = false;
+    const encoder = new TextEncoder();
+    const abortableStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"chunk":1}\n\n'));
+      },
+      cancel() {
+        abortedStreamCancelled = true;
+      }
+    });
+
+    const abortController = new AbortController();
+    const receivedBeforeAbort: string[] = [];
+    let abortCaught: unknown;
+    try {
+      for await (const ev of readSseEvents(abortableStream, {
+        signal: abortController.signal,
+        idleTimeoutMs: 10_000
+      })) {
+        receivedBeforeAbort.push(ev.data);
+        abortController.abort();
+      }
+    } catch (err) {
+      abortCaught = err;
+    }
+
+    expect(receivedBeforeAbort).toEqual(['{"chunk":1}']);
+    expect(abortCaught).toBeInstanceOf(Error);
+    expect((abortCaught as Error).name).toBe('AbortError');
+    expect(abortedStreamCancelled).toBe(true);
+
+    // 2. Idle-chunk timeout aborts a stalled upstream stream cleanly and cancels reader
+    let stalledStreamCancelled = false;
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"chunk":"first"}\n\n'));
+        // Never enqueue another chunk and never close -> simulates silent upstream hang
+      },
+      cancel() {
+        stalledStreamCancelled = true;
+      }
+    });
+
+    const receivedBeforeTimeout: string[] = [];
+    let timeoutCaught: unknown;
+    try {
+      for await (const ev of readSseEvents(stalledStream, { idleTimeoutMs: 40 })) {
+        receivedBeforeTimeout.push(ev.data);
+      }
+    } catch (err) {
+      timeoutCaught = err;
+    }
+
+    expect(receivedBeforeTimeout).toEqual(['{"chunk":"first"}']);
+    expect(timeoutCaught).toBeInstanceOf(Error);
+    expect((timeoutCaught as Error).message).toMatch(/stalled.*40ms/i);
+    expect(stalledStreamCancelled).toBe(true);
   });
 });

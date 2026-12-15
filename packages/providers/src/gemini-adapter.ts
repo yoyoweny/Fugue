@@ -643,7 +643,7 @@ export class GeminiAdapter implements ModelProviderAdapter {
     let rawFinishReason: string | undefined;
     let latestUsage: TokenUsage | undefined;
 
-    for await (const sseEvent of readSseEvents(response.body)) {
+    for await (const sseEvent of readSseEvents(response.body, { signal: request.signal })) {
       const trimmed = sseEvent.data.trim();
       if (trimmed.length === 0 || trimmed === '[DONE]') {
         continue;

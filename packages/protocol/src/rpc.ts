@@ -230,6 +230,8 @@ export interface SessionSendRpcResult {
   agentId: string;
   runId: string;
   accepted: boolean;
+  /** True when the prompt was enqueued into an active run for live mid-run steering / follow-up. */
+  queued?: boolean;
 }
 
 export interface SessionApproveToolRpcParams {

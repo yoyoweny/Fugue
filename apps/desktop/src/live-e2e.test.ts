@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -3154,6 +3155,311 @@ describe(
     expect(finalSnap.inspectorOpen).toBe(true);
     expect(activeTabAfter?.kind).toBe('browser');
     expect(activeTabAfter?.url).toBe('http://127.0.0.1:5173/codex-preview');
+  });
+
+  it('E2E-23: maintains a single global SSE stream across 12 rapid project switches, immediately evicts prior clientId sockets, keeps concurrent RPCs responsive, and persists zero message.delta rows in SQLite event_log', async () => {
+    const { dataDir, upstream, daemon, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const dirA = await makeTempDir('fugue-e2e23-projA-');
+    const dirB = await makeTempDir('fugue-e2e23-projB-');
+    const dirC = await makeTempDir('fugue-e2e23-projC-');
+    const projA = await store.registerProject('alpha-sse', dirA);
+    const projB = await store.registerProject('beta-sse', dirB);
+    const projC = await store.registerProject('gamma-sse', dirC);
+
+    const agentA = await store.createAgent({
+      projectId: projA.projectId,
+      displayName: 'Alpha Streamer',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+    const agentB = await store.createAgent({
+      projectId: projB.projectId,
+      displayName: 'Beta Peer',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+    const agentC = await store.createAgent({
+      projectId: projC.projectId,
+      displayName: 'Gamma Peer',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+
+    // 1. Verify server-side clientId eviction: opening a 2nd GET /events with the same clientId
+    //    immediately closes/destroys the 1st socket so WKWebView's 6-connection pool can NEVER fill up!
+    const evictCtrl1 = new AbortController();
+    const evictCtrl2 = new AbortController();
+    cleanups.push(() => {
+      evictCtrl1.abort();
+      evictCtrl2.abort();
+    });
+
+    const sseRes1 = await fetch(`${daemon.baseUrl}/events?scope=all&clientId=e2e23-evict-probe`, {
+      headers: { Authorization: `Bearer ${daemon.token}`, Accept: 'text/event-stream' },
+      signal: evictCtrl1.signal
+    });
+    expect(sseRes1.ok).toBe(true);
+    const reader1 = sseRes1.body!.getReader();
+    const firstChunk = await reader1.read();
+    expect(firstChunk.done).toBe(false);
+
+    // Open 2nd stream with identical clientId -> 1st reader MUST terminate immediately!
+    const sseRes2 = await fetch(`${daemon.baseUrl}/events?scope=all&clientId=e2e23-evict-probe`, {
+      headers: { Authorization: `Bearer ${daemon.token}`, Accept: 'text/event-stream' },
+      signal: evictCtrl2.signal
+    });
+    expect(sseRes2.ok).toBe(true);
+    const reader2 = sseRes2.body!.getReader();
+    await reader2.read();
+
+    const evictedResult = await Promise.race([
+      reader1
+        .read()
+        .then((r) => (r.done ? 'closed' : 'unexpected_data'))
+        .catch(() => 'closed'),
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2_000))
+    ]);
+    expect(evictedResult).toBe('closed');
+    await reader1.cancel().catch(() => undefined);
+    await reader2.cancel().catch(() => undefined);
+    evictCtrl1.abort();
+    evictCtrl2.abort();
+
+    // 2. Stream 25 thinking + text deltas on agentA while rapidly switching across all 3 projects 12 times
+    //    and executing concurrent POST /rpc calls!
+    const deltaChunks = Array.from({ length: 25 }, (_, i) => `delta-${i} `);
+    upstream.setChatHandler((_req, _idx, res) => {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache'
+      });
+      let i = 0;
+      const timer = setInterval(() => {
+        if (i < deltaChunks.length) {
+          const ch = deltaChunks[i]!;
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  index: 0,
+                  delta: i < 12 ? { reasoning_content: ch } : { content: ch },
+                  finish_reason: null
+                }
+              ]
+            })}\n\n`
+          );
+          i += 1;
+          return;
+        }
+        clearInterval(timer);
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: { content: 'E2E23_STREAM_DONE' }, finish_reason: null }]
+          })}\n\n`
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
+          })}\n\n`
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+      }, 15);
+    });
+
+    store.selectAgent(agentA.agentId);
+    await store.sendPrompt('Stream deltas while switching projects rapidly');
+
+    const cycleAgents = [agentB.agentId, agentC.agentId, agentA.agentId];
+    for (let step = 0; step < 12; step += 1) {
+      store.selectAgent(cycleAgents[step % cycleAgents.length]!);
+      const pingRes = await fetch(`${daemon.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemon.token}`
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `e2e23-ping-${step}`,
+          method: 'gateway.ping',
+          params: {}
+        })
+      });
+      expect(pingRes.ok).toBe(true);
+    }
+
+    store.selectAgent(agentA.agentId);
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentA.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentA.agentId] &&
+        s.messages.some(
+          (m) =>
+            m.agentId === agentA.agentId &&
+            m.role === 'assistant' &&
+            m.text.includes('E2E23_STREAM_DONE')
+        ),
+      'E2E-23 streamed completion across 12 project switches'
+    );
+    expect(store.getSnapshot().streamStatus).toBe('connected');
+
+    // 3. Assert SQLite event_log contains ZERO ephemeral `message.delta` rows (preventing 38 MB DB/WAL bloat)!
+    const db = new DatabaseSync(path.join(dataDir, 'orchestrator.sqlite'), { readOnly: true });
+    try {
+      const deltaRow = db
+        .prepare("SELECT COUNT(*) AS cnt FROM event_log WHERE event_type = 'message.delta'")
+        .get() as { cnt: number };
+      const durableRow = db
+        .prepare("SELECT COUNT(*) AS cnt FROM event_log WHERE event_type = 'run.finished'")
+        .get() as { cnt: number };
+      expect(deltaRow.cnt).toBe(0);
+      expect(durableRow.cnt).toBeGreaterThanOrEqual(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('E2E-24: supports live mid-run user steering without 409 or duplicate user bubbles, and clears WORKING instantaneously on optimistic Stop', async () => {
+    const { upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    await store.createStandaloneChat({ modelId: 'deepseek-flash' });
+    const agentId = store.getSnapshot().activeAgentId;
+
+    // Part A: Live mid-run user steering while Turn 1 is still streaming!
+    let releaseFirstResponse!: () => void;
+    const firstResponseGate = new Promise<void>((resolve) => {
+      releaseFirstResponse = resolve;
+    });
+    let firstStreamStarted!: () => void;
+    const firstStreamStartedPromise = new Promise<void>((resolve) => {
+      firstStreamStarted = resolve;
+    });
+
+    let holdAbortedStreamRes: ServerResponse | undefined;
+    let secondStreamStarted!: () => void;
+    const secondStreamStartedPromise = new Promise<void>((resolve) => {
+      secondStreamStarted = resolve;
+    });
+
+    upstream.setChatHandler(async (req, idx, res) => {
+      if (idx === 0) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache'
+        });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: { reasoning_content: '正在分析初始问题…' }, finish_reason: null }]
+          })}\n\n`
+        );
+        firstStreamStarted();
+        await firstResponseGate;
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: { content: '第一阶段分析完成。' }, finish_reason: null }]
+          })}\n\n`
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
+          })}\n\n`
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      if (idx === 1) {
+        // Automatic steering follow-up turn MUST contain the mid-run user steering message!
+        const serialized = JSON.stringify(req.body?.messages ?? []);
+        expect(serialized).toContain('请顺便补充边界收敛性说明');
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            text: ['已收到你的插话引导：边界收敛性在 r -> 0 时满足 O(r^4)。']
+          })
+        );
+        return;
+      }
+
+      // Part B: Held stream to verify instant optimistic Stop!
+      holdAbortedStreamRes = res;
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache'
+      });
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [{ index: 0, delta: { reasoning_content: '长耗时推导开始…' }, finish_reason: null }]
+        })}\n\n`
+      );
+      secondStreamStarted();
+    });
+    cleanups.push(() => {
+      try {
+        holdAbortedStreamRes?.end();
+      } catch {
+        // Ignore already-closed test socket
+      }
+    });
+
+    await store.sendPrompt('推导二阶流体压力分布');
+    await firstStreamStartedPromise;
+    await waitForState(
+      store,
+      (s) => s.agents.find((a) => a.agentId === agentId)?.lifecycleState === 'WORKING',
+      'E2E-24 run 1 entered WORKING'
+    );
+
+    // Send live mid-run steering prompt WITHOUT calling abortActiveRun first!
+    await store.sendPrompt('请顺便补充边界收敛性说明');
+    releaseFirstResponse();
+
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentId] &&
+        s.messages.some(
+          (m) =>
+            m.agentId === agentId &&
+            m.role === 'assistant' &&
+            m.text.includes('已收到你的插话引导')
+        ),
+      'E2E-24 mid-run steering turn completed'
+    );
+
+    // Verify ZERO duplicate user bubbles for the steering message!
+    const steerUserMsgs = store
+      .getSnapshot()
+      .messages.filter(
+        (m) => m.agentId === agentId && m.role === 'user' && m.text === '请顺便补充边界收敛性说明'
+      );
+    expect(steerUserMsgs).toHaveLength(1);
+
+    // Part B: Instant Optimistic Stop clears WORKING synchronously (<16ms, before RPC resolves)!
+    await store.sendPrompt('开始一个很长的推导任务');
+    await secondStreamStartedPromise;
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentId)?.lifecycleState === 'WORKING' &&
+        Boolean(s.agentActivityById[agentId]),
+      'E2E-24 run 2 entered WORKING'
+    );
+
+    const abortPromise = store.abortActiveRun(agentId);
+    // Synchronous optimistic check immediately after calling abortActiveRun (before awaiting RPC!)
+    const immediateSnap = store.getSnapshot();
+    expect(immediateSnap.agents.find((a) => a.agentId === agentId)?.lifecycleState).toBe('WAITING');
+    expect(immediateSnap.agentActivityById[agentId]).toBeUndefined();
+    await abortPromise;
+    expect(store.getSnapshot().agents.find((a) => a.agentId === agentId)?.lifecycleState).toBe('WAITING');
   });
   }
 );
