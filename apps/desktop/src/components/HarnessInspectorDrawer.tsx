@@ -23,6 +23,8 @@ export interface HarnessInspectorDrawerProps {
   activeModel?: ModelProfile;
   onSelectTurn: (turnId: string) => void;
   onClose: () => void;
+  /** When true, omits outer <aside> and 40px header so it embeds inside RightWorkbenchDrawer. */
+  embedded?: boolean;
 }
 
 type InspectorTab = 'memory' | 'request' | 'trace';
@@ -46,7 +48,8 @@ export function HarnessInspectorDrawer({
   compactions,
   activeModel,
   onSelectTurn,
-  onClose
+  onClose,
+  embedded = false
 }: HarnessInspectorDrawerProps) {
   const m = getMessages(locale);
   const [activeTab, setActiveTab] = useState<InspectorTab>('memory');
@@ -169,29 +172,9 @@ export function HarnessInspectorDrawer({
     );
   };
 
-  return (
-    <aside
-      aria-label={m.inspector.title}
-      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-rail)]"
-    >
-      {/* Header matching 40px macOS Overlay top chrome height & drag region */}
-      <div
-        data-tauri-drag-region
-        className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-2 px-4"
-      >
-        <h2 className="pointer-events-none truncate text-[13px] font-semibold text-[var(--ink-primary)]">
-          {m.inspector.title}
-        </h2>
-        <button
-          type="button"
-          aria-label={m.common.close}
-          onClick={onClose}
-          className="fg-no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-        >
-          <X size={15} weight="regular" aria-hidden="true" />
-        </button>
-      </div>
-      <div className="flex items-center justify-between gap-2 px-4 pb-2">
+  const bodyContent = (
+    <>
+      <div className={`flex items-center justify-between gap-2 px-4 pb-2 ${embedded ? 'pt-2.5' : ''}`}>
         <p className="text-[11.5px] text-[var(--ink-muted)] truncate">{m.inspector.subtitle}</p>
         {selectedTurn && sortedTurns.length > 1 && (
           <span className="shrink-0 rounded-md bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]">
@@ -665,6 +648,40 @@ export function HarnessInspectorDrawer({
           )}
         </div>
       </Tabs.Root>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--surface-rail)]">
+        {bodyContent}
+      </div>
+    );
+  }
+
+  return (
+    <aside
+      aria-label={m.inspector.title}
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-rail)]"
+    >
+      {/* Header matching 40px macOS Overlay top chrome height & drag region */}
+      <div
+        data-tauri-drag-region
+        className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-2 px-4"
+      >
+        <h2 className="pointer-events-none truncate text-[13px] font-semibold text-[var(--ink-primary)]">
+          {m.inspector.title}
+        </h2>
+        <button
+          type="button"
+          aria-label={m.common.close}
+          onClick={onClose}
+          className="fg-no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+        >
+          <X size={15} weight="regular" aria-hidden="true" />
+        </button>
+      </div>
+      {bodyContent}
     </aside>
   );
 }

@@ -1,28 +1,45 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties
+} from 'react';
 import {
   ArrowClockwise,
   ArrowRight,
+  Browser,
+  ChatCircleDots,
   FolderPlus,
   FolderSimple,
   GitBranch,
+  GitDiff,
   NotePencil,
   SidebarSimple,
   SlidersHorizontal,
   Sparkle,
+  Terminal,
   WarningCircle
 } from '@phosphor-icons/react';
 import { inferProviderAccountId } from '@fugue/protocol';
 import { ChatStage } from './components/ChatStage';
 import { CitationDialog } from './components/CitationDialog';
 import { CollabTopologyView } from './components/CollabTopologyView';
-import { HarnessInspectorDrawer } from './components/HarnessInspectorDrawer';
 import { ProjectSettingsDialog } from './components/ProjectSettingsDialog';
+import { RightWorkbenchDrawer } from './components/RightWorkbenchDrawer';
 import { SettingsDialog, type SettingsSection } from './components/SettingsDialog';
 import { RegisterProjectDialog } from './components/SetupDialogs';
 import { Sidebar } from './components/Sidebar';
 import { FugueMark } from './components/ui/FugueMark';
 import { getMessages, modKeyLabel, resolveEffectiveLocale } from './i18n';
 import { pickWorkspaceDirectory } from './services/daemon-client';
+import {
+  getDataDirPath,
+  listenNativeMenuActions,
+  revealDataDir
+} from './services/updater-client';
 import { computeSweetSpotGauge } from './state/inspector-metrics';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
 
@@ -57,6 +74,8 @@ export function App() {
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [activeCollabGroupId, setActiveCollabGroupId] = useState<string | null>(null);
   const [restartingDaemon, setRestartingDaemon] = useState(false);
+  const [isResizingRightPanel, setIsResizingRightPanel] = useState(false);
+  const [dataDirPath, setDataDirPath] = useState<string | null>(null);
 
   const macOverlay = useMemo(() => isMacOverlayWindow(), []);
   const mod = useMemo(() => modKeyLabel(), []);
@@ -71,6 +90,37 @@ export function App() {
     void store.bootstrap();
     return () => {
       store.dispose();
+    };
+  }, [store]);
+
+  // Resolve persistent data directory path once for Settings -> Data & Diagnostics
+  useEffect(() => {
+    let cancelled = false;
+    void getDataDirPath()
+      .then((dir) => {
+        if (!cancelled && dir) {
+          setDataDirPath(dir);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 30-min throttled foreground update recheck on window focus / visibility restore
+  useEffect(() => {
+    const handleForegroundCheck = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      void store.checkForUpdateIfStale(30 * 60 * 1000);
+    };
+    window.addEventListener('focus', handleForegroundCheck);
+    document.addEventListener('visibilitychange', handleForegroundCheck);
+    return () => {
+      window.removeEventListener('focus', handleForegroundCheck);
+      document.removeEventListener('visibilitychange', handleForegroundCheck);
     };
   }, [store]);
 
@@ -258,6 +308,66 @@ export function App() {
     },
     [store]
   );
+
+  const menuHandlersRef = useRef({
+    openSettings,
+    handleNewStandaloneChat,
+    handleAddProjectFlow,
+    hasActiveAgent: Boolean(activeAgent)
+  });
+  menuHandlersRef.current = {
+    openSettings,
+    handleNewStandaloneChat,
+    handleAddProjectFlow,
+    hasActiveAgent: Boolean(activeAgent)
+  };
+
+  // Native macOS / desktop top menu bar action bridge
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listenNativeMenuActions((actionId) => {
+      if (disposed) {
+        return;
+      }
+      const current = menuHandlersRef.current;
+      switch (actionId) {
+        case 'check-updates':
+          current.openSettings('general');
+          void store.checkForUpdate({ silent: false });
+          break;
+        case 'open-settings':
+          current.openSettings('general');
+          break;
+        case 'new-chat':
+          current.handleNewStandaloneChat();
+          break;
+        case 'open-project':
+          void current.handleAddProjectFlow(false);
+          break;
+        case 'toggle-sidebar':
+          store.toggleSidebar();
+          break;
+        case 'toggle-right-panel':
+          if (current.hasActiveAgent) {
+            store.toggleInspector();
+          }
+          break;
+        default:
+          break;
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [store]);
 
   const projectAgents = useMemo(() => {
     const targetProjectId = activeAgent?.projectId ?? state.activeProjectId;
@@ -483,7 +593,11 @@ export function App() {
       draftProjectGit.worktreeSupported !== false
   );
 
-  const showInspectorDrawer = Boolean(activeAgent && state.inspectorOpen);
+  const showRightWorkbench = Boolean(activeAgent && state.inspectorOpen);
+  const activeAgentGitDiff = activeAgent
+    ? state.workspaceGitDiffByAgent[activeAgent.agentId]
+    : undefined;
+  const activeDiffCount = activeAgentGitDiff?.files.length ?? 0;
   const stageHeaderLeftPad = state.sidebarOpen
     ? 'pl-7'
     : macOverlay
@@ -558,8 +672,11 @@ export function App() {
   return (
     <div
       className="fg-shell-grid relative"
+      style={{ '--right-panel-width': `${state.rightPanelWidth}px` } as CSSProperties}
       data-sidebar-open={state.sidebarOpen ? 'true' : 'false'}
-      data-inspector-open={showInspectorDrawer ? 'true' : 'false'}
+      data-inspector-open={showRightWorkbench ? 'true' : 'false'}
+      data-right-panel-open={showRightWorkbench ? 'true' : 'false'}
+      data-resizing={isResizingRightPanel ? 'true' : 'false'}
     >
       {/* Fixed macOS Overlay Top-Left Toolbar (never teleports when sidebar collapses) */}
       <div
@@ -765,20 +882,142 @@ export function App() {
             )}
 
             {activeAgent && (
-              <button
-                type="button"
-                aria-expanded={state.inspectorOpen}
-                title={`${m.chat.inspectorBtn} (${mod}I)`}
-                onClick={() => store.toggleInspector()}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
-                  state.inspectorOpen
-                    ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                }`}
+              <div
+                role="toolbar"
+                aria-label={m.rightPanel.tabs.inspector}
+                className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-rail)] p-0.5"
               >
-                <SlidersHorizontal size={14} weight="regular" aria-hidden="true" />
-                <span>{state.inspectorOpen ? m.chat.inspectorBtnActive : m.chat.inspectorBtn}</span>
-              </button>
+                {!isStandaloneActive ? (
+                  <>
+                    <button
+                      type="button"
+                      aria-label={m.rightPanel.tabs.diff}
+                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'diff'}
+                      title={m.rightPanel.tabs.diff}
+                      onClick={() => store.toggleRightPanelTab('diff')}
+                      className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] transition-colors cursor-pointer ${
+                        showRightWorkbench && state.rightPanelTab === 'diff'
+                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <GitDiff size={14} weight="regular" aria-hidden="true" />
+                      {activeDiffCount > 0 && (
+                        <span className="font-mono text-[11px] font-medium text-[var(--accent-ink)]">
+                          {activeDiffCount}
+                        </span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={m.rightPanel.tabs.files}
+                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'files'}
+                      title={m.rightPanel.tabs.files}
+                      onClick={() => store.toggleRightPanelTab('files')}
+                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                        showRightWorkbench && state.rightPanelTab === 'files'
+                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <FolderSimple size={14} weight="regular" aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={m.rightPanel.tabs.terminal}
+                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'terminal'}
+                      title={m.rightPanel.tabs.terminal}
+                      onClick={() => store.toggleRightPanelTab('terminal')}
+                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                        showRightWorkbench && state.rightPanelTab === 'terminal'
+                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <Terminal size={14} weight="regular" aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={m.rightPanel.tabs.sideChat}
+                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'side-chat'}
+                      title={m.rightPanel.tabs.sideChat}
+                      onClick={() => store.toggleRightPanelTab('side-chat')}
+                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                        showRightWorkbench && state.rightPanelTab === 'side-chat'
+                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <ChatCircleDots size={14} weight="regular" aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={m.rightPanel.tabs.preview}
+                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'preview'}
+                      title={m.rightPanel.tabs.preview}
+                      onClick={() => store.toggleRightPanelTab('preview')}
+                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                        showRightWorkbench && state.rightPanelTab === 'preview'
+                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <Browser size={14} weight="regular" aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={m.rightPanel.tabs.inspector}
+                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'inspector'}
+                      title={`${m.rightPanel.tabs.inspector} (${mod}I)`}
+                      onClick={() => store.toggleRightPanelTab('inspector')}
+                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                        showRightWorkbench && state.rightPanelTab === 'inspector'
+                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <SlidersHorizontal size={14} weight="regular" aria-hidden="true" />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'side-chat'}
+                      title={m.rightPanel.tabs.sideChat}
+                      onClick={() => store.toggleRightPanelTab('side-chat')}
+                      className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium transition-colors cursor-pointer ${
+                        showRightWorkbench && state.rightPanelTab === 'side-chat'
+                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <ChatCircleDots size={14} weight="regular" aria-hidden="true" />
+                      <span>{m.rightPanel.tabs.sideChat}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'inspector'}
+                      title={`${m.rightPanel.tabs.inspector} (${mod}I)`}
+                      onClick={() => store.toggleRightPanelTab('inspector')}
+                      className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium transition-colors cursor-pointer ${
+                        showRightWorkbench && state.rightPanelTab === 'inspector'
+                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <SlidersHorizontal size={14} weight="regular" aria-hidden="true" />
+                      <span>{m.rightPanel.tabs.inspector}</span>
+                    </button>
+                  </>
+                )}
+              </div>
             )}
           </div>
         </header>
@@ -888,6 +1127,9 @@ export function App() {
                 ? (activeAgent.permissionMode ?? state.permissionPolicy.mode)
                 : (state.newChatDraft?.permissionMode ?? state.permissionPolicy.mode)
             }
+            defaultExpandThinking={state.generalPreferences.defaultExpandThinking}
+            pendingComposerInsert={state.pendingComposerInsert}
+            onConsumeComposerInsert={() => store.clearPendingComposerInsert()}
             latestGauge={latestGauge}
             messages={agentMessages}
             activeActivity={activeAgent ? state.agentActivityById[activeAgent.agentId] : undefined}
@@ -909,7 +1151,7 @@ export function App() {
             onSelectAgent={(agentId) => store.selectAgent(agentId)}
             onOpenSettings={() => openSettings('providers', null, resolveActiveProviderTarget())}
             onOpenPermissionSettings={() => openSettings('permissions')}
-            onOpenInspector={() => store.toggleInspector(true)}
+            onOpenInspector={() => store.openRightPanel('inspector')}
             onNewStandaloneChat={handleNewStandaloneChat}
             onUpdateAgentConfig={(agentId, patch) => store.updateAgentConfig(agentId, patch)}
             onChangePermissionMode={(mode) => {
@@ -931,15 +1173,41 @@ export function App() {
         )}
       </main>
 
-      {showInspectorDrawer && (
-        <HarnessInspectorDrawer
+      {showRightWorkbench && activeAgent && (
+        <RightWorkbenchDrawer
           locale={locale}
+          agentId={activeAgent.agentId}
+          isProjectAgent={!isStandaloneActive}
+          workspaceRoot={activeAgent.worktreePath ?? activeProject?.workspaceRoot}
+          activeTab={state.rightPanelTab}
+          width={state.rightPanelWidth}
+          sidebarOpen={state.sidebarOpen}
+          onWidthChange={(nextWidth) => store.setRightPanelWidth(nextWidth)}
+          onResizingChange={setIsResizingRightPanel}
+          onClose={() => store.toggleInspector(false)}
+          gitDiff={activeAgentGitDiff}
+          onRefreshDiff={async () => {
+            await store.refreshWorkspaceDiff(activeAgent.agentId);
+          }}
+          fileTree={state.workspaceTreeByAgent[activeAgent.agentId]}
+          onLoadFileTree={async (subPath) => {
+            await store.loadWorkspaceTree(activeAgent.agentId, subPath);
+          }}
+          onReadFile={(relPath) => store.readWorkspaceFile(activeAgent.agentId, relPath)}
+          onRunCommand={(command) => store.runWorkspaceCommand(activeAgent.agentId, command)}
+          sideChatMessages={state.sideChatByAgent[activeAgent.agentId] ?? []}
+          sideChatBusy={Boolean(state.sideChatBusyByAgent[activeAgent.agentId])}
+          onSendSideChat={(prompt) => store.sendSideChatPrompt(activeAgent.agentId, prompt)}
+          onClearSideChat={() => store.clearSideChat(activeAgent.agentId)}
+          onInsertToMain={(text) => store.insertIntoComposer(activeAgent.agentId, text)}
+          onOpenCitation={(docId, startLine, endLine) =>
+            store.openCitation(docId, startLine, endLine)
+          }
           turns={agentInspectorTurns}
           selectedTurnId={state.selectedInspectorTurnId}
           compactions={agentCompactions}
           activeModel={activeModel}
           onSelectTurn={(turnId) => store.selectInspectorTurn(turnId)}
-          onClose={() => store.toggleInspector(false)}
         />
       )}
 
@@ -1018,6 +1286,10 @@ export function App() {
         localePreference={state.localePreference}
         sendShortcut={state.sendShortcut}
         permissionPolicy={state.permissionPolicy}
+        generalPreferences={state.generalPreferences}
+        mcpServers={state.mcpServers}
+        mcpStatuses={state.mcpStatuses}
+        dataDirPath={dataDirPath}
         updateState={state.updateState}
         credentials={state.providerCredentials}
         providerAccounts={state.providerAccounts}
@@ -1037,6 +1309,15 @@ export function App() {
         onChangeLocale={(pref) => store.setLocalePreference(pref)}
         onChangeSendShortcut={(pref) => store.setSendShortcut(pref)}
         onUpdatePermissionPolicy={(patch) => store.updatePermissionPolicy(patch)}
+        onUpdateGeneralPreferences={(patch) => store.updateGeneralPreferences(patch)}
+        onUpsertMcpServer={async (server) => {
+          await store.upsertMcpServer(server);
+        }}
+        onRemoveMcpServer={(id) => store.removeMcpServer(id)}
+        onTestMcpServer={async (id) => {
+          await store.testMcpServer(id);
+        }}
+        onRevealDataDir={() => revealDataDir()}
         onCheckForUpdate={() => store.checkForUpdate({ silent: false })}
         onDownloadUpdate={() => store.downloadUpdate({ silent: false })}
         onInstallUpdate={() => store.installAndRestartUpdate()}

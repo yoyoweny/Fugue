@@ -11,6 +11,7 @@ import {
   type ProviderFamily,
   type ProviderFetchedModelItem,
   type ProviderFetchModelsRpcResult,
+  type ThinkingMetadataSource,
   type ThinkingSupportMode
 } from '@fugue/protocol';
 import {
@@ -49,8 +50,15 @@ const DEFAULT_MAX_OUTPUT_TOKENS = 8_192;
 const NON_CHAT_OPENAI_MODEL_PATTERN =
   /(?:^|[-_/.])(?:text-)?embeddings?(?:$|[-_/.0-9])|(?:^|[-_/.])(?:tts|whisper|dall-?e|(?:omni-)?moderation|realtime|audio|images?|babbage|davinci|transcribe)(?:$|[-_/.0-9])/i;
 
+const NON_CHAT_GEMINI_MODEL_PATTERN =
+  /(?:^|[-_/.])(?:nano-banana|imagen|lyria|veo|aqa|robotics|computer-use|transcribe|(?:text-)?embeddings?)(?:$|[-_/.0-9])|-(?:image|tts|audio|live)(?:$|[-_/.0-9])/i;
+
 function isNonChatOpenAIModelId(modelId: string): boolean {
   return NON_CHAT_OPENAI_MODEL_PATTERN.test(modelId.trim());
+}
+
+function isNonChatGeminiModelId(modelId: string): boolean {
+  return NON_CHAT_GEMINI_MODEL_PATTERN.test(modelId.trim());
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -293,6 +301,7 @@ function extractRemoteThinkingMetadata(
       thinkingSupport: ThinkingSupportMode;
       supportedReasoningEfforts?: ExplicitReasoningEffort[];
       defaultReasoningEffort?: ExplicitReasoningEffort;
+      thinkingMetadataSource: Exclude<ThinkingMetadataSource, 'manual'>;
     }
   | undefined {
   const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
@@ -373,13 +382,14 @@ function extractRemoteThinkingMetadata(
       supportedReasoningEfforts,
       ...(defaultLevel !== undefined && supportedReasoningEfforts.includes(defaultLevel)
         ? { defaultReasoningEffort: defaultLevel }
-        : {})
+        : {}),
+      thinkingMetadataSource: 'remote'
     };
   }
 
   // OpenRouter / aggregator mandatory thinking without explicit effort tiers
   if (reasoningObj && reasoningObj.mandatory === true) {
-    return { thinkingSupport: 'always_on' };
+    return { thinkingSupport: 'always_on', thinkingMetadataSource: 'remote' };
   }
 
   // Explicit supported_parameters list (e.g., OpenRouter)
@@ -390,7 +400,7 @@ function extractRemoteThinkingMetadata(
     : undefined;
 
   if (entry.reasoning === null && supportedParams && supportedParams.length > 0) {
-    return { thinkingSupport: 'none' };
+    return { thinkingSupport: 'none', thinkingMetadataSource: 'remote' };
   }
   if (supportedParams && supportedParams.length > 0) {
     const hasReasoningParam = supportedParams.some(
@@ -398,7 +408,7 @@ function extractRemoteThinkingMetadata(
         param === 'reasoning' || param === 'reasoning_effort' || param === 'include_reasoning'
     );
     if (!hasReasoningParam) {
-      return { thinkingSupport: 'none' };
+      return { thinkingSupport: 'none', thinkingMetadataSource: 'remote' };
     }
     const inferred = inferModelThinkingCapabilities(modelId, provider, dialect);
     if (inferred.thinkingSupport !== 'none') {
@@ -409,12 +419,14 @@ function extractRemoteThinkingMetadata(
           : {}),
         ...(inferred.defaultReasoningEffort !== undefined
           ? { defaultReasoningEffort: inferred.defaultReasoningEffort }
-          : {})
+          : {}),
+        thinkingMetadataSource: 'remote'
       };
     }
     return {
       thinkingSupport: 'effort_levels',
-      supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
+      supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS],
+      thinkingMetadataSource: 'remote'
     };
   }
 
@@ -436,12 +448,12 @@ function extractRemoteThinkingMetadata(
   }
 
   if (explicitThinkingFlag === false) {
-    return { thinkingSupport: 'none' };
+    return { thinkingSupport: 'none', thinkingMetadataSource: 'remote' };
   }
 
   if (explicitThinkingFlag === true) {
     if (capEffortObj?.supported === false && disabledTypeSupported === false) {
-      return { thinkingSupport: 'always_on' };
+      return { thinkingSupport: 'always_on', thinkingMetadataSource: 'remote' };
     }
     const inferred = inferModelThinkingCapabilities(modelId, provider, dialect);
     if (inferred.thinkingSupport !== 'none') {
@@ -452,12 +464,14 @@ function extractRemoteThinkingMetadata(
           : {}),
         ...(inferred.defaultReasoningEffort !== undefined
           ? { defaultReasoningEffort: inferred.defaultReasoningEffort }
-          : {})
+          : {}),
+        thinkingMetadataSource: 'catalog'
       };
     }
     return {
       thinkingSupport: 'effort_levels',
-      supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
+      supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS],
+      thinkingMetadataSource: 'catalog'
     };
   }
 
@@ -508,7 +522,8 @@ function buildCatalogModelsForProvider(
         maxOutputTokens: profile.maxOutputTokens,
         thinkingSupport,
         ...(supportedReasoningEfforts ? { supportedReasoningEfforts } : {}),
-        ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
+        ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+        thinkingMetadataSource: 'catalog'
       };
     })
     .sort((a, b) => compareIds(a.id, b.id));
@@ -560,6 +575,8 @@ function parseOpenAICompatModels(
 
     const remoteThinking = extractRemoteThinkingMetadata(entry, id, 'openai-compat', dialect);
     const thinkingMeta = remoteThinking ?? inferModelThinkingCapabilities(id, 'openai-compat', dialect);
+    const thinkingMetadataSource: Exclude<ThinkingMetadataSource, 'manual'> =
+      remoteThinking?.thinkingMetadataSource ?? 'catalog';
 
     deduped.set(id, {
       id,
@@ -575,7 +592,8 @@ function parseOpenAICompatModels(
         : {}),
       ...(thinkingMeta.defaultReasoningEffort !== undefined
         ? { defaultReasoningEffort: thinkingMeta.defaultReasoningEffort }
-        : {})
+        : {}),
+      thinkingMetadataSource
     });
   }
 
@@ -623,6 +641,8 @@ function parseAnthropicModels(
     );
     const thinkingMeta =
       remoteThinking ?? inferModelThinkingCapabilities(id, 'anthropic', 'anthropic-messages');
+    const thinkingMetadataSource: Exclude<ThinkingMetadataSource, 'manual'> =
+      remoteThinking?.thinkingMetadataSource ?? 'catalog';
 
     deduped.set(id, {
       id,
@@ -638,7 +658,8 @@ function parseAnthropicModels(
         : {}),
       ...(thinkingMeta.defaultReasoningEffort !== undefined
         ? { defaultReasoningEffort: thinkingMeta.defaultReasoningEffort }
-        : {})
+        : {}),
+      thinkingMetadataSource
     });
   }
 
@@ -684,6 +705,9 @@ function parseGeminiModels(
     }
 
     const preset = builtinById.get(id);
+    if (!preset && isNonChatGeminiModelId(id)) {
+      continue;
+    }
     const rawDisplayName = readNonEmptyString(entry, ['displayName', 'display_name']);
     const remoteLimits = extractRemoteTokenLimits(entry);
     const { maxContextWindow, maxOutputTokens, effectiveContextLimit } = sanitizeTokenLimits(
@@ -695,6 +719,8 @@ function parseGeminiModels(
     const remoteThinking = extractRemoteThinkingMetadata(entry, id, 'gemini', 'gemini-native');
     const thinkingMeta =
       remoteThinking ?? inferModelThinkingCapabilities(id, 'gemini', 'gemini-native');
+    const thinkingMetadataSource: Exclude<ThinkingMetadataSource, 'manual'> =
+      remoteThinking?.thinkingMetadataSource ?? 'catalog';
 
     deduped.set(id, {
       id,
@@ -710,7 +736,8 @@ function parseGeminiModels(
         : {}),
       ...(thinkingMeta.defaultReasoningEffort !== undefined
         ? { defaultReasoningEffort: thinkingMeta.defaultReasoningEffort }
-        : {})
+        : {}),
+      thinkingMetadataSource
     });
   }
 

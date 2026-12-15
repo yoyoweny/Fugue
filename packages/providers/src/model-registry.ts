@@ -373,7 +373,7 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       vision: true,
       promptCaching: true,
       thinkingSupport: 'effort_levels',
-      supportedReasoningEfforts: ['low', 'medium', 'high']
+      supportedReasoningEfforts: ['none', 'low', 'medium', 'high']
     },
     pricingPerMillion: {
       input: 0.3,
@@ -493,6 +493,13 @@ export function inferModelThinkingCapabilities(
         thinkingSupport: 'effort_levels',
         supportedReasoningEfforts: ['low', 'high'],
         defaultReasoningEffort: 'high'
+      };
+    }
+    if (/gemini-2[.-]5-flash(?:-lite)?(?:[-._]|$)/.test(normalized)) {
+      return {
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['none', 'low', 'medium', 'high']
       };
     }
     if (/gemini-(?:2\.5|3|2\.0-flash-thinking)/.test(normalized)) {

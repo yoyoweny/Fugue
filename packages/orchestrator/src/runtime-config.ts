@@ -5,18 +5,25 @@ import path from 'node:path';
 import {
   computeDefaultEffectiveContextLimit,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
+  DEFAULT_GENERAL_USER_PREFERENCES,
   normalizeExecutionPermissionMode,
   normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
   type AgentEngineType,
   type ExecutionPermissionPolicy,
   type ExplicitReasoningEffort,
+  type GeneralUserPreferences,
+  type McpServerConfigItem,
+  type McpServerTransport,
+  type McpUpsertServerRpcParams,
   type ModelTrustDomain,
   type PermissionsUpdatePolicyRpcParams,
+  type PreferencesUpdateRpcParams,
   type ProviderDialect,
   type ProviderFamily,
   type ProviderModelConfigItem,
   type ReasoningEffortLevel,
+  type ThinkingMetadataSource,
   type ThinkingSupportMode,
   type WorkspaceWritePolicy
 } from '@fugue/protocol';
@@ -47,6 +54,8 @@ export interface PersistedRuntimeSettings {
   bridgeConfigs: Record<StoredBridgeEngineType, StoredBridgeConfig>;
   configuredModels: Record<string, ProviderModelConfigItem>;
   permissionPolicy: ExecutionPermissionPolicy;
+  generalPreferences: GeneralUserPreferences;
+  mcpServers: McpServerConfigItem[];
 }
 
 export interface RuntimeSettingsStoreOptions {
@@ -57,6 +66,13 @@ export interface RuntimeSettingsStoreOptions {
 
 const VALID_BRIDGES: readonly StoredBridgeEngineType[] = ['bridge:codex', 'bridge:opencode'];
 const VALID_THINKING_SUPPORT = new Set<ThinkingSupportMode>(['none', 'always_on', 'effort_levels']);
+const VALID_THINKING_METADATA_SOURCES = new Set<ThinkingMetadataSource>([
+  'remote',
+  'catalog',
+  'manual'
+]);
+const VALID_MCP_TRANSPORTS = new Set<McpServerTransport>(['stdio', 'http']);
+const MAX_CUSTOM_INSTRUCTIONS_CHARS = 16_000;
 const VALID_PROVIDERS = new Set<ProviderFamily>(['openai-compat', 'anthropic', 'gemini']);
 const VALID_DIALECTS = new Set<ProviderDialect>([
   'openai-standard',
@@ -161,6 +177,189 @@ function normalizePermissionPolicy(raw: unknown): ExecutionPermissionPolicy {
   };
 }
 
+function cloneGeneralPreferences(prefs: GeneralUserPreferences): GeneralUserPreferences {
+  return {
+    customInstructions: prefs.customInstructions,
+    defaultExpandThinking: prefs.defaultExpandThinking,
+    desktopNotifications: prefs.desktopNotifications
+  };
+}
+
+function sanitizeCustomInstructions(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  if (normalized.trim().length === 0) {
+    return '';
+  }
+  return normalized.slice(0, MAX_CUSTOM_INSTRUCTIONS_CHARS);
+}
+
+function normalizeGeneralPreferences(raw: unknown): GeneralUserPreferences {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return cloneGeneralPreferences(DEFAULT_GENERAL_USER_PREFERENCES);
+  }
+  const obj = raw as Record<string, unknown>;
+  const customInstructions =
+    typeof obj.customInstructions === 'string'
+      ? sanitizeCustomInstructions(obj.customInstructions)
+      : DEFAULT_GENERAL_USER_PREFERENCES.customInstructions;
+  const defaultExpandThinking =
+    typeof obj.defaultExpandThinking === 'boolean'
+      ? obj.defaultExpandThinking
+      : DEFAULT_GENERAL_USER_PREFERENCES.defaultExpandThinking;
+  const desktopNotifications =
+    typeof obj.desktopNotifications === 'boolean'
+      ? obj.desktopNotifications
+      : DEFAULT_GENERAL_USER_PREFERENCES.desktopNotifications;
+  return {
+    customInstructions,
+    defaultExpandThinking,
+    desktopNotifications
+  };
+}
+
+function cloneMcpServer(item: McpServerConfigItem): McpServerConfigItem {
+  return {
+    id: item.id,
+    name: item.name,
+    transport: item.transport,
+    enabled: item.enabled,
+    ...(item.command !== undefined ? { command: item.command } : {}),
+    ...(item.args !== undefined ? { args: [...item.args] } : {}),
+    ...(item.url !== undefined ? { url: item.url } : {}),
+    ...(item.headers !== undefined ? { headers: { ...item.headers } } : {})
+  };
+}
+
+function sanitizeMcpHeaders(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== 'string') {
+      continue;
+    }
+    const key = k.trim();
+    const val = v.replace(/[\r\n]+/g, ' ').trim();
+    if (key.length > 0 && val.length > 0) {
+      out[key] = val;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function generateMcpServerId(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 8);
+  return slug.length > 0 ? `mcp-${slug}-${suffix}` : `mcp-${suffix}`;
+}
+
+export function sanitizeMcpServerConfigInput(
+  input: McpUpsertServerRpcParams,
+  fallbackId?: string
+): McpServerConfigItem {
+  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  if (name.length === 0) {
+    throw new OrchestratorValidationError('MCP server "name" must be a non-empty string.');
+  }
+  if (
+    typeof input.transport !== 'string' ||
+    !VALID_MCP_TRANSPORTS.has(input.transport as McpServerTransport)
+  ) {
+    throw new OrchestratorValidationError(
+      `MCP server "transport" must be stdio|http, got "${String(input.transport)}".`
+    );
+  }
+  const transport = input.transport as McpServerTransport;
+  const rawId =
+    typeof input.id === 'string' && input.id.trim().length > 0
+      ? input.id.trim()
+      : fallbackId?.trim();
+  const id = rawId && rawId.length > 0 ? rawId : generateMcpServerId(name);
+  if (!/^[a-zA-Z0-9._-]+$/.test(id)) {
+    throw new OrchestratorValidationError(
+      `MCP server "id" contains unsupported characters: "${id}".`
+    );
+  }
+  const enabled = typeof input.enabled === 'boolean' ? input.enabled : true;
+
+  if (transport === 'stdio') {
+    const command = typeof input.command === 'string' ? input.command.trim() : '';
+    if (command.length === 0) {
+      throw new OrchestratorValidationError(
+        'MCP stdio server requires a non-empty "command" string.'
+      );
+    }
+    const args = Array.isArray(input.args)
+      ? input.args
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.replace(/[\r\n]+/g, ' '))
+          .filter((item) => item.length > 0)
+      : undefined;
+    return {
+      id,
+      name,
+      transport: 'stdio',
+      enabled,
+      command,
+      ...(args && args.length > 0 ? { args } : {})
+    };
+  }
+
+  const rawUrl = typeof input.url === 'string' ? input.url.trim() : '';
+  if (rawUrl.length === 0) {
+    throw new OrchestratorValidationError('MCP http server requires a non-empty "url" string.');
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new OrchestratorValidationError(`Invalid MCP http server URL: "${rawUrl}".`);
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new OrchestratorValidationError(
+      `MCP http server URL must use http:// or https://, got "${parsedUrl.protocol}".`
+    );
+  }
+  const headers = sanitizeMcpHeaders(input.headers);
+  return {
+    id,
+    name,
+    transport: 'http',
+    enabled,
+    url: parsedUrl.toString(),
+    ...(headers ? { headers } : {})
+  };
+}
+
+function normalizeMcpServer(raw: unknown): McpServerConfigItem | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  try {
+    return sanitizeMcpServerConfigInput({
+      ...(typeof obj.id === 'string' ? { id: obj.id } : {}),
+      name: typeof obj.name === 'string' ? obj.name : '',
+      transport: obj.transport as McpServerTransport,
+      enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true,
+      ...(typeof obj.command === 'string' ? { command: obj.command } : {}),
+      ...(Array.isArray(obj.args) ? { args: obj.args as string[] } : {}),
+      ...(typeof obj.url === 'string' ? { url: obj.url } : {}),
+      ...(obj.headers && typeof obj.headers === 'object' && !Array.isArray(obj.headers)
+        ? { headers: obj.headers as Record<string, string> }
+        : {})
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 function defaultSettings(): PersistedRuntimeSettings {
   return {
     version: 1,
@@ -169,7 +368,9 @@ function defaultSettings(): PersistedRuntimeSettings {
       'bridge:opencode': { enabled: false }
     },
     configuredModels: {},
-    permissionPolicy: clonePermissionPolicy(DEFAULT_EXECUTION_PERMISSION_POLICY)
+    permissionPolicy: clonePermissionPolicy(DEFAULT_EXECUTION_PERMISSION_POLICY),
+    generalPreferences: cloneGeneralPreferences(DEFAULT_GENERAL_USER_PREFERENCES),
+    mcpServers: []
   };
 }
 
@@ -210,6 +411,9 @@ function cloneModelConfig(item: ProviderModelConfigItem): ProviderModelConfigIte
       : {}),
     ...(item.defaultReasoningEffort !== undefined
       ? { defaultReasoningEffort: item.defaultReasoningEffort }
+      : {}),
+    ...(item.thinkingMetadataSource !== undefined
+      ? { thinkingMetadataSource: item.thinkingMetadataSource }
       : {})
   };
 }
@@ -295,6 +499,11 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
       ? obj.effectiveContextLimitCustomized
       : undefined;
   const defaultReasoningEffort = normalizeExplicitReasoningEffort(obj.defaultReasoningEffort);
+  const thinkingMetadataSource =
+    typeof obj.thinkingMetadataSource === 'string' &&
+    VALID_THINKING_METADATA_SOURCES.has(obj.thinkingMetadataSource as ThinkingMetadataSource)
+      ? (obj.thinkingMetadataSource as ThinkingMetadataSource)
+      : undefined;
   return {
     modelId: obj.modelId.trim(),
     displayName: obj.displayName.trim(),
@@ -312,7 +521,8 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
     ...(supportedReasoningEfforts !== undefined && supportedReasoningEfforts.length > 0
       ? { supportedReasoningEfforts }
       : {}),
-    ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
+    ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+    ...(thinkingMetadataSource !== undefined ? { thinkingMetadataSource } : {})
   };
 }
 
@@ -381,6 +591,21 @@ function loadSettings(filePath: string): PersistedRuntimeSettings {
 
   if (obj.permissionPolicy !== undefined) {
     settings.permissionPolicy = normalizePermissionPolicy(obj.permissionPolicy);
+  }
+
+  if (obj.generalPreferences !== undefined) {
+    settings.generalPreferences = normalizeGeneralPreferences(obj.generalPreferences);
+  }
+
+  if (Array.isArray(obj.mcpServers)) {
+    const seenIds = new Set<string>();
+    for (const entry of obj.mcpServers) {
+      const normalized = normalizeMcpServer(entry);
+      if (normalized && !seenIds.has(normalized.id)) {
+        seenIds.add(normalized.id);
+        settings.mcpServers.push(normalized);
+      }
+    }
   }
 
   return settings;
@@ -545,6 +770,71 @@ export class RuntimeSettingsStore {
     return this.getPermissionPolicy();
   }
 
+  getGeneralPreferences(): GeneralUserPreferences {
+    return cloneGeneralPreferences(this.settings.generalPreferences);
+  }
+
+  async updateGeneralPreferences(
+    patch: PreferencesUpdateRpcParams
+  ): Promise<GeneralUserPreferences> {
+    await this.mutate((draft) => {
+      const current = draft.generalPreferences;
+      draft.generalPreferences = {
+        customInstructions:
+          typeof patch.customInstructions === 'string'
+            ? sanitizeCustomInstructions(patch.customInstructions)
+            : current.customInstructions,
+        defaultExpandThinking:
+          typeof patch.defaultExpandThinking === 'boolean'
+            ? patch.defaultExpandThinking
+            : current.defaultExpandThinking,
+        desktopNotifications:
+          typeof patch.desktopNotifications === 'boolean'
+            ? patch.desktopNotifications
+            : current.desktopNotifications
+      };
+    });
+    return this.getGeneralPreferences();
+  }
+
+  listMcpServers(): McpServerConfigItem[] {
+    return this.settings.mcpServers.map(cloneMcpServer);
+  }
+
+  getMcpServer(id: string): McpServerConfigItem | undefined {
+    const found = this.settings.mcpServers.find((entry) => entry.id === id);
+    return found ? cloneMcpServer(found) : undefined;
+  }
+
+  async upsertMcpServer(input: McpUpsertServerRpcParams): Promise<McpServerConfigItem> {
+    const sanitized = sanitizeMcpServerConfigInput(input);
+    await this.mutate((draft) => {
+      const idx = draft.mcpServers.findIndex((entry) => entry.id === sanitized.id);
+      if (idx >= 0) {
+        draft.mcpServers[idx] = cloneMcpServer(sanitized);
+      } else {
+        draft.mcpServers.push(cloneMcpServer(sanitized));
+      }
+    });
+    return cloneMcpServer(sanitized);
+  }
+
+  async removeMcpServer(id: string): Promise<boolean> {
+    const trimmed = id.trim();
+    if (trimmed.length === 0) {
+      return false;
+    }
+    let existed = false;
+    await this.mutate((draft) => {
+      const next = draft.mcpServers.filter((entry) => entry.id !== trimmed);
+      if (next.length !== draft.mcpServers.length) {
+        existed = true;
+        draft.mcpServers = next;
+      }
+    });
+    return existed;
+  }
+
   getSnapshot(): PersistedRuntimeSettings {
     const configuredModels: Record<string, ProviderModelConfigItem> = {};
     for (const [id, item] of Object.entries(this.settings.configuredModels)) {
@@ -554,7 +844,9 @@ export class RuntimeSettingsStore {
       version: 1,
       bridgeConfigs: this.getBridgeConfigs(),
       configuredModels,
-      permissionPolicy: this.getPermissionPolicy()
+      permissionPolicy: this.getPermissionPolicy(),
+      generalPreferences: this.getGeneralPreferences(),
+      mcpServers: this.listMcpServers()
     };
   }
 

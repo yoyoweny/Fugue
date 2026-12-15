@@ -28,11 +28,15 @@ export {
 } from './services/daemon-client';
 
 export {
+  NATIVE_MENU_ACTION_EVENT,
   READ_ONLY_VOLUME_PREFIX,
   UPDATER_PROGRESS_EVENT,
   computeUpdateProgress,
   createTauriUpdaterClient,
+  getDataDirPath,
+  listenNativeMenuActions,
   parseUpdaterError,
+  revealDataDir,
   type AppUpdateInfo,
   type AppUpdateProgress,
   type AppUpdateState,
@@ -82,6 +86,8 @@ export {
   type KnowledgeDocumentExcerpt,
   type MultiAgentDiffCard,
   type PendingToolApproval,
+  type RightPanelTabId,
+  type SideChatTurn,
   type WorkbenchDataset,
   type WorkbenchTabId
 } from './state/demo-data';

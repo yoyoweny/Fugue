@@ -3,6 +3,7 @@ import {
   computeOutputReserve,
   computeTriggerThreshold,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
+  DEFAULT_GENERAL_USER_PREFERENCES,
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
   normalizeExecutionPermissionMode,
@@ -17,8 +18,14 @@ import {
   type ExecutionPermissionMode,
   type ExecutionPermissionPolicy,
   type ExplicitReasoningEffort,
+  type GeneralUserPreferences,
   type KnowledgeCollection,
   type KnowledgeDocumentMeta,
+  type McpServerConfigItem,
+  type McpServerRuntimeStatus,
+  type McpTestServerRpcParams,
+  type McpTestServerRpcResult,
+  type McpUpsertServerRpcParams,
   type ModelProfile,
   type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
@@ -27,6 +34,7 @@ import {
   type PersistedInspectorTurn,
   type PersistedPendingApproval,
   type PersistedToolStep,
+  type PreferencesUpdateRpcParams,
   type ProjectInspectGitRpcResult,
   type ProjectWorkspace,
   type ProviderCredentialStatus,
@@ -36,8 +44,13 @@ import {
   type ProviderFetchedModelItem,
   type ProviderModelConfigItem,
   type ReasoningEffortLevel,
+  type SideChatMessageItem,
   type ThinkingSupportMode,
-  type WorkspaceIsolationMode
+  type WorkspaceGitDiffRpcResult,
+  type WorkspaceIsolationMode,
+  type WorkspaceReadFileRpcResult,
+  type WorkspaceRunCommandRpcResult,
+  type WorkspaceTreeEntry
 } from '@fugue/protocol';
 import type {
   CreateKbCollectionInput,
@@ -66,6 +79,8 @@ import {
   type KnowledgeDocumentExcerpt,
   type MultiAgentDiffCard,
   type PendingToolApproval,
+  type RightPanelTabId,
+  type SideChatTurn,
   type WorkbenchDataset,
   type WorkbenchTabId
 } from './demo-data';
@@ -168,6 +183,45 @@ function clonePermissionPolicy(
     allowedCommandPrefixes: [...(source.allowedCommandPrefixes ?? [])],
     deniedCommandPatterns: [...(source.deniedCommandPatterns ?? [])]
   };
+}
+
+function cloneGeneralPreferences(
+  prefs?: Partial<GeneralUserPreferences>
+): GeneralUserPreferences {
+  return {
+    customInstructions:
+      typeof prefs?.customInstructions === 'string'
+        ? prefs.customInstructions
+        : DEFAULT_GENERAL_USER_PREFERENCES.customInstructions,
+    defaultExpandThinking:
+      typeof prefs?.defaultExpandThinking === 'boolean'
+        ? prefs.defaultExpandThinking
+        : DEFAULT_GENERAL_USER_PREFERENCES.defaultExpandThinking,
+    desktopNotifications:
+      typeof prefs?.desktopNotifications === 'boolean'
+        ? prefs.desktopNotifications
+        : DEFAULT_GENERAL_USER_PREFERENCES.desktopNotifications
+  };
+}
+
+const RIGHT_PANEL_DEFAULT_WIDTH = 420;
+const RIGHT_PANEL_MIN_WIDTH = 320;
+const RIGHT_PANEL_MAX_WIDTH = 680;
+const DEFAULT_STALE_UPDATE_CHECK_MS = 30 * 60 * 1_000;
+const LONG_RUN_NOTIFICATION_THRESHOLD_MS = 5_000;
+
+const PROJECT_ONLY_RIGHT_PANEL_TABS: ReadonlySet<RightPanelTabId> = new Set<RightPanelTabId>([
+  'diff',
+  'files',
+  'terminal',
+  'preview'
+]);
+
+function clampRightPanelWidth(raw: number): number {
+  if (!Number.isFinite(raw)) {
+    return RIGHT_PANEL_DEFAULT_WIDTH;
+  }
+  return Math.min(RIGHT_PANEL_MAX_WIDTH, Math.max(RIGHT_PANEL_MIN_WIDTH, Math.round(raw)));
 }
 
 function sanitizeStringList(list: readonly string[]): string[] {
@@ -322,6 +376,8 @@ export interface WorkbenchState extends WorkbenchDataset {
   activeTab: WorkbenchTabId;
   sidebarOpen: boolean;
   inspectorOpen: boolean;
+  rightPanelTab: RightPanelTabId;
+  rightPanelWidth: number;
   themePreference: ThemePreference;
   localePreference: LocalePreference;
   sendShortcut: SendShortcutPreference;
@@ -335,6 +391,14 @@ export interface WorkbenchState extends WorkbenchDataset {
   activeCitation: ActiveCitationModal | null;
   statusBanner?: string;
   updateState: AppUpdateState;
+  generalPreferences: GeneralUserPreferences;
+  mcpServers: McpServerConfigItem[];
+  mcpStatuses: McpServerRuntimeStatus[];
+  workspaceGitDiffByAgent: Record<string, WorkspaceGitDiffRpcResult>;
+  workspaceTreeByAgent: Record<string, WorkspaceTreeEntry[]>;
+  sideChatByAgent: Record<string, SideChatTurn[]>;
+  sideChatBusyByAgent: Record<string, boolean>;
+  pendingComposerInsert: { agentId: string; text: string; nonce: number } | null;
 }
 
 type StoreListener = () => void;
@@ -344,7 +408,8 @@ const STORAGE_KEYS = {
   locale: 'fugue.pref.locale',
   sendShortcut: 'fugue.pref.sendShortcut',
   reasoningEffortByAgent: 'fugue.pref.reasoningEffortByAgent',
-  autoDownloadUpdates: 'fugue.pref.autoDownloadUpdates'
+  autoDownloadUpdates: 'fugue.pref.autoDownloadUpdates',
+  rightPanelWidth: 'fugue.pref.rightPanelWidth'
 } as const;
 
 const INITIAL_UPDATE_CHECK_DELAY_MS = 8_000;
@@ -422,6 +487,26 @@ function readStoredBooleanPreference(key: string, fallback: boolean): boolean {
     // Ignore read failure.
   }
   return fallback;
+}
+
+function readStoredRightPanelWidth(): number {
+  const storage = getSafeStorage();
+  if (!storage) {
+    return RIGHT_PANEL_DEFAULT_WIDTH;
+  }
+  try {
+    const raw = storage.getItem(STORAGE_KEYS.rightPanelWidth);
+    if (!raw) {
+      return RIGHT_PANEL_DEFAULT_WIDTH;
+    }
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed)) {
+      return clampRightPanelWidth(parsed);
+    }
+  } catch {
+    // Ignore read failure.
+  }
+  return RIGHT_PANEL_DEFAULT_WIDTH;
 }
 
 function readStoredReasoningMap(): Record<string, ReasoningEffortLevel> {
@@ -932,6 +1017,8 @@ export class WorkbenchStore {
   private demoStreamTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly hydratedAgents = new Set<string>();
   private readonly promptByRunId = new Map<string, string>();
+  private readonly runStartedAtByRunId = new Map<string, number>();
+  private composerInsertNonce = 0;
   private updaterClient: UpdaterClient;
   private readonly initialUpdateCheckDelayMs: number;
   private readonly periodicUpdateCheckIntervalMs: number;
@@ -984,6 +1071,8 @@ export class WorkbenchStore {
       activeTab: 'chat',
       sidebarOpen: true,
       inspectorOpen: false,
+      rightPanelTab: firstAgent?.projectId === GENERAL_PROJECT_ID ? 'inspector' : 'diff',
+      rightPanelWidth: readStoredRightPanelWidth(),
       themePreference: readStoredPreference<ThemePreference>(
         STORAGE_KEYS.theme,
         VALID_THEMES,
@@ -1015,7 +1104,15 @@ export class WorkbenchStore {
         currentVersion: '',
         status: 'idle',
         autoDownload: readStoredBooleanPreference(STORAGE_KEYS.autoDownloadUpdates, true)
-      }
+      },
+      generalPreferences: cloneGeneralPreferences(),
+      mcpServers: [],
+      mcpStatuses: [],
+      workspaceGitDiffByAgent: {},
+      workspaceTreeByAgent: {},
+      sideChatByAgent: {},
+      sideChatBusyByAgent: {},
+      pendingComposerInsert: null
     };
 
     this.batcher = new StreamDeltaBatcher({
@@ -1119,6 +1216,7 @@ export class WorkbenchStore {
     this.activeStreamProjectId = undefined;
     this.hydratedAgents.clear();
     this.promptByRunId.clear();
+    this.runStartedAtByRunId.clear();
   }
 
   private async hydrateLiveSession(
@@ -1138,7 +1236,9 @@ export class WorkbenchStore {
         credRes,
         bridgeRes,
         globalKbCollections,
-        permissionRes
+        permissionRes,
+        generalPrefsRes,
+        mcpServersRes
       ] = await Promise.all([
         client.listProjects(),
         client.listAgents(GENERAL_PROJECT_ID).catch(() => []),
@@ -1154,13 +1254,20 @@ export class WorkbenchStore {
         client.listKbCollections({ scope: 'global' }).catch(() => []),
         client
           .getPermissionPolicy()
-          .catch(() => ({ policy: clonePermissionPolicy(this.state.permissionPolicy) }))
+          .catch(() => ({ policy: clonePermissionPolicy(this.state.permissionPolicy) })),
+        client
+          .getGeneralPreferences()
+          .catch(() => ({ preferences: cloneGeneralPreferences(this.state.generalPreferences) })),
+        client.listMcpServers().catch(() => ({ servers: [], statuses: [] }))
       ]);
 
       const projects = rawProjects.filter((p) => p.projectId !== GENERAL_PROJECT_ID);
       const bridgeStatuses =
         bridgeRes.bridges.length > 0 ? bridgeRes.bridges : defaultDisabledBridgeStatuses();
       const permissionPolicy = clonePermissionPolicy(permissionRes.policy);
+      const generalPreferences = cloneGeneralPreferences(generalPrefsRes.preferences);
+      const mcpServers = mcpServersRes.servers;
+      const mcpStatuses = mcpServersRes.statuses;
       const providerCredentials =
         credRes.credentials.length > 0 ? credRes.credentials : defaultProviderCredentials();
       const providerAccounts =
@@ -1200,6 +1307,9 @@ export class WorkbenchStore {
           providerAccounts,
           bridgeStatuses,
           permissionPolicy,
+          generalPreferences,
+          mcpServers,
+          mcpStatuses,
           kbCollections: globalKbCollections,
           kbDocuments: globalKbDocLists.flat(),
           kbExcerpts: {},
@@ -1277,6 +1387,9 @@ export class WorkbenchStore {
         providerAccounts,
         bridgeStatuses,
         permissionPolicy,
+        generalPreferences,
+        mcpServers,
+        mcpStatuses,
         kbCollections,
         kbDocuments: kbDocLists.flat(),
         kbExcerpts: {},
@@ -1300,6 +1413,9 @@ export class WorkbenchStore {
 
       if (firstAgent) {
         await this.hydrateAgentHistory(firstAgent.projectId, firstAgent.agentId);
+        if (firstAgent.projectId !== GENERAL_PROJECT_ID) {
+          void this.refreshWorkspaceDiff(firstAgent.agentId);
+        }
       }
       this.connectProjectStream(initialStreamProjectId);
     } catch (err) {
@@ -1422,8 +1538,12 @@ export class WorkbenchStore {
         activeProjectId: projectId,
         activeAgentId: nextAgentId,
         newChatDraft: null,
+        ...(nextAgentId ? {} : { inspectorOpen: false }),
         selectedInspectorTurnId: latestTurn?.id
       }));
+      if (nextAgentId) {
+        void this.refreshWorkspaceDiff(nextAgentId);
+      }
     }
 
     if (this.client && this.state.connectionMode === 'live') {
@@ -1454,14 +1574,23 @@ export class WorkbenchStore {
       this.state.inspectorTurns.filter((t) => t.agentId === agentId)
     )[0];
     const nextProjectId = agent.projectId === GENERAL_PROJECT_ID ? '' : agent.projectId;
+    const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
 
     this.setState((prev) => ({
       ...prev,
       activeProjectId: nextProjectId,
       activeAgentId: agentId,
       newChatDraft: null,
+      rightPanelTab:
+        isStandalone && PROJECT_ONLY_RIGHT_PANEL_TABS.has(prev.rightPanelTab)
+          ? 'side-chat'
+          : prev.rightPanelTab,
       selectedInspectorTurnId: latestTurn?.id
     }));
+
+    if (!isStandalone) {
+      void this.refreshWorkspaceDiff(agentId);
+    }
 
     if (this.client && this.state.connectionMode === 'live') {
       void (async () => {
@@ -1810,6 +1939,454 @@ export class WorkbenchStore {
     }
   }
 
+  async checkForUpdateIfStale(minIntervalMs = DEFAULT_STALE_UPDATE_CHECK_MS): Promise<void> {
+    if (!this.updaterClient.supported || this.disposed) {
+      return;
+    }
+    const lastCheckedAt = this.state.updateState.lastCheckedAt;
+    if (lastCheckedAt !== undefined && Date.now() - lastCheckedAt < minIntervalMs) {
+      return;
+    }
+    await this.checkForUpdate({ silent: true });
+  }
+
+  async updateGeneralPreferences(patch: PreferencesUpdateRpcParams): Promise<void> {
+    const optimistic = cloneGeneralPreferences({
+      ...this.state.generalPreferences,
+      ...patch
+    });
+    this.setState((prev) => ({
+      ...prev,
+      generalPreferences: optimistic
+    }));
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.updateGeneralPreferences(patch);
+      this.setState((prev) => ({
+        ...prev,
+        generalPreferences: cloneGeneralPreferences(res.preferences)
+      }));
+    }
+  }
+
+  async upsertMcpServer(server: McpUpsertServerRpcParams): Promise<McpServerConfigItem> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.upsertMcpServer(server);
+      const saved = res.server;
+      this.setState((prev) => {
+        const exists = prev.mcpServers.some((item) => item.id === saved.id);
+        const nextServers = exists
+          ? prev.mcpServers.map((item) => (item.id === saved.id ? saved : item))
+          : [...prev.mcpServers, saved];
+        const nextStatuses = res.status
+          ? [
+              ...prev.mcpStatuses.filter((st) => st.id !== res.status!.id),
+              res.status
+            ]
+          : prev.mcpStatuses;
+        return {
+          ...prev,
+          mcpServers: nextServers,
+          mcpStatuses: nextStatuses
+        };
+      });
+      return saved;
+    }
+
+    const id = server.id?.trim() || generateClientId('mcp');
+    const saved: McpServerConfigItem = {
+      id,
+      name: server.name.trim() || id,
+      transport: server.transport,
+      enabled: server.enabled ?? true,
+      ...(server.command !== undefined ? { command: server.command.trim() } : {}),
+      ...(server.args !== undefined ? { args: [...server.args] } : {}),
+      ...(server.url !== undefined ? { url: server.url.trim() } : {}),
+      ...(server.headers !== undefined ? { headers: { ...server.headers } } : {})
+    };
+    this.setState((prev) => {
+      const exists = prev.mcpServers.some((item) => item.id === saved.id);
+      return {
+        ...prev,
+        mcpServers: exists
+          ? prev.mcpServers.map((item) => (item.id === saved.id ? saved : item))
+          : [...prev.mcpServers, saved]
+      };
+    });
+    return saved;
+  }
+
+  async removeMcpServer(id: string): Promise<void> {
+    const cleanId = id.trim();
+    if (!cleanId) {
+      return;
+    }
+    if (this.state.connectionMode === 'live' && this.client) {
+      await this.client.removeMcpServer({ id: cleanId });
+    }
+    this.setState((prev) => ({
+      ...prev,
+      mcpServers: prev.mcpServers.filter((item) => item.id !== cleanId),
+      mcpStatuses: prev.mcpStatuses.filter((st) => st.id !== cleanId)
+    }));
+  }
+
+  async testMcpServer(
+    idOrParams: string | McpTestServerRpcParams
+  ): Promise<McpTestServerRpcResult> {
+    const params: McpTestServerRpcParams =
+      typeof idOrParams === 'string' ? { id: idOrParams } : idOrParams;
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.testMcpServer(params);
+      this.setState((prev) => ({
+        ...prev,
+        mcpStatuses: [
+          ...prev.mcpStatuses.filter((st) => st.id !== res.status.id),
+          res.status
+        ]
+      }));
+      return res;
+    }
+
+    const targetId = params.id ?? params.server?.id ?? 'demo-mcp';
+    const demoStatus: McpServerRuntimeStatus = {
+      id: targetId,
+      connected: true,
+      toolCount: 2,
+      toolNames: ['demo_search', 'demo_fetch']
+    };
+    this.setState((prev) => ({
+      ...prev,
+      mcpStatuses: [
+        ...prev.mcpStatuses.filter((st) => st.id !== demoStatus.id),
+        demoStatus
+      ]
+    }));
+    return { ok: true, status: demoStatus };
+  }
+
+  async refreshWorkspaceDiff(agentId: string): Promise<WorkspaceGitDiffRpcResult | null> {
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    if (!agent || agent.projectId === GENERAL_PROJECT_ID) {
+      return null;
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      try {
+        const result = await this.client.getWorkspaceGitDiff({
+          projectId: agent.projectId,
+          agentId: agent.agentId
+        });
+        this.setState((prev) => ({
+          ...prev,
+          workspaceGitDiffByAgent: {
+            ...prev.workspaceGitDiffByAgent,
+            [agentId]: result
+          }
+        }));
+        return result;
+      } catch {
+        return null;
+      }
+    }
+
+    const demoFiles = this.state.diffs
+      .filter((d) => d.projectId === agent.projectId)
+      .map((d) => ({
+        path: d.filePath,
+        status: 'modified' as const,
+        staged: false,
+        additions: d.additions,
+        deletions: d.deletions,
+        diff: d.diffPreview
+      }));
+    const demoResult: WorkspaceGitDiffRpcResult = {
+      isGitRepo: true,
+      branch: agent.worktreeBranch ?? 'main',
+      files: demoFiles
+    };
+    this.setState((prev) => ({
+      ...prev,
+      workspaceGitDiffByAgent: {
+        ...prev.workspaceGitDiffByAgent,
+        [agentId]: demoResult
+      }
+    }));
+    return demoResult;
+  }
+
+  async loadWorkspaceTree(
+    agentId: string,
+    subPath?: string,
+    depth?: number
+  ): Promise<WorkspaceTreeEntry[]> {
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    if (!agent || agent.projectId === GENERAL_PROJECT_ID) {
+      return [];
+    }
+
+    const cleanSubPath = subPath?.trim();
+    const isRootQuery = !cleanSubPath || cleanSubPath === '.';
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const result = await this.client.listWorkspaceTree({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        ...(cleanSubPath ? { subPath: cleanSubPath } : {}),
+        ...(depth !== undefined ? { depth } : {})
+      });
+      if (isRootQuery) {
+        this.setState((prev) => ({
+          ...prev,
+          workspaceTreeByAgent: {
+            ...prev.workspaceTreeByAgent,
+            [agentId]: result.entries
+          }
+        }));
+      }
+      return result.entries;
+    }
+
+    const demoEntries: WorkspaceTreeEntry[] = [
+      {
+        name: 'src',
+        path: 'src',
+        type: 'directory',
+        children: [
+          { name: 'index.ts', path: 'src/index.ts', type: 'file', size: 1_240 },
+          { name: 'runtime.ts', path: 'src/runtime.ts', type: 'file', size: 3_480 }
+        ]
+      },
+      { name: 'README.md', path: 'README.md', type: 'file', size: 860 },
+      { name: 'package.json', path: 'package.json', type: 'file', size: 520 }
+    ];
+    if (isRootQuery) {
+      this.setState((prev) => ({
+        ...prev,
+        workspaceTreeByAgent: {
+          ...prev.workspaceTreeByAgent,
+          [agentId]: demoEntries
+        }
+      }));
+    }
+    return demoEntries;
+  }
+
+  async readWorkspaceFile(
+    agentId: string,
+    filePath: string,
+    maxBytes?: number
+  ): Promise<WorkspaceReadFileRpcResult> {
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    if (!agent || agent.projectId === GENERAL_PROJECT_ID) {
+      throw new Error('Workspace files are only available for project agents.');
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      return this.client.readWorkspaceFile({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        path: filePath,
+        ...(maxBytes !== undefined ? { maxBytes } : {})
+      });
+    }
+
+    const demoContent = `// Demo preview for ${filePath}\nexport const project = '${agent.projectId}';\n`;
+    return {
+      path: filePath,
+      content: demoContent,
+      lineCount: 2,
+      truncated: false,
+      binary: false
+    };
+  }
+
+  async runWorkspaceCommand(
+    agentId: string,
+    command: string,
+    timeoutMs?: number
+  ): Promise<WorkspaceRunCommandRpcResult> {
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    if (!agent || agent.projectId === GENERAL_PROJECT_ID) {
+      throw new Error('Workspace terminal is only available for project agents.');
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const result = await this.client.runWorkspaceCommand({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        command,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {})
+      });
+      void this.refreshWorkspaceDiff(agentId);
+      return result;
+    }
+
+    const project = this.state.projects.find((p) => p.projectId === agent.projectId);
+    return {
+      cwd: agent.worktreePath ?? project?.workspaceRoot ?? '/workspace/demo',
+      exitCode: 0,
+      stdout: `[Demo Mode] $ ${command}\nCommand executed in demo sandbox.\n`,
+      stderr: '',
+      durationMs: 12,
+      timedOut: false
+    };
+  }
+
+  async sendSideChatPrompt(agentId: string, prompt: string): Promise<void> {
+    const trimmed = prompt.trim();
+    if (!trimmed || this.state.sideChatBusyByAgent[agentId]) {
+      return;
+    }
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    if (!agent) {
+      return;
+    }
+
+    const priorTurns = this.state.sideChatByAgent[agentId] ?? [];
+    const history: SideChatMessageItem[] = priorTurns.map((turn) => ({
+      role: turn.role,
+      text: turn.text
+    }));
+    const userTurn: SideChatTurn = {
+      id: generateClientId('side-u'),
+      role: 'user',
+      text: trimmed,
+      createdAt: Date.now()
+    };
+
+    this.setState((prev) => ({
+      ...prev,
+      sideChatByAgent: {
+        ...prev.sideChatByAgent,
+        [agentId]: [...(prev.sideChatByAgent[agentId] ?? []), userTurn]
+      },
+      sideChatBusyByAgent: {
+        ...prev.sideChatBusyByAgent,
+        [agentId]: true
+      }
+    }));
+
+    try {
+      if (this.state.connectionMode === 'live' && this.client) {
+        const effort = this.state.reasoningEffortByAgent[agentId] ?? agent.reasoningEffort;
+        const res = await this.client.runSideChat({
+          projectId: agent.projectId,
+          parentAgentId: agent.agentId,
+          prompt: trimmed,
+          history,
+          modelId: agent.modelId,
+          ...(effort !== undefined ? { reasoningEffort: effort } : {})
+        });
+        const assistantTurn: SideChatTurn = {
+          id: generateClientId('side-a'),
+          role: 'assistant',
+          text: res.text,
+          ...(res.thinking ? { thinking: res.thinking } : {}),
+          modelId: res.modelId,
+          createdAt: Date.now()
+        };
+        this.setState((prev) => ({
+          ...prev,
+          sideChatByAgent: {
+            ...prev.sideChatByAgent,
+            [agentId]: [...(prev.sideChatByAgent[agentId] ?? []), assistantTurn]
+          }
+        }));
+      } else {
+        const assistantTurn: SideChatTurn = {
+          id: generateClientId('side-a'),
+          role: 'assistant',
+          text: `Side-chat summary for "${trimmed}": context stays isolated from the main thread. Click "Insert summary to main chat" whenever you want to bring findings back.`,
+          modelId: agent.modelId,
+          createdAt: Date.now()
+        };
+        this.setState((prev) => ({
+          ...prev,
+          sideChatByAgent: {
+            ...prev.sideChatByAgent,
+            [agentId]: [...(prev.sideChatByAgent[agentId] ?? []), assistantTurn]
+          }
+        }));
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const errorTurn: SideChatTurn = {
+        id: generateClientId('side-err'),
+        role: 'assistant',
+        text: `Side chat error: ${detail}`,
+        createdAt: Date.now()
+      };
+      this.setState((prev) => ({
+        ...prev,
+        sideChatByAgent: {
+          ...prev.sideChatByAgent,
+          [agentId]: [...(prev.sideChatByAgent[agentId] ?? []), errorTurn]
+        }
+      }));
+    } finally {
+      this.setState((prev) => ({
+        ...prev,
+        sideChatBusyByAgent: {
+          ...prev.sideChatBusyByAgent,
+          [agentId]: false
+        }
+      }));
+    }
+  }
+
+  clearSideChat(agentId: string): void {
+    this.setState((prev) => ({
+      ...prev,
+      sideChatByAgent: omitRecordKey(prev.sideChatByAgent, agentId)
+    }));
+  }
+
+  insertIntoComposer(agentId: string, text: string): void {
+    const trimmed = text.trim();
+    if (!agentId || !trimmed) {
+      return;
+    }
+    this.composerInsertNonce += 1;
+    this.setState((prev) => ({
+      ...prev,
+      pendingComposerInsert: {
+        agentId,
+        text: trimmed,
+        nonce: this.composerInsertNonce
+      }
+    }));
+  }
+
+  clearPendingComposerInsert(): void {
+    if (this.state.pendingComposerInsert === null) {
+      return;
+    }
+    this.setState((prev) => ({
+      ...prev,
+      pendingComposerInsert: null
+    }));
+  }
+
+  private notifyInBackground(title: string, body: string): void {
+    if (!this.state.generalPreferences.desktopNotifications) {
+      return;
+    }
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      return;
+    }
+    const NotificationCtor = (globalThis as { Notification?: typeof Notification }).Notification;
+    if (!NotificationCtor || NotificationCtor.permission !== 'granted') {
+      return;
+    }
+    try {
+      new NotificationCtor(title, { body });
+    } catch {
+      // Ignore notification construction errors in restricted WebViews.
+    }
+  }
+
   private clearUpdateCheckTimers(): void {
     if (this.initialUpdateCheckTimer !== undefined) {
       clearTimeout(this.initialUpdateCheckTimer);
@@ -1899,11 +2476,86 @@ export class WorkbenchStore {
     this.setState((prev) => ({ ...prev, sidebarOpen: !prev.sidebarOpen }));
   }
 
-  toggleInspector(open?: boolean): void {
+  openRightPanel(tab: RightPanelTabId): void {
+    const activeAgentId = this.state.activeAgentId;
+    if (!activeAgentId || this.state.newChatDraft !== null) {
+      return;
+    }
+    const agent = this.state.agents.find((a) => a.agentId === activeAgentId);
+    if (!agent) {
+      return;
+    }
+    const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
+    const resolvedTab: RightPanelTabId =
+      isStandalone && PROJECT_ONLY_RIGHT_PANEL_TABS.has(tab) ? 'side-chat' : tab;
+
     this.setState((prev) => ({
       ...prev,
-      inspectorOpen: open !== undefined ? open : !prev.inspectorOpen
+      inspectorOpen: true,
+      rightPanelTab: resolvedTab
     }));
+
+    if (!isStandalone) {
+      if (resolvedTab === 'diff') {
+        void this.refreshWorkspaceDiff(activeAgentId);
+      } else if (resolvedTab === 'files' && !this.state.workspaceTreeByAgent[activeAgentId]) {
+        void this.loadWorkspaceTree(activeAgentId);
+      }
+    }
+  }
+
+  toggleRightPanelTab(tab: RightPanelTabId): void {
+    const activeAgentId = this.state.activeAgentId;
+    if (!activeAgentId || this.state.newChatDraft !== null) {
+      return;
+    }
+    const agent = this.state.agents.find((a) => a.agentId === activeAgentId);
+    if (!agent) {
+      return;
+    }
+    const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
+    const resolvedTab: RightPanelTabId =
+      isStandalone && PROJECT_ONLY_RIGHT_PANEL_TABS.has(tab) ? 'side-chat' : tab;
+
+    if (this.state.inspectorOpen && this.state.rightPanelTab === resolvedTab) {
+      this.setState((prev) => ({ ...prev, inspectorOpen: false }));
+      return;
+    }
+    this.openRightPanel(resolvedTab);
+  }
+
+  setRightPanelWidth(width: number): void {
+    const clamped = clampRightPanelWidth(width);
+    writeStoredValue(STORAGE_KEYS.rightPanelWidth, String(clamped));
+    this.setState((prev) => ({ ...prev, rightPanelWidth: clamped }));
+  }
+
+  toggleInspector(open?: boolean): void {
+    const nextOpen = open !== undefined ? open : !this.state.inspectorOpen;
+    if (!nextOpen) {
+      this.setState((prev) => ({ ...prev, inspectorOpen: false }));
+      return;
+    }
+
+    const activeAgentId = this.state.activeAgentId;
+    if (!activeAgentId || this.state.newChatDraft !== null) {
+      this.setState((prev) => ({ ...prev, inspectorOpen: false }));
+      return;
+    }
+    const agent = this.state.agents.find((a) => a.agentId === activeAgentId);
+    if (!agent) {
+      this.setState((prev) => ({ ...prev, inspectorOpen: false }));
+      return;
+    }
+
+    const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
+    const defaultTab: RightPanelTabId = isStandalone
+      ? 'inspector'
+      : (this.state.workspaceGitDiffByAgent[activeAgentId]?.files.length ?? 0) > 0
+        ? 'diff'
+        : 'files';
+
+    this.openRightPanel(defaultTab);
   }
 
   setThemePreference(pref: ThemePreference): void {
@@ -2947,6 +3599,7 @@ export class WorkbenchStore {
         activeProjectId: targetProjectId ?? '',
         activeMainView: 'chat',
         activeTab: 'chat',
+        inspectorOpen: false,
         newChatDraft: {
           ...prev.newChatDraft,
           projectId: targetProjectId,
@@ -3557,7 +4210,14 @@ export class WorkbenchStore {
           : {}),
         ...(resolvedDefaultEffort !== undefined
           ? { defaultReasoningEffort: resolvedDefaultEffort }
-          : {})
+          : {}),
+        ...(params.thinkingMetadataSource !== undefined
+          ? { thinkingMetadataSource: params.thinkingMetadataSource }
+          : existing?.thinkingMetadataSource !== undefined
+            ? { thinkingMetadataSource: existing.thinkingMetadataSource }
+            : fetchedFallback?.thinkingMetadataSource !== undefined
+              ? { thinkingMetadataSource: fetchedFallback.thinkingMetadataSource }
+              : {})
       };
     }
 
@@ -4114,12 +4774,22 @@ export class WorkbenchStore {
       return;
     }
     const client = this.client;
-    const [credRes, bridgeRes, modelRes, configuredRes, permissionRes] = await Promise.all([
+    const [
+      credRes,
+      bridgeRes,
+      modelRes,
+      configuredRes,
+      permissionRes,
+      generalPrefsRes,
+      mcpServersRes
+    ] = await Promise.all([
       client.listProviderCredentials().catch(() => undefined),
       client.listBridgeStatus().catch(() => undefined),
       client.listModelProfiles().catch(() => undefined),
       client.listConfiguredModels().catch(() => undefined),
-      client.getPermissionPolicy().catch(() => undefined)
+      client.getPermissionPolicy().catch(() => undefined),
+      client.getGeneralPreferences().catch(() => undefined),
+      client.listMcpServers().catch(() => undefined)
     ]);
 
     this.setState((prev) => {
@@ -4139,7 +4809,12 @@ export class WorkbenchStore {
         configuredModels: configuredRes?.models ?? prev.configuredModels,
         permissionPolicy: permissionRes
           ? clonePermissionPolicy(permissionRes.policy)
-          : prev.permissionPolicy
+          : prev.permissionPolicy,
+        generalPreferences: generalPrefsRes
+          ? cloneGeneralPreferences(generalPrefsRes.preferences)
+          : prev.generalPreferences,
+        mcpServers: mcpServersRes ? mcpServersRes.servers : prev.mcpServers,
+        mcpStatuses: mcpServersRes ? mcpServersRes.statuses : prev.mcpStatuses
       };
     });
   }
@@ -4168,6 +4843,7 @@ export class WorkbenchStore {
 
     switch (payload.type) {
       case 'run.started': {
+        this.runStartedAtByRunId.set(envelope.runId, envelope.timestamp);
         this.setState((prev) => ({
           ...prev,
           agents: prev.agents.map((a) =>
@@ -4262,6 +4938,10 @@ export class WorkbenchStore {
         this.batcher.flushNow();
         const trackedPrompt = this.promptByRunId.get(envelope.runId);
         this.promptByRunId.delete(envelope.runId);
+        const runStartedAt = this.runStartedAtByRunId.get(envelope.runId);
+        this.runStartedAtByRunId.delete(envelope.runId);
+        const runDurationMs =
+          runStartedAt !== undefined ? Math.max(0, envelope.timestamp - runStartedAt) : 0;
 
         let shouldRefreshAuth = false;
         this.setState((prev) => {
@@ -4382,6 +5062,24 @@ export class WorkbenchStore {
         if (shouldRefreshAuth) {
           void this.refreshRuntimeSettings();
         }
+        if (envelope.projectId !== GENERAL_PROJECT_ID) {
+          void this.refreshWorkspaceDiff(envelope.agentId);
+        }
+        if (
+          runDurationMs > LONG_RUN_NOTIFICATION_THRESHOLD_MS &&
+          (payload.status === 'completed' || payload.status === 'failed')
+        ) {
+          const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
+          const agentName = agent?.displayName ?? 'Fugue';
+          this.notifyInBackground(
+            payload.status === 'failed'
+              ? `${agentName} · Run failed`
+              : `${agentName} · Response ready`,
+            payload.status === 'failed'
+              ? payload.error?.trim().slice(0, 140) || 'Model request failed.'
+              : 'Your task finished running in the background.'
+          );
+        }
         break;
       }
       case 'turn.llm_request': {
@@ -4468,6 +5166,13 @@ export class WorkbenchStore {
             approval
           ]
         }));
+        {
+          const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
+          this.notifyInBackground(
+            `${agent?.displayName ?? 'Fugue'} · Approval required`,
+            `Tool "${payload.toolName}" is waiting for your confirmation.`
+          );
+        }
         break;
       }
       case 'tool.approval_resolved': {
@@ -4647,6 +5352,17 @@ export class WorkbenchStore {
             ...prev,
             diffs: [diffCard, ...prev.diffs.filter((d) => d.id !== diffCard.id)]
           }));
+        }
+        if (
+          envelope.projectId !== GENERAL_PROJECT_ID &&
+          payload.ok &&
+          (Boolean(payload.filePath) ||
+            Boolean(payload.diffPreview) ||
+            payload.toolName === 'write_file' ||
+            payload.toolName === 'edit_file' ||
+            payload.toolName === 'run_shell')
+        ) {
+          void this.refreshWorkspaceDiff(envelope.agentId);
         }
         break;
       }

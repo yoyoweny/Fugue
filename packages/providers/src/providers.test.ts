@@ -1154,7 +1154,8 @@ describe('@fugue/providers fetchProviderModels', () => {
       maxContextWindow: 128_000,
       effectiveContextLimit: 128_000,
       maxOutputTokens: 16_384,
-      thinkingSupport: 'always_on'
+      thinkingSupport: 'always_on',
+      thinkingMetadataSource: 'catalog'
     });
 
     const customDeepSeek = result.models.find((m) => m.id === 'deepseek-v3-custom');
@@ -1166,7 +1167,8 @@ describe('@fugue/providers fetchProviderModels', () => {
       maxContextWindow: 128_000,
       effectiveContextLimit: 128_000,
       maxOutputTokens: 8_192,
-      thinkingSupport: 'none'
+      thinkingSupport: 'none',
+      thinkingMetadataSource: 'catalog'
     });
 
     expect(result.models.find((m) => m.id === 'qwen-turbo')?.dialect).toBe('qwen-compatible');
@@ -1199,7 +1201,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         maxContextWindow: 128_000,
         effectiveContextLimit: 128_000,
         maxOutputTokens: 8_192,
-        thinkingSupport: 'none'
+        thinkingSupport: 'none',
+        thinkingMetadataSource: 'catalog'
       }
     ]);
   });
@@ -1240,7 +1243,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         effectiveContextLimit: 128_000,
         maxOutputTokens: 8_192,
         thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'max'],
+        thinkingMetadataSource: 'catalog'
       },
       {
         id: 'claude-sonnet-4-5',
@@ -1251,7 +1255,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         effectiveContextLimit: 200_000,
         maxOutputTokens: 64_000,
         thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'max'],
+        thinkingMetadataSource: 'catalog'
       }
     ]);
   });
@@ -1309,7 +1314,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         effectiveContextLimit: 512_000,
         maxOutputTokens: 65_536,
         thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high']
+        supportedReasoningEfforts: ['low', 'medium', 'high'],
+        thinkingMetadataSource: 'catalog'
       },
       {
         id: 'gemini-3.0-exp',
@@ -1320,7 +1326,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         effectiveContextLimit: 512_000,
         maxOutputTokens: 65_536,
         thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high']
+        supportedReasoningEfforts: ['low', 'medium', 'high'],
+        thinkingMetadataSource: 'catalog'
       }
     ]);
   });
@@ -1882,7 +1889,8 @@ describe('@fugue/providers fetchProviderModels', () => {
       maxContextWindow: 128_000,
       effectiveContextLimit: 128_000,
       maxOutputTokens: 16_384,
-      thinkingSupport: 'always_on'
+      thinkingSupport: 'always_on',
+      thinkingMetadataSource: 'catalog'
     });
 
     const customDeepSeek = result.models.find((m) => m.id === 'deepseek-v3-custom');
@@ -1894,7 +1902,8 @@ describe('@fugue/providers fetchProviderModels', () => {
       maxContextWindow: 128_000,
       effectiveContextLimit: 128_000,
       maxOutputTokens: 8_192,
-      thinkingSupport: 'none'
+      thinkingSupport: 'none',
+      thinkingMetadataSource: 'catalog'
     });
 
     expect(result.models.find((m) => m.id === 'qwen-turbo')?.dialect).toBe('qwen-compatible');
@@ -1927,7 +1936,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         maxContextWindow: 128_000,
         effectiveContextLimit: 128_000,
         maxOutputTokens: 8_192,
-        thinkingSupport: 'none'
+        thinkingSupport: 'none',
+        thinkingMetadataSource: 'catalog'
       }
     ]);
   });
@@ -1968,7 +1978,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         effectiveContextLimit: 128_000,
         maxOutputTokens: 8_192,
         thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'max'],
+        thinkingMetadataSource: 'catalog'
       },
       {
         id: 'claude-sonnet-4-5',
@@ -1979,7 +1990,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         effectiveContextLimit: 200_000,
         maxOutputTokens: 64_000,
         thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'max'],
+        thinkingMetadataSource: 'catalog'
       }
     ]);
   });
@@ -2037,7 +2049,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         effectiveContextLimit: 512_000,
         maxOutputTokens: 65_536,
         thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high']
+        supportedReasoningEfforts: ['low', 'medium', 'high'],
+        thinkingMetadataSource: 'catalog'
       },
       {
         id: 'gemini-3.0-exp',
@@ -2048,7 +2061,8 @@ describe('@fugue/providers fetchProviderModels', () => {
         effectiveContextLimit: 512_000,
         maxOutputTokens: 65_536,
         thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high']
+        supportedReasoningEfforts: ['low', 'medium', 'high'],
+        thinkingMetadataSource: 'catalog'
       }
     ]);
   });
@@ -2352,7 +2366,8 @@ describe('@fugue/providers capability-driven reasoningEffort forwarding', () => 
       maxOutputTokens: 393_216,
       thinkingSupport: 'effort_levels',
       supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
-      defaultReasoningEffort: 'high'
+      defaultReasoningEffort: 'high',
+      thinkingMetadataSource: 'remote'
     });
 
     // Upstream `effort.supported_levels` overrides outdated builtin preset for deepseek-chat!
@@ -3074,5 +3089,179 @@ describe('@fugue/providers URL normalization, non-chat filtering, effort safety,
         expect(err.providerBody).not.toContain('sk-demo');
       }
     }
+  });
+
+  it('filters non-chat Gemini models, enables none effort on gemini-2.5-flash/lite, and stamps thinkingMetadataSource provenance', async () => {
+    const fetchedGemini = await fetchProviderModels({
+      provider: 'gemini',
+      providerId: 'gemini',
+      apiKey: 'demo-gem-filter-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-4-neon',
+                displayName: 'Gemini 4 Neon',
+                inputTokenLimit: 2_000_000,
+                outputTokenLimit: 131_072,
+                supportedGenerationMethods: ['generateContent'],
+                thinking: true
+              },
+              {
+                name: 'models/gemini-2.5-flash',
+                displayName: 'Gemini 2.5 Flash',
+                inputTokenLimit: 1_048_576,
+                outputTokenLimit: 65_536,
+                supportedGenerationMethods: ['generateContent'],
+                thinking: true
+              },
+              {
+                name: 'models/gemini-2.5-flash-lite',
+                displayName: 'Gemini 2.5 Flash-Lite',
+                inputTokenLimit: 1_048_576,
+                outputTokenLimit: 65_536,
+                supportedGenerationMethods: ['generateContent'],
+                thinking: true
+              },
+              {
+                name: 'models/gemini-2.5-pro',
+                displayName: 'Gemini 2.5 Pro',
+                inputTokenLimit: 1_048_576,
+                outputTokenLimit: 65_536,
+                supportedGenerationMethods: ['generateContent'],
+                thinking: true
+              },
+              {
+                name: 'models/gemini-2.0-flash',
+                displayName: 'Gemini 2.0 Flash',
+                inputTokenLimit: 1_048_576,
+                outputTokenLimit: 8_192,
+                supportedGenerationMethods: ['generateContent'],
+                thinking: false
+              },
+              // Non-chat Gemini models that must be excluded
+              {
+                name: 'models/gemini-nano-banana-2.1',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/gemini-3.1-flash-image',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/gemini-3.8-flash-tts',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/gemini-2.5-flash-native-audio-dialog',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/gemini-2.0-flash-live-001',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/gemini-robotics-er-1.5-preview',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/gemini-2.5-computer-use-preview',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/imagen-3.0-generate-002',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/lyria-realtime-exp',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/veo-3.0',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/aqa',
+                supportedGenerationMethods: ['generateContent']
+              },
+              {
+                name: 'models/gemini-embedding-001',
+                supportedGenerationMethods: ['generateContent']
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    });
+
+    expect(fetchedGemini.models.map((m) => m.id)).toEqual([
+      'gemini-2.0-flash',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-pro',
+      'gemini-4-neon'
+    ]);
+
+    const flash25 = fetchedGemini.models.find((m) => m.id === 'gemini-2.5-flash');
+    expect(flash25?.supportedReasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
+    expect(flash25?.thinkingMetadataSource).toBe('catalog');
+
+    const flash25Lite = fetchedGemini.models.find((m) => m.id === 'gemini-2.5-flash-lite');
+    expect(flash25Lite?.supportedReasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
+    expect(flash25Lite?.thinkingMetadataSource).toBe('catalog');
+
+    const pro25 = fetchedGemini.models.find((m) => m.id === 'gemini-2.5-pro');
+    expect(pro25?.supportedReasoningEfforts).toEqual(['low', 'medium', 'high']);
+    expect(pro25?.thinkingMetadataSource).toBe('catalog');
+
+    const neon = fetchedGemini.models.find((m) => m.id === 'gemini-4-neon');
+    expect(neon?.thinkingMetadataSource).toBe('catalog');
+
+    const flash20 = fetchedGemini.models.find((m) => m.id === 'gemini-2.0-flash');
+    expect(flash20?.thinkingSupport).toBe('none');
+    expect(flash20?.thinkingMetadataSource).toBe('remote');
+
+    // Verify builtin profile for gemini-2.5-flash matches directly via ModelRegistry
+    const registry = new ModelRegistry();
+    expect(registry.get('gemini-2.5-flash')?.capabilities.supportedReasoningEfforts).toEqual([
+      'none',
+      'low',
+      'medium',
+      'high'
+    ]);
+    expect(registry.get('gemini-2.5-pro')?.capabilities.supportedReasoningEfforts).toEqual([
+      'low',
+      'medium',
+      'high'
+    ]);
+
+    // Verify explicit upstream effort tiers vs catalog fallback provenance on OpenAI-compat
+    const fetchedOpenAICompat = await fetchProviderModels({
+      provider: 'openai-compat',
+      apiKey: 'demo-prov-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'deepseek-flash',
+                context_window: 1_048_576,
+                effort: { supported_levels: ['low', 'high', 'max'], default_level: 'high' }
+              },
+              {
+                id: 'o3'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    });
+    expect(
+      fetchedOpenAICompat.models.find((m) => m.id === 'deepseek-flash')?.thinkingMetadataSource
+    ).toBe('remote');
+    expect(fetchedOpenAICompat.models.find((m) => m.id === 'o3')?.thinkingMetadataSource).toBe(
+      'catalog'
+    );
   });
 });

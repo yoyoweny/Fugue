@@ -10,6 +10,7 @@ import {
   computeDefaultEffectiveContextLimit,
   computeOutputReserve,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
+  DEFAULT_GENERAL_USER_PREFERENCES,
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
   normalizeExecutionPermissionMode,
@@ -33,6 +34,14 @@ import {
   type JsonRpcResponse,
   type JsonRpcSuccess,
   type KnowledgeScope,
+  type McpListServersRpcResult,
+  type McpRemoveServerRpcResult,
+  type McpServerConfigItem,
+  type McpServerRuntimeStatus,
+  type McpServerTransport,
+  type McpTestServerRpcResult,
+  type McpUpsertServerRpcParams,
+  type McpUpsertServerRpcResult,
   type ModelListConfiguredRpcResult,
   type ModelListProfilesRpcResult,
   type ModelProfile,
@@ -42,6 +51,9 @@ import {
   type PermissionsUpdatePolicyRpcParams,
   type PermissionsUpdatePolicyRpcResult,
   type PersistedPendingApproval,
+  type PreferencesGetRpcResult,
+  type PreferencesUpdateRpcParams,
+  type PreferencesUpdateRpcResult,
   type ProjectDeleteRpcResult,
   type ProjectInspectGitRpcResult,
   type ProjectRenameRpcResult,
@@ -59,10 +71,18 @@ import {
   type SessionGetHistoryRpcResult,
   type SessionSendRpcParams,
   type SessionSendRpcResult,
+  type SessionSideChatRpcParams,
+  type SessionSideChatRpcResult,
   type SessionSubscribeRpcResult,
+  type SideChatMessageItem,
   type TemporalDocStatus,
+  type ThinkingMetadataSource,
   type ThinkingSupportMode,
+  type WorkspaceGitDiffRpcResult,
   type WorkspaceIsolationMode,
+  type WorkspaceListTreeRpcResult,
+  type WorkspaceReadFileRpcResult,
+  type WorkspaceRunCommandRpcResult,
   type WorkspaceWritePolicy
 } from '@fugue/protocol';
 import {
@@ -74,8 +94,19 @@ import {
   redactKeyFragments,
   type ModelRegistry
 } from '@fugue/providers';
+import { SandboxViolationError } from '@fugue/tools';
 import { normalizeProviderId, requireProvider, type LocalProviderVault } from './provider-vault.js';
-import type { RuntimeSettingsStore, StoredBridgeEngineType } from './runtime-config.js';
+import {
+  sanitizeMcpServerConfigInput,
+  type RuntimeSettingsStore,
+  type StoredBridgeEngineType
+} from './runtime-config.js';
+import {
+  inspectWorkspaceGitDiff,
+  listWorkspaceTree,
+  readWorkspaceFile,
+  runWorkspaceTerminalCommand
+} from './workspace-inspector.js';
 import {
   GitWorktreeManager,
   inspectGitRepository
@@ -111,6 +142,17 @@ export interface GatewaySessionController {
   sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
   resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;
   abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult>;
+  runSideChat?(params: SessionSideChatRpcParams): Promise<SessionSideChatRpcResult>;
+}
+
+export interface GatewayMcpController {
+  listStatuses(): McpServerRuntimeStatus[];
+  syncServer(server: McpServerConfigItem): Promise<McpServerRuntimeStatus>;
+  removeServer(id: string): Promise<void>;
+  testServer(
+    server: McpServerConfigItem,
+    options?: { persisted?: boolean }
+  ): Promise<McpServerRuntimeStatus>;
 }
 
 export interface LocalDaemonGatewayOptions {
@@ -139,6 +181,8 @@ export interface LocalDaemonGatewayOptions {
   runtimeSettings?: RuntimeSettingsStore;
   /** Optional bridge lifecycle configurator enabling `bridge.configure` RPC. */
   configureBridge?: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
+  /** Optional MCP runtime lifecycle controller enabling live `mcp.*` status and testing RPCs. */
+  mcpController?: GatewayMcpController;
   /** Optional hidden directory backing standalone zero-friction chats (`projectId = '__general__'`). */
   generalWorkspaceRoot?: string;
   /** Optional GitWorktreeManager used to auto-provision isolated worktrees when requested on agent.create. */
@@ -196,6 +240,12 @@ const VALID_CLEARANCE_TIERS = new Set<AccessClearanceTier>([
 const VALID_KB_SCOPES = new Set<KnowledgeScope>(['global', 'project']);
 const VALID_TEMPORAL_STATUSES = new Set<TemporalDocStatus>(['active', 'superseded', 'archived']);
 const VALID_THINKING_SUPPORT = new Set<ThinkingSupportMode>(['none', 'always_on', 'effort_levels']);
+const VALID_THINKING_METADATA_SOURCES = new Set<ThinkingMetadataSource>([
+  'remote',
+  'catalog',
+  'manual'
+]);
+const VALID_MCP_TRANSPORTS = new Set<McpServerTransport>(['stdio', 'http']);
 const VALID_AGENT_ENGINE_TYPES = new Set<AgentEngineType>([
   'native',
   'bridge:opencode',
@@ -339,6 +389,64 @@ function readRpcOptionalStringArray(
     throw new OrchestratorValidationError(`RPC parameter "${field}" must be an array of strings.`);
   }
   return val;
+}
+
+function readRpcOptionalStringRecord(
+  params: Record<string, unknown>,
+  field: string
+): Record<string, string> | undefined {
+  const val = params[field];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (!isRecord(val)) {
+    throw new OrchestratorValidationError(
+      `RPC parameter "${field}" must be a string key-value object.`
+    );
+  }
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(val)) {
+    if (typeof entry !== 'string') {
+      throw new OrchestratorValidationError(
+        `RPC parameter "${field}.${key}" must be a string.`
+      );
+    }
+    out[key] = entry;
+  }
+  return out;
+}
+
+function parseRpcMcpUpsertParams(params: Record<string, unknown>): McpUpsertServerRpcParams {
+  const id = readRpcOptionalString(params, 'id');
+  const name = readRpcRequiredString(params, 'name');
+  const rawTransport = readRpcRequiredString(params, 'transport');
+  if (!VALID_MCP_TRANSPORTS.has(rawTransport as McpServerTransport)) {
+    throw new OrchestratorValidationError(
+      `RPC parameter "transport" must be stdio|http, got "${rawTransport}".`
+    );
+  }
+  let enabled: boolean | undefined;
+  if (params.enabled !== undefined && params.enabled !== null) {
+    if (typeof params.enabled !== 'boolean') {
+      throw new OrchestratorValidationError('RPC parameter "enabled" must be a boolean.');
+    }
+    enabled = params.enabled;
+  }
+  const command = readRpcOptionalString(params, 'command');
+  const args = readRpcOptionalStringArray(params, 'args');
+  const url = readRpcOptionalString(params, 'url');
+  const headers = readRpcOptionalStringRecord(params, 'headers');
+
+  return {
+    ...(id !== undefined ? { id } : {}),
+    name,
+    transport: rawTransport as McpServerTransport,
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(command !== undefined ? { command } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(headers !== undefined ? { headers } : {})
+  };
 }
 
 function readRpcOptionalReasoningEffort(
@@ -501,6 +609,7 @@ export class LocalDaemonGateway {
   private readonly configureBridgeFn?: (
     params: BridgeConfigureRpcParams
   ) => Promise<BridgeStatusSummary>;
+  private readonly mcpController?: GatewayMcpController;
   private readonly generalWorkspaceRoot?: string;
   private readonly worktreeManager: GitWorktreeManager;
   private readonly fetchProviderModelsImpl: typeof fetchProviderModels;
@@ -533,6 +642,7 @@ export class LocalDaemonGateway {
     this.providerVault = options.providerVault;
     this.runtimeSettings = options.runtimeSettings;
     this.configureBridgeFn = options.configureBridge;
+    this.mcpController = options.mcpController;
     this.generalWorkspaceRoot = options.generalWorkspaceRoot;
     this.worktreeManager = options.worktreeManager ?? new GitWorktreeManager();
     this.fetchProviderModelsImpl = options.fetchProviderModelsImpl ?? fetchProviderModels;
@@ -1150,7 +1260,133 @@ export class LocalDaemonGateway {
         };
         return sessionHost.abortAgent(abortParams);
       });
+
+      if (sessionHost.runSideChat) {
+        const runSideChat = sessionHost.runSideChat.bind(sessionHost);
+        this.registerMethod(
+          'session.sideChat',
+          async (params): Promise<SessionSideChatRpcResult> => {
+            const projectId = readRpcRequiredString(params, 'projectId');
+            const parentAgentId = readRpcRequiredString(params, 'parentAgentId');
+            const prompt = readRpcRequiredString(params, 'prompt');
+            const modelId = readRpcOptionalString(params, 'modelId');
+            const reasoningEffort = readRpcOptionalReasoningEffort(params);
+
+            let history: SideChatMessageItem[] | undefined;
+            if (params.history !== undefined && params.history !== null) {
+              if (!Array.isArray(params.history)) {
+                throw new OrchestratorValidationError(
+                  'RPC parameter "history" must be an array of { role, text } messages.'
+                );
+              }
+              history = params.history.map((entry, idx) => {
+                if (
+                  !isRecord(entry) ||
+                  (entry.role !== 'user' && entry.role !== 'assistant') ||
+                  typeof entry.text !== 'string'
+                ) {
+                  throw new OrchestratorValidationError(
+                    `RPC parameter "history[${idx}]" must have role user|assistant and string text.`
+                  );
+                }
+                return {
+                  role: entry.role,
+                  text: entry.text
+                };
+              });
+            }
+
+            const sideChatParams: SessionSideChatRpcParams = {
+              projectId,
+              parentAgentId,
+              prompt,
+              ...(history !== undefined ? { history } : {}),
+              ...(modelId !== undefined && modelId.trim().length > 0
+                ? { modelId: modelId.trim() }
+                : {}),
+              ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
+            };
+            return runSideChat(sideChatParams);
+          }
+        );
+      }
     }
+
+    const resolveWorkspaceRootForRpc = (projectId: string, agentId?: string): string => {
+      const project = this.orchestrator.store.getProject(projectId);
+      if (!project) {
+        throw new OrchestratorNotFoundError(`Project not found: ${projectId}`);
+      }
+      if (agentId !== undefined && agentId.trim().length > 0) {
+        const trimmedAgentId = agentId.trim();
+        const agent = this.orchestrator.store.getAgent(trimmedAgentId);
+        if (!agent) {
+          throw new OrchestratorNotFoundError(`Agent not found: ${trimmedAgentId}`);
+        }
+        if (agent.projectId !== projectId) {
+          throw new CrossProjectIsolationError(
+            `Agent "${trimmedAgentId}" belongs to project "${agent.projectId}", not "${projectId}".`
+          );
+        }
+        if (agent.worktreePath && agent.worktreePath.trim().length > 0) {
+          return agent.worktreePath;
+        }
+      }
+      return project.workspaceRoot;
+    };
+
+    this.registerMethod(
+      'workspace.listTree',
+      async (params): Promise<WorkspaceListTreeRpcResult> => {
+        const projectId = readRpcRequiredString(params, 'projectId');
+        const agentId = readRpcOptionalString(params, 'agentId');
+        const subPath = readRpcOptionalString(params, 'subPath');
+        const depth = readRpcOptionalFiniteNumber(params, 'depth');
+        const workspaceRoot = resolveWorkspaceRootForRpc(projectId, agentId);
+        return listWorkspaceTree(workspaceRoot, {
+          ...(subPath !== undefined ? { subPath } : {}),
+          ...(depth !== undefined ? { depth } : {})
+        });
+      }
+    );
+
+    this.registerMethod(
+      'workspace.readFile',
+      async (params): Promise<WorkspaceReadFileRpcResult> => {
+        const projectId = readRpcRequiredString(params, 'projectId');
+        const agentId = readRpcOptionalString(params, 'agentId');
+        const filePath = readRpcRequiredString(params, 'path');
+        const maxBytes = readRpcOptionalFiniteNumber(params, 'maxBytes');
+        const workspaceRoot = resolveWorkspaceRootForRpc(projectId, agentId);
+        return readWorkspaceFile(workspaceRoot, filePath, {
+          ...(maxBytes !== undefined ? { maxBytes } : {})
+        });
+      }
+    );
+
+    this.registerMethod(
+      'workspace.gitDiff',
+      async (params): Promise<WorkspaceGitDiffRpcResult> => {
+        const projectId = readRpcRequiredString(params, 'projectId');
+        const agentId = readRpcOptionalString(params, 'agentId');
+        const workspaceRoot = resolveWorkspaceRootForRpc(projectId, agentId);
+        return inspectWorkspaceGitDiff(workspaceRoot);
+      }
+    );
+
+    this.registerMethod(
+      'workspace.runCommand',
+      async (params): Promise<WorkspaceRunCommandRpcResult> => {
+        const projectId = readRpcRequiredString(params, 'projectId');
+        const agentId = readRpcOptionalString(params, 'agentId');
+        const command = readRpcRequiredString(params, 'command');
+        const timeoutMs = readRpcOptionalFiniteNumber(params, 'timeoutMs');
+        const workspaceRoot = resolveWorkspaceRootForRpc(projectId, agentId);
+        return runWorkspaceTerminalCommand(workspaceRoot, command, {
+          ...(timeoutMs !== undefined ? { timeoutMs } : {})
+        });
+      }
+    );
 
     if (this.generalWorkspaceRoot) {
       const generalRoot = this.generalWorkspaceRoot;
@@ -1392,15 +1628,24 @@ export class LocalDaemonGateway {
               nextMaxContext,
               Math.max(minValidEffective, rawNextEffective)
             );
-            const nextThinkingSupport = fetched.thinkingSupport ?? existingCfg.thinkingSupport;
-            const nextSupportedEfforts =
-              nextThinkingSupport === 'effort_levels'
+            const preserveManualThinking = existingCfg.thinkingMetadataSource === 'manual';
+            const nextThinkingSupport = preserveManualThinking
+              ? existingCfg.thinkingSupport
+              : (fetched.thinkingSupport ?? existingCfg.thinkingSupport);
+            const nextSupportedEfforts = preserveManualThinking
+              ? existingCfg.supportedReasoningEfforts
+              : nextThinkingSupport === 'effort_levels'
                 ? (fetched.supportedReasoningEfforts ?? existingCfg.supportedReasoningEfforts)
                 : undefined;
-            const nextDefaultEffort =
-              nextThinkingSupport === 'effort_levels'
+            const nextDefaultEffort = preserveManualThinking
+              ? existingCfg.defaultReasoningEffort
+              : nextThinkingSupport === 'effort_levels'
                 ? (fetched.defaultReasoningEffort ?? existingCfg.defaultReasoningEffort)
                 : undefined;
+            const nextThinkingMetadataSource: ThinkingMetadataSource | undefined =
+              preserveManualThinking
+                ? 'manual'
+                : (fetched.thinkingMetadataSource ?? existingCfg.thinkingMetadataSource);
 
             const refreshedItem: ProviderModelConfigItem = {
               ...existingCfg,
@@ -1416,7 +1661,10 @@ export class LocalDaemonGateway {
                 : { supportedReasoningEfforts: undefined }),
               ...(nextDefaultEffort !== undefined
                 ? { defaultReasoningEffort: nextDefaultEffort }
-                : { defaultReasoningEffort: undefined })
+                : { defaultReasoningEffort: undefined }),
+              ...(nextThinkingMetadataSource !== undefined
+                ? { thinkingMetadataSource: nextThinkingMetadataSource }
+                : {})
             };
 
             const existingProfile = this.modelRegistry.get(fetched.id);
@@ -1715,6 +1963,120 @@ export class LocalDaemonGateway {
       }
     );
 
+    this.registerMethod('preferences.get', (): PreferencesGetRpcResult => ({
+      preferences: this.runtimeSettings
+        ? this.runtimeSettings.getGeneralPreferences()
+        : { ...DEFAULT_GENERAL_USER_PREFERENCES }
+    }));
+
+    this.registerMethod(
+      'preferences.update',
+      async (params): Promise<PreferencesUpdateRpcResult> => {
+        if (!this.runtimeSettings) {
+          throw new OrchestratorValidationError(
+            'Runtime settings store is not enabled on this daemon gateway.'
+          );
+        }
+        const customInstructions = readRpcOptionalString(params, 'customInstructions');
+        let defaultExpandThinking: boolean | undefined;
+        if (
+          params.defaultExpandThinking !== undefined &&
+          params.defaultExpandThinking !== null
+        ) {
+          if (typeof params.defaultExpandThinking !== 'boolean') {
+            throw new OrchestratorValidationError(
+              'RPC parameter "defaultExpandThinking" must be a boolean.'
+            );
+          }
+          defaultExpandThinking = params.defaultExpandThinking;
+        }
+        let desktopNotifications: boolean | undefined;
+        if (
+          params.desktopNotifications !== undefined &&
+          params.desktopNotifications !== null
+        ) {
+          if (typeof params.desktopNotifications !== 'boolean') {
+            throw new OrchestratorValidationError(
+              'RPC parameter "desktopNotifications" must be a boolean.'
+            );
+          }
+          desktopNotifications = params.desktopNotifications;
+        }
+        const patch: PreferencesUpdateRpcParams = {
+          ...(customInstructions !== undefined ? { customInstructions } : {}),
+          ...(defaultExpandThinking !== undefined ? { defaultExpandThinking } : {}),
+          ...(desktopNotifications !== undefined ? { desktopNotifications } : {})
+        };
+        const preferences = await this.runtimeSettings.updateGeneralPreferences(patch);
+        return { preferences };
+      }
+    );
+
+    this.registerMethod('mcp.listServers', (): McpListServersRpcResult => ({
+      servers: this.runtimeSettings ? this.runtimeSettings.listMcpServers() : [],
+      statuses: this.mcpController ? this.mcpController.listStatuses() : []
+    }));
+
+    this.registerMethod('mcp.upsertServer', async (params): Promise<McpUpsertServerRpcResult> => {
+      if (!this.runtimeSettings) {
+        throw new OrchestratorValidationError(
+          'Runtime settings store is not enabled on this daemon gateway.'
+        );
+      }
+      const input = parseRpcMcpUpsertParams(params);
+      const server = await this.runtimeSettings.upsertMcpServer(input);
+      const status = this.mcpController ? await this.mcpController.syncServer(server) : undefined;
+      return {
+        server,
+        ...(status !== undefined ? { status } : {})
+      };
+    });
+
+    this.registerMethod('mcp.removeServer', async (params): Promise<McpRemoveServerRpcResult> => {
+      if (!this.runtimeSettings) {
+        throw new OrchestratorValidationError(
+          'Runtime settings store is not enabled on this daemon gateway.'
+        );
+      }
+      const id = readRpcRequiredString(params, 'id').trim();
+      const ok = await this.runtimeSettings.removeMcpServer(id);
+      if (this.mcpController) {
+        await this.mcpController.removeServer(id);
+      }
+      return { ok, id };
+    });
+
+    this.registerMethod('mcp.testServer', async (params): Promise<McpTestServerRpcResult> => {
+      if (!this.mcpController) {
+        throw new OrchestratorValidationError(
+          'MCP runtime controller is not enabled on this daemon gateway.'
+        );
+      }
+      const rawServer = params.server;
+      let target: McpServerConfigItem;
+      let persisted = false;
+      if (rawServer !== undefined && rawServer !== null) {
+        if (!isRecord(rawServer)) {
+          throw new OrchestratorValidationError('RPC parameter "server" must be an object.');
+        }
+        const parsedInput = parseRpcMcpUpsertParams(rawServer);
+        target = sanitizeMcpServerConfigInput(parsedInput, 'mcp-probe');
+      } else {
+        const id = readRpcRequiredString(params, 'id').trim();
+        const found = this.runtimeSettings?.getMcpServer(id);
+        if (!found) {
+          throw new OrchestratorNotFoundError(`MCP server not found: ${id}`);
+        }
+        target = found;
+        persisted = true;
+      }
+      const status = await this.mcpController.testServer(target, { persisted });
+      return {
+        ok: status.connected,
+        status
+      };
+    });
+
     const runtimeSettings = this.runtimeSettings;
     if (runtimeSettings) {
       this.registerMethod('model.listConfigured', (): ModelListConfiguredRpcResult => ({
@@ -1923,6 +2285,24 @@ export class LocalDaemonGateway {
                 ? candidateDefaultEffort
                 : undefined;
 
+            const rawThinkingMetadataSource = readRpcOptionalString(
+              params,
+              'thinkingMetadataSource'
+            );
+            if (
+              rawThinkingMetadataSource !== undefined &&
+              !VALID_THINKING_METADATA_SOURCES.has(
+                rawThinkingMetadataSource as ThinkingMetadataSource
+              )
+            ) {
+              throw new OrchestratorValidationError(
+                `Unsupported thinkingMetadataSource: "${rawThinkingMetadataSource}".`
+              );
+            }
+            const thinkingMetadataSource: ThinkingMetadataSource | undefined =
+              (rawThinkingMetadataSource as ThinkingMetadataSource | undefined) ??
+              existingCfg?.thinkingMetadataSource;
+
             const nextProfile: ModelProfile = {
               id: modelId,
               displayName,
@@ -1969,7 +2349,8 @@ export class LocalDaemonGateway {
               ...(baseUrl !== undefined ? { baseUrl } : {}),
               thinkingSupport,
               ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
-              ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
+              ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+              ...(thinkingMetadataSource !== undefined ? { thinkingMetadataSource } : {})
             };
 
             const persisted = await runtimeSettings.upsertConfiguredModel(item);
@@ -2411,6 +2792,7 @@ export class LocalDaemonGateway {
         err instanceof CrossProjectIsolationError ||
         err instanceof OrchestratorValidationError ||
         err instanceof OrchestratorNotFoundError ||
+        err instanceof SandboxViolationError ||
         err instanceof RangeError;
       const code = isDomainErr ? JSON_RPC_DOMAIN_ERROR : JSON_RPC_INTERNAL_ERROR;
       const message = redactKeyFragments(err instanceof Error ? err.message : String(err));

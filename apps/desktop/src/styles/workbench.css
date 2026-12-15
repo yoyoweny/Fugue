@@ -236,21 +236,25 @@
   grid-template-columns: 0px minmax(0, 1fr);
 }
 
-.fg-shell-grid[data-inspector-open="true"] {
-  grid-template-columns: 256px minmax(0, 1fr) 364px;
+.fg-shell-grid[data-inspector-open="true"],
+.fg-shell-grid[data-right-panel-open="true"] {
+  grid-template-columns: 256px minmax(0, 1fr) var(--right-panel-width, 420px);
 }
 
-.fg-shell-grid[data-sidebar-open="false"][data-inspector-open="true"] {
-  grid-template-columns: 0px minmax(0, 1fr) 364px;
+.fg-shell-grid[data-sidebar-open="false"][data-inspector-open="true"],
+.fg-shell-grid[data-sidebar-open="false"][data-right-panel-open="true"] {
+  grid-template-columns: 0px minmax(0, 1fr) var(--right-panel-width, 420px);
 }
 
 @media (max-width: 1080px) {
-  .fg-shell-grid[data-inspector-open="true"] {
-    grid-template-columns: 232px minmax(0, 1fr) 320px;
+  .fg-shell-grid[data-inspector-open="true"],
+  .fg-shell-grid[data-right-panel-open="true"] {
+    grid-template-columns: 232px minmax(0, 1fr) min(var(--right-panel-width, 420px), 46vw);
   }
 
-  .fg-shell-grid[data-sidebar-open="false"][data-inspector-open="true"] {
-    grid-template-columns: 0px minmax(0, 1fr) 320px;
+  .fg-shell-grid[data-sidebar-open="false"][data-inspector-open="true"],
+  .fg-shell-grid[data-sidebar-open="false"][data-right-panel-open="true"] {
+    grid-template-columns: 0px minmax(0, 1fr) min(var(--right-panel-width, 420px), 46vw);
   }
 }
 
@@ -258,6 +262,11 @@
   .fg-shell-grid {
     transition: grid-template-columns 180ms cubic-bezier(0.2, 0, 0, 1);
   }
+}
+
+.fg-shell-grid[data-resizing="true"] {
+  transition: none !important;
+  user-select: none;
 }
 
 /* Subtle Status Dots (used strictly for active/attention states) */

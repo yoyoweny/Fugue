@@ -351,6 +351,7 @@ export interface Messages {
     navGeneral: string;
     navProviders: string;
     permissionsNav: string;
+    mcpNav: string;
     navGlobalKb: string;
     appearanceLabel: string;
     appearanceHint: string;
@@ -425,6 +426,39 @@ export interface Messages {
     updateBaseUrl: string;
     searchModelsPlaceholder: string;
     removeModel: string;
+    mcpTitle: string;
+    mcpSubtitle: string;
+    mcpEmpty: string;
+    mcpEmptyHint: string;
+    mcpAddServer: string;
+    mcpName: string;
+    mcpNamePlaceholder: string;
+    mcpTransport: string;
+    mcpCommand: string;
+    mcpCommandPlaceholder: string;
+    mcpArgs: string;
+    mcpArgsPlaceholder: string;
+    mcpUrl: string;
+    mcpUrlPlaceholder: string;
+    mcpTest: string;
+    mcpTesting: string;
+    mcpConnected: (count: number) => string;
+    mcpFailed: string;
+    mcpNotTested: string;
+    customInstructionsLabel: string;
+    customInstructionsDesc: string;
+    customInstructionsPlaceholder: string;
+    customInstructionsSaved: string;
+    defaultExpandThinkingLabel: string;
+    defaultExpandThinkingDesc: string;
+    desktopNotificationsLabel: string;
+    desktopNotificationsDesc: string;
+    dataDirLabel: string;
+    revealDataDir: string;
+    thinkingSourceRemote: string;
+    thinkingSourceCatalog: string;
+    thinkingSourceManual: string;
+    wireStandardChat: string;
   };
   projectSettings: {
     title: (name: string) => string;
@@ -475,6 +509,61 @@ export interface Messages {
     releaseNotes: string;
     readOnlyVolumeHint: string;
     unavailableInWeb: string;
+  };
+  rightPanel: {
+    tabs: {
+      diff: string;
+      files: string;
+      terminal: string;
+      sideChat: string;
+      preview: string;
+      inspector: string;
+    };
+    resizeHandleLabel: string;
+    closePanel: string;
+    refresh: string;
+    clear: string;
+    diff: {
+      notGitRepo: string;
+      cleanTree: string;
+      filesChanged: (count: number) => string;
+      stagedBadge: string;
+      untrackedBadge: string;
+    };
+    files: {
+      filterPlaceholder: string;
+      emptyTree: string;
+      backToTree: string;
+      copyPath: string;
+      copiedPath: string;
+      binaryFile: string;
+      truncatedNotice: string;
+      loading: string;
+    };
+    terminal: {
+      cwdLabel: string;
+      placeholder: string;
+      run: string;
+      emptyHint: string;
+      exitCode: (code: number | null) => string;
+      timedOut: string;
+    };
+    sideChat: {
+      subtitle: string;
+      placeholder: string;
+      send: string;
+      emptyHint: string;
+      insertToMain: string;
+      thinking: string;
+    };
+    preview: {
+      urlPlaceholder: string;
+      reload: string;
+      openExternal: string;
+      emptyTitle: string;
+      emptyHint: string;
+      blockedHint: string;
+    };
   };
 }
 
@@ -835,6 +924,7 @@ const ZH_CN: Messages = {
     navGeneral: '通用',
     navProviders: '模型提供商',
     permissionsNav: '权限与安全',
+    mcpNav: 'MCP 工具扩展',
     navGlobalKb: '全局知识库',
     appearanceLabel: '外观主题',
     appearanceHint: '默认跟随系统的浅色 / 深色外观自动切换',
@@ -910,7 +1000,40 @@ const ZH_CN: Messages = {
     legacyHint: '检测到旧版密钥槽位，建议点击「拉取模型」验证或清除后重新保存。',
     updateBaseUrl: '保存 Base URL',
     searchModelsPlaceholder: '筛选模型名称或 ID…',
-    removeModel: '移除模型'
+    removeModel: '移除模型',
+    mcpTitle: 'MCP 工具扩展',
+    mcpSubtitle: '连接本地 stdio 或远程 HTTP MCP 服务，扩展项目 Agent 可调用的外部工具',
+    mcpEmpty: '尚未配置 MCP 工具服务',
+    mcpEmptyHint: '在下方添加标准 stdio 命令或 HTTP 端点，启用后将自动挂载至项目 Agent。',
+    mcpAddServer: '添加服务',
+    mcpName: '服务名称',
+    mcpNamePlaceholder: '例如：filesystem、postgres、github',
+    mcpTransport: '传输方式',
+    mcpCommand: '启动命令',
+    mcpCommandPlaceholder: '例如：npx',
+    mcpArgs: '命令参数',
+    mcpArgsPlaceholder: '例如：-y @modelcontextprotocol/server-github',
+    mcpUrl: '服务地址',
+    mcpUrlPlaceholder: 'https://mcp.example.com/sse',
+    mcpTest: '测试',
+    mcpTesting: '测试中…',
+    mcpConnected: (count) => `已连接 · ${count} 个工具`,
+    mcpFailed: '连接失败',
+    mcpNotTested: '未检测',
+    customInstructionsLabel: '全局个人指令',
+    customInstructionsDesc: '自动附加到所有原生模型对话的系统上下文中（例如偏好语言、代码风格或回答要求）',
+    customInstructionsPlaceholder: '例如：优先使用简洁中文回答；修改 TypeScript 时严格遵守类型安全…',
+    customInstructionsSaved: '已保存',
+    defaultExpandThinkingLabel: '思考过程默认展开',
+    defaultExpandThinkingDesc: '开启后，模型推理完成后仍保持思考过程面板展开，方便直接审阅推理链',
+    desktopNotificationsLabel: '后台审批与完成通知',
+    desktopNotificationsDesc: '窗口位于后台时，在需要操作确认或长任务完成时发送系统提醒',
+    dataDirLabel: '数据与诊断',
+    revealDataDir: '在访达中打开数据目录',
+    thinkingSourceRemote: '接口直出',
+    thinkingSourceCatalog: '官方规范匹配',
+    thinkingSourceManual: '手动校准',
+    wireStandardChat: '常规对话'
   },
   projectSettings: {
     title: (name) => `项目设置 · ${name}`,
@@ -963,6 +1086,61 @@ const ZH_CN: Messages = {
     readOnlyVolumeHint:
       '当前正在只读磁盘映像中运行。请先将 Fugue.app 拖入「应用程序」文件夹后，再使用应用内自动更新。',
     unavailableInWeb: '应用内自动更新仅在桌面客户端中可用。'
+  },
+  rightPanel: {
+    tabs: {
+      diff: '变更',
+      files: '文件',
+      terminal: '终端',
+      sideChat: '侧边对话',
+      preview: '预览',
+      inspector: '透视'
+    },
+    resizeHandleLabel: '调整右侧面板宽度',
+    closePanel: '关闭右侧面板',
+    refresh: '刷新',
+    clear: '清空',
+    diff: {
+      notGitRepo: '当前目录不是 Git 仓库',
+      cleanTree: '工作区干净，暂无未提交改动',
+      filesChanged: (count) => `${count} 个文件改动`,
+      stagedBadge: '已暂存',
+      untrackedBadge: '未跟踪'
+    },
+    files: {
+      filterPlaceholder: '按文件名筛选…',
+      emptyTree: '当前目录为空或无匹配文件',
+      backToTree: '返回',
+      copyPath: '复制路径',
+      copiedPath: '已复制',
+      binaryFile: '二进制文件，不支持文本预览',
+      truncatedNotice: '文件较大，仅展示前段内容',
+      loading: '正在读取…'
+    },
+    terminal: {
+      cwdLabel: '工作目录',
+      placeholder: '输入终端命令，Enter 执行（↑/↓ 切换历史）…',
+      run: '运行',
+      emptyHint: '在此执行快捷检查、测试或脚本命令；输出仅保留在本面板中。',
+      exitCode: (code) => (code === null ? '已终止' : `exit ${code}`),
+      timedOut: '命令执行超时，已自动终止'
+    },
+    sideChat: {
+      subtitle: '侧边对话 · 独立上下文，不污染主线程',
+      placeholder: '快速追问、查证思路或草拟方案…',
+      send: '发送',
+      emptyHint: '临时探讨细节、解释报错或核对思路，不会写入主 Agent 对话历史。',
+      insertToMain: '回传摘要到主对话',
+      thinking: '正在思考…'
+    },
+    preview: {
+      urlPlaceholder: 'http://localhost:3000',
+      reload: '重新加载',
+      openExternal: '在浏览器中打开',
+      emptyTitle: '本地服务实时预览',
+      emptyHint: '输入本地开发服务地址（如 localhost:3000 或 5173）即可内嵌预览页面。',
+      blockedHint: '若页面因 X-Frame-Options 无法内嵌，可点击右上角在外部浏览器打开。'
+    }
   }
 };
 
@@ -1331,6 +1509,7 @@ const EN: Messages = {
     navGeneral: 'General',
     navProviders: 'Model Providers',
     permissionsNav: 'Permissions',
+    mcpNav: 'MCP Servers',
     navGlobalKb: 'Global Knowledge',
     appearanceLabel: 'Appearance',
     appearanceHint: 'Follows your OS light or dark mode by default',
@@ -1410,7 +1589,44 @@ const EN: Messages = {
     legacyHint: 'Legacy key detected. Click Fetch Models to verify, or clear and re-save.',
     updateBaseUrl: 'Save Base URL',
     searchModelsPlaceholder: 'Filter models by name or ID…',
-    removeModel: 'Remove model'
+    removeModel: 'Remove model',
+    mcpTitle: 'MCP Servers',
+    mcpSubtitle: 'Connect local stdio or remote HTTP MCP servers to extend workspace Agent tools',
+    mcpEmpty: 'No MCP servers configured',
+    mcpEmptyHint: 'Add a stdio command or HTTP endpoint below to mount external tools for project Agents.',
+    mcpAddServer: 'Add Server',
+    mcpName: 'Server name',
+    mcpNamePlaceholder: 'e.g. filesystem, postgres, github',
+    mcpTransport: 'Transport',
+    mcpCommand: 'Command',
+    mcpCommandPlaceholder: 'e.g. npx',
+    mcpArgs: 'Arguments',
+    mcpArgsPlaceholder: 'e.g. -y @modelcontextprotocol/server-github',
+    mcpUrl: 'Endpoint URL',
+    mcpUrlPlaceholder: 'https://mcp.example.com/sse',
+    mcpTest: 'Test',
+    mcpTesting: 'Testing…',
+    mcpConnected: (count) => `Connected · ${count} ${count === 1 ? 'tool' : 'tools'}`,
+    mcpFailed: 'Failed',
+    mcpNotTested: 'Not tested',
+    customInstructionsLabel: 'Custom Instructions',
+    customInstructionsDesc:
+      'Appended to every native model session’s system instructions (e.g. preferred style, language, or rules)',
+    customInstructionsPlaceholder:
+      'e.g. Keep answers concise; prefer idiomatic TypeScript with strict typing…',
+    customInstructionsSaved: 'Saved',
+    defaultExpandThinkingLabel: 'Expand thinking by default',
+    defaultExpandThinkingDesc:
+      'Keep model reasoning blocks expanded after streaming completes for quick inspection',
+    desktopNotificationsLabel: 'Desktop notifications',
+    desktopNotificationsDesc:
+      'Notify when an Agent needs tool approval or finishes a long task while Fugue is in the background',
+    dataDirLabel: 'Data & Diagnostics',
+    revealDataDir: 'Reveal Data Folder',
+    thinkingSourceRemote: 'API Live',
+    thinkingSourceCatalog: 'Spec Profile',
+    thinkingSourceManual: 'Manual',
+    wireStandardChat: 'Standard chat'
   },
   projectSettings: {
     title: (name) => `Project Settings · ${name}`,
@@ -1465,6 +1681,61 @@ const EN: Messages = {
     readOnlyVolumeHint:
       'Fugue is running from a read-only disk image. Move Fugue.app into /Applications before installing in-app updates.',
     unavailableInWeb: 'In-app updates are only available in the desktop app.'
+  },
+  rightPanel: {
+    tabs: {
+      diff: 'Diff',
+      files: 'Files',
+      terminal: 'Terminal',
+      sideChat: 'Side Chat',
+      preview: 'Preview',
+      inspector: 'Inspector'
+    },
+    resizeHandleLabel: 'Resize right panel',
+    closePanel: 'Close right panel',
+    refresh: 'Refresh',
+    clear: 'Clear',
+    diff: {
+      notGitRepo: 'Not a Git repository',
+      cleanTree: 'Working tree clean',
+      filesChanged: (count) => `${count} ${count === 1 ? 'file' : 'files'} changed`,
+      stagedBadge: 'Staged',
+      untrackedBadge: 'Untracked'
+    },
+    files: {
+      filterPlaceholder: 'Filter files…',
+      emptyTree: 'No matching files found',
+      backToTree: 'Back',
+      copyPath: 'Copy path',
+      copiedPath: 'Copied',
+      binaryFile: 'Binary file — text preview unavailable',
+      truncatedNotice: 'Large file — showing truncated preview',
+      loading: 'Loading…'
+    },
+    terminal: {
+      cwdLabel: 'Working directory',
+      placeholder: 'Run a command, press Enter (↑/↓ history)…',
+      run: 'Run',
+      emptyHint: 'Run quick checks, tests, or scripts in this workspace; output stays in this panel.',
+      exitCode: (code) => (code === null ? 'terminated' : `exit ${code}`),
+      timedOut: 'Command timed out and was terminated'
+    },
+    sideChat: {
+      subtitle: 'Side Chat · Isolated context, won’t pollute main thread',
+      placeholder: 'Ask a quick side question or explore an idea…',
+      send: 'Send',
+      emptyHint: 'Explore ideas, check details, or ask quick questions without cluttering the main thread.',
+      insertToMain: 'Send to main chat',
+      thinking: 'Thinking…'
+    },
+    preview: {
+      urlPlaceholder: 'http://localhost:3000',
+      reload: 'Reload',
+      openExternal: 'Open in browser',
+      emptyTitle: 'Live Local Preview',
+      emptyHint: 'Enter a local dev server URL (e.g. localhost:3000 or 5173) to preview inline.',
+      blockedHint: 'If a page blocks embedding via X-Frame-Options, open it in your browser above.'
+    }
   }
 };
 

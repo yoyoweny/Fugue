@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tauri::menu::{
+    AboutMetadataBuilder, Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
+    HELP_SUBMENU_ID, WINDOW_SUBMENU_ID,
+};
 use tauri::{Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -744,14 +748,19 @@ fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarL
     )
 }
 
+fn resolve_data_dir_override(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
 fn resolve_persistent_data_dir(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("FUGUE_DATA_DIR") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            let _ = std::fs::create_dir_all(&path);
-            return Some(path);
-        }
+    if let Some(path) = resolve_data_dir_override(std::env::var("FUGUE_DATA_DIR").ok().as_deref()) {
+        let _ = std::fs::create_dir_all(&path);
+        return Some(path);
     }
 
     if let Ok(app_data_dir) = app_handle.path().app_data_dir() {
@@ -938,10 +947,8 @@ async fn pick_workspace_directory(app: tauri::AppHandle) -> Result<Option<String
         .map_err(|err| format!("Failed to await folder dialog: {err}"))
 }
 
-/// Opens a validated `http://` or `https://` URL in the user's default OS browser without extra plugins.
-#[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    let safe_url = validate_external_http_url(&url)?;
+fn open_external_url_impl(url: &str) -> Result<(), String> {
+    let safe_url = validate_external_http_url(url)?;
 
     #[cfg(target_os = "macos")]
     let mut cmd = {
@@ -971,6 +978,263 @@ fn open_external_url(url: String) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("Failed to open external URL: {err}"))
+}
+
+fn open_directory_in_os_file_manager(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)
+            .map_err(|err| format!("Failed to create directory {}: {err}", dir.display()))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(dir);
+        c
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(dir);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("explorer");
+        c.arg(dir).creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Failed to reveal directory {}: {err}", dir.display()))
+}
+
+fn reveal_data_dir_impl(app: &tauri::AppHandle) -> Result<(), String> {
+    let dir = resolve_persistent_data_dir(app)
+        .ok_or_else(|| "Unable to resolve Fugue data directory.".to_string())?;
+    open_directory_in_os_file_manager(&dir)
+}
+
+/// Opens a validated `http://` or `https://` URL in the user's default OS browser without extra plugins.
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    open_external_url_impl(&url)
+}
+
+/// Returns the resolved persistent Fugue data directory path (`FUGUE_DATA_DIR` or OS app data dir).
+#[tauri::command]
+fn get_data_dir_path(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = resolve_persistent_data_dir(&app)
+        .ok_or_else(|| "Unable to resolve Fugue data directory.".to_string())?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+/// Opens the persistent Fugue data directory in Finder / the OS file manager.
+#[tauri::command]
+fn reveal_data_dir(app: tauri::AppHandle) -> Result<(), String> {
+    reveal_data_dir_impl(&app)
+}
+
+/// Routing target for native top-menu-bar item IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuActionTarget {
+    OpenExternalUrl(&'static str),
+    RevealDataDir,
+    EmitFrontendAction(&'static str),
+}
+
+/// Maps native menu bar item IDs to either direct Rust actions or `"menu://action"` frontend events.
+pub fn classify_menu_action(menu_id: &str) -> Option<MenuActionTarget> {
+    match menu_id {
+        "open-github" => Some(MenuActionTarget::OpenExternalUrl(
+            "https://github.com/yoyoweny/Fugue",
+        )),
+        "open-releases" => Some(MenuActionTarget::OpenExternalUrl(
+            "https://github.com/yoyoweny/Fugue/releases",
+        )),
+        "reveal-data-dir" => Some(MenuActionTarget::RevealDataDir),
+        "check-updates" => Some(MenuActionTarget::EmitFrontendAction("check-updates")),
+        "open-settings" => Some(MenuActionTarget::EmitFrontendAction("open-settings")),
+        "new-chat" => Some(MenuActionTarget::EmitFrontendAction("new-chat")),
+        "open-project" => Some(MenuActionTarget::EmitFrontendAction("open-project")),
+        "toggle-sidebar" => Some(MenuActionTarget::EmitFrontendAction("toggle-sidebar")),
+        "toggle-right-panel" => Some(MenuActionTarget::EmitFrontendAction("toggle-right-panel")),
+        _ => None,
+    }
+}
+
+fn handle_menu_event(app: &tauri::AppHandle, menu_id: &str) {
+    match classify_menu_action(menu_id) {
+        Some(MenuActionTarget::OpenExternalUrl(url)) => {
+            let _ = open_external_url_impl(url);
+        }
+        Some(MenuActionTarget::RevealDataDir) => {
+            let _ = reveal_data_dir_impl(app);
+        }
+        Some(MenuActionTarget::EmitFrontendAction(action_id)) => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            let _ = app.emit("menu://action", action_id);
+        }
+        None => {}
+    }
+}
+
+fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let about_meta = AboutMetadataBuilder::new()
+        .name(Some("Fugue"))
+        .version(Some(env!("CARGO_PKG_VERSION")))
+        .build();
+    let about_item = PredefinedMenuItem::about(app, Some("About Fugue"), Some(about_meta))?;
+    let check_updates_item = MenuItemBuilder::with_id("check-updates", "Check for Updates…")
+        .build(app)?;
+    let settings_item = MenuItemBuilder::with_id("open-settings", "Settings…")
+        .accelerator("CmdOrCtrl+,")
+        .build(app)?;
+
+    let new_chat_item = MenuItemBuilder::with_id("new-chat", "New Chat")
+        .accelerator("CmdOrCtrl+N")
+        .build(app)?;
+    let open_project_item = MenuItemBuilder::with_id("open-project", "Open Local Project…")
+        .accelerator("CmdOrCtrl+O")
+        .build(app)?;
+    let file_close_item = PredefinedMenuItem::close_window(app, None)?;
+
+    #[cfg(target_os = "macos")]
+    let app_submenu = {
+        let services = PredefinedMenuItem::services(app, None)?;
+        let hide = PredefinedMenuItem::hide(app, None)?;
+        let hide_others = PredefinedMenuItem::hide_others(app, None)?;
+        let show_all = PredefinedMenuItem::show_all(app, None)?;
+        let quit = PredefinedMenuItem::quit(app, None)?;
+        SubmenuBuilder::new(app, "Fugue")
+            .item(&about_item)
+            .separator()
+            .item(&check_updates_item)
+            .item(&settings_item)
+            .separator()
+            .item(&services)
+            .separator()
+            .item(&hide)
+            .item(&hide_others)
+            .item(&show_all)
+            .separator()
+            .item(&quit)
+            .build()?
+    };
+
+    #[cfg(target_os = "macos")]
+    let file_submenu = SubmenuBuilder::new(app, "File")
+        .item(&new_chat_item)
+        .item(&open_project_item)
+        .separator()
+        .item(&file_close_item)
+        .build()?;
+
+    #[cfg(not(target_os = "macos"))]
+    let file_submenu = {
+        let quit = PredefinedMenuItem::quit(app, None)?;
+        SubmenuBuilder::new(app, "File")
+            .item(&new_chat_item)
+            .item(&open_project_item)
+            .separator()
+            .item(&settings_item)
+            .item(&check_updates_item)
+            .separator()
+            .item(&file_close_item)
+            .item(&quit)
+            .build()?
+    };
+
+    let edit_submenu = SubmenuBuilder::new(app, "Edit")
+        .item(&PredefinedMenuItem::undo(app, None)?)
+        .item(&PredefinedMenuItem::redo(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, None)?)
+        .item(&PredefinedMenuItem::copy(app, None)?)
+        .item(&PredefinedMenuItem::paste(app, None)?)
+        .item(&PredefinedMenuItem::select_all(app, None)?)
+        .build()?;
+
+    let toggle_sidebar_item = MenuItemBuilder::with_id("toggle-sidebar", "Toggle Sidebar")
+        .accelerator("CmdOrCtrl+B")
+        .build(app)?;
+    let toggle_right_panel_item =
+        MenuItemBuilder::with_id("toggle-right-panel", "Toggle Right Panel")
+            .accelerator("CmdOrCtrl+I")
+            .build(app)?;
+    let view_submenu = SubmenuBuilder::new(app, "View")
+        .item(&toggle_sidebar_item)
+        .item(&toggle_right_panel_item)
+        .separator()
+        .item(&PredefinedMenuItem::fullscreen(app, None)?)
+        .build()?;
+
+    let window_submenu = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "Window")
+        .item(&PredefinedMenuItem::minimize(app, None)?)
+        .item(&PredefinedMenuItem::maximize(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::close_window(app, None)?)
+        .build()?;
+
+    let open_github_item =
+        MenuItemBuilder::with_id("open-github", "Fugue on GitHub").build(app)?;
+    let open_releases_item =
+        MenuItemBuilder::with_id("open-releases", "Release Notes").build(app)?;
+    let reveal_data_dir_item =
+        MenuItemBuilder::with_id("reveal-data-dir", "Open Data & Logs Folder").build(app)?;
+
+    #[cfg(target_os = "macos")]
+    let help_submenu = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, "Help")
+        .item(&open_github_item)
+        .item(&open_releases_item)
+        .separator()
+        .item(&reveal_data_dir_item)
+        .build()?;
+
+    #[cfg(not(target_os = "macos"))]
+    let help_submenu = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, "Help")
+        .item(&open_github_item)
+        .item(&open_releases_item)
+        .separator()
+        .item(&reveal_data_dir_item)
+        .separator()
+        .item(&about_item)
+        .build()?;
+
+    #[cfg(target_os = "macos")]
+    let menu = MenuBuilder::new(app)
+        .items(&[
+            &app_submenu,
+            &file_submenu,
+            &edit_submenu,
+            &view_submenu,
+            &window_submenu,
+            &help_submenu,
+        ])
+        .build()?;
+
+    #[cfg(not(target_os = "macos"))]
+    let menu = MenuBuilder::new(app)
+        .items(&[
+            &file_submenu,
+            &edit_submenu,
+            &view_submenu,
+            &window_submenu,
+            &help_submenu,
+        ])
+        .build()?;
+
+    Ok(menu)
 }
 
 /// Returns true when the executable resides inside a mounted macOS disk image (`/Volumes/...`)
@@ -1255,6 +1519,13 @@ pub fn run() {
             app.manage(Arc::clone(&setup_manager));
             app.manage(UpdaterState::default());
 
+            let app_menu = build_app_menu(app.handle())?;
+            app.set_menu(app_menu)?;
+            app.on_menu_event(|app_handle, event| {
+                let menu_id: &str = event.id().as_ref();
+                handle_menu_event(app_handle, menu_id);
+            });
+
             // Spawn sidecar asynchronously so cold boot never blocks AppKit/window creation for up to 10s.
             let bg_manager = Arc::clone(&setup_manager);
             let bg_handle = app.handle().clone();
@@ -1269,6 +1540,8 @@ pub fn run() {
             restart_daemon,
             pick_workspace_directory,
             open_external_url,
+            get_data_dir_path,
+            reveal_data_dir,
             get_app_version,
             check_for_update,
             download_app_update,
@@ -1449,5 +1722,46 @@ mod tests {
         assert!(format_install_error("Permission denied (os error 13)")
             .starts_with("READ_ONLY_VOLUME:"));
         assert!(!format_install_error("invalid signature").starts_with("READ_ONLY_VOLUME:"));
+    }
+
+    #[test]
+    fn routes_native_menu_action_ids_and_data_dir_override() {
+        assert_eq!(
+            classify_menu_action("open-github"),
+            Some(MenuActionTarget::OpenExternalUrl(
+                "https://github.com/yoyoweny/Fugue"
+            ))
+        );
+        assert_eq!(
+            classify_menu_action("open-releases"),
+            Some(MenuActionTarget::OpenExternalUrl(
+                "https://github.com/yoyoweny/Fugue/releases"
+            ))
+        );
+        assert_eq!(
+            classify_menu_action("reveal-data-dir"),
+            Some(MenuActionTarget::RevealDataDir)
+        );
+        for action_id in [
+            "check-updates",
+            "open-settings",
+            "new-chat",
+            "open-project",
+            "toggle-sidebar",
+            "toggle-right-panel",
+        ] {
+            assert_eq!(
+                classify_menu_action(action_id),
+                Some(MenuActionTarget::EmitFrontendAction(action_id))
+            );
+        }
+        assert_eq!(classify_menu_action("unknown-menu-item"), None);
+
+        assert_eq!(resolve_data_dir_override(None), None);
+        assert_eq!(resolve_data_dir_override(Some("   ")), None);
+        assert_eq!(
+            resolve_data_dir_override(Some(" /var/tmp/fugue-data ")),
+            Some(PathBuf::from("/var/tmp/fugue-data"))
+        );
     }
 }

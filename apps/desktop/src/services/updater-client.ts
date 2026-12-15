@@ -1,4 +1,5 @@
 export const UPDATER_PROGRESS_EVENT = 'updater://progress';
+export const NATIVE_MENU_ACTION_EVENT = 'menu://action';
 export const READ_ONLY_VOLUME_PREFIX = 'READ_ONLY_VOLUME:';
 
 export type AppUpdateStatus =
@@ -240,4 +241,76 @@ export function createTauriUpdaterClient(
       await invokeCommand<void>('install_downloaded_update');
     }
   };
+}
+
+/**
+ * Returns the resolved Fugue application data directory path from Tauri IPC (`get_data_dir_path`),
+ * or `null` when running outside Tauri WebView.
+ */
+export async function getDataDirPath(
+  options: CreateTauriUpdaterClientOptions = {}
+): Promise<string | null> {
+  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+    return null;
+  }
+  try {
+    const raw = options.invokeTauri
+      ? await options.invokeTauri<string>('get_data_dir_path')
+      : await (await import('@tauri-apps/api/core')).invoke<string>('get_data_dir_path');
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reveals the Fugue application data & logs directory in Finder / OS file manager (`reveal_data_dir`).
+ * Safe no-op outside Tauri WebView.
+ */
+export async function revealDataDir(
+  options: CreateTauriUpdaterClientOptions = {}
+): Promise<void> {
+  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+    return;
+  }
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('reveal_data_dir');
+    return;
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke<void>('reveal_data_dir');
+}
+
+/**
+ * Subscribes to native macOS/desktop top menu bar UI actions emitted on `'menu://action'`.
+ * Safely returns a no-op unsubscribe callback outside Tauri WebView.
+ */
+export async function listenNativeMenuActions(
+  listener: (actionId: string) => void,
+  options: CreateTauriUpdaterClientOptions = {}
+): Promise<() => void> {
+  if (!options.listenTauri && !isRunningInsideTauriWebView()) {
+    return () => {};
+  }
+  const handler = (event: { payload: string }): void => {
+    if (typeof event?.payload === 'string') {
+      const actionId = event.payload.trim();
+      if (actionId.length > 0) {
+        listener(actionId);
+      }
+    }
+  };
+  try {
+    if (options.listenTauri) {
+      return await options.listenTauri<string>(NATIVE_MENU_ACTION_EVENT, handler);
+    }
+    const { listen } = await import('@tauri-apps/api/event');
+    return await listen<string>(NATIVE_MENU_ACTION_EVENT, handler);
+  } catch {
+    return () => {};
+  }
 }

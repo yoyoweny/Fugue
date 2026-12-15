@@ -27,6 +27,13 @@ import type {
   KnowledgeChunkHit,
   KnowledgeCollection,
   KnowledgeDocumentMeta,
+  McpListServersRpcResult,
+  McpRemoveServerRpcParams,
+  McpRemoveServerRpcResult,
+  McpTestServerRpcParams,
+  McpTestServerRpcResult,
+  McpUpsertServerRpcParams,
+  McpUpsertServerRpcResult,
   ModelListConfiguredRpcResult,
   ModelListProfilesRpcResult,
   ModelProfile,
@@ -37,6 +44,9 @@ import type {
   PermissionsGetPolicyRpcResult,
   PermissionsUpdatePolicyRpcParams,
   PermissionsUpdatePolicyRpcResult,
+  PreferencesGetRpcResult,
+  PreferencesUpdateRpcParams,
+  PreferencesUpdateRpcResult,
   ProjectDeleteRpcParams,
   ProjectDeleteRpcResult,
   ProjectInspectGitRpcResult,
@@ -59,9 +69,19 @@ import type {
   SessionGetHistoryRpcResult,
   SessionSendRpcParams,
   SessionSendRpcResult,
+  SessionSideChatRpcParams,
+  SessionSideChatRpcResult,
   SessionSubscribeRpcParams,
   SessionSubscribeRpcResult,
-  WorkspaceIsolationMode
+  WorkspaceGitDiffRpcParams,
+  WorkspaceGitDiffRpcResult,
+  WorkspaceIsolationMode,
+  WorkspaceListTreeRpcParams,
+  WorkspaceListTreeRpcResult,
+  WorkspaceReadFileRpcParams,
+  WorkspaceReadFileRpcResult,
+  WorkspaceRunCommandRpcParams,
+  WorkspaceRunCommandRpcResult
 } from '@fugue/protocol';
 import type { EnvelopeSubscriber } from '../index';
 
@@ -834,6 +854,77 @@ export class DaemonGatewayClient {
     signal?: AbortSignal
   ): Promise<{ docId: string; sectionId: string; sectionPath: string; content: string } | null> {
     return this.call('kb.readSection', params, signal);
+  }
+
+  getGeneralPreferences(signal?: AbortSignal): Promise<PreferencesGetRpcResult> {
+    return this.call('preferences.get', undefined, signal);
+  }
+
+  updateGeneralPreferences(
+    params: PreferencesUpdateRpcParams,
+    signal?: AbortSignal
+  ): Promise<PreferencesUpdateRpcResult> {
+    return this.call('preferences.update', params, signal);
+  }
+
+  listMcpServers(signal?: AbortSignal): Promise<McpListServersRpcResult> {
+    return this.call('mcp.listServers', undefined, signal);
+  }
+
+  upsertMcpServer(
+    params: McpUpsertServerRpcParams,
+    signal?: AbortSignal
+  ): Promise<McpUpsertServerRpcResult> {
+    return this.call('mcp.upsertServer', params, signal);
+  }
+
+  removeMcpServer(
+    params: McpRemoveServerRpcParams,
+    signal?: AbortSignal
+  ): Promise<McpRemoveServerRpcResult> {
+    return this.call('mcp.removeServer', params, signal);
+  }
+
+  testMcpServer(
+    params: McpTestServerRpcParams,
+    signal?: AbortSignal
+  ): Promise<McpTestServerRpcResult> {
+    return this.call('mcp.testServer', params, signal);
+  }
+
+  listWorkspaceTree(
+    params: WorkspaceListTreeRpcParams,
+    signal?: AbortSignal
+  ): Promise<WorkspaceListTreeRpcResult> {
+    return this.call('workspace.listTree', params, signal);
+  }
+
+  readWorkspaceFile(
+    params: WorkspaceReadFileRpcParams,
+    signal?: AbortSignal
+  ): Promise<WorkspaceReadFileRpcResult> {
+    return this.call('workspace.readFile', params, signal);
+  }
+
+  getWorkspaceGitDiff(
+    params: WorkspaceGitDiffRpcParams,
+    signal?: AbortSignal
+  ): Promise<WorkspaceGitDiffRpcResult> {
+    return this.call('workspace.gitDiff', params, signal);
+  }
+
+  runWorkspaceCommand(
+    params: WorkspaceRunCommandRpcParams,
+    signal?: AbortSignal
+  ): Promise<WorkspaceRunCommandRpcResult> {
+    return this.call('workspace.runCommand', params, signal);
+  }
+
+  runSideChat(
+    params: SessionSideChatRpcParams,
+    signal?: AbortSignal
+  ): Promise<SessionSideChatRpcResult> {
+    return this.call('session.sideChat', params, signal);
   }
 
   private async buildHttpError(response: Response, fallbackPrefix: string): Promise<DaemonHttpError> {

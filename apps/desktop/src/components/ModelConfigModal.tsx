@@ -10,6 +10,7 @@ import {
   type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
   type ProviderModelConfigItem,
+  type ThinkingMetadataSource,
   type ThinkingSupportMode
 } from '@fugue/protocol';
 import {
@@ -60,6 +61,35 @@ function parsePositiveIntegerDraft(raw: string): number | undefined {
   return Math.round(parsed);
 }
 
+function resolveWireProtocolLabel(
+  model: ProviderModelConfigItem,
+  mode: ThinkingSupportMode,
+  standardChatLabel: string
+): string {
+  if (mode === 'none') {
+    return standardChatLabel;
+  }
+  if (model.provider === 'gemini') {
+    if (mode === 'effort_levels' && /gemini-[34]/i.test(model.modelId)) {
+      return 'Gemini thinkingLevel';
+    }
+    return 'Gemini thinkingBudget';
+  }
+  if (model.provider === 'anthropic') {
+    return mode === 'effort_levels' ? 'Anthropic adaptive effort' : 'Anthropic thinking';
+  }
+  if (model.dialect === 'deepseek-reasoning') {
+    return 'DeepSeek reasoning_effort';
+  }
+  if (model.dialect === 'qwen-compatible') {
+    return 'Qwen enable_thinking';
+  }
+  if (model.dialect === 'glm-compatible') {
+    return 'GLM thinking';
+  }
+  return 'OpenAI reasoning_effort';
+}
+
 export function ModelConfigModal({
   locale,
   model,
@@ -83,6 +113,8 @@ export function ModelConfigModal({
   const [supportedEfforts, setSupportedEfforts] = useState<ExplicitReasoningEffort[]>([
     ...DEFAULT_REASONING_EFFORTS
   ]);
+  const [thinkingMetadataSource, setThinkingMetadataSource] =
+    useState<ThinkingMetadataSource>('catalog');
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -103,6 +135,7 @@ export function ModelConfigModal({
           ? [...model.supportedReasoningEfforts]
           : [...DEFAULT_REASONING_EFFORTS]
       );
+      setThinkingMetadataSource(model.thinkingMetadataSource ?? 'catalog');
       setAdvancedOpen(false);
       setSaveError(null);
     }
@@ -131,16 +164,26 @@ export function ModelConfigModal({
     [m]
   );
 
+  const handleThinkingSupportChange = (nextMode: ThinkingSupportMode) => {
+    if (nextMode !== thinkingSupport) {
+      setThinkingSupport(nextMode);
+      setThinkingMetadataSource('manual');
+    }
+  };
+
   const toggleEffortTier = (tier: ExplicitReasoningEffort) => {
-    setSupportedEfforts((prev) => {
-      if (prev.includes(tier)) {
-        if (prev.length <= 1) {
-          return prev;
-        }
-        return prev.filter((item) => item !== tier);
+    if (supportedEfforts.includes(tier)) {
+      if (supportedEfforts.length <= 1) {
+        return;
       }
-      return EXPLICIT_REASONING_EFFORTS.filter((item) => item === tier || prev.includes(item));
-    });
+      setSupportedEfforts(supportedEfforts.filter((item) => item !== tier));
+      setThinkingMetadataSource('manual');
+      return;
+    }
+    setSupportedEfforts(
+      EXPLICIT_REASONING_EFFORTS.filter((item) => item === tier || supportedEfforts.includes(item))
+    );
+    setThinkingMetadataSource('manual');
   };
 
   const safeMaxWindow = Math.max(8_192, maxContextWindow);
@@ -240,6 +283,7 @@ export function ModelConfigModal({
           ? { supportedReasoningEfforts: supportedEfforts }
           : {}),
         ...defaultEffortPatch,
+        thinkingMetadataSource,
         ...(model.baseUrl ? { baseUrl: model.baseUrl } : {})
       });
       onClose();
@@ -311,16 +355,38 @@ export function ModelConfigModal({
             </span>
           </div>
 
-          {/* Reasoning Capability Segmented Control + Effort Pills */}
+          {/* Reasoning Capability Segmented Control + Provenance & Wire Protocol Strip */}
           <div className="flex flex-col gap-2.5">
-            <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
-              {m.settings.thinkingSupportLabel}
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                {m.settings.thinkingSupportLabel}
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${
+                    thinkingMetadataSource === 'remote'
+                      ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+                      : thinkingMetadataSource === 'manual'
+                        ? 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+                        : 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                  }`}
+                >
+                  {thinkingMetadataSource === 'remote'
+                    ? m.settings.thinkingSourceRemote
+                    : thinkingMetadataSource === 'manual'
+                      ? m.settings.thinkingSourceManual
+                      : m.settings.thinkingSourceCatalog}
+                </span>
+                <span className="rounded-md bg-[var(--surface-field-nested)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]">
+                  {resolveWireProtocolLabel(model, thinkingSupport, m.settings.wireStandardChat)}
+                </span>
+              </div>
+            </div>
             <SegmentedControl
               ariaLabel={m.settings.thinkingSupportLabel}
               value={thinkingSupport}
               options={thinkingModeOptions}
-              onChange={setThinkingSupport}
+              onChange={handleThinkingSupportChange}
               fullWidth
               surface="nested"
             />

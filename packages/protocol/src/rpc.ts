@@ -13,6 +13,7 @@ import type {
   ProviderDialect,
   ProviderFamily,
   ReasoningEffortLevel,
+  ThinkingMetadataSource,
   ThinkingSupportMode
 } from './models.js';
 import type {
@@ -21,7 +22,12 @@ import type {
   WorkspaceWritePolicy
 } from './tools.js';
 
-export type { ExplicitReasoningEffort, ReasoningEffortLevel, ThinkingSupportMode } from './models.js';
+export type {
+  ExplicitReasoningEffort,
+  ReasoningEffortLevel,
+  ThinkingMetadataSource,
+  ThinkingSupportMode
+} from './models.js';
 
 export interface DaemonHandshakeBeacon {
   port: number;
@@ -404,6 +410,7 @@ export interface ProviderFetchedModelItem {
   thinkingSupport?: ThinkingSupportMode;
   supportedReasoningEfforts?: ExplicitReasoningEffort[];
   defaultReasoningEffort?: ExplicitReasoningEffort;
+  thinkingMetadataSource?: ThinkingMetadataSource;
 }
 
 export interface ProviderFetchModelsRpcResult {
@@ -431,6 +438,7 @@ export interface ProviderModelConfigItem {
   thinkingSupport?: ThinkingSupportMode;
   supportedReasoningEfforts?: ExplicitReasoningEffort[];
   defaultReasoningEffort?: ExplicitReasoningEffort;
+  thinkingMetadataSource?: ThinkingMetadataSource;
 }
 
 export interface ModelListConfiguredRpcResult {
@@ -453,6 +461,7 @@ export interface ModelUpdateConfigRpcParams {
   thinkingSupport?: ThinkingSupportMode;
   supportedReasoningEfforts?: ExplicitReasoningEffort[];
   defaultReasoningEffort?: ExplicitReasoningEffort | null;
+  thinkingMetadataSource?: ThinkingMetadataSource;
 }
 
 export interface ModelRemoveConfigRpcParams {
@@ -497,4 +506,186 @@ export interface PermissionsUpdatePolicyRpcParams {
 
 export interface PermissionsUpdatePolicyRpcResult {
   policy: ExecutionPermissionPolicy;
+}
+
+export interface GeneralUserPreferences {
+  customInstructions: string;
+  defaultExpandThinking: boolean;
+  desktopNotifications: boolean;
+}
+
+export const DEFAULT_GENERAL_USER_PREFERENCES: Readonly<GeneralUserPreferences> = {
+  customInstructions: '',
+  defaultExpandThinking: false,
+  desktopNotifications: true
+};
+
+export interface PreferencesGetRpcResult {
+  preferences: GeneralUserPreferences;
+}
+
+export type PreferencesUpdateRpcParams = Partial<GeneralUserPreferences>;
+
+export interface PreferencesUpdateRpcResult {
+  preferences: GeneralUserPreferences;
+}
+
+export type McpServerTransport = 'stdio' | 'http';
+
+export interface McpServerConfigItem {
+  id: string;
+  name: string;
+  transport: McpServerTransport;
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+}
+
+export interface McpServerRuntimeStatus {
+  id: string;
+  connected: boolean;
+  toolCount: number;
+  toolNames: string[];
+  lastError?: string;
+}
+
+export interface McpListServersRpcResult {
+  servers: McpServerConfigItem[];
+  statuses: McpServerRuntimeStatus[];
+}
+
+export interface McpUpsertServerRpcParams {
+  id?: string;
+  name: string;
+  transport: McpServerTransport;
+  enabled?: boolean;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+}
+
+export interface McpUpsertServerRpcResult {
+  server: McpServerConfigItem;
+  status?: McpServerRuntimeStatus;
+}
+
+export interface McpRemoveServerRpcParams {
+  id: string;
+}
+
+export interface McpRemoveServerRpcResult {
+  ok: boolean;
+  id: string;
+}
+
+export interface McpTestServerRpcParams {
+  id?: string;
+  server?: McpUpsertServerRpcParams;
+}
+
+export interface McpTestServerRpcResult {
+  ok: boolean;
+  status: McpServerRuntimeStatus;
+}
+
+export interface WorkspaceTreeEntry {
+  name: string;
+  path: string;
+  type: 'file' | 'directory';
+  size?: number;
+  children?: WorkspaceTreeEntry[];
+}
+
+export interface WorkspaceListTreeRpcParams {
+  projectId: string;
+  agentId?: string;
+  subPath?: string;
+  depth?: number;
+}
+
+export interface WorkspaceListTreeRpcResult {
+  rootPath: string;
+  entries: WorkspaceTreeEntry[];
+}
+
+export interface WorkspaceReadFileRpcParams {
+  projectId: string;
+  agentId?: string;
+  path: string;
+  maxBytes?: number;
+}
+
+export interface WorkspaceReadFileRpcResult {
+  path: string;
+  content: string;
+  lineCount: number;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export type WorkspaceGitFileStatus =
+  | 'modified'
+  | 'added'
+  | 'deleted'
+  | 'renamed'
+  | 'untracked';
+
+export interface WorkspaceGitFileChange {
+  path: string;
+  status: WorkspaceGitFileStatus;
+  staged: boolean;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export interface WorkspaceGitDiffRpcParams {
+  projectId: string;
+  agentId?: string;
+}
+
+export interface WorkspaceGitDiffRpcResult {
+  isGitRepo: boolean;
+  branch?: string;
+  files: WorkspaceGitFileChange[];
+}
+
+export interface WorkspaceRunCommandRpcParams {
+  projectId: string;
+  agentId?: string;
+  command: string;
+  timeoutMs?: number;
+}
+
+export interface WorkspaceRunCommandRpcResult {
+  cwd: string;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut: boolean;
+}
+
+export interface SideChatMessageItem {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface SessionSideChatRpcParams {
+  projectId: string;
+  parentAgentId: string;
+  prompt: string;
+  history?: SideChatMessageItem[];
+  modelId?: string;
+  reasoningEffort?: ReasoningEffortLevel;
+}
+
+export interface SessionSideChatRpcResult {
+  text: string;
+  thinking?: string;
+  modelId: string;
+  usage?: TokenUsage;
 }

@@ -17,20 +17,25 @@ import {
   inferProviderAccountId,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
+  type McpServerConfig,
+  type McpServerConfigItem,
+  type McpServerRuntimeStatus,
   type ModelProfile,
   type ModelProviderAdapter
 } from '@fugue/protocol';
 import {
   createProviderAdapter,
   inferModelThinkingCapabilities,
+  redactKeyFragments,
   type fetchProviderModels,
   ModelRegistry
 } from '@fugue/providers';
-import { createCoreToolSet } from '@fugue/tools';
+import { createCoreToolSet, McpToolManager } from '@fugue/tools';
 import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 import {
   DEFAULT_ALLOWED_ORIGINS,
   LocalDaemonGateway,
+  type GatewayMcpController,
   type StartedDaemonGateway
 } from './gateway.js';
 import {
@@ -115,6 +120,91 @@ const PROVIDER_ACCOUNT_LABELS: Readonly<Record<string, string>> = {
 
 function formatProviderAccountLabel(accountId: string): string {
   return PROVIDER_ACCOUNT_LABELS[accountId] ?? accountId;
+}
+
+const DEFAULT_MCP_CONNECT_TIMEOUT_MS = 10_000;
+
+function cloneMcpStatus(status: McpServerRuntimeStatus): McpServerRuntimeStatus {
+  return {
+    id: status.id,
+    connected: status.connected,
+    toolCount: status.toolCount,
+    toolNames: [...status.toolNames],
+    ...(status.lastError !== undefined ? { lastError: status.lastError } : {})
+  };
+}
+
+function toMcpServerConfig(
+  item: McpServerConfigItem,
+  timeoutMs = DEFAULT_MCP_CONNECT_TIMEOUT_MS
+): McpServerConfig {
+  if (item.transport === 'stdio') {
+    const command = item.command?.trim() ?? '';
+    if (command.length === 0) {
+      throw new OrchestratorValidationError(
+        `MCP stdio server "${item.name}" requires a non-empty command.`
+      );
+    }
+    return {
+      serverId: item.id,
+      displayName: item.name,
+      transport: {
+        kind: 'stdio',
+        command,
+        ...(item.args && item.args.length > 0 ? { args: [...item.args] } : {})
+      },
+      defaultPermission: 'ask_user',
+      timeoutMs
+    };
+  }
+  const url = item.url?.trim() ?? '';
+  if (url.length === 0) {
+    throw new OrchestratorValidationError(
+      `MCP HTTP server "${item.name}" requires a non-empty url.`
+    );
+  }
+  return {
+    serverId: item.id,
+    displayName: item.name,
+    transport: {
+      kind: 'streamable-http',
+      url,
+      ...(item.headers && Object.keys(item.headers).length > 0
+        ? { headers: { ...item.headers } }
+        : {})
+    },
+    defaultPermission: 'ask_user',
+    timeoutMs
+  };
+}
+
+function createTimedAbortSignal(
+  timeoutMs: number,
+  parentSignal?: AbortSignal
+): { signal: AbortSignal; cleanup(): void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  const onParentAbort = (): void => {
+    controller.abort(parentSignal?.reason ?? new Error('Aborted'));
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    }
+  };
 }
 
 function parsePort(raw: string | undefined): number {
@@ -316,6 +406,130 @@ export async function startLocalDaemonFromEnv(
     fallbackModelId: cfg.fallbackModelId ?? null
   });
 
+  const mcpManager = new McpToolManager({
+    clientInfo: { name: 'fugue-daemon', version: '0.2.10' }
+  });
+  const mcpStatuses = new Map<string, McpServerRuntimeStatus>();
+  const mcpLocks = new Map<string, Promise<unknown>>();
+  const mcpShutdownAbort = new AbortController();
+  let mcpShuttingDown = false;
+
+  const withMcpServerLock = <T>(id: string, task: () => Promise<T>): Promise<T> => {
+    const prev = mcpLocks.get(id) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    const tracked = next.finally(() => {
+      if (mcpLocks.get(id) === tracked) {
+        mcpLocks.delete(id);
+      }
+    });
+    mcpLocks.set(id, tracked);
+    return next;
+  };
+
+  const probeEphemeralMcpServer = async (
+    server: McpServerConfigItem
+  ): Promise<McpServerRuntimeStatus> => {
+    const probeManager = new McpToolManager({
+      clientInfo: { name: 'fugue-daemon-probe', version: '0.2.10' }
+    });
+    const timed = createTimedAbortSignal(DEFAULT_MCP_CONNECT_TIMEOUT_MS, mcpShutdownAbort.signal);
+    try {
+      const tools = await probeManager.registerServer(toMcpServerConfig(server), timed.signal);
+      const toolNames = tools.map((tool) => tool.definition.name);
+      return {
+        id: server.id,
+        connected: true,
+        toolCount: toolNames.length,
+        toolNames
+      };
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      return {
+        id: server.id,
+        connected: false,
+        toolCount: 0,
+        toolNames: [],
+        lastError: redactKeyFragments(rawMsg)
+      };
+    } finally {
+      timed.cleanup();
+      await probeManager.closeAll().catch(() => undefined);
+    }
+  };
+
+  const syncMcpServer = (server: McpServerConfigItem): Promise<McpServerRuntimeStatus> =>
+    withMcpServerLock(server.id, async () => {
+      await mcpManager.unregisterServer(server.id).catch(() => undefined);
+      if (mcpShuttingDown || !server.enabled) {
+        const disabledStatus: McpServerRuntimeStatus = {
+          id: server.id,
+          connected: false,
+          toolCount: 0,
+          toolNames: []
+        };
+        mcpStatuses.set(server.id, disabledStatus);
+        return cloneMcpStatus(disabledStatus);
+      }
+
+      const timed = createTimedAbortSignal(DEFAULT_MCP_CONNECT_TIMEOUT_MS, mcpShutdownAbort.signal);
+      try {
+        const tools = await mcpManager.registerServer(toMcpServerConfig(server), timed.signal);
+        if (mcpShuttingDown) {
+          await mcpManager.unregisterServer(server.id).catch(() => undefined);
+          const closedStatus: McpServerRuntimeStatus = {
+            id: server.id,
+            connected: false,
+            toolCount: 0,
+            toolNames: []
+          };
+          mcpStatuses.set(server.id, closedStatus);
+          return cloneMcpStatus(closedStatus);
+        }
+        const toolNames = tools.map((tool) => tool.definition.name);
+        const connectedStatus: McpServerRuntimeStatus = {
+          id: server.id,
+          connected: true,
+          toolCount: toolNames.length,
+          toolNames
+        };
+        mcpStatuses.set(server.id, connectedStatus);
+        return cloneMcpStatus(connectedStatus);
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const failedStatus: McpServerRuntimeStatus = {
+          id: server.id,
+          connected: false,
+          toolCount: 0,
+          toolNames: [],
+          lastError: redactKeyFragments(rawMsg)
+        };
+        mcpStatuses.set(server.id, failedStatus);
+        return cloneMcpStatus(failedStatus);
+      } finally {
+        timed.cleanup();
+      }
+    });
+
+  const mcpController: GatewayMcpController = {
+    listStatuses: () => Array.from(mcpStatuses.values(), cloneMcpStatus),
+    syncServer: (server) => syncMcpServer(server),
+    removeServer: (id) =>
+      withMcpServerLock(id, async () => {
+        await mcpManager.unregisterServer(id).catch(() => undefined);
+        mcpStatuses.delete(id);
+      }),
+    testServer: async (server, options) => {
+      if (options?.persisted && server.enabled) {
+        return syncMcpServer(server);
+      }
+      const probeStatus = await probeEphemeralMcpServer(server);
+      if (options?.persisted) {
+        mcpStatuses.set(server.id, probeStatus);
+      }
+      return cloneMcpStatus(probeStatus);
+    }
+  };
+
   // Zero cold-start probing: ONLY register bridges that were explicitly overridden or previously opted-in (`enabled: true`).
   const sessionHost = new AgentSessionHost({
     orchestrator,
@@ -324,6 +538,8 @@ export async function startLocalDaemonFromEnv(
     trace,
     modelRegistry,
     baseTools: () => createCoreToolSet(),
+    getExtraTools: () => mcpManager.getTools(),
+    getGeneralPreferences: () => runtimeSettings.getGeneralPreferences(),
     provider: overrides.provider ?? defaultProviderResolver,
     ...(overrides.bridges !== undefined ? { bridges: overrides.bridges } : {}),
     enableBridgeFallbackToNative: true,
@@ -412,6 +628,7 @@ export async function startLocalDaemonFromEnv(
     providerVault,
     runtimeSettings,
     configureBridge,
+    mcpController,
     generalWorkspaceRoot,
     worktreeManager,
     ...(overrides.fetchProviderModelsImpl !== undefined
@@ -432,11 +649,27 @@ export async function startLocalDaemonFromEnv(
   try {
     started = await gateway.start();
   } catch (err) {
+    mcpShuttingDown = true;
+    mcpShutdownAbort.abort();
+    await mcpManager.closeAll().catch(() => undefined);
     watchdog.stop();
     sessionHost.close();
     knowledgeStore.close();
     store.close();
     throw err;
+  }
+
+  // Best-effort non-blocking MCP server connection on daemon startup (never blocks handshake or crashes daemon).
+  for (const persistedMcp of runtimeSettings.listMcpServers()) {
+    mcpStatuses.set(persistedMcp.id, {
+      id: persistedMcp.id,
+      connected: false,
+      toolCount: 0,
+      toolNames: []
+    });
+    if (persistedMcp.enabled) {
+      void syncMcpServer(persistedMcp).catch(() => undefined);
+    }
   }
 
   if (overrides.watchdogIntervalMs !== undefined && overrides.watchdogIntervalMs > 0) {
@@ -452,8 +685,11 @@ export async function startLocalDaemonFromEnv(
     }
     shutdownPromise = (async () => {
       detachSignals?.();
+      mcpShuttingDown = true;
+      mcpShutdownAbort.abort();
       watchdog.stop();
       await gateway.stop();
+      await mcpManager.closeAll().catch(() => undefined);
       sessionHost.close();
       knowledgeStore.close();
       store.close();

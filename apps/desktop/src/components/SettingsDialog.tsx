@@ -6,14 +6,17 @@ import {
   CaretDown,
   CaretRight,
   Check,
+  CircleNotch,
   Cpu,
   DownloadSimple,
+  FolderOpen,
   GearSix,
   HandPalm,
   Key,
   Lightning,
   MagnifyingGlass,
   Plug,
+  Plugs,
   ShieldCheck,
   SlidersHorizontal,
   Terminal,
@@ -24,6 +27,7 @@ import {
 import {
   computeDefaultEffectiveContextLimit,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
+  DEFAULT_GENERAL_USER_PREFERENCES,
   EXPLICIT_REASONING_EFFORTS,
   inferProviderAccountId,
   normalizeReasoningEffort,
@@ -31,12 +35,18 @@ import {
   type BridgeStatusSummary,
   type ExecutionPermissionMode,
   type ExecutionPermissionPolicy,
+  type GeneralUserPreferences,
   type KnowledgeCollection,
   type KnowledgeDocumentMeta,
+  type McpServerConfigItem,
+  type McpServerRuntimeStatus,
+  type McpServerTransport,
+  type McpUpsertServerRpcParams,
   type ModelProfile,
   type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
   type PermissionsUpdatePolicyRpcParams,
+  type PreferencesUpdateRpcParams,
   type ProviderCredentialStatus,
   type ProviderDialect,
   type ProviderFamily,
@@ -64,7 +74,7 @@ import { SegmentedControl } from './ui/SegmentedControl';
 import { SelectMenu } from './ui/SelectMenu';
 import { Switch } from './ui/Switch';
 
-export type SettingsSection = 'general' | 'providers' | 'permissions' | 'global-kb';
+export type SettingsSection = 'general' | 'providers' | 'permissions' | 'mcp' | 'global-kb';
 
 export interface SettingsDialogProps {
   open: boolean;
@@ -84,6 +94,10 @@ export interface SettingsDialogProps {
   fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;
   fetchedModelsByAccount?: Record<string, ProviderFetchedModelItem[]>;
   permissionPolicy?: ExecutionPermissionPolicy;
+  generalPreferences?: GeneralUserPreferences;
+  mcpServers?: McpServerConfigItem[];
+  mcpStatuses?: McpServerRuntimeStatus[];
+  dataDirPath?: string | null;
   updateState?: AppUpdateState;
   collections: KnowledgeCollection[];
   documents: KnowledgeDocumentMeta[];
@@ -113,6 +127,11 @@ export interface SettingsDialogProps {
   onRemoveModel?: (modelId: string) => Promise<void>;
   onConfigureBridge: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
   onUpdatePermissionPolicy?: (patch: PermissionsUpdatePolicyRpcParams) => Promise<void>;
+  onUpdateGeneralPreferences?: (patch: PreferencesUpdateRpcParams) => Promise<void>;
+  onUpsertMcpServer?: (server: McpUpsertServerRpcParams) => Promise<void>;
+  onRemoveMcpServer?: (id: string) => Promise<void>;
+  onTestMcpServer?: (id: string) => Promise<void | McpServerRuntimeStatus | undefined>;
+  onRevealDataDir?: () => Promise<void>;
   onCheckForUpdate?: () => Promise<void>;
   onDownloadUpdate?: () => Promise<void>;
   onInstallUpdate?: () => Promise<void>;
@@ -287,6 +306,54 @@ function resolveCredentialForPreset(
   return inferred === preset.id ? familyCred : undefined;
 }
 
+function splitCommandArgs(raw: string): string[] {
+  const args: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let escaping = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (escaping) {
+      current += ch;
+      escaping = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaping = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        args.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+
+  if (escaping) {
+    current += '\\';
+  }
+  if (current.length > 0) {
+    args.push(current);
+  }
+  return args;
+}
+
 export function SettingsDialog({
   open,
   initialSection = 'general',
@@ -304,6 +371,10 @@ export function SettingsDialog({
   fetchedModelsByProvider,
   fetchedModelsByAccount,
   permissionPolicy,
+  generalPreferences,
+  mcpServers,
+  mcpStatuses,
+  dataDirPath,
   updateState,
   collections,
   documents,
@@ -319,6 +390,11 @@ export function SettingsDialog({
   onRemoveModel,
   onConfigureBridge,
   onUpdatePermissionPolicy,
+  onUpdateGeneralPreferences,
+  onUpsertMcpServer,
+  onRemoveMcpServer,
+  onTestMcpServer,
+  onRevealDataDir,
   onCheckForUpdate,
   onDownloadUpdate,
   onInstallUpdate,
@@ -330,6 +406,10 @@ export function SettingsDialog({
 }: SettingsDialogProps) {
   const m = getMessages(locale);
   const effectivePolicy = permissionPolicy ?? DEFAULT_EXECUTION_PERMISSION_POLICY;
+  const effectiveGeneralPrefs: GeneralUserPreferences =
+    generalPreferences ?? DEFAULT_GENERAL_USER_PREFERENCES;
+  const effectiveMcpServers = mcpServers ?? [];
+  const effectiveMcpStatuses = mcpStatuses ?? [];
   const effectiveUpdateState: AppUpdateState = updateState ?? {
     supported: false,
     currentVersion: '',
@@ -348,6 +428,25 @@ export function SettingsDialog({
   const [allowedPrefixDraft, setAllowedPrefixDraft] = useState('');
   const [deniedPatternDraft, setDeniedPatternDraft] = useState('');
   const [busyPermission, setBusyPermission] = useState(false);
+  const [customInstructionsDraft, setCustomInstructionsDraft] = useState(
+    effectiveGeneralPrefs.customInstructions
+  );
+  const [customInstructionsSaved, setCustomInstructionsSaved] = useState(false);
+  const [busyPreferences, setBusyPreferences] = useState(false);
+  const [busyRevealDataDir, setBusyRevealDataDir] = useState(false);
+  const customInstructionsFocusedRef = useRef(false);
+  const savedIndicatorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [mcpNameDraft, setMcpNameDraft] = useState('');
+  const [mcpTransportDraft, setMcpTransportDraft] = useState<McpServerTransport>('stdio');
+  const [mcpCommandDraft, setMcpCommandDraft] = useState('');
+  const [mcpArgsDraft, setMcpArgsDraft] = useState('');
+  const [mcpUrlDraft, setMcpUrlDraft] = useState('');
+  const [busyAddMcp, setBusyAddMcp] = useState(false);
+  const [testingMcpId, setTestingMcpId] = useState<string | null>(null);
+  const [removingMcpId, setRemovingMcpId] = useState<string | null>(null);
+  const [togglingMcpId, setTogglingMcpId] = useState<string | null>(null);
+
   const [startingDownload, setStartingDownload] = useState(false);
   const [restartingUpdate, setRestartingUpdate] = useState(false);
   const [showReleaseNotes, setShowReleaseNotes] = useState(false);
@@ -380,6 +479,13 @@ export function SettingsDialog({
     setModelSearchQuery('');
     setAllowedPrefixDraft('');
     setDeniedPatternDraft('');
+    setCustomInstructionsDraft(effectiveGeneralPrefs.customInstructions);
+    setCustomInstructionsSaved(false);
+    setMcpNameDraft('');
+    setMcpTransportDraft('stdio');
+    setMcpCommandDraft('');
+    setMcpArgsDraft('');
+    setMcpUrlDraft('');
     setStartingDownload(false);
     setRestartingUpdate(false);
     setShowReleaseNotes(false);
@@ -438,6 +544,28 @@ export function SettingsDialog({
       }
     }
   }, [open, initialSection, initialProviderId, configuredModels, providerAccounts, credentials, bridges]);
+
+  useEffect(() => {
+    if (!customInstructionsFocusedRef.current) {
+      setCustomInstructionsDraft(effectiveGeneralPrefs.customInstructions);
+    }
+  }, [effectiveGeneralPrefs.customInstructions]);
+
+  useEffect(() => {
+    return () => {
+      if (savedIndicatorTimerRef.current) {
+        clearTimeout(savedIndicatorTimerRef.current);
+      }
+    };
+  }, []);
+
+  const mcpStatusById = useMemo(() => {
+    const map = new Map<string, McpServerRuntimeStatus>();
+    for (const status of effectiveMcpStatuses) {
+      map.set(status.id, status);
+    }
+    return map;
+  }, [effectiveMcpStatuses]);
 
   const activePreset = API_PRESETS.find((p) => p.id === selectedProvider);
   const activeCredential = activePreset
@@ -523,6 +651,9 @@ export function SettingsDialog({
           : {}),
         ...(item.defaultReasoningEffort !== undefined
           ? { defaultReasoningEffort: item.defaultReasoningEffort }
+          : {}),
+        ...(item.thinkingMetadataSource !== undefined
+          ? { thinkingMetadataSource: item.thinkingMetadataSource }
           : {})
       });
     }
@@ -695,6 +826,9 @@ export function SettingsDialog({
         ...(item.defaultReasoningEffort !== undefined
           ? { defaultReasoningEffort: item.defaultReasoningEffort }
           : {}),
+        ...(item.thinkingMetadataSource !== undefined
+          ? { thinkingMetadataSource: item.thinkingMetadataSource }
+          : {}),
         ...(targetBaseUrl ? { baseUrl: targetBaseUrl } : {})
       });
       if (nextEnabled && !activeCredential?.configured && !activeKeyDraft.trim()) {
@@ -767,6 +901,10 @@ export function SettingsDialog({
         existingCfg?.defaultReasoningEffort ??
         existingFetched?.defaultReasoningEffort ??
         catalogMatch?.capabilities.defaultReasoningEffort;
+      const thinkingMetadataSource =
+        existingCfg?.thinkingMetadataSource ??
+        existingFetched?.thinkingMetadataSource ??
+        'catalog';
 
       await onUpdateModelConfig({
         modelId,
@@ -788,6 +926,7 @@ export function SettingsDialog({
           ? { supportedReasoningEfforts: [...supportedReasoningEfforts] }
           : {}),
         ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+        thinkingMetadataSource,
         ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {})
       });
       setManualModelDraft('');
@@ -932,6 +1071,167 @@ export function SettingsDialog({
     });
   };
 
+  const applyGeneralPreferencesPatch = async (
+    patch: PreferencesUpdateRpcParams,
+    options?: { showSavedIndicator?: boolean }
+  ) => {
+    if (!onUpdateGeneralPreferences) {
+      return;
+    }
+    setError(null);
+    setBusyPreferences(true);
+    try {
+      await onUpdateGeneralPreferences(patch);
+      if (options?.showSavedIndicator) {
+        setCustomInstructionsSaved(true);
+        if (savedIndicatorTimerRef.current) {
+          clearTimeout(savedIndicatorTimerRef.current);
+        }
+        savedIndicatorTimerRef.current = setTimeout(() => {
+          setCustomInstructionsSaved(false);
+        }, 2_200);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyPreferences(false);
+    }
+  };
+
+  const handleSaveCustomInstructions = async () => {
+    if (!onUpdateGeneralPreferences) {
+      return;
+    }
+    if (customInstructionsDraft === effectiveGeneralPrefs.customInstructions) {
+      return;
+    }
+    await applyGeneralPreferencesPatch(
+      { customInstructions: customInstructionsDraft },
+      { showSavedIndicator: true }
+    );
+  };
+
+  const handleToggleDesktopNotifications = async (checked: boolean) => {
+    if (
+      checked &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'default' &&
+      typeof Notification.requestPermission === 'function'
+    ) {
+      void Promise.resolve(Notification.requestPermission()).catch(() => undefined);
+    }
+    await applyGeneralPreferencesPatch({ desktopNotifications: checked });
+  };
+
+  const handleRevealDataDir = async () => {
+    if (!onRevealDataDir || busyRevealDataDir) {
+      return;
+    }
+    setError(null);
+    setBusyRevealDataDir(true);
+    try {
+      await onRevealDataDir();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyRevealDataDir(false);
+    }
+  };
+
+  const canSubmitAddMcp =
+    Boolean(onUpsertMcpServer) &&
+    !busyAddMcp &&
+    mcpNameDraft.trim().length > 0 &&
+    (mcpTransportDraft === 'stdio'
+      ? mcpCommandDraft.trim().length > 0
+      : mcpUrlDraft.trim().length > 0);
+
+  const handleAddMcpServer = async () => {
+    if (!onUpsertMcpServer || !canSubmitAddMcp) {
+      return;
+    }
+    const name = mcpNameDraft.trim();
+    setError(null);
+    setBusyAddMcp(true);
+    try {
+      if (mcpTransportDraft === 'stdio') {
+        const command = mcpCommandDraft.trim();
+        const args = splitCommandArgs(mcpArgsDraft);
+        await onUpsertMcpServer({
+          name,
+          transport: 'stdio',
+          enabled: true,
+          command,
+          ...(args.length > 0 ? { args } : {})
+        });
+      } else {
+        const url = mcpUrlDraft.trim();
+        await onUpsertMcpServer({
+          name,
+          transport: 'http',
+          enabled: true,
+          url
+        });
+      }
+      setMcpNameDraft('');
+      setMcpCommandDraft('');
+      setMcpArgsDraft('');
+      setMcpUrlDraft('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAddMcp(false);
+    }
+  };
+
+  const handleToggleMcpServer = async (server: McpServerConfigItem, nextEnabled: boolean) => {
+    if (!onUpsertMcpServer) {
+      return;
+    }
+    setError(null);
+    setTogglingMcpId(server.id);
+    try {
+      await onUpsertMcpServer({
+        ...server,
+        enabled: nextEnabled
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingMcpId(null);
+    }
+  };
+
+  const handleTestMcpServer = async (id: string) => {
+    if (!onTestMcpServer) {
+      return;
+    }
+    setError(null);
+    setTestingMcpId(id);
+    try {
+      await onTestMcpServer(id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingMcpId(null);
+    }
+  };
+
+  const handleRemoveMcpServer = async (id: string) => {
+    if (!onRemoveMcpServer) {
+      return;
+    }
+    setError(null);
+    setRemovingMcpId(id);
+    try {
+      await onRemoveMcpServer(id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRemovingMcpId(null);
+    }
+  };
+
   const handleCheckForUpdate = async () => {
     if (!onCheckForUpdate || effectiveUpdateState.status === 'checking') {
       return;
@@ -1000,6 +1300,7 @@ export function SettingsDialog({
     { id: 'general', label: m.settings.navGeneral, icon: SlidersHorizontal },
     { id: 'providers', label: m.settings.navProviders, icon: Cpu },
     { id: 'permissions', label: m.settings.permissionsNav, icon: ShieldCheck },
+    { id: 'mcp', label: m.settings.mcpNav, icon: Plugs },
     { id: 'global-kb', label: m.settings.navGlobalKb, icon: Books }
   ];
 
@@ -1057,7 +1358,9 @@ export function SettingsDialog({
                     ? m.settings.navProviders
                     : section === 'permissions'
                       ? m.permissions.title
-                      : m.settings.navGlobalKb}
+                      : section === 'mcp'
+                        ? m.settings.mcpTitle
+                        : m.settings.navGlobalKb}
               </h2>
               <button
                 type="button"
@@ -1153,6 +1456,120 @@ export function SettingsDialog({
                         onChange={onChangeSendShortcut}
                       />
                     </div>
+
+                    {/* Global Custom Instructions */}
+                    <div className="flex flex-col gap-2 py-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {m.settings.customInstructionsLabel}
+                          </span>
+                          <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                            {m.settings.customInstructionsDesc}
+                          </span>
+                        </div>
+                        {customInstructionsSaved && (
+                          <span
+                            role="status"
+                            className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--tone-emerald)]"
+                          >
+                            <Check size={12} weight="bold" aria-hidden="true" />
+                            <span>{m.settings.customInstructionsSaved}</span>
+                          </span>
+                        )}
+                      </div>
+                      <textarea
+                        rows={3}
+                        value={customInstructionsDraft}
+                        disabled={!onUpdateGeneralPreferences}
+                        onFocus={() => {
+                          customInstructionsFocusedRef.current = true;
+                        }}
+                        onBlur={() => {
+                          customInstructionsFocusedRef.current = false;
+                          void handleSaveCustomInstructions();
+                        }}
+                        onChange={(e) => {
+                          setCustomInstructionsDraft(e.target.value);
+                          if (customInstructionsSaved) {
+                            setCustomInstructionsSaved(false);
+                          }
+                        }}
+                        placeholder={m.settings.customInstructionsPlaceholder}
+                        aria-label={m.settings.customInstructionsLabel}
+                        className="w-full max-h-[160px] resize-y rounded-xl bg-[var(--surface-field)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] disabled:opacity-55"
+                      />
+                    </div>
+
+                    {/* Default Expand Thinking */}
+                    <div className="flex items-center justify-between gap-4 py-4">
+                      <div className="min-w-0 flex flex-col gap-0.5">
+                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                          {m.settings.defaultExpandThinkingLabel}
+                        </span>
+                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                          {m.settings.defaultExpandThinkingDesc}
+                        </span>
+                      </div>
+                      <Switch
+                        checked={effectiveGeneralPrefs.defaultExpandThinking}
+                        disabled={busyPreferences || !onUpdateGeneralPreferences}
+                        ariaLabel={m.settings.defaultExpandThinkingLabel}
+                        onCheckedChange={(checked) =>
+                          void applyGeneralPreferencesPatch({ defaultExpandThinking: checked })
+                        }
+                      />
+                    </div>
+
+                    {/* Desktop Notifications */}
+                    <div className="flex items-center justify-between gap-4 py-4">
+                      <div className="min-w-0 flex flex-col gap-0.5">
+                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                          {m.settings.desktopNotificationsLabel}
+                        </span>
+                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                          {m.settings.desktopNotificationsDesc}
+                        </span>
+                      </div>
+                      <Switch
+                        checked={effectiveGeneralPrefs.desktopNotifications}
+                        disabled={busyPreferences || !onUpdateGeneralPreferences}
+                        ariaLabel={m.settings.desktopNotificationsLabel}
+                        onCheckedChange={(checked) =>
+                          void handleToggleDesktopNotifications(checked)
+                        }
+                      />
+                    </div>
+
+                    {/* Data & Diagnostics */}
+                    {(Boolean(dataDirPath) || Boolean(onRevealDataDir)) && (
+                      <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                        <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {m.settings.dataDirLabel}
+                          </span>
+                          {dataDirPath && (
+                            <span
+                              title={dataDirPath}
+                              className="truncate font-mono text-[11.5px] text-[var(--ink-muted)]"
+                            >
+                              {dataDirPath}
+                            </span>
+                          )}
+                        </div>
+                        {onRevealDataDir && (
+                          <button
+                            type="button"
+                            disabled={busyRevealDataDir}
+                            onClick={() => void handleRevealDataDir()}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                          >
+                            <FolderOpen size={13} weight="regular" aria-hidden="true" />
+                            <span>{m.settings.revealDataDir}</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Software Updates — Flat Borderless Section */}
@@ -2311,6 +2728,254 @@ export function SettingsDialog({
                           {m.permissions.addRule}
                         </button>
                       </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* MCP Tool Extensions — Flat Borderless Server List + Inline Add Form */}
+              {section === 'mcp' && (
+                <div className="flex flex-col gap-5">
+                  <p className="text-[12.5px] leading-relaxed text-[var(--ink-muted)]">
+                    {m.settings.mcpSubtitle}
+                  </p>
+
+                  {effectiveMcpServers.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl bg-[var(--surface-field)] px-6 py-7 text-center">
+                      <Plugs
+                        size={18}
+                        weight="regular"
+                        className="text-[var(--ink-muted)]"
+                        aria-hidden="true"
+                      />
+                      <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+                        {m.settings.mcpEmpty}
+                      </span>
+                      <span className="max-w-[420px] text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                        {m.settings.mcpEmptyHint}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
+                      {effectiveMcpServers.map((server) => {
+                        const status = mcpStatusById.get(server.id);
+                        const isTesting = testingMcpId === server.id;
+                        const isRemoving = removingMcpId === server.id;
+                        const isToggling = togglingMcpId === server.id;
+                        const endpointSummary =
+                          server.transport === 'stdio'
+                            ? [server.command ?? '', ...(server.args ?? [])]
+                                .filter((part) => part.length > 0)
+                                .join(' ')
+                            : (server.url ?? '');
+
+                        return (
+                          <div
+                            key={server.id}
+                            className="flex flex-wrap items-center justify-between gap-4 py-3.5 first:pt-0"
+                          >
+                            <div className="min-w-0 flex-1 flex flex-col gap-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                                  {server.name}
+                                </span>
+                                <span className="rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] uppercase text-[var(--ink-secondary)]">
+                                  {server.transport}
+                                </span>
+                                {status?.connected ? (
+                                  <span
+                                    title={status.toolNames.join(', ') || undefined}
+                                    className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--tone-emerald)]"
+                                  >
+                                    <span
+                                      className="fg-dot"
+                                      data-state="WORKING"
+                                      aria-hidden="true"
+                                    />
+                                    <span>{m.settings.mcpConnected(status.toolCount)}</span>
+                                  </span>
+                                ) : status?.lastError ? (
+                                  <span
+                                    title={status.lastError}
+                                    className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--tone-rose)]"
+                                  >
+                                    <span
+                                      className="fg-dot"
+                                      data-state="PAUSED"
+                                      aria-hidden="true"
+                                    />
+                                    <span className="max-w-[240px] truncate">
+                                      {m.settings.mcpFailed} · {status.lastError}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="text-[11.5px] text-[var(--ink-muted)]">
+                                    {m.settings.mcpNotTested}
+                                  </span>
+                                )}
+                              </div>
+                              {endpointSummary && (
+                                <span
+                                  title={endpointSummary}
+                                  className="truncate font-mono text-[11.5px] text-[var(--ink-muted)]"
+                                >
+                                  {endpointSummary}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isTesting || !onTestMcpServer}
+                                onClick={() => void handleTestMcpServer(server.id)}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                              >
+                                {isTesting && (
+                                  <CircleNotch
+                                    size={12}
+                                    weight="bold"
+                                    className="animate-spin"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span>{isTesting ? m.settings.mcpTesting : m.settings.mcpTest}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isRemoving || !onRemoveMcpServer}
+                                aria-label={`${m.common.delete} ${server.name}`}
+                                title={m.common.delete}
+                                onClick={() => void handleRemoveMcpServer(server.id)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] disabled:opacity-45 transition-colors cursor-pointer"
+                              >
+                                <Trash size={13} weight="regular" aria-hidden="true" />
+                              </button>
+
+                              <Switch
+                                checked={server.enabled}
+                                disabled={isToggling || !onUpsertMcpServer}
+                                ariaLabel={`${server.name} ${server.enabled ? m.common.enabled : m.common.disabled}`}
+                                onCheckedChange={(checked) =>
+                                  void handleToggleMcpServer(server, checked)
+                                }
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Inline Add MCP Server Section */}
+                  <div className="flex flex-col gap-3 border-t border-[var(--edge-whisper)] pt-5">
+                    <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                      {m.settings.mcpAddServer}
+                    </span>
+
+                    <div className="grid grid-cols-[minmax(0,1fr)_148px] items-end gap-2.5">
+                      <label className="flex min-w-0 flex-col gap-1">
+                        <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                          {m.settings.mcpName}
+                        </span>
+                        <input
+                          type="text"
+                          value={mcpNameDraft}
+                          onChange={(e) => setMcpNameDraft(e.target.value)}
+                          placeholder={m.settings.mcpNamePlaceholder}
+                          className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                        />
+                      </label>
+
+                      <div className="flex flex-col gap-1">
+                        <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                          {m.settings.mcpTransport}
+                        </span>
+                        <SegmentedControl
+                          ariaLabel={m.settings.mcpTransport}
+                          value={mcpTransportDraft}
+                          options={[
+                            { value: 'stdio' as const, label: 'stdio' },
+                            { value: 'http' as const, label: 'HTTP' }
+                          ]}
+                          onChange={setMcpTransportDraft}
+                          fullWidth
+                        />
+                      </div>
+                    </div>
+
+                    {mcpTransportDraft === 'stdio' ? (
+                      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2.5">
+                        <label className="flex min-w-0 flex-col gap-1">
+                          <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                            {m.settings.mcpCommand}
+                          </span>
+                          <input
+                            type="text"
+                            value={mcpCommandDraft}
+                            onChange={(e) => setMcpCommandDraft(e.target.value)}
+                            placeholder={m.settings.mcpCommandPlaceholder}
+                            className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                          />
+                        </label>
+                        <label className="flex min-w-0 flex-col gap-1">
+                          <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                            {m.settings.mcpArgs}
+                          </span>
+                          <input
+                            type="text"
+                            value={mcpArgsDraft}
+                            onChange={(e) => setMcpArgsDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'Enter' &&
+                                !e.nativeEvent.isComposing &&
+                                canSubmitAddMcp
+                              ) {
+                                e.preventDefault();
+                                void handleAddMcpServer();
+                              }
+                            }}
+                            placeholder={m.settings.mcpArgsPlaceholder}
+                            className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                          />
+                        </label>
+                      </div>
+                    ) : (
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                          {m.settings.mcpUrl}
+                        </span>
+                        <input
+                          type="url"
+                          value={mcpUrlDraft}
+                          onChange={(e) => setMcpUrlDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === 'Enter' &&
+                              !e.nativeEvent.isComposing &&
+                              canSubmitAddMcp
+                            ) {
+                              e.preventDefault();
+                              void handleAddMcpServer();
+                            }
+                          }}
+                          placeholder={m.settings.mcpUrlPlaceholder}
+                          className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                        />
+                      </label>
+                    )}
+
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        disabled={!canSubmitAddMcp}
+                        onClick={() => void handleAddMcpServer()}
+                        className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        {busyAddMcp ? m.common.saving : m.settings.mcpAddServer}
+                      </button>
                     </div>
                   </div>
                 </div>

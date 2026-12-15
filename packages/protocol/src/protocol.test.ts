@@ -5,6 +5,7 @@ import {
   computeTriggerThreshold,
   createEventEnvelope,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
+  DEFAULT_GENERAL_USER_PREFERENCES,
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
   normalizeExecutionPermissionMode,
@@ -12,8 +13,19 @@ import {
   resolveAllowedClearanceTiers,
   resolveModelThinkingSupport,
   validateSweetSpotConfig,
+  type McpListServersRpcResult,
   type ModelProfile,
-  type PersistedChatItem
+  type ModelUpdateConfigRpcParams,
+  type PersistedChatItem,
+  type ProviderFetchedModelItem,
+  type ProviderModelConfigItem,
+  type SessionSideChatRpcParams,
+  type SessionSideChatRpcResult,
+  type ThinkingMetadataSource,
+  type WorkspaceGitDiffRpcResult,
+  type WorkspaceListTreeRpcResult,
+  type WorkspaceReadFileRpcResult,
+  type WorkspaceRunCommandRpcResult
 } from './index.js';
 
 const sampleModel: ModelProfile = {
@@ -263,5 +275,123 @@ describe('@fugue/protocol core invariants', () => {
       createdAt: 1000
     };
     expect(item.toolSteps?.[0]?.toolName).toBe('list_dir');
+  });
+
+  it('exports v0.2.10 thinking provenance, general preferences, MCP config, workspace inspector, and side-chat contracts', () => {
+    expect(DEFAULT_GENERAL_USER_PREFERENCES).toEqual({
+      customInstructions: '',
+      defaultExpandThinking: false,
+      desktopNotifications: true
+    });
+
+    const source: ThinkingMetadataSource = 'remote';
+    const fetched: ProviderFetchedModelItem = {
+      id: 'gemini-2.5-pro',
+      displayName: 'Gemini 2.5 Pro',
+      provider: 'gemini',
+      dialect: 'gemini-native',
+      maxContextWindow: 1_048_576,
+      effectiveContextLimit: 512_000,
+      maxOutputTokens: 65_536,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high'],
+      thinkingMetadataSource: source
+    };
+    const configured: ProviderModelConfigItem = {
+      modelId: fetched.id,
+      displayName: fetched.displayName,
+      provider: fetched.provider,
+      dialect: fetched.dialect,
+      enabled: true,
+      maxContextWindow: fetched.maxContextWindow,
+      effectiveContextLimit: fetched.effectiveContextLimit,
+      maxOutputTokens: fetched.maxOutputTokens,
+      trustDomain: 'public_cloud',
+      thinkingSupport: fetched.thinkingSupport,
+      supportedReasoningEfforts: fetched.supportedReasoningEfforts,
+      thinkingMetadataSource: 'catalog'
+    };
+    const updatePatch: ModelUpdateConfigRpcParams = {
+      modelId: configured.modelId,
+      thinkingMetadataSource: 'manual'
+    };
+    expect([fetched.thinkingMetadataSource, configured.thinkingMetadataSource, updatePatch.thinkingMetadataSource]).toEqual([
+      'remote',
+      'catalog',
+      'manual'
+    ]);
+
+    const mcpList: McpListServersRpcResult = {
+      servers: [
+        {
+          id: 'mcp_fs',
+          name: 'Local Docs',
+          transport: 'stdio',
+          enabled: true,
+          command: 'npx',
+          args: ['-y', '@example/mcp-docs']
+        }
+      ],
+      statuses: [
+        {
+          id: 'mcp_fs',
+          connected: true,
+          toolCount: 2,
+          toolNames: ['docs_search', 'docs_read']
+        }
+      ]
+    };
+    expect(mcpList.statuses[0]?.toolCount).toBe(2);
+
+    const treeRes: WorkspaceListTreeRpcResult = {
+      rootPath: '/workspace/demo',
+      entries: [{ name: 'src', path: 'src', type: 'directory', children: [{ name: 'index.ts', path: 'src/index.ts', type: 'file', size: 42 }] }]
+    };
+    const fileRes: WorkspaceReadFileRpcResult = {
+      path: 'src/index.ts',
+      content: 'export const ok = true;\n',
+      lineCount: 2,
+      truncated: false,
+      binary: false
+    };
+    const diffRes: WorkspaceGitDiffRpcResult = {
+      isGitRepo: true,
+      branch: 'main',
+      files: [
+        {
+          path: 'src/index.ts',
+          status: 'modified',
+          staged: false,
+          additions: 1,
+          deletions: 0,
+          diff: '+export const ok = true;'
+        }
+      ]
+    };
+    const cmdRes: WorkspaceRunCommandRpcResult = {
+      cwd: '/workspace/demo',
+      exitCode: 0,
+      stdout: 'ok\n',
+      stderr: '',
+      durationMs: 14,
+      timedOut: false
+    };
+    const sideParams: SessionSideChatRpcParams = {
+      projectId: 'proj_1',
+      parentAgentId: 'agent_1',
+      prompt: 'Summarize the diff',
+      history: [{ role: 'user', text: 'Hi' }]
+    };
+    const sideResult: SessionSideChatRpcResult = {
+      text: 'Summary ready.',
+      modelId: 'gemini-2.5-pro'
+    };
+
+    expect(treeRes.entries[0]?.children?.[0]?.path).toBe('src/index.ts');
+    expect(fileRes.binary).toBe(false);
+    expect(diffRes.files[0]?.status).toBe('modified');
+    expect(cmdRes.exitCode).toBe(0);
+    expect(sideParams.parentAgentId).toBe('agent_1');
+    expect(sideResult.text).toBe('Summary ready.');
   });
 });

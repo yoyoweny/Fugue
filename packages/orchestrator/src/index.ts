@@ -81,6 +81,7 @@ export {
 
 export {
   RuntimeSettingsStore,
+  sanitizeMcpServerConfigInput,
   type PersistedRuntimeSettings,
   type RuntimeSettingsStoreOptions,
   type StoredBridgeConfig,
@@ -91,11 +92,22 @@ export {
 export {
   DEFAULT_ALLOWED_ORIGINS,
   LocalDaemonGateway,
+  type GatewayMcpController,
   type GatewaySessionController,
   type LocalDaemonGatewayOptions,
   type RpcMethodHandler,
   type StartedDaemonGateway
 } from './gateway.js';
+
+export {
+  inspectWorkspaceGitDiff,
+  listWorkspaceTree,
+  readWorkspaceFile,
+  runWorkspaceTerminalCommand,
+  type ListWorkspaceTreeOptions,
+  type ReadWorkspaceFileOptions,
+  type RunWorkspaceTerminalCommandOptions
+} from './workspace-inspector.js';
 
 export {
   startLocalDaemonFromEnv,

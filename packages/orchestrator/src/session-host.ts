@@ -32,6 +32,7 @@ import {
   type EventEnvelope,
   type ExecutionPermissionPolicy,
   type FileLeaseCoordinator,
+  type GeneralUserPreferences,
   type InboxMessageDrainer,
   type ModelProfile,
   type ModelProviderAdapter,
@@ -46,7 +47,10 @@ import {
   type SessionGoalAnchor,
   type SessionSendRpcParams,
   type SessionSendRpcResult,
+  type SessionSideChatRpcParams,
+  type SessionSideChatRpcResult,
   type Tier0AnchorStore,
+  type TokenUsage,
   type TraceRecorder
 } from '@fugue/protocol';
 import { createCollaborationTools } from './collab-tools.js';
@@ -190,6 +194,10 @@ export interface AgentSessionHostOptions {
   onProviderAuthError?: (context: ProviderAuthErrorContext) => void | Promise<void>;
   /** Optional provider for the live global execution permission policy. */
   getPermissionPolicy?: () => ExecutionPermissionPolicy;
+  /** Optional provider for the live user general preferences (e.g. customInstructions). */
+  getGeneralPreferences?: () => GeneralUserPreferences;
+  /** Optional provider returning extra sandboxed tools (e.g. connected MCP tools) for project agents. */
+  getExtraTools?: () => SandboxedTool[];
   /** Optional clock provider. */
   now?: () => number;
 }
@@ -541,6 +549,8 @@ export class AgentSessionHost {
   ) => void;
   private readonly onProviderAuthError?: (context: ProviderAuthErrorContext) => void | Promise<void>;
   private readonly getPermissionPolicy?: () => ExecutionPermissionPolicy;
+  private readonly getGeneralPreferences?: () => GeneralUserPreferences;
+  private readonly getExtraTools?: () => SandboxedTool[];
 
   private readonly sessions = new Map<string, AgentSessionState>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
@@ -573,6 +583,8 @@ export class AgentSessionHost {
     this.onRunError = options.onRunError;
     this.onProviderAuthError = options.onProviderAuthError;
     this.getPermissionPolicy = options.getPermissionPolicy;
+    this.getGeneralPreferences = options.getGeneralPreferences;
+    this.getExtraTools = options.getExtraTools;
 
     if (options.bridges) {
       for (const [engineType, bridge] of Object.entries(options.bridges)) {
@@ -1088,6 +1100,161 @@ export class AgentSessionHost {
     return run.promise;
   }
 
+  /**
+   * Executes a context-isolated companion Side-Chat turn against a native provider.
+   * Reads a bounded snapshot of the parent agent's recent turns strictly read-only —
+   * never mutates parent `session.messages`, `event_log`, or agent lifecycle state.
+   */
+  async runSideChat(params: SessionSideChatRpcParams): Promise<SessionSideChatRpcResult> {
+    const prompt = params.prompt.trim();
+    if (!prompt) {
+      throw new OrchestratorValidationError('Side chat prompt must be non-empty.');
+    }
+
+    const { project, agent } = this.assertAgentInProject(params.projectId, params.parentAgentId);
+    if (!this.provider) {
+      throw new OrchestratorValidationError(
+        'Side chat requires a configured native model provider.'
+      );
+    }
+
+    const requestedModelId = params.modelId?.trim();
+    let model: ModelProfile;
+    if (requestedModelId && requestedModelId.length > 0 && requestedModelId !== agent.modelId) {
+      const fromRegistry =
+        this.modelRegistry.get(requestedModelId) ??
+        this.externalModelRegistry?.get(requestedModelId);
+      if (fromRegistry) {
+        model = fromRegistry;
+      } else if (this.resolveModelFn) {
+        model = await this.resolveModelFn({ ...agent, modelId: requestedModelId });
+      } else {
+        model = await this.resolveModel(agent, this.fallbackModelId);
+      }
+    } else {
+      model = await this.resolveModel(agent, this.fallbackModelId);
+    }
+
+    const provider =
+      typeof this.provider === 'function'
+        ? await this.provider(agent, model)
+        : this.provider;
+
+    // Strictly read-only snapshot of parent conversation (never mutates session or event_log).
+    const existingSession = this.sessions.get(agent.agentId);
+    const parentMessages = existingSession
+      ? existingSession.messages
+      : this.orchestrator.store.listAgentMessages(agent.agentId);
+    const recentParentTurns = parentMessages.slice(-8);
+
+    const snapshotLines: string[] = [];
+    for (const msg of recentParentTurns) {
+      const text = extractCanonicalMessageText(msg).trim();
+      const toolNames = msg.blocks
+        .filter((b): b is Extract<ContentBlock, { type: 'tool_call' }> => b.type === 'tool_call')
+        .map((b) => b.toolName);
+      if (text.length === 0 && toolNames.length === 0) {
+        continue;
+      }
+      const roleLabel = msg.role === 'user' ? 'User' : 'Assistant';
+      const clipped = text.length > 1_200 ? `${text.slice(0, 1_197)}...` : text;
+      const toolSuffix = toolNames.length > 0 ? ` [tools: ${toolNames.join(', ')}]` : '';
+      snapshotLines.push(`${roleLabel}: ${clipped}${toolSuffix}`);
+    }
+
+    const effectiveWorkspaceRoot =
+      agent.isolationMode === 'git_worktree' && agent.worktreePath
+        ? agent.worktreePath
+        : project.workspaceRoot;
+    const isProjectAgent = project.projectId !== GENERAL_WORKSPACE_PROJECT_ID;
+    const customInstructions = this.getGeneralPreferences?.().customInstructions?.trim();
+
+    const systemSections: string[] = [
+      [
+        'You are Fugue Side Chat, a context-isolated companion assistant running beside the main thread.',
+        'You have a read-only snapshot of the main conversation for reference. Your replies do NOT modify the main thread or execute tools.',
+        'Keep answers concise, concrete, and easy to copy or summarize back into the main conversation.',
+        `Active Runtime Model: ${model.displayName} (${model.id})`
+      ].join('\n')
+    ];
+
+    if (customInstructions && customInstructions.length > 0) {
+      systemSections.push(`## User Instructions\n${customInstructions}`);
+    }
+
+    if (isProjectAgent) {
+      systemSections.push(
+        `## Parent Workspace Context (Read-Only)\nProject: ${project.name}\nWorkspace Root: ${effectiveWorkspaceRoot}\nParent Agent: ${agent.displayName}`
+      );
+    }
+
+    if (snapshotLines.length > 0) {
+      systemSections.push(
+        `## Main Thread Snapshot (Last ${snapshotLines.length} Turns, Read-Only)\n${snapshotLines.join('\n\n')}`
+      );
+    }
+
+    const now = this.nowFn();
+    const canonicalMessages: CanonicalMessage[] = [];
+    let turnIndex = 0;
+
+    for (const item of params.history ?? []) {
+      const text = item.text.trim();
+      if (text.length === 0) {
+        continue;
+      }
+      turnIndex += 1;
+      canonicalMessages.push({
+        id: `side_${turnIndex}`,
+        role: item.role,
+        turnIndex,
+        blocks: [{ type: 'text', text }],
+        createdAt: now
+      });
+    }
+
+    turnIndex += 1;
+    canonicalMessages.push({
+      id: `side_${turnIndex}`,
+      role: 'user',
+      turnIndex,
+      blocks: [{ type: 'text', text: prompt }],
+      createdAt: now
+    });
+
+    const reasoningEffort =
+      normalizeReasoningEffort(params.reasoningEffort) ??
+      this.resolveEffectiveReasoningEffort(agent);
+
+    const textParts: string[] = [];
+    const thinkingParts: string[] = [];
+    let usage: TokenUsage | undefined;
+
+    for await (const chunk of provider.streamInference({
+      model,
+      systemPrompt: systemSections.join('\n\n'),
+      messages: canonicalMessages,
+      tools: [],
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
+    })) {
+      if (chunk.type === 'text_delta') {
+        textParts.push(chunk.delta);
+      } else if (chunk.type === 'thinking_delta') {
+        thinkingParts.push(chunk.delta);
+      } else if (chunk.type === 'usage') {
+        usage = chunk.usage;
+      }
+    }
+
+    const thinking = thinkingParts.join('');
+    return {
+      text: textParts.join(''),
+      ...(thinking.length > 0 ? { thinking } : {}),
+      modelId: model.id,
+      ...(usage !== undefined ? { usage } : {})
+    };
+  }
+
   async resolveToolApproval(
     params: SessionApproveToolRpcParams
   ): Promise<SessionApproveToolRpcResult> {
@@ -1444,6 +1611,7 @@ export class AgentSessionHost {
       : undefined;
     const runMode =
       project.projectId === GENERAL_WORKSPACE_PROJECT_ID ? 'general_chat' : 'workspace';
+    const customInstructions = this.getGeneralPreferences?.().customInstructions?.trim();
 
     const runInput: AgentRunInput = {
       projectId: project.projectId,
@@ -1455,6 +1623,7 @@ export class AgentSessionHost {
       model,
       userPrompt: params.prompt,
       userMessageSource: context.userMessageSource,
+      ...(customInstructions && customInstructions.length > 0 ? { customInstructions } : {}),
       ...(params.clientMessageId !== undefined ? { userMessageId: params.clientMessageId } : {}),
       initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
       fileHashTracker: session.fileHashTracker,
@@ -2017,7 +2186,21 @@ export class AgentSessionHost {
           })
         : [];
 
-    return mergeSandboxedTools(baseTools, [...collabTools, ...kbTools]);
+    const extraTools = isGeneralChat ? [] : (this.getExtraTools?.() ?? []);
+    const mergedCoreAndLayer2 = mergeSandboxedTools(baseTools, [...collabTools, ...kbTools]);
+    if (extraTools.length === 0) {
+      return mergedCoreAndLayer2;
+    }
+
+    const existingNames = new Set(mergedCoreAndLayer2.map((tool) => tool.definition.name));
+    const uniqueExtras: SandboxedTool[] = [];
+    for (const tool of extraTools) {
+      if (!existingNames.has(tool.definition.name)) {
+        existingNames.add(tool.definition.name);
+        uniqueExtras.push(tool);
+      }
+    }
+    return [...mergedCoreAndLayer2, ...uniqueExtras];
   }
 
   private async resolveRuntime(ctx: AgentRuntimeFactoryContext): Promise<AgentRuntime> {

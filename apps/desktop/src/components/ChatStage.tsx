@@ -95,6 +95,9 @@ export interface ChatStageProps {
   reasoningEffort: ReasoningEffortLevel;
   permissionPolicy?: ExecutionPermissionPolicy;
   permissionMode?: ExecutionPermissionMode;
+  defaultExpandThinking?: boolean;
+  pendingComposerInsert?: { agentId: string; text: string; nonce: number } | null;
+  onConsumeComposerInsert?: () => void;
   latestGauge?: SweetSpotGaugeMetrics;
   messages: ChatTurnMessage[];
   activeActivity?: AgentRunActivity;
@@ -152,16 +155,30 @@ interface ThinkingBlockProps {
   thinking: string;
   hasText: boolean;
   streaming: boolean;
+  defaultExpanded?: boolean;
   summaryLabel: string;
 }
 
-function ThinkingBlock({ thinking, hasText, streaming, summaryLabel }: ThinkingBlockProps) {
-  const [open, setOpen] = useState<boolean>(() => Boolean(streaming && !hasText));
+function ThinkingBlock({
+  thinking,
+  hasText,
+  streaming,
+  defaultExpanded = false,
+  summaryLabel
+}: ThinkingBlockProps) {
+  const [open, setOpen] = useState<boolean>(() =>
+    Boolean(defaultExpanded || (streaming && !hasText))
+  );
   const userToggledRef = useRef(false);
   const autoCollapsedRef = useRef(false);
 
   useEffect(() => {
     if (userToggledRef.current) {
+      return;
+    }
+    if (defaultExpanded) {
+      setOpen(true);
+      autoCollapsedRef.current = false;
       return;
     }
     if (streaming && !hasText) {
@@ -172,7 +189,7 @@ function ThinkingBlock({ thinking, hasText, streaming, summaryLabel }: ThinkingB
       autoCollapsedRef.current = true;
       setOpen(false);
     }
-  }, [streaming, hasText]);
+  }, [streaming, hasText, defaultExpanded]);
 
   return (
     <div
@@ -772,6 +789,9 @@ export function ChatStage({
   reasoningEffort,
   permissionPolicy,
   permissionMode,
+  defaultExpandThinking = false,
+  pendingComposerInsert = null,
+  onConsumeComposerInsert,
   latestGauge,
   messages,
   activeActivity,
@@ -956,6 +976,37 @@ export function ChatStage({
   useEffect(() => {
     setSubmitError(null);
   }, [activeAgent?.agentId, isDraftMode]);
+
+  const consumedInsertNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!pendingComposerInsert || !activeAgent) {
+      return;
+    }
+    if (pendingComposerInsert.agentId !== activeAgent.agentId) {
+      return;
+    }
+    if (consumedInsertNonceRef.current === pendingComposerInsert.nonce) {
+      return;
+    }
+    consumedInsertNonceRef.current = pendingComposerInsert.nonce;
+    const snippet = pendingComposerInsert.text.trim();
+    if (snippet) {
+      setDraft((prev) => {
+        const existing = prev.trim();
+        return existing ? `${prev.trimEnd()}\n\n${snippet}` : snippet;
+      });
+      setSubmitError(null);
+      window.requestAnimationFrame(() => {
+        const el = composerRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      });
+    }
+    onConsumeComposerInsert?.();
+  }, [pendingComposerInsert, activeAgent, onConsumeComposerInsert]);
 
   const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
   const thinkingCapability = resolveActiveThinkingCapability(
@@ -1602,6 +1653,7 @@ export function ChatStage({
                         thinking={msg.thinking}
                         hasText={msg.text.trim().length > 0}
                         streaming={Boolean(msg.streaming)}
+                        defaultExpanded={defaultExpandThinking}
                         summaryLabel={m.chat.thinkingSummary(msg.thinking.length)}
                       />
                     )}

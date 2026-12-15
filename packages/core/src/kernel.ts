@@ -114,6 +114,8 @@ export interface AgentRunInput {
   /** Active subdirectory relative path for hierarchical AGENTS.md rule resolution. */
   activeSubPath?: string;
   systemPrompt?: string;
+  /** Optional user-defined global instructions appended deterministically to Segment 1. */
+  customInstructions?: string;
   initialMessages?: CanonicalMessage[];
   /** Optional focus directive forwarded to Tier-2 compaction (e.g. CLI --compact-focus). */
   compactFocus?: string;
@@ -155,6 +157,8 @@ export interface CompactSessionInput {
   focusInstruction?: string;
   activeSubPath?: string;
   systemPrompt?: string;
+  /** Optional user-defined global instructions appended deterministically to Segment 1. */
+  customInstructions?: string;
   collabGroupSnapshot?: string;
   knowledgeAllowedTiers?: AccessClearanceTier[];
   previousCard?: AnchoredStateCard;
@@ -308,7 +312,8 @@ function formatErrorMessage(err: unknown): string {
 
 function buildGlobalStaticPrompt(
   basePrompt: string,
-  model: Pick<ModelProfile, 'id' | 'displayName'>
+  model: Pick<ModelProfile, 'id' | 'displayName'>,
+  customInstructions?: string
 ): string {
   const trimmed = basePrompt.trim();
   const displayName = model.displayName?.trim();
@@ -317,13 +322,17 @@ function buildGlobalStaticPrompt(
       ? `${displayName} (${model.id})`
       : model.id;
   const runtimeLine = `Active Runtime Model: ${modelLabel}`;
-  if (trimmed.length === 0) {
-    return runtimeLine;
+  const corePrompt =
+    trimmed.length === 0
+      ? runtimeLine
+      : trimmed.includes('Active Runtime Model:')
+        ? trimmed
+        : `${trimmed}\n${runtimeLine}`;
+  const trimmedInstructions = customInstructions?.trim() ?? '';
+  if (trimmedInstructions.length === 0) {
+    return corePrompt;
   }
-  if (trimmed.includes('Active Runtime Model:')) {
-    return trimmed;
-  }
-  return `${trimmed}\n${runtimeLine}`;
+  return `${corePrompt}\n\n## User Instructions\n${trimmedInstructions}`;
 }
 
 function dedupeConstraints(items: readonly string[]): string[] {
@@ -696,7 +705,11 @@ export class NativeRuntimeKernel implements AgentRuntime {
       (input.projectId === GENERAL_WORKSPACE_PROJECT_ID
         ? GENERAL_CHAT_SYSTEM_PROMPT
         : DEFAULT_SYSTEM_PROMPT);
-    const globalStaticPrompt = buildGlobalStaticPrompt(rawGlobalStaticPrompt, input.model);
+    const globalStaticPrompt = buildGlobalStaticPrompt(
+      rawGlobalStaticPrompt,
+      input.model,
+      input.customInstructions
+    );
 
     const goalAnchor = await this.deps.anchors.loadGoalAnchor(input.projectId, sessionId);
     const projectRules = await this.loadProjectRulesChain(input.workspaceRoot, input.activeSubPath);
@@ -948,7 +961,11 @@ export class NativeRuntimeKernel implements AgentRuntime {
         input.systemPrompt ??
         this.options.baseSystemPrompt ??
         (isGeneralChat ? GENERAL_CHAT_SYSTEM_PROMPT : DEFAULT_SYSTEM_PROMPT);
-      const globalStaticPrompt = buildGlobalStaticPrompt(rawGlobalStaticPrompt, input.model);
+      const globalStaticPrompt = buildGlobalStaticPrompt(
+        rawGlobalStaticPrompt,
+        input.model,
+        input.customInstructions
+      );
 
       const rebuildSystemContext = (): AssembledSystemContext => {
         const segments = assembleContextSegments({

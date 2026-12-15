@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   GENERAL_PROJECT_ID,
   WorkbenchStore,
+  type UpdaterClient,
   type WorkbenchState
 } from './index';
 
@@ -39,6 +40,7 @@ type UpstreamChatHandler = (
 ) => void | Promise<void>;
 
 interface MockUpstreamServer {
+  rootUrl: string;
   baseUrl: string;
   requests: CapturedUpstreamRequest[];
   chatRequests: CapturedUpstreamRequest[];
@@ -235,7 +237,7 @@ async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
       };
       requests.push(captured);
 
-      if (captured.method === 'GET' && captured.url.endsWith('/models')) {
+      if (captured.method === 'GET' && captured.url.split('?')[0]?.endsWith('/models')) {
         await modelsHandler(captured, res);
         return;
       }
@@ -265,6 +267,7 @@ async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
   });
 
   return {
+    rootUrl: `http://127.0.0.1:${port}`,
     baseUrl: `http://127.0.0.1:${port}/v1`,
     requests,
     chatRequests,
@@ -1697,6 +1700,301 @@ describe(
     store.selectProject(projA.projectId);
     expect(store.getSnapshot().newChatDraft).toBeNull();
     expect(store.getSnapshot().activeAgentId).toBe(agentA.agentId);
+  });
+
+  it('E2E-13: exercises Codex right workbench backend (Files + traversal block, Git Diff, Terminal, and zero-pollution Side Chat)', async () => {
+    const { upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const workspaceDir = await makeTempDir('fugue-live-e2e-workbench-');
+    await mkdir(path.join(workspaceDir, 'src'), { recursive: true });
+    await writeFile(path.join(workspaceDir, 'README.md'), '# Workbench Repo\nInitial line.\n', 'utf8');
+    await writeFile(
+      path.join(workspaceDir, 'src', 'app.ts'),
+      "export function greet(name: string): string {\n  return `Hello, ${name}`;\n}\n",
+      'utf8'
+    );
+
+    execFileSync('git', ['init', '-b', 'main'], { cwd: workspaceDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'e2e@example.com'], { cwd: workspaceDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Fugue E2E'], { cwd: workspaceDir, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: workspaceDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore: initial commit'], { cwd: workspaceDir, stdio: 'ignore' });
+
+    // Create a real tracked modification + an untracked file for Git Diff inspection
+    await writeFile(
+      path.join(workspaceDir, 'src', 'app.ts'),
+      "export function greet(name: string): string {\n  return `Welcome to Fugue, ${name}!`;\n}\nexport const READY = true;\n",
+      'utf8'
+    );
+    await writeFile(path.join(workspaceDir, 'NOTES.txt'), 'untracked note\n', 'utf8');
+
+    const project = await store.registerProject('workbench-repo', workspaceDir);
+    const agent = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Workbench Lead',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+
+    // Run 1 main chat turn so parent session has real history before Side Chat
+    upstream.setChatHandler((_req, idx, res) => {
+      if (idx === 0) {
+        writeSseChunks(res, makeChatSsePayload({ text: ['Main thread baseline reply.'] }));
+        return;
+      }
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          thinking: ['Inspecting parent context in isolation'],
+          text: ['Side-chat summary: `src/app.ts` updates `greet` and adds `READY = true`.']
+        })
+      );
+    });
+
+    await store.sendPrompt('Initialize baseline context.');
+    await waitForTurnComplete(store, agent.agentId, 2);
+    const parentMsgSnapshotBefore = store
+      .getSnapshot()
+      .messages.filter((m) => m.agentId === agent.agentId)
+      .map((m) => [m.role, m.text]);
+
+    // 1. Files tree + file reader + strict traversal rejection
+    const tree = await store.loadWorkspaceTree(agent.agentId);
+    expect(tree.some((entry) => entry.name === 'src' && entry.type === 'directory')).toBe(true);
+    expect(tree.some((entry) => entry.name === 'README.md' && entry.type === 'file')).toBe(true);
+
+    const fileResult = await store.readWorkspaceFile(agent.agentId, 'src/app.ts');
+    expect(fileResult.binary).toBe(false);
+    expect(fileResult.content).toContain('Welcome to Fugue');
+    expect(fileResult.lineCount).toBeGreaterThanOrEqual(4);
+
+    await expect(store.readWorkspaceFile(agent.agentId, '../etc/passwd')).rejects.toThrow();
+
+    // 2. Git Diff inspection
+    const diffRes = await store.refreshWorkspaceDiff(agent.agentId);
+    expect(diffRes?.isGitRepo).toBe(true);
+    expect(diffRes?.branch).toBe('main');
+    const modifiedApp = diffRes?.files.find((f) => f.path === 'src/app.ts');
+    expect(modifiedApp).toBeDefined();
+    expect(modifiedApp?.status).toBe('modified');
+    expect(modifiedApp?.additions).toBeGreaterThan(0);
+    expect(modifiedApp?.deletions).toBeGreaterThan(0);
+    expect(modifiedApp?.diff).toContain('Welcome to Fugue');
+    expect(diffRes?.files.some((f) => f.path === 'NOTES.txt' && f.status === 'untracked')).toBe(true);
+
+    // 3. Workspace Terminal command execution
+    const cmdRes = await store.runWorkspaceCommand(agent.agentId, 'echo hello-workbench');
+    expect(cmdRes.exitCode).toBe(0);
+    expect(cmdRes.timedOut).toBe(false);
+    expect(cmdRes.stdout.trim()).toBe('hello-workbench');
+
+    // 4. Context-isolated Side Chat (must NOT pollute parent agent messages or event_log!)
+    await store.sendSideChatPrompt(agent.agentId, '解释一下当前改动');
+    const sideTurns = store.getSnapshot().sideChatByAgent[agent.agentId] ?? [];
+    expect(sideTurns).toHaveLength(2);
+    expect(sideTurns[0]?.role).toBe('user');
+    expect(sideTurns[1]?.role).toBe('assistant');
+    expect(sideTurns[1]?.text).toContain('Side-chat summary');
+
+    // Verify parent messages are 100% untouched in UI AND persisted daemon history
+    const parentMsgSnapshotAfter = store
+      .getSnapshot()
+      .messages.filter((m) => m.agentId === agent.agentId)
+      .map((m) => [m.role, m.text]);
+    expect(parentMsgSnapshotAfter).toEqual(parentMsgSnapshotBefore);
+
+    // Verify upstream saw parent context in Side Chat system prompt without polluting parent
+    const sideReqBody = upstream.chatRequests[1]?.body;
+    const serializedSidePrompt = JSON.stringify(sideReqBody?.messages ?? []);
+    expect(serializedSidePrompt).toContain('Main thread baseline reply.');
+    expect(serializedSidePrompt).toContain('解释一下当前改动');
+  });
+
+  it('E2E-14: persists customInstructions into Segment-1 system prompt, persists MCP servers across restart, and throttles focus update checks', async () => {
+    const { dataDir, upstream, daemon, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    // 1. Update General Preferences + add an MCP server config
+    await store.updateGeneralPreferences({
+      customInstructions: 'Always answer in bullet points and cite file paths.',
+      defaultExpandThinking: true,
+      desktopNotifications: false
+    });
+    expect(store.getSnapshot().generalPreferences.customInstructions).toContain('Always answer in bullet points');
+    expect(store.getSnapshot().generalPreferences.defaultExpandThinking).toBe(true);
+    expect(store.getSnapshot().generalPreferences.desktopNotifications).toBe(false);
+
+    const savedMcp = await store.upsertMcpServer({
+      name: 'Local Docs MCP',
+      transport: 'stdio',
+      enabled: false,
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp']
+    });
+    expect(savedMcp.id).toBeTruthy();
+    expect(store.getSnapshot().mcpServers.some((s) => s.id === savedMcp.id && s.name === 'Local Docs MCP')).toBe(
+      true
+    );
+
+    // 2. Restart daemon gracefully and confirm both preferences & MCP server persist cleanly
+    store.dispose();
+    const exitCode = await daemon.stopGracefully();
+    expect(exitCode).toBe(0);
+
+    const daemon2 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon2.stopGracefully();
+    });
+    const store2 = await connectLiveStore(daemon2);
+    cleanups.push(() => store2.dispose());
+
+    expect(store2.getSnapshot().generalPreferences).toEqual({
+      customInstructions: 'Always answer in bullet points and cite file paths.',
+      defaultExpandThinking: true,
+      desktopNotifications: false
+    });
+    expect(store2.getSnapshot().mcpServers.some((s) => s.id === savedMcp.id)).toBe(true);
+
+    // Remove MCP server and verify removal persists
+    await store2.removeMcpServer(savedMcp.id);
+    expect(store2.getSnapshot().mcpServers.some((s) => s.id === savedMcp.id)).toBe(false);
+
+    // 3. Verify `## User Instructions` appears in Segment-1 system prompt on a real run
+    await store2.createStandaloneChat({ modelId: 'deepseek-flash' });
+    const agentId = store2.getSnapshot().activeAgentId;
+    await store2.sendPrompt('Confirm instructions');
+    await waitForTurnComplete(store2, agentId, 2);
+
+    const reqMessages =
+      (upstream.chatRequests[0]?.body?.messages as Array<{ role: string; content: string }>) ?? [];
+    const systemPrompt = reqMessages.find((m) => m.role === 'system')?.content ?? '';
+    expect(systemPrompt).toContain('## User Instructions');
+    expect(systemPrompt).toContain('Always answer in bullet points and cite file paths.');
+
+    // 4. Verify focus update check throttling (checkForUpdateIfStale)
+    let checkCalls = 0;
+    const mockUpdater: UpdaterClient = {
+      supported: true,
+      async getAppVersion() {
+        return '0.2.9';
+      },
+      async checkForUpdate() {
+        checkCalls += 1;
+        return null;
+      },
+      async downloadUpdate() {},
+      async installAndRestart() {}
+    };
+    store2.setUpdaterClient(mockUpdater);
+
+    // First stale check executes immediately because lastCheckedAt is undefined
+    await store2.checkForUpdateIfStale(30 * 60 * 1000);
+    expect(checkCalls).toBe(1);
+
+    // Immediate second check within 30min window MUST be skipped
+    await store2.checkForUpdateIfStale(30 * 60 * 1000);
+    expect(checkCalls).toBe(1);
+
+    // Check with minIntervalMs = 0 (stale) MUST re-check
+    await store2.checkForUpdateIfStale(0);
+    expect(checkCalls).toBe(2);
+  });
+
+  it('E2E-15: filters non-chat Gemini image/TTS models and tags capability provenance (catalog vs remote)', async () => {
+    const { upstream, store } = await setupLiveEnv();
+
+    // 1. DeepSeek upstream with explicit `effort` levels -> thinkingMetadataSource: 'remote'
+    const dsFetched = await store.fetchProviderModels(
+      'openai-compat',
+      VALID_DS_KEY,
+      upstream.baseUrl,
+      'deepseek'
+    );
+    const dsFlash = dsFetched.models.find((m) => m.id === 'deepseek-flash');
+    expect(dsFlash).toBeDefined();
+    expect(dsFlash?.thinkingMetadataSource).toBe('remote');
+
+    // 2. Mock Gemini /v1beta/models returning chat/reasoning + non-chat image/TTS models
+    upstream.setModelsHandler((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          models: [
+            {
+              name: 'models/gemini-4-hydrogen',
+              displayName: 'Gemini 4 Hydrogen',
+              inputTokenLimit: 1_048_576,
+              outputTokenLimit: 65_536,
+              supportedGenerationMethods: ['generateContent'],
+              thinking: true
+            },
+            {
+              name: 'models/gemini-2.5-flash',
+              displayName: 'Gemini 2.5 Flash',
+              inputTokenLimit: 1_048_576,
+              outputTokenLimit: 65_536,
+              supportedGenerationMethods: ['generateContent'],
+              thinking: true
+            },
+            {
+              name: 'models/gemini-2.5-pro',
+              displayName: 'Gemini 2.5 Pro',
+              inputTokenLimit: 1_048_576,
+              outputTokenLimit: 65_536,
+              supportedGenerationMethods: ['generateContent'],
+              thinking: true
+            },
+            {
+              name: 'models/gemini-nano-banana-2.1',
+              displayName: 'Nano Banana 2.1 Image',
+              inputTokenLimit: 32_768,
+              outputTokenLimit: 8_192,
+              supportedGenerationMethods: ['generateContent']
+            },
+            {
+              name: 'models/gemini-3.1-flash-image',
+              displayName: 'Gemini 3.1 Flash Image',
+              inputTokenLimit: 32_768,
+              outputTokenLimit: 8_192,
+              supportedGenerationMethods: ['generateContent']
+            },
+            {
+              name: 'models/gemini-3.8-flash-tts',
+              displayName: 'Gemini 3.8 Flash TTS',
+              inputTokenLimit: 32_768,
+              outputTokenLimit: 8_192,
+              supportedGenerationMethods: ['generateContent']
+            }
+          ]
+        })
+      );
+    });
+
+    const geminiKey = ['AIza', 'demo', 'gemini', 'live', 'e2e15'].join('-');
+    const geminiFetched = await store.fetchProviderModels(
+      'gemini',
+      geminiKey,
+      upstream.rootUrl,
+      'gemini'
+    );
+    expect(geminiFetched.source).toBe('remote');
+
+    const ids = geminiFetched.models.map((m) => m.id);
+    expect(ids).toContain('gemini-4-hydrogen');
+    expect(ids).toContain('gemini-2.5-flash');
+    expect(ids).toContain('gemini-2.5-pro');
+    expect(ids).not.toContain('gemini-nano-banana-2.1');
+    expect(ids).not.toContain('gemini-3.1-flash-image');
+    expect(ids).not.toContain('gemini-3.8-flash-tts');
+
+    const gem25Flash = geminiFetched.models.find((m) => m.id === 'gemini-2.5-flash');
+    expect(gem25Flash?.supportedReasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
+    expect(gem25Flash?.thinkingMetadataSource).toBe('catalog');
+
+    const gem25Pro = geminiFetched.models.find((m) => m.id === 'gemini-2.5-pro');
+    expect(gem25Pro?.supportedReasoningEfforts).toEqual(['low', 'medium', 'high']);
+    expect(gem25Pro?.thinkingMetadataSource).toBe('catalog');
   });
   }
 );

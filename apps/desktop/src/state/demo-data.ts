@@ -30,6 +30,23 @@ function cloneDefaultPermissionPolicy(): ExecutionPermissionPolicy {
 
 export type WorkbenchTabId = 'chat' | 'collab' | 'knowledge' | 'models';
 
+export type RightPanelTabId =
+  | 'diff'
+  | 'files'
+  | 'terminal'
+  | 'side-chat'
+  | 'preview'
+  | 'inspector';
+
+export interface SideChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  thinking?: string;
+  modelId?: string;
+  createdAt: number;
+}
+
 export interface BridgeFallbackNotice {
   fromEngine: Exclude<AgentEngineType, 'native'>;
   toModelId: string;

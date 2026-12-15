@@ -28,6 +28,14 @@ export type ReasoningEffortLevel = 'default' | ExplicitReasoningEffort;
 
 export type ThinkingSupportMode = 'none' | 'always_on' | 'effort_levels';
 
+/**
+ * Provenance of a model's resolved thinking/reasoning metadata:
+ * - `'remote'`: directly declared by the provider's remote models endpoint
+ * - `'catalog'`: matched against Fugue's official vendor specification catalog
+ * - `'manual'`: explicitly calibrated/overridden by the user
+ */
+export type ThinkingMetadataSource = 'remote' | 'catalog' | 'manual';
+
 export const EXPLICIT_REASONING_EFFORTS: readonly ExplicitReasoningEffort[] = [
   'none',
   'minimal',
