@@ -13,6 +13,7 @@ import {
   type TokenUsage
 } from '@fugue/protocol';
 import {
+  createToolCallIdSanitizer,
   extractErrorSummary,
   isContextOverflowResponse,
   ProviderHttpError,
@@ -170,6 +171,7 @@ function convertMessagesToOpenAI(
   modelId: string
 ): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
+  const sanitizeCallId = createToolCallIdSanitizer();
 
   if (systemPrompt !== undefined && systemPrompt.length > 0) {
     out.push({
@@ -212,7 +214,7 @@ function convertMessagesToOpenAI(
         if (block.type === 'tool_result') {
           out.push({
             role: 'tool',
-            tool_call_id: block.callId,
+            tool_call_id: sanitizeCallId(block.callId),
             content: block.content
           });
         }
@@ -220,19 +222,36 @@ function convertMessagesToOpenAI(
       continue;
     }
 
-    // Assistant message
+    // Assistant message: ONLY round-trip `reasoning_content` for turns originating from
+    // `openai-compat` (never injecting foreign Claude/Gemini thinking chains).
     const textParts: string[] = [];
     const thinkingParts: string[] = [];
     const toolCalls: Array<Record<string, unknown>> = [];
+    let strippedForeignThinking = false;
 
     for (const block of msg.blocks) {
       if (block.type === 'text') {
         textParts.push(block.text);
       } else if (block.type === 'thinking') {
-        thinkingParts.push(block.thinking);
+        const effectiveOrigin = block.originProvider ?? msg.originProvider;
+        const hasForeignOpaqueMeta = Boolean(
+          block.providerOpaqueMeta?.signature ||
+            block.providerOpaqueMeta?.redactedPayload ||
+            block.providerOpaqueMeta?.thoughtSignature
+        );
+        const allowOpenAIThinking =
+          (effectiveOrigin === undefined || effectiveOrigin === 'openai-compat') &&
+          !hasForeignOpaqueMeta;
+        if (allowOpenAIThinking) {
+          if (block.thinking.length > 0) {
+            thinkingParts.push(block.thinking);
+          }
+        } else {
+          strippedForeignThinking = true;
+        }
       } else if (block.type === 'tool_call') {
         toolCalls.push({
-          id: block.callId,
+          id: sanitizeCallId(block.callId),
           type: 'function',
           function: {
             name: block.toolName,
@@ -244,6 +263,10 @@ function convertMessagesToOpenAI(
     }
 
     const textContent = textParts.join('\n');
+    if (strippedForeignThinking && textContent.length === 0 && toolCalls.length === 0) {
+      continue;
+    }
+
     const assistantMsg: Record<string, unknown> = {
       role: 'assistant',
       content: textContent.length > 0 ? textContent : toolCalls.length > 0 ? null : ''

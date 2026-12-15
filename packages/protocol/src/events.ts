@@ -8,6 +8,13 @@ export interface RedactedRequestSnapshot {
   body: Record<string, unknown>;
 }
 
+export interface ContextProjectionTelemetry {
+  canonicalMessageCount: number;
+  projectedMessageCount: number;
+  isCompactedProjection: boolean;
+  coveredThroughTurn?: number;
+}
+
 export type AgentEventPayload =
   | { type: 'run.started'; modelId: string; workspaceRoot: string }
   | { type: 'run.paused'; reason: 'doom_loop' | 'approval_pending' | 'user_requested'; detail: string }
@@ -30,6 +37,7 @@ export type AgentEventPayload =
       effectiveContextLimit?: number;
       triggerThreshold?: number;
       requestSnapshot?: RedactedRequestSnapshot;
+      projection?: ContextProjectionTelemetry;
     }
   | { type: 'message.delta'; turn: number; channel: 'text' | 'thinking'; delta: string }
   | {

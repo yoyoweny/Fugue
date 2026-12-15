@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useState, type CSSProperties, type FormEvent } from 'react';
-import { CaretRight } from '@phosphor-icons/react';
+import { ArrowLeft, CaretRight } from '@phosphor-icons/react';
 import {
   computeDefaultEffectiveContextLimit,
   computeOutputReserve,
@@ -22,6 +22,14 @@ import {
 import { DialogShell } from './ui/DialogShell';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { SelectMenu } from './ui/SelectMenu';
+
+export interface ModelConfigPanelProps {
+  locale: EffectiveLocale;
+  model: ProviderModelConfigItem;
+  providerLabel?: string;
+  onBack: () => void;
+  onSave: (params: ModelUpdateConfigRpcParams) => Promise<void>;
+}
 
 export interface ModelConfigModalProps {
   locale: EffectiveLocale;
@@ -90,55 +98,69 @@ function resolveWireProtocolLabel(
   return 'OpenAI reasoning_effort';
 }
 
-export function ModelConfigModal({
+interface ModelConfigFormBodyProps {
+  locale: EffectiveLocale;
+  model: ProviderModelConfigItem;
+  layout: 'inline' | 'modal';
+  providerLabel?: string;
+  onCancel: () => void;
+  onSave: (params: ModelUpdateConfigRpcParams) => Promise<void>;
+}
+
+function ModelConfigFormBody({
   locale,
   model,
-  onClose,
+  layout,
+  providerLabel,
+  onCancel,
   onSave
-}: ModelConfigModalProps) {
+}: ModelConfigFormBodyProps) {
   const m = getMessages(locale);
+  const zh = locale === 'zh-CN';
   const maxCtxId = useId();
   const sweetSpotId = useId();
   const maxOutId = useId();
   const trustId = useId();
 
-  const [maxContextWindow, setMaxContextWindow] = useState(128_000);
-  const [maxContextDraft, setMaxContextDraft] = useState('128000');
-  const [effectiveContextLimit, setEffectiveContextLimit] = useState(128_000);
+  const [maxContextWindow, setMaxContextWindow] = useState(model.maxContextWindow);
+  const [maxContextDraft, setMaxContextDraft] = useState(String(model.maxContextWindow));
+  const [effectiveContextLimit, setEffectiveContextLimit] = useState(model.effectiveContextLimit);
   const [sweetSpotTouched, setSweetSpotTouched] = useState(false);
-  const [maxOutputTokens, setMaxOutputTokens] = useState(8_192);
-  const [maxOutputDraft, setMaxOutputDraft] = useState('8192');
-  const [trustDomain, setTrustDomain] = useState<ModelTrustDomain>('public_cloud');
-  const [thinkingSupport, setThinkingSupport] = useState<ThinkingSupportMode>('none');
-  const [supportedEfforts, setSupportedEfforts] = useState<ExplicitReasoningEffort[]>([
-    ...DEFAULT_REASONING_EFFORTS
-  ]);
-  const [thinkingMetadataSource, setThinkingMetadataSource] =
-    useState<ThinkingMetadataSource>('catalog');
+  const [maxOutputTokens, setMaxOutputTokens] = useState(model.maxOutputTokens);
+  const [maxOutputDraft, setMaxOutputDraft] = useState(String(model.maxOutputTokens));
+  const [trustDomain, setTrustDomain] = useState<ModelTrustDomain>(model.trustDomain);
+  const [thinkingSupport, setThinkingSupport] = useState<ThinkingSupportMode>(
+    model.thinkingSupport ?? 'none'
+  );
+  const [supportedEfforts, setSupportedEfforts] = useState<ExplicitReasoningEffort[]>(
+    model.supportedReasoningEfforts && model.supportedReasoningEfforts.length > 0
+      ? [...model.supportedReasoningEfforts]
+      : [...DEFAULT_REASONING_EFFORTS]
+  );
+  const [thinkingMetadataSource, setThinkingMetadataSource] = useState<ThinkingMetadataSource>(
+    model.thinkingMetadataSource ?? 'catalog'
+  );
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (model) {
-      setMaxContextWindow(model.maxContextWindow);
-      setMaxContextDraft(String(model.maxContextWindow));
-      setEffectiveContextLimit(model.effectiveContextLimit);
-      setSweetSpotTouched(false);
-      setMaxOutputTokens(model.maxOutputTokens);
-      setMaxOutputDraft(String(model.maxOutputTokens));
-      setTrustDomain(model.trustDomain);
-      const nextMode: ThinkingSupportMode = model.thinkingSupport ?? 'none';
-      setThinkingSupport(nextMode);
-      setSupportedEfforts(
-        model.supportedReasoningEfforts && model.supportedReasoningEfforts.length > 0
-          ? [...model.supportedReasoningEfforts]
-          : [...DEFAULT_REASONING_EFFORTS]
-      );
-      setThinkingMetadataSource(model.thinkingMetadataSource ?? 'catalog');
-      setAdvancedOpen(false);
-      setSaveError(null);
-    }
+    setMaxContextWindow(model.maxContextWindow);
+    setMaxContextDraft(String(model.maxContextWindow));
+    setEffectiveContextLimit(model.effectiveContextLimit);
+    setSweetSpotTouched(false);
+    setMaxOutputTokens(model.maxOutputTokens);
+    setMaxOutputDraft(String(model.maxOutputTokens));
+    setTrustDomain(model.trustDomain);
+    setThinkingSupport(model.thinkingSupport ?? 'none');
+    setSupportedEfforts(
+      model.supportedReasoningEfforts && model.supportedReasoningEfforts.length > 0
+        ? [...model.supportedReasoningEfforts]
+        : [...DEFAULT_REASONING_EFFORTS]
+    );
+    setThinkingMetadataSource(model.thinkingMetadataSource ?? 'catalog');
+    setAdvancedOpen(false);
+    setSaveError(null);
   }, [model]);
 
   const trustOptions = useMemo(
@@ -230,7 +252,7 @@ export function ModelConfigModal({
     if (parsed !== undefined && parsed >= 8_192) {
       const raised = parsed > safeMaxWindow;
       setMaxContextWindow(parsed);
-      if (raised && !sweetSpotTouched && model?.effectiveContextLimitCustomized !== true) {
+      if (raised && !sweetSpotTouched && model.effectiveContextLimitCustomized !== true) {
         const nextSafeOutput = Math.max(1_024, Math.min(parsed - 4_096, maxOutputTokens));
         setEffectiveContextLimit(computeDefaultEffectiveContextLimit(parsed, nextSafeOutput));
       }
@@ -247,9 +269,6 @@ export function ModelConfigModal({
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!model) {
-      return;
-    }
     setSaveError(null);
     setSaving(true);
     try {
@@ -286,7 +305,7 @@ export function ModelConfigModal({
         thinkingMetadataSource,
         ...(model.baseUrl ? { baseUrl: model.baseUrl } : {})
       });
-      onClose();
+      onCancel();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -294,44 +313,107 @@ export function ModelConfigModal({
     }
   };
 
+  const isInline = layout === 'inline';
+  const inputBg = isInline
+    ? 'bg-[var(--surface-field)] ring-1 ring-inset ring-[var(--edge-whisper)] focus:outline-none focus:ring-[var(--accent-focus-ring)]'
+    : 'bg-[var(--surface-field-nested)] ring-1 ring-inset ring-[var(--edge-whisper)] focus:outline-none focus:ring-[var(--accent-focus-ring)]';
+
+  const sourceBadgeClass =
+    thinkingMetadataSource === 'remote'
+      ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+      : thinkingMetadataSource === 'manual'
+        ? 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+        : 'bg-[var(--accent-soft)] text-[var(--accent-ink)]';
+
+  const sourceBadgeLabel =
+    thinkingMetadataSource === 'remote'
+      ? m.settings.thinkingSourceRemote
+      : thinkingMetadataSource === 'manual'
+        ? m.settings.thinkingSourceManual
+        : m.settings.thinkingSourceCatalog;
+
+  const wireProtocolLabel = resolveWireProtocolLabel(
+    model,
+    thinkingSupport,
+    m.settings.wireStandardChat
+  );
+
   return (
-    <DialogShell
-      open={Boolean(model)}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) {
-          onClose();
-        }
-      }}
-      title={model ? m.settings.modelSettingsTitle(model.displayName) : ''}
-      description={
-        model
-          ? `${model.modelId} · ${m.settings.contextSpecShort(formatCompactTokens(safeMaxWindow))}`
-          : undefined
+    <form
+      onSubmit={handleSubmit}
+      className={
+        isInline
+          ? 'mx-auto flex w-full max-w-[700px] flex-col gap-6'
+          : 'flex flex-1 flex-col gap-5 overflow-y-auto px-6 pb-5'
       }
-      closeLabel={m.common.close}
-      size="sm"
-      layer="nested"
     >
-      {model && (
-        <form onSubmit={handleSubmit} className="flex flex-1 flex-col gap-5 overflow-y-auto px-6 pb-5">
-          <div className="h-px bg-[var(--edge-whisper)]" />
-
-          {saveError && (
-            <div
-              role="alert"
-              className="rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12px] text-[var(--tone-rose)]"
+      {isInline ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onCancel}
+              className="-ml-2 inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
             >
-              {saveError}
-            </div>
-          )}
+              <ArrowLeft size={14} weight="regular" aria-hidden="true" />
+              <span>{m.settings.navProviders}</span>
+            </button>
+            {providerLabel && (
+              <>
+                <span className="text-[12.5px] text-[var(--ink-muted)] opacity-60" aria-hidden="true">
+                  /
+                </span>
+                <span className="text-[13px] text-[var(--ink-secondary)]">{providerLabel}</span>
+              </>
+            )}
+            <span className="text-[12.5px] text-[var(--ink-muted)] opacity-60" aria-hidden="true">
+              /
+            </span>
+            <h2 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]">
+              {model.displayName}
+            </h2>
+          </div>
 
-          {/* Compaction Sweet-Spot Slider */}
-          <div className="flex flex-col gap-2.5">
+          <span className="shrink-0 rounded-lg bg-[var(--surface-elevated)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-secondary)] ring-1 ring-inset ring-[var(--edge-whisper)] tabular-nums">
+            {model.modelId} · {formatCompactTokens(safeMaxWindow)}
+          </span>
+        </div>
+      ) : (
+        <div className="h-px bg-[var(--edge-whisper)]" />
+      )}
+
+      {saveError && (
+        <div
+          role="alert"
+          className="rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--tone-rose)]"
+        >
+          {saveError}
+        </div>
+      )}
+
+      {/* Group 1: Context Budget */}
+      <div className="flex flex-col">
+        {isInline && (
+          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+            {zh ? '上下文预算' : 'Context Budget'}
+          </div>
+        )}
+        <div
+          className={
+            isInline
+              ? 'flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]'
+              : 'flex flex-col gap-4'
+          }
+        >
+          <div className={isInline ? 'flex flex-col gap-3 py-4' : 'flex flex-col gap-2.5'}>
             <div className="flex items-baseline justify-between gap-2">
-              <label htmlFor={sweetSpotId} className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+              <label
+                htmlFor={sweetSpotId}
+                className="text-[13px] font-medium text-[var(--ink-primary)]"
+              >
                 {m.settings.sweetSpotLabel}
               </label>
-              <span className="font-mono text-[12.5px] font-semibold tabular-nums text-[var(--ink-primary)]">
+              <span className="font-mono text-[13.5px] font-semibold tabular-nums text-[var(--ink-primary)]">
                 {formatCompactTokens(clampedSweetSpot)}
               </span>
             </div>
@@ -350,102 +432,23 @@ export function ModelConfigModal({
               className="fg-range"
               style={{ '--range-pct': `${rangePct}%` } as CSSProperties}
             />
-            <span className="text-[11.5px] leading-relaxed text-[var(--ink-muted)]">
+            <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
               {m.settings.triggerPreview(formatCompactTokens(triggerThreshold))}
             </span>
           </div>
 
-          {/* Reasoning Capability Segmented Control + Provenance & Wire Protocol Strip */}
-          <div className="flex flex-col gap-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
-                {m.settings.thinkingSupportLabel}
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span
-                  className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${
-                    thinkingMetadataSource === 'remote'
-                      ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
-                      : thinkingMetadataSource === 'manual'
-                        ? 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
-                        : 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                  }`}
-                >
-                  {thinkingMetadataSource === 'remote'
-                    ? m.settings.thinkingSourceRemote
-                    : thinkingMetadataSource === 'manual'
-                      ? m.settings.thinkingSourceManual
-                      : m.settings.thinkingSourceCatalog}
-                </span>
-                <span className="rounded-md bg-[var(--surface-field-nested)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]">
-                  {resolveWireProtocolLabel(model, thinkingSupport, m.settings.wireStandardChat)}
-                </span>
-              </div>
-            </div>
-            <SegmentedControl
-              ariaLabel={m.settings.thinkingSupportLabel}
-              value={thinkingSupport}
-              options={thinkingModeOptions}
-              onChange={handleThinkingSupportChange}
-              fullWidth
-              surface="nested"
-            />
-
-            {thinkingSupport === 'effort_levels' && (
-              <div className="flex flex-col gap-1.5 pt-0.5">
-                <span className="text-[11.5px] text-[var(--ink-muted)]">
-                  {m.settings.thinkingTiersLabel}
-                </span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {MODAL_EFFORT_TIERS.map((tier) => {
-                    const active = supportedEfforts.includes(tier);
-                    return (
-                      <button
-                        key={tier}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => toggleEffortTier(tier)}
-                        className={`rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all cursor-pointer ${
-                          active
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] ring-1 ring-inset ring-[var(--accent-selection)]'
-                            : 'bg-[var(--surface-field-nested)] text-[var(--ink-muted)] ring-1 ring-inset ring-[var(--edge-whisper)] hover:text-[var(--ink-primary)]'
-                        }`}
-                      >
-                        {formatEffortLabel(tier, locale)}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            <span className="text-[11.5px] leading-relaxed text-[var(--ink-muted)]">
-              {m.settings.thinkingSupportHint}
-            </span>
-          </div>
-
-          {/* Data Privacy & Knowledge Access Custom Menu */}
-          <div className="flex flex-col gap-2">
-            <label htmlFor={trustId} className="text-[12.5px] font-medium text-[var(--ink-primary)]">
-              {m.settings.trustDomainLabel}
-            </label>
-            <SelectMenu
-              id={trustId}
-              ariaLabel={m.settings.trustDomainLabel}
-              value={trustDomain}
-              options={trustOptions}
-              onChange={setTrustDomain}
-              surface="nested"
-            />
-          </div>
-
-          {/* Collapsible Advanced Hardware Limits (hidden by default to reduce noise) */}
-          <div className="flex flex-col gap-2.5 border-t border-[var(--edge-whisper)] pt-3.5">
+          <div
+            className={
+              isInline
+                ? 'flex flex-col gap-3 py-3.5'
+                : 'flex flex-col gap-2.5 border-t border-[var(--edge-whisper)] pt-3.5'
+            }
+          >
             <button
               type="button"
               aria-expanded={advancedOpen}
               onClick={() => setAdvancedOpen((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-2 text-left text-[12px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+              className="flex w-full items-center justify-between gap-2 text-left text-[12.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5">
                 <CaretRight
@@ -458,7 +461,7 @@ export function ModelConfigModal({
                 />
                 <span>{m.settings.advancedParamsToggle}</span>
               </span>
-              <span className="font-mono text-[11px] font-normal text-[var(--ink-muted)]">
+              <span className="font-mono text-[11.5px] font-normal text-[var(--ink-muted)] tabular-nums">
                 {m.settings.advancedSpecSummary(
                   formatCompactTokens(safeMaxWindow),
                   formatCompactTokens(safeOutput)
@@ -467,12 +470,12 @@ export function ModelConfigModal({
             </button>
 
             {advancedOpen && (
-              <div className="flex flex-col gap-2.5 pt-1">
+              <div className="flex flex-col gap-3 pt-1">
                 <div className="grid grid-cols-2 gap-3">
                   <div className="flex flex-col gap-1.5">
                     <label
                       htmlFor={maxCtxId}
-                      className="text-[11.5px] font-medium text-[var(--ink-secondary)]"
+                      className="text-[12px] font-medium text-[var(--ink-secondary)]"
                     >
                       {m.settings.maxContextLabel}
                     </label>
@@ -484,13 +487,13 @@ export function ModelConfigModal({
                       value={maxContextDraft}
                       onChange={(e) => handleMaxContextDraftChange(e.target.value)}
                       onBlur={() => setMaxContextDraft(String(safeMaxWindow))}
-                      className="fg-number-input w-full rounded-lg bg-[var(--surface-field-nested)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] focus:ring-[var(--accent)]"
+                      className={`w-full rounded-lg px-3 py-2 font-mono text-[12.5px] tabular-nums text-[var(--ink-primary)] ${inputBg}`}
                     />
                   </div>
                   <div className="flex flex-col gap-1.5">
                     <label
                       htmlFor={maxOutId}
-                      className="text-[11.5px] font-medium text-[var(--ink-secondary)]"
+                      className="text-[12px] font-medium text-[var(--ink-secondary)]"
                     >
                       {m.settings.maxOutputLabel}
                     </label>
@@ -502,7 +505,7 @@ export function ModelConfigModal({
                       value={maxOutputDraft}
                       onChange={(e) => handleMaxOutputDraftChange(e.target.value)}
                       onBlur={() => setMaxOutputDraft(String(safeOutput))}
-                      className="fg-number-input w-full rounded-lg bg-[var(--surface-field-nested)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] focus:ring-[var(--accent)]"
+                      className={`w-full rounded-lg px-3 py-2 font-mono text-[12.5px] tabular-nums text-[var(--ink-primary)] ${inputBg}`}
                     />
                   </div>
                 </div>
@@ -512,25 +515,192 @@ export function ModelConfigModal({
               </div>
             )}
           </div>
+        </div>
+      </div>
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={saving}
-              className="rounded-lg bg-[var(--surface-field-nested)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
-            >
-              {m.common.cancel}
-            </button>
-            <button
-              type="submit"
-              disabled={saving}
-              className="rounded-lg bg-[var(--accent)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors cursor-pointer"
-            >
-              {saving ? m.common.saving : m.common.save}
-            </button>
+      {/* Group 2: Reasoning & Thinking Capability */}
+      <div className="flex flex-col">
+        {isInline && (
+          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+            {zh ? '思考与推理能力' : 'Reasoning & Thinking'}
           </div>
-        </form>
+        )}
+        <div
+          className={
+            isInline
+              ? 'flex flex-col gap-3.5 rounded-2xl bg-[var(--surface-elevated)] px-5 py-4 ring-1 ring-inset ring-[var(--edge-whisper)]'
+              : 'flex flex-col gap-2.5'
+          }
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+              {m.settings.thinkingSupportLabel}
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${sourceBadgeClass}`}>
+                {sourceBadgeLabel}
+              </span>
+              <span
+                className={`rounded-md px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)] ${
+                  isInline ? 'bg-[var(--surface-field)]' : 'bg-[var(--surface-field-nested)]'
+                }`}
+              >
+                {wireProtocolLabel}
+              </span>
+            </div>
+          </div>
+
+          <SegmentedControl
+            ariaLabel={m.settings.thinkingSupportLabel}
+            value={thinkingSupport}
+            options={thinkingModeOptions}
+            onChange={handleThinkingSupportChange}
+            fullWidth
+            surface={isInline ? 'default' : 'nested'}
+          />
+
+          {thinkingSupport === 'effort_levels' && (
+            <div className="flex flex-col gap-2 pt-0.5">
+              <span className="text-[12px] text-[var(--ink-muted)]">
+                {m.settings.thinkingTiersLabel}
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {MODAL_EFFORT_TIERS.map((tier) => {
+                  const active = supportedEfforts.includes(tier);
+                  return (
+                    <button
+                      key={tier}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => toggleEffortTier(tier)}
+                      className={`rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[var(--accent)] text-[var(--accent-contrast)]'
+                          : isInline
+                            ? 'bg-[var(--surface-field)] text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)]'
+                            : 'bg-[var(--surface-field-nested)] text-[var(--ink-muted)] ring-1 ring-inset ring-[var(--edge-whisper)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      {formatEffortLabel(tier, locale)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+            {m.settings.thinkingSupportHint}
+          </span>
+        </div>
+      </div>
+
+      {/* Group 3: Data Privacy & Knowledge Clearance */}
+      <div className="flex flex-col">
+        {isInline && (
+          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+            {zh ? '数据与权限' : 'Privacy & Clearance'}
+          </div>
+        )}
+        <div
+          className={
+            isInline
+              ? 'flex flex-col gap-2.5 rounded-2xl bg-[var(--surface-elevated)] px-5 py-4 ring-1 ring-inset ring-[var(--edge-whisper)]'
+              : 'flex flex-col gap-2'
+          }
+        >
+          <label
+            htmlFor={trustId}
+            className="text-[13px] font-medium text-[var(--ink-primary)]"
+          >
+            {m.settings.trustDomainLabel}
+          </label>
+          <SelectMenu
+            id={trustId}
+            ariaLabel={m.settings.trustDomainLabel}
+            value={trustDomain}
+            options={trustOptions}
+            onChange={setTrustDomain}
+            surface={isInline ? 'default' : 'nested'}
+          />
+        </div>
+      </div>
+
+      <div className="flex items-center justify-end gap-2.5 pt-1">
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded-lg px-3.5 py-2 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+        >
+          {m.common.cancel}
+        </button>
+        <button
+          type="submit"
+          disabled={saving}
+          className="rounded-lg bg-[var(--accent)] px-4 py-2 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors cursor-pointer"
+        >
+          {saving ? m.common.saving : m.common.save}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * Inline 2nd-level model configuration detail page rendered directly inside
+ * the full-canvas Settings workspace (zero modal-on-modal stacking).
+ */
+export function ModelConfigPanel({
+  locale,
+  model,
+  providerLabel,
+  onBack,
+  onSave
+}: ModelConfigPanelProps) {
+  return (
+    <ModelConfigFormBody
+      locale={locale}
+      model={model}
+      layout="inline"
+      providerLabel={providerLabel}
+      onCancel={onBack}
+      onSave={onSave}
+    />
+  );
+}
+
+/**
+ * Legacy modal wrapper preserved for any standalone callers outside Settings.
+ */
+export function ModelConfigModal({ locale, model, onClose, onSave }: ModelConfigModalProps) {
+  const m = getMessages(locale);
+
+  return (
+    <DialogShell
+      open={Boolean(model)}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) {
+          onClose();
+        }
+      }}
+      title={model ? m.settings.modelSettingsTitle(model.displayName) : ''}
+      description={
+        model
+          ? `${model.modelId} · ${m.settings.contextSpecShort(formatCompactTokens(model.maxContextWindow))}`
+          : undefined
+      }
+      closeLabel={m.common.close}
+      size="sm"
+      layer="nested"
+    >
+      {model && (
+        <ModelConfigFormBody
+          locale={locale}
+          model={model}
+          layout="modal"
+          onCancel={onClose}
+          onSave={onSave}
+        />
       )}
     </DialogShell>
   );

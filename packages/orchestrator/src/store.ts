@@ -24,6 +24,7 @@ import {
   type PersistedPendingApproval,
   type PersistedToolStep,
   type ProjectWorkspace,
+  type ProviderFamily,
   type ReasoningEffortLevel,
   type SessionGetHistoryRpcResult,
   type TaskStatus,
@@ -267,6 +268,11 @@ function toEventEnvelope(row: SqlRow): EventEnvelope {
 }
 
 const VALID_MESSAGE_ROLES = new Set<MessageRole>(['system', 'user', 'assistant', 'tool']);
+const VALID_PROVIDER_FAMILIES = new Set<ProviderFamily>([
+  'openai-compat',
+  'anthropic',
+  'gemini'
+]);
 
 function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
   const role = asString(row.role, 'role') as MessageRole;
@@ -276,6 +282,12 @@ function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
   const blocks = JSON.parse(asString(row.blocks_json, 'blocks_json')) as ContentBlock[];
   const runId = asOptionalString(row.run_id);
   const modelId = asOptionalString(row.model_id);
+  const rawOriginProvider = asOptionalString(row.origin_provider);
+  const originProvider =
+    rawOriginProvider !== undefined &&
+    VALID_PROVIDER_FAMILIES.has(rawOriginProvider as ProviderFamily)
+      ? (rawOriginProvider as ProviderFamily)
+      : undefined;
   return {
     projectId: asString(row.project_id, 'project_id'),
     agentId: asString(row.agent_id, 'agent_id'),
@@ -286,7 +298,9 @@ function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
       role,
       turnIndex: asNumber(row.turn_index, 'turn_index'),
       blocks: Array.isArray(blocks) ? blocks : [],
-      createdAt: asNumber(row.created_at, 'created_at')
+      createdAt: asNumber(row.created_at, 'created_at'),
+      ...(originProvider !== undefined ? { originProvider } : {}),
+      ...(role === 'assistant' && modelId !== undefined ? { originModelId: modelId } : {})
     }
   };
 }
@@ -460,6 +474,7 @@ CREATE TABLE IF NOT EXISTS session_messages (
   message_id          TEXT NOT NULL,
   run_id              TEXT,
   model_id            TEXT,
+  origin_provider     TEXT,
   role                TEXT NOT NULL,
   turn_index          INTEGER NOT NULL,
   blocks_json         TEXT NOT NULL,
@@ -475,6 +490,7 @@ CREATE INDEX IF NOT EXISTS idx_board_messages_group_seq ON board_messages(group_
 CREATE INDEX IF NOT EXISTS idx_event_log_project_seq ON event_log(project_id, seq);
 CREATE INDEX IF NOT EXISTS idx_event_log_project_agent_seq ON event_log(project_id, agent_id, seq);
 CREATE INDEX IF NOT EXISTS idx_session_messages_project_agent ON session_messages(project_id, agent_id, seq_order);
+CREATE INDEX IF NOT EXISTS idx_session_messages_agent_turn ON session_messages(agent_id, turn_index, seq_order);
 `;
 
 /**
@@ -521,6 +537,16 @@ export class OrchestratorStore {
     if (!agentColumns.some((col) => col.name === 'permission_mode')) {
       this.db.exec('ALTER TABLE agents ADD COLUMN permission_mode TEXT;');
     }
+
+    const sessionMsgColumns = this.db.prepare('PRAGMA table_info(session_messages);').all() as Array<{
+      name?: string;
+    }>;
+    if (!sessionMsgColumns.some((col) => col.name === 'origin_provider')) {
+      this.db.exec('ALTER TABLE session_messages ADD COLUMN origin_provider TEXT;');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_session_messages_agent_turn ON session_messages(agent_id, turn_index, seq_order);'
+    );
   }
 
   get path(): string {
@@ -1391,17 +1417,28 @@ export class OrchestratorStore {
     modelId?: string;
   }): void {
     this.withTransaction(() => {
-      const existingMeta = new Map<string, { runId?: string; modelId?: string }>();
+      const existingMeta = new Map<
+        string,
+        { runId?: string; modelId?: string; originProvider?: ProviderFamily }
+      >();
       const prevRows = this.db
-        .prepare('SELECT message_id, run_id, model_id FROM session_messages WHERE agent_id = ?')
+        .prepare(
+          'SELECT message_id, run_id, model_id, origin_provider FROM session_messages WHERE agent_id = ?'
+        )
         .all(params.agentId) as SqlRow[];
       for (const row of prevRows) {
         const msgId = asString(row.message_id, 'message_id');
         const runId = asOptionalString(row.run_id);
         const modelId = asOptionalString(row.model_id);
+        const rawOrigin = asOptionalString(row.origin_provider);
+        const originProvider =
+          rawOrigin !== undefined && VALID_PROVIDER_FAMILIES.has(rawOrigin as ProviderFamily)
+            ? (rawOrigin as ProviderFamily)
+            : undefined;
         existingMeta.set(msgId, {
           ...(runId !== undefined ? { runId } : {}),
-          ...(modelId !== undefined ? { modelId } : {})
+          ...(modelId !== undefined ? { modelId } : {}),
+          ...(originProvider !== undefined ? { originProvider } : {})
         });
       }
 
@@ -1409,9 +1446,9 @@ export class OrchestratorStore {
 
       const insertStmt = this.db.prepare(
         `INSERT INTO session_messages (
-          agent_id, project_id, seq_order, message_id, run_id, model_id,
+          agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
           role, turn_index, blocks_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (let i = 0; i < params.messages.length; i += 1) {
@@ -1421,7 +1458,8 @@ export class OrchestratorStore {
         }
         const prev = existingMeta.get(msg.id);
         const resolvedRunId = prev?.runId ?? inferRunIdFromMessageId(msg.id) ?? params.runId ?? null;
-        const resolvedModelId = prev?.modelId ?? params.modelId ?? null;
+        const resolvedModelId = msg.originModelId ?? prev?.modelId ?? params.modelId ?? null;
+        const resolvedOriginProvider = msg.originProvider ?? prev?.originProvider ?? null;
         insertStmt.run(
           params.agentId,
           params.projectId,
@@ -1429,6 +1467,7 @@ export class OrchestratorStore {
           msg.id,
           resolvedRunId,
           resolvedModelId,
+          resolvedOriginProvider,
           msg.role,
           msg.turnIndex,
           JSON.stringify(msg.blocks),
@@ -1441,7 +1480,7 @@ export class OrchestratorStore {
   listAgentMessagesWithMeta(agentId: string): StoredSessionMessage[] {
     const rows = this.db
       .prepare(
-        `SELECT agent_id, project_id, seq_order, message_id, run_id, model_id,
+        `SELECT agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
                 role, turn_index, blocks_json, created_at
            FROM session_messages
           WHERE agent_id = ?
@@ -1453,6 +1492,129 @@ export class OrchestratorStore {
 
   listAgentMessages(agentId: string): CanonicalMessage[] {
     return this.listAgentMessagesWithMeta(agentId).map((entry) => entry.message);
+  }
+
+  /**
+   * Indexed bounded query over canonical `session_messages` supporting turn-range and
+   * keyword recall without scanning unrelated sessions.
+   */
+  queryAgentMessages(
+    agentId: string,
+    options?: {
+      startTurn?: number;
+      endTurn?: number;
+      query?: string;
+      limit?: number;
+    }
+  ): CanonicalMessage[] {
+    const clauses: string[] = ['agent_id = ?'];
+    const args: Array<string | number> = [agentId];
+
+    if (options?.startTurn !== undefined && Number.isFinite(options.startTurn)) {
+      clauses.push('turn_index >= ?');
+      args.push(Math.max(0, Math.floor(options.startTurn)));
+    }
+    if (options?.endTurn !== undefined && Number.isFinite(options.endTurn)) {
+      clauses.push('turn_index <= ?');
+      args.push(Math.max(0, Math.floor(options.endTurn)));
+    }
+
+    const safeLimit = Math.min(100, Math.max(1, Math.floor(options?.limit ?? 20)));
+    const trimmedQuery = options?.query?.trim().toLowerCase() ?? '';
+
+    const sql =
+      trimmedQuery.length > 0
+        ? `SELECT agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
+                  role, turn_index, blocks_json, created_at
+             FROM session_messages
+            WHERE ${clauses.join(' AND ')}
+            ORDER BY turn_index ASC, seq_order ASC`
+        : `SELECT agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
+                  role, turn_index, blocks_json, created_at
+             FROM session_messages
+            WHERE ${clauses.join(' AND ')}
+            ORDER BY turn_index ASC, seq_order ASC
+            LIMIT ?`;
+
+    const rows = (
+      trimmedQuery.length > 0
+        ? this.db.prepare(sql).all(...args)
+        : this.db.prepare(sql).all(...args, safeLimit)
+    ) as SqlRow[];
+
+    const messages = rows.map((row) => toStoredSessionMessage(row).message);
+    if (trimmedQuery.length === 0) {
+      return messages;
+    }
+
+    const keywords = trimmedQuery.split(/\s+/).filter((token) => token.length > 0);
+    const matched: Array<{ msg: CanonicalMessage; score: number }> = [];
+    for (const msg of messages) {
+      const hay = msg.blocks
+        .map((block) => {
+          if (block.type === 'text') return block.text;
+          if (block.type === 'thinking') return block.thinking;
+          if (block.type === 'tool_result') return `${block.toolName} ${block.content}`;
+          return `${block.toolName} ${JSON.stringify(block.args)}`;
+        })
+        .join('\n')
+        .toLowerCase();
+
+      let score = 0;
+      if (hay.includes(trimmedQuery)) {
+        score += 10;
+      }
+      for (const kw of keywords) {
+        if (hay.includes(kw)) {
+          score += 2;
+        }
+      }
+      if (score > 0) {
+        matched.push({ msg, score });
+      }
+    }
+
+    matched.sort((a, b) => b.score - a.score || b.msg.turnIndex - a.msg.turnIndex);
+    return matched.slice(0, safeLimit).map((item) => item.msg);
+  }
+
+  /**
+   * Incremental storage hygiene: bounds raw streaming `message.delta` rows in `event_log`
+   * for very long-lived projects while NEVER deleting canonical `session_messages` history
+   * or structured `run.*` / `turn.*` / `tool.*` audit events.
+   */
+  pruneOldDeltaEvents(projectId: string, maxEventRows = 25_000): number {
+    const safeMax = Math.max(2_000, Math.floor(maxEventRows));
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) AS total FROM event_log WHERE project_id = ?')
+      .get(projectId) as SqlRow | undefined;
+    const total = countRow ? asNumber(countRow.total, 'total') : 0;
+    if (total <= safeMax) {
+      return 0;
+    }
+
+    const retainTail = Math.floor(safeMax * 0.7);
+    const cutoffRow = this.db
+      .prepare(
+        `SELECT seq FROM event_log
+          WHERE project_id = ?
+          ORDER BY seq DESC
+          LIMIT 1 OFFSET ?`
+      )
+      .get(projectId, retainTail) as SqlRow | undefined;
+    if (!cutoffRow) {
+      return 0;
+    }
+    const cutoffSeq = asNumber(cutoffRow.seq, 'seq');
+    const res = this.db
+      .prepare(
+        `DELETE FROM event_log
+          WHERE project_id = ?
+            AND seq < ?
+            AND event_type = 'message.delta'`
+      )
+      .run(projectId, cutoffSeq);
+    return Number(res.changes ?? 0);
   }
 
   /**
@@ -1505,6 +1667,7 @@ export class OrchestratorStore {
           triggerThreshold: payload.triggerThreshold ?? 163_616,
           cacheBreakpoints: [...payload.cacheBreakpoints],
           ...(payload.requestSnapshot !== undefined ? { requestSnapshot: payload.requestSnapshot } : {}),
+          ...(payload.projection !== undefined ? { projection: payload.projection } : {}),
           ...(existing?.usage !== undefined ? { usage: existing.usage } : {}),
           ...(existing?.stopReason !== undefined ? { stopReason: existing.stopReason } : {}),
           ...(existing?.ttftMs !== undefined ? { ttftMs: existing.ttftMs } : {}),

@@ -3264,4 +3264,251 @@ describe('@fugue/providers URL normalization, non-chat filtering, effort safety,
       'catalog'
     );
   });
+
+  it('sanitizes cross-provider replay across DeepSeek, Gemini 3/4, Anthropic, and OpenAI-compat including foreign thinking stripping and deterministic callIds', async () => {
+    const registry = new ModelRegistry();
+    const oddCallId = 'gemini.call:read/file#with-spaces-' + 'x'.repeat(60);
+    const secondOddCallId = 'ds/tool.call:2';
+    const validIdPattern = /^[a-zA-Z0-9_-]{1,64}$/;
+
+    const mixedHistory: CanonicalMessage[] = [
+      {
+        id: 'u1',
+        role: 'user',
+        turnIndex: 1,
+        createdAt: 1,
+        blocks: [{ type: 'text', text: 'Inspect README and summarize' }]
+      },
+      // Turn produced by DeepSeek (openai-compat) with thinking + odd callId
+      {
+        id: 'a_ds',
+        role: 'assistant',
+        turnIndex: 1,
+        createdAt: 2,
+        originProvider: 'openai-compat',
+        originModelId: 'deepseek-flash',
+        blocks: [
+          {
+            type: 'thinking',
+            thinking: 'DeepSeek internal reasoning chain',
+            originProvider: 'openai-compat'
+          },
+          {
+            type: 'tool_call',
+            callId: secondOddCallId,
+            toolName: 'read_file',
+            args: { path: 'README.md' }
+          }
+        ]
+      },
+      {
+        id: 't_ds',
+        role: 'tool',
+        turnIndex: 1,
+        createdAt: 3,
+        blocks: [
+          {
+            type: 'tool_result',
+            callId: secondOddCallId,
+            toolName: 'read_file',
+            content: '# Fugue',
+            isError: false
+          }
+        ]
+      },
+      // Turn produced by Anthropic with thinking-only foreign block + valid signature
+      {
+        id: 'a_claude_only_thinking',
+        role: 'assistant',
+        turnIndex: 1,
+        createdAt: 4,
+        originProvider: 'anthropic',
+        originModelId: 'claude-sonnet-4-5',
+        blocks: [
+          {
+            type: 'thinking',
+            thinking: 'Claude-only reasoning block',
+            originProvider: 'anthropic',
+            providerOpaqueMeta: { signature: 'sig_claude_123' }
+          }
+        ]
+      },
+      // Turn produced by Gemini with native thoughtSignature + oversized odd callId
+      {
+        id: 'a_gem',
+        role: 'assistant',
+        turnIndex: 1,
+        createdAt: 5,
+        originProvider: 'gemini',
+        originModelId: 'gemini-4-neon',
+        blocks: [
+          {
+            type: 'thinking',
+            thinking: 'Gemini internal thought',
+            originProvider: 'gemini',
+            providerOpaqueMeta: { thoughtSignature: 'gem_sig_real_999' }
+          },
+          {
+            type: 'tool_call',
+            callId: oddCallId,
+            toolName: 'list_dir',
+            args: { path: '.' }
+          }
+        ]
+      },
+      {
+        id: 't_gem',
+        role: 'tool',
+        turnIndex: 1,
+        createdAt: 6,
+        blocks: [
+          {
+            type: 'tool_result',
+            callId: oddCallId,
+            toolName: 'list_dir',
+            content: 'README.md',
+            isError: false
+          }
+        ]
+      }
+    ];
+
+    // 1. Replay into Gemini 4: strips DeepSeek & Claude thinking, keeps Gemini thoughtSignature,
+    // attaches skip_thought_signature_validator on foreign DeepSeek functionCall, and pairs sanitized callIds.
+    const geminiBodies: Array<Record<string, unknown>> = [];
+    const geminiAdapter = new GeminiAdapter({
+      auth: new ApiKeyAuth('demo-gem-replay', { headerName: 'x-goog-api-key', prefix: '' }),
+      fetchImpl: async (_url, init) => {
+        geminiBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}\n\n'
+        ]);
+      }
+    });
+    const gemini4Model: ModelProfile = {
+      ...registry.get('gemini-2.5-pro')!,
+      id: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon'
+    };
+    await collectChunks(
+      geminiAdapter.streamInference({
+        model: gemini4Model,
+        messages: mixedHistory,
+        tools: []
+      })
+    );
+    const geminiContents = (geminiBodies[0]?.contents ?? []) as Array<{
+      role: string;
+      parts: Array<Record<string, unknown>>;
+    }>;
+    const allGeminiParts = geminiContents.flatMap((c) => c.parts);
+    const geminiThoughtParts = allGeminiParts.filter((p) => p.thought === true);
+    expect(geminiThoughtParts).toHaveLength(1);
+    expect(geminiThoughtParts[0]).toEqual({
+      thought: true,
+      text: 'Gemini internal thought',
+      thoughtSignature: 'gem_sig_real_999'
+    });
+    const dsFnCallPart = allGeminiParts.find(
+      (p) => (p.functionCall as Record<string, unknown> | undefined)?.name === 'read_file'
+    );
+    expect(dsFnCallPart?.thoughtSignature).toBe('skip_thought_signature_validator');
+    const dsFnCallId = (dsFnCallPart?.functionCall as Record<string, unknown>)?.id as string;
+    const dsFnRespPart = allGeminiParts.find(
+      (p) => (p.functionResponse as Record<string, unknown> | undefined)?.name === 'read_file'
+    );
+    expect(dsFnCallId).toMatch(validIdPattern);
+    expect((dsFnRespPart?.functionResponse as Record<string, unknown>)?.id).toBe(dsFnCallId);
+
+    // 2. Replay into Anthropic Claude: strips DeepSeek & Gemini thinking, preserves Anthropic thinking w/ signature,
+    // drops empty thinking-only foreign turns, and sanitizes all tool_use / tool_result IDs deterministically.
+    const anthropicBodies: Array<Record<string, unknown>> = [];
+    const anthropicAdapter = new AnthropicAdapter({
+      auth: new ApiKeyAuth('demo-ant-replay', { headerName: 'x-api-key', prefix: '' }),
+      fetchImpl: async (_url, init) => {
+        anthropicBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse(['data: {"type":"message_stop"}\n\n']);
+      }
+    });
+    await collectChunks(
+      anthropicAdapter.streamInference({
+        model: registry.get('claude-sonnet-4-5')!,
+        messages: mixedHistory,
+        tools: []
+      })
+    );
+    const antMessages = (anthropicBodies[0]?.messages ?? []) as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    const antBlocks = antMessages.flatMap((m) => m.content);
+    const antThinking = antBlocks.filter((b) => b.type === 'thinking');
+    expect(antThinking).toEqual([
+      {
+        type: 'thinking',
+        thinking: 'Claude-only reasoning block',
+        signature: 'sig_claude_123'
+      }
+    ]);
+    const antToolUses = antBlocks.filter((b) => b.type === 'tool_use');
+    const antToolResults = antBlocks.filter((b) => b.type === 'tool_result');
+    expect(antToolUses).toHaveLength(2);
+    expect(antToolResults).toHaveLength(2);
+    for (let idx = 0; idx < antToolUses.length; idx += 1) {
+      const useId = antToolUses[idx]?.id as string;
+      const resId = antToolResults[idx]?.tool_use_id as string;
+      expect(useId).toMatch(validIdPattern);
+      expect(resId).toBe(useId);
+    }
+
+    // 3. Replay into OpenAI-Compat (DeepSeek): round-trips DeepSeek subturn reasoning_content ONLY,
+    // never injects Claude/Gemini thinking chains, drops thinking-only foreign Claude turn, and sanitizes callIds.
+    const openaiBodies: Array<Record<string, unknown>> = [];
+    const openaiAdapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('demo-oai-replay'),
+      fetchImpl: async (_url, init) => {
+        openaiBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]);
+      }
+    });
+    await collectChunks(
+      openaiAdapter.streamInference({
+        model: registry.get('deepseek-flash')!,
+        messages: mixedHistory,
+        tools: []
+      })
+    );
+    const oaiMessages = (openaiBodies[0]?.messages ?? []) as Array<Record<string, unknown>>;
+    // Foreign Claude thinking-only assistant turn must be dropped completely
+    const serializedOai = JSON.stringify(oaiMessages);
+    expect(serializedOai).not.toContain('Claude-only reasoning block');
+    expect(serializedOai).not.toContain('Gemini internal thought');
+    // DeepSeek turn retains its own reasoning_content, while Gemini turn does NOT get reasoning_content
+    const dsAssistantMsg = oaiMessages.find(
+      (m) =>
+        m.role === 'assistant' &&
+        Array.isArray(m.tool_calls) &&
+        ((m.tool_calls[0] as Record<string, unknown>).function as Record<string, unknown>).name ===
+          'read_file'
+    );
+    const gemAssistantMsg = oaiMessages.find(
+      (m) =>
+        m.role === 'assistant' &&
+        Array.isArray(m.tool_calls) &&
+        ((m.tool_calls[0] as Record<string, unknown>).function as Record<string, unknown>).name ===
+          'list_dir'
+    );
+    expect(dsAssistantMsg?.reasoning_content).toBe('DeepSeek internal reasoning chain');
+    expect(gemAssistantMsg?.reasoning_content).toBeUndefined();
+    const oaiGemCallId = ((gemAssistantMsg?.tool_calls as Array<Record<string, unknown>>)[0]?.id ??
+      '') as string;
+    const oaiGemToolMsg = oaiMessages.find(
+      (m) => m.role === 'tool' && m.content === 'README.md'
+    );
+    expect(oaiGemCallId).toMatch(validIdPattern);
+    expect(oaiGemToolMsg?.tool_call_id).toBe(oaiGemCallId);
+  });
 });

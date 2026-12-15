@@ -29,6 +29,10 @@ export interface AnchoredStateCard {
   slot5_keyUserDirectivesVerbatim: string[];
   slot6_currentActiveFocus: string;
   slot7_pendingNextSteps: string[];
+  /** Optional highest canonical turnIndex covered by this state card projection. */
+  coveredThroughTurn?: number;
+  /** Optional short topic cue summarizing the covered span for fast cross-topic recall. */
+  topicCue?: string;
 }
 
 export interface ArchivedPayloadStub {

@@ -286,6 +286,33 @@ export async function revealDataDir(
 }
 
 /**
+ * Synchronizes the native macOS/desktop top menu bar language via Tauri IPC (`set_menu_locale`).
+ * Safe no-op outside Tauri WebView.
+ */
+export async function syncNativeMenuLocale(
+  locale: string,
+  options: CreateTauriUpdaterClientOptions = {}
+): Promise<void> {
+  const cleanLocale = locale.trim();
+  if (!cleanLocale) {
+    return;
+  }
+  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+    return;
+  }
+  try {
+    if (options.invokeTauri) {
+      await options.invokeTauri<void>('set_menu_locale', { locale: cleanLocale });
+      return;
+    }
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke<void>('set_menu_locale', { locale: cleanLocale });
+  } catch {
+    // Best-effort native menu sync; never fail UI rendering.
+  }
+}
+
+/**
  * Subscribes to native macOS/desktop top menu bar UI actions emitted on `'menu://action'`.
  * Safely returns a no-op unsubscribe callback outside Tauri WebView.
  */

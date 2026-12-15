@@ -433,6 +433,8 @@ describe('NativeRuntimeKernel', () => {
     expect(thinkingBlock).toEqual({
       type: 'thinking',
       thinking: 'Let me inspect src/version.ts first.',
+      originProvider: 'anthropic',
+      originModelId: 'mock-reasoner-1m',
       providerOpaqueMeta: {
         signature: 'anth_sig_999',
         thoughtSignature: 'gem_ts_777'

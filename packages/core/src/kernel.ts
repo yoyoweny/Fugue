@@ -10,6 +10,7 @@ import {
   type AnchoredStateCard,
   type CanonicalMessage,
   type ContentBlock,
+  type ContextProjectionTelemetry,
   type EventEnvelope,
   type ExecutionPermissionPolicy,
   type FileLeaseCoordinator,
@@ -39,10 +40,17 @@ import {
   type ToolPermissionEvaluation
 } from '@fugue/tools';
 import {
+  buildStructuredToolClueStub,
+  DEFAULT_ARTIFACT_MAX_BYTES,
+  DEFAULT_ARTIFACT_MAX_FILES,
+  isArchivedToolStub
+} from './context/artifact-store.js';
+import {
   assembleContextSegments,
   computeSegmentCacheBreakpoints,
   flattenContextSegments
 } from './context/prefix-assembler.js';
+import { SessionProjectionCache } from './context/projection-cache.js';
 import {
   AnchoredStateCardMerger,
   createWorkspaceFileHeaderReader,
@@ -73,7 +81,6 @@ export const GENERAL_CHAT_SYSTEM_PROMPT = [
 
 const GENERAL_WORKSPACE_PROJECT_ID = '__general__';
 
-const ARCHIVED_STUB_PREFIX = '[Archived Tool Output |';
 const COMPACT_RESUME_PREFIX = '[Session compacted into Tier-2 Anchored State Card';
 const DEFAULT_OUTPUT_PREVIEW_CHARS = 400;
 export const DEFAULT_DIFF_PREVIEW_CHARS = 1_500;
@@ -141,6 +148,10 @@ export interface AgentRunInput {
   permissionPolicy?: ExecutionPermissionPolicy;
   /** Optional mutable session-scoped rule set updated when user approves with `rememberForSession: true`. */
   sessionAllowRules?: Set<string>;
+  /** Optional per-model calibrated token estimator (prevents cross-tokenizer alpha pollution). */
+  tokenEstimator?: DynamicTokenEstimator;
+  /** Optional per-session window-scoped projection cache for lossless multi-model switching. */
+  projectionCache?: SessionProjectionCache;
   signal?: AbortSignal;
 }
 
@@ -224,6 +235,12 @@ export interface RuntimeKernelOptions {
   baseSystemPrompt?: string;
   /** Optional pre-configured DynamicTokenEstimator instance. */
   tokenEstimator?: DynamicTokenEstimator;
+  /** Optional shared per-session projection cache for lossless multi-model context projection. */
+  projectionCache?: SessionProjectionCache;
+  /** Bounded disk byte cap for content-addressed artifactDir (default: 50 MB). */
+  artifactMaxBytes?: number;
+  /** Bounded file count cap for content-addressed artifactDir (default: 500 files). */
+  artifactMaxFiles?: number;
   /** Optional DoomLoopDetector configuration overrides. */
   doomLoopOptions?: DoomLoopDetectorOptions;
   /** Optional custom Tier-2 AnchoredStateCardMerger instance. */
@@ -363,6 +380,8 @@ function cloneContentBlock(block: ContentBlock): ContentBlock {
       return {
         type: 'thinking',
         thinking: block.thinking,
+        ...(block.originProvider !== undefined ? { originProvider: block.originProvider } : {}),
+        ...(block.originModelId !== undefined ? { originModelId: block.originModelId } : {}),
         ...(block.providerOpaqueMeta !== undefined
           ? { providerOpaqueMeta: { ...block.providerOpaqueMeta } }
           : {})
@@ -397,7 +416,9 @@ function cloneMessagesSnapshot(messages: readonly CanonicalMessage[]): Canonical
     role: msg.role,
     turnIndex: msg.turnIndex,
     blocks: msg.blocks.map(cloneContentBlock),
-    createdAt: msg.createdAt
+    createdAt: msg.createdAt,
+    ...(msg.originProvider !== undefined ? { originProvider: msg.originProvider } : {}),
+    ...(msg.originModelId !== undefined ? { originModelId: msg.originModelId } : {})
   }));
 }
 
@@ -426,7 +447,11 @@ function cloneAnchoredStateCard(card: AnchoredStateCard): AnchoredStateCard {
     })),
     slot5_keyUserDirectivesVerbatim: [...card.slot5_keyUserDirectivesVerbatim],
     slot6_currentActiveFocus: card.slot6_currentActiveFocus,
-    slot7_pendingNextSteps: [...card.slot7_pendingNextSteps]
+    slot7_pendingNextSteps: [...card.slot7_pendingNextSteps],
+    ...(card.coveredThroughTurn !== undefined
+      ? { coveredThroughTurn: card.coveredThroughTurn }
+      : {}),
+    ...(card.topicCue !== undefined ? { topicCue: card.topicCue } : {})
   };
 }
 
@@ -545,23 +570,21 @@ function buildToolFinishedPayload(
   };
 }
 
-function buildArchivedStub(
-  block: ToolResultContentBlock,
-  artifactDir: string
-): { stub: string; artifactPath: string } {
-  const artifactPath =
-    block.archivedArtifactPath ?? path.join(artifactDir, `${block.callId}.log`);
-  const lineCount = block.content.split('\n').length;
-  const head = block.content.slice(0, 180).replace(/\s+/g, ' ').trim();
-  const tail = block.content.slice(-180).replace(/\s+/g, ' ').trim();
-  const stub = [
-    `${ARCHIVED_STUB_PREFIX} tool=${block.toolName} | callId=${block.callId} | lines=${lineCount} (${block.content.length} chars)]`,
-    `Head Preview: ${head}`,
-    `Tail Preview: ${tail}`,
-    `-> Full output preserved at ${artifactPath}. Re-invoke ${block.toolName} with narrower bounds if needed.`
-  ].join('\n');
-
-  return { stub, artifactPath };
+function buildToolCallArgsLookup(
+  messages: readonly CanonicalMessage[]
+): Map<string, Record<string, unknown>> {
+  const map = new Map<string, Record<string, unknown>>();
+  for (const msg of messages) {
+    if (msg.role !== 'assistant') {
+      continue;
+    }
+    for (const block of msg.blocks) {
+      if (block.type === 'tool_call') {
+        map.set(block.callId, block.args);
+      }
+    }
+  }
+  return map;
 }
 
 function isOnlySyntheticResumeMessage(deltaMessages: readonly CanonicalMessage[]): boolean {
@@ -835,7 +858,12 @@ export class NativeRuntimeKernel implements AgentRuntime {
     };
 
     const totalUsage = createEmptyUsage();
-    const tokenEstimator = this.options.tokenEstimator ?? new DynamicTokenEstimator();
+    const tokenEstimator =
+      input.tokenEstimator ?? this.options.tokenEstimator ?? new DynamicTokenEstimator();
+    const projectionCache =
+      input.projectionCache ?? this.options.projectionCache ?? new SessionProjectionCache();
+    const artifactMaxBytes = this.options.artifactMaxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES;
+    const artifactMaxFiles = this.options.artifactMaxFiles ?? DEFAULT_ARTIFACT_MAX_FILES;
     const doomLoop = new DoomLoopDetector(this.options.doomLoopOptions);
     const stateCardMerger =
       this.options.stateCardMerger ?? new AnchoredStateCardMerger(this.deps.provider);
@@ -953,9 +981,15 @@ export class NativeRuntimeKernel implements AgentRuntime {
         input.projectId,
         input.knowledgeAllowedTiers
       );
-      let currentStateCard: AnchoredStateCard | undefined =
+      const persistedAnchorCard: AnchoredStateCard | undefined =
         await this.deps.anchors.loadStateCard?.(input.projectId, sessionId);
-      let dynamicTailSections: string[] = [];
+      // Pre-seeded or manual /compact state cards without a window-projection boundary stay mounted
+      // in Segment 3 even when full canonical history fits, whereas window-scoped projections are
+      // resolved dynamically per model effectiveContextLimit.
+      const baseUnscopedStateCard: AnchoredStateCard | undefined =
+        persistedAnchorCard !== undefined && persistedAnchorCard.coveredThroughTurn === undefined
+          ? persistedAnchorCard
+          : undefined;
 
       const rawGlobalStaticPrompt =
         input.systemPrompt ??
@@ -967,15 +1001,18 @@ export class NativeRuntimeKernel implements AgentRuntime {
         input.customInstructions
       );
 
-      const rebuildSystemContext = (): AssembledSystemContext => {
+      const buildSystemContext = (
+        stateCard?: AnchoredStateCard,
+        tailSections: readonly string[] = []
+      ): AssembledSystemContext => {
         const segments = assembleContextSegments({
           globalStaticPrompt,
           projectRules,
           goalAnchor,
           knowledgeCatalogSummary,
           collabGroupSnapshot,
-          stateCard: currentStateCard,
-          dynamicTailSections
+          ...(stateCard !== undefined ? { stateCard } : {}),
+          dynamicTailSections: tailSections
         });
         return {
           segments,
@@ -984,8 +1021,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
         };
       };
 
-      let sysCtx = rebuildSystemContext();
+      const baseSysCtx = buildSystemContext(baseUnscopedStateCard, []);
 
+      // Append-only verbatim canonical session ledger — NEVER destructively spliced by Tier-2/Tier-3!
       const messages: CanonicalMessage[] = input.initialMessages
         ? cloneMessagesSnapshot(input.initialMessages)
         : [];
@@ -1052,7 +1090,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
             role: 'assistant',
             turnIndex: turn,
             blocks: usableBlocks.map(cloneContentBlock),
-            createdAt: Date.now()
+            createdAt: Date.now(),
+            originProvider: input.model.provider,
+            originModelId: input.model.id
           });
           runProducedAssistantOutput = true;
           await markMessagesMutatedAndNotify();
@@ -1097,7 +1137,10 @@ export class NativeRuntimeKernel implements AgentRuntime {
         }
       };
 
-      const applyTier2Compaction = async (params: {
+      const applyTier2ProjectionCompaction = async (params: {
+        sourceMessages: readonly CanonicalMessage[];
+        basePrefixLen: number;
+        previousCard?: AnchoredStateCard;
         turn: number;
         beforeTokens: number;
         tailBudgetRatio: number;
@@ -1107,8 +1150,12 @@ export class NativeRuntimeKernel implements AgentRuntime {
         afterTokens: number;
         stateCard?: AnchoredStateCard;
         previousStateCard?: AnchoredStateCard;
+        projectedMessages?: CanonicalMessage[];
+        sysCtx?: AssembledSystemContext;
+        coveredPrefixLen?: number;
+        coveredThroughTurn?: number;
       }> => {
-        const split = findSafeCompactionSplit(messages, {
+        const split = findSafeCompactionSplit(params.sourceMessages, {
           model: input.model,
           tokenEstimator,
           tailBudgetRatio: params.tailBudgetRatio,
@@ -1123,11 +1170,13 @@ export class NativeRuntimeKernel implements AgentRuntime {
         }
 
         const priorCardSnapshot =
-          currentStateCard !== undefined ? cloneAnchoredStateCard(currentStateCard) : undefined;
+          params.previousCard !== undefined
+            ? cloneAnchoredStateCard(params.previousCard)
+            : undefined;
 
         const mergeResult = await stateCardMerger.merge({
           model: input.model,
-          previousCard: currentStateCard,
+          previousCard: params.previousCard,
           goalAnchor,
           deltaMessages: split.deltaMessages,
           retainedMessages: split.retainedMessages,
@@ -1141,33 +1190,61 @@ export class NativeRuntimeKernel implements AgentRuntime {
           addUsage(totalUsage, mergeResult.compactionUsage);
         }
 
-        currentStateCard = mergeResult.stateCard;
-        await this.deps.anchors.saveStateCard?.(input.projectId, sessionId, currentStateCard);
+        const newCoveredPrefixLen = Math.min(
+          messages.length,
+          params.basePrefixLen + split.splitIndex
+        );
+        const lastCoveredMsg =
+          newCoveredPrefixLen > 0 ? messages[newCoveredPrefixLen - 1] : undefined;
+        const coveredThroughTurn =
+          mergeResult.stateCard.coveredThroughTurn ??
+          lastCoveredMsg?.turnIndex ??
+          params.turn;
+        const nextCard: AnchoredStateCard = {
+          ...mergeResult.stateCard,
+          coveredThroughTurn
+        };
+
+        await this.deps.anchors.saveStateCard?.(input.projectId, sessionId, nextCard);
+
+        if (newCoveredPrefixLen > 0 && lastCoveredMsg !== undefined) {
+          projectionCache.set({
+            sessionId,
+            effectiveContextLimit: input.model.effectiveContextLimit,
+            coveredPrefixLen: newCoveredPrefixLen,
+            lastCoveredMessageId: lastCoveredMsg.id,
+            coveredThroughTurn,
+            stateCard: cloneAnchoredStateCard(nextCard),
+            rehydratedFiles: mergeResult.rehydratedFiles
+          });
+        }
 
         const rehydratedText = formatRehydratedFilesSection(mergeResult.rehydratedFiles);
-        dynamicTailSections = rehydratedText !== undefined ? [rehydratedText] : [];
-
-        const nextMessages = ensureLeadingUserAfterCompaction(
-          split.retainedMessages,
-          input.runId,
-          currentStateCard.compactionGeneration,
-          params.turn
+        const nextSysCtx = buildSystemContext(
+          nextCard,
+          rehydratedText !== undefined ? [rehydratedText] : []
         );
-        messages.splice(0, messages.length, ...nextMessages);
-        await markMessagesMutatedAndNotify();
-
-        sysCtx = rebuildSystemContext();
+        const nextProjected = ensureLeadingUserAfterCompaction(
+          split.retainedMessages,
+          'projection',
+          nextCard.compactionGeneration,
+          coveredThroughTurn
+        );
         const afterTokens = tokenEstimator.estimateMessages(
-          messages,
-          sysCtx.flatPrompt,
+          nextProjected,
+          nextSysCtx.flatPrompt,
           sortedToolDefinitions
         );
 
         return {
           compacted: true,
           afterTokens,
-          stateCard: cloneAnchoredStateCard(currentStateCard),
-          ...(priorCardSnapshot !== undefined ? { previousStateCard: priorCardSnapshot } : {})
+          stateCard: cloneAnchoredStateCard(nextCard),
+          ...(priorCardSnapshot !== undefined ? { previousStateCard: priorCardSnapshot } : {}),
+          projectedMessages: nextProjected,
+          sysCtx: nextSysCtx,
+          coveredPrefixLen: newCoveredPrefixLen,
+          coveredThroughTurn
         };
       };
 
@@ -1192,13 +1269,15 @@ export class NativeRuntimeKernel implements AgentRuntime {
           }
         }
 
-        // Tier-1 zero-LLM-cost sliding-window archival for cold large tool outputs
+        // Tier-1 zero-LLM-cost sliding-window archival into bounded content-addressed Clue Stubs
         const archiveStats = this.archiveColdToolOutputs(
           messages,
           turn,
           tier1HotTurns,
           tier1CharThreshold,
-          artifactDir
+          artifactDir,
+          artifactMaxBytes,
+          artifactMaxFiles
         );
         if (archiveStats.archivedCallIds.length > 0) {
           await markMessagesMutatedAndNotify();
@@ -1209,33 +1288,133 @@ export class NativeRuntimeKernel implements AgentRuntime {
           });
         }
 
-        // Exact sweet-spot check -> Tier-2 7-slot incremental state-card compaction
-        const preTurnTokens = tokenEstimator.estimateMessages(
-          messages,
-          sysCtx.flatPrompt,
+        // Non-destructive adaptive per-model context projection:
+        // If full canonical ledger fits under input.model's sweet-spot threshold, project verbatim;
+        // otherwise reuse or incrementally update a window-scoped AnchoredStateCard projection
+        // WITHOUT deleting or mutating canonicalMessages.
+        let projectedMessages: CanonicalMessage[] = cloneMessagesSnapshot(messages);
+        let activeSysCtx: AssembledSystemContext = baseSysCtx;
+        let activeStateCard: AnchoredStateCard | undefined = baseUnscopedStateCard;
+        let activeCoveredPrefixLen = 0;
+        let activeCoveredThroughTurn: number | undefined;
+        let isCompactedProjection = false;
+
+        const fullCanonicalTokens = tokenEstimator.estimateMessages(
+          projectedMessages,
+          baseSysCtx.flatPrompt,
           sortedToolDefinitions
         );
-        if (shouldTriggerTier2Compaction(preTurnTokens, input.model)) {
-          const compactOutcome = await applyTier2Compaction({
-            turn,
-            beforeTokens: preTurnTokens,
-            tailBudgetRatio: tier2TailBudgetRatio,
-            forceCompact: false
-          });
-          if (compactOutcome.compacted && compactOutcome.stateCard !== undefined) {
-            yield await emit({
-              type: 'context.compacted',
-              beforeTokens: preTurnTokens,
-              afterTokens: compactOutcome.afterTokens,
-              stateCard: compactOutcome.stateCard,
-              ...(compactOutcome.previousStateCard !== undefined
-                ? { previousStateCard: compactOutcome.previousStateCard }
-                : {})
+
+        if (shouldTriggerTier2Compaction(fullCanonicalTokens, input.model)) {
+          const cached = projectionCache.get(sessionId, input.model.effectiveContextLimit);
+          const cacheValid =
+            cached !== undefined &&
+            cached.coveredPrefixLen > 0 &&
+            cached.coveredPrefixLen <= messages.length &&
+            messages[cached.coveredPrefixLen - 1]?.id === cached.lastCoveredMessageId;
+
+          if (cacheValid) {
+            const tailSlice = messages.slice(cached.coveredPrefixLen);
+            const cachedRehydrated = formatRehydratedFilesSection(cached.rehydratedFiles);
+            const cachedSysCtx = buildSystemContext(
+              cached.stateCard,
+              cachedRehydrated !== undefined ? [cachedRehydrated] : []
+            );
+            const cachedProjected = ensureLeadingUserAfterCompaction(
+              tailSlice,
+              'projection',
+              cached.stateCard.compactionGeneration,
+              cached.coveredThroughTurn
+            );
+            const cachedTokens = tokenEstimator.estimateMessages(
+              cachedProjected,
+              cachedSysCtx.flatPrompt,
+              sortedToolDefinitions
+            );
+
+            if (!shouldTriggerTier2Compaction(cachedTokens, input.model)) {
+              projectedMessages = cachedProjected;
+              activeSysCtx = cachedSysCtx;
+              activeStateCard = cached.stateCard;
+              activeCoveredPrefixLen = cached.coveredPrefixLen;
+              activeCoveredThroughTurn = cached.coveredThroughTurn;
+              isCompactedProjection = true;
+            } else {
+              const compactOutcome = await applyTier2ProjectionCompaction({
+                sourceMessages: tailSlice,
+                basePrefixLen: cached.coveredPrefixLen,
+                previousCard: cached.stateCard,
+                turn,
+                beforeTokens: cachedTokens,
+                tailBudgetRatio: tier2TailBudgetRatio,
+                forceCompact: false
+              });
+              if (
+                compactOutcome.compacted &&
+                compactOutcome.stateCard !== undefined &&
+                compactOutcome.projectedMessages !== undefined &&
+                compactOutcome.sysCtx !== undefined
+              ) {
+                projectedMessages = compactOutcome.projectedMessages;
+                activeSysCtx = compactOutcome.sysCtx;
+                activeStateCard = compactOutcome.stateCard;
+                activeCoveredPrefixLen = compactOutcome.coveredPrefixLen ?? cached.coveredPrefixLen;
+                activeCoveredThroughTurn = compactOutcome.coveredThroughTurn;
+                isCompactedProjection = true;
+                yield await emit({
+                  type: 'context.compacted',
+                  beforeTokens: cachedTokens,
+                  afterTokens: compactOutcome.afterTokens,
+                  stateCard: compactOutcome.stateCard,
+                  ...(compactOutcome.previousStateCard !== undefined
+                    ? { previousStateCard: compactOutcome.previousStateCard }
+                    : {})
+                });
+              } else {
+                projectedMessages = cachedProjected;
+                activeSysCtx = cachedSysCtx;
+                activeStateCard = cached.stateCard;
+                activeCoveredPrefixLen = cached.coveredPrefixLen;
+                activeCoveredThroughTurn = cached.coveredThroughTurn;
+                isCompactedProjection = true;
+              }
+            }
+          } else {
+            const compactOutcome = await applyTier2ProjectionCompaction({
+              sourceMessages: messages,
+              basePrefixLen: 0,
+              previousCard: baseUnscopedStateCard,
+              turn,
+              beforeTokens: fullCanonicalTokens,
+              tailBudgetRatio: tier2TailBudgetRatio,
+              forceCompact: false
             });
+            if (
+              compactOutcome.compacted &&
+              compactOutcome.stateCard !== undefined &&
+              compactOutcome.projectedMessages !== undefined &&
+              compactOutcome.sysCtx !== undefined
+            ) {
+              projectedMessages = compactOutcome.projectedMessages;
+              activeSysCtx = compactOutcome.sysCtx;
+              activeStateCard = compactOutcome.stateCard;
+              activeCoveredPrefixLen = compactOutcome.coveredPrefixLen ?? 0;
+              activeCoveredThroughTurn = compactOutcome.coveredThroughTurn;
+              isCompactedProjection = true;
+              yield await emit({
+                type: 'context.compacted',
+                beforeTokens: fullCanonicalTokens,
+                afterTokens: compactOutcome.afterTokens,
+                stateCard: compactOutcome.stateCard,
+                ...(compactOutcome.previousStateCard !== undefined
+                  ? { previousStateCard: compactOutcome.previousStateCard }
+                  : {})
+              });
+            }
           }
         }
 
-        // Execute inference with Tier-3 reactive healing on ContextOverflowError
+        // Execute inference with Tier-3 reactive healing strictly on projectedMessages
         let turnStartMs = Date.now();
         let firstTokenMs: number | undefined;
         let stopReason: ProviderStopReason = 'end_turn';
@@ -1255,12 +1434,21 @@ export class NativeRuntimeKernel implements AgentRuntime {
           toolCallOrder = [];
 
           rawEstimatedTokens = tokenEstimator.estimateMessagesRaw(
-            messages,
-            sysCtx.flatPrompt,
+            projectedMessages,
+            activeSysCtx.flatPrompt,
             sortedToolDefinitions
           );
           const estimatedInputTokens =
             rawEstimatedTokens === 0 ? 0 : Math.ceil(rawEstimatedTokens * tokenEstimator.alpha);
+
+          const projectionTelemetry: ContextProjectionTelemetry = {
+            canonicalMessageCount: messages.length,
+            projectedMessageCount: projectedMessages.length,
+            isCompactedProjection,
+            ...(activeCoveredThroughTurn !== undefined
+              ? { coveredThroughTurn: activeCoveredThroughTurn }
+              : {})
+          };
 
           const buildLlmRequestPayload = (
             requestSnapshot?: RedactedRequestSnapshot
@@ -1269,19 +1457,20 @@ export class NativeRuntimeKernel implements AgentRuntime {
             turn,
             estimatedInputTokens,
             calibrationFactor: tokenEstimator.alpha,
-            cacheBreakpoints: [...sysCtx.breakpoints],
+            cacheBreakpoints: [...activeSysCtx.breakpoints],
             modelId: input.model.id,
             effectiveContextLimit: input.model.effectiveContextLimit,
             triggerThreshold,
+            projection: projectionTelemetry,
             ...(requestSnapshot !== undefined ? { requestSnapshot } : {})
           });
           let llmRequestEmitted = false;
 
           const inferenceRequest: InferenceRequest = {
             model: input.model,
-            systemPrompt: sysCtx.flatPrompt,
-            systemSegments: cloneSegmentsSnapshot(sysCtx.segments),
-            messages: cloneMessagesSnapshot(messages),
+            systemPrompt: activeSysCtx.flatPrompt,
+            systemSegments: cloneSegmentsSnapshot(activeSysCtx.segments),
+            messages: cloneMessagesSnapshot(projectedMessages),
             tools: sortedToolDefinitions,
             ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
             ...(input.maxOutputTokens !== undefined
@@ -1343,7 +1532,12 @@ export class NativeRuntimeKernel implements AgentRuntime {
                   }
                   currentTextBlock = undefined;
                   if (!currentThinkingBlock) {
-                    currentThinkingBlock = { type: 'thinking', thinking: '' };
+                    currentThinkingBlock = {
+                      type: 'thinking',
+                      thinking: '',
+                      originProvider: input.model.provider,
+                      originModelId: input.model.id
+                    };
                     assistantBlocks.push(currentThinkingBlock);
                   }
                   currentThinkingBlock.thinking += chunk.delta;
@@ -1471,16 +1665,18 @@ export class NativeRuntimeKernel implements AgentRuntime {
 
             if (err instanceof ContextOverflowError && healAttempt < MAX_OVERFLOW_HEAL_ATTEMPTS) {
               const beforeHealTokens = tokenEstimator.estimateMessages(
-                messages,
-                sysCtx.flatPrompt,
+                projectedMessages,
+                activeSysCtx.flatPrompt,
                 sortedToolDefinitions
               );
 
-              // Step 1: Zero-LLM-cost aggressive Tier-1 archival across all turns
-              const emergencyArchive = this.emergencyArchiveToolOutputs(messages, artifactDir);
-              if (emergencyArchive.archivedCount > 0) {
-                await markMessagesMutatedAndNotify();
-              }
+              // Step 1: Zero-LLM-cost aggressive Tier-1 archival strictly on projectedMessages
+              const emergencyArchive = this.emergencyArchiveToolOutputs(
+                projectedMessages,
+                artifactDir,
+                artifactMaxBytes,
+                artifactMaxFiles
+              );
               if (emergencyArchive.archivedCount > 0 && healAttempt === 0) {
                 yield await emit({
                   type: 'context.healed',
@@ -1490,18 +1686,36 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 continue;
               }
 
-              // Step 2: Tighten hot tail budget & invoke Tier-2 incremental state-card compaction
+              // Step 2: Tighten hot tail budget & invoke non-destructive Tier-2 projection compaction
               const tightenedRatio = Math.max(
                 0.05,
                 tier2TailBudgetRatio / Math.pow(2, healAttempt + 1)
               );
-              const emergencyCompact = await applyTier2Compaction({
+              const projectionSource =
+                activeCoveredPrefixLen > 0 && activeCoveredPrefixLen < messages.length
+                  ? messages.slice(activeCoveredPrefixLen)
+                  : projectedMessages.filter((m) => !isOnlySyntheticResumeMessage([m]));
+              const emergencyCompact = await applyTier2ProjectionCompaction({
+                sourceMessages: projectionSource,
+                basePrefixLen: activeCoveredPrefixLen,
+                previousCard: activeStateCard,
                 turn,
                 beforeTokens: beforeHealTokens,
                 tailBudgetRatio: tightenedRatio,
                 forceCompact: true
               });
-              if (emergencyCompact.compacted && emergencyCompact.stateCard !== undefined) {
+              if (
+                emergencyCompact.compacted &&
+                emergencyCompact.stateCard !== undefined &&
+                emergencyCompact.projectedMessages !== undefined &&
+                emergencyCompact.sysCtx !== undefined
+              ) {
+                projectedMessages = emergencyCompact.projectedMessages;
+                activeSysCtx = emergencyCompact.sysCtx;
+                activeStateCard = emergencyCompact.stateCard;
+                activeCoveredPrefixLen = emergencyCompact.coveredPrefixLen ?? activeCoveredPrefixLen;
+                activeCoveredThroughTurn = emergencyCompact.coveredThroughTurn;
+                isCompactedProjection = true;
                 yield await emit({
                   type: 'context.compacted',
                   beforeTokens: beforeHealTokens,
@@ -1519,14 +1733,14 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 continue;
               }
 
-              // Step 3: Last-resort pair-preserving message eviction if compaction could not split
+              // Step 3: Last-resort pair-preserving eviction strictly on projectedMessages (canonical ledger stays intact)
               const evictionDetail = this.evictOldestMessageGroup(
-                messages,
+                projectedMessages,
                 emergencyArchive.archivedCount,
                 healAttempt
               );
               if (evictionDetail !== undefined) {
-                await markMessagesMutatedAndNotify();
+                isCompactedProjection = true;
                 yield await emit({
                   type: 'context.healed',
                   turn,
@@ -1596,7 +1810,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
             role: 'assistant',
             turnIndex: turn,
             blocks: assistantBlocks,
-            createdAt: Date.now()
+            createdAt: Date.now(),
+            originProvider: input.model.provider,
+            originModelId: input.model.id
           });
           runProducedAssistantOutput = true;
           await markMessagesMutatedAndNotify();
@@ -2083,7 +2299,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
     if (this.options.artifactDir) {
       return this.options.artifactDir;
     }
-    return path.join(input.workspaceRoot, '.trace', 'artifacts', input.runId);
+    return path.join(input.workspaceRoot, '.trace', 'artifacts');
   }
 
   private resolveSnapshotDir(input: AgentRunInput): string {
@@ -2256,10 +2472,13 @@ export class NativeRuntimeKernel implements AgentRuntime {
     currentTurn: number,
     hotTurns: number,
     charThreshold: number,
-    artifactDir: string
+    artifactDir: string,
+    maxBytes: number = DEFAULT_ARTIFACT_MAX_BYTES,
+    maxFiles: number = DEFAULT_ARTIFACT_MAX_FILES
   ): { archivedCallIds: string[]; reclaimedChars: number } {
     const archivedCallIds: string[] = [];
     let reclaimedChars = 0;
+    const toolArgsByCallId = buildToolCallArgsLookup(messages);
 
     for (const msg of messages) {
       if (msg.role !== 'tool' || msg.turnIndex > currentTurn - hotTurns) {
@@ -2272,12 +2491,18 @@ export class NativeRuntimeKernel implements AgentRuntime {
           block === undefined ||
           block.type !== 'tool_result' ||
           block.content.length <= charThreshold ||
-          block.content.startsWith(ARCHIVED_STUB_PREFIX)
+          isArchivedToolStub(block.content)
         ) {
           continue;
         }
 
-        const { stub, artifactPath } = buildArchivedStub(block, artifactDir);
+        const { stub, artifactPath } = buildStructuredToolClueStub({
+          block,
+          artifactDir,
+          toolArgs: toolArgsByCallId.get(block.callId),
+          maxBytes,
+          maxFiles
+        });
         if (stub.length >= block.content.length) {
           continue;
         }
@@ -2297,10 +2522,13 @@ export class NativeRuntimeKernel implements AgentRuntime {
 
   private emergencyArchiveToolOutputs(
     messages: CanonicalMessage[],
-    artifactDir: string
+    artifactDir: string,
+    maxBytes: number = DEFAULT_ARTIFACT_MAX_BYTES,
+    maxFiles: number = DEFAULT_ARTIFACT_MAX_FILES
   ): { archivedCount: number; reclaimedChars: number } {
     let archivedCount = 0;
     let reclaimedChars = 0;
+    const toolArgsByCallId = buildToolCallArgsLookup(messages);
 
     for (const msg of messages) {
       if (msg.role !== 'tool') {
@@ -2312,11 +2540,17 @@ export class NativeRuntimeKernel implements AgentRuntime {
           block === undefined ||
           block.type !== 'tool_result' ||
           block.content.length <= EMERGENCY_ARCHIVE_CHAR_THRESHOLD ||
-          block.content.startsWith(ARCHIVED_STUB_PREFIX)
+          isArchivedToolStub(block.content)
         ) {
           continue;
         }
-        const { stub, artifactPath } = buildArchivedStub(block, artifactDir);
+        const { stub, artifactPath } = buildStructuredToolClueStub({
+          block,
+          artifactDir,
+          toolArgs: toolArgsByCallId.get(block.callId),
+          maxBytes,
+          maxFiles
+        });
         if (stub.length < block.content.length) {
           reclaimedChars += block.content.length - stub.length;
           archivedCount += 1;

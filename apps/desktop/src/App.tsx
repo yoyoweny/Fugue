@@ -10,20 +10,15 @@ import {
 import {
   ArrowClockwise,
   ArrowRight,
-  Browser,
-  ChatCircleDots,
   FolderPlus,
   FolderSimple,
   GitBranch,
-  GitDiff,
   NotePencil,
   SidebarSimple,
-  SlidersHorizontal,
   Sparkle,
-  Terminal,
   WarningCircle
 } from '@phosphor-icons/react';
-import { inferProviderAccountId } from '@fugue/protocol';
+import { computeTriggerThreshold, inferProviderAccountId } from '@fugue/protocol';
 import { ChatStage } from './components/ChatStage';
 import { CitationDialog } from './components/CitationDialog';
 import { CollabTopologyView } from './components/CollabTopologyView';
@@ -136,9 +131,14 @@ export function App() {
     }
   }, [state.themePreference]);
 
-  // Sync resolved locale -> <html lang>
+  // Sync resolved locale -> <html lang> and native macOS/desktop top menu bar
   useEffect(() => {
     document.documentElement.lang = locale;
+    if (isTauriEnvironment()) {
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('set_menu_locale', { locale }))
+        .catch(() => undefined);
+    }
   }, [locale]);
 
   const realProjects = useMemo(
@@ -467,6 +467,11 @@ export function App() {
     [state.models, activeAgent]
   );
 
+  const activeConfiguredModel = useMemo(
+    () => state.configuredModels.find((item) => item.modelId === activeAgent?.modelId),
+    [state.configuredModels, activeAgent?.modelId]
+  );
+
   const resolveActiveProviderTarget = useCallback((): string | null => {
     const engineType = activeAgent?.engineType ?? state.newChatDraft?.engineType;
     if (engineType === 'bridge:codex' || engineType === 'bridge:opencode') {
@@ -528,16 +533,43 @@ export function App() {
     [agentInspectorTurns]
   );
 
-  const latestGauge = useMemo(() => {
+  const { latestGauge, showProjectionHint } = useMemo(() => {
     if (!latestTurn) {
-      return undefined;
+      return { latestGauge: undefined, showProjectionHint: false };
     }
-    return computeSweetSpotGauge(latestTurn.estimatedInputTokens, {
-      triggerThreshold: latestTurn.triggerThreshold,
-      effectiveContextLimit: latestTurn.effectiveContextLimit,
-      maxContextWindow: activeModel?.maxContextWindow ?? latestTurn.effectiveContextLimit
+    const isSameModel = activeAgent?.modelId === latestTurn.modelId;
+    const effectiveContextLimit =
+      activeConfiguredModel?.effectiveContextLimit ??
+      activeModel?.effectiveContextLimit ??
+      latestTurn.effectiveContextLimit;
+    const maxContextWindow =
+      activeConfiguredModel?.maxContextWindow ??
+      activeModel?.maxContextWindow ??
+      Math.max(effectiveContextLimit, latestTurn.effectiveContextLimit);
+    const maxOutputTokens =
+      activeConfiguredModel?.maxOutputTokens ?? activeModel?.maxOutputTokens ?? 16_384;
+    const triggerThreshold = isSameModel
+      ? latestTurn.triggerThreshold
+      : computeTriggerThreshold({
+          maxContextWindow,
+          effectiveContextLimit,
+          maxOutputTokens
+        });
+    const gauge = computeSweetSpotGauge(latestTurn.estimatedInputTokens, {
+      triggerThreshold,
+      effectiveContextLimit,
+      maxContextWindow
     });
-  }, [latestTurn, activeModel]);
+    const exceedsSelectedModel = Boolean(
+      activeAgent &&
+        !isSameModel &&
+        latestTurn.estimatedInputTokens >= triggerThreshold
+    );
+    return {
+      latestGauge: gauge,
+      showProjectionHint: exceedsSelectedModel
+    };
+  }, [latestTurn, activeAgent, activeConfiguredModel, activeModel]);
 
   const agentCompactions = useMemo(() => {
     if (!activeAgent) {
@@ -598,6 +630,15 @@ export function App() {
     ? state.workspaceGitDiffByAgent[activeAgent.agentId]
     : undefined;
   const activeDiffCount = activeAgentGitDiff?.files.length ?? 0;
+  const activeDiffTotals = useMemo(() => {
+    let additions = 0;
+    let deletions = 0;
+    for (const file of activeAgentGitDiff?.files ?? []) {
+      additions += file.additions;
+      deletions += file.deletions;
+    }
+    return { additions, deletions };
+  }, [activeAgentGitDiff]);
   const stageHeaderLeftPad = state.sidebarOpen
     ? 'pl-7'
     : macOverlay
@@ -882,142 +923,45 @@ export function App() {
             )}
 
             {activeAgent && (
-              <div
-                role="toolbar"
-                aria-label={m.rightPanel.tabs.inspector}
-                className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-rail)] p-0.5"
+              <button
+                type="button"
+                aria-pressed={showRightWorkbench}
+                title={`${!isStandaloneActive ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle} (${mod}I)`}
+                onClick={() => store.toggleInspector()}
+                className={`inline-flex h-7 items-center gap-2 rounded-lg px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
+                  showRightWorkbench
+                    ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                    : 'bg-[var(--surface-rail)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                }`}
               >
-                {!isStandaloneActive ? (
-                  <>
-                    <button
-                      type="button"
-                      aria-label={m.rightPanel.tabs.diff}
-                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'diff'}
-                      title={m.rightPanel.tabs.diff}
-                      onClick={() => store.toggleRightPanelTab('diff')}
-                      className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] transition-colors cursor-pointer ${
-                        showRightWorkbench && state.rightPanelTab === 'diff'
-                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <GitDiff size={14} weight="regular" aria-hidden="true" />
-                      {activeDiffCount > 0 && (
-                        <span className="font-mono text-[11px] font-medium text-[var(--accent-ink)]">
-                          {activeDiffCount}
+                <SidebarSimple
+                  size={14}
+                  weight="regular"
+                  className="shrink-0 -scale-x-100"
+                  aria-hidden="true"
+                />
+                {!isStandaloneActive && activeDiffCount > 0 ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{m.rightPanel.diffToggleBadge(activeDiffCount)}</span>
+                    <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+                      {activeDiffTotals.additions > 0 && (
+                        <span className="text-[var(--tone-emerald)]">
+                          +{activeDiffTotals.additions}
                         </span>
                       )}
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-label={m.rightPanel.tabs.files}
-                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'files'}
-                      title={m.rightPanel.tabs.files}
-                      onClick={() => store.toggleRightPanelTab('files')}
-                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
-                        showRightWorkbench && state.rightPanelTab === 'files'
-                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <FolderSimple size={14} weight="regular" aria-hidden="true" />
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-label={m.rightPanel.tabs.terminal}
-                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'terminal'}
-                      title={m.rightPanel.tabs.terminal}
-                      onClick={() => store.toggleRightPanelTab('terminal')}
-                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
-                        showRightWorkbench && state.rightPanelTab === 'terminal'
-                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <Terminal size={14} weight="regular" aria-hidden="true" />
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-label={m.rightPanel.tabs.sideChat}
-                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'side-chat'}
-                      title={m.rightPanel.tabs.sideChat}
-                      onClick={() => store.toggleRightPanelTab('side-chat')}
-                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
-                        showRightWorkbench && state.rightPanelTab === 'side-chat'
-                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <ChatCircleDots size={14} weight="regular" aria-hidden="true" />
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-label={m.rightPanel.tabs.preview}
-                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'preview'}
-                      title={m.rightPanel.tabs.preview}
-                      onClick={() => store.toggleRightPanelTab('preview')}
-                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
-                        showRightWorkbench && state.rightPanelTab === 'preview'
-                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <Browser size={14} weight="regular" aria-hidden="true" />
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-label={m.rightPanel.tabs.inspector}
-                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'inspector'}
-                      title={`${m.rightPanel.tabs.inspector} (${mod}I)`}
-                      onClick={() => store.toggleRightPanelTab('inspector')}
-                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
-                        showRightWorkbench && state.rightPanelTab === 'inspector'
-                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <SlidersHorizontal size={14} weight="regular" aria-hidden="true" />
-                    </button>
-                  </>
+                      {activeDiffTotals.deletions > 0 && (
+                        <span className="text-[var(--tone-rose)]">
+                          -{activeDiffTotals.deletions}
+                        </span>
+                      )}
+                    </span>
+                  </span>
                 ) : (
-                  <>
-                    <button
-                      type="button"
-                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'side-chat'}
-                      title={m.rightPanel.tabs.sideChat}
-                      onClick={() => store.toggleRightPanelTab('side-chat')}
-                      className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium transition-colors cursor-pointer ${
-                        showRightWorkbench && state.rightPanelTab === 'side-chat'
-                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <ChatCircleDots size={14} weight="regular" aria-hidden="true" />
-                      <span>{m.rightPanel.tabs.sideChat}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-pressed={showRightWorkbench && state.rightPanelTab === 'inspector'}
-                      title={`${m.rightPanel.tabs.inspector} (${mod}I)`}
-                      onClick={() => store.toggleRightPanelTab('inspector')}
-                      className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium transition-colors cursor-pointer ${
-                        showRightWorkbench && state.rightPanelTab === 'inspector'
-                          ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <SlidersHorizontal size={14} weight="regular" aria-hidden="true" />
-                      <span>{m.rightPanel.tabs.inspector}</span>
-                    </button>
-                  </>
+                  <span>
+                    {!isStandaloneActive ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
+                  </span>
                 )}
-              </div>
+              </button>
             )}
           </div>
         </header>
@@ -1128,6 +1072,7 @@ export function App() {
                 : (state.newChatDraft?.permissionMode ?? state.permissionPolicy.mode)
             }
             defaultExpandThinking={state.generalPreferences.defaultExpandThinking}
+            showProjectionHint={showProjectionHint}
             pendingComposerInsert={state.pendingComposerInsert}
             onConsumeComposerInsert={() => store.clearPendingComposerInsert()}
             latestGauge={latestGauge}
@@ -1180,6 +1125,7 @@ export function App() {
           isProjectAgent={!isStandaloneActive}
           workspaceRoot={activeAgent.worktreePath ?? activeProject?.workspaceRoot}
           activeTab={state.rightPanelTab}
+          onSelectTab={(tab) => store.openRightPanel(tab)}
           width={state.rightPanelWidth}
           sidebarOpen={state.sidebarOpen}
           onWidthChange={(nextWidth) => store.setRightPanelWidth(nextWidth)}
@@ -1278,6 +1224,7 @@ export function App() {
 
       <SettingsDialog
         open={settingsDialogOpen}
+        macOverlay={macOverlay}
         initialSection={settingsSection}
         initialProviderId={settingsInitialProviderId}
         notice={settingsNotice}

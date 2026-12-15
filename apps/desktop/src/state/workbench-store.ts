@@ -204,9 +204,9 @@ function cloneGeneralPreferences(
   };
 }
 
-const RIGHT_PANEL_DEFAULT_WIDTH = 420;
-const RIGHT_PANEL_MIN_WIDTH = 320;
-const RIGHT_PANEL_MAX_WIDTH = 680;
+const RIGHT_PANEL_DEFAULT_WIDTH = 440;
+const RIGHT_PANEL_MIN_WIDTH = 340;
+const RIGHT_PANEL_MAX_WIDTH = 720;
 const DEFAULT_STALE_UPDATE_CHECK_MS = 30 * 60 * 1_000;
 const LONG_RUN_NOTIFICATION_THRESHOLD_MS = 5_000;
 
@@ -315,6 +315,7 @@ function persistedTurnToTelemetry(turn: PersistedInspectorTurn): InspectorTurnTe
     triggerThreshold: turn.triggerThreshold,
     cacheBreakpoints: [...turn.cacheBreakpoints],
     ...(turn.requestSnapshot !== undefined ? { requestSnapshot: turn.requestSnapshot } : {}),
+    ...(turn.projection !== undefined ? { projection: turn.projection } : {}),
     ...(turn.usage !== undefined ? { usage: turn.usage } : {}),
     ...(turn.stopReason !== undefined ? { stopReason: turn.stopReason } : {}),
     ...(turn.ttftMs !== undefined ? { ttftMs: turn.ttftMs } : {}),
@@ -413,7 +414,19 @@ const STORAGE_KEYS = {
 } as const;
 
 const INITIAL_UPDATE_CHECK_DELAY_MS = 8_000;
-const PERIODIC_UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1_000;
+export const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1_000;
+const PERIODIC_UPDATE_CHECK_INTERVAL_MS = AUTO_CHECK_INTERVAL_MS;
+
+export interface AgentContextProjectionStatus {
+  agentId: string;
+  targetModelId: string;
+  estimatedInputTokens: number;
+  effectiveContextLimit: number;
+  triggerThreshold: number;
+  usagePercent: number;
+  exceedsModelThreshold: boolean;
+  isModelSwitched: boolean;
+}
 
 const VALID_THEMES: ReadonlySet<string> = new Set<ThemePreference>(['system', 'dark', 'light']);
 const VALID_LOCALES: ReadonlySet<string> = new Set<LocalePreference>(['system', 'zh-CN', 'en']);
@@ -2575,6 +2588,65 @@ export class WorkbenchStore {
 
   selectInspectorTurn(turnId: string): void {
     this.setState((prev) => ({ ...prev, selectedInspectorTurnId: turnId }));
+  }
+
+  /**
+   * Computes live context utilization against the agent's currently selected model
+   * so switching Big -> Small immediately recalculates % and exposes whether the
+   * next turn will project a lossless compacted view while keeping full canonical history.
+   */
+  getAgentContextProjectionStatus(agentId?: string): AgentContextProjectionStatus | null {
+    const targetAgentId = agentId ?? this.state.activeAgentId;
+    if (!targetAgentId) {
+      return null;
+    }
+    const agent = this.state.agents.find((a) => a.agentId === targetAgentId);
+    if (!agent) {
+      return null;
+    }
+    const latestTurn = sortInspectorTurnsDesc(
+      this.state.inspectorTurns.filter((t) => t.agentId === targetAgentId)
+    )[0];
+    if (!latestTurn) {
+      return null;
+    }
+
+    const configuredModel = this.state.configuredModels.find((m) => m.modelId === agent.modelId);
+    const modelProfile = this.state.models.find((m) => m.id === agent.modelId);
+    const isModelSwitched = agent.modelId !== latestTurn.modelId;
+
+    const effectiveContextLimit =
+      configuredModel?.effectiveContextLimit ??
+      modelProfile?.effectiveContextLimit ??
+      latestTurn.effectiveContextLimit;
+    const maxContextWindow =
+      configuredModel?.maxContextWindow ??
+      modelProfile?.maxContextWindow ??
+      Math.max(effectiveContextLimit, latestTurn.effectiveContextLimit);
+    const maxOutputTokens =
+      configuredModel?.maxOutputTokens ?? modelProfile?.maxOutputTokens ?? 16_384;
+    const triggerThreshold = isModelSwitched
+      ? computeTriggerThreshold({
+          maxContextWindow,
+          effectiveContextLimit,
+          maxOutputTokens
+        })
+      : latestTurn.triggerThreshold;
+    const usagePercent =
+      effectiveContextLimit > 0
+        ? Math.round((latestTurn.estimatedInputTokens / effectiveContextLimit) * 100)
+        : 0;
+
+    return {
+      agentId: targetAgentId,
+      targetModelId: agent.modelId,
+      estimatedInputTokens: latestTurn.estimatedInputTokens,
+      effectiveContextLimit,
+      triggerThreshold,
+      usagePercent,
+      exceedsModelThreshold: latestTurn.estimatedInputTokens >= triggerThreshold,
+      isModelSwitched
+    };
   }
 
   openCitation(docId: string, startLine: number, endLine: number): void {
@@ -5104,6 +5176,7 @@ export class WorkbenchStore {
           triggerThreshold,
           cacheBreakpoints: payload.cacheBreakpoints,
           requestSnapshot: payload.requestSnapshot,
+          ...(payload.projection !== undefined ? { projection: payload.projection } : {}),
           timestamp: envelope.timestamp
         };
 

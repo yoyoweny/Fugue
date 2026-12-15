@@ -64,8 +64,16 @@ export function renderAnchoredStateCard(card: AnchoredStateCard): string {
           )
           .join('\n');
 
+  const coverageSuffix =
+    card.coveredThroughTurn !== undefined ? ` | Covered Through Turn ${card.coveredThroughTurn}` : '';
+  const topicLine =
+    card.topicCue && card.topicCue.trim().length > 0
+      ? [`Topic Cue: ${card.topicCue.trim()}`]
+      : [];
+
   return [
-    `## Tier-2 Anchored State Card (Generation ${card.compactionGeneration})`,
+    `## Tier-2 Anchored State Card (Generation ${card.compactionGeneration}${coverageSuffix})`,
+    ...topicLine,
     '### 1. Goal & Hard Constraints Progress',
     formatBulletList(card.slot1_goalAndHardConstraintsRef),
     '### 2. Architectural Consensus & Contracts',

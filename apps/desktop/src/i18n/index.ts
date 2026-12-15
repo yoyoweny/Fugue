@@ -170,6 +170,7 @@ export interface Messages {
     quickCommandsLabel: string;
     slashTeamHint: string;
     slashNewHint: string;
+    projectionHint: string;
   };
   approval: {
     title: string;
@@ -459,6 +460,18 @@ export interface Messages {
     thinkingSourceCatalog: string;
     thinkingSourceManual: string;
     wireStandardChat: string;
+    backToWorkbench: string;
+    groupAppearance: string;
+    groupConversation: string;
+    groupDataUpdates: string;
+    groupCredentials: string;
+    groupExecutionMode: string;
+    groupAutoAllow: string;
+    groupCommandRules: string;
+    groupMcpConfigured: string;
+    groupContextBudget: string;
+    groupReasoning: string;
+    groupPrivacy: string;
   };
   projectSettings: {
     title: (name: string) => string;
@@ -511,7 +524,18 @@ export interface Messages {
     unavailableInWeb: string;
   };
   rightPanel: {
+    workbenchToggle: string;
+    panelToggle: string;
+    diffToggleBadge: (count: number) => string;
     tabs: {
+      diff: string;
+      files: string;
+      terminal: string;
+      sideChat: string;
+      preview: string;
+      inspector: string;
+    };
+    shortTabs: {
       diff: string;
       files: string;
       terminal: string;
@@ -536,6 +560,12 @@ export interface Messages {
       backToTree: string;
       copyPath: string;
       copiedPath: string;
+      copyContent: string;
+      copiedContent: string;
+      wrapLines: string;
+      linesCount: (count: number) => string;
+      closeTab: string;
+      openTabsLabel: string;
       binaryFile: string;
       truncatedNotice: string;
       loading: string;
@@ -731,7 +761,8 @@ const ZH_CN: Messages = {
     stop: '停止生成',
     quickCommandsLabel: '快捷指令',
     slashTeamHint: '/team 让当前项目内的 Agent 结组协作',
-    slashNewHint: '/new 开启一个新对话'
+    slashNewHint: '/new 开启一个新对话',
+    projectionHint: '超出所选模型阈值，发送时将无损投影压缩视图，原历史完整保留。'
   },
   approval: {
     title: '操作确认',
@@ -1033,7 +1064,19 @@ const ZH_CN: Messages = {
     thinkingSourceRemote: '接口直出',
     thinkingSourceCatalog: '官方规范匹配',
     thinkingSourceManual: '手动校准',
-    wireStandardChat: '常规对话'
+    wireStandardChat: '常规对话',
+    backToWorkbench: '返回工作台',
+    groupAppearance: '外观与交互',
+    groupConversation: '对话与推理',
+    groupDataUpdates: '数据与更新',
+    groupCredentials: '连接凭证',
+    groupExecutionMode: '执行模式',
+    groupAutoAllow: '自动放行策略',
+    groupCommandRules: '命令规则',
+    groupMcpConfigured: '已配置服务',
+    groupContextBudget: '上下文预算',
+    groupReasoning: '思考与推理能力',
+    groupPrivacy: '数据隐私与知识库权限'
   },
   projectSettings: {
     title: (name) => `项目设置 · ${name}`,
@@ -1088,11 +1131,22 @@ const ZH_CN: Messages = {
     unavailableInWeb: '应用内自动更新仅在桌面客户端中可用。'
   },
   rightPanel: {
+    workbenchToggle: '工作台',
+    panelToggle: '辅助面板',
+    diffToggleBadge: (count) => `变更 ${count}`,
     tabs: {
       diff: '变更',
       files: '文件',
       terminal: '终端',
       sideChat: '侧边对话',
+      preview: '预览',
+      inspector: '透视'
+    },
+    shortTabs: {
+      diff: '变更',
+      files: '文件',
+      terminal: '终端',
+      sideChat: '侧边',
       preview: '预览',
       inspector: '透视'
     },
@@ -1113,6 +1167,12 @@ const ZH_CN: Messages = {
       backToTree: '返回',
       copyPath: '复制路径',
       copiedPath: '已复制',
+      copyContent: '复制内容',
+      copiedContent: '已复制',
+      wrapLines: '自动换行',
+      linesCount: (count) => `${count} 行`,
+      closeTab: '关闭标签',
+      openTabsLabel: '已打开文件',
       binaryFile: '二进制文件，不支持文本预览',
       truncatedNotice: '文件较大，仅展示前段内容',
       loading: '正在读取…'
@@ -1311,7 +1371,9 @@ const EN: Messages = {
     stop: 'Stop generating',
     quickCommandsLabel: 'Quick commands',
     slashTeamHint: '/team Ask Agents in this project to collaborate',
-    slashNewHint: '/new Start a new chat'
+    slashNewHint: '/new Start a new chat',
+    projectionHint:
+      'Exceeds this model’s threshold — sending will project a lossless compacted view while keeping full history.'
   },
   approval: {
     title: 'Action confirmation',
@@ -1626,7 +1688,19 @@ const EN: Messages = {
     thinkingSourceRemote: 'API Live',
     thinkingSourceCatalog: 'Spec Profile',
     thinkingSourceManual: 'Manual',
-    wireStandardChat: 'Standard chat'
+    wireStandardChat: 'Standard chat',
+    backToWorkbench: 'Back',
+    groupAppearance: 'Appearance & Input',
+    groupConversation: 'Conversation & Reasoning',
+    groupDataUpdates: 'Data & Updates',
+    groupCredentials: 'Connection & Credentials',
+    groupExecutionMode: 'Execution Mode',
+    groupAutoAllow: 'Automatic Approval Rules',
+    groupCommandRules: 'Command Rules',
+    groupMcpConfigured: 'Configured Servers',
+    groupContextBudget: 'Context Budget',
+    groupReasoning: 'Reasoning & Thinking',
+    groupPrivacy: 'Privacy & Knowledge Access'
   },
   projectSettings: {
     title: (name) => `Project Settings · ${name}`,
@@ -1683,6 +1757,9 @@ const EN: Messages = {
     unavailableInWeb: 'In-app updates are only available in the desktop app.'
   },
   rightPanel: {
+    workbenchToggle: 'Workbench',
+    panelToggle: 'Panel',
+    diffToggleBadge: (count) => `Changes ${count}`,
     tabs: {
       diff: 'Diff',
       files: 'Files',
@@ -1690,6 +1767,14 @@ const EN: Messages = {
       sideChat: 'Side Chat',
       preview: 'Preview',
       inspector: 'Inspector'
+    },
+    shortTabs: {
+      diff: 'Diff',
+      files: 'Files',
+      terminal: 'Term',
+      sideChat: 'Side',
+      preview: 'Web',
+      inspector: 'Info'
     },
     resizeHandleLabel: 'Resize right panel',
     closePanel: 'Close right panel',
@@ -1708,6 +1793,12 @@ const EN: Messages = {
       backToTree: 'Back',
       copyPath: 'Copy path',
       copiedPath: 'Copied',
+      copyContent: 'Copy code',
+      copiedContent: 'Copied',
+      wrapLines: 'Wrap',
+      linesCount: (count) => `${count} ${count === 1 ? 'line' : 'lines'}`,
+      closeTab: 'Close tab',
+      openTabsLabel: 'Open files',
       binaryFile: 'Binary file — text preview unavailable',
       truncatedNotice: 'Large file — showing truncated preview',
       loading: 'Loading…'

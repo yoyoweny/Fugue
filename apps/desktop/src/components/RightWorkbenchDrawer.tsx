@@ -11,7 +11,7 @@ import {
 import {
   ArrowBendUpLeft,
   ArrowClockwise,
-  ArrowLeft,
+  ArrowElbowDownLeft,
   ArrowSquareOut,
   ArrowUp,
   Browser,
@@ -26,10 +26,7 @@ import {
   FileText,
   FolderSimple,
   GitBranch,
-  GitDiff,
   MagnifyingGlass,
-  SlidersHorizontal,
-  Terminal,
   Trash,
   WarningCircle,
   X
@@ -47,6 +44,14 @@ import type {
   InspectorCompactionRecord,
   InspectorTurnTelemetry
 } from '../state/demo-data';
+import {
+  SYNTAX_TOKEN_CLASS,
+  detectSyntaxLanguage,
+  formatSyntaxLanguageLabel,
+  tokenizeCodeLines,
+  tokenizeSingleLine,
+  type SyntaxLanguage
+} from '../utils/syntax-highlight';
 import { HarnessInspectorDrawer } from './HarnessInspectorDrawer';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -73,6 +78,7 @@ export interface RightWorkbenchDrawerProps {
   isProjectAgent: boolean;
   workspaceRoot?: string;
   activeTab: RightWorkbenchTabId;
+  onSelectTab: (tab: RightWorkbenchTabId) => void;
   width: number;
   sidebarOpen: boolean;
   onWidthChange: (nextWidth: number) => void;
@@ -115,11 +121,25 @@ interface TerminalEntry {
   running?: boolean;
 }
 
-const DEFAULT_PANEL_WIDTH = 420;
-const MIN_PANEL_WIDTH = 320;
-const MAX_PANEL_WIDTH = 680;
+interface OpenFileTabState {
+  path: string;
+  data?: WorkspaceReadFileRpcResult;
+  loading?: boolean;
+  error?: string;
+}
+
+type DiffDisplayRow =
+  | { kind: 'hunk'; text: string }
+  | { kind: 'add'; body: string }
+  | { kind: 'del'; body: string }
+  | { kind: 'context'; body: string };
+
+const DEFAULT_PANEL_WIDTH = 440;
+const MIN_PANEL_WIDTH = 340;
+const MAX_PANEL_WIDTH = 720;
 const MIN_CANVAS_WIDTH = 420;
 const SIDEBAR_WIDTH = 256;
+const MAX_OPEN_FILE_TABS = 8;
 
 const CODE_EXTENSIONS = new Set([
   'ts',
@@ -208,22 +228,50 @@ function formatDurationMs(durationMs: number): string {
   return sec >= 10 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`;
 }
 
-function renderUnifiedDiff(diffText: string) {
-  return diffText.split('\n').map((line, idx) => {
-    let className = 'block px-1.5 text-[var(--ink-secondary)]';
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      className = 'diff-line-add';
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
-      className = 'diff-line-del';
-    } else if (line.startsWith('@@')) {
-      className = 'diff-line-hunk';
+function parseUnifiedDiffDisplay(diffText: string): DiffDisplayRow[] {
+  const rows: DiffDisplayRow[] = [];
+  const rawLines = diffText.split('\n');
+  for (const line of rawLines) {
+    if (
+      line.startsWith('diff --git ') ||
+      line.startsWith('index ') ||
+      line.startsWith('--- ') ||
+      line.startsWith('+++ ') ||
+      line.startsWith('new file mode ') ||
+      line.startsWith('deleted file mode ') ||
+      line.startsWith('old mode ') ||
+      line.startsWith('new mode ') ||
+      line.startsWith('similarity index ') ||
+      line.startsWith('rename from ') ||
+      line.startsWith('rename to ')
+    ) {
+      continue;
     }
-    return (
-      <span key={idx} className={className}>
-        {line || ' '}
-      </span>
-    );
-  });
+    if (line.startsWith('@@')) {
+      rows.push({ kind: 'hunk', text: line });
+    } else if (line.startsWith('+')) {
+      rows.push({ kind: 'add', body: line.slice(1) });
+    } else if (line.startsWith('-')) {
+      rows.push({ kind: 'del', body: line.slice(1) });
+    } else if (line.startsWith(' ')) {
+      rows.push({ kind: 'context', body: line.slice(1) });
+    } else if (line.length > 0) {
+      rows.push({ kind: 'context', body: line });
+    }
+  }
+  return rows;
+}
+
+function renderSyntaxTokens(line: string, lang: SyntaxLanguage) {
+  const tokens = tokenizeSingleLine(line, lang);
+  if (tokens.length === 0) {
+    return ' ';
+  }
+  return tokens.map((tok, idx) => (
+    <span key={idx} className={SYNTAX_TOKEN_CLASS[tok.type]}>
+      {tok.text}
+    </span>
+  ));
 }
 
 function statusPillMeta(status: WorkspaceGitFileStatus): {
@@ -336,6 +384,7 @@ export function RightWorkbenchDrawer({
   isProjectAgent,
   workspaceRoot,
   activeTab,
+  onSelectTab,
   width,
   sidebarOpen,
   onWidthChange,
@@ -369,15 +418,14 @@ export function RightWorkbenchDrawer({
   const [expandedDiffByPath, setExpandedDiffByPath] = useState<Record<string, boolean>>({});
   const diffAutoLoadedAgentRef = useRef<string | null>(null);
 
-  // Files tab state
+  // Files tab state (open-file tabs persisted per agent, up to 8 tabs)
   const [treeLoading, setTreeLoading] = useState(false);
   const [fileFilter, setFileFilter] = useState('');
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
-  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
-  const [selectedFileData, setSelectedFileData] = useState<WorkspaceReadFileRpcResult | null>(null);
-  const [fileReadLoading, setFileReadLoading] = useState(false);
-  const [fileReadError, setFileReadError] = useState<string | null>(null);
-  const [copiedPath, setCopiedPath] = useState(false);
+  const [openFilesByAgent, setOpenFilesByAgent] = useState<Record<string, OpenFileTabState[]>>({});
+  const [activeFilePathByAgent, setActiveFilePathByAgent] = useState<Record<string, string | null>>({});
+  const [softWrap, setSoftWrap] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const treeAutoLoadedAgentRef = useRef<string | null>(null);
 
@@ -402,6 +450,12 @@ export function RightWorkbenchDrawer({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewReloadKey, setPreviewReloadKey] = useState(0);
 
+  const openFiles = openFilesByAgent[agentId] ?? [];
+  const activeFilePath = activeFilePathByAgent[agentId] ?? null;
+  const activeOpenFile = activeFilePath
+    ? openFiles.find((item) => item.path === activeFilePath) ?? null
+    : null;
+
   // Clamp width smoothly respecting viewport + chat minimum width
   const clampPanelWidth = useCallback(
     (candidate: number): number => {
@@ -415,11 +469,8 @@ export function RightWorkbenchDrawer({
     [sidebarOpen]
   );
 
-  // Reset per-agent transient views when switching agent
+  // Reset per-agent transient state when switching agent
   useEffect(() => {
-    setSelectedFilePath(null);
-    setSelectedFileData(null);
-    setFileReadError(null);
     setExpandedDiffByPath({});
     setSideError(null);
     diffAutoLoadedAgentRef.current = null;
@@ -434,6 +485,25 @@ export function RightWorkbenchDrawer({
       onResizingChange?.(false);
     };
   }, [onResizingChange]);
+
+  const copyWithFeedback = useCallback((key: string, text: string) => {
+    if (!text || !navigator.clipboard?.writeText) {
+      return;
+    }
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedKey(key);
+        if (copyTimerRef.current !== null) {
+          clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedKey(null);
+        }, 1600);
+      })
+      .catch(() => undefined);
+  }, []);
 
   const handleRefreshDiff = useCallback(async () => {
     setDiffLoading(true);
@@ -549,39 +619,75 @@ export function RightWorkbenchDrawer({
     }
   };
 
-  // Files tab actions
-  const handleOpenFile = async (relPath: string) => {
-    setSelectedFilePath(relPath);
-    setSelectedFileData(null);
-    setFileReadError(null);
-    setFileReadLoading(true);
+  // Files tab actions (multi-tab open cache)
+  const handleOpenFile = async (relPath: string, forceReload = false) => {
+    const existing = openFiles.find((item) => item.path === relPath);
+    setActiveFilePathByAgent((prev) => ({
+      ...prev,
+      [agentId]: relPath
+    }));
+
+    if (existing?.data && !forceReload) {
+      return;
+    }
+
+    setOpenFilesByAgent((prev) => {
+      const list = prev[agentId] ?? [];
+      const hasEntry = list.some((item) => item.path === relPath);
+      const updated: OpenFileTabState[] = hasEntry
+        ? list.map((item) =>
+            item.path === relPath ? { ...item, loading: true, error: undefined } : item
+          )
+        : [...list, { path: relPath, loading: true }].slice(-MAX_OPEN_FILE_TABS);
+      return { ...prev, [agentId]: updated };
+    });
+
     try {
       const res = await onReadFile(relPath);
-      setSelectedFileData(res);
+      setOpenFilesByAgent((prev) => ({
+        ...prev,
+        [agentId]: (prev[agentId] ?? []).map((item) =>
+          item.path === relPath ? { path: relPath, data: res, loading: false } : item
+        )
+      }));
     } catch (err) {
-      setFileReadError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setFileReadLoading(false);
+      const message = err instanceof Error ? err.message : String(err);
+      setOpenFilesByAgent((prev) => ({
+        ...prev,
+        [agentId]: (prev[agentId] ?? []).map((item) =>
+          item.path === relPath ? { ...item, loading: false, error: message } : item
+        )
+      }));
     }
   };
 
-  const handleCopyFilePath = () => {
-    if (!selectedFilePath || !navigator.clipboard?.writeText) {
-      return;
+  const handleCloseFileTab = (relPath: string) => {
+    const remaining = openFiles.filter((item) => item.path !== relPath);
+    setOpenFilesByAgent((prev) => ({
+      ...prev,
+      [agentId]: remaining
+    }));
+    if (activeFilePath === relPath) {
+      const closedIdx = openFiles.findIndex((item) => item.path === relPath);
+      const nextFallback =
+        remaining[closedIdx] ?? remaining[closedIdx - 1] ?? null;
+      setActiveFilePathByAgent((prev) => ({
+        ...prev,
+        [agentId]: nextFallback ? nextFallback.path : null
+      }));
     }
-    void navigator.clipboard
-      .writeText(selectedFilePath)
-      .then(() => {
-        setCopiedPath(true);
-        if (copyTimerRef.current !== null) {
-          clearTimeout(copyTimerRef.current);
-        }
-        copyTimerRef.current = setTimeout(() => {
-          copyTimerRef.current = null;
-          setCopiedPath(false);
-        }, 1600);
-      })
-      .catch(() => undefined);
+  };
+
+  const handleBreadcrumbDirClick = (dirPath: string) => {
+    setActiveFilePathByAgent((prev) => ({
+      ...prev,
+      [agentId]: null
+    }));
+    setFileFilter(`${dirPath}/`);
+    setExpandedDirs((prev) => ({
+      ...prev,
+      [dirPath]: true
+    }));
   };
 
   // Terminal tab actions
@@ -690,7 +796,21 @@ export function RightWorkbenchDrawer({
     [fileTree, fileFilter]
   );
 
+  // Active opened file syntax highlight memo
+  const activeFileLang = useMemo<SyntaxLanguage>(
+    () => detectSyntaxLanguage(activeFilePath ?? undefined),
+    [activeFilePath]
+  );
+
+  const activeFileHighlightedLines = useMemo(() => {
+    if (!activeOpenFile?.data || activeOpenFile.data.binary) {
+      return [];
+    }
+    return tokenizeCodeLines(activeOpenFile.data.content, activeFileLang);
+  }, [activeOpenFile?.data, activeFileLang]);
+
   // Diff totals
+  const diffCount = gitDiff?.files.length ?? 0;
   const diffTotals = useMemo(() => {
     let additions = 0;
     let deletions = 0;
@@ -701,54 +821,26 @@ export function RightWorkbenchDrawer({
     return { additions, deletions };
   }, [gitDiff]);
 
-  const headerMeta = (() => {
-    switch (activeTab) {
-      case 'diff':
-        return {
-          icon: <GitDiff size={14} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />,
-          title: m.rightPanel.tabs.diff,
-          chip: gitDiff?.branch ?? (gitDiff?.files.length ? String(gitDiff.files.length) : undefined)
-        };
-      case 'files':
-        return {
-          icon: <FolderSimple size={14} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />,
-          title: m.rightPanel.tabs.files,
-          chip: workspaceRoot ? pathBasename(workspaceRoot) : undefined
-        };
-      case 'terminal':
-        return {
-          icon: <Terminal size={14} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />,
-          title: m.rightPanel.tabs.terminal,
-          chip: workspaceRoot ? pathBasename(workspaceRoot) : undefined
-        };
-      case 'side-chat':
-        return {
-          icon: <ChatCircleDots size={14} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />,
-          title: m.rightPanel.tabs.sideChat,
-          chip: undefined
-        };
-      case 'preview':
-        return {
-          icon: <Browser size={14} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />,
-          title: m.rightPanel.tabs.preview,
-          chip: undefined
-        };
-      case 'inspector':
-      default:
-        return {
-          icon: <SlidersHorizontal size={14} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />,
-          title: m.rightPanel.tabs.inspector,
-          chip: undefined
-        };
-    }
-  })();
+  const tabItems: Array<{ id: RightWorkbenchTabId; label: string; count?: number }> = isProjectAgent
+    ? [
+        { id: 'diff', label: m.rightPanel.shortTabs.diff, count: diffCount > 0 ? diffCount : undefined },
+        { id: 'files', label: m.rightPanel.shortTabs.files },
+        { id: 'terminal', label: m.rightPanel.shortTabs.terminal },
+        { id: 'side-chat', label: m.rightPanel.shortTabs.sideChat },
+        { id: 'preview', label: m.rightPanel.shortTabs.preview },
+        { id: 'inspector', label: m.rightPanel.shortTabs.inspector }
+      ]
+    : [
+        { id: 'side-chat', label: m.rightPanel.tabs.sideChat },
+        { id: 'inspector', label: m.rightPanel.tabs.inspector }
+      ];
 
   const renderTreeNodes = (nodes: readonly WorkspaceTreeEntry[], depth: number) => {
     const isFiltering = fileFilter.trim().length > 0;
     return (
       <ul className="flex flex-col gap-0.5" role="list">
         {nodes.map((entry) => {
-          const padLeft = 10 + depth * 14;
+          const padLeft = 8 + depth * 14;
           if (entry.type === 'directory') {
             const isOpen = isFiltering || Boolean(expandedDirs[entry.path]);
             return (
@@ -763,7 +855,7 @@ export function RightWorkbenchDrawer({
                     }))
                   }
                   style={{ paddingLeft: `${padLeft}px` }}
-                  className="flex items-center gap-1.5 rounded-lg py-1 pr-2.5 text-left text-[12.5px] text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                  className="flex h-7 items-center gap-1.5 rounded-md pr-2 text-left text-[12.5px] text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
                 >
                   {isOpen ? (
                     <CaretDown size={11} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
@@ -773,21 +865,26 @@ export function RightWorkbenchDrawer({
                   <FolderSimple size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />
                   <span className="min-w-0 truncate">{entry.name}</span>
                 </button>
-                {isOpen && entry.children && entry.children.length > 0 && (
-                  renderTreeNodes(entry.children, depth + 1)
-                )}
+                {isOpen && entry.children && entry.children.length > 0
+                  ? renderTreeNodes(entry.children, depth + 1)
+                  : null}
               </li>
             );
           }
 
           const codeIcon = isCodeFileName(entry.name);
+          const treeCopyKey = `tree:${entry.path}`;
+          const isCopied = copiedKey === treeCopyKey;
           return (
-            <li key={entry.path}>
+            <li
+              key={entry.path}
+              className="group flex h-7 items-center rounded-md pr-1 hover:bg-[var(--surface-hover)] transition-colors"
+            >
               <button
                 type="button"
                 onClick={() => void handleOpenFile(entry.path)}
                 style={{ paddingLeft: `${padLeft + 14}px` }}
-                className="flex w-full items-center justify-between gap-2 rounded-lg py-1 pr-2.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                className="flex h-full min-w-0 flex-1 items-center justify-between gap-2 pr-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] group-hover:text-[var(--ink-primary)] cursor-pointer"
               >
                 <span className="flex min-w-0 items-center gap-1.5">
                   {codeIcon ? (
@@ -798,9 +895,24 @@ export function RightWorkbenchDrawer({
                   <span className="min-w-0 truncate font-mono text-[12px]">{entry.name}</span>
                 </span>
                 {entry.size !== undefined && (
-                  <span className="shrink-0 font-mono text-[10.5px] text-[var(--ink-muted)]">
+                  <span className="shrink-0 font-mono text-[10.5px] text-[var(--ink-muted)] group-hover:hidden">
                     {formatBytes(entry.size)}
                   </span>
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label={m.rightPanel.files.copyPath}
+                title={isCopied ? m.rightPanel.files.copiedPath : m.rightPanel.files.copyPath}
+                onClick={() => copyWithFeedback(treeCopyKey, entry.path)}
+                className={`h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] cursor-pointer ${
+                  isCopied ? 'inline-flex text-[var(--tone-emerald)]' : 'hidden group-hover:inline-flex'
+                }`}
+              >
+                {isCopied ? (
+                  <Check size={11} weight="bold" aria-hidden="true" />
+                ) : (
+                  <Copy size={11} weight="regular" aria-hidden="true" />
                 )}
               </button>
             </li>
@@ -810,9 +922,11 @@ export function RightWorkbenchDrawer({
     );
   };
 
+  const activeSegments = activeFilePath ? activeFilePath.split('/') : [];
+
   return (
     <aside
-      aria-label={headerMeta.title}
+      aria-label={isProjectAgent ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
       className="relative flex h-full min-h-0 w-full flex-col overflow-hidden border-l border-[var(--edge-whisper)] bg-[var(--surface-rail)]"
     >
       {/* Left-Edge Drag Resize Handle */}
@@ -839,24 +953,45 @@ export function RightWorkbenchDrawer({
         />
       </div>
 
-      {/* Shared 40px macOS Overlay Drag & Action Header */}
+      {/* Unified 40px Internal Segmented Tab Bar & Controls */}
       <div
         data-tauri-drag-region
-        className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-3.5"
+        className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-2.5"
       >
-        <div className="pointer-events-none flex min-w-0 items-center gap-2">
-          {headerMeta.icon}
-          <h2 className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
-            {headerMeta.title}
-          </h2>
-          {headerMeta.chip && (
-            <span className="shrink-0 truncate max-w-[140px] rounded-md bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]">
-              {headerMeta.chip}
-            </span>
-          )}
+        <div className="fg-no-drag min-w-0 flex-1 overflow-x-auto fg-no-scrollbar">
+          <div
+            role="tablist"
+            aria-label={isProjectAgent ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
+            className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-field)]/70 p-0.5"
+          >
+            {tabItems.map((tab) => {
+              const selected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => onSelectTab(tab.id)}
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[12px] transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[var(--surface-elevated)] font-medium text-[var(--ink-primary)] shadow-2xs'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  {tab.count !== undefined && (
+                    <span className="rounded bg-[var(--accent-soft)] px-1 py-0 font-mono text-[10.5px] font-medium text-[var(--accent-ink)]">
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        <div className="fg-no-drag flex shrink-0 items-center gap-1">
+        <div className="fg-no-drag flex shrink-0 items-center gap-0.5">
           {activeTab === 'diff' && isProjectAgent && (
             <button
               type="button"
@@ -881,7 +1016,13 @@ export function RightWorkbenchDrawer({
               aria-label={m.rightPanel.refresh}
               title={m.rightPanel.refresh}
               disabled={treeLoading}
-              onClick={() => void handleRefreshTree()}
+              onClick={() => {
+                if (activeFilePath) {
+                  void handleOpenFile(activeFilePath, true);
+                } else {
+                  void handleRefreshTree();
+                }
+              }}
               className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50 transition-colors cursor-pointer"
             >
               <ArrowClockwise
@@ -934,7 +1075,7 @@ export function RightWorkbenchDrawer({
         </div>
       </div>
 
-      {/* Tab 1: Diff */}
+      {/* Tab 1: Diff (Boilerplate-Stripped, Hairline Cards, Syntax-Highlighted Lines) */}
       {activeTab === 'diff' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {diffLoading && !gitDiff ? (
@@ -963,22 +1104,36 @@ export function RightWorkbenchDrawer({
           ) : (
             <>
               <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-3.5 py-2 text-[12px]">
-                <span className="font-medium text-[var(--ink-secondary)]">
-                  {m.rightPanel.diff.filesChanged(gitDiff.files.length)}
-                </span>
-                <span className="inline-flex items-center gap-2 font-mono text-[11.5px]">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="font-medium text-[var(--ink-secondary)]">
+                    {m.rightPanel.diff.filesChanged(gitDiff.files.length)}
+                  </span>
+                  {gitDiff.branch && (
+                    <span className="inline-flex items-center gap-1 rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-muted)]">
+                      <GitBranch size={10} weight="regular" aria-hidden="true" />
+                      <span className="max-w-[110px] truncate">{gitDiff.branch}</span>
+                    </span>
+                  )}
+                </div>
+                <span className="inline-flex shrink-0 items-center gap-2 font-mono text-[11.5px]">
                   <span className="text-[var(--tone-emerald)]">+{diffTotals.additions}</span>
                   <span className="text-[var(--tone-rose)]">-{diffTotals.deletions}</span>
                 </span>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-[var(--edge-whisper)]">
+              <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-2.5">
                 {gitDiff.files.map((file) => {
                   const isOpen = Boolean(expandedDiffByPath[file.path]);
                   const pill = statusPillMeta(file.status);
                   const { dir, base } = splitRelativePath(file.path);
+                  const fileLang = detectSyntaxLanguage(file.path);
+                  const diffRows = isOpen ? parseUnifiedDiffDisplay(file.diff || '') : [];
+
                   return (
-                    <div key={file.path} className="flex flex-col">
+                    <div
+                      key={file.path}
+                      className="overflow-hidden rounded-xl bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-whisper)]"
+                    >
                       <button
                         type="button"
                         aria-expanded={isOpen}
@@ -988,7 +1143,7 @@ export function RightWorkbenchDrawer({
                             [file.path]: !prev[file.path]
                           }))
                         }
-                        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
                       >
                         <span className="flex min-w-0 flex-1 items-center gap-2">
                           {isOpen ? (
@@ -1025,8 +1180,48 @@ export function RightWorkbenchDrawer({
                       </button>
 
                       {isOpen && (
-                        <div className="max-h-[340px] overflow-auto bg-[var(--surface-code)] py-2 font-mono text-[11.5px] leading-relaxed">
-                          <pre className="min-w-max">{renderUnifiedDiff(file.diff || '')}</pre>
+                        <div className="max-h-[380px] overflow-auto border-t border-[var(--edge-whisper)] bg-[var(--surface-code)] py-1.5 font-mono text-[12px] leading-[1.6]">
+                          <div className="min-w-max">
+                            {diffRows.map((row, idx) => {
+                              if (row.kind === 'hunk') {
+                                return (
+                                  <div
+                                    key={idx}
+                                    className="my-0.5 bg-[var(--surface-field)]/70 px-3 py-1 text-[11px] text-[var(--ink-muted)]"
+                                  >
+                                    {row.text}
+                                  </div>
+                                );
+                              }
+                              const rowBg =
+                                row.kind === 'add'
+                                  ? 'bg-[var(--tone-emerald-soft)]'
+                                  : row.kind === 'del'
+                                    ? 'bg-[var(--tone-rose-soft)]'
+                                    : '';
+                              const gutterSign =
+                                row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' ';
+                              const gutterColor =
+                                row.kind === 'add'
+                                  ? 'text-[var(--tone-emerald)]'
+                                  : row.kind === 'del'
+                                    ? 'text-[var(--tone-rose)]'
+                                    : 'text-[var(--ink-muted)] opacity-50';
+                              return (
+                                <div key={idx} className={`flex px-2 ${rowBg}`}>
+                                  <span
+                                    aria-hidden="true"
+                                    className={`inline-block w-4 shrink-0 select-none text-center ${gutterColor}`}
+                                  >
+                                    {gutterSign}
+                                  </span>
+                                  <span className="whitespace-pre pr-3">
+                                    {renderSyntaxTokens(row.body, fileLang)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1038,76 +1233,208 @@ export function RightWorkbenchDrawer({
         </div>
       )}
 
-      {/* Tab 2: Files */}
+      {/* Tab 2: Files (Codex Single-Pane + Open-File Tabs + Breadcrumb + Real Syntax Highlighting) */}
       {activeTab === 'files' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {selectedFilePath ? (
+          {activeFilePath ? (
             <>
-              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-3 py-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedFilePath(null);
-                      setSelectedFileData(null);
-                      setFileReadError(null);
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                  >
-                    <ArrowLeft size={13} weight="bold" aria-hidden="true" />
-                    <span>{m.rightPanel.files.backToTree}</span>
-                  </button>
-                  <span
-                    title={selectedFilePath}
-                    className="min-w-0 truncate font-mono text-[11.5px] text-[var(--ink-primary)]"
-                  >
-                    {selectedFilePath}
-                  </span>
-                </div>
-
+              {/* Row 1: Open-File Tabs Strip */}
+              <div
+                aria-label={m.rightPanel.files.openTabsLabel}
+                className="flex h-[34px] shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--edge-whisper)] bg-[var(--surface-rail)] px-2 fg-no-scrollbar"
+              >
                 <button
                   type="button"
-                  onClick={handleCopyFilePath}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                  onClick={() =>
+                    setActiveFilePathByAgent((prev) => ({
+                      ...prev,
+                      [agentId]: null
+                    }))
+                  }
+                  className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                 >
-                  {copiedPath ? (
-                    <Check size={12} weight="bold" aria-hidden="true" />
-                  ) : (
-                    <Copy size={12} weight="regular" aria-hidden="true" />
-                  )}
-                  <span>{copiedPath ? m.rightPanel.files.copiedPath : m.rightPanel.files.copyPath}</span>
+                  <FolderSimple size={13} weight="regular" aria-hidden="true" />
+                  <span>{m.rightPanel.files.backToTree}</span>
                 </button>
+
+                <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--edge-subtle)]" />
+
+                {openFiles.map((tab) => {
+                  const isCurrent = tab.path === activeFilePath;
+                  return (
+                    <div
+                      key={tab.path}
+                      className={`group flex shrink-0 items-center gap-1 transition-colors ${
+                        isCurrent
+                          ? 'mt-[6px] h-[28px] rounded-t-md bg-[var(--surface-code)] px-2.5 text-[var(--ink-primary)] font-medium ring-1 ring-inset ring-[var(--edge-whisper)]'
+                          : 'h-[26px] rounded-md px-2 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        title={tab.path}
+                        onClick={() => void handleOpenFile(tab.path)}
+                        className="max-w-[132px] truncate font-mono text-[11.5px] cursor-pointer"
+                      >
+                        {pathBasename(tab.path)}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={m.rightPanel.files.closeTab}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleCloseFileTab(tab.path);
+                        }}
+                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      >
+                        <X size={10} weight="bold" aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
 
-              {selectedFileData?.truncated && (
+              {/* Row 2: Breadcrumb & Metadata Toolbar */}
+              <div className="flex min-h-[34px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--edge-whisper)] bg-[var(--surface-code)] px-3 py-1">
+                <div className="flex min-w-0 items-center gap-1 overflow-hidden font-mono text-[11.5px]">
+                  {activeSegments.map((seg, idx) => {
+                    const isLast = idx === activeSegments.length - 1;
+                    const dirPrefix = activeSegments.slice(0, idx + 1).join('/');
+                    return (
+                      <span key={`${dirPrefix}-${idx}`} className="flex min-w-0 items-center gap-1">
+                        {idx > 0 && (
+                          <span aria-hidden="true" className="text-[var(--ink-muted)] opacity-60">
+                            /
+                          </span>
+                        )}
+                        {isLast ? (
+                          <span
+                            title={activeFilePath}
+                            className="truncate font-medium text-[var(--ink-primary)]"
+                          >
+                            {seg}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleBreadcrumbDirClick(dirPrefix)}
+                            className="truncate text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:underline cursor-pointer"
+                          >
+                            {seg}
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })}
+
+                  {activeOpenFile?.data && !activeOpenFile.data.binary && (
+                    <span className="ml-1.5 shrink-0 rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-sans text-[10.5px] text-[var(--ink-muted)]">
+                      {formatSyntaxLanguageLabel(activeFileLang)} ·{' '}
+                      {m.rightPanel.files.linesCount(activeOpenFile.data.lineCount)}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    aria-pressed={softWrap}
+                    title={m.rightPanel.files.wrapLines}
+                    onClick={() => setSoftWrap((prev) => !prev)}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                      softWrap
+                        ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                        : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <ArrowElbowDownLeft size={11} weight="bold" aria-hidden="true" />
+                    <span>{m.rightPanel.files.wrapLines}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    title={m.rightPanel.files.copyPath}
+                    onClick={() => copyWithFeedback('file:path', activeFilePath)}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                  >
+                    {copiedKey === 'file:path' ? (
+                      <Check size={11} weight="bold" className="text-[var(--tone-emerald)]" aria-hidden="true" />
+                    ) : (
+                      <Copy size={11} weight="regular" aria-hidden="true" />
+                    )}
+                    <span>
+                      {copiedKey === 'file:path'
+                        ? m.rightPanel.files.copiedPath
+                        : m.rightPanel.files.copyPath}
+                    </span>
+                  </button>
+
+                  {activeOpenFile?.data && !activeOpenFile.data.binary && (
+                    <button
+                      type="button"
+                      title={m.rightPanel.files.copyContent}
+                      onClick={() =>
+                        copyWithFeedback('file:content', activeOpenFile.data?.content ?? '')
+                      }
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                    >
+                      {copiedKey === 'file:content' ? (
+                        <Check size={11} weight="bold" className="text-[var(--tone-emerald)]" aria-hidden="true" />
+                      ) : (
+                        <Copy size={11} weight="regular" aria-hidden="true" />
+                      )}
+                      <span>
+                        {copiedKey === 'file:content'
+                          ? m.rightPanel.files.copiedContent
+                          : m.rightPanel.files.copyContent}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {activeOpenFile?.data?.truncated && (
                 <div className="shrink-0 bg-[var(--tone-amber-soft)] px-3.5 py-1.5 text-[11.5px] text-[var(--tone-amber)]">
                   {m.rightPanel.files.truncatedNotice}
                 </div>
               )}
 
-              {fileReadLoading ? (
-                <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
+              {/* Row 3: Real Syntax-Highlighted Code Canvas */}
+              {activeOpenFile?.loading ? (
+                <div className="flex flex-1 items-center justify-center gap-2 bg-[var(--surface-code)] text-[12.5px] text-[var(--ink-muted)]">
                   <CircleNotch size={15} weight="bold" className="animate-spin text-[var(--accent-ink)]" aria-hidden="true" />
                   <span>{m.rightPanel.files.loading}</span>
                 </div>
-              ) : fileReadError ? (
-                <div className="flex flex-1 items-center justify-center px-5 text-center text-[12.5px] text-[var(--tone-rose)]">
-                  {fileReadError}
+              ) : activeOpenFile?.error ? (
+                <div className="flex flex-1 items-center justify-center bg-[var(--surface-code)] px-5 text-center text-[12.5px] text-[var(--tone-rose)]">
+                  {activeOpenFile.error}
                 </div>
-              ) : selectedFileData?.binary ? (
-                <div className="flex flex-1 items-center justify-center px-5 text-center text-[12.5px] text-[var(--ink-muted)]">
+              ) : activeOpenFile?.data?.binary ? (
+                <div className="flex flex-1 items-center justify-center bg-[var(--surface-code)] px-5 text-center text-[12.5px] text-[var(--ink-muted)]">
                   {m.rightPanel.files.binaryFile}
                 </div>
               ) : (
-                <div className="min-h-0 flex-1 overflow-auto bg-[var(--surface-code)] p-3 font-mono text-[11.5px] leading-[1.6]">
-                  <div className="min-w-max">
-                    {(selectedFileData?.content ?? '').split('\n').map((line, idx) => (
-                      <div key={idx} className="flex">
-                        <span className="min-w-[36px] shrink-0 select-none pr-3 text-right text-[var(--ink-muted)] opacity-70">
+                <div className="min-h-0 flex-1 overflow-auto bg-[var(--surface-code)] py-3 font-mono text-[12.5px] leading-[1.65]">
+                  <div className={softWrap ? 'w-full px-3' : 'min-w-max px-3'}>
+                    {activeFileHighlightedLines.map((tokens, idx) => (
+                      <div key={idx} className="flex items-start">
+                        <span className="min-w-[40px] shrink-0 select-none pr-4 text-right text-[11.5px] text-[var(--ink-muted)] opacity-60">
                           {idx + 1}
                         </span>
-                        <span className="whitespace-pre text-[var(--ink-primary)]">
-                          {line || ' '}
+                        <span
+                          className={
+                            softWrap
+                              ? 'min-w-0 flex-1 whitespace-pre-wrap break-words'
+                              : 'whitespace-pre pr-4'
+                          }
+                        >
+                          {tokens.length === 0
+                            ? ' '
+                            : tokens.map((tok, tIdx) => (
+                                <span key={tIdx} className={SYNTAX_TOKEN_CLASS[tok.type]}>
+                                  {tok.text}
+                                </span>
+                              ))}
                         </span>
                       </div>
                     ))}
@@ -1117,8 +1444,40 @@ export function RightWorkbenchDrawer({
             </>
           ) : (
             <>
+              {/* Quick-return open-file tabs when browsing tree */}
+              {openFiles.length > 0 && (
+                <div
+                  aria-label={m.rightPanel.files.openTabsLabel}
+                  className="flex h-[32px] shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--edge-whisper)] bg-[var(--surface-rail)] px-2 fg-no-scrollbar"
+                >
+                  {openFiles.map((tab) => (
+                    <div
+                      key={tab.path}
+                      className="flex h-[24px] shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)]/70 px-2 text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors"
+                    >
+                      <button
+                        type="button"
+                        title={tab.path}
+                        onClick={() => void handleOpenFile(tab.path)}
+                        className="max-w-[128px] truncate font-mono text-[11px] cursor-pointer"
+                      >
+                        {pathBasename(tab.path)}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={m.rightPanel.files.closeTab}
+                        onClick={() => handleCloseFileTab(tab.path)}
+                        className="inline-flex h-3.5 w-3.5 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      >
+                        <X size={9} weight="bold" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="shrink-0 border-b border-[var(--edge-whisper)] px-3 py-2">
-                <div className="flex items-center gap-2 rounded-lg bg-[var(--surface-field)] px-2.5 py-1.5">
+                <div className="flex h-7 items-center gap-2 rounded-lg bg-[var(--surface-field)] px-2.5">
                   <MagnifyingGlass size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
                   <input
                     type="text"

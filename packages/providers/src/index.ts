@@ -23,6 +23,7 @@ export {
   sanitizeToolSchemas
 } from './schema-sanitizer.js';
 export {
+  createToolCallIdSanitizer,
   isContextOverflowResponse,
   ProviderHttpError,
   redactSnapshotHeaders,

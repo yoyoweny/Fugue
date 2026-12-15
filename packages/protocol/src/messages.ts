@@ -1,3 +1,5 @@
+import type { ProviderFamily } from './models.js';
+
 export type MessageRole = 'system' | 'user' | 'assistant' | 'tool';
 
 export interface TextContentBlock {
@@ -13,6 +15,10 @@ export interface TextContentBlock {
 export interface ThinkingContentBlock {
   type: 'thinking';
   thinking: string;
+  /** Optional provider family that generated this reasoning block for safe cross-provider replay. */
+  originProvider?: ProviderFamily;
+  /** Optional concrete model ID that generated this reasoning block. */
+  originModelId?: string;
   providerOpaqueMeta?: {
     signature?: string;
     thoughtSignature?: string;
@@ -49,6 +55,10 @@ export interface CanonicalMessage {
   turnIndex: number;
   blocks: ContentBlock[];
   createdAt: number;
+  /** Optional provider family that produced this message (used for safe cross-provider replay). */
+  originProvider?: ProviderFamily;
+  /** Optional concrete model ID that produced this message. */
+  originModelId?: string;
 }
 
 export interface TokenUsage {

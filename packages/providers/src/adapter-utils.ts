@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { InferenceRequest } from '@fugue/protocol';
 
 export interface FetchRequestInit {
@@ -105,6 +106,55 @@ export function redactSnapshotHeaders(headers: Record<string, string>): Record<s
  */
 export function redactSnapshotUrl(url: string): string {
   return url.replace(SENSITIVE_QUERY_PARAM_REGEX, '$1[REDACTED]');
+}
+
+const VALID_TOOL_CALL_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/**
+ * Creates a per-request deterministic tool `callId` sanitizer ensuring every emitted
+ * call/result ID satisfies `^[a-zA-Z0-9_-]{1,64}$` consistently across matching
+ * `tool_call` and `tool_result` pairs while leaving already-valid IDs untouched.
+ */
+export function createToolCallIdSanitizer(): (rawId: string | undefined) => string {
+  const mapped = new Map<string, string>();
+  const used = new Set<string>();
+  let collisionCounter = 0;
+
+  return (rawId: string | undefined): string => {
+    const key = rawId ?? '';
+    const existing = mapped.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+
+    if (key.length > 0 && VALID_TOOL_CALL_ID_PATTERN.test(key) && !used.has(key)) {
+      mapped.set(key, key);
+      used.add(key);
+      return key;
+    }
+
+    const digest = createHash('sha256')
+      .update(key.length > 0 ? key : `empty_${collisionCounter}`, 'utf8')
+      .digest('hex')
+      .slice(0, 12);
+    const cleanPrefix = key
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32);
+    let candidate =
+      cleanPrefix.length > 0 ? `call_${cleanPrefix}_${digest}` : `call_${digest}`;
+    candidate = candidate.slice(0, 64);
+
+    while (used.has(candidate)) {
+      collisionCounter += 1;
+      const suffix = `_${collisionCounter}`;
+      candidate = `${candidate.slice(0, 64 - suffix.length)}${suffix}`;
+    }
+
+    mapped.set(key, candidate);
+    used.add(candidate);
+    return candidate;
+  };
 }
 
 /**

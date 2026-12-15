@@ -9,8 +9,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AUTO_CHECK_INTERVAL_MS,
   GENERAL_PROJECT_ID,
   WorkbenchStore,
+  syncNativeMenuLocale,
   type UpdaterClient,
   type WorkbenchState
 } from './index';
@@ -44,7 +46,9 @@ interface MockUpstreamServer {
   baseUrl: string;
   requests: CapturedUpstreamRequest[];
   chatRequests: CapturedUpstreamRequest[];
+  anthropicRequests: CapturedUpstreamRequest[];
   setChatHandler(handler: UpstreamChatHandler): void;
+  setAnthropicHandler(handler: UpstreamChatHandler): void;
   setModelsHandler(
     handler: (req: CapturedUpstreamRequest, res: ServerResponse) => void | Promise<void>
   ): void;
@@ -146,10 +150,101 @@ function readHttpBody(req: IncomingMessage): Promise<string> {
   });
 }
 
+function writeAnthropicSse(
+  res: ServerResponse,
+  options: {
+    thinking?: string;
+    thinkingSignature?: string;
+    text?: string;
+    toolCalls?: Array<{ callId: string; name: string; args: Record<string, unknown> }>;
+    inputTokens?: number;
+    outputTokens?: number;
+  }
+): void {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive'
+  });
+  const send = (event: string, data: Record<string, unknown>) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  send('message_start', {
+    type: 'message_start',
+    message: {
+      id: 'msg_mock_1',
+      type: 'message',
+      role: 'assistant',
+      usage: { input_tokens: options.inputTokens ?? 220, output_tokens: 0 }
+    }
+  });
+  let idx = 0;
+  if (options.thinking) {
+    send('content_block_start', {
+      type: 'content_block_start',
+      index: idx,
+      content_block: { type: 'thinking', thinking: '' }
+    });
+    send('content_block_delta', {
+      type: 'content_block_delta',
+      index: idx,
+      delta: { type: 'thinking_delta', thinking: options.thinking }
+    });
+    if (options.thinkingSignature) {
+      send('content_block_delta', {
+        type: 'content_block_delta',
+        index: idx,
+        delta: { type: 'signature_delta', signature: options.thinkingSignature }
+      });
+    }
+    send('content_block_stop', { type: 'content_block_stop', index: idx });
+    idx += 1;
+  }
+  if (options.text) {
+    send('content_block_start', {
+      type: 'content_block_start',
+      index: idx,
+      content_block: { type: 'text', text: '' }
+    });
+    send('content_block_delta', {
+      type: 'content_block_delta',
+      index: idx,
+      delta: { type: 'text_delta', text: options.text }
+    });
+    send('content_block_stop', { type: 'content_block_stop', index: idx });
+    idx += 1;
+  }
+  if (options.toolCalls) {
+    for (const tc of options.toolCalls) {
+      send('content_block_start', {
+        type: 'content_block_start',
+        index: idx,
+        content_block: { type: 'tool_use', id: tc.callId, name: tc.name, input: {} }
+      });
+      send('content_block_delta', {
+        type: 'content_block_delta',
+        index: idx,
+        delta: { type: 'input_json_delta', partial_json: JSON.stringify(tc.args) }
+      });
+      send('content_block_stop', { type: 'content_block_stop', index: idx });
+      idx += 1;
+    }
+  }
+  send('message_delta', {
+    type: 'message_delta',
+    delta: { stop_reason: options.toolCalls && options.toolCalls.length > 0 ? 'tool_use' : 'end_turn' },
+    usage: { output_tokens: options.outputTokens ?? 45 }
+  });
+  send('message_stop', { type: 'message_stop' });
+  res.end();
+}
+
 async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
   const requests: CapturedUpstreamRequest[] = [];
   const chatRequests: CapturedUpstreamRequest[] = [];
+  const anthropicRequests: CapturedUpstreamRequest[] = [];
   let chatCallIndex = 0;
+  let anthropicCallIndex = 0;
 
   let modelsHandler: (req: CapturedUpstreamRequest, res: ServerResponse) => void | Promise<void> = (
     req,
@@ -217,6 +312,14 @@ async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
     );
   };
 
+  let anthropicHandler: UpstreamChatHandler = (_req, idx, res) => {
+    writeAnthropicSse(res, {
+      thinking: `Anthropic thought #${idx + 1}`,
+      thinkingSignature: `sig_anth_${idx + 1}`,
+      text: `Anthropic reply #${idx + 1}`
+    });
+  };
+
   const server: Server = createServer((req, res) => {
     void (async () => {
       const rawBody = req.method === 'POST' ? await readHttpBody(req) : '';
@@ -247,6 +350,12 @@ async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
         await chatHandler(captured, idx, res);
         return;
       }
+      if (captured.method === 'POST' && captured.url.endsWith('/messages')) {
+        anthropicRequests.push(captured);
+        const idx = anthropicCallIndex++;
+        await anthropicHandler(captured, idx, res);
+        return;
+      }
 
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: `Unhandled mock path ${captured.method} ${captured.url}` }));
@@ -271,8 +380,12 @@ async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
     baseUrl: `http://127.0.0.1:${port}/v1`,
     requests,
     chatRequests,
+    anthropicRequests,
     setChatHandler(handler) {
       chatHandler = handler;
+    },
+    setAnthropicHandler(handler) {
+      anthropicHandler = handler;
     },
     setModelsHandler(handler) {
       modelsHandler = handler;
@@ -1995,6 +2108,298 @@ describe(
     const gem25Pro = geminiFetched.models.find((m) => m.id === 'gemini-2.5-pro');
     expect(gem25Pro?.supportedReasoningEfforts).toEqual(['low', 'medium', 'high']);
     expect(gem25Pro?.thinkingMetadataSource).toBe('catalog');
+  });
+
+  it('E2E-16: supports lossless Big -> Small -> Big cross-provider switching, sanitizes foreign thinking/callIds, and recalls Topic A via recall_session_history', async () => {
+    const { upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    // Configure a second, small-context Anthropic model (`effectiveContextLimit: 4_000`)
+    const anthKey = ['sk', 'ant', 'demo', 'e2e16', '0001'].join('-');
+    await store.setProviderCredential('anthropic', anthKey, upstream.rootUrl, 'anthropic');
+    await store.updateModelConfig({
+      modelId: 'claude-small-e2e',
+      displayName: 'Claude Small E2E',
+      provider: 'anthropic',
+      providerId: 'anthropic',
+      dialect: 'anthropic-messages',
+      enabled: true,
+      maxContextWindow: 16_000,
+      effectiveContextLimit: 4_000,
+      maxOutputTokens: 1_024,
+      trustDomain: 'public_cloud',
+      baseUrl: upstream.rootUrl,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high'],
+      defaultReasoningEffort: 'low'
+    });
+
+    const workspaceDir = await makeTempDir('fugue-live-e2e-lossless-');
+    await writeFile(path.join(workspaceDir, 'topic-a.txt'), 'TOPIC_A_FILE_DATA_551\n', 'utf8');
+    const project = await store.registerProject('lossless-repo', workspaceDir);
+    const agent = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Multi-Model Switcher',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+
+    const topicAPadding = 'ALPHA_DETAIL_'.repeat(500);
+    const topicBPadding = 'BETA_DETAIL_'.repeat(500);
+    let dsTurn = 0;
+    upstream.setChatHandler((req, _idx, res) => {
+      const turn = dsTurn++;
+      if (turn === 0) {
+        // Big DeepSeek Turn 1a: emit foreign thinking + odd non-Anthropic callId
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['FOREIGN_DEEPSEEK_THOUGHT_DO_NOT_REPLAY_TO_CLAUDE'],
+            toolCalls: [
+              {
+                callId: 'weird.call:id/with spaces/and/extra/length/012345678901234567890123456789',
+                name: 'read_file',
+                args: { path: 'topic-a.txt' }
+              }
+            ],
+            inputTokens: 2_600,
+            outputTokens: 60
+          })
+        );
+        return;
+      }
+      if (turn === 1) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['FOREIGN_DEEPSEEK_THOUGHT_T1B'],
+            text: [`Recorded ALPHA_SECRET_MARKER_771 and file token. ${topicAPadding}`],
+            inputTokens: 3_100,
+            outputTokens: 120
+          })
+        );
+        return;
+      }
+      if (turn === 2) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['FOREIGN_DEEPSEEK_THOUGHT_T2'],
+            text: [`Logged BETA_CONTEXT_BLOCK_882 cleanly. ${topicBPadding}`],
+            inputTokens: 4_800,
+            outputTokens: 120
+          })
+        );
+        return;
+      }
+      // Turn 4 (Back on Big DeepSeek!): verify lossless restoration & zero foreign Claude thinking!
+      const serialized = JSON.stringify(req.body?.messages ?? []);
+      expect(serialized).toContain('ALPHA_SECRET_MARKER_771');
+      expect(serialized).toContain('BETA_CONTEXT_BLOCK_882');
+      expect(serialized).toContain('GAMMA_SMALL_MODEL_REPLY_993');
+      expect(serialized).not.toContain('FOREIGN_CLAUDE_THOUGHT_DO_NOT_REPLAY_TO_DEEPSEEK');
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['Restored full verbatim history across Big -> Small -> Big seamlessly.'],
+          inputTokens: 5_200,
+          outputTokens: 40
+        })
+      );
+    });
+
+    let anthStage = 0;
+    upstream.setAnthropicHandler((req, _idx, res) => {
+      const bodyStr = JSON.stringify(req.body ?? {});
+      const hasTools = Array.isArray(req.body?.tools) && req.body.tools.length > 0;
+      // Compaction / State-Card summarizer call NEVER passes tool definitions
+      if (!hasTools) {
+        writeAnthropicSse(res, {
+          text: JSON.stringify({
+            sessionGoal: 'Track Topic A and Topic B across model switches',
+            completedSteps: ['Inspected topic-a.txt and recorded Topic A/B'],
+            activeFocus: 'Switching to small model with non-destructive projection',
+            topicCue: 'ALPHA_SECRET_MARKER_771, BETA_CONTEXT_BLOCK_882',
+            decisions: [],
+            openQuestions: [],
+            ruledOutHypotheses: [],
+            modifiedFiles: []
+          }),
+          inputTokens: 1_200,
+          outputTokens: 80
+        });
+        return;
+      }
+
+      // Verify cross-provider replay sanitization on every Anthropic turn!
+      expect(bodyStr).not.toContain('FOREIGN_DEEPSEEK_THOUGHT_DO_NOT_REPLAY_TO_CLAUDE');
+      expect(bodyStr).not.toContain('FOREIGN_DEEPSEEK_THOUGHT_T1B');
+      expect(bodyStr).not.toContain('FOREIGN_DEEPSEEK_THOUGHT_T2');
+      const messages = (req.body?.messages as Array<{ content?: Array<Record<string, unknown>> }>) ?? [];
+      for (const m of messages) {
+        for (const blk of m.content ?? []) {
+          if (blk.type === 'tool_use' && typeof blk.id === 'string') {
+            expect(blk.id).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+          }
+          if (blk.type === 'tool_result' && typeof blk.tool_use_id === 'string') {
+            expect(blk.tool_use_id).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+          }
+        }
+      }
+
+      if (anthStage === 0) {
+        anthStage += 1;
+        writeAnthropicSse(res, {
+          thinking: 'FOREIGN_CLAUDE_THOUGHT_DO_NOT_REPLAY_TO_DEEPSEEK',
+          thinkingSignature: 'sig_claude_e2e16',
+          toolCalls: [
+            {
+              callId: 'call_recall_topic_a',
+              name: 'recall_session_history',
+              args: { query: 'ALPHA_SECRET_MARKER_771' }
+            }
+          ],
+          inputTokens: 1_900,
+          outputTokens: 60
+        });
+        return;
+      }
+
+      // Second small-model turn: assert recall_session_history returned verbatim Topic A!
+      expect(bodyStr).toContain('ALPHA_SECRET_MARKER_771');
+      writeAnthropicSse(res, {
+        thinking: 'FOREIGN_CLAUDE_THOUGHT_DO_NOT_REPLAY_TO_DEEPSEEK',
+        thinkingSignature: 'sig_claude_e2e16_b',
+        text: 'GAMMA_SMALL_MODEL_REPLY_993: Recalled ALPHA_SECRET_MARKER_771 cleanly.',
+        inputTokens: 2_100,
+        outputTokens: 55
+      });
+    });
+
+    // Turn 1 & Turn 2 on Big DeepSeek (512K)
+    await store.sendPrompt(`Topic A kickoff: remember ALPHA_SECRET_MARKER_771. ${topicAPadding}`);
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        s.messages.some((m) => m.agentId === agent.agentId && m.text.includes('ALPHA_SECRET_MARKER_771')),
+      'Big model Turn 1 complete'
+    );
+
+    await store.sendPrompt(`Topic B update: remember BETA_CONTEXT_BLOCK_882. ${topicBPadding}`);
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        s.messages.some((m) => m.agentId === agent.agentId && m.text.includes('BETA_CONTEXT_BLOCK_882')),
+      'Big model Turn 2 complete'
+    );
+
+    // Switch Big -> Small (Anthropic 4K): non-destructive projection + recall_session_history
+    await store.updateAgentConfig(agent.agentId, { modelId: 'claude-small-e2e' });
+    await store.sendPrompt('What was the Topic A secret marker?');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        s.messages.some((m) => m.agentId === agent.agentId && m.text.includes('GAMMA_SMALL_MODEL_REPLY_993')),
+      'Small model Turn 3 + recall complete'
+    );
+
+    // Assert small model used a compacted projection without triggering any approval for recall_session_history
+    expect(store.getSnapshot().approvals).toHaveLength(0);
+    const smallTurns = store
+      .getSnapshot()
+      .inspectorTurns.filter((t) => t.agentId === agent.agentId && t.modelId === 'claude-small-e2e');
+    expect(smallTurns.some((t) => t.projection?.isCompactedProjection === true)).toBe(true);
+
+    // Switch BACK Small -> Big (DeepSeek 512K): verify full lossless restoration!
+    await store.updateAgentConfig(agent.agentId, { modelId: 'deepseek-flash' });
+    await store.sendPrompt('Confirm full verbatim history after switching back to big model.');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        s.messages.some(
+          (m) =>
+            m.agentId === agent.agentId &&
+            m.text.includes('Restored full verbatim history across Big -> Small -> Big seamlessly.')
+        ),
+      'Big model Turn 4 lossless restoration complete'
+    );
+  });
+
+  it('E2E-17: verifies 1h updater interval, syncNativeMenuLocale IPC calls, and immediate model-switch context projection status recalculation', async () => {
+    // 1. Assert 1-hour periodic updater interval constant
+    expect(AUTO_CHECK_INTERVAL_MS).toBe(60 * 60 * 1_000);
+
+    // 2. Assert syncNativeMenuLocale invokes `set_menu_locale` cleanly for zh-CN & en-US
+    const invokedMenus: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const invokeStub = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      invokedMenus.push({ cmd, args });
+      return undefined as T;
+    };
+    await syncNativeMenuLocale('zh-CN', { invokeTauri: invokeStub });
+    await syncNativeMenuLocale('en-US', { invokeTauri: invokeStub });
+    expect(invokedMenus).toEqual([
+      { cmd: 'set_menu_locale', args: { locale: 'zh-CN' } },
+      { cmd: 'set_menu_locale', args: { locale: 'en-US' } }
+    ]);
+
+    // 3. Verify getAgentContextProjectionStatus recalculates immediately upon model switch
+    const { upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+    await store.updateModelConfig({
+      modelId: 'deepseek-tiny-4k',
+      displayName: 'DeepSeek Tiny 4K',
+      provider: 'openai-compat',
+      providerId: 'deepseek',
+      dialect: 'deepseek-reasoning',
+      enabled: true,
+      maxContextWindow: 8_192,
+      effectiveContextLimit: 4_000,
+      maxOutputTokens: 1_024,
+      trustDomain: 'public_cloud',
+      baseUrl: upstream.baseUrl
+    });
+
+    upstream.setChatHandler((_req, _idx, res) => {
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['Context baseline turn finished.'],
+          inputTokens: 3_600,
+          outputTokens: 40
+        })
+      );
+    });
+
+    await store.createStandaloneChat({ modelId: 'deepseek-flash' });
+    const agentId = store.getSnapshot().activeAgentId;
+    await store.sendPrompt(`Large prompt baseline ${'context_chunk '.repeat(1200)}`);
+    await waitForTurnComplete(store, agentId, 2);
+
+    const statusBefore = store.getAgentContextProjectionStatus(agentId);
+    expect(statusBefore).not.toBeNull();
+    expect(statusBefore?.targetModelId).toBe('deepseek-flash');
+    expect(statusBefore?.isModelSwitched).toBe(false);
+    expect(statusBefore?.exceedsModelThreshold).toBe(false);
+
+    // Switch to tiny 4K model -> projection status recalculates IMMEDIATELY without needing another LLM call!
+    await store.updateAgentConfig(agentId, { modelId: 'deepseek-tiny-4k' });
+    const statusSmall = store.getAgentContextProjectionStatus(agentId);
+    expect(statusSmall).not.toBeNull();
+    expect(statusSmall?.targetModelId).toBe('deepseek-tiny-4k');
+    expect(statusSmall?.isModelSwitched).toBe(true);
+    expect(statusSmall?.effectiveContextLimit).toBe(4_000);
+    expect(statusSmall?.exceedsModelThreshold).toBe(true);
+    expect(statusSmall!.usagePercent).toBeGreaterThanOrEqual(75);
+
+    // Switch back to 512K model -> immediately clears exceedsModelThreshold
+    await store.updateAgentConfig(agentId, { modelId: 'deepseek-flash' });
+    const statusBack = store.getAgentContextProjectionStatus(agentId);
+    expect(statusBack?.targetModelId).toBe('deepseek-flash');
+    expect(statusBack?.exceedsModelThreshold).toBe(false);
   });
   }
 );

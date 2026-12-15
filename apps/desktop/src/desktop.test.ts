@@ -7,6 +7,7 @@ import {
 } from '@fugue/protocol';
 import { parseMarkdownBlocks } from './components/MarkdownContent';
 import {
+  AUTO_CHECK_INTERVAL_MS,
   DaemonGatewayClient,
   DaemonHttpError,
   DaemonRpcError,
@@ -23,6 +24,7 @@ import {
   pickWorkspaceDirectory,
   resolveActiveThinkingCapability,
   resolveDaemonConnection,
+  syncNativeMenuLocale,
   type AppUpdateInfo,
   type AppUpdateProgress,
   type FetchFn,
@@ -2113,13 +2115,14 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
     store.dispose();
   });
 
-  it('fetches currentVersion on bootstrap, schedules 8s + 4h silent checks, and cancels timers on dispose', async () => {
+  it('fetches currentVersion on bootstrap, schedules 8s + 1h silent checks, and cancels timers on dispose', async () => {
     vi.useFakeTimers();
     try {
+      expect(AUTO_CHECK_INTERVAL_MS).toBe(60 * 60 * 1_000);
       let checkCalls = 0;
       const mockClient: UpdaterClient = {
         supported: true,
-        getAppVersion: async () => '0.2.8',
+        getAppVersion: async () => '0.2.10',
         checkForUpdate: async () => {
           checkCalls += 1;
           return null;
@@ -2133,7 +2136,7 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
       });
 
       await store.bootstrap();
-      expect(store.getSnapshot().updateState.currentVersion).toBe('0.2.8');
+      expect(store.getSnapshot().updateState.currentVersion).toBe('0.2.10');
       expect(checkCalls).toBe(0);
 
       await vi.advanceTimersByTimeAsync(7_999);
@@ -2143,14 +2146,88 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
       expect(checkCalls).toBe(1);
       expect(store.getSnapshot().updateState.status).toBe('up-to-date');
 
-      await vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1_000);
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1_000);
       expect(checkCalls).toBe(2);
 
       store.dispose();
-      await vi.advanceTimersByTimeAsync(8 * 60 * 60 * 1_000);
+      await vi.advanceTimersByTimeAsync(3 * 60 * 60 * 1_000);
       expect(checkCalls).toBe(2);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('syncs native menu locale safely and recalculates context projection status immediately on model switch', async () => {
+    // Outside Tauri: safe no-op
+    await expect(syncNativeMenuLocale('zh-CN')).resolves.toBeUndefined();
+
+    // Inside Tauri: invokes set_menu_locale with exact payload
+    const menuCalls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    await syncNativeMenuLocale('zh-CN', {
+      invokeTauri: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        menuCalls.push({ cmd: command, args });
+        return undefined as T;
+      }
+    });
+    expect(menuCalls).toEqual([{ cmd: 'set_menu_locale', args: { locale: 'zh-CN' } }]);
+
+    // Switching from a large model to a smaller model immediately recalculates usage % & exceedsModelThreshold
+    const snapshot = createDemoWorkbenchSnapshot();
+    const smallModel: ModelProfile = {
+      id: 'compact-32k',
+      displayName: 'Compact 32K',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 32_768,
+      effectiveContextLimit: 32_768,
+      maxOutputTokens: 8_192,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: true }
+    };
+    const bigModel: ModelProfile = {
+      id: 'roomy-256k',
+      displayName: 'Roomy 256K',
+      provider: 'anthropic',
+      dialect: 'anthropic-messages',
+      maxContextWindow: 256_000,
+      effectiveContextLimit: 256_000,
+      maxOutputTokens: 16_384,
+      capabilities: { tools: true, thinking: true, vision: false, promptCaching: true }
+    };
+    snapshot.models = [bigModel, smallModel];
+    const targetAgent = snapshot.agents[0]!;
+    targetAgent.modelId = bigModel.id;
+    snapshot.inspectorTurns = [
+      {
+        id: 'turn-big-1',
+        projectId: targetAgent.projectId,
+        agentId: targetAgent.agentId,
+        runId: 'run-big-1',
+        turn: 1,
+        modelId: bigModel.id,
+        estimatedInputTokens: 60_000,
+        calibrationFactor: 1.0,
+        effectiveContextLimit: bigModel.effectiveContextLimit,
+        triggerThreshold: bigModel.effectiveContextLimit - 16_384,
+        cacheBreakpoints: [],
+        timestamp: 1_000
+      }
+    ];
+
+    const store = new WorkbenchStore(snapshot);
+    store.selectAgent(targetAgent.agentId);
+
+    const beforeSwitch = store.getAgentContextProjectionStatus(targetAgent.agentId);
+    expect(beforeSwitch?.exceedsModelThreshold).toBe(false);
+    expect(beforeSwitch?.isModelSwitched).toBe(false);
+
+    await store.updateAgentConfig(targetAgent.agentId, { modelId: smallModel.id });
+    const afterSwitch = store.getAgentContextProjectionStatus(targetAgent.agentId);
+    expect(afterSwitch?.targetModelId).toBe(smallModel.id);
+    expect(afterSwitch?.effectiveContextLimit).toBe(32_768);
+    expect(afterSwitch?.isModelSwitched).toBe(true);
+    expect(afterSwitch?.exceedsModelThreshold).toBe(true);
+    expect(afterSwitch!.usagePercent).toBeGreaterThan(100);
+
+    store.dispose();
   });
 });

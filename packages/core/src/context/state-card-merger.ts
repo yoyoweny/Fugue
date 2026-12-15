@@ -661,6 +661,7 @@ function finalizeMergedCard(params: {
   candidate?: Partial<AnchoredStateCard>;
   fallbackSignals: ReturnType<typeof extractFallbackSignalsFromDelta>;
   focusInstruction?: string;
+  deltaMessages?: readonly CanonicalMessage[];
 }): AnchoredStateCard {
   const prev = params.previousCard;
   const cand = params.candidate;
@@ -714,6 +715,24 @@ function finalizeMergedCard(params: {
       ? dedupeStrings(cand.slot7_pendingNextSteps)
       : dedupeStrings(prev?.slot7_pendingNextSteps ?? []);
 
+  const deltaMaxTurn = (params.deltaMessages ?? []).reduce(
+    (max, msg) => (msg.turnIndex > max ? msg.turnIndex : max),
+    0
+  );
+  const coveredThroughTurn =
+    deltaMaxTurn > 0
+      ? Math.max(deltaMaxTurn, prev?.coveredThroughTurn ?? 0)
+      : prev?.coveredThroughTurn;
+
+  const rawTopicCue =
+    cand?.topicCue?.trim() ||
+    (slot6.length > 0 && slot6 !== 'Continuing task execution' ? slot6 : '') ||
+    fallback.userDirectives[fallback.userDirectives.length - 1] ||
+    prev?.topicCue ||
+    '';
+  const topicCue =
+    rawTopicCue.length > 100 ? `${rawTopicCue.slice(0, 97).trimEnd()}...` : rawTopicCue;
+
   return {
     compactionGeneration: params.nextGeneration,
     slot1_goalAndHardConstraintsRef: slot1,
@@ -722,7 +741,9 @@ function finalizeMergedCard(params: {
     slot4_ruledOutHypothesesAndFixes: slot4,
     slot5_keyUserDirectivesVerbatim: slot5,
     slot6_currentActiveFocus: slot6,
-    slot7_pendingNextSteps: slot7
+    slot7_pendingNextSteps: slot7,
+    ...(coveredThroughTurn !== undefined ? { coveredThroughTurn } : {}),
+    ...(topicCue.length > 0 ? { topicCue } : {})
   };
 }
 
@@ -804,7 +825,8 @@ export class AnchoredStateCardMerger {
       goalAnchor: input.goalAnchor,
       candidate: candidateCard,
       fallbackSignals,
-      focusInstruction: input.focusInstruction
+      focusInstruction: input.focusInstruction,
+      deltaMessages: input.deltaMessages
     });
 
     const rehydratedFiles: RehydratedFileHeader[] = [];

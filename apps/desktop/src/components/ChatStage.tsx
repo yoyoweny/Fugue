@@ -96,6 +96,7 @@ export interface ChatStageProps {
   permissionPolicy?: ExecutionPermissionPolicy;
   permissionMode?: ExecutionPermissionMode;
   defaultExpandThinking?: boolean;
+  showProjectionHint?: boolean;
   pendingComposerInsert?: { agentId: string; text: string; nonce: number } | null;
   onConsumeComposerInsert?: () => void;
   latestGauge?: SweetSpotGaugeMetrics;
@@ -790,6 +791,7 @@ export function ChatStage({
   permissionPolicy,
   permissionMode,
   defaultExpandThinking = false,
+  showProjectionHint = false,
   pendingComposerInsert = null,
   onConsumeComposerInsert,
   latestGauge,
@@ -2023,6 +2025,21 @@ export function ChatStage({
                   )}
                 </>
               )}
+            </div>
+          )}
+
+          {showProjectionHint && !isDraftMode && hasAnyActiveModel && (
+            <div
+              role="status"
+              className="mb-2 flex items-center gap-2 rounded-xl bg-[var(--surface-rail)] px-3 py-1.5 text-[12px] text-[var(--ink-secondary)]"
+            >
+              <Sparkle
+                size={13}
+                weight="regular"
+                className="shrink-0 text-[var(--accent-ink)]"
+                aria-hidden="true"
+              />
+              <span>{m.composer.projectionHint}</span>
             </div>
           )}
 

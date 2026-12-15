@@ -1,3 +1,6 @@
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   computeTriggerThreshold,
@@ -19,10 +22,15 @@ import {
 } from '@fugue/protocol';
 import {
   assembleContextSegments,
+  buildStructuredToolClueStub,
   DynamicTokenEstimator,
   findSafeCompactionSplit,
   NativeRuntimeKernel,
-  shouldTriggerTier2Compaction
+  persistContentAddressedArtifact,
+  readArtifactById,
+  SessionProjectionCache,
+  shouldTriggerTier2Compaction,
+  TOOL_CLUE_STUB_PREFIX
 } from './index.js';
 
 class InMemoryStage2Trace implements TraceRecorder {
@@ -917,6 +925,244 @@ describe('Stage 2 Four-Tier Anti-Drift Context Engine & PostToolVerificationHook
     expect(terminal?.type).toBe('run.finished');
     if (terminal?.type === 'run.finished') {
       expect(terminal.status).toBe('completed');
+    }
+  });
+
+  it('preserves canonicalMessages losslessly across Big -> Small -> Small -> Big model switches with cached projection reuse and origin metadata', async () => {
+    const bigModel: ModelProfile = {
+      id: 'big-512k',
+      displayName: 'Big 512K',
+      provider: 'anthropic',
+      dialect: 'anthropic-messages',
+      maxContextWindow: 512_000,
+      effectiveContextLimit: 512_000,
+      maxOutputTokens: 16_384,
+      capabilities: { tools: true, thinking: true, vision: false, promptCaching: true }
+    };
+
+    const smallModel: ModelProfile = {
+      id: 'small-tight',
+      displayName: 'Small Tight',
+      provider: 'gemini',
+      dialect: 'gemini-native',
+      maxContextWindow: 8_192,
+      effectiveContextLimit: 2_200,
+      maxOutputTokens: 1_024,
+      capabilities: { tools: true, thinking: true, vision: false, promptCaching: true }
+    };
+
+    const recordedAgentRequests: InferenceRequest[] = [];
+    let mergerCalls = 0;
+
+    const makeProvider = (family: ModelProfile['provider'], replyText: string): ModelProviderAdapter => ({
+      family,
+      async *streamInference(request: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+        const isMergerCall =
+          request.tools.length === 0 &&
+          (request.systemPrompt?.includes('Tier-2 Incremental State Card Merger') ?? false);
+        if (isMergerCall) {
+          mergerCalls += 1;
+          const card: AnchoredStateCard = {
+            compactionGeneration: mergerCalls,
+            slot1_goalAndHardConstraintsRef: ['Preserve TOPIC_A_ALPHA_777'],
+            slot2_architecturalConsensus: ['Non-destructive projection'],
+            slot3_modifiedFilesLedger: [],
+            slot4_ruledOutHypothesesAndFixes: [],
+            slot5_keyUserDirectivesVerbatim: ['TOPIC_A_ALPHA_777'],
+            slot6_currentActiveFocus: 'Small-model projected view',
+            slot7_pendingNextSteps: ['Switch back to Big model']
+          };
+          yield { type: 'text_delta', delta: JSON.stringify(card) };
+          yield { type: 'done', stopReason: 'end_turn' };
+          return;
+        }
+
+        recordedAgentRequests.push(request);
+        yield { type: 'thinking_delta', delta: `Reasoning from ${request.model.id}` };
+        yield { type: 'text_delta', delta: replyText };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    });
+
+    const anchors = new InMemoryStage2AnchorStore();
+    const projectionCache = new SessionProjectionCache();
+    let canonicalLedger: CanonicalMessage[] = [
+      {
+        id: 'seed_u1',
+        role: 'user',
+        turnIndex: 1,
+        blocks: [{ type: 'text', text: `TOPIC_A_ALPHA_777 ${'historical_context_chunk '.repeat(120)}` }],
+        createdAt: 10
+      },
+      {
+        id: 'seed_a1',
+        role: 'assistant',
+        turnIndex: 1,
+        originProvider: 'anthropic',
+        originModelId: bigModel.id,
+        blocks: [{ type: 'text', text: `Acknowledged TOPIC_A_ALPHA_777 ${'detailed_design_notes '.repeat(120)}` }],
+        createdAt: 11
+      },
+      {
+        id: 'seed_u2',
+        role: 'user',
+        turnIndex: 2,
+        blocks: [{ type: 'text', text: `Topic B details ${'more_context_tokens '.repeat(100)}` }],
+        createdAt: 12
+      },
+      {
+        id: 'seed_a2',
+        role: 'assistant',
+        turnIndex: 2,
+        originProvider: 'anthropic',
+        originModelId: bigModel.id,
+        blocks: [{ type: 'text', text: 'Topic B summary ready.' }],
+        createdAt: 13
+      }
+    ];
+
+    const runOne = async (
+      model: ModelProfile,
+      runId: string,
+      prompt: string,
+      replyText: string
+    ): Promise<EventEnvelope[]> => {
+      const kernel = new NativeRuntimeKernel(
+        {
+          provider: makeProvider(model.provider, replyText),
+          tools: [],
+          trace: new InMemoryStage2Trace(),
+          anchors
+        },
+        { projectionCache }
+      );
+      const out: EventEnvelope[] = [];
+      for await (const env of kernel.runTurnLoop({
+        projectId: 'proj_proj',
+        agentId: 'agent_proj',
+        runId,
+        sessionId: 'sess_proj',
+        workspaceRoot: '/workspace/proj',
+        model,
+        userPrompt: prompt,
+        initialMessages: canonicalLedger,
+        onMessagesUpdated: (msgs) => {
+          canonicalLedger = [...msgs];
+        }
+      })) {
+        out.push(env);
+      }
+      return out;
+    };
+
+    // 1. Switch Big -> Small: triggers compacted projection WITHOUT deleting canonicalLedger
+    const smallEvents1 = await runOne(
+      smallModel,
+      'run_small_1',
+      'Work on small model turn 1',
+      'SMALL_MODEL_TURN_888'
+    );
+    expect(mergerCalls).toBe(1);
+    const smallReq1 = smallEvents1.find((e) => e.payload.type === 'turn.llm_request');
+    expect(
+      smallReq1?.payload.type === 'turn.llm_request' &&
+        smallReq1.payload.projection?.isCompactedProjection
+    ).toBe(true);
+    expect(canonicalLedger.some((m) => m.id === 'seed_u1')).toBe(true);
+    const smallAsst = canonicalLedger.find(
+      (m) => m.role === 'assistant' && m.originModelId === smallModel.id
+    );
+    expect(smallAsst?.originProvider).toBe('gemini');
+    expect(
+      smallAsst?.blocks.some((b) => b.type === 'thinking' && b.originProvider === 'gemini')
+    ).toBe(true);
+
+    // 2. Consecutive Small turn reuses cached projection with ZERO extra LLM compaction
+    const smallEvents2 = await runOne(
+      smallModel,
+      'run_small_2',
+      'Quick follow-up on small',
+      'SMALL_FOLLOWUP_OK'
+    );
+    expect(mergerCalls).toBe(1);
+    const smallReq2 = smallEvents2.find((e) => e.payload.type === 'turn.llm_request');
+    expect(
+      smallReq2?.payload.type === 'turn.llm_request' &&
+        smallReq2.payload.projection?.isCompactedProjection
+    ).toBe(true);
+
+    // 3. Switch Small -> Big: restores FULL verbatim canonical ledger (both TOPIC_A_ALPHA_777 and SMALL_MODEL_TURN_888!)
+    const bigEvents = await runOne(
+      bigModel,
+      'run_big_back',
+      'Recall everything on big model',
+      'Restored full history.'
+    );
+    expect(mergerCalls).toBe(1);
+    const bigReqEnv = bigEvents.find((e) => e.payload.type === 'turn.llm_request');
+    expect(
+      bigReqEnv?.payload.type === 'turn.llm_request' &&
+        bigReqEnv.payload.projection?.isCompactedProjection
+    ).toBe(false);
+    const bigInferenceReq = recordedAgentRequests[recordedAgentRequests.length - 1]!;
+    const serializedBig = JSON.stringify(bigInferenceReq.messages);
+    expect(serializedBig).toContain('TOPIC_A_ALPHA_777');
+    expect(serializedBig).toContain('SMALL_MODEL_TURN_888');
+    expect(serializedBig).toContain('SMALL_FOLLOWUP_OK');
+    expect(bigInferenceReq.systemSegments?.some((s) => s.id === 'tier2_state_card')).toBe(false);
+  });
+
+  it('persists content-addressed Structured Tool Clue-Stubs with SHA-256 dedup and bounded LRU eviction', () => {
+    const tempArtifactDir = mkdtempSync(path.join(tmpdir(), 'fugue-artifact-lru-'));
+    try {
+      const payloadA = `Header line for src/kernel.ts\n${'content_line_alpha '.repeat(200)}`;
+      const clue1 = buildStructuredToolClueStub({
+        block: {
+          type: 'tool_result',
+          callId: 'c_1',
+          toolName: 'read_file',
+          content: payloadA,
+          isError: false
+        },
+        artifactDir: tempArtifactDir,
+        toolArgs: { path: 'src/kernel.ts' },
+        maxFiles: 3
+      });
+      const clue2 = buildStructuredToolClueStub({
+        block: {
+          type: 'tool_result',
+          callId: 'c_2',
+          toolName: 'read_file',
+          content: payloadA,
+          isError: false
+        },
+        artifactDir: tempArtifactDir,
+        toolArgs: { path: 'src/kernel.ts' },
+        maxFiles: 3
+      });
+
+      expect(clue1.stub.startsWith(TOOL_CLUE_STUB_PREFIX)).toBe(true);
+      expect(clue1.stub).toContain('read_file');
+      expect(clue1.stub).toContain('target=src/kernel.ts');
+      expect(clue1.stub).toContain(`chars=${payloadA.length}`);
+      expect(clue1.stub).toContain(`artifact=${clue1.artifactId}`);
+      expect(clue1.artifactId).toBe(clue2.artifactId);
+
+      const loaded = readArtifactById([tempArtifactDir], clue1.artifactId);
+      expect(loaded?.content).toBe(payloadA);
+
+      // Write 4 more distinct artifacts with maxFiles=3 -> bounded LRU keeps at most 3 files
+      for (let i = 0; i < 4; i += 1) {
+        persistContentAddressedArtifact({
+          artifactDir: tempArtifactDir,
+          content: `distinct-payload-${i}-${'x'.repeat(256)}`,
+          maxFiles: 3
+        });
+      }
+      const remaining = readdirSync(tempArtifactDir);
+      expect(remaining.length).toBeLessThanOrEqual(3);
+    } finally {
+      rmSync(tempArtifactDir, { recursive: true, force: true });
     }
   });
 });

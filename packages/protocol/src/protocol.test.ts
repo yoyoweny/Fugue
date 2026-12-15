@@ -13,12 +13,16 @@ import {
   resolveAllowedClearanceTiers,
   resolveModelThinkingSupport,
   validateSweetSpotConfig,
+  type AnchoredStateCard,
+  type CanonicalMessage,
+  type ContextProjectionTelemetry,
   type McpListServersRpcResult,
   type ModelProfile,
   type ModelUpdateConfigRpcParams,
   type PersistedChatItem,
   type ProviderFetchedModelItem,
   type ProviderModelConfigItem,
+  type ProviderType,
   type SessionSideChatRpcParams,
   type SessionSideChatRpcResult,
   type ThinkingMetadataSource,
@@ -393,5 +397,65 @@ describe('@fugue/protocol core invariants', () => {
     expect(cmdRes.exitCode).toBe(0);
     expect(sideParams.parentAgentId).toBe('agent_1');
     expect(sideResult.text).toBe('Summary ready.');
+  });
+
+  it('supports v0.2.11 cross-provider origin metadata, state-card coverage cues, and projection telemetry', () => {
+    const providerType: ProviderType = 'gemini';
+    const msg: CanonicalMessage = {
+      id: 'msg_cross_1',
+      role: 'assistant',
+      turnIndex: 4,
+      originProvider: providerType,
+      originModelId: 'gemini-2.5-pro',
+      blocks: [
+        {
+          type: 'thinking',
+          thinking: 'Cross-provider reasoning block',
+          originProvider: providerType,
+          originModelId: 'gemini-2.5-pro',
+          providerOpaqueMeta: { thoughtSignature: 'sig_abc' }
+        },
+        { type: 'text', text: 'Done.' }
+      ],
+      createdAt: 1000
+    };
+    const card: AnchoredStateCard = {
+      compactionGeneration: 1,
+      slot1_goalAndHardConstraintsRef: ['Ship v0.2.11'],
+      slot2_architecturalConsensus: [],
+      slot3_modifiedFilesLedger: [],
+      slot4_ruledOutHypothesesAndFixes: [],
+      slot5_keyUserDirectivesVerbatim: [],
+      slot6_currentActiveFocus: 'Lossless projection',
+      slot7_pendingNextSteps: [],
+      coveredThroughTurn: 4,
+      topicCue: 'Lossless projection'
+    };
+    const projection: ContextProjectionTelemetry = {
+      canonicalMessageCount: 12,
+      projectedMessageCount: 4,
+      isCompactedProjection: true,
+      coveredThroughTurn: 4
+    };
+    const reqEnv = createEventEnvelope({
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      runId: 'run_1',
+      seq: 1,
+      payload: {
+        type: 'turn.llm_request',
+        turn: 5,
+        estimatedInputTokens: 42_000,
+        calibrationFactor: 1.0,
+        cacheBreakpoints: [100],
+        projection
+      }
+    });
+
+    expect(msg.originProvider).toBe('gemini');
+    expect(msg.originModelId).toBe('gemini-2.5-pro');
+    expect(card.coveredThroughTurn).toBe(4);
+    expect(card.topicCue).toBe('Lossless projection');
+    expect(reqEnv.payload.type === 'turn.llm_request' && reqEnv.payload.projection?.isCompactedProjection).toBe(true);
   });
 });

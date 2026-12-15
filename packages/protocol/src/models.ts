@@ -1,6 +1,7 @@
 import type { ModelTrustDomain } from './knowledge.js';
 
 export type ProviderFamily = 'openai-compat' | 'anthropic' | 'gemini';
+export type ProviderType = ProviderFamily;
 
 export type ProviderDialect =
   | 'openai-standard'

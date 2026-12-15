@@ -1,5 +1,9 @@
 import type { AgentEngineType, WorkspaceIsolationMode } from './collaboration.js';
-import type { EventEnvelope, RedactedRequestSnapshot } from './events.js';
+import type {
+  ContextProjectionTelemetry,
+  EventEnvelope,
+  RedactedRequestSnapshot
+} from './events.js';
 import type {
   AccessClearanceTier,
   KnowledgeScope,
@@ -183,6 +187,7 @@ export interface PersistedInspectorTurn {
   triggerThreshold: number;
   cacheBreakpoints: number[];
   requestSnapshot?: RedactedRequestSnapshot;
+  projection?: ContextProjectionTelemetry;
   usage?: TokenUsage;
   stopReason?: string;
   ttftMs?: number;

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowCircleUp,
   ArrowClockwise,
+  ArrowLeft,
   Books,
   CaretDown,
   CaretRight,
@@ -10,7 +11,6 @@ import {
   Cpu,
   DownloadSimple,
   FolderOpen,
-  GearSix,
   HandPalm,
   Key,
   Lightning,
@@ -68,8 +68,7 @@ import {
   type CreateKbCollectionInput,
   type IngestKbDocumentInput
 } from './KnowledgeManagerView';
-import { formatCompactTokens, ModelConfigModal } from './ModelConfigModal';
-import { DialogShell } from './ui/DialogShell';
+import { formatCompactTokens, ModelConfigPanel } from './ModelConfigModal';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { SelectMenu } from './ui/SelectMenu';
 import { Switch } from './ui/Switch';
@@ -78,6 +77,8 @@ export type SettingsSection = 'general' | 'providers' | 'permissions' | 'mcp' | 
 
 export interface SettingsDialogProps {
   open: boolean;
+  /** When true, reserves top-left macOS Overlay traffic-light clearance inside the 40px drag strip. */
+  macOverlay?: boolean;
   initialSection?: SettingsSection;
   initialProviderId?: string | null;
   notice?: string | null;
@@ -356,6 +357,7 @@ function splitCommandArgs(raw: string): string[] {
 
 export function SettingsDialog({
   open,
+  macOverlay = false,
   initialSection = 'general',
   initialProviderId = null,
   notice = null,
@@ -473,6 +475,7 @@ export function SettingsDialog({
     }
 
     setSection(initialSection);
+    setEditingModel(null);
     setError(null);
     setFetchStatusNote(null);
     setManualModelDraft('');
@@ -559,6 +562,26 @@ export function SettingsDialog({
     };
   }, []);
 
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) {
+        return;
+      }
+      if (editingModel !== null) {
+        event.preventDefault();
+        setEditingModel(null);
+      } else {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, editingModel, onClose]);
+
   const mcpStatusById = useMemo(() => {
     const map = new Map<string, McpServerRuntimeStatus>();
     for (const status of effectiveMcpStatuses) {
@@ -601,6 +624,7 @@ export function SettingsDialog({
     setFetchStatusNote(null);
     setManualModelDraft('');
     setModelSearchQuery('');
+    setEditingModel(null);
     setSelectedProvider(nextId);
   };
 
@@ -1296,6 +1320,38 @@ export function SettingsDialog({
     { mode: 'full_auto', icon: Lightning }
   ];
 
+  const zh = locale === 'zh-CN';
+  const groupLabels = {
+    back: zh ? '返回工作台' : 'Back',
+    appearanceInteraction: zh ? '外观与交互' : 'Appearance & Interaction',
+    conversationReasoning: zh ? '对话与推理' : 'Conversation & Reasoning',
+    dataUpdates: zh ? '数据与更新' : 'Data & Updates',
+    connectionCredentials: zh ? '连接凭证' : 'Connection & Credentials',
+    executionMode: zh ? '执行模式' : 'Execution Mode',
+    autoApprovalRules: zh ? '自动放行策略' : 'Automatic Approval Rules',
+    commandRules: zh ? '命令规则' : 'Command Rules',
+    configuredMcpServers: zh ? '已配置服务' : 'Configured Servers'
+  };
+
+  const resolveModelProviderLabel = (model: ProviderModelConfigItem): string => {
+    const inferredId = inferProviderAccountId({
+      provider: model.provider,
+      providerId: model.providerId,
+      dialect: model.dialect,
+      baseUrl: model.baseUrl,
+      modelId: model.modelId
+    });
+    const preset = API_PRESETS.find((item) => item.id === inferredId);
+    if (preset) {
+      return preset.id === 'custom' ? m.settings.providerCustomName : preset.label;
+    }
+    return activePreset
+      ? activePreset.id === 'custom'
+        ? m.settings.providerCustomName
+        : activePreset.label
+      : inferredId;
+  };
+
   const navItems: { id: SettingsSection; label: string; icon: typeof SlidersHorizontal }[] = [
     { id: 'general', label: m.settings.navGeneral, icon: SlidersHorizontal },
     { id: 'providers', label: m.settings.navProviders, icon: Cpu },
@@ -1304,79 +1360,115 @@ export function SettingsDialog({
     { id: 'global-kb', label: m.settings.navGlobalKb, icon: Books }
   ];
 
+  if (!open) {
+    return null;
+  }
+
+  const isInlineModelDetail = section === 'providers' && editingModel !== null;
+  const contentMaxWidth =
+    section === 'providers' || section === 'global-kb' ? 'max-w-[780px]' : 'max-w-[700px]';
+  const inputFieldClass =
+    'rounded-lg bg-[var(--surface-field)] ring-1 ring-inset ring-[var(--edge-whisper)] focus:outline-none focus:ring-[var(--accent-focus-ring)] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]';
+
   return (
-    <>
-      <DialogShell
-        open={open}
-        onOpenChange={(next) => {
-          if (!next) onClose();
-        }}
-        title={m.settings.title}
-        closeLabel={m.common.close}
-        size="wide"
-        hideHeader
-      >
-        <div className="grid h-full min-h-0 grid-cols-[192px_minmax(0,1fr)]">
-          {/* Seamless Left Settings Rail (luminance separation, zero border) */}
-          <nav
-            role="tablist"
-            aria-label={m.settings.title}
-            className="flex flex-col gap-1 bg-[var(--surface-rail)] px-3 py-5"
+    <div
+      role="region"
+      aria-label={m.settings.title}
+      className="fixed inset-0 z-40 grid h-[100dvh] grid-cols-[224px_minmax(0,1fr)] bg-[var(--surface-canvas)] text-[var(--ink-primary)]"
+    >
+      {/* Left 224px Quiet Rail fused cleanly with macOS traffic lights */}
+      <aside className="flex min-h-0 flex-col border-r border-[var(--edge-whisper)] bg-[var(--surface-rail)] select-none">
+        <div
+          data-tauri-drag-region
+          className={`flex h-[40px] shrink-0 items-center pr-3 ${macOverlay ? 'pl-[78px]' : 'pl-3'}`}
+        >
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
           >
-            <div className="px-2.5 pb-3 text-[13px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
-              {m.settings.title}
-            </div>
-            {navItems.map(({ id, label, icon: Icon }) => {
-              const selected = section === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => setSection(id)}
-                  className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors cursor-pointer ${
-                    selected
-                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
-                      : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                  }`}
-                >
-                  <Icon size={15} weight={selected ? 'fill' : 'regular'} aria-hidden="true" />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </nav>
+            <ArrowLeft size={14} weight="regular" aria-hidden="true" />
+            <span>{groupLabels.back}</span>
+          </button>
+        </div>
 
-          {/* Flat Right Detail Workspace */}
-          <div className="flex min-w-0 min-h-0 flex-col bg-[var(--surface-elevated)]">
-            <div className="flex items-center justify-between px-7 pt-5 pb-3 shrink-0">
-              <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
-                {section === 'general'
-                  ? m.settings.navGeneral
-                  : section === 'providers'
-                    ? m.settings.navProviders
-                    : section === 'permissions'
-                      ? m.permissions.title
-                      : section === 'mcp'
-                        ? m.settings.mcpTitle
-                        : m.settings.navGlobalKb}
-              </h2>
+        <nav
+          role="tablist"
+          aria-label={m.settings.title}
+          className="flex flex-1 min-h-0 flex-col gap-1 overflow-y-auto px-3 pt-4 pb-5"
+        >
+          <div className="px-2.5 pb-1.5 text-[11.5px] font-medium text-[var(--ink-muted)]">
+            {m.settings.title}
+          </div>
+          {navItems.map(({ id, label, icon: Icon }) => {
+            const selected = section === id;
+            return (
               <button
+                key={id}
                 type="button"
-                aria-label={m.common.close}
-                onClick={onClose}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => {
+                  setSection(id);
+                  setEditingModel(null);
+                }}
+                className={`flex h-8 items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition-colors cursor-pointer ${
+                  selected
+                    ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                    : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                }`}
               >
-                <X size={15} weight="regular" aria-hidden="true" />
+                <Icon size={15} weight={selected ? 'fill' : 'regular'} aria-hidden="true" />
+                <span className="truncate">{label}</span>
               </button>
-            </div>
+            );
+          })}
+        </nav>
+      </aside>
 
-            <div className="flex-1 min-h-0 overflow-y-auto px-7 pb-7 pt-2 flex flex-col gap-5">
+      {/* Right Airy Scrollable Canvas */}
+      <div className="flex min-w-0 min-h-0 flex-col bg-[var(--surface-canvas)]">
+        <div data-tauri-drag-region className="h-[40px] shrink-0" />
+
+        <div className="flex-1 min-h-0 overflow-y-auto px-8 pt-4 pb-16">
+          {isInlineModelDetail && editingModel ? (
+            <ModelConfigPanel
+              locale={locale}
+              model={editingModel}
+              providerLabel={resolveModelProviderLabel(editingModel)}
+              onBack={() => setEditingModel(null)}
+              onSave={onUpdateModelConfig}
+            />
+          ) : (
+            <div className={`mx-auto flex w-full flex-col gap-6 ${contentMaxWidth}`}>
+              <header className="flex flex-col gap-1">
+                <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+                  {section === 'general'
+                    ? m.settings.navGeneral
+                    : section === 'providers'
+                      ? m.settings.navProviders
+                      : section === 'permissions'
+                        ? m.permissions.title
+                        : section === 'mcp'
+                          ? m.settings.mcpTitle
+                          : m.settings.navGlobalKb}
+                </h1>
+                {section === 'permissions' && (
+                  <p className="text-[13px] leading-relaxed text-[var(--ink-muted)]">
+                    {m.permissions.subtitle}
+                  </p>
+                )}
+                {section === 'mcp' && (
+                  <p className="text-[13px] leading-relaxed text-[var(--ink-muted)]">
+                    {m.settings.mcpSubtitle}
+                  </p>
+                )}
+              </header>
+
               {notice && section === 'providers' && (
                 <div
                   role="status"
-                  className="rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--accent-ink)]"
+                  className="rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-[12.5px] text-[var(--accent-ink)]"
                 >
                   {notice}
                 </div>
@@ -1385,425 +1477,457 @@ export function SettingsDialog({
               {error && (
                 <div
                   role="alert"
-                  className="rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--tone-rose)]"
+                  className="rounded-xl bg-[var(--tone-rose-soft)] px-4 py-3 text-[12.5px] text-[var(--tone-rose)]"
                 >
                   {error}
                 </div>
               )}
 
-              {/* General Section — Flat Borderless Rows */}
+              {/* General Section — 3 Grouped macOS Sequoia / Linear Hairline Cards */}
               {section === 'general' && (
-                <div className="flex flex-col">
-                  <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
-                    <div className="flex flex-wrap items-center justify-between gap-4 py-4 first:pt-1">
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                          {m.settings.appearanceLabel}
-                        </span>
-                        <span className="text-[12px] text-[var(--ink-muted)]">
-                          {m.settings.appearanceHint}
-                        </span>
-                      </div>
-                      <SegmentedControl
-                        ariaLabel={m.settings.appearanceLabel}
-                        value={themePreference}
-                        options={[
-                          { value: 'system' as const, label: m.settings.themeSystem },
-                          { value: 'light' as const, label: m.settings.themeLight },
-                          { value: 'dark' as const, label: m.settings.themeDark }
-                        ]}
-                        onChange={onChangeTheme}
-                      />
+                <div className="flex flex-col gap-6">
+                  {/* Group 1: Appearance & Interaction */}
+                  <div className="flex flex-col">
+                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                      {groupLabels.appearanceInteraction}
                     </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-4 py-4">
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                          {m.settings.languageLabel}
-                        </span>
-                        <span className="text-[12px] text-[var(--ink-muted)]">
-                          {m.settings.languageHint}
-                        </span>
-                      </div>
-                      <SegmentedControl
-                        ariaLabel={m.settings.languageLabel}
-                        value={localePreference}
-                        options={[
-                          { value: 'system' as const, label: m.settings.langSystem },
-                          { value: 'zh-CN' as const, label: m.settings.langZh },
-                          { value: 'en' as const, label: m.settings.langEn }
-                        ]}
-                        onChange={onChangeLocale}
-                      />
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-4 py-4">
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                          {m.settings.sendKeyLabel}
-                        </span>
-                        <span className="text-[12px] text-[var(--ink-muted)]">
-                          {m.settings.sendKeyHint}
-                        </span>
-                      </div>
-                      <SegmentedControl
-                        ariaLabel={m.settings.sendKeyLabel}
-                        value={sendShortcut}
-                        options={[
-                          { value: 'enter' as const, label: m.settings.sendEnterShort },
-                          { value: 'mod-enter' as const, label: m.settings.sendModEnterShort }
-                        ]}
-                        onChange={onChangeSendShortcut}
-                      />
-                    </div>
-
-                    {/* Global Custom Instructions */}
-                    <div className="flex flex-col gap-2 py-4">
-                      <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                      <div className="flex flex-wrap items-center justify-between gap-4 py-4">
                         <div className="flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                            {m.settings.customInstructionsLabel}
+                            {m.settings.appearanceLabel}
                           </span>
-                          <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                            {m.settings.customInstructionsDesc}
+                          <span className="text-[12px] text-[var(--ink-muted)]">
+                            {m.settings.appearanceHint}
                           </span>
                         </div>
-                        {customInstructionsSaved && (
-                          <span
-                            role="status"
-                            className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--tone-emerald)]"
-                          >
-                            <Check size={12} weight="bold" aria-hidden="true" />
-                            <span>{m.settings.customInstructionsSaved}</span>
-                          </span>
-                        )}
+                        <SegmentedControl
+                          ariaLabel={m.settings.appearanceLabel}
+                          value={themePreference}
+                          options={[
+                            { value: 'system' as const, label: m.settings.themeSystem },
+                            { value: 'light' as const, label: m.settings.themeLight },
+                            { value: 'dark' as const, label: m.settings.themeDark }
+                          ]}
+                          onChange={onChangeTheme}
+                        />
                       </div>
-                      <textarea
-                        rows={3}
-                        value={customInstructionsDraft}
-                        disabled={!onUpdateGeneralPreferences}
-                        onFocus={() => {
-                          customInstructionsFocusedRef.current = true;
-                        }}
-                        onBlur={() => {
-                          customInstructionsFocusedRef.current = false;
-                          void handleSaveCustomInstructions();
-                        }}
-                        onChange={(e) => {
-                          setCustomInstructionsDraft(e.target.value);
-                          if (customInstructionsSaved) {
-                            setCustomInstructionsSaved(false);
-                          }
-                        }}
-                        placeholder={m.settings.customInstructionsPlaceholder}
-                        aria-label={m.settings.customInstructionsLabel}
-                        className="w-full max-h-[160px] resize-y rounded-xl bg-[var(--surface-field)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] disabled:opacity-55"
-                      />
-                    </div>
 
-                    {/* Default Expand Thinking */}
-                    <div className="flex items-center justify-between gap-4 py-4">
-                      <div className="min-w-0 flex flex-col gap-0.5">
-                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                          {m.settings.defaultExpandThinkingLabel}
-                        </span>
-                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                          {m.settings.defaultExpandThinkingDesc}
-                        </span>
-                      </div>
-                      <Switch
-                        checked={effectiveGeneralPrefs.defaultExpandThinking}
-                        disabled={busyPreferences || !onUpdateGeneralPreferences}
-                        ariaLabel={m.settings.defaultExpandThinkingLabel}
-                        onCheckedChange={(checked) =>
-                          void applyGeneralPreferencesPatch({ defaultExpandThinking: checked })
-                        }
-                      />
-                    </div>
-
-                    {/* Desktop Notifications */}
-                    <div className="flex items-center justify-between gap-4 py-4">
-                      <div className="min-w-0 flex flex-col gap-0.5">
-                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                          {m.settings.desktopNotificationsLabel}
-                        </span>
-                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                          {m.settings.desktopNotificationsDesc}
-                        </span>
-                      </div>
-                      <Switch
-                        checked={effectiveGeneralPrefs.desktopNotifications}
-                        disabled={busyPreferences || !onUpdateGeneralPreferences}
-                        ariaLabel={m.settings.desktopNotificationsLabel}
-                        onCheckedChange={(checked) =>
-                          void handleToggleDesktopNotifications(checked)
-                        }
-                      />
-                    </div>
-
-                    {/* Data & Diagnostics */}
-                    {(Boolean(dataDirPath) || Boolean(onRevealDataDir)) && (
                       <div className="flex flex-wrap items-center justify-between gap-4 py-4">
-                        <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                        <div className="flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                            {m.settings.dataDirLabel}
+                            {m.settings.languageLabel}
                           </span>
-                          {dataDirPath && (
-                            <span
-                              title={dataDirPath}
-                              className="truncate font-mono text-[11.5px] text-[var(--ink-muted)]"
-                            >
-                              {dataDirPath}
-                            </span>
-                          )}
+                          <span className="text-[12px] text-[var(--ink-muted)]">
+                            {m.settings.languageHint}
+                          </span>
                         </div>
-                        {onRevealDataDir && (
-                          <button
-                            type="button"
-                            disabled={busyRevealDataDir}
-                            onClick={() => void handleRevealDataDir()}
-                            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
-                          >
-                            <FolderOpen size={13} weight="regular" aria-hidden="true" />
-                            <span>{m.settings.revealDataDir}</span>
-                          </button>
-                        )}
+                        <SegmentedControl
+                          ariaLabel={m.settings.languageLabel}
+                          value={localePreference}
+                          options={[
+                            { value: 'system' as const, label: m.settings.langSystem },
+                            { value: 'zh-CN' as const, label: m.settings.langZh },
+                            { value: 'en' as const, label: m.settings.langEn }
+                          ]}
+                          onChange={onChangeLocale}
+                        />
                       </div>
-                    )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {m.settings.sendKeyLabel}
+                          </span>
+                          <span className="text-[12px] text-[var(--ink-muted)]">
+                            {m.settings.sendKeyHint}
+                          </span>
+                        </div>
+                        <SegmentedControl
+                          ariaLabel={m.settings.sendKeyLabel}
+                          value={sendShortcut}
+                          options={[
+                            { value: 'enter' as const, label: m.settings.sendEnterShort },
+                            { value: 'mod-enter' as const, label: m.settings.sendModEnterShort }
+                          ]}
+                          onChange={onChangeSendShortcut}
+                        />
+                      </div>
+                    </div>
                   </div>
 
-                  {/* Software Updates — Flat Borderless Section */}
-                  <section
-                    aria-label={m.updater.sectionTitle}
-                    className="flex flex-col gap-3.5 border-t border-[var(--edge-whisper)] pt-5"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-4">
-                      <div className="min-w-0 flex flex-col gap-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                            {m.updater.sectionTitle}
-                          </span>
-                          {currentVersionBare && (
-                            <span className="rounded-md bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--ink-secondary)] tabular-nums">
-                              v{currentVersionBare}
-                            </span>
-                          )}
-                        </div>
-
-                        <div role="status" aria-live="polite" className="text-[12px] leading-relaxed">
-                          {!effectiveUpdateState.supported ? (
-                            <span className="text-[var(--ink-muted)]">
-                              {m.updater.unavailableInWeb}
-                            </span>
-                          ) : effectiveUpdateState.status === 'checking' ? (
-                            <span className="text-[var(--ink-muted)]">{m.updater.checking}</span>
-                          ) : effectiveUpdateState.status === 'up-to-date' ? (
-                            <span className="inline-flex items-center gap-1 text-[var(--tone-emerald)]">
-                              <Check size={13} weight="bold" aria-hidden="true" />
-                              <span>{m.updater.upToDate}</span>
-                            </span>
-                          ) : effectiveUpdateState.status === 'available' ? (
-                            <span className="font-medium text-[var(--accent-ink)]">
-                              {m.updater.available(latestVersionBare || currentVersionBare)}
-                            </span>
-                          ) : effectiveUpdateState.status === 'downloading' ? (
-                            <span className="font-medium text-[var(--accent-ink)] tabular-nums">
-                              {m.updater.downloading(
-                                latestVersionBare || currentVersionBare,
-                                downloadPercent
-                              )}
-                            </span>
-                          ) : effectiveUpdateState.status === 'ready' ? (
-                            <span className="inline-flex items-center gap-1 font-medium text-[var(--tone-emerald)]">
-                              <ArrowCircleUp size={13} weight="fill" aria-hidden="true" />
-                              <span>
-                                {m.updater.readyTitle(latestVersionBare || currentVersionBare)}
-                              </span>
-                            </span>
-                          ) : currentVersionBare ? (
-                            <span className="text-[var(--ink-muted)]">
-                              {m.updater.currentVersion(currentVersionBare)}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-
-                      {effectiveUpdateState.supported && (
-                        <div className="shrink-0">
-                          {effectiveUpdateState.status === 'ready' ? (
-                            <button
-                              type="button"
-                              disabled={restartingUpdate || !onInstallUpdate}
-                              onClick={() => void handleInstallUpdate()}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                            >
-                              <ArrowClockwise
-                                size={13}
-                                weight="regular"
-                                className={restartingUpdate ? 'animate-spin' : ''}
-                                aria-hidden="true"
-                              />
-                              <span>
-                                {restartingUpdate ? m.updater.restarting : m.updater.restartToUpdate}
-                              </span>
-                            </button>
-                          ) : effectiveUpdateState.status === 'available' ? (
-                            <button
-                              type="button"
-                              disabled={startingDownload || !onDownloadUpdate}
-                              onClick={() => void handleDownloadUpdate()}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                            >
-                              <DownloadSimple size={13} weight="bold" aria-hidden="true" />
-                              <span>{m.updater.downloadNow}</span>
-                            </button>
-                          ) : effectiveUpdateState.status === 'downloading' ? (
-                            <span className="inline-flex h-7 w-7 items-center justify-center text-[var(--accent-ink)]">
-                              <ArrowClockwise
-                                size={14}
-                                weight="regular"
-                                className="animate-spin"
-                                aria-hidden="true"
-                              />
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={
-                                effectiveUpdateState.status === 'checking' || !onCheckForUpdate
-                              }
-                              onClick={() => void handleCheckForUpdate()}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                            >
-                              <ArrowClockwise
-                                size={13}
-                                weight="regular"
-                                className={
-                                  effectiveUpdateState.status === 'checking' ? 'animate-spin' : ''
-                                }
-                                aria-hidden="true"
-                              />
-                              <span>
-                                {effectiveUpdateState.status === 'checking'
-                                  ? m.updater.checking
-                                  : m.updater.checkNow}
-                              </span>
-                            </button>
-                          )}
-                        </div>
-                      )}
+                  {/* Group 2: Conversation & Reasoning */}
+                  <div className="flex flex-col">
+                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                      {groupLabels.conversationReasoning}
                     </div>
-
-                    {effectiveUpdateState.supported &&
-                      effectiveUpdateState.status === 'downloading' && (
-                        <div
-                          role="progressbar"
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={downloadPercent}
-                          aria-label={m.updater.downloading(
-                            latestVersionBare || currentVersionBare,
-                            downloadPercent
-                          )}
-                          className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-field)]"
-                        >
-                          {downloadPercent !== undefined ? (
-                            <div
-                              className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-200 ease-out"
-                              style={{ width: `${downloadPercent}%` }}
-                            />
-                          ) : (
-                            <div className="h-full w-1/3 rounded-full bg-[var(--accent)] animate-pulse" />
-                          )}
-                        </div>
-                      )}
-
-                    {effectiveUpdateState.supported && effectiveUpdateState.isReadOnlyVolume && (
-                      <div
-                        role="alert"
-                        className="flex items-start gap-2 rounded-xl bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-amber)]"
-                      >
-                        <WarningCircle
-                          size={15}
-                          weight="fill"
-                          className="mt-0.5 shrink-0"
-                          aria-hidden="true"
-                        />
-                        <span>{m.updater.readOnlyVolumeHint}</span>
-                      </div>
-                    )}
-
-                    {effectiveUpdateState.supported &&
-                      effectiveUpdateState.status === 'error' &&
-                      !effectiveUpdateState.isReadOnlyVolume &&
-                      effectiveUpdateState.error && (
-                        <div
-                          role="alert"
-                          className="flex items-start gap-2 rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-rose)]"
-                        >
-                          <WarningCircle
-                            size={15}
-                            weight="fill"
-                            className="mt-0.5 shrink-0"
-                            aria-hidden="true"
-                          />
-                          <span className="min-w-0 break-words">{effectiveUpdateState.error}</span>
-                        </div>
-                      )}
-
-                    {effectiveUpdateState.supported && releaseNotesText.length > 0 && (
-                      <div className="flex flex-col gap-2">
-                        <button
-                          type="button"
-                          aria-expanded={showReleaseNotes}
-                          onClick={() => setShowReleaseNotes((prev) => !prev)}
-                          className="inline-flex w-fit items-center gap-1.5 rounded-md py-0.5 text-[12px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                        >
-                          {showReleaseNotes ? (
-                            <CaretDown size={12} weight="bold" aria-hidden="true" />
-                          ) : (
-                            <CaretRight size={12} weight="bold" aria-hidden="true" />
-                          )}
-                          <span>{m.updater.releaseNotes}</span>
-                          {latestVersionBare && (
-                            <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                              v{latestVersionBare}
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                      {/* Global Custom Instructions (no ugly native resize grippy) */}
+                      <div className="flex flex-col gap-2.5 py-4">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex flex-col gap-0.5">
+                            <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                              {m.settings.customInstructionsLabel}
+                            </span>
+                            <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                              {m.settings.customInstructionsDesc}
+                            </span>
+                          </div>
+                          {customInstructionsSaved && (
+                            <span
+                              role="status"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--tone-emerald-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--tone-emerald)]"
+                            >
+                              <Check size={11} weight="bold" aria-hidden="true" />
+                              <span>{m.settings.customInstructionsSaved}</span>
                             </span>
                           )}
-                        </button>
-                        {showReleaseNotes && (
-                          <div className="max-h-44 overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-[var(--surface-field)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
-                            {releaseNotesText}
-                          </div>
-                        )}
+                        </div>
+                        <textarea
+                          rows={3}
+                          value={customInstructionsDraft}
+                          disabled={!onUpdateGeneralPreferences}
+                          onFocus={() => {
+                            customInstructionsFocusedRef.current = true;
+                          }}
+                          onBlur={() => {
+                            customInstructionsFocusedRef.current = false;
+                            void handleSaveCustomInstructions();
+                          }}
+                          onChange={(e) => {
+                            setCustomInstructionsDraft(e.target.value);
+                            if (customInstructionsSaved) {
+                              setCustomInstructionsSaved(false);
+                            }
+                          }}
+                          placeholder={m.settings.customInstructionsPlaceholder}
+                          aria-label={m.settings.customInstructionsLabel}
+                          className="min-h-[88px] max-h-[180px] w-full resize-none overflow-y-auto rounded-xl bg-[var(--surface-field)] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] ring-1 ring-inset ring-[var(--edge-whisper)] focus:outline-none focus:ring-[var(--accent-focus-ring)] disabled:opacity-55"
+                        />
                       </div>
-                    )}
 
-                    {effectiveUpdateState.supported && (
-                      <div className="flex items-center justify-between gap-4 pt-1">
+                      {/* Default Expand Thinking */}
+                      <div className="flex items-center justify-between gap-4 py-4">
                         <div className="min-w-0 flex flex-col gap-0.5">
-                          <span className="text-[13px] font-medium text-[var(--ink-primary)]">
-                            {m.updater.autoDownloadLabel}
+                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {m.settings.defaultExpandThinkingLabel}
                           </span>
                           <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                            {m.updater.autoDownloadDesc}
+                            {m.settings.defaultExpandThinkingDesc}
                           </span>
                         </div>
                         <Switch
-                          checked={effectiveUpdateState.autoDownload}
-                          disabled={!onSetAutoDownloadUpdates}
-                          ariaLabel={m.updater.autoDownloadLabel}
-                          onCheckedChange={(checked) => onSetAutoDownloadUpdates?.(checked)}
+                          checked={effectiveGeneralPrefs.defaultExpandThinking}
+                          disabled={busyPreferences || !onUpdateGeneralPreferences}
+                          ariaLabel={m.settings.defaultExpandThinkingLabel}
+                          onCheckedChange={(checked) =>
+                            void applyGeneralPreferencesPatch({ defaultExpandThinking: checked })
+                          }
                         />
                       </div>
-                    )}
-                  </section>
+
+                      {/* Desktop Notifications */}
+                      <div className="flex items-center justify-between gap-4 py-4">
+                        <div className="min-w-0 flex flex-col gap-0.5">
+                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {m.settings.desktopNotificationsLabel}
+                          </span>
+                          <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                            {m.settings.desktopNotificationsDesc}
+                          </span>
+                        </div>
+                        <Switch
+                          checked={effectiveGeneralPrefs.desktopNotifications}
+                          disabled={busyPreferences || !onUpdateGeneralPreferences}
+                          ariaLabel={m.settings.desktopNotificationsLabel}
+                          onCheckedChange={(checked) =>
+                            void handleToggleDesktopNotifications(checked)
+                          }
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Group 3: Data & Updates */}
+                  <div className="flex flex-col">
+                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                      {groupLabels.dataUpdates}
+                    </div>
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                      {/* Data & Diagnostics */}
+                      {(Boolean(dataDirPath) || Boolean(onRevealDataDir)) && (
+                        <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                          <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                            <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                              {m.settings.dataDirLabel}
+                            </span>
+                            {dataDirPath && (
+                              <span
+                                title={dataDirPath}
+                                className="truncate font-mono text-[11.5px] text-[var(--ink-muted)]"
+                              >
+                                {dataDirPath}
+                              </span>
+                            )}
+                          </div>
+                          {onRevealDataDir && (
+                            <button
+                              type="button"
+                              disabled={busyRevealDataDir}
+                              onClick={() => void handleRevealDataDir()}
+                              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                            >
+                              <FolderOpen size={13} weight="regular" aria-hidden="true" />
+                              <span>{m.settings.revealDataDir}</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Software Updates */}
+                      <section
+                        aria-label={m.updater.sectionTitle}
+                        className="flex flex-col gap-3.5 py-4"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-4">
+                          <div className="min-w-0 flex flex-col gap-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                                {m.updater.sectionTitle}
+                              </span>
+                              {currentVersionBare && (
+                                <span className="rounded-md bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--ink-secondary)] tabular-nums">
+                                  v{currentVersionBare}
+                                </span>
+                              )}
+                            </div>
+
+                            <div
+                              role="status"
+                              aria-live="polite"
+                              className="text-[12px] leading-relaxed"
+                            >
+                              {!effectiveUpdateState.supported ? (
+                                <span className="text-[var(--ink-muted)]">
+                                  {m.updater.unavailableInWeb}
+                                </span>
+                              ) : effectiveUpdateState.status === 'checking' ? (
+                                <span className="text-[var(--ink-muted)]">{m.updater.checking}</span>
+                              ) : effectiveUpdateState.status === 'up-to-date' ? (
+                                <span className="inline-flex items-center gap-1 text-[var(--tone-emerald)]">
+                                  <Check size={13} weight="bold" aria-hidden="true" />
+                                  <span>{m.updater.upToDate}</span>
+                                </span>
+                              ) : effectiveUpdateState.status === 'available' ? (
+                                <span className="font-medium text-[var(--accent-ink)]">
+                                  {m.updater.available(latestVersionBare || currentVersionBare)}
+                                </span>
+                              ) : effectiveUpdateState.status === 'downloading' ? (
+                                <span className="font-medium text-[var(--accent-ink)] tabular-nums">
+                                  {m.updater.downloading(
+                                    latestVersionBare || currentVersionBare,
+                                    downloadPercent
+                                  )}
+                                </span>
+                              ) : effectiveUpdateState.status === 'ready' ? (
+                                <span className="inline-flex items-center gap-1 font-medium text-[var(--tone-emerald)]">
+                                  <ArrowCircleUp size={13} weight="fill" aria-hidden="true" />
+                                  <span>
+                                    {m.updater.readyTitle(latestVersionBare || currentVersionBare)}
+                                  </span>
+                                </span>
+                              ) : currentVersionBare ? (
+                                <span className="text-[var(--ink-muted)]">
+                                  {m.updater.currentVersion(currentVersionBare)}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          {effectiveUpdateState.supported && (
+                            <div className="shrink-0">
+                              {effectiveUpdateState.status === 'ready' ? (
+                                <button
+                                  type="button"
+                                  disabled={restartingUpdate || !onInstallUpdate}
+                                  onClick={() => void handleInstallUpdate()}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                                >
+                                  <ArrowClockwise
+                                    size={13}
+                                    weight="regular"
+                                    className={restartingUpdate ? 'animate-spin' : ''}
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {restartingUpdate
+                                      ? m.updater.restarting
+                                      : m.updater.restartToUpdate}
+                                  </span>
+                                </button>
+                              ) : effectiveUpdateState.status === 'available' ? (
+                                <button
+                                  type="button"
+                                  disabled={startingDownload || !onDownloadUpdate}
+                                  onClick={() => void handleDownloadUpdate()}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                                >
+                                  <DownloadSimple size={13} weight="bold" aria-hidden="true" />
+                                  <span>{m.updater.downloadNow}</span>
+                                </button>
+                              ) : effectiveUpdateState.status === 'downloading' ? (
+                                <span className="inline-flex h-7 w-7 items-center justify-center text-[var(--accent-ink)]">
+                                  <ArrowClockwise
+                                    size={14}
+                                    weight="regular"
+                                    className="animate-spin"
+                                    aria-hidden="true"
+                                  />
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={
+                                    effectiveUpdateState.status === 'checking' || !onCheckForUpdate
+                                  }
+                                  onClick={() => void handleCheckForUpdate()}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                                >
+                                  <ArrowClockwise
+                                    size={13}
+                                    weight="regular"
+                                    className={
+                                      effectiveUpdateState.status === 'checking'
+                                        ? 'animate-spin'
+                                        : ''
+                                    }
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {effectiveUpdateState.status === 'checking'
+                                      ? m.updater.checking
+                                      : m.updater.checkNow}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {effectiveUpdateState.supported &&
+                          effectiveUpdateState.status === 'downloading' && (
+                            <div
+                              role="progressbar"
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={downloadPercent}
+                              aria-label={m.updater.downloading(
+                                latestVersionBare || currentVersionBare,
+                                downloadPercent
+                              )}
+                              className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-field)]"
+                            >
+                              {downloadPercent !== undefined ? (
+                                <div
+                                  className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-200 ease-out"
+                                  style={{ width: `${downloadPercent}%` }}
+                                />
+                              ) : (
+                                <div className="h-full w-1/3 rounded-full bg-[var(--accent)] animate-pulse" />
+                              )}
+                            </div>
+                          )}
+
+                        {effectiveUpdateState.supported && effectiveUpdateState.isReadOnlyVolume && (
+                          <div
+                            role="alert"
+                            className="flex items-start gap-2 rounded-xl bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-amber)]"
+                          >
+                            <WarningCircle
+                              size={15}
+                              weight="fill"
+                              className="mt-0.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span>{m.updater.readOnlyVolumeHint}</span>
+                          </div>
+                        )}
+
+                        {effectiveUpdateState.supported &&
+                          effectiveUpdateState.status === 'error' &&
+                          !effectiveUpdateState.isReadOnlyVolume &&
+                          effectiveUpdateState.error && (
+                            <div
+                              role="alert"
+                              className="flex items-start gap-2 rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-rose)]"
+                            >
+                              <WarningCircle
+                                size={15}
+                                weight="fill"
+                                className="mt-0.5 shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span className="min-w-0 break-words">
+                                {effectiveUpdateState.error}
+                              </span>
+                            </div>
+                          )}
+
+                        {effectiveUpdateState.supported && releaseNotesText.length > 0 && (
+                          <div className="flex flex-col gap-2">
+                            <button
+                              type="button"
+                              aria-expanded={showReleaseNotes}
+                              onClick={() => setShowReleaseNotes((prev) => !prev)}
+                              className="inline-flex w-fit items-center gap-1.5 rounded-md py-0.5 text-[12px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                            >
+                              {showReleaseNotes ? (
+                                <CaretDown size={12} weight="bold" aria-hidden="true" />
+                              ) : (
+                                <CaretRight size={12} weight="bold" aria-hidden="true" />
+                              )}
+                              <span>{m.updater.releaseNotes}</span>
+                              {latestVersionBare && (
+                                <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                                  v{latestVersionBare}
+                                </span>
+                              )}
+                            </button>
+                            {showReleaseNotes && (
+                              <div className="max-h-44 overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-[var(--surface-field)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
+                                {releaseNotesText}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </section>
+
+                      {effectiveUpdateState.supported && (
+                        <div className="flex items-center justify-between gap-4 py-4">
+                          <div className="min-w-0 flex flex-col gap-0.5">
+                            <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                              {m.updater.autoDownloadLabel}
+                            </span>
+                            <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                              {m.updater.autoDownloadDesc}
+                            </span>
+                          </div>
+                          <Switch
+                            checked={effectiveUpdateState.autoDownload}
+                            disabled={!onSetAutoDownloadUpdates}
+                            ariaLabel={m.updater.autoDownloadLabel}
+                            onCheckedChange={(checked) => onSetAutoDownloadUpdates?.(checked)}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
               )}
 
-              {/* Unified Model Providers — Flat Master-Detail (ZERO nested card cages) */}
+              {/* Unified Model Providers — Airy Master-Detail with Grouped Hairline Surfaces */}
               {section === 'providers' && (
-                <div className="grid grid-cols-[172px_minmax(0,1fr)] gap-7 min-h-0">
+                <div className="grid grid-cols-[164px_minmax(0,1fr)] items-start gap-6">
                   {/* Provider Directory */}
                   <div className="flex flex-col gap-4">
                     <div className="flex flex-col gap-0.5">
@@ -1826,7 +1950,7 @@ export function SettingsDialog({
                             type="button"
                             aria-selected={selected}
                             onClick={() => selectProviderTab(preset.id)}
-                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                            className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
                               selected
                                 ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
                                 : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
@@ -1874,7 +1998,7 @@ export function SettingsDialog({
                             type="button"
                             aria-selected={selected}
                             onClick={() => selectProviderTab(engineType)}
-                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                            className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
                               selected
                                 ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
                                 : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
@@ -1907,7 +2031,7 @@ export function SettingsDialog({
                         type="button"
                         aria-selected={selectedProvider === 'oauth'}
                         onClick={() => selectProviderTab('oauth')}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                        className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
                           selectedProvider === 'oauth'
                             ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
                             : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
@@ -1918,305 +2042,354 @@ export function SettingsDialog({
                     </div>
                   </div>
 
-                  {/* Provider Detail — Pure Open Typographic Flow */}
+                  {/* Provider Detail — Grouped Hairline Panels */}
                   <div className="flex min-w-0 flex-col gap-6">
                     {activePreset && (
                       <>
-                        <section className="flex flex-col gap-4">
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="flex items-center gap-2">
-                              <Key size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
-                              <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
-                                {activePreset.id === 'custom'
-                                  ? m.settings.providerCustomName
-                                  : activePreset.label}
-                              </h3>
-                            </div>
-                            {activeVisualState === 'verified' ? (
-                              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--tone-emerald)]">
-                                <span>{m.settings.verified}</span>
-                                {activeCredential?.source === 'env' && (
-                                  <span className="rounded bg-[var(--surface-field)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]">
-                                    {m.settings.fromEnv}
-                                  </span>
-                                )}
-                                {activeCredential?.maskedHint ? `· ${activeCredential.maskedHint}` : ''}
-                              </span>
-                            ) : activeVisualState === 'invalid' ? (
-                              <span className="text-[12px] font-medium text-[var(--tone-rose)]">
-                                {m.settings.invalid}
-                                {activeCredential?.maskedHint ? ` · ${activeCredential.maskedHint}` : ''}
-                              </span>
-                            ) : activeVisualState === 'unverified' ? (
-                              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--tone-amber)]">
-                                {activeCredential?.source === 'env' && (
-                                  <span className="rounded bg-[var(--surface-field)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]">
-                                    {m.settings.fromEnv}
-                                  </span>
-                                )}
-                                <span>{m.settings.unverified}</span>
-                                {activeCredential?.maskedHint ? `· ${activeCredential.maskedHint}` : ''}
-                              </span>
-                            ) : (
-                              <span className="text-[12px] text-[var(--ink-muted)]">
-                                {m.settings.notConfigured}
-                              </span>
-                            )}
+                        {/* Panel 1: Connection & Credentials */}
+                        <div className="flex flex-col">
+                          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                            {groupLabels.connectionCredentials}
                           </div>
-
-                          {activeVisualState === 'invalid' && activeCredential?.lastError && (
-                            <div
-                              role="alert"
-                              className="rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-rose)]"
-                            >
-                              {activeCredential.lastError}
-                            </div>
-                          )}
-
-                          {activeCredential?.isLegacy && (
-                            <div
-                              role="status"
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12px] text-[var(--tone-amber)]"
-                            >
-                              <span className="leading-relaxed">{m.settings.legacyHint}</span>
-                              <div className="flex items-center gap-2 shrink-0">
-                                <button
-                                  type="button"
-                                  disabled={fetchingModels}
-                                  onClick={() => void handleFetchModels()}
-                                  className="rounded-md bg-[var(--surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
-                                >
-                                  {m.settings.fetchModels}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={busyKey}
-                                  onClick={() => void handleClearCredential()}
-                                  className="rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
-                                >
-                                  {m.settings.clearCredential}
-                                </button>
+                          <section className="flex flex-col gap-4 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="flex items-center gap-2">
+                                <Key
+                                  size={15}
+                                  weight="regular"
+                                  className="text-[var(--ink-muted)]"
+                                  aria-hidden="true"
+                                />
+                                <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                                  {activePreset.id === 'custom'
+                                    ? m.settings.providerCustomName
+                                    : activePreset.label}
+                                </h3>
                               </div>
-                            </div>
-                          )}
-
-                          <div className="flex flex-col gap-1.5">
-                            <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                              {m.settings.baseUrlLabel}
-                            </label>
-                            <input
-                              type="url"
-                              autoComplete="off"
-                              value={activeBaseUrlValue}
-                              onChange={(e) =>
-                                setUrlDrafts((prev) => ({
-                                  ...prev,
-                                  [activePreset.id]: e.target.value
-                                }))
-                              }
-                              placeholder={activePreset.defaultBaseUrl || 'https://...'}
-                              className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                            />
-                          </div>
-
-                          <div className="flex flex-col gap-1.5">
-                            <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                              {m.settings.apiKeyLabel}
-                            </label>
-                            <input
-                              type="password"
-                              autoComplete="off"
-                              value={activeKeyDraft}
-                              onChange={(e) =>
-                                setKeyDrafts((prev) => ({
-                                  ...prev,
-                                  [activePreset.id]: e.target.value
-                                }))
-                              }
-                              placeholder={
-                                activeCredential?.configured
-                                  ? m.settings.apiKeyPlaceholderRotate
-                                  : m.settings.apiKeyPlaceholderNew
-                              }
-                              className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                            />
-                          </div>
-
-                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                            <button
-                              type="button"
-                              disabled={fetchingModels}
-                              onClick={() => void handleFetchModels()}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
-                            >
-                              <ArrowClockwise
-                                size={13}
-                                weight="regular"
-                                className={fetchingModels ? 'animate-spin' : ''}
-                                aria-hidden="true"
-                              />
-                              <span>
-                                {fetchingModels ? m.settings.fetchingModels : m.settings.fetchModels}
-                              </span>
-                            </button>
-
-                            <div className="flex items-center gap-2">
-                              {activeCredential?.configured && (
-                                <button
-                                  type="button"
-                                  disabled={busyKey}
-                                  onClick={() => void handleClearCredential()}
-                                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
-                                >
-                                  <Trash size={13} weight="regular" aria-hidden="true" />
-                                  <span>{m.settings.clearCredential}</span>
-                                </button>
+                              {activeVisualState === 'verified' ? (
+                                <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--tone-emerald)]">
+                                  <span>{m.settings.verified}</span>
+                                  {activeCredential?.source === 'env' && (
+                                    <span className="rounded bg-[var(--surface-field)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]">
+                                      {m.settings.fromEnv}
+                                    </span>
+                                  )}
+                                  {activeCredential?.maskedHint
+                                    ? `· ${activeCredential.maskedHint}`
+                                    : ''}
+                                </span>
+                              ) : activeVisualState === 'invalid' ? (
+                                <span className="text-[12px] font-medium text-[var(--tone-rose)]">
+                                  {m.settings.invalid}
+                                  {activeCredential?.maskedHint
+                                    ? ` · ${activeCredential.maskedHint}`
+                                    : ''}
+                                </span>
+                              ) : activeVisualState === 'unverified' ? (
+                                <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--tone-amber)]">
+                                  {activeCredential?.source === 'env' && (
+                                    <span className="rounded bg-[var(--surface-field)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]">
+                                      {m.settings.fromEnv}
+                                    </span>
+                                  )}
+                                  <span>{m.settings.unverified}</span>
+                                  {activeCredential?.maskedHint
+                                    ? `· ${activeCredential.maskedHint}`
+                                    : ''}
+                                </span>
+                              ) : (
+                                <span className="text-[12px] text-[var(--ink-muted)]">
+                                  {m.settings.notConfigured}
+                                </span>
                               )}
+                            </div>
+
+                            {activeVisualState === 'invalid' && activeCredential?.lastError && (
+                              <div
+                                role="alert"
+                                className="rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-rose)]"
+                              >
+                                {activeCredential.lastError}
+                              </div>
+                            )}
+
+                            {activeCredential?.isLegacy && (
+                              <div
+                                role="status"
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12px] text-[var(--tone-amber)]"
+                              >
+                                <span className="leading-relaxed">{m.settings.legacyHint}</span>
+                                <div className="flex shrink-0 items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={fetchingModels}
+                                    onClick={() => void handleFetchModels()}
+                                    className="rounded-md bg-[var(--surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                                  >
+                                    {m.settings.fetchModels}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyKey}
+                                    onClick={() => void handleClearCredential()}
+                                    className="rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
+                                  >
+                                    {m.settings.clearCredential}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                                {m.settings.baseUrlLabel}
+                              </label>
+                              <input
+                                type="url"
+                                autoComplete="off"
+                                value={activeBaseUrlValue}
+                                onChange={(e) =>
+                                  setUrlDrafts((prev) => ({
+                                    ...prev,
+                                    [activePreset.id]: e.target.value
+                                  }))
+                                }
+                                placeholder={activePreset.defaultBaseUrl || 'https://...'}
+                                className={`w-full px-3 py-2 font-mono text-[12.5px] ${inputFieldClass}`}
+                              />
+                            </div>
+
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                                {m.settings.apiKeyLabel}
+                              </label>
+                              <input
+                                type="password"
+                                autoComplete="off"
+                                value={activeKeyDraft}
+                                onChange={(e) =>
+                                  setKeyDrafts((prev) => ({
+                                    ...prev,
+                                    [activePreset.id]: e.target.value
+                                  }))
+                                }
+                                placeholder={
+                                  activeCredential?.configured
+                                    ? m.settings.apiKeyPlaceholderRotate
+                                    : m.settings.apiKeyPlaceholderNew
+                                }
+                                className={`w-full px-3 py-2 font-mono text-[12.5px] ${inputFieldClass}`}
+                              />
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                               <button
                                 type="button"
-                                disabled={busyKey || (!activeKeyDraft.trim() && !canUpdateBaseUrlOnly)}
-                                onClick={() => void handleSaveCredential()}
-                                className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                                disabled={fetchingModels}
+                                onClick={() => void handleFetchModels()}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
                               >
-                                {busyKey
-                                  ? m.common.saving
-                                  : canUpdateBaseUrlOnly
-                                    ? m.settings.updateBaseUrl
-                                    : m.settings.saveCredential}
+                                <ArrowClockwise
+                                  size={13}
+                                  weight="regular"
+                                  className={fetchingModels ? 'animate-spin' : ''}
+                                  aria-hidden="true"
+                                />
+                                <span>
+                                  {fetchingModels
+                                    ? m.settings.fetchingModels
+                                    : m.settings.fetchModels}
+                                </span>
                               </button>
+
+                              <div className="flex items-center gap-2">
+                                {activeCredential?.configured && (
+                                  <button
+                                    type="button"
+                                    disabled={busyKey}
+                                    onClick={() => void handleClearCredential()}
+                                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
+                                  >
+                                    <Trash size={13} weight="regular" aria-hidden="true" />
+                                    <span>{m.settings.clearCredential}</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={
+                                    busyKey || (!activeKeyDraft.trim() && !canUpdateBaseUrlOnly)
+                                  }
+                                  onClick={() => void handleSaveCredential()}
+                                  className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                                >
+                                  {busyKey
+                                    ? m.common.saving
+                                    : canUpdateBaseUrlOnly
+                                      ? m.settings.updateBaseUrl
+                                      : m.settings.saveCredential}
+                                </button>
+                              </div>
                             </div>
-                          </div>
 
-                          {fetchStatusNote && (
-                            <p className="text-[12px] text-[var(--ink-muted)]">{fetchStatusNote}</p>
-                          )}
-                        </section>
+                            {fetchStatusNote && (
+                              <p className="text-[12px] text-[var(--ink-muted)]">
+                                {fetchStatusNote}
+                              </p>
+                            )}
+                          </section>
+                        </div>
 
-                        <div className="h-px bg-[var(--edge-whisper)]" />
-
-                        {/* Flat Borderless Models List */}
-                        <section className="flex flex-col gap-3">
-                          <h4 className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                        {/* Panel 2: Available Models (with inline 2nd-level drill-in) */}
+                        <div className="flex flex-col">
+                          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
                             {m.settings.modelsListTitle}
-                          </h4>
+                          </div>
+                          <section className="flex flex-col gap-3 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                            {providerModelsList.length === 0 ? (
+                              <p className="text-[12.5px] text-[var(--ink-muted)]">
+                                {m.settings.noModelsYet}
+                              </p>
+                            ) : (
+                              <>
+                                {providerModelsList.length > 6 && (
+                                  <div className="relative flex items-center">
+                                    <MagnifyingGlass
+                                      size={13}
+                                      weight="regular"
+                                      aria-hidden="true"
+                                      className="pointer-events-none absolute left-3 text-[var(--ink-muted)]"
+                                    />
+                                    <input
+                                      type="search"
+                                      value={modelSearchQuery}
+                                      onChange={(e) => setModelSearchQuery(e.target.value)}
+                                      placeholder={m.settings.searchModelsPlaceholder}
+                                      className={`w-full py-1.5 pl-8 pr-3 text-[12.5px] ${inputFieldClass}`}
+                                    />
+                                  </div>
+                                )}
+                                <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
+                                  {filteredProviderModels.map((item) => {
+                                    const canRemove = Boolean(
+                                      onRemoveModel && configuredModelIds.has(item.modelId)
+                                    );
+                                    return (
+                                      <div
+                                        key={item.modelId}
+                                        className="-mx-2 flex items-center justify-between gap-3 rounded-lg px-2 py-2.5 hover:bg-[var(--surface-hover)] transition-colors"
+                                      >
+                                        <div className="min-w-0 flex-1 flex flex-col">
+                                          <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                                            {item.displayName}
+                                          </span>
+                                          <span className="truncate font-mono text-[11px] text-[var(--ink-muted)] tabular-nums">
+                                            {item.modelId} ·{' '}
+                                            {formatCompactTokens(item.effectiveContextLimit)} /{' '}
+                                            {formatCompactTokens(item.maxContextWindow)}
+                                          </span>
+                                        </div>
 
-                          {providerModelsList.length === 0 ? (
-                            <p className="text-[12.5px] text-[var(--ink-muted)]">
-                              {m.settings.noModelsYet}
-                            </p>
-                          ) : (
-                            <>
-                              {providerModelsList.length > 6 && (
-                                <div className="relative flex items-center">
-                                  <MagnifyingGlass
-                                    size={13}
-                                    weight="regular"
-                                    aria-hidden="true"
-                                    className="pointer-events-none absolute left-3 text-[var(--ink-muted)]"
-                                  />
-                                  <input
-                                    type="search"
-                                    value={modelSearchQuery}
-                                    onChange={(e) => setModelSearchQuery(e.target.value)}
-                                    placeholder={m.settings.searchModelsPlaceholder}
-                                    className="w-full rounded-lg bg-[var(--surface-field)] py-1.5 pl-8 pr-3 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                                  />
-                                </div>
-                              )}
-                              <div className="flex flex-col gap-0.5">
-                                {filteredProviderModels.map((item) => {
-                                  const canRemove = Boolean(
-                                    onRemoveModel && configuredModelIds.has(item.modelId)
-                                  );
-                                  return (
-                                    <div
-                                      key={item.modelId}
-                                      className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2 hover:bg-[var(--surface-hover)] transition-colors"
-                                    >
-                                      <div className="min-w-0 flex-1 flex flex-col">
-                                        <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
-                                          {item.displayName}
-                                        </span>
-                                        <span className="truncate font-mono text-[11px] text-[var(--ink-muted)]">
-                                          {item.modelId} · {formatCompactTokens(item.effectiveContextLimit)} /{' '}
-                                          {formatCompactTokens(item.maxContextWindow)}
-                                        </span>
-                                      </div>
-
-                                      <div className="flex shrink-0 items-center gap-2">
-                                        {canRemove && (
+                                        <div className="flex shrink-0 items-center gap-2">
+                                          {canRemove && (
+                                            <button
+                                              type="button"
+                                              disabled={removingModelId === item.modelId}
+                                              aria-label={m.settings.removeModel}
+                                              title={m.settings.removeModel}
+                                              onClick={() => void handleRemoveModel(item.modelId)}
+                                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] disabled:opacity-45 transition-colors cursor-pointer"
+                                            >
+                                              <Trash size={13} weight="regular" aria-hidden="true" />
+                                            </button>
+                                          )}
                                           <button
                                             type="button"
-                                            disabled={removingModelId === item.modelId}
-                                            aria-label={m.settings.removeModel}
-                                            title={m.settings.removeModel}
-                                            onClick={() => void handleRemoveModel(item.modelId)}
-                                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] disabled:opacity-45 transition-colors cursor-pointer"
+                                            aria-label={m.settings.modelSettingsTitle(
+                                              item.displayName
+                                            )}
+                                            title={m.settings.modelSettingsTitle(item.displayName)}
+                                            onClick={() =>
+                                              setEditingModel(
+                                                activePreset
+                                                  ? {
+                                                      ...item,
+                                                      providerId:
+                                                        item.providerId ?? activePreset.id
+                                                    }
+                                                  : item
+                                              )
+                                            }
+                                            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                                           >
-                                            <Trash size={13} weight="regular" aria-hidden="true" />
+                                            <SlidersHorizontal
+                                              size={13}
+                                              weight="regular"
+                                              aria-hidden="true"
+                                            />
+                                            <CaretRight
+                                              size={11}
+                                              weight="bold"
+                                              aria-hidden="true"
+                                            />
                                           </button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          aria-label={m.settings.modelSettingsTitle(item.displayName)}
-                                          title={m.settings.modelSettingsTitle(item.displayName)}
-                                          onClick={() =>
-                                            setEditingModel(
-                                              activePreset
-                                                ? { ...item, providerId: item.providerId ?? activePreset.id }
-                                                : item
-                                            )
-                                          }
-                                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                                        >
-                                          <GearSix size={14} weight="regular" aria-hidden="true" />
-                                        </button>
-                                        <Switch
-                                          checked={item.enabled}
-                                          onCheckedChange={(checked) => void handleToggleModel(item, checked)}
-                                          ariaLabel={`${item.displayName} ${item.enabled ? m.common.enabled : m.common.disabled}`}
-                                        />
+                                          <Switch
+                                            checked={item.enabled}
+                                            onCheckedChange={(checked) =>
+                                              void handleToggleModel(item, checked)
+                                            }
+                                            ariaLabel={`${item.displayName} ${item.enabled ? m.common.enabled : m.common.disabled}`}
+                                          />
+                                        </div>
                                       </div>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </>
-                          )}
+                                    );
+                                  })}
+                                </div>
+                              </>
+                            )}
 
-                          <div className="flex items-center gap-2 pt-1">
-                            <input
-                              type="text"
-                              value={manualModelDraft}
-                              onChange={(e) => setManualModelDraft(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' && !e.nativeEvent.isComposing && manualModelDraft.trim()) {
-                                  e.preventDefault();
-                                  void handleAddManualModel();
-                                }
-                              }}
-                              placeholder={m.settings.manualModelPlaceholder}
-                              className="flex-1 min-w-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                            />
-                            <button
-                              type="button"
-                              disabled={!manualModelDraft.trim()}
-                              onClick={() => void handleAddManualModel()}
-                              className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                            >
-                              {m.settings.addManualModel}
-                            </button>
-                          </div>
-                        </section>
+                            <div className="flex items-center gap-2 border-t border-[var(--edge-whisper)] pt-3">
+                              <input
+                                type="text"
+                                value={manualModelDraft}
+                                onChange={(e) => setManualModelDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (
+                                    e.key === 'Enter' &&
+                                    !e.nativeEvent.isComposing &&
+                                    manualModelDraft.trim()
+                                  ) {
+                                    e.preventDefault();
+                                    void handleAddManualModel();
+                                  }
+                                }}
+                                placeholder={m.settings.manualModelPlaceholder}
+                                className={`flex-1 min-w-0 px-3 py-1.5 font-mono text-[12.5px] ${inputFieldClass}`}
+                              />
+                              <button
+                                type="button"
+                                disabled={!manualModelDraft.trim()}
+                                onClick={() => void handleAddManualModel()}
+                                className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                              >
+                                {m.settings.addManualModel}
+                              </button>
+                            </div>
+                          </section>
+                        </div>
                       </>
                     )}
 
                     {/* Opt-In Local CLI Bridges (Strict Zero Unsolicited Probing) */}
                     {activeBridgeType && (
-                      <section className="flex flex-col gap-4">
+                      <section className="flex flex-col gap-4 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
                         <div className="flex items-center justify-between gap-3">
                           <div className="flex items-center gap-2">
-                            <Terminal size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+                            <Terminal
+                              size={15}
+                              weight="regular"
+                              className="text-[var(--ink-muted)]"
+                              aria-hidden="true"
+                            />
                             <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
                               {activeBridgeType === 'bridge:codex' ? 'Codex CLI' : 'OpenCode'}
                             </h3>
@@ -2290,7 +2463,7 @@ export function SettingsDialog({
                                     }))
                                   }
                                   placeholder="codex"
-                                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                                  className={`w-full px-3 py-2 font-mono text-[12.5px] ${inputFieldClass}`}
                                 />
                               </div>
                             ) : (
@@ -2313,7 +2486,7 @@ export function SettingsDialog({
                                     }))
                                   }
                                   placeholder="http://127.0.0.1:4096"
-                                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                                  className={`w-full px-3 py-2 font-mono text-[12.5px] ${inputFieldClass}`}
                                 />
                               </div>
                             )}
@@ -2335,7 +2508,7 @@ export function SettingsDialog({
                                     [activeBridgeType]: e.target.value
                                   }))
                                 }
-                                className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)]"
+                                className={`w-full px-3 py-2 font-mono text-[12.5px] ${inputFieldClass}`}
                               />
                             </div>
 
@@ -2433,10 +2606,15 @@ export function SettingsDialog({
 
                     {/* Official OAuth Placeholder */}
                     {selectedProvider === 'oauth' && (
-                      <section className="flex flex-col gap-3">
+                      <section className="flex flex-col gap-3 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
                         <div className="flex items-center justify-between gap-3">
                           <div className="flex items-center gap-2">
-                            <Plug size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+                            <Plug
+                              size={15}
+                              weight="regular"
+                              className="text-[var(--ink-muted)]"
+                              aria-hidden="true"
+                            />
                             <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
                               {m.settings.providerOauthName}
                             </h3>
@@ -2454,23 +2632,19 @@ export function SettingsDialog({
                 </div>
               )}
 
-              {/* Permissions & Execution Safety (live-persisted, flat borderless tonal layout) */}
+              {/* Permissions & Execution Safety — 3 Grouped Hairline Cards */}
               {section === 'permissions' && (
-                <div className="flex flex-col gap-3">
-                  <p className="text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
-                    {m.permissions.subtitle}
-                  </p>
-
-                  <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
-                    {/* 1. Default Execution Mode */}
-                    <div className="flex flex-col gap-3 py-4 first:pt-1">
-                      <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                        {m.permissions.defaultModeLabel}
-                      </span>
+                <div className="flex flex-col gap-6">
+                  {/* Group 1: Execution Mode */}
+                  <div className="flex flex-col">
+                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                      {groupLabels.executionMode}
+                    </div>
+                    <div className="flex flex-col gap-3 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
                       <div
                         role="radiogroup"
                         aria-label={m.permissions.defaultModeLabel}
-                        className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+                        className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
                       >
                         {permissionModeOptions.map(({ mode, icon: ModeIcon }) => {
                           const selected = effectivePolicy.mode === mode;
@@ -2483,10 +2657,10 @@ export function SettingsDialog({
                               aria-checked={selected}
                               disabled={busyPermission}
                               onClick={() => void applyPermissionPatch({ mode })}
-                              className={`flex flex-col items-start gap-1.5 rounded-xl p-3 text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                              className={`flex flex-col items-start gap-1.5 rounded-xl p-3.5 text-left transition-colors cursor-pointer disabled:opacity-60 ${
                                 selected
-                                  ? 'bg-[var(--accent-soft)] ring-1 ring-inset ring-[var(--accent-selection)]'
-                                  : 'bg-[var(--surface-field)] hover:bg-[var(--surface-active)]'
+                                  ? 'bg-[var(--surface-active)] ring-1 ring-inset ring-[var(--edge-subtle)]'
+                                  : 'bg-[var(--surface-field)] hover:bg-[var(--surface-hover)]'
                               }`}
                             >
                               <div className="flex items-center gap-1.5">
@@ -2498,7 +2672,7 @@ export function SettingsDialog({
                                     mode === 'full_auto'
                                       ? 'text-[var(--tone-amber)]'
                                       : selected
-                                        ? 'text-[var(--accent-ink)]'
+                                        ? 'text-[var(--ink-primary)]'
                                         : 'text-[var(--ink-muted)]'
                                   }
                                 />
@@ -2523,410 +2697,454 @@ export function SettingsDialog({
                         </div>
                       )}
                     </div>
+                  </div>
 
-                    {/* 2. Workspace File-Edit Policy */}
-                    <div className="flex items-center justify-between gap-4 py-4">
-                      <div className="min-w-0 flex flex-col gap-0.5">
-                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                          {m.permissions.workspaceWriteLabel}
-                        </span>
-                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                          {effectivePolicy.mode === 'ask'
-                            ? m.permissions.workspaceWriteDisabledAsk
-                            : effectivePolicy.mode === 'full_auto'
-                              ? m.permissions.workspaceWriteDisabledFull
-                              : m.permissions.workspaceWriteDesc}
-                        </span>
-                      </div>
-                      <Switch
-                        checked={
-                          effectivePolicy.mode === 'ask'
-                            ? false
-                            : effectivePolicy.mode === 'full_auto'
-                              ? true
-                              : effectivePolicy.workspaceWritePolicy === 'auto'
-                        }
-                        disabled={busyPermission || effectivePolicy.mode !== 'auto'}
-                        ariaLabel={m.permissions.workspaceWriteLabel}
-                        onCheckedChange={(checked) =>
-                          void applyPermissionPatch({
-                            workspaceWritePolicy: checked ? 'auto' : 'ask'
-                          })
-                        }
-                      />
+                  {/* Group 2: Automatic Approval Rules */}
+                  <div className="flex flex-col">
+                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                      {groupLabels.autoApprovalRules}
                     </div>
-
-                    {/* 3. Safe Read-Only Shell */}
-                    <div className="flex items-center justify-between gap-4 py-4">
-                      <div className="min-w-0 flex flex-col gap-0.5">
-                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                          {m.permissions.safeShellLabel}
-                        </span>
-                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                          {effectivePolicy.mode === 'ask'
-                            ? m.permissions.safeShellDisabledAsk
-                            : effectivePolicy.mode === 'full_auto'
-                              ? m.permissions.safeShellDisabledFull
-                              : m.permissions.safeShellDesc}
-                        </span>
-                      </div>
-                      <Switch
-                        checked={
-                          effectivePolicy.mode === 'ask'
-                            ? false
-                            : effectivePolicy.mode === 'full_auto'
-                              ? true
-                              : effectivePolicy.allowSafeReadOnlyShell
-                        }
-                        disabled={busyPermission || effectivePolicy.mode !== 'auto'}
-                        ariaLabel={m.permissions.safeShellLabel}
-                        onCheckedChange={(checked) =>
-                          void applyPermissionPatch({ allowSafeReadOnlyShell: checked })
-                        }
-                      />
-                    </div>
-
-                    {/* 4. Allowed Command Prefixes */}
-                    <div className="flex flex-col gap-2.5 py-4">
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                          {m.permissions.allowedPrefixesLabel}
-                        </span>
-                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                          {m.permissions.allowedPrefixesDesc}
-                        </span>
-                      </div>
-
-                      {effectivePolicy.allowedCommandPrefixes.length === 0 ? (
-                        <span className="text-[12px] text-[var(--ink-muted)]">
-                          {m.permissions.allowedPrefixesEmpty}
-                        </span>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {effectivePolicy.allowedCommandPrefixes.map((prefix) => (
-                            <span
-                              key={prefix}
-                              className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--surface-field)] pl-2.5 pr-1.5 py-1 font-mono text-[11.5px] text-[var(--ink-primary)]"
-                            >
-                              <span className="min-w-0 truncate whitespace-nowrap">{prefix}</span>
-                              <button
-                                type="button"
-                                disabled={busyPermission}
-                                aria-label={`${m.permissions.removeRule}: ${prefix}`}
-                                title={m.permissions.removeRule}
-                                onClick={() => void handleRemoveAllowedPrefix(prefix)}
-                                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] disabled:opacity-45 transition-colors cursor-pointer"
-                              >
-                                <X size={11} weight="bold" aria-hidden="true" />
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      <div className="flex items-center gap-2 pt-0.5">
-                        <input
-                          type="text"
-                          value={allowedPrefixDraft}
-                          onChange={(e) => setAllowedPrefixDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (
-                              e.key === 'Enter' &&
-                              !e.nativeEvent.isComposing &&
-                              allowedPrefixDraft.trim()
-                            ) {
-                              e.preventDefault();
-                              void handleAddAllowedPrefix();
-                            }
-                          }}
-                          placeholder={m.permissions.allowedPrefixesPlaceholder}
-                          className="flex-1 min-w-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                        />
-                        <button
-                          type="button"
-                          disabled={busyPermission || !allowedPrefixDraft.trim()}
-                          onClick={() => void handleAddAllowedPrefix()}
-                          className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                        >
-                          {m.permissions.addRule}
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* 5. Denied Command Patterns */}
-                    <div className="flex flex-col gap-2.5 py-4">
-                      <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                      <div className="flex items-center justify-between gap-4 py-4">
                         <div className="min-w-0 flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                            {m.permissions.deniedPatternsLabel}
+                            {m.permissions.workspaceWriteLabel}
                           </span>
                           <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                            {m.permissions.deniedPatternsDesc}
+                            {effectivePolicy.mode === 'ask'
+                              ? m.permissions.workspaceWriteDisabledAsk
+                              : effectivePolicy.mode === 'full_auto'
+                                ? m.permissions.workspaceWriteDisabledFull
+                                : m.permissions.workspaceWriteDesc}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          disabled={busyPermission}
-                          onClick={() => void handleResetDeniedPatterns()}
-                          className="shrink-0 rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45 transition-colors cursor-pointer"
-                        >
-                          {m.permissions.resetDefaults}
-                        </button>
+                        <Switch
+                          checked={
+                            effectivePolicy.mode === 'ask'
+                              ? false
+                              : effectivePolicy.mode === 'full_auto'
+                                ? true
+                                : effectivePolicy.workspaceWritePolicy === 'auto'
+                          }
+                          disabled={busyPermission || effectivePolicy.mode !== 'auto'}
+                          ariaLabel={m.permissions.workspaceWriteLabel}
+                          onCheckedChange={(checked) =>
+                            void applyPermissionPatch({
+                              workspaceWritePolicy: checked ? 'auto' : 'ask'
+                            })
+                          }
+                        />
                       </div>
 
-                      {effectivePolicy.deniedCommandPatterns.length === 0 ? (
-                        <span className="text-[12px] text-[var(--ink-muted)]">
-                          {m.permissions.deniedPatternsEmpty}
-                        </span>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {effectivePolicy.deniedCommandPatterns.map((pattern) => (
-                            <span
-                              key={pattern}
-                              className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--tone-rose-soft)] pl-2.5 pr-1.5 py-1 font-mono text-[11.5px] text-[var(--tone-rose)]"
-                            >
-                              <span className="min-w-0 truncate whitespace-nowrap">{pattern}</span>
-                              <button
-                                type="button"
-                                disabled={busyPermission}
-                                aria-label={`${m.permissions.removeRule}: ${pattern}`}
-                                title={m.permissions.removeRule}
-                                onClick={() => void handleRemoveDeniedPattern(pattern)}
-                                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
-                              >
-                                <X size={11} weight="bold" aria-hidden="true" />
-                              </button>
-                            </span>
-                          ))}
+                      <div className="flex items-center justify-between gap-4 py-4">
+                        <div className="min-w-0 flex flex-col gap-0.5">
+                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {m.permissions.safeShellLabel}
+                          </span>
+                          <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                            {effectivePolicy.mode === 'ask'
+                              ? m.permissions.safeShellDisabledAsk
+                              : effectivePolicy.mode === 'full_auto'
+                                ? m.permissions.safeShellDisabledFull
+                                : m.permissions.safeShellDesc}
+                          </span>
                         </div>
-                      )}
-
-                      <div className="flex items-center gap-2 pt-0.5">
-                        <input
-                          type="text"
-                          value={deniedPatternDraft}
-                          onChange={(e) => setDeniedPatternDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (
-                              e.key === 'Enter' &&
-                              !e.nativeEvent.isComposing &&
-                              deniedPatternDraft.trim()
-                            ) {
-                              e.preventDefault();
-                              void handleAddDeniedPattern();
-                            }
-                          }}
-                          placeholder={m.permissions.deniedPatternsPlaceholder}
-                          className="flex-1 min-w-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                        <Switch
+                          checked={
+                            effectivePolicy.mode === 'ask'
+                              ? false
+                              : effectivePolicy.mode === 'full_auto'
+                                ? true
+                                : effectivePolicy.allowSafeReadOnlyShell
+                          }
+                          disabled={busyPermission || effectivePolicy.mode !== 'auto'}
+                          ariaLabel={m.permissions.safeShellLabel}
+                          onCheckedChange={(checked) =>
+                            void applyPermissionPatch({ allowSafeReadOnlyShell: checked })
+                          }
                         />
-                        <button
-                          type="button"
-                          disabled={busyPermission || !deniedPatternDraft.trim()}
-                          onClick={() => void handleAddDeniedPattern()}
-                          className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                        >
-                          {m.permissions.addRule}
-                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Group 3: Command Rules */}
+                  <div className="flex flex-col">
+                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                      {groupLabels.commandRules}
+                    </div>
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                      <div className="flex flex-col gap-2.5 py-4">
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {m.permissions.allowedPrefixesLabel}
+                          </span>
+                          <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                            {m.permissions.allowedPrefixesDesc}
+                          </span>
+                        </div>
+
+                        {effectivePolicy.allowedCommandPrefixes.length === 0 ? (
+                          <span className="text-[12px] text-[var(--ink-muted)]">
+                            {m.permissions.allowedPrefixesEmpty}
+                          </span>
+                        ) : (
+                          <div className="flex flex-wrap gap-1.5">
+                            {effectivePolicy.allowedCommandPrefixes.map((prefix) => (
+                              <span
+                                key={prefix}
+                                className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--surface-field)] py-1 pl-2.5 pr-1.5 font-mono text-[11.5px] text-[var(--ink-primary)]"
+                              >
+                                <span className="min-w-0 truncate whitespace-nowrap">{prefix}</span>
+                                <button
+                                  type="button"
+                                  disabled={busyPermission}
+                                  aria-label={`${m.permissions.removeRule}: ${prefix}`}
+                                  title={m.permissions.removeRule}
+                                  onClick={() => void handleRemoveAllowedPrefix(prefix)}
+                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] disabled:opacity-45 transition-colors cursor-pointer"
+                                >
+                                  <X size={11} weight="bold" aria-hidden="true" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <input
+                            type="text"
+                            value={allowedPrefixDraft}
+                            onChange={(e) => setAllowedPrefixDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'Enter' &&
+                                !e.nativeEvent.isComposing &&
+                                allowedPrefixDraft.trim()
+                              ) {
+                                e.preventDefault();
+                                void handleAddAllowedPrefix();
+                              }
+                            }}
+                            placeholder={m.permissions.allowedPrefixesPlaceholder}
+                            className={`flex-1 min-w-0 px-3 py-1.5 font-mono text-[12.5px] ${inputFieldClass}`}
+                          />
+                          <button
+                            type="button"
+                            disabled={busyPermission || !allowedPrefixDraft.trim()}
+                            onClick={() => void handleAddAllowedPrefix()}
+                            className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                          >
+                            {m.permissions.addRule}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col gap-2.5 py-4">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex flex-col gap-0.5">
+                            <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                              {m.permissions.deniedPatternsLabel}
+                            </span>
+                            <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                              {m.permissions.deniedPatternsDesc}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busyPermission}
+                            onClick={() => void handleResetDeniedPatterns()}
+                            className="shrink-0 rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45 transition-colors cursor-pointer"
+                          >
+                            {m.permissions.resetDefaults}
+                          </button>
+                        </div>
+
+                        {effectivePolicy.deniedCommandPatterns.length === 0 ? (
+                          <span className="text-[12px] text-[var(--ink-muted)]">
+                            {m.permissions.deniedPatternsEmpty}
+                          </span>
+                        ) : (
+                          <div className="flex flex-wrap gap-1.5">
+                            {effectivePolicy.deniedCommandPatterns.map((pattern) => (
+                              <span
+                                key={pattern}
+                                className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--tone-rose-soft)] py-1 pl-2.5 pr-1.5 font-mono text-[11.5px] text-[var(--tone-rose)]"
+                              >
+                                <span className="min-w-0 truncate whitespace-nowrap">
+                                  {pattern}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={busyPermission}
+                                  aria-label={`${m.permissions.removeRule}: ${pattern}`}
+                                  title={m.permissions.removeRule}
+                                  onClick={() => void handleRemoveDeniedPattern(pattern)}
+                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
+                                >
+                                  <X size={11} weight="bold" aria-hidden="true" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <input
+                            type="text"
+                            value={deniedPatternDraft}
+                            onChange={(e) => setDeniedPatternDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'Enter' &&
+                                !e.nativeEvent.isComposing &&
+                                deniedPatternDraft.trim()
+                              ) {
+                                e.preventDefault();
+                                void handleAddDeniedPattern();
+                              }
+                            }}
+                            placeholder={m.permissions.deniedPatternsPlaceholder}
+                            className={`flex-1 min-w-0 px-3 py-1.5 font-mono text-[12.5px] ${inputFieldClass}`}
+                          />
+                          <button
+                            type="button"
+                            disabled={busyPermission || !deniedPatternDraft.trim()}
+                            onClick={() => void handleAddDeniedPattern()}
+                            className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                          >
+                            {m.permissions.addRule}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* MCP Tool Extensions — Flat Borderless Server List + Inline Add Form */}
+              {/* MCP Tool Extensions — 2 Grouped Hairline Cards */}
               {section === 'mcp' && (
-                <div className="flex flex-col gap-5">
-                  <p className="text-[12.5px] leading-relaxed text-[var(--ink-muted)]">
-                    {m.settings.mcpSubtitle}
-                  </p>
-
-                  {effectiveMcpServers.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl bg-[var(--surface-field)] px-6 py-7 text-center">
-                      <Plugs
-                        size={18}
-                        weight="regular"
-                        className="text-[var(--ink-muted)]"
-                        aria-hidden="true"
-                      />
-                      <span className="text-[13px] font-medium text-[var(--ink-primary)]">
-                        {m.settings.mcpEmpty}
-                      </span>
-                      <span className="max-w-[420px] text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                        {m.settings.mcpEmptyHint}
-                      </span>
+                <div className="flex flex-col gap-6">
+                  {/* Group 1: Configured Servers */}
+                  <div className="flex flex-col">
+                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                      {groupLabels.configuredMcpServers}
                     </div>
-                  ) : (
-                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
-                      {effectiveMcpServers.map((server) => {
-                        const status = mcpStatusById.get(server.id);
-                        const isTesting = testingMcpId === server.id;
-                        const isRemoving = removingMcpId === server.id;
-                        const isToggling = togglingMcpId === server.id;
-                        const endpointSummary =
-                          server.transport === 'stdio'
-                            ? [server.command ?? '', ...(server.args ?? [])]
-                                .filter((part) => part.length > 0)
-                                .join(' ')
-                            : (server.url ?? '');
+                    <div className="rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                      {effectiveMcpServers.length === 0 ? (
+                        <div className="flex flex-col items-center justify-center gap-1.5 py-9 text-center">
+                          <Plugs
+                            size={18}
+                            weight="regular"
+                            className="text-[var(--ink-muted)]"
+                            aria-hidden="true"
+                          />
+                          <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+                            {m.settings.mcpEmpty}
+                          </span>
+                          <span className="max-w-[420px] text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                            {m.settings.mcpEmptyHint}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
+                          {effectiveMcpServers.map((server) => {
+                            const status = mcpStatusById.get(server.id);
+                            const isTesting = testingMcpId === server.id;
+                            const isRemoving = removingMcpId === server.id;
+                            const isToggling = togglingMcpId === server.id;
+                            const endpointSummary =
+                              server.transport === 'stdio'
+                                ? [server.command ?? '', ...(server.args ?? [])]
+                                    .filter((part) => part.length > 0)
+                                    .join(' ')
+                                : (server.url ?? '');
 
-                        return (
-                          <div
-                            key={server.id}
-                            className="flex flex-wrap items-center justify-between gap-4 py-3.5 first:pt-0"
-                          >
-                            <div className="min-w-0 flex-1 flex flex-col gap-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
-                                  {server.name}
-                                </span>
-                                <span className="rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] uppercase text-[var(--ink-secondary)]">
-                                  {server.transport}
-                                </span>
-                                {status?.connected ? (
-                                  <span
-                                    title={status.toolNames.join(', ') || undefined}
-                                    className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--tone-emerald)]"
-                                  >
-                                    <span
-                                      className="fg-dot"
-                                      data-state="WORKING"
-                                      aria-hidden="true"
-                                    />
-                                    <span>{m.settings.mcpConnected(status.toolCount)}</span>
-                                  </span>
-                                ) : status?.lastError ? (
-                                  <span
-                                    title={status.lastError}
-                                    className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--tone-rose)]"
-                                  >
-                                    <span
-                                      className="fg-dot"
-                                      data-state="PAUSED"
-                                      aria-hidden="true"
-                                    />
-                                    <span className="max-w-[240px] truncate">
-                                      {m.settings.mcpFailed} · {status.lastError}
+                            return (
+                              <div
+                                key={server.id}
+                                className="flex flex-wrap items-center justify-between gap-4 py-4"
+                              >
+                                <div className="min-w-0 flex-1 flex flex-col gap-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                                      {server.name}
                                     </span>
-                                  </span>
-                                ) : (
-                                  <span className="text-[11.5px] text-[var(--ink-muted)]">
-                                    {m.settings.mcpNotTested}
-                                  </span>
-                                )}
-                              </div>
-                              {endpointSummary && (
-                                <span
-                                  title={endpointSummary}
-                                  className="truncate font-mono text-[11.5px] text-[var(--ink-muted)]"
-                                >
-                                  {endpointSummary}
-                                </span>
-                              )}
-                            </div>
+                                    <span className="rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] uppercase text-[var(--ink-secondary)]">
+                                      {server.transport}
+                                    </span>
+                                    {status?.connected ? (
+                                      <span
+                                        title={status.toolNames.join(', ') || undefined}
+                                        className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--tone-emerald)]"
+                                      >
+                                        <span
+                                          className="fg-dot"
+                                          data-state="WORKING"
+                                          aria-hidden="true"
+                                        />
+                                        <span>{m.settings.mcpConnected(status.toolCount)}</span>
+                                      </span>
+                                    ) : status?.lastError ? (
+                                      <span
+                                        title={status.lastError}
+                                        className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--tone-rose)]"
+                                      >
+                                        <span
+                                          className="fg-dot"
+                                          data-state="PAUSED"
+                                          aria-hidden="true"
+                                        />
+                                        <span className="max-w-[240px] truncate">
+                                          {m.settings.mcpFailed} · {status.lastError}
+                                        </span>
+                                      </span>
+                                    ) : (
+                                      <span className="text-[11.5px] text-[var(--ink-muted)]">
+                                        {m.settings.mcpNotTested}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {endpointSummary && (
+                                    <span
+                                      title={endpointSummary}
+                                      className="truncate font-mono text-[11.5px] text-[var(--ink-muted)]"
+                                    >
+                                      {endpointSummary}
+                                    </span>
+                                  )}
+                                </div>
 
-                            <div className="flex shrink-0 items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={isTesting || !onTestMcpServer}
-                                onClick={() => void handleTestMcpServer(server.id)}
-                                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                              >
-                                {isTesting && (
-                                  <CircleNotch
-                                    size={12}
-                                    weight="bold"
-                                    className="animate-spin"
-                                    aria-hidden="true"
+                                <div className="flex shrink-0 items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={isTesting || !onTestMcpServer}
+                                    onClick={() => void handleTestMcpServer(server.id)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                                  >
+                                    {isTesting && (
+                                      <CircleNotch
+                                        size={12}
+                                        weight="bold"
+                                        className="animate-spin"
+                                        aria-hidden="true"
+                                      />
+                                    )}
+                                    <span>
+                                      {isTesting ? m.settings.mcpTesting : m.settings.mcpTest}
+                                    </span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={isRemoving || !onRemoveMcpServer}
+                                    aria-label={`${m.common.delete} ${server.name}`}
+                                    title={m.common.delete}
+                                    onClick={() => void handleRemoveMcpServer(server.id)}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] disabled:opacity-45 transition-colors cursor-pointer"
+                                  >
+                                    <Trash size={13} weight="regular" aria-hidden="true" />
+                                  </button>
+
+                                  <Switch
+                                    checked={server.enabled}
+                                    disabled={isToggling || !onUpsertMcpServer}
+                                    ariaLabel={`${server.name} ${server.enabled ? m.common.enabled : m.common.disabled}`}
+                                    onCheckedChange={(checked) =>
+                                      void handleToggleMcpServer(server, checked)
+                                    }
                                   />
-                                )}
-                                <span>{isTesting ? m.settings.mcpTesting : m.settings.mcpTest}</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={isRemoving || !onRemoveMcpServer}
-                                aria-label={`${m.common.delete} ${server.name}`}
-                                title={m.common.delete}
-                                onClick={() => void handleRemoveMcpServer(server.id)}
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] disabled:opacity-45 transition-colors cursor-pointer"
-                              >
-                                <Trash size={13} weight="regular" aria-hidden="true" />
-                              </button>
-
-                              <Switch
-                                checked={server.enabled}
-                                disabled={isToggling || !onUpsertMcpServer}
-                                ariaLabel={`${server.name} ${server.enabled ? m.common.enabled : m.common.disabled}`}
-                                onCheckedChange={(checked) =>
-                                  void handleToggleMcpServer(server, checked)
-                                }
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                  )}
+                  </div>
 
-                  {/* Inline Add MCP Server Section */}
-                  <div className="flex flex-col gap-3 border-t border-[var(--edge-whisper)] pt-5">
-                    <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                  {/* Group 2: Add Server */}
+                  <div className="flex flex-col">
+                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
                       {m.settings.mcpAddServer}
-                    </span>
-
-                    <div className="grid grid-cols-[minmax(0,1fr)_148px] items-end gap-2.5">
-                      <label className="flex min-w-0 flex-col gap-1">
-                        <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                          {m.settings.mcpName}
-                        </span>
-                        <input
-                          type="text"
-                          value={mcpNameDraft}
-                          onChange={(e) => setMcpNameDraft(e.target.value)}
-                          placeholder={m.settings.mcpNamePlaceholder}
-                          className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                        />
-                      </label>
-
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                          {m.settings.mcpTransport}
-                        </span>
-                        <SegmentedControl
-                          ariaLabel={m.settings.mcpTransport}
-                          value={mcpTransportDraft}
-                          options={[
-                            { value: 'stdio' as const, label: 'stdio' },
-                            { value: 'http' as const, label: 'HTTP' }
-                          ]}
-                          onChange={setMcpTransportDraft}
-                          fullWidth
-                        />
-                      </div>
                     </div>
-
-                    {mcpTransportDraft === 'stdio' ? (
-                      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2.5">
+                    <div className="flex flex-col gap-3.5 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                      <div className="grid grid-cols-[minmax(0,1fr)_148px] items-end gap-2.5">
                         <label className="flex min-w-0 flex-col gap-1">
                           <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                            {m.settings.mcpCommand}
+                            {m.settings.mcpName}
                           </span>
                           <input
                             type="text"
-                            value={mcpCommandDraft}
-                            onChange={(e) => setMcpCommandDraft(e.target.value)}
-                            placeholder={m.settings.mcpCommandPlaceholder}
-                            className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                            value={mcpNameDraft}
+                            onChange={(e) => setMcpNameDraft(e.target.value)}
+                            placeholder={m.settings.mcpNamePlaceholder}
+                            className={`w-full px-3 py-1.5 text-[12.5px] ${inputFieldClass}`}
                           />
                         </label>
-                        <label className="flex min-w-0 flex-col gap-1">
+
+                        <div className="flex flex-col gap-1">
                           <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                            {m.settings.mcpArgs}
+                            {m.settings.mcpTransport}
+                          </span>
+                          <SegmentedControl
+                            ariaLabel={m.settings.mcpTransport}
+                            value={mcpTransportDraft}
+                            options={[
+                              { value: 'stdio' as const, label: 'stdio' },
+                              { value: 'http' as const, label: 'HTTP' }
+                            ]}
+                            onChange={setMcpTransportDraft}
+                            fullWidth
+                          />
+                        </div>
+                      </div>
+
+                      {mcpTransportDraft === 'stdio' ? (
+                        <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2.5">
+                          <label className="flex min-w-0 flex-col gap-1">
+                            <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                              {m.settings.mcpCommand}
+                            </span>
+                            <input
+                              type="text"
+                              value={mcpCommandDraft}
+                              onChange={(e) => setMcpCommandDraft(e.target.value)}
+                              placeholder={m.settings.mcpCommandPlaceholder}
+                              className={`w-full px-3 py-1.5 font-mono text-[12.5px] ${inputFieldClass}`}
+                            />
+                          </label>
+                          <label className="flex min-w-0 flex-col gap-1">
+                            <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                              {m.settings.mcpArgs}
+                            </span>
+                            <input
+                              type="text"
+                              value={mcpArgsDraft}
+                              onChange={(e) => setMcpArgsDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (
+                                  e.key === 'Enter' &&
+                                  !e.nativeEvent.isComposing &&
+                                  canSubmitAddMcp
+                                ) {
+                                  e.preventDefault();
+                                  void handleAddMcpServer();
+                                }
+                              }}
+                              placeholder={m.settings.mcpArgsPlaceholder}
+                              className={`w-full px-3 py-1.5 font-mono text-[12.5px] ${inputFieldClass}`}
+                            />
+                          </label>
+                        </div>
+                      ) : (
+                        <label className="flex flex-col gap-1">
+                          <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                            {m.settings.mcpUrl}
                           </span>
                           <input
-                            type="text"
-                            value={mcpArgsDraft}
-                            onChange={(e) => setMcpArgsDraft(e.target.value)}
+                            type="url"
+                            value={mcpUrlDraft}
+                            onChange={(e) => setMcpUrlDraft(e.target.value)}
                             onKeyDown={(e) => {
                               if (
                                 e.key === 'Enter' &&
@@ -2937,45 +3155,22 @@ export function SettingsDialog({
                                 void handleAddMcpServer();
                               }
                             }}
-                            placeholder={m.settings.mcpArgsPlaceholder}
-                            className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                            placeholder={m.settings.mcpUrlPlaceholder}
+                            className={`w-full px-3 py-1.5 font-mono text-[12.5px] ${inputFieldClass}`}
                           />
                         </label>
-                      </div>
-                    ) : (
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                          {m.settings.mcpUrl}
-                        </span>
-                        <input
-                          type="url"
-                          value={mcpUrlDraft}
-                          onChange={(e) => setMcpUrlDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (
-                              e.key === 'Enter' &&
-                              !e.nativeEvent.isComposing &&
-                              canSubmitAddMcp
-                            ) {
-                              e.preventDefault();
-                              void handleAddMcpServer();
-                            }
-                          }}
-                          placeholder={m.settings.mcpUrlPlaceholder}
-                          className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                        />
-                      </label>
-                    )}
+                      )}
 
-                    <div className="flex justify-end pt-1">
-                      <button
-                        type="button"
-                        disabled={!canSubmitAddMcp}
-                        onClick={() => void handleAddMcpServer()}
-                        className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                      >
-                        {busyAddMcp ? m.common.saving : m.settings.mcpAddServer}
-                      </button>
+                      <div className="flex justify-end pt-1">
+                        <button
+                          type="button"
+                          disabled={!canSubmitAddMcp}
+                          onClick={() => void handleAddMcpServer()}
+                          className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                        >
+                          {busyAddMcp ? m.common.saving : m.settings.mcpAddServer}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -2983,28 +3178,23 @@ export function SettingsDialog({
 
               {/* Global Knowledge Base */}
               {section === 'global-kb' && (
-                <KnowledgeManagerView
-                  locale={locale}
-                  scopeMode="global"
-                  collections={collections}
-                  documents={documents}
-                  onInspectDocument={onInspectDocument}
-                  onCreateCollection={onCreateKbCollection}
-                  onIngestDocument={onIngestKbDocument}
-                  onDeleteDocument={onDeleteKbDocument}
-                />
+                <div className="rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                  <KnowledgeManagerView
+                    locale={locale}
+                    scopeMode="global"
+                    collections={collections}
+                    documents={documents}
+                    onInspectDocument={onInspectDocument}
+                    onCreateCollection={onCreateKbCollection}
+                    onIngestDocument={onIngestKbDocument}
+                    onDeleteDocument={onDeleteKbDocument}
+                  />
+                </div>
               )}
             </div>
-          </div>
+          )}
         </div>
-      </DialogShell>
-
-      <ModelConfigModal
-        locale={locale}
-        model={editingModel}
-        onClose={() => setEditingModel(null)}
-        onSave={onUpdateModelConfig}
-      />
-    </>
+      </div>
+    </div>
   );
 }

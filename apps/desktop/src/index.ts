@@ -37,6 +37,7 @@ export {
   listenNativeMenuActions,
   parseUpdaterError,
   revealDataDir,
+  syncNativeMenuLocale,
   type AppUpdateInfo,
   type AppUpdateProgress,
   type AppUpdateState,
@@ -93,11 +94,13 @@ export {
 } from './state/demo-data';
 
 export {
+  AUTO_CHECK_INTERVAL_MS,
   GENERAL_PROJECT_ID,
   WorkbenchStore,
   resolveActiveThinkingCapability,
   type ActiveCitationModal,
   type ActiveMainView,
+  type AgentContextProjectionStatus,
   type AgentRunActivity,
   type CreateNewChatOptions,
   type CreateStandaloneChatOptions,

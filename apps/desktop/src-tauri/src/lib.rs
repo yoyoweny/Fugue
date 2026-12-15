@@ -1089,34 +1089,200 @@ fn handle_menu_event(app: &tauri::AppHandle, menu_id: &str) {
     }
 }
 
-fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+/// Localized titles for the native desktop menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuLabels {
+    pub app_name: &'static str,
+    pub about: &'static str,
+    pub check_updates: &'static str,
+    pub settings: &'static str,
+    pub services: &'static str,
+    pub hide: &'static str,
+    pub hide_others: &'static str,
+    pub show_all: &'static str,
+    pub quit: &'static str,
+    pub file_menu: &'static str,
+    pub new_chat: &'static str,
+    pub open_project: &'static str,
+    pub close_window: &'static str,
+    pub edit_menu: &'static str,
+    pub undo: &'static str,
+    pub redo: &'static str,
+    pub cut: &'static str,
+    pub copy: &'static str,
+    pub paste: &'static str,
+    pub select_all: &'static str,
+    pub view_menu: &'static str,
+    pub toggle_sidebar: &'static str,
+    pub toggle_right_panel: &'static str,
+    pub fullscreen: &'static str,
+    pub window_menu: &'static str,
+    pub minimize: &'static str,
+    pub zoom: &'static str,
+    pub help_menu: &'static str,
+    pub open_github: &'static str,
+    pub open_releases: &'static str,
+    pub reveal_data_dir: &'static str,
+}
+
+/// Returns true when the locale tag denotes Simplified/Traditional Chinese (`zh*`).
+pub fn is_chinese_locale(locale: &str) -> bool {
+    locale.trim().to_ascii_lowercase().starts_with("zh")
+}
+
+/// Resolves localized menu bar strings for `zh*` vs English (`en*`).
+pub fn menu_labels_for_locale(locale: &str) -> MenuLabels {
+    if is_chinese_locale(locale) {
+        MenuLabels {
+            app_name: "Fugue",
+            about: "关于 Fugue",
+            check_updates: "检查更新…",
+            settings: "设置…",
+            services: "服务",
+            hide: "隐藏 Fugue",
+            hide_others: "隐藏其他",
+            show_all: "全部显示",
+            quit: "退出 Fugue",
+            file_menu: "文件",
+            new_chat: "新建对话",
+            open_project: "打开本地项目…",
+            close_window: "关闭窗口",
+            edit_menu: "编辑",
+            undo: "撤销",
+            redo: "重做",
+            cut: "剪切",
+            copy: "拷贝",
+            paste: "粘贴",
+            select_all: "全选",
+            view_menu: "显示",
+            toggle_sidebar: "切换侧边栏",
+            toggle_right_panel: "切换右侧面板",
+            fullscreen: "进入全屏",
+            window_menu: "窗口",
+            minimize: "最小化",
+            zoom: "缩放",
+            help_menu: "帮助",
+            open_github: "GitHub 仓库",
+            open_releases: "版本发布说明",
+            #[cfg(target_os = "macos")]
+            reveal_data_dir: "在访达中打开数据与日志目录",
+            #[cfg(not(target_os = "macos"))]
+            reveal_data_dir: "打开数据与日志目录",
+        }
+    } else {
+        MenuLabels {
+            app_name: "Fugue",
+            about: "About Fugue",
+            check_updates: "Check for Updates…",
+            settings: "Settings…",
+            services: "Services",
+            hide: "Hide Fugue",
+            hide_others: "Hide Others",
+            show_all: "Show All",
+            quit: "Quit Fugue",
+            file_menu: "File",
+            new_chat: "New Chat",
+            open_project: "Open Local Project…",
+            close_window: "Close Window",
+            edit_menu: "Edit",
+            undo: "Undo",
+            redo: "Redo",
+            cut: "Cut",
+            copy: "Copy",
+            paste: "Paste",
+            select_all: "Select All",
+            view_menu: "View",
+            toggle_sidebar: "Toggle Sidebar",
+            toggle_right_panel: "Toggle Right Panel",
+            fullscreen: "Enter Full Screen",
+            window_menu: "Window",
+            minimize: "Minimize",
+            zoom: "Zoom",
+            help_menu: "Help",
+            open_github: "Fugue on GitHub",
+            open_releases: "Release Notes",
+            reveal_data_dir: "Open Data & Logs Folder",
+        }
+    }
+}
+
+/// Parses raw locale strings (e.g. `"zh_CN.UTF-8"`, `"zh-Hans-CN"`, `"en_US"`) into `"zh-CN"` or `"en"`.
+pub fn normalize_menu_locale(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "en";
+    }
+    if is_chinese_locale(trimmed) {
+        "zh-CN"
+    } else {
+        "en"
+    }
+}
+
+fn detect_initial_os_locale() -> &'static str {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG", "APPLE_LOCALE"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("c") && !trimmed.eq_ignore_ascii_case("posix") {
+                return normalize_menu_locale(trimmed);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = Command::new("defaults")
+            .args(["read", "-g", "AppleLanguages"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    let cleaned = line.trim().trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')').trim();
+                    if !cleaned.is_empty() {
+                        return normalize_menu_locale(cleaned);
+                    }
+                }
+            }
+        }
+    }
+
+    "en"
+}
+
+fn build_app_menu(app: &tauri::AppHandle, locale: &str) -> tauri::Result<Menu<tauri::Wry>> {
+    let labels = menu_labels_for_locale(locale);
+
     let about_meta = AboutMetadataBuilder::new()
-        .name(Some("Fugue"))
+        .name(Some(labels.app_name))
         .version(Some(env!("CARGO_PKG_VERSION")))
         .build();
-    let about_item = PredefinedMenuItem::about(app, Some("About Fugue"), Some(about_meta))?;
-    let check_updates_item = MenuItemBuilder::with_id("check-updates", "Check for Updates…")
+    let about_item = PredefinedMenuItem::about(app, Some(labels.about), Some(about_meta))?;
+    let check_updates_item = MenuItemBuilder::with_id("check-updates", labels.check_updates)
         .build(app)?;
-    let settings_item = MenuItemBuilder::with_id("open-settings", "Settings…")
+    let settings_item = MenuItemBuilder::with_id("open-settings", labels.settings)
         .accelerator("CmdOrCtrl+,")
         .build(app)?;
 
-    let new_chat_item = MenuItemBuilder::with_id("new-chat", "New Chat")
+    let new_chat_item = MenuItemBuilder::with_id("new-chat", labels.new_chat)
         .accelerator("CmdOrCtrl+N")
         .build(app)?;
-    let open_project_item = MenuItemBuilder::with_id("open-project", "Open Local Project…")
+    let open_project_item = MenuItemBuilder::with_id("open-project", labels.open_project)
         .accelerator("CmdOrCtrl+O")
         .build(app)?;
-    let file_close_item = PredefinedMenuItem::close_window(app, None)?;
+    let file_close_item = PredefinedMenuItem::close_window(app, Some(labels.close_window))?;
 
     #[cfg(target_os = "macos")]
     let app_submenu = {
-        let services = PredefinedMenuItem::services(app, None)?;
-        let hide = PredefinedMenuItem::hide(app, None)?;
-        let hide_others = PredefinedMenuItem::hide_others(app, None)?;
-        let show_all = PredefinedMenuItem::show_all(app, None)?;
-        let quit = PredefinedMenuItem::quit(app, None)?;
-        SubmenuBuilder::new(app, "Fugue")
+        let services = PredefinedMenuItem::services(app, Some(labels.services))?;
+        let hide = PredefinedMenuItem::hide(app, Some(labels.hide))?;
+        let hide_others = PredefinedMenuItem::hide_others(app, Some(labels.hide_others))?;
+        let show_all = PredefinedMenuItem::show_all(app, Some(labels.show_all))?;
+        let quit = PredefinedMenuItem::quit(app, Some(labels.quit))?;
+        SubmenuBuilder::new(app, labels.app_name)
             .item(&about_item)
             .separator()
             .item(&check_updates_item)
@@ -1133,7 +1299,7 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     };
 
     #[cfg(target_os = "macos")]
-    let file_submenu = SubmenuBuilder::new(app, "File")
+    let file_submenu = SubmenuBuilder::new(app, labels.file_menu)
         .item(&new_chat_item)
         .item(&open_project_item)
         .separator()
@@ -1142,8 +1308,8 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
     #[cfg(not(target_os = "macos"))]
     let file_submenu = {
-        let quit = PredefinedMenuItem::quit(app, None)?;
-        SubmenuBuilder::new(app, "File")
+        let quit = PredefinedMenuItem::quit(app, Some(labels.quit))?;
+        SubmenuBuilder::new(app, labels.file_menu)
             .item(&new_chat_item)
             .item(&open_project_item)
             .separator()
@@ -1155,46 +1321,46 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             .build()?
     };
 
-    let edit_submenu = SubmenuBuilder::new(app, "Edit")
-        .item(&PredefinedMenuItem::undo(app, None)?)
-        .item(&PredefinedMenuItem::redo(app, None)?)
+    let edit_submenu = SubmenuBuilder::new(app, labels.edit_menu)
+        .item(&PredefinedMenuItem::undo(app, Some(labels.undo))?)
+        .item(&PredefinedMenuItem::redo(app, Some(labels.redo))?)
         .separator()
-        .item(&PredefinedMenuItem::cut(app, None)?)
-        .item(&PredefinedMenuItem::copy(app, None)?)
-        .item(&PredefinedMenuItem::paste(app, None)?)
-        .item(&PredefinedMenuItem::select_all(app, None)?)
+        .item(&PredefinedMenuItem::cut(app, Some(labels.cut))?)
+        .item(&PredefinedMenuItem::copy(app, Some(labels.copy))?)
+        .item(&PredefinedMenuItem::paste(app, Some(labels.paste))?)
+        .item(&PredefinedMenuItem::select_all(app, Some(labels.select_all))?)
         .build()?;
 
-    let toggle_sidebar_item = MenuItemBuilder::with_id("toggle-sidebar", "Toggle Sidebar")
+    let toggle_sidebar_item = MenuItemBuilder::with_id("toggle-sidebar", labels.toggle_sidebar)
         .accelerator("CmdOrCtrl+B")
         .build(app)?;
     let toggle_right_panel_item =
-        MenuItemBuilder::with_id("toggle-right-panel", "Toggle Right Panel")
+        MenuItemBuilder::with_id("toggle-right-panel", labels.toggle_right_panel)
             .accelerator("CmdOrCtrl+I")
             .build(app)?;
-    let view_submenu = SubmenuBuilder::new(app, "View")
+    let view_submenu = SubmenuBuilder::new(app, labels.view_menu)
         .item(&toggle_sidebar_item)
         .item(&toggle_right_panel_item)
         .separator()
-        .item(&PredefinedMenuItem::fullscreen(app, None)?)
+        .item(&PredefinedMenuItem::fullscreen(app, Some(labels.fullscreen))?)
         .build()?;
 
-    let window_submenu = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "Window")
-        .item(&PredefinedMenuItem::minimize(app, None)?)
-        .item(&PredefinedMenuItem::maximize(app, None)?)
+    let window_submenu = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, labels.window_menu)
+        .item(&PredefinedMenuItem::minimize(app, Some(labels.minimize))?)
+        .item(&PredefinedMenuItem::maximize(app, Some(labels.zoom))?)
         .separator()
-        .item(&PredefinedMenuItem::close_window(app, None)?)
+        .item(&PredefinedMenuItem::close_window(app, Some(labels.close_window))?)
         .build()?;
 
     let open_github_item =
-        MenuItemBuilder::with_id("open-github", "Fugue on GitHub").build(app)?;
+        MenuItemBuilder::with_id("open-github", labels.open_github).build(app)?;
     let open_releases_item =
-        MenuItemBuilder::with_id("open-releases", "Release Notes").build(app)?;
+        MenuItemBuilder::with_id("open-releases", labels.open_releases).build(app)?;
     let reveal_data_dir_item =
-        MenuItemBuilder::with_id("reveal-data-dir", "Open Data & Logs Folder").build(app)?;
+        MenuItemBuilder::with_id("reveal-data-dir", labels.reveal_data_dir).build(app)?;
 
     #[cfg(target_os = "macos")]
-    let help_submenu = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, "Help")
+    let help_submenu = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, labels.help_menu)
         .item(&open_github_item)
         .item(&open_releases_item)
         .separator()
@@ -1202,7 +1368,7 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .build()?;
 
     #[cfg(not(target_os = "macos"))]
-    let help_submenu = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, "Help")
+    let help_submenu = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, labels.help_menu)
         .item(&open_github_item)
         .item(&open_releases_item)
         .separator()
@@ -1235,6 +1401,16 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .build()?;
 
     Ok(menu)
+}
+
+/// Rebuilds and attaches the native top menu bar for the requested UI locale (`"zh-CN"` / `"en"`).
+#[tauri::command]
+fn set_menu_locale(app: tauri::AppHandle, locale: String) -> Result<(), String> {
+    let menu = build_app_menu(&app, &locale)
+        .map_err(|err| format!("Failed to build localized menu bar: {err}"))?;
+    app.set_menu(menu)
+        .map_err(|err| format!("Failed to apply localized menu bar: {err}"))?;
+    Ok(())
 }
 
 /// Returns true when the executable resides inside a mounted macOS disk image (`/Volumes/...`)
@@ -1519,7 +1695,8 @@ pub fn run() {
             app.manage(Arc::clone(&setup_manager));
             app.manage(UpdaterState::default());
 
-            let app_menu = build_app_menu(app.handle())?;
+            let initial_locale = detect_initial_os_locale();
+            let app_menu = build_app_menu(app.handle(), initial_locale)?;
             app.set_menu(app_menu)?;
             app.on_menu_event(|app_handle, event| {
                 let menu_id: &str = event.id().as_ref();
@@ -1542,6 +1719,7 @@ pub fn run() {
             open_external_url,
             get_data_dir_path,
             reveal_data_dir,
+            set_menu_locale,
             get_app_version,
             check_for_update,
             download_app_update,
@@ -1763,5 +1941,36 @@ mod tests {
             resolve_data_dir_override(Some(" /var/tmp/fugue-data ")),
             Some(PathBuf::from("/var/tmp/fugue-data"))
         );
+    }
+
+    #[test]
+    fn maps_menu_labels_for_chinese_and_english_locales() {
+        assert_eq!(normalize_menu_locale("zh-CN"), "zh-CN");
+        assert_eq!(normalize_menu_locale("zh_CN.UTF-8"), "zh-CN");
+        assert_eq!(normalize_menu_locale("zh-Hans-CN"), "zh-CN");
+        assert_eq!(normalize_menu_locale("en-US"), "en");
+        assert_eq!(normalize_menu_locale(""), "en");
+
+        let zh = menu_labels_for_locale("zh-CN");
+        assert_eq!(zh.file_menu, "文件");
+        assert_eq!(zh.edit_menu, "编辑");
+        assert_eq!(zh.view_menu, "显示");
+        assert_eq!(zh.window_menu, "窗口");
+        assert_eq!(zh.help_menu, "帮助");
+        assert_eq!(zh.about, "关于 Fugue");
+        assert_eq!(zh.settings, "设置…");
+        assert_eq!(zh.new_chat, "新建对话");
+        assert_eq!(zh.toggle_right_panel, "切换右侧面板");
+
+        let en = menu_labels_for_locale("en-US");
+        assert_eq!(en.file_menu, "File");
+        assert_eq!(en.edit_menu, "Edit");
+        assert_eq!(en.view_menu, "View");
+        assert_eq!(en.window_menu, "Window");
+        assert_eq!(en.help_menu, "Help");
+        assert_eq!(en.about, "About Fugue");
+        assert_eq!(en.settings, "Settings…");
+        assert_eq!(en.new_chat, "New Chat");
+        assert_eq!(en.toggle_right_panel, "Toggle Right Panel");
     }
 }

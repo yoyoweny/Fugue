@@ -12,6 +12,7 @@ import {
   type TokenUsage
 } from '@fugue/protocol';
 import {
+  createToolCallIdSanitizer,
   extractErrorSummary,
   isContextOverflowResponse,
   ProviderHttpError,
@@ -246,6 +247,7 @@ function convertMessagesToAnthropic(messages: readonly CanonicalMessage[]): {
 } {
   const anthropicMessages: AnthropicMessagePayload[] = [];
   const inlineSystemTexts: string[] = [];
+  const sanitizeCallId = createToolCallIdSanitizer();
 
   for (const msg of messages) {
     if (msg.role === 'system') {
@@ -272,7 +274,7 @@ function convertMessagesToAnthropic(messages: readonly CanonicalMessage[]): {
         } else if (block.type === 'tool_result') {
           const resultBlock: Record<string, unknown> = {
             type: 'tool_result',
-            tool_use_id: block.callId,
+            tool_use_id: sanitizeCallId(block.callId),
             content: block.content
           };
           if (block.isError) {
@@ -291,7 +293,7 @@ function convertMessagesToAnthropic(messages: readonly CanonicalMessage[]): {
         if (block.type === 'tool_result') {
           const resultBlock: Record<string, unknown> = {
             type: 'tool_result',
-            tool_use_id: block.callId,
+            tool_use_id: sanitizeCallId(block.callId),
             content: block.content
           };
           if (block.isError) {
@@ -304,10 +306,15 @@ function convertMessagesToAnthropic(messages: readonly CanonicalMessage[]): {
       continue;
     }
 
-    // Assistant message: preserve exact block ordering including thinking + cryptographic signature
+    // Assistant message: preserve Anthropic-native thinking + cryptographic signature;
+    // strip foreign provider thinking blocks and drop empty assistant messages cleanly.
     const assistantBlocks: Array<Record<string, unknown>> = [];
     for (const block of msg.blocks) {
       if (block.type === 'thinking') {
+        const effectiveOrigin = block.originProvider ?? msg.originProvider;
+        if (effectiveOrigin !== undefined && effectiveOrigin !== 'anthropic') {
+          continue;
+        }
         const redactedPayload = block.providerOpaqueMeta?.redactedPayload;
         const signature = block.providerOpaqueMeta?.signature;
         if (typeof redactedPayload === 'string' && redactedPayload.length > 0) {
@@ -332,7 +339,7 @@ function convertMessagesToAnthropic(messages: readonly CanonicalMessage[]): {
       } else if (block.type === 'tool_call') {
         assistantBlocks.push({
           type: 'tool_use',
-          id: block.callId,
+          id: sanitizeCallId(block.callId),
           name: block.toolName,
           input: canonicalizeJsonValue(block.args) as Record<string, unknown>
         });

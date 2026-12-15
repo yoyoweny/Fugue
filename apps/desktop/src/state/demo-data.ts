@@ -8,6 +8,7 @@ import {
   type BridgeStatusSummary,
   type CollabGroup,
   type CollabGroupMember,
+  type ContextProjectionTelemetry,
   type ExecutionPermissionPolicy,
   type KnowledgeCollection,
   type KnowledgeDocumentMeta,
@@ -115,6 +116,7 @@ export interface InspectorTurnTelemetry {
   triggerThreshold: number;
   cacheBreakpoints: number[];
   requestSnapshot?: RedactedRequestSnapshot;
+  projection?: ContextProjectionTelemetry;
   usage?: TokenUsage;
   stopReason?: string;
   ttftMs?: number;

@@ -12,6 +12,7 @@ import {
   type TokenUsage
 } from '@fugue/protocol';
 import {
+  createToolCallIdSanitizer,
   extractErrorSummary,
   isContextOverflowResponse,
   ProviderHttpError,
@@ -236,12 +237,19 @@ function buildGeminiSystemInstruction(
   return parts.length > 0 ? { parts } : undefined;
 }
 
-function convertMessagesToGemini(messages: readonly CanonicalMessage[]): {
+const GEMINI_SKIP_THOUGHT_SIGNATURE_SENTINEL = 'skip_thought_signature_validator';
+
+function convertMessagesToGemini(
+  messages: readonly CanonicalMessage[],
+  modelId: string
+): {
   contents: GeminiContentPayload[];
   inlineSystemTexts: string[];
 } {
   const contents: GeminiContentPayload[] = [];
   const inlineSystemTexts: string[] = [];
+  const sanitizeCallId = createToolCallIdSanitizer();
+  const requiresFunctionCallThoughtSignature = usesGeminiThinkingLevel(modelId);
 
   for (const msg of messages) {
     if (msg.role === 'system') {
@@ -265,7 +273,7 @@ function convertMessagesToGemini(messages: readonly CanonicalMessage[]): {
         } else if (block.type === 'tool_result') {
           parts.push({
             functionResponse: {
-              ...(block.callId ? { id: block.callId } : {}),
+              ...(block.callId ? { id: sanitizeCallId(block.callId) } : {}),
               name: block.toolName,
               response: block.isError ? { error: block.content } : { output: block.content }
             }
@@ -282,7 +290,7 @@ function convertMessagesToGemini(messages: readonly CanonicalMessage[]): {
         if (block.type === 'tool_result') {
           parts.push({
             functionResponse: {
-              ...(block.callId ? { id: block.callId } : {}),
+              ...(block.callId ? { id: sanitizeCallId(block.callId) } : {}),
               name: block.toolName,
               response: block.isError ? { error: block.content } : { output: block.content }
             }
@@ -293,9 +301,12 @@ function convertMessagesToGemini(messages: readonly CanonicalMessage[]): {
       continue;
     }
 
-    // Assistant -> Gemini 'model' content with lossless thought + thoughtSignature preservation
+    // Assistant -> Gemini 'model' content:
+    // - ONLY replay native Gemini thinking / thoughtSignature blocks (never foreign DeepSeek/Claude/OpenAI thinking).
+    // - On Gemini 3/4, attach official bypass sentinel on unsigned/foreign historical functionCall turns so replay never 400s.
     const modelParts: Array<Record<string, unknown>> = [];
     let pendingToolThoughtSignature: string | undefined;
+    let attachedFunctionCallSignature = false;
 
     for (let i = 0; i < msg.blocks.length; i += 1) {
       const block = msg.blocks[i];
@@ -304,17 +315,26 @@ function convertMessagesToGemini(messages: readonly CanonicalMessage[]): {
       }
 
       if (block.type === 'thinking') {
+        const effectiveOrigin = block.originProvider ?? msg.originProvider;
         const thoughtSignature = block.providerOpaqueMeta?.thoughtSignature;
+        const hasThoughtSignature =
+          typeof thoughtSignature === 'string' && thoughtSignature.length > 0;
+        const isGeminiNativeThinking =
+          effectiveOrigin === 'gemini' || (effectiveOrigin === undefined && hasThoughtSignature);
+        if (!isGeminiNativeThinking) {
+          continue;
+        }
+
         if (block.thinking.length > 0) {
           const thoughtPart: Record<string, unknown> = {
             thought: true,
             text: block.thinking
           };
-          if (typeof thoughtSignature === 'string' && thoughtSignature.length > 0) {
+          if (hasThoughtSignature) {
             thoughtPart.thoughtSignature = thoughtSignature;
           }
           modelParts.push(thoughtPart);
-        } else if (typeof thoughtSignature === 'string' && thoughtSignature.length > 0) {
+        } else if (hasThoughtSignature) {
           const nextBlock = msg.blocks[i + 1];
           if (nextBlock?.type === 'tool_call') {
             pendingToolThoughtSignature = thoughtSignature;
@@ -333,7 +353,7 @@ function convertMessagesToGemini(messages: readonly CanonicalMessage[]): {
       } else if (block.type === 'tool_call') {
         const fcPart: Record<string, unknown> = {
           functionCall: {
-            ...(block.callId ? { id: block.callId } : {}),
+            ...(block.callId ? { id: sanitizeCallId(block.callId) } : {}),
             name: block.toolName,
             args: canonicalizeJsonValue(block.args) as Record<string, unknown>
           }
@@ -341,6 +361,14 @@ function convertMessagesToGemini(messages: readonly CanonicalMessage[]): {
         if (pendingToolThoughtSignature !== undefined) {
           fcPart.thoughtSignature = pendingToolThoughtSignature;
           pendingToolThoughtSignature = undefined;
+          attachedFunctionCallSignature = true;
+        } else if (
+          requiresFunctionCallThoughtSignature &&
+          !attachedFunctionCallSignature &&
+          msg.originProvider !== 'gemini'
+        ) {
+          fcPart.thoughtSignature = GEMINI_SKIP_THOUGHT_SIGNATURE_SENTINEL;
+          attachedFunctionCallSignature = true;
         }
         modelParts.push(fcPart);
       }
@@ -461,7 +489,10 @@ export class GeminiAdapter implements ModelProviderAdapter {
       ...authHeaders
     };
 
-    const { contents, inlineSystemTexts } = convertMessagesToGemini(request.messages);
+    const { contents, inlineSystemTexts } = convertMessagesToGemini(
+      request.messages,
+      request.model.id
+    );
     const systemInstruction = buildGeminiSystemInstruction(request, inlineSystemTexts);
     const sanitizedTools =
       request.tools.length > 0 ? sanitizeToolSchemas(request.tools, request.model.dialect) : [];

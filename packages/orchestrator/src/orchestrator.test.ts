@@ -11,7 +11,9 @@ import type {
   JsonRpcResponse,
   ToolExecutionContext
 } from '@fugue/protocol';
+import { persistContentAddressedArtifact } from '@fugue/core';
 import {
+  AgentSessionHost,
   CrossProjectIsolationError,
   GitWorktreeManager,
   LocalDaemonGateway,
@@ -24,6 +26,7 @@ import {
   createCollaborationTools,
   type AgentWakeupEvent
 } from './index.js';
+import { createRecallSessionHistoryTool } from './session-host.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -1016,5 +1019,125 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
 
     await reader.cancel().catch(() => {});
     sseAbort.abort();
+  });
+
+  it('persists originProvider/originModelId, supports indexed session recall queries, bounds delta log hygiene, isolates per-model estimators, and recalls archived artifacts', async () => {
+    const tempBase = await makeTempDir('ca-orch-recall-');
+    const artifactDir = join(tempBase, '.trace', 'artifacts');
+
+    const orch = new LocalWorkspaceOrchestrator();
+    orchestratorsToClose.push(orch);
+
+    const project = await orch.registerProject('Recall Project', tempBase);
+    const agent = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Recall Agent',
+      engineType: 'native',
+      modelId: 'gemini-2.5-pro',
+      isolationMode: 'shared_tree'
+    });
+
+    const archived = persistContentAddressedArtifact({
+      artifactDir,
+      content: 'RAW_ARTIFACT_CONTENT_XYZ_42\nline 2 of archived output'
+    });
+
+    orch.store.replaceAgentMessages({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: 'run_r1',
+      modelId: 'gemini-2.5-pro',
+      messages: [
+        {
+          id: 'm_u1',
+          role: 'user',
+          turnIndex: 1,
+          blocks: [{ type: 'text', text: 'Let us design the Billing Invoice Ledger first.' }],
+          createdAt: 100
+        },
+        {
+          id: 'm_a1',
+          role: 'assistant',
+          turnIndex: 1,
+          originProvider: 'gemini',
+          originModelId: 'gemini-2.5-pro',
+          blocks: [{ type: 'text', text: 'Billing Invoice Ledger uses immutable journal rows.' }],
+          createdAt: 101
+        },
+        {
+          id: 'm_u2',
+          role: 'user',
+          turnIndex: 2,
+          blocks: [{ type: 'text', text: 'Now switch topic to WebSocket heartbeat tuning.' }],
+          createdAt: 200
+        },
+        {
+          id: 'm_a2',
+          role: 'assistant',
+          turnIndex: 2,
+          originProvider: 'anthropic',
+          originModelId: 'claude-sonnet-4-5',
+          blocks: [{ type: 'text', text: 'WebSocket heartbeat set to 20s.' }],
+          createdAt: 201
+        }
+      ]
+    });
+
+    // 1. originProvider + originModelId survive SQLite round-trip
+    const reloaded = orch.store.listAgentMessages(agent.agentId);
+    expect(reloaded[1]?.originProvider).toBe('gemini');
+    expect(reloaded[1]?.originModelId).toBe('gemini-2.5-pro');
+    expect(reloaded[3]?.originProvider).toBe('anthropic');
+    expect(reloaded[3]?.originModelId).toBe('claude-sonnet-4-5');
+
+    // 2. Indexed queryAgentMessages filters by keyword & turn range
+    const billingHits = orch.store.queryAgentMessages(agent.agentId, { query: 'Invoice Ledger' });
+    expect(billingHits.length).toBe(2);
+    expect(billingHits.every((m) => m.turnIndex === 1)).toBe(true);
+
+    const turn2Only = orch.store.queryAgentMessages(agent.agentId, { startTurn: 2, endTurn: 2 });
+    expect(turn2Only.map((m) => m.id)).toEqual(['m_u2', 'm_a2']);
+
+    // 3. recall_session_history tool retrieves both cross-topic turns and raw SHA-256 artifacts
+    const recallTool = createRecallSessionHistoryTool({
+      getMessages: () => reloaded,
+      getArtifactDirs: () => [artifactDir]
+    });
+    const topicRes = await recallTool.execute(
+      { query: 'Billing Invoice' },
+      makeToolCtx(project.projectId, agent.agentId, tempBase)
+    );
+    expect(topicRes.ok).toBe(true);
+    expect(topicRes.output).toContain('immutable journal rows');
+
+    const artifactRes = await recallTool.execute(
+      { artifactId: archived.artifactId },
+      makeToolCtx(project.projectId, agent.agentId, tempBase)
+    );
+    expect(artifactRes.ok).toBe(true);
+    expect(artifactRes.output).toContain('RAW_ARTIFACT_CONTENT_XYZ_42');
+
+    // 4. Per-model DynamicTokenEstimator calibration is strictly isolated by model.id
+    const host = new AgentSessionHost({ orchestrator: orch });
+    const estGemini = host.getTokenEstimatorForModel('gemini-2.5-pro');
+    const estClaude = host.getTokenEstimatorForModel('claude-sonnet-4-5');
+    const initialClaudeAlpha = estClaude.alpha;
+    estGemini.calibrate(1_000, 1_500);
+    expect(estGemini.alpha).toBeGreaterThan(initialClaudeAlpha);
+    expect(estClaude.alpha).toBe(initialClaudeAlpha);
+    host.close();
+
+    // 5. Incremental delta pruning bounds event_log without touching canonical session_messages
+    for (let i = 0; i < 2_100; i += 1) {
+      orch.recordEvent({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        runId: 'run_r1',
+        payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'x' }
+      });
+    }
+    const pruned = orch.store.pruneOldDeltaEvents(project.projectId, 2_000);
+    expect(pruned).toBeGreaterThan(0);
+    expect(orch.store.listAgentMessages(agent.agentId)).toHaveLength(4);
   });
 });

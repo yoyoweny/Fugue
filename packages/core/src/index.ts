@@ -18,6 +18,30 @@ export {
 } from './doom-loop.js';
 
 export {
+  buildStructuredToolClueStub,
+  DEFAULT_ARTIFACT_MAX_BYTES,
+  DEFAULT_ARTIFACT_MAX_FILES,
+  enforceArtifactDirBounds,
+  extractToolTargetHint,
+  isArchivedToolStub,
+  LEGACY_ARCHIVED_STUB_PREFIX,
+  persistContentAddressedArtifact,
+  readArtifactById,
+  TOOL_CLUE_STUB_PREFIX,
+  type BuildToolClueStubParams,
+  type BuildToolClueStubResult,
+  type PersistArtifactParams,
+  type PersistArtifactResult,
+  type ReadArtifactResult
+} from './context/artifact-store.js';
+
+export {
+  computeContextLimitBucket,
+  SessionProjectionCache,
+  type CachedWindowProjection
+} from './context/projection-cache.js';
+
+export {
   assembleContextSegments,
   computeSegmentCacheBreakpoints,
   flattenContextSegments,
