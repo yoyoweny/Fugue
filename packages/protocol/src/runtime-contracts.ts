@@ -7,6 +7,7 @@ import type {
   ToolDefinition
 } from './messages.js';
 import type { ModelProfile, ReasoningEffortLevel } from './models.js';
+import type { UiOpenUrlAction, UserChoiceAnswer, UserChoiceRequest } from './tools.js';
 
 export type ProviderStopReason =
   | 'end_turn'
@@ -118,6 +119,12 @@ export interface ToolExecutionContext {
   fileHashTracker?: Map<string, string>;
   /** Optional Layer-2 shared-tree write lease coordinator */
   fileLease?: FileLeaseCoordinator;
+  /** Optional interactive user-choice callback for `ask_user_choice`. */
+  askUserChoice?: (
+    req: Omit<UserChoiceRequest, 'projectId' | 'agentId' | 'runId' | 'callId'>
+  ) => Promise<UserChoiceAnswer>;
+  /** Optional UI action emitter for tools such as `open_url`. */
+  emitUiAction?: (action: UiOpenUrlAction) => void | Promise<void>;
   signal?: AbortSignal;
 }
 

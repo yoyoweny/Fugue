@@ -32,7 +32,10 @@ import {
   type ToolDefinition,
   type ToolExecutionContext,
   type ToolResultContentBlock,
-  type TraceRecorder
+  type TraceRecorder,
+  type UiOpenUrlAction,
+  type UserChoiceAnswer,
+  type UserChoiceRequest
 } from '@fugue/protocol';
 import {
   buildToolPermissionRuleKey,
@@ -71,12 +74,19 @@ import { DynamicTokenEstimator } from './token-estimator.js';
 export const DEFAULT_SYSTEM_PROMPT = [
   'You are Fugue, a transparent, zero-black-box AI engineering assistant.',
   'Use the registered sandboxed tools carefully, inspect errors thoroughly before retrying, and adhere strictly to workspace rules and user constraints.',
-  'Prefer list_dir, find_files, read_file, and search_files for read-only repository exploration before using run_shell.'
+  'Prefer list_dir, find_files, read_file, and search_files for read-only repository exploration before using run_shell.',
+  'For mathematical formulas and equations, use standard LaTeX ($...$ inline and $$...$$ for display blocks).',
+  'Only call web_search, web_fetch, or open_url when live web information or opening a page is actually needed. Only call ask_user_choice when genuine multi-option ambiguity blocks progress.',
+  'When swarm_* tools are available, decompose complex multi-track work into parallel workers with clear boundaries, coordinate via the board, and synthesize the verified result.'
 ].join('\n');
 
 export const GENERAL_CHAT_SYSTEM_PROMPT = [
   'You are Fugue, a helpful, concise, and transparent AI assistant.',
-  'Answer directly in the user\'s language without inventing workspace files, tools, or knowledge bases that are not present.'
+  'Answer directly in the user\'s language without inventing workspace files, tools, or knowledge bases that are not registered.',
+  'For general Q&A, writing, or math, answer immediately without calling unnecessary tools; use standard LaTeX ($...$ inline and $$...$$ for display blocks).',
+  'When up-to-date web facts, documentation, or opening a page are needed, use web_search, web_fetch, or open_url.',
+  'When a request has genuine multi-option ambiguity that requires a user decision before proceeding, call ask_user_choice with concise options.',
+  'When Swarm mode is active and swarm_* tools are available, coordinate specialized parallel workers on the board and deliver a synthesized answer.'
 ].join('\n');
 
 const GENERAL_WORKSPACE_PROJECT_ID = '__general__';
@@ -212,6 +222,8 @@ export interface ApprovalDecision {
 
 export type ApprovalHandler = (req: ApprovalRequest) => Promise<ApprovalDecision>;
 
+export type UserChoiceHandler = (req: UserChoiceRequest) => Promise<UserChoiceAnswer>;
+
 export type RunDirResolver = (
   input: Pick<AgentRunInput, 'projectId' | 'agentId' | 'runId' | 'workspaceRoot'>
 ) => string;
@@ -219,6 +231,8 @@ export type RunDirResolver = (
 export interface RuntimeKernelOptions {
   /** Optional interactive approval handler for tools requiring user approval. */
   approvalHandler?: ApprovalHandler;
+  /** Optional interactive user-choice handler for tools invoking `ToolExecutionContext.askUserChoice`. */
+  userChoiceHandler?: UserChoiceHandler;
   /** Optional default execution permission policy (overridable per run via `AgentRunInput.permissionPolicy`). */
   permissionPolicy?: ExecutionPermissionPolicy;
   /** Optional default session-scoped allow rules set (overridable per run via `AgentRunInput.sessionAllowRules`). */
@@ -287,6 +301,46 @@ interface AssembledSystemContext {
   segments: SystemPromptSegment[];
   flatPrompt: string;
   breakpoints: number[];
+}
+
+class InlineEventQueue<T> {
+  private readonly items: T[] = [];
+  private readonly waiters: Array<() => void> = [];
+  private closed = false;
+
+  push(item: T): void {
+    if (this.closed) {
+      return;
+    }
+    this.items.push(item);
+    const waiter = this.waiters.shift();
+    waiter?.();
+  }
+
+  close(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    while (this.waiters.length > 0) {
+      this.waiters.shift()?.();
+    }
+  }
+
+  async *drain(): AsyncGenerator<T> {
+    while (true) {
+      while (this.items.length > 0) {
+        const next = this.items.shift()!;
+        yield next;
+      }
+      if (this.closed) {
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        this.waiters.push(resolve);
+      });
+    }
+  }
 }
 
 function createEmptyUsage(): TokenUsage {
@@ -1845,7 +1899,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
           return;
         }
 
-        const toolCtx: ToolExecutionContext = {
+        const baseToolCtx: ToolExecutionContext = {
           projectId: input.projectId,
           agentId: input.agentId,
           runId: input.runId,
@@ -1855,6 +1909,103 @@ export class NativeRuntimeKernel implements AgentRuntime {
           fileHashTracker,
           ...(input.fileLease !== undefined ? { fileLease: input.fileLease } : {}),
           ...(input.signal !== undefined ? { signal: input.signal } : {})
+        };
+
+        const createCallToolCtx = (
+          callId: string,
+          inlineQueue: InlineEventQueue<AgentEventPayload>
+        ): ToolExecutionContext => {
+          const userChoiceHandler = this.options.userChoiceHandler;
+          const emitUiAction = (action: UiOpenUrlAction): void => {
+            inlineQueue.push({
+              type: 'ui.open_url',
+              url: action.url,
+              target: action.target,
+              ...(action.title !== undefined ? { title: action.title } : {})
+            });
+          };
+          if (!userChoiceHandler) {
+            return {
+              ...baseToolCtx,
+              emitUiAction
+            };
+          }
+          return {
+            ...baseToolCtx,
+            emitUiAction,
+            askUserChoice: async (req): Promise<UserChoiceAnswer> => {
+              const fullReq: UserChoiceRequest = {
+                projectId: input.projectId,
+                agentId: input.agentId,
+                runId: input.runId,
+                callId,
+                question: req.question,
+                options: req.options.map((opt) => ({
+                  id: opt.id,
+                  label: opt.label,
+                  ...(opt.description !== undefined ? { description: opt.description } : {})
+                })),
+                ...(req.allowMultiple !== undefined ? { allowMultiple: req.allowMultiple } : {}),
+                ...(req.allowCustomInput !== undefined
+                  ? { allowCustomInput: req.allowCustomInput }
+                  : {})
+              };
+
+              inlineQueue.push({
+                type: 'interaction.choice_requested',
+                callId: fullReq.callId,
+                question: fullReq.question,
+                options: fullReq.options,
+                ...(fullReq.allowMultiple !== undefined
+                  ? { allowMultiple: fullReq.allowMultiple }
+                  : {}),
+                ...(fullReq.allowCustomInput !== undefined
+                  ? { allowCustomInput: fullReq.allowCustomInput }
+                  : {})
+              });
+
+              const abortSignal = input.signal;
+              let answer: UserChoiceAnswer;
+              try {
+                if (abortSignal) {
+                  if (abortSignal.aborted) {
+                    answer = { selectedOptionIds: [], cancelled: true };
+                  } else {
+                    let onAbort!: () => void;
+                    const abortedPromise = new Promise<UserChoiceAnswer>((resolve) => {
+                      onAbort = () => resolve({ selectedOptionIds: [], cancelled: true });
+                      abortSignal.addEventListener('abort', onAbort, { once: true });
+                    });
+                    try {
+                      answer = await Promise.race([userChoiceHandler(fullReq), abortedPromise]);
+                    } finally {
+                      abortSignal.removeEventListener('abort', onAbort);
+                    }
+                  }
+                } else {
+                  answer = await userChoiceHandler(fullReq);
+                }
+              } catch (err) {
+                inlineQueue.push({
+                  type: 'interaction.choice_resolved',
+                  callId: fullReq.callId,
+                  selectedOptionIds: [],
+                  cancelled: true
+                });
+                throw err;
+              }
+
+              inlineQueue.push({
+                type: 'interaction.choice_resolved',
+                callId: fullReq.callId,
+                selectedOptionIds: [...answer.selectedOptionIds],
+                ...(answer.customText !== undefined ? { customText: answer.customText } : {}),
+                ...(answer.cancelled !== undefined ? { cancelled: answer.cancelled } : {})
+              });
+
+              return answer;
+            }
+          };
         };
 
         const effectivePermissionPolicy =
@@ -1915,6 +2066,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
             if (call.schemaError !== undefined) {
               return true;
             }
+            if (call.toolName === 'ask_user_choice') {
+              return false;
+            }
             const tool = toolMap.get(call.toolName);
             if (!tool) {
               return true;
@@ -1952,9 +2106,24 @@ export class NativeRuntimeKernel implements AgentRuntime {
             });
           }
 
-          const outcomes = await Promise.all(
-            parsedToolCalls.map((call) => this.executeSingleToolCall(call, toolMap, toolCtx))
-          );
+          const parallelInlineQueue = new InlineEventQueue<AgentEventPayload>();
+          const outcomesPromise = Promise.all(
+            parsedToolCalls.map((call) =>
+              this.executeSingleToolCall(
+                call,
+                toolMap,
+                createCallToolCtx(call.callId, parallelInlineQueue)
+              )
+            )
+          ).finally(() => {
+            parallelInlineQueue.close();
+          });
+
+          for await (const inlinePayload of parallelInlineQueue.drain()) {
+            yield await emit(inlinePayload);
+          }
+
+          const outcomes = await outcomesPromise;
 
           if (input.signal?.aborted) {
             await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
@@ -2129,7 +2298,20 @@ export class NativeRuntimeKernel implements AgentRuntime {
                       args: { ...call.args }
                     });
 
-                    outcome = await this.executeSingleToolCall(call, toolMap, toolCtx);
+                    const serialInlineQueue = new InlineEventQueue<AgentEventPayload>();
+                    const outcomePromise = this.executeSingleToolCall(
+                      call,
+                      toolMap,
+                      createCallToolCtx(call.callId, serialInlineQueue)
+                    ).finally(() => {
+                      serialInlineQueue.close();
+                    });
+
+                    for await (const inlinePayload of serialInlineQueue.drain()) {
+                      yield await emit(inlinePayload);
+                    }
+
+                    outcome = await outcomePromise;
 
                     if (input.signal?.aborted) {
                       toolResultBlocks.push(outcome.toolResult);

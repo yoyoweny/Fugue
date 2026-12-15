@@ -20,9 +20,11 @@ import type {
   ThinkingMetadataSource,
   ThinkingSupportMode
 } from './models.js';
+import type { SwarmSessionSnapshot } from './swarm.js';
 import type {
   ExecutionPermissionMode,
   ExecutionPermissionPolicy,
+  UserChoiceRequest,
   WorkspaceWritePolicy
 } from './tools.js';
 
@@ -136,6 +138,8 @@ export interface SessionSendRpcParams {
   reasoningEffort?: ReasoningEffortLevel;
   /** Optional per-turn execution permission mode override. */
   permissionMode?: ExecutionPermissionMode;
+  /** When true, activates autonomous multi-agent Swarm tools for this turn/session. */
+  swarmMode?: boolean;
 }
 
 export interface PersistedToolStep {
@@ -218,6 +222,7 @@ export interface SessionGetHistoryRpcResult {
   messages: PersistedChatItem[];
   inspectorTurns: PersistedInspectorTurn[];
   pendingApprovals: PersistedPendingApproval[];
+  pendingChoices?: UserChoiceRequest[];
 }
 
 export interface SessionSendRpcResult {
@@ -693,4 +698,50 @@ export interface SessionSideChatRpcResult {
   thinking?: string;
   modelId: string;
   usage?: TokenUsage;
+}
+
+export interface SessionAnswerChoiceRpcParams {
+  projectId: string;
+  agentId: string;
+  runId: string;
+  callId: string;
+  selectedOptionIds: string[];
+  customText?: string;
+  cancelled?: boolean;
+}
+
+export interface SessionAnswerChoiceRpcResult {
+  ok: boolean;
+  callId: string;
+  cancelled?: boolean;
+}
+
+export interface SwarmGetSessionRpcParams {
+  projectId: string;
+  agentId: string;
+}
+
+export interface SwarmGetSessionRpcResult {
+  swarm: SwarmSessionSnapshot | null;
+}
+
+export interface SwarmStopAllRpcParams {
+  projectId: string;
+  coordinatorAgentId: string;
+}
+
+export interface SwarmStopAllRpcResult {
+  ok: boolean;
+  swarm: SwarmSessionSnapshot | null;
+}
+
+export interface SwarmGetWorkerMessagesRpcParams {
+  projectId: string;
+  workerAgentId: string;
+  limit?: number;
+}
+
+export interface SwarmGetWorkerMessagesRpcResult {
+  workerAgentId: string;
+  messages: PersistedChatItem[];
 }

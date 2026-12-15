@@ -66,6 +66,8 @@ import {
   type ReasoningEffortLevel,
   type SessionAbortRpcParams,
   type SessionAbortRpcResult,
+  type SessionAnswerChoiceRpcParams,
+  type SessionAnswerChoiceRpcResult,
   type SessionApproveToolRpcParams,
   type SessionApproveToolRpcResult,
   type SessionGetHistoryRpcResult,
@@ -75,9 +77,14 @@ import {
   type SessionSideChatRpcResult,
   type SessionSubscribeRpcResult,
   type SideChatMessageItem,
+  type SwarmGetSessionRpcResult,
+  type SwarmGetWorkerMessagesRpcResult,
+  type SwarmSessionSnapshot,
+  type SwarmStopAllRpcResult,
   type TemporalDocStatus,
   type ThinkingMetadataSource,
   type ThinkingSupportMode,
+  type UserChoiceRequest,
   type WorkspaceGitDiffRpcResult,
   type WorkspaceIsolationMode,
   type WorkspaceListTreeRpcResult,
@@ -133,6 +140,10 @@ export interface GatewaySessionController {
     projectId?: string;
     agentId?: string;
   }): ReadonlyArray<Omit<PersistedPendingApproval, 'requestedAt'> & { requestedAt?: number }>;
+  listPendingChoices?(filter?: {
+    projectId?: string;
+    agentId?: string;
+  }): ReadonlyArray<UserChoiceRequest>;
   setBridgeFallbackModelId?(
     engineType: StoredBridgeEngineType,
     modelId: string | null | undefined
@@ -141,8 +152,14 @@ export interface GatewaySessionController {
   cleanupAgentSession?(agentId: string): Promise<void> | void;
   sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
   resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;
+  answerUserChoice?(params: SessionAnswerChoiceRpcParams): Promise<SessionAnswerChoiceRpcResult>;
   abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult>;
   runSideChat?(params: SessionSideChatRpcParams): Promise<SessionSideChatRpcResult>;
+}
+
+export interface GatewaySwarmController {
+  getSessionForAgent(projectId: string, agentId: string): SwarmSessionSnapshot | null;
+  stopAll(projectId: string, coordinatorAgentId: string): Promise<SwarmSessionSnapshot | null>;
 }
 
 export interface GatewayMcpController {
@@ -174,8 +191,10 @@ export interface LocalDaemonGatewayOptions {
   emitBeaconToStdout?: boolean;
   /** Optional StallWatchdog instance used by `collab.checkStalledGroups`. */
   watchdog?: StallWatchdog;
-  /** Optional Layer-2/3 session host enabling `session.send`, `session.approveTool`, and `session.abort` RPCs. */
+  /** Optional Layer-2/3 session host enabling `session.send`, `session.approveTool`, `session.answerChoice`, and `session.abort` RPCs. */
   sessionHost?: GatewaySessionController;
+  /** Optional Native SwarmEngine enabling `swarm.getSession`, `swarm.stopAll`, and live swarm supervision. */
+  swarmEngine?: GatewaySwarmController;
   providerVault?: LocalProviderVault;
   /** Optional persistent runtime settings store for opt-in bridges and per-model configuration. */
   runtimeSettings?: RuntimeSettingsStore;
@@ -604,6 +623,7 @@ export class LocalDaemonGateway {
   private readonly orchestrator: LocalWorkspaceOrchestrator;
   private readonly watchdog: StallWatchdog;
   private readonly sessionHost?: GatewaySessionController;
+  private readonly swarmEngine?: GatewaySwarmController;
   private readonly providerVault?: LocalProviderVault;
   private readonly runtimeSettings?: RuntimeSettingsStore;
   private readonly configureBridgeFn?: (
@@ -639,6 +659,7 @@ export class LocalDaemonGateway {
     this.orchestrator = orchestrator;
     this.watchdog = options.watchdog ?? new StallWatchdog(orchestrator);
     this.sessionHost = options.sessionHost;
+    this.swarmEngine = options.swarmEngine;
     this.providerVault = options.providerVault;
     this.runtimeSettings = options.runtimeSettings;
     this.configureBridgeFn = options.configureBridge;
@@ -1168,10 +1189,53 @@ export class LocalDaemonGateway {
           requestedAt: item.requestedAt ?? Date.now()
         })
       );
-      return this.orchestrator.getAgentHistory(projectId, agentId, {
+      const livePendingChoices = this.sessionHost?.listPendingChoices?.({
+        projectId,
+        agentId
+      });
+      const history = this.orchestrator.getAgentHistory(projectId, agentId, {
         ...(limit !== undefined ? { limit: Math.floor(limit) } : {}),
         ...(livePendingApprovals !== undefined ? { livePendingApprovals } : {})
       });
+      return {
+        ...history,
+        ...(livePendingChoices && livePendingChoices.length > 0
+          ? { pendingChoices: [...livePendingChoices] }
+          : {})
+      };
+    });
+
+    this.registerMethod('swarm.getSession', (params): SwarmGetSessionRpcResult => {
+      const projectId = readRpcRequiredString(params, 'projectId');
+      const agentId = readRpcRequiredString(params, 'agentId');
+      const swarm = this.swarmEngine?.getSessionForAgent(projectId, agentId) ?? null;
+      return { swarm };
+    });
+
+    this.registerMethod('swarm.stopAll', async (params): Promise<SwarmStopAllRpcResult> => {
+      const projectId = readRpcRequiredString(params, 'projectId');
+      const coordinatorAgentId = readRpcRequiredString(params, 'coordinatorAgentId');
+      if (!this.swarmEngine) {
+        return { ok: false, swarm: null };
+      }
+      const swarm = await this.swarmEngine.stopAll(projectId, coordinatorAgentId);
+      return {
+        ok: swarm !== null,
+        swarm
+      };
+    });
+
+    this.registerMethod('swarm.getWorkerMessages', (params): SwarmGetWorkerMessagesRpcResult => {
+      const projectId = readRpcRequiredString(params, 'projectId');
+      const workerAgentId = readRpcRequiredString(params, 'workerAgentId');
+      const limit = readRpcOptionalFiniteNumber(params, 'limit');
+      const history = this.orchestrator.getAgentHistory(projectId, workerAgentId, {
+        ...(limit !== undefined ? { limit: Math.floor(limit) } : {})
+      });
+      return {
+        workerAgentId,
+        messages: history.messages
+      };
     });
 
     const sessionHost = this.sessionHost;
@@ -1186,6 +1250,14 @@ export class LocalDaemonGateway {
         const compactFocus = readRpcOptionalString(params, 'compactFocus');
         const reasoningEffort = readRpcOptionalReasoningEffort(params);
         const permissionMode = readRpcOptionalPermissionMode(params);
+
+        let swarmMode: boolean | undefined;
+        if (params.swarmMode !== undefined && params.swarmMode !== null) {
+          if (typeof params.swarmMode !== 'boolean') {
+            throw new OrchestratorValidationError('RPC parameter "swarmMode" must be a boolean.');
+          }
+          swarmMode = params.swarmMode;
+        }
 
         let hardConstraints: string[] | undefined;
         if (params.hardConstraints !== undefined && params.hardConstraints !== null) {
@@ -1210,10 +1282,45 @@ export class LocalDaemonGateway {
           ...(activeSubPath !== undefined ? { activeSubPath } : {}),
           ...(compactFocus !== undefined ? { compactFocus } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-          ...(permissionMode !== undefined ? { permissionMode } : {})
+          ...(permissionMode !== undefined ? { permissionMode } : {}),
+          ...(swarmMode !== undefined ? { swarmMode } : {})
         };
         return sessionHost.sendPrompt(sendParams);
       });
+
+      if (sessionHost.answerUserChoice) {
+        const answerUserChoice = sessionHost.answerUserChoice.bind(sessionHost);
+        this.registerMethod(
+          'session.answerChoice',
+          async (params): Promise<SessionAnswerChoiceRpcResult> => {
+            const projectId = readRpcRequiredString(params, 'projectId');
+            const agentId = readRpcRequiredString(params, 'agentId');
+            const runId = readRpcRequiredString(params, 'runId');
+            const callId = readRpcRequiredString(params, 'callId');
+            const selectedOptionIds = readRpcOptionalStringArray(params, 'selectedOptionIds') ?? [];
+            const customText = readRpcOptionalString(params, 'customText');
+            let cancelled: boolean | undefined;
+            if (params.cancelled !== undefined && params.cancelled !== null) {
+              if (typeof params.cancelled !== 'boolean') {
+                throw new OrchestratorValidationError(
+                  'RPC parameter "cancelled" must be a boolean.'
+                );
+              }
+              cancelled = params.cancelled;
+            }
+            const answerParams: SessionAnswerChoiceRpcParams = {
+              projectId,
+              agentId,
+              runId,
+              callId,
+              selectedOptionIds,
+              ...(customText !== undefined ? { customText } : {}),
+              ...(cancelled !== undefined ? { cancelled } : {})
+            };
+            return answerUserChoice(answerParams);
+          }
+        );
+      }
 
       this.registerMethod(
         'session.approveTool',

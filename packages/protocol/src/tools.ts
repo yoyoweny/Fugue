@@ -43,3 +43,32 @@ export function normalizeExecutionPermissionMode(
   }
   return undefined;
 }
+
+export interface UserChoiceOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface UserChoiceRequest {
+  projectId: string;
+  agentId: string;
+  runId: string;
+  callId: string;
+  question: string;
+  options: UserChoiceOption[];
+  allowMultiple?: boolean;
+  allowCustomInput?: boolean;
+}
+
+export interface UserChoiceAnswer {
+  selectedOptionIds: string[];
+  customText?: string;
+  cancelled?: boolean;
+}
+
+export interface UiOpenUrlAction {
+  url: string;
+  target: 'external_browser' | 'preview_panel';
+  title?: string;
+}

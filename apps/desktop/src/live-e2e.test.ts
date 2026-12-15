@@ -7,7 +7,15 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  MarkdownContent,
+  hasRichMarkdownOrMath,
+  parseMarkdownBlocks,
+  renderKatexHtml
+} from './components/MarkdownContent';
 import {
   AUTO_CHECK_INTERVAL_MS,
   GENERAL_PROJECT_ID,
@@ -559,12 +567,15 @@ async function waitForState(
 
 async function connectLiveStore(
   daemon: SpawnedDaemonHandle,
-  options?: { onRestartDaemon?: () => Promise<SpawnedDaemonHandle> }
+  options?: {
+    onRestartDaemon?: () => Promise<SpawnedDaemonHandle>;
+    onOpenExternalUrl?: (url: string) => void;
+  }
 ): Promise<WorkbenchStore> {
   let current = daemon;
   (globalThis as unknown as { window?: unknown }).window = {
     __TAURI_INTERNALS__: {
-      invoke: async (cmd: string) => {
+      invoke: async (cmd: string, args?: Record<string, unknown>) => {
         if (cmd === 'get_daemon_connection') {
           return {
             port: current.port,
@@ -579,6 +590,12 @@ async function connectLiveStore(
             daemonToken: current.token,
             baseUrl: current.baseUrl
           };
+        }
+        if (cmd === 'open_external_url') {
+          if (typeof args?.url === 'string') {
+            options?.onOpenExternalUrl?.(args.url);
+          }
+          return undefined;
         }
         throw new Error(`Unexpected Tauri IPC command in live E2E test: ${cmd}`);
       }
@@ -1284,7 +1301,7 @@ describe(
     expect(snap2.inspectorTurns.some((t) => t.agentId === deletedAgentId)).toBe(false);
   });
 
-  it('E2E-09: keeps standalone __general__ chat clean (zero workspace/collab/empty-KB tools, model identity injected, no greeting Goal Anchor)', async () => {
+  it('E2E-09: keeps standalone __general__ chat clean (mounts only general-purpose tools, zero workspace/collab/empty-KB tools, model identity injected, no greeting Goal Anchor)', async () => {
     const { dataDir, upstream, store } = await setupLiveEnv();
     await enableDeepSeekFlash(store, upstream);
 
@@ -1296,8 +1313,26 @@ describe(
 
     expect(upstream.chatRequests).toHaveLength(1);
     const body = upstream.chatRequests[0]!.body!;
-    const tools = body.tools as unknown[] | undefined;
-    expect(tools === undefined || tools.length === 0).toBe(true);
+    const rawTools =
+      (body.tools as Array<{ function?: { name?: string }; name?: string }> | undefined) ?? [];
+    const toolNames = rawTools
+      .map((t) => t.function?.name ?? t.name ?? '')
+      .filter((name) => name.length > 0)
+      .sort();
+    expect(toolNames).toEqual(['ask_user_choice', 'open_url', 'web_fetch', 'web_search']);
+    for (const forbidden of [
+      'read_file',
+      'write_file',
+      'edit_file',
+      'list_dir',
+      'find_files',
+      'search_files',
+      'run_shell',
+      'knowledge_search',
+      'swarm_spawn_worker'
+    ]) {
+      expect(toolNames).not.toContain(forbidden);
+    }
 
     const messages = (body.messages as Array<{ role: string; content: string }>) ?? [];
     const systemText = messages.find((m) => m.role === 'system')?.content ?? '';
@@ -2400,6 +2435,510 @@ describe(
     const statusBack = store.getAgentContextProjectionStatus(agentId);
     expect(statusBack?.targetModelId).toBe('deepseek-flash');
     expect(statusBack?.exceedsModelThreshold).toBe(false);
+  });
+
+  it('E2E-18: renders Rivlin-Ericksen inline & multi-line display KaTeX math with zero errors while preserving currency and code fences verbatim', () => {
+    const userPrompt = [
+      '设不可压缩二阶流体的密度为 $\\rho > 0$，满足 $\\alpha_1 + \\alpha_2 = 0$，其柯西应力张量为：',
+      '$$\\mathbf{T} = -p\\mathbf{I} + \\mu\\mathbf{A}_1 + \\alpha_1\\mathbf{A}_2 + \\alpha_2\\mathbf{A}_1^2 \\tag{1}$$',
+      '求刚体旋转速度场 $\\mathbf{v} = \\boldsymbol{\\Omega} \\times \\mathbf{r}$ 下的压力梯度 $\\frac{\\partial p}{\\partial r}$。'
+    ].join('\n\n');
+
+    const assistantDerivation = [
+      '### 1. 速度梯度矩阵与 Rivlin-Ericksen 张量',
+      '对于角速度 $\\boldsymbol{\\Omega} = (0, 0, \\Omega)^T$ 的刚体旋转，速度梯度张量 $L = \\nabla \\mathbf{v}$ 为反对称矩阵：',
+      '$$',
+      'L = \\begin{pmatrix}',
+      '0 & -\\Omega & 0 \\\\',
+      '\\Omega & 0 & 0 \\\\',
+      '0 & 0 & 0',
+      '\\end{pmatrix}',
+      '$$',
+      '因为 $L + L^T = \\mathbf{0}$，所以 $\\mathbf{A}_1 = L + L^T = \\mathbf{0}$ 且 $\\mathbf{A}_2 = \\mathbf{0}$。',
+      '\\[',
+      '\\frac{\\partial p}{\\partial r} = \\rho \\Omega^2 r',
+      '\\]',
+      '注意预算示例 $100 以及区间 $10 to $20（US$10-$20）和转义 \\$50 不得误判为公式，行内代码 `$x^2$` 保持原样：',
+      '```latex',
+      '$$\\mathbf{T}_{raw} = \\alpha_1 \\mathbf{A}_2$$',
+      '```'
+    ].join('\n');
+
+    // 1. User-bubble detection triggers on LaTeX math but NOT on plain currency prose
+    expect(hasRichMarkdownOrMath(userPrompt)).toBe(true);
+    expect(hasRichMarkdownOrMath('其中 $\\rho > 0$ 且 $\\alpha_1 + \\alpha_2 = 0$')).toBe(true);
+    expect(hasRichMarkdownOrMath('Budget is $100 today and $10 to $20 per item (US$10-$20).')).toBe(false);
+
+    // 2. Block parser extracts display math cleanly and keeps fenced latex code intact
+    const userBlocks = parseMarkdownBlocks(userPrompt);
+    expect(userBlocks.some((b) => b.type === 'math' && b.tex.includes('\\mathbf{T}'))).toBe(true);
+
+    const blocks = parseMarkdownBlocks(assistantDerivation);
+    const mathBlocks = blocks.filter((b) => b.type === 'math');
+    expect(mathBlocks).toHaveLength(2);
+    expect(mathBlocks[0]?.type === 'math' && mathBlocks[0].tex).toContain('\\begin{pmatrix}');
+    expect(mathBlocks[1]?.type === 'math' && mathBlocks[1].tex).toContain('\\frac{\\partial p}{\\partial r}');
+    const codeBlocks = blocks.filter((b) => b.type === 'code');
+    expect(codeBlocks).toHaveLength(1);
+    expect(codeBlocks[0]?.type === 'code' && codeBlocks[0].code).toContain('\\mathbf{T}_{raw}');
+
+    // 3. Direct KaTeX HTML verification (zero katex-error)
+    const inlineHtml = renderKatexHtml('\\rho > 0,\\; \\alpha_1 + \\alpha_2 = 0', false);
+    expect(inlineHtml).toContain('class="katex"');
+    expect(inlineHtml).not.toContain('katex-error');
+
+    const matrixHtml = renderKatexHtml(
+      'L = \\begin{pmatrix} 0 & -\\Omega & 0 \\\\ \\Omega & 0 & 0 \\\\ 0 & 0 & 0 \\end{pmatrix}',
+      true
+    );
+    expect(matrixHtml).toContain('class="katex-display"');
+    expect(matrixHtml).not.toContain('katex-error');
+
+    // 4. Full React SSR render verifies BOTH user-bubble compact MarkdownContent and full assistant output
+    const userHtml = renderToStaticMarkup(createElement(MarkdownContent, { text: userPrompt, compact: true }));
+    expect(userHtml).toContain('md-prose-compact');
+    expect(userHtml).toContain('fg-math-display');
+    expect(userHtml).toContain('fg-math-inline');
+    expect(userHtml).toContain('katex-display');
+    expect(userHtml).not.toContain('katex-error');
+
+    const assistantHtml = renderToStaticMarkup(createElement(MarkdownContent, { text: assistantDerivation }));
+    expect(assistantHtml).toContain('fg-math-display');
+    expect(assistantHtml).toContain('fg-math-inline');
+    expect(assistantHtml).toContain('katex-display');
+    expect(assistantHtml).not.toContain('katex-error');
+    // Currency and inline/fenced code preserved verbatim
+    expect(assistantHtml).toContain('$100');
+    expect(assistantHtml).toContain('$10 to $20');
+    expect(assistantHtml).toContain('US$10-$20');
+    expect(assistantHtml).toContain('<code class="md-inline-code">$x^2$</code>');
+    expect(assistantHtml).toContain('\\mathbf{T}_{raw}');
+  });
+
+  it('E2E-19: runs smart standalone general-purpose tools (ask_user_choice live suspend/resume + open_url preview/external + replay dedup)', async () => {
+    const dataDir = await makeTempDir('fugue-live-e2e19-');
+    const upstream = await startMockUpstreamServer();
+    cleanups.push(() => upstream.close());
+
+    const daemon = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon.stopGracefully();
+    });
+
+    const openedExternalUrls: string[] = [];
+    const store = await connectLiveStore(daemon, {
+      onOpenExternalUrl: (url) => {
+        openedExternalUrls.push(url);
+      }
+    });
+    cleanups.push(() => store.dispose());
+    await enableDeepSeekFlash(store, upstream);
+
+    await store.createStandaloneChat({ modelId: 'deepseek-flash' });
+    const agentId = store.getSnapshot().activeAgentId;
+
+    upstream.setChatHandler((req, idx, res) => {
+      if (idx === 0) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['用户没有指定视频平台，先发起交互式选择卡片'],
+            toolCalls: [
+              {
+                callId: 'call_choice_platform',
+                name: 'ask_user_choice',
+                args: {
+                  question: '你想在哪个平台观看《星际穿越》4K 深度解析？',
+                  options: [
+                    { id: 'bilibili', label: 'B站 · 4K 深度解析', description: '弹幕氛围好，支持中英双语字幕' },
+                    { id: 'youtube', label: 'YouTube · 4K HDR', description: '原片画质最高' },
+                    { id: 'iqiyi', label: '爱奇艺 · 杜比视界', description: '正版高码率片源' }
+                  ],
+                  allowMultiple: false,
+                  allowCustomInput: true
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+
+      if (idx === 1) {
+        const serialized = JSON.stringify(req.body?.messages ?? []);
+        expect(serialized).toContain('bilibili');
+        expect(serialized).toContain('B站 · 4K 深度解析');
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['用户选择了 B站，同时在右侧预览面板打开并弹出外部备份链接'],
+            toolCalls: [
+              {
+                callId: 'call_open_preview',
+                name: 'open_url',
+                args: {
+                  url: 'https://www.bilibili.com/video/BV1interstellar4k',
+                  target: 'preview_panel',
+                  title: '《星际穿越》4K 深度解析'
+                }
+              },
+              {
+                callId: 'call_open_external',
+                name: 'open_url',
+                args: {
+                  url: 'https://www.youtube.com/watch?v=interstellar4k',
+                  target: 'external_browser',
+                  title: 'YouTube 4K Backup'
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['已为你选定 B站 并在右侧预览面板打开《星际穿越》4K 深度解析。']
+        })
+      );
+    });
+
+    await store.sendPrompt('帮我找《星际穿越》4K 深度解析并打开播放');
+
+    // Wait while turn is SUSPENDED waiting for human choice via live SSE interaction.choice_requested
+    await waitForState(
+      store,
+      (s) => (s.pendingChoicesByAgent[agentId]?.length ?? 0) === 1,
+      'pending ask_user_choice received live'
+    );
+    expect(store.getSnapshot().approvals).toHaveLength(0);
+    expect(store.getSnapshot().pendingChoicesByAgent[agentId]?.[0]?.callId).toBe('call_choice_platform');
+
+    // Resolve choice via real session.answerChoice RPC -> model resumes cleanly
+    await store.submitUserChoice(agentId, 'call_choice_platform', {
+      selectedOptionIds: ['bilibili']
+    });
+
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentId] &&
+        s.messages.some(
+          (m) => m.agentId === agentId && m.role === 'assistant' && m.text.includes('已为你选定 B站')
+        ),
+      'E2E-19 standalone choice + open_url complete'
+    );
+
+    const snap = store.getSnapshot();
+    expect(snap.pendingChoicesByAgent[agentId]).toBeUndefined();
+    expect(snap.resolvedChoicesByCallId['call_choice_platform']).toMatchObject({
+      callId: 'call_choice_platform',
+      selectedOptionIds: ['bilibili'],
+      selectedLabels: ['B站 · 4K 深度解析']
+    });
+    expect(snap.previewUrlByAgent[agentId]).toBe('https://www.bilibili.com/video/BV1interstellar4k');
+    expect(snap.inspectorOpen).toBe(true);
+    expect(snap.rightPanelTab).toBe('preview');
+    expect(openedExternalUrls).toEqual(['https://www.youtube.com/watch?v=interstellar4k']);
+
+    // Reconnect a brand-new WorkbenchStore against the same daemon -> history/SSE replay must NEVER re-open external URLs!
+    store.dispose();
+    const replayedUrls: string[] = [];
+    const store2 = await connectLiveStore(daemon, {
+      onOpenExternalUrl: (url) => {
+        replayedUrls.push(url);
+      }
+    });
+    cleanups.push(() => store2.dispose());
+    store2.selectAgent(agentId);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(replayedUrls).toEqual([]);
+  });
+
+  it('E2E-20: orchestrates a live /swarm session with heterogeneous models, peer @mention board comms, reactive wait/wake, and swarm.* RPCs', async () => {
+    const { upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    // Enable second OpenAI-compat model (`deepseek-v4-pro`) and cross-provider Anthropic model (`claude-sonnet-e2e`)
+    await store.updateModelConfig({
+      modelId: 'deepseek-v4-pro',
+      displayName: 'DeepSeek-V4-Pro',
+      provider: 'openai-compat',
+      providerId: 'deepseek',
+      dialect: 'deepseek-reasoning',
+      enabled: true,
+      maxContextWindow: 1_048_576,
+      effectiveContextLimit: 512_000,
+      maxOutputTokens: 32_768,
+      trustDomain: 'public_cloud',
+      baseUrl: upstream.baseUrl
+    });
+    const anthDemoKey = ['sk', 'ant', 'demo', 'e2e20', 'key'].join('-');
+    await store.setProviderCredential('anthropic', anthDemoKey, upstream.rootUrl, 'anthropic');
+    await store.updateModelConfig({
+      modelId: 'claude-sonnet-e2e',
+      displayName: 'Claude Sonnet E2E',
+      provider: 'anthropic',
+      providerId: 'anthropic',
+      dialect: 'anthropic-messages',
+      enabled: true,
+      maxContextWindow: 200_000,
+      effectiveContextLimit: 128_000,
+      maxOutputTokens: 8_192,
+      trustDomain: 'public_cloud',
+      baseUrl: upstream.rootUrl
+    });
+
+    const workspaceDir = await makeTempDir('fugue-live-e2e20-swarm-');
+    await writeFile(path.join(workspaceDir, 'README.md'), '# Swarm E2E Workspace\n', 'utf8');
+    const project = await store.registerProject('swarm-e2e-repo', workspaceDir);
+    const coordinator = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Swarm Coordinator',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+
+    let coordinatorStep = 0;
+    let coderPostedDone = false;
+    let coderWaitedOnce = false;
+    let researcherStep = 0;
+
+    // OpenAI-compat handler serves Coordinator (`deepseek-flash`) and Worker 2 `coder` (`deepseek-v4-pro`)
+    upstream.setChatHandler((req, _idx, res) => {
+      const model = String(req.body?.model ?? '');
+      const serialized = JSON.stringify(req.body?.messages ?? []);
+
+      if (model === 'deepseek-v4-pro') {
+        // Worker 2 (`coder`): wait for @researcher if handoff hasn't arrived yet; once arrived, post [done] to @coordinator
+        if (coderPostedDone) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              text: ['已将最终实现结果同步给 @coordinator。'],
+              inputTokens: 420,
+              outputTokens: 35
+            })
+          );
+          return;
+        }
+        if (serialized.includes('协议审计通过')) {
+          coderPostedDone = true;
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              thinking: ['收到 @researcher 审计结论，立即落地并向 @coordinator 汇报 [done]'],
+              toolCalls: [
+                {
+                  callId: 'call_coder_post_done',
+                  name: 'swarm_post_board',
+                  args: {
+                    content: '@coordinator [done] 全部实现已验证完成，测试全绿。',
+                    mentions: ['coordinator']
+                  }
+                }
+              ],
+              inputTokens: 520,
+              outputTokens: 60
+            })
+          );
+          return;
+        }
+        if (!coderWaitedOnce) {
+          coderWaitedOnce = true;
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              thinking: ['等待 @researcher 在公告板发布审计结论'],
+              toolCalls: [
+                {
+                  callId: 'call_coder_wait',
+                  name: 'swarm_wait_board',
+                  args: { sinceSeq: 2, mentionsOnly: true }
+                }
+              ],
+              inputTokens: 360,
+              outputTokens: 40
+            })
+          );
+          return;
+        }
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            text: ['已进入零 Token 休眠，等待 @researcher 交接。'],
+            inputTokens: 380,
+            outputTokens: 30
+          })
+        );
+        return;
+      }
+
+      // Coordinator (`deepseek-flash`)
+      if (serialized.includes('全部实现已验证完成')) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            text: ['蜂群协作已圆满完成：已汇总 @researcher 审计结论与 @coder 落地结果。'],
+            inputTokens: 840,
+            outputTokens: 70
+          })
+        );
+        return;
+      }
+
+      coordinatorStep += 1;
+      if (coordinatorStep === 1) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['创建 2 位异构模型专家并行的蜂群任务'],
+            toolCalls: [
+              {
+                callId: 'call_spawn_researcher',
+                name: 'swarm_spawn_worker',
+                args: {
+                  name: 'researcher',
+                  roleDirective: '负责协议安全审计，完成后在公告板 @coder 交接。',
+                  brief: '请立即完成协议审计，并通过 swarm_post_board 向 @coder 发送交接结论。',
+                  modelId: 'claude-sonnet-e2e',
+                  title: 'v0.3.0 蜂群架构联调',
+                  goal: '跨模型并发完成协议审计与代码落地验证'
+                }
+              },
+              {
+                callId: 'call_spawn_coder',
+                name: 'swarm_spawn_worker',
+                args: {
+                  name: 'coder',
+                  roleDirective: '等待 @researcher 交接后完成实现，并向 @coordinator 汇报 [done]。',
+                  brief: '收到 @researcher 结论后，在公告板向 @coordinator 汇报 [done]。',
+                  modelId: 'deepseek-v4-pro'
+                }
+              }
+            ],
+            inputTokens: 610,
+            outputTokens: 90
+          })
+        );
+        return;
+      }
+
+      if (coordinatorStep === 2) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['两位专家已就位，注册零 Token 响应式等待'],
+            toolCalls: [
+              {
+                callId: 'call_coord_wait',
+                name: 'swarm_wait_board',
+                args: { sinceSeq: 2, mentionsOnly: true }
+              }
+            ],
+            inputTokens: 660,
+            outputTokens: 45
+          })
+        );
+        return;
+      }
+
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['已委派 @researcher (Claude) 与 @coder (DeepSeek) 并发执行，等待汇总。'],
+          inputTokens: 700,
+          outputTokens: 50
+        })
+      );
+    });
+
+    // Anthropic handler serves Worker 1 `researcher` (`claude-sonnet-e2e`)
+    upstream.setAnthropicHandler((_req, _idx, res) => {
+      researcherStep += 1;
+      if (researcherStep === 1) {
+        writeAnthropicSse(res, {
+          thinking: '完成协议边界审查，立即在公告板通知 @coder',
+          thinkingSignature: 'sig_e2e20_researcher',
+          toolCalls: [
+            {
+              callId: 'call_researcher_post',
+              name: 'swarm_post_board',
+              args: {
+                content: '@coder 协议审计通过，边界无漏洞，可以落地实现。',
+                mentions: ['coder']
+              }
+            }
+          ],
+          inputTokens: 480,
+          outputTokens: 65
+        });
+        return;
+      }
+      writeAnthropicSse(res, {
+        text: '协议审计结论已发布至公告板并交接给 @coder。',
+        inputTokens: 510,
+        outputTokens: 40
+      });
+    });
+
+    // Trigger Swarm directly via `/swarm ` slash prefix!
+    await store.sendPrompt('/swarm 并发完成架构审计与代码落地');
+
+    // Wait for Coordinator to wake reactively after @coder's [done] post and produce final summary!
+    await waitForState(
+      store,
+      (s) =>
+        s.messages.some(
+          (m) =>
+            m.agentId === coordinator.agentId &&
+            m.role === 'assistant' &&
+            m.text.includes('蜂群协作已圆满完成')
+        ),
+      'E2E-20 swarm reactive wakeup & completion',
+      15_000
+    );
+
+    // 1. Live swarm.updated SSE populated swarmSessionsByAgent + auto-opened 'swarm' tab
+    const liveSwarm = store.getSnapshot().swarmSessionsByAgent[coordinator.agentId];
+    expect(liveSwarm).toBeDefined();
+    expect(liveSwarm?.title).toBe('v0.3.0 蜂群架构联调');
+    expect(liveSwarm?.workers).toHaveLength(2);
+    expect(liveSwarm?.workers.map((w) => [w.name, w.modelId])).toEqual([
+      ['researcher', 'claude-sonnet-e2e'],
+      ['coder', 'deepseek-v4-pro']
+    ]);
+    expect(liveSwarm?.boardMessages.length).toBeGreaterThanOrEqual(4);
+    expect(liveSwarm?.boardMessages.some((m) => m.content.includes('@coder 协议审计通过'))).toBe(true);
+    expect(liveSwarm?.boardMessages.some((m) => m.content.includes('@coordinator [done]'))).toBe(true);
+    expect(store.getSnapshot().inspectorOpen).toBe(true);
+    expect(store.getSnapshot().rightPanelTab).toBe('swarm');
+
+    // 2. swarm.getSession RPC matches live snapshot
+    const fetchedSwarm = await store.refreshSwarmSession(coordinator.agentId);
+    expect(fetchedSwarm?.swarmId).toBe(liveSwarm?.swarmId);
+    expect(fetchedSwarm?.workers).toHaveLength(2);
+
+    // 3. swarm.getWorkerMessages RPC returns researcher's real transcript
+    const researcherWorker = liveSwarm!.workers.find((w) => w.name === 'researcher')!;
+    const researcherMessages = await store.loadSwarmWorkerMessages(
+      researcherWorker.agentId,
+      project.projectId
+    );
+    expect(researcherMessages.length).toBeGreaterThanOrEqual(2);
+    expect(researcherMessages.some((m) => m.text.includes('协议审计结论已发布'))).toBe(true);
+
+    // 4. swarm.stopAll RPC cleanly stops the swarm and updates SSE snapshot
+    await store.stopSwarm(coordinator.agentId);
+    await waitForState(
+      store,
+      (s) => s.swarmSessionsByAgent[coordinator.agentId]?.status === 'stopped',
+      'E2E-20 swarm stopped'
+    );
+    expect(store.getSnapshot().swarmSessionsByAgent[coordinator.agentId]?.status).toBe('stopped');
   });
   }
 );

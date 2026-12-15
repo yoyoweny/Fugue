@@ -63,6 +63,8 @@ import type {
   ReasoningEffortLevel,
   SessionAbortRpcParams,
   SessionAbortRpcResult,
+  SessionAnswerChoiceRpcParams,
+  SessionAnswerChoiceRpcResult,
   SessionApproveToolRpcParams,
   SessionApproveToolRpcResult,
   SessionGetHistoryRpcParams,
@@ -73,6 +75,12 @@ import type {
   SessionSideChatRpcResult,
   SessionSubscribeRpcParams,
   SessionSubscribeRpcResult,
+  SwarmGetSessionRpcParams,
+  SwarmGetSessionRpcResult,
+  SwarmGetWorkerMessagesRpcParams,
+  SwarmGetWorkerMessagesRpcResult,
+  SwarmStopAllRpcParams,
+  SwarmStopAllRpcResult,
   WorkspaceGitDiffRpcParams,
   WorkspaceGitDiffRpcResult,
   WorkspaceIsolationMode,
@@ -925,6 +933,34 @@ export class DaemonGatewayClient {
     signal?: AbortSignal
   ): Promise<SessionSideChatRpcResult> {
     return this.call('session.sideChat', params, signal);
+  }
+
+  answerUserChoice(
+    params: SessionAnswerChoiceRpcParams,
+    signal?: AbortSignal
+  ): Promise<SessionAnswerChoiceRpcResult> {
+    return this.call('session.answerChoice', params, signal);
+  }
+
+  getSwarmSession(
+    params: SwarmGetSessionRpcParams,
+    signal?: AbortSignal
+  ): Promise<SwarmGetSessionRpcResult> {
+    return this.call('swarm.getSession', params, signal);
+  }
+
+  stopSwarm(
+    params: SwarmStopAllRpcParams,
+    signal?: AbortSignal
+  ): Promise<SwarmStopAllRpcResult> {
+    return this.call('swarm.stopAll', params, signal);
+  }
+
+  getSwarmWorkerMessages(
+    params: SwarmGetWorkerMessagesRpcParams,
+    signal?: AbortSignal
+  ): Promise<SwarmGetWorkerMessagesRpcResult> {
+    return this.call('swarm.getWorkerMessages', params, signal);
   }
 
   private async buildHttpError(response: Response, fallbackPrefix: string): Promise<DaemonHttpError> {

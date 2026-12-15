@@ -395,6 +395,14 @@ export function formatEventLine(envelope: EventEnvelope): string {
       return `${prefix} collab.task_updated group=${payload.groupId} task=${payload.task.taskId} status=${payload.task.status}`;
     case 'bridge.fallback':
       return `${prefix} bridge.fallback from=${payload.fromEngine} to=${payload.toModelId} reason=${payload.reason} detail=${JSON.stringify(payload.detail)}`;
+    case 'interaction.choice_requested':
+      return `${prefix} interaction.choice_requested callId=${payload.callId} question=${JSON.stringify(payload.question)} options=${payload.options.length}`;
+    case 'interaction.choice_resolved':
+      return `${prefix} interaction.choice_resolved callId=${payload.callId} selected=[${payload.selectedOptionIds.join(',')}]${payload.cancelled ? ' cancelled=true' : ''}`;
+    case 'ui.open_url':
+      return `${prefix} ui.open_url target=${payload.target} url=${JSON.stringify(payload.url)}`;
+    case 'swarm.updated':
+      return `${prefix} swarm.updated swarmId=${payload.swarm.swarmId} status=${payload.swarm.status} workers=${payload.swarm.workers.length} board=${payload.swarm.boardMessages.length}`;
   }
 }
 

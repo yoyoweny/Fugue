@@ -18,7 +18,8 @@ import {
   type ProviderCredentialStatus,
   type ProviderModelConfigItem,
   type RedactedRequestSnapshot,
-  type TokenUsage
+  type TokenUsage,
+  type UserChoiceOption
 } from '@fugue/protocol';
 
 function cloneDefaultPermissionPolicy(): ExecutionPermissionPolicy {
@@ -37,7 +38,33 @@ export type RightPanelTabId =
   | 'terminal'
   | 'side-chat'
   | 'preview'
-  | 'inspector';
+  | 'inspector'
+  | 'swarm';
+
+export interface PendingUserChoice {
+  callId: string;
+  projectId: string;
+  agentId: string;
+  runId: string;
+  question: string;
+  options: UserChoiceOption[];
+  allowMultiple: boolean;
+  allowCustomInput: boolean;
+  requestedAt: number;
+}
+
+export interface ResolvedUserChoice {
+  callId: string;
+  projectId: string;
+  agentId: string;
+  question: string;
+  options: UserChoiceOption[];
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  customText?: string;
+  cancelled?: boolean;
+  resolvedAt: number;
+}
 
 export interface SideChatTurn {
   id: string;

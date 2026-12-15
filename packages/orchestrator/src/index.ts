@@ -41,6 +41,7 @@ export {
 
 export {
   AgentSessionHost,
+  createRecallSessionHistoryTool,
   type AgentRunSummary,
   type AgentRuntimeFactory,
   type AgentRuntimeFactoryContext,
@@ -54,6 +55,13 @@ export {
   type SessionBridge,
   type ToolSetFactory
 } from './session-host.js';
+
+export {
+  SwarmEngine,
+  type SwarmEngineOptions,
+  type SwarmRunCompletionInfo,
+  type SwarmSessionHostBridge
+} from './swarm-engine.js';
 
 export {
   GitWorktreeManager,
@@ -94,6 +102,7 @@ export {
   LocalDaemonGateway,
   type GatewayMcpController,
   type GatewaySessionController,
+  type GatewaySwarmController,
   type LocalDaemonGatewayOptions,
   type RpcMethodHandler,
   type StartedDaemonGateway

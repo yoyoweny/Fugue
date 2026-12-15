@@ -1,6 +1,8 @@
 import type { AgentEngineType, BlackboardTask, BoardMessage } from './collaboration.js';
 import type { AnchoredStateCard } from './context.js';
 import type { TokenUsage } from './messages.js';
+import type { SwarmSessionSnapshot } from './swarm.js';
+import type { UserChoiceOption } from './tools.js';
 
 export interface RedactedRequestSnapshot {
   url: string;
@@ -92,6 +94,31 @@ export type AgentEventPayload =
       toModelId: string;
       reason: 'quota_exhausted' | 'rate_limited' | 'unavailable' | 'error';
       detail: string;
+    }
+  | {
+      type: 'interaction.choice_requested';
+      callId: string;
+      question: string;
+      options: UserChoiceOption[];
+      allowMultiple?: boolean;
+      allowCustomInput?: boolean;
+    }
+  | {
+      type: 'interaction.choice_resolved';
+      callId: string;
+      selectedOptionIds: string[];
+      customText?: string;
+      cancelled?: boolean;
+    }
+  | {
+      type: 'ui.open_url';
+      url: string;
+      target: 'external_browser' | 'preview_panel';
+      title?: string;
+    }
+  | {
+      type: 'swarm.updated';
+      swarm: SwarmSessionSnapshot;
     };
 
 export interface EventEnvelope<T extends AgentEventPayload = AgentEventPayload> {

@@ -30,7 +30,7 @@ import {
   type fetchProviderModels,
   ModelRegistry
 } from '@fugue/providers';
-import { createCoreToolSet, McpToolManager } from '@fugue/tools';
+import { createCoreToolSet, createGeneralPurposeTools, McpToolManager } from '@fugue/tools';
 import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 import {
   DEFAULT_ALLOWED_ORIGINS,
@@ -57,6 +57,7 @@ import {
   type SessionBridge
 } from './session-host.js';
 import { OrchestratorStore } from './store.js';
+import { SwarmEngine } from './swarm-engine.js';
 import { GitWorktreeManager } from './worktree-manager.js';
 
 export type DaemonEnv = Readonly<Record<string, string | undefined>>;
@@ -104,6 +105,7 @@ export interface RunningLocalDaemon {
   anchors: FileTier0AnchorStore;
   trace: JsonlTraceRecorder;
   sessionHost: AgentSessionHost;
+  swarmEngine: SwarmEngine;
   watchdog: StallWatchdog;
   gateway: LocalDaemonGateway;
   started: StartedDaemonGateway;
@@ -538,6 +540,7 @@ export async function startLocalDaemonFromEnv(
     trace,
     modelRegistry,
     baseTools: () => createCoreToolSet(),
+    generalTools: () => createGeneralPurposeTools(),
     getExtraTools: () => mcpManager.getTools(),
     getGeneralPreferences: () => runtimeSettings.getGeneralPreferences(),
     provider: overrides.provider ?? defaultProviderResolver,
@@ -618,6 +621,12 @@ export async function startLocalDaemonFromEnv(
   const worktreeManager = new GitWorktreeManager({
     worktreeBaseDir: path.join(dataDir, 'worktrees')
   });
+  const swarmEngine = new SwarmEngine({
+    orchestrator,
+    sessionHost,
+    worktreeManager
+  });
+  sessionHost.attachSwarmEngine(swarmEngine);
 
   const gateway = new LocalDaemonGateway(orchestrator, {
     ...(daemonToken !== undefined ? { daemonToken } : {}),
@@ -625,6 +634,7 @@ export async function startLocalDaemonFromEnv(
     allowedOrigins,
     watchdog,
     sessionHost,
+    swarmEngine,
     providerVault,
     runtimeSettings,
     configureBridge,
@@ -652,6 +662,7 @@ export async function startLocalDaemonFromEnv(
     mcpShuttingDown = true;
     mcpShutdownAbort.abort();
     await mcpManager.closeAll().catch(() => undefined);
+    swarmEngine.close();
     watchdog.stop();
     sessionHost.close();
     knowledgeStore.close();
@@ -687,6 +698,7 @@ export async function startLocalDaemonFromEnv(
       detachSignals?.();
       mcpShuttingDown = true;
       mcpShutdownAbort.abort();
+      swarmEngine.close();
       watchdog.stop();
       await gateway.stop();
       await mcpManager.closeAll().catch(() => undefined);
@@ -724,6 +736,7 @@ export async function startLocalDaemonFromEnv(
     anchors,
     trace,
     sessionHost,
+    swarmEngine,
     watchdog,
     gateway,
     started,

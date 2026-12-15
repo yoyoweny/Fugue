@@ -8,7 +8,9 @@ import {
   type ExternalRuntimeBridge
 } from '@fugue/bridges';
 import {
+  DEFAULT_SYSTEM_PROMPT,
   DynamicTokenEstimator,
+  GENERAL_CHAT_SYSTEM_PROMPT,
   NativeRuntimeKernel,
   readArtifactById,
   SessionProjectionCache,
@@ -17,7 +19,8 @@ import {
   type ApprovalDecision,
   type ApprovalHandler,
   type ApprovalRequest,
-  type RuntimeKernelOptions
+  type RuntimeKernelOptions,
+  type UserChoiceHandler
 } from '@fugue/core';
 import { createKnowledgeTools, type TemporalKnowledgeEngine } from '@fugue/knowledge';
 import {
@@ -46,6 +49,8 @@ import {
   type SandboxedTool,
   type SessionAbortRpcParams,
   type SessionAbortRpcResult,
+  type SessionAnswerChoiceRpcParams,
+  type SessionAnswerChoiceRpcResult,
   type SessionApproveToolRpcParams,
   type SessionApproveToolRpcResult,
   type SessionGoalAnchor,
@@ -55,7 +60,9 @@ import {
   type SessionSideChatRpcResult,
   type Tier0AnchorStore,
   type TokenUsage,
-  type TraceRecorder
+  type TraceRecorder,
+  type UserChoiceAnswer,
+  type UserChoiceRequest
 } from '@fugue/protocol';
 import { createCollaborationTools } from './collab-tools.js';
 import { InMemoryFileLeaseCoordinator } from './file-lease.js';
@@ -67,6 +74,11 @@ import {
   type AgentWakeupEvent,
   type LocalWorkspaceOrchestrator
 } from './orchestrator.js';
+import type {
+  SwarmEngine,
+  SwarmRunCompletionInfo,
+  SwarmSessionHostBridge
+} from './swarm-engine.js';
 
 export interface AgentRuntimeFactoryContext {
   project: ProjectWorkspace;
@@ -75,6 +87,7 @@ export interface AgentRuntimeFactoryContext {
   allowedTiers: AccessClearanceTier[];
   tools: SandboxedTool[];
   approvalHandler: ApprovalHandler;
+  userChoiceHandler?: UserChoiceHandler;
   fileLease: FileLeaseCoordinator;
   knowledge?: TemporalKnowledgeEngine;
   anchors: Tier0AnchorStore;
@@ -173,8 +186,12 @@ export interface AgentSessionHostOptions {
     | ModelProfileLookup
     | ReadonlyMap<string, ModelProfile>
     | Record<string, ModelProfile>;
-  /** Base sandboxed tools (e.g. createCoreToolSet()); Layer-2 collab & KB tools are merged automatically. */
+  /** Base workspace tools (e.g. createCoreToolSet()); mounted for project agents only. */
   baseTools?: SandboxedTool[] | ToolSetFactory;
+  /** General-purpose smart tools (e.g. createGeneralPurposeTools(): web_search, web_fetch, open_url, ask_user_choice); mounted on BOTH standalone and project agents. */
+  generalTools?: SandboxedTool[] | ToolSetFactory;
+  /** Optional Native SwarmEngine for autonomous multi-agent swarm coordination. */
+  swarmEngine?: SwarmEngine;
   /** Optional post-tool verification hooks forwarded to default NativeRuntimeKernel instances. */
   verificationHooks?: PostToolVerificationHook[];
   /** Optional extra NativeRuntimeKernel options (approvalHandler is always wired by AgentSessionHost). */
@@ -200,7 +217,7 @@ export interface AgentSessionHostOptions {
   getPermissionPolicy?: () => ExecutionPermissionPolicy;
   /** Optional provider for the live user general preferences (e.g. customInstructions). */
   getGeneralPreferences?: () => GeneralUserPreferences;
-  /** Optional provider returning extra sandboxed tools (e.g. connected MCP tools) for project agents. */
+  /** Optional provider returning extra sandboxed tools (e.g. connected enabled MCP tools) for both standalone and project agents. */
   getExtraTools?: () => SandboxedTool[];
   /** Optional clock provider. */
   now?: () => number;
@@ -219,6 +236,7 @@ interface RunContext {
   params: SessionSendRpcParams;
   userMessageSource: 'user' | 'wakeup';
   userMessageRecorded: boolean;
+  swarmMode: boolean;
   effectiveWorkspaceRoot: string;
   groupId?: string;
   collabGroupSnapshot?: string;
@@ -260,6 +278,7 @@ interface ActiveRunState {
   readonly runId: string;
   readonly projectId: string;
   readonly controller: AbortController;
+  swarmCompletion?: SwarmRunCompletionInfo;
   promise: Promise<AgentRunSummary>;
 }
 
@@ -269,6 +288,7 @@ interface AgentSessionState {
   readonly inbox: CanonicalMessage[];
   readonly sessionAllowRules: Set<string>;
   readonly projectionCache: SessionProjectionCache;
+  pendingSwarmWakeup?: boolean;
   activeRun?: ActiveRunState;
 }
 
@@ -277,6 +297,15 @@ interface PendingApprovalEntry {
   readonly request: ApprovalRequest;
   readonly promise: Promise<ApprovalDecision>;
   readonly resolve: (decision: ApprovalDecision) => void;
+  settled: boolean;
+  cleanupAbort?: () => void;
+}
+
+interface PendingChoiceEntry {
+  readonly key: string;
+  readonly request: UserChoiceRequest;
+  readonly promise: Promise<UserChoiceAnswer>;
+  readonly resolve: (answer: UserChoiceAnswer) => void;
   settled: boolean;
   cleanupAbort?: () => void;
 }
@@ -681,7 +710,7 @@ export function createRecallSessionHistoryTool(deps: {
  * `ModelProfile.trustDomain`), `Tier0AnchorStore`, and Layer-3 `AgentRuntime`
  * instances (`NativeRuntimeKernel` or custom factories).
  */
-export class AgentSessionHost {
+export class AgentSessionHost implements SwarmSessionHostBridge {
   readonly orchestrator: LocalWorkspaceOrchestrator;
   readonly fileLease: InMemoryFileLeaseCoordinator;
   readonly knowledge?: TemporalKnowledgeEngine;
@@ -705,6 +734,8 @@ export class AgentSessionHost {
   private readonly agentModelOverrides = new Map<string, ModelProfile>();
   private readonly agentReasoningEfforts = new Map<string, ReasoningEffortLevel>();
   private readonly baseToolsOption?: SandboxedTool[] | ToolSetFactory;
+  private readonly generalToolsOption?: SandboxedTool[] | ToolSetFactory;
+  private swarmEngine?: SwarmEngine;
   private readonly verificationHooks?: PostToolVerificationHook[];
   private readonly kernelOptions?: Omit<RuntimeKernelOptions, 'approvalHandler'>;
   private readonly projectClearanceOverrides: Map<string, AccessClearanceTier[]>;
@@ -722,6 +753,7 @@ export class AgentSessionHost {
   private readonly sessions = new Map<string, AgentSessionState>();
   private readonly tokenEstimatorsByModelId = new Map<string, DynamicTokenEstimator>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
+  private readonly pendingChoices = new Map<string, PendingChoiceEntry>();
   private readonly runPromises = new Map<string, Promise<AgentRunSummary>>();
   private readonly unsubscribeWakeup: () => void;
   private closed = false;
@@ -743,6 +775,8 @@ export class AgentSessionHost {
     this.runtimeFactory = options.runtimeFactory;
     this.resolveModelFn = options.resolveModel;
     this.baseToolsOption = options.baseTools;
+    this.generalToolsOption = options.generalTools;
+    this.swarmEngine = options.swarmEngine;
     this.verificationHooks = options.verificationHooks;
     this.kernelOptions = options.kernelOptions;
     this.projectClearanceOverrides = toTierOverrideMap(options.projectClearanceOverrides);
@@ -802,6 +836,97 @@ export class AgentSessionHost {
       }
     }
     this.pendingApprovals.clear();
+
+    for (const entry of this.pendingChoices.values()) {
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.cleanupAbort?.();
+        entry.resolve({ selectedOptionIds: [], cancelled: true });
+      }
+    }
+    this.pendingChoices.clear();
+  }
+
+  attachSwarmEngine(engine: SwarmEngine): void {
+    this.swarmEngine = engine;
+  }
+
+  isAgentRunning(agentId: string): boolean {
+    return Boolean(this.sessions.get(agentId)?.activeRun);
+  }
+
+  clearAgentInbox(agentId: string): void {
+    const session = this.sessions.get(agentId);
+    if (!session) {
+      return;
+    }
+    session.inbox.length = 0;
+    session.pendingSwarmWakeup = false;
+  }
+
+  hasPendingHumanInteraction(agentIds: readonly string[]): boolean {
+    if (agentIds.length === 0) {
+      return false;
+    }
+    const idSet = new Set(agentIds);
+    for (const entry of this.pendingApprovals.values()) {
+      if (!entry.settled && idSet.has(entry.request.agentId)) {
+        return true;
+      }
+    }
+    for (const entry of this.pendingChoices.values()) {
+      if (!entry.settled && idSet.has(entry.request.agentId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async deliverSwarmMessage(
+    projectId: string,
+    agentId: string,
+    messageText: string
+  ): Promise<{ launched: boolean; queued: boolean; runId?: string }> {
+    if (this.closed) {
+      return { launched: false, queued: false };
+    }
+    const text = messageText.trim();
+    if (!text) {
+      return { launched: false, queued: false };
+    }
+    const { project, agent } = this.assertAgentInProject(projectId, agentId);
+    const session = this.getOrCreateSession(agent.agentId);
+
+    if (session.activeRun) {
+      const nextTurnBase = session.messages.reduce(
+        (maxTurn, msg) => (msg.turnIndex > maxTurn ? msg.turnIndex : maxTurn),
+        0
+      );
+      session.inbox.push({
+        id: `swarm_inbox_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        role: 'user',
+        turnIndex: nextTurnBase + 1,
+        blocks: [{ type: 'text', text }],
+        createdAt: this.nowFn()
+      });
+      session.pendingSwarmWakeup = true;
+      return { launched: false, queued: true };
+    }
+
+    const run = this.launchRun(project, agent, {
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: text,
+      userMessageSource: 'wakeup'
+    });
+    void run.promise.catch((err) => {
+      this.onRunError?.(err, {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        runId: run.runId
+      });
+    });
+    return { launched: true, queued: false, runId: run.runId };
   }
 
   // ---------------------------------------------------------------------------
@@ -1043,6 +1168,20 @@ export class AgentSessionHost {
       this.pendingApprovals.delete(key);
     }
 
+    for (const [key, entry] of this.pendingChoices.entries()) {
+      if (entry.request.agentId !== trimmed) {
+        continue;
+      }
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.cleanupAbort?.();
+        entry.resolve({ selectedOptionIds: [], cancelled: true });
+      }
+      this.pendingChoices.delete(key);
+    }
+
+    this.swarmEngine?.cleanupAgent(trimmed);
+
     if (activeRun) {
       await activeRun.promise.catch(() => {});
     }
@@ -1151,6 +1290,26 @@ export class AgentSessionHost {
     return out;
   }
 
+  listPendingChoices(filter?: { projectId?: string; agentId?: string }): UserChoiceRequest[] {
+    const out: UserChoiceRequest[] = [];
+    for (const entry of this.pendingChoices.values()) {
+      if (entry.settled) {
+        continue;
+      }
+      if (filter?.projectId !== undefined && entry.request.projectId !== filter.projectId) {
+        continue;
+      }
+      if (filter?.agentId !== undefined && entry.request.agentId !== filter.agentId) {
+        continue;
+      }
+      out.push({
+        ...entry.request,
+        options: entry.request.options.map((opt) => ({ ...opt }))
+      });
+    }
+    return out;
+  }
+
   hasPendingApprovalsForGroup(groupId: string): boolean {
     const members = this.orchestrator.store.listCollabGroupMembers(groupId);
     if (members.length === 0) {
@@ -1158,6 +1317,11 @@ export class AgentSessionHost {
     }
     const memberIds = new Set(members.map((m) => m.agentId));
     for (const entry of this.pendingApprovals.values()) {
+      if (!entry.settled && memberIds.has(entry.request.agentId)) {
+        return true;
+      }
+    }
+    for (const entry of this.pendingChoices.values()) {
       if (!entry.settled && memberIds.has(entry.request.agentId)) {
         return true;
       }
@@ -1470,6 +1634,40 @@ export class AgentSessionHost {
     };
   }
 
+  async answerUserChoice(
+    params: SessionAnswerChoiceRpcParams
+  ): Promise<SessionAnswerChoiceRpcResult> {
+    this.assertAgentInProject(params.projectId, params.agentId);
+    const key = makeApprovalKey(params.projectId, params.agentId, params.runId, params.callId);
+    const entry = this.pendingChoices.get(key);
+    if (!entry || entry.settled) {
+      return {
+        ok: false,
+        callId: params.callId,
+        ...(params.cancelled ? { cancelled: true } : {})
+      };
+    }
+
+    entry.settled = true;
+    entry.cleanupAbort?.();
+    this.pendingChoices.delete(key);
+
+    await this.orchestrator.updateAgentLifecycleState(params.agentId, 'WORKING');
+
+    const answer: UserChoiceAnswer = {
+      selectedOptionIds: [...params.selectedOptionIds],
+      ...(params.customText !== undefined ? { customText: params.customText } : {}),
+      ...(params.cancelled !== undefined ? { cancelled: params.cancelled } : {})
+    };
+    entry.resolve(answer);
+
+    return {
+      ok: true,
+      callId: params.callId,
+      ...(params.cancelled ? { cancelled: true } : {})
+    };
+  }
+
   async abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult> {
     this.assertAgentInProject(params.projectId, params.agentId);
     const session = this.sessions.get(params.agentId);
@@ -1609,11 +1807,31 @@ export class AgentSessionHost {
         this.runPromises.delete(runId);
 
         // Drain any wakeup messages that arrived right as the previous run exited cleanly.
-        if (this.autoStartOnWakeup && !this.closed && session.inbox.length > 0) {
+        const shouldDrainWakeup =
+          (this.autoStartOnWakeup || Boolean(session.pendingSwarmWakeup)) &&
+          !this.closed &&
+          session.inbox.length > 0;
+        if (shouldDrainWakeup) {
+          session.pendingSwarmWakeup = false;
           const latestAgent = this.orchestrator.store.getAgent(agent.agentId);
           if (latestAgent && latestAgent.lifecycleState === 'WAITING') {
             this.triggerWakeupRun(project, latestAgent, session);
           }
+        }
+
+        // Notify SwarmEngine AFTER clearing activeRun (and after any immediate wakeup relaunch)
+        // so isAgentRunning() accurately reflects post-completion state for watchdog scheduling.
+        if (this.swarmEngine) {
+          this.swarmEngine.onAgentRunCompleted(
+            activeState.swarmCompletion ?? {
+              projectId: project.projectId,
+              agentId: agent.agentId,
+              runId,
+              status: controller.signal.aborted ? 'aborted' : 'failed',
+              tokensDelta: 0,
+              turnsDelta: 0
+            }
+          );
         }
       }
     );
@@ -1644,6 +1862,11 @@ export class AgentSessionHost {
           ? agent.worktreePath
           : project.workspaceRoot;
 
+      const swarmMode =
+        params.swarmMode === true ||
+        /^\/swarm(?:\s|$)/i.test(params.prompt) ||
+        Boolean(this.swarmEngine?.hasSwarmForAgent(agent.agentId));
+
       context = {
         project,
         agent,
@@ -1653,6 +1876,7 @@ export class AgentSessionHost {
         params,
         userMessageSource: params.userMessageSource ?? 'user',
         userMessageRecorded: false,
+        swarmMode,
         effectiveWorkspaceRoot,
         groupId,
         collabGroupSnapshot: collabInfo.snapshot
@@ -1725,7 +1949,7 @@ export class AgentSessionHost {
   }
 
   private async prepareNativeRun(
-    { project, agent, controller }: RunContext,
+    { project, agent, controller, swarmMode, params }: RunContext,
     fallbackModelId?: string
   ): Promise<NativeRun> {
     const model = await this.resolveModel(agent, fallbackModelId);
@@ -1735,8 +1959,12 @@ export class AgentSessionHost {
       model
     );
 
-    const tools = await this.buildToolsForAgent(project, agent, model, allowedTiers);
+    const tools = await this.buildToolsForAgent(project, agent, model, allowedTiers, {
+      swarmMode,
+      initialGoal: params.prompt.replace(/^\/swarm\s*/i, '').trim()
+    });
     const approvalHandler = this.createApprovalHandler(controller.signal);
+    const userChoiceHandler = this.createUserChoiceHandler(controller.signal);
     const runtime = await this.resolveRuntime({
       project,
       agent,
@@ -1744,6 +1972,7 @@ export class AgentSessionHost {
       allowedTiers,
       tools,
       approvalHandler,
+      userChoiceHandler,
       fileLease: this.fileLease,
       ...(this.knowledge !== undefined ? { knowledge: this.knowledge } : {}),
       anchors: this.anchors,
@@ -1793,6 +2022,14 @@ export class AgentSessionHost {
     const runMode =
       project.projectId === GENERAL_WORKSPACE_PROJECT_ID ? 'general_chat' : 'workspace';
     const customInstructions = this.getGeneralPreferences?.().customInstructions?.trim();
+    const swarmAddendum = this.swarmEngine?.getSwarmSystemPromptAddendum(
+      project.projectId,
+      agent.agentId,
+      context.swarmMode
+    );
+    const systemPromptOverride = swarmAddendum
+      ? `${this.kernelOptions?.baseSystemPrompt ?? (runMode === 'general_chat' ? GENERAL_CHAT_SYSTEM_PROMPT : DEFAULT_SYSTEM_PROMPT)}\n\n${swarmAddendum}`
+      : undefined;
 
     const runInput: AgentRunInput = {
       projectId: project.projectId,
@@ -1804,6 +2041,7 @@ export class AgentSessionHost {
       model,
       userPrompt: params.prompt,
       userMessageSource: context.userMessageSource,
+      ...(systemPromptOverride !== undefined ? { systemPrompt: systemPromptOverride } : {}),
       ...(customInstructions && customInstructions.length > 0 ? { customInstructions } : {}),
       ...(params.clientMessageId !== undefined ? { userMessageId: params.clientMessageId } : {}),
       initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
@@ -1850,13 +2088,17 @@ export class AgentSessionHost {
 
     const recordedEvents: EventEnvelope[] = [];
     const emittedApprovalResolutions = new Set<string>();
+    const emittedChoiceResolutions = new Set<string>();
     let finalState: AgentLifecycleState = 'WAITING';
     let endedPaused = false;
+    let runFinalStatus: 'completed' | 'aborted' | 'failed' = 'completed';
+    let runTokensDelta = 0;
+    let runTurnsDelta = 0;
 
     try {
       for await (const env of runtime.runTurnLoop(runInput)) {
-        // Pre-register deferred approval BEFORE broadcasting tool.approval_required so
-        // fast RPC clients calling session.approveTool immediately never hit a race.
+        // Pre-register deferred approval/choice BEFORE broadcasting so
+        // fast RPC clients calling session.approveTool / session.answerChoice never hit a race.
         if (env.payload.type === 'message.user') {
           context.userMessageRecorded = true;
         } else if (env.payload.type === 'tool.approval_required') {
@@ -1874,15 +2116,46 @@ export class AgentSessionHost {
           await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
         } else if (env.payload.type === 'tool.approval_resolved') {
           emittedApprovalResolutions.add(env.payload.callId);
+        } else if (env.payload.type === 'interaction.choice_requested') {
+          this.ensurePendingChoiceEntry(
+            {
+              projectId: env.projectId,
+              agentId: env.agentId,
+              runId: env.runId,
+              callId: env.payload.callId,
+              question: env.payload.question,
+              options: env.payload.options,
+              ...(env.payload.allowMultiple !== undefined
+                ? { allowMultiple: env.payload.allowMultiple }
+                : {}),
+              ...(env.payload.allowCustomInput !== undefined
+                ? { allowCustomInput: env.payload.allowCustomInput }
+                : {})
+            },
+            controller.signal
+          );
+          await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
+        } else if (env.payload.type === 'interaction.choice_resolved') {
+          emittedChoiceResolutions.add(env.payload.callId);
+          await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
         } else if (
           env.payload.type === 'tool.started' ||
           env.payload.type === 'turn.llm_request'
         ) {
           await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+        } else if (env.payload.type === 'turn.llm_response') {
+          runTurnsDelta += 1;
         } else if (env.payload.type === 'run.paused') {
           endedPaused = true;
           finalState = 'PAUSED';
           await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'PAUSED');
+        } else if (env.payload.type === 'run.finished') {
+          runFinalStatus = env.payload.status;
+          runTokensDelta =
+            env.payload.totalUsage.inputTokens +
+            env.payload.totalUsage.cacheReadTokens +
+            env.payload.totalUsage.cacheWriteTokens +
+            env.payload.totalUsage.outputTokens;
         }
 
         // Persist provider auth invalidation BEFORE broadcasting terminal run.finished over SSE so
@@ -1918,6 +2191,7 @@ export class AgentSessionHost {
         recordedEvents.push(recorded);
       }
     } catch (err) {
+      runFinalStatus = controller.signal.aborted ? 'aborted' : 'failed';
       const authStatus = detectProviderAuthHttpStatus(err);
       if (authStatus !== undefined && this.onProviderAuthError) {
         const errorMessage = err instanceof Error ? err.message : String(err);
@@ -1941,6 +2215,13 @@ export class AgentSessionHost {
         groupId,
         emittedApprovalResolutions
       );
+      await this.cleanupPendingChoicesForRun(
+        project.projectId,
+        agent.agentId,
+        runId,
+        groupId,
+        emittedChoiceResolutions
+      );
       if (!endedPaused) {
         finalState = 'WAITING';
         await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((err) => {
@@ -1951,6 +2232,16 @@ export class AgentSessionHost {
         this.orchestrator.store.pruneOldDeltaEvents(project.projectId);
       } catch {
         // Best-effort incremental storage hygiene.
+      }
+      if (session.activeRun) {
+        session.activeRun.swarmCompletion = {
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          runId,
+          status: endedPaused ? 'paused' : runFinalStatus,
+          tokensDelta: runTokensDelta,
+          turnsDelta: runTurnsDelta
+        };
       }
     }
 
@@ -2336,7 +2627,8 @@ export class AgentSessionHost {
     project: ProjectWorkspace,
     agent: AgentInstanceSummary,
     model: ModelProfile,
-    allowedTiers: AccessClearanceTier[]
+    allowedTiers: AccessClearanceTier[],
+    swarmContext?: { swarmMode: boolean; initialGoal?: string }
   ): Promise<SandboxedTool[]> {
     const isGeneralChat = project.projectId === GENERAL_WORKSPACE_PROJECT_ID;
 
@@ -2345,6 +2637,11 @@ export class AgentSessionHost {
       : typeof this.baseToolsOption === 'function'
         ? await this.baseToolsOption({ project, agent, model, allowedTiers })
         : [...(this.baseToolsOption ?? [])];
+
+    const generalTools =
+      typeof this.generalToolsOption === 'function'
+        ? await this.generalToolsOption({ project, agent, model, allowedTiers })
+        : [...(this.generalToolsOption ?? [])];
 
     const collabTools = isGeneralChat
       ? []
@@ -2399,11 +2696,18 @@ export class AgentSessionHost {
         ]
       : [];
 
-    const extraTools = isGeneralChat ? [] : (this.getExtraTools?.() ?? []);
-    const mergedCoreAndLayer2 = mergeSandboxedTools(baseTools, [
+    const swarmTools =
+      this.swarmEngine?.buildSwarmToolsForAgent(project.projectId, agent.agentId, {
+        isSwarmMode: Boolean(swarmContext?.swarmMode),
+        ...(swarmContext?.initialGoal ? { initialGoal: swarmContext.initialGoal } : {})
+      }) ?? [];
+
+    const extraTools = this.getExtraTools?.() ?? [];
+    const mergedCoreAndLayer2 = mergeSandboxedTools([...baseTools, ...generalTools], [
       ...collabTools,
       ...kbTools,
-      ...recallTools
+      ...recallTools,
+      ...swarmTools
     ]);
     if (extraTools.length === 0) {
       return mergedCoreAndLayer2;
@@ -2451,7 +2755,8 @@ export class AgentSessionHost {
       },
       {
         ...(this.kernelOptions ?? {}),
-        approvalHandler: ctx.approvalHandler
+        approvalHandler: ctx.approvalHandler,
+        ...(ctx.userChoiceHandler !== undefined ? { userChoiceHandler: ctx.userChoiceHandler } : {})
       }
     );
   }
@@ -2553,6 +2858,104 @@ export class AgentSessionHost {
         }
       }
       this.pendingApprovals.delete(key);
+    }
+  }
+
+  private ensurePendingChoiceEntry(
+    req: UserChoiceRequest,
+    runSignal: AbortSignal
+  ): PendingChoiceEntry {
+    const key = makeApprovalKey(req.projectId, req.agentId, req.runId, req.callId);
+    const existing = this.pendingChoices.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    let resolveFn!: (answer: UserChoiceAnswer) => void;
+    const promise = new Promise<UserChoiceAnswer>((resolve) => {
+      resolveFn = resolve;
+    });
+
+    const entry: PendingChoiceEntry = {
+      key,
+      request: req,
+      promise,
+      resolve: resolveFn,
+      settled: false
+    };
+
+    const onAbort = (): void => {
+      if (entry.settled) {
+        return;
+      }
+      entry.settled = true;
+      entry.cleanupAbort?.();
+      this.pendingChoices.delete(key);
+      entry.resolve({ selectedOptionIds: [], cancelled: true });
+    };
+
+    if (runSignal.aborted) {
+      onAbort();
+      return entry;
+    }
+
+    runSignal.addEventListener('abort', onAbort, { once: true });
+    entry.cleanupAbort = () => {
+      runSignal.removeEventListener('abort', onAbort);
+    };
+
+    this.pendingChoices.set(key, entry);
+    return entry;
+  }
+
+  private createUserChoiceHandler(runSignal: AbortSignal): UserChoiceHandler {
+    return async (req: UserChoiceRequest): Promise<UserChoiceAnswer> => {
+      const entry = this.ensurePendingChoiceEntry(req, runSignal);
+      if (!entry.settled) {
+        await this.orchestrator.updateAgentLifecycleState(req.agentId, 'AWAITING_APPROVAL');
+      }
+      return entry.promise;
+    };
+  }
+
+  private async cleanupPendingChoicesForRun(
+    projectId: string,
+    agentId: string,
+    runId: string,
+    groupId?: string,
+    alreadyEmittedCallIds?: ReadonlySet<string>
+  ): Promise<void> {
+    const prefix = `${projectId}\0${agentId}\0${runId}\0`;
+    for (const [key, entry] of this.pendingChoices.entries()) {
+      if (!key.startsWith(prefix)) {
+        continue;
+      }
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.cleanupAbort?.();
+        entry.resolve({ selectedOptionIds: [], cancelled: true });
+        if (!alreadyEmittedCallIds?.has(entry.request.callId)) {
+          try {
+            const resolvedEvent = this.orchestrator.recordEvent({
+              projectId,
+              agentId,
+              runId,
+              ...(groupId !== undefined ? { groupId } : {}),
+              timestamp: this.nowFn(),
+              payload: {
+                type: 'interaction.choice_resolved',
+                callId: entry.request.callId,
+                selectedOptionIds: [],
+                cancelled: true
+              }
+            });
+            await this.trace.appendEvent(resolvedEvent).catch(() => {});
+          } catch {
+            // Best-effort broadcast if project/agent was concurrently deleted.
+          }
+        }
+      }
+      this.pendingChoices.delete(key);
     }
   }
 }

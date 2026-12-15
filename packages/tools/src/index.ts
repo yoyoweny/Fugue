@@ -24,6 +24,10 @@ export type {
   SandboxedTool,
   ToolExecutionContext,
   ToolExecutionResult,
+  UiOpenUrlAction,
+  UserChoiceAnswer,
+  UserChoiceOption,
+  UserChoiceRequest,
   VerificationHookResult
 } from '@fugue/protocol';
 
@@ -131,6 +135,35 @@ export {
   type McpToolManagerOptions,
   type RegisteredMcpServer
 } from './mcp/tool-adapter.js';
+
+export {
+  createAskUserChoiceTool,
+  createGeneralPurposeTools,
+  createOpenUrlTool,
+  createWebFetchTool,
+  createWebSearchTool,
+  decodeHtmlEntities,
+  DEFAULT_FALLBACK_SEARCH_ENDPOINT,
+  DEFAULT_WEB_FETCH_MAX_CHARS,
+  DEFAULT_WEB_REQUEST_TIMEOUT_MS,
+  DEFAULT_WEB_SEARCH_ENDPOINT,
+  DEFAULT_WEB_SEARCH_MAX_RESULTS,
+  DEFAULT_WEB_USER_AGENT,
+  extractTextFromHtml,
+  MAX_WEB_FETCH_CHARS,
+  MAX_WEB_FETCH_REDIRECTS,
+  MAX_WEB_FETCH_RESPONSE_BYTES,
+  MAX_WEB_SEARCH_RESULTS,
+  parseBingRssOrHtml,
+  parseDuckDuckGoHtml,
+  unwrapDuckDuckGoUrl,
+  validateOpenableHttpUrl,
+  validatePublicHttpUrl,
+  type GeneralToolsFetchFn,
+  type GeneralToolsOptions,
+  type UrlValidationResult,
+  type WebSearchResultItem
+} from './general-tools.js';
 
 export { type SpawnFn } from './process-group.js';
 

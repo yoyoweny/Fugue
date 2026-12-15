@@ -69,6 +69,7 @@ export {
   buildToolDiffMetadata,
   DEFAULT_DIFF_PREVIEW_CHARS,
   DEFAULT_SYSTEM_PROMPT,
+  GENERAL_CHAT_SYSTEM_PROMPT,
   NativeRuntimeKernel,
   type AgentRunInput,
   type AgentRuntime,
@@ -79,5 +80,6 @@ export {
   type CompactSessionResult,
   type RunDirResolver,
   type RuntimeKernelDependencies,
-  type RuntimeKernelOptions
+  type RuntimeKernelOptions,
+  type UserChoiceHandler
 } from './kernel.js';

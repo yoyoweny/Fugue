@@ -23,9 +23,14 @@ import {
   type ProviderFetchedModelItem,
   type ProviderModelConfigItem,
   type ProviderType,
+  type SessionAnswerChoiceRpcParams,
   type SessionSideChatRpcParams,
   type SessionSideChatRpcResult,
+  type SwarmSessionSnapshot,
   type ThinkingMetadataSource,
+  type UiOpenUrlAction,
+  type UserChoiceAnswer,
+  type UserChoiceRequest,
   type WorkspaceGitDiffRpcResult,
   type WorkspaceListTreeRpcResult,
   type WorkspaceReadFileRpcResult,
@@ -457,5 +462,104 @@ describe('@fugue/protocol core invariants', () => {
     expect(card.coveredThroughTurn).toBe(4);
     expect(card.topicCue).toBe('Lossless projection');
     expect(reqEnv.payload.type === 'turn.llm_request' && reqEnv.payload.projection?.isCompactedProjection).toBe(true);
+  });
+
+  it('supports v0.3.0 user-choice, ui.open_url, and native swarm snapshot contracts', () => {
+    const choiceReq: UserChoiceRequest = {
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      runId: 'run_1',
+      callId: 'call_choice_1',
+      question: 'Which platform should I open?',
+      options: [
+        { id: 'bilibili', label: 'Bilibili', description: '4K tutorials' },
+        { id: 'youtube', label: 'YouTube' }
+      ],
+      allowMultiple: false,
+      allowCustomInput: true
+    };
+    const choiceAns: UserChoiceAnswer = {
+      selectedOptionIds: ['bilibili']
+    };
+    const answerRpc: SessionAnswerChoiceRpcParams = {
+      ...choiceAns,
+      projectId: choiceReq.projectId,
+      agentId: choiceReq.agentId,
+      runId: choiceReq.runId,
+      callId: choiceReq.callId
+    };
+    const openUrlAction: UiOpenUrlAction = {
+      url: 'https://example.com',
+      target: 'external_browser',
+      title: 'Example'
+    };
+    const swarm: SwarmSessionSnapshot = {
+      swarmId: 'swarm_1',
+      groupId: 'grp_1',
+      projectId: 'proj_1',
+      coordinatorAgentId: 'agent_coord',
+      title: 'Feature Sprint',
+      goal: 'Ship v0.3.0',
+      status: 'active',
+      maxWorkers: 5,
+      workers: [
+        {
+          agentId: 'agent_w1',
+          name: 'researcher',
+          roleDirective: 'Gather evidence',
+          modelId: 'gemini-2.5-pro',
+          state: 'working',
+          workspaceMode: 'inherit',
+          tokensUsed: 1200,
+          turnsCompleted: 1
+        }
+      ],
+      boardMessages: [
+        {
+          seq: 1,
+          authorName: 'coordinator',
+          authorAgentId: 'agent_coord',
+          content: '@researcher Audit APIs',
+          mentions: ['researcher'],
+          timestamp: 1000
+        }
+      ],
+      createdAt: 1000,
+      updatedAt: 1000
+    };
+
+    const choiceEnv = createEventEnvelope({
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      runId: 'run_1',
+      seq: 10,
+      payload: {
+        type: 'interaction.choice_requested',
+        callId: choiceReq.callId,
+        question: choiceReq.question,
+        options: choiceReq.options,
+        allowMultiple: false,
+        allowCustomInput: true
+      }
+    });
+    const urlEnv = createEventEnvelope({
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      runId: 'run_1',
+      seq: 11,
+      payload: { type: 'ui.open_url', ...openUrlAction }
+    });
+    const swarmEnv = createEventEnvelope({
+      projectId: 'proj_1',
+      agentId: 'agent_coord',
+      runId: 'run_1',
+      seq: 12,
+      payload: { type: 'swarm.updated', swarm }
+    });
+
+    expect(answerRpc.selectedOptionIds).toEqual(['bilibili']);
+    expect(choiceEnv.payload.type).toBe('interaction.choice_requested');
+    expect(urlEnv.payload.type).toBe('ui.open_url');
+    expect(swarmEnv.payload.type).toBe('swarm.updated');
   });
 });

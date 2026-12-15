@@ -3,7 +3,8 @@ import {
   createEventEnvelope,
   type AnchoredStateCard,
   type EventEnvelope,
-  type ModelProfile
+  type ModelProfile,
+  type SwarmSessionSnapshot
 } from '@fugue/protocol';
 import { parseMarkdownBlocks } from './components/MarkdownContent';
 import {
@@ -20,6 +21,7 @@ import {
   computeSweetSpotGauge,
   createDemoWorkbenchSnapshot,
   createTauriUpdaterClient,
+  openExternalUrl,
   parseCitations,
   pickWorkspaceDirectory,
   resolveActiveThinkingCapability,
@@ -2227,6 +2229,339 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
     expect(afterSwitch?.isModelSwitched).toBe(true);
     expect(afterSwitch?.exceedsModelThreshold).toBe(true);
     expect(afterSwitch!.usagePercent).toBeGreaterThan(100);
+
+    store.dispose();
+  });
+
+  it('supports v0.3.0 openExternalUrl IPC/fallback, daemon RPCs, interactive choices, ui.open_url dedup, and live Swarm cockpit state', async () => {
+    // 1. openExternalUrl validates schemes and routes via Tauri IPC when available
+    const tauriInvokes: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    await openExternalUrl('https://fugue.dev/releases', {
+      invokeTauri: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        tauriInvokes.push({ cmd: command, args });
+        return undefined as T;
+      }
+    });
+    expect(tauriInvokes).toEqual([
+      { cmd: 'open_external_url', args: { url: 'https://fugue.dev/releases' } }
+    ]);
+    await expect(openExternalUrl('javascript:alert(1)')).rejects.toThrow(/Blocked external URL/);
+    await expect(openExternalUrl('file:///etc/passwd')).rejects.toThrow(/Blocked external URL/);
+
+    // 2. DaemonGatewayClient v0.3.0 RPCs (answerUserChoice, getSwarmSession, stopSwarm, getSwarmWorkerMessages, sendSessionPrompt swarmMode)
+    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    const sampleSwarm: SwarmSessionSnapshot = {
+      swarmId: 'swarm-1',
+      groupId: 'grp-swarm-1',
+      projectId: 'proj-checkout-core',
+      coordinatorAgentId: 'agent-1',
+      title: 'Checkout Audit Swarm',
+      goal: 'Audit checkout idempotency and write tests',
+      status: 'active',
+      maxWorkers: 4,
+      workers: [
+        {
+          agentId: 'worker-1',
+          name: 'auditor',
+          roleDirective: 'Inspect checkout flow',
+          modelId: 'claude-sonnet-4-5',
+          state: 'working',
+          workspaceMode: 'worktree',
+          tokensUsed: 4_200,
+          turnsCompleted: 2,
+          lastBoardSeq: 1
+        }
+      ],
+      boardMessages: [
+        {
+          seq: 1,
+          authorName: 'coordinator',
+          authorAgentId: 'agent-1',
+          content: '@auditor inspect idempotency keys',
+          mentions: ['auditor'],
+          timestamp: 100
+        }
+      ],
+      createdAt: 100,
+      updatedAt: 200
+    };
+
+    const mockFetch: FetchFn = async (_input, init) => {
+      const req = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params?: unknown;
+      };
+      rpcCalls.push({ method: req.method, params: req.params });
+
+      let result: unknown;
+      switch (req.method) {
+        case 'session.send':
+          result = { projectId: 'proj-checkout-core', agentId: 'agent-1', runId: 'run-s1', accepted: true };
+          break;
+        case 'session.answerChoice':
+          result = { ok: true, callId: 'call-choice-1', cancelled: false };
+          break;
+        case 'swarm.getSession':
+          result = { swarm: sampleSwarm };
+          break;
+        case 'swarm.stopAll':
+          result = { ok: true, swarm: { ...sampleSwarm, status: 'stopped' } };
+          break;
+        case 'swarm.getWorkerMessages':
+          result = {
+            workerAgentId: 'worker-1',
+            messages: [
+              {
+                id: 'wm-1',
+                projectId: 'proj-checkout-core',
+                agentId: 'worker-1',
+                runId: 'run-w1',
+                role: 'assistant',
+                turn: 1,
+                text: 'Found 2 idempotency edge cases.',
+                createdAt: 150
+              }
+            ]
+          };
+          break;
+        default:
+          result = null;
+      }
+
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    };
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:54321',
+      daemonToken: 'd'.repeat(64),
+      fetchImpl: mockFetch
+    });
+
+    await client.sendSessionPrompt({
+      projectId: 'proj-checkout-core',
+      agentId: 'agent-1',
+      prompt: '/swarm audit idempotency',
+      swarmMode: true
+    });
+    const choiceRes = await client.answerUserChoice({
+      projectId: 'proj-checkout-core',
+      agentId: 'agent-1',
+      runId: 'run-s1',
+      callId: 'call-choice-1',
+      selectedOptionIds: ['opt-a'],
+      customText: 'Prefer minimal diff'
+    });
+    expect(choiceRes.ok).toBe(true);
+
+    const fetchedSwarm = await client.getSwarmSession({
+      projectId: 'proj-checkout-core',
+      agentId: 'agent-1'
+    });
+    expect(fetchedSwarm.swarm?.swarmId).toBe('swarm-1');
+
+    const workerMsgs = await client.getSwarmWorkerMessages({
+      projectId: 'proj-checkout-core',
+      workerAgentId: 'worker-1'
+    });
+    expect(workerMsgs.messages).toHaveLength(1);
+
+    const stoppedSwarm = await client.stopSwarm({
+      projectId: 'proj-checkout-core',
+      coordinatorAgentId: 'agent-1'
+    });
+    expect(stoppedSwarm.swarm?.status).toBe('stopped');
+
+    expect(rpcCalls.map((c) => c.method)).toEqual([
+      'session.send',
+      'session.answerChoice',
+      'swarm.getSession',
+      'swarm.getWorkerMessages',
+      'swarm.stopAll'
+    ]);
+    expect(rpcCalls[0]?.params).toMatchObject({ swarmMode: true });
+
+    // 3. WorkbenchStore SSE handling for interaction.choice_*, ui.open_url (+ replay dedup), and swarm.updated
+    const openedUrls: string[] = [];
+    const snapshot = createDemoWorkbenchSnapshot();
+    const activeAgent = snapshot.agents[0]!;
+    const store = new WorkbenchStore(snapshot, {
+      openExternalUrl: async (url) => {
+        openedUrls.push(url);
+      }
+    });
+    store.selectAgent(activeAgent.agentId);
+
+    // 3a. interaction.choice_requested -> submitUserChoice -> resolvedChoicesByCallId
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: activeAgent.projectId,
+        agentId: activeAgent.agentId,
+        runId: 'run-choice-1',
+        seq: 100,
+        payload: {
+          type: 'interaction.choice_requested',
+          callId: 'call-c1',
+          question: 'Which approach should we take?',
+          options: [
+            { id: 'fast', label: 'Fast patch', description: 'Minimal blast radius' },
+            { id: 'full', label: 'Full refactor' }
+          ],
+          allowMultiple: false,
+          allowCustomInput: true
+        }
+      })
+    );
+    expect(store.getSnapshot().pendingChoicesByAgent[activeAgent.agentId]).toHaveLength(1);
+
+    await store.submitUserChoice(activeAgent.agentId, 'call-c1', {
+      selectedOptionIds: ['fast'],
+      customText: 'Add unit tests too'
+    });
+    expect(store.getSnapshot().pendingChoicesByAgent[activeAgent.agentId]).toBeUndefined();
+    expect(store.getSnapshot().resolvedChoicesByCallId['call-c1']).toMatchObject({
+      callId: 'call-c1',
+      selectedOptionIds: ['fast'],
+      selectedLabels: ['Fast patch'],
+      customText: 'Add unit tests too'
+    });
+
+    // External interaction.choice_resolved event also reconciles cleanly
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: activeAgent.projectId,
+        agentId: activeAgent.agentId,
+        runId: 'run-choice-1',
+        seq: 101,
+        payload: {
+          type: 'interaction.choice_requested',
+          callId: 'call-c2',
+          question: 'Proceed with deploy?',
+          options: [{ id: 'yes', label: 'Yes' }]
+        }
+      })
+    );
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: activeAgent.projectId,
+        agentId: activeAgent.agentId,
+        runId: 'run-choice-1',
+        seq: 102,
+        payload: {
+          type: 'interaction.choice_resolved',
+          callId: 'call-c2',
+          selectedOptionIds: [],
+          cancelled: true
+        }
+      })
+    );
+    expect(store.getSnapshot().pendingChoicesByAgent[activeAgent.agentId]).toBeUndefined();
+    expect(store.getSnapshot().resolvedChoicesByCallId['call-c2']?.cancelled).toBe(true);
+
+    // 3b. ui.open_url: external_browser opens once, duplicate & historical replays do NOT re-open
+    const extEnvelope = createEventEnvelope({
+      projectId: activeAgent.projectId,
+      agentId: activeAgent.agentId,
+      runId: 'run-ui-1',
+      seq: 103,
+      payload: {
+        type: 'ui.open_url',
+        url: 'https://example.com/report',
+        target: 'external_browser',
+        title: 'Report'
+      }
+    });
+    store.ingestEnvelope(extEnvelope);
+    store.ingestEnvelope(extEnvelope); // Duplicate replay -> ignored
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: activeAgent.projectId,
+        agentId: activeAgent.agentId,
+        runId: 'run-ui-old',
+        seq: 50, // Older historical seq <= lastSeenSeq (103) -> ignored
+        payload: {
+          type: 'ui.open_url',
+          url: 'https://example.com/stale',
+          target: 'external_browser'
+        }
+      })
+    );
+    expect(openedUrls).toEqual(['https://example.com/report']);
+
+    // ui.open_url: preview_panel sets previewUrlByAgent and focuses right panel on 'preview'
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: activeAgent.projectId,
+        agentId: activeAgent.agentId,
+        runId: 'run-ui-1',
+        seq: 104,
+        payload: {
+          type: 'ui.open_url',
+          url: 'http://localhost:5173/preview',
+          target: 'preview_panel'
+        }
+      })
+    );
+    expect(store.getSnapshot().previewUrlByAgent[activeAgent.agentId]).toBe(
+      'http://localhost:5173/preview'
+    );
+    expect(store.getSnapshot().inspectorOpen).toBe(true);
+    expect(store.getSnapshot().rightPanelTab).toBe('preview');
+
+    // 3c. swarm.updated transitions into 'active' -> auto-opens 'swarm' tab without hijacking later manual switches
+    const liveSwarm: SwarmSessionSnapshot = {
+      ...sampleSwarm,
+      projectId: activeAgent.projectId,
+      coordinatorAgentId: activeAgent.agentId
+    };
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: activeAgent.projectId,
+        agentId: activeAgent.agentId,
+        runId: 'run-swarm-1',
+        seq: 105,
+        payload: {
+          type: 'swarm.updated',
+          swarm: liveSwarm
+        }
+      })
+    );
+    expect(store.getSnapshot().swarmSessionsByAgent[activeAgent.agentId]?.swarmId).toBe('swarm-1');
+    expect(store.getSnapshot().inspectorOpen).toBe(true);
+    expect(store.getSnapshot().rightPanelTab).toBe('swarm');
+
+    // User switches away to 'diff'; subsequent active update preserves user's chosen tab
+    store.openRightPanel('diff');
+    expect(store.getSnapshot().rightPanelTab).toBe('diff');
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: activeAgent.projectId,
+        agentId: activeAgent.agentId,
+        runId: 'run-swarm-1',
+        seq: 106,
+        payload: {
+          type: 'swarm.updated',
+          swarm: { ...liveSwarm, updatedAt: 300 }
+        }
+      })
+    );
+    expect(store.getSnapshot().rightPanelTab).toBe('diff');
+
+    // stopSwarm marks session & workers stopped in demo mode
+    await store.stopSwarm(activeAgent.agentId);
+    expect(store.getSnapshot().swarmSessionsByAgent[activeAgent.agentId]?.status).toBe('stopped');
+    expect(store.getSnapshot().swarmSessionsByAgent[activeAgent.agentId]?.workers[0]?.state).toBe(
+      'stopped'
+    );
+
+    // toggleSwarmMode toggles per-agent and draft swarm flags
+    store.toggleSwarmMode(activeAgent.agentId);
+    expect(store.getSnapshot().swarmModeByAgent[activeAgent.agentId]).toBe(true);
+    store.toggleSwarmMode(activeAgent.agentId);
+    expect(store.getSnapshot().swarmModeByAgent[activeAgent.agentId]).toBe(false);
 
     store.dispose();
   });

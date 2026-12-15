@@ -905,4 +905,101 @@ describe('NativeRuntimeKernel', () => {
     expect(results[0]?.isError).toBe(true);
     expect(results[0]?.content).toContain('PERMISSION_DENIED');
   });
+
+  it('streams interaction.choice_requested live without deadlock and emits ui.open_url inline', async () => {
+    let resolveChoice!: (answer: { selectedOptionIds: string[]; customText?: string }) => void;
+    const choiceTool: SandboxedTool = {
+      definition: {
+        name: 'ask_user_choice',
+        description: 'Prompts user to pick an option.',
+        inputSchema: { type: 'object' },
+        defaultPermission: 'auto_allow',
+        readOnly: true
+      },
+      async execute(_args, ctx): Promise<ToolExecutionResult> {
+        const answer = await ctx.askUserChoice!({
+          question: 'Pick a target framework',
+          options: [
+            { id: 'react', label: 'React' },
+            { id: 'vue', label: 'Vue' }
+          ],
+          allowCustomInput: true
+        });
+        return {
+          ok: true,
+          output: JSON.stringify(answer)
+        };
+      }
+    };
+
+    const openUrlTool: SandboxedTool = {
+      definition: {
+        name: 'open_url',
+        description: 'Opens a URL in preview panel.',
+        inputSchema: { type: 'object' },
+        defaultPermission: 'auto_allow',
+        readOnly: true
+      },
+      async execute(_args, ctx): Promise<ToolExecutionResult> {
+        await ctx.emitUiAction?.({
+          url: 'https://example.com/docs',
+          target: 'preview_panel',
+          title: 'Docs'
+        });
+        return { ok: true, output: 'opened' };
+      }
+    };
+
+    const { kernel, provider } = createKernelFixture({
+      tools: [choiceTool, openUrlTool],
+      options: {
+        userChoiceHandler: () =>
+          new Promise((resolve) => {
+            resolveChoice = resolve;
+          })
+      },
+      turns: [
+        chunksOf([
+          { type: 'tool_call_start', index: 0, callId: 'c_choice', toolName: 'ask_user_choice' },
+          { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' },
+          { type: 'tool_call_start', index: 1, callId: 'c_open', toolName: 'open_url' },
+          { type: 'tool_call_args_delta', index: 1, argsDelta: '{}' },
+          { type: 'done', stopReason: 'tool_calls' }
+        ]),
+        chunksOf([
+          { type: 'text_delta', delta: 'Selected React and opened docs.' },
+          { type: 'done', stopReason: 'end_turn' }
+        ])
+      ]
+    });
+
+    const events: EventEnvelope[] = [];
+    for await (const env of kernel.runTurnLoop(createRunInput())) {
+      events.push(env);
+      if (env.payload.type === 'interaction.choice_requested') {
+        expect(env.payload.callId).toBe('c_choice');
+        expect(env.payload.question).toBe('Pick a target framework');
+        // Resolving inside the stream loop proves no generator deadlock exists!
+        resolveChoice({ selectedOptionIds: ['react'] });
+      }
+    }
+
+    const types = events.map((e) => e.payload.type);
+    const reqIdx = types.indexOf('interaction.choice_requested');
+    const resIdx = types.indexOf('interaction.choice_resolved');
+    const openIdx = types.indexOf('ui.open_url');
+    expect(reqIdx).toBeGreaterThan(-1);
+    expect(resIdx).toBeGreaterThan(reqIdx);
+    expect(openIdx).toBeGreaterThan(resIdx);
+
+    const openEvent = events[openIdx]?.payload;
+    if (openEvent?.type === 'ui.open_url') {
+      expect(openEvent.url).toBe('https://example.com/docs');
+      expect(openEvent.target).toBe('preview_panel');
+    }
+
+    const turn2ToolMsg = provider.requests[1]?.messages.find((m) => m.role === 'tool');
+    const toolResults = getToolResultBlocks(turn2ToolMsg);
+    expect(toolResults[0]?.content).toContain('"react"');
+  });
 });

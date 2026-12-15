@@ -45,7 +45,11 @@ import {
   type ProviderModelConfigItem,
   type ReasoningEffortLevel,
   type SideChatMessageItem,
+  type SwarmSessionSnapshot,
   type ThinkingSupportMode,
+  type UserChoiceAnswer,
+  type UserChoiceOption,
+  type UserChoiceRequest,
   type WorkspaceGitDiffRpcResult,
   type WorkspaceIsolationMode,
   type WorkspaceReadFileRpcResult,
@@ -66,6 +70,7 @@ import {
 } from '../services/daemon-client';
 import {
   createTauriUpdaterClient,
+  openExternalUrl,
   parseUpdaterError,
   type AppUpdateState,
   type UpdaterClient
@@ -79,6 +84,8 @@ import {
   type KnowledgeDocumentExcerpt,
   type MultiAgentDiffCard,
   type PendingToolApproval,
+  type PendingUserChoice,
+  type ResolvedUserChoice,
   type RightPanelTabId,
   type SideChatTurn,
   type WorkbenchDataset,
@@ -107,6 +114,7 @@ export interface NewChatDraftState {
   modelId: string;
   reasoningEffort: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
+  swarmMode?: boolean;
 }
 
 export interface AgentRunActivity {
@@ -213,9 +221,53 @@ const LONG_RUN_NOTIFICATION_THRESHOLD_MS = 5_000;
 const PROJECT_ONLY_RIGHT_PANEL_TABS: ReadonlySet<RightPanelTabId> = new Set<RightPanelTabId>([
   'diff',
   'files',
-  'terminal',
-  'preview'
+  'terminal'
 ]);
+
+const SWARM_SLASH_PREFIX_REGEX = /^\/swarm(?:\s+|$)/i;
+
+function hasSwarmSlashPrefix(text: string): boolean {
+  return SWARM_SLASH_PREFIX_REGEX.test(text.trim());
+}
+
+function resolveChoiceLabels(
+  options: readonly UserChoiceOption[],
+  selectedOptionIds: readonly string[]
+): string[] {
+  const labelById = new Map(options.map((opt) => [opt.id, opt.label]));
+  return selectedOptionIds.map((id) => labelById.get(id) ?? id);
+}
+
+function userChoiceRequestToPending(
+  req: UserChoiceRequest,
+  requestedAt = Date.now()
+): PendingUserChoice {
+  return {
+    callId: req.callId,
+    projectId: req.projectId,
+    agentId: req.agentId,
+    runId: req.runId,
+    question: req.question,
+    options: req.options.map((opt) => ({ ...opt })),
+    allowMultiple: req.allowMultiple === true,
+    allowCustomInput: req.allowCustomInput !== false,
+    requestedAt
+  };
+}
+
+function isRightPanelTabAllowedForStandalone(
+  tab: RightPanelTabId,
+  agentId: string,
+  previewUrlByAgent: Readonly<Record<string, string>>
+): boolean {
+  if (PROJECT_ONLY_RIGHT_PANEL_TABS.has(tab)) {
+    return false;
+  }
+  if (tab === 'preview') {
+    return Boolean(previewUrlByAgent[agentId]?.trim());
+  }
+  return true;
+}
 
 function clampRightPanelWidth(raw: number): number {
   if (!Number.isFinite(raw)) {
@@ -400,6 +452,12 @@ export interface WorkbenchState extends WorkbenchDataset {
   sideChatByAgent: Record<string, SideChatTurn[]>;
   sideChatBusyByAgent: Record<string, boolean>;
   pendingComposerInsert: { agentId: string; text: string; nonce: number } | null;
+  pendingChoicesByAgent: Record<string, PendingUserChoice[]>;
+  resolvedChoicesByCallId: Record<string, ResolvedUserChoice>;
+  previewUrlByAgent: Record<string, string>;
+  swarmSessionsByAgent: Record<string, SwarmSessionSnapshot>;
+  swarmWorkerMessagesByAgent: Record<string, ChatTurnMessage[]>;
+  swarmModeByAgent: Record<string, boolean>;
 }
 
 type StoreListener = () => void;
@@ -573,11 +631,13 @@ function isGenericAgentTitle(displayName: string): boolean {
 }
 
 function deriveAgentTitleFromPrompt(prompt: string, maxChars = 24): string {
+  const cleanedPrompt = prompt.trim().replace(/^\/swarm\s+/i, '');
+  const source = cleanedPrompt.length > 0 ? cleanedPrompt : prompt;
   const firstNonEmptyLine =
-    prompt
+    source
       .split(/\r?\n/)
       .map((line) => line.replace(/\s+/g, ' ').trim())
-      .find((line) => line.length > 0) ?? prompt.replace(/\s+/g, ' ').trim();
+      .find((line) => line.length > 0) ?? source.replace(/\s+/g, ' ').trim();
 
   if (firstNonEmptyLine.length <= maxChars) {
     return firstNonEmptyLine;
@@ -1009,6 +1069,8 @@ export interface UpdateAgentConfigPatch {
 export interface WorkbenchStoreOptions {
   /** Optional injectable updater client for deterministic tests. */
   updaterClient?: UpdaterClient;
+  /** Optional injectable external URL opener for deterministic tests. */
+  openExternalUrl?: (url: string) => Promise<void>;
   /** Optional initial silent update check delay override in ms (defaults to 8_000). */
   initialUpdateCheckDelayMs?: number;
   /** Optional periodic silent update check interval override in ms (defaults to 4 hours). */
@@ -1031,6 +1093,8 @@ export class WorkbenchStore {
   private readonly hydratedAgents = new Set<string>();
   private readonly promptByRunId = new Map<string, string>();
   private readonly runStartedAtByRunId = new Map<string, number>();
+  private readonly seenUiActionKeys = new Set<string>();
+  private readonly openExternalUrlImpl: (url: string) => Promise<void>;
   private composerInsertNonce = 0;
   private updaterClient: UpdaterClient;
   private readonly initialUpdateCheckDelayMs: number;
@@ -1042,6 +1106,7 @@ export class WorkbenchStore {
   constructor(initialDataset?: WorkbenchDataset, options?: WorkbenchStoreOptions) {
     const inTauri = isTauriRuntime();
     this.updaterClient = options?.updaterClient ?? createTauriUpdaterClient();
+    this.openExternalUrlImpl = options?.openExternalUrl ?? ((url) => openExternalUrl(url));
     this.initialUpdateCheckDelayMs =
       options?.initialUpdateCheckDelayMs ?? INITIAL_UPDATE_CHECK_DELAY_MS;
     this.periodicUpdateCheckIntervalMs =
@@ -1125,7 +1190,13 @@ export class WorkbenchStore {
       workspaceTreeByAgent: {},
       sideChatByAgent: {},
       sideChatBusyByAgent: {},
-      pendingComposerInsert: null
+      pendingComposerInsert: null,
+      pendingChoicesByAgent: {},
+      resolvedChoicesByCallId: {},
+      previewUrlByAgent: {},
+      swarmSessionsByAgent: {},
+      swarmWorkerMessagesByAgent: {},
+      swarmModeByAgent: {}
     };
 
     this.batcher = new StreamDeltaBatcher({
@@ -1312,6 +1383,11 @@ export class WorkbenchStore {
           inspectorTurns: [],
           compactions: [],
           agentActivityById: {},
+          pendingChoicesByAgent: {},
+          resolvedChoicesByCallId: {},
+          previewUrlByAgent: {},
+          swarmSessionsByAgent: {},
+          swarmWorkerMessagesByAgent: {},
           models: modelRes.models.length > 0 ? modelRes.models : prev.models,
           configuredModels: configuredModelsRes.models,
           fetchedModelsByProvider: {},
@@ -1338,6 +1414,7 @@ export class WorkbenchStore {
         }));
         if (firstStandalone) {
           await this.hydrateAgentHistory(GENERAL_PROJECT_ID, firstStandalone.agentId);
+          void this.refreshSwarmSession(firstStandalone.agentId).catch(() => undefined);
         }
         this.connectProjectStream(GENERAL_PROJECT_ID);
         return;
@@ -1416,6 +1493,11 @@ export class WorkbenchStore {
         inspectorTurns: [],
         compactions: [],
         agentActivityById: {},
+        pendingChoicesByAgent: {},
+        resolvedChoicesByCallId: {},
+        previewUrlByAgent: {},
+        swarmSessionsByAgent: {},
+        swarmWorkerMessagesByAgent: {},
         activeProjectId:
           firstAgent?.projectId === GENERAL_PROJECT_ID ? '' : activeProject.projectId,
         activeAgentId: firstAgent?.agentId ?? '',
@@ -1426,6 +1508,7 @@ export class WorkbenchStore {
 
       if (firstAgent) {
         await this.hydrateAgentHistory(firstAgent.projectId, firstAgent.agentId);
+        void this.refreshSwarmSession(firstAgent.agentId).catch(() => undefined);
         if (firstAgent.projectId !== GENERAL_PROJECT_ID) {
           void this.refreshWorkspaceDiff(firstAgent.agentId);
         }
@@ -1462,6 +1545,9 @@ export class WorkbenchStore {
       const hydratedMessages = persistedItemsToChatMessages(history.messages);
       const hydratedTurns = history.inspectorTurns.map(persistedTurnToTelemetry);
       const hydratedApprovals = history.pendingApprovals.map(persistedApprovalToPending);
+      const hydratedChoices = (history.pendingChoices ?? []).map((req) =>
+        userChoiceRequestToPending(req)
+      );
 
       this.setState((prev) => {
         const isAgentBusyOrStreaming =
@@ -1509,6 +1595,17 @@ export class WorkbenchStore {
         }
         const mergedApprovals = [...otherApprovals, ...Array.from(approvalByCallId.values())];
 
+        const filteredChoices = hydratedChoices.filter(
+          (choice) => !prev.resolvedChoicesByCallId[choice.callId]
+        );
+        const nextPendingChoicesByAgent =
+          filteredChoices.length > 0
+            ? {
+                ...prev.pendingChoicesByAgent,
+                [agentId]: filteredChoices
+              }
+            : omitRecordKey(prev.pendingChoicesByAgent, agentId);
+
         const latestTurn = sortInspectorTurnsDesc(mergedAgentTurns)[0];
         const nextSelectedTurnId =
           prev.activeAgentId === agentId
@@ -1526,6 +1623,7 @@ export class WorkbenchStore {
           messages: mergedMessages,
           inspectorTurns: mergedTurns,
           approvals: mergedApprovals,
+          pendingChoicesByAgent: nextPendingChoicesByAgent,
           selectedInspectorTurnId: nextSelectedTurnId
         };
       });
@@ -1589,17 +1687,25 @@ export class WorkbenchStore {
     const nextProjectId = agent.projectId === GENERAL_PROJECT_ID ? '' : agent.projectId;
     const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
 
-    this.setState((prev) => ({
-      ...prev,
-      activeProjectId: nextProjectId,
-      activeAgentId: agentId,
-      newChatDraft: null,
-      rightPanelTab:
-        isStandalone && PROJECT_ONLY_RIGHT_PANEL_TABS.has(prev.rightPanelTab)
-          ? 'side-chat'
-          : prev.rightPanelTab,
-      selectedInspectorTurnId: latestTurn?.id
-    }));
+    this.setState((prev) => {
+      let nextRightTab = prev.rightPanelTab;
+      if (
+        isStandalone &&
+        !isRightPanelTabAllowedForStandalone(nextRightTab, agentId, prev.previewUrlByAgent)
+      ) {
+        nextRightTab = 'side-chat';
+      } else if (nextRightTab === 'swarm' && !prev.swarmSessionsByAgent[agentId]) {
+        nextRightTab = isStandalone ? 'inspector' : 'diff';
+      }
+      return {
+        ...prev,
+        activeProjectId: nextProjectId,
+        activeAgentId: agentId,
+        newChatDraft: null,
+        rightPanelTab: nextRightTab,
+        selectedInspectorTurnId: latestTurn?.id
+      };
+    });
 
     if (!isStandalone) {
       void this.refreshWorkspaceDiff(agentId);
@@ -1611,6 +1717,7 @@ export class WorkbenchStore {
           await this.refreshLiveProject(agent.projectId);
         }
         await this.hydrateAgentHistory(agent.projectId, agentId);
+        void this.refreshSwarmSession(agentId).catch(() => undefined);
         if (this.state.activeAgentId === agentId) {
           this.connectProjectStream(agent.projectId);
         }
@@ -2500,7 +2607,10 @@ export class WorkbenchStore {
     }
     const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
     const resolvedTab: RightPanelTabId =
-      isStandalone && PROJECT_ONLY_RIGHT_PANEL_TABS.has(tab) ? 'side-chat' : tab;
+      isStandalone &&
+      !isRightPanelTabAllowedForStandalone(tab, activeAgentId, this.state.previewUrlByAgent)
+        ? 'side-chat'
+        : tab;
 
     this.setState((prev) => ({
       ...prev,
@@ -2515,6 +2625,9 @@ export class WorkbenchStore {
         void this.loadWorkspaceTree(activeAgentId);
       }
     }
+    if (resolvedTab === 'swarm' && this.state.connectionMode === 'live' && this.client) {
+      void this.refreshSwarmSession(activeAgentId).catch(() => undefined);
+    }
   }
 
   toggleRightPanelTab(tab: RightPanelTabId): void {
@@ -2528,7 +2641,10 @@ export class WorkbenchStore {
     }
     const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
     const resolvedTab: RightPanelTabId =
-      isStandalone && PROJECT_ONLY_RIGHT_PANEL_TABS.has(tab) ? 'side-chat' : tab;
+      isStandalone &&
+      !isRightPanelTabAllowedForStandalone(tab, activeAgentId, this.state.previewUrlByAgent)
+        ? 'side-chat'
+        : tab;
 
     if (this.state.inspectorOpen && this.state.rightPanelTab === resolvedTab) {
       this.setState((prev) => ({ ...prev, inspectorOpen: false }));
@@ -2660,7 +2776,7 @@ export class WorkbenchStore {
     this.setState((prev) => ({ ...prev, activeCitation: null }));
   }
 
-  async sendPrompt(text: string): Promise<void> {
+  async sendPrompt(text: string, options?: { swarmMode?: boolean }): Promise<void> {
     const prompt = text.trim();
     if (!prompt) {
       return;
@@ -2685,6 +2801,10 @@ export class WorkbenchStore {
 
     const targetProjectId =
       activeAgent?.projectId || this.state.activeProjectId || GENERAL_PROJECT_ID;
+    const swarmMode =
+      options?.swarmMode === true ||
+      hasSwarmSlashPrefix(prompt) ||
+      Boolean(this.state.swarmModeByAgent[activeAgentId]);
 
     if (activeAgent && isGenericAgentTitle(activeAgent.displayName)) {
       const autoTitle = deriveAgentTitleFromPrompt(prompt, 24);
@@ -2752,7 +2872,8 @@ export class WorkbenchStore {
           reasoningEffort,
           ...(activeAgent?.permissionMode !== undefined
             ? { permissionMode: activeAgent.permissionMode }
-            : {})
+            : {}),
+          ...(swarmMode ? { swarmMode: true } : {})
         });
         if (sendResult && !sendResult.accepted) {
           this.promptByRunId.delete(runId);
@@ -2869,12 +2990,92 @@ export class WorkbenchStore {
       } catch {
         // Fall through to restore UI responsiveness if the run already terminated.
       }
-      this.setState((prev) => ({
+      this.setState((prev) => {
+        const pendingForAgent = prev.pendingChoicesByAgent[agentId] ?? [];
+        const nextResolved = { ...prev.resolvedChoicesByCallId };
+        const now = Date.now();
+        for (const pending of pendingForAgent) {
+          if (!nextResolved[pending.callId]) {
+            nextResolved[pending.callId] = {
+              callId: pending.callId,
+              projectId: pending.projectId,
+              agentId: pending.agentId,
+              question: pending.question,
+              options: pending.options,
+              selectedOptionIds: [],
+              selectedLabels: [],
+              cancelled: true,
+              resolvedAt: now
+            };
+          }
+        }
+        return {
+          ...prev,
+          agents: prev.agents.map((a) =>
+            a.agentId === agentId ? { ...a, lifecycleState: 'WAITING' } : a
+          ),
+          agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
+          pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, agentId),
+          resolvedChoicesByCallId: nextResolved,
+          approvals: prev.approvals.map((a) =>
+            a.agentId === agentId && a.status === 'pending'
+              ? { ...a, status: 'rejected', feedback: 'Aborted by user.' }
+              : a
+          ),
+          messages: prev.messages.map((m) =>
+            m.agentId === agentId && (m.streaming || m.toolSteps?.some((s) => s.status === 'running'))
+              ? {
+                  ...m,
+                  streaming: false,
+                  ...(m.toolSteps
+                    ? {
+                        toolSteps: m.toolSteps.map((step) =>
+                          step.status === 'running'
+                            ? { ...step, status: 'failed' as const, ok: false, finishedAt: now }
+                            : step
+                        )
+                      }
+                    : {})
+                }
+              : m
+          )
+        };
+      });
+      return;
+    }
+
+    for (const timer of this.demoStreamTimers) {
+      clearTimeout(timer);
+    }
+    this.demoStreamTimers.clear();
+    this.batcher.flushNow();
+    this.setState((prev) => {
+      const pendingForAgent = prev.pendingChoicesByAgent[agentId] ?? [];
+      const nextResolved = { ...prev.resolvedChoicesByCallId };
+      const now = Date.now();
+      for (const pending of pendingForAgent) {
+        if (!nextResolved[pending.callId]) {
+          nextResolved[pending.callId] = {
+            callId: pending.callId,
+            projectId: pending.projectId,
+            agentId: pending.agentId,
+            question: pending.question,
+            options: pending.options,
+            selectedOptionIds: [],
+            selectedLabels: [],
+            cancelled: true,
+            resolvedAt: now
+          };
+        }
+      }
+      return {
         ...prev,
         agents: prev.agents.map((a) =>
           a.agentId === agentId ? { ...a, lifecycleState: 'WAITING' } : a
         ),
         agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
+        pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, agentId),
+        resolvedChoicesByCallId: nextResolved,
         approvals: prev.approvals.map((a) =>
           a.agentId === agentId && a.status === 'pending'
             ? { ...a, status: 'rejected', feedback: 'Aborted by user.' }
@@ -2889,7 +3090,7 @@ export class WorkbenchStore {
                   ? {
                       toolSteps: m.toolSteps.map((step) =>
                         step.status === 'running'
-                          ? { ...step, status: 'failed' as const, ok: false, finishedAt: Date.now() }
+                          ? { ...step, status: 'failed' as const, ok: false, finishedAt: now }
                           : step
                       )
                     }
@@ -2897,48 +3098,12 @@ export class WorkbenchStore {
               }
             : m
         )
-      }));
-      return;
-    }
-
-    for (const timer of this.demoStreamTimers) {
-      clearTimeout(timer);
-    }
-    this.demoStreamTimers.clear();
-    this.batcher.flushNow();
-    this.setState((prev) => ({
-      ...prev,
-      agents: prev.agents.map((a) =>
-        a.agentId === agentId ? { ...a, lifecycleState: 'WAITING' } : a
-      ),
-      agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
-      approvals: prev.approvals.map((a) =>
-        a.agentId === agentId && a.status === 'pending'
-          ? { ...a, status: 'rejected', feedback: 'Aborted by user.' }
-          : a
-      ),
-      messages: prev.messages.map((m) =>
-        m.agentId === agentId && (m.streaming || m.toolSteps?.some((s) => s.status === 'running'))
-          ? {
-              ...m,
-              streaming: false,
-              ...(m.toolSteps
-                ? {
-                    toolSteps: m.toolSteps.map((step) =>
-                      step.status === 'running'
-                        ? { ...step, status: 'failed' as const, ok: false, finishedAt: Date.now() }
-                        : step
-                    )
-                  }
-                : {})
-            }
-          : m
-      )
-    }));
+      };
+    });
   }
 
-  async sendChatMessage(promptText: string): Promise<void> {
-    return this.sendPrompt(promptText);
+  async sendChatMessage(promptText: string, options?: { swarmMode?: boolean }): Promise<void> {
+    return this.sendPrompt(promptText, options);
   }
 
   async resolveToolApproval(
@@ -3003,6 +3168,271 @@ export class WorkbenchStore {
         ? `Approved ${approval.toolName} (${approval.callId}).`
         : `Rejected ${approval.toolName} with steering feedback.`
     }));
+  }
+
+  async submitUserChoice(
+    agentId: string,
+    callId: string,
+    answer: UserChoiceAnswer
+  ): Promise<void> {
+    const pendingList = this.state.pendingChoicesByAgent[agentId] ?? [];
+    const choice = pendingList.find((item) => item.callId === callId);
+    if (!choice) {
+      return;
+    }
+
+    const selectedOptionIds = Array.isArray(answer.selectedOptionIds)
+      ? answer.selectedOptionIds.filter((id): id is string => typeof id === 'string')
+      : [];
+    const customText =
+      typeof answer.customText === 'string' && answer.customText.trim().length > 0
+        ? answer.customText.trim()
+        : undefined;
+    const cancelled = Boolean(answer.cancelled);
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      await this.client.answerUserChoice({
+        projectId: choice.projectId,
+        agentId: choice.agentId,
+        runId: choice.runId,
+        callId: choice.callId,
+        selectedOptionIds,
+        ...(customText !== undefined ? { customText } : {}),
+        ...(cancelled ? { cancelled: true } : {})
+      });
+    }
+
+    const resolved: ResolvedUserChoice = {
+      callId: choice.callId,
+      projectId: choice.projectId,
+      agentId: choice.agentId,
+      question: choice.question,
+      options: choice.options,
+      selectedOptionIds,
+      selectedLabels: resolveChoiceLabels(choice.options, selectedOptionIds),
+      ...(customText !== undefined ? { customText } : {}),
+      ...(cancelled ? { cancelled: true } : {}),
+      resolvedAt: Date.now()
+    };
+
+    this.setState((prev) => {
+      const remaining = (prev.pendingChoicesByAgent[agentId] ?? []).filter(
+        (item) => item.callId !== callId
+      );
+      const nextPendingByAgent =
+        remaining.length > 0
+          ? { ...prev.pendingChoicesByAgent, [agentId]: remaining }
+          : omitRecordKey(prev.pendingChoicesByAgent, agentId);
+
+      return {
+        ...prev,
+        pendingChoicesByAgent: nextPendingByAgent,
+        resolvedChoicesByCallId: {
+          ...prev.resolvedChoicesByCallId,
+          [callId]: resolved
+        },
+        agents: prev.agents.map((ag) =>
+          ag.agentId === agentId && ag.lifecycleState === 'AWAITING_APPROVAL'
+            ? { ...ag, lifecycleState: 'WORKING' }
+            : ag
+        ),
+        agentActivityById: {
+          ...prev.agentActivityById,
+          [agentId]: {
+            phase: 'connecting',
+            startedAt: prev.agentActivityById[agentId]?.startedAt ?? Date.now()
+          }
+        }
+      };
+    });
+  }
+
+  setPreviewUrl(agentId: string, url: string | null): void {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) {
+      return;
+    }
+    const cleanUrl = url?.trim() ?? '';
+    this.setState((prev) => ({
+      ...prev,
+      previewUrlByAgent: cleanUrl
+        ? { ...prev.previewUrlByAgent, [cleanAgentId]: cleanUrl }
+        : omitRecordKey(prev.previewUrlByAgent, cleanAgentId)
+    }));
+  }
+
+  toggleSwarmMode(agentId?: string, enabled?: boolean): void {
+    if (!agentId && this.state.newChatDraft !== null) {
+      this.setState((prev) => {
+        if (!prev.newChatDraft) {
+          return prev;
+        }
+        const nextEnabled =
+          enabled !== undefined ? enabled : !Boolean(prev.newChatDraft.swarmMode);
+        return {
+          ...prev,
+          newChatDraft: {
+            ...prev.newChatDraft,
+            swarmMode: nextEnabled
+          }
+        };
+      });
+      return;
+    }
+
+    const targetAgentId = agentId ?? this.state.activeAgentId;
+    if (!targetAgentId) {
+      return;
+    }
+    const nextEnabled =
+      enabled !== undefined ? enabled : !Boolean(this.state.swarmModeByAgent[targetAgentId]);
+    this.setState((prev) => ({
+      ...prev,
+      swarmModeByAgent: {
+        ...prev.swarmModeByAgent,
+        [targetAgentId]: nextEnabled
+      }
+    }));
+  }
+
+  async refreshSwarmSession(agentId?: string): Promise<SwarmSessionSnapshot | null> {
+    const targetAgentId = agentId ?? this.state.activeAgentId;
+    if (!targetAgentId) {
+      return null;
+    }
+    const agent = this.state.agents.find((a) => a.agentId === targetAgentId);
+    if (!agent) {
+      return this.state.swarmSessionsByAgent[targetAgentId] ?? null;
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      try {
+        const res = await this.client.getSwarmSession({
+          projectId: agent.projectId,
+          agentId: agent.agentId
+        });
+        this.setState((prev) => ({
+          ...prev,
+          swarmSessionsByAgent: res.swarm
+            ? { ...prev.swarmSessionsByAgent, [agent.agentId]: res.swarm }
+            : omitRecordKey(prev.swarmSessionsByAgent, agent.agentId)
+        }));
+        return res.swarm;
+      } catch {
+        return this.state.swarmSessionsByAgent[targetAgentId] ?? null;
+      }
+    }
+
+    return this.state.swarmSessionsByAgent[targetAgentId] ?? null;
+  }
+
+  async stopSwarm(agentId?: string): Promise<void> {
+    const targetAgentId = agentId ?? this.state.activeAgentId;
+    if (!targetAgentId) {
+      return;
+    }
+    const existing = this.state.swarmSessionsByAgent[targetAgentId];
+    const agent = this.state.agents.find((a) => a.agentId === targetAgentId);
+    const projectId = existing?.projectId ?? agent?.projectId;
+    if (!projectId) {
+      return;
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.stopSwarm({
+        projectId,
+        coordinatorAgentId: targetAgentId
+      });
+      this.setState((prev) => {
+        const current = prev.swarmSessionsByAgent[targetAgentId];
+        const nextSwarm =
+          res.swarm ??
+          (current
+            ? {
+                ...current,
+                status: 'stopped' as const,
+                workers: current.workers.map((w) =>
+                  w.state === 'working' || w.state === 'waiting'
+                    ? { ...w, state: 'stopped' as const }
+                    : w
+                ),
+                updatedAt: Date.now()
+              }
+            : undefined);
+        return {
+          ...prev,
+          swarmSessionsByAgent: nextSwarm
+            ? { ...prev.swarmSessionsByAgent, [targetAgentId]: nextSwarm }
+            : prev.swarmSessionsByAgent
+        };
+      });
+      return;
+    }
+
+    if (existing) {
+      this.setState((prev) => {
+        const current = prev.swarmSessionsByAgent[targetAgentId];
+        if (!current) {
+          return prev;
+        }
+        return {
+          ...prev,
+          swarmSessionsByAgent: {
+            ...prev.swarmSessionsByAgent,
+            [targetAgentId]: {
+              ...current,
+              status: 'stopped',
+              workers: current.workers.map((w) =>
+                w.state === 'working' || w.state === 'waiting'
+                  ? { ...w, state: 'stopped' as const }
+                  : w
+              ),
+              updatedAt: Date.now()
+            }
+          }
+        };
+      });
+    }
+  }
+
+  async loadSwarmWorkerMessages(
+    workerAgentId: string,
+    projectId?: string
+  ): Promise<ChatTurnMessage[]> {
+    const cleanWorkerId = workerAgentId.trim();
+    if (!cleanWorkerId) {
+      return [];
+    }
+
+    let resolvedProjectId = projectId?.trim();
+    if (!resolvedProjectId) {
+      const owningSwarm = Object.values(this.state.swarmSessionsByAgent).find((swarm) =>
+        swarm.workers.some((w) => w.agentId === cleanWorkerId)
+      );
+      resolvedProjectId = owningSwarm?.projectId;
+    }
+    if (!resolvedProjectId) {
+      const activeAgent = this.state.agents.find((a) => a.agentId === this.state.activeAgentId);
+      resolvedProjectId = activeAgent?.projectId || this.state.activeProjectId || GENERAL_PROJECT_ID;
+    }
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.getSwarmWorkerMessages({
+        projectId: resolvedProjectId,
+        workerAgentId: cleanWorkerId
+      });
+      const mapped = persistedItemsToChatMessages(res.messages);
+      this.setState((prev) => ({
+        ...prev,
+        swarmWorkerMessagesByAgent: {
+          ...prev.swarmWorkerMessagesByAgent,
+          [cleanWorkerId]: mapped
+        }
+      }));
+      return mapped;
+    }
+
+    return this.state.swarmWorkerMessagesByAgent[cleanWorkerId] ?? [];
   }
 
   async updateModelSweetSpot(modelId: string, requestedLimit: number): Promise<void> {
@@ -3315,8 +3745,24 @@ export class WorkbenchStore {
         fallbackAgent?.projectId ?? (nextActiveProjectId || GENERAL_PROJECT_ID);
 
       const nextActivity = { ...prev.agentActivityById };
+      const nextPendingChoices = { ...prev.pendingChoicesByAgent };
+      const nextPreviewUrls = { ...prev.previewUrlByAgent };
+      const nextSwarmSessions = { ...prev.swarmSessionsByAgent };
+      const nextSwarmModes = { ...prev.swarmModeByAgent };
+      const nextWorkspaceDiffs = { ...prev.workspaceGitDiffByAgent };
+      const nextWorkspaceTrees = { ...prev.workspaceTreeByAgent };
+      const nextSideChats = { ...prev.sideChatByAgent };
+      const nextSideChatBusy = { ...prev.sideChatBusyByAgent };
       for (const agentId of removedAgentIds) {
         delete nextActivity[agentId];
+        delete nextPendingChoices[agentId];
+        delete nextPreviewUrls[agentId];
+        delete nextSwarmSessions[agentId];
+        delete nextSwarmModes[agentId];
+        delete nextWorkspaceDiffs[agentId];
+        delete nextWorkspaceTrees[agentId];
+        delete nextSideChats[agentId];
+        delete nextSideChatBusy[agentId];
       }
 
       const nextExcerpts = { ...prev.kbExcerpts };
@@ -3350,6 +3796,14 @@ export class WorkbenchStore {
         lastSeenSeqByProject: omitRecordKey(prev.lastSeenSeqByProject, cleanProjectId),
         reasoningEffortByAgent: nextEffortMap,
         agentActivityById: nextActivity,
+        pendingChoicesByAgent: nextPendingChoices,
+        previewUrlByAgent: nextPreviewUrls,
+        swarmSessionsByAgent: nextSwarmSessions,
+        swarmModeByAgent: nextSwarmModes,
+        workspaceGitDiffByAgent: nextWorkspaceDiffs,
+        workspaceTreeByAgent: nextWorkspaceTrees,
+        sideChatByAgent: nextSideChats,
+        sideChatBusyByAgent: nextSideChatBusy,
         newChatDraft:
           prev.newChatDraft?.projectId === cleanProjectId
             ? { ...prev.newChatDraft, projectId: null, baseBranch: null, isolationMode: 'shared_tree' }
@@ -3805,6 +4259,7 @@ export class WorkbenchStore {
       await this.inspectProjectGit(draft.projectId);
     }
     const latestDraft = this.state.newChatDraft ?? draft;
+    const draftSwarmMode = Boolean(latestDraft.swarmMode);
     const title = deriveAgentTitleFromPrompt(prompt, 24) || this.getDefaultChatTitle();
     const gitInfo = latestDraft.projectId
       ? this.state.projectGitById[latestDraft.projectId]
@@ -3836,12 +4291,21 @@ export class WorkbenchStore {
       });
     }
 
+    const createdAgentId = this.state.activeAgentId;
     this.setState((prev) => ({
       ...prev,
-      newChatDraft: null
+      newChatDraft: null,
+      ...(draftSwarmMode && createdAgentId
+        ? {
+            swarmModeByAgent: {
+              ...prev.swarmModeByAgent,
+              [createdAgentId]: true
+            }
+          }
+        : {})
     }));
 
-    await this.sendPrompt(prompt);
+    await this.sendPrompt(prompt, { swarmMode: draftSwarmMode });
   }
 
   async renameAgent(agentId: string, displayName: string): Promise<void> {
@@ -3958,6 +4422,14 @@ export class WorkbenchStore {
         inspectorTurns: remainingTurns,
         compactions: prev.compactions.filter((c) => c.agentId !== agentId),
         agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
+        pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, agentId),
+        previewUrlByAgent: omitRecordKey(prev.previewUrlByAgent, agentId),
+        swarmSessionsByAgent: omitRecordKey(prev.swarmSessionsByAgent, agentId),
+        swarmModeByAgent: omitRecordKey(prev.swarmModeByAgent, agentId),
+        workspaceGitDiffByAgent: omitRecordKey(prev.workspaceGitDiffByAgent, agentId),
+        workspaceTreeByAgent: omitRecordKey(prev.workspaceTreeByAgent, agentId),
+        sideChatByAgent: omitRecordKey(prev.sideChatByAgent, agentId),
+        sideChatBusyByAgent: omitRecordKey(prev.sideChatBusyByAgent, agentId),
         reasoningEffortByAgent: nextEffortMap,
         activeProjectId: nextActiveProjectId,
         activeAgentId: nextActiveAgentId,
@@ -4896,6 +5368,7 @@ export class WorkbenchStore {
   }
 
   ingestEnvelope(envelope: EventEnvelope): void {
+    const prevLastSeenSeq = this.state.lastSeenSeqByProject[envelope.projectId] ?? 0;
     this.setState((prev) => ({
       ...prev,
       lastSeenSeqByProject: {
@@ -5113,6 +5586,29 @@ export class WorkbenchStore {
             }
           }
 
+          const pendingForAgent = prev.pendingChoicesByAgent[envelope.agentId] ?? [];
+          const remainingChoices = pendingForAgent.filter((c) => c.runId !== envelope.runId);
+          const nextResolvedChoices = { ...prev.resolvedChoicesByCallId };
+          for (const dangling of pendingForAgent) {
+            if (dangling.runId === envelope.runId && !nextResolvedChoices[dangling.callId]) {
+              nextResolvedChoices[dangling.callId] = {
+                callId: dangling.callId,
+                projectId: dangling.projectId,
+                agentId: dangling.agentId,
+                question: dangling.question,
+                options: dangling.options,
+                selectedOptionIds: [],
+                selectedLabels: [],
+                cancelled: true,
+                resolvedAt: envelope.timestamp
+              };
+            }
+          }
+          const nextPendingChoicesByAgent =
+            remainingChoices.length > 0
+              ? { ...prev.pendingChoicesByAgent, [envelope.agentId]: remainingChoices }
+              : omitRecordKey(prev.pendingChoicesByAgent, envelope.agentId);
+
           return {
             ...prev,
             agents: prev.agents.map((a) =>
@@ -5125,6 +5621,8 @@ export class WorkbenchStore {
                 ? { ...a, status: 'rejected', feedback: 'Run ended.' }
                 : a
             ),
+            pendingChoicesByAgent: nextPendingChoicesByAgent,
+            resolvedChoicesByCallId: nextResolvedChoices,
             agentActivityById: omitRecordKey(prev.agentActivityById, envelope.agentId),
             messages: nextMessages,
             statusBanner: nextBanner
@@ -5520,6 +6018,142 @@ export class WorkbenchStore {
           ),
           statusBanner: `Bridge fallback (${payload.fromEngine} → ${payload.toModelId}, ${payload.reason}): ${payload.detail}`
         }));
+        break;
+      }
+      case 'interaction.choice_requested': {
+        this.batcher.flushNow();
+        const choice: PendingUserChoice = {
+          callId: payload.callId,
+          projectId: envelope.projectId,
+          agentId: envelope.agentId,
+          runId: envelope.runId,
+          question: payload.question,
+          options: payload.options.map((opt) => ({ ...opt })),
+          allowMultiple: payload.allowMultiple === true,
+          allowCustomInput: payload.allowCustomInput !== false,
+          requestedAt: envelope.timestamp
+        };
+        this.setState((prev) => {
+          if (prev.resolvedChoicesByCallId[payload.callId]) {
+            return prev;
+          }
+          const existing = prev.pendingChoicesByAgent[envelope.agentId] ?? [];
+          const nextList = [...existing.filter((item) => item.callId !== payload.callId), choice];
+          return {
+            ...prev,
+            pendingChoicesByAgent: {
+              ...prev.pendingChoicesByAgent,
+              [envelope.agentId]: nextList
+            }
+          };
+        });
+        {
+          const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
+          this.notifyInBackground(
+            `${agent?.displayName ?? 'Fugue'} · Question`,
+            payload.question.slice(0, 140)
+          );
+        }
+        break;
+      }
+      case 'interaction.choice_resolved': {
+        this.setState((prev) => {
+          const existingList = prev.pendingChoicesByAgent[envelope.agentId] ?? [];
+          const pending = existingList.find((item) => item.callId === payload.callId);
+          const remaining = existingList.filter((item) => item.callId !== payload.callId);
+          const priorResolved = prev.resolvedChoicesByCallId[payload.callId];
+          const options = pending?.options ?? priorResolved?.options ?? [];
+          const question = pending?.question ?? priorResolved?.question ?? '';
+          const customText =
+            typeof payload.customText === 'string' && payload.customText.trim().length > 0
+              ? payload.customText.trim()
+              : undefined;
+          const resolved: ResolvedUserChoice = {
+            callId: payload.callId,
+            projectId: envelope.projectId,
+            agentId: envelope.agentId,
+            question,
+            options,
+            selectedOptionIds: [...payload.selectedOptionIds],
+            selectedLabels: resolveChoiceLabels(options, payload.selectedOptionIds),
+            ...(customText !== undefined ? { customText } : {}),
+            ...(payload.cancelled ? { cancelled: true } : {}),
+            resolvedAt: envelope.timestamp
+          };
+          return {
+            ...prev,
+            pendingChoicesByAgent:
+              remaining.length > 0
+                ? { ...prev.pendingChoicesByAgent, [envelope.agentId]: remaining }
+                : omitRecordKey(prev.pendingChoicesByAgent, envelope.agentId),
+            resolvedChoicesByCallId: {
+              ...prev.resolvedChoicesByCallId,
+              [payload.callId]: resolved
+            }
+          };
+        });
+        break;
+      }
+      case 'ui.open_url': {
+        const eventKey =
+          envelope.seq > 0
+            ? `${envelope.projectId}:${envelope.seq}`
+            : `${envelope.projectId}:${envelope.agentId}:${envelope.runId}:${envelope.timestamp}:${payload.target}:${payload.url}`;
+        const isHistoricalReplay =
+          envelope.seq > 0 && prevLastSeenSeq > 0 && envelope.seq <= prevLastSeenSeq;
+        if (this.seenUiActionKeys.has(eventKey) || isHistoricalReplay) {
+          break;
+        }
+        this.seenUiActionKeys.add(eventKey);
+
+        if (payload.target === 'external_browser') {
+          void this.openExternalUrlImpl(payload.url).catch((err) => {
+            const detail = err instanceof Error ? err.message : String(err);
+            this.setState((prev) => ({
+              ...prev,
+              statusBanner: `Failed to open external URL: ${detail}`
+            }));
+          });
+        } else if (payload.target === 'preview_panel') {
+          this.setState((prev) => ({
+            ...prev,
+            previewUrlByAgent: {
+              ...prev.previewUrlByAgent,
+              [envelope.agentId]: payload.url
+            },
+            ...(prev.activeAgentId === envelope.agentId
+              ? {
+                  inspectorOpen: true,
+                  rightPanelTab: 'preview' as RightPanelTabId
+                }
+              : {})
+          }));
+        }
+        break;
+      }
+      case 'swarm.updated': {
+        const incomingSwarm = payload.swarm;
+        const coordinatorId = incomingSwarm.coordinatorAgentId || envelope.agentId;
+        this.setState((prev) => {
+          const prevStatus = prev.swarmSessionsByAgent[coordinatorId]?.status;
+          const shouldAutoExposeSwarmTab =
+            incomingSwarm.status === 'active' &&
+            prevStatus !== 'active' &&
+            prev.activeAgentId === coordinatorId;
+          return {
+            ...prev,
+            swarmSessionsByAgent: {
+              ...prev.swarmSessionsByAgent,
+              [coordinatorId]: incomingSwarm
+            },
+            ...(shouldAutoExposeSwarmTab
+              ? {
+                  inspectorOpen: true,
+                  rightPanelTab: 'swarm' as RightPanelTabId
+                }
+              : {})
+          };
+        });
         break;
       }
       default:

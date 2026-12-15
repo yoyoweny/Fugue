@@ -33,6 +33,7 @@ import {
 } from '@phosphor-icons/react';
 import type {
   ModelProfile,
+  SwarmSessionSnapshot,
   WorkspaceGitDiffRpcResult,
   WorkspaceGitFileStatus,
   WorkspaceReadFileRpcResult,
@@ -41,6 +42,7 @@ import type {
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../i18n';
 import type {
+  ChatTurnMessage,
   InspectorCompactionRecord,
   InspectorTurnTelemetry
 } from '../state/demo-data';
@@ -53,9 +55,11 @@ import {
   type SyntaxLanguage
 } from '../utils/syntax-highlight';
 import { HarnessInspectorDrawer } from './HarnessInspectorDrawer';
-import { MarkdownContent } from './MarkdownContent';
+import { MarkdownContent, hasRichMarkdownOrMath } from './MarkdownContent';
+import { SwarmCockpit } from './SwarmCockpit';
 
 export type RightWorkbenchTabId =
+  | 'swarm'
   | 'diff'
   | 'files'
   | 'terminal'
@@ -85,6 +89,16 @@ export interface RightWorkbenchDrawerProps {
   onResizingChange?: (resizing: boolean) => void;
   onClose: () => void;
 
+  // Tab 0 (contextual): Swarm Cockpit
+  swarmSession?: SwarmSessionSnapshot;
+  swarmWorkerMessagesByAgent?: Record<string, ChatTurnMessage[]>;
+  onRefreshSwarm?: () => void | Promise<void>;
+  onStopSwarm?: () => void | Promise<void>;
+  onLoadSwarmWorkerMessages?: (
+    workerAgentId: string,
+    projectId?: string
+  ) => Promise<ChatTurnMessage[]>;
+
   // Tab 1: Diff
   gitDiff?: WorkspaceGitDiffRpcResult;
   onRefreshDiff: () => void | Promise<void>;
@@ -104,6 +118,10 @@ export interface RightWorkbenchDrawerProps {
   onClearSideChat: () => void;
   onInsertToMain: (text: string) => void;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
+
+  // Tab 5: Preview (external URL driven by ui.open_url / store)
+  externalPreviewUrl?: string;
+  onPreviewUrlChange?: (url: string | null) => void;
 
   // Tab 6: Inspector
   turns: InspectorTurnTelemetry[];
@@ -390,6 +408,11 @@ export function RightWorkbenchDrawer({
   onWidthChange,
   onResizingChange,
   onClose,
+  swarmSession,
+  swarmWorkerMessagesByAgent,
+  onRefreshSwarm,
+  onStopSwarm,
+  onLoadSwarmWorkerMessages,
   gitDiff,
   onRefreshDiff,
   fileTree,
@@ -402,6 +425,8 @@ export function RightWorkbenchDrawer({
   onClearSideChat,
   onInsertToMain,
   onOpenCitation,
+  externalPreviewUrl,
+  onPreviewUrlChange,
   turns,
   selectedTurnId,
   compactions,
@@ -445,9 +470,9 @@ export function RightWorkbenchDrawer({
   const sideEndRef = useRef<HTMLDivElement | null>(null);
   const sideComposingRef = useRef(false);
 
-  // Preview tab state
-  const [previewInput, setPreviewInput] = useState('');
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  // Preview tab state (synced with store previewUrlByAgent / ui.open_url)
+  const [previewInput, setPreviewInput] = useState(() => externalPreviewUrl ?? '');
+  const [previewUrl, setPreviewUrl] = useState<string | null>(() => externalPreviewUrl ?? null);
   const [previewReloadKey, setPreviewReloadKey] = useState(0);
 
   const openFiles = openFilesByAgent[agentId] ?? [];
@@ -475,7 +500,20 @@ export function RightWorkbenchDrawer({
     setSideError(null);
     diffAutoLoadedAgentRef.current = null;
     treeAutoLoadedAgentRef.current = null;
+    setPreviewInput(externalPreviewUrl ?? '');
+    setPreviewUrl(externalPreviewUrl ?? null);
   }, [agentId]);
+
+  // Sync preview URL when ui.open_url / store updates previewUrlByAgent for this agent
+  useEffect(() => {
+    if (!externalPreviewUrl) {
+      return;
+    }
+    const normalized = normalizePreviewUrl(externalPreviewUrl) ?? externalPreviewUrl;
+    setPreviewInput(normalized);
+    setPreviewUrl(normalized);
+    setPreviewReloadKey((prev) => prev + 1);
+  }, [externalPreviewUrl]);
 
   useEffect(() => {
     return () => {
@@ -783,11 +821,13 @@ export function RightWorkbenchDrawer({
     const normalized = normalizePreviewUrl(rawUrl);
     if (!normalized) {
       setPreviewUrl(null);
+      onPreviewUrlChange?.(null);
       return;
     }
     setPreviewInput(normalized);
     setPreviewUrl(normalized);
     setPreviewReloadKey((prev) => prev + 1);
+    onPreviewUrlChange?.(normalized);
   };
 
   // Filtered file tree memo
@@ -821,19 +861,40 @@ export function RightWorkbenchDrawer({
     return { additions, deletions };
   }, [gitDiff]);
 
-  const tabItems: Array<{ id: RightWorkbenchTabId; label: string; count?: number }> = isProjectAgent
-    ? [
-        { id: 'diff', label: m.rightPanel.shortTabs.diff, count: diffCount > 0 ? diffCount : undefined },
-        { id: 'files', label: m.rightPanel.shortTabs.files },
-        { id: 'terminal', label: m.rightPanel.shortTabs.terminal },
-        { id: 'side-chat', label: m.rightPanel.shortTabs.sideChat },
-        { id: 'preview', label: m.rightPanel.shortTabs.preview },
-        { id: 'inspector', label: m.rightPanel.shortTabs.inspector }
-      ]
-    : [
-        { id: 'side-chat', label: m.rightPanel.tabs.sideChat },
-        { id: 'inspector', label: m.rightPanel.tabs.inspector }
-      ];
+  const hasSwarmSession = Boolean(swarmSession);
+  const hasPreviewForStandalone = Boolean(externalPreviewUrl || previewUrl);
+
+  const tabItems: Array<{
+    id: RightWorkbenchTabId;
+    label: string;
+    count?: number;
+    liveDot?: boolean;
+  }> = [];
+
+  if (hasSwarmSession) {
+    tabItems.push({
+      id: 'swarm',
+      label: isProjectAgent ? m.rightPanel.shortTabs.swarm : m.rightPanel.tabs.swarm,
+      liveDot: swarmSession?.status === 'active'
+    });
+  }
+
+  if (isProjectAgent) {
+    tabItems.push(
+      { id: 'diff', label: m.rightPanel.shortTabs.diff, count: diffCount > 0 ? diffCount : undefined },
+      { id: 'files', label: m.rightPanel.shortTabs.files },
+      { id: 'terminal', label: m.rightPanel.shortTabs.terminal },
+      { id: 'side-chat', label: m.rightPanel.shortTabs.sideChat },
+      { id: 'preview', label: m.rightPanel.shortTabs.preview },
+      { id: 'inspector', label: m.rightPanel.shortTabs.inspector }
+    );
+  } else {
+    tabItems.push({ id: 'side-chat', label: m.rightPanel.tabs.sideChat });
+    if (hasPreviewForStandalone) {
+      tabItems.push({ id: 'preview', label: m.rightPanel.tabs.preview });
+    }
+    tabItems.push({ id: 'inspector', label: m.rightPanel.tabs.inspector });
+  }
 
   const renderTreeNodes = (nodes: readonly WorkspaceTreeEntry[], depth: number) => {
     const isFiltering = fileFilter.trim().length > 0;
@@ -980,6 +1041,9 @@ export function RightWorkbenchDrawer({
                   }`}
                 >
                   <span>{tab.label}</span>
+                  {tab.liveDot && (
+                    <span className="fg-dot-pulse" data-tone="emerald" aria-hidden="true" />
+                  )}
                   {tab.count !== undefined && (
                     <span className="rounded bg-[var(--accent-soft)] px-1 py-0 font-mono text-[10.5px] font-medium text-[var(--accent-ink)]">
                       {tab.count}
@@ -1074,6 +1138,19 @@ export function RightWorkbenchDrawer({
           </button>
         </div>
       </div>
+
+      {/* Tab 0 (Contextual): Swarm Cockpit */}
+      {activeTab === 'swarm' && (
+        <SwarmCockpit
+          locale={locale}
+          swarmSession={swarmSession}
+          workerMessagesByAgent={swarmWorkerMessagesByAgent ?? {}}
+          onRefreshSwarm={onRefreshSwarm ?? (() => undefined)}
+          onStopSwarm={onStopSwarm ?? (() => undefined)}
+          onLoadWorkerMessages={onLoadSwarmWorkerMessages ?? (async () => [])}
+          onOpenCitation={onOpenCitation}
+        />
+      )}
 
       {/* Tab 1: Diff (Boilerplate-Stripped, Hairline Cards, Syntax-Highlighted Lines) */}
       {activeTab === 'diff' && (
@@ -1661,8 +1738,18 @@ export function RightWorkbenchDrawer({
                   if (msg.role === 'user') {
                     return (
                       <div key={msg.id} className="flex justify-end">
-                        <div className="max-w-[88%] whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-[var(--surface-user)] px-3 py-2 text-[13px] leading-relaxed text-[var(--ink-primary)]">
-                          {msg.text}
+                        <div className="max-w-[88%] rounded-xl rounded-br-sm bg-[var(--surface-user)] px-3 py-2 text-[13px] leading-relaxed text-[var(--ink-primary)]">
+                          {hasRichMarkdownOrMath(msg.text) ? (
+                            <MarkdownContent
+                              compact
+                              text={msg.text}
+                              onOpenCitation={onOpenCitation}
+                              copyLabel={m.common.copy}
+                              copiedLabel={m.common.copied}
+                            />
+                          ) : (
+                            <span className="whitespace-pre-wrap break-words">{msg.text}</span>
+                          )}
                         </div>
                       </div>
                     );

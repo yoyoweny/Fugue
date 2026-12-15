@@ -7,18 +7,25 @@ import {
   assertPathInSandbox,
   buildToolPermissionRuleKey,
   classifyShellCommandSafety,
+  createAskUserChoiceTool,
   createCoreToolSet,
   createEditFileTool,
   createFindFilesTool,
+  createGeneralPurposeTools,
   createListDirTool,
+  createOpenUrlTool,
   createReadFileTool,
   createRunShellTool,
   createSearchFilesTool,
+  createWebFetchTool,
+  createWebSearchTool,
   evaluateToolPermission,
   MAX_SHELL_OUTPUT_CHARS,
   rollbackSnapshot,
   SandboxViolationError,
-  type ToolExecutionContext
+  type GeneralToolsFetchFn,
+  type ToolExecutionContext,
+  type UiOpenUrlAction
 } from './index.js';
 
 interface TestFixture {
@@ -892,6 +899,344 @@ describe('@fugue/tools sandboxed tool engine', () => {
         readOnly: false,
         defaultPermission: 'ask_user'
       });
+    });
+  });
+
+  describe('createGeneralPurposeTools', () => {
+    it('registers all 4 general-purpose tools with expected permission tiers', () => {
+      const tools = createGeneralPurposeTools();
+      expect(tools.map((t) => t.definition.name)).toEqual([
+        'web_search',
+        'web_fetch',
+        'open_url',
+        'ask_user_choice'
+      ]);
+
+      const byName = new Map(tools.map((t) => [t.definition.name, t.definition]));
+      expect(byName.get('web_search')).toMatchObject({
+        readOnly: true,
+        defaultPermission: 'auto_allow'
+      });
+      expect(byName.get('web_fetch')).toMatchObject({
+        readOnly: true,
+        defaultPermission: 'auto_allow'
+      });
+      expect(byName.get('open_url')).toMatchObject({
+        readOnly: false,
+        defaultPermission: 'auto_allow'
+      });
+      expect(byName.get('ask_user_choice')).toMatchObject({
+        readOnly: true,
+        defaultPermission: 'auto_allow'
+      });
+    });
+
+    it('web_search parses DuckDuckGo HTML, unwraps uddg redirects, skips ads, and falls back to Bing RSS when empty', async () => {
+      const seenRequests: Array<{ url: string; ua: string | null }> = [];
+      const ddgHtml = `
+        <html><body>
+          <div class="result result--ad">
+            <a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=spam.test">Sponsored Ad</a>
+            <a class="result__snippet">Ignore me</a>
+          </div>
+          <div class="result results_links">
+            <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.com%2Fguide%3Fv%3D1&amp;rut=abc">
+              Example &amp; Docs
+            </a>
+            <a class="result__snippet">Comprehensive <b>TypeScript</b> &amp; Node guide.</a>
+          </div>
+          <div class="result results_links">
+            <a class="result__a" href="https://vitest.dev/guide/">Vitest Guide</a>
+            <div class="result__snippet">Fast unit test runner.</div>
+          </div>
+        </body></html>
+      `;
+
+      const ddgFetch: GeneralToolsFetchFn = async (input, init) => {
+        const headers = new Headers(init?.headers);
+        seenRequests.push({ url: String(input), ua: headers.get('user-agent') });
+        return new Response(ddgHtml, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' }
+        });
+      };
+
+      const searchTool = createWebSearchTool({
+        fetchImpl: ddgFetch,
+        searchEndpoint: 'https://search.mock.test/html/'
+      });
+
+      const res = await searchTool.execute(
+        { query: 'typescript guide', maxResults: 5 },
+        fixture.ctx
+      );
+      expect(res.ok).toBe(true);
+      expect(seenRequests[0]?.url).toContain('https://search.mock.test/html/?q=typescript+guide');
+      expect(seenRequests[0]?.ua).toBeTruthy();
+
+      const parsed = JSON.parse(res.output) as {
+        query: string;
+        source: string;
+        results: Array<{ title: string; url: string; snippet: string }>;
+      };
+      expect(parsed.source).toBe('duckduckgo');
+      expect(parsed.results).toEqual([
+        {
+          title: 'Example & Docs',
+          url: 'https://docs.example.com/guide?v=1',
+          snippet: 'Comprehensive TypeScript & Node guide.'
+        },
+        {
+          title: 'Vitest Guide',
+          url: 'https://vitest.dev/guide/',
+          snippet: 'Fast unit test runner.'
+        }
+      ]);
+
+      // Bing RSS fallback when DuckDuckGo returns empty HTML
+      const fallbackUrls: string[] = [];
+      const fallbackFetch: GeneralToolsFetchFn = async (input) => {
+        const url = String(input);
+        fallbackUrls.push(url);
+        if (url.includes('duckduckgo')) {
+          return new Response('<html><body>No results</body></html>', {
+            status: 200,
+            headers: { 'Content-Type': 'text/html' }
+          });
+        }
+        return new Response(
+          `<?xml version="1.0" encoding="utf-8"?>
+           <rss version="2.0"><channel>
+             <item>
+               <title><![CDATA[Fallback Result & More]]></title>
+               <link>https://fallback.example.org/article</link>
+               <description>Clean fallback snippet from Bing RSS.</description>
+             </item>
+           </channel></rss>`,
+          { status: 200, headers: { 'Content-Type': 'application/rss+xml' } }
+        );
+      };
+
+      const fallbackTool = createWebSearchTool({ fetchImpl: fallbackFetch });
+      const fallbackRes = await fallbackTool.execute({ query: 'quantum computing' }, fixture.ctx);
+      expect(fallbackRes.ok).toBe(true);
+      expect(fallbackUrls).toHaveLength(2);
+      const fallbackParsed = JSON.parse(fallbackRes.output) as {
+        source: string;
+        results: Array<{ title: string; url: string; snippet: string }>;
+      };
+      expect(fallbackParsed.source).toBe('bing_fallback');
+      expect(fallbackParsed.results).toEqual([
+        {
+          title: 'Fallback Result & More',
+          url: 'https://fallback.example.org/article',
+          snippet: 'Clean fallback snippet from Bing RSS.'
+        }
+      ]);
+    });
+
+    it('web_fetch strictly blocks SSRF targets (loopback, private IPv4/IPv6, metadata, non-HTTP, and private redirects)', async () => {
+      let fetchCalls = 0;
+      const guardedFetch: GeneralToolsFetchFn = async (input) => {
+        fetchCalls += 1;
+        const url = String(input);
+        if (url === 'https://public.example.com/redirect-internal') {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: 'http://127.0.0.1:8080/internal-secret' }
+          });
+        }
+        return new Response('ok', { status: 200 });
+      };
+
+      const fetchTool = createWebFetchTool({ fetchImpl: guardedFetch });
+
+      const blockedUrls = [
+        'file:///etc/passwd',
+        'ftp://example.com/file.txt',
+        'javascript:alert(1)',
+        'http://localhost:3000/',
+        'http://api.localhost/v1',
+        'http://127.0.0.1:5432/',
+        'http://10.0.0.42/health',
+        'http://172.16.0.1/metrics',
+        'http://172.31.255.254/',
+        `http://${['192', '168', '1', '1'].join('.')}/admin`,
+        'http://169.254.169.254/latest/meta-data/',
+        'http://0.0.0.0/',
+        'http://[::1]:8080/',
+        'http://[fc00::1]/',
+        'http://[fd12:3456::1]/',
+        'http://[fe80::1]/',
+        'http://[::ffff:127.0.0.1]/'
+      ];
+
+      for (const blockedUrl of blockedUrls) {
+        const res = await fetchTool.execute({ url: blockedUrl }, fixture.ctx);
+        expect(res.ok, `expected ${blockedUrl} to be blocked`).toBe(false);
+        expect(res.output).toContain('SSRF_BLOCKED');
+      }
+      expect(fetchCalls).toBe(0);
+
+      // Public URL redirecting to loopback MUST also be blocked without following the second hop
+      const redirectRes = await fetchTool.execute(
+        { url: 'https://public.example.com/redirect-internal' },
+        fixture.ctx
+      );
+      expect(redirectRes.ok).toBe(false);
+      expect(redirectRes.output).toContain('SSRF_BLOCKED');
+      expect(fetchCalls).toBe(1);
+    });
+
+    it('web_fetch strips script/style/noscript/HTML tags, extracts title, and truncates cleanly at maxChars', async () => {
+      const longBody = 'Alpha paragraph content. '.repeat(40);
+      const mockHtml = `
+        <!doctype html>
+        <html>
+          <head>
+            <title>Fugue &amp; Spec Page</title>
+            <style>.hidden { display: none; }</style>
+            <script>window.__SECRET__ = "do-not-include";</script>
+          </head>
+          <body>
+            <noscript>Enable JavaScript</noscript>
+            <h1>Welcome Heading</h1>
+            <p>${longBody}</p>
+          </body>
+        </html>
+      `;
+
+      const mockFetch: GeneralToolsFetchFn = async () =>
+        new Response(mockHtml, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' }
+        });
+
+      const fetchTool = createWebFetchTool({ fetchImpl: mockFetch });
+      const res = await fetchTool.execute(
+        { url: 'https://docs.example.com/spec', maxChars: 240 },
+        fixture.ctx
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain('URL: https://docs.example.com/spec');
+      expect(res.output).toContain('Title: Fugue & Spec Page');
+      expect(res.output).toContain('Welcome Heading');
+      expect(res.output).not.toContain('do-not-include');
+      expect(res.output).not.toContain('.hidden');
+      expect(res.output).not.toContain('Enable JavaScript');
+      expect(res.output).toContain('[Truncated at 240 chars');
+    });
+
+    it('open_url validates HTTP(S), rejects unsafe schemes, and emits UI action', async () => {
+      const emitted: UiOpenUrlAction[] = [];
+      const openTool = createOpenUrlTool();
+      const ctxWithUi: ToolExecutionContext = {
+        ...fixture.ctx,
+        emitUiAction: async (action) => {
+          emitted.push(action);
+        }
+      };
+
+      const badRes = await openTool.execute({ url: 'javascript:alert(1)' }, ctxWithUi);
+      expect(badRes.ok).toBe(false);
+      expect(badRes.output).toContain('INVALID_URL');
+      expect(emitted).toHaveLength(0);
+
+      const extRes = await openTool.execute({ url: 'https://fugue.dev/docs' }, ctxWithUi);
+      expect(extRes.ok).toBe(true);
+      expect(extRes.output).toContain('external browser');
+
+      const previewRes = await openTool.execute(
+        { url: 'http://localhost:5173/app', target: 'preview_panel', title: 'Local Dev Preview' },
+        ctxWithUi
+      );
+      expect(previewRes.ok).toBe(true);
+      expect(previewRes.output).toContain('Preview panel');
+
+      expect(emitted).toEqual([
+        { url: 'https://fugue.dev/docs', target: 'external_browser' },
+        {
+          url: 'http://localhost:5173/app',
+          target: 'preview_panel',
+          title: 'Local Dev Preview'
+        }
+      ]);
+    });
+
+    it('ask_user_choice round-trips structured selections, custom text, and cancellation via ctx.askUserChoice', async () => {
+      const choiceTool = createAskUserChoiceTool();
+
+      // Without callback attached -> clear error
+      const unavailable = await choiceTool.execute(
+        { question: 'Pick one?', options: [{ id: 'a', label: 'A' }] },
+        fixture.ctx
+      );
+      expect(unavailable.ok).toBe(false);
+      expect(unavailable.output).toContain('INTERACTIVE_CHOICE_UNAVAILABLE');
+
+      const receivedRequests: Array<{
+        question: string;
+        optionIds: string[];
+        allowMultiple?: boolean;
+        allowCustomInput?: boolean;
+      }> = [];
+
+      const ctxWithChoice: ToolExecutionContext = {
+        ...fixture.ctx,
+        askUserChoice: async (req) => {
+          receivedRequests.push({
+            question: req.question,
+            optionIds: req.options.map((o) => o.id),
+            allowMultiple: req.allowMultiple,
+            allowCustomInput: req.allowCustomInput
+          });
+          if (req.question.includes('cancel')) {
+            return { selectedOptionIds: [], cancelled: true };
+          }
+          return {
+            selectedOptionIds: ['react', 'tailwind'],
+            customText: 'Keep bundle small',
+            cancelled: false
+          };
+        }
+      };
+
+      const answerRes = await choiceTool.execute(
+        {
+          question: 'Which UI stack do you prefer?',
+          options: [
+            { id: 'react', label: 'React 19', description: 'Component tree' },
+            { id: 'tailwind', label: 'Tailwind CSS' }
+          ],
+          allowMultiple: true,
+          allowCustomInput: true
+        },
+        ctxWithChoice
+      );
+
+      expect(answerRes.ok).toBe(true);
+      expect(JSON.parse(answerRes.output)).toEqual({
+        selectedOptionIds: ['react', 'tailwind'],
+        selectedLabels: ['React 19', 'Tailwind CSS'],
+        customText: 'Keep bundle small',
+        cancelled: false
+      });
+
+      const cancelRes = await choiceTool.execute(
+        {
+          question: 'Should we cancel?',
+          options: [{ id: 'yes', label: 'Yes' }]
+        },
+        ctxWithChoice
+      );
+      expect(cancelRes.ok).toBe(true);
+      expect(JSON.parse(cancelRes.output)).toEqual({
+        selectedOptionIds: [],
+        selectedLabels: [],
+        cancelled: true
+      });
+      expect(receivedRequests).toHaveLength(2);
     });
   });
 });

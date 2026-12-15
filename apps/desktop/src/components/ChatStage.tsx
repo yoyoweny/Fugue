@@ -23,6 +23,7 @@ import {
   FileText,
   FolderOpen,
   GitBranch,
+  Globe,
   HandPalm,
   Key,
   Lightning,
@@ -35,6 +36,7 @@ import {
   Sparkle,
   Stop,
   Terminal,
+  UsersThree,
   WarningCircle,
   Wrench,
   XCircle
@@ -53,6 +55,7 @@ import {
   type ProjectWorkspace,
   type ProviderModelConfigItem,
   type ReasoningEffortLevel,
+  type UserChoiceAnswer,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
 import {
@@ -65,7 +68,9 @@ import {
 import type {
   ChatTurnMessage,
   MultiAgentDiffCard,
-  PendingToolApproval
+  PendingToolApproval,
+  PendingUserChoice,
+  ResolvedUserChoice
 } from '../state/demo-data';
 import type { SweetSpotGaugeMetrics } from '../state/inspector-metrics';
 import {
@@ -76,7 +81,8 @@ import {
   type SendShortcutPreference,
   type UpdateAgentConfigPatch
 } from '../state/workbench-store';
-import { MarkdownContent } from './MarkdownContent';
+import { ChoiceCard, ResolvedChoicePill } from './ChoiceCard';
+import { MarkdownContent, hasRichMarkdownOrMath } from './MarkdownContent';
 import { FugueMark } from './ui/FugueMark';
 import { SelectMenu, type SelectMenuOption } from './ui/SelectMenu';
 
@@ -104,6 +110,11 @@ export interface ChatStageProps {
   activeActivity?: AgentRunActivity;
   diffs: MultiAgentDiffCard[];
   approvals: PendingToolApproval[];
+  pendingChoices?: PendingUserChoice[];
+  resolvedChoices?: ResolvedUserChoice[];
+  onSubmitChoice?: (callId: string, answer: UserChoiceAnswer) => void | Promise<void>;
+  swarmMode?: boolean;
+  onToggleSwarmMode?: () => void;
   onSendPrompt: (prompt: string) => void | Promise<void>;
   onRetryFailedMessage?: (errorMsgId: string, prompt: string) => void | Promise<void>;
   onAbortRun?: (agentId: string) => void;
@@ -364,6 +375,79 @@ function describeToolStep(
         target: cmd
       };
     }
+    case 'web_search': {
+      const query = getStringArg(args, 'query');
+      return {
+        icon: <Globe size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.web_search,
+        target: query ? `"${query}"` : undefined
+      };
+    }
+    case 'web_fetch': {
+      const url = getStringArg(args, 'url');
+      return {
+        icon: <Globe size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.web_fetch,
+        target: url
+      };
+    }
+    case 'open_url': {
+      const url = getStringArg(args, 'url');
+      return {
+        icon: <Globe size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.open_url,
+        target: url
+      };
+    }
+    case 'ask_user_choice': {
+      const question = getStringArg(args, 'question');
+      return {
+        icon: <ListChecks size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.ask_user_choice,
+        target: question
+      };
+    }
+    case 'recall_session_history': {
+      const query = getStringArg(args, 'query') ?? getStringArg(args, 'artifactId');
+      return {
+        icon: <MagnifyingGlass size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.recall_session_history,
+        target: query ? `"${query}"` : undefined
+      };
+    }
+    case 'swarm_spawn_worker':
+      return {
+        icon: <UsersThree size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.swarm_spawn_worker,
+        target: getStringArg(args, 'name')
+      };
+    case 'swarm_post_board':
+      return {
+        icon: <UsersThree size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.swarm_post_board,
+        target: getStringArg(args, 'content')?.slice(0, 60)
+      };
+    case 'swarm_read_board':
+      return {
+        icon: <UsersThree size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.swarm_read_board
+      };
+    case 'swarm_wait_board':
+      return {
+        icon: <UsersThree size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.swarm_wait_board
+      };
+    case 'swarm_status':
+      return {
+        icon: <UsersThree size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.swarm_status
+      };
+    case 'swarm_retire_worker':
+      return {
+        icon: <UsersThree size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.swarm_retire_worker,
+        target: getStringArg(args, 'name')
+      };
     default:
       return {
         icon: <Wrench size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
@@ -411,6 +495,39 @@ function buildToolStepsSummary(
             break;
           case 'run_shell':
             phrases.push(m.tools.verbs.run_shell);
+            break;
+          case 'web_search':
+            phrases.push(m.tools.verbs.web_search);
+            break;
+          case 'web_fetch':
+            phrases.push(m.tools.verbs.web_fetch);
+            break;
+          case 'open_url':
+            phrases.push(m.tools.verbs.open_url);
+            break;
+          case 'ask_user_choice':
+            phrases.push(m.tools.verbs.ask_user_choice);
+            break;
+          case 'recall_session_history':
+            phrases.push(m.tools.verbs.recall_session_history);
+            break;
+          case 'swarm_spawn_worker':
+            phrases.push(m.tools.verbs.swarm_spawn_worker);
+            break;
+          case 'swarm_post_board':
+            phrases.push(m.tools.verbs.swarm_post_board);
+            break;
+          case 'swarm_read_board':
+            phrases.push(m.tools.verbs.swarm_read_board);
+            break;
+          case 'swarm_wait_board':
+            phrases.push(m.tools.verbs.swarm_wait_board);
+            break;
+          case 'swarm_status':
+            phrases.push(m.tools.verbs.swarm_status);
+            break;
+          case 'swarm_retire_worker':
+            phrases.push(m.tools.verbs.swarm_retire_worker);
             break;
           default:
             phrases.push(m.tools.verbs.generic(toolName));
@@ -464,6 +581,27 @@ function buildToolStepsSummary(
           break;
         case 'run_shell':
           phrases.push('ran command');
+          break;
+        case 'web_search':
+          phrases.push('searched web');
+          break;
+        case 'web_fetch':
+          phrases.push('fetched page');
+          break;
+        case 'open_url':
+          phrases.push('opened URL');
+          break;
+        case 'ask_user_choice':
+          phrases.push('asked choice');
+          break;
+        case 'recall_session_history':
+          phrases.push('recalled history');
+          break;
+        case 'swarm_spawn_worker':
+          phrases.push('spawned worker');
+          break;
+        case 'swarm_post_board':
+          phrases.push('posted to board');
           break;
         default:
           phrases.push(`ran ${toolName}`);
@@ -799,6 +937,11 @@ export function ChatStage({
   activeActivity,
   diffs,
   approvals,
+  pendingChoices = [],
+  resolvedChoices = [],
+  onSubmitChoice,
+  swarmMode = false,
+  onToggleSwarmMode,
   onSendPrompt,
   onRetryFailedMessage,
   onAbortRun,
@@ -895,8 +1038,27 @@ export function ChatStage({
     isWorking &&
       !hasRunningToolStepInLastMessage &&
       (isRunningTool || !hasActiveStreamingText) &&
-      activeAgentPendingApprovals.length === 0
+      activeAgentPendingApprovals.length === 0 &&
+      pendingChoices.length === 0
   );
+  const resolvedByCallId = useMemo(
+    () => new Map<string, ResolvedUserChoice>(resolvedChoices.map((item) => [item.callId, item])),
+    [resolvedChoices]
+  );
+  const orphanResolvedChoices = useMemo(() => {
+    if (resolvedChoices.length === 0) {
+      return [];
+    }
+    const attachedCallIds = new Set<string>();
+    for (const msg of messages) {
+      for (const step of msg.toolSteps ?? []) {
+        if (resolvedByCallId.has(step.callId)) {
+          attachedCallIds.add(step.callId);
+        }
+      }
+    }
+    return resolvedChoices.filter((item) => !attachedCallIds.has(item.callId));
+  }, [messages, resolvedChoices, resolvedByCallId]);
   const lastUserPrompt = [...messages].reverse().find((item) => item.role === 'user')?.text;
   const latestErrorMsgId = [...messages].reverse().find((item) => item.kind === 'error')?.id;
 
@@ -946,7 +1108,12 @@ export function ChatStage({
     }
     if (isStreamingLastMessage) {
       container.scrollTop = container.scrollHeight;
-    } else if (messages.length > 0 || showWorkingStatusRow || activeAgentPendingApprovals.length > 0) {
+    } else if (
+      messages.length > 0 ||
+      showWorkingStatusRow ||
+      activeAgentPendingApprovals.length > 0 ||
+      pendingChoices.length > 0
+    ) {
       scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
   }, [
@@ -956,7 +1123,8 @@ export function ChatStage({
     lastMessageToolStepsSig,
     isStreamingLastMessage,
     showWorkingStatusRow,
-    activeAgentPendingApprovals.length
+    activeAgentPendingApprovals.length,
+    pendingChoices.length
   ]);
 
   // Smoothly auto-grow composer textarea as the user types multi-line prompts.
@@ -1614,11 +1782,24 @@ export function ChatStage({
                 }
 
                 if (msg.role === 'user') {
+                  const richUserContent = hasRichMarkdownOrMath(msg.text);
                   return (
                     <div key={msg.id} className="flex justify-end">
-                      <article className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-[var(--surface-user)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--ink-primary)]">
-                        {msg.text}
-                      </article>
+                      {richUserContent ? (
+                        <article className="max-w-[85%] rounded-2xl rounded-br-sm bg-[var(--surface-user)] px-4 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                          <MarkdownContent
+                            compact
+                            text={msg.text}
+                            onOpenCitation={onOpenCitation}
+                            copyLabel={m.common.copy}
+                            copiedLabel={m.common.copied}
+                          />
+                        </article>
+                      ) : (
+                        <article className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-[var(--surface-user)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--ink-primary)]">
+                          {msg.text}
+                        </article>
+                      )}
                     </div>
                   );
                 }
@@ -1629,6 +1810,9 @@ export function ChatStage({
                   enabledModels,
                   models
                 );
+                const msgResolvedChoices = (msg.toolSteps ?? [])
+                  .map((step) => resolvedByCallId.get(step.callId))
+                  .filter((item): item is ResolvedUserChoice => Boolean(item));
 
                 return (
                   <article key={msg.id} className="flex flex-col gap-2">
@@ -1668,6 +1852,18 @@ export function ChatStage({
                       />
                     )}
 
+                    {msgResolvedChoices.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {msgResolvedChoices.map((resolved) => (
+                          <ResolvedChoicePill
+                            key={resolved.callId}
+                            locale={locale}
+                            resolved={resolved}
+                          />
+                        ))}
+                      </div>
+                    )}
+
                     {msg.text.length > 0 && (
                       <MarkdownContent
                         text={msg.text}
@@ -1680,6 +1876,31 @@ export function ChatStage({
                 );
               })}
             </div>
+          )}
+
+          {orphanResolvedChoices.length > 0 && (
+            <div className="mt-4 flex flex-wrap items-center gap-1.5">
+              {orphanResolvedChoices.map((resolved) => (
+                <ResolvedChoicePill
+                  key={resolved.callId}
+                  locale={locale}
+                  resolved={resolved}
+                />
+              ))}
+            </div>
+          )}
+
+          {pendingChoices.length > 0 && onSubmitChoice && (
+            <section className="mt-6 flex flex-col gap-3" aria-label={m.choice.regionLabel}>
+              {pendingChoices.map((choice) => (
+                <ChoiceCard
+                  key={choice.callId}
+                  locale={locale}
+                  choice={choice}
+                  onSubmit={onSubmitChoice}
+                />
+              ))}
+            </section>
           )}
 
           {showWorkingStatusRow && (
@@ -2109,6 +2330,16 @@ export function ChatStage({
                   <button
                     type="button"
                     onClick={() => {
+                      setDraft('/swarm ');
+                      composerRef.current?.focus();
+                    }}
+                    className="rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  >
+                    {m.composer.slashSwarmHint}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
                       setDraft('');
                       setSubmitError(null);
                       onNewStandaloneChat();
@@ -2142,15 +2373,17 @@ export function ChatStage({
                 }}
                 onKeyDown={handleKeyDown}
                 placeholder={
-                  isAwaitingApproval || activeAgentPendingApprovals.length > 0
-                    ? m.approval.composerBlockedPlaceholder
-                    : isDraftMode
-                      ? sendShortcut === 'enter'
-                        ? m.composer.draftPlaceholderEnter
-                        : m.composer.draftPlaceholderModEnter
-                      : sendShortcut === 'enter'
-                        ? m.composer.placeholderEnter
-                        : m.composer.placeholderModEnter
+                  pendingChoices.length > 0
+                    ? m.composer.choiceBlockedPlaceholder
+                    : isAwaitingApproval || activeAgentPendingApprovals.length > 0
+                      ? m.approval.composerBlockedPlaceholder
+                      : isDraftMode
+                        ? sendShortcut === 'enter'
+                          ? m.composer.draftPlaceholderEnter
+                          : m.composer.draftPlaceholderModEnter
+                        : sendShortcut === 'enter'
+                          ? m.composer.placeholderEnter
+                          : m.composer.placeholderModEnter
                 }
                 className="w-full max-h-[180px] min-h-[44px] resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
               />
@@ -2215,6 +2448,39 @@ export function ChatStage({
                       }
                     />
                   </div>
+
+                  {onToggleSwarmMode && (
+                    <button
+                      type="button"
+                      aria-pressed={Boolean(
+                        swarmMode || draft.trimStart().startsWith('/swarm ')
+                      )}
+                      title={m.composer.swarmTooltip}
+                      onClick={onToggleSwarmMode}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                        swarmMode || draft.trimStart().startsWith('/swarm ')
+                          ? 'bg-[var(--surface-active)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)]'
+                          : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <UsersThree
+                        size={13}
+                        weight={
+                          swarmMode || draft.trimStart().startsWith('/swarm ')
+                            ? 'fill'
+                            : 'regular'
+                        }
+                        aria-hidden="true"
+                      />
+                      <span>{m.composer.swarmToggle}</span>
+                      {(swarmMode || draft.trimStart().startsWith('/swarm ')) && (
+                        <span
+                          aria-hidden="true"
+                          className="inline-block h-[5px] w-[5px] rounded-full bg-[var(--tone-emerald)]"
+                        />
+                      )}
+                    </button>
+                  )}
 
                   {!isDraftMode && activeAgent && isInProject && messages.length === 0 && (
                     <button

@@ -169,8 +169,23 @@ export interface Messages {
     stop: string;
     quickCommandsLabel: string;
     slashTeamHint: string;
+    slashSwarmHint: string;
     slashNewHint: string;
     projectionHint: string;
+    swarmToggle: string;
+    swarmTooltip: string;
+    choiceBlockedPlaceholder: string;
+  };
+  choice: {
+    regionLabel: string;
+    singleHint: string;
+    multiHint: string;
+    customInputPlaceholder: string;
+    skip: string;
+    confirm: string;
+    submitting: string;
+    selectedPrefix: string;
+    skippedLabel: string;
   };
   approval: {
     title: string;
@@ -206,6 +221,17 @@ export interface Messages {
       edit_file: string;
       write_file: string;
       run_shell: string;
+      web_search: string;
+      web_fetch: string;
+      open_url: string;
+      ask_user_choice: string;
+      recall_session_history: string;
+      swarm_spawn_worker: string;
+      swarm_post_board: string;
+      swarm_read_board: string;
+      swarm_wait_board: string;
+      swarm_status: string;
+      swarm_retire_worker: string;
       generic: (toolName: string) => string;
     };
     matchesCount: (count: number) => string;
@@ -527,7 +553,10 @@ export interface Messages {
     workbenchToggle: string;
     panelToggle: string;
     diffToggleBadge: (count: number) => string;
+    swarmToggleWorking: (count: number) => string;
+    swarmToggleMembers: (count: number) => string;
     tabs: {
+      swarm: string;
       diff: string;
       files: string;
       terminal: string;
@@ -536,12 +565,37 @@ export interface Messages {
       inspector: string;
     };
     shortTabs: {
+      swarm: string;
       diff: string;
       files: string;
       terminal: string;
       sideChat: string;
       preview: string;
       inspector: string;
+    };
+    swarm: {
+      statusActive: string;
+      statusCompleted: string;
+      statusStopped: string;
+      stopAll: string;
+      stopping: string;
+      statsSummary: (workers: number, maxWorkers: number, turns: number, tokens: string) => string;
+      rosterTitle: string;
+      noWorkers: string;
+      workerStateWorking: string;
+      workerStateWaiting: string;
+      workerStateDone: string;
+      workerStateStopped: string;
+      workerStateError: string;
+      boardTitle: string;
+      emptyBoard: string;
+      backToSwarm: string;
+      loadingTranscript: string;
+      emptyTranscript: string;
+      roleLabel: string;
+      worktreeBadge: string;
+      emptySessionTitle: string;
+      emptySessionHint: string;
     };
     resizeHandleLabel: string;
     closePanel: string;
@@ -761,8 +815,23 @@ const ZH_CN: Messages = {
     stop: '停止生成',
     quickCommandsLabel: '快捷指令',
     slashTeamHint: '/team 让当前项目内的 Agent 结组协作',
+    slashSwarmHint: '/swarm 开启蜂群模式，自主派生多位专家并行协作',
     slashNewHint: '/new 开启一个新对话',
-    projectionHint: '超出所选模型阈值，发送时将无损投影压缩视图，原历史完整保留。'
+    projectionHint: '超出所选模型阈值，发送时将无损投影压缩视图，原历史完整保留。',
+    swarmToggle: '蜂群',
+    swarmTooltip: '蜂群协作模式：允许主控派生多个并行子 Agent 协同完成复杂任务（多模型并行会增加 Token 消耗）',
+    choiceBlockedPlaceholder: '请在上方选择或补充说明…'
+  },
+  choice: {
+    regionLabel: '互动选择',
+    singleHint: '单选',
+    multiHint: '可多选',
+    customInputPlaceholder: '其他 / 自定义补充…',
+    skip: '跳过',
+    confirm: '确认选择',
+    submitting: '提交中…',
+    selectedPrefix: '已选择：',
+    skippedLabel: '已跳过选择'
   },
   approval: {
     title: '操作确认',
@@ -799,6 +868,17 @@ const ZH_CN: Messages = {
       edit_file: '编辑文件',
       write_file: '写入文件',
       run_shell: '运行命令',
+      web_search: '联网搜索',
+      web_fetch: '读取网页',
+      open_url: '打开链接',
+      ask_user_choice: '向你确认',
+      recall_session_history: '检索历史',
+      swarm_spawn_worker: '派生蜂群成员',
+      swarm_post_board: '发送公告板消息',
+      swarm_read_board: '读取公告板',
+      swarm_wait_board: '等待成员回复',
+      swarm_status: '查看蜂群状态',
+      swarm_retire_worker: '结束蜂群成员',
       generic: (toolName) => `调用 ${toolName}`
     },
     matchesCount: (count) => `${count} 个匹配`,
@@ -1134,7 +1214,10 @@ const ZH_CN: Messages = {
     workbenchToggle: '工作台',
     panelToggle: '辅助面板',
     diffToggleBadge: (count) => `变更 ${count}`,
+    swarmToggleWorking: (count) => `蜂群 · ${count} 运行中`,
+    swarmToggleMembers: (count) => `蜂群 · ${count} 成员`,
     tabs: {
+      swarm: '蜂群',
       diff: '变更',
       files: '文件',
       terminal: '终端',
@@ -1143,12 +1226,38 @@ const ZH_CN: Messages = {
       inspector: '透视'
     },
     shortTabs: {
+      swarm: '蜂群',
       diff: '变更',
       files: '文件',
       terminal: '终端',
       sideChat: '侧边',
       preview: '预览',
       inspector: '透视'
+    },
+    swarm: {
+      statusActive: '运行中',
+      statusCompleted: '已完成',
+      statusStopped: '已停止',
+      stopAll: '全部停止',
+      stopping: '停止中…',
+      statsSummary: (workers, maxWorkers, turns, tokens) =>
+        `${workers}/${maxWorkers} 成员 · ${turns} 轮 · ${tokens} tokens`,
+      rosterTitle: '蜂群成员',
+      noWorkers: '主控尚未派生子成员',
+      workerStateWorking: '工作中',
+      workerStateWaiting: '休眠',
+      workerStateDone: '已完成',
+      workerStateStopped: '已停止',
+      workerStateError: '异常',
+      boardTitle: '协作公告板',
+      emptyBoard: '暂无公告板消息',
+      backToSwarm: '返回蜂群',
+      loadingTranscript: '正在加载成员记录…',
+      emptyTranscript: '该成员暂无对话记录',
+      roleLabel: '职责',
+      worktreeBadge: '独立分支',
+      emptySessionTitle: '暂无蜂群会话',
+      emptySessionHint: '在底部开启「蜂群」或发送 /swarm 指令，即可动态编排多位专家并行协作。'
     },
     resizeHandleLabel: '调整右侧面板宽度',
     closePanel: '关闭右侧面板',
@@ -1371,9 +1480,25 @@ const EN: Messages = {
     stop: 'Stop generating',
     quickCommandsLabel: 'Quick commands',
     slashTeamHint: '/team Ask Agents in this project to collaborate',
+    slashSwarmHint: '/swarm Launch autonomous multi-agent Swarm collaboration',
     slashNewHint: '/new Start a new chat',
     projectionHint:
-      'Exceeds this model’s threshold — sending will project a lossless compacted view while keeping full history.'
+      'Exceeds this model’s threshold — sending will project a lossless compacted view while keeping full history.',
+    swarmToggle: 'Swarm',
+    swarmTooltip:
+      'Swarm mode: Coordinator can spawn parallel workers for complex tasks (increases token usage)',
+    choiceBlockedPlaceholder: 'Select an option above to continue…'
+  },
+  choice: {
+    regionLabel: 'Interactive choice',
+    singleHint: 'Single',
+    multiHint: 'Multi',
+    customInputPlaceholder: 'Other / custom input…',
+    skip: 'Skip',
+    confirm: 'Confirm',
+    submitting: 'Submitting…',
+    selectedPrefix: 'Selected: ',
+    skippedLabel: 'Skipped'
   },
   approval: {
     title: 'Action confirmation',
@@ -1410,6 +1535,17 @@ const EN: Messages = {
       edit_file: 'Edited',
       write_file: 'Wrote',
       run_shell: 'Ran command',
+      web_search: 'Searched web',
+      web_fetch: 'Fetched page',
+      open_url: 'Opened URL',
+      ask_user_choice: 'Asked choice',
+      recall_session_history: 'Recalled history',
+      swarm_spawn_worker: 'Spawned worker',
+      swarm_post_board: 'Posted to board',
+      swarm_read_board: 'Read board',
+      swarm_wait_board: 'Waited on board',
+      swarm_status: 'Checked swarm',
+      swarm_retire_worker: 'Retired worker',
       generic: (toolName) => `Ran ${toolName}`
     },
     matchesCount: (count) => `${count} ${count === 1 ? 'match' : 'matches'}`,
@@ -1760,7 +1896,10 @@ const EN: Messages = {
     workbenchToggle: 'Workbench',
     panelToggle: 'Panel',
     diffToggleBadge: (count) => `Changes ${count}`,
+    swarmToggleWorking: (count) => `Swarm · ${count} active`,
+    swarmToggleMembers: (count) => `Swarm · ${count} ${count === 1 ? 'worker' : 'workers'}`,
     tabs: {
+      swarm: 'Swarm',
       diff: 'Diff',
       files: 'Files',
       terminal: 'Terminal',
@@ -1769,12 +1908,39 @@ const EN: Messages = {
       inspector: 'Inspector'
     },
     shortTabs: {
+      swarm: 'Swarm',
       diff: 'Diff',
       files: 'Files',
       terminal: 'Term',
       sideChat: 'Side',
       preview: 'Web',
       inspector: 'Info'
+    },
+    swarm: {
+      statusActive: 'Active',
+      statusCompleted: 'Completed',
+      statusStopped: 'Stopped',
+      stopAll: 'Stop All',
+      stopping: 'Stopping…',
+      statsSummary: (workers, maxWorkers, turns, tokens) =>
+        `${workers}/${maxWorkers} workers · ${turns} ${turns === 1 ? 'turn' : 'turns'} · ${tokens} tokens`,
+      rosterTitle: 'Workers',
+      noWorkers: 'No workers spawned yet',
+      workerStateWorking: 'Working',
+      workerStateWaiting: 'Waiting',
+      workerStateDone: 'Done',
+      workerStateStopped: 'Stopped',
+      workerStateError: 'Error',
+      boardTitle: 'Shared Board',
+      emptyBoard: 'No board messages yet',
+      backToSwarm: 'Back to Swarm',
+      loadingTranscript: 'Loading worker transcript…',
+      emptyTranscript: 'No transcript messages yet',
+      roleLabel: 'Role',
+      worktreeBadge: 'Worktree',
+      emptySessionTitle: 'No Swarm Session',
+      emptySessionHint:
+        'Toggle Swarm in the composer or send /swarm to orchestrate parallel specialists.'
     },
     resizeHandleLabel: 'Resize right panel',
     closePanel: 'Close right panel',

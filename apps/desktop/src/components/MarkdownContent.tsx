@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Check, Copy } from '@phosphor-icons/react';
+import katex from 'katex';
 import { parseCitations } from '../state/inspector-metrics';
 
 export interface MarkdownContentProps {
   text: string;
+  compact?: boolean;
   onOpenCitation?: (docId: string, startLine: number, endLine: number) => void;
   copyLabel?: string;
   copiedLabel?: string;
@@ -24,6 +26,7 @@ export interface MarkdownListBlock {
 
 export type MarkdownBlock =
   | { type: 'code'; lang: string; code: string }
+  | { type: 'math'; tex: string }
   | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; text: string }
   | { type: 'blockquote'; lines: string[] }
   | MarkdownListBlock
@@ -145,6 +148,268 @@ function isTableStart(lines: readonly string[], index: number): boolean {
   return headerCells.length > 0 && headerCells.length === delimCells.length;
 }
 
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let k = index - 1; k >= 0 && text[k] === '\\'; k -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function findUnescapedDelimiter(text: string, delimiter: string, fromIndex: number): number {
+  let pos = fromIndex;
+  while (pos < text.length) {
+    const found = text.indexOf(delimiter, pos);
+    if (found === -1) {
+      return -1;
+    }
+    if (!isEscapedAt(text, found)) {
+      return found;
+    }
+    pos = found + delimiter.length;
+  }
+  return -1;
+}
+
+function matchDisplayMathBlock(
+  lines: readonly string[],
+  startIndex: number
+): { tex: string; nextIndex: number } | null {
+  const rawLine = lines[startIndex] ?? '';
+  const trimmed = rawLine.trim();
+
+  // Case 1: $$ ... $$ (single-line or multi-line display math)
+  if (trimmed.startsWith('$$')) {
+    // Check if closed on the same line with no trailing prose
+    if (trimmed.length > 4) {
+      const closePos = findUnescapedDelimiter(trimmed, '$$', 2);
+      if (closePos !== -1) {
+        if (closePos === trimmed.length - 2) {
+          const tex = trimmed.slice(2, -2).trim();
+          if (tex.length > 0) {
+            return { tex, nextIndex: startIndex + 1 };
+          }
+        }
+        // Multiple $$ expressions or trailing text on the same line -> let inline parser handle it
+        return null;
+      }
+    }
+
+    // Multi-line $$ block
+    const mathLines: string[] = [];
+    const firstRest = trimmed.slice(2).trim();
+    if (firstRest.length > 0) {
+      mathLines.push(firstRest);
+    }
+
+    let j = startIndex + 1;
+    let foundClose = false;
+    while (j < lines.length) {
+      const nextRaw = lines[j] ?? '';
+      const nextTrimmed = nextRaw.trim();
+      if (nextTrimmed === '$$') {
+        foundClose = true;
+        j += 1;
+        break;
+      }
+      const closePos = findUnescapedDelimiter(nextTrimmed, '$$', 0);
+      if (closePos !== -1 && closePos === nextTrimmed.length - 2) {
+        const beforeClose = nextTrimmed.slice(0, closePos).trimEnd();
+        if (beforeClose.length > 0) {
+          mathLines.push(beforeClose);
+        }
+        foundClose = true;
+        j += 1;
+        break;
+      }
+      mathLines.push(nextRaw);
+      j += 1;
+    }
+
+    // Only tolerate unclosed EOF during streaming when the opening line is a bare `$$`
+    if (foundClose || trimmed === '$$') {
+      const tex = mathLines.join('\n').trim();
+      if (tex.length > 0) {
+        return { tex, nextIndex: j };
+      }
+      if (foundClose) {
+        return { tex: '', nextIndex: j };
+      }
+    }
+    return null;
+  }
+
+  // Case 2: \[ ... \] (single-line or multi-line display math)
+  if (trimmed.startsWith('\\[')) {
+    if (trimmed.length > 4) {
+      const closePos = findUnescapedDelimiter(trimmed, '\\]', 2);
+      if (closePos !== -1) {
+        if (closePos === trimmed.length - 2) {
+          const tex = trimmed.slice(2, -2).trim();
+          if (tex.length > 0) {
+            return { tex, nextIndex: startIndex + 1 };
+          }
+        }
+        return null;
+      }
+    }
+
+    const mathLines: string[] = [];
+    const firstRest = trimmed.slice(2).trim();
+    if (firstRest.length > 0) {
+      mathLines.push(firstRest);
+    }
+
+    let j = startIndex + 1;
+    let foundClose = false;
+    while (j < lines.length) {
+      const nextRaw = lines[j] ?? '';
+      const nextTrimmed = nextRaw.trim();
+      if (nextTrimmed === '\\]') {
+        foundClose = true;
+        j += 1;
+        break;
+      }
+      const closePos = findUnescapedDelimiter(nextTrimmed, '\\]', 0);
+      if (closePos !== -1 && closePos === nextTrimmed.length - 2) {
+        const beforeClose = nextTrimmed.slice(0, closePos).trimEnd();
+        if (beforeClose.length > 0) {
+          mathLines.push(beforeClose);
+        }
+        foundClose = true;
+        j += 1;
+        break;
+      }
+      mathLines.push(nextRaw);
+      j += 1;
+    }
+
+    if (foundClose || trimmed === '\\[') {
+      const tex = mathLines.join('\n').trim();
+      if (tex.length > 0) {
+        return { tex, nextIndex: j };
+      }
+      if (foundClose) {
+        return { tex: '', nextIndex: j };
+      }
+    }
+  }
+
+  return null;
+}
+
+export function renderKatexHtml(tex: string, displayMode: boolean): string {
+  try {
+    return katex.renderToString(tex, {
+      displayMode,
+      throwOnError: false,
+      strict: 'ignore',
+      trust: false
+    });
+  } catch {
+    return '';
+  }
+}
+
+function findInlineDollarMathEnd(text: string, openIndex: number): number {
+  if (text[openIndex] !== '$' || text[openIndex + 1] === '$') {
+    return -1;
+  }
+  if (isEscapedAt(text, openIndex)) {
+    return -1;
+  }
+  // Protect patterns like US$10, foo$bar$baz, and currency ranges like 10-$20 / 10~$20 while allowing CJK (e.g. 其中$\rho > 0$)
+  const prevChar = openIndex > 0 ? (text[openIndex - 1] ?? '') : '';
+  if (prevChar && /[A-Za-z0-9]/.test(prevChar)) {
+    return -1;
+  }
+  if (
+    openIndex >= 2 &&
+    /[-–—/~,]/.test(prevChar) &&
+    /[0-9]/.test(text[openIndex - 2] ?? '')
+  ) {
+    return -1;
+  }
+  const firstChar = text[openIndex + 1] ?? '';
+  if (!firstChar || /\s/.test(firstChar)) {
+    return -1;
+  }
+
+  for (let k = openIndex + 1; k < text.length; k += 1) {
+    const ch = text[k] ?? '';
+    if (ch === '\\') {
+      k += 1;
+      continue;
+    }
+    if (ch === '\n' || ch === '`') {
+      return -1;
+    }
+    if (ch === '$') {
+      if (text[k + 1] === '$') {
+        return -1;
+      }
+      if (k <= openIndex + 1) {
+        return -1;
+      }
+      const beforeClose = text[k - 1] ?? '';
+      if (/\s/.test(beforeClose)) {
+        return -1;
+      }
+      // Golden currency guard: never close on `$` immediately followed by a digit ($10-$20, $10/$20, $50,$100)
+      const afterClose = text[k + 1] ?? '';
+      if (afterClose && /[0-9]/.test(afterClose)) {
+        return -1;
+      }
+      const inner = text.slice(openIndex + 1, k);
+      // Reject prose/currency spans starting with digits followed by prose words, closing delimiters, or CJK punctuation/text
+      if (/^\d[\d.,]*(?:\s+[A-Za-z]{2,}|[)\]}]|[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef])/.test(inner)) {
+        return -1;
+      }
+      return k;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Returns true when a user message contains LaTeX math or rich Markdown constructs
+ * that benefit from KaTeX / Markdown rendering inside the user message bubble.
+ */
+export function hasRichMarkdownOrMath(text: string): boolean {
+  if (!text) {
+    return false;
+  }
+  if (
+    text.includes('$$') ||
+    text.includes('\\[') ||
+    text.includes('\\(') ||
+    text.includes('```') ||
+    text.includes('~~~') ||
+    text.includes('**') ||
+    text.includes('~~')
+  ) {
+    return true;
+  }
+  if (/`[^`\n]+`/.test(text)) {
+    return true;
+  }
+  if (/^#{1,6}\s+\S/m.test(text)) {
+    return true;
+  }
+  if (/\[[^\]]+\]\(https?:\/\/[^)\s]+\)/.test(text)) {
+    return true;
+  }
+  if (text.includes('|') && text.split('\n').some((line) => TABLE_DELIM_RE.test(line))) {
+    return true;
+  }
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '$' && findInlineDollarMathEnd(text, i) !== -1) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isNonTableBlockStart(line: string): boolean {
   const trimmed = line.trim();
   if (trimmed === '') {
@@ -152,6 +417,8 @@ function isNonTableBlockStart(line: string): boolean {
   }
   return (
     matchOpeningFence(line) !== null ||
+    trimmed === '$$' ||
+    trimmed === '\\[' ||
     HR_RE.test(trimmed) ||
     HEADING_RE.test(line) ||
     BLOCKQUOTE_RE.test(line) ||
@@ -249,6 +516,16 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       continue;
     }
 
+    // Block-level display math ($$...$$ or \[...\], single-line or multi-line)
+    const mathBlock = matchDisplayMathBlock(lines, i);
+    if (mathBlock) {
+      if (mathBlock.tex.length > 0) {
+        blocks.push({ type: 'math', tex: mathBlock.tex });
+      }
+      i = mathBlock.nextIndex;
+      continue;
+    }
+
     if (HR_RE.test(trimmed)) {
       blocks.push({ type: 'hr' });
       i += 1;
@@ -332,7 +609,12 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
     const paraLines: string[] = [];
     while (i < lines.length) {
       const cur = lines[i] ?? '';
-      if (paraLines.length > 0 && (isNonTableBlockStart(cur) || isTableStart(lines, i))) {
+      if (
+        paraLines.length > 0 &&
+        (isNonTableBlockStart(cur) ||
+          isTableStart(lines, i) ||
+          matchDisplayMathBlock(lines, i) !== null)
+      ) {
         break;
       }
       paraLines.push(cur);
@@ -461,6 +743,13 @@ function renderInlineNodes(
       }
     }
 
+    // 1b. Escaped dollar sign (`\$`) -> literal `$`, never opens inline math.
+    if (text[i] === '\\' && text[i + 1] === '$') {
+      plainBuffer += '$';
+      i += 2;
+      continue;
+    }
+
     // 2. Inline knowledge citation badge (`[[cite:docId#Lstart-Lend]]`)
     if (text.startsWith('[[cite:', i)) {
       const endPos = text.indexOf(']]', i + 7);
@@ -486,6 +775,111 @@ function renderInlineNodes(
           i = endPos + 2;
           continue;
         }
+      }
+    }
+
+    // 2b. Embedded display math (`$$...$$` or `\[...\]`) inside paragraphs/lists/tables
+    if (text.startsWith('$$', i) && !isEscapedAt(text, i)) {
+      const closePos = findUnescapedDelimiter(text, '$$', i + 2);
+      if (closePos > i + 2) {
+        const tex = text.slice(i + 2, closePos).trim();
+        if (tex.length > 0) {
+          flushPlain();
+          const html = renderKatexHtml(tex, true);
+          out.push(
+            html ? (
+              <span
+                key={`${keyPrefix}-dm-${tokenIdx++}`}
+                className="fg-math-display fg-no-scrollbar"
+                dangerouslySetInnerHTML={{ __html: html }}
+              />
+            ) : (
+              <code key={`${keyPrefix}-dm-${tokenIdx++}`} className="md-inline-code">
+                {tex}
+              </code>
+            )
+          );
+          i = closePos + 2;
+          continue;
+        }
+      }
+    }
+
+    if (text.startsWith('\\[', i) && !isEscapedAt(text, i)) {
+      const closePos = findUnescapedDelimiter(text, '\\]', i + 2);
+      if (closePos > i + 2) {
+        const tex = text.slice(i + 2, closePos).trim();
+        if (tex.length > 0) {
+          flushPlain();
+          const html = renderKatexHtml(tex, true);
+          out.push(
+            html ? (
+              <span
+                key={`${keyPrefix}-bm-${tokenIdx++}`}
+                className="fg-math-display fg-no-scrollbar"
+                dangerouslySetInnerHTML={{ __html: html }}
+              />
+            ) : (
+              <code key={`${keyPrefix}-bm-${tokenIdx++}`} className="md-inline-code">
+                {tex}
+              </code>
+            )
+          );
+          i = closePos + 2;
+          continue;
+        }
+      }
+    }
+
+    // 2c. Inline LaTeX math (`\(...\)`)
+    if (text.startsWith('\\(', i) && !isEscapedAt(text, i)) {
+      const closePos = findUnescapedDelimiter(text, '\\)', i + 2);
+      if (closePos > i + 2) {
+        const tex = text.slice(i + 2, closePos).trim();
+        if (tex.length > 0) {
+          flushPlain();
+          const html = renderKatexHtml(tex, false);
+          out.push(
+            html ? (
+              <span
+                key={`${keyPrefix}-im-${tokenIdx++}`}
+                className="fg-math-inline"
+                dangerouslySetInnerHTML={{ __html: html }}
+              />
+            ) : (
+              <code key={`${keyPrefix}-im-${tokenIdx++}`} className="md-inline-code">
+                {tex}
+              </code>
+            )
+          );
+          i = closePos + 2;
+          continue;
+        }
+      }
+    }
+
+    // 2d. Inline dollar math (`$...$`) with strict currency & boundary protection
+    if (text[i] === '$') {
+      const closePos = findInlineDollarMathEnd(text, i);
+      if (closePos !== -1) {
+        const tex = text.slice(i + 1, closePos);
+        flushPlain();
+        const html = renderKatexHtml(tex, false);
+        out.push(
+          html ? (
+            <span
+              key={`${keyPrefix}-sm-${tokenIdx++}`}
+              className="fg-math-inline"
+              dangerouslySetInnerHTML={{ __html: html }}
+            />
+          ) : (
+            <code key={`${keyPrefix}-sm-${tokenIdx++}`} className="md-inline-code">
+              {tex}
+            </code>
+          )
+        );
+        i = closePos + 1;
+        continue;
       }
     }
 
@@ -710,6 +1104,7 @@ function CodeBlock({
 
 export function MarkdownContent({
   text,
+  compact = false,
   onOpenCitation,
   copyLabel = 'Copy',
   copiedLabel = 'Copied'
@@ -717,7 +1112,7 @@ export function MarkdownContent({
   const blocks = parseMarkdownBlocks(text);
 
   return (
-    <div className="md-prose">
+    <div className={compact ? 'md-prose md-prose-compact' : 'md-prose'}>
       {blocks.map((block, index) => {
         const key = `b-${index}`;
         switch (block.type) {
@@ -731,6 +1126,23 @@ export function MarkdownContent({
                 copiedLabel={copiedLabel}
               />
             );
+          case 'math': {
+            const html = renderKatexHtml(block.tex, true);
+            if (!html) {
+              return (
+                <pre key={key} className="md-code-pre font-mono">
+                  <code>{block.tex}</code>
+                </pre>
+              );
+            }
+            return (
+              <div
+                key={key}
+                className="fg-math-display fg-no-scrollbar"
+                dangerouslySetInnerHTML={{ __html: html }}
+              />
+            );
+          }
           case 'heading': {
             const content = renderInlineNodes(block.text, key, onOpenCitation);
             if (block.level === 1) {

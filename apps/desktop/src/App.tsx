@@ -639,6 +639,35 @@ export function App() {
     }
     return { additions, deletions };
   }, [activeAgentGitDiff]);
+  const activePendingChoices = activeAgent
+    ? (state.pendingChoicesByAgent[activeAgent.agentId] ?? [])
+    : [];
+  const activeResolvedChoices = useMemo(
+    () =>
+      activeAgent
+        ? Object.values(state.resolvedChoicesByCallId)
+            .filter((item) => item.agentId === activeAgent.agentId)
+            .sort((a, b) => a.resolvedAt - b.resolvedAt)
+        : [],
+    [state.resolvedChoicesByCallId, activeAgent]
+  );
+  const activeSwarmSession = activeAgent
+    ? state.swarmSessionsByAgent[activeAgent.agentId]
+    : undefined;
+  const activeSwarmMode = activeAgent
+    ? Boolean(state.swarmModeByAgent[activeAgent.agentId])
+    : Boolean(state.newChatDraft?.swarmMode);
+  const activePreviewUrl = activeAgent
+    ? state.previewUrlByAgent[activeAgent.agentId]
+    : undefined;
+  const activeSwarmWorkingCount = useMemo(
+    () =>
+      activeSwarmSession
+        ? activeSwarmSession.workers.filter((w) => w.state === 'working').length
+        : 0,
+    [activeSwarmSession]
+  );
+  const isSwarmLive = activeSwarmSession?.status === 'active';
   const stageHeaderLeftPad = state.sidebarOpen
     ? 'pl-7'
     : macOverlay
@@ -927,39 +956,68 @@ export function App() {
                 type="button"
                 aria-pressed={showRightWorkbench}
                 title={`${!isStandaloneActive ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle} (${mod}I)`}
-                onClick={() => store.toggleInspector()}
+                onClick={() => {
+                  if (isSwarmLive && !showRightWorkbench) {
+                    store.openRightPanel('swarm');
+                  } else {
+                    store.toggleInspector();
+                  }
+                }}
                 className={`inline-flex h-7 items-center gap-2 rounded-lg px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
                   showRightWorkbench
                     ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
                     : 'bg-[var(--surface-rail)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                 }`}
               >
-                <SidebarSimple
-                  size={14}
-                  weight="regular"
-                  className="shrink-0 -scale-x-100"
-                  aria-hidden="true"
-                />
-                {!isStandaloneActive && activeDiffCount > 0 ? (
-                  <span className="inline-flex items-center gap-1.5">
-                    <span>{m.rightPanel.diffToggleBadge(activeDiffCount)}</span>
-                    <span className="inline-flex items-center gap-1 font-mono text-[11px]">
-                      {activeDiffTotals.additions > 0 && (
-                        <span className="text-[var(--tone-emerald)]">
-                          +{activeDiffTotals.additions}
-                        </span>
-                      )}
-                      {activeDiffTotals.deletions > 0 && (
-                        <span className="text-[var(--tone-rose)]">
-                          -{activeDiffTotals.deletions}
-                        </span>
-                      )}
+                {isSwarmLive && activeSwarmSession ? (
+                  <>
+                    <span className="fg-dot-pulse" data-tone="emerald" aria-hidden="true" />
+                    <span>
+                      {activeSwarmWorkingCount > 0
+                        ? m.rightPanel.swarmToggleWorking(activeSwarmWorkingCount)
+                        : m.rightPanel.swarmToggleMembers(activeSwarmSession.workers.length)}
                     </span>
-                  </span>
+                    {!isStandaloneActive && activeDiffCount > 0 && (
+                      <>
+                        <span aria-hidden="true" className="text-[var(--ink-muted)]">
+                          ·
+                        </span>
+                        <span className="text-[var(--ink-secondary)]">
+                          {m.rightPanel.diffToggleBadge(activeDiffCount)}
+                        </span>
+                      </>
+                    )}
+                  </>
                 ) : (
-                  <span>
-                    {!isStandaloneActive ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
-                  </span>
+                  <>
+                    <SidebarSimple
+                      size={14}
+                      weight="regular"
+                      className="shrink-0 -scale-x-100"
+                      aria-hidden="true"
+                    />
+                    {!isStandaloneActive && activeDiffCount > 0 ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>{m.rightPanel.diffToggleBadge(activeDiffCount)}</span>
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+                          {activeDiffTotals.additions > 0 && (
+                            <span className="text-[var(--tone-emerald)]">
+                              +{activeDiffTotals.additions}
+                            </span>
+                          )}
+                          {activeDiffTotals.deletions > 0 && (
+                            <span className="text-[var(--tone-rose)]">
+                              -{activeDiffTotals.deletions}
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                    ) : (
+                      <span>
+                        {!isStandaloneActive ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
+                      </span>
+                    )}
+                  </>
                 )}
               </button>
             )}
@@ -1080,6 +1138,13 @@ export function App() {
             activeActivity={activeAgent ? state.agentActivityById[activeAgent.agentId] : undefined}
             diffs={agentDiffs}
             approvals={projectApprovals}
+            pendingChoices={activePendingChoices}
+            resolvedChoices={activeResolvedChoices}
+            onSubmitChoice={(callId, answer) =>
+              activeAgent ? store.submitUserChoice(activeAgent.agentId, callId, answer) : undefined
+            }
+            swarmMode={activeSwarmMode}
+            onToggleSwarmMode={() => store.toggleSwarmMode(activeAgent?.agentId)}
             onSendPrompt={(prompt) => handleSendFromStage(prompt)}
             onRetryFailedMessage={(errorMsgId, prompt) =>
               store.retryFailedMessage(errorMsgId, prompt)
@@ -1131,6 +1196,17 @@ export function App() {
           onWidthChange={(nextWidth) => store.setRightPanelWidth(nextWidth)}
           onResizingChange={setIsResizingRightPanel}
           onClose={() => store.toggleInspector(false)}
+          swarmSession={activeSwarmSession}
+          swarmWorkerMessagesByAgent={state.swarmWorkerMessagesByAgent}
+          onRefreshSwarm={async () => {
+            await store.refreshSwarmSession(activeAgent.agentId);
+          }}
+          onStopSwarm={async () => {
+            await store.stopSwarm(activeAgent.agentId);
+          }}
+          onLoadSwarmWorkerMessages={(workerAgentId, projectId) =>
+            store.loadSwarmWorkerMessages(workerAgentId, projectId)
+          }
           gitDiff={activeAgentGitDiff}
           onRefreshDiff={async () => {
             await store.refreshWorkspaceDiff(activeAgent.agentId);
@@ -1149,6 +1225,8 @@ export function App() {
           onOpenCitation={(docId, startLine, endLine) =>
             store.openCitation(docId, startLine, endLine)
           }
+          externalPreviewUrl={activePreviewUrl}
+          onPreviewUrlChange={(url) => store.setPreviewUrl(activeAgent.agentId, url)}
           turns={agentInspectorTurns}
           selectedTurnId={state.selectedInspectorTurnId}
           compactions={agentCompactions}

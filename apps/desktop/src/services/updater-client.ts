@@ -341,3 +341,51 @@ export async function listenNativeMenuActions(
     return () => {};
   }
 }
+
+/**
+ * Validates and opens an `http://` or `https://` URL in the user's OS default browser.
+ * Uses Tauri IPC (`open_external_url`) inside the desktop shell and falls back safely to
+ * `window.open(..., '_blank', 'noopener,noreferrer')` outside Tauri.
+ */
+export async function openExternalUrl(
+  url: string,
+  options: CreateTauriUpdaterClientOptions = {}
+): Promise<void> {
+  const trimmed = url.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+    throw new Error('Blocked external URL: URL must not be empty or contain control/whitespace characters.');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Blocked malformed external URL: ${trimmed}`);
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(
+      `Blocked external URL scheme "${parsed.protocol}": only http:// and https:// are permitted.`
+    );
+  }
+  if (!parsed.hostname) {
+    throw new Error('Blocked external URL: missing hostname.');
+  }
+
+  const safeUrl = parsed.toString();
+
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('open_external_url', { url: safeUrl });
+    return;
+  }
+
+  if (isRunningInsideTauriWebView()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke<void>('open_external_url', { url: safeUrl });
+    return;
+  }
+
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
+  }
+}
