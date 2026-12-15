@@ -98,8 +98,11 @@ export {
 
 export {
   computeCacheHitMetrics,
+  computeSessionEstimatedCost,
   computeStateCardDiff,
   computeSweetSpotGauge,
+  computeTurnEstimatedCost,
+  formatUsdCost,
   parseCitations,
   type ActiveFocusSlotDiff,
   type CacheHitMetrics,
@@ -109,11 +112,14 @@ export {
   type LatencyBand,
   type ModifiedFileLedgerDiff,
   type RuledOutHypothesisDiff,
+  type SessionEstimatedCost,
   type StateCardDiff,
   type StringSlotDiff,
   type SweetSpotGaugeMetrics,
   type SweetSpotHealthStatus,
-  type SweetSpotLimitsInput
+  type SweetSpotLimitsInput,
+  type TurnEstimatedCost,
+  type TurnUsageCostInput
 } from './state/inspector-metrics';
 
 export {
@@ -140,6 +146,7 @@ export {
 export {
   AUTO_CHECK_INTERVAL_MS,
   GENERAL_PROJECT_ID,
+  WORKSPACE_DIFF_DEBOUNCE_MS,
   WorkbenchStore,
   resolveActiveThinkingCapability,
   type ActiveCitationModal,

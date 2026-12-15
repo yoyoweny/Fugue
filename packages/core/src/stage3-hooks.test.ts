@@ -90,6 +90,28 @@ describe('Stage 3 Layer-2/Knowledge cross-layer hooks in NativeRuntimeKernel', (
     expect(emptyCollabSegments.find((s) => s.id === 'tier0_anchors')?.content).not.toContain(
       'Collaboration Group Snapshot'
     );
+    expect(emptyCollabSegments.find((s) => s.id === 'dynamic_tail')).toBeUndefined();
+
+    // Mutating dynamic collabGroupSnapshot MUST leave cacheable Segments 1–3 byte-identical
+    const collabA = assembleContextSegments({
+      globalStaticPrompt: 'Core system instructions.',
+      projectRules: ['Keep workspace clean.'],
+      collabGroupSnapshot: 'Tasks: 1 pending'
+    });
+    const collabB = assembleContextSegments({
+      globalStaticPrompt: 'Core system instructions.',
+      projectRules: ['Keep workspace clean.'],
+      collabGroupSnapshot: 'Tasks: 0 pending, 1 completed'
+    });
+    expect(collabA.filter((s) => s.cacheable)).toEqual(collabB.filter((s) => s.cacheable));
+    expect(collabA.find((s) => s.id === 'tier0_anchors')?.content).not.toContain(
+      'Collaboration Group Snapshot'
+    );
+    const tailA = collabA.find((s) => s.id === 'dynamic_tail');
+    const tailB = collabB.find((s) => s.id === 'dynamic_tail');
+    expect(tailA?.cacheable).toBe(false);
+    expect(tailA?.content).toContain('Tasks: 1 pending');
+    expect(tailB?.content).toContain('Tasks: 0 pending, 1 completed');
 
     // 2. Standalone run: never loads collab snapshot even if store has data for another state
     const standaloneRequests: InferenceRequest[] = [];
@@ -191,11 +213,16 @@ describe('Stage 3 Layer-2/Knowledge cross-layer hooks in NativeRuntimeKernel', (
     expect(anchors.collabLoadCalls).toEqual([{ projectId: 'proj_iso', agentId: 'agent_be1' }]);
     const seg2Turn1 = groupedRequests[0]?.systemSegments?.find((s) => s.id === 'tier0_anchors');
     const seg2Turn2 = groupedRequests[1]?.systemSegments?.find((s) => s.id === 'tier0_anchors');
+    const seg4Turn1 = groupedRequests[0]?.systemSegments?.find((s) => s.id === 'dynamic_tail');
+    const seg4Turn2 = groupedRequests[1]?.systemSegments?.find((s) => s.id === 'dynamic_tail');
+    // Collab snapshot sits in uncached Segment 4 (dynamic_tail) so Segments 1–3 stay 100% cache-stable
     expect(seg2Turn1?.cacheable).toBe(true);
-    expect(seg2Turn1?.content).toContain('## Collaboration Group Snapshot (Tier-0)');
-    expect(seg2Turn1?.content).toContain('Role (@be-1): Own order service APIs.');
-    // Byte-identical across consecutive turns for prompt caching
+    expect(seg2Turn1?.content).not.toContain('Collaboration Group Snapshot');
     expect(seg2Turn2?.content).toBe(seg2Turn1?.content);
+    expect(seg4Turn1?.cacheable).toBe(false);
+    expect(seg4Turn1?.content).toContain('## Collaboration Group Snapshot');
+    expect(seg4Turn1?.content).toContain('Role (@be-1): Own order service APIs.');
+    expect(seg4Turn2?.content).toBe(seg4Turn1?.content);
   });
 
   it('auto-mounts deterministic Tier-0 KB catalog map once per run when knowledge.buildCatalogMap and knowledgeAllowedTiers are provided', async () => {

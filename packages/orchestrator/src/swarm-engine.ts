@@ -257,6 +257,7 @@ export class SwarmEngine {
     this.getMaxWorkers = options.getMaxWorkers;
     this.stallTimeoutMs = Math.max(0, options.stallTimeoutMs ?? 45_000);
     this.nowFn = options.now ?? Date.now;
+    this.rehydratePersistedSessions();
   }
 
   resolveMaxWorkers(): number {
@@ -282,12 +283,13 @@ export class SwarmEngine {
   }
 
   hasSwarmForAgent(agentId: string): boolean {
-    return this.sessionByAgentId.has(agentId);
+    const session = this.sessionByAgentId.get(agentId);
+    return session !== undefined && session.status === 'active';
   }
 
   getActiveSwarmRoleForAgent(agentId: string): 'coordinator' | 'worker' | undefined {
     const session = this.sessionByAgentId.get(agentId);
-    if (!session) {
+    if (!session || session.status !== 'active') {
       return undefined;
     }
     return session.coordinatorAgentId === agentId ? 'coordinator' : 'worker';
@@ -483,6 +485,8 @@ export class SwarmEngine {
     if (session.coordinatorAgentId === agentId) {
       this.clearWatchdog(session);
       session.status = 'stopped';
+      session.updatedAt = this.nowFn();
+      this.persistSession(session);
     }
   }
 
@@ -946,8 +950,19 @@ export class SwarmEngine {
   }): Promise<SwarmSessionInternal> {
     const existing = this.sessionByCoordinatorId.get(params.coordinatorAgentId);
     if (existing && existing.projectId === params.projectId && existing.status === 'active') {
-      if (params.title) existing.title = params.title;
-      if (params.goal) existing.goal = params.goal;
+      let metadataChanged = false;
+      if (params.title && params.title !== existing.title) {
+        existing.title = params.title;
+        metadataChanged = true;
+      }
+      if (params.goal && params.goal !== existing.goal) {
+        existing.goal = params.goal;
+        metadataChanged = true;
+      }
+      if (metadataChanged) {
+        existing.updatedAt = this.nowFn();
+        this.persistSession(existing);
+      }
       return existing;
     }
 
@@ -1002,6 +1017,7 @@ export class SwarmEngine {
     this.sessionsBySwarmId.set(swarmId, session);
     this.sessionByCoordinatorId.set(coordinator.agentId, session);
     this.sessionByAgentId.set(coordinator.agentId, session);
+    this.persistSession(session);
     return session;
   }
 
@@ -1496,8 +1512,103 @@ export class SwarmEngine {
     ];
   }
 
+  private persistSession(
+    session: SwarmSessionInternal,
+    snapshot: SwarmSessionSnapshot = cloneSnapshot(session)
+  ): void {
+    try {
+      this.orchestrator.store.upsertSwarmSession(snapshot);
+    } catch {
+      // Best-effort SQLite persistence if project/agent was concurrently deleted.
+    }
+  }
+
+  private rehydratePersistedSessions(): void {
+    let persisted: SwarmSessionSnapshot[];
+    try {
+      persisted = this.orchestrator.store.listSwarmSessions();
+    } catch {
+      return;
+    }
+
+    for (const snap of persisted) {
+      if (!this.orchestrator.store.getProject(snap.projectId)) {
+        continue;
+      }
+      if (!this.orchestrator.store.getAgent(snap.coordinatorAgentId)) {
+        continue;
+      }
+
+      const wasActive = snap.status === 'active';
+      const status: SwarmSessionInternal['status'] = wasActive ? 'stopped' : snap.status;
+      const workersByName = new Map<string, SwarmWorkerInternal>();
+      const workersByAgentId = new Map<string, SwarmWorkerInternal>();
+      let workerStateChanged = false;
+
+      for (const w of snap.workers) {
+        const reconciledState: SwarmWorkerState =
+          wasActive && w.state !== 'done' && w.state !== 'stopped' ? 'stopped' : w.state;
+        if (reconciledState !== w.state) {
+          workerStateChanged = true;
+        }
+        const workerInternal: SwarmWorkerInternal = {
+          agentId: w.agentId,
+          name: w.name,
+          roleDirective: w.roleDirective,
+          modelId: w.modelId,
+          state: reconciledState,
+          workspaceMode: w.workspaceMode,
+          tokensUsed: w.tokensUsed,
+          turnsCompleted: w.turnsCompleted,
+          ...(w.lastBoardSeq !== undefined ? { lastBoardSeq: w.lastBoardSeq } : {})
+        };
+        workersByName.set(workerInternal.name, workerInternal);
+        workersByAgentId.set(workerInternal.agentId, workerInternal);
+      }
+
+      const boardMessages: SwarmBoardEntry[] = snap.boardMessages.map((entry) => ({
+        seq: entry.seq,
+        authorName: entry.authorName,
+        authorAgentId: entry.authorAgentId,
+        content: entry.content,
+        mentions: [...entry.mentions],
+        timestamp: entry.timestamp
+      }));
+
+      const session: SwarmSessionInternal = {
+        swarmId: snap.swarmId,
+        groupId: snap.groupId,
+        projectId: snap.projectId,
+        coordinatorAgentId: snap.coordinatorAgentId,
+        title: snap.title,
+        goal: snap.goal,
+        status,
+        maxWorkers: snap.maxWorkers,
+        workersByName,
+        workersByAgentId,
+        boardMessages,
+        waiters: new Map(),
+        watchdogLastNudgedSeq: boardMessages[boardMessages.length - 1]?.seq ?? -1,
+        createdAt: snap.createdAt,
+        updatedAt: wasActive || workerStateChanged ? this.nowFn() : snap.updatedAt
+      };
+
+      this.sessionsBySwarmId.set(session.swarmId, session);
+      this.sessionByCoordinatorId.set(session.coordinatorAgentId, session);
+      this.sessionByAgentId.set(session.coordinatorAgentId, session);
+      for (const worker of workersByAgentId.values()) {
+        this.sessionByAgentId.set(worker.agentId, session);
+      }
+
+      if (wasActive || workerStateChanged) {
+        this.persistSession(session);
+      }
+    }
+  }
+
   private emitSwarmUpdated(session: SwarmSessionInternal): SwarmSessionSnapshot {
     const snapshot = cloneSnapshot(session);
+    this.persistSession(session, snapshot);
     try {
       this.orchestrator.recordEvent({
         projectId: session.projectId,

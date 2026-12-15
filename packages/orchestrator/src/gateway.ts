@@ -344,6 +344,20 @@ function readRpcOptionalFiniteNumber(
   return val;
 }
 
+function readRpcOptionalBoolean(
+  params: Record<string, unknown>,
+  field: string
+): boolean | undefined {
+  const val = params[field];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (typeof val !== 'boolean') {
+    throw new OrchestratorValidationError(`RPC parameter "${field}" must be a boolean.`);
+  }
+  return val;
+}
+
 function readRpcOptionalClearanceTiers(
   params: Record<string, unknown>,
   field = 'allowedTiers'
@@ -1006,6 +1020,7 @@ export class LocalDaemonGateway {
       }
       const reasoningEffort = readRpcOptionalReasoningEffort(params);
       const permissionMode = readRpcOptionalPermissionMode(params);
+      const forceWorktreeRemoval = readRpcOptionalBoolean(params, 'forceWorktreeRemoval') ?? false;
 
       const existing = this.orchestrator.store.getAgent(agentId);
       if (!existing) {
@@ -1054,16 +1069,51 @@ export class LocalDaemonGateway {
       } else if (rawIsolationMode === 'shared_tree' && existing.worktreePath) {
         const project = this.orchestrator.store.getProject(existing.projectId);
         if (project) {
+          if (!forceWorktreeRemoval) {
+            const safety = await this.worktreeManager.inspectWorktreeSafety({
+              workspaceRoot: project.workspaceRoot,
+              worktreePath: existing.worktreePath,
+              ...(existing.worktreeBranch ? { branchName: existing.worktreeBranch } : {}),
+              ...(existing.baseBranch ? { baseRef: existing.baseBranch } : {})
+            });
+            if (safety.hasUncommittedChanges || safety.unmergedCommitCount > 0) {
+              const reasons: string[] = [];
+              if (safety.hasUncommittedChanges) {
+                const preview = safety.dirtyFiles.slice(0, 5).join(', ');
+                const extra =
+                  safety.dirtyFiles.length > 5
+                    ? ` (+${safety.dirtyFiles.length - 5} more)`
+                    : '';
+                reasons.push(`${safety.dirtyFiles.length} uncommitted file(s): ${preview}${extra}`);
+              }
+              if (safety.unmergedCommitCount > 0) {
+                const baseLabel = safety.baseRefUsed ?? existing.baseBranch ?? 'HEAD';
+                reasons.push(
+                  `${safety.unmergedCommitCount} unmerged commit(s) ahead of "${baseLabel}"`
+                );
+              }
+              throw new OrchestratorValidationError(
+                `Refusing to remove dirty git worktree "${existing.worktreePath}" when switching to shared_tree (${reasons.join('; ')}). Commit, merge, or stash your changes first, or retry with forceWorktreeRemoval: true to discard them.`
+              );
+            }
+          }
           try {
             await this.worktreeManager.removeWorktree({
               workspaceRoot: project.workspaceRoot,
               worktreePath: existing.worktreePath,
               ...(existing.worktreeBranch ? { branchName: existing.worktreeBranch } : {}),
-              force: true,
+              force: forceWorktreeRemoval,
               deleteBranch: true
             });
-          } catch {
-            // Best-effort removal when switching back to shared_tree.
+          } catch (err) {
+            if (!forceWorktreeRemoval) {
+              const detail = err instanceof Error ? err.message : String(err);
+              if (!/is not registered under project repo|not a Git repository/i.test(detail)) {
+                throw new OrchestratorValidationError(
+                  `Failed to safely remove git worktree when switching to shared_tree: ${detail}`
+                );
+              }
+            }
           }
         }
         shouldClearWorktree = true;

@@ -589,6 +589,11 @@ export interface WorkbenchState extends WorkbenchDataset {
   swarmModeByAgent: Record<string, boolean>;
   workbenchTabsByAgent: Record<string, WorkbenchPaneTab[]>;
   activeWorkbenchTabIdByAgent: Record<string, string>;
+  /**
+   * Per-agent message buckets preserving strict array referential equality (`===`) for
+   * untouched agents whenever another agent streams deltas or mutates messages.
+   */
+  messagesByAgent: Record<string, ChatTurnMessage[]>;
 }
 
 type StoreListener = () => void;
@@ -605,6 +610,61 @@ const STORAGE_KEYS = {
 const INITIAL_UPDATE_CHECK_DELAY_MS = 8_000;
 export const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1_000;
 const PERIODIC_UPDATE_CHECK_INTERVAL_MS = AUTO_CHECK_INTERVAL_MS;
+export const WORKSPACE_DIFF_DEBOUNCE_MS = 350;
+
+function groupMessagesByAgent(
+  messages: readonly ChatTurnMessage[]
+): Record<string, ChatTurnMessage[]> {
+  const grouped: Record<string, ChatTurnMessage[]> = {};
+  for (const msg of messages) {
+    const bucket = grouped[msg.agentId];
+    if (bucket) {
+      bucket.push(msg);
+    } else {
+      grouped[msg.agentId] = [msg];
+    }
+  }
+  return grouped;
+}
+
+function sameMessageArray(
+  prev: readonly ChatTurnMessage[] | undefined,
+  next: readonly ChatTurnMessage[]
+): boolean {
+  if (!prev || prev.length !== next.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i += 1) {
+    if (prev[i] !== next[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function reconcileMessagesByAgent(
+  prevMap: Record<string, ChatTurnMessage[]>,
+  nextMessages: readonly ChatTurnMessage[]
+): Record<string, ChatTurnMessage[]> {
+  const grouped = groupMessagesByAgent(nextMessages);
+  const nextMap: Record<string, ChatTurnMessage[]> = {};
+  const nextKeys = Object.keys(grouped);
+  const prevKeys = Object.keys(prevMap);
+  let changed = nextKeys.length !== prevKeys.length;
+
+  for (const agentId of nextKeys) {
+    const candidate = grouped[agentId]!;
+    const existing = prevMap[agentId];
+    if (sameMessageArray(existing, candidate)) {
+      nextMap[agentId] = existing!;
+    } else {
+      nextMap[agentId] = candidate;
+      changed = true;
+    }
+  }
+
+  return changed ? nextMap : prevMap;
+}
 
 export interface AgentContextProjectionStatus {
   agentId: string;
@@ -1206,6 +1266,8 @@ export interface WorkbenchStoreOptions {
   initialUpdateCheckDelayMs?: number;
   /** Optional periodic silent update check interval override in ms (defaults to 4 hours). */
   periodicUpdateCheckIntervalMs?: number;
+  /** Optional trailing debounce delay in ms for workspace.gitDiff refreshes (defaults to 350). */
+  workspaceDiffDebounceMs?: number;
 }
 
 /**
@@ -1233,6 +1295,14 @@ export class WorkbenchStore {
   private readonly periodicUpdateCheckIntervalMs: number;
   private initialUpdateCheckTimer: ReturnType<typeof setTimeout> | undefined;
   private periodicUpdateCheckTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly workspaceDiffDebounceMs: number;
+  private readonly pendingDiffRefreshByAgent = new Map<
+    string,
+    {
+      timer: ReturnType<typeof setTimeout>;
+      resolvers: Array<(result: WorkspaceGitDiffRpcResult | null) => void>;
+    }
+  >();
   private disposed = false;
 
   constructor(initialDataset?: WorkbenchDataset, options?: WorkbenchStoreOptions) {
@@ -1243,6 +1313,10 @@ export class WorkbenchStore {
       options?.initialUpdateCheckDelayMs ?? INITIAL_UPDATE_CHECK_DELAY_MS;
     this.periodicUpdateCheckIntervalMs =
       options?.periodicUpdateCheckIntervalMs ?? PERIODIC_UPDATE_CHECK_INTERVAL_MS;
+    this.workspaceDiffDebounceMs = Math.max(
+      0,
+      options?.workspaceDiffDebounceMs ?? WORKSPACE_DIFF_DEBOUNCE_MS
+    );
     const dataset =
       initialDataset ?? (inTauri ? createEmptyWorkbenchDataset() : createDemoWorkbenchSnapshot());
     const initialConnectionMode: WorkbenchState['connectionMode'] =
@@ -1330,7 +1404,8 @@ export class WorkbenchStore {
       swarmWorkerMessagesByAgent: {},
       swarmModeByAgent: {},
       workbenchTabsByAgent: {},
-      activeWorkbenchTabIdByAgent: {}
+      activeWorkbenchTabIdByAgent: {},
+      messagesByAgent: groupMessagesByAgent(dataset.messages)
     };
 
     this.batcher = new StreamDeltaBatcher({
@@ -1431,6 +1506,7 @@ export class WorkbenchStore {
   }
 
   private resetConnectionTransport(): void {
+    this.clearPendingDiffRefresh();
     this.batcher.reset();
     this.activeSubscription?.close();
     this.activeSubscription = undefined;
@@ -1439,6 +1515,29 @@ export class WorkbenchStore {
     this.promptByRunId.clear();
     this.runStartedAtByRunId.clear();
     this.latestSeqByProject.clear();
+  }
+
+  private clearPendingDiffRefresh(agentId?: string): void {
+    if (agentId !== undefined) {
+      const pending = this.pendingDiffRefreshByAgent.get(agentId);
+      if (!pending) {
+        return;
+      }
+      clearTimeout(pending.timer);
+      this.pendingDiffRefreshByAgent.delete(agentId);
+      for (const resolve of pending.resolvers) {
+        resolve(null);
+      }
+      return;
+    }
+
+    for (const pending of this.pendingDiffRefreshByAgent.values()) {
+      clearTimeout(pending.timer);
+      for (const resolve of pending.resolvers) {
+        resolve(null);
+      }
+    }
+    this.pendingDiffRefreshByAgent.clear();
   }
 
   private async hydrateLiveSession(
@@ -2334,7 +2433,82 @@ export class WorkbenchStore {
     return { ok: true, status: demoStatus };
   }
 
-  async refreshWorkspaceDiff(agentId: string): Promise<WorkspaceGitDiffRpcResult | null> {
+  async refreshWorkspaceDiff(
+    agentId: string,
+    options?: { immediate?: boolean }
+  ): Promise<WorkspaceGitDiffRpcResult | null> {
+    if (this.disposed) {
+      return null;
+    }
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    if (!agent || agent.projectId === GENERAL_PROJECT_ID) {
+      this.clearPendingDiffRefresh(agentId);
+      return null;
+    }
+
+    if (options?.immediate || this.workspaceDiffDebounceMs <= 0) {
+      const pending = this.pendingDiffRefreshByAgent.get(agentId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingDiffRefreshByAgent.delete(agentId);
+      }
+      const result = await this.executeRefreshWorkspaceDiff(agentId);
+      if (pending) {
+        for (const resolve of pending.resolvers) {
+          resolve(result);
+        }
+      }
+      return result;
+    }
+
+    return new Promise<WorkspaceGitDiffRpcResult | null>((resolve) => {
+      const existing = this.pendingDiffRefreshByAgent.get(agentId);
+      if (existing) {
+        clearTimeout(existing.timer);
+        existing.resolvers.push(resolve);
+        existing.timer = setTimeout(() => {
+          this.flushPendingDiffRefresh(agentId);
+        }, this.workspaceDiffDebounceMs);
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        this.flushPendingDiffRefresh(agentId);
+      }, this.workspaceDiffDebounceMs);
+      this.pendingDiffRefreshByAgent.set(agentId, {
+        timer,
+        resolvers: [resolve]
+      });
+    });
+  }
+
+  private flushPendingDiffRefresh(agentId: string): void {
+    const pending = this.pendingDiffRefreshByAgent.get(agentId);
+    if (!pending) {
+      return;
+    }
+    this.pendingDiffRefreshByAgent.delete(agentId);
+
+    if (this.disposed) {
+      for (const resolve of pending.resolvers) {
+        resolve(null);
+      }
+      return;
+    }
+
+    void this.executeRefreshWorkspaceDiff(agentId).then((result) => {
+      for (const resolve of pending.resolvers) {
+        resolve(result);
+      }
+    });
+  }
+
+  private async executeRefreshWorkspaceDiff(
+    agentId: string
+  ): Promise<WorkspaceGitDiffRpcResult | null> {
+    if (this.disposed) {
+      return null;
+    }
     const agent = this.state.agents.find((a) => a.agentId === agentId);
     if (!agent || agent.projectId === GENERAL_PROJECT_ID) {
       return null;
@@ -2346,6 +2520,9 @@ export class WorkbenchStore {
           projectId: agent.projectId,
           agentId: agent.agentId
         });
+        if (this.disposed || !this.state.agents.some((a) => a.agentId === agentId)) {
+          return null;
+        }
         this.setState((prev) => ({
           ...prev,
           workspaceGitDiffByAgent: {
@@ -4155,6 +4332,7 @@ export class WorkbenchStore {
     for (const agentId of removedAgentIds) {
       delete nextEffortMap[agentId];
       this.hydratedAgents.delete(agentId);
+      this.clearPendingDiffRefresh(agentId);
     }
     writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
 
@@ -4822,6 +5000,7 @@ export class WorkbenchStore {
     }
 
     this.hydratedAgents.delete(agentId);
+    this.clearPendingDiffRefresh(agentId);
 
     const nextEffortMap: Record<string, ReasoningEffortLevel> = {
       ...this.state.reasoningEffortByAgent
@@ -6666,6 +6845,7 @@ export class WorkbenchStore {
   dispose(): void {
     this.disposed = true;
     this.clearUpdateCheckTimers();
+    this.clearPendingDiffRefresh();
     this.activeSubscription?.close();
     this.activeSubscription = undefined;
     this.activeStreamProjectId = undefined;
@@ -6683,6 +6863,15 @@ export class WorkbenchStore {
 
     this.setState((prev) => {
       const nextMessages = [...prev.messages];
+      const nextMessagesByAgent: Record<string, ChatTurnMessage[]> = { ...prev.messagesByAgent };
+      const clonedAgentBuckets = new Set<string>();
+      const ensureAgentBucket = (agentId: string): ChatTurnMessage[] => {
+        if (!clonedAgentBuckets.has(agentId)) {
+          nextMessagesByAgent[agentId] = [...(prev.messagesByAgent[agentId] ?? [])];
+          clonedAgentBuckets.add(agentId);
+        }
+        return nextMessagesByAgent[agentId]!;
+      };
       const nextActivity = { ...prev.agentActivityById };
       let nextSeqMap: Record<string, number> | undefined;
 
@@ -6735,7 +6924,7 @@ export class WorkbenchStore {
 
         if (idx === -1) {
           const activeAgent = prev.agents.find((a) => a.agentId === batch.agentId);
-          nextMessages.push({
+          const createdMsg: ChatTurnMessage = {
             id: batch.runId
               ? `stream-${batch.agentId}-${batch.runId}-${batch.turn}`
               : `stream-${batch.agentId}-${batch.turn}`,
@@ -6750,7 +6939,9 @@ export class WorkbenchStore {
             text: batch.channel === 'text' ? batch.delta : '',
             streaming: true,
             createdAt: batchTs
-          });
+          };
+          nextMessages.push(createdMsg);
+          ensureAgentBucket(batch.agentId).push(createdMsg);
         } else {
           const current = nextMessages[idx];
           if (!current) {
@@ -6769,13 +6960,24 @@ export class WorkbenchStore {
                 ? batch.delta
                 : `${current.text}${batch.delta}`
               : current.text;
-          nextMessages[idx] = {
+          const updatedMsg: ChatTurnMessage = {
             ...current,
             turn: batch.turn,
             thinking: nextThinking,
             text: nextText,
             streaming: true
           };
+          nextMessages[idx] = updatedMsg;
+          const bucket = ensureAgentBucket(batch.agentId);
+          let bucketIdx = bucket.lastIndexOf(current);
+          if (bucketIdx === -1) {
+            bucketIdx = bucket.findIndex((m) => m.id === current.id);
+          }
+          if (bucketIdx !== -1) {
+            bucket[bucketIdx] = updatedMsg;
+          } else {
+            bucket.push(updatedMsg);
+          }
         }
       }
 
@@ -6783,6 +6985,7 @@ export class WorkbenchStore {
         ...prev,
         ...(nextSeqMap ? { lastSeenSeqByProject: nextSeqMap } : {}),
         messages: nextMessages,
+        messagesByAgent: nextMessagesByAgent,
         agentActivityById: nextActivity
       };
     });
@@ -7180,9 +7383,19 @@ export class WorkbenchStore {
   }
 
   private setState(updater: (prev: WorkbenchState) => WorkbenchState): void {
-    const next = updater(this.state);
-    if (next === this.state) {
+    const prev = this.state;
+    let next = updater(prev);
+    if (next === prev) {
       return;
+    }
+    if (next.messages !== prev.messages && next.messagesByAgent === prev.messagesByAgent) {
+      const reconciled = reconcileMessagesByAgent(prev.messagesByAgent, next.messages);
+      if (reconciled !== prev.messagesByAgent) {
+        next = {
+          ...next,
+          messagesByAgent: reconciled
+        };
+      }
     }
     this.state = next;
     for (const listener of this.listeners) {

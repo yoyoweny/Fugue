@@ -20,7 +20,7 @@ if [[ ${#mapfile_compat[@]} -eq 0 ]]; then
 fi
 
 # 1. Forbidden file extensions / names
-FORBIDDEN_FILES_REGEX='(^|/)\.env(\.|$)|\.p12$|\.pem$|\.key$|\.jsonl$|\.db$|\.sqlite'
+FORBIDDEN_FILES_REGEX='(^|/)\.env(\.|$)|\.p12$|\.pem$|\.key$|\.jsonl$|\.db$|\.sqlite|\.dmg$|\.exe$|\.AppImage$|(^|/)\.DS_Store$|^releases/.*\.zip$'
 for f in "${mapfile_compat[@]}"; do
   if [[ "$f" != ".env.example" ]] && [[ "$f" =~ $FORBIDDEN_FILES_REGEX ]]; then
     echo "[hygiene][FAIL] Forbidden sensitive or runtime artifact file is not gitignored: $f" >&2
@@ -54,5 +54,19 @@ for heavy_dir in "node_modules" "target" "dist"; do
     echo "[hygiene][WARN] Local build directory '$heavy_dir' detected at root (violates Zero Local Build Artifacts policy)." >&2
   fi
 done
+
+shopt -s nullglob
+for stray_artifact in \
+  "$ROOT_DIR"/releases/*.dmg \
+  "$ROOT_DIR"/releases/*.zip \
+  "$ROOT_DIR"/releases/*.exe \
+  "$ROOT_DIR"/releases/*.AppImage \
+  "$ROOT_DIR"/.DS_Store; do
+  if [[ -e "$stray_artifact" ]]; then
+    rel_artifact="${stray_artifact#"$ROOT_DIR"/}"
+    echo "[hygiene][WARN] Stray local artifact '$rel_artifact' detected (keep workspace source-only)." >&2
+  fi
+done
+shopt -u nullglob
 
 echo "[hygiene][PASS] Checked ${#mapfile_compat[@]} public files — zero secrets, private IPs, or personal paths detected."

@@ -14,7 +14,7 @@ export interface AssembleContextSegmentsParams {
   goalAnchor?: SessionGoalAnchor;
   /** Segment 2 (cacheable): optional read-only knowledge catalog map summary. */
   knowledgeCatalogSummary?: string;
-  /** Segment 2 (cacheable): optional on-demand Tier-0 CollabGroup snapshot (omitted for standalone agents). */
+  /** Segment 4 (non-cacheable): optional dynamic CollabGroup snapshot placed after cached prefixes to prevent multi-agent cache invalidation. */
   collabGroupSnapshot?: string;
   /** Segment 3 (cacheable): Tier-2 7-slot AnchoredStateCard (mutates ONLY on compaction turns). */
   stateCard?: AnchoredStateCard;
@@ -152,15 +152,6 @@ export function assembleContextSegments(
     );
   }
 
-  if (
-    params.collabGroupSnapshot !== undefined &&
-    params.collabGroupSnapshot.trim().length > 0
-  ) {
-    tier0Parts.push(
-      `## Collaboration Group Snapshot (Tier-0)\n${params.collabGroupSnapshot.trim()}`
-    );
-  }
-
   if (tier0Parts.length > 0) {
     segments.push({
       id: 'tier0_anchors',
@@ -179,9 +170,21 @@ export function assembleContextSegments(
   }
 
   // Segment 4: Dynamic volatile tail (never cached; placed strictly after all cacheable prefixes)
-  const nonEmptyTail = (params.dynamicTailSections ?? [])
-    .map((section) => section.trim())
-    .filter((section) => section.length > 0);
+  const nonEmptyTail: string[] = [];
+  if (
+    params.collabGroupSnapshot !== undefined &&
+    params.collabGroupSnapshot.trim().length > 0
+  ) {
+    nonEmptyTail.push(
+      `## Collaboration Group Snapshot\n${params.collabGroupSnapshot.trim()}`
+    );
+  }
+  for (const section of params.dynamicTailSections ?? []) {
+    const trimmed = section.trim();
+    if (trimmed.length > 0) {
+      nonEmptyTail.push(trimmed);
+    }
+  }
   if (nonEmptyTail.length > 0) {
     segments.push({
       id: 'dynamic_tail',

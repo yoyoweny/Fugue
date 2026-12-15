@@ -106,6 +106,7 @@ export interface RightWorkbenchDrawerProps {
   width: number;
   sidebarOpen: boolean;
   occluded?: boolean;
+  onPreviewWidthChange?: (nextWidth: number) => void;
   onWidthChange: (nextWidth: number) => void;
   onResizingChange?: (resizing: boolean) => void;
   onClose: () => void;
@@ -467,6 +468,7 @@ export function RightWorkbenchDrawer({
   width,
   sidebarOpen,
   occluded = false,
+  onPreviewWidthChange,
   onWidthChange,
   onResizingChange,
   onClose,
@@ -721,7 +723,7 @@ export function RightWorkbenchDrawer({
     }
   }, [activeKind, sideChatMessages.length, sideChatBusy]);
 
-  // Drag resize pointer handlers
+  // 120 FPS zero-reflow drag resize: mutates CSS custom property via RAF, commits once on pointerup
   const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) {
       return;
@@ -729,17 +731,44 @@ export function RightWorkbenchDrawer({
     event.preventDefault();
     const startX = event.clientX;
     const startWidth = width;
+    let latestWidth = startWidth;
+    let pendingWidth = startWidth;
+    let rafId = 0;
+
     setDragging(true);
     onResizingChange?.(true);
 
+    const flushPreview = () => {
+      rafId = 0;
+      if (pendingWidth !== latestWidth) {
+        latestWidth = pendingWidth;
+        onPreviewWidthChange?.(latestWidth);
+      }
+    };
+
     const handleMove = (moveEvent: PointerEvent) => {
       const delta = startX - moveEvent.clientX;
-      onWidthChange(clampPanelWidth(startWidth + delta));
+      pendingWidth = clampPanelWidth(startWidth + delta);
+      if (onPreviewWidthChange) {
+        if (rafId === 0) {
+          rafId = window.requestAnimationFrame(flushPreview);
+        }
+      } else {
+        latestWidth = pendingWidth;
+        onWidthChange(latestWidth);
+      }
     };
 
     const handleEnd = () => {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      latestWidth = pendingWidth;
+      onPreviewWidthChange?.(latestWidth);
       setDragging(false);
       onResizingChange?.(false);
+      onWidthChange(latestWidth);
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleEnd);
       window.removeEventListener('pointercancel', handleEnd);
@@ -1213,7 +1242,7 @@ export function RightWorkbenchDrawer({
       {/* Tab Body: New Tab Launcher (Codex Screenshots 1 & 6)                   */}
       {/* ===================================================================== */}
       {activeKind === 'new-tab' && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 pt-[15vh] pb-10">
+        <div className="fg-scroll-contain flex min-h-0 flex-1 flex-col overflow-y-auto px-6 pt-[15vh] pb-10">
           <div className="mx-auto w-full max-w-[440px]">
             {/* Pill Omnibox */}
             <form
@@ -1561,7 +1590,7 @@ export function RightWorkbenchDrawer({
                   )}
 
                   {activeIsMarkdown && !showMarkdownSource ? (
-                    <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+                    <div className="fg-scroll-contain min-h-0 flex-1 overflow-y-auto px-6 py-5">
                       <div className="max-w-[700px]">
                         <MarkdownContent
                           text={activeFileEntry?.data?.content ?? ''}
@@ -1572,7 +1601,7 @@ export function RightWorkbenchDrawer({
                       </div>
                     </div>
                   ) : (
-                    <div className="min-h-0 flex-1 overflow-auto bg-[var(--surface-code)] py-3 font-mono text-[12.5px] leading-[1.65]">
+                    <div className="fg-scroll-contain min-h-0 flex-1 overflow-auto bg-[var(--surface-code)] py-3 font-mono text-[12.5px] leading-[1.65]">
                       <div className={softWrap ? 'w-full px-3' : 'min-w-max px-3'}>
                         {activeFileHighlightedLines.map((tokens, idx) => (
                           <div key={idx} className="flex items-start">
@@ -1630,7 +1659,7 @@ export function RightWorkbenchDrawer({
                   </div>
                 </div>
 
-                <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3 flex flex-col gap-3">
+                <div className="fg-scroll-contain min-h-0 flex-1 overflow-y-auto px-1.5 pb-3 flex flex-col gap-3">
                   {/* Section 1: Changed Files */}
                   {gitDiff && gitDiff.files.length > 0 && (
                     <div>
@@ -1739,6 +1768,7 @@ export function RightWorkbenchDrawer({
               sessionId={tab.ptySessionId ?? `pty-${tab.id}`}
               cwd={workspaceRoot ?? '.'}
               active={isCurrent}
+              isResizing={dragging}
               onRunFallbackCommand={onRunCommand}
             />
           </div>
@@ -1853,7 +1883,7 @@ export function RightWorkbenchDrawer({
           ) : (
             <div className="flex min-h-0 flex-1 overflow-hidden">
               {/* Flat Full-Bleed Line-Numbered Diff Stream (Zero Nested Cards!) */}
-              <div className="min-w-0 flex-1 overflow-y-auto divide-y divide-[var(--edge-whisper)]">
+              <div className="fg-scroll-contain min-w-0 flex-1 overflow-y-auto divide-y divide-[var(--edge-whisper)]">
                 {gitDiff.files.map((file) => {
                   const { dir, base } = splitRelativePath(file.path);
                   const fileLang = detectSyntaxLanguage(file.path);
@@ -1954,7 +1984,7 @@ export function RightWorkbenchDrawer({
                     <span>{m.rightPanel.diff.changedFilesTitle}</span>
                     <span className="font-mono text-[10.5px] tabular-nums">{gitDiff.files.length}</span>
                   </div>
-                  <ul className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3 flex flex-col gap-0.5" role="list">
+                  <ul className="fg-scroll-contain min-h-0 flex-1 overflow-y-auto px-1.5 pb-3 flex flex-col gap-0.5" role="list">
                     {gitDiff.files.map((file) => {
                       const status = statusLetterMeta(file.status);
                       const isActive = activeDiffJumpPath === file.path;
@@ -2000,7 +2030,7 @@ export function RightWorkbenchDrawer({
       {/* ===================================================================== */}
       {activeKind === 'subchat' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+          <div className="fg-scroll-contain min-h-0 flex-1 overflow-y-auto px-4 py-4">
             {sideChatMessages.length === 0 && !sideChatBusy ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center">
                 <ChatCircleDots size={22} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />

@@ -20,7 +20,7 @@ flowchart TB
 
     subgraph L2["Layer 2: Workspace Isolation & Multi-Agent Orchestration Layer"]
         direction LR
-        OR_GW["Authenticated Daemon Gateway (JSON-RPC / WS)"] ~~~ OR_Proj["Multi-Project Sandbox, SQLite Store & KB Clearance ACL"] ~~~ OR_Bus["Intra-Project Agent Mailbox, Blackboard & Concurrency Locks"]
+        OR_GW["Authenticated Daemon Gateway (HTTP JSON-RPC / SSE)"] ~~~ OR_Proj["Multi-Project Sandbox, SQLite Store & KB Clearance ACL"] ~~~ OR_Bus["Intra-Project Agent Mailbox, Blackboard & Concurrency Locks"]
     end
 
     subgraph L3["Layer 3: Agent Runtime & Four Subordinate Subsystems"]
@@ -59,21 +59,21 @@ flowchart TB
     Host["Cross-Platform Host Container: Tauri 2 Rust Shell (Notarized macOS .dmg / Windows .msi) · Web Preview · Headless CLI"]
 
     Host --> Boot["Sidecar Daemon Supervisor (Ephemeral Port Binding + Per-Launch 256-bit Bearer Token Handshake)"]
-    Host --> StoreUI["Frontend State Sync Engine (seq-Cursor Reconnection Replay + 16ms rAF Batched Stream Buffer)"]
+    Host --> StoreUI["Frontend State Sync Engine (Global SSE + seq-Cursor Catch-Up + Adaptive Stream Batcher)"]
     StoreUI --> Views["Core Workviews: Multi-Project/Agent Tree · Chat & Unified Diff Review · Scoped KB & Citation Cards · Harness Inspector"]
 ```
 
 ### 2.2 Low-Level Implementation Details
 
-1. **Sidecar Daemon Bootstrap & Anti-CSWSH Local IPC Security**:
-   * Listening on a static unauthenticated localhost port exposes local coding agents to Cross-Site WebSocket Hijacking (CSWSH) from malicious browser tabs.
-   * **Handshake Protocol**:
+1. **Sidecar Daemon Bootstrap & Local HTTP/SSE IPC Security (Anti-CSRF / Anti-DNS-Rebinding)**:
+   * Listening on a static unauthenticated localhost port exposes local coding agents to cross-origin request forgery or DNS rebinding attacks from malicious browser tabs.
+   * **Handshake & Transport Protocol**:
      1. On launch, the Tauri host generates a cryptographic 32-byte (256-bit) `daemonToken` and spawns the headless daemon sidecar bound to `127.0.0.1:0` (OS-assigned ephemeral port).
      2. The sidecar prints a single readiness beacon `{ "port": 54321, "status": "ready" }` to `stdout`.
-     3. The frontend retrieves `{ port, daemonToken }` via Tauri IPC and authenticates its WebSocket upgrade with the token plus strict `Origin` validation; unauthorized sockets are rejected at HTTP upgrade (`403 Forbidden`).
-2. **60fps Batched Stream Rendering & Zero-Drop Reconnection**:
-   * When multiple concurrent agents stream tokens simultaneously, per-token React re-renders cause UI jank. Incoming `message.delta` frames accumulate in an in-memory ring buffer flushed once per `requestAnimationFrame` (~16ms).
-   * Every `EventEnvelope` carries a monotonically increasing per-project sequence number `seq`. Closing the window leaves the background daemon running; reopening sends `session.subscribe({ projectId, lastSeenSeq })` to replay missed frames directly from SQLite `event_log`.
+     3. The frontend retrieves `{ port, daemonToken }` via Tauri IPC and authenticates every `POST /rpc` (JSON-RPC 2.0) command and `GET /events?scope=all&clientId=<id>` Server-Sent Events (SSE) stream using `Authorization: Bearer <daemonToken>` plus strict `Origin` and loopback `Host` allowlist validation; unauthorized origins or hosts are rejected immediately (`403 Forbidden`), and missing/invalid bearer tokens fail with `401 Unauthorized`.
+2. **Adaptive Batched Stream Rendering & Resilient Multiplexed SSE**:
+   * When multiple concurrent agents stream tokens simultaneously, per-token React re-renders cause UI jank. Ephemeral in-memory `message.delta` frames accumulate inside `StreamDeltaBatcher` (24ms foreground / 96ms background flush cadence) with per-agent `messagesByAgent` array isolation so background streaming never triggers foreground re-renders.
+   * A single multiplexed SSE connection (`GET /events?scope=all&clientId=<id>`) delivers events across all projects without hitting browser HTTP/1.1 connection caps, hardened with server-side `clientId` socket eviction on reconnect, 15-second `: ping` keep-alive heartbeats, and a 35-second client stale-stream watchdog. Durable `EventEnvelope` frames carry monotonically increasing per-project sequence numbers `seq` persisted in SQLite `event_log`; closing the window leaves the background daemon running, and reopening catches up cleanly via `session.getHistory` and `lastSeenSeq` replay cursors (`GET /events?projectId=<id>&lastSeenSeq=<n>`).
 3. **Harness Runtime Inspector Data Plumbing**:
    * Consumes exact kernel telemetry events (`turn.llm_request` with raw JSON payload and cache breakpoint markers, `turn.llm_response` with `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `ttftMs`, and `context.compacted` slot diffs) without client-side guesswork.
 
@@ -401,7 +401,7 @@ flowchart TB
         HashChk["1. SHA-256 Incremental Diff & Temporal Lineage Transition (Marks prior version superseded)"]
         Parser["2. AST Structure-Aware Chunking (Section Breadcrumbs · Atomic Tables/Code · Contextual Header Prepending)"]
         EmbedAPI["3. Batched Async Embedding Queue (Batch=32 to Remote or LAN Endpoint · Zero Local CPU Contention)"]
-        AtomicWrite["4. Single-Transaction SQLite WAL Dual-Index Commit (Metadata + FTS5 Inverted Index + sqlite-vec)"]
+        AtomicWrite["4. Single-Transaction SQLite WAL Dual-Index Commit (Metadata + FTS5 Inverted Index + BLOB Vector Table)"]
 
         RawDoc --> HashChk --> Parser --> EmbedAPI --> AtomicWrite
     end
@@ -410,7 +410,7 @@ flowchart TB
         QIn["Agent Tool Invocation (kb_search / kb_history / kb_read_section)"]
         ACL["1. Hard SQL Pre-Filter (Global+Project Scope · Agent Clearance Tier · status='active' or asOfDate)"]
         Lex["2A. Lexical Recall: SQLite FTS5 (BM25 · Exact Policy IDs, Acronyms & Clauses -> Top-30)"]
-        Vec["2B. Semantic Vector Recall: sqlite-vec (Cosine KNN · Paraphrased Intent -> Top-30)"]
+        Vec["2B. Semantic Vector Recall: InProcessBlobVectorIndex (TypedArray Cosine KNN · Paraphrased Intent -> Top-30)"]
         Fusion["3. Reciprocal Rank Fusion (RRF) (+ Optional Enterprise Cross-Encoder Reranker -> Top-6)"]
         CiteOut["4. Section Context Assembly & Mandatory Citation Envelope (Title / Version / Effective Date / Lines)"]
 
@@ -427,7 +427,7 @@ flowchart TB
 
 #### 2. Storage Engine & Exact Memory Footprint Budget (Why App Launch Never Lags)
 
-Desktop AI clients lag when they bundle standalone vector databases (Chroma, Qdrant, Milvus) or local Python PyTorch processes consuming `1.5 GB – 3 GB` RAM idle. Fugue unifies relational metadata, lexical inverted search, and vector KNN inside a **single embedded SQLite (WAL) file using built-in `FTS5` + lightweight C extension `sqlite-vec`**:
+Desktop AI clients lag when they bundle standalone vector databases (Chroma, Qdrant, Milvus) or local Python PyTorch processes consuming `1.5 GB – 3 GB` RAM idle. Fugue unifies relational metadata, lexical inverted search, and vector KNN inside a **single embedded SQLite (WAL) file using built-in `FTS5` + `InProcessBlobVectorIndex`** (a zero-native-dependency TypedArray cosine scan over SQLite `BLOB` vectors behind the pluggable `VectorIndexBackend` interface). Storing quantized vectors directly as SQLite BLOBs intentionally eliminates native C extension ABI and cross-platform code-signing/notarization friction across macOS and Windows, with Worker Thread offloading planned when scaling to very large corpora:
 
 * **Concrete Resource Footprint Calculation**:
   * For a large enterprise corpus of **5,000 policy/spec documents** (~**100,000 chunks**) indexed at `1024` dimensions:
@@ -470,7 +470,7 @@ CREATE INDEX idx_kb_docs_temporal ON kb_documents(collection_id, status, access_
 
 -- 3. Structure-Preserving Section Chunks
 CREATE TABLE kb_chunks (
-  chunk_rowid      INTEGER PRIMARY KEY AUTOINCREMENT, -- 1-to-1 rowid join key for FTS5 and sqlite-vec
+  chunk_rowid      INTEGER PRIMARY KEY AUTOINCREMENT, -- 1-to-1 rowid join key for FTS5 and kb_chunks_vec
   chunk_id         TEXT NOT NULL UNIQUE,
   doc_id           TEXT NOT NULL REFERENCES kb_documents(doc_id) ON DELETE CASCADE,
   section_id       TEXT NOT NULL,          -- Full section node ID for lossless kb_read_section expansion
@@ -490,10 +490,13 @@ CREATE VIRTUAL TABLE kb_chunks_fts USING fts5(
   tokenize='trigram'
 );
 
--- 4B. sqlite-vec Embedded Vector Index
-CREATE VIRTUAL TABLE kb_chunks_vec USING vec0(
-  chunk_rowid INTEGER PRIMARY KEY,
-  embedding float[1024] distance_metric=cosine
+-- 4B. Embedded Vector Index Table (InProcessBlobVectorIndex: Int8-quantized or Float32 BLOBs)
+CREATE TABLE IF NOT EXISTS kb_chunks_vec (
+  chunk_rowid      INTEGER PRIMARY KEY REFERENCES kb_chunks(chunk_rowid) ON DELETE CASCADE,
+  quant_type       TEXT NOT NULL CHECK (quant_type IN ('int8', 'float32')),
+  dim              INTEGER NOT NULL,
+  scale            REAL NOT NULL,
+  embedding        BLOB NOT NULL
 );
 ```
 
@@ -514,7 +517,7 @@ Naive fixed-character splitting shatters tables and strips subject context (e.g.
      * *Lineage Evolution Mode (`kb_history(lineageId)`)*: Walks `supersedes_doc_id` links to return the complete version timeline (`v1.0 -> v2.0 -> v3.1`) and clause diffs.
 2. **Step 2 — Dual-Path Top-K Recall**:
    * **Lexical Path (FTS5 BM25)**: Retrieves `Top-30` filtered chunks ranked $\text{rank}_{\text{lex}}(c) \in \{1..30\}$ (guaranteeing exact hits on policy numbers like `SEC-2026-04`, acronyms, and error codes).
-   * **Vector Path (`sqlite-vec` Cosine KNN)**: Embeds the query (backed by an LRU query-embedding cache) and retrieves `Top-30` filtered chunks ranked $\text{rank}_{\text{vec}}(c) \in \{1..30\}$.
+   * **Vector Path (`InProcessBlobVectorIndex` Cosine KNN)**: Embeds the query (backed by an LRU query-embedding cache) and scans SQLite `kb_chunks_vec` Int8/Float32 BLOBs restricted to the SQL pre-filtered candidate documents via TypedArray cosine similarity to retrieve `Top-30` chunks ranked $\text{rank}_{\text{vec}}(c) \in \{1..30\}$ (with Worker Thread offloading planned for massive corpora).
 3. **Step 3 — Reciprocal Rank Fusion (RRF) & Optional Cross-Encoder Reranking**:
    * Because unbounded BM25 scores and `[0, 2]` cosine distances are incommensurable, results merge via scale-invariant **Reciprocal Rank Fusion** ($k = 60$, configurable weights $w_{\text{lex}} = 1.0, w_{\text{vec}} = 1.0$):
      $$\text{Score}_{\text{RRF}}(c) = \frac{w_{\text{lex}}}{60 + \text{rank}_{\text{lex}}(c)} + \frac{w_{\text{vec}}}{60 + \text{rank}_{\text{vec}}(c)}$$
@@ -579,7 +582,7 @@ Fugue/
     ├── providers/                          # [Layer 3 Subsystem 3A] Model Registry / Thinking-Signature Round-Trip Adapters / Schema Sanitizer
     ├── tools/                              # [Layer 3 Subsystem 3B] 3-Stage edit_file + Snapshots / Process-Group run_shell / MCP Client
     ├── trace/                              # [Layer 3 Subsystem 3C] Tier-0 Disk Anchor Store & Redacted Append-Only JSONL Trace Engine
-    ├── knowledge/                          # [Layer 3 Subsystem 3D] AST Chunker / Contextual Headers / SQLite FTS5 + sqlite-vec + RRF Temporal KB
+    ├── knowledge/                          # [Layer 3 Subsystem 3D] AST Chunker / Contextual Headers / SQLite FTS5 + InProcessBlobVectorIndex + RRF Temporal KB
     ├── bridges/                            # [Layer 3 Peer Runtime] OpenCode Bridge / Codex Bridge Public-Protocol Wrappers
     └── evals/                              # [External Module] Engineering, Multi-Compaction & Temporal KB Anti-Hallucination Benchmarks
 ```

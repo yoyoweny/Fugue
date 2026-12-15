@@ -143,6 +143,10 @@ export interface Messages {
     unknownModelError: string;
     fallbackBanner: (fromLabel: string, toModel: string, detail?: string) => string;
     changesTitle: (count: number) => string;
+    turnMinimapLabel: string;
+    turnCount: (count: number) => string;
+    jumpToTurn: (index: number) => string;
+    emptyPromptFallback: string;
   };
   composer: {
     placeholderEnter: string;
@@ -827,7 +831,11 @@ const ZH_CN: Messages = {
     unknownModelError: '模型请求失败，未返回详细错误信息。',
     fallbackBanner: (fromLabel, toModel, detail) =>
       `${fromLabel} 暂不可用或额度已满，已自动切至 ${toModel} 继续${detail ? ` · ${detail}` : ''}`,
-    changesTitle: (count) => `代码改动（${count}）`
+    changesTitle: (count) => `代码改动（${count}）`,
+    turnMinimapLabel: '对话轮次导航',
+    turnCount: (n) => `${n} 轮`,
+    jumpToTurn: (i) => `跳转到第 ${i} 轮`,
+    emptyPromptFallback: '（空消息）'
   },
   composer: {
     placeholderEnter: '给当前 Agent 发消息…',
@@ -1532,7 +1540,11 @@ const EN: Messages = {
     unknownModelError: 'Model request failed with an unknown error.',
     fallbackBanner: (fromLabel, toModel, detail) =>
       `${fromLabel} reached its quota or is unavailable — switched to ${toModel}${detail ? ` · ${detail}` : ''}`,
-    changesTitle: (count) => `Code changes (${count})`
+    changesTitle: (count) => `Code changes (${count})`,
+    turnMinimapLabel: 'Conversation turns',
+    turnCount: (n) => `${n} ${n === 1 ? 'turn' : 'turns'}`,
+    jumpToTurn: (i) => `Jump to turn ${i}`,
+    emptyPromptFallback: '(Empty message)'
   },
   composer: {
     placeholderEnter: 'Message this Agent…',

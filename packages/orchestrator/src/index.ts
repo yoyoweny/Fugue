@@ -86,10 +86,12 @@ export {
   type GitRepositoryInspection,
   type GitWorktreeEntry,
   type GitWorktreeManagerOptions,
+  type InspectWorktreeSafetyParams,
   type MergeConflictPreview,
   type MergePreviewParams,
   type RemoveWorktreeParams,
-  type WorktreeInfo
+  type WorktreeInfo,
+  type WorktreeSafetyCheck
 } from './worktree-manager.js';
 
 export {

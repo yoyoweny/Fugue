@@ -72,6 +72,7 @@ export function App() {
   const [restartingDaemon, setRestartingDaemon] = useState(false);
   const [isResizingRightPanel, setIsResizingRightPanel] = useState(false);
   const [dataDirPath, setDataDirPath] = useState<string | null>(null);
+  const shellGridRef = useRef<HTMLDivElement | null>(null);
 
   const macOverlay = useMemo(() => isMacOverlayWindow(), []);
   const mod = useMemo(() => modKeyLabel(), []);
@@ -752,6 +753,7 @@ export function App() {
 
   return (
     <div
+      ref={shellGridRef}
       className="fg-shell-grid relative"
       style={{ '--right-panel-width': `${state.rightPanelWidth}px` } as CSSProperties}
       data-sidebar-open={state.sidebarOpen ? 'true' : 'false'}
@@ -853,7 +855,7 @@ export function App() {
 
       <main
         className={`relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)] ${
-          state.sidebarOpen ? 'rounded-tl-[12px]' : ''
+          state.sidebarOpen ? 'fg-canvas-framed' : ''
         }`}
       >
         {/* Seamless 40px macOS Overlay drag & context bar (exact traffic-light centerline) */}
@@ -1214,6 +1216,9 @@ export function App() {
           width={state.rightPanelWidth}
           sidebarOpen={state.sidebarOpen}
           occluded={anyDialogOpen || isResizingRightPanel}
+          onPreviewWidthChange={(nextWidth) => {
+            shellGridRef.current?.style.setProperty('--right-panel-width', `${nextWidth}px`);
+          }}
           onWidthChange={(nextWidth) => store.setRightPanelWidth(nextWidth)}
           onResizingChange={setIsResizingRightPanel}
           onClose={() => store.toggleInspector(false)}

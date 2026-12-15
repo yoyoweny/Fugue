@@ -216,9 +216,14 @@
   html,
   body,
   #root {
+    position: fixed;
+    inset: 0;
     margin: 0;
     padding: 0;
-    block-size: 100%;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
     background-color: var(--surface-canvas);
     color: var(--ink-primary);
     font-family: var(--font-sans);
@@ -677,13 +682,31 @@
 .diff-line-del { display: block; background: var(--tone-rose-soft); color: var(--tone-rose); padding-inline: 6px; }
 .diff-line-hunk { display: block; color: var(--accent-ink); padding-inline: 6px; }
 
-/* Sleek hidden scrollbar for horizontal tab strips */
+/* Sleek hidden scrollbar for horizontal tab strips & modern chat viewport */
 .fg-no-scrollbar {
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
 .fg-no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* Symmetrical top-left & bottom-left inner canvas framing when sidebar is open */
+.fg-canvas-framed {
+  border-radius: 12px 0 0 12px;
+  box-shadow: inset 1px 0 0 var(--edge-whisper);
+}
+
+/* Inner scroll containment (prevents macOS WKWebView whole-window rubber-band bounce) */
+.fg-scroll-contain {
+  overscroll-behavior: contain;
+}
+
+/* Settled historical message row paint/layout virtualization for 120 FPS scrolling */
+.fg-msg-row-settled {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
+  contain: layout style;
 }
 
 /* Publication-grade KaTeX Math Rendering (Dual-Side Dark & Light) */

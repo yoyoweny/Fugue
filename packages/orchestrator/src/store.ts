@@ -27,6 +27,9 @@ import {
   type ProviderFamily,
   type ReasoningEffortLevel,
   type SessionGetHistoryRpcResult,
+  type SwarmBoardEntry,
+  type SwarmSessionSnapshot,
+  type SwarmWorkerStatus,
   type TaskStatus,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
@@ -482,6 +485,21 @@ CREATE TABLE IF NOT EXISTS session_messages (
   PRIMARY KEY (agent_id, seq_order)
 );
 
+CREATE TABLE IF NOT EXISTS swarm_sessions (
+  swarm_id             TEXT PRIMARY KEY,
+  group_id             TEXT NOT NULL,
+  project_id           TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+  coordinator_agent_id TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+  title                TEXT NOT NULL,
+  goal                 TEXT NOT NULL,
+  status               TEXT NOT NULL,
+  max_workers          INTEGER NOT NULL DEFAULT 5,
+  workers_json         TEXT NOT NULL DEFAULT '[]',
+  board_messages_json  TEXT NOT NULL DEFAULT '[]',
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_agents_project ON agents(project_id);
 CREATE INDEX IF NOT EXISTS idx_collab_groups_project_status ON collab_groups(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_collab_members_agent ON collab_group_members(agent_id);
@@ -491,6 +509,8 @@ CREATE INDEX IF NOT EXISTS idx_event_log_project_seq ON event_log(project_id, se
 CREATE INDEX IF NOT EXISTS idx_event_log_project_agent_seq ON event_log(project_id, agent_id, seq);
 CREATE INDEX IF NOT EXISTS idx_session_messages_project_agent ON session_messages(project_id, agent_id, seq_order);
 CREATE INDEX IF NOT EXISTS idx_session_messages_agent_turn ON session_messages(agent_id, turn_index, seq_order);
+CREATE INDEX IF NOT EXISTS idx_swarm_sessions_project ON swarm_sessions(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_swarm_sessions_coordinator ON swarm_sessions(coordinator_agent_id, updated_at DESC);
 `;
 
 /**
@@ -500,11 +520,59 @@ CREATE INDEX IF NOT EXISTS idx_session_messages_agent_turn ON session_messages(a
  */
 const MAX_EPHEMERAL_DELTAS_PER_PROJECT = 512;
 
+interface CachedSessionMessageRow {
+  messageId: string;
+  runId: string | null;
+  modelId: string | null;
+  originProvider: ProviderFamily | null;
+  role: MessageRole;
+  turnIndex: number;
+  blocksJson: string;
+  createdAt: number;
+}
+
+const VALID_SWARM_STATUSES = new Set<SwarmSessionSnapshot['status']>([
+  'active',
+  'completed',
+  'stopped'
+]);
+
+function toSwarmSessionSnapshot(row: SqlRow): SwarmSessionSnapshot {
+  const rawStatus = asString(row.status, 'status') as SwarmSessionSnapshot['status'];
+  const status: SwarmSessionSnapshot['status'] = VALID_SWARM_STATUSES.has(rawStatus)
+    ? rawStatus
+    : 'stopped';
+  const rawWorkers = JSON.parse(asString(row.workers_json, 'workers_json')) as unknown;
+  const rawBoard = JSON.parse(asString(row.board_messages_json, 'board_messages_json')) as unknown;
+  const workers: SwarmWorkerStatus[] = Array.isArray(rawWorkers)
+    ? (rawWorkers as SwarmWorkerStatus[])
+    : [];
+  const boardMessages: SwarmBoardEntry[] = Array.isArray(rawBoard)
+    ? (rawBoard as SwarmBoardEntry[])
+    : [];
+  return {
+    swarmId: asString(row.swarm_id, 'swarm_id'),
+    groupId: asString(row.group_id, 'group_id'),
+    projectId: asString(row.project_id, 'project_id'),
+    coordinatorAgentId: asString(row.coordinator_agent_id, 'coordinator_agent_id'),
+    title: asString(row.title, 'title'),
+    goal: asString(row.goal, 'goal'),
+    status,
+    maxWorkers: asNumber(row.max_workers, 'max_workers'),
+    workers,
+    boardMessages,
+    createdAt: asNumber(row.created_at, 'created_at'),
+    updatedAt: asNumber(row.updated_at, 'updated_at')
+  };
+}
+
 export class OrchestratorStore {
   private readonly db: DatabaseSync;
   private readonly dbPath: string;
   private readonly liveSeqByProject = new Map<string, number>();
   private readonly ephemeralDeltasByProject = new Map<string, EventEnvelope[]>();
+  private readonly persistedMessagesByAgent = new Map<string, Map<number, CachedSessionMessageRow>>();
+  private lastSessionWriteCount = 0;
   private txDepth = 0;
   private closed = false;
 
@@ -552,6 +620,16 @@ export class OrchestratorStore {
       'CREATE INDEX IF NOT EXISTS idx_session_messages_agent_turn ON session_messages(agent_id, turn_index, seq_order);'
     );
 
+    // One-time startup invariant: ensure projects.last_event_seq >= MAX(event_log.seq) so
+    // appendEvent and getLatestEventSeq can read projects.last_event_seq directly without scanning event_log.
+    this.db.exec(
+      `UPDATE projects
+          SET last_event_seq = MAX(
+            last_event_seq,
+            COALESCE((SELECT MAX(seq) FROM event_log WHERE event_log.project_id = projects.project_id), 0)
+          );`
+    );
+
     // v0.3.2 storage hygiene: reclaim legacy pre-v0.3.2 per-token message.delta bloat on startup
     // while keeping monotonic projects.last_event_seq and all durable audit/session records intact.
     const legacyDeltaRow = this.db
@@ -560,13 +638,6 @@ export class OrchestratorStore {
     const legacyDeltaCount = legacyDeltaRow ? asNumber(legacyDeltaRow.total, 'total') : 0;
     if (legacyDeltaCount > 1_000) {
       this.withTransaction(() => {
-        this.db.exec(
-          `UPDATE projects
-              SET last_event_seq = MAX(
-                last_event_seq,
-                COALESCE((SELECT MAX(seq) FROM event_log WHERE event_log.project_id = projects.project_id), 0)
-              );`
-        );
         this.db.prepare("DELETE FROM event_log WHERE event_type = 'message.delta'").run();
       });
       this.checkpointWal();
@@ -625,6 +696,8 @@ export class OrchestratorStore {
       } catch {
         // Best-effort rollback if SQLite already aborted the transaction.
       }
+      this.liveSeqByProject.clear();
+      this.persistedMessagesByAgent.clear();
       throw err;
     } finally {
       this.txDepth -= 1;
@@ -697,9 +770,13 @@ export class OrchestratorStore {
   }
 
   deleteProject(projectId: string): boolean {
+    const projectAgents = this.listProjectAgents(projectId);
     const res = this.db.prepare('DELETE FROM projects WHERE project_id = ?').run(projectId);
     this.liveSeqByProject.delete(projectId);
     this.ephemeralDeltasByProject.delete(projectId);
+    for (const agent of projectAgents) {
+      this.persistedMessagesByAgent.delete(agent.agentId);
+    }
     return Number(res.changes) > 0;
   }
 
@@ -868,9 +945,11 @@ export class OrchestratorStore {
         .run(agentId);
       this.db.prepare('DELETE FROM agent_board_cursors WHERE agent_id = ?').run(agentId);
       this.db.prepare('DELETE FROM collab_group_members WHERE agent_id = ?').run(agentId);
+      this.db.prepare('DELETE FROM swarm_sessions WHERE coordinator_agent_id = ?').run(agentId);
       this.db.prepare('DELETE FROM session_messages WHERE agent_id = ?').run(agentId);
       this.db.prepare('DELETE FROM event_log WHERE agent_id = ?').run(agentId);
       const res = this.db.prepare('DELETE FROM agents WHERE agent_id = ?').run(agentId);
+      this.persistedMessagesByAgent.delete(agentId);
       return Number(res.changes) > 0;
     });
   }
@@ -1337,16 +1416,14 @@ export class OrchestratorStore {
     timestamp?: number;
   }): EventEnvelope<T> {
     return this.withTransaction(() => {
-      const eventRow = this.db
-        .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log WHERE project_id = ?')
-        .get(params.projectId) as SqlRow | undefined;
-      const projRow = this.db
-        .prepare('SELECT COALESCE(last_event_seq, 0) AS last_seq FROM projects WHERE project_id = ?')
-        .get(params.projectId) as SqlRow | undefined;
-      const maxEventSeq = eventRow ? asNumber(eventRow.max_seq, 'max_seq') : 0;
-      const projectLastSeq = projRow ? asNumber(projRow.last_seq, 'last_seq') : 0;
-      const liveSeq = this.liveSeqByProject.get(params.projectId) ?? 0;
-      const nextSeq = Math.max(maxEventSeq, projectLastSeq, liveSeq) + 1;
+      let currentSeq = this.liveSeqByProject.get(params.projectId);
+      if (currentSeq === undefined) {
+        const projRow = this.db
+          .prepare('SELECT COALESCE(last_event_seq, 0) AS last_seq FROM projects WHERE project_id = ?')
+          .get(params.projectId) as SqlRow | undefined;
+        currentSeq = projRow ? asNumber(projRow.last_seq, 'last_seq') : 0;
+      }
+      const nextSeq = currentSeq + 1;
       const createdAt = params.timestamp ?? Date.now();
 
       this.db
@@ -1490,21 +1567,118 @@ export class OrchestratorStore {
   }
 
   getLatestEventSeq(projectId: string): number {
-    const eventRow = this.db
-      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log WHERE project_id = ?')
-      .get(projectId) as SqlRow | undefined;
+    const liveSeq = this.liveSeqByProject.get(projectId);
+    if (liveSeq !== undefined) {
+      return liveSeq;
+    }
     const projRow = this.db
       .prepare('SELECT COALESCE(last_event_seq, 0) AS last_seq FROM projects WHERE project_id = ?')
       .get(projectId) as SqlRow | undefined;
-    const maxEventSeq = eventRow ? asNumber(eventRow.max_seq, 'max_seq') : 0;
     const projectLastSeq = projRow ? asNumber(projRow.last_seq, 'last_seq') : 0;
-    const liveSeq = this.liveSeqByProject.get(projectId) ?? 0;
-    return Math.max(maxEventSeq, projectLastSeq, liveSeq);
+    if (projRow) {
+      this.liveSeqByProject.set(projectId, projectLastSeq);
+    }
+    return projectLastSeq;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8b. Persistent Swarm Sessions
+  // ---------------------------------------------------------------------------
+
+  upsertSwarmSession(snapshot: SwarmSessionSnapshot): void {
+    this.db
+      .prepare(
+        `INSERT INTO swarm_sessions (
+          swarm_id, group_id, project_id, coordinator_agent_id, title, goal,
+          status, max_workers, workers_json, board_messages_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(swarm_id) DO UPDATE SET
+          group_id = excluded.group_id,
+          title = excluded.title,
+          goal = excluded.goal,
+          status = excluded.status,
+          max_workers = excluded.max_workers,
+          workers_json = excluded.workers_json,
+          board_messages_json = excluded.board_messages_json,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        snapshot.swarmId,
+        snapshot.groupId,
+        snapshot.projectId,
+        snapshot.coordinatorAgentId,
+        snapshot.title,
+        snapshot.goal,
+        snapshot.status,
+        snapshot.maxWorkers,
+        JSON.stringify(snapshot.workers),
+        JSON.stringify(snapshot.boardMessages),
+        snapshot.createdAt,
+        snapshot.updatedAt
+      );
+  }
+
+  listSwarmSessions(): SwarmSessionSnapshot[] {
+    const rows = this.db
+      .prepare(
+        `SELECT swarm_id, group_id, project_id, coordinator_agent_id, title, goal,
+                status, max_workers, workers_json, board_messages_json, created_at, updated_at
+           FROM swarm_sessions
+          ORDER BY created_at ASC, updated_at ASC`
+      )
+      .all() as SqlRow[];
+    return rows.map(toSwarmSessionSnapshot);
+  }
+
+  deleteSwarmSession(swarmId: string): boolean {
+    const res = this.db.prepare('DELETE FROM swarm_sessions WHERE swarm_id = ?').run(swarmId);
+    return Number(res.changes) > 0;
   }
 
   // ---------------------------------------------------------------------------
   // 9. Persistent Session Messages & Clean UI History Hydration
   // ---------------------------------------------------------------------------
+
+  getLastSessionWriteCount(): number {
+    return this.lastSessionWriteCount;
+  }
+
+  private loadPersistedSessionRows(agentId: string): Map<number, CachedSessionMessageRow> {
+    const existing = this.persistedMessagesByAgent.get(agentId);
+    if (existing) {
+      return existing;
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT seq_order, message_id, run_id, model_id, origin_provider,
+                role, turn_index, blocks_json, created_at
+           FROM session_messages
+          WHERE agent_id = ?
+          ORDER BY seq_order ASC`
+      )
+      .all(agentId) as SqlRow[];
+    const map = new Map<number, CachedSessionMessageRow>();
+    for (const row of rows) {
+      const seqOrder = asNumber(row.seq_order, 'seq_order');
+      const rawOrigin = asOptionalString(row.origin_provider);
+      const originProvider =
+        rawOrigin !== undefined && VALID_PROVIDER_FAMILIES.has(rawOrigin as ProviderFamily)
+          ? (rawOrigin as ProviderFamily)
+          : null;
+      map.set(seqOrder, {
+        messageId: asString(row.message_id, 'message_id'),
+        runId: asOptionalString(row.run_id) ?? null,
+        modelId: asOptionalString(row.model_id) ?? null,
+        originProvider,
+        role: asString(row.role, 'role') as MessageRole,
+        turnIndex: asNumber(row.turn_index, 'turn_index'),
+        blocksJson: asString(row.blocks_json, 'blocks_json'),
+        createdAt: asNumber(row.created_at, 'created_at')
+      });
+    }
+    this.persistedMessagesByAgent.set(agentId, map);
+    return map;
+  }
 
   replaceAgentMessages(params: {
     projectId: string;
@@ -1513,65 +1687,103 @@ export class OrchestratorStore {
     runId?: string;
     modelId?: string;
   }): void {
+    let writeCount = 0;
     this.withTransaction(() => {
-      const existingMeta = new Map<
+      const cachedRows = this.loadPersistedSessionRows(params.agentId);
+      const existingMetaById = new Map<
         string,
-        { runId?: string; modelId?: string; originProvider?: ProviderFamily }
+        { runId: string | null; modelId: string | null; originProvider: ProviderFamily | null }
       >();
-      const prevRows = this.db
-        .prepare(
-          'SELECT message_id, run_id, model_id, origin_provider FROM session_messages WHERE agent_id = ?'
-        )
-        .all(params.agentId) as SqlRow[];
-      for (const row of prevRows) {
-        const msgId = asString(row.message_id, 'message_id');
-        const runId = asOptionalString(row.run_id);
-        const modelId = asOptionalString(row.model_id);
-        const rawOrigin = asOptionalString(row.origin_provider);
-        const originProvider =
-          rawOrigin !== undefined && VALID_PROVIDER_FAMILIES.has(rawOrigin as ProviderFamily)
-            ? (rawOrigin as ProviderFamily)
-            : undefined;
-        existingMeta.set(msgId, {
-          ...(runId !== undefined ? { runId } : {}),
-          ...(modelId !== undefined ? { modelId } : {}),
-          ...(originProvider !== undefined ? { originProvider } : {})
+      for (const row of cachedRows.values()) {
+        existingMetaById.set(row.messageId, {
+          runId: row.runId,
+          modelId: row.modelId,
+          originProvider: row.originProvider
         });
       }
 
-      this.db.prepare('DELETE FROM session_messages WHERE agent_id = ?').run(params.agentId);
-
-      const insertStmt = this.db.prepare(
+      const upsertStmt = this.db.prepare(
         `INSERT INTO session_messages (
           agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
           role, turn_index, blocks_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id, seq_order) DO UPDATE SET
+          project_id = excluded.project_id,
+          message_id = excluded.message_id,
+          run_id = excluded.run_id,
+          model_id = excluded.model_id,
+          origin_provider = excluded.origin_provider,
+          role = excluded.role,
+          turn_index = excluded.turn_index,
+          blocks_json = excluded.blocks_json,
+          created_at = excluded.created_at`
       );
 
+      const nextCache = new Map<number, CachedSessionMessageRow>();
       for (let i = 0; i < params.messages.length; i += 1) {
         const msg = params.messages[i];
         if (!msg) {
           continue;
         }
-        const prev = existingMeta.get(msg.id);
-        const resolvedRunId = prev?.runId ?? inferRunIdFromMessageId(msg.id) ?? params.runId ?? null;
-        const resolvedModelId = msg.originModelId ?? prev?.modelId ?? params.modelId ?? null;
-        const resolvedOriginProvider = msg.originProvider ?? prev?.originProvider ?? null;
-        insertStmt.run(
+        const prevMeta = existingMetaById.get(msg.id);
+        const resolvedRunId = prevMeta?.runId ?? inferRunIdFromMessageId(msg.id) ?? params.runId ?? null;
+        const resolvedModelId = msg.originModelId ?? prevMeta?.modelId ?? params.modelId ?? null;
+        const resolvedOriginProvider = msg.originProvider ?? prevMeta?.originProvider ?? null;
+        const blocksJson = JSON.stringify(msg.blocks);
+
+        const nextRow: CachedSessionMessageRow = {
+          messageId: msg.id,
+          runId: resolvedRunId,
+          modelId: resolvedModelId,
+          originProvider: resolvedOriginProvider,
+          role: msg.role,
+          turnIndex: msg.turnIndex,
+          blocksJson,
+          createdAt: msg.createdAt
+        };
+        nextCache.set(i, nextRow);
+
+        const prevAtSlot = cachedRows.get(i);
+        if (
+          prevAtSlot !== undefined &&
+          prevAtSlot.messageId === nextRow.messageId &&
+          prevAtSlot.runId === nextRow.runId &&
+          prevAtSlot.modelId === nextRow.modelId &&
+          prevAtSlot.originProvider === nextRow.originProvider &&
+          prevAtSlot.role === nextRow.role &&
+          prevAtSlot.turnIndex === nextRow.turnIndex &&
+          prevAtSlot.blocksJson === nextRow.blocksJson &&
+          prevAtSlot.createdAt === nextRow.createdAt
+        ) {
+          continue;
+        }
+
+        upsertStmt.run(
           params.agentId,
           params.projectId,
           i,
-          msg.id,
-          resolvedRunId,
-          resolvedModelId,
-          resolvedOriginProvider,
-          msg.role,
-          msg.turnIndex,
-          JSON.stringify(msg.blocks),
-          msg.createdAt
+          nextRow.messageId,
+          nextRow.runId,
+          nextRow.modelId,
+          nextRow.originProvider,
+          nextRow.role,
+          nextRow.turnIndex,
+          nextRow.blocksJson,
+          nextRow.createdAt
         );
+        writeCount += 1;
       }
+
+      if (cachedRows.size > params.messages.length) {
+        const delRes = this.db
+          .prepare('DELETE FROM session_messages WHERE agent_id = ? AND seq_order >= ?')
+          .run(params.agentId, params.messages.length);
+        writeCount += Number(delRes.changes ?? 0);
+      }
+
+      this.persistedMessagesByAgent.set(params.agentId, nextCache);
     });
+    this.lastSessionWriteCount = writeCount;
   }
 
   listAgentMessagesWithMeta(agentId: string): StoredSessionMessage[] {

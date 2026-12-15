@@ -9,8 +9,11 @@ import type {
 } from '../state/demo-data';
 import {
   computeCacheHitMetrics,
+  computeSessionEstimatedCost,
   computeStateCardDiff,
   computeSweetSpotGauge,
+  computeTurnEstimatedCost,
+  formatUsdCost,
   type StringSlotDiff
 } from '../state/inspector-metrics';
 import { SelectMenu } from './ui/SelectMenu';
@@ -52,6 +55,7 @@ export function HarnessInspectorDrawer({
   embedded = false
 }: HarnessInspectorDrawerProps) {
   const m = getMessages(locale);
+  const isZh = locale === 'zh-CN';
   const [activeTab, setActiveTab] = useState<InspectorTab>('memory');
   const [selectedCompactionId, setSelectedCompactionId] = useState<string>('');
   const [copiedJson, setCopiedJson] = useState(false);
@@ -105,6 +109,16 @@ export function HarnessInspectorDrawer({
   const cacheMetrics = selectedTurn?.usage
     ? computeCacheHitMetrics(selectedTurn.usage, selectedTurn.ttftMs)
     : undefined;
+
+  const turnCost = useMemo(
+    () => computeTurnEstimatedCost(selectedTurn?.usage, activeModel?.pricingPerMillion),
+    [selectedTurn?.usage, activeModel?.pricingPerMillion]
+  );
+
+  const sessionCost = useMemo(
+    () => computeSessionEstimatedCost(turns, activeModel),
+    [turns, activeModel]
+  );
 
   const compactionDiff = selectedCompaction
     ? computeStateCardDiff(selectedCompaction.previousStateCard, selectedCompaction.stateCard)
@@ -544,6 +558,54 @@ export function HarnessInspectorDrawer({
                           </span>
                         </div>
                       )}
+                      {turnCost && (
+                        <div
+                          data-testid="inspector-turn-cost"
+                          className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2"
+                        >
+                          <span className="text-[11px] text-[var(--ink-muted)]">
+                            {isZh ? '本轮估算费用' : 'Est. turn cost'}
+                          </span>
+                          <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
+                            {formatUsdCost(turnCost.totalCostUsd)}
+                          </span>
+                          {turnCost.cacheSavingsUsd > 0 && (
+                            <span className="font-mono text-[10.5px] text-[var(--tone-emerald)]">
+                              {isZh
+                                ? `缓存省 ${formatUsdCost(turnCost.cacheSavingsUsd)}`
+                                : `-${formatUsdCost(turnCost.cacheSavingsUsd)} cache`}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {sessionCost && (
+                        <div
+                          data-testid="inspector-session-cost"
+                          className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2"
+                        >
+                          <span className="text-[11px] text-[var(--ink-muted)]">
+                            {isZh ? '会话累计估算' : 'Est. session cost'}
+                          </span>
+                          <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
+                            {formatUsdCost(sessionCost.totalCostUsd)}
+                          </span>
+                          <span
+                            className={`font-mono text-[10.5px] ${
+                              sessionCost.cacheSavingsUsd > 0
+                                ? 'text-[var(--tone-emerald)]'
+                                : 'text-[var(--ink-muted)]'
+                            }`}
+                          >
+                            {sessionCost.cacheSavingsUsd > 0
+                              ? isZh
+                                ? `累计省 ${formatUsdCost(sessionCost.cacheSavingsUsd)}`
+                                : `-${formatUsdCost(sessionCost.cacheSavingsUsd)} saved`
+                              : isZh
+                                ? `${sessionCost.pricedTurnCount} 轮累计`
+                                : `${sessionCost.pricedTurnCount} ${sessionCost.pricedTurnCount === 1 ? 'turn' : 'turns'}`}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <span className="text-[12.5px] text-[var(--ink-muted)]">—</span>
@@ -603,14 +665,27 @@ export function HarnessInspectorDrawer({
               </Tabs.Content>
 
               <Tabs.Content value="trace" className="flex flex-col gap-2 outline-none">
-                <span className="pb-1 text-[12.5px] font-semibold text-[var(--ink-primary)]">
-                  {m.inspector.turnTimeline}
-                </span>
+                <div className="flex items-center justify-between gap-2 pb-1">
+                  <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                    {m.inspector.turnTimeline}
+                  </span>
+                  {sessionCost && (
+                    <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                      {isZh
+                        ? `累计估算 ${formatUsdCost(sessionCost.totalCostUsd)}`
+                        : `Est. ${formatUsdCost(sessionCost.totalCostUsd)}`}
+                    </span>
+                  )}
+                </div>
                 <div className="flex flex-col gap-1">
                   {sortedTurns.map((t) => {
                     const isSelected = t.id === selectedTurn.id;
                     const seq = callSeqById.get(t.id) ?? t.turn;
                     const timeStr = formatTurnTime(t.timestamp);
+                    const rowCost = computeTurnEstimatedCost(
+                      t.usage,
+                      activeModel?.pricingPerMillion
+                    );
                     return (
                       <button
                         key={t.id}
@@ -636,6 +711,7 @@ export function HarnessInspectorDrawer({
                             {t.usage
                               ? ` / ${t.usage.outputTokens.toLocaleString()} ${m.inspector.tokensOut}`
                               : ''}
+                            {rowCost ? ` · ${formatUsdCost(rowCost.totalCostUsd)}` : ''}
                           </span>
                           {t.ttftMs !== undefined && timeStr && <span>{timeStr}</span>}
                         </div>

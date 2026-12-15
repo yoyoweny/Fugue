@@ -77,6 +77,20 @@ export interface RemoveWorktreeParams {
   deleteBranch?: boolean;
 }
 
+export interface InspectWorktreeSafetyParams {
+  workspaceRoot: string;
+  worktreePath: string;
+  branchName?: string;
+  baseRef?: string;
+}
+
+export interface WorktreeSafetyCheck {
+  hasUncommittedChanges: boolean;
+  dirtyFiles: string[];
+  unmergedCommitCount: number;
+  baseRefUsed?: string;
+}
+
 interface GitCommandResult {
   exitCode: number;
   stdout: string;
@@ -525,6 +539,101 @@ export class GitWorktreeManager {
       hasConflicts: legacyParsed.hasConflicts,
       conflictingFiles: legacyParsed.conflictingFiles,
       rawOutput: legacyRes.stdout
+    };
+  }
+
+  /**
+   * Inspects a managed Git worktree before removal or switching back to `shared_tree`
+   * to detect uncommitted/untracked changes and unmerged commits ahead of the base ref.
+   */
+  async inspectWorktreeSafety(params: InspectWorktreeSafetyParams): Promise<WorktreeSafetyCheck> {
+    const dirtyFiles: string[] = [];
+    let canonicalWorktree: string | undefined;
+
+    try {
+      const info = await stat(params.worktreePath);
+      if (info.isDirectory()) {
+        canonicalWorktree = await realpath(params.worktreePath);
+      }
+    } catch {
+      canonicalWorktree = undefined;
+    }
+
+    if (canonicalWorktree) {
+      const statusRes = await runGit(canonicalWorktree, ['status', '--porcelain']);
+      if (statusRes.exitCode === 0) {
+        for (const rawLine of statusRes.stdout.split(/\r?\n/)) {
+          if (rawLine.trim().length === 0) {
+            continue;
+          }
+          const fileEntry = rawLine.length > 3 ? rawLine.slice(3).trim() : rawLine.trim();
+          if (fileEntry.length > 0) {
+            dirtyFiles.push(fileEntry);
+          }
+        }
+      }
+    }
+
+    let unmergedCommitCount = 0;
+    let baseRefUsed: string | undefined;
+
+    let repoRoot: string | undefined;
+    try {
+      repoRoot = await this.resolveVerifiedRepoRoot(params.workspaceRoot);
+    } catch {
+      repoRoot = undefined;
+    }
+
+    if (repoRoot) {
+      let branchRef = params.branchName?.trim();
+      if (!branchRef && canonicalWorktree) {
+        try {
+          const registered = await this.listWorktrees(repoRoot);
+          for (const entry of registered) {
+            const entryCanonical = await resolveCanonicalMaybeMissing(entry.worktreePath);
+            if (entryCanonical === canonicalWorktree && entry.branch) {
+              branchRef = entry.branch;
+              break;
+            }
+          }
+        } catch {
+          // Ignore lookup error; keep branchRef undefined.
+        }
+      }
+
+      if (branchRef) {
+        const safeBranch = assertSafeGitRef(branchRef, 'branchName');
+        const candidateBases: string[] = [];
+        if (params.baseRef && params.baseRef.trim().length > 0) {
+          candidateBases.push(assertSafeGitRef(params.baseRef, 'baseRef'));
+        }
+        if (!candidateBases.includes('HEAD')) {
+          candidateBases.push('HEAD');
+        }
+
+        for (const candidateBase of candidateBases) {
+          const countRes = await runGit(repoRoot, [
+            'rev-list',
+            '--count',
+            `${candidateBase}..${safeBranch}`
+          ]);
+          if (countRes.exitCode === 0) {
+            const parsed = Number.parseInt(countRes.stdout.trim(), 10);
+            if (Number.isFinite(parsed) && parsed >= 0) {
+              unmergedCommitCount = parsed;
+              baseRefUsed = candidateBase;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      hasUncommittedChanges: dirtyFiles.length > 0,
+      dirtyFiles,
+      unmergedCommitCount,
+      ...(baseRefUsed !== undefined ? { baseRefUsed } : {})
     };
   }
 

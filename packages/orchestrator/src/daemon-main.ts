@@ -410,8 +410,9 @@ export async function startLocalDaemonFromEnv(
     fallbackModelId: cfg.fallbackModelId ?? null
   });
 
+  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.3.3';
   const mcpManager = new McpToolManager({
-    clientInfo: { name: 'fugue-daemon', version: '0.2.10' }
+    clientInfo: { name: 'fugue-daemon', version: mcpClientVersion }
   });
   const mcpStatuses = new Map<string, McpServerRuntimeStatus>();
   const mcpLocks = new Map<string, Promise<unknown>>();
@@ -434,7 +435,7 @@ export async function startLocalDaemonFromEnv(
     server: McpServerConfigItem
   ): Promise<McpServerRuntimeStatus> => {
     const probeManager = new McpToolManager({
-      clientInfo: { name: 'fugue-daemon-probe', version: '0.2.10' }
+      clientInfo: { name: 'fugue-daemon-probe', version: mcpClientVersion }
     });
     const timed = createTimedAbortSignal(DEFAULT_MCP_CONNECT_TIMEOUT_MS, mcpShutdownAbort.signal);
     try {

@@ -18,6 +18,7 @@ import {
   PTY_OUTPUT_EVENT,
   StreamDeltaBatcher,
   UPDATER_PROGRESS_EVENT,
+  WORKSPACE_DIFF_DEBOUNCE_MS,
   WorkbenchStore,
   browserHideAll,
   browserTabAction,
@@ -26,10 +27,13 @@ import {
   browserTabNavigate,
   browserTabOpen,
   computeCacheHitMetrics,
+  computeSessionEstimatedCost,
   computeStateCardDiff,
   computeSweetSpotGauge,
+  computeTurnEstimatedCost,
   createDemoWorkbenchSnapshot,
   createTauriUpdaterClient,
+  formatUsdCost,
   isNativeBrowserSupported,
   isNativePtySupported,
   listenBrowserUrlChanged,
@@ -3212,5 +3216,372 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
 
     store.dispose();
     expect(liveStreamCancelled).toBe(true);
+  });
+
+  it('v0.3.3 coalesces workspace.gitDiff bursts with a 350ms trailing debounce and cleans up on dispose', async () => {
+    let diffRpcCalls = 0;
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55114',
+      daemonToken: 'b'.repeat(64),
+      clientId: 'fugue_wb_debounce',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/events')) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+            }
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+
+        const req = JSON.parse(String(init?.body ?? '{}')) as {
+          id: string;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        let result: unknown = null;
+        switch (req.method) {
+          case 'gateway.ping':
+            result = { ok: true };
+            break;
+          case 'project.list':
+            result = [
+              {
+                projectId: 'proj-debounce',
+                name: 'Debounce',
+                workspaceRoot: '/ws/debounce',
+                createdAt: 1_700_000_000_000
+              }
+            ];
+            break;
+          case 'agent.list':
+            result =
+              req.params?.projectId === 'proj-debounce'
+                ? [
+                    {
+                      agentId: 'ag-debounce',
+                      projectId: 'proj-debounce',
+                      displayName: 'Alpha',
+                      engineType: 'native',
+                      modelId: 'deepseek-flash',
+                      lifecycleState: 'WAITING',
+                      createdAt: 1_700_000_000_000
+                    }
+                  ]
+                : [];
+            break;
+          case 'collab.listGroups':
+          case 'collab.listMembers':
+          case 'collab.listTasks':
+          case 'collab.listBoardMessages':
+          case 'kb.listCollections':
+          case 'kb.listDocuments':
+            result = [];
+            break;
+          case 'model.listProfiles':
+          case 'model.listConfigured':
+            result = { models: [] };
+            break;
+          case 'provider.listCredentials':
+            result = { credentials: [], accounts: [] };
+            break;
+          case 'bridge.listStatus':
+            result = { bridges: [] };
+            break;
+          case 'permissions.getPolicy':
+            result = {
+              policy: {
+                mode: 'auto',
+                workspaceWritePolicy: 'auto',
+                allowSafeReadOnlyShell: true,
+                allowedCommandPrefixes: [],
+                deniedCommandPatterns: []
+              }
+            };
+            break;
+          case 'preferences.get':
+            result = {
+              preferences: {
+                customInstructions: '',
+                defaultExpandThinking: false,
+                desktopNotifications: true
+              }
+            };
+            break;
+          case 'mcp.listServers':
+            result = { servers: [], statuses: [] };
+            break;
+          case 'swarm.getSession':
+            result = { swarm: null };
+            break;
+          case 'session.getHistory':
+            result = {
+              projectId: req.params?.projectId,
+              agentId: req.params?.agentId,
+              latestSeq: 0,
+              messages: [],
+              inspectorTurns: [],
+              pendingApprovals: [],
+              pendingChoices: []
+            };
+            break;
+          case 'workspace.gitDiff':
+            diffRpcCalls += 1;
+            result = {
+              isGitRepo: true,
+              branch: 'main',
+              files: [
+                {
+                  path: `src/change-${diffRpcCalls}.ts`,
+                  status: 'modified',
+                  staged: false,
+                  additions: 3,
+                  deletions: 1,
+                  diff: '+export const ok = true;'
+                }
+              ]
+            };
+            break;
+          default:
+            result = null;
+        }
+
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    await (
+      store as unknown as {
+        hydrateLiveSession: (
+          client: DaemonGatewayClient,
+          conn: { port: number; baseUrl: string; daemonToken: string },
+          source: 'env'
+        ) => Promise<void>;
+      }
+    ).hydrateLiveSession(
+      client,
+      { port: 55114, baseUrl: 'http://127.0.0.1:55114', daemonToken: 'b'.repeat(64) },
+      'env'
+    );
+
+    // Flush any startup diff refresh before starting deterministic fake-timer assertions
+    await store.refreshWorkspaceDiff('ag-debounce', { immediate: true });
+    diffRpcCalls = 0;
+
+    expect(WORKSPACE_DIFF_DEBOUNCE_MS).toBe(350);
+    vi.useFakeTimers();
+    try {
+      const burstPromises: Array<ReturnType<WorkbenchStore['refreshWorkspaceDiff']>> = [];
+      for (let i = 0; i < 5; i += 1) {
+        burstPromises.push(store.refreshWorkspaceDiff('ag-debounce'));
+        if (i < 4) {
+          vi.advanceTimersByTime(100);
+        }
+      }
+
+      // Still inside trailing 350ms window after the 5th call -> zero gitDiff RPCs yet
+      vi.advanceTimersByTime(349);
+      expect(diffRpcCalls).toBe(0);
+
+      // Crossing trailing 350ms threshold executes exactly 1 coalesced RPC for all 5 callers
+      await vi.advanceTimersByTimeAsync(1);
+      const burstResults = await Promise.all(burstPromises);
+      expect(diffRpcCalls).toBe(1);
+      for (const res of burstResults) {
+        expect(res?.files[0]?.path).toBe('src/change-1.ts');
+      }
+
+      // Disposing cancels any pending debounced refresh and resolves awaiting callers to null
+      const pendingBeforeDispose = store.refreshWorkspaceDiff('ag-debounce');
+      store.dispose();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await pendingBeforeDispose).toBeNull();
+      expect(diffRpcCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('v0.3.3 isolates per-agent messagesByAgent array references during background streaming', async () => {
+    const dataset = createDemoWorkbenchSnapshot();
+    const store = new WorkbenchStore(dataset);
+    const initial = store.getSnapshot();
+
+    const foregroundAgent = initial.agents.find((a) => a.agentId === initial.activeAgentId)!;
+    const backgroundAgent = initial.agents.find((a) => a.agentId !== foregroundAgent.agentId)!;
+    expect(foregroundAgent).toBeDefined();
+    expect(backgroundAgent).toBeDefined();
+
+    const initialForegroundBucket = initial.messagesByAgent[foregroundAgent.agentId];
+    const initialBackgroundBucket = initial.messagesByAgent[backgroundAgent.agentId];
+    expect(initialForegroundBucket).toEqual(
+      initial.messages.filter((m) => m.agentId === foregroundAgent.agentId)
+    );
+
+    // Stream thinking + text deltas into the background agent
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: backgroundAgent.projectId,
+        agentId: backgroundAgent.agentId,
+        runId: 'run-bg-iso-1',
+        seq: 101,
+        payload: {
+          type: 'message.delta',
+          turn: 9,
+          channel: 'thinking',
+          delta: 'Analyzing module boundaries...'
+        }
+      })
+    );
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: backgroundAgent.projectId,
+        agentId: backgroundAgent.agentId,
+        runId: 'run-bg-iso-1',
+        seq: 102,
+        payload: {
+          type: 'message.delta',
+          turn: 9,
+          channel: 'text',
+          delta: 'Background patch verified.'
+        }
+      })
+    );
+
+    // Wait past background batcher cadence (96ms) so applyStreamBatches commits
+    await new Promise((resolve) => setTimeout(resolve, 140));
+
+    const afterStream = store.getSnapshot();
+    // Foreground agent keeps exact array reference (strict ===)
+    expect(afterStream.messagesByAgent[foregroundAgent.agentId]).toBe(initialForegroundBucket);
+    // Background agent received a new isolated array matching state.messages
+    expect(afterStream.messagesByAgent[backgroundAgent.agentId]).not.toBe(initialBackgroundBucket);
+    expect(afterStream.messagesByAgent[backgroundAgent.agentId]).toEqual(
+      afterStream.messages.filter((m) => m.agentId === backgroundAgent.agentId)
+    );
+    const streamedBubble = afterStream.messagesByAgent[backgroundAgent.agentId]?.at(-1);
+    expect(streamedBubble?.thinking).toContain('Analyzing module boundaries');
+    expect(streamedBubble?.text).toContain('Background patch verified.');
+
+    // Non-streaming message mutation on background agent also preserves foreground ref
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: backgroundAgent.projectId,
+        agentId: backgroundAgent.agentId,
+        runId: 'run-bg-iso-2',
+        seq: 103,
+        payload: {
+          type: 'message.user',
+          turn: 10,
+          messageId: 'bg-user-msg-10',
+          text: 'Follow-up check',
+          source: 'user'
+        }
+      })
+    );
+    const afterUserMsg = store.getSnapshot();
+    expect(afterUserMsg.messagesByAgent[foregroundAgent.agentId]).toBe(initialForegroundBucket);
+    expect(afterUserMsg.messagesByAgent[backgroundAgent.agentId]?.at(-1)?.text).toBe(
+      'Follow-up check'
+    );
+
+    store.dispose();
+  });
+
+  it('v0.3.3 computes read-only estimated turn & session USD costs and cache savings accurately', () => {
+    const claudePricing = { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75, output: 15.0 };
+
+    // Total-inclusive prompt tokens (demo-data / OpenAI / DeepSeek / Gemini convention)
+    const inclusiveCost = computeTurnEstimatedCost(
+      {
+        inputTokens: 119_100,
+        cacheReadTokens: 98_240,
+        cacheWriteTokens: 12_450,
+        outputTokens: 1_280
+      },
+      claudePricing
+    );
+    expect(inclusiveCost).not.toBeNull();
+    expect(inclusiveCost!.inputCostUsd).toBeCloseTo(0.02523, 6);
+    expect(inclusiveCost!.cacheReadCostUsd).toBeCloseTo(0.029472, 6);
+    expect(inclusiveCost!.cacheWriteCostUsd).toBeCloseTo(0.0466875, 6);
+    expect(inclusiveCost!.outputCostUsd).toBeCloseTo(0.0192, 6);
+    expect(inclusiveCost!.totalCostUsd).toBeCloseTo(0.1205895, 6);
+    expect(inclusiveCost!.cacheSavingsUsd).toBeCloseTo(0.265248, 6);
+
+    // Live Anthropic API convention where input_tokens is uncached-only (< cacheRead + cacheWrite)
+    const anthropicLiveCost = computeTurnEstimatedCost(
+      {
+        inputTokens: 120,
+        cacheReadTokens: 2_800,
+        cacheWriteTokens: 450,
+        outputTokens: 195
+      },
+      claudePricing
+    );
+    expect(anthropicLiveCost).not.toBeNull();
+    expect(anthropicLiveCost!.inputCostUsd).toBeCloseTo((120 * 3.0) / 1_000_000, 6);
+    expect(anthropicLiveCost!.cacheReadCostUsd).toBeCloseTo((2_800 * 0.3) / 1_000_000, 6);
+    expect(anthropicLiveCost!.cacheWriteCostUsd).toBeCloseTo((450 * 3.75) / 1_000_000, 6);
+    expect(anthropicLiveCost!.outputCostUsd).toBeCloseTo((195 * 15.0) / 1_000_000, 6);
+
+    // Missing usage or pricing returns null cleanly (no fake $0.00 noise)
+    expect(computeTurnEstimatedCost(undefined, claudePricing)).toBeNull();
+    expect(
+      computeTurnEstimatedCost(
+        { inputTokens: 1_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100 },
+        undefined
+      )
+    ).toBeNull();
+
+    // Session aggregation sums priced turns and tracks savings
+    const sessionCost = computeSessionEstimatedCost(
+      [
+        {
+          modelId: 'claude-sonnet-4-5',
+          usage: {
+            inputTokens: 119_100,
+            cacheReadTokens: 98_240,
+            cacheWriteTokens: 12_450,
+            outputTokens: 1_280
+          }
+        },
+        {
+          modelId: 'claude-sonnet-4-5'
+        },
+        {
+          modelId: 'claude-sonnet-4-5',
+          usage: {
+            inputTokens: 20_000,
+            cacheReadTokens: 15_000,
+            cacheWriteTokens: 0,
+            outputTokens: 500
+          }
+        }
+      ],
+      { id: 'claude-sonnet-4-5', pricingPerMillion: claudePricing }
+    );
+    expect(sessionCost).not.toBeNull();
+    expect(sessionCost!.pricedTurnCount).toBe(2);
+    expect(sessionCost!.totalTurnCount).toBe(3);
+    expect(sessionCost!.totalCostUsd).toBeCloseTo(0.1205895 + 0.027, 6);
+    expect(sessionCost!.cacheSavingsUsd).toBeCloseTo(0.265248 + 0.0405, 6);
+    expect(computeSessionEstimatedCost([{ modelId: 'custom-unpriced' }])).toBeNull();
+
+    // Compact USD formatting thresholds
+    expect(formatUsdCost(0)).toBe('$0.00');
+    expect(formatUsdCost(0.00004)).toBe('<$0.0001');
+    expect(formatUsdCost(0.0042)).toBe('$0.0042');
+    expect(formatUsdCost(0.1206)).toBe('$0.121');
+    expect(formatUsdCost(1.246)).toBe('$1.25');
   });
 });

@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import type {
   AgentInstanceSummary,
+  CanonicalMessage,
   DaemonHandshakeBeacon,
   EventEnvelope,
   InferenceRequest,
@@ -153,7 +154,7 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     });
     orchestratorsToClose.push(orch);
 
-    // Verify SQLite WAL mode and all 9 architectural tables exist
+    // Verify SQLite WAL mode and all 10 architectural tables exist
     expect(store.getJournalMode().toLowerCase()).toBe('wal');
     expect(store.listTableNames()).toEqual([
       'agent_board_cursors',
@@ -164,7 +165,8 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
       'collab_groups',
       'event_log',
       'projects',
-      'session_messages'
+      'session_messages',
+      'swarm_sessions'
     ]);
 
     // Symlink canonicalization via fs.realpath maps alias back to the exact same project
@@ -1815,5 +1817,268 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
 
     unsub();
     host.close();
+  });
+
+  it('persists session_messages incrementally in O(1) per turn and tracks monotonic event seq without MAX(seq) scans', async () => {
+    const tempBase = await makeTempDir('ca-v033-store-perf-');
+    const workspaceRoot = join(tempBase, 'workspace');
+    const dbPath = join(tempBase, 'orchestrator.sqlite');
+    await mkdir(workspaceRoot, { recursive: true });
+
+    const orch1 = new LocalWorkspaceOrchestrator({ dbPath });
+    const project = await orch1.registerProject('Store Perf Project', workspaceRoot);
+    const agent = await orch1.createAgent({
+      projectId: project.projectId,
+      displayName: 'Perf Agent',
+      modelId: 'gpt-4o-mini'
+    });
+
+    const makeMsg = (index: number, text: string): CanonicalMessage => ({
+      id: `msg_${index}`,
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      turnIndex: Math.floor(index / 2) + 1,
+      createdAt: 1_700_000_000_000 + index * 100,
+      blocks: [{ type: 'text', text }]
+    });
+
+    // 1. Seed 20 messages -> 20 initial upserts
+    const messages: CanonicalMessage[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      messages.push(makeMsg(i, `Message payload #${i}`));
+    }
+    orch1.store.replaceAgentMessages({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      messages,
+      runId: 'run_seed',
+      modelId: 'gpt-4o-mini'
+    });
+    expect(orch1.store.getLastSessionWriteCount()).toBe(20);
+
+    // 2. Append 1 new message -> strictly O(1) single row write (NOT 21 deletes + 21 inserts!)
+    messages.push(makeMsg(20, 'Turn 11 appended message'));
+    orch1.store.replaceAgentMessages({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      messages,
+      runId: 'run_append',
+      modelId: 'gpt-4o-mini'
+    });
+    expect(orch1.store.getLastSessionWriteCount()).toBe(1);
+
+    // 3. Re-persisting identical list -> 0 SQLite writes
+    orch1.store.replaceAgentMessages({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      messages,
+      runId: 'run_noop',
+      modelId: 'gpt-4o-mini'
+    });
+    expect(orch1.store.getLastSessionWriteCount()).toBe(0);
+
+    // 4. Updating a single historical message (e.g. archived tool output) -> 1 row write
+    messages[3] = makeMsg(3, '[Archived content pointer #3]');
+    orch1.store.replaceAgentMessages({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      messages,
+      runId: 'run_archive',
+      modelId: 'gpt-4o-mini'
+    });
+    expect(orch1.store.getLastSessionWriteCount()).toBe(1);
+
+    // 5. Trimming 2 trailing messages (rollback) -> 2 tail row deletes, 0 rewrites of 0..18
+    const trimmed = messages.slice(0, 19);
+    orch1.store.replaceAgentMessages({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      messages: trimmed,
+      runId: 'run_trim',
+      modelId: 'gpt-4o-mini'
+    });
+    expect(orch1.store.getLastSessionWriteCount()).toBe(2);
+
+    // 6. Monotonic event sequence tracking via projects.last_event_seq + in-memory cache
+    const ev1 = orch1.recordEvent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: 'run_ev',
+      payload: { type: 'run.started', modelId: 'gpt-4o-mini', workspaceRoot }
+    });
+    const ev2 = orch1.recordEvent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: 'run_ev',
+      payload: {
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 }
+      }
+    });
+    expect(ev1.seq).toBe(1);
+    expect(ev2.seq).toBe(2);
+    expect(orch1.store.getLatestEventSeq(project.projectId)).toBe(2);
+
+    orch1.close();
+
+    // Reopen from SQLite and confirm canonical messages + event seq survived cleanly
+    const orch2 = new LocalWorkspaceOrchestrator({ dbPath });
+    orchestratorsToClose.push(orch2);
+    const reloaded = orch2.store.listAgentMessages(agent.agentId);
+    expect(reloaded).toHaveLength(19);
+    expect(reloaded[3]?.blocks[0]).toEqual({
+      type: 'text',
+      text: '[Archived content pointer #3]'
+    });
+    expect(orch2.store.getLatestEventSeq(project.projectId)).toBe(2);
+    const ev3 = orch2.recordEvent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: 'run_ev_2',
+      payload: { type: 'run.started', modelId: 'gpt-4o-mini', workspaceRoot }
+    });
+    expect(ev3.seq).toBe(3);
+  });
+
+  it('protects dirty or unmerged git worktrees when switching agent.updateConfig back to shared_tree unless forceWorktreeRemoval is true', async () => {
+    const tempBase = await makeTempDir('ca-v033-wt-safety-');
+    const repoDir = join(tempBase, 'repo');
+    const worktreesDir = join(tempBase, 'worktrees');
+    await mkdir(repoDir, { recursive: true });
+
+    await runGitCmd(repoDir, ['init']);
+    await runGitCmd(repoDir, ['config', 'user.name', 'Fugue Test']);
+    await runGitCmd(repoDir, ['config', 'user.email', 'test@fugue.local']);
+    await writeFile(join(repoDir, 'README.md'), '# Safety Test Repo\n', 'utf8');
+    await runGitCmd(repoDir, ['add', '.']);
+    await runGitCmd(repoDir, ['commit', '-m', 'initial commit']);
+
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: ':memory:' });
+    orchestratorsToClose.push(orch);
+    const worktreeManager = new GitWorktreeManager({ worktreeBaseDir: worktreesDir });
+    const gateway = new LocalDaemonGateway(orch, {
+      worktreeManager,
+      sseHeartbeatMs: 0
+    });
+    const started = await gateway.start();
+    gatewaysToStop.push(gateway);
+
+    const project = await orch.registerProject('Worktree Safety Project', repoDir);
+    const agent = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Safe Coder',
+      modelId: 'gpt-4o-mini'
+    });
+
+    const callRpc = async <T>(
+      method: string,
+      params: Record<string, unknown>
+    ): Promise<JsonRpcResponse<T>> => {
+      const res = await fetch(`${started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `${method}_${Date.now()}`,
+          method,
+          params
+        })
+      });
+      return (await res.json()) as JsonRpcResponse<T>;
+    };
+
+    // 1. Provision isolated worktree via agent.updateConfig
+    const toWtRes = await callRpc<AgentInstanceSummary>('agent.updateConfig', {
+      agentId: agent.agentId,
+      isolationMode: 'git_worktree'
+    });
+    expect('error' in toWtRes).toBe(false);
+    if ('error' in toWtRes) {
+      throw new Error(`Unexpected RPC error: ${toWtRes.error.message}`);
+    }
+    const wtPath = toWtRes.result.worktreePath;
+    const wtBranch = toWtRes.result.worktreeBranch;
+    expect(wtPath).toBeTruthy();
+    expect(wtBranch).toMatch(/^ca\//);
+
+    // 2. Dirty working tree (uncommitted untracked file) -> MUST refuse switch to shared_tree
+    await writeFile(join(wtPath!, 'uncommitted-wip.ts'), 'export const wip = 1;\n', 'utf8');
+    const dirtySafety = await worktreeManager.inspectWorktreeSafety({
+      workspaceRoot: repoDir,
+      worktreePath: wtPath!,
+      ...(wtBranch ? { branchName: wtBranch } : {})
+    });
+    expect(dirtySafety.hasUncommittedChanges).toBe(true);
+    expect(dirtySafety.dirtyFiles).toContain('uncommitted-wip.ts');
+    expect(dirtySafety.unmergedCommitCount).toBe(0);
+
+    const blockedDirtyRes = await callRpc<AgentInstanceSummary>('agent.updateConfig', {
+      agentId: agent.agentId,
+      isolationMode: 'shared_tree'
+    });
+    expect('error' in blockedDirtyRes).toBe(true);
+    if ('error' in blockedDirtyRes) {
+      expect(blockedDirtyRes.error.message).toMatch(/uncommitted file/i);
+      expect(blockedDirtyRes.error.message).toContain('uncommitted-wip.ts');
+    }
+    expect(orch.store.getAgent(agent.agentId)?.isolationMode).toBe('git_worktree');
+
+    // 3. Clean working tree with 1 unmerged commit -> MUST ALSO refuse switch to shared_tree
+    await runGitCmd(wtPath!, ['add', 'uncommitted-wip.ts']);
+    await runGitCmd(wtPath!, ['commit', '-m', 'unmerged feature commit']);
+    const unmergedSafety = await worktreeManager.inspectWorktreeSafety({
+      workspaceRoot: repoDir,
+      worktreePath: wtPath!,
+      ...(wtBranch ? { branchName: wtBranch } : {})
+    });
+    expect(unmergedSafety.hasUncommittedChanges).toBe(false);
+    expect(unmergedSafety.unmergedCommitCount).toBe(1);
+
+    const blockedUnmergedRes = await callRpc<AgentInstanceSummary>('agent.updateConfig', {
+      agentId: agent.agentId,
+      isolationMode: 'shared_tree'
+    });
+    expect('error' in blockedUnmergedRes).toBe(true);
+    if ('error' in blockedUnmergedRes) {
+      expect(blockedUnmergedRes.error.message).toMatch(/1 unmerged commit/i);
+    }
+    expect(orch.store.getAgent(agent.agentId)?.isolationMode).toBe('git_worktree');
+
+    // 4. Explicit forceWorktreeRemoval: true -> removes dirty/unmerged worktree and switches cleanly
+    const forcedRes = await callRpc<AgentInstanceSummary>('agent.updateConfig', {
+      agentId: agent.agentId,
+      isolationMode: 'shared_tree',
+      forceWorktreeRemoval: true
+    });
+    expect('error' in forcedRes).toBe(false);
+    if (!('error' in forcedRes)) {
+      expect(forcedRes.result.isolationMode).toBe('shared_tree');
+      expect(forcedRes.result.worktreePath).toBeUndefined();
+      expect(forcedRes.result.worktreeBranch).toBeUndefined();
+    }
+
+    // 5. Clean worktree (no dirty files, 0 unmerged commits) -> switches back WITHOUT force
+    const toWtCleanRes = await callRpc<AgentInstanceSummary>('agent.updateConfig', {
+      agentId: agent.agentId,
+      isolationMode: 'git_worktree'
+    });
+    expect('error' in toWtCleanRes).toBe(false);
+    if (!('error' in toWtCleanRes)) {
+      expect(toWtCleanRes.result.worktreePath).toBeTruthy();
+    }
+
+    const cleanBackRes = await callRpc<AgentInstanceSummary>('agent.updateConfig', {
+      agentId: agent.agentId,
+      isolationMode: 'shared_tree'
+    });
+    expect('error' in cleanBackRes).toBe(false);
+    if (!('error' in cleanBackRes)) {
+      expect(cleanBackRes.result.isolationMode).toBe('shared_tree');
+      expect(cleanBackRes.result.worktreePath).toBeUndefined();
+    }
   });
 });

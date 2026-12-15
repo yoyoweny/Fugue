@@ -1130,4 +1130,180 @@ describe('SwarmEngine & v0.3.0 Interactive Choices / General Tools', () => {
     expect(resourceGovernor.getStatus().activeHeavyTools).toBe(0);
     expect(resourceGovernor.getStatus().activeRuns).toBe(0);
   });
+
+  it('persists Swarm session metadata and board messages in SQLite across daemon restarts and reconciles interrupted active sessions to stopped', async () => {
+    const tempRoot = makeTempDir('fugue-swarm-restart-');
+    const workspaceRoot = makeTempDir('fugue-swarm-restart-ws-');
+    const dbPath = path.join(tempRoot, 'orchestrator.sqlite');
+
+    const model = makeModel('claude-sonnet-4-5', 'anthropic', 'anthropic-messages');
+    let coordTurn = 0;
+    let auditorTurn = 0;
+
+    const providerResolver = (
+      agent: { displayName: string },
+      _m: ModelProfile
+    ): ModelProviderAdapter => ({
+      family: 'anthropic',
+      async *streamInference(): AsyncIterable<ProviderStreamChunk> {
+        if (agent.displayName === 'Restart Lead') {
+          coordTurn += 1;
+          if (coordTurn === 1) {
+            yield* chunksOf([
+              { type: 'tool_call_start', index: 0, callId: 'sp_auditor', toolName: 'swarm_spawn_worker' },
+              {
+                type: 'tool_call_args_delta',
+                index: 0,
+                argsDelta: JSON.stringify({
+                  name: 'auditor',
+                  roleDirective: 'Inspect SQLite persistence invariants.',
+                  brief: 'Post your initial findings to the board.',
+                  title: 'Restart Survival Audit',
+                  goal: 'Verify swarm state persists cleanly across daemon restart'
+                })
+              },
+              {
+                type: 'usage',
+                usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 30 }
+              },
+              { type: 'done', stopReason: 'tool_calls' }
+            ])();
+            return;
+          }
+          yield* chunksOf([
+            { type: 'text_delta', delta: 'Dispatched @auditor; awaiting report.' },
+            {
+              type: 'usage',
+              usage: { inputTokens: 110, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 15 }
+            },
+            { type: 'done', stopReason: 'end_turn' }
+          ])();
+          return;
+        }
+
+        auditorTurn += 1;
+        if (auditorTurn === 1) {
+          yield* chunksOf([
+            { type: 'tool_call_start', index: 0, callId: 'aud_post', toolName: 'swarm_post_board' },
+            {
+              type: 'tool_call_args_delta',
+              index: 0,
+              argsDelta: JSON.stringify({
+                content: 'SQLite swarm_sessions checkpoint recorded before restart.'
+              })
+            },
+            {
+              type: 'usage',
+              usage: { inputTokens: 90, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 25 }
+            },
+            { type: 'done', stopReason: 'tool_calls' }
+          ])();
+          return;
+        }
+        yield* chunksOf([
+          { type: 'text_delta', delta: 'Checkpoint posted on board.' },
+          {
+            type: 'usage',
+            usage: { inputTokens: 95, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 12 }
+          },
+          { type: 'done', stopReason: 'end_turn' }
+        ])();
+      }
+    });
+
+    // Session 1: Start Swarm and let worker post a board entry while session remains active
+    const orch1 = new LocalWorkspaceOrchestrator({ dbPath });
+    const host1 = new AgentSessionHost({
+      orchestrator: orch1,
+      modelRegistry: { [model.id]: model },
+      provider: providerResolver
+    });
+    const swarm1 = new SwarmEngine({
+      orchestrator: orch1,
+      sessionHost: host1,
+      stallTimeoutMs: 0
+    });
+    host1.attachSwarmEngine(swarm1);
+
+    const project = await orch1.registerProject('Restart Swarm Project', workspaceRoot);
+    const coordinator = await orch1.createAgent({
+      projectId: project.projectId,
+      displayName: 'Restart Lead',
+      modelId: model.id
+    });
+
+    await host1.sendPrompt({
+      projectId: project.projectId,
+      agentId: coordinator.agentId,
+      prompt: 'Launch restart persistence audit.',
+      swarmMode: true
+    });
+
+    await waitForCondition(() => {
+      const snap = swarm1.getSessionForAgent(project.projectId, coordinator.agentId);
+      const auditor = snap?.workers.find((w) => w.name === 'auditor');
+      return (
+        snap !== null &&
+        snap.boardMessages.length >= 2 &&
+        auditor !== undefined &&
+        auditor.turnsCompleted >= 1 &&
+        !host1.isAgentRunning(coordinator.agentId) &&
+        !host1.isAgentRunning(auditor.agentId)
+      );
+    });
+
+    const beforeRestart = swarm1.getSessionForAgent(project.projectId, coordinator.agentId);
+    expect(beforeRestart).not.toBeNull();
+    expect(beforeRestart?.status).toBe('active');
+    expect(beforeRestart?.title).toBe('Restart Survival Audit');
+    expect(beforeRestart?.workers).toHaveLength(1);
+    const workerBefore = beforeRestart!.workers[0]!;
+    expect(workerBefore.tokensUsed).toBeGreaterThan(0);
+    expect(swarm1.hasSwarmForAgent(coordinator.agentId)).toBe(true);
+
+    // Simulate full daemon shutdown / restart
+    swarm1.close();
+    host1.close();
+    orch1.close();
+
+    // Session 2: Fresh orchestrator + sessionHost + SwarmEngine reading the same SQLite DB
+    const orch2 = new LocalWorkspaceOrchestrator({ dbPath });
+    cleanups.push(() => orch2.close());
+    const host2 = new AgentSessionHost({
+      orchestrator: orch2,
+      modelRegistry: { [model.id]: model },
+      provider: providerResolver
+    });
+    cleanups.push(() => host2.close());
+    const swarm2 = new SwarmEngine({
+      orchestrator: orch2,
+      sessionHost: host2,
+      stallTimeoutMs: 0
+    });
+    cleanups.push(() => swarm2.close());
+    host2.attachSwarmEngine(swarm2);
+
+    const afterRestart = swarm2.getSessionForAgent(project.projectId, coordinator.agentId);
+    expect(afterRestart).not.toBeNull();
+    expect(afterRestart?.swarmId).toBe(beforeRestart?.swarmId);
+    expect(afterRestart?.groupId).toBe(beforeRestart?.groupId);
+    expect(afterRestart?.title).toBe('Restart Survival Audit');
+    expect(afterRestart?.goal).toBe('Verify swarm state persists cleanly across daemon restart');
+    expect(afterRestart?.status).toBe('stopped');
+    expect(afterRestart?.workers).toHaveLength(1);
+    expect(afterRestart?.workers[0]).toMatchObject({
+      agentId: workerBefore.agentId,
+      name: 'auditor',
+      state: 'stopped',
+      tokensUsed: workerBefore.tokensUsed,
+      turnsCompleted: workerBefore.turnsCompleted
+    });
+    expect(afterRestart?.boardMessages).toEqual(beforeRestart?.boardMessages);
+
+    // Worker lookup also resolves the persisted snapshot, while stopped swarm does not force active swarmMode
+    const viaWorker = swarm2.getSessionForAgent(project.projectId, workerBefore.agentId);
+    expect(viaWorker?.swarmId).toBe(beforeRestart?.swarmId);
+    expect(swarm2.hasSwarmForAgent(coordinator.agentId)).toBe(false);
+    expect(swarm2.getActiveSwarmRoleForAgent(coordinator.agentId)).toBeUndefined();
+  });
 });

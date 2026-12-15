@@ -491,6 +491,8 @@ export interface AgentUpdateConfigRpcParams {
   engineType?: AgentEngineType;
   modelId?: string;
   isolationMode?: WorkspaceIsolationMode;
+  /** When true, allows removing a git_worktree with uncommitted changes or unmerged commits when switching back to shared_tree. */
+  forceWorktreeRemoval?: boolean;
   reasoningEffort?: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
 }

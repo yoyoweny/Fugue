@@ -333,7 +333,7 @@ export function Sidebar({
       </div>
 
       {/* Scrollable Navigation Tree */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-4 flex flex-col gap-5">
+      <div className="fg-scroll-contain flex-1 min-h-0 overflow-y-auto px-3 pb-4 flex flex-col gap-5">
         {/* Standalone Chats */}
         <section className="flex flex-col gap-1">
           <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium tracking-[0.03em] text-[var(--ink-muted)]">

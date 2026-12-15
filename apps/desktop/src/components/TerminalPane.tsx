@@ -20,6 +20,7 @@ export interface TerminalPaneProps {
   sessionId: string;
   cwd: string;
   active: boolean;
+  isResizing?: boolean;
   onRunFallbackCommand?: (command: string) => Promise<WorkspaceRunCommandRpcResult>;
 }
 
@@ -103,12 +104,15 @@ export function TerminalPane({
   sessionId,
   cwd,
   active,
+  isResizing = false,
   onRunFallbackCommand
 }: TerminalPaneProps) {
   const m = getMessages(locale);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const isResizingRef = useRef(isResizing);
+  isResizingRef.current = isResizing;
   const fallbackCmdRef = useRef(onRunFallbackCommand);
   fallbackCmdRef.current = onRunFallbackCommand;
 
@@ -189,14 +193,17 @@ export function TerminalPane({
         : null;
     mediaQuery?.addEventListener?.('change', syncTheme);
 
-    // ResizeObserver keeps PTY cols/rows matched cleanly without layout thrashing
+    // ResizeObserver keeps PTY cols/rows matched cleanly without layout thrashing during drag resize
     let resizeRaf = 0;
     const resizeObserver = new ResizeObserver(() => {
+      if (isResizingRef.current) {
+        return;
+      }
       if (resizeRaf) {
         cancelAnimationFrame(resizeRaf);
       }
       resizeRaf = requestAnimationFrame(() => {
-        if (!disposed) {
+        if (!disposed && !isResizingRef.current) {
           fitAndSyncPty();
         }
       });
@@ -401,9 +408,9 @@ export function TerminalPane({
     // Intentionally respawn only on sessionId / cwd / explicit restart
   }, [sessionId, cwd, nativeSupported, spawnAttempt, fitAndSyncPty, m.rightPanel.terminal.webFallbackNotice]);
 
-  // Refit and focus cleanly whenever tab becomes visible
+  // Refit and focus cleanly whenever tab becomes visible or drag resize finishes
   useEffect(() => {
-    if (!active) {
+    if (!active || isResizing) {
       return;
     }
     const raf = requestAnimationFrame(() => {
@@ -411,7 +418,7 @@ export function TerminalPane({
       termRef.current?.focus();
     });
     return () => cancelAnimationFrame(raf);
-  }, [active, fitAndSyncPty]);
+  }, [active, isResizing, fitAndSyncPty]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--surface-code)]">

@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -83,6 +84,7 @@ import {
 } from '../state/workbench-store';
 import { ChoiceCard, ResolvedChoicePill } from './ChoiceCard';
 import { MarkdownContent, hasRichMarkdownOrMath } from './MarkdownContent';
+import { TurnMinimap, type TurnMinimapEntry } from './TurnMinimap';
 import { FugueMark } from './ui/FugueMark';
 import { SelectMenu, type SelectMenuOption } from './ui/SelectMenu';
 
@@ -913,6 +915,220 @@ function buildEngineModelKey(engineType: AgentEngineType, modelId: string): stri
   return `${engineType}::${modelId}`;
 }
 
+interface ChatMessageRowProps {
+  msg: ChatTurnMessage;
+  locale: EffectiveLocale;
+  userTurnIndex?: number;
+  assistantModelLabel: string;
+  defaultExpandThinking: boolean;
+  canRetryError: boolean;
+  retryPrompt?: string;
+  resolvedChoices?: readonly ResolvedUserChoice[];
+  onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
+  onOpenSettings: () => void;
+  onRetryError: (errorMsgId: string, prompt: string) => void;
+}
+
+const ChatMessageRow = memo(function ChatMessageRow({
+  msg,
+  locale,
+  userTurnIndex,
+  assistantModelLabel,
+  defaultExpandThinking,
+  canRetryError,
+  retryPrompt,
+  resolvedChoices,
+  onOpenCitation,
+  onOpenSettings,
+  onRetryError
+}: ChatMessageRowProps) {
+  const m = getMessages(locale);
+  const settledClass = msg.streaming ? '' : 'fg-msg-row-settled';
+
+  if (msg.kind === 'error') {
+    const errorHeading =
+      msg.errorCode === 'missing_key'
+        ? m.chat.missingKeyErrorTitle
+        : msg.errorCode === 'auth_rejected'
+          ? m.chat.authRejectedErrorTitle
+          : msg.isCredentialError
+            ? m.chat.credentialErrorTitle
+            : m.chat.errorTitle;
+    const showSettingsAction = Boolean(
+      msg.isCredentialError ||
+        msg.errorCode === 'missing_key' ||
+        msg.errorCode === 'auth_rejected'
+    );
+
+    return (
+      <div
+        role="alert"
+        className={`flex flex-col gap-2.5 rounded-xl bg-[var(--tone-rose-soft)] px-4 py-3 text-[13px] ${settledClass}`}
+      >
+        <div className="flex items-start gap-2.5">
+          <WarningCircle
+            size={16}
+            weight="fill"
+            className="mt-0.5 shrink-0 text-[var(--tone-rose)]"
+            aria-hidden="true"
+          />
+          <div className="min-w-0 flex-1 flex flex-col gap-1">
+            <span className="font-medium text-[var(--tone-rose)]">
+              {errorHeading}
+            </span>
+            <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] opacity-90">
+              {msg.errorDetail ?? msg.text}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pl-6">
+          {showSettingsAction && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+            >
+              <Key size={13} weight="regular" aria-hidden="true" />
+              <span>{m.chat.openProviderSettings}</span>
+            </button>
+          )}
+          {canRetryError && retryPrompt && (
+            <button
+              type="button"
+              onClick={() => onRetryError(msg.id, retryPrompt)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-elevated)] px-3 py-1 text-[12px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+            >
+              <ArrowClockwise size={13} weight="regular" aria-hidden="true" />
+              <span>{m.chat.retryPrompt}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (msg.kind === 'aborted') {
+    return (
+      <div
+        role="status"
+        className={`text-[12px] text-[var(--ink-muted)] select-none ${settledClass}`}
+      >
+        {m.chat.abortedNotice}
+      </div>
+    );
+  }
+
+  if (msg.kind === 'bridge_fallback' || msg.fallbackNotice) {
+    const notice = msg.fallbackNotice;
+    return (
+      <div
+        role="status"
+        className={`flex items-center gap-2.5 rounded-lg bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--tone-amber)] ${settledClass}`}
+      >
+        <WarningCircle size={15} weight="fill" className="shrink-0" aria-hidden="true" />
+        <span>
+          {notice
+            ? m.chat.fallbackBanner(
+                formatEngineLabel(notice.fromEngine, locale),
+                notice.toModelId,
+                notice.detail
+              )
+            : msg.text}
+        </span>
+      </div>
+    );
+  }
+
+  if (msg.role === 'user') {
+    const richUserContent = hasRichMarkdownOrMath(msg.text);
+    return (
+      <div
+        data-turn-msg-id={msg.id}
+        data-turn-index={userTurnIndex}
+        className={`scroll-mt-5 flex justify-end ${settledClass}`}
+      >
+        {richUserContent ? (
+          <article className="max-w-[85%] rounded-2xl rounded-br-sm bg-[var(--surface-user)] px-4 py-2.5 text-[14px] text-[var(--ink-primary)]">
+            <MarkdownContent
+              compact
+              text={msg.text}
+              onOpenCitation={onOpenCitation}
+              copyLabel={m.common.copy}
+              copiedLabel={m.common.copied}
+            />
+          </article>
+        ) : (
+          <article className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-[var(--surface-user)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--ink-primary)]">
+            {msg.text}
+          </article>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <article className={`flex flex-col gap-2 ${settledClass}`}>
+      <div className="flex items-center gap-2.5 text-[12px] text-[var(--ink-muted)]">
+        <span className="font-medium text-[var(--ink-secondary)]">
+          {assistantModelLabel}
+        </span>
+        <span>
+          {new Date(msg.createdAt).toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit'
+          })}
+        </span>
+        {msg.streaming && (
+          <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent-ink)]">
+            <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
+            <span>{m.chat.streaming}</span>
+          </span>
+        )}
+      </div>
+
+      {msg.thinking && (
+        <ThinkingBlock
+          thinking={msg.thinking}
+          hasText={msg.text.trim().length > 0}
+          streaming={Boolean(msg.streaming)}
+          defaultExpanded={defaultExpandThinking}
+          summaryLabel={m.chat.thinkingSummary(msg.thinking.length)}
+        />
+      )}
+
+      {msg.toolSteps && msg.toolSteps.length > 0 && (
+        <ToolTimelineBlock
+          steps={msg.toolSteps}
+          locale={locale}
+          streaming={Boolean(msg.streaming)}
+        />
+      )}
+
+      {resolvedChoices && resolvedChoices.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {resolvedChoices.map((resolved) => (
+            <ResolvedChoicePill
+              key={resolved.callId}
+              locale={locale}
+              resolved={resolved}
+            />
+          ))}
+        </div>
+      )}
+
+      {msg.text.length > 0 && (
+        <MarkdownContent
+          text={msg.text}
+          onOpenCitation={onOpenCitation}
+          copyLabel={m.common.copy}
+          copiedLabel={m.common.copied}
+        />
+      )}
+    </article>
+  );
+});
+
 export function ChatStage({
   locale,
   activeAgent,
@@ -969,11 +1185,39 @@ export function ChatStage({
   const [argsOpenByCallId, setArgsOpenByCallId] = useState<Record<string, boolean>>({});
   const [noteOpenByCallId, setNoteOpenByCallId] = useState<Record<string, boolean>>({});
   const isComposingRef = useRef(false);
+  const stageWrapperRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerId = useId();
+
+  // Ref-backed stable callbacks so memoized ChatMessageRow skips re-rendering settled turns
+  const openCitationRef = useRef(onOpenCitation);
+  openCitationRef.current = onOpenCitation;
+  const openSettingsRef = useRef(onOpenSettings);
+  openSettingsRef.current = onOpenSettings;
+  const retryFailedRef = useRef(onRetryFailedMessage);
+  retryFailedRef.current = onRetryFailedMessage;
+  const sendPromptRef = useRef(onSendPrompt);
+  sendPromptRef.current = onSendPrompt;
+
+  const stableOnOpenCitation = useCallback(
+    (docId: string, startLine: number, endLine: number) => {
+      openCitationRef.current(docId, startLine, endLine);
+    },
+    []
+  );
+  const stableOnOpenSettings = useCallback(() => {
+    openSettingsRef.current();
+  }, []);
+  const stableOnRetryError = useCallback((errorMsgId: string, prompt: string) => {
+    if (retryFailedRef.current) {
+      void retryFailedRef.current(errorMsgId, prompt);
+    } else {
+      void sendPromptRef.current(prompt);
+    }
+  }, []);
 
   const isDraftMode = !activeAgent && Boolean(newChatDraft);
   const composerKey = isDraftMode
@@ -1091,20 +1335,57 @@ export function ChatStage({
     () => new Map<string, ResolvedUserChoice>(resolvedChoices.map((item) => [item.callId, item])),
     [resolvedChoices]
   );
-  const orphanResolvedChoices = useMemo(() => {
+  const { resolvedChoicesByMsgId, orphanResolvedChoices } = useMemo(() => {
+    const byMsgId = new Map<string, readonly ResolvedUserChoice[]>();
     if (resolvedChoices.length === 0) {
-      return [];
+      return { resolvedChoicesByMsgId: byMsgId, orphanResolvedChoices: [] as ResolvedUserChoice[] };
     }
     const attachedCallIds = new Set<string>();
     for (const msg of messages) {
-      for (const step of msg.toolSteps ?? []) {
-        if (resolvedByCallId.has(step.callId)) {
+      const steps = msg.toolSteps;
+      if (!steps || steps.length === 0) {
+        continue;
+      }
+      const matched: ResolvedUserChoice[] = [];
+      for (const step of steps) {
+        const hit = resolvedByCallId.get(step.callId);
+        if (hit) {
+          matched.push(hit);
           attachedCallIds.add(step.callId);
         }
       }
+      if (matched.length > 0) {
+        byMsgId.set(msg.id, matched);
+      }
     }
-    return resolvedChoices.filter((item) => !attachedCallIds.has(item.callId));
+    return {
+      resolvedChoicesByMsgId: byMsgId,
+      orphanResolvedChoices: resolvedChoices.filter((item) => !attachedCallIds.has(item.callId))
+    };
   }, [messages, resolvedChoices, resolvedByCallId]);
+  const { userTurns, userTurnIndexByMsgId } = useMemo(() => {
+    const list: TurnMinimapEntry[] = [];
+    const idxMap = new Map<string, number>();
+    for (const msg of messages) {
+      if (
+        msg.role === 'user' &&
+        msg.kind !== 'error' &&
+        msg.kind !== 'aborted' &&
+        msg.kind !== 'bridge_fallback' &&
+        !msg.fallbackNotice
+      ) {
+        const idx = list.length;
+        list.push({
+          msgId: msg.id,
+          index: idx,
+          text: msg.text,
+          createdAt: msg.createdAt
+        });
+        idxMap.set(msg.id, idx);
+      }
+    }
+    return { userTurns: list, userTurnIndexByMsgId: idxMap };
+  }, [messages]);
   const lastUserPrompt = [...messages].reverse().find((item) => item.role === 'user')?.text;
   const latestErrorMsgId = [...messages].reverse().find((item) => item.kind === 'error')?.id;
 
@@ -1532,11 +1813,22 @@ export function ChatStage({
 
   return (
     <>
-      <div
-        ref={scrollContainerRef}
-        onScroll={handleMessagesScroll}
-        className="flex-1 min-h-0 overflow-y-auto px-6 pt-4 pb-8"
-      >
+      <div ref={stageWrapperRef} className="relative flex flex-1 min-h-0 flex-col">
+        {!isDraftMode && activeAgent && userTurns.length >= 2 && (
+          <TurnMinimap
+            locale={locale}
+            title={activeAgent.displayName}
+            turns={userTurns}
+            scrollContainerRef={scrollContainerRef}
+            stageWrapperRef={stageWrapperRef}
+          />
+        )}
+
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleMessagesScroll}
+          className="fg-no-scrollbar fg-scroll-contain flex-1 min-h-0 overflow-y-auto px-6 pt-4 pb-8"
+        >
         {isDraftMode ? (
           <div className="flex h-full min-h-[280px] flex-col items-center justify-center px-6 pb-6 text-center">
             {selectedDraftProject ? (
@@ -1725,209 +2017,41 @@ export function ChatStage({
           {messages.length > 0 && (
             <div className="flex flex-col gap-7">
               {messages.map((msg) => {
-                if (msg.kind === 'error') {
-                  const errorHeading =
-                    msg.errorCode === 'missing_key'
-                      ? m.chat.missingKeyErrorTitle
-                      : msg.errorCode === 'auth_rejected'
-                        ? m.chat.authRejectedErrorTitle
-                        : msg.isCredentialError
-                          ? m.chat.credentialErrorTitle
-                          : m.chat.errorTitle;
-                  const showSettingsAction = Boolean(
-                    msg.isCredentialError ||
-                      msg.errorCode === 'missing_key' ||
-                      msg.errorCode === 'auth_rejected'
-                  );
-                  const retryPrompt =
-                    msg.failedPrompt ?? (msg.id === latestErrorMsgId ? lastUserPrompt : undefined);
-                  const canRetry = Boolean(
+                const retryPrompt =
+                  msg.kind === 'error'
+                    ? (msg.failedPrompt ?? (msg.id === latestErrorMsgId ? lastUserPrompt : undefined))
+                    : undefined;
+                const canRetryError = Boolean(
+                  msg.kind === 'error' &&
                     retryPrompt &&
-                      !isComposerLocked &&
-                      (msg.failedPrompt !== undefined || msg.id === latestErrorMsgId)
-                  );
-
-                  return (
-                    <div
-                      key={msg.id}
-                      role="alert"
-                      className="flex flex-col gap-2.5 rounded-xl bg-[var(--tone-rose-soft)] px-4 py-3 text-[13px]"
-                    >
-                      <div className="flex items-start gap-2.5">
-                        <WarningCircle
-                          size={16}
-                          weight="fill"
-                          className="mt-0.5 shrink-0 text-[var(--tone-rose)]"
-                          aria-hidden="true"
-                        />
-                        <div className="min-w-0 flex-1 flex flex-col gap-1">
-                          <span className="font-medium text-[var(--tone-rose)]">
-                            {errorHeading}
-                          </span>
-                          <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] opacity-90">
-                            {msg.errorDetail ?? msg.text}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 pl-6">
-                        {showSettingsAction && (
-                          <button
-                            type="button"
-                            onClick={onOpenSettings}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
-                          >
-                            <Key size={13} weight="regular" aria-hidden="true" />
-                            <span>{m.chat.openProviderSettings}</span>
-                          </button>
-                        )}
-                        {canRetry && retryPrompt && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (onRetryFailedMessage) {
-                                void onRetryFailedMessage(msg.id, retryPrompt);
-                              } else {
-                                void onSendPrompt(retryPrompt);
-                              }
-                            }}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-elevated)] px-3 py-1 text-[12px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
-                          >
-                            <ArrowClockwise size={13} weight="regular" aria-hidden="true" />
-                            <span>{m.chat.retryPrompt}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                }
-
-                if (msg.kind === 'aborted') {
-                  return (
-                    <div
-                      key={msg.id}
-                      role="status"
-                      className="text-[12px] text-[var(--ink-muted)] select-none"
-                    >
-                      {m.chat.abortedNotice}
-                    </div>
-                  );
-                }
-
-                if (msg.kind === 'bridge_fallback' || msg.fallbackNotice) {
-                  const notice = msg.fallbackNotice;
-                  return (
-                    <div
-                      key={msg.id}
-                      role="status"
-                      className="flex items-center gap-2.5 rounded-lg bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--tone-amber)]"
-                    >
-                      <WarningCircle size={15} weight="fill" className="shrink-0" aria-hidden="true" />
-                      <span>
-                        {notice
-                          ? m.chat.fallbackBanner(
-                              formatEngineLabel(notice.fromEngine, locale),
-                              notice.toModelId,
-                              notice.detail
-                            )
-                          : msg.text}
-                      </span>
-                    </div>
-                  );
-                }
-
-                if (msg.role === 'user') {
-                  const richUserContent = hasRichMarkdownOrMath(msg.text);
-                  return (
-                    <div key={msg.id} className="flex justify-end">
-                      {richUserContent ? (
-                        <article className="max-w-[85%] rounded-2xl rounded-br-sm bg-[var(--surface-user)] px-4 py-2.5 text-[14px] text-[var(--ink-primary)]">
-                          <MarkdownContent
-                            compact
-                            text={msg.text}
-                            onOpenCitation={onOpenCitation}
-                            copyLabel={m.common.copy}
-                            copiedLabel={m.common.copied}
-                          />
-                        </article>
-                      ) : (
-                        <article className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-[var(--surface-user)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--ink-primary)]">
-                          {msg.text}
-                        </article>
-                      )}
-                    </div>
-                  );
-                }
-
-                const assistantModelLabel = resolveAssistantDisplayName(
-                  msg.modelId,
-                  activeAgent?.modelId,
-                  enabledModels,
-                  models
+                    !isComposerLocked &&
+                    (msg.failedPrompt !== undefined || msg.id === latestErrorMsgId)
                 );
-                const msgResolvedChoices = (msg.toolSteps ?? [])
-                  .map((step) => resolvedByCallId.get(step.callId))
-                  .filter((item): item is ResolvedUserChoice => Boolean(item));
+                const assistantModelLabel =
+                  msg.role === 'assistant' && !msg.kind && !msg.fallbackNotice
+                    ? resolveAssistantDisplayName(
+                        msg.modelId,
+                        activeAgent?.modelId,
+                        enabledModels,
+                        models
+                      )
+                    : '';
 
                 return (
-                  <article key={msg.id} className="flex flex-col gap-2">
-                    <div className="flex items-center gap-2.5 text-[12px] text-[var(--ink-muted)]">
-                      <span className="font-medium text-[var(--ink-secondary)]">
-                        {assistantModelLabel}
-                      </span>
-                      <span>
-                        {new Date(msg.createdAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit'
-                        })}
-                      </span>
-                      {msg.streaming && (
-                        <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent-ink)]">
-                          <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
-                          <span>{m.chat.streaming}</span>
-                        </span>
-                      )}
-                    </div>
-
-                    {msg.thinking && (
-                      <ThinkingBlock
-                        thinking={msg.thinking}
-                        hasText={msg.text.trim().length > 0}
-                        streaming={Boolean(msg.streaming)}
-                        defaultExpanded={defaultExpandThinking}
-                        summaryLabel={m.chat.thinkingSummary(msg.thinking.length)}
-                      />
-                    )}
-
-                    {msg.toolSteps && msg.toolSteps.length > 0 && (
-                      <ToolTimelineBlock
-                        steps={msg.toolSteps}
-                        locale={locale}
-                        streaming={Boolean(msg.streaming)}
-                      />
-                    )}
-
-                    {msgResolvedChoices.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {msgResolvedChoices.map((resolved) => (
-                          <ResolvedChoicePill
-                            key={resolved.callId}
-                            locale={locale}
-                            resolved={resolved}
-                          />
-                        ))}
-                      </div>
-                    )}
-
-                    {msg.text.length > 0 && (
-                      <MarkdownContent
-                        text={msg.text}
-                        onOpenCitation={onOpenCitation}
-                        copyLabel={m.common.copy}
-                        copiedLabel={m.common.copied}
-                      />
-                    )}
-                  </article>
+                  <ChatMessageRow
+                    key={msg.id}
+                    msg={msg}
+                    locale={locale}
+                    userTurnIndex={userTurnIndexByMsgId.get(msg.id)}
+                    assistantModelLabel={assistantModelLabel}
+                    defaultExpandThinking={defaultExpandThinking}
+                    canRetryError={canRetryError}
+                    retryPrompt={retryPrompt}
+                    resolvedChoices={resolvedChoicesByMsgId.get(msg.id)}
+                    onOpenCitation={stableOnOpenCitation}
+                    onOpenSettings={stableOnOpenSettings}
+                    onRetryError={stableOnRetryError}
+                  />
                 );
               })}
             </div>
@@ -2220,9 +2344,10 @@ export function ChatStage({
             </section>
           )}
 
-          <div ref={scrollEndRef} />
+          <div ref={scrollEndRef} data-chat-scroll-end="true" aria-hidden="true" className="h-px w-full" />
         </div>
         )}
+        </div>
       </div>
 
       {/* Borderless Elevated Bottom Composer */}

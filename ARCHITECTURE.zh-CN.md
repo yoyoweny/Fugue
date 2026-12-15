@@ -20,7 +20,7 @@ flowchart TB
 
     subgraph L2["Layer 2: 工作区隔离与多 Agent 编排层 (Workspace & Orchestration Layer)"]
         direction LR
-        OR_GW["本地安全守护网关 (JSON-RPC / WS)"] ~~~ OR_Proj["多项目沙箱隔离、SQLite 存储与知识库权限网关"] ~~~ OR_Bus["项目内多 Agent 消息总线、共享黑板与并发锁"]
+        OR_GW["本地安全守护网关 (HTTP JSON-RPC / SSE)"] ~~~ OR_Proj["多项目沙箱隔离、SQLite 存储与知识库权限网关"] ~~~ OR_Bus["项目内多 Agent 消息总线、共享黑板与并发锁"]
     end
 
     subgraph L3["Layer 3: Agent 核心运行时及四大从属子系统 (Agent Runtime & Subordinate Subsystems)"]
@@ -59,21 +59,21 @@ flowchart TB
     Host["跨平台宿主外壳: Tauri 2 Rust Shell (macOS 公证 .dmg / Windows .msi) · Web 预览端 · 无头 CLI"]
 
     Host --> Boot["Sidecar 守护进程管理器 (随机端口绑定 + 一次性 256-bit 会话令牌握手)"]
-    Host --> StoreUI["前端状态同步引擎 (基于 seq 游标的断线重连与增量流式渲染缓冲)"]
+    Host --> StoreUI["前端状态同步引擎 (全局复用 SSE + seq 游标补齐 + 自适应流式合批缓冲)"]
     StoreUI --> Views["四大核心视图: 多项目/Agent 导航树 · 会话与 Diff 审批台 · 知识库管理与引用溯源卡片 · Harness 透视抽屉"]
 ```
 
 ### 2.2 关键技术实现细节
 
-1. **Tauri Sidecar 启动与本地防劫持安全握手（防 CSWSH 攻击）**：
-   * 如果后台守护进程固定监听本机某个无鉴权端口（如 `localhost:3000`），用户浏览器里打开的任意恶意网页都可能通过跨站 WebSocket 劫持（CSWSH）连接本地 Agent 执行任意 Shell 命令。
+1. **Tauri Sidecar 启动与本地 HTTP/SSE 安全握手（防跨站请求伪造与 DNS 重绑定攻击）**：
+   * 如果后台守护进程固定监听本机某个无鉴权端口（如 `localhost:3000`），用户浏览器里打开的任意恶意网页都可能通过跨站请求或 DNS 重绑定攻击连接本地 Agent 执行任意 Shell 命令。
    * **具体实现方案**：
      1. Tauri 主进程启动时生成随机 32 字节（256-bit）`daemonToken`，并通过环境变量拉起编译好的无头守护进程 Sidecar，指定监听 `127.0.0.1:0`（由操作系统分配空闲随机端口）。
      2. Sidecar 就绪后向 `stdout` 输出单行启动信标：`{"port": 54321, "status": "ready"}`。
-     3. 前端 WebView 通过 Tauri IPC 获取 `{ port, daemonToken }`，建立 WebSocket 连接时携带握手表头并校验 `Origin` 白名单；非法连接在 TCP 升级阶段直接拒绝（HTTP 403）。
-2. **60fps 流式渲染防抖与断线零丢字恢复**：
-   * 当同项目下 3~4 个 Agent 同时高速吐出流式 Token 时，若每收到一个字符就触发一次 React 全树重渲染会导致界面掉帧。前端维护环形增量缓冲区，按 `requestAnimationFrame`（每 16ms 合批一次）刷新 Markdown/代码高亮视图。
-   * 每条来自网关的事件均带单调递增序号 `seq`；前端关闭窗口或重连时发送 `{ method: "session.subscribe", params: { projectId, lastSeenSeq } }`，网关直接从 SQLite `events` 表补齐缺失帧，做到**关窗口后台继续跑、开窗口画面瞬间无缝衔接**。
+     3. 前端 WebView 通过 Tauri IPC 获取 `{ port, daemonToken }`，所有 `POST /rpc`（JSON-RPC 2.0）指令与 `GET /events?scope=all&clientId=<id>` Server-Sent Events（SSE）事件流均携带 `Authorization: Bearer <daemonToken>` 请求头，并在网关层强制校验 `Origin` 白名单与回环 `Host` 头；非法来源或 Host 直接返回 `HTTP 403 Forbidden`，缺失或无效令牌返回 `HTTP 401 Unauthorized`。
+2. **自适应流式渲染合批与高可靠全局复用 SSE**：
+   * 当同项目下多个 Agent 同时高速吐出流式 Token 时，若每收到一个字符就触发一次 React 全树重渲染会导致界面掉帧。内存级实时 `message.delta` 帧进入 `StreamDeltaBatcher` 按前景 24ms / 背景 96ms 节奏合批，并结合按 Agent 隔离的 `messagesByAgent` 数组引用稳定策略，确保后台 Agent 流式输出绝不触发前台对话区无效重渲染。
+   * 客户端通过单一全局复用 SSE 长连接（`GET /events?scope=all&clientId=<id>`）接收全部项目事件，切换项目零建连开销且永不触及浏览器 HTTP/1.1 并发连接上限；辅以网关侧基于 `clientId` 的旧连接主动驱逐、15 秒 `: ping` 保活心跳与 35 秒客户端死流看门狗。持久化 `EventEnvelope` 均携带按项目单调递增的 `seq` 序号并落盘 SQLite `event_log`；关闭窗口后后台守护进程持续运行，重新打开窗口即可通过 `session.getHistory` 与 `lastSeenSeq` 游标（`GET /events?projectId=<id>&lastSeenSeq=<n>`）无损衔接。
 3. **Harness 运行时透视抽屉（Inspector）数据源**：
    * Inspector 不做任何前端猜测，直接订阅内核发出的 `turn.llm_request`（含实际发往厂商接口的完整 JSON 快照与前缀缓存断点位置）、`turn.llm_response`（含 `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `ttftMs`）以及 `context.compacted`（压缩前后槽位 Diff）。
 
@@ -420,7 +420,7 @@ flowchart TB
         HashChk["1. SHA-256 增量指纹比对 & 版本族谱状态流转 (旧版自动置为 superseded)"]
         Parser["2. 结构树解析与语义切块 (保留章节路径树 · 表格/代码块原子保护 · 头部语境注入)"]
         EmbedAPI["3. 异步分批向量化队列 (Batch=32 调用远程或企业内网 Embedding 端点 · 本机零算力抢占)"]
-        AtomicWrite["4. SQLite WAL 单事务双索引原子写入 (元数据表 + FTS5 倒排表 + sqlite-vec 向量表)"]
+        AtomicWrite["4. SQLite WAL 单事务双索引原子写入 (元数据表 + FTS5 倒排表 + BLOB 向量表)"]
 
         RawDoc --> HashChk --> Parser --> EmbedAPI --> AtomicWrite
     end
@@ -429,7 +429,7 @@ flowchart TB
         QIn["Agent 发起检索 (kb_search / kb_history / kb_read_section)"]
         ACL["1. 前置硬过滤 (作用域 Global+Project · Agent 密级白名单 · 时态版本 status='active' 或 asOfDate)"]
         Lex["2A. 词法精确召回: SQLite FTS5 (BM25 算法 · 精准命中条款号/专有名词/错误码 -> Top-30)"]
-        Vec["2B. 语义向量召回: sqlite-vec (余弦距离 KNN · 命中同义异构表达 -> Top-30)"]
+        Vec["2B. 语义向量召回: InProcessBlobVectorIndex (TypedArray 余弦 KNN · 命中同义异构表达 -> Top-30)"]
         Fusion["3. RRF 倒数秩融合算法 (+ 可选企业内网 Cross-Encoder Reranker 精排 -> Top-6)"]
         CiteOut["4. 章节树上下文拼装与强制溯源封装 (附文档名 / 版本号 / 生效期 / 章节路径 / 行号)"]
 
@@ -446,7 +446,7 @@ flowchart TB
 
 #### 2. 为什么绝不捆绑独立向量数据库？嵌入式单文件双索引存储模型与内存账本
 
-很多桌面 AI 软件卡顿的根源是在后台启动了 Chroma、Qdrant、Milvus Lite 或 Python `sentence-transformers` 进程，空载就要吃掉 `1.5 GB ~ 3 GB` 内存。本系统直接采用 **嵌入式 SQLite（WAL 模式）+ 内置 `FTS5` 全文检索引擎 + 轻量 C 编写的 `sqlite-vec` 向量扩展**：
+很多桌面 AI 软件卡顿的根源是在后台启动了 Chroma、Qdrant、Milvus Lite 或 Python `sentence-transformers` 进程，空载就要吃掉 `1.5 GB ~ 3 GB` 内存。本系统直接采用 **嵌入式 SQLite（WAL 模式）+ 内置 `FTS5` 全文检索引擎 + 零原生 C 依赖的 `InProcessBlobVectorIndex`**（在可插拔 `VectorIndexBackend` 接口下，直接将 Int8 量化或 Float32 归一化向量存为 SQLite `BLOB` 并基于 TypedArray 执行候选集余弦扫描）。该设计刻意规避了原生 C 扩展在 macOS/Windows 跨平台打包、ABI 兼容与苹果公证签名中的摩擦，同时保持零常驻外置进程；面向超大规模语料场景亦规划了 Worker Thread 离线计算分流：
 
 * **真实资源占用测算（硬数据说话）**：
   * 假设一家企业或大型项目导入了 **5,000 篇制度与技术文档**，切分为 **100,000 个知识切片（Chunks）**，采用主流 `1024` 维 Embedding 模型：
@@ -489,7 +489,7 @@ CREATE INDEX idx_kb_docs_temporal ON kb_documents(collection_id, status, access_
 
 -- 3. 结构化章节切片主表
 CREATE TABLE kb_chunks (
-  chunk_rowid      INTEGER PRIMARY KEY AUTOINCREMENT, -- 与 FTS5 及 sqlite-vec 的 rowid 严格一一映射
+  chunk_rowid      INTEGER PRIMARY KEY AUTOINCREMENT, -- 与 FTS5 及 kb_chunks_vec 的 rowid 严格一一映射
   chunk_id         TEXT NOT NULL UNIQUE,
   doc_id           TEXT NOT NULL REFERENCES kb_documents(doc_id) ON DELETE CASCADE,
   section_id       TEXT NOT NULL,          -- 所属完整章节节点 ID（供 kb_read_section 展开整节原文）
@@ -509,10 +509,13 @@ CREATE VIRTUAL TABLE kb_chunks_fts USING fts5(
   tokenize='trigram'
 );
 
--- 4B. sqlite-vec 嵌入式向量索引虚拟表（以 int8 量化或 float32 存储归一化句向量）
-CREATE VIRTUAL TABLE kb_chunks_vec USING vec0(
-  chunk_rowid INTEGER PRIMARY KEY,
-  embedding float[1024] distance_metric=cosine
+-- 4B. 嵌入式 BLOB 向量索引表（InProcessBlobVectorIndex：支持 int8 标量量化或 float32 归一化向量）
+CREATE TABLE IF NOT EXISTS kb_chunks_vec (
+  chunk_rowid      INTEGER PRIMARY KEY REFERENCES kb_chunks(chunk_rowid) ON DELETE CASCADE,
+  quant_type       TEXT NOT NULL CHECK (quant_type IN ('int8', 'float32')),
+  dim              INTEGER NOT NULL,
+  scale            REAL NOT NULL,
+  embedding        BLOB NOT NULL
 );
 ```
 
@@ -541,7 +544,7 @@ CREATE VIRTUAL TABLE kb_chunks_vec USING vec0(
      * **版本演变对比模式（调用 `kb_history(lineageId)`）**：直接沿 `lineage_id` 拉取从 `v1.0 -> v2.0 -> v3.1` 的完整版本元数据链及变更章节做结构化 Diff。
 2. **第二步：词法 BM25 + 语义向量双路并行 Top-K 召回**  
    * **词法路（FTS5 BM25）**：取满足过滤条件的 `Top-30` 切片及排名 $\text{rank}_{\text{lex}}(c) \in \{1..30\}$（确保专有编码如 `ISO-27701`、内部系统代号、精确条款号 100% 召回）。
-   * **语义路（`sqlite-vec` Cosine KNN）**：对查询语句生成查询向量（带本地 LRU 查询向量缓存），在满足过滤条件的候选集内检索余弦距离最近的 `Top-30` 切片及排名 $\text{rank}_{\text{vec}}(c) \in \{1..30\}$。
+   * **语义路（`InProcessBlobVectorIndex` Cosine KNN）**：对查询语句生成查询向量（带本地 LRU 查询向量缓存），对 SQL 前置过滤后的候选文档分批读取 `kb_chunks_vec` 中的 Int8/Float32 向量 BLOB，通过 TypedArray 余弦相似度扫描召回 `Top-30` 切片及排名 $\text{rank}_{\text{vec}}(c) \in \{1..30\}$（面向海量语料规划支持 Worker Thread 异步分流）。
 3. **第三步：倒数秩融合（Reciprocal Rank Fusion, RRF）与可选精排**  
    * BM25 的无界对数得分与向量余弦距离 `[0, 2]` 量纲完全不同，直接线性相加极不稳定。采用工业界最稳健的 **RRF 秩融合公式**（平滑常数 $k = 60$，默认词法权重 $w_{\text{lex}} = 1.0$、语义权重 $w_{\text{vec}} = 1.0$）：
      $$\text{Score}_{\text{RRF}}(c) = \frac{w_{\text{lex}}}{60 + \text{rank}_{\text{lex}}(c)} + \frac{w_{\text{vec}}}{60 + \text{rank}_{\text{vec}}(c)}$$
@@ -610,7 +613,7 @@ Fugue/
     ├── providers/                          # [Layer 3 子系统 3A] Model Registry / 思考签名无损往返适配器 / Schema 确定性清洗器
     ├── tools/                              # [Layer 3 子系统 3B] 三级匹配 edit_file + 快照回滚 / 进程组隔离 run_shell / MCP Client
     ├── trace/                              # [Layer 3 子系统 3C] Tier-0 三锚点磁盘库 & 全链路脱敏 JSONL Trace 引擎
-    ├── knowledge/                          # [Layer 3 子系统 3D] 结构化切块 / 语境头注入 / SQLite FTS5 + sqlite-vec + RRF 时态混合知识库
+    ├── knowledge/                          # [Layer 3 子系统 3D] 结构化切块 / 语境头注入 / SQLite FTS5 + InProcessBlobVectorIndex + RRF 时态混合知识库
     ├── bridges/                            # [Layer 3 并列运行时] OpenCode Bridge / Codex Bridge 公开协议归一化包装器
     └── evals/                              # [独立外围模块] 工程修复、跨压缩保真与时态知识库抗幻觉自动化评测套件
 ```

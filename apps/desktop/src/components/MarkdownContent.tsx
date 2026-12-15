@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Check, Copy } from '@phosphor-icons/react';
 import katex from 'katex';
 import { parseCitations } from '../state/inspector-metrics';
@@ -298,14 +298,33 @@ function matchDisplayMathBlock(
   return null;
 }
 
+const KATEX_CACHE_MAX_ENTRIES = 512;
+const katexHtmlCache = new Map<string, string>();
+
 export function renderKatexHtml(tex: string, displayMode: boolean): string {
+  const cacheKey = `${displayMode ? 'D' : 'I'}:${tex}`;
+  const cached = katexHtmlCache.get(cacheKey);
+  if (cached !== undefined) {
+    // Refresh recency for true LRU eviction
+    katexHtmlCache.delete(cacheKey);
+    katexHtmlCache.set(cacheKey, cached);
+    return cached;
+  }
   try {
-    return katex.renderToString(tex, {
+    const html = katex.renderToString(tex, {
       displayMode,
       throwOnError: false,
       strict: 'ignore',
       trust: false
     });
+    if (katexHtmlCache.size >= KATEX_CACHE_MAX_ENTRIES) {
+      const oldestKey = katexHtmlCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        katexHtmlCache.delete(oldestKey);
+      }
+    }
+    katexHtmlCache.set(cacheKey, html);
+    return html;
   } catch {
     return '';
   }
@@ -1102,14 +1121,14 @@ function CodeBlock({
   );
 }
 
-export function MarkdownContent({
+export const MarkdownContent = memo(function MarkdownContent({
   text,
   compact = false,
   onOpenCitation,
   copyLabel = 'Copy',
   copiedLabel = 'Copied'
 }: MarkdownContentProps) {
-  const blocks = parseMarkdownBlocks(text);
+  const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
 
   return (
     <div className={compact ? 'md-prose md-prose-compact' : 'md-prose'}>
@@ -1225,4 +1244,4 @@ export function MarkdownContent({
       })}
     </div>
   );
-}
+});

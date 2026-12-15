@@ -251,7 +251,7 @@ export function SwarmCockpit({
         </div>
 
         {/* Read-Only Worker Transcript */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 flex flex-col gap-3">
+        <div className="fg-scroll-contain min-h-0 flex-1 overflow-y-auto px-3.5 py-3 flex flex-col gap-3">
           {selectedWorker.roleDirective && (
             <div className="rounded-lg bg-[var(--surface-field)] px-2.5 py-1.5 text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
               <span className="mr-1.5 font-medium text-[var(--ink-primary)]">
@@ -418,7 +418,7 @@ export function SwarmCockpit({
             {m.rightPanel.swarm.noWorkers}
           </p>
         ) : (
-          <div className="flex max-h-[208px] flex-col gap-0.5 overflow-y-auto">
+          <div className="fg-scroll-contain flex max-h-[208px] flex-col gap-0.5 overflow-y-auto">
             {swarmSession.workers.map((worker) => {
               const stateLabel = formatWorkerStateLabel(worker.state, m);
               return (
@@ -475,7 +475,7 @@ export function SwarmCockpit({
           </span>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-4 divide-y divide-[var(--edge-whisper)]">
+        <div className="fg-scroll-contain min-h-0 flex-1 overflow-y-auto px-3.5 pb-4 divide-y divide-[var(--edge-whisper)]">
           {swarmSession.boardMessages.length === 0 ? (
             <p className="py-6 text-center text-[12px] text-[var(--ink-muted)]">
               {m.rightPanel.swarm.emptyBoard}
