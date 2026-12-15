@@ -8,6 +8,7 @@ Global project boundaries (keep engineering reasoning and implementation autonom
 - **Zero Local Build Artifacts**: Keep local workspace source-only. Offload dependency installs, builds, tests, and dev servers to the remote Linux host (`.env.local`) or GitHub Actions.
 - **Bilingual Docs**: Keep docs synchronized in English (`*.md`, default) and Simplified Chinese (`*.zh-CN.md`) with a line-1 language switcher.
 - **Architecture Alignment**: Respect the 3-layer core boundary and native harness design (no black-box agent frameworks). Align cross-layer protocol changes first.
+- **Team Ownership & Release Gate**: Lead aligns cross-layer contracts, delegates domain implementation to standing owners (see untracked `.local/team-roster.md` when present), and verifies the real end-to-end user flow before shipping installers.
 
 ## On-Demand References (Read Only When Needed)
 - System architecture & layer specs: [ARCHITECTURE.md](./ARCHITECTURE.md)
