@@ -29,9 +29,15 @@ import type {
   ModelListConfiguredRpcResult,
   ModelListProfilesRpcResult,
   ModelProfile,
+  ModelRemoveConfigRpcParams,
+  ModelRemoveConfigRpcResult,
   ModelUpdateConfigRpcParams,
   ModelUpdateSweetSpotRpcParams,
+  ProjectDeleteRpcParams,
+  ProjectDeleteRpcResult,
   ProjectInspectGitRpcResult,
+  ProjectRenameRpcParams,
+  ProjectRenameRpcResult,
   ProjectWorkspace,
   ProviderClearCredentialRpcParams,
   ProviderCredentialStatus,
@@ -45,6 +51,8 @@ import type {
   SessionAbortRpcResult,
   SessionApproveToolRpcParams,
   SessionApproveToolRpcResult,
+  SessionGetHistoryRpcParams,
+  SessionGetHistoryRpcResult,
   SessionSendRpcParams,
   SessionSendRpcResult,
   SessionSubscribeRpcParams,
@@ -69,6 +77,11 @@ export type ResolvedDaemonConnection =
       mode: 'live';
       connection: DaemonConnectionInfo;
       source: 'tauri-ipc' | 'env';
+    }
+  | {
+      mode: 'error';
+      reason: string;
+      source: 'tauri-ipc';
     }
   | {
       mode: 'demo';
@@ -402,12 +415,16 @@ export class DaemonGatewayClient {
     };
 
     const done = (async () => {
-      let attempt = 0;
+      let hasConnectedOnce = false;
+      let errorAttempts = 0;
+      let eofAttempts = 0;
+      const healthySessionThresholdMs = 5_000;
 
       while (!closed) {
         const controller = new AbortController();
         activeController = controller;
-        options.onStatusChange?.(attempt === 0 ? 'connecting' : 'reconnecting');
+        const isInitialConnect = !hasConnectedOnce && errorAttempts === 0 && eofAttempts === 0;
+        options.onStatusChange?.(isInitialConnect ? 'connecting' : 'reconnecting');
 
         try {
           const url = `${this.baseUrl}/events?projectId=${encodeURIComponent(
@@ -452,6 +469,9 @@ export class DaemonGatewayClient {
             throw new Error('Daemon SSE response did not include a readable body stream.');
           }
 
+          hasConnectedOnce = true;
+          errorAttempts = 0;
+          const connectedAt = Date.now();
           options.onStatusChange?.('connected');
 
           const reader = response.body.getReader();
@@ -491,10 +511,18 @@ export class DaemonGatewayClient {
             return;
           }
 
-          attempt += 1;
-          if (attempt > maxReconnectAttempts) {
+          if (Date.now() - connectedAt >= healthySessionThresholdMs) {
+            eofAttempts = 0;
+          }
+          eofAttempts += 1;
+          if (eofAttempts > maxReconnectAttempts) {
             closed = true;
-            options.onStatusChange?.('closed');
+            options.onStatusChange?.('error');
+            options.onError?.(
+              new Error(
+                `Daemon SSE stream for project "${options.projectId}" closed unexpectedly after ${maxReconnectAttempts} reconnect attempt(s).`
+              )
+            );
             return;
           }
 
@@ -512,8 +540,8 @@ export class DaemonGatewayClient {
             return;
           }
 
-          attempt += 1;
-          if (attempt > maxReconnectAttempts) {
+          errorAttempts += 1;
+          if (errorAttempts > maxReconnectAttempts) {
             closed = true;
             options.onStatusChange?.('error');
             return;
@@ -549,6 +577,20 @@ export class DaemonGatewayClient {
 
   inspectProjectGit(projectId: string, signal?: AbortSignal): Promise<ProjectInspectGitRpcResult> {
     return this.call('project.inspectGit', { projectId }, signal);
+  }
+
+  renameProject(
+    params: ProjectRenameRpcParams,
+    signal?: AbortSignal
+  ): Promise<ProjectRenameRpcResult> {
+    return this.call('project.rename', params, signal);
+  }
+
+  deleteProject(
+    params: ProjectDeleteRpcParams,
+    signal?: AbortSignal
+  ): Promise<ProjectDeleteRpcResult> {
+    return this.call('project.delete', params, signal);
   }
 
   listAgents(projectId: string, signal?: AbortSignal): Promise<AgentInstanceSummary[]> {
@@ -659,8 +701,15 @@ export class DaemonGatewayClient {
     return this.call('session.subscribe', params, signal);
   }
 
+  getSessionHistory(
+    params: SessionGetHistoryRpcParams,
+    signal?: AbortSignal
+  ): Promise<SessionGetHistoryRpcResult> {
+    return this.call('session.getHistory', params, signal);
+  }
+
   sendSessionPrompt(
-    params: SessionSendRpcParams & { reasoningEffort?: ReasoningEffortLevel },
+    params: SessionSendRpcParams,
     signal?: AbortSignal
   ): Promise<SessionSendRpcResult> {
     return this.call('session.send', params, signal);
@@ -696,6 +745,13 @@ export class DaemonGatewayClient {
     return this.call('model.updateConfig', params, signal);
   }
 
+  async removeModelConfig(
+    params: ModelRemoveConfigRpcParams,
+    signal?: AbortSignal
+  ): Promise<ModelRemoveConfigRpcResult> {
+    return this.call('model.removeConfig', params, signal);
+  }
+
   updateModelSweetSpot(
     params: ModelUpdateSweetSpotRpcParams,
     signal?: AbortSignal
@@ -717,6 +773,13 @@ export class DaemonGatewayClient {
     return this.call('kb.createCollection', params, signal);
   }
 
+  deleteKbCollection(
+    params: { collectionId: string },
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; collectionId: string; deleted: boolean }> {
+    return this.call('kb.deleteCollection', params, signal);
+  }
+
   listKbDocuments(
     params: KbListDocumentsRpcParams,
     signal?: AbortSignal
@@ -734,7 +797,7 @@ export class DaemonGatewayClient {
   deleteKbDocument(
     params: KbDeleteDocumentRpcParams,
     signal?: AbortSignal
-  ): Promise<{ ok: boolean }> {
+  ): Promise<{ ok: boolean; docId?: string; deleted?: boolean }> {
     return this.call('kb.deleteDocument', params, signal);
   }
 
@@ -752,7 +815,7 @@ export class DaemonGatewayClient {
   readKbSection(
     params: KbReadSectionRpcParams,
     signal?: AbortSignal
-  ): Promise<{ docId: string; sectionId: string; sectionPath: string; content: string }> {
+  ): Promise<{ docId: string; sectionId: string; sectionPath: string; content: string } | null> {
     return this.call('kb.readSection', params, signal);
   }
 
@@ -801,7 +864,8 @@ function isRunningInsideTauriWebView(): boolean {
 
 /**
  * Resolves the active local daemon connection:
- * 1. Inside Tauri 2 WebView, queries IPC command `get_daemon_connection`.
+ * 1. Inside Tauri 2 WebView, queries IPC command `get_daemon_connection` and surfaces
+ *    an explicit `'error'` state if the local sidecar failed to start (never silently falling back to Demo Mode).
  * 2. In browser preview, honors explicit env configuration if provided.
  * 3. Otherwise falls back cleanly to Interactive Demo Mode without throwing.
  */
@@ -823,14 +887,16 @@ export async function resolveDaemonConnection(
         };
       }
       return {
-        mode: 'demo',
+        mode: 'error',
+        source: 'tauri-ipc',
         reason: 'Tauri sidecar handshake returned incomplete daemon connection details.'
       };
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       return {
-        mode: 'demo',
-        reason: `Local daemon sidecar unavailable (${detail}); running in Interactive Demo Mode.`
+        mode: 'error',
+        source: 'tauri-ipc',
+        reason: detail || 'Local Fugue daemon sidecar failed to start.'
       };
     }
   }
@@ -864,6 +930,45 @@ export async function resolveDaemonConnection(
     mode: 'demo',
     reason: 'Running in browser preview without Tauri IPC; Interactive Demo Mode enabled.'
   };
+}
+
+/**
+ * Restarts the managed local Fugue daemon sidecar via Tauri IPC (`restart_daemon`)
+ * and returns the refreshed live connection info or an explicit error state.
+ */
+export async function restartDaemonConnection(
+  options: ResolveDaemonConnectionOptions = {}
+): Promise<ResolvedDaemonConnection> {
+  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+    return resolveDaemonConnection(options);
+  }
+
+  try {
+    const info = options.invokeTauri
+      ? await options.invokeTauri<DaemonConnectionInfo>('restart_daemon')
+      : await (await import('@tauri-apps/api/core')).invoke<DaemonConnectionInfo>(
+          'restart_daemon'
+        );
+    if (info && info.port > 0 && info.daemonToken && info.baseUrl) {
+      return {
+        mode: 'live',
+        connection: info,
+        source: 'tauri-ipc'
+      };
+    }
+    return {
+      mode: 'error',
+      source: 'tauri-ipc',
+      reason: 'Daemon restart returned incomplete connection details.'
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      mode: 'error',
+      source: 'tauri-ipc',
+      reason: detail || 'Failed to restart local Fugue daemon.'
+    };
+  }
 }
 
 /**

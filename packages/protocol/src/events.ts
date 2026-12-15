@@ -13,6 +13,13 @@ export type AgentEventPayload =
   | { type: 'run.paused'; reason: 'doom_loop' | 'approval_pending' | 'user_requested'; detail: string }
   | { type: 'run.finished'; status: 'completed' | 'aborted' | 'failed'; totalUsage: TokenUsage; error?: string }
   | {
+      type: 'message.user';
+      turn: number;
+      messageId: string;
+      text: string;
+      source?: 'user' | 'wakeup';
+    }
+  | {
       type: 'turn.llm_request';
       turn: number;
       estimatedInputTokens: number;
@@ -38,6 +45,13 @@ export type AgentEventPayload =
       callId: string;
       toolName: string;
       args: Record<string, unknown>;
+    }
+  | {
+      type: 'tool.approval_resolved';
+      callId: string;
+      toolName: string;
+      approved: boolean;
+      feedback?: string;
     }
   | { type: 'tool.started'; callId: string; toolName: string; args: Record<string, unknown> }
   | {

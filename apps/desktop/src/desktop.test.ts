@@ -5,6 +5,7 @@ import {
   type EventEnvelope,
   type ModelProfile
 } from '@fugue/protocol';
+import { parseMarkdownBlocks } from './components/MarkdownContent';
 import {
   DaemonGatewayClient,
   DaemonHttpError,
@@ -209,14 +210,15 @@ describe('StreamDeltaBatcher (60fps rAF coalescing)', () => {
 
     expect(batcher.pushEnvelope(deltaA)).toBe(true);
     expect(batcher.pushEnvelope(deltaB)).toBe(true);
-    // Exceeds maxPendingBuckets=2 -> evicts oldest bucket (agent-1)
+    // Exceeds maxPendingBuckets=2 -> flushes oldest bucket (agent-1) immediately without dropping tokens
     expect(batcher.pushEnvelope(deltaC)).toBe(true);
     expect(batcher.pendingCount()).toBe(2);
+    expect(received.map((b) => b.delta)).toEqual(['A']);
 
     const flushed = batcher.flushNow();
     expect(manual.cancelledHandles).toHaveLength(1);
     expect(flushed.map((b) => b.agentId)).toEqual(['agent-2', 'agent-3']);
-    expect(received.map((b) => b.delta)).toEqual(['B', 'C']);
+    expect(received.map((b) => b.delta)).toEqual(['A', 'B', 'C']);
 
     batcher.dispose();
     batcher.push({
@@ -227,6 +229,136 @@ describe('StreamDeltaBatcher (60fps rAF coalescing)', () => {
       delta: 'ignored'
     });
     expect(batcher.pendingCount()).toBe(0);
+
+    // reset() cleanly re-arms a disposed batcher (React StrictMode remount resilience)
+    batcher.reset();
+    batcher.push({
+      projectId: 'proj-a',
+      agentId: 'agent-9',
+      runId: 'run-recovered',
+      turn: 1,
+      channel: 'text',
+      delta: 'resumed'
+    });
+    expect(batcher.pendingCount()).toBe(1);
+    const resumed = batcher.flushNow();
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0]).toMatchObject({
+      agentId: 'agent-9',
+      runId: 'run-recovered',
+      delta: 'resumed'
+    });
+  });
+
+  it('isolates same-turn deltas across distinct runIds for the same agent', () => {
+    const manual = createManualFrameScheduler();
+    const flushes: StreamDeltaBatchFlush[][] = [];
+    const batcher = new StreamDeltaBatcher({
+      scheduler: manual.scheduler,
+      onFlush: (batches) => flushes.push(batches)
+    });
+
+    const run1Delta = createEventEnvelope({
+      projectId: '__general__',
+      agentId: 'agent-1',
+      runId: 'run-1',
+      seq: 1,
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'Reply 1' }
+    });
+    const run2Delta = createEventEnvelope({
+      projectId: '__general__',
+      agentId: 'agent-1',
+      runId: 'run-2',
+      seq: 2,
+      payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'Reply 2' }
+    });
+
+    expect(batcher.pushEnvelope(run1Delta)).toBe(true);
+    expect(batcher.pushEnvelope(run2Delta)).toBe(true);
+    expect(batcher.pendingCount()).toBe(2);
+
+    manual.runNextFrame();
+    expect(flushes).toHaveLength(1);
+    expect(flushes[0]?.map((b) => ({ runId: b.runId, turn: b.turn, delta: b.delta }))).toEqual([
+      { runId: 'run-1', turn: 1, delta: 'Reply 1' },
+      { runId: 'run-2', turn: 1, delta: 'Reply 2' }
+    ]);
+  });
+});
+
+describe('parseMarkdownBlocks (infinite-loop regressions & GFM rendering)', () => {
+  it('terminates cleanly on streaming incomplete headings and arbitrary fenced code info strings', () => {
+    for (const emptyHeadingEdge of ['# ', '## ', '### ', '###### ']) {
+      const blocks = parseMarkdownBlocks(emptyHeadingEdge);
+      expect(Array.isArray(blocks)).toBe(true);
+    }
+    for (const nonEmptyEdge of [
+      'Paragraph\n# ',
+      '```ts src/App.tsx\nconst x = 1;\n```',
+      '```c#\nConsole.WriteLine("hi");\n```',
+      '```json:config\n{"a":1}\n```',
+      '```code```',
+      '~~~bash -x\necho ok\n~~~',
+      '***\nAfter rule'
+    ]) {
+      const blocks = parseMarkdownBlocks(nonEmptyEdge);
+      expect(Array.isArray(blocks)).toBe(true);
+      expect(blocks.length).toBeGreaterThan(0);
+    }
+
+    const tsFence = parseMarkdownBlocks('```ts src/App.tsx\nconst x = 1;\n```');
+    expect(tsFence).toEqual([{ type: 'code', lang: 'ts', code: 'const x = 1;' }]);
+
+    const csharpFence = parseMarkdownBlocks('```c#\nvar a = 1;\n```');
+    expect(csharpFence).toEqual([{ type: 'code', lang: 'c#', code: 'var a = 1;' }]);
+  });
+
+  it('parses GFM tables with alignments/escaped pipes, H4-H6 headings, and nested lists', () => {
+    const md = [
+      '#### Level 4 Heading',
+      '###### Level 6 Heading',
+      '',
+      '| Model | Context | Notes |',
+      '| :--- | :---: | ---: |',
+      '| DeepSeek | 1M | supports `a | b` and x\\|y |',
+      '',
+      '- Parent item',
+      '  - Nested child item',
+      '    1. Deep ordered item'
+    ].join('\n');
+
+    const blocks = parseMarkdownBlocks(md);
+    expect(blocks[0]).toEqual({ type: 'heading', level: 4, text: 'Level 4 Heading' });
+    expect(blocks[1]).toEqual({ type: 'heading', level: 6, text: 'Level 6 Heading' });
+    expect(blocks[2]).toEqual({
+      type: 'table',
+      headers: ['Model', 'Context', 'Notes'],
+      alignments: ['left', 'center', 'right'],
+      rows: [['DeepSeek', '1M', 'supports `a | b` and x|y']]
+    });
+    expect(blocks[3]).toMatchObject({
+      type: 'list',
+      ordered: false,
+      items: [
+        {
+          text: 'Parent item',
+          children: {
+            type: 'list',
+            ordered: false,
+            items: [
+              {
+                text: 'Nested child item',
+                children: {
+                  type: 'list',
+                  ordered: true,
+                  items: [{ text: 'Deep ordered item' }]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    });
   });
 });
 

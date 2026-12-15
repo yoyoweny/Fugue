@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { chmodSync, readFileSync, renameSync } from 'node:fs';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  computeDefaultEffectiveContextLimit,
   normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
   type AgentEngineType,
@@ -25,6 +26,15 @@ export interface StoredBridgeConfig {
   model?: string;
   reasoningEffort?: ReasoningEffortLevel;
   fallbackModelId?: string;
+}
+
+export interface StoredBridgeConfigInput {
+  enabled: boolean;
+  binaryPath?: string | null;
+  endpointUrl?: string | null;
+  model?: string | null;
+  reasoningEffort?: ReasoningEffortLevel;
+  fallbackModelId?: string | null;
 }
 
 export interface PersistedRuntimeSettings {
@@ -94,6 +104,9 @@ function cloneModelConfig(item: ProviderModelConfigItem): ProviderModelConfigIte
     enabled: item.enabled,
     maxContextWindow: item.maxContextWindow,
     effectiveContextLimit: item.effectiveContextLimit,
+    ...(typeof item.effectiveContextLimitCustomized === 'boolean'
+      ? { effectiveContextLimitCustomized: item.effectiveContextLimitCustomized }
+      : {}),
     maxOutputTokens: item.maxOutputTokens,
     trustDomain: item.trustDomain,
     ...(item.baseUrl !== undefined ? { baseUrl: item.baseUrl } : {}),
@@ -183,6 +196,10 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
         .map((effort) => normalizeExplicitReasoningEffort(effort))
         .filter((effort): effort is ExplicitReasoningEffort => effort !== undefined)
     : undefined;
+  const effectiveContextLimitCustomized =
+    typeof obj.effectiveContextLimitCustomized === 'boolean'
+      ? obj.effectiveContextLimitCustomized
+      : undefined;
   const defaultReasoningEffort = normalizeExplicitReasoningEffort(obj.defaultReasoningEffort);
   return {
     modelId: obj.modelId.trim(),
@@ -193,6 +210,7 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
     enabled: obj.enabled,
     maxContextWindow: obj.maxContextWindow,
     effectiveContextLimit: obj.effectiveContextLimit,
+    ...(effectiveContextLimitCustomized !== undefined ? { effectiveContextLimitCustomized } : {}),
     maxOutputTokens: obj.maxOutputTokens,
     trustDomain: obj.trustDomain as ModelTrustDomain,
     ...(baseUrl !== undefined ? { baseUrl } : {}),
@@ -202,6 +220,20 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
       : {}),
     ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
   };
+}
+
+function backupCorruptSettingsFile(filePath: string): void {
+  try {
+    const backupPath = `${filePath}.corrupt.${Date.now()}.bak`;
+    renameSync(filePath, backupPath);
+    try {
+      chmodSync(backupPath, 0o600);
+    } catch {
+      // Best-effort permission hardening on backup file.
+    }
+  } catch {
+    // Best-effort backup; never crash daemon startup.
+  }
 }
 
 function loadSettings(filePath: string): PersistedRuntimeSettings {
@@ -219,10 +251,12 @@ function loadSettings(filePath: string): PersistedRuntimeSettings {
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    throw new OrchestratorValidationError('Invalid runtime settings file.');
+    backupCorruptSettingsFile(filePath);
+    return defaultSettings();
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new OrchestratorValidationError('Invalid runtime settings file.');
+    backupCorruptSettingsFile(filePath);
+    return defaultSettings();
   }
 
   const obj = parsed as Record<string, unknown>;
@@ -285,13 +319,61 @@ export class RuntimeSettingsStore {
 
   async setBridgeConfig(
     engineType: StoredBridgeEngineType,
-    config: StoredBridgeConfig
+    config: StoredBridgeConfig | StoredBridgeConfigInput
   ): Promise<StoredBridgeConfig> {
     const normalized = normalizeBridgeConfig(config);
     await this.mutate((draft) => {
       draft.bridgeConfigs[engineType] = normalized;
     });
     return this.getBridgeConfig(engineType);
+  }
+
+  /**
+   * Automatically upgrades persisted high-context models (`maxContextWindow >= 256K`)
+   * that were previously stuck at legacy `<= 96K` default `effectiveContextLimit`
+   * unless the user explicitly customized `effectiveContextLimitCustomized: true`.
+   */
+  async healStaleModelContextLimits(): Promise<number> {
+    const updates: ProviderModelConfigItem[] = [];
+    for (const item of Object.values(this.settings.configuredModels)) {
+      if (
+        item.effectiveContextLimitCustomized !== true &&
+        item.maxContextWindow >= 256_000 &&
+        item.effectiveContextLimit <= 96_000
+      ) {
+        const target = computeDefaultEffectiveContextLimit(
+          item.maxContextWindow,
+          item.maxOutputTokens
+        );
+        if (target > item.effectiveContextLimit) {
+          updates.push({
+            ...cloneModelConfig(item),
+            effectiveContextLimit: target
+          });
+        }
+      }
+    }
+
+    if (updates.length === 0) {
+      return 0;
+    }
+
+    let applied = 0;
+    await this.mutate((draft) => {
+      for (const updated of updates) {
+        const current = draft.configuredModels[updated.modelId];
+        if (
+          current &&
+          current.effectiveContextLimitCustomized !== true &&
+          current.maxContextWindow >= 256_000 &&
+          current.effectiveContextLimit <= 96_000
+        ) {
+          draft.configuredModels[updated.modelId] = updated;
+          applied += 1;
+        }
+      }
+    });
+    return applied;
   }
 
   listConfiguredModels(): ProviderModelConfigItem[] {

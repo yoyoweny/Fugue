@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeDefaultEffectiveContextLimit,
   computeRrfScore,
   computeTriggerThreshold,
   createEventEnvelope,
+  DEFAULT_REASONING_EFFORTS,
+  inferProviderAccountId,
+  normalizeReasoningEffort,
   resolveAllowedClearanceTiers,
+  resolveModelThinkingSupport,
   validateSweetSpotConfig,
   type ModelProfile
 } from './index.js';
@@ -39,6 +44,110 @@ describe('@fugue/protocol core invariants', () => {
     ).toThrow(RangeError);
   });
 
+  it('computes sane default effectiveContextLimit across 128K / 200K / 256K / 512K / 1M+ windows', () => {
+    expect(computeDefaultEffectiveContextLimit(32_768, 8_192)).toBe(32_768);
+    expect(computeDefaultEffectiveContextLimit(128_000, 8_192)).toBe(128_000);
+    expect(computeDefaultEffectiveContextLimit(131_072, 8_192)).toBe(131_072);
+    expect(computeDefaultEffectiveContextLimit(200_000, 16_384)).toBe(180_000);
+    expect(computeDefaultEffectiveContextLimit(256_000, 16_384)).toBe(230_000);
+    expect(computeDefaultEffectiveContextLimit(512_000, 16_384)).toBe(384_000);
+    expect(computeDefaultEffectiveContextLimit(1_000_000, 32_768)).toBe(512_000);
+    expect(computeDefaultEffectiveContextLimit(1_048_576, 393_216)).toBe(512_000);
+    expect(computeDefaultEffectiveContextLimit(2_000_000, 65_536)).toBe(512_000);
+
+    // Every computed default must satisfy validateSweetSpotConfig
+    for (const [window, maxOut] of [
+      [8_192, 4_096],
+      [128_000, 8_192],
+      [200_000, 16_384],
+      [512_000, 16_384],
+      [1_048_576, 393_216]
+    ] as const) {
+      const effectiveContextLimit = computeDefaultEffectiveContextLimit(window, maxOut);
+      expect(() =>
+        validateSweetSpotConfig({
+          ...sampleModel,
+          maxContextWindow: window,
+          effectiveContextLimit,
+          maxOutputTokens: maxOut
+        })
+      ).not.toThrow();
+    }
+  });
+
+  it('infers isolated logical provider account IDs across vendors and legacy aliases', () => {
+    expect(inferProviderAccountId({ provider: 'anthropic' })).toBe('anthropic');
+    expect(inferProviderAccountId({ provider: 'gemini' })).toBe('gemini');
+    expect(
+      inferProviderAccountId({ provider: 'openai-compat', providerId: 'deepseek' })
+    ).toBe('deepseek');
+    expect(
+      inferProviderAccountId({
+        provider: 'openai-compat',
+        providerId: 'openai-compat',
+        baseUrl: 'https://api.deepseek.com/v1'
+      })
+    ).toBe('deepseek');
+    expect(
+      inferProviderAccountId({
+        provider: 'openai-compat',
+        dialect: 'deepseek-reasoning',
+        modelId: 'deepseek-flash'
+      })
+    ).toBe('deepseek');
+    expect(
+      inferProviderAccountId({
+        provider: 'openai-compat',
+        baseUrl: 'http://127.0.0.1:11434/v1'
+      })
+    ).toBe('custom');
+    expect(
+      inferProviderAccountId({
+        provider: 'openai-compat',
+        baseUrl: 'https://api.openai.com/v1',
+        modelId: 'gpt-4.1'
+      })
+    ).toBe('openai');
+  });
+
+  it('normalizes canonical and legacy reasoning effort values safely', () => {
+    expect(normalizeReasoningEffort('default')).toBe('default');
+    expect(normalizeReasoningEffort('auto')).toBe('default');
+    expect(normalizeReasoningEffort(' HIGH ')).toBe('high');
+    expect(normalizeReasoningEffort('none')).toBe('none');
+    expect(normalizeReasoningEffort('minimal')).toBe('minimal');
+    expect(normalizeReasoningEffort('xhigh')).toBe('xhigh');
+    expect(normalizeReasoningEffort('max')).toBe('max');
+    expect(normalizeReasoningEffort('turbo')).toBeUndefined();
+    expect(normalizeReasoningEffort(undefined)).toBeUndefined();
+  });
+
+  it('resolves model thinking support across none, always_on, and effort_levels modes', () => {
+    expect(resolveModelThinkingSupport(undefined)).toEqual({ mode: 'none', efforts: [] });
+    expect(
+      resolveModelThinkingSupport({ thinking: false, thinkingSupport: 'none' })
+    ).toEqual({ mode: 'none', efforts: [] });
+    expect(
+      resolveModelThinkingSupport({ thinking: true, thinkingSupport: 'always_on' })
+    ).toEqual({ mode: 'always_on', efforts: [] });
+    expect(
+      resolveModelThinkingSupport({
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+        defaultReasoningEffort: 'high'
+      })
+    ).toEqual({
+      mode: 'effort_levels',
+      efforts: ['none', 'low', 'high', 'max'],
+      defaultEffort: 'high'
+    });
+    expect(resolveModelThinkingSupport({ thinking: true })).toEqual({
+      mode: 'effort_levels',
+      efforts: DEFAULT_REASONING_EFFORTS
+    });
+  });
+
   it('ranks dual lexical+vector hits strictly higher than single-channel hits via RRF', () => {
     const dualHit = computeRrfScore({ lexicalRank: 2, vectorRank: 3 });
     const lexicalOnly = computeRrfScore({ lexicalRank: 1 });
@@ -48,7 +157,7 @@ describe('@fugue/protocol core invariants', () => {
     expect(dualHit).toBeGreaterThan(vectorOnly);
   });
 
-  it('builds scoped multi-dimensional EventEnvelopes preserving projectId and agentId', () => {
+  it('builds scoped multi-dimensional EventEnvelopes including message.user and tool.approval_resolved', () => {
     const env = createEventEnvelope({
       projectId: 'proj_alpha',
       agentId: 'agent_lead',
@@ -68,6 +177,35 @@ describe('@fugue/protocol core invariants', () => {
     expect(env.groupId).toBe('grp_revamp');
     expect(env.seq).toBe(7);
     expect(env.payload.type).toBe('run.started');
+
+    const userEnv = createEventEnvelope({
+      projectId: 'proj_alpha',
+      agentId: 'agent_lead',
+      runId: 'run_001',
+      seq: 8,
+      payload: {
+        type: 'message.user',
+        turn: 1,
+        messageId: 'msg_u1',
+        text: 'Hello',
+        source: 'user'
+      }
+    });
+    expect(userEnv.payload.type).toBe('message.user');
+
+    const resolvedEnv = createEventEnvelope({
+      projectId: 'proj_alpha',
+      agentId: 'agent_lead',
+      runId: 'run_001',
+      seq: 9,
+      payload: {
+        type: 'tool.approval_resolved',
+        callId: 'call_1',
+        toolName: 'run_shell',
+        approved: true
+      }
+    });
+    expect(resolvedEnv.payload.type).toBe('tool.approval_resolved');
   });
 
   it('resolves KB clearance tiers strictly by model trust domain', () => {

@@ -13,6 +13,7 @@ export {
   DaemonRpcError,
   pickWorkspaceDirectory,
   resolveDaemonConnection,
+  restartDaemonConnection,
   type CreateAgentRpcParams,
   type CreateStandaloneChatRpcParams,
   type DaemonConnectionInfo,
@@ -57,10 +58,12 @@ export {
 
 export {
   createDemoWorkbenchSnapshot,
+  createEmptyWorkbenchDataset,
   type BridgeFallbackNotice,
   type ChatTurnMessage,
   type InspectorCompactionRecord,
   type InspectorTurnTelemetry,
+  type KnowledgeDocumentExcerpt,
   type MultiAgentDiffCard,
   type PendingToolApproval,
   type WorkbenchDataset,
@@ -73,6 +76,7 @@ export {
   resolveActiveThinkingCapability,
   type ActiveCitationModal,
   type ActiveMainView,
+  type AgentRunActivity,
   type CreateNewChatOptions,
   type CreateStandaloneChatOptions,
   type CreateWorkbenchAgentInput,

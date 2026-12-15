@@ -44,6 +44,13 @@ export {
   type ProviderAdapterModelTarget
 } from './factory.js';
 export {
+  DEFAULT_GEMINI_BASE_URL,
+  DEFAULT_OPENAI_COMPAT_BASE_URL,
+  normalizeGeminiBaseUrl,
+  normalizeOpenAICompatBaseUrl,
+  redactKeyFragments
+} from './url-utils.js';
+export {
   fetchProviderModels,
   inferOpenAICompatDialect,
   type FetchProviderModelsOptions

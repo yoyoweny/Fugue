@@ -23,6 +23,10 @@ const SIZE_CLASSES: Record<NonNullable<DialogShellProps['size']>, string> = {
   wide: 'w-[min(880px,calc(100vw-32px))] h-[min(82dvh,660px)]'
 };
 
+function isInsideSelectPortal(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('[data-fg-select-portal="true"]'));
+}
+
 export function DialogShell({
   open,
   onOpenChange,
@@ -35,6 +39,8 @@ export function DialogShell({
   headerExtra,
   children
 }: DialogShellProps) {
+  const hasVisibleDescription = Boolean(description && !hideHeader);
+
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
@@ -42,7 +48,31 @@ export function DialogShell({
         <Dialog.Content
           className={`fg-radix-content ${SIZE_CLASSES[size]}`}
           data-layer={layer}
-          aria-describedby={description ? undefined : undefined}
+          {...(hasVisibleDescription ? {} : { 'aria-describedby': undefined })}
+          onPointerDownOutside={(event) => {
+            if (
+              isInsideSelectPortal(event.target) ||
+              isInsideSelectPortal(event.detail.originalEvent.target)
+            ) {
+              event.preventDefault();
+            }
+          }}
+          onInteractOutside={(event) => {
+            if (
+              isInsideSelectPortal(event.target) ||
+              isInsideSelectPortal(event.detail.originalEvent.target)
+            ) {
+              event.preventDefault();
+            }
+          }}
+          onFocusOutside={(event) => {
+            if (
+              isInsideSelectPortal(event.target) ||
+              isInsideSelectPortal(event.detail.originalEvent.target)
+            ) {
+              event.preventDefault();
+            }
+          }}
         >
           {hideHeader ? (
             <Dialog.Title className="sr-only">{title}</Dialog.Title>

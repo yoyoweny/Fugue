@@ -1,3 +1,5 @@
+import type { ReasoningEffortLevel } from './models.js';
+
 export type AgentEngineType = 'native' | 'bridge:opencode' | 'bridge:codex';
 
 export type WorkspaceIsolationMode = 'shared_tree' | 'git_worktree';
@@ -22,6 +24,8 @@ export interface AgentInstanceSummary {
   baseBranch?: string;
   worktreePath?: string;
   worktreeBranch?: string;
+  /** Optional persisted per-agent reasoning effort preference. */
+  reasoningEffort?: ReasoningEffortLevel;
   lifecycleState: AgentLifecycleState;
   createdAt: number;
 }

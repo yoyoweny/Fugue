@@ -5,6 +5,7 @@ import {
   Cpu,
   GearSix,
   Key,
+  MagnifyingGlass,
   Plug,
   SlidersHorizontal,
   Terminal,
@@ -12,12 +13,16 @@ import {
   X
 } from '@phosphor-icons/react';
 import {
+  computeDefaultEffectiveContextLimit,
+  EXPLICIT_REASONING_EFFORTS,
   inferProviderAccountId,
   normalizeReasoningEffort,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
   type KnowledgeCollection,
   type KnowledgeDocumentMeta,
+  type ModelProfile,
+  type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
   type ProviderCredentialStatus,
   type ProviderDialect,
@@ -34,8 +39,12 @@ import {
   type LocalePreference
 } from '../i18n';
 import type { SendShortcutPreference, ThemePreference } from '../state/workbench-store';
-import { KnowledgeManagerView } from './KnowledgeManagerView';
-import { ModelConfigModal } from './ModelConfigModal';
+import {
+  KnowledgeManagerView,
+  type CreateKbCollectionInput,
+  type IngestKbDocumentInput
+} from './KnowledgeManagerView';
+import { formatCompactTokens, ModelConfigModal } from './ModelConfigModal';
 import { DialogShell } from './ui/DialogShell';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { SelectMenu } from './ui/SelectMenu';
@@ -55,6 +64,8 @@ export interface SettingsDialogProps {
   credentials: ProviderCredentialStatus[];
   providerAccounts?: ProviderCredentialStatus[];
   bridges: BridgeStatusSummary[];
+  /** Optional catalog profiles used to enrich manual model additions with known limits/capabilities. */
+  models?: ModelProfile[];
   configuredModels: ProviderModelConfigItem[];
   fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;
   fetchedModelsByAccount?: Record<string, ProviderFetchedModelItem[]>;
@@ -70,6 +81,11 @@ export interface SettingsDialogProps {
     baseUrl?: string,
     providerId?: string
   ) => Promise<void>;
+  onUpdateBaseUrl?: (
+    provider: ProviderFamily,
+    baseUrl: string,
+    providerId?: string
+  ) => Promise<void>;
   onClearCredential: (provider: ProviderFamily, providerId?: string) => Promise<void>;
   onFetchProviderModels: (
     provider: ProviderFamily,
@@ -78,8 +94,12 @@ export interface SettingsDialogProps {
     providerId?: string
   ) => Promise<ProviderFetchModelsRpcResult>;
   onUpdateModelConfig: (params: ModelUpdateConfigRpcParams) => Promise<void>;
+  onRemoveModel?: (modelId: string) => Promise<void>;
   onConfigureBridge: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
   onInspectDocument: (docId: string) => void;
+  onCreateKbCollection?: (input: CreateKbCollectionInput) => Promise<void>;
+  onIngestKbDocument?: (input: IngestKbDocumentInput) => Promise<void>;
+  onDeleteKbDocument?: (docId: string) => Promise<void>;
 }
 
 type ProviderSelectionId =
@@ -138,7 +158,72 @@ const API_PRESETS: readonly ApiProviderPreset[] = [
   }
 ];
 
-const EFFORT_LEVELS: readonly ReasoningEffortLevel[] = ['default', 'low', 'medium', 'high', 'max'];
+const EFFORT_LEVELS: readonly ReasoningEffortLevel[] = [
+  'default',
+  ...EXPLICIT_REASONING_EFFORTS
+];
+
+type CredentialVisualState = 'none' | 'verified' | 'unverified' | 'invalid';
+
+function resolveCredentialVisualState(
+  cred: ProviderCredentialStatus | undefined
+): CredentialVisualState {
+  if (!cred || !cred.configured || cred.source === 'none') {
+    return 'none';
+  }
+  if (cred.verificationStatus === 'invalid') {
+    return 'invalid';
+  }
+  if (cred.verificationStatus === 'verified') {
+    return 'verified';
+  }
+  return 'unverified';
+}
+
+function inferManualDialect(
+  modelId: string,
+  baseUrl: string,
+  fallback: ProviderDialect
+): ProviderDialect {
+  if (fallback === 'anthropic-messages' || fallback === 'gemini-native') {
+    return fallback;
+  }
+  const lowerId = modelId.trim().toLowerCase();
+  if (/(?:^|\/)deepseek/i.test(lowerId)) return 'deepseek-reasoning';
+  if (/(?:^|\/)(?:qwen|qwq)/i.test(lowerId)) return 'qwen-compatible';
+  if (/(?:^|\/)(?:glm|chatglm)/i.test(lowerId)) return 'glm-compatible';
+  if (/(?:^|\/)(?:minimax|abab)/i.test(lowerId)) return 'minimax-compatible';
+
+  const lowerUrl = baseUrl.trim().toLowerCase();
+  if (lowerUrl.includes('deepseek')) return 'deepseek-reasoning';
+  if (lowerUrl.includes('dashscope') || lowerUrl.includes('aliyuncs')) return 'qwen-compatible';
+  if (lowerUrl.includes('bigmodel.cn') || lowerUrl.includes('zhipu')) return 'glm-compatible';
+  if (lowerUrl.includes('minimax')) return 'minimax-compatible';
+  return fallback;
+}
+
+function inferTrustDomainFromBaseUrl(baseUrl: string): ModelTrustDomain {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) {
+    return 'public_cloud';
+  }
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local')
+    ) {
+      return 'private_local';
+    }
+  } catch {
+    // Non-URL string; keep public_cloud default.
+  }
+  return 'public_cloud';
+}
 
 const VALID_PROVIDER_SELECTIONS: ReadonlySet<string> = new Set<ProviderSelectionId>([
   'openai',
@@ -193,6 +278,7 @@ export function SettingsDialog({
   credentials,
   providerAccounts,
   bridges,
+  models,
   configuredModels,
   fetchedModelsByProvider,
   fetchedModelsByAccount,
@@ -203,11 +289,16 @@ export function SettingsDialog({
   onChangeLocale,
   onChangeSendShortcut,
   onSaveCredential,
+  onUpdateBaseUrl,
   onClearCredential,
   onFetchProviderModels,
   onUpdateModelConfig,
+  onRemoveModel,
   onConfigureBridge,
-  onInspectDocument
+  onInspectDocument,
+  onCreateKbCollection,
+  onIngestKbDocument,
+  onDeleteKbDocument
 }: SettingsDialogProps) {
   const m = getMessages(locale);
 
@@ -218,14 +309,18 @@ export function SettingsDialog({
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
   const [manualModelDraft, setManualModelDraft] = useState('');
+  const [modelSearchQuery, setModelSearchQuery] = useState('');
   const [fetchStatusNote, setFetchStatusNote] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [removingModelId, setRemovingModelId] = useState<string | null>(null);
   const [busyBridge, setBusyBridge] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [editingModel, setEditingModel] = useState<ProviderModelConfigItem | null>(null);
 
+  const [bridgeBinaryPathDrafts, setBridgeBinaryPathDrafts] = useState<Record<string, string>>({});
+  const [bridgeEndpointDrafts, setBridgeEndpointDrafts] = useState<Record<string, string>>({});
   const [bridgeModelDrafts, setBridgeModelDrafts] = useState<Record<string, string>>({});
   const [bridgeEffortDrafts, setBridgeEffortDrafts] = useState<Record<string, ReasoningEffortLevel>>({});
   const [bridgeFallbackDrafts, setBridgeFallbackDrafts] = useState<Record<string, string>>({});
@@ -240,6 +335,8 @@ export function SettingsDialog({
     setSection(initialSection);
     setError(null);
     setFetchStatusNote(null);
+    setManualModelDraft('');
+    setModelSearchQuery('');
 
     const normalizedInitial = initialProviderId?.trim().toLowerCase();
     if (isProviderSelectionId(normalizedInitial)) {
@@ -248,6 +345,16 @@ export function SettingsDialog({
     }
 
     if (initialSection === 'providers') {
+      // 1. Prefer the first verified non-legacy API provider account
+      for (const preset of API_PRESETS) {
+        const cred = resolveCredentialForPreset(preset, providerAccounts, credentials);
+        if (cred?.configured && cred.verificationStatus === 'verified' && !cred.isLegacy) {
+          setSelectedProvider(preset.id);
+          return;
+        }
+      }
+
+      // 2. Otherwise fall back to the provider of the first enabled configured model
       for (const cfg of configuredModels) {
         if (!cfg.enabled) {
           continue;
@@ -268,18 +375,60 @@ export function SettingsDialog({
           return;
         }
       }
+
+      // 3. Next prefer any configured non-legacy API provider account
+      for (const preset of API_PRESETS) {
+        const cred = resolveCredentialForPreset(preset, providerAccounts, credentials);
+        if (cred?.configured && !cred.isLegacy) {
+          setSelectedProvider(preset.id);
+          return;
+        }
+      }
+
+      // 4. Finally prefer an enabled CLI bridge before falling back to OpenAI
+      const enabledBridge = bridges.find((b) => b.enabled);
+      if (enabledBridge) {
+        setSelectedProvider(enabledBridge.engineType);
+      }
     }
-  }, [open, initialSection, initialProviderId, configuredModels]);
+  }, [open, initialSection, initialProviderId, configuredModels, providerAccounts, credentials, bridges]);
 
   const activePreset = API_PRESETS.find((p) => p.id === selectedProvider);
   const activeCredential = activePreset
     ? resolveCredentialForPreset(activePreset, providerAccounts, credentials)
     : undefined;
+  const activeVisualState = resolveCredentialVisualState(activeCredential);
 
   const activeBaseUrlValue = activePreset
     ? (urlDrafts[activePreset.id] ?? activeCredential?.baseUrl ?? activePreset.defaultBaseUrl)
     : '';
   const activeKeyDraft = activePreset ? (keyDrafts[activePreset.id] ?? '') : '';
+
+  const hasSavedVaultCredential = Boolean(
+    activeCredential?.configured && activeCredential.source === 'vault'
+  );
+  const baseUrlDirty = Boolean(
+    activePreset &&
+      hasSavedVaultCredential &&
+      urlDrafts[activePreset.id] !== undefined &&
+      activeBaseUrlValue.trim() !== (activeCredential?.baseUrl ?? '').trim()
+  );
+  const canUpdateBaseUrlOnly = Boolean(
+    !activeKeyDraft.trim() && baseUrlDirty && onUpdateBaseUrl
+  );
+
+  const configuredModelIds = useMemo(
+    () => new Set(configuredModels.map((item) => item.modelId)),
+    [configuredModels]
+  );
+
+  const selectProviderTab = (nextId: ProviderSelectionId) => {
+    setError(null);
+    setFetchStatusNote(null);
+    setManualModelDraft('');
+    setModelSearchQuery('');
+    setSelectedProvider(nextId);
+  };
 
   const providerModelsList = useMemo((): ProviderModelConfigItem[] => {
     if (!activePreset) {
@@ -352,6 +501,17 @@ export function SettingsDialog({
     activeBaseUrlValue
   ]);
 
+  const filteredProviderModels = useMemo(() => {
+    const q = modelSearchQuery.trim().toLowerCase();
+    if (!q) {
+      return providerModelsList;
+    }
+    return providerModelsList.filter(
+      (item) =>
+        item.modelId.toLowerCase().includes(q) || item.displayName.toLowerCase().includes(q)
+    );
+  }, [providerModelsList, modelSearchQuery]);
+
   const enabledNativeModels = useMemo(
     () => configuredModels.filter((item) => item.enabled),
     [configuredModels]
@@ -360,7 +520,12 @@ export function SettingsDialog({
   const handleSaveCredential = async () => {
     if (!activePreset) return;
     const apiKey = activeKeyDraft.trim();
-    if (!apiKey) return;
+    if (!apiKey) {
+      if (canUpdateBaseUrlOnly && onUpdateBaseUrl) {
+        await handleUpdateBaseUrl();
+      }
+      return;
+    }
     setError(null);
     setBusyKey(true);
     try {
@@ -371,6 +536,29 @@ export function SettingsDialog({
         activePreset.id
       );
       setKeyDrafts((prev) => ({ ...prev, [activePreset.id]: '' }));
+      setUrlDrafts((prev) => {
+        const next = { ...prev };
+        delete next[activePreset.id];
+        return next;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKey(false);
+    }
+  };
+
+  const handleUpdateBaseUrl = async () => {
+    if (!activePreset || !onUpdateBaseUrl) return;
+    setError(null);
+    setBusyKey(true);
+    try {
+      await onUpdateBaseUrl(activePreset.family, activeBaseUrlValue.trim(), activePreset.id);
+      setUrlDrafts((prev) => {
+        const next = { ...prev };
+        delete next[activePreset.id];
+        return next;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -381,10 +569,18 @@ export function SettingsDialog({
   const handleClearCredential = async () => {
     if (!activePreset) return;
     setError(null);
+    setFetchStatusNote(null);
     setBusyKey(true);
     try {
       await onClearCredential(activePreset.family, activePreset.id);
       setKeyDrafts((prev) => ({ ...prev, [activePreset.id]: '' }));
+      setUrlDrafts((prev) => {
+        const next = { ...prev };
+        delete next[activePreset.id];
+        return next;
+      });
+      setManualModelDraft('');
+      setModelSearchQuery('');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -443,6 +639,7 @@ export function SettingsDialog({
         dialect: item.dialect,
         maxContextWindow: item.maxContextWindow,
         effectiveContextLimit: item.effectiveContextLimit,
+        ...(item.effectiveContextLimitCustomized ? { effectiveContextLimitCustomized: true } : {}),
         maxOutputTokens: item.maxOutputTokens,
         trustDomain: item.trustDomain,
         ...(item.thinkingSupport !== undefined ? { thinkingSupport: item.thinkingSupport } : {}),
@@ -468,22 +665,105 @@ export function SettingsDialog({
     if (!modelId) return;
     setError(null);
     try {
+      if (!activeCredential?.configured && activeKeyDraft.trim()) {
+        await onSaveCredential(
+          activePreset.family,
+          activeKeyDraft.trim(),
+          activeBaseUrlValue.trim() || undefined,
+          activePreset.id
+        );
+        setKeyDrafts((prev) => ({ ...prev, [activePreset.id]: '' }));
+      }
+
+      const existingCfg = configuredModels.find((c) => c.modelId === modelId);
+      const existingFetched = providerModelsList.find((c) => c.modelId === modelId);
+      const catalogMatch = models?.find(
+        (profile) => profile.id === modelId || profile.id.toLowerCase() === modelId.toLowerCase()
+      );
+
+      const trimmedBaseUrl = activeBaseUrlValue.trim();
+      const maxContextWindow =
+        existingCfg?.maxContextWindow ??
+        existingFetched?.maxContextWindow ??
+        catalogMatch?.maxContextWindow ??
+        128_000;
+      const maxOutputTokens =
+        existingCfg?.maxOutputTokens ??
+        existingFetched?.maxOutputTokens ??
+        catalogMatch?.maxOutputTokens ??
+        8_192;
+      const effectiveContextLimit =
+        existingCfg?.effectiveContextLimit ??
+        existingFetched?.effectiveContextLimit ??
+        catalogMatch?.effectiveContextLimit ??
+        computeDefaultEffectiveContextLimit(maxContextWindow, maxOutputTokens);
+      const dialect =
+        existingCfg?.dialect ??
+        existingFetched?.dialect ??
+        (catalogMatch && catalogMatch.provider === activePreset.family
+          ? catalogMatch.dialect
+          : inferManualDialect(modelId, trimmedBaseUrl, activePreset.dialect));
+      const trustDomain =
+        existingCfg?.trustDomain ??
+        catalogMatch?.trustDomain ??
+        inferTrustDomainFromBaseUrl(trimmedBaseUrl);
+      const thinkingSupport =
+        existingCfg?.thinkingSupport ??
+        existingFetched?.thinkingSupport ??
+        catalogMatch?.capabilities.thinkingSupport;
+      const supportedReasoningEfforts =
+        existingCfg?.supportedReasoningEfforts ??
+        existingFetched?.supportedReasoningEfforts ??
+        (catalogMatch?.capabilities.supportedReasoningEfforts
+          ? [...catalogMatch.capabilities.supportedReasoningEfforts]
+          : undefined);
+      const defaultReasoningEffort =
+        existingCfg?.defaultReasoningEffort ??
+        existingFetched?.defaultReasoningEffort ??
+        catalogMatch?.capabilities.defaultReasoningEffort;
+
       await onUpdateModelConfig({
         modelId,
         enabled: true,
-        displayName: modelId,
+        displayName:
+          existingCfg?.displayName ??
+          existingFetched?.displayName ??
+          catalogMatch?.displayName ??
+          modelId,
         provider: activePreset.family,
         providerId: activePreset.id,
-        dialect: activePreset.dialect,
-        maxContextWindow: 128_000,
-        effectiveContextLimit: 96_000,
-        maxOutputTokens: 8_192,
-        trustDomain: 'public_cloud',
-        ...(activeBaseUrlValue.trim() ? { baseUrl: activeBaseUrlValue.trim() } : {})
+        dialect,
+        maxContextWindow,
+        effectiveContextLimit,
+        maxOutputTokens,
+        trustDomain,
+        ...(thinkingSupport !== undefined ? { thinkingSupport } : {}),
+        ...(supportedReasoningEfforts !== undefined
+          ? { supportedReasoningEfforts: [...supportedReasoningEfforts] }
+          : {}),
+        ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+        ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {})
       });
       setManualModelDraft('');
+      if (!activeCredential?.configured && !activeKeyDraft.trim()) {
+        setError(m.settings.missingCredentialToggleWarn);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRemoveModel = async (modelId: string) => {
+    if (!onRemoveModel) return;
+    setError(null);
+    setRemovingModelId(modelId);
+    try {
+      await onRemoveModel(modelId);
+      setEditingModel((prev) => (prev?.modelId === modelId ? null : prev));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRemovingModelId((prev) => (prev === modelId ? null : prev));
     }
   };
 
@@ -503,21 +783,37 @@ export function SettingsDialog({
     setError(null);
     setBusyBridge(true);
     try {
-      const modelDraft = bridgeModelDrafts[engineType] ?? activeBridge?.model;
+      const rawModelDraft = bridgeModelDrafts[engineType];
+      const hasModelDraft = rawModelDraft !== undefined;
+      const modelDraft = hasModelDraft ? rawModelDraft : activeBridge?.model;
       const effortDraft =
         bridgeEffortDrafts[engineType] ??
         normalizeReasoningEffort(activeBridge?.reasoningEffort) ??
         'default';
       const fallbackDraft =
         bridgeFallbackDrafts[engineType] ?? activeBridge?.fallbackModelId ?? '';
+      const binaryPathDraft =
+        engineType === 'bridge:codex'
+          ? (bridgeBinaryPathDrafts[engineType] ?? activeBridge?.binaryOrEndpoint)
+          : undefined;
+      const endpointUrlDraft =
+        engineType === 'bridge:opencode'
+          ? (bridgeEndpointDrafts[engineType] ?? activeBridge?.binaryOrEndpoint)
+          : undefined;
 
       await onConfigureBridge({
         engineType,
         enabled,
         probeNow,
-        ...(modelDraft?.trim() ? { model: modelDraft.trim() } : {}),
+        ...(binaryPathDraft?.trim() ? { binaryPath: binaryPathDraft.trim() } : {}),
+        ...(endpointUrlDraft?.trim() ? { endpointUrl: endpointUrlDraft.trim() } : {}),
+        ...(modelDraft?.trim()
+          ? { model: modelDraft.trim() }
+          : hasModelDraft
+            ? { model: null }
+            : {}),
         reasoningEffort: effortDraft,
-        ...(fallbackDraft ? { fallbackModelId: fallbackDraft } : {})
+        fallbackModelId: fallbackDraft.trim() ? fallbackDraft.trim() : null
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -600,7 +896,7 @@ export function SettingsDialog({
               {notice && section === 'providers' && (
                 <div
                   role="status"
-                  className="rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--accent)]"
+                  className="rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--accent-ink)]"
                 >
                   {notice}
                 </div>
@@ -697,7 +993,7 @@ export function SettingsDialog({
                           providerAccounts,
                           credentials
                         );
-                        const presetConfigured = Boolean(cred?.configured);
+                        const visualState = resolveCredentialVisualState(cred);
                         const display =
                           preset.id === 'custom' ? m.settings.providerCustomName : preset.label;
                         const selected = selectedProvider === preset.id;
@@ -706,11 +1002,7 @@ export function SettingsDialog({
                             key={preset.id}
                             type="button"
                             aria-selected={selected}
-                            onClick={() => {
-                              setError(null);
-                              setFetchStatusNote(null);
-                              setSelectedProvider(preset.id);
-                            }}
+                            onClick={() => selectProviderTab(preset.id)}
                             className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer ${
                               selected
                                 ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
@@ -718,8 +1010,27 @@ export function SettingsDialog({
                             }`}
                           >
                             <span className="truncate">{display}</span>
-                            {presetConfigured && (
-                              <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
+                            {visualState !== 'none' && (
+                              <span
+                                className="fg-dot"
+                                data-state={
+                                  visualState === 'verified'
+                                    ? 'WORKING'
+                                    : visualState === 'invalid'
+                                      ? 'PAUSED'
+                                      : 'AWAITING_APPROVAL'
+                                }
+                                title={
+                                  visualState === 'verified'
+                                    ? m.settings.verified
+                                    : visualState === 'invalid'
+                                      ? m.settings.invalid
+                                      : cred?.source === 'env'
+                                        ? m.settings.fromEnv
+                                        : m.settings.unverified
+                                }
+                                aria-hidden="true"
+                              />
                             )}
                           </button>
                         );
@@ -739,11 +1050,7 @@ export function SettingsDialog({
                             key={engineType}
                             type="button"
                             aria-selected={selected}
-                            onClick={() => {
-                              setError(null);
-                              setFetchStatusNote(null);
-                              setSelectedProvider(engineType);
-                            }}
+                            onClick={() => selectProviderTab(engineType)}
                             className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer ${
                               selected
                                 ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
@@ -776,11 +1083,7 @@ export function SettingsDialog({
                       <button
                         type="button"
                         aria-selected={selectedProvider === 'oauth'}
-                        onClick={() => {
-                          setError(null);
-                          setFetchStatusNote(null);
-                          setSelectedProvider('oauth');
-                        }}
+                        onClick={() => selectProviderTab('oauth')}
                         className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer ${
                           selectedProvider === 'oauth'
                             ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
@@ -806,10 +1109,30 @@ export function SettingsDialog({
                                   : activePreset.label}
                               </h3>
                             </div>
-                            {activeCredential?.configured ? (
-                              <span className="text-[12px] font-medium text-[var(--tone-emerald)]">
-                                {m.settings.configured}
-                                {activeCredential.maskedHint ? ` · ${activeCredential.maskedHint}` : ''}
+                            {activeVisualState === 'verified' ? (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--tone-emerald)]">
+                                <span>{m.settings.verified}</span>
+                                {activeCredential?.source === 'env' && (
+                                  <span className="rounded bg-[var(--surface-field)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]">
+                                    {m.settings.fromEnv}
+                                  </span>
+                                )}
+                                {activeCredential?.maskedHint ? `· ${activeCredential.maskedHint}` : ''}
+                              </span>
+                            ) : activeVisualState === 'invalid' ? (
+                              <span className="text-[12px] font-medium text-[var(--tone-rose)]">
+                                {m.settings.invalid}
+                                {activeCredential?.maskedHint ? ` · ${activeCredential.maskedHint}` : ''}
+                              </span>
+                            ) : activeVisualState === 'unverified' ? (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--tone-amber)]">
+                                {activeCredential?.source === 'env' && (
+                                  <span className="rounded bg-[var(--surface-field)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]">
+                                    {m.settings.fromEnv}
+                                  </span>
+                                )}
+                                <span>{m.settings.unverified}</span>
+                                {activeCredential?.maskedHint ? `· ${activeCredential.maskedHint}` : ''}
                               </span>
                             ) : (
                               <span className="text-[12px] text-[var(--ink-muted)]">
@@ -817,6 +1140,42 @@ export function SettingsDialog({
                               </span>
                             )}
                           </div>
+
+                          {activeVisualState === 'invalid' && activeCredential?.lastError && (
+                            <div
+                              role="alert"
+                              className="rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-rose)]"
+                            >
+                              {activeCredential.lastError}
+                            </div>
+                          )}
+
+                          {activeCredential?.isLegacy && (
+                            <div
+                              role="status"
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12px] text-[var(--tone-amber)]"
+                            >
+                              <span className="leading-relaxed">{m.settings.legacyHint}</span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={fetchingModels}
+                                  onClick={() => void handleFetchModels()}
+                                  className="rounded-md bg-[var(--surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                                >
+                                  {m.settings.fetchModels}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyKey}
+                                  onClick={() => void handleClearCredential()}
+                                  className="rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
+                                >
+                                  {m.settings.clearCredential}
+                                </button>
+                              </div>
+                            </div>
+                          )}
 
                           <div className="flex flex-col gap-1.5">
                             <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
@@ -892,11 +1251,15 @@ export function SettingsDialog({
                               )}
                               <button
                                 type="button"
-                                disabled={busyKey || !activeKeyDraft.trim()}
+                                disabled={busyKey || (!activeKeyDraft.trim() && !canUpdateBaseUrlOnly)}
                                 onClick={() => void handleSaveCredential()}
                                 className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                               >
-                                {busyKey ? m.common.saving : m.settings.saveCredential}
+                                {busyKey
+                                  ? m.common.saving
+                                  : canUpdateBaseUrlOnly
+                                    ? m.settings.updateBaseUrl
+                                    : m.settings.saveCredential}
                               </button>
                             </div>
                           </div>
@@ -919,46 +1282,83 @@ export function SettingsDialog({
                               {m.settings.noModelsYet}
                             </p>
                           ) : (
-                            <div className="flex flex-col gap-0.5">
-                              {providerModelsList.map((item) => (
-                                <div
-                                  key={item.modelId}
-                                  className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2 hover:bg-[var(--surface-hover)] transition-colors"
-                                >
-                                  <div className="min-w-0 flex-1 flex flex-col">
-                                    <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
-                                      {item.displayName}
-                                    </span>
-                                    <span className="truncate font-mono text-[11px] text-[var(--ink-muted)]">
-                                      {item.modelId} · {Math.round(item.maxContextWindow / 1000)}K
-                                    </span>
-                                  </div>
-
-                                  <div className="flex shrink-0 items-center gap-2.5">
-                                    <button
-                                      type="button"
-                                      aria-label={m.settings.modelSettingsTitle(item.displayName)}
-                                      title={m.settings.modelSettingsTitle(item.displayName)}
-                                      onClick={() =>
-                                        setEditingModel(
-                                          activePreset
-                                            ? { ...item, providerId: item.providerId ?? activePreset.id }
-                                            : item
-                                        )
-                                      }
-                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                                    >
-                                      <GearSix size={14} weight="regular" aria-hidden="true" />
-                                    </button>
-                                    <Switch
-                                      checked={item.enabled}
-                                      onCheckedChange={(checked) => void handleToggleModel(item, checked)}
-                                      ariaLabel={`${item.displayName} ${item.enabled ? m.common.enabled : m.common.disabled}`}
-                                    />
-                                  </div>
+                            <>
+                              {providerModelsList.length > 6 && (
+                                <div className="relative flex items-center">
+                                  <MagnifyingGlass
+                                    size={13}
+                                    weight="regular"
+                                    aria-hidden="true"
+                                    className="pointer-events-none absolute left-3 text-[var(--ink-muted)]"
+                                  />
+                                  <input
+                                    type="search"
+                                    value={modelSearchQuery}
+                                    onChange={(e) => setModelSearchQuery(e.target.value)}
+                                    placeholder={m.settings.searchModelsPlaceholder}
+                                    className="w-full rounded-lg bg-[var(--surface-field)] py-1.5 pl-8 pr-3 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                                  />
                                 </div>
-                              ))}
-                            </div>
+                              )}
+                              <div className="flex flex-col gap-0.5">
+                                {filteredProviderModels.map((item) => {
+                                  const canRemove = Boolean(
+                                    onRemoveModel && configuredModelIds.has(item.modelId)
+                                  );
+                                  return (
+                                    <div
+                                      key={item.modelId}
+                                      className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2 hover:bg-[var(--surface-hover)] transition-colors"
+                                    >
+                                      <div className="min-w-0 flex-1 flex flex-col">
+                                        <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                                          {item.displayName}
+                                        </span>
+                                        <span className="truncate font-mono text-[11px] text-[var(--ink-muted)]">
+                                          {item.modelId} · {formatCompactTokens(item.effectiveContextLimit)} /{' '}
+                                          {formatCompactTokens(item.maxContextWindow)}
+                                        </span>
+                                      </div>
+
+                                      <div className="flex shrink-0 items-center gap-2">
+                                        {canRemove && (
+                                          <button
+                                            type="button"
+                                            disabled={removingModelId === item.modelId}
+                                            aria-label={m.settings.removeModel}
+                                            title={m.settings.removeModel}
+                                            onClick={() => void handleRemoveModel(item.modelId)}
+                                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] disabled:opacity-45 transition-colors cursor-pointer"
+                                          >
+                                            <Trash size={13} weight="regular" aria-hidden="true" />
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          aria-label={m.settings.modelSettingsTitle(item.displayName)}
+                                          title={m.settings.modelSettingsTitle(item.displayName)}
+                                          onClick={() =>
+                                            setEditingModel(
+                                              activePreset
+                                                ? { ...item, providerId: item.providerId ?? activePreset.id }
+                                                : item
+                                            )
+                                          }
+                                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                                        >
+                                          <GearSix size={14} weight="regular" aria-hidden="true" />
+                                        </button>
+                                        <Switch
+                                          checked={item.enabled}
+                                          onCheckedChange={(checked) => void handleToggleModel(item, checked)}
+                                          ariaLabel={`${item.displayName} ${item.enabled ? m.common.enabled : m.common.disabled}`}
+                                        />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </>
                           )}
 
                           <div className="flex items-center gap-2 pt-1">
@@ -966,6 +1366,12 @@ export function SettingsDialog({
                               type="text"
                               value={manualModelDraft}
                               onChange={(e) => setManualModelDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing && manualModelDraft.trim()) {
+                                  e.preventDefault();
+                                  void handleAddManualModel();
+                                }
+                              }}
                               placeholder={m.settings.manualModelPlaceholder}
                               className="flex-1 min-w-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
                             />
@@ -1041,6 +1447,54 @@ export function SettingsDialog({
                               </p>
                             )}
 
+                            {activeBridgeType === 'bridge:codex' ? (
+                              <div className="flex flex-col gap-1.5">
+                                <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                                  {locale === 'zh-CN' ? 'CLI 路径' : 'CLI Binary Path'}
+                                </label>
+                                <input
+                                  type="text"
+                                  autoComplete="off"
+                                  value={
+                                    bridgeBinaryPathDrafts[activeBridgeType] ??
+                                    activeBridge.binaryOrEndpoint ??
+                                    'codex'
+                                  }
+                                  onChange={(e) =>
+                                    setBridgeBinaryPathDrafts((prev) => ({
+                                      ...prev,
+                                      [activeBridgeType]: e.target.value
+                                    }))
+                                  }
+                                  placeholder="codex"
+                                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                                />
+                              </div>
+                            ) : (
+                              <div className="flex flex-col gap-1.5">
+                                <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                                  {m.settings.baseUrlLabel}
+                                </label>
+                                <input
+                                  type="url"
+                                  autoComplete="off"
+                                  value={
+                                    bridgeEndpointDrafts[activeBridgeType] ??
+                                    activeBridge.binaryOrEndpoint ??
+                                    'http://127.0.0.1:4096'
+                                  }
+                                  onChange={(e) =>
+                                    setBridgeEndpointDrafts((prev) => ({
+                                      ...prev,
+                                      [activeBridgeType]: e.target.value
+                                    }))
+                                  }
+                                  placeholder="http://127.0.0.1:4096"
+                                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                                />
+                              </div>
+                            )}
+
                             <div className="flex flex-col gap-1.5">
                               <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
                                 {m.settings.bridgeModelLabel}
@@ -1098,7 +1552,7 @@ export function SettingsDialog({
                                   ''
                                 }
                                 options={[
-                                  { value: '', label: m.settings.bridgeFallbackNone },
+                                  { value: '', label: m.settings.clearFallback },
                                   ...enabledNativeModels.map((item) => ({
                                     value: item.modelId,
                                     label: item.displayName,
@@ -1185,6 +1639,9 @@ export function SettingsDialog({
                   collections={collections}
                   documents={documents}
                   onInspectDocument={onInspectDocument}
+                  onCreateCollection={onCreateKbCollection}
+                  onIngestDocument={onIngestKbDocument}
+                  onDeleteDocument={onDeleteKbDocument}
                 />
               )}
             </div>

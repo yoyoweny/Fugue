@@ -125,6 +125,9 @@ jobs:
           pnpm build
           pnpm --filter @fugue/desktop bundle:daemon
 
+      - name: Run Tauri Rust unit tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
       - name: Build Tauri 2 unsigned preview installer
         if: github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preview'
         uses: tauri-apps/tauri-action@v0

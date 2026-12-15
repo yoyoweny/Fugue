@@ -30,6 +30,8 @@ export interface ChatTurnMessage {
   id: string;
   agentId: string;
   projectId: string;
+  runId?: string;
+  modelId?: string;
   role: 'user' | 'assistant' | 'system';
   kind?: 'chat' | 'bridge_fallback' | 'error' | 'aborted';
   turn: number;
@@ -39,6 +41,8 @@ export interface ChatTurnMessage {
   fallbackNotice?: BridgeFallbackNotice;
   errorDetail?: string;
   isCredentialError?: boolean;
+  errorCode?: 'missing_key' | 'auth_rejected' | 'generic';
+  failedPrompt?: string;
   createdAt: number;
 }
 
@@ -73,6 +77,7 @@ export interface InspectorTurnTelemetry {
   id: string;
   projectId: string;
   agentId: string;
+  runId?: string;
   turn: number;
   modelId: string;
   estimatedInputTokens: number;
@@ -128,6 +133,51 @@ export interface WorkbenchDataset {
 }
 
 const BASE_TIME = Date.UTC(2026, 2, 15, 9, 30, 0);
+
+export function createEmptyWorkbenchDataset(): WorkbenchDataset {
+  return {
+    projects: [],
+    agents: [],
+    collabGroups: [],
+    collabMembers: [],
+    tasks: [],
+    boardMessages: [],
+    messages: [],
+    diffs: [],
+    approvals: [],
+    models: [],
+    configuredModels: [],
+    providerCredentials: [
+      { provider: 'openai-compat', configured: false, source: 'none' },
+      { provider: 'anthropic', configured: false, source: 'none' },
+      { provider: 'gemini', configured: false, source: 'none' }
+    ],
+    bridgeStatuses: [
+      {
+        engineType: 'bridge:codex',
+        enabled: false,
+        available: false,
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'default',
+        quotaExhausted: false,
+        detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
+      },
+      {
+        engineType: 'bridge:opencode',
+        enabled: false,
+        available: false,
+        model: 'gpt-4.1',
+        quotaExhausted: false,
+        detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
+      }
+    ],
+    kbCollections: [],
+    kbDocuments: [],
+    kbExcerpts: {},
+    inspectorTurns: [],
+    compactions: []
+  };
+}
 
 export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
   const projects: ProjectWorkspace[] = [

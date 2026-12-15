@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import {
   classifyBridgeFailureReason,
   type BridgeDispatchParams,
@@ -25,6 +26,7 @@ import {
   type AnchoredStateCard,
   type BridgeStatusSummary,
   type CanonicalMessage,
+  type ContentBlock,
   type EventEnvelope,
   type FileLeaseCoordinator,
   type InboxMessageDrainer,
@@ -48,6 +50,7 @@ import { createCollaborationTools } from './collab-tools.js';
 import { InMemoryFileLeaseCoordinator } from './file-lease.js';
 import {
   CrossProjectIsolationError,
+  GENERAL_WORKSPACE_PROJECT_ID,
   OrchestratorNotFoundError,
   OrchestratorValidationError,
   type AgentWakeupEvent,
@@ -112,7 +115,16 @@ export interface BridgeRegistrationMetadata {
   binaryOrEndpoint?: string;
   model?: string;
   reasoningEffort?: string;
-  fallbackModelId?: string;
+  fallbackModelId?: string | null;
+}
+
+export interface ProviderAuthErrorContext {
+  projectId: string;
+  agentId: string;
+  runId: string;
+  model: ModelProfile;
+  status: 401 | 403;
+  errorMessage: string;
 }
 
 export interface ModelProfileLookup {
@@ -171,8 +183,14 @@ export interface AgentSessionHostOptions {
     err: unknown,
     context: { projectId: string; agentId: string; runId: string }
   ) => void;
+  /** Hook notified when a native run fails due to HTTP 401/403 provider authentication rejection. */
+  onProviderAuthError?: (context: ProviderAuthErrorContext) => void | Promise<void>;
   /** Optional clock provider. */
   now?: () => number;
+}
+
+interface LaunchRunParams extends SessionSendRpcParams {
+  userMessageSource?: 'user' | 'wakeup';
 }
 
 interface RunContext {
@@ -182,6 +200,8 @@ interface RunContext {
   runId: string;
   controller: AbortController;
   params: SessionSendRpcParams;
+  userMessageSource: 'user' | 'wakeup';
+  userMessageRecorded: boolean;
   effectiveWorkspaceRoot: string;
   groupId?: string;
   collabGroupSnapshot?: string;
@@ -291,6 +311,14 @@ class InMemoryTier0AnchorStore implements Tier0AnchorStore {
   async clearCollabGroupSnapshot(projectId: string, agentId: string): Promise<void> {
     this.snapshots.delete(`${projectId}\0${agentId}`);
   }
+
+  async clearGoalAnchor(projectId: string, sessionId: string): Promise<void> {
+    this.goals.delete(`${projectId}\0${sessionId}`);
+  }
+
+  async clearStateCard(projectId: string, sessionId: string): Promise<void> {
+    this.cards.delete(`${projectId}\0${sessionId}`);
+  }
 }
 
 const NOOP_TRACE_RECORDER: TraceRecorder = {
@@ -320,15 +348,46 @@ type ExtendedBridgeDispatchParams = BridgeDispatchParams & {
 };
 
 function resolveBridgeDispatchModel(
-  engineType: BridgedAgentEngineType,
-  modelId: string
+  _engineType: BridgedAgentEngineType,
+  modelId: string,
+  configuredModel?: string
 ): string | undefined {
   const trimmed = modelId.trim();
-  if (!trimmed || GENERIC_BRIDGE_MODEL_ALIASES.has(trimmed.toLowerCase())) {
+  if (trimmed && !GENERIC_BRIDGE_MODEL_ALIASES.has(trimmed.toLowerCase())) {
+    return trimmed;
+  }
+  const fallback = configuredModel?.trim();
+  if (fallback && !GENERIC_BRIDGE_MODEL_ALIASES.has(fallback.toLowerCase())) {
+    return fallback;
+  }
+  return undefined;
+}
+
+function detectProviderAuthHttpStatus(errOrMessage: unknown): 401 | 403 | undefined {
+  if (typeof errOrMessage === 'object' && errOrMessage !== null && 'status' in errOrMessage) {
+    const status = (errOrMessage as { status?: unknown }).status;
+    if (status === 401 || status === 403) {
+      return status;
+    }
+  }
+  const text =
+    errOrMessage instanceof Error
+      ? errOrMessage.message
+      : typeof errOrMessage === 'string'
+        ? errOrMessage
+        : '';
+  if (!text) {
     return undefined;
   }
-  if (engineType === 'bridge:codex') {
-    return trimmed;
+  if (
+    /\bHTTP\s*401\b|\b401\s+Unauthorized\b|\binvalid_api_key\b|\bauthentication_error\b|Incorrect API key/i.test(
+      text
+    )
+  ) {
+    return 401;
+  }
+  if (/\bHTTP\s*403\b|\b403\s+Forbidden\b/i.test(text)) {
+    return 403;
   }
   return undefined;
 }
@@ -453,6 +512,7 @@ export class AgentSessionHost {
   private readonly runtimeFactory?: AgentRuntimeFactory;
   private readonly bridges = new Map<BridgedAgentEngineType, SessionBridge>();
   private readonly bridgeMetadata = new Map<BridgedAgentEngineType, BridgeRegistrationMetadata>();
+  private readonly lastKnownBridgeAvailability = new Map<BridgedAgentEngineType, boolean>();
   private readonly cooldownUntil = new Map<BridgedAgentEngineType, number>();
   private readonly nowFn: () => number;
   private readonly enableBridgeFallbackToNative: boolean;
@@ -473,6 +533,7 @@ export class AgentSessionHost {
     err: unknown,
     context: { projectId: string; agentId: string; runId: string }
   ) => void;
+  private readonly onProviderAuthError?: (context: ProviderAuthErrorContext) => void | Promise<void>;
 
   private readonly sessions = new Map<string, AgentSessionState>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
@@ -503,6 +564,7 @@ export class AgentSessionHost {
     this.agentClearanceOverrides = toTierOverrideMap(options.agentClearanceOverrides);
     this.autoStartOnWakeup = options.autoStartOnWakeup ?? false;
     this.onRunError = options.onRunError;
+    this.onProviderAuthError = options.onProviderAuthError;
 
     if (options.bridges) {
       for (const [engineType, bridge] of Object.entries(options.bridges)) {
@@ -563,6 +625,20 @@ export class AgentSessionHost {
   }
 
   registerBridge(bridge: SessionBridge, metadata?: BridgeRegistrationMetadata): void {
+    const prevBridge = this.bridges.get(bridge.engineType);
+    const prevMeta = this.bridgeMetadata.get(bridge.engineType);
+    const prevEndpoint =
+      prevBridge?.getResolvedBinaryPath?.() ??
+      prevBridge?.getBaseUrl?.() ??
+      prevMeta?.binaryOrEndpoint;
+    const nextEndpoint =
+      bridge.getResolvedBinaryPath?.() ??
+      bridge.getBaseUrl?.() ??
+      metadata?.binaryOrEndpoint;
+    if (prevEndpoint !== nextEndpoint) {
+      this.lastKnownBridgeAvailability.delete(bridge.engineType);
+    }
+
     this.cooldownUntil.delete(bridge.engineType);
     this.bridges.set(bridge.engineType, bridge);
     if (metadata) {
@@ -576,11 +652,38 @@ export class AgentSessionHost {
     this.cooldownUntil.delete(engineType);
     this.bridges.delete(engineType);
     this.bridgeMetadata.delete(engineType);
+    this.lastKnownBridgeAvailability.delete(engineType);
   }
 
   setFallbackModelId(modelId: string | undefined): void {
     const trimmed = modelId?.trim();
     this.fallbackModelId = trimmed && trimmed.length > 0 ? trimmed : undefined;
+  }
+
+  setBridgeFallbackModelId(
+    engineType: BridgedAgentEngineType,
+    modelId: string | null | undefined
+  ): void {
+    const existing = this.bridgeMetadata.get(engineType) ?? {};
+    if (modelId === null || (typeof modelId === 'string' && modelId.trim().length === 0)) {
+      this.bridgeMetadata.set(engineType, { ...existing, fallbackModelId: null });
+      return;
+    }
+    if (typeof modelId === 'string') {
+      this.bridgeMetadata.set(engineType, { ...existing, fallbackModelId: modelId.trim() });
+      return;
+    }
+    const { fallbackModelId: _ignored, ...rest } = existing;
+    this.bridgeMetadata.set(engineType, rest);
+  }
+
+  private resolveBridgeFallbackModelId(engineType: BridgedAgentEngineType): string | undefined {
+    const meta = this.bridgeMetadata.get(engineType);
+    if (meta && 'fallbackModelId' in meta) {
+      const trimmed = typeof meta.fallbackModelId === 'string' ? meta.fallbackModelId.trim() : '';
+      return trimmed.length > 0 ? trimmed : undefined;
+    }
+    return this.fallbackModelId;
   }
 
   resetBridgeFallback(engineType?: BridgedAgentEngineType): void {
@@ -629,7 +732,7 @@ export class AgentSessionHost {
         bridge.getResolvedBinaryPath?.() ?? bridge.getBaseUrl?.() ?? meta?.binaryOrEndpoint;
       const model = bridge.getConfiguredModel?.() ?? meta?.model;
       const reasoningEffort = bridge.getConfiguredReasoningEffort?.() ?? meta?.reasoningEffort;
-      const fallbackModelId = meta?.fallbackModelId ?? this.fallbackModelId;
+      const fallbackModelId = this.resolveBridgeFallbackModelId(engineType);
 
       if (binaryOrEndpoint !== undefined) status.binaryOrEndpoint = binaryOrEndpoint;
       if (model !== undefined) status.model = model;
@@ -638,9 +741,16 @@ export class AgentSessionHost {
 
       status.quotaExhausted = this.quotaExhausted(engineType, bridge);
       if (probeNow) {
-        status.available = await bridge.isAvailable();
+        const isAvailable = await bridge.isAvailable();
+        this.lastKnownBridgeAvailability.set(engineType, isAvailable);
+        status.available = isAvailable;
         if (status.quotaExhausted) status.detail = 'Bridge quota exhausted.';
         else if (!status.available) status.detail = 'Bridge unavailable.';
+      } else {
+        const cachedAvailability = this.lastKnownBridgeAvailability.get(engineType);
+        status.available = cachedAvailability ?? false;
+        if (status.quotaExhausted) status.detail = 'Bridge quota exhausted.';
+        else if (cachedAvailability === false) status.detail = 'Bridge unavailable.';
       }
     } catch {
       status.detail = 'Bridge status probe failed.';
@@ -672,7 +782,34 @@ export class AgentSessionHost {
   }
 
   getAgentReasoningEffort(agentId: string): ReasoningEffortLevel | undefined {
-    return this.agentReasoningEfforts.get(agentId);
+    const cached = this.agentReasoningEfforts.get(agentId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const stored = this.orchestrator.store.getAgent(agentId)?.reasoningEffort;
+    const normalized = normalizeReasoningEffort(stored);
+    if (normalized !== undefined) {
+      this.agentReasoningEfforts.set(agentId, normalized);
+    }
+    return normalized;
+  }
+
+  private resolveEffectiveReasoningEffort(
+    agent: AgentInstanceSummary,
+    overrideEffort?: ReasoningEffortLevel
+  ): ReasoningEffortLevel | undefined {
+    const storedEffort =
+      this.getAgentReasoningEffort(agent.agentId) ?? normalizeReasoningEffort(agent.reasoningEffort);
+    const normalizedOverride = normalizeReasoningEffort(overrideEffort);
+    // Treat `'default'` passed on `session.send` as deferring to any explicitly stored agent effort
+    // rather than stomping it; users explicitly reset to `'default'` via `agent.updateConfig`.
+    if (normalizedOverride !== undefined && normalizedOverride !== 'default') {
+      return normalizedOverride;
+    }
+    if (storedEffort !== undefined) {
+      return storedEffort;
+    }
+    return normalizedOverride;
   }
 
   /**
@@ -717,6 +854,22 @@ export class AgentSessionHost {
     const projectId = agent?.projectId ?? activeRun?.projectId;
     if (projectId) {
       await this.anchors.clearCollabGroupSnapshot?.(projectId, trimmed).catch(() => {});
+      const anchorExt = this.anchors as Tier0AnchorStore & {
+        clearGoalAnchor?(projectId: string, sessionId: string): Promise<void>;
+        clearStateCard?(projectId: string, sessionId: string): Promise<void>;
+        getGoalAnchorPath?(projectId: string, sessionId: string): string;
+        getStateCardPath?(projectId: string, sessionId: string): string;
+      };
+      if (anchorExt.clearGoalAnchor) {
+        await anchorExt.clearGoalAnchor(projectId, trimmed).catch(() => {});
+      } else if (anchorExt.getGoalAnchorPath) {
+        await rm(anchorExt.getGoalAnchorPath(projectId, trimmed), { force: true }).catch(() => {});
+      }
+      if (anchorExt.clearStateCard) {
+        await anchorExt.clearStateCard(projectId, trimmed).catch(() => {});
+      } else if (anchorExt.getStateCardPath) {
+        await rm(anchorExt.getStateCardPath(projectId, trimmed), { force: true }).catch(() => {});
+      }
     }
   }
 
@@ -764,7 +917,10 @@ export class AgentSessionHost {
 
   getAgentMessages(agentId: string): CanonicalMessage[] {
     const session = this.sessions.get(agentId);
-    return session ? cloneCanonicalMessages(session.messages) : [];
+    if (session) {
+      return cloneCanonicalMessages(session.messages);
+    }
+    return cloneCanonicalMessages(this.orchestrator.store.listAgentMessages(agentId));
   }
 
   getAgentFileHashTracker(agentId: string): Map<string, string> {
@@ -877,7 +1033,8 @@ export class AgentSessionHost {
 
     const run = this.launchRun(project, agent, {
       ...params,
-      prompt
+      prompt,
+      userMessageSource: 'user'
     });
 
     // Attach catch handler so non-awaited RPC calls never cause unhandled rejections.
@@ -916,7 +1073,8 @@ export class AgentSessionHost {
 
     const run = this.launchRun(project, agent, {
       ...params,
-      prompt
+      prompt,
+      userMessageSource: 'user'
     });
     return run.promise;
   }
@@ -1042,7 +1200,8 @@ export class AgentSessionHost {
     const run = this.launchRun(project, agent, {
       projectId: project.projectId,
       agentId: agent.agentId,
-      prompt: combinedPrompt
+      prompt: combinedPrompt,
+      userMessageSource: 'wakeup'
     });
 
     void run.promise.catch((err) => {
@@ -1061,7 +1220,7 @@ export class AgentSessionHost {
   private launchRun(
     project: ProjectWorkspace,
     agent: AgentInstanceSummary,
-    params: SessionSendRpcParams
+    params: LaunchRunParams
   ): ActiveRunState {
     const session = this.getOrCreateSession(agent.agentId);
     const runId = params.runId?.trim() || `run_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -1112,10 +1271,11 @@ export class AgentSessionHost {
     session: AgentSessionState,
     runId: string,
     controller: AbortController,
-    params: SessionSendRpcParams
+    params: LaunchRunParams
   ): Promise<AgentRunSummary> {
     let groupId: string | undefined;
     let terminalEventRecorded = false;
+    let context: RunContext | undefined;
     try {
       // Sync Tier-0 collab-group-snapshot.md (undefined for standalone solo agents -> zero noise).
       const collabInfo = await this.syncAgentCollabSnapshot(project.projectId, agent.agentId);
@@ -1126,13 +1286,15 @@ export class AgentSessionHost {
           ? agent.worktreePath
           : project.workspaceRoot;
 
-      const context: RunContext = {
+      context = {
         project,
         agent,
         session,
         runId,
         controller,
         params,
+        userMessageSource: params.userMessageSource ?? 'user',
+        userMessageRecorded: false,
         effectiveWorkspaceRoot,
         groupId,
         collabGroupSnapshot: collabInfo.snapshot
@@ -1151,6 +1313,27 @@ export class AgentSessionHost {
       if (!terminalEventRecorded) {
         const errorMessage = err instanceof Error ? err.message : String(err);
         try {
+          if (!controller.signal.aborted && !context?.userMessageRecorded) {
+            const turn =
+              session.messages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
+            const userMsgId =
+              params.clientMessageId?.trim() || `${runId}_msg_user_${turn}`;
+            const userEvent = this.orchestrator.recordEvent({
+              projectId: project.projectId,
+              agentId: agent.agentId,
+              runId,
+              ...(groupId !== undefined ? { groupId } : {}),
+              timestamp: this.nowFn(),
+              payload: {
+                type: 'message.user',
+                messageId: userMsgId,
+                turn,
+                text: params.prompt,
+                source: params.userMessageSource ?? 'user'
+              }
+            });
+            await this.trace.appendEvent(userEvent).catch(() => {});
+          }
           const failureEvent = this.orchestrator.recordEvent({
             projectId: project.projectId,
             agentId: agent.agentId,
@@ -1226,9 +1409,12 @@ export class AgentSessionHost {
       return session.inbox.splice(0, session.inbox.length);
     };
 
-    const effectiveReasoningEffort =
-      normalizeReasoningEffort(params.reasoningEffort) ??
-      this.agentReasoningEfforts.get(agent.agentId);
+    const effectiveReasoningEffort = this.resolveEffectiveReasoningEffort(
+      agent,
+      params.reasoningEffort
+    );
+    const runMode =
+      project.projectId === GENERAL_WORKSPACE_PROJECT_ID ? 'general_chat' : 'workspace';
 
     const runInput: AgentRunInput = {
       projectId: project.projectId,
@@ -1236,14 +1422,29 @@ export class AgentSessionHost {
       runId,
       sessionId: agent.agentId,
       workspaceRoot: effectiveWorkspaceRoot,
+      mode: runMode,
       model,
       userPrompt: params.prompt,
+      userMessageSource: context.userMessageSource,
+      ...(params.clientMessageId !== undefined ? { userMessageId: params.clientMessageId } : {}),
       initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
       fileHashTracker: session.fileHashTracker,
       fileLease: this.fileLease,
       drainInboxMessages,
       onMessagesUpdated: (updatedMessages) => {
-        session.messages = cloneCanonicalMessages(updatedMessages);
+        const cloned = cloneCanonicalMessages(updatedMessages);
+        session.messages = cloned;
+        try {
+          this.orchestrator.store.replaceAgentMessages({
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            messages: cloned,
+            runId,
+            modelId: model.id
+          });
+        } catch {
+          // Best-effort persistence if agent/project was concurrently deleted.
+        }
       },
       signal: controller.signal,
       ...(groupId !== undefined ? { groupId } : {}),
@@ -1263,6 +1464,7 @@ export class AgentSessionHost {
     await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
 
     const recordedEvents: EventEnvelope[] = [];
+    const emittedApprovalResolutions = new Set<string>();
     let finalState: AgentLifecycleState = 'WAITING';
     let endedPaused = false;
 
@@ -1270,7 +1472,9 @@ export class AgentSessionHost {
       for await (const env of runtime.runTurnLoop(runInput)) {
         // Pre-register deferred approval BEFORE broadcasting tool.approval_required so
         // fast RPC clients calling session.approveTool immediately never hit a race.
-        if (env.payload.type === 'tool.approval_required') {
+        if (env.payload.type === 'message.user') {
+          context.userMessageRecorded = true;
+        } else if (env.payload.type === 'tool.approval_required') {
           this.ensurePendingApprovalEntry(
             {
               projectId: env.projectId,
@@ -1283,6 +1487,8 @@ export class AgentSessionHost {
             controller.signal
           );
           await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
+        } else if (env.payload.type === 'tool.approval_resolved') {
+          emittedApprovalResolutions.add(env.payload.callId);
         } else if (
           env.payload.type === 'tool.started' ||
           env.payload.type === 'turn.llm_request'
@@ -1292,6 +1498,24 @@ export class AgentSessionHost {
           endedPaused = true;
           finalState = 'PAUSED';
           await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'PAUSED');
+        }
+
+        // Persist provider auth invalidation BEFORE broadcasting terminal run.finished over SSE so
+        // clients refreshing credentials immediately on run.finished always observe the updated status.
+        if (env.payload.type === 'run.finished' && env.payload.status === 'failed' && env.payload.error) {
+          const authStatus = detectProviderAuthHttpStatus(env.payload.error);
+          if (authStatus !== undefined && this.onProviderAuthError) {
+            await Promise.resolve(
+              this.onProviderAuthError({
+                projectId: project.projectId,
+                agentId: agent.agentId,
+                runId,
+                model,
+                status: authStatus,
+                errorMessage: env.payload.error
+              })
+            ).catch(() => {});
+          }
         }
 
         const recorded = this.orchestrator.recordEvent({
@@ -1308,8 +1532,30 @@ export class AgentSessionHost {
         });
         recordedEvents.push(recorded);
       }
+    } catch (err) {
+      const authStatus = detectProviderAuthHttpStatus(err);
+      if (authStatus !== undefined && this.onProviderAuthError) {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        await Promise.resolve(
+          this.onProviderAuthError({
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            runId,
+            model,
+            status: authStatus,
+            errorMessage
+          })
+        ).catch(() => {});
+      }
+      throw err;
     } finally {
-      this.cleanupPendingApprovalsForRun(project.projectId, agent.agentId, runId);
+      await this.cleanupPendingApprovalsForRun(
+        project.projectId,
+        agent.agentId,
+        runId,
+        groupId,
+        emittedApprovalResolutions
+      );
       if (!endedPaused) {
         finalState = 'WAITING';
         await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((err) => {
@@ -1345,8 +1591,15 @@ export class AgentSessionHost {
       signal.addEventListener('abort', onAbort, { once: true });
     });
     try {
-      if (await Promise.race([bridge.isAvailable(), aborted])) return undefined;
+      const available = await Promise.race([bridge.isAvailable(), aborted]);
+      if (!signal.aborted) {
+        this.lastKnownBridgeAvailability.set(engine, available);
+      }
+      if (available) return undefined;
     } catch {
+      if (!signal.aborted) {
+        this.lastKnownBridgeAvailability.set(engine, false);
+      }
       // A failed health check is treated like an unavailable bridge.
     } finally {
       signal.removeEventListener('abort', onAbort);
@@ -1366,8 +1619,7 @@ export class AgentSessionHost {
     }
     if (!this.enableBridgeFallbackToNative || hasAssistantText) return undefined;
     try {
-      const preferredFallback =
-        this.bridgeMetadata.get(engine)?.fallbackModelId ?? this.fallbackModelId;
+      const preferredFallback = this.resolveBridgeFallbackModelId(engine);
       return await this.prepareNativeRun(context, preferredFallback);
     } catch {
       // No usable native model/provider. Preserve the original bridge result or error.
@@ -1392,15 +1644,31 @@ export class AgentSessionHost {
     let endedPaused = false;
     let nativeCompleted = false;
     let finished = false;
+    let assistantThinking = '';
     let assistantText = '';
     let retry: { native: NativeRun; failure: BridgeFailure } | undefined;
     const baseTurn = session.messages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
+    const userMessageId = params.clientMessageId?.trim() || `${runId}_msg_user_${baseTurn}`;
     const userMessage: CanonicalMessage = {
-      id: `${runId}_msg_user_${baseTurn}`,
+      id: userMessageId,
       role: 'user',
       turnIndex: baseTurn,
       blocks: [{ type: 'text', text: params.prompt }],
       createdAt: this.nowFn()
+    };
+
+    const ensureUserMessageRecorded = async (): Promise<void> => {
+      if (context.userMessageRecorded) {
+        return;
+      }
+      context.userMessageRecorded = true;
+      await record({
+        type: 'message.user',
+        messageId: userMessage.id,
+        turn: baseTurn,
+        text: params.prompt,
+        source: context.userMessageSource
+      });
     };
 
     await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
@@ -1420,10 +1688,17 @@ export class AgentSessionHost {
           );
         }
         session.messages.push(userMessage);
-        const effectiveReasoningEffort =
-          normalizeReasoningEffort(params.reasoningEffort) ??
-          this.agentReasoningEfforts.get(agent.agentId);
-        const dispatchModel = resolveBridgeDispatchModel(engineType, agent.modelId);
+        const effectiveReasoningEffort = this.resolveEffectiveReasoningEffort(
+          agent,
+          params.reasoningEffort
+        );
+        const configuredBridgeModel =
+          bridge.getConfiguredModel?.() ?? this.bridgeMetadata.get(engineType)?.model;
+        const dispatchModel = resolveBridgeDispatchModel(
+          engineType,
+          agent.modelId,
+          configuredBridgeModel
+        );
         const bridgeParams: ExtendedBridgeDispatchParams = {
           ...scope,
           initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
@@ -1446,7 +1721,12 @@ export class AgentSessionHost {
               ? bridgeFailure(env.payload.error ?? '')
               : undefined;
           if (failure) {
-            const native = await this.prepareFallback(context, engineType, failure, !!assistantText.trim());
+            const native = await this.prepareFallback(
+              context,
+              engineType,
+              failure,
+              !!(assistantText.trim() || assistantThinking.trim())
+            );
             if (controller.signal.aborted) break;
             if (native) {
               // Suppress the failed terminal frame so subscribers see a single final outcome.
@@ -1457,8 +1737,19 @@ export class AgentSessionHost {
           if ('error' in env) throw env.error;
 
           const payload = env.payload;
-          if (payload.type === 'message.delta' && payload.channel === 'text') {
-            assistantText += payload.delta;
+          if (payload.type !== 'run.started') {
+            // Emit message.user right after run.started (once committed to this bridge without fallback)
+            // so ordering matches NativeRuntimeKernel (`run.started -> message.user -> deltas -> run.finished`)
+            // and mid-run native fallbacks never emit duplicate user prompt events.
+            await ensureUserMessageRecorded();
+          }
+
+          if (payload.type === 'message.delta') {
+            if (payload.channel === 'thinking') {
+              assistantThinking += payload.delta;
+            } else if (payload.channel === 'text') {
+              assistantText += payload.delta;
+            }
           } else if (payload.type === 'tool.approval_required') {
             await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
           } else if (payload.type === 'tool.started' || payload.type === 'turn.llm_request') {
@@ -1478,6 +1769,9 @@ export class AgentSessionHost {
       if (!finished && controller.signal.aborted) {
         retry = undefined;
         endedPaused = false;
+        if (recordedEvents.length > 0) {
+          await ensureUserMessageRecorded();
+        }
         await record({
           type: 'run.finished',
           status: 'aborted',
@@ -1495,19 +1789,49 @@ export class AgentSessionHost {
         });
         // NativeRuntimeKernel appends the prompt itself. Retain only prior turns.
         if (session.messages.at(-1) === userMessage) session.messages.pop();
-        const result = await this.executeNativeRun({ ...context, runId: nativeRunId }, retry.native);
-        nativeCompleted = true;
-        return { ...result, runId, events: [...recordedEvents, ...result.events] };
+        const nativeContext: RunContext = { ...context, runId: nativeRunId };
+        try {
+          const result = await this.executeNativeRun(nativeContext, retry.native);
+          nativeCompleted = true;
+          return { ...result, runId, events: [...recordedEvents, ...result.events] };
+        } finally {
+          if (nativeContext.userMessageRecorded) {
+            context.userMessageRecorded = true;
+          }
+        }
       }
     } finally {
-      if (!retry && assistantText.length > 0) {
-        session.messages.push({
-          id: `${runId}_msg_assistant_${baseTurn}`,
-          role: 'assistant',
-          turnIndex: baseTurn,
-          blocks: [{ type: 'text', text: assistantText }],
-          createdAt: this.nowFn()
-        });
+      if (!retry) {
+        const blocks: ContentBlock[] = [];
+        if (assistantThinking.length > 0) {
+          blocks.push({ type: 'thinking', thinking: assistantThinking });
+        }
+        if (assistantText.length > 0) {
+          blocks.push({ type: 'text', text: assistantText });
+        }
+        if (blocks.length > 0) {
+          session.messages.push({
+            id: `${runId}_msg_assistant_${baseTurn}`,
+            role: 'assistant',
+            turnIndex: baseTurn,
+            blocks,
+            createdAt: this.nowFn()
+          });
+        } else if (session.messages.at(-1) === userMessage) {
+          // Roll back uncommitted user prompt on 0-output failure or abort so next run stays well-formed.
+          session.messages.pop();
+        }
+        try {
+          this.orchestrator.store.replaceAgentMessages({
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            messages: cloneCanonicalMessages(session.messages),
+            runId,
+            modelId: agent.modelId
+          });
+        } catch {
+          // Best-effort persistence if agent/project was concurrently deleted.
+        }
       }
       if (!endedPaused && !nativeCompleted) {
         await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((err) => {
@@ -1531,8 +1855,45 @@ export class AgentSessionHost {
   private getOrCreateSession(agentId: string): AgentSessionState {
     let session = this.sessions.get(agentId);
     if (!session) {
+      let hydratedMessages = this.orchestrator.store.listAgentMessages(agentId);
+      if (hydratedMessages.length === 0) {
+        // Legacy pre-v0.2.7 continuity: recover user-led canonical turns if present in event_log.
+        const agent = this.orchestrator.store.getAgent(agentId);
+        if (agent) {
+          const history = this.orchestrator.store.getAgentHistory(agent.projectId, agentId);
+          const chatOnly = history.messages.filter(
+            (item) =>
+              (item.kind ?? 'chat') === 'chat' &&
+              (item.role === 'user' || item.role === 'assistant')
+          );
+          const firstUserIndex = chatOnly.findIndex((item) => item.role === 'user');
+          if (firstUserIndex >= 0) {
+            hydratedMessages = chatOnly.slice(firstUserIndex).flatMap((item): CanonicalMessage[] => {
+              const blocks: ContentBlock[] = [];
+              if (item.role === 'assistant' && item.thinking) {
+                blocks.push({ type: 'thinking', thinking: item.thinking });
+              }
+              if (item.text.length > 0) {
+                blocks.push({ type: 'text', text: item.text });
+              }
+              if (blocks.length === 0) {
+                return [];
+              }
+              return [
+                {
+                  id: item.id,
+                  role: item.role as 'user' | 'assistant',
+                  turnIndex: item.turn,
+                  blocks,
+                  createdAt: item.createdAt
+                }
+              ];
+            });
+          }
+        }
+      }
       session = {
-        messages: [],
+        messages: cloneCanonicalMessages(hydratedMessages),
         fileHashTracker: new Map<string, string>(),
         inbox: []
       };
@@ -1585,22 +1946,42 @@ export class AgentSessionHost {
     model: ModelProfile,
     allowedTiers: AccessClearanceTier[]
   ): Promise<SandboxedTool[]> {
-    const baseTools =
-      typeof this.baseToolsOption === 'function'
+    const isGeneralChat = project.projectId === GENERAL_WORKSPACE_PROJECT_ID;
+
+    const baseTools = isGeneralChat
+      ? []
+      : typeof this.baseToolsOption === 'function'
         ? await this.baseToolsOption({ project, agent, model, allowedTiers })
         : [...(this.baseToolsOption ?? [])];
 
-    const collabTools = createCollaborationTools(this.orchestrator, {
-      projectId: project.projectId,
-      agentId: agent.agentId
-    });
-
-    const kbTools = this.knowledge
-      ? createKnowledgeTools(this.knowledge, {
+    const collabTools = isGeneralChat
+      ? []
+      : createCollaborationTools(this.orchestrator, {
           projectId: project.projectId,
-          allowedTiers
-        })
-      : [];
+          agentId: agent.agentId
+        });
+
+    let includeKbTools = false;
+    if (this.knowledge) {
+      if (this.knowledge.buildCatalogMap) {
+        try {
+          const catalogMap = await this.knowledge.buildCatalogMap(project.projectId, allowedTiers);
+          includeKbTools = catalogMap.trim().length > 0;
+        } catch {
+          includeKbTools = false;
+        }
+      } else {
+        includeKbTools = true;
+      }
+    }
+
+    const kbTools =
+      this.knowledge && includeKbTools
+        ? createKnowledgeTools(this.knowledge, {
+            projectId: project.projectId,
+            allowedTiers
+          })
+        : [];
 
     return mergeSandboxedTools(baseTools, [...collabTools, ...kbTools]);
   }
@@ -1698,11 +2079,13 @@ export class AgentSessionHost {
     };
   }
 
-  private cleanupPendingApprovalsForRun(
+  private async cleanupPendingApprovalsForRun(
     projectId: string,
     agentId: string,
-    runId: string
-  ): void {
+    runId: string,
+    groupId?: string,
+    alreadyEmittedCallIds?: ReadonlySet<string>
+  ): Promise<void> {
     const prefix = `${projectId}\0${agentId}\0${runId}\0`;
     for (const [key, entry] of this.pendingApprovals.entries()) {
       if (!key.startsWith(prefix)) {
@@ -1711,7 +2094,29 @@ export class AgentSessionHost {
       if (!entry.settled) {
         entry.settled = true;
         entry.cleanupAbort?.();
-        entry.resolve({ approved: false, feedback: 'Run ended before tool approval completed.' });
+        const feedback = 'Run ended before tool approval completed.';
+        entry.resolve({ approved: false, feedback });
+        if (!alreadyEmittedCallIds?.has(entry.request.callId)) {
+          try {
+            const resolvedEvent = this.orchestrator.recordEvent({
+              projectId,
+              agentId,
+              runId,
+              ...(groupId !== undefined ? { groupId } : {}),
+              timestamp: this.nowFn(),
+              payload: {
+                type: 'tool.approval_resolved',
+                callId: entry.request.callId,
+                toolName: entry.request.toolName,
+                approved: false,
+                feedback
+              }
+            });
+            await this.trace.appendEvent(resolvedEvent).catch(() => {});
+          } catch {
+            // Best-effort broadcast if project/agent was concurrently deleted.
+          }
+        }
       }
       this.pendingApprovals.delete(key);
     }

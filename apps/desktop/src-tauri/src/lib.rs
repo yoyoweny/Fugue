@@ -1,20 +1,39 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::Manager;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+#[cfg(debug_assertions)]
+const ALLOWED_ORIGINS: &str =
+    "tauri://localhost,http://tauri.localhost,https://tauri.localhost,http://127.0.0.1:1420,http://localhost:1420";
+#[cfg(not(debug_assertions))]
 const ALLOWED_ORIGINS: &str = "tauri://localhost,http://tauri.localhost,https://tauri.localhost";
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const STDERR_RING_MAX_BYTES: usize = 8 * 1024;
+const MIN_NODE_MAJOR: u32 = 22;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
 
 /// Single-line JSON readiness beacon printed by the local Node daemon on stdout.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -23,7 +42,7 @@ pub struct DaemonHandshakeBeacon {
     pub status: String,
 }
 
-/// Connection descriptor returned to the Tauri WebView over IPC (`get_daemon_connection`).
+/// Connection descriptor returned to the Tauri WebView over IPC (`get_daemon_connection` / `restart_daemon`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonConnectionInfo {
@@ -32,45 +51,248 @@ pub struct DaemonConnectionInfo {
     pub base_url: String,
 }
 
-struct DaemonProcessGuard {
-    child: Mutex<Option<Child>>,
+#[derive(Default)]
+struct StderrRingBuffer {
+    lines: VecDeque<String>,
+    total_bytes: usize,
 }
 
-impl DaemonProcessGuard {
-    fn new(child: Option<Child>) -> Self {
-        Self {
-            child: Mutex::new(child),
+impl StderrRingBuffer {
+    fn push_line(&mut self, line: String) {
+        let len = line.len();
+        self.lines.push_back(line);
+        self.total_bytes += len;
+        while self.total_bytes > STDERR_RING_MAX_BYTES && self.lines.len() > 1 {
+            if let Some(oldest) = self.lines.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(oldest.len());
+            }
         }
     }
 
-    fn set_child(&self, child: Child) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut previous) = guard.replace(child) {
-                let _ = previous.kill();
-                let _ = previous.wait();
+    fn snapshot(&self) -> String {
+        let mut out = String::with_capacity(self.total_bytes);
+        for line in &self.lines {
+            out.push_str(line);
+        }
+        out.trim().to_string()
+    }
+}
+
+fn format_stderr_suffix(stderr_ring: &Arc<Mutex<StderrRingBuffer>>) -> String {
+    let tail = stderr_ring
+        .lock()
+        .map(|ring| ring.snapshot())
+        .unwrap_or_default();
+    if tail.is_empty() {
+        String::new()
+    } else {
+        format!("\nDaemon stderr:\n{tail}")
+    }
+}
+
+/// Gracefully terminates a child process: on Unix sends `SIGTERM` first and polls `try_wait()`
+/// up to `timeout` so SQLite WAL checkpoints and subprocess cleanup complete, then falls back
+/// to `SIGKILL` (`child.kill()`).
+pub fn terminate_child_gracefully(child: &mut Child, timeout: Duration) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: `pid` is the live OS PID of our owned `Child` process; sending SIGTERM
+            // requests graceful shutdown without touching any Rust memory.
+            unsafe {
+                kill(pid as i32, SIGTERM);
+            }
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => thread::sleep(SHUTDOWN_POLL_INTERVAL),
+                    Err(_) => break,
+                }
             }
         }
+    }
+
+    #[cfg(not(unix))]
+    let _ = timeout;
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct RunningDaemon {
+    child: Child,
+    info: DaemonConnectionInfo,
+    stderr: Arc<Mutex<StderrRingBuffer>>,
+}
+
+struct DaemonManager {
+    lifecycle_lock: Mutex<()>,
+    running: Mutex<Option<RunningDaemon>>,
+    last_error: Mutex<Option<String>>,
+    exiting: AtomicBool,
+}
+
+impl DaemonManager {
+    fn new() -> Self {
+        Self {
+            lifecycle_lock: Mutex::new(()),
+            running: Mutex::new(None),
+            last_error: Mutex::new(None),
+            exiting: AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_started(&self, app_handle: &tauri::AppHandle) -> Result<DaemonConnectionInfo, String> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .map_err(|_| "Daemon lifecycle lock poisoned.".to_string())?;
+        if self.exiting.load(Ordering::SeqCst) {
+            return Err("Application is shutting down.".to_string());
+        }
+        if let Some(info) = self.check_alive_locked()? {
+            return Ok(info);
+        }
+        self.start_locked(app_handle)
+    }
+
+    fn get_connection(&self, app_handle: &tauri::AppHandle) -> Result<DaemonConnectionInfo, String> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .map_err(|_| "Daemon lifecycle lock poisoned.".to_string())?;
+        if self.exiting.load(Ordering::SeqCst) {
+            return Err("Application is shutting down.".to_string());
+        }
+        if let Some(info) = self.check_alive_locked()? {
+            return Ok(info);
+        }
+        if let Ok(err_guard) = self.last_error.lock() {
+            if let Some(err) = err_guard.as_ref() {
+                return Err(err.clone());
+            }
+        }
+        self.start_locked(app_handle)
+    }
+
+    fn restart(&self, app_handle: &tauri::AppHandle) -> Result<DaemonConnectionInfo, String> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .map_err(|_| "Daemon lifecycle lock poisoned.".to_string())?;
+        if self.exiting.load(Ordering::SeqCst) {
+            return Err("Application is shutting down.".to_string());
+        }
+        self.stop_locked();
+        if let Ok(mut err_guard) = self.last_error.lock() {
+            *err_guard = None;
+        }
+        self.start_locked(app_handle)
     }
 
     fn terminate(&self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+        self.exiting.store(true, Ordering::SeqCst);
+        if let Ok(_lifecycle) = self.lifecycle_lock.lock() {
+            self.stop_locked();
+        } else {
+            self.stop_locked();
+        }
+    }
+
+    fn stop_locked(&self) {
+        if let Ok(mut guard) = self.running.lock() {
+            if let Some(mut daemon) = guard.take() {
+                terminate_child_gracefully(&mut daemon.child, GRACEFUL_SHUTDOWN_TIMEOUT);
+            }
+        }
+    }
+
+    /// Checks whether the currently tracked child is still running (`try_wait`).
+    /// If the daemon exited unexpectedly, captures exit status + stderr ring and returns `Err`.
+    fn check_alive_locked(&self) -> Result<Option<DaemonConnectionInfo>, String> {
+        let mut guard = self
+            .running
+            .lock()
+            .map_err(|_| "Daemon process lock poisoned.".to_string())?;
+
+        let Some(daemon) = guard.as_mut() else {
+            return Ok(None);
+        };
+
+        match daemon.child.try_wait() {
+            Ok(None) => Ok(Some(daemon.info.clone())),
+            Ok(Some(status)) => {
+                let stderr_suffix = format_stderr_suffix(&daemon.stderr);
+                let reason = format!(
+                    "Fugue daemon sidecar exited unexpectedly ({status}).{stderr_suffix}"
+                );
+                *guard = None;
+                if let Ok(mut err_guard) = self.last_error.lock() {
+                    *err_guard = Some(reason.clone());
+                }
+                Err(reason)
+            }
+            Err(err) => {
+                let stderr_suffix = format_stderr_suffix(&daemon.stderr);
+                let reason = format!(
+                    "Failed to inspect Fugue daemon sidecar status: {err}{stderr_suffix}"
+                );
+                *guard = None;
+                if let Ok(mut err_guard) = self.last_error.lock() {
+                    *err_guard = Some(reason.clone());
+                }
+                Err(reason)
+            }
+        }
+    }
+
+    fn start_locked(&self, app_handle: &tauri::AppHandle) -> Result<DaemonConnectionInfo, String> {
+        let token = generate_daemon_token()?;
+        match spawn_sidecar_daemon(app_handle, &token) {
+            Ok((mut child, beacon, stderr_ring)) => {
+                if self.exiting.load(Ordering::SeqCst) {
+                    terminate_child_gracefully(&mut child, GRACEFUL_SHUTDOWN_TIMEOUT);
+                    return Err("Application is shutting down.".to_string());
+                }
+                let info = DaemonConnectionInfo {
+                    port: beacon.port,
+                    base_url: format!("http://127.0.0.1:{}", beacon.port),
+                    daemon_token: token,
+                };
+                if let Ok(mut guard) = self.running.lock() {
+                    if let Some(mut previous) = guard.replace(RunningDaemon {
+                        child,
+                        info: info.clone(),
+                        stderr: stderr_ring,
+                    }) {
+                        terminate_child_gracefully(&mut previous.child, GRACEFUL_SHUTDOWN_TIMEOUT);
+                    }
+                }
+                if let Ok(mut err_guard) = self.last_error.lock() {
+                    *err_guard = None;
+                }
+                Ok(info)
+            }
+            Err(err) => {
+                if let Ok(mut err_guard) = self.last_error.lock() {
+                    *err_guard = Some(err.clone());
+                }
+                Err(err)
             }
         }
     }
 }
 
-impl Drop for DaemonProcessGuard {
+impl Drop for DaemonManager {
     fn drop(&mut self) {
         self.terminate();
     }
-}
-
-struct DaemonState {
-    connection: Mutex<Result<DaemonConnectionInfo, String>>,
-    _process: Arc<DaemonProcessGuard>,
 }
 
 /// Generates a per-launch 256-bit cryptographically secure random bearer token (64 lowercase hex chars).
@@ -101,7 +323,8 @@ pub fn parse_handshake_beacon(line: &str) -> Option<DaemonHandshakeBeacon> {
     }
 }
 
-/// Parses version directory names like `v22.14.0` or `22.13.1` into `(major, minor, patch)`.
+/// Parses version directory names or `node --version` output like `v22.14.0` or `22.13.1`
+/// into `(major, minor, patch)`.
 pub fn parse_node_semver(dir_name: &str) -> Option<(u32, u32, u32)> {
     let trimmed = dir_name.trim().strip_prefix('v').unwrap_or(dir_name.trim());
     let mut parts = trimmed.split('.');
@@ -117,8 +340,45 @@ pub fn parse_node_semver(dir_name: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-fn pick_best_versioned_node(base_dir: &Path, relative_bin: &[&str]) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(base_dir).ok()?;
+/// Returns true when the parsed Node.js version satisfies the daemon's `>= 22` requirement (`node:sqlite`).
+pub fn is_supported_node_version(version: (u32, u32, u32)) -> bool {
+    version.0 >= MIN_NODE_MAJOR
+}
+
+/// Validates an external URL strictly allowing `http://` and `https://` with a non-empty host.
+pub fn validate_external_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("External URL must not be empty.".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("External URL contains invalid whitespace or control characters.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let after_scheme = if lower.starts_with("https://") {
+        &trimmed[8..]
+    } else if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else {
+        return Err(
+            "Blocked external URL scheme: only http:// and https:// URLs are permitted."
+                .to_string(),
+        );
+    };
+    let host_part = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if host_part.is_empty() {
+        return Err("External URL is missing a host.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn collect_versioned_nodes(base_dir: &Path, relative_bin: &[&str]) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
     let mut candidates: Vec<((bool, u32, u32, u32), PathBuf)> = Vec::new();
 
     for entry in entries.flatten() {
@@ -135,63 +395,175 @@ fn pick_best_versioned_node(base_dir: &Path, relative_bin: &[&str]) -> Option<Pa
             bin_path.push(segment);
         }
         if bin_path.is_file() {
-            candidates.push(((major >= 22, major, minor, patch), bin_path));
+            candidates.push((
+                (is_supported_node_version((major, minor, patch)), major, minor, patch),
+                bin_path,
+            ));
         }
     }
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.into_iter().next().map(|(_, path)| path)
+    candidates.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Resolves the Node.js (>=22) binary path even when launched from macOS Finder without an
-/// interactive login shell `PATH`.
-pub fn resolve_node_binary() -> String {
-    if let Ok(explicit) = std::env::var("FUGUE_NODE_BIN") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+fn probe_node_version(program: &str) -> Option<(u32, u32, u32)> {
+    let mut cmd = Command::new(program);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_node_semver(&stdout)
+}
 
-    let static_candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node"];
-    for candidate in static_candidates {
-        if Path::new(candidate).is_file() {
-            return candidate.to_string();
+fn collect_node_candidates() -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |path: String| {
+        if !path.is_empty() && !candidates.iter().any(|existing| existing == &path) {
+            candidates.push(path);
+        }
+    };
+
+    for static_path in [
+        "/opt/homebrew/bin/node",
+        "/opt/homebrew/opt/node@22/bin/node",
+        "/usr/local/bin/node",
+        "/usr/local/opt/node@22/bin/node",
+    ] {
+        if Path::new(static_path).is_file() {
+            push_unique(static_path.to_string());
         }
     }
 
     if let Ok(home) = std::env::var("HOME") {
         let home_dir = PathBuf::from(home);
 
+        // Scan explicit versioned installs first so a Node 22+ install wins even when a global shim defaults to Node 20.
+        let versioned_roots: Vec<(PathBuf, &[&str])> = vec![
+            (
+                home_dir.join(".nvm").join("versions").join("node"),
+                &["bin", "node"][..],
+            ),
+            (
+                home_dir
+                    .join("Library")
+                    .join("Application Support")
+                    .join("fnm")
+                    .join("node-versions"),
+                &["installation", "bin", "node"][..],
+            ),
+            (
+                home_dir
+                    .join(".local")
+                    .join("share")
+                    .join("fnm")
+                    .join("node-versions"),
+                &["installation", "bin", "node"][..],
+            ),
+            (
+                home_dir.join(".fnm").join("node-versions"),
+                &["installation", "bin", "node"][..],
+            ),
+            (
+                home_dir
+                    .join(".local")
+                    .join("share")
+                    .join("mise")
+                    .join("installs")
+                    .join("node"),
+                &["bin", "node"][..],
+            ),
+            (
+                home_dir.join(".volta").join("tools").join("image").join("node"),
+                &["bin", "node"][..],
+            ),
+            (
+                home_dir.join(".asdf").join("installs").join("nodejs"),
+                &["bin", "node"][..],
+            ),
+        ];
+
+        for (root, rel_bin) in versioned_roots {
+            for bin_path in collect_versioned_nodes(&root, rel_bin) {
+                push_unique(bin_path.to_string_lossy().into_owned());
+            }
+        }
+
         let volta = home_dir.join(".volta").join("bin").join("node");
         if volta.is_file() {
-            return volta.to_string_lossy().into_owned();
-        }
-
-        let nvm_versions = home_dir.join(".nvm").join("versions").join("node");
-        if let Some(best_nvm) = pick_best_versioned_node(&nvm_versions, &["bin", "node"]) {
-            return best_nvm.to_string_lossy().into_owned();
-        }
-
-        let fnm_versions = home_dir.join(".fnm").join("node-versions");
-        if let Some(best_fnm) =
-            pick_best_versioned_node(&fnm_versions, &["installation", "bin", "node"])
-        {
-            return best_fnm.to_string_lossy().into_owned();
+            push_unique(volta.to_string_lossy().into_owned());
         }
 
         let asdf = home_dir.join(".asdf").join("shims").join("node");
         if asdf.is_file() {
-            return asdf.to_string_lossy().into_owned();
+            push_unique(asdf.to_string_lossy().into_owned());
         }
     }
 
     let macports = Path::new("/opt/local/bin/node");
     if macports.is_file() {
-        return macports.to_string_lossy().into_owned();
+        push_unique(macports.to_string_lossy().into_owned());
     }
 
-    "node".to_string()
+    push_unique("node".to_string());
+    candidates
+}
+
+/// Resolves a verified Node.js (`>= 22`) binary path even when launched from macOS Finder
+/// without an interactive login shell `PATH`.
+pub fn resolve_verified_node_binary() -> Result<String, String> {
+    if let Ok(explicit) = std::env::var("FUGUE_NODE_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            if let Some(version) = probe_node_version(trimmed) {
+                if !is_supported_node_version(version) {
+                    return Err(format!(
+                        "FUGUE_NODE_BIN ({trimmed}) is Node.js v{}.{}.{}, but Fugue requires Node.js >= {MIN_NODE_MAJOR}.",
+                        version.0, version.1, version.2
+                    ));
+                }
+            }
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let mut rejected: Vec<String> = Vec::new();
+    for candidate in collect_node_candidates() {
+        match probe_node_version(&candidate) {
+            Some(version) if is_supported_node_version(version) => return Ok(candidate),
+            Some(version) => {
+                rejected.push(format!(
+                    "{candidate} (v{}.{}.{})",
+                    version.0, version.1, version.2
+                ));
+            }
+            None => {}
+        }
+    }
+
+    if !rejected.is_empty() {
+        Err(format!(
+            "Fugue requires Node.js >= {MIN_NODE_MAJOR} (for built-in node:sqlite). Found older installations: {}. Install Node.js {MIN_NODE_MAJOR}+ via Homebrew, nvm, fnm, or mise, or set FUGUE_NODE_BIN.",
+            rejected.join(", ")
+        ))
+    } else {
+        Err(format!(
+            "Node.js >= {MIN_NODE_MAJOR} was not found on this machine. Install Node.js {MIN_NODE_MAJOR}+ via Homebrew, nvm, fnm, or mise, or set FUGUE_NODE_BIN."
+        ))
+    }
+}
+
+/// Resolves the best available Node.js binary path, falling back to `"node"` if none verify.
+pub fn resolve_node_binary() -> String {
+    resolve_verified_node_binary().unwrap_or_else(|_| "node".to_string())
 }
 
 #[cfg(unix)]
@@ -219,6 +591,7 @@ fn build_enriched_unix_path(node_program: &str) -> String {
         let home_dir = PathBuf::from(home);
         for rel in [
             vec![".local", "bin"],
+            vec![".local", "share", "mise", "shims"],
             vec![".volta", "bin"],
             vec![".asdf", "shims"],
             vec![".npm-global", "bin"],
@@ -260,7 +633,7 @@ fn resolve_sidecar_launch_spec(app_handle: &tauri::AppHandle) -> Result<SidecarL
         }
     }
 
-    let node_bin = resolve_node_binary();
+    let node_bin = resolve_verified_node_binary()?;
     let mut candidates: Vec<(PathBuf, Vec<String>)> = Vec::new();
 
     if let Ok(script_path) = std::env::var("FUGUE_DAEMON_SCRIPT") {
@@ -357,7 +730,7 @@ fn resolve_persistent_data_dir(app_handle: &tauri::AppHandle) -> Option<PathBuf>
 fn spawn_sidecar_daemon(
     app_handle: &tauri::AppHandle,
     daemon_token: &str,
-) -> Result<(Child, DaemonHandshakeBeacon), String> {
+) -> Result<(Child, DaemonHandshakeBeacon, Arc<Mutex<StderrRingBuffer>>), String> {
     let spec = resolve_sidecar_launch_spec(app_handle)?;
 
     let mut command = Command::new(&spec.program);
@@ -368,7 +741,7 @@ fn spawn_sidecar_daemon(
         .env("FUGUE_ALLOWED_ORIGINS", ALLOWED_ORIGINS)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::piped());
 
     if let Some(data_dir) = resolve_persistent_data_dir(app_handle) {
         command.env("FUGUE_DATA_DIR", data_dir);
@@ -401,11 +774,31 @@ fn spawn_sidecar_daemon(
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_gracefully(&mut child, GRACEFUL_SHUTDOWN_TIMEOUT);
             return Err("Daemon sidecar stdout pipe unavailable.".to_string());
         }
     };
+
+    let stderr_ring = Arc::new(Mutex::new(StderrRingBuffer::default()));
+    if let Some(stderr) = child.stderr.take() {
+        let ring_clone = Arc::clone(&stderr_ring);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        eprint!("[fugue-daemon] {line}");
+                        if let Ok(mut ring) = ring_clone.lock() {
+                            ring.push_line(line.clone());
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let (tx, rx) = mpsc::channel::<Result<DaemonHandshakeBeacon, String>>();
 
@@ -448,17 +841,20 @@ fn spawn_sidecar_daemon(
     });
 
     match rx.recv_timeout(HANDSHAKE_TIMEOUT) {
-        Ok(Ok(beacon)) => Ok((child, beacon)),
+        Ok(Ok(beacon)) => Ok((child, beacon, stderr_ring)),
         Ok(Err(reason)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(reason)
+            terminate_child_gracefully(&mut child, GRACEFUL_SHUTDOWN_TIMEOUT);
+            // Allow stderr drain thread a brief moment to collect final crash output.
+            thread::sleep(Duration::from_millis(60));
+            let stderr_suffix = format_stderr_suffix(&stderr_ring);
+            Err(format!("{reason}{stderr_suffix}"))
         }
         Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_gracefully(&mut child, GRACEFUL_SHUTDOWN_TIMEOUT);
+            thread::sleep(Duration::from_millis(60));
+            let stderr_suffix = format_stderr_suffix(&stderr_ring);
             Err(format!(
-                "Timed out waiting {}s for daemon sidecar JSON readiness beacon.",
+                "Timed out waiting {}s for daemon sidecar JSON readiness beacon.{stderr_suffix}",
                 HANDSHAKE_TIMEOUT.as_secs()
             ))
         }
@@ -466,15 +862,29 @@ fn spawn_sidecar_daemon(
 }
 
 /// Tauri IPC command exposing the per-launch loopback daemon connection details to the WebView.
+/// Verifies liveness via `child.try_wait()` so mid-session crashes are detected immediately.
 #[tauri::command]
-fn get_daemon_connection(
-    state: tauri::State<'_, DaemonState>,
+async fn get_daemon_connection(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<DaemonManager>>,
 ) -> Result<DaemonConnectionInfo, String> {
-    let guard = state
-        .connection
-        .lock()
-        .map_err(|_| "Daemon connection state lock poisoned.".to_string())?;
-    guard.clone()
+    let manager = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.get_connection(&app))
+        .await
+        .map_err(|err| format!("Failed to join daemon connection task: {err}"))?
+}
+
+/// Tauri IPC command that cleanly shuts down any existing/dead daemon, respawns it with a fresh
+/// 256-bit bearer token, and returns the new `DaemonConnectionInfo` (or descriptive stderr error).
+#[tauri::command]
+async fn restart_daemon(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<DaemonManager>>,
+) -> Result<DaemonConnectionInfo, String> {
+    let manager = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.restart(&app))
+        .await
+        .map_err(|err| format!("Failed to join daemon restart task: {err}"))?
 }
 
 /// Non-blocking native OS folder picker IPC command (avoids AppKit main-thread deadlock on macOS).
@@ -493,46 +903,73 @@ async fn pick_workspace_directory(app: tauri::AppHandle) -> Result<Option<String
         .map_err(|err| format!("Failed to await folder dialog: {err}"))
 }
 
+/// Opens a validated `http://` or `https://` URL in the user's default OS browser without extra plugins.
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let safe_url = validate_external_http_url(&url)?;
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(&safe_url);
+        c
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(&safe_url);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", &safe_url])
+            .creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Failed to open external URL: {err}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let process_guard = Arc::new(DaemonProcessGuard::new(None));
-    let cleanup_guard = Arc::clone(&process_guard);
+    let daemon_manager = Arc::new(DaemonManager::new());
+    let setup_manager = Arc::clone(&daemon_manager);
+    let cleanup_manager = Arc::clone(&daemon_manager);
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            let connection_result = match generate_daemon_token() {
-                Ok(token) => match spawn_sidecar_daemon(app.handle(), &token) {
-                    Ok((child, beacon)) => {
-                        process_guard.set_child(child);
-                        Ok(DaemonConnectionInfo {
-                            port: beacon.port,
-                            base_url: format!("http://127.0.0.1:{}", beacon.port),
-                            daemon_token: token,
-                        })
-                    }
-                    Err(err) => Err(err),
-                },
-                Err(err) => Err(err),
-            };
+            app.manage(Arc::clone(&setup_manager));
 
-            app.manage(DaemonState {
-                connection: Mutex::new(connection_result),
-                _process: Arc::clone(&process_guard),
+            // Spawn sidecar asynchronously so cold boot never blocks AppKit/window creation for up to 10s.
+            let bg_manager = Arc::clone(&setup_manager);
+            let bg_handle = app.handle().clone();
+            thread::spawn(move || {
+                let _ = bg_manager.ensure_started(&bg_handle);
             });
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_daemon_connection,
-            pick_workspace_directory
+            restart_daemon,
+            pick_workspace_directory,
+            open_external_url
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Fugue Tauri application");
 
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            cleanup_guard.terminate();
+            cleanup_manager.terminate();
         }
     });
 }
@@ -574,10 +1011,85 @@ mod tests {
     }
 
     #[test]
-    fn parses_node_semver_directories() {
+    fn parses_and_validates_node_semver_major_22_plus() {
         assert_eq!(parse_node_semver("v22.14.0"), Some((22, 14, 0)));
         assert_eq!(parse_node_semver("v23.1.2-nightly"), Some((23, 1, 2)));
         assert_eq!(parse_node_semver("20.18.1"), Some((20, 18, 1)));
         assert_eq!(parse_node_semver("default"), None);
+
+        assert!(is_supported_node_version((22, 0, 0)));
+        assert!(is_supported_node_version((22, 14, 0)));
+        assert!(is_supported_node_version((24, 1, 0)));
+        assert!(!is_supported_node_version((21, 7, 3)));
+        assert!(!is_supported_node_version((20, 18, 1)));
+        assert!(!is_supported_node_version((18, 20, 4)));
+    }
+
+    #[test]
+    fn validates_external_http_urls_strictly() {
+        assert_eq!(
+            validate_external_http_url("https://docs.anthropic.com/en/docs?a=1&b=2"),
+            Ok("https://docs.anthropic.com/en/docs?a=1&b=2".to_string())
+        );
+        assert_eq!(
+            validate_external_http_url("  http://example.com/path#top  "),
+            Ok("http://example.com/path#top".to_string())
+        );
+        assert!(validate_external_http_url("").is_err());
+        assert!(validate_external_http_url("javascript:alert(1)").is_err());
+        assert!(validate_external_http_url("file:///etc/passwd").is_err());
+        assert!(validate_external_http_url("mailto:user@example.com").is_err());
+        assert!(validate_external_http_url("https://").is_err());
+        assert!(validate_external_http_url("https://example.com/bad url").is_err());
+        assert!(validate_external_http_url("https://example.com/\nfoo").is_err());
+    }
+
+    #[test]
+    fn stderr_ring_buffer_bounds_memory_and_keeps_tail() {
+        let mut ring = StderrRingBuffer::default();
+        for i in 0..400 {
+            ring.push_line(format!("stderr-line-{i:04}-padding-0123456789abcdef\n"));
+        }
+        assert!(ring.total_bytes <= STDERR_RING_MAX_BYTES);
+        let snap = ring.snapshot();
+        assert!(snap.contains("stderr-line-0399"));
+        assert!(!snap.contains("stderr-line-0000"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graceful_termination_delivers_sigterm_before_sigkill() {
+        // Spawn a shell process that catches SIGTERM and exits cleanly with code 0.
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "trap 'exit 0' TERM; printf 'ready\\n'; sleep 10 & wait $!",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh test child");
+
+        // Wait until the trap is installed.
+        let stdout = child.stdout.take().expect("stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read ready line");
+        assert_eq!(line.trim(), "ready");
+
+        let start = Instant::now();
+        terminate_child_gracefully(&mut child, Duration::from_secs(2));
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected graceful SIGTERM exit well before fallback timeout, took {elapsed:?}"
+        );
+        let status = child.try_wait().expect("try_wait").expect("reaped");
+        assert!(
+            status.success(),
+            "expected clean exit code 0 from SIGTERM trap, got {status:?}"
+        );
     }
 }

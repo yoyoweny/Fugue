@@ -1,4 +1,9 @@
-import type { EventEnvelope, TokenUsage } from '@fugue/protocol';
+import {
+  normalizeReasoningEffort,
+  type EventEnvelope,
+  type ReasoningEffortLevel,
+  type TokenUsage
+} from '@fugue/protocol';
 import {
   addUsage,
   BridgeEventSequencer,
@@ -29,8 +34,12 @@ export interface OpenCodeBridgeOptions {
   healthPath?: string;
   /** Streaming prompt endpoint path relative to `baseUrl` (default: '/session/prompt'). */
   promptPath?: string;
-  /** Model label recorded in `run.started` (default: 'opencode/default'). */
+  /** Model label recorded in `run.started` and forwarded when set (default: 'opencode/default'). */
   modelId?: string;
+  /** Alias for `modelId` for parity with `CodexBridgeOptions`. */
+  model?: string;
+  /** Default reasoning effort forwarded when per-run effort is unset or `'default'`. */
+  reasoningEffort?: ReasoningEffortLevel;
   /** Request timeout in milliseconds for `dispatchPrompt` (default: 300_000). */
   timeoutMs?: number;
   /** Health probe timeout in milliseconds for `isAvailable` (default: 5_000). */
@@ -112,7 +121,9 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
   private readonly apiKey?: string;
   private readonly healthPath: string;
   private readonly promptPath: string;
+  private readonly configuredModel?: string;
   private readonly modelId: string;
+  private readonly reasoningEffort: ReasoningEffortLevel;
   private readonly timeoutMs: number;
   private readonly healthTimeoutMs: number;
   private readonly fetchImpl: BridgeFetchLike;
@@ -123,10 +134,24 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
     this.apiKey = options.apiKey;
     this.healthPath = options.healthPath?.trim() || DEFAULT_HEALTH_PATH;
     this.promptPath = options.promptPath?.trim() || DEFAULT_PROMPT_PATH;
-    this.modelId = options.modelId?.trim() || DEFAULT_MODEL_ID;
+    const rawConfiguredModel = options.modelId?.trim() || options.model?.trim();
+    this.configuredModel =
+      rawConfiguredModel && rawConfiguredModel !== DEFAULT_MODEL_ID
+        ? rawConfiguredModel
+        : undefined;
+    this.modelId = this.configuredModel ?? DEFAULT_MODEL_ID;
+    this.reasoningEffort = normalizeReasoningEffort(options.reasoningEffort) ?? 'default';
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.healthTimeoutMs = options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  getConfiguredReasoningEffort(): ReasoningEffortLevel {
+    return this.reasoningEffort;
   }
 
   private buildHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -166,8 +191,15 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
     const runStartMs = Date.now();
 
     const trimmedOverrideModel = params.model?.trim();
-    const effectiveModelId =
-      trimmedOverrideModel && trimmedOverrideModel.length > 0 ? trimmedOverrideModel : this.modelId;
+    const explicitModel =
+      (trimmedOverrideModel && trimmedOverrideModel.length > 0 ? trimmedOverrideModel : undefined) ??
+      this.configuredModel;
+    const effectiveModelId = explicitModel ?? this.modelId;
+    const requestedEffort = normalizeReasoningEffort(params.reasoningEffort);
+    const effectiveEffort: ReasoningEffortLevel =
+      requestedEffort !== undefined && requestedEffort !== 'default'
+        ? requestedEffort
+        : this.reasoningEffort;
 
     yield sequencer.next({
       type: 'run.started',
@@ -199,10 +231,8 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
       runId: params.runId,
       directory: params.workspaceRoot,
       prompt: params.prompt,
-      ...(trimmedOverrideModel && trimmedOverrideModel.length > 0
-        ? { model: trimmedOverrideModel }
-        : {}),
-      ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
+      ...(explicitModel !== undefined ? { model: explicitModel } : {}),
+      ...(effectiveEffort !== 'default' ? { reasoningEffort: effectiveEffort } : {}),
       stream: true
     };
 

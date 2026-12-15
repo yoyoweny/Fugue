@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
-import { X } from '@phosphor-icons/react';
+import { Check, Copy, X } from '@phosphor-icons/react';
 import type { ModelProfile } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../i18n';
 import type {
@@ -10,8 +10,10 @@ import type {
 import {
   computeCacheHitMetrics,
   computeStateCardDiff,
-  computeSweetSpotGauge
+  computeSweetSpotGauge,
+  type StringSlotDiff
 } from '../state/inspector-metrics';
+import { SelectMenu } from './ui/SelectMenu';
 
 export interface HarnessInspectorDrawerProps {
   locale: EffectiveLocale;
@@ -25,6 +27,18 @@ export interface HarnessInspectorDrawerProps {
 
 type InspectorTab = 'memory' | 'request' | 'trace';
 
+function formatTurnTime(timestamp: number): string {
+  try {
+    return new Date(timestamp).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
+  } catch {
+    return '';
+  }
+}
+
 export function HarnessInspectorDrawer({
   locale,
   turns,
@@ -36,10 +50,46 @@ export function HarnessInspectorDrawer({
 }: HarnessInspectorDrawerProps) {
   const m = getMessages(locale);
   const [activeTab, setActiveTab] = useState<InspectorTab>('memory');
+  const [selectedCompactionId, setSelectedCompactionId] = useState<string>('');
+  const [copiedJson, setCopiedJson] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const sortedTurns = [...turns].sort((a, b) => b.turn - a.turn);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const { sortedTurns, callSeqById } = useMemo(() => {
+    const chronological = [...turns].sort(
+      (a, b) => a.timestamp - b.timestamp || a.turn - b.turn
+    );
+    const seqMap = new Map<string, number>();
+    chronological.forEach((item, idx) => {
+      seqMap.set(item.id, idx + 1);
+    });
+    return {
+      sortedTurns: [...chronological].reverse(),
+      callSeqById: seqMap
+    };
+  }, [turns]);
+
+  const sortedCompactions = useMemo(
+    () =>
+      [...compactions].sort(
+        (a, b) =>
+          b.timestamp - a.timestamp ||
+          b.stateCard.compactionGeneration - a.stateCard.compactionGeneration
+      ),
+    [compactions]
+  );
+
   const selectedTurn = sortedTurns.find((t) => t.id === selectedTurnId) ?? sortedTurns[0];
-  const latestCompaction = compactions[0];
+  const selectedTurnSeq = selectedTurn ? (callSeqById.get(selectedTurn.id) ?? 1) : 0;
+  const selectedCompaction =
+    sortedCompactions.find((c) => c.id === selectedCompactionId) ?? sortedCompactions[0];
 
   const gauge = selectedTurn
     ? computeSweetSpotGauge(selectedTurn.estimatedInputTokens, {
@@ -53,9 +103,38 @@ export function HarnessInspectorDrawer({
     ? computeCacheHitMetrics(selectedTurn.usage, selectedTurn.ttftMs)
     : undefined;
 
-  const compactionDiff = latestCompaction
-    ? computeStateCardDiff(latestCompaction.previousStateCard, latestCompaction.stateCard)
+  const compactionDiff = selectedCompaction
+    ? computeStateCardDiff(selectedCompaction.previousStateCard, selectedCompaction.stateCard)
     : undefined;
+
+  const requestJson = useMemo(
+    () =>
+      selectedTurn?.requestSnapshot
+        ? JSON.stringify(selectedTurn.requestSnapshot, null, 2)
+        : '',
+    [selectedTurn?.requestSnapshot]
+  );
+
+  const handleCopyJson = () => {
+    if (!requestJson || !navigator.clipboard?.writeText) {
+      return;
+    }
+    void navigator.clipboard
+      .writeText(requestJson)
+      .then(() => {
+        setCopiedJson(true);
+        if (copyTimerRef.current !== null) {
+          clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedJson(false);
+        }, 1600);
+      })
+      .catch(() => {
+        // Ignore clipboard errors in restricted WebViews.
+      });
+  };
 
   const gaugeColor =
     gauge?.status === 'compacting'
@@ -64,28 +143,62 @@ export function HarnessInspectorDrawer({
         ? 'bg-[var(--tone-amber)]'
         : 'bg-[var(--accent)]';
 
+  const renderStringSlot = (label: string, diff: StringSlotDiff) => {
+    if (diff.added.length === 0 && diff.removed.length === 0 && diff.unchangedCount === 0) {
+      return null;
+    }
+    return (
+      <div className="flex flex-col gap-1 font-mono text-[11.5px]">
+        <span className="font-sans font-semibold text-[var(--ink-secondary)]">{label}</span>
+        {diff.added.map((line, idx) => (
+          <span key={`add-${idx}-${line}`} className="text-[var(--tone-emerald)] break-words">
+            + {line}
+          </span>
+        ))}
+        {diff.removed.map((line, idx) => (
+          <span key={`rem-${idx}-${line}`} className="text-[var(--tone-rose)] break-words">
+            - {line}
+          </span>
+        ))}
+        {diff.added.length === 0 && diff.removed.length === 0 && (
+          <span className="text-[var(--ink-muted)]">
+            {m.inspector.preservedCount(diff.unchangedCount)}
+          </span>
+        )}
+      </div>
+    );
+  };
+
   return (
     <aside
       aria-label={m.inspector.title}
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-rail)]"
     >
-      {/* Header matching 40px macOS Overlay top chrome height */}
-      <div className="flex h-[40px] shrink-0 items-center justify-between gap-2 px-4">
-        <h2 className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
+      {/* Header matching 40px macOS Overlay top chrome height & drag region */}
+      <div
+        data-tauri-drag-region
+        className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-2 px-4"
+      >
+        <h2 className="pointer-events-none truncate text-[13px] font-semibold text-[var(--ink-primary)]">
           {m.inspector.title}
         </h2>
         <button
           type="button"
           aria-label={m.common.close}
           onClick={onClose}
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+          className="fg-no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
         >
           <X size={15} weight="regular" aria-hidden="true" />
         </button>
       </div>
-      <p className="px-4 pb-2 text-[11.5px] text-[var(--ink-muted)] truncate">
-        {m.inspector.subtitle}
-      </p>
+      <div className="flex items-center justify-between gap-2 px-4 pb-2">
+        <p className="text-[11.5px] text-[var(--ink-muted)] truncate">{m.inspector.subtitle}</p>
+        {selectedTurn && sortedTurns.length > 1 && (
+          <span className="shrink-0 rounded-md bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]">
+            {m.inspector.inspectingTurnBadge(selectedTurnSeq)}
+          </span>
+        )}
+      </div>
 
       <Tabs.Root
         value={activeTab}
@@ -98,19 +211,19 @@ export function HarnessInspectorDrawer({
         >
           <Tabs.Trigger
             value="memory"
-            className="relative pb-2.5 pt-1 text-[12.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] data-[state=active]:text-[var(--ink-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-[2px] data-[state=active]:after:bg-[var(--accent)] cursor-pointer"
+            className="relative pb-2.5 pt-1 text-[12.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] data-[state=active]:text-[var(--ink-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-[2px] data-[state=active]:after:bg-[var(--accent-ink)] cursor-pointer"
           >
             {m.inspector.tabMemory}
           </Tabs.Trigger>
           <Tabs.Trigger
             value="request"
-            className="relative pb-2.5 pt-1 text-[12.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] data-[state=active]:text-[var(--ink-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-[2px] data-[state=active]:after:bg-[var(--accent)] cursor-pointer"
+            className="relative pb-2.5 pt-1 text-[12.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] data-[state=active]:text-[var(--ink-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-[2px] data-[state=active]:after:bg-[var(--accent-ink)] cursor-pointer"
           >
             {m.inspector.tabRequest}
           </Tabs.Trigger>
           <Tabs.Trigger
             value="trace"
-            className="relative pb-2.5 pt-1 text-[12.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] data-[state=active]:text-[var(--ink-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-[2px] data-[state=active]:after:bg-[var(--accent)] cursor-pointer"
+            className="relative pb-2.5 pt-1 text-[12.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] data-[state=active]:text-[var(--ink-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-[2px] data-[state=active]:after:bg-[var(--accent-ink)] cursor-pointer"
           >
             {m.inspector.tabTrace}
           </Tabs.Trigger>
@@ -165,14 +278,25 @@ export function HarnessInspectorDrawer({
                   </span>
 
                   <div className="grid grid-cols-2 gap-3 pt-1">
-                    <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
-                      <span className="text-[11px] text-[var(--ink-muted)]">
-                        {m.inspector.headroom}
-                      </span>
-                      <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
-                        {gauge.remainingHeadroom.toLocaleString()}
-                      </span>
-                    </div>
+                    {gauge.overflowTokens > 0 ? (
+                      <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--tone-rose-soft)] px-3 py-2">
+                        <span className="text-[11px] text-[var(--tone-rose)]">
+                          {m.inspector.overflowLabel}
+                        </span>
+                        <span className="font-mono text-[13px] font-semibold text-[var(--tone-rose)]">
+                          +{gauge.overflowTokens.toLocaleString()}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
+                        <span className="text-[11px] text-[var(--ink-muted)]">
+                          {m.inspector.headroom}
+                        </span>
+                        <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
+                          {gauge.remainingHeadroom.toLocaleString()}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
                       <span className="text-[11px] text-[var(--ink-muted)]">
                         {m.inspector.calibration}
@@ -186,13 +310,13 @@ export function HarnessInspectorDrawer({
 
                 <div className="h-px bg-[var(--edge-whisper)]" />
 
-                {/* 7-Slot Compaction Diff */}
+                {/* Complete 7-Slot Compaction Diff + History Selector */}
                 <section className="flex flex-col gap-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
                       {m.inspector.compactionHistory}
                     </span>
-                    {compactionDiff && (
+                    {compactionDiff && sortedCompactions.length <= 1 && (
                       <span className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
                         {m.inspector.compactionGen(
                           compactionDiff.previousGeneration,
@@ -202,7 +326,22 @@ export function HarnessInspectorDrawer({
                     )}
                   </div>
 
-                  {!latestCompaction || !compactionDiff ? (
+                  {sortedCompactions.length > 1 && selectedCompaction && (
+                    <SelectMenu
+                      ariaLabel={m.inspector.compactionHistoryLabel}
+                      value={selectedCompaction.id}
+                      options={sortedCompactions.map((cmp) => ({
+                        value: cmp.id,
+                        label: `${m.inspector.compactionGen(
+                          cmp.previousStateCard?.compactionGeneration ?? null,
+                          cmp.stateCard.compactionGeneration
+                        )} · ${formatTurnTime(cmp.timestamp)}`
+                      }))}
+                      onChange={setSelectedCompactionId}
+                    />
+                  )}
+
+                  {!selectedCompaction || !compactionDiff ? (
                     <p className="text-[12.5px] text-[var(--ink-muted)]">
                       {m.inspector.noCompactions}
                     </p>
@@ -220,71 +359,130 @@ export function HarnessInspectorDrawer({
                         </span>
                         <span className="text-[var(--ink-muted)]">
                           {m.inspector.tokensSaved(
-                            latestCompaction.beforeTokens.toLocaleString(),
-                            latestCompaction.afterTokens.toLocaleString()
+                            selectedCompaction.beforeTokens.toLocaleString(),
+                            selectedCompaction.afterTokens.toLocaleString()
                           )}
                         </span>
                       </div>
 
-                      <div className="flex flex-col gap-1 font-mono text-[11.5px]">
-                        <span className="font-sans font-semibold text-[var(--ink-secondary)]">
-                          {m.inspector.slotNames.goal}
-                        </span>
-                        {compactionDiff.slot1_goalAndHardConstraintsRef.added.map((line) => (
-                          <span key={line} className="text-[var(--tone-emerald)]">
-                            + {line}
+                      {/* Slot 1: Goal & Hard Constraints */}
+                      {renderStringSlot(
+                        m.inspector.slotNames.goal,
+                        compactionDiff.slot1_goalAndHardConstraintsRef
+                      )}
+
+                      {/* Slot 2: Architectural Consensus */}
+                      {renderStringSlot(
+                        m.inspector.slotNames.consensus,
+                        compactionDiff.slot2_architecturalConsensus
+                      )}
+
+                      {/* Slot 3: Modified Files Ledger */}
+                      {(compactionDiff.slot3_modifiedFilesLedger.added.length > 0 ||
+                        compactionDiff.slot3_modifiedFilesLedger.changed.length > 0 ||
+                        compactionDiff.slot3_modifiedFilesLedger.removed.length > 0 ||
+                        compactionDiff.slot3_modifiedFilesLedger.unchangedCount > 0) && (
+                        <div className="flex flex-col gap-1 font-mono text-[11.5px]">
+                          <span className="font-sans font-semibold text-[var(--ink-secondary)]">
+                            {m.inspector.slotNames.files}
                           </span>
-                        ))}
-                        {compactionDiff.slot1_goalAndHardConstraintsRef.removed.map((line) => (
-                          <span key={line} className="text-[var(--tone-rose)]">
-                            - {line}
-                          </span>
-                        ))}
-                        {compactionDiff.slot1_goalAndHardConstraintsRef.added.length === 0 &&
-                          compactionDiff.slot1_goalAndHardConstraintsRef.removed.length === 0 && (
-                            <span className="text-[var(--ink-muted)]">
-                              {m.inspector.preservedCount(
-                                compactionDiff.slot1_goalAndHardConstraintsRef.unchangedCount
-                              )}
+                          {compactionDiff.slot3_modifiedFilesLedger.added.map((entry) => (
+                            <span key={`add-${entry.path}`} className="text-[var(--tone-emerald)] break-words">
+                              + {entry.path}: {entry.changeSummary}
                             </span>
-                          )}
-                      </div>
+                          ))}
+                          {compactionDiff.slot3_modifiedFilesLedger.changed.map((entry) => (
+                            <span key={`chg-${entry.path}`} className="text-[var(--tone-amber)] break-words">
+                              ~ {entry.path}: {entry.after.changeSummary}
+                            </span>
+                          ))}
+                          {compactionDiff.slot3_modifiedFilesLedger.removed.map((entry) => (
+                            <span key={`rem-${entry.path}`} className="text-[var(--tone-rose)] break-words">
+                              - {entry.path}: {entry.changeSummary}
+                            </span>
+                          ))}
+                          {compactionDiff.slot3_modifiedFilesLedger.added.length === 0 &&
+                            compactionDiff.slot3_modifiedFilesLedger.changed.length === 0 &&
+                            compactionDiff.slot3_modifiedFilesLedger.removed.length === 0 && (
+                              <span className="text-[var(--ink-muted)]">
+                                {m.inspector.preservedCount(
+                                  compactionDiff.slot3_modifiedFilesLedger.unchangedCount
+                                )}
+                              </span>
+                            )}
+                        </div>
+                      )}
 
-                      <div className="flex flex-col gap-1 font-mono text-[11.5px]">
-                        <span className="font-sans font-semibold text-[var(--ink-secondary)]">
-                          {m.inspector.slotNames.files}
-                        </span>
-                        {compactionDiff.slot3_modifiedFilesLedger.added.map((entry) => (
-                          <span key={entry.path} className="text-[var(--tone-emerald)]">
-                            + {entry.path}: {entry.changeSummary}
+                      {/* Slot 4: Ruled-Out Hypotheses & Fixes */}
+                      {(compactionDiff.slot4_ruledOutHypothesesAndFixes.added.length > 0 ||
+                        compactionDiff.slot4_ruledOutHypothesesAndFixes.changed.length > 0 ||
+                        compactionDiff.slot4_ruledOutHypothesesAndFixes.removed.length > 0 ||
+                        compactionDiff.slot4_ruledOutHypothesesAndFixes.unchangedCount > 0) && (
+                        <div className="flex flex-col gap-1 font-mono text-[11.5px]">
+                          <span className="font-sans font-semibold text-[var(--ink-secondary)]">
+                            {m.inspector.slotNames.hypotheses}
                           </span>
-                        ))}
-                        {compactionDiff.slot3_modifiedFilesLedger.changed.map((entry) => (
-                          <span key={entry.path} className="text-[var(--tone-amber)]">
-                            ~ {entry.path}: {entry.after.changeSummary}
-                          </span>
-                        ))}
-                      </div>
+                          {compactionDiff.slot4_ruledOutHypothesesAndFixes.added.map((entry) => (
+                            <span key={`add-${entry.issue}`} className="text-[var(--tone-emerald)] break-words">
+                              + {entry.issue}: {entry.rootCauseOrResolution}
+                            </span>
+                          ))}
+                          {compactionDiff.slot4_ruledOutHypothesesAndFixes.changed.map((entry) => (
+                            <span key={`chg-${entry.issue}`} className="text-[var(--tone-amber)] break-words">
+                              ~ {entry.issue}: {entry.after.rootCauseOrResolution}
+                            </span>
+                          ))}
+                          {compactionDiff.slot4_ruledOutHypothesesAndFixes.removed.map((entry) => (
+                            <span key={`rem-${entry.issue}`} className="text-[var(--tone-rose)] break-words">
+                              - {entry.issue}: {entry.rootCauseOrResolution}
+                            </span>
+                          ))}
+                          {compactionDiff.slot4_ruledOutHypothesesAndFixes.added.length === 0 &&
+                            compactionDiff.slot4_ruledOutHypothesesAndFixes.changed.length === 0 &&
+                            compactionDiff.slot4_ruledOutHypothesesAndFixes.removed.length === 0 && (
+                              <span className="text-[var(--ink-muted)]">
+                                {m.inspector.preservedCount(
+                                  compactionDiff.slot4_ruledOutHypothesesAndFixes.unchangedCount
+                                )}
+                              </span>
+                            )}
+                        </div>
+                      )}
 
+                      {/* Slot 5: Key User Directives Verbatim */}
+                      {renderStringSlot(
+                        m.inspector.slotNames.directives,
+                        compactionDiff.slot5_keyUserDirectivesVerbatim
+                      )}
+
+                      {/* Slot 6: Current Active Focus */}
                       <div className="flex flex-col gap-1 font-mono text-[11.5px]">
                         <span className="font-sans font-semibold text-[var(--ink-secondary)]">
                           {m.inspector.slotNames.focus}
                         </span>
-                        <span className="text-[var(--ink-secondary)]">
+                        {compactionDiff.slot6_currentActiveFocus.changed &&
+                          compactionDiff.slot6_currentActiveFocus.before && (
+                            <span className="text-[var(--tone-rose)] break-words">
+                              - {compactionDiff.slot6_currentActiveFocus.before}
+                            </span>
+                          )}
+                        <span
+                          className={`break-words ${
+                            compactionDiff.slot6_currentActiveFocus.changed
+                              ? 'text-[var(--tone-emerald)]'
+                              : 'text-[var(--ink-secondary)]'
+                          }`}
+                        >
+                          {compactionDiff.slot6_currentActiveFocus.changed ? '+ ' : ''}
                           {compactionDiff.slot6_currentActiveFocus.after}
                         </span>
                       </div>
 
-                      <div className="flex flex-col gap-1 font-mono text-[11.5px]">
-                        <span className="font-sans font-semibold text-[var(--ink-secondary)]">
-                          {m.inspector.slotNames.nextSteps}
-                        </span>
-                        {compactionDiff.slot7_pendingNextSteps.added.map((step) => (
-                          <span key={step} className="text-[var(--tone-emerald)]">
-                            + {step}
-                          </span>
-                        ))}
-                      </div>
+                      {/* Slot 7: Pending Next Steps */}
+                      {renderStringSlot(
+                        m.inspector.slotNames.nextSteps,
+                        compactionDiff.slot7_pendingNextSteps
+                      )}
                     </div>
                   )}
                 </section>
@@ -343,6 +541,26 @@ export function HarnessInspectorDrawer({
                           {cacheMetrics.outputTokens.toLocaleString()}
                         </span>
                       </div>
+                      {cacheMetrics.reasoningTokens > 0 && (
+                        <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
+                          <span className="text-[11px] text-[var(--ink-muted)]">
+                            {m.inspector.reasoningTokensLabel}
+                          </span>
+                          <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
+                            {cacheMetrics.reasoningTokens.toLocaleString()}
+                          </span>
+                        </div>
+                      )}
+                      {selectedTurn.totalLatencyMs !== undefined && (
+                        <div className="flex flex-col gap-0.5 rounded-lg bg-[var(--surface-field)] px-3 py-2">
+                          <span className="text-[11px] text-[var(--ink-muted)]">
+                            {m.inspector.latencyLabel}
+                          </span>
+                          <span className="font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
+                            {Math.round(selectedTurn.totalLatencyMs).toLocaleString()} ms
+                          </span>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <span className="text-[12.5px] text-[var(--ink-muted)]">—</span>
@@ -370,12 +588,28 @@ export function HarnessInspectorDrawer({
                 <div className="h-px bg-[var(--edge-whisper)]" />
 
                 <section className="flex flex-col gap-2">
-                  <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
-                    {m.inspector.rawRequest}
-                  </span>
-                  {selectedTurn.requestSnapshot ? (
-                    <pre className="max-h-[290px] overflow-auto rounded-xl bg-[var(--surface-code)] p-3 font-mono text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
-                      {JSON.stringify(selectedTurn.requestSnapshot, null, 2)}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                      {m.inspector.rawRequest}
+                    </span>
+                    {requestJson && (
+                      <button
+                        type="button"
+                        onClick={handleCopyJson}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                      >
+                        {copiedJson ? (
+                          <Check size={12} weight="bold" aria-hidden="true" />
+                        ) : (
+                          <Copy size={12} weight="regular" aria-hidden="true" />
+                        )}
+                        <span>{copiedJson ? m.inspector.copiedJson : m.inspector.copyJson}</span>
+                      </button>
+                    )}
+                  </div>
+                  {requestJson ? (
+                    <pre className="max-h-[420px] overflow-auto rounded-xl bg-[var(--surface-code)] p-3 font-mono text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
+                      {requestJson}
                     </pre>
                   ) : (
                     <p className="text-[12.5px] text-[var(--ink-muted)]">
@@ -392,6 +626,8 @@ export function HarnessInspectorDrawer({
                 <div className="flex flex-col gap-1">
                   {sortedTurns.map((t) => {
                     const isSelected = t.id === selectedTurn.id;
+                    const seq = callSeqById.get(t.id) ?? t.turn;
+                    const timeStr = formatTurnTime(t.timestamp);
                     return (
                       <button
                         key={t.id}
@@ -404,19 +640,22 @@ export function HarnessInspectorDrawer({
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[12px] font-medium text-[var(--ink-primary)]">
-                            #{t.turn} · {t.modelId}
+                          <span className="truncate font-mono text-[12px] font-medium text-[var(--ink-primary)]">
+                            {m.inspector.turnLabel(seq)} · {t.modelId}
                           </span>
-                          {t.ttftMs !== undefined && (
-                            <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                              {t.ttftMs}ms
-                            </span>
-                          )}
+                          <span className="shrink-0 font-mono text-[11px] text-[var(--ink-muted)]">
+                            {t.ttftMs !== undefined ? `${t.ttftMs}ms` : timeStr}
+                          </span>
                         </div>
-                        <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                          {t.estimatedInputTokens.toLocaleString()} in
-                          {t.usage ? ` / ${t.usage.outputTokens.toLocaleString()} out` : ''}
-                        </span>
+                        <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-[var(--ink-muted)]">
+                          <span>
+                            {t.estimatedInputTokens.toLocaleString()} {m.inspector.tokensIn}
+                            {t.usage
+                              ? ` / ${t.usage.outputTokens.toLocaleString()} ${m.inspector.tokensOut}`
+                              : ''}
+                          </span>
+                          {t.ttftMs !== undefined && timeStr && <span>{timeStr}</span>}
+                        </div>
                       </button>
                     );
                   })}

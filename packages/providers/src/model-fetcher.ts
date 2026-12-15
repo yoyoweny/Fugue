@@ -1,7 +1,9 @@
 import {
+  computeDefaultEffectiveContextLimit,
   computeOutputReserve,
   DEFAULT_REASONING_EFFORTS,
   EXPLICIT_REASONING_EFFORTS,
+  inferProviderAccountId,
   normalizeExplicitReasoningEffort,
   type ExplicitReasoningEffort,
   type ModelProfile,
@@ -21,24 +23,35 @@ import {
   BUILTIN_MODEL_PROFILES,
   inferModelThinkingCapabilities
 } from './model-registry.js';
+import {
+  normalizeGeminiBaseUrl,
+  normalizeOpenAICompatBaseUrl,
+  redactKeyFragments
+} from './url-utils.js';
 
 export interface FetchProviderModelsOptions {
   provider: ProviderFamily;
+  /** Optional logical provider account ID (`'openai'`, `'deepseek'`, `'anthropic'`, `'gemini'`, `'custom'`). */
+  providerId?: string;
   apiKey: string;
   baseUrl?: string;
   fetchImpl?: FetchLike;
   timeoutMs?: number;
 }
 
-const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
 const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
-const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 
 const DEFAULT_MAX_CONTEXT_WINDOW = 128_000;
-const DEFAULT_EFFECTIVE_CONTEXT_LIMIT = 96_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 8_192;
+
+const NON_CHAT_OPENAI_MODEL_PATTERN =
+  /(?:^|[-_/.])(?:text-)?embeddings?(?:$|[-_/.0-9])|(?:^|[-_/.])(?:tts|whisper|dall-?e|(?:omni-)?moderation|realtime|audio|images?|babbage|davinci|transcribe)(?:$|[-_/.0-9])/i;
+
+function isNonChatOpenAIModelId(modelId: string): boolean {
+  return NON_CHAT_OPENAI_MODEL_PATTERN.test(modelId.trim());
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -69,7 +82,7 @@ function readNonEmptyString(obj: Record<string, unknown>, keys: readonly string[
 }
 
 function sanitizeText(text: string, apiKey: string): string {
-  let cleaned = redactSnapshotUrl(text);
+  let cleaned = redactKeyFragments(text);
   const trimmedKey = apiKey.trim();
   if (trimmedKey.length > 0) {
     cleaned = cleaned.split(trimmedKey).join('[REDACTED]');
@@ -78,50 +91,31 @@ function sanitizeText(text: string, apiKey: string): string {
 }
 
 function buildOpenAICompatModelsUrl(baseUrl?: string): string {
-  const raw = baseUrl?.trim() || DEFAULT_OPENAI_BASE_URL;
-  let trimmed = raw.replace(/\/+$/, '');
-  if (trimmed.endsWith('/chat/completions')) {
-    trimmed = trimmed.slice(0, -'/chat/completions'.length);
-  }
-  if (trimmed.endsWith('/models')) {
-    return trimmed;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.pathname === '' || parsed.pathname === '/') {
-      return `${trimmed}/v1/models`;
-    }
-  } catch {
-    // Non-standard URL string; fall back to appending /models directly.
-  }
-  return `${trimmed}/models`;
+  const normalized = normalizeOpenAICompatBaseUrl(baseUrl);
+  return `${normalized}/models`;
 }
 
 function buildAnthropicModelsUrl(baseUrl?: string): string {
   const raw = baseUrl?.trim() || DEFAULT_ANTHROPIC_BASE_URL;
   let trimmed = raw.replace(/\/+$/, '');
-  if (trimmed.endsWith('/v1/messages')) {
+  if (/\/v1\/messages$/i.test(trimmed)) {
     trimmed = trimmed.slice(0, -'/messages'.length);
   }
-  if (trimmed.endsWith('/v1/models')) {
+  if (/\/v1\/models$/i.test(trimmed)) {
     return trimmed;
   }
-  if (trimmed.endsWith('/v1')) {
+  if (/\/v1$/i.test(trimmed)) {
     return `${trimmed}/models`;
   }
   return `${trimmed}/v1/models`;
 }
 
 function buildGeminiModelsUrl(baseUrl?: string): string {
-  const raw = baseUrl?.trim() || DEFAULT_GEMINI_BASE_URL;
-  const trimmed = raw.replace(/\/+$/, '');
-  if (trimmed.endsWith('/models')) {
-    return trimmed;
-  }
-  if (trimmed.endsWith('/v1beta') || trimmed.endsWith('/v1')) {
-    return `${trimmed}/models`;
-  }
-  return `${trimmed}/v1beta/models`;
+  const cleaned = baseUrl
+    ?.trim()
+    .replace(/\/models\/[^/?#]+:(?:streamGenerateContent|generateContent)$/i, '');
+  const normalized = normalizeGeminiBaseUrl(cleaned);
+  return `${normalized}/models`;
 }
 
 export function inferOpenAICompatDialect(modelId: string, baseUrl?: string): ProviderDialect {
@@ -154,22 +148,6 @@ export function inferOpenAICompatDialect(modelId: string, baseUrl?: string): Pro
   }
 
   return 'openai-standard';
-}
-
-function computeSafeEffectiveLimit(maxContextWindow: number, maxOutputTokens: number): number {
-  if (
-    maxContextWindow === DEFAULT_MAX_CONTEXT_WINDOW &&
-    maxOutputTokens === DEFAULT_MAX_OUTPUT_TOKENS
-  ) {
-    return DEFAULT_EFFECTIVE_CONTEXT_LIMIT;
-  }
-  const reserve = computeOutputReserve({ maxOutputTokens });
-  const target = Math.min(256_000, Math.floor(maxContextWindow * 0.75));
-  const minSafe = reserve + 1_024;
-  if (maxContextWindow <= minSafe) {
-    return maxContextWindow;
-  }
-  return Math.min(maxContextWindow, Math.max(target, minSafe));
 }
 
 function buildBuiltinIndex(): Map<string, ModelProfile> {
@@ -221,12 +199,14 @@ function sanitizeTokenLimits(
   // Guard against anomalous payloads where output limit exceeds or crowds out the context window.
   const maxAllowedOutput = Math.max(1_024, maxContextWindow - 4_096);
   const maxOutputTokens = Math.max(1_024, Math.min(candidateOutput, maxAllowedOutput));
-  const effectiveContextLimit =
-    rawContextWindow !== undefined
-      ? computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens)
-      : preset && preset.effectiveContextLimit <= maxContextWindow
-        ? preset.effectiveContextLimit
-        : computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens);
+  const matchesPresetWindow =
+    preset !== undefined &&
+    (rawContextWindow === undefined || rawContextWindow === preset.maxContextWindow) &&
+    preset.effectiveContextLimit <= maxContextWindow &&
+    preset.effectiveContextLimit > computeOutputReserve({ maxOutputTokens });
+  const effectiveContextLimit = matchesPresetWindow
+    ? preset.effectiveContextLimit
+    : computeDefaultEffectiveContextLimit(maxContextWindow, maxOutputTokens);
 
   return {
     maxContextWindow,
@@ -484,29 +464,51 @@ function extractRemoteThinkingMetadata(
   return undefined;
 }
 
-function buildCatalogModelsForProvider(provider: ProviderFamily): ProviderFetchedModelItem[] {
-  return BUILTIN_MODEL_PROFILES.filter((profile) => profile.provider === provider)
+function buildCatalogModelsForProvider(
+  provider: ProviderFamily,
+  effectiveProviderId?: string,
+  stampProviderId?: string
+): ProviderFetchedModelItem[] {
+  const familyModels = BUILTIN_MODEL_PROFILES.filter((profile) => profile.provider === provider);
+  const filtered =
+    effectiveProviderId && provider === 'openai-compat'
+      ? familyModels.filter(
+          (profile) =>
+            inferProviderAccountId({
+              provider: profile.provider,
+              providerId: profile.providerId,
+              dialect: profile.dialect,
+              baseUrl: profile.baseUrl,
+              modelId: profile.id
+            }) === effectiveProviderId
+        )
+      : familyModels;
+
+  return filtered
     .map((profile): ProviderFetchedModelItem => {
-      const thinkingMeta = inferModelThinkingCapabilities(
+      const inferred = inferModelThinkingCapabilities(
         profile.id,
         profile.provider,
         profile.dialect
       );
+      const thinkingSupport = profile.capabilities.thinkingSupport ?? inferred.thinkingSupport;
+      const supportedReasoningEfforts = profile.capabilities.supportedReasoningEfforts
+        ? [...profile.capabilities.supportedReasoningEfforts]
+        : inferred.supportedReasoningEfforts;
+      const defaultReasoningEffort =
+        profile.capabilities.defaultReasoningEffort ?? inferred.defaultReasoningEffort;
       return {
         id: profile.id,
         displayName: profile.displayName,
         provider: profile.provider,
+        ...(stampProviderId ? { providerId: stampProviderId } : {}),
         dialect: profile.dialect,
         maxContextWindow: profile.maxContextWindow,
         effectiveContextLimit: profile.effectiveContextLimit,
         maxOutputTokens: profile.maxOutputTokens,
-        thinkingSupport: thinkingMeta.thinkingSupport,
-        ...(thinkingMeta.supportedReasoningEfforts
-          ? { supportedReasoningEfforts: thinkingMeta.supportedReasoningEfforts }
-          : {}),
-        ...(thinkingMeta.defaultReasoningEffort !== undefined
-          ? { defaultReasoningEffort: thinkingMeta.defaultReasoningEffort }
-          : {})
+        thinkingSupport,
+        ...(supportedReasoningEfforts ? { supportedReasoningEfforts } : {}),
+        ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
       };
     })
     .sort((a, b) => compareIds(a.id, b.id));
@@ -540,6 +542,9 @@ function parseOpenAICompatModels(
     }
 
     const preset = builtinById.get(id);
+    if (!preset && isNonChatOpenAIModelId(id)) {
+      continue;
+    }
     const rawDisplayName = readNonEmptyString(entry, ['display_name', 'displayName', 'name']);
     const remoteLimits = extractRemoteTokenLimits(entry);
     const { maxContextWindow, maxOutputTokens, effectiveContextLimit } = sanitizeTokenLimits(
@@ -764,6 +769,19 @@ export async function fetchProviderModels(
     }
   }
 
+  const rawProviderId = options.providerId?.trim().toLowerCase();
+  const explicitProviderId =
+    rawProviderId && rawProviderId.length > 0 && rawProviderId !== 'openai-compat'
+      ? rawProviderId
+      : undefined;
+  const effectiveProviderId =
+    explicitProviderId ??
+    (options.provider === 'openai-compat' && options.baseUrl?.trim()
+      ? inferProviderAccountId({ provider: options.provider, baseUrl: options.baseUrl })
+      : options.provider === 'anthropic' || options.provider === 'gemini'
+        ? options.provider
+        : undefined);
+
   const safeUrl = redactSnapshotUrl(url);
   const controller = new AbortController();
   let timedOut = false;
@@ -795,9 +813,14 @@ export async function fetchProviderModels(
     if (response.status === 404 || response.status === 405) {
       return {
         provider: options.provider,
-        models: buildCatalogModelsForProvider(options.provider),
+        ...(explicitProviderId ? { providerId: explicitProviderId } : {}),
+        models: buildCatalogModelsForProvider(
+          options.provider,
+          effectiveProviderId,
+          explicitProviderId
+        ),
         source: 'catalog',
-        warning: `Endpoint ${safeUrl} returned HTTP ${response.status} (remote /models listing unsupported); showing built-in ${options.provider} catalog for reference.`
+        warning: `Endpoint ${safeUrl} returned HTTP ${response.status} (remote /models listing unsupported); showing built-in ${effectiveProviderId ?? options.provider} catalog for reference.`
       };
     }
 
@@ -846,9 +869,14 @@ export async function fetchProviderModels(
         break;
     }
 
+    const stampedModels = explicitProviderId
+      ? models.map((item) => ({ ...item, providerId: explicitProviderId }))
+      : models;
+
     return {
       provider: options.provider,
-      models,
+      ...(explicitProviderId ? { providerId: explicitProviderId } : {}),
+      models: stampedModels,
       source: 'remote'
     };
   } finally {

@@ -142,7 +142,7 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     });
     orchestratorsToClose.push(orch);
 
-    // Verify SQLite WAL mode and all 8 architectural tables exist
+    // Verify SQLite WAL mode and all 9 architectural tables exist
     expect(store.getJournalMode().toLowerCase()).toBe('wal');
     expect(store.listTableNames()).toEqual([
       'agent_board_cursors',
@@ -152,7 +152,8 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
       'collab_group_members',
       'collab_groups',
       'event_log',
-      'projects'
+      'projects',
+      'session_messages'
     ]);
 
     // Symlink canonicalization via fs.realpath maps alias back to the exact same project

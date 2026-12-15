@@ -7,6 +7,8 @@ import type {
   SqliteTemporalKnowledgeEngine
 } from '@fugue/knowledge';
 import {
+  computeDefaultEffectiveContextLimit,
+  computeOutputReserve,
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
   normalizeExplicitReasoningEffort,
@@ -31,8 +33,12 @@ import {
   type ModelListConfiguredRpcResult,
   type ModelListProfilesRpcResult,
   type ModelProfile,
+  type ModelRemoveConfigRpcResult,
   type ModelTrustDomain,
+  type PersistedPendingApproval,
+  type ProjectDeleteRpcResult,
   type ProjectInspectGitRpcResult,
+  type ProjectRenameRpcResult,
   type ProviderCredentialStatus,
   type ProviderDialect,
   type ProviderFamily,
@@ -44,6 +50,7 @@ import {
   type SessionAbortRpcResult,
   type SessionApproveToolRpcParams,
   type SessionApproveToolRpcResult,
+  type SessionGetHistoryRpcResult,
   type SessionSendRpcParams,
   type SessionSendRpcResult,
   type SessionSubscribeRpcResult,
@@ -54,6 +61,10 @@ import {
 import {
   fetchProviderModels,
   inferModelThinkingCapabilities,
+  normalizeGeminiBaseUrl,
+  normalizeOpenAICompatBaseUrl,
+  ProviderHttpError,
+  redactKeyFragments,
   type ModelRegistry
 } from '@fugue/providers';
 import { normalizeProviderId, requireProvider, type LocalProviderVault } from './provider-vault.js';
@@ -80,6 +91,14 @@ export type RpcMethodHandler = (params: Record<string, unknown>) => unknown | Pr
 
 export interface GatewaySessionController {
   listBridgeStatuses?(): Promise<BridgeStatusSummary[]>;
+  listPendingApprovals?(filter?: {
+    projectId?: string;
+    agentId?: string;
+  }): ReadonlyArray<Omit<PersistedPendingApproval, 'requestedAt'> & { requestedAt?: number }>;
+  setBridgeFallbackModelId?(
+    engineType: StoredBridgeEngineType,
+    modelId: string | null | undefined
+  ): void;
   setAgentReasoningEffort?(agentId: string, effort: ReasoningEffortLevel | undefined): void;
   cleanupAgentSession?(agentId: string): Promise<void> | void;
   sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
@@ -265,6 +284,25 @@ function readRpcOptionalClearanceTiers(
   return out;
 }
 
+function normalizeModelBaseUrl(
+  provider: ProviderFamily,
+  rawUrl: string
+): string {
+  if (provider === 'openai-compat') {
+    return normalizeOpenAICompatBaseUrl(rawUrl);
+  }
+  if (provider === 'gemini') {
+    return normalizeGeminiBaseUrl(rawUrl);
+  }
+  let trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (/\/v1\/messages$/i.test(trimmed)) {
+    trimmed = trimmed.slice(0, -'/v1/messages'.length).replace(/\/+$/, '');
+  } else if (/\/models$/i.test(trimmed)) {
+    trimmed = trimmed.slice(0, -'/models'.length).replace(/\/+$/, '');
+  }
+  return trimmed;
+}
+
 function readRpcOptionalReasoningEffort(
   params: Record<string, unknown>,
   field = 'reasoningEffort'
@@ -276,7 +314,7 @@ function readRpcOptionalReasoningEffort(
   const normalized = normalizeReasoningEffort(val);
   if (!normalized) {
     throw new OrchestratorValidationError(
-      `RPC parameter "${field}" must be one of default|low|medium|high|max, got "${val}".`
+      `RPC parameter "${field}" must be one of default|none|minimal|low|medium|high|xhigh|max, got "${val}".`
     );
   }
   return normalized;
@@ -625,6 +663,41 @@ export class LocalDaemonGateway {
 
     this.registerMethod('project.list', async () => this.orchestrator.listProjects());
 
+    this.registerMethod('project.rename', (params): ProjectRenameRpcResult => {
+      const projectId = readRpcRequiredString(params, 'projectId');
+      const name = readRpcRequiredString(params, 'name');
+      return this.orchestrator.renameProject(projectId, name);
+    });
+
+    this.registerMethod('project.delete', async (params): Promise<ProjectDeleteRpcResult> => {
+      const projectId = readRpcRequiredString(params, 'projectId');
+      if (projectId.trim() === GENERAL_WORKSPACE_PROJECT_ID) {
+        throw new OrchestratorValidationError('Cannot delete the built-in general workspace.');
+      }
+      const project = this.orchestrator.store.getProject(projectId);
+      if (project) {
+        const agents = this.orchestrator.store.listProjectAgents(project.projectId);
+        for (const agent of agents) {
+          await this.sessionHost?.cleanupAgentSession?.(agent.agentId);
+          if (agent.worktreePath) {
+            try {
+              await this.worktreeManager.removeWorktree({
+                workspaceRoot: project.workspaceRoot,
+                worktreePath: agent.worktreePath,
+                ...(agent.worktreeBranch ? { branchName: agent.worktreeBranch } : {}),
+                force: true,
+                deleteBranch: true
+              });
+            } catch {
+              // Best-effort cleanup so a manually removed worktree never blocks project deletion.
+            }
+          }
+        }
+      }
+      const deleted = this.orchestrator.deleteProject(projectId);
+      return { ok: deleted, projectId };
+    });
+
     this.registerMethod(
       'project.inspectGit',
       async (params): Promise<ProjectInspectGitRpcResult> => {
@@ -642,6 +715,9 @@ export class LocalDaemonGateway {
       if (baseBranch !== undefined) {
         createParams.baseBranch = baseBranch;
       }
+      if (reasoningEffort !== undefined) {
+        createParams.reasoningEffort = reasoningEffort;
+      }
 
       if (
         createParams.isolationMode === 'git_worktree' &&
@@ -652,27 +728,32 @@ export class LocalDaemonGateway {
         const project = await this.orchestrator.getProject(createParams.projectId);
         if (project) {
           const gitInfo = await inspectGitRepository(project.workspaceRoot);
-          if (gitInfo.isGitRepo && gitInfo.branches.length > 0) {
-            const rawAlias = `${createParams.displayName ?? 'agent'}-${randomUUID().slice(0, 6)}`;
-            const safeAlias = /[a-zA-Z0-9]/.test(rawAlias)
-              ? rawAlias
-              : `agent-${randomUUID().slice(0, 8)}`;
-            try {
-              const wt = await this.worktreeManager.createWorktree({
-                projectId: project.projectId,
-                workspaceRoot: project.workspaceRoot,
-                alias: safeAlias,
-                baseRef: baseBranch ?? gitInfo.currentBranch
-              });
-              createParams.worktreePath = wt.worktreePath;
-              createParams.worktreeBranch = wt.branchName;
-              if (!createParams.baseBranch && gitInfo.currentBranch) {
-                createParams.baseBranch = gitInfo.currentBranch;
-              }
-            } catch {
-              // If the repository is unborn (no commits yet) or worktree creation cannot run,
-              // fall back cleanly to recording the requested branch metadata without crashing.
+          if (!gitInfo.isGitRepo || gitInfo.worktreeSupported === false || gitInfo.branches.length === 0) {
+            throw new OrchestratorValidationError(
+              'Cannot enable git_worktree isolation: workspace must be a Git repository root with at least one commit.'
+            );
+          }
+          const rawAlias = `${createParams.displayName ?? 'agent'}-${randomUUID().slice(0, 6)}`;
+          const safeAlias = /[a-zA-Z0-9]/.test(rawAlias)
+            ? rawAlias
+            : `agent-${randomUUID().slice(0, 8)}`;
+          try {
+            const wt = await this.worktreeManager.createWorktree({
+              projectId: project.projectId,
+              workspaceRoot: project.workspaceRoot,
+              alias: safeAlias,
+              baseRef: baseBranch ?? gitInfo.currentBranch
+            });
+            createParams.worktreePath = wt.worktreePath;
+            createParams.worktreeBranch = wt.branchName;
+            if (!createParams.baseBranch && gitInfo.currentBranch) {
+              createParams.baseBranch = gitInfo.currentBranch;
             }
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new OrchestratorValidationError(
+              `Failed to provision git_worktree isolation: ${detail}`
+            );
           }
         }
       }
@@ -698,7 +779,7 @@ export class LocalDaemonGateway {
       return this.orchestrator.updateAgentLifecycleState(agentId, lifecycleState);
     });
 
-    this.registerMethod('agent.updateConfig', (params): AgentInstanceSummary => {
+    this.registerMethod('agent.updateConfig', async (params): Promise<AgentInstanceSummary> => {
       const agentId = readRpcRequiredString(params, 'agentId');
       const displayName = readRpcOptionalString(params, 'displayName');
       const rawEngineType = readRpcOptionalString(params, 'engineType');
@@ -722,7 +803,69 @@ export class LocalDaemonGateway {
       }
       const reasoningEffort = readRpcOptionalReasoningEffort(params);
 
-      const updated = this.orchestrator.updateAgentConfig({
+      const existing = this.orchestrator.store.getAgent(agentId);
+      if (!existing) {
+        throw new OrchestratorNotFoundError(`Agent not found: ${agentId}`);
+      }
+
+      let provisionedWorktree: { worktreePath: string; branchName: string } | undefined;
+      let shouldClearWorktree = false;
+
+      if (rawIsolationMode === 'git_worktree' && !existing.worktreePath) {
+        const project = this.orchestrator.store.getProject(existing.projectId);
+        if (!project) {
+          throw new OrchestratorNotFoundError(`Project not found: ${existing.projectId}`);
+        }
+        const gitInfo = await inspectGitRepository(project.workspaceRoot);
+        if (!gitInfo.isGitRepo || gitInfo.worktreeSupported === false || gitInfo.branches.length === 0) {
+          throw new OrchestratorValidationError(
+            'Cannot switch agent to git_worktree isolation: workspace must be a Git repository root with at least one commit.'
+          );
+        }
+        const rawAlias = `${displayName ?? existing.displayName}-${randomUUID().slice(0, 6)}`;
+        const safeAlias = /[a-zA-Z0-9]/.test(rawAlias)
+          ? rawAlias
+          : `agent-${randomUUID().slice(0, 8)}`;
+        try {
+          const wt = await this.worktreeManager.createWorktree({
+            projectId: project.projectId,
+            workspaceRoot: project.workspaceRoot,
+            alias: safeAlias,
+            baseRef: existing.baseBranch ?? gitInfo.currentBranch
+          });
+          this.providerVault?.assertOutsideWorkspace(wt.worktreePath);
+          provisionedWorktree = {
+            worktreePath: wt.worktreePath,
+            branchName: wt.branchName
+          };
+        } catch (err) {
+          if (err instanceof OrchestratorValidationError) {
+            throw err;
+          }
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new OrchestratorValidationError(
+            `Failed to provision git_worktree isolation: ${detail}`
+          );
+        }
+      } else if (rawIsolationMode === 'shared_tree' && existing.worktreePath) {
+        const project = this.orchestrator.store.getProject(existing.projectId);
+        if (project) {
+          try {
+            await this.worktreeManager.removeWorktree({
+              workspaceRoot: project.workspaceRoot,
+              worktreePath: existing.worktreePath,
+              ...(existing.worktreeBranch ? { branchName: existing.worktreeBranch } : {}),
+              force: true,
+              deleteBranch: true
+            });
+          } catch {
+            // Best-effort removal when switching back to shared_tree.
+          }
+        }
+        shouldClearWorktree = true;
+      }
+
+      let updated = this.orchestrator.updateAgentConfig({
         agentId,
         ...(displayName !== undefined ? { displayName } : {}),
         ...(rawEngineType !== undefined ? { engineType: rawEngineType as AgentEngineType } : {}),
@@ -733,6 +876,20 @@ export class LocalDaemonGateway {
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
       });
 
+      if (provisionedWorktree) {
+        updated = await this.orchestrator.updateAgentWorktree(agentId, {
+          isolationMode: 'git_worktree',
+          worktreePath: provisionedWorktree.worktreePath,
+          worktreeBranch: provisionedWorktree.branchName
+        });
+      } else if (shouldClearWorktree) {
+        updated = await this.orchestrator.updateAgentWorktree(agentId, {
+          isolationMode: 'shared_tree',
+          worktreePath: null,
+          worktreeBranch: null
+        });
+      }
+
       if (reasoningEffort !== undefined) {
         this.sessionHost?.setAgentReasoningEffort?.(updated.agentId, reasoningEffort);
       }
@@ -741,7 +898,24 @@ export class LocalDaemonGateway {
 
     this.registerMethod('agent.delete', async (params): Promise<AgentDeleteRpcResult> => {
       const agentId = readRpcRequiredString(params, 'agentId');
+      const existingAgent = this.orchestrator.store.getAgent(agentId);
+      const project = existingAgent
+        ? this.orchestrator.store.getProject(existingAgent.projectId)
+        : undefined;
       await this.sessionHost?.cleanupAgentSession?.(agentId);
+      if (existingAgent?.worktreePath && project) {
+        try {
+          await this.worktreeManager.removeWorktree({
+            workspaceRoot: project.workspaceRoot,
+            worktreePath: existingAgent.worktreePath,
+            ...(existingAgent.worktreeBranch ? { branchName: existingAgent.worktreeBranch } : {}),
+            force: true,
+            deleteBranch: true
+          });
+        } catch {
+          // Best-effort cleanup so a manually removed worktree never blocks agent deletion.
+        }
+      }
       const deleted = this.orchestrator.deleteAgent(agentId);
       return { ok: deleted, agentId };
     });
@@ -821,6 +995,31 @@ export class LocalDaemonGateway {
       };
     });
 
+    this.registerMethod('session.getHistory', (params): SessionGetHistoryRpcResult => {
+      const projectId = readRpcRequiredString(params, 'projectId');
+      const agentId = readRpcRequiredString(params, 'agentId');
+      const limit = readRpcOptionalFiniteNumber(params, 'limit');
+      const rawPending = this.sessionHost?.listPendingApprovals?.({
+        projectId,
+        agentId
+      });
+      const livePendingApprovals: PersistedPendingApproval[] | undefined = rawPending?.map(
+        (item) => ({
+          callId: item.callId,
+          projectId: item.projectId,
+          agentId: item.agentId,
+          runId: item.runId,
+          toolName: item.toolName,
+          args: { ...item.args },
+          requestedAt: item.requestedAt ?? Date.now()
+        })
+      );
+      return this.orchestrator.getAgentHistory(projectId, agentId, {
+        ...(limit !== undefined ? { limit: Math.floor(limit) } : {}),
+        ...(livePendingApprovals !== undefined ? { livePendingApprovals } : {})
+      });
+    });
+
     const sessionHost = this.sessionHost;
     if (sessionHost) {
       this.registerMethod('session.send', async (params): Promise<SessionSendRpcResult> => {
@@ -828,6 +1027,7 @@ export class LocalDaemonGateway {
         const agentId = readRpcRequiredString(params, 'agentId');
         const prompt = readRpcRequiredString(params, 'prompt');
         const runId = readRpcOptionalString(params, 'runId');
+        const clientMessageId = readRpcOptionalString(params, 'clientMessageId');
         const activeSubPath = readRpcOptionalString(params, 'activeSubPath');
         const compactFocus = readRpcOptionalString(params, 'compactFocus');
         const reasoningEffort = readRpcOptionalReasoningEffort(params);
@@ -850,6 +1050,7 @@ export class LocalDaemonGateway {
           agentId,
           prompt,
           ...(runId !== undefined ? { runId } : {}),
+          ...(clientMessageId !== undefined ? { clientMessageId } : {}),
           ...(hardConstraints !== undefined ? { hardConstraints } : {}),
           ...(activeSubPath !== undefined ? { activeSubPath } : {}),
           ...(compactFocus !== undefined ? { compactFocus } : {}),
@@ -956,9 +1157,31 @@ export class LocalDaemonGateway {
         }
         const binaryPath = readRpcOptionalString(params, 'binaryPath');
         const endpointUrl = readRpcOptionalString(params, 'endpointUrl');
-        const model = readRpcOptionalString(params, 'model');
+        let model: string | null | undefined;
+        if (params.model !== undefined) {
+          if (params.model === null) {
+            model = null;
+          } else if (typeof params.model === 'string') {
+            const trimmed = params.model.trim();
+            model = trimmed.length > 0 ? trimmed : null;
+          } else {
+            throw new OrchestratorValidationError('RPC parameter "model" must be a string or null.');
+          }
+        }
         const reasoningEffort = readRpcOptionalReasoningEffort(params);
-        const fallbackModelId = readRpcOptionalString(params, 'fallbackModelId');
+        let fallbackModelId: string | null | undefined;
+        if (params.fallbackModelId !== undefined) {
+          if (params.fallbackModelId === null) {
+            fallbackModelId = null;
+          } else if (typeof params.fallbackModelId === 'string') {
+            const trimmed = params.fallbackModelId.trim();
+            fallbackModelId = trimmed.length > 0 ? trimmed : null;
+          } else {
+            throw new OrchestratorValidationError(
+              'RPC parameter "fallbackModelId" must be a string or null.'
+            );
+          }
+        }
         let probeNow: boolean | undefined;
         if (params.probeNow !== undefined && params.probeNow !== null) {
           if (typeof params.probeNow !== 'boolean') {
@@ -976,11 +1199,9 @@ export class LocalDaemonGateway {
           ...(endpointUrl !== undefined && endpointUrl.trim().length > 0
             ? { endpointUrl: endpointUrl.trim() }
             : {}),
-          ...(model !== undefined && model.trim().length > 0 ? { model: model.trim() } : {}),
+          ...(model !== undefined ? { model } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-          ...(fallbackModelId !== undefined && fallbackModelId.trim().length > 0
-            ? { fallbackModelId: fallbackModelId.trim() }
-            : {}),
+          ...(fallbackModelId !== undefined ? { fallbackModelId } : {}),
           ...(probeNow !== undefined ? { probeNow } : {})
         };
         return configureBridge(configParams);
@@ -1012,11 +1233,28 @@ export class LocalDaemonGateway {
             ...(baseUrl !== undefined ? { baseUrl } : {})
           });
 
-        const fetchedResult = await this.fetchProviderModelsImpl({
-          provider,
-          apiKey,
-          ...(baseUrl !== undefined ? { baseUrl } : {})
-        });
+        let fetchedResult: ProviderFetchModelsRpcResult;
+        try {
+          fetchedResult = await this.fetchProviderModelsImpl({
+            provider,
+            providerId: effectiveProviderId,
+            apiKey,
+            ...(baseUrl !== undefined ? { baseUrl } : {})
+          });
+        } catch (err) {
+          const statusCode = err instanceof ProviderHttpError ? err.statusCode : undefined;
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const scrubbedMsg = redactKeyFragments(rawMsg);
+          if ((statusCode === 401 || statusCode === 403) && this.providerVault) {
+            await this.providerVault
+              .markAccountInvalid(provider, scrubbedMsg, providerId ?? effectiveProviderId)
+              .catch(() => {});
+          }
+          if (err instanceof Error && scrubbedMsg !== err.message) {
+            err.message = scrubbedMsg;
+          }
+          throw err;
+        }
 
         const stampedModels = fetchedResult.models.map((item) => ({
           ...item,
@@ -1028,31 +1266,42 @@ export class LocalDaemonGateway {
           models: stampedModels
         };
 
-        // If the user supplied an explicit API key and live remote `/models` verification succeeded,
-        // automatically persist that verified credential to the local vault so enabling models works immediately.
-        if (rawKey && rawKey.length > 0 && fetchedResult.source === 'remote' && this.providerVault) {
+        // When live remote `/models` verification succeeds:
+        // - If user supplied an explicit API key, auto-persist it as `verified`.
+        // - Otherwise mark the saved vault account as `verified`.
+        if (fetchedResult.source === 'remote' && this.providerVault) {
           try {
-            for (const project of this.orchestrator.store.listProjects()) {
-              this.providerVault.assertOutsideWorkspace(project.workspaceRoot);
-              for (const agent of this.orchestrator.store.listProjectAgents(project.projectId)) {
-                if (agent.worktreePath) {
-                  this.providerVault.assertOutsideWorkspace(agent.worktreePath);
+            if (rawKey && rawKey.length > 0) {
+              for (const project of this.orchestrator.store.listProjects()) {
+                this.providerVault.assertOutsideWorkspace(project.workspaceRoot);
+                for (const agent of this.orchestrator.store.listProjectAgents(project.projectId)) {
+                  if (agent.worktreePath) {
+                    this.providerVault.assertOutsideWorkspace(agent.worktreePath);
+                  }
                 }
               }
+              await this.providerVault.setCredential(
+                {
+                  provider,
+                  ...(providerId ? { providerId } : {}),
+                  apiKey: rawKey,
+                  ...(baseUrl !== undefined ? { baseUrl } : {})
+                },
+                { verificationStatus: 'verified' }
+              );
+            } else {
+              await this.providerVault.markAccountVerified(
+                provider,
+                providerId ?? effectiveProviderId
+              );
             }
-            await this.providerVault.setCredential({
-              provider,
-              ...(providerId ? { providerId } : {}),
-              apiKey: rawKey,
-              ...(baseUrl !== undefined ? { baseUrl } : {})
-            });
           } catch {
             // Do not fail model listing if vault persistence encounters a workspace boundary conflict.
           }
         }
 
         // Automatically refresh server-published capability/window metadata for already-saved models
-        // so re-fetching updates existing entries without wiping user enablement or sweet-spot choices.
+        // so re-fetching updates existing entries without wiping user enablement or customized sweet spots.
         if (this.runtimeSettings && this.modelRegistry) {
           for (const fetched of stampedModels) {
             const existingCfg = this.runtimeSettings.getConfiguredModel(fetched.id);
@@ -1071,7 +1320,19 @@ export class LocalDaemonGateway {
             }
             const nextMaxContext = fetched.maxContextWindow;
             const nextMaxOutput = fetched.maxOutputTokens;
-            const nextEffective = Math.min(existingCfg.effectiveContextLimit, nextMaxContext);
+            const outputReserve = computeOutputReserve({ maxOutputTokens: nextMaxOutput });
+            const minValidEffective = Math.min(nextMaxContext, outputReserve + 4_096);
+            const shouldRecomputeEffective =
+              nextMaxContext > existingCfg.maxContextWindow ||
+              (existingCfg.effectiveContextLimitCustomized !== true &&
+                existingCfg.effectiveContextLimit < fetched.effectiveContextLimit);
+            const rawNextEffective = shouldRecomputeEffective
+              ? computeDefaultEffectiveContextLimit(nextMaxContext, nextMaxOutput)
+              : existingCfg.effectiveContextLimit;
+            const nextEffective = Math.min(
+              nextMaxContext,
+              Math.max(minValidEffective, rawNextEffective)
+            );
             const nextThinkingSupport = fetched.thinkingSupport ?? existingCfg.thinkingSupport;
             const nextSupportedEfforts =
               nextThinkingSupport === 'effort_levels'
@@ -1161,28 +1422,133 @@ export class LocalDaemonGateway {
         credentials: vault.listStatuses(),
         accounts: vault.listAccountStatuses()
       }));
-      this.registerMethod('provider.setCredential', (params): Promise<ProviderCredentialStatus> => {
-        const provider = requireProvider(params.provider);
-        const providerId = normalizeProviderId(params.providerId);
-        const apiKey = readRpcRequiredString(params, 'apiKey');
-        let baseUrl: string | undefined;
-        if (params.baseUrl !== undefined && params.baseUrl !== null) {
-          if (typeof params.baseUrl !== 'string') {
-            throw new OrchestratorValidationError('RPC parameter "baseUrl" must be a string.');
+      this.registerMethod(
+        'provider.setCredential',
+        async (params): Promise<ProviderCredentialStatus> => {
+          const provider = requireProvider(params.provider);
+          const providerId = normalizeProviderId(params.providerId);
+          const apiKey =
+            params.apiKey !== undefined ? readRpcRequiredString(params, 'apiKey') : undefined;
+          let baseUrl: string | undefined;
+          const hasExplicitBaseUrl = params.baseUrl !== undefined;
+          if (params.baseUrl !== undefined && params.baseUrl !== null) {
+            if (typeof params.baseUrl !== 'string') {
+              throw new OrchestratorValidationError('RPC parameter "baseUrl" must be a string.');
+            }
+            const trimmed = params.baseUrl.trim();
+            if (trimmed.length > 0) {
+              baseUrl = trimmed;
+            }
           }
-          const trimmed = params.baseUrl.trim();
-          if (trimmed.length > 0) {
-            baseUrl = trimmed;
+          const verify = params.verify === true;
+          checkVaultLocation();
+
+          let status: ProviderCredentialStatus;
+          if (apiKey === undefined) {
+            status = await vault.updateAccountBaseUrl(provider, baseUrl, providerId);
+          } else {
+            status = await vault.setCredential({
+              provider,
+              ...(providerId ? { providerId } : {}),
+              apiKey,
+              ...(baseUrl !== undefined ? { baseUrl } : {})
+            });
           }
+
+          const effectiveProviderId =
+            providerId ??
+            inferProviderAccountId({
+              provider,
+              ...(status.baseUrl !== undefined ? { baseUrl: status.baseUrl } : {})
+            });
+
+          // Propagate updated/normalized Base URL onto already-configured models for this account.
+          if (hasExplicitBaseUrl && this.runtimeSettings && this.modelRegistry) {
+            for (const cfg of this.runtimeSettings.listConfiguredModels()) {
+              if (cfg.provider !== provider) {
+                continue;
+              }
+              const cfgAccountId = inferProviderAccountId({
+                provider: cfg.provider,
+                providerId: cfg.providerId,
+                dialect: cfg.dialect,
+                baseUrl: cfg.baseUrl,
+                modelId: cfg.modelId
+              });
+              if (cfgAccountId !== effectiveProviderId) {
+                continue;
+              }
+              if ((cfg.baseUrl ?? undefined) === status.baseUrl) {
+                continue;
+              }
+              const { baseUrl: _prevBaseUrl, ...restCfg } = cfg;
+              const nextCfg: ProviderModelConfigItem = {
+                ...restCfg,
+                ...(status.baseUrl !== undefined ? { baseUrl: status.baseUrl } : {})
+              };
+              await this.runtimeSettings.upsertConfiguredModel(nextCfg);
+              const existingProfile = this.modelRegistry.get(cfg.modelId);
+              if (existingProfile) {
+                const { baseUrl: _prevProfileUrl, ...restProfile } = existingProfile;
+                try {
+                  this.modelRegistry.register({
+                    ...restProfile,
+                    ...(status.baseUrl !== undefined ? { baseUrl: status.baseUrl } : {})
+                  });
+                } catch {
+                  // Keep existing valid profile if bounds cannot be updated.
+                }
+              }
+            }
+          }
+
+          if (verify) {
+            const resolvedCred =
+              apiKey !== undefined
+                ? { apiKey, baseUrl: status.baseUrl }
+                : (providerId
+                    ? vault.resolveRawCredential(provider, providerId)
+                    : vault.resolveRawCredential(provider));
+            if (resolvedCred?.apiKey) {
+              try {
+                const check = await this.fetchProviderModelsImpl({
+                  provider,
+                  providerId: effectiveProviderId,
+                  apiKey: resolvedCred.apiKey,
+                  ...(status.baseUrl !== undefined ? { baseUrl: status.baseUrl } : {})
+                });
+                if (check.source === 'remote') {
+                  await vault.markAccountVerified(provider, providerId ?? effectiveProviderId);
+                }
+              } catch (err) {
+                const statusCode = err instanceof ProviderHttpError ? err.statusCode : undefined;
+                const scrubbed = redactKeyFragments(
+                  err instanceof Error ? err.message : String(err)
+                );
+                if (statusCode === 401 || statusCode === 403) {
+                  await vault.markAccountInvalid(
+                    provider,
+                    scrubbed,
+                    providerId ?? effectiveProviderId
+                  );
+                }
+                if (err instanceof Error && scrubbed !== err.message) {
+                  err.message = scrubbed;
+                }
+                throw err;
+              }
+              const refreshed = providerId
+                ? vault.listAccountStatuses().find((entry) => entry.providerId === providerId)
+                : vault.listStatuses().find((entry) => entry.provider === provider);
+              if (refreshed) {
+                status = refreshed;
+              }
+            }
+          }
+
+          return status;
         }
-        checkVaultLocation();
-        return vault.setCredential({
-          provider,
-          ...(providerId ? { providerId } : {}),
-          apiKey,
-          ...(baseUrl !== undefined ? { baseUrl } : {})
-        });
-      });
+      );
       this.registerMethod('provider.clearCredential', (params) => {
         const provider = requireProvider(params.provider);
         const providerId = normalizeProviderId(params.providerId);
@@ -1197,7 +1563,7 @@ export class LocalDaemonGateway {
         models: modelRegistry.list()
       }));
 
-      this.registerMethod('model.updateSweetSpot', (params): ModelProfile => {
+      this.registerMethod('model.updateSweetSpot', async (params): Promise<ModelProfile> => {
         const modelId = readRpcRequiredString(params, 'modelId');
         const effectiveContextLimit = readRpcOptionalFiniteNumber(params, 'effectiveContextLimit');
         if (effectiveContextLimit === undefined) {
@@ -1213,7 +1579,19 @@ export class LocalDaemonGateway {
           ...existing,
           effectiveContextLimit
         });
-        return modelRegistry.setEffectiveContextLimit(modelId, effectiveContextLimit);
+        const updatedProfile = modelRegistry.setEffectiveContextLimit(
+          modelId,
+          effectiveContextLimit
+        );
+        const existingCfg = this.runtimeSettings?.getConfiguredModel(modelId);
+        if (existingCfg && this.runtimeSettings) {
+          await this.runtimeSettings.upsertConfiguredModel({
+            ...existingCfg,
+            effectiveContextLimit: updatedProfile.effectiveContextLimit,
+            effectiveContextLimitCustomized: true
+          });
+        }
+        return updatedProfile;
       });
     }
 
@@ -1255,6 +1633,15 @@ export class LocalDaemonGateway {
         })
       }));
 
+      this.registerMethod(
+        'model.removeConfig',
+        async (params): Promise<ModelRemoveConfigRpcResult> => {
+          const modelId = readRpcRequiredString(params, 'modelId').trim();
+          const removed = await runtimeSettings.removeConfiguredModel(modelId);
+          return { ok: removed, modelId };
+        }
+      );
+
       if (modelRegistry) {
         this.registerMethod(
           'model.updateConfig',
@@ -1289,7 +1676,7 @@ export class LocalDaemonGateway {
                 ? rawDisplayName.trim()
                 : (existingCfg?.displayName ?? existingProfile?.displayName ?? modelId);
 
-            let enabled = existingCfg?.enabled ?? true;
+            let enabled = existingCfg?.enabled ?? false;
             if (params.enabled !== undefined && params.enabled !== null) {
               if (typeof params.enabled !== 'boolean') {
                 throw new OrchestratorValidationError('RPC parameter "enabled" must be a boolean.');
@@ -1311,7 +1698,20 @@ export class LocalDaemonGateway {
               readRpcOptionalFiniteNumber(params, 'effectiveContextLimit') ??
               existingCfg?.effectiveContextLimit ??
               existingProfile?.effectiveContextLimit ??
-              Math.min(maxContextWindow, 128_000);
+              computeDefaultEffectiveContextLimit(maxContextWindow, maxOutputTokens);
+
+            let effectiveContextLimitCustomized = existingCfg?.effectiveContextLimitCustomized;
+            if (
+              params.effectiveContextLimitCustomized !== undefined &&
+              params.effectiveContextLimitCustomized !== null
+            ) {
+              if (typeof params.effectiveContextLimitCustomized !== 'boolean') {
+                throw new OrchestratorValidationError(
+                  'RPC parameter "effectiveContextLimitCustomized" must be a boolean.'
+                );
+              }
+              effectiveContextLimitCustomized = params.effectiveContextLimitCustomized;
+            }
 
             const rawTrustDomain = readRpcOptionalString(params, 'trustDomain');
             if (
@@ -1334,7 +1734,7 @@ export class LocalDaemonGateway {
                 baseUrl = undefined;
               } else if (typeof params.baseUrl === 'string') {
                 const trimmed = params.baseUrl.trim();
-                baseUrl = trimmed.length > 0 ? trimmed : undefined;
+                baseUrl = trimmed.length > 0 ? normalizeModelBaseUrl(provider, trimmed) : undefined;
               } else {
                 throw new OrchestratorValidationError('RPC parameter "baseUrl" must be a string.');
               }
@@ -1365,7 +1765,10 @@ export class LocalDaemonGateway {
               );
             }
             const explicitEfforts = readRpcOptionalSupportedEfforts(params);
-            const explicitDefaultEffort = readRpcOptionalExplicitEffort(params);
+            const clearingDefaultEffort = params.defaultReasoningEffort === null;
+            const explicitDefaultEffort = clearingDefaultEffort
+              ? undefined
+              : readRpcOptionalExplicitEffort(params);
             const inferredThinking = inferModelThinkingCapabilities(modelId, provider, dialect);
 
             const thinkingSupport: ThinkingSupportMode =
@@ -1387,12 +1790,17 @@ export class LocalDaemonGateway {
                       : inferredThinking.supportedReasoningEfforts ?? [...DEFAULT_REASONING_EFFORTS]
                 : undefined;
 
-            const defaultReasoningEffort: ExplicitReasoningEffort | undefined =
-              thinkingSupport === 'effort_levels'
+            const candidateDefaultEffort: ExplicitReasoningEffort | undefined =
+              thinkingSupport === 'effort_levels' && !clearingDefaultEffort
                 ? (explicitDefaultEffort ??
                   existingCfg?.defaultReasoningEffort ??
                   existingProfile?.capabilities.defaultReasoningEffort ??
                   inferredThinking.defaultReasoningEffort)
+                : undefined;
+            const defaultReasoningEffort: ExplicitReasoningEffort | undefined =
+              candidateDefaultEffort !== undefined &&
+              supportedReasoningEfforts?.includes(candidateDefaultEffort)
+                ? candidateDefaultEffort
                 : undefined;
 
             const nextProfile: ModelProfile = {
@@ -1433,6 +1841,9 @@ export class LocalDaemonGateway {
               enabled,
               maxContextWindow,
               effectiveContextLimit,
+              ...(typeof effectiveContextLimitCustomized === 'boolean'
+                ? { effectiveContextLimitCustomized }
+                : {}),
               maxOutputTokens,
               trustDomain,
               ...(baseUrl !== undefined ? { baseUrl } : {}),
@@ -1882,7 +2293,7 @@ export class LocalDaemonGateway {
         err instanceof OrchestratorNotFoundError ||
         err instanceof RangeError;
       const code = isDomainErr ? JSON_RPC_DOMAIN_ERROR : JSON_RPC_INTERNAL_ERROR;
-      const message = err instanceof Error ? err.message : String(err);
+      const message = redactKeyFragments(err instanceof Error ? err.message : String(err));
       const errorName = err instanceof Error ? err.name : 'Error';
       const response: JsonRpcResponse = makeRpcError(rpcReq.id, code, message, {
         errorType: errorName

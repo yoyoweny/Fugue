@@ -16,8 +16,11 @@ import {
   GeminiAdapter,
   inferModelThinkingCapabilities,
   ModelRegistry,
+  normalizeGeminiBaseUrl,
+  normalizeOpenAICompatBaseUrl,
   OpenAICompatAdapter,
   ProviderHttpError,
+  redactKeyFragments,
   sanitizeToolSchemas,
   type FetchLike,
   type FetchRequestInit
@@ -1161,7 +1164,7 @@ describe('@fugue/providers fetchProviderModels', () => {
       provider: 'openai-compat',
       dialect: 'deepseek-reasoning',
       maxContextWindow: 128_000,
-      effectiveContextLimit: 96_000,
+      effectiveContextLimit: 128_000,
       maxOutputTokens: 8_192,
       thinkingSupport: 'none'
     });
@@ -1194,7 +1197,7 @@ describe('@fugue/providers fetchProviderModels', () => {
         provider: 'openai-compat',
         dialect: 'openai-standard',
         maxContextWindow: 128_000,
-        effectiveContextLimit: 96_000,
+        effectiveContextLimit: 128_000,
         maxOutputTokens: 8_192,
         thinkingSupport: 'none'
       }
@@ -1234,7 +1237,7 @@ describe('@fugue/providers fetchProviderModels', () => {
         provider: 'anthropic',
         dialect: 'anthropic-messages',
         maxContextWindow: 128_000,
-        effectiveContextLimit: 96_000,
+        effectiveContextLimit: 128_000,
         maxOutputTokens: 8_192,
         thinkingSupport: 'effort_levels',
         supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
@@ -1303,7 +1306,7 @@ describe('@fugue/providers fetchProviderModels', () => {
         provider: 'gemini',
         dialect: 'gemini-native',
         maxContextWindow: 1_048_576,
-        effectiveContextLimit: 256_000,
+        effectiveContextLimit: 512_000,
         maxOutputTokens: 65_536,
         thinkingSupport: 'effort_levels',
         supportedReasoningEfforts: ['low', 'medium', 'high']
@@ -1314,7 +1317,7 @@ describe('@fugue/providers fetchProviderModels', () => {
         provider: 'gemini',
         dialect: 'gemini-native',
         maxContextWindow: 2_000_000,
-        effectiveContextLimit: 256_000,
+        effectiveContextLimit: 512_000,
         maxOutputTokens: 65_536,
         thinkingSupport: 'effort_levels',
         supportedReasoningEfforts: ['low', 'medium', 'high']
@@ -1889,7 +1892,7 @@ describe('@fugue/providers fetchProviderModels', () => {
       provider: 'openai-compat',
       dialect: 'deepseek-reasoning',
       maxContextWindow: 128_000,
-      effectiveContextLimit: 96_000,
+      effectiveContextLimit: 128_000,
       maxOutputTokens: 8_192,
       thinkingSupport: 'none'
     });
@@ -1922,7 +1925,7 @@ describe('@fugue/providers fetchProviderModels', () => {
         provider: 'openai-compat',
         dialect: 'openai-standard',
         maxContextWindow: 128_000,
-        effectiveContextLimit: 96_000,
+        effectiveContextLimit: 128_000,
         maxOutputTokens: 8_192,
         thinkingSupport: 'none'
       }
@@ -1962,7 +1965,7 @@ describe('@fugue/providers fetchProviderModels', () => {
         provider: 'anthropic',
         dialect: 'anthropic-messages',
         maxContextWindow: 128_000,
-        effectiveContextLimit: 96_000,
+        effectiveContextLimit: 128_000,
         maxOutputTokens: 8_192,
         thinkingSupport: 'effort_levels',
         supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
@@ -2031,7 +2034,7 @@ describe('@fugue/providers fetchProviderModels', () => {
         provider: 'gemini',
         dialect: 'gemini-native',
         maxContextWindow: 1_048_576,
-        effectiveContextLimit: 256_000,
+        effectiveContextLimit: 512_000,
         maxOutputTokens: 65_536,
         thinkingSupport: 'effort_levels',
         supportedReasoningEfforts: ['low', 'medium', 'high']
@@ -2042,7 +2045,7 @@ describe('@fugue/providers fetchProviderModels', () => {
         provider: 'gemini',
         dialect: 'gemini-native',
         maxContextWindow: 2_000_000,
-        effectiveContextLimit: 256_000,
+        effectiveContextLimit: 512_000,
         maxOutputTokens: 65_536,
         thinkingSupport: 'effort_levels',
         supportedReasoningEfforts: ['low', 'medium', 'high']
@@ -2295,7 +2298,9 @@ describe('@fugue/providers capability-driven reasoningEffort forwarding', () => 
         reasoningEffort: 'default'
       })
     );
-    expect(geminiBodies[1]?.generationConfig).toBeUndefined();
+    expect(geminiBodies[1]?.generationConfig).toEqual({
+      thinkingConfig: { includeThoughts: true }
+    });
   });
 
   it('parses DeepSeek official GET /models effort.supported_levels, default_level, and context_window and forwards exact effort values including none/max', async () => {
@@ -2343,7 +2348,7 @@ describe('@fugue/providers capability-driven reasoningEffort forwarding', () => 
       provider: 'openai-compat',
       dialect: 'deepseek-reasoning',
       maxContextWindow: 1_000_000,
-      effectiveContextLimit: 256_000,
+      effectiveContextLimit: 512_000,
       maxOutputTokens: 393_216,
       thinkingSupport: 'effort_levels',
       supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
@@ -2682,5 +2687,392 @@ describe('@fugue/providers capability-driven reasoningEffort forwarding', () => 
     expect(local?.supportedReasoningEfforts).toEqual(['low', 'medium', 'high']);
     expect(local?.maxContextWindow).toBe(65_536);
     expect(local?.maxOutputTokens).toBeLessThan(65_536);
+  });
+});
+
+describe('@fugue/providers URL normalization, non-chat filtering, effort safety, and redaction', () => {
+  const userMessage: CanonicalMessage[] = [
+    {
+      id: 'm_v027',
+      role: 'user',
+      turnIndex: 1,
+      createdAt: 1,
+      blocks: [{ type: 'text', text: 'Verify adapter wire contract.' }]
+    }
+  ];
+
+  it('normalizes OpenAI-compatible and Gemini base URLs consistently across fetch and inference', () => {
+    expect(normalizeOpenAICompatBaseUrl()).toBe('https://api.openai.com/v1');
+    expect(normalizeOpenAICompatBaseUrl('https://api.deepseek.com')).toBe(
+      'https://api.deepseek.com/v1'
+    );
+    expect(normalizeOpenAICompatBaseUrl('https://api.deepseek.com/v1/')).toBe(
+      'https://api.deepseek.com/v1'
+    );
+    expect(normalizeOpenAICompatBaseUrl('https://api.deepseek.com/v1/chat/completions')).toBe(
+      'https://api.deepseek.com/v1'
+    );
+    expect(normalizeOpenAICompatBaseUrl('https://api.deepseek.com/v1/models')).toBe(
+      'https://api.deepseek.com/v1'
+    );
+    expect(normalizeOpenAICompatBaseUrl('https://open.bigmodel.cn/api/paas/v4/')).toBe(
+      'https://open.bigmodel.cn/api/paas/v4'
+    );
+
+    expect(normalizeGeminiBaseUrl()).toBe('https://generativelanguage.googleapis.com/v1beta');
+    expect(normalizeGeminiBaseUrl('https://generativelanguage.googleapis.com')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta'
+    );
+    expect(normalizeGeminiBaseUrl('https://generativelanguage.googleapis.com/v1beta/models')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta'
+    );
+    expect(normalizeGeminiBaseUrl('https://proxy.example.test/gemini/v1/')).toBe(
+      'https://proxy.example.test/gemini/v1'
+    );
+  });
+
+  it('filters non-chat OpenAI models, scopes 404 catalog fallback by providerId, and preserves 200K built-ins', async () => {
+    const filtered = await fetchProviderModels({
+      provider: 'openai-compat',
+      providerId: 'openai',
+      apiKey: 'demo-oai-filter-key',
+      baseUrl: 'https://api.openai.com/v1/models',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              { id: 'gpt-4.1' },
+              { id: 'gpt-4o' },
+              { id: 'text-embedding-3-large' },
+              { id: 'tts-1-hd' },
+              { id: 'whisper-1' },
+              { id: 'dall-e-3' },
+              { id: 'omni-moderation-latest' },
+              { id: 'gpt-4o-realtime-preview' },
+              { id: 'gpt-4o-audio-preview' },
+              { id: 'gpt-image-1' },
+              { id: 'babbage-002' },
+              { id: 'davinci-002' },
+              { id: 'gpt-4o-transcribe' }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    });
+
+    expect(filtered.providerId).toBe('openai');
+    expect(filtered.models.map((m) => m.id)).toEqual(['gpt-4.1', 'gpt-4o']);
+    expect(filtered.models.find((m) => m.id === 'gpt-4.1')?.effectiveContextLimit).toBe(512_000);
+    expect(filtered.models.every((m) => m.providerId === 'openai')).toBe(true);
+
+    // 404 catalog fallback for DeepSeek must only return DeepSeek built-ins, never GPT-4.1/Qwen/GLM
+    const dsCatalog = await fetchProviderModels({
+      provider: 'openai-compat',
+      providerId: 'deepseek',
+      apiKey: 'demo-ds-404-key',
+      baseUrl: 'https://api.deepseek.com',
+      fetchImpl: async () => new Response('Not Found', { status: 404 })
+    });
+    expect(dsCatalog.source).toBe('catalog');
+    expect(dsCatalog.providerId).toBe('deepseek');
+    expect(dsCatalog.models.map((m) => m.id)).toEqual([
+      'deepseek-chat',
+      'deepseek-flash',
+      'deepseek-reasoner',
+      'deepseek-v4-pro'
+    ]);
+    expect(dsCatalog.models.find((m) => m.id === 'deepseek-flash')?.effectiveContextLimit).toBe(
+      512_000
+    );
+
+    // Remote Anthropic response matching built-in 200K context window preserves 200K effectiveContextLimit
+    const anthropic200k = await fetchProviderModels({
+      provider: 'anthropic',
+      apiKey: 'demo-ant-200k-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'claude-sonnet-4-5',
+                display_name: 'Claude Sonnet 4.5',
+                max_input_tokens: 200_000,
+                max_tokens: 64_000
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    });
+    expect(anthropic200k.models[0]?.effectiveContextLimit).toBe(200_000);
+  });
+
+  it('sends max_completion_tokens & omits temperature on OpenAI reasoning models and maps Qwen/GLM thinking dialects', async () => {
+    const registry = new ModelRegistry();
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const adapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('demo-key'),
+      fetchImpl: async (_url, init) => {
+        sentBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]);
+      }
+    });
+
+    // OpenAI o3 -> max_completion_tokens, omits temperature when reasoning is active
+    await collectChunks(
+      adapter.streamInference({
+        model: registry.get('o3')!,
+        messages: userMessage,
+        tools: [],
+        temperature: 0.4,
+        maxOutputTokens: 8_192,
+        reasoningEffort: 'high'
+      })
+    );
+    expect(sentBodies[0]?.max_completion_tokens).toBe(8_192);
+    expect(sentBodies[0]?.max_tokens).toBeUndefined();
+    expect(sentBodies[0]?.temperature).toBeUndefined();
+    expect(sentBodies[0]?.reasoning_effort).toBe('high');
+
+    // Qwen compatible -> enable_thinking + thinking_budget
+    const qwenModel: ModelProfile = {
+      ...registry.get('qwen3-coder-plus')!,
+      capabilities: {
+        ...registry.get('qwen3-coder-plus')!.capabilities,
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['none', 'low', 'medium', 'high']
+      }
+    };
+    await collectChunks(
+      adapter.streamInference({
+        model: qwenModel,
+        messages: userMessage,
+        tools: [],
+        reasoningEffort: 'medium'
+      })
+    );
+    expect(sentBodies[1]?.enable_thinking).toBe(true);
+    expect(sentBodies[1]?.thinking_budget).toBe(8_192);
+    expect(sentBodies[1]?.reasoning_effort).toBeUndefined();
+
+    // GLM compatible -> thinking: { type: 'disabled' } for 'none'
+    const glmModel: ModelProfile = {
+      ...registry.get('glm-4.5')!,
+      capabilities: {
+        ...registry.get('glm-4.5')!.capabilities,
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['none', 'low', 'medium', 'high']
+      }
+    };
+    await collectChunks(
+      adapter.streamInference({
+        model: glmModel,
+        messages: userMessage,
+        tools: [],
+        reasoningEffort: 'none'
+      })
+    );
+    expect(sentBodies[2]?.thinking).toEqual({ type: 'disabled' });
+    expect(sentBodies[2]?.reasoning_effort).toBeUndefined();
+  });
+
+  it('clamps legacy Anthropic budget_tokens safely under 32K maxOutputTokens and enables adaptive effort on Claude 4.6', async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const sentUrls: string[] = [];
+    const adapter = new AnthropicAdapter({
+      auth: new ApiKeyAuth('demo-ant-key', { headerName: 'x-api-key', prefix: '' }),
+      baseUrl: 'https://api.anthropic.com/v1/models',
+      fetchImpl: async (url, init) => {
+        sentUrls.push(url);
+        sentBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse(['data: {"type":"message_stop"}\n\n']);
+      }
+    });
+
+    const opus41: ModelProfile = {
+      id: 'claude-opus-4-1',
+      displayName: 'Claude Opus 4.1',
+      provider: 'anthropic',
+      dialect: 'anthropic-messages',
+      maxContextWindow: 200_000,
+      effectiveContextLimit: 200_000,
+      maxOutputTokens: 32_000,
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
+      }
+    };
+
+    await collectChunks(
+      adapter.streamInference({
+        model: opus41,
+        messages: userMessage,
+        tools: [],
+        maxOutputTokens: 4_096,
+        reasoningEffort: 'max'
+      })
+    );
+    expect(sentUrls[0]).toBe('https://api.anthropic.com/v1/messages');
+    expect(sentBodies[0]?.thinking).toEqual({ type: 'enabled', budget_tokens: 30_976 });
+    expect(sentBodies[0]?.max_tokens).toBe(32_000);
+
+    // Claude 4.6 uses adaptive thinking with output_config.effort
+    const sonnet46: ModelProfile = {
+      id: 'claude-sonnet-4-6',
+      displayName: 'Claude Sonnet 4.6',
+      provider: 'anthropic',
+      dialect: 'anthropic-messages',
+      maxContextWindow: 200_000,
+      effectiveContextLimit: 200_000,
+      maxOutputTokens: 64_000,
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max']
+      }
+    };
+    await collectChunks(
+      adapter.streamInference({
+        model: sonnet46,
+        messages: userMessage,
+        tools: [],
+        reasoningEffort: 'high'
+      })
+    );
+    expect(sentBodies[1]?.thinking).toEqual({ type: 'adaptive' });
+    expect(sentBodies[1]?.output_config).toEqual({ effort: 'high' });
+  });
+
+  it('never emits thinkingBudget: 0 on gemini-2.5-pro or Gemini 3/4 while enabling includeThoughts on default', async () => {
+    const registry = new ModelRegistry();
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const adapter = new GeminiAdapter({
+      auth: new ApiKeyAuth('demo-gem-key', { headerName: 'x-goog-api-key', prefix: '' }),
+      fetchImpl: async (_url, init) => {
+        sentBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'
+        ]);
+      }
+    });
+
+    await collectChunks(
+      adapter.streamInference({
+        model: registry.get('gemini-2.5-pro')!,
+        messages: userMessage,
+        tools: [],
+        reasoningEffort: 'none'
+      })
+    );
+    expect(sentBodies[0]?.generationConfig).toEqual({
+      thinkingConfig: { includeThoughts: true }
+    });
+
+    const gemini3Pro: ModelProfile = {
+      id: 'gemini-3-pro',
+      displayName: 'Gemini 3 Pro',
+      provider: 'gemini',
+      dialect: 'gemini-native',
+      maxContextWindow: 1_048_576,
+      effectiveContextLimit: 512_000,
+      maxOutputTokens: 65_536,
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high']
+      }
+    };
+    await collectChunks(
+      adapter.streamInference({
+        model: gemini3Pro,
+        messages: userMessage,
+        tools: [],
+        reasoningEffort: 'none'
+      })
+    );
+    expect(sentBodies[1]?.generationConfig).toEqual({
+      thinkingConfig: { includeThoughts: true }
+    });
+
+    // gemini-2.5-flash declaring 'none' can explicitly disable thinking with thinkingBudget: 0
+    const gemini25Flash: ModelProfile = {
+      ...registry.get('gemini-2.5-flash')!,
+      capabilities: {
+        ...registry.get('gemini-2.5-flash')!.capabilities,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['none', 'low', 'medium', 'high']
+      }
+    };
+    await collectChunks(
+      adapter.streamInference({
+        model: gemini25Flash,
+        messages: userMessage,
+        tools: [],
+        reasoningEffort: 'none'
+      })
+    );
+    expect(sentBodies[2]?.generationConfig).toEqual({
+      thinkingConfig: { includeThoughts: false, thinkingBudget: 0 }
+    });
+  });
+
+  it('redacts masked and raw provider key fragments without corrupting unrelated identifiers', async () => {
+    const sample =
+      'Incorrect API key provided: sk-96b2f***********************31d8 for task-contracts and AIzaSyA1234567890abcdefg or Bearer eyJhbGciOiJIUzI1NiJ9.payload.';
+    const redacted = redactKeyFragments(sample);
+    expect(redacted).not.toContain('sk-96b2f');
+    expect(redacted).not.toContain('31d8');
+    expect(redacted).not.toContain('AIzaSyA');
+    expect(redacted).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(redacted).toContain('task-contracts');
+    expect(redacted).toContain('[REDACTED]');
+
+    // OpenAICompatAdapter scrubs masked key fragments in HTTP 401 responses
+    const adapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('sk-demo-actual-key-1234567890'),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              message: 'Incorrect API key provided: sk-demo***********************7890.'
+            }
+          }),
+          { status: 401, headers: { 'content-type': 'application/json' } }
+        )
+    });
+    const registry = new ModelRegistry();
+    try {
+      await collectChunks(
+        adapter.streamInference({
+          model: registry.get('gpt-4.1')!,
+          messages: userMessage,
+          tools: []
+        })
+      );
+      expect.unreachable('Expected ProviderHttpError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ProviderHttpError);
+      if (err instanceof ProviderHttpError) {
+        expect(err.message).not.toContain('sk-demo');
+        expect(err.message).not.toContain('7890');
+        expect(err.message).toContain('[REDACTED]');
+        expect(err.providerBody).not.toContain('sk-demo');
+      }
+    }
   });
 });

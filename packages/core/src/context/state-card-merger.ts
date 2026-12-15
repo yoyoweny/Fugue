@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   computeTriggerThreshold,
+  resolveModelThinkingSupport,
   type AnchoredStateCard,
   type CanonicalMessage,
   type ModelProfile,
@@ -752,6 +753,7 @@ export class AnchoredStateCardMerger {
         createdAt: Date.now()
       };
 
+      const thinkingSupport = resolveModelThinkingSupport(input.model.capabilities);
       for await (const chunk of this.provider.streamInference({
         model: input.model,
         systemPrompt: MERGER_SYSTEM_PROMPT,
@@ -764,7 +766,7 @@ export class AnchoredStateCardMerger {
         ],
         messages: [mergeMessage],
         tools: [],
-        temperature: 0,
+        ...(thinkingSupport.mode === 'none' ? { temperature: 0 } : {}),
         maxOutputTokens: Math.min(input.model.maxOutputTokens, 4_096),
         ...(input.signal !== undefined ? { signal: input.signal } : {})
       })) {

@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useState, type FormEvent } from 'react';
 import { FolderOpen } from '@phosphor-icons/react';
 import { getMessages, type EffectiveLocale } from '../i18n';
 import { DialogShell } from './ui/DialogShell';
@@ -27,15 +27,36 @@ export function RegisterProjectDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) {
+      setError(null);
+    }
+  }, [open]);
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setError(null);
     setSubmitting(true);
     try {
-      await onSubmit(name, workspaceRoot);
+      await onSubmit(name.trim(), workspaceRoot.trim());
       setName('');
       setWorkspaceRoot('');
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleNativePick = async () => {
+    if (!onPickNativeFolder || submitting) {
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      await onPickNativeFolder();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -56,7 +77,10 @@ export function RegisterProjectDialog({
       closeLabel={m.common.close}
       size="sm"
     >
-      <form onSubmit={handleSubmit} className="flex flex-1 flex-col gap-4 overflow-y-auto px-6 pb-6">
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        className="flex flex-1 flex-col gap-4 overflow-y-auto px-6 pb-6"
+      >
         <div className="h-px bg-[var(--edge-whisper)]" />
 
         {error && (
@@ -71,8 +95,9 @@ export function RegisterProjectDialog({
         {onPickNativeFolder && (
           <button
             type="button"
-            onClick={() => void onPickNativeFolder()}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--surface-field)] px-3.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+            disabled={submitting}
+            onClick={() => void handleNativePick()}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--surface-field)] px-3.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
           >
             <FolderOpen size={15} weight="regular" aria-hidden="true" />
             <span>{m.dialogs.pickFromOs}</span>

@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState, type CSSProperties, type FormEvent } from 'react';
 import { CaretRight } from '@phosphor-icons/react';
 import {
+  computeDefaultEffectiveContextLimit,
   computeOutputReserve,
   computeTriggerThreshold,
   DEFAULT_REASONING_EFFORTS,
@@ -35,20 +36,28 @@ const TRUST_DOMAINS: readonly ModelTrustDomain[] = [
   'external_bridge'
 ];
 
-const MODAL_EFFORT_TIERS: readonly ExplicitReasoningEffort[] = [
-  'none',
-  'low',
-  'medium',
-  'high',
-  'max'
-];
+const MODAL_EFFORT_TIERS: readonly ExplicitReasoningEffort[] = EXPLICIT_REASONING_EFFORTS;
+const SLIDER_STEP_TOKENS = 4_096;
 
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+export function formatCompactTokens(tokens: number): string {
+  const safe = Math.max(0, Number.isFinite(tokens) ? tokens : 0);
+  if (safe >= 1_000_000) {
+    const m = (safe / 1_000_000).toFixed(1).replace(/\.0$/, '');
+    return `${m}M`;
   }
-  return `${Math.round(tokens / 1_000)}K`;
+  return `${Math.round(safe / 1_000)}K`;
+}
+
+function parsePositiveIntegerDraft(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return undefined;
+  }
+  return Math.round(parsed);
 }
 
 export function ModelConfigModal({
@@ -64,8 +73,11 @@ export function ModelConfigModal({
   const trustId = useId();
 
   const [maxContextWindow, setMaxContextWindow] = useState(128_000);
-  const [effectiveContextLimit, setEffectiveContextLimit] = useState(96_000);
+  const [maxContextDraft, setMaxContextDraft] = useState('128000');
+  const [effectiveContextLimit, setEffectiveContextLimit] = useState(128_000);
+  const [sweetSpotTouched, setSweetSpotTouched] = useState(false);
   const [maxOutputTokens, setMaxOutputTokens] = useState(8_192);
+  const [maxOutputDraft, setMaxOutputDraft] = useState('8192');
   const [trustDomain, setTrustDomain] = useState<ModelTrustDomain>('public_cloud');
   const [thinkingSupport, setThinkingSupport] = useState<ThinkingSupportMode>('none');
   const [supportedEfforts, setSupportedEfforts] = useState<ExplicitReasoningEffort[]>([
@@ -73,12 +85,16 @@ export function ModelConfigModal({
   ]);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (model) {
       setMaxContextWindow(model.maxContextWindow);
+      setMaxContextDraft(String(model.maxContextWindow));
       setEffectiveContextLimit(model.effectiveContextLimit);
+      setSweetSpotTouched(false);
       setMaxOutputTokens(model.maxOutputTokens);
+      setMaxOutputDraft(String(model.maxOutputTokens));
       setTrustDomain(model.trustDomain);
       const nextMode: ThinkingSupportMode = model.thinkingSupport ?? 'none';
       setThinkingSupport(nextMode);
@@ -88,6 +104,7 @@ export function ModelConfigModal({
           : [...DEFAULT_REASONING_EFFORTS]
       );
       setAdvancedOpen(false);
+      setSaveError(null);
     }
   }, [model]);
 
@@ -137,43 +154,97 @@ export function ModelConfigModal({
     maxOutputTokens: safeOutput
   });
 
-  const sliderSpan = Math.max(1, safeMaxWindow - minSweetSpot);
-  const rangePct = Math.max(
-    0,
-    Math.min(100, Math.round(((clampedSweetSpot - minSweetSpot) / sliderSpan) * 100))
-  );
-  const windowUsagePct = Math.round((clampedSweetSpot / safeMaxWindow) * 100);
+  // Map range to discrete 4K steps with the final step pinned to exact `safeMaxWindow`
+  // so ceilings like 200K or 1,048,576 are always reachable.
+  const sliderSpan = Math.max(0, safeMaxWindow - minSweetSpot);
+  const maxSliderStep = sliderSpan > 0 ? Math.ceil(sliderSpan / SLIDER_STEP_TOKENS) : 0;
+  const currentSliderStep =
+    maxSliderStep === 0
+      ? 0
+      : clampedSweetSpot >= safeMaxWindow
+        ? maxSliderStep
+        : Math.min(
+            maxSliderStep,
+            Math.max(0, Math.round((clampedSweetSpot - minSweetSpot) / SLIDER_STEP_TOKENS))
+          );
+  const rangePct =
+    maxSliderStep === 0
+      ? 100
+      : Math.max(0, Math.min(100, Math.round((currentSliderStep / maxSliderStep) * 100)));
+
+  const handleSliderChange = (stepIndex: number) => {
+    const nextTokens =
+      stepIndex >= maxSliderStep
+        ? safeMaxWindow
+        : Math.min(safeMaxWindow, minSweetSpot + stepIndex * SLIDER_STEP_TOKENS);
+    setEffectiveContextLimit(nextTokens);
+    setSweetSpotTouched(true);
+  };
+
+  const handleMaxContextDraftChange = (raw: string) => {
+    setMaxContextDraft(raw);
+    const parsed = parsePositiveIntegerDraft(raw);
+    if (parsed !== undefined && parsed >= 8_192) {
+      const raised = parsed > safeMaxWindow;
+      setMaxContextWindow(parsed);
+      if (raised && !sweetSpotTouched && model?.effectiveContextLimitCustomized !== true) {
+        const nextSafeOutput = Math.max(1_024, Math.min(parsed - 4_096, maxOutputTokens));
+        setEffectiveContextLimit(computeDefaultEffectiveContextLimit(parsed, nextSafeOutput));
+      }
+    }
+  };
+
+  const handleMaxOutputDraftChange = (raw: string) => {
+    setMaxOutputDraft(raw);
+    const parsed = parsePositiveIntegerDraft(raw);
+    if (parsed !== undefined && parsed >= 1_024) {
+      setMaxOutputTokens(parsed);
+    }
+  };
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!model) {
       return;
     }
+    setSaveError(null);
     setSaving(true);
     try {
+      const resolvedCustomized =
+        sweetSpotTouched || model.effectiveContextLimitCustomized === true;
+      const defaultEffortPatch =
+        thinkingSupport === 'effort_levels'
+          ? model.defaultReasoningEffort
+            ? supportedEfforts.includes(model.defaultReasoningEffort)
+              ? { defaultReasoningEffort: model.defaultReasoningEffort }
+              : { defaultReasoningEffort: null }
+            : {}
+          : model.defaultReasoningEffort !== undefined
+            ? { defaultReasoningEffort: null }
+            : {};
+
       await onSave({
         modelId: model.modelId,
+        enabled: model.enabled,
         displayName: model.displayName,
         provider: model.provider,
         ...(model.providerId ? { providerId: model.providerId } : {}),
         dialect: model.dialect,
         maxContextWindow: safeMaxWindow,
         effectiveContextLimit: clampedSweetSpot,
+        ...(resolvedCustomized ? { effectiveContextLimitCustomized: true } : {}),
         maxOutputTokens: safeOutput,
         trustDomain,
         thinkingSupport,
         ...(thinkingSupport === 'effort_levels'
-          ? {
-              supportedReasoningEfforts: supportedEfforts,
-              ...(model.defaultReasoningEffort &&
-              supportedEfforts.includes(model.defaultReasoningEffort)
-                ? { defaultReasoningEffort: model.defaultReasoningEffort }
-                : {})
-            }
+          ? { supportedReasoningEfforts: supportedEfforts }
           : {}),
+        ...defaultEffortPatch,
         ...(model.baseUrl ? { baseUrl: model.baseUrl } : {})
       });
       onClose();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -201,32 +272,42 @@ export function ModelConfigModal({
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col gap-5 overflow-y-auto px-6 pb-5">
           <div className="h-px bg-[var(--edge-whisper)]" />
 
+          {saveError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12px] text-[var(--tone-rose)]"
+            >
+              {saveError}
+            </div>
+          )}
+
           {/* Compaction Sweet-Spot Slider */}
           <div className="flex flex-col gap-2.5">
             <div className="flex items-baseline justify-between gap-2">
               <label htmlFor={sweetSpotId} className="text-[12.5px] font-medium text-[var(--ink-primary)]">
                 {m.settings.sweetSpotLabel}
               </label>
-              <div className="flex items-baseline gap-1.5 font-mono">
-                <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
-                  {clampedSweetSpot.toLocaleString()}
-                </span>
-                <span className="text-[11px] text-[var(--ink-muted)]">({windowUsagePct}%)</span>
-              </div>
+              <span className="font-mono text-[12.5px] font-semibold tabular-nums text-[var(--ink-primary)]">
+                {formatCompactTokens(clampedSweetSpot)}
+              </span>
             </div>
             <input
               id={sweetSpotId}
               type="range"
-              min={minSweetSpot}
-              max={safeMaxWindow}
-              step={4096}
-              value={clampedSweetSpot}
-              onChange={(e) => setEffectiveContextLimit(Number(e.target.value))}
+              min={0}
+              max={maxSliderStep}
+              step={1}
+              value={currentSliderStep}
+              aria-valuemin={minSweetSpot}
+              aria-valuemax={safeMaxWindow}
+              aria-valuenow={clampedSweetSpot}
+              aria-valuetext={formatCompactTokens(clampedSweetSpot)}
+              onChange={(e) => handleSliderChange(Number(e.target.value))}
               className="fg-range"
               style={{ '--range-pct': `${rangePct}%` } as CSSProperties}
             />
             <span className="text-[11.5px] leading-relaxed text-[var(--ink-muted)]">
-              {m.settings.triggerPreview(triggerThreshold.toLocaleString())}
+              {m.settings.triggerPreview(formatCompactTokens(triggerThreshold))}
             </span>
           </div>
 
@@ -250,9 +331,7 @@ export function ModelConfigModal({
                   {m.settings.thinkingTiersLabel}
                 </span>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {EXPLICIT_REASONING_EFFORTS.filter(
-                    (tier) => MODAL_EFFORT_TIERS.includes(tier) || supportedEfforts.includes(tier)
-                  ).map((tier) => {
+                  {MODAL_EFFORT_TIERS.map((tier) => {
                     const active = supportedEfforts.includes(tier);
                     return (
                       <button
@@ -262,7 +341,7 @@ export function ModelConfigModal({
                         onClick={() => toggleEffortTier(tier)}
                         className={`rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all cursor-pointer ${
                           active
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-inset ring-[color-mix(in_oklab,var(--accent)_38%,transparent)]'
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] ring-1 ring-inset ring-[var(--accent-selection)]'
                             : 'bg-[var(--surface-field-nested)] text-[var(--ink-muted)] ring-1 ring-inset ring-[var(--edge-whisper)] hover:text-[var(--ink-primary)]'
                         }`}
                       >
@@ -336,8 +415,9 @@ export function ModelConfigModal({
                       type="number"
                       min={8192}
                       step={4096}
-                      value={maxContextWindow}
-                      onChange={(e) => setMaxContextWindow(Number(e.target.value) || 8192)}
+                      value={maxContextDraft}
+                      onChange={(e) => handleMaxContextDraftChange(e.target.value)}
+                      onBlur={() => setMaxContextDraft(String(safeMaxWindow))}
                       className="fg-number-input w-full rounded-lg bg-[var(--surface-field-nested)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] focus:ring-[var(--accent)]"
                     />
                   </div>
@@ -353,8 +433,9 @@ export function ModelConfigModal({
                       type="number"
                       min={1024}
                       step={1024}
-                      value={maxOutputTokens}
-                      onChange={(e) => setMaxOutputTokens(Number(e.target.value) || 4096)}
+                      value={maxOutputDraft}
+                      onChange={(e) => handleMaxOutputDraftChange(e.target.value)}
+                      onBlur={() => setMaxOutputDraft(String(safeOutput))}
                       className="fg-number-input w-full rounded-lg bg-[var(--surface-field-nested)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] focus:ring-[var(--accent)]"
                     />
                   </div>

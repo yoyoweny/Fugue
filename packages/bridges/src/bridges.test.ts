@@ -340,6 +340,71 @@ describe('@fugue/bridges OpenCodeBridge', () => {
       'run.finished'
     ]);
   });
+
+  it('forwards configured model and reasoningEffort on default turns and exposes session accessors', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fetchImpl: BridgeFetchLike = async (_url, init) => {
+      capturedBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({ text: 'ok', usage: { input_tokens: 10, output_tokens: 5 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    const configuredBridge = new OpenCodeBridge({
+      baseUrl: 'http://127.0.0.1:4096',
+      model: 'opencode/claude-sonnet-4-5',
+      reasoningEffort: 'high',
+      fetchImpl
+    });
+    expect(configuredBridge.getBaseUrl()).toBe('http://127.0.0.1:4096');
+    expect(configuredBridge.getConfiguredReasoningEffort()).toBe('high');
+
+    // Turn 1: per-run reasoningEffort: 'default' defers to bridge's configured 'high' and forwards configured model
+    await collectEnvelopes(
+      configuredBridge.dispatchPrompt({
+        projectId: 'p1',
+        agentId: 'a1',
+        runId: 'r_cfg_1',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Analyze repo',
+        reasoningEffort: 'default'
+      })
+    );
+    expect(capturedBodies[0]?.model).toBe('opencode/claude-sonnet-4-5');
+    expect(capturedBodies[0]?.reasoningEffort).toBe('high');
+
+    // Turn 2: explicit per-run overrides win over bridge defaults
+    await collectEnvelopes(
+      configuredBridge.dispatchPrompt({
+        projectId: 'p1',
+        agentId: 'a1',
+        runId: 'r_cfg_2',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Quick check',
+        model: 'opencode/gpt-5',
+        reasoningEffort: 'low'
+      })
+    );
+    expect(capturedBodies[1]?.model).toBe('opencode/gpt-5');
+    expect(capturedBodies[1]?.reasoningEffort).toBe('low');
+
+    // Turn 3: unconfigured default bridge omits placeholder model and 'default' effort from POST payload
+    const plainBridge = new OpenCodeBridge({ fetchImpl });
+    expect(plainBridge.getConfiguredReasoningEffort()).toBe('default');
+    await collectEnvelopes(
+      plainBridge.dispatchPrompt({
+        projectId: 'p1',
+        agentId: 'a1',
+        runId: 'r_cfg_3',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Plain check',
+        reasoningEffort: 'default'
+      })
+    );
+    expect(capturedBodies[2]?.model).toBeUndefined();
+    expect(capturedBodies[2]?.reasoningEffort).toBeUndefined();
+  });
 });
 
 describe('@fugue/bridges CodexBridge', () => {
@@ -859,7 +924,7 @@ describe('@fugue/bridges CodexBridge', () => {
     expect(turn1Args[turn1Args.indexOf('-m') + 1]).toBe('gpt-6.3-pro');
     expect(turn1Args).toContain('model_reasoning_effort="max"');
 
-    // Turn 2: instance configured with fixed 'low' overridden back to 'default' omits model_reasoning_effort
+    // Turn 2: per-run 'default' defers to instance's configured 'low' reasoning effort
     const fixedLowBridge = new CodexBridge({
       binaryPath: 'codex',
       reasoningEffort: 'low',
@@ -876,8 +941,23 @@ describe('@fugue/bridges CodexBridge', () => {
       })
     );
     const turn2Args = capturedArgs[1] ?? [];
-    expect(turn2Args.some((arg) => arg.startsWith('model_reasoning_effort='))).toBe(false);
+    expect(turn2Args).toContain('model_reasoning_effort="low"');
     expect(turn2Args[turn2Args.indexOf('-m') + 1]).toBe(DEFAULT_CODEX_MODEL);
+
+    // Turn 3: when both bridge and per-run effort are 'default', omit model_reasoning_effort
+    await collectEnvelopes(
+      defaultBridge.dispatchPrompt({
+        projectId: 'proj_dyn',
+        agentId: 'agent_dyn',
+        runId: 'run_dyn_3',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Summarize recent changes',
+        reasoningEffort: 'default'
+      })
+    );
+    const turn3Args = capturedArgs[2] ?? [];
+    expect(turn3Args.some((arg) => arg.startsWith('model_reasoning_effort='))).toBe(false);
+    expect(turn3Args[turn3Args.indexOf('-m') + 1]).toBe(DEFAULT_CODEX_MODEL);
   });
 });
 

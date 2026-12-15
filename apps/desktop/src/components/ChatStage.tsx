@@ -1,6 +1,8 @@
 import {
+  useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -11,7 +13,7 @@ import {
   ArrowRight,
   ArrowUp,
   CaretDown,
-  FolderSimple,
+  CaretRight,
   GitBranch,
   Key,
   Sparkle,
@@ -47,6 +49,7 @@ import {
 } from '../state/workbench-store';
 import { MarkdownContent } from './MarkdownContent';
 import { FugueMark } from './ui/FugueMark';
+import { SelectMenu, type SelectMenuOption } from './ui/SelectMenu';
 
 export interface ChatStageProps {
   locale: EffectiveLocale;
@@ -66,7 +69,8 @@ export interface ChatStageProps {
   activeActivity?: AgentRunActivity;
   diffs: MultiAgentDiffCard[];
   approvals: PendingToolApproval[];
-  onSendPrompt: (prompt: string) => void;
+  onSendPrompt: (prompt: string) => void | Promise<void>;
+  onRetryFailedMessage?: (errorMsgId: string, prompt: string) => void | Promise<void>;
   onAbortRun?: (agentId: string) => void;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
   onResolveApproval: (callId: string, approved: boolean, feedback?: string) => void;
@@ -84,6 +88,80 @@ export interface ChatStageProps {
 }
 
 const ADD_PROJECT_SENTINEL = '__fugue_add_project__';
+
+function resolveAssistantDisplayName(
+  msgModelId: string | undefined,
+  agentModelId: string | undefined,
+  enabledModels: readonly ProviderModelConfigItem[],
+  models: readonly ModelProfile[]
+): string {
+  const targetModelId = (msgModelId ?? agentModelId ?? '').trim();
+  if (!targetModelId) {
+    return 'Fugue';
+  }
+  const configured = enabledModels.find((item) => item.modelId === targetModelId);
+  if (configured?.displayName) {
+    return configured.displayName;
+  }
+  const profile = models.find((item) => item.id === targetModelId);
+  if (profile?.displayName) {
+    return profile.displayName;
+  }
+  return targetModelId;
+}
+
+interface ThinkingBlockProps {
+  thinking: string;
+  hasText: boolean;
+  streaming: boolean;
+  summaryLabel: string;
+}
+
+function ThinkingBlock({ thinking, hasText, streaming, summaryLabel }: ThinkingBlockProps) {
+  const [open, setOpen] = useState<boolean>(() => Boolean(streaming && !hasText));
+  const userToggledRef = useRef(false);
+  const autoCollapsedRef = useRef(false);
+
+  useEffect(() => {
+    if (userToggledRef.current) {
+      return;
+    }
+    if (streaming && !hasText) {
+      setOpen(true);
+      return;
+    }
+    if ((hasText || !streaming) && !autoCollapsedRef.current) {
+      autoCollapsedRef.current = true;
+      setOpen(false);
+    }
+  }, [streaming, hasText]);
+
+  return (
+    <div className="my-0.5 border-l-2 border-[var(--edge-subtle)] pl-3">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => {
+          userToggledRef.current = true;
+          setOpen((prev) => !prev);
+        }}
+        className="inline-flex cursor-pointer items-center gap-1 select-none text-[12.5px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)] transition-colors"
+      >
+        {open ? (
+          <CaretDown size={11} weight="bold" aria-hidden="true" />
+        ) : (
+          <CaretRight size={11} weight="bold" aria-hidden="true" />
+        )}
+        <span>{summaryLabel}</span>
+      </button>
+      {open && (
+        <pre className="mt-1.5 max-h-[240px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-secondary)]">
+          {thinking}
+        </pre>
+      )}
+    </div>
+  );
+}
 
 function summarizeToolIntent(
   toolName: string,
@@ -157,6 +235,7 @@ export function ChatStage({
   diffs,
   approvals,
   onSendPrompt,
+  onRetryFailedMessage,
   onAbortRun,
   onOpenCitation,
   onResolveApproval,
@@ -174,8 +253,12 @@ export function ChatStage({
 }: ChatStageProps) {
   const m = getMessages(locale);
   const [draft, setDraft] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [feedbackByCallId, setFeedbackByCallId] = useState<Record<string, string>>({});
   const isComposingRef = useRef(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerId = useId();
@@ -191,7 +274,12 @@ export function ChatStage({
     '';
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
+  const activeAgentPendingApprovals = pendingApprovals.filter(
+    (a) => !activeAgent || a.agentId === activeAgent.agentId
+  );
   const isWorking = activeAgent?.lifecycleState === 'WORKING';
+  const isAwaitingApproval = activeAgent?.lifecycleState === 'AWAITING_APPROVAL';
+  const isComposerLocked = Boolean(isWorking || isAwaitingApproval || submitting);
   const [elapsedSec, setElapsedSec] = useState(0);
 
   useEffect(() => {
@@ -209,19 +297,30 @@ export function ChatStage({
   }, [isWorking, activeActivity?.startedAt]);
 
   const lastMessage = messages[messages.length - 1];
+  const lastMessageTextLen = lastMessage?.text.length ?? 0;
+  const lastMessageThinkingLen = lastMessage?.thinking?.length ?? 0;
+  const isStreamingLastMessage = Boolean(lastMessage?.role === 'assistant' && lastMessage.streaming);
   const hasActiveStreamingText = Boolean(
     lastMessage &&
       lastMessage.role === 'assistant' &&
       lastMessage.streaming &&
       lastMessage.text.trim().length > 0
   );
-  const showWorkingStatusRow = Boolean(isWorking && !hasActiveStreamingText && pendingApprovals.length === 0);
+  const isRunningTool = activeActivity?.phase === 'tool';
+  const showWorkingStatusRow = Boolean(
+    isWorking &&
+      (isRunningTool || !hasActiveStreamingText) &&
+      activeAgentPendingApprovals.length === 0
+  );
   const lastUserPrompt = [...messages].reverse().find((item) => item.role === 'user')?.text;
+  const latestErrorMsgId = [...messages].reverse().find((item) => item.kind === 'error')?.id;
 
   const workingLabel = (() => {
     const phase = activeActivity?.phase ?? 'connecting';
-    if (phase === 'tool' && activeActivity?.toolName) {
-      return m.chat.statusRunningTool(activeActivity.toolName);
+    if (phase === 'tool') {
+      return activeActivity?.toolName
+        ? m.chat.statusRunningTool(activeActivity.toolName)
+        : m.chat.toolRunning;
     }
     if (phase === 'thinking') {
       return m.chat.statusThinking;
@@ -232,17 +331,67 @@ export function ChatStage({
     return m.chat.statusConnecting;
   })();
 
+  const handleMessagesScroll = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) {
+      return;
+    }
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    isNearBottomRef.current = distanceFromBottom <= 80;
+  }, []);
+
+  // Snap immediately to bottom when switching conversations.
   useEffect(() => {
-    if (messages.length > 0 || showWorkingStatusRow) {
+    isNearBottomRef.current = true;
+    const container = scrollContainerRef.current;
+    if (container) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [activeAgent?.agentId]);
+
+  // Sticky-bottom auto-scroll as messages or streaming chunks arrive.
+  useEffect(() => {
+    if (!isNearBottomRef.current) {
+      return;
+    }
+    const container = scrollContainerRef.current;
+    if (!container) {
+      return;
+    }
+    if (isStreamingLastMessage) {
+      container.scrollTop = container.scrollHeight;
+    } else if (messages.length > 0 || showWorkingStatusRow || activeAgentPendingApprovals.length > 0) {
       scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [activeAgent?.agentId, messages.length, showWorkingStatusRow]);
+  }, [
+    messages.length,
+    lastMessageTextLen,
+    lastMessageThinkingLen,
+    isStreamingLastMessage,
+    showWorkingStatusRow,
+    activeAgentPendingApprovals.length
+  ]);
+
+  // Smoothly auto-grow composer textarea as the user types multi-line prompts.
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) {
+      return;
+    }
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
+  }, [draft]);
 
   useEffect(() => {
     if (isDraftMode) {
       composerRef.current?.focus();
     }
   }, [isDraftMode, newChatDraft?.projectId]);
+
+  useEffect(() => {
+    setSubmitError(null);
+  }, [activeAgent?.agentId, isDraftMode]);
 
   const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
   const thinkingCapability = resolveActiveThinkingCapability(
@@ -265,13 +414,14 @@ export function ChatStage({
   const isInProject = Boolean(activeAgent && activeAgent.projectId !== GENERAL_PROJECT_ID);
   const showSlashMenu = draft.startsWith('/') && !draft.includes(' ') && !draft.includes('\n');
 
-  const submitDraft = () => {
+  const submitDraft = async () => {
     const trimmed = draft.trim();
-    if (!trimmed) {
+    if (!trimmed || isComposerLocked) {
       return;
     }
     if (trimmed === '/new') {
       setDraft('');
+      setSubmitError(null);
       onNewStandaloneChat();
       return;
     }
@@ -279,13 +429,21 @@ export function ChatStage({
       onOpenSettings();
       return;
     }
-    onSendPrompt(trimmed);
-    setDraft('');
+    setSubmitError(null);
+    setSubmitting(true);
+    try {
+      await onSendPrompt(trimmed);
+      setDraft('');
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
-    submitDraft();
+    void submitDraft();
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -299,11 +457,15 @@ export function ChatStage({
     if (sendShortcut === 'enter') {
       if (!event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
-        submitDraft();
+        if (!isComposerLocked) {
+          void submitDraft();
+        }
       }
     } else if ((event.metaKey || event.ctrlKey) && !event.shiftKey) {
       event.preventDefault();
-      submitDraft();
+      if (!isComposerLocked) {
+        void submitDraft();
+      }
     }
   };
 
@@ -365,10 +527,76 @@ export function ChatStage({
     ? projects.find((p) => p.projectId === newChatDraft.projectId) ?? null
     : null;
   const draftBranches = draftProjectGit?.isGitRepo ? draftProjectGit.branches : [];
+  const canUseDraftWorktree = Boolean(
+    draftProjectGit?.isGitRepo && draftProjectGit.worktreeSupported !== false
+  );
+
+  const draftProjectOptions = useMemo<SelectMenuOption<string>[]>(() => {
+    const colon = locale === 'zh-CN' ? '：' : ': ';
+    return [
+      { value: '', label: `${m.composer.projectLabel}${colon}${m.composer.noProjectOption}` },
+      ...projects.map((proj) => ({ value: proj.projectId, label: proj.name })),
+      { value: ADD_PROJECT_SENTINEL, label: m.composer.addProjectOption }
+    ];
+  }, [locale, m.composer.addProjectOption, m.composer.noProjectOption, m.composer.projectLabel, projects]);
+
+  const draftBranchOptions = useMemo<SelectMenuOption<string>[]>(
+    () => draftBranches.map((branch) => ({ value: branch, label: branch })),
+    [draftBranches]
+  );
+
+  const modelSelectorOptions = useMemo<SelectMenuOption<string>[]>(() => {
+    const opts: SelectMenuOption<string>[] = [];
+    if (!currentSelectionIncluded && effectiveModelId) {
+      opts.push({
+        value: buildEngineModelKey(effectiveEngineType, effectiveModelId),
+        label: resolveAssistantDisplayName(effectiveModelId, undefined, enabledModels, models)
+      });
+    }
+    for (const bridge of enabledBridges) {
+      const bridgeModel = bridge.model ?? enabledModels[0]?.modelId ?? 'gpt-4.1';
+      opts.push({
+        value: buildEngineModelKey(bridge.engineType, bridgeModel),
+        label: `${formatEngineLabel(bridge.engineType, locale)} · ${bridgeModel}`
+      });
+    }
+    for (const model of enabledModels) {
+      opts.push({
+        value: buildEngineModelKey('native', model.modelId),
+        label: model.displayName
+      });
+    }
+    return opts;
+  }, [
+    currentSelectionIncluded,
+    effectiveEngineType,
+    effectiveModelId,
+    enabledBridges,
+    enabledModels,
+    locale,
+    models
+  ]);
+
+  const effortSelectorOptions = useMemo<SelectMenuOption<ReasoningEffortLevel>[]>(
+    () =>
+      availableEffortOptions.map((level) => ({
+        value: level,
+        label: `${m.composer.effortPrefix}: ${formatEffortLabel(
+          level,
+          locale,
+          level === 'default' ? thinkingCapability.defaultEffort : undefined
+        )}`
+      })),
+    [availableEffortOptions, locale, m.composer.effortPrefix, thinkingCapability.defaultEffort]
+  );
 
   return (
     <>
-      <div className="flex-1 min-h-0 overflow-y-auto px-6 pt-4 pb-8">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleMessagesScroll}
+        className="flex-1 min-h-0 overflow-y-auto px-6 pt-4 pb-8"
+      >
         {isDraftMode ? (
           <div className="flex h-full min-h-[240px] flex-col items-center justify-center px-6 text-center">
             <div className="flex max-w-[400px] flex-col items-center gap-3">
@@ -387,6 +615,27 @@ export function ChatStage({
             <div className="flex flex-col gap-7">
               {messages.map((msg) => {
                 if (msg.kind === 'error') {
+                  const errorHeading =
+                    msg.errorCode === 'missing_key'
+                      ? m.chat.missingKeyErrorTitle
+                      : msg.errorCode === 'auth_rejected'
+                        ? m.chat.authRejectedErrorTitle
+                        : msg.isCredentialError
+                          ? m.chat.credentialErrorTitle
+                          : m.chat.errorTitle;
+                  const showSettingsAction = Boolean(
+                    msg.isCredentialError ||
+                      msg.errorCode === 'missing_key' ||
+                      msg.errorCode === 'auth_rejected'
+                  );
+                  const retryPrompt =
+                    msg.failedPrompt ?? (msg.id === latestErrorMsgId ? lastUserPrompt : undefined);
+                  const canRetry = Boolean(
+                    retryPrompt &&
+                      !isComposerLocked &&
+                      (msg.failedPrompt !== undefined || msg.id === latestErrorMsgId)
+                  );
+
                   return (
                     <div
                       key={msg.id}
@@ -402,7 +651,7 @@ export function ChatStage({
                         />
                         <div className="min-w-0 flex-1 flex flex-col gap-1">
                           <span className="font-medium text-[var(--tone-rose)]">
-                            {msg.isCredentialError ? m.chat.credentialErrorTitle : m.chat.errorTitle}
+                            {errorHeading}
                           </span>
                           <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] opacity-90">
                             {msg.errorDetail ?? msg.text}
@@ -411,7 +660,7 @@ export function ChatStage({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 pl-6">
-                        {msg.isCredentialError && (
+                        {showSettingsAction && (
                           <button
                             type="button"
                             onClick={onOpenSettings}
@@ -421,10 +670,16 @@ export function ChatStage({
                             <span>{m.chat.openProviderSettings}</span>
                           </button>
                         )}
-                        {lastUserPrompt && !isWorking && (
+                        {canRetry && retryPrompt && (
                           <button
                             type="button"
-                            onClick={() => onSendPrompt(lastUserPrompt)}
+                            onClick={() => {
+                              if (onRetryFailedMessage) {
+                                void onRetryFailedMessage(msg.id, retryPrompt);
+                              } else {
+                                void onSendPrompt(retryPrompt);
+                              }
+                            }}
                             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-elevated)] px-3 py-1 text-[12px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
                           >
                             <ArrowClockwise size={13} weight="regular" aria-hidden="true" />
@@ -480,11 +735,18 @@ export function ChatStage({
                   );
                 }
 
+                const assistantModelLabel = resolveAssistantDisplayName(
+                  msg.modelId,
+                  activeAgent?.modelId,
+                  enabledModels,
+                  models
+                );
+
                 return (
                   <article key={msg.id} className="flex flex-col gap-2">
                     <div className="flex items-center gap-2.5 text-[12px] text-[var(--ink-muted)]">
                       <span className="font-medium text-[var(--ink-secondary)]">
-                        {activeAgent?.displayName ?? ''}
+                        {assistantModelLabel}
                       </span>
                       <span>
                         {new Date(msg.createdAt).toLocaleTimeString([], {
@@ -501,17 +763,12 @@ export function ChatStage({
                     </div>
 
                     {msg.thinking && (
-                      <details
-                        open={Boolean(msg.streaming && !msg.text)}
-                        className="my-0.5 border-l-2 border-[var(--edge-subtle)] pl-3"
-                      >
-                        <summary className="cursor-pointer select-none text-[12.5px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]">
-                          {m.chat.thinkingSummary(msg.thinking.length)}
-                        </summary>
-                        <pre className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-secondary)]">
-                          {msg.thinking}
-                        </pre>
-                      </details>
+                      <ThinkingBlock
+                        thinking={msg.thinking}
+                        hasText={msg.text.trim().length > 0}
+                        streaming={Boolean(msg.streaming)}
+                        summaryLabel={m.chat.thinkingSummary(msg.thinking.length)}
+                      />
                     )}
 
                     {msg.text.length > 0 && (
@@ -679,48 +936,26 @@ export function ChatStage({
       {/* Borderless Elevated Bottom Composer */}
       <div className="shrink-0 px-6 pt-2 pb-5">
         <div className="mx-auto max-w-[740px]">
-          {/* New-Chat Draft Context Bar: Project归属 + Conditional Git Branch & Worktree */}
+          {/* New-Chat Draft Context Bar: Project Binding + Conditional Git Branch & Worktree */}
           {isDraftMode && newChatDraft && hasAnyActiveModel && (
             <div
               role="region"
               aria-label={m.composer.projectLabel}
               className="mb-2 flex flex-wrap items-center gap-1.5 px-1"
             >
-              <div className="relative inline-flex items-center">
-                <FolderSimple
-                  size={13}
-                  weight="regular"
-                  aria-hidden="true"
-                  className="pointer-events-none absolute left-2.5 text-[var(--ink-muted)]"
-                />
-                <select
-                  aria-label={m.composer.projectLabel}
+              <div className="max-w-[240px]">
+                <SelectMenu
+                  compact
+                  ariaLabel={m.composer.projectLabel}
                   value={newChatDraft.projectId ?? ''}
-                  onChange={(e) => {
-                    const val = e.target.value;
+                  options={draftProjectOptions}
+                  onChange={(val) => {
                     if (val === ADD_PROJECT_SENTINEL) {
                       onDraftAddProject?.();
                       return;
                     }
                     onDraftProjectChange?.(val || null);
                   }}
-                  className="max-w-[240px] appearance-none truncate rounded-lg bg-[var(--surface-field)] py-1 pl-7 pr-6 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
-                >
-                  <option value="">
-                    {m.composer.projectLabel}：{m.composer.noProjectOption}
-                  </option>
-                  {projects.map((proj) => (
-                    <option key={proj.projectId} value={proj.projectId}>
-                      {proj.name}
-                    </option>
-                  ))}
-                  <option value={ADD_PROJECT_SENTINEL}>{m.composer.addProjectOption}</option>
-                </select>
-                <CaretDown
-                  size={10}
-                  weight="bold"
-                  aria-hidden="true"
-                  className="pointer-events-none absolute right-2 text-[var(--ink-muted)]"
                 />
               </div>
 
@@ -733,60 +968,55 @@ export function ChatStage({
               {newChatDraft.projectId && !draftProjectGitLoading && draftProjectGit?.isGitRepo && (
                 <>
                   {draftBranches.length > 0 && (
-                    <div className="relative inline-flex items-center">
-                      <GitBranch
-                        size={13}
-                        weight="regular"
-                        aria-hidden="true"
-                        className="pointer-events-none absolute left-2.5 text-[var(--ink-muted)]"
-                      />
-                      <select
-                        aria-label={m.composer.branchLabel}
+                    <div className="max-w-[200px]">
+                      <SelectMenu
+                        compact
+                        ariaLabel={m.composer.branchLabel}
                         value={newChatDraft.baseBranch ?? draftBranches[0] ?? ''}
-                        onChange={(e) => onDraftBranchChange?.(e.target.value || null)}
-                        className="max-w-[200px] appearance-none truncate rounded-lg bg-[var(--surface-field)] py-1 pl-7 pr-6 font-mono text-[12px] text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
-                      >
-                        {draftBranches.map((branch) => (
-                          <option key={branch} value={branch}>
-                            {branch}
-                          </option>
-                        ))}
-                      </select>
-                      <CaretDown
-                        size={10}
-                        weight="bold"
-                        aria-hidden="true"
-                        className="pointer-events-none absolute right-2 text-[var(--ink-muted)]"
+                        options={draftBranchOptions}
+                        onChange={(val) => onDraftBranchChange?.(val || null)}
                       />
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    aria-pressed={newChatDraft.isolationMode === 'git_worktree'}
-                    title={
-                      newChatDraft.isolationMode === 'git_worktree'
-                        ? m.composer.worktreeActive
-                        : m.composer.worktreeDraftTooltip
-                    }
-                    onClick={() =>
-                      onDraftIsolationChange?.(
+                  {canUseDraftWorktree && (
+                    <button
+                      type="button"
+                      aria-pressed={newChatDraft.isolationMode === 'git_worktree'}
+                      title={
                         newChatDraft.isolationMode === 'git_worktree'
-                          ? 'shared_tree'
-                          : 'git_worktree'
-                      )
-                    }
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] transition-colors cursor-pointer ${
-                      newChatDraft.isolationMode === 'git_worktree'
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                        : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                    }`}
-                  >
-                    <GitBranch size={13} weight="regular" aria-hidden="true" />
-                    <span>{m.composer.worktreeToggle}</span>
-                  </button>
+                          ? m.composer.worktreeActive
+                          : m.composer.worktreeDraftTooltip
+                      }
+                      onClick={() =>
+                        onDraftIsolationChange?.(
+                          newChatDraft.isolationMode === 'git_worktree'
+                            ? 'shared_tree'
+                            : 'git_worktree'
+                        )
+                      }
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] transition-colors cursor-pointer ${
+                        newChatDraft.isolationMode === 'git_worktree'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <GitBranch size={13} weight="regular" aria-hidden="true" />
+                      <span>{m.composer.worktreeToggle}</span>
+                    </button>
+                  )}
                 </>
               )}
+            </div>
+          )}
+
+          {submitError && (
+            <div
+              role="alert"
+              className="mb-2 flex items-center gap-2 rounded-xl bg-[var(--tone-rose-soft)] px-3 py-2 text-[12px] text-[var(--tone-rose)]"
+            >
+              <WarningCircle size={14} weight="fill" className="shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1 break-words">{submitError}</span>
             </div>
           )}
           {!hasAnyActiveModel ? (
@@ -824,27 +1054,30 @@ export function ChatStage({
               {showSlashMenu && (
                 <div
                   role="listbox"
-                  aria-label="Quick commands"
+                  aria-label={m.composer.quickCommandsLabel}
                   className="mb-2 flex flex-col gap-0.5 rounded-xl bg-[var(--surface-field)] p-1.5"
                 >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDraft(
-                        locale === 'zh-CN'
-                          ? '请拉上项目内的伙伴组成协作组，分工完成：'
-                          : 'Team up with peers in this workspace to: '
-                      );
-                      composerRef.current?.focus();
-                    }}
-                    className="rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                  >
-                    {m.composer.slashTeamHint}
-                  </button>
+                  {isInProject && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraft(
+                          locale === 'zh-CN'
+                            ? '请拉上项目内的伙伴组成协作组，分工完成：'
+                            : 'Team up with peers in this workspace to: '
+                        );
+                        composerRef.current?.focus();
+                      }}
+                      className="rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      {m.composer.slashTeamHint}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
                       setDraft('');
+                      setSubmitError(null);
                       onNewStandaloneChat();
                     }}
                     className="rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
@@ -860,9 +1093,14 @@ export function ChatStage({
               <textarea
                 ref={composerRef}
                 id={composerId}
-                rows={2}
+                rows={1}
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  if (submitError) {
+                    setSubmitError(null);
+                  }
+                }}
                 onCompositionStart={() => {
                   isComposingRef.current = true;
                 }}
@@ -879,50 +1117,18 @@ export function ChatStage({
                       ? m.composer.placeholderEnter
                       : m.composer.placeholderModEnter
                 }
-                className="w-full max-h-[180px] min-h-[44px] resize-none bg-transparent text-[14px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                className="w-full max-h-[180px] min-h-[44px] resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
               />
 
               <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                  <div className="relative inline-flex items-center">
-                    <select
-                      aria-label={m.composer.modelAndEffort}
+                  <div className="max-w-[230px]">
+                    <SelectMenu
+                      compact
+                      ariaLabel={m.composer.modelAndEffort}
                       value={currentSelectorValue}
-                      onChange={(e) => handleModelSelectionChange(e.target.value)}
-                      className="max-w-[220px] appearance-none truncate rounded-lg bg-[var(--surface-field)] py-1 pl-2.5 pr-7 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
-                    >
-                      {!currentSelectionIncluded && effectiveModelId && (
-                        <option
-                          value={buildEngineModelKey(effectiveEngineType, effectiveModelId)}
-                        >
-                          {effectiveModelId}
-                        </option>
-                      )}
-                      {enabledBridges.map((bridge) => {
-                        const bridgeModel = bridge.model ?? enabledModels[0]?.modelId ?? 'gpt-4.1';
-                        return (
-                          <option
-                            key={bridge.engineType}
-                            value={buildEngineModelKey(bridge.engineType, bridgeModel)}
-                          >
-                            {formatEngineLabel(bridge.engineType, locale)} · {bridgeModel}
-                          </option>
-                        );
-                      })}
-                      {enabledModels.map((model) => (
-                        <option
-                          key={model.modelId}
-                          value={buildEngineModelKey('native', model.modelId)}
-                        >
-                          {model.displayName}
-                        </option>
-                      ))}
-                    </select>
-                    <CaretDown
-                      size={11}
-                      weight="bold"
-                      aria-hidden="true"
-                      className="pointer-events-none absolute right-2 text-[var(--ink-muted)]"
+                      options={modelSelectorOptions}
+                      onChange={handleModelSelectionChange}
                     />
                   </div>
 
@@ -938,31 +1144,13 @@ export function ChatStage({
 
                   {thinkingCapability.mode === 'effort_levels' &&
                     availableEffortOptions.length > 0 && (
-                      <div className="relative inline-flex items-center">
-                        <select
-                          aria-label={m.composer.effortPrefix}
+                      <div className="max-w-[190px]">
+                        <SelectMenu
+                          compact
+                          ariaLabel={m.composer.effortPrefix}
                           value={validEffortValue}
-                          onChange={(e) =>
-                            handleEffortChange(e.target.value as ReasoningEffortLevel)
-                          }
-                          className="appearance-none rounded-lg px-2.5 py-1 pr-6 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer bg-transparent"
-                        >
-                          {availableEffortOptions.map((level) => (
-                            <option key={level} value={level}>
-                              {m.composer.effortPrefix}:{' '}
-                              {formatEffortLabel(
-                                level,
-                                locale,
-                                level === 'default' ? thinkingCapability.defaultEffort : undefined
-                              )}
-                            </option>
-                          ))}
-                        </select>
-                        <CaretDown
-                          size={11}
-                          weight="bold"
-                          aria-hidden="true"
-                          className="pointer-events-none absolute right-1.5 text-[var(--ink-muted)]"
+                          options={effortSelectorOptions}
+                          onChange={(next) => handleEffortChange(next as ReasoningEffortLevel)}
                         />
                       </div>
                     )}
@@ -1031,7 +1219,7 @@ export function ChatStage({
                   ) : (
                     <button
                       type="submit"
-                      disabled={!draft.trim()}
+                      disabled={!draft.trim() || isComposerLocked}
                       aria-label={m.composer.send}
                       title={m.composer.send}
                       className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"

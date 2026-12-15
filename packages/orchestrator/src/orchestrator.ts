@@ -1,20 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, realpath, stat } from 'node:fs/promises';
-import type {
-  AgentEngineType,
-  AgentEventPayload,
-  AgentInstanceSummary,
-  AgentLifecycleState,
-  AgentUpdateConfigRpcParams,
-  BlackboardTask,
-  BoardMessage,
-  CollabGroup,
-  CollabGroupMember,
-  EventEnvelope,
-  ProjectInspectGitRpcResult,
-  ProjectWorkspace,
-  TaskStatus,
-  WorkspaceIsolationMode
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import {
+  normalizeReasoningEffort,
+  type AgentEngineType,
+  type AgentEventPayload,
+  type AgentInstanceSummary,
+  type AgentLifecycleState,
+  type AgentUpdateConfigRpcParams,
+  type BlackboardTask,
+  type BoardMessage,
+  type CollabGroup,
+  type CollabGroupMember,
+  type EventEnvelope,
+  type PersistedPendingApproval,
+  type ProjectInspectGitRpcResult,
+  type ProjectWorkspace,
+  type ReasoningEffortLevel,
+  type SessionGetHistoryRpcResult,
+  type TaskStatus,
+  type WorkspaceIsolationMode
 } from '@fugue/protocol';
 import { OrchestratorStore, type OrchestratorStoreOptions } from './store.js';
 import { inspectGitRepository } from './worktree-manager.js';
@@ -70,6 +76,7 @@ export interface CreateAgentParams {
   baseBranch?: string;
   worktreePath?: string;
   worktreeBranch?: string;
+  reasoningEffort?: ReasoningEffortLevel;
   lifecycleState?: AgentLifecycleState;
 }
 
@@ -201,6 +208,33 @@ function dedupeStrings(items: readonly string[]): string[] {
   return out;
 }
 
+function expandLeadingTilde(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === '~') {
+    return homedir();
+  }
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function redactKeyFragments(text: string): string {
+  return text
+    .replace(/\b(?:sk-[A-Za-z0-9*_.-]{8,}|AIza[A-Za-z0-9*_.-]{12,})\b/g, '[REDACTED_KEY]')
+    .replace(/(Bearer\s+)[A-Za-z0-9*_.-]{8,}/gi, '$1[REDACTED_KEY]');
+}
+
+function scrubEventPayload<T extends AgentEventPayload>(payload: T): T {
+  if (payload.type === 'run.finished' && typeof payload.error === 'string') {
+    const scrubbed = redactKeyFragments(payload.error);
+    if (scrubbed !== payload.error) {
+      return { ...payload, error: scrubbed };
+    }
+  }
+  return payload;
+}
+
 /**
  * Layer 2 workspace isolation & intent-driven multi-agent collaboration orchestrator.
  *
@@ -277,11 +311,12 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     if (!trimmedName) {
       throw new OrchestratorValidationError('Project name must be non-empty.');
     }
-    if (!workspaceRoot.trim()) {
+    const expandedRoot = expandLeadingTilde(workspaceRoot);
+    if (!expandedRoot) {
       throw new OrchestratorValidationError('workspaceRoot must be non-empty.');
     }
 
-    const canonicalRoot = await realpath(workspaceRoot);
+    const canonicalRoot = await realpath(expandedRoot);
     const info = await stat(canonicalRoot);
     if (!info.isDirectory()) {
       throw new OrchestratorValidationError(
@@ -346,6 +381,36 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     return all.filter((project) => project.projectId !== GENERAL_WORKSPACE_PROJECT_ID);
   }
 
+  renameProject(projectId: string, name: string): ProjectWorkspace {
+    const trimmedId = projectId.trim();
+    if (!trimmedId) {
+      throw new OrchestratorValidationError('projectId must be non-empty.');
+    }
+    if (trimmedId === GENERAL_WORKSPACE_PROJECT_ID) {
+      throw new OrchestratorValidationError('Cannot rename the built-in general workspace.');
+    }
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      throw new OrchestratorValidationError('Project name must be non-empty.');
+    }
+    const updated = this.store.updateProjectName(trimmedId, trimmedName);
+    if (!updated) {
+      throw new OrchestratorNotFoundError(`Project not found: ${trimmedId}`);
+    }
+    return updated;
+  }
+
+  deleteProject(projectId: string): boolean {
+    const trimmedId = projectId.trim();
+    if (!trimmedId) {
+      return false;
+    }
+    if (trimmedId === GENERAL_WORKSPACE_PROJECT_ID) {
+      throw new OrchestratorValidationError('Cannot delete the built-in general workspace.');
+    }
+    return this.store.deleteProject(trimmedId);
+  }
+
   async inspectProjectGit(projectId: string): Promise<ProjectInspectGitRpcResult> {
     const project = this.store.getProject(projectId);
     if (!project) {
@@ -377,6 +442,17 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       throw new OrchestratorValidationError('Agent modelId must be non-empty.');
     }
 
+    let reasoningEffort: ReasoningEffortLevel | undefined;
+    if (params.reasoningEffort !== undefined) {
+      const normalized = normalizeReasoningEffort(params.reasoningEffort);
+      if (!normalized) {
+        throw new OrchestratorValidationError(
+          `Unsupported reasoningEffort: ${String(params.reasoningEffort)}`
+        );
+      }
+      reasoningEffort = normalized;
+    }
+
     const agent: AgentInstanceSummary = {
       agentId: params.agentId?.trim() || `agent_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
       projectId: project.projectId,
@@ -395,6 +471,9 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     }
     if (params.worktreeBranch !== undefined) {
       agent.worktreeBranch = params.worktreeBranch;
+    }
+    if (reasoningEffort !== undefined) {
+      agent.reasoningEffort = reasoningEffort;
     }
 
     return this.store.insertAgent(agent);
@@ -485,17 +564,33 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       isolationMode = params.isolationMode;
     }
 
+    let reasoningEffort: ReasoningEffortLevel | undefined;
+    if (params.reasoningEffort !== undefined) {
+      const normalized = normalizeReasoningEffort(params.reasoningEffort);
+      if (!normalized) {
+        throw new OrchestratorValidationError(
+          `Unsupported reasoningEffort: ${String(params.reasoningEffort)}`
+        );
+      }
+      reasoningEffort = normalized;
+    }
+
     const updated = this.store.updateAgentConfig({
       agentId,
       ...(displayName !== undefined ? { displayName } : {}),
       ...(engineType !== undefined ? { engineType } : {}),
       ...(modelId !== undefined ? { modelId } : {}),
-      ...(isolationMode !== undefined ? { isolationMode } : {})
+      ...(isolationMode !== undefined ? { isolationMode } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
     });
     if (!updated) {
       throw new OrchestratorNotFoundError(`Agent not found: ${agentId}`);
     }
     return updated;
+  }
+
+  resetStaleAgentStates(): number {
+    return this.store.resetStaleAgentStates();
   }
 
   deleteAgent(agentId: string): boolean {
@@ -1241,10 +1336,35 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     }
     const envelope = this.store.appendEvent({
       ...params,
+      payload: scrubEventPayload(params.payload),
       timestamp: params.timestamp ?? this.nowFn()
     });
     this.emitEvent(envelope);
     return envelope;
+  }
+
+  getAgentHistory(
+    projectId: string,
+    agentId: string,
+    options?: {
+      limit?: number;
+      livePendingApprovals?: readonly PersistedPendingApproval[];
+    }
+  ): SessionGetHistoryRpcResult {
+    const project = this.store.getProject(projectId);
+    if (!project) {
+      throw new OrchestratorNotFoundError(`Project not found: ${projectId}`);
+    }
+    const agent = this.store.getAgent(agentId);
+    if (!agent) {
+      throw new OrchestratorNotFoundError(`Agent not found: ${agentId}`);
+    }
+    if (agent.projectId !== project.projectId) {
+      throw new CrossProjectIsolationError(
+        `Cross-project isolation violation: agent "${agentId}" belongs to project "${agent.projectId}", not "${project.projectId}".`
+      );
+    }
+    return this.store.getAgentHistory(projectId, agentId, options);
   }
 
   listEventsSince(projectId: string, lastSeenSeq: number, limit?: number): EventEnvelope[] {

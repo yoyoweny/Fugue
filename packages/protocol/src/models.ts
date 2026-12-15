@@ -252,6 +252,42 @@ export function computeOutputReserve(profile: Pick<ModelProfile, 'maxOutputToken
 }
 
 /**
+ * Computes a sensible default `effectiveContextLimit` (sweet-spot compaction budget)
+ * for any model's physical `maxContextWindow` and `maxOutputTokens`:
+ * - `<= 128 KiB (131_072)`: 100% of `maxContextWindow` (e.g. `128_000 -> 128_000`)
+ * - `128 KiB < W <= 256 KiB (262_144)`: ~90% rounded to 1K (e.g. `200_000 -> 180_000`, `256_000 -> 230_000`)
+ * - `256 KiB < W <= 512 KiB (524_288)`: ~75% rounded to 1K (e.g. `400_000 -> 300_000`, `512_000 -> 384_000`)
+ * - `W > 512 KiB`: `512_000` (e.g. 1M / 2M models default to a generous 512K sweet spot)
+ * Always clamped within `[min(W, outputReserve + 4_096), W]`.
+ */
+export function computeDefaultEffectiveContextLimit(
+  maxContextWindow: number,
+  maxOutputTokens = DEFAULT_OUTPUT_RESERVE_CAP
+): number {
+  const safeMax = Number.isFinite(maxContextWindow)
+    ? Math.max(1, Math.round(maxContextWindow))
+    : 128_000;
+  const safeOut = Number.isFinite(maxOutputTokens)
+    ? Math.max(1_024, Math.round(maxOutputTokens))
+    : DEFAULT_OUTPUT_RESERVE_CAP;
+
+  let target: number;
+  if (safeMax <= 131_072) {
+    target = safeMax;
+  } else if (safeMax <= 262_144) {
+    target = Math.max(128_000, Math.round((safeMax * 0.9) / 1_000) * 1_000);
+  } else if (safeMax <= 524_288) {
+    target = Math.max(236_000, Math.round((safeMax * 0.75) / 1_000) * 1_000);
+  } else {
+    target = 512_000;
+  }
+
+  const reserve = computeOutputReserve({ maxOutputTokens: safeOut });
+  const minValid = Math.min(safeMax, reserve + 4_096);
+  return Math.min(safeMax, Math.max(minValid, target));
+}
+
+/**
  * Exact sweet-spot compaction trigger formula:
  * TriggerThreshold = effectiveContextLimit - outputReserve
  */

@@ -21,10 +21,11 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
     id: 'gpt-4.1',
     displayName: 'OpenAI GPT-4.1',
     provider: 'openai-compat',
+    providerId: 'openai',
     dialect: 'openai-standard',
     baseUrl: 'https://api.openai.com/v1',
     maxContextWindow: 1_047_576,
-    effectiveContextLimit: 256_000,
+    effectiveContextLimit: 512_000,
     maxOutputTokens: 32_768,
     capabilities: {
       tools: true,
@@ -90,6 +91,48 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
 
   // DeepSeek
   {
+    id: 'deepseek-flash',
+    displayName: 'DeepSeek-V4.1-Flash',
+    provider: 'openai-compat',
+    providerId: 'deepseek',
+    dialect: 'deepseek-reasoning',
+    baseUrl: 'https://api.deepseek.com/v1',
+    maxContextWindow: 1_048_576,
+    effectiveContextLimit: 512_000,
+    maxOutputTokens: 393_216,
+    capabilities: {
+      tools: true,
+      thinking: true,
+      vision: false,
+      promptCaching: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+      defaultReasoningEffort: 'high'
+    },
+    trustDomain: 'public_cloud'
+  },
+  {
+    id: 'deepseek-v4-pro',
+    displayName: 'DeepSeek-V4-Pro',
+    provider: 'openai-compat',
+    providerId: 'deepseek',
+    dialect: 'deepseek-reasoning',
+    baseUrl: 'https://api.deepseek.com/v1',
+    maxContextWindow: 1_048_576,
+    effectiveContextLimit: 512_000,
+    maxOutputTokens: 393_216,
+    capabilities: {
+      tools: true,
+      thinking: true,
+      vision: false,
+      promptCaching: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+      defaultReasoningEffort: 'high'
+    },
+    trustDomain: 'public_cloud'
+  },
+  {
     id: 'deepseek-chat',
     displayName: 'DeepSeek Chat',
     provider: 'openai-compat',
@@ -144,7 +187,7 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
     dialect: 'qwen-compatible',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     maxContextWindow: 1_000_000,
-    effectiveContextLimit: 256_000,
+    effectiveContextLimit: 512_000,
     maxOutputTokens: 65_536,
     capabilities: {
       tools: true,
@@ -219,7 +262,7 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
     dialect: 'minimax-compatible',
     baseUrl: 'https://api.minimax.chat/v1',
     maxContextWindow: 1_000_000,
-    effectiveContextLimit: 256_000,
+    effectiveContextLimit: 512_000,
     maxOutputTokens: 40_000,
     capabilities: {
       tools: true,
@@ -293,10 +336,11 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
     id: 'gemini-2.5-pro',
     displayName: 'Gemini 2.5 Pro',
     provider: 'gemini',
+    providerId: 'gemini',
     dialect: 'gemini-native',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     maxContextWindow: 1_048_576,
-    effectiveContextLimit: 256_000,
+    effectiveContextLimit: 512_000,
     maxOutputTokens: 65_536,
     capabilities: {
       tools: true,
@@ -317,10 +361,11 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
     id: 'gemini-2.5-flash',
     displayName: 'Gemini 2.5 Flash',
     provider: 'gemini',
+    providerId: 'gemini',
     dialect: 'gemini-native',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     maxContextWindow: 1_048_576,
-    effectiveContextLimit: 256_000,
+    effectiveContextLimit: 512_000,
     maxOutputTokens: 65_536,
     capabilities: {
       tools: true,
@@ -387,7 +432,7 @@ export function inferModelThinkingCapabilities(
   // Anthropic Claude family (fallback when /v1/models omits capabilities.effort)
   if (provider === 'anthropic' || /(?:^|\/)claude/.test(normalized)) {
     if (
-      /claude-(?:(?:opus|sonnet|haiku|fable|mythos)-)?(?:5|6|4[.-][789])/.test(normalized)
+      /claude-(?:(?:opus|sonnet|haiku|fable|mythos)-)?(?:5|6|4[.-][6789])/.test(normalized)
     ) {
       return {
         thinking: true,

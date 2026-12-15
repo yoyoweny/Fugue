@@ -532,8 +532,11 @@ export class CodexBridge implements ExternalRuntimeBridge {
       return;
     }
 
+    const requestedEffort = normalizeReasoningEffort(params.reasoningEffort);
     const effectiveEffortConfig =
-      normalizeReasoningEffort(params.reasoningEffort) ?? this.reasoningEffort;
+      requestedEffort !== undefined && requestedEffort !== 'default'
+        ? requestedEffort
+        : this.reasoningEffort;
 
     const managedArgs: string[] = [
       '-m',

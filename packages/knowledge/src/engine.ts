@@ -465,7 +465,12 @@ export class SqliteTemporalKnowledgeEngine implements TemporalKnowledgeEngine {
     ];
 
     if (summaries.length === 0) {
-      return [...headerLines, '(No accessible active knowledge collections for this workspace/clearance.)'].join('\n');
+      return '';
+    }
+
+    const totalActiveDocs = summaries.reduce((acc, s) => acc + s.activeDocuments.length, 0);
+    if (totalActiveDocs === 0) {
+      return '';
     }
 
     const lines: string[] = [...headerLines];
@@ -487,7 +492,6 @@ export class SqliteTemporalKnowledgeEngine implements TemporalKnowledgeEngine {
     const globalCols = normalizeGroup(summaries.filter((s) => s.collection.scope === 'global'));
     const projectCols = normalizeGroup(summaries.filter((s) => s.collection.scope === 'project'));
 
-    const totalActiveDocs = summaries.reduce((acc, s) => acc + s.activeDocuments.length, 0);
     let renderedDocs = 0;
     let truncated = false;
 

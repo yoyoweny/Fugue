@@ -4,6 +4,7 @@ import {
   resolveModelThinkingSupport,
   type AuthStrategy,
   type CanonicalMessage,
+  type ExplicitReasoningEffort,
   type InferenceRequest,
   type ModelProviderAdapter,
   type ProviderDialect,
@@ -23,6 +24,7 @@ import {
   type FetchRequestInit
 } from './adapter-utils.js';
 import { canonicalizeJsonValue, sanitizeToolSchemas } from './schema-sanitizer.js';
+import { normalizeOpenAICompatBaseUrl, redactKeyFragments } from './url-utils.js';
 
 export { isContextOverflowResponse, ProviderHttpError, type FetchLike, type FetchRequestInit };
 
@@ -35,8 +37,6 @@ export interface OpenAICompatAdapterOptions {
   /** Optional default headers merged into every outbound request. */
   defaultHeaders?: Record<string, string>;
 }
-
-const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 
 interface OpenAIToolCallDelta {
   index?: number;
@@ -93,12 +93,66 @@ interface ActiveToolCallState {
   pendingArgs: string[];
 }
 
-function buildCompletionsUrl(baseUrl: string): string {
-  const trimmed = baseUrl.replace(/\/+$/, '');
-  if (trimmed.endsWith('/chat/completions')) {
-    return trimmed;
+const EFFORT_RANK_ORDER: readonly Exclude<ExplicitReasoningEffort, 'none'>[] = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+];
+
+const QWEN_EFFORT_BUDGET_TOKENS: Readonly<Record<Exclude<ExplicitReasoningEffort, 'none'>, number>> = {
+  minimal: 1_024,
+  low: 2_048,
+  medium: 8_192,
+  high: 16_384,
+  xhigh: 24_576,
+  max: 32_768
+};
+
+function isOpenAIReasoningModel(dialect: ProviderDialect, modelId: string): boolean {
+  if (dialect !== 'openai-standard') {
+    return false;
   }
-  return `${trimmed}/chat/completions`;
+  const normalized = modelId.trim().toLowerCase();
+  return (
+    /(?:^|\/)(?:o1|o3|o4|gpt-5|gpt-6)(?:[-._]|$)/.test(normalized) || /codex/.test(normalized)
+  );
+}
+
+function clampEffortToSupported(
+  effort: ExplicitReasoningEffort,
+  supported: readonly ExplicitReasoningEffort[]
+): ExplicitReasoningEffort | undefined {
+  if (supported.includes(effort)) {
+    return effort;
+  }
+  if (effort === 'none') {
+    return undefined;
+  }
+  const targetRank = EFFORT_RANK_ORDER.indexOf(effort);
+  if (targetRank < 0) {
+    return undefined;
+  }
+  let best: Exclude<ExplicitReasoningEffort, 'none'> | undefined;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < EFFORT_RANK_ORDER.length; i += 1) {
+    const candidate = EFFORT_RANK_ORDER[i];
+    if (!candidate || !supported.includes(candidate)) {
+      continue;
+    }
+    const dist = Math.abs(i - targetRank);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function buildCompletionsUrl(baseUrl?: string): string {
+  return `${normalizeOpenAICompatBaseUrl(baseUrl)}/chat/completions`;
 }
 
 function shouldRoundTripReasoningContent(dialect: ProviderDialect, modelId: string): boolean {
@@ -323,9 +377,7 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
   }
 
   async *streamInference(request: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
-    const url = buildCompletionsUrl(
-      this.baseUrl ?? request.model.baseUrl ?? DEFAULT_OPENAI_BASE_URL
-    );
+    const url = buildCompletionsUrl(this.baseUrl ?? request.model.baseUrl);
 
     const authHeaders = await this.auth.resolveHeaders();
     const requestHeaders: Record<string, string> = {
@@ -365,32 +417,45 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
       }));
     }
 
-    if (request.temperature !== undefined) {
+    const thinkingSupport = resolveModelThinkingSupport(request.model.capabilities);
+    const normalizedEffort = normalizeReasoningEffort(request.reasoningEffort);
+    const openaiReasoningModel = isOpenAIReasoningModel(request.model.dialect, request.model.id);
+    const reasoningDisabled = normalizedEffort === 'none';
+
+    if (request.temperature !== undefined && !(openaiReasoningModel && !reasoningDisabled)) {
       requestBody.temperature = request.temperature;
     }
 
     if (request.maxOutputTokens !== undefined) {
-      requestBody.max_tokens = request.maxOutputTokens;
+      if (openaiReasoningModel) {
+        requestBody.max_completion_tokens = request.maxOutputTokens;
+      } else {
+        requestBody.max_tokens = request.maxOutputTokens;
+      }
     }
 
-    const thinkingSupport = resolveModelThinkingSupport(request.model.capabilities);
-    const normalizedEffort = normalizeReasoningEffort(request.reasoningEffort);
     if (
       thinkingSupport.mode === 'effort_levels' &&
       normalizedEffort !== undefined &&
       normalizedEffort !== 'default'
     ) {
-      let wireEffort = normalizedEffort;
-      if (!thinkingSupport.efforts.includes(normalizedEffort)) {
-        if (normalizedEffort === 'max' && thinkingSupport.efforts.includes('high')) {
-          wireEffort = 'high';
-        } else if (normalizedEffort === 'xhigh' && thinkingSupport.efforts.includes('high')) {
-          wireEffort = 'high';
-        } else if (normalizedEffort === 'minimal' && thinkingSupport.efforts.includes('low')) {
-          wireEffort = 'low';
+      const wireEffort = clampEffortToSupported(normalizedEffort, thinkingSupport.efforts);
+      if (wireEffort !== undefined) {
+        if (request.model.dialect === 'qwen-compatible') {
+          if (wireEffort === 'none') {
+            requestBody.enable_thinking = false;
+          } else {
+            requestBody.enable_thinking = true;
+            requestBody.thinking_budget = QWEN_EFFORT_BUDGET_TOKENS[wireEffort];
+          }
+        } else if (request.model.dialect === 'glm-compatible') {
+          requestBody.thinking = {
+            type: wireEffort === 'none' ? 'disabled' : 'enabled'
+          };
+        } else {
+          requestBody.reasoning_effort = wireEffort;
         }
       }
-      requestBody.reasoning_effort = wireEffort;
     }
 
     const serializedBody = JSON.stringify(requestBody);
@@ -415,8 +480,11 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
     const response = await this.fetchImpl(url, init);
 
     if (!response.ok) {
-      const errorBody = await response.text().catch(() => '');
-      const summary = extractErrorSummary(errorBody, response.statusText || 'HTTP error');
+      const rawErrorBody = await response.text().catch(() => '');
+      const errorBody = redactKeyFragments(rawErrorBody);
+      const summary = redactKeyFragments(
+        extractErrorSummary(errorBody, response.statusText || 'HTTP error')
+      );
       if (isContextOverflowResponse(response.status, errorBody)) {
         throw new ContextOverflowError(
           `Provider context overflow (HTTP ${response.status}): ${summary}`,
@@ -458,11 +526,12 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
       }
 
       if (parsed.error && (!parsed.choices || parsed.choices.length === 0)) {
-        const message = parsed.error.message ?? 'Provider stream error';
-        if (isContextOverflowResponse(400, trimmed)) {
-          throw new ContextOverflowError(`Provider context overflow: ${message}`, 400, trimmed);
+        const safeTrimmed = redactKeyFragments(trimmed);
+        const message = redactKeyFragments(parsed.error.message ?? 'Provider stream error');
+        if (isContextOverflowResponse(400, safeTrimmed)) {
+          throw new ContextOverflowError(`Provider context overflow: ${message}`, 400, safeTrimmed);
         }
-        throw new ProviderHttpError(`Provider stream error: ${message}`, 400, trimmed);
+        throw new ProviderHttpError(`Provider stream error: ${message}`, 400, safeTrimmed);
       }
 
       const choice = parsed.choices?.[0];

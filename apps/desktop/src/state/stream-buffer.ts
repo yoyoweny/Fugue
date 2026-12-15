@@ -5,6 +5,7 @@ export type StreamDeltaChannel = 'text' | 'thinking';
 export interface StreamDeltaFrame {
   projectId: string;
   agentId: string;
+  runId?: string;
   turn: number;
   channel: StreamDeltaChannel;
   delta: string;
@@ -15,11 +16,13 @@ export interface StreamDeltaFrame {
 export interface StreamDeltaBatchFlush {
   projectId: string;
   agentId: string;
+  runId?: string;
   turn: number;
   channel: StreamDeltaChannel;
   delta: string;
   frameCount: number;
   lastSeq?: number;
+  timestamp?: number;
 }
 
 export interface FrameScheduler {
@@ -32,7 +35,7 @@ export interface StreamDeltaBatcherOptions {
   onFlush: (batches: StreamDeltaBatchFlush[]) => void;
   /** Optional injectable scheduler for deterministic Node unit testing. */
   scheduler?: FrameScheduler;
-  /** Maximum distinct keys retained in the ring buffer before oldest key is evicted (default: 256). */
+  /** Maximum distinct keys retained in the ring buffer before oldest bucket is flushed immediately (default: 256). */
   maxPendingBuckets?: number;
 }
 
@@ -70,14 +73,17 @@ function createDefaultFrameScheduler(): FrameScheduler {
   };
 }
 
-function makeBucketKey(frame: Pick<StreamDeltaFrame, 'projectId' | 'agentId' | 'turn' | 'channel'>): string {
-  return `${frame.projectId}\u0000${frame.agentId}\u0000${frame.turn}\u0000${frame.channel}`;
+function makeBucketKey(
+  frame: Pick<StreamDeltaFrame, 'projectId' | 'agentId' | 'runId' | 'turn' | 'channel'>
+): string {
+  return `${frame.projectId}\u0000${frame.agentId}\u0000${frame.runId ?? ''}\u0000${frame.turn}\u0000${frame.channel}`;
 }
 
 /**
  * 60fps ring-buffered stream delta batcher that coalesces `message.delta` frames by
- * `(agentId, turn, channel)` and flushes once per `requestAnimationFrame` (~16ms).
- * Prevents React render jank when 8+ concurrent agents stream tokens simultaneously.
+ * `(projectId, agentId, runId, turn, channel)` and flushes once per `requestAnimationFrame` (~16ms).
+ * Prevents React render jank when 8+ concurrent agents stream tokens simultaneously without
+ * merging replies across separate runs.
  */
 export class StreamDeltaBatcher {
   private readonly onFlush: (batches: StreamDeltaBatchFlush[]) => void;
@@ -108,23 +114,33 @@ export class StreamDeltaBatcher {
         existing.lastSeq =
           existing.lastSeq !== undefined ? Math.max(existing.lastSeq, frame.seq) : frame.seq;
       }
+      if (existing.timestamp === undefined && frame.timestamp !== undefined) {
+        existing.timestamp = frame.timestamp;
+      }
     } else {
-      // Bounded ring eviction: drop oldest pending bucket if buffer ceiling is exceeded.
+      // Bounded buffer backpressure: flush the oldest pending bucket immediately instead of dropping tokens.
       if (this.pending.size >= this.maxPendingBuckets) {
-        const oldestKey = this.pending.keys().next().value;
-        if (oldestKey !== undefined) {
+        const oldestEntry = this.pending.entries().next().value;
+        if (oldestEntry !== undefined) {
+          const [oldestKey, oldestBatch] = oldestEntry;
           this.pending.delete(oldestKey);
+          this.onFlush([oldestBatch]);
+          if (this.disposed) {
+            return;
+          }
         }
       }
 
       this.pending.set(key, {
         projectId: frame.projectId,
         agentId: frame.agentId,
+        ...(frame.runId !== undefined ? { runId: frame.runId } : {}),
         turn: frame.turn,
         channel: frame.channel,
         delta: frame.delta,
         frameCount: 1,
-        ...(frame.seq !== undefined ? { lastSeq: frame.seq } : {})
+        ...(frame.seq !== undefined ? { lastSeq: frame.seq } : {}),
+        ...(frame.timestamp !== undefined ? { timestamp: frame.timestamp } : {})
       });
     }
 
@@ -138,6 +154,7 @@ export class StreamDeltaBatcher {
     this.push({
       projectId: envelope.projectId,
       agentId: envelope.agentId,
+      runId: envelope.runId,
       turn: envelope.payload.turn,
       channel: envelope.payload.channel,
       delta: envelope.payload.delta,
@@ -165,6 +182,15 @@ export class StreamDeltaBatcher {
 
   pendingCount(): number {
     return this.pending.size;
+  }
+
+  reset(): void {
+    this.disposed = false;
+    if (this.scheduledHandle !== undefined) {
+      this.scheduler.cancel(this.scheduledHandle);
+      this.scheduledHandle = undefined;
+    }
+    this.pending.clear();
   }
 
   dispose(): void {

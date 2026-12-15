@@ -37,6 +37,9 @@ jobs:
       - name: Build packages
         run: pnpm build
 
+      - name: Bundle desktop sidecar daemon
+        run: pnpm --filter @fugue/desktop bundle:daemon
+
       - name: Typecheck
         run: pnpm typecheck
 

@@ -1,4 +1,14 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent
+} from 'react';
+import { createPortal } from 'react-dom';
 import { CaretDown, Check } from '@phosphor-icons/react';
 
 export interface SelectMenuOption<T extends string> {
@@ -20,6 +30,14 @@ export interface SelectMenuProps<T extends string> {
   compact?: boolean;
 }
 
+interface PortalMenuLayout {
+  style: CSSProperties;
+}
+
+const VIEWPORT_PADDING = 8;
+const TRIGGER_GAP = 6;
+const MAX_MENU_HEIGHT = 240;
+
 export function SelectMenu<T extends string>({
   id,
   ariaLabel,
@@ -31,60 +49,133 @@ export function SelectMenu<T extends string>({
   compact = false
 }: SelectMenuProps<T>) {
   const [open, setOpen] = useState(false);
-  const [openUpward, setOpenUpward] = useState(false);
+  const [menuLayout, setMenuLayout] = useState<PortalMenuLayout | null>(null);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const listboxId = useId();
 
   const selectedIndex = options.findIndex((opt) => opt.value === value);
   const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : undefined;
+  const hasDescriptions = options.some((opt) => Boolean(opt.description));
+
+  const computePortalLayout = useCallback((): PortalMenuLayout | null => {
+    const trigger = triggerRef.current;
+    if (!trigger || typeof window === 'undefined') {
+      return null;
+    }
+    const rect = trigger.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    // Close if trigger scrolled completely out of the viewport.
+    if (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw) {
+      return null;
+    }
+
+    const desiredWidth = compact ? Math.max(rect.width, 168) : rect.width;
+    const width = Math.max(120, Math.min(desiredWidth, vw - VIEWPORT_PADDING * 2));
+
+    let left = rect.left;
+    if (left + width > vw - VIEWPORT_PADDING) {
+      left = Math.max(VIEWPORT_PADDING, Math.min(rect.right - width, vw - width - VIEWPORT_PADDING));
+    } else {
+      left = Math.max(VIEWPORT_PADDING, left);
+    }
+
+    const rowHeight = hasDescriptions ? 52 : 36;
+    const estimatedHeight = Math.min(MAX_MENU_HEIGHT, Math.max(44, options.length * rowHeight + 12));
+    const spaceBelow = vh - rect.bottom - VIEWPORT_PADDING - TRIGGER_GAP;
+    const spaceAbove = rect.top - VIEWPORT_PADDING - TRIGGER_GAP;
+    const openUpward = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
+
+    if (openUpward) {
+      return {
+        style: {
+          position: 'fixed',
+          left,
+          width,
+          bottom: Math.max(VIEWPORT_PADDING, vh - rect.top + TRIGGER_GAP),
+          maxHeight: Math.max(100, Math.min(MAX_MENU_HEIGHT, spaceAbove)),
+          zIndex: 80
+        }
+      };
+    }
+
+    return {
+      style: {
+        position: 'fixed',
+        left,
+        width,
+        top: Math.max(VIEWPORT_PADDING, rect.bottom + TRIGGER_GAP),
+        maxHeight: Math.max(100, Math.min(MAX_MENU_HEIGHT, spaceBelow)),
+        zIndex: 80
+      }
+    };
+  }, [compact, hasDescriptions, options.length]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuLayout(null);
+      return;
+    }
+    const layout = computePortalLayout();
+    if (!layout) {
+      setOpen(false);
+      return;
+    }
+    setMenuLayout(layout);
+  }, [open, computePortalLayout]);
 
   useEffect(() => {
     if (!open) {
       return;
     }
     const handlePointerDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
-        setOpen(false);
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (rootRef.current?.contains(target) || menuRef.current?.contains(target))
+      ) {
+        return;
       }
+      setOpen(false);
     };
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault();
         event.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
       }
     };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown, true);
+    const handleReposition = (event: Event) => {
+      // Ignore scrolling inside the dropdown menu itself.
+      if (event.type === 'scroll' && event.target instanceof Node && menuRef.current?.contains(event.target)) {
+        return;
+      }
+      const nextLayout = computePortalLayout();
+      if (!nextLayout) {
+        setOpen(false);
+      } else {
+        setMenuLayout(nextLayout);
+      }
     };
-  }, [open]);
+
+    document.addEventListener('mousedown', handlePointerDown, true);
+    document.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('scroll', handleReposition, true);
+    window.addEventListener('resize', handleReposition);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown, true);
+      document.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('scroll', handleReposition, true);
+      window.removeEventListener('resize', handleReposition);
+    };
+  }, [open, computePortalLayout]);
 
   const openMenu = () => {
-    if (triggerRef.current) {
-      const rect = triggerRef.current.getBoundingClientRect();
-      const estimatedHeight = Math.min(248, options.length * 52 + 12);
-      // Respect the tightest clipping boundary (either viewport or an enclosing scroll container).
-      let bottomBound = window.innerHeight;
-      let topBound = 0;
-      let node: HTMLElement | null = triggerRef.current.parentElement;
-      while (node) {
-        const style = window.getComputedStyle(node);
-        if (/(auto|scroll|hidden)/.test(style.overflowY)) {
-          const parentRect = node.getBoundingClientRect();
-          bottomBound = Math.min(bottomBound, parentRect.bottom);
-          topBound = Math.max(topBound, parentRect.top);
-        }
-        node = node.parentElement;
-      }
-      const spaceBelow = bottomBound - rect.bottom;
-      const spaceAbove = rect.top - topBound;
-      setOpenUpward(spaceBelow < estimatedHeight && spaceAbove > spaceBelow);
-    }
     setHighlightedIndex(selectedIndex >= 0 ? selectedIndex : 0);
     setOpen(true);
   };
@@ -119,9 +210,10 @@ export function SelectMenu<T extends string>({
         setHighlightedIndex((prev) => (prev - 1 + options.length) % Math.max(1, options.length));
       }
     } else if (event.key === 'Enter' || event.key === ' ') {
-      if (open && options[highlightedIndex]) {
+      const highlighted = options[highlightedIndex];
+      if (open && highlighted) {
         event.preventDefault();
-        commitOption(options[highlightedIndex].value);
+        commitOption(highlighted.value);
       }
     }
   };
@@ -130,6 +222,68 @@ export function SelectMenu<T extends string>({
     surface === 'nested'
       ? 'bg-[var(--surface-field-nested)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:ring-[var(--ink-muted)]'
       : 'bg-[var(--surface-field)] ring-1 ring-inset ring-[var(--edge-whisper)] hover:bg-[var(--surface-active)]';
+
+  const portalMenu =
+    open && menuLayout && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            ref={menuRef}
+            id={listboxId}
+            role="listbox"
+            aria-label={ariaLabel}
+            data-fg-select-portal="true"
+            style={menuLayout.style}
+            className="fg-popover-menu pointer-events-auto overflow-y-auto p-1"
+          >
+            {options.map((opt, idx) => {
+              const isSelected = opt.value === value;
+              const isHighlighted = idx === highlightedIndex;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onMouseEnter={() => setHighlightedIndex(idx)}
+                  onClick={() => commitOption(opt.value)}
+                  className={`flex w-full items-start justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                    isHighlighted
+                      ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-primary)] hover:bg-[var(--surface-hover)]'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                    <span
+                      className={`truncate text-[12.5px] leading-snug ${
+                        isSelected ? 'font-medium text-[var(--ink-primary)]' : 'font-normal'
+                      }`}
+                    >
+                      {opt.label}
+                    </span>
+                    {opt.description && (
+                      <span className="text-[11px] leading-snug text-[var(--ink-muted)]">
+                        {opt.description}
+                      </span>
+                    )}
+                  </div>
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
+                    {isSelected && (
+                      <Check
+                        size={13}
+                        weight="bold"
+                        aria-hidden="true"
+                        className="text-[var(--accent-ink)]"
+                      />
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>,
+          document.body
+        )
+      : null;
 
   return (
     <div ref={rootRef} className={`relative ${compact ? 'inline-block' : 'w-full'}`}>
@@ -161,61 +315,7 @@ export function SelectMenu<T extends string>({
         />
       </button>
 
-      {open && (
-        <div
-          id={listboxId}
-          role="listbox"
-          aria-label={ariaLabel}
-          className={`fg-popover-menu absolute left-0 right-0 z-[75] max-h-[240px] overflow-y-auto p-1 ${
-            openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-          } ${compact ? 'min-w-[168px]' : ''}`}
-        >
-          {options.map((opt, idx) => {
-            const isSelected = opt.value === value;
-            const isHighlighted = idx === highlightedIndex;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                onMouseEnter={() => setHighlightedIndex(idx)}
-                onClick={() => commitOption(opt.value)}
-                className={`flex w-full items-start justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                  isHighlighted
-                    ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-primary)] hover:bg-[var(--surface-hover)]'
-                }`}
-              >
-                <div className="min-w-0 flex-1 flex flex-col gap-0.5">
-                  <span
-                    className={`truncate text-[12.5px] leading-snug ${
-                      isSelected ? 'font-medium text-[var(--ink-primary)]' : 'font-normal'
-                    }`}
-                  >
-                    {opt.label}
-                  </span>
-                  {opt.description && (
-                    <span className="text-[11px] leading-snug text-[var(--ink-muted)]">
-                      {opt.description}
-                    </span>
-                  )}
-                </div>
-                <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
-                  {isSelected && (
-                    <Check
-                      size={13}
-                      weight="bold"
-                      aria-hidden="true"
-                      className="text-[var(--accent)]"
-                    />
-                  )}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {portalMenu}
     </div>
   );
 }

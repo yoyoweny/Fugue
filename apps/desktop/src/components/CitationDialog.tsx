@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { BookOpenText, ClockCounterClockwise } from '@phosphor-icons/react';
 import type { KnowledgeDocumentMeta } from '@fugue/protocol';
 import { formatAccessTier, getMessages, type EffectiveLocale } from '../i18n';
@@ -10,7 +11,33 @@ export interface CitationDialogProps {
   citation: ActiveCitationModal | null;
   documents: KnowledgeDocumentMeta[];
   excerpts: Record<string, KnowledgeDocumentExcerpt>;
+  onLoadExcerpt?: (
+    docId: string,
+    startLine: number,
+    endLine: number
+  ) => Promise<KnowledgeDocumentExcerpt | string | undefined>;
+  excerptLoading?: boolean;
+  excerptError?: string | null;
   onClose: () => void;
+}
+
+function buildExcerptFromRawText(
+  docId: string,
+  startLine: number,
+  endLine: number,
+  rawText: string
+): KnowledgeDocumentExcerpt {
+  const rawLines = rawText.replace(/\r\n/g, '\n').split('\n');
+  const firstLineNumber = rawLines.length >= endLine ? 1 : Math.max(1, startLine);
+  return {
+    docId,
+    sectionId: 'live',
+    sectionPath: `L${startLine}${endLine > startLine ? `-L${endLine}` : ''}`,
+    lines: rawLines.map((content, idx) => ({
+      lineNumber: firstLineNumber + idx,
+      content
+    }))
+  };
 }
 
 export function CitationDialog({
@@ -18,12 +45,66 @@ export function CitationDialog({
   citation,
   documents,
   excerpts,
+  onLoadExcerpt,
+  excerptLoading: externalLoading = false,
+  excerptError: externalError = null,
   onClose
 }: CitationDialogProps) {
   const m = getMessages(locale);
 
+  const [fetchedExcerpt, setFetchedExcerpt] = useState<KnowledgeDocumentExcerpt | null>(null);
+  const [internalLoading, setInternalLoading] = useState(false);
+  const [internalError, setInternalError] = useState<string | null>(null);
+
+  const cachedExcerpt = citation ? excerpts[citation.docId] : undefined;
+
+  useEffect(() => {
+    setFetchedExcerpt(null);
+    setInternalError(null);
+
+    if (!citation || cachedExcerpt || !onLoadExcerpt) {
+      setInternalLoading(false);
+      return;
+    }
+
+    const { docId, startLine, endLine } = citation;
+    let cancelled = false;
+    setInternalLoading(true);
+    void onLoadExcerpt(docId, startLine, endLine)
+      .then((result) => {
+        if (cancelled) {
+          return;
+        }
+        if (typeof result === 'string') {
+          const trimmed = result.trim();
+          if (trimmed.length > 0) {
+            setFetchedExcerpt(buildExcerptFromRawText(docId, startLine, endLine, result));
+          }
+        } else if (result && result.lines.length > 0) {
+          setFetchedExcerpt(result);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setInternalError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setInternalLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [citation?.docId, citation?.startLine, citation?.endLine, cachedExcerpt, onLoadExcerpt]);
+
   const doc = citation ? documents.find((d) => d.docId === citation.docId) : undefined;
-  const excerpt = citation ? excerpts[citation.docId] : undefined;
+  const excerpt = cachedExcerpt ?? (fetchedExcerpt?.docId === citation?.docId ? fetchedExcerpt : undefined);
+  const isLoading = externalLoading || internalLoading;
+  const loadError = externalError || internalError;
+
   const lineageDocs = doc
     ? documents
         .filter((d) => d.lineageId === doc.lineageId)
@@ -35,6 +116,25 @@ export function CitationDialog({
         citation.endLine > citation.startLine ? `-L${citation.endLine}` : ''
       }`
     : '';
+
+  const formatStatusBadge = (status: KnowledgeDocumentMeta['status']) => {
+    if (status === 'active') {
+      return {
+        label: m.kb.statusActive,
+        className: 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+      };
+    }
+    if (status === 'archived') {
+      return {
+        label: m.kb.archivedStatus,
+        className: 'bg-[var(--surface-field)] text-[var(--ink-muted)]'
+      };
+    }
+    return {
+      label: m.kb.statusSuperseded,
+      className: 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+    };
+  };
 
   return (
     <DialogShell
@@ -54,22 +154,19 @@ export function CitationDialog({
             <span className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
               {lineRangeTag}
             </span>
-            {doc && (
-              <>
-                <span
-                  className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-medium ${
-                    doc.status === 'active'
-                      ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
-                      : 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
-                  }`}
-                >
-                  {doc.version} · {doc.status === 'active' ? m.kb.statusActive : m.kb.statusSuperseded}
-                </span>
-                <span className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]">
-                  {formatAccessTier(doc.accessTier, locale)}
-                </span>
-              </>
-            )}
+            {doc && (() => {
+              const badge = formatStatusBadge(doc.status);
+              return (
+                <>
+                  <span className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-medium ${badge.className}`}>
+                    {doc.version} · {badge.label}
+                  </span>
+                  <span className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]">
+                    {formatAccessTier(doc.accessTier, locale)}
+                  </span>
+                </>
+              );
+            })()}
           </div>
         ) : undefined
       }
@@ -103,7 +200,19 @@ export function CitationDialog({
               </span>
             </div>
 
-            {excerpt ? (
+            {isLoading ? (
+              <div className="flex items-center gap-2 py-3 text-[12.5px] text-[var(--ink-muted)]">
+                <span className="fg-dot-pulse" aria-hidden="true" />
+                <span>{m.kb.loadingExcerpt}</span>
+              </div>
+            ) : loadError ? (
+              <div
+                role="alert"
+                className="rounded-lg bg-[var(--tone-rose-soft)] px-3 py-2 text-[12.5px] text-[var(--tone-rose)]"
+              >
+                {m.kb.excerptLoadFailed}: {loadError}
+              </div>
+            ) : excerpt ? (
               <div className="overflow-x-auto rounded-xl bg-[var(--surface-code)] p-3 font-mono text-[12px] leading-relaxed">
                 {excerpt.lines.map((line) => {
                   const highlighted =
@@ -120,7 +229,7 @@ export function CitationDialog({
                       <span
                         className={
                           highlighted
-                            ? 'font-semibold text-[var(--accent)] select-none'
+                            ? 'font-semibold text-[var(--accent-ink)] select-none'
                             : 'text-[var(--ink-muted)] select-none'
                         }
                       >
@@ -147,6 +256,7 @@ export function CitationDialog({
                 <div className="flex flex-col gap-1">
                   {lineageDocs.map((rev) => {
                     const isCited = rev.docId === citation.docId;
+                    const badge = formatStatusBadge(rev.status);
                     return (
                       <div
                         key={rev.docId}
@@ -156,13 +266,7 @@ export function CitationDialog({
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] font-medium ${
-                                rev.status === 'active'
-                                  ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
-                                  : 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
-                              }`}
-                            >
+                            <span className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] font-medium ${badge.className}`}>
                               {rev.version}
                             </span>
                             <span className="font-mono text-[11.5px] text-[var(--ink-muted)]">
@@ -170,7 +274,7 @@ export function CitationDialog({
                             </span>
                           </div>
                           {isCited && (
-                            <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                            <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)]">
                               {m.citation.citedBadge}
                             </span>
                           )}

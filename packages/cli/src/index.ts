@@ -357,6 +357,8 @@ export function formatEventLine(envelope: EventEnvelope): string {
   switch (payload.type) {
     case 'run.started':
       return `${prefix} run.started model=${payload.modelId} workspace=${payload.workspaceRoot}`;
+    case 'message.user':
+      return `${prefix} message.user turn=${payload.turn} id=${payload.messageId}${payload.source ? ` source=${payload.source}` : ''} text=${JSON.stringify(payload.text)}`;
     case 'turn.llm_request':
       return `${prefix} turn.llm_request turn=${payload.turn} estInputTokens=${payload.estimatedInputTokens} alpha=${payload.calibrationFactor.toFixed(3)} cacheSegments=${payload.cacheBreakpoints.length} cacheBreakpoints=[${payload.cacheBreakpoints.join(',')}]`;
     case 'message.delta':
@@ -365,6 +367,8 @@ export function formatEventLine(envelope: EventEnvelope): string {
       return `${prefix} turn.llm_response turn=${payload.turn} stop=${payload.stopReason} tokens(in=${payload.usage.inputTokens}, cacheRead=${payload.usage.cacheReadTokens}, cacheWrite=${payload.usage.cacheWriteTokens}, out=${payload.usage.outputTokens}${payload.usage.reasoningTokens !== undefined ? `, reasoning=${payload.usage.reasoningTokens}` : ''}) ttft=${payload.ttftMs}ms latency=${payload.totalLatencyMs}ms`;
     case 'tool.approval_required':
       return `${prefix} tool.approval_required callId=${payload.callId} tool=${payload.toolName} args=${JSON.stringify(payload.args)}`;
+    case 'tool.approval_resolved':
+      return `${prefix} tool.approval_resolved callId=${payload.callId} tool=${payload.toolName} approved=${payload.approved}${payload.feedback ? ` feedback=${JSON.stringify(payload.feedback)}` : ''}`;
     case 'tool.started':
       return `${prefix} tool.started callId=${payload.callId} tool=${payload.toolName} args=${JSON.stringify(payload.args)}`;
     case 'tool.finished':

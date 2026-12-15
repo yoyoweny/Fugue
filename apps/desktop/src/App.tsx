@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  ArrowClockwise,
   ArrowRight,
   FolderPlus,
   GitBranch,
   NotePencil,
   SidebarSimple,
   SlidersHorizontal,
-  Sparkle
+  Sparkle,
+  WarningCircle
 } from '@phosphor-icons/react';
 import { inferProviderAccountId } from '@fugue/protocol';
 import { ChatStage } from './components/ChatStage';
@@ -18,7 +20,7 @@ import { SettingsDialog, type SettingsSection } from './components/SettingsDialo
 import { RegisterProjectDialog } from './components/SetupDialogs';
 import { Sidebar } from './components/Sidebar';
 import { FugueMark } from './components/ui/FugueMark';
-import { getMessages, resolveEffectiveLocale } from './i18n';
+import { getMessages, modKeyLabel, resolveEffectiveLocale } from './i18n';
 import { pickWorkspaceDirectory } from './services/daemon-client';
 import { computeSweetSpotGauge } from './state/inspector-metrics';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
@@ -52,8 +54,11 @@ export function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const [settingsInitialProviderId, setSettingsInitialProviderId] = useState<string | null>(null);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
+  const [activeCollabGroupId, setActiveCollabGroupId] = useState<string | null>(null);
+  const [restartingDaemon, setRestartingDaemon] = useState(false);
 
   const macOverlay = useMemo(() => isMacOverlayWindow(), []);
+  const mod = useMemo(() => modKeyLabel(), []);
 
   const locale = useMemo(
     () => resolveEffectiveLocale(state.localePreference),
@@ -98,7 +103,10 @@ export function App() {
   );
 
   const activeProject = useMemo(
-    () => state.projects.find((p) => p.projectId === (activeAgent?.projectId ?? state.activeProjectId)),
+    () =>
+      state.projects.find(
+        (p) => p.projectId === (activeAgent?.projectId ?? state.activeProjectId)
+      ),
     [state.projects, activeAgent, state.activeProjectId]
   );
 
@@ -107,10 +115,26 @@ export function App() {
 
   const enabledModels = store.listEnabledModels();
   const enabledBridges = useMemo(
-    () => state.bridgeStatuses.filter((b) => b.enabled),
+    () => state.bridgeStatuses.filter((b) => b.enabled && b.available),
     [state.bridgeStatuses]
   );
   const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
+
+  const settingsProject = useMemo(
+    () =>
+      state.projectSettingsProjectId
+        ? realProjects.find((p) => p.projectId === state.projectSettingsProjectId) ?? null
+        : null,
+    [realProjects, state.projectSettingsProjectId]
+  );
+
+  const anyDialogOpen =
+    settingsDialogOpen ||
+    projectDialogOpen ||
+    Boolean(settingsProject) ||
+    Boolean(state.activeCitation);
+
+  const isDaemonError = state.connectionMode === 'error';
 
   const openSettings = useCallback(
     (
@@ -125,6 +149,18 @@ export function App() {
     },
     []
   );
+
+  const handleRestartDaemon = useCallback(async () => {
+    if (restartingDaemon) {
+      return;
+    }
+    setRestartingDaemon(true);
+    try {
+      await store.restartDaemon();
+    } finally {
+      setRestartingDaemon(false);
+    }
+  }, [restartingDaemon, store]);
 
   const handleNewStandaloneChat = useCallback(() => {
     if (!hasAnyActiveModel) {
@@ -145,13 +181,48 @@ export function App() {
     [hasAnyActiveModel, openSettings, m.stage.needModelBanner, store]
   );
 
+  const handleIdleNewChat = useCallback(() => {
+    if (!hasAnyActiveModel) {
+      openSettings('providers', m.stage.needModelBanner);
+      return;
+    }
+    const targetProjectId =
+      activeProject && activeProject.projectId !== GENERAL_PROJECT_ID
+        ? activeProject.projectId
+        : null;
+    store.startNewChatDraft(targetProjectId);
+  }, [hasAnyActiveModel, openSettings, m.stage.needModelBanner, activeProject, store]);
+
   // Global keyboard shortcuts (Cmd/Ctrl+B sidebar, Cmd/Ctrl+N new chat, Cmd/Ctrl+I inspector, Cmd/Ctrl+, settings)
   useEffect(() => {
     const handleGlobalKey = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey) {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
+        return;
+      }
+      if (isDaemonError) {
         return;
       }
       const key = event.key.toLowerCase();
+      if (event.key === ',') {
+        const otherModalOpen =
+          projectDialogOpen || Boolean(settingsProject) || Boolean(state.activeCitation);
+        if (otherModalOpen) {
+          return;
+        }
+        event.preventDefault();
+        setSettingsDialogOpen((prev) => {
+          if (!prev) {
+            setSettingsSection('general');
+            setSettingsNotice(null);
+            setSettingsInitialProviderId(null);
+          }
+          return !prev;
+        });
+        return;
+      }
+      if (anyDialogOpen) {
+        return;
+      }
       if (key === 'b') {
         event.preventDefault();
         store.toggleSidebar();
@@ -163,35 +234,35 @@ export function App() {
           event.preventDefault();
           store.toggleInspector();
         }
-      } else if (event.key === ',') {
-        event.preventDefault();
-        setSettingsDialogOpen((prev) => {
-          if (!prev) {
-            setSettingsSection('general');
-            setSettingsNotice(null);
-            setSettingsInitialProviderId(null);
-          }
-          return !prev;
-        });
       }
     };
     window.addEventListener('keydown', handleGlobalKey);
     return () => {
       window.removeEventListener('keydown', handleGlobalKey);
     };
-  }, [store, activeAgent, handleNewStandaloneChat]);
+  }, [
+    store,
+    activeAgent,
+    handleNewStandaloneChat,
+    anyDialogOpen,
+    isDaemonError,
+    projectDialogOpen,
+    settingsProject,
+    state.activeCitation
+  ]);
 
   const handleAddProjectFlow = useCallback(
     async (bindToDraft = false) => {
       if (isTauriEnvironment()) {
-        const pickedPath = await pickWorkspaceDirectory();
-        if (pickedPath) {
-          const added = await store.addProjectWorkspace(pickedPath);
-          if (bindToDraft && added) {
-            store.setDraftProject(added.projectId);
+        try {
+          const pickedPath = await pickWorkspaceDirectory();
+          if (pickedPath) {
+            await store.addProjectWorkspace(pickedPath, undefined, { bindToDraft });
           }
+          return;
+        } catch {
+          // Fall back to the manual project registration dialog when native picker/registration fails.
         }
-        return;
       }
       setProjectDialogBindToDraft(bindToDraft);
       setProjectDialogOpen(true);
@@ -205,11 +276,17 @@ export function App() {
   }, [store, activeAgent, state.activeProjectId, state.agents]);
 
   const projectGroups = useMemo(() => {
-    if (!activeAgent || activeAgent.projectId === GENERAL_PROJECT_ID) {
+    const targetProjectId =
+      activeAgent && activeAgent.projectId !== GENERAL_PROJECT_ID
+        ? activeAgent.projectId
+        : state.activeProjectId && state.activeProjectId !== GENERAL_PROJECT_ID
+          ? state.activeProjectId
+          : null;
+    if (!targetProjectId) {
       return [];
     }
-    return state.collabGroups.filter((g) => g.projectId === activeAgent.projectId);
-  }, [state.collabGroups, activeAgent]);
+    return state.collabGroups.filter((g) => g.projectId === targetProjectId);
+  }, [state.collabGroups, activeAgent, state.activeProjectId]);
 
   const activeMembership = useMemo(
     () =>
@@ -224,11 +301,17 @@ export function App() {
   );
 
   const activeGroup = useMemo(() => {
+    if (activeCollabGroupId) {
+      const explicit = projectGroups.find((g) => g.groupId === activeCollabGroupId);
+      if (explicit) {
+        return explicit;
+      }
+    }
     if (activeMembership) {
       return projectGroups.find((g) => g.groupId === activeMembership.groupId);
     }
     return projectGroups[0];
-  }, [activeMembership, projectGroups]);
+  }, [activeCollabGroupId, activeMembership, projectGroups]);
 
   const activeGroupTasks = useMemo(
     () => (activeGroup ? state.tasks.filter((t) => t.groupId === activeGroup.groupId) : []),
@@ -261,7 +344,11 @@ export function App() {
   const projectApprovals = useMemo(
     () =>
       activeAgent
-        ? state.approvals.filter((a) => a.projectId === activeAgent.projectId)
+        ? state.approvals.filter(
+            (a) =>
+              a.projectId === activeAgent.projectId &&
+              (activeAgent.projectId !== GENERAL_PROJECT_ID || a.agentId === activeAgent.agentId)
+          )
         : [],
     [state.approvals, activeAgent]
   );
@@ -335,7 +422,10 @@ export function App() {
   }, [state.inspectorTurns, activeAgent]);
 
   const latestTurn = useMemo(
-    () => [...agentInspectorTurns].sort((a, b) => b.turn - a.turn)[0],
+    () =>
+      [...agentInspectorTurns].sort(
+        (a, b) => b.timestamp - a.timestamp || b.turn - a.turn
+      )[0],
     [agentInspectorTurns]
   );
 
@@ -360,14 +450,6 @@ export function App() {
   }, [state.compactions, activeAgent]);
 
   const teamCompletedCount = activeGroupTasks.filter((t) => t.status === 'completed').length;
-
-  const settingsProject = useMemo(
-    () =>
-      state.projectSettingsProjectId
-        ? realProjects.find((p) => p.projectId === state.projectSettingsProjectId) ?? null
-        : null,
-    [realProjects, state.projectSettingsProjectId]
-  );
 
   const handleSendFromStage = useCallback(
     async (prompt: string) => {
@@ -401,6 +483,14 @@ export function App() {
       ? 'pl-[150px]'
       : 'pl-[84px]';
   const isBootingDesktop = isTauriEnvironment() && state.connectionMode === 'connecting';
+  const hasRealWorktree = Boolean(
+    activeAgent &&
+      activeAgent.isolationMode === 'git_worktree' &&
+      (activeAgent.worktreeBranch || activeAgent.worktreePath)
+  );
+  const idleProjectSelected = Boolean(
+    activeProject && activeProject.projectId !== GENERAL_PROJECT_ID
+  );
 
   if (isBootingDesktop) {
     return (
@@ -408,7 +498,55 @@ export function App() {
         data-tauri-drag-region
         className="fg-drag-region flex h-[100dvh] w-full items-center justify-center bg-[var(--surface-canvas)]"
       >
-        <FugueMark size={24} className="text-[var(--ink-muted)] opacity-50" />
+        <FugueMark size={24} className="pointer-events-none text-[var(--ink-muted)] opacity-50" />
+      </div>
+    );
+  }
+
+  if (isDaemonError) {
+    return (
+      <div className="flex h-[100dvh] w-full flex-col bg-[var(--surface-canvas)]">
+        <div
+          data-tauri-drag-region
+          className="fg-drag-region h-[40px] w-full shrink-0"
+        />
+        <main className="flex flex-1 flex-col items-center justify-center px-8 pb-16 text-center">
+          <div className="flex max-w-[520px] flex-col items-center gap-4">
+            <div className="inline-flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]">
+              <WarningCircle size={22} weight="fill" aria-hidden="true" />
+            </div>
+            <h1 className="text-balance text-[19px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+              {m.daemon.daemonErrorTitle}
+            </h1>
+            <p className="text-balance text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
+              {m.daemon.daemonErrorDetail}
+            </p>
+            {state.connectionNote && (
+              <pre
+                role="alert"
+                className="max-h-[200px] w-full overflow-auto rounded-xl bg-[var(--surface-code)] p-3.5 text-left font-mono text-[11.5px] leading-relaxed text-[var(--ink-secondary)] whitespace-pre-wrap break-words"
+              >
+                {state.connectionNote}
+              </pre>
+            )}
+            <button
+              type="button"
+              disabled={restartingDaemon}
+              onClick={() => void handleRestartDaemon()}
+              className="mt-1 inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              <ArrowClockwise
+                size={14}
+                weight="bold"
+                className={restartingDaemon ? 'animate-spin' : ''}
+                aria-hidden="true"
+              />
+              <span>
+                {restartingDaemon ? m.daemon.daemonRetrying : m.daemon.daemonRestart}
+              </span>
+            </button>
+          </div>
+        </main>
       </div>
     );
   }
@@ -429,7 +567,7 @@ export function App() {
           type="button"
           aria-pressed={state.sidebarOpen}
           aria-label={m.topbar.toggleSidebar}
-          title={`${m.topbar.toggleSidebar} (⌘B)`}
+          title={`${m.topbar.toggleSidebar} (${mod}B)`}
           onClick={() => store.toggleSidebar()}
           className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
         >
@@ -440,7 +578,7 @@ export function App() {
           <button
             type="button"
             aria-label={m.sidebar.newChat}
-            title={`${m.sidebar.newChat} (⌘N)`}
+            title={`${m.sidebar.newChat} (${mod}N)`}
             onClick={handleNewStandaloneChat}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
           >
@@ -465,22 +603,27 @@ export function App() {
         connectionMode={state.connectionMode}
         streamStatus={state.streamStatus}
         onSelectProject={(projectId) => {
+          setActiveCollabGroupId(null);
           store.selectProject(projectId);
           store.setActiveMainView('chat');
         }}
         onSelectAgent={(agentId) => {
+          setActiveCollabGroupId(null);
           store.selectAgent(agentId);
           store.setActiveMainView('chat');
         }}
         onNewStandaloneChat={handleNewStandaloneChat}
         onAddProject={() => {
-          void handleAddProjectFlow();
+          void handleAddProjectFlow(false);
         }}
         onCreateProjectAgent={handleCreateProjectAgent}
         onOpenProjectSettings={(projectId) => store.openProjectSettings(projectId)}
         onRenameAgent={(agentId, displayName) => store.renameAgent(agentId, displayName)}
         onDeleteAgent={(agentId) => store.deleteAgent(agentId)}
-        onOpenCollab={(agentId) => {
+        onOpenCollab={(agentId, groupId) => {
+          if (groupId) {
+            setActiveCollabGroupId(groupId);
+          }
           if (agentId) {
             store.selectAgent(agentId);
           }
@@ -491,6 +634,9 @@ export function App() {
         onRetryConnection={() => {
           void store.bootstrap();
         }}
+        onRestartDaemon={() => {
+          void handleRestartDaemon();
+        }}
       />
 
       <main className="relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)]">
@@ -499,7 +645,7 @@ export function App() {
           data-tauri-drag-region
           className={`fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-3 pr-5 ${stageHeaderLeftPad}`}
         >
-          <div className="fg-no-drag flex min-w-0 items-center gap-2.5">
+          <div className="pointer-events-none flex min-w-0 items-center gap-2.5">
             {activeAgent && (
               <div className="flex min-w-0 items-baseline gap-2.5">
                 <h1 className="truncate text-[14.5px] font-semibold tracking-[-0.012em] text-[var(--ink-primary)]">
@@ -508,10 +654,14 @@ export function App() {
                 <span className="shrink-0 text-[12.5px] text-[var(--ink-muted)]">
                   {isStandaloneActive ? m.chat.standaloneLabel : activeProject?.name}
                 </span>
-                {activeAgent.isolationMode === 'git_worktree' ? (
+                {hasRealWorktree ? (
                   <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
                     <GitBranch size={11} weight="regular" aria-hidden="true" />
-                    <span>{m.chat.isolatedBranch(activeAgent.worktreeBranch ?? 'worktree')}</span>
+                    <span>
+                      {m.chat.isolatedBranch(
+                        activeAgent.worktreeBranch ?? activeAgent.baseBranch ?? 'worktree'
+                      )}
+                    </span>
                   </span>
                 ) : activeAgent.baseBranch ? (
                   <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
@@ -544,7 +694,7 @@ export function App() {
             {activeAgent && projectGroups.length > 0 && (
               <div
                 role="tablist"
-                aria-label="Conversation or Team View"
+                aria-label={m.topbar.viewSwitcherLabel}
                 className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-rail)] p-0.5"
               >
                 <button
@@ -572,7 +722,7 @@ export function App() {
               <button
                 type="button"
                 aria-expanded={state.inspectorOpen}
-                title={`${m.chat.inspectorBtn} (⌘I)`}
+                title={`${m.chat.inspectorBtn} (${mod}I)`}
                 onClick={() => store.toggleInspector()}
                 className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                   state.inspectorOpen
@@ -616,15 +766,21 @@ export function App() {
             <section className="flex flex-1 flex-col items-center justify-center px-8 pb-16 text-center">
               <div className="flex max-w-[380px] flex-col items-center gap-5">
                 <FugueMark size={24} className="text-[var(--ink-muted)] opacity-60" />
-                <p className="text-[14px] text-[var(--ink-secondary)]">{m.stage.idleTitle}</p>
+                <p className="text-[14px] text-[var(--ink-secondary)]">
+                  {idleProjectSelected && activeProject ? activeProject.name : m.stage.idleTitle}
+                </p>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={handleNewStandaloneChat}
+                    onClick={handleIdleNewChat}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
                   >
                     <NotePencil size={15} weight="regular" aria-hidden="true" />
-                    <span>{m.stage.idleNewChat}</span>
+                    <span>
+                      {idleProjectSelected
+                        ? m.projectSettings.newProjectAgent
+                        : m.stage.idleNewChat}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -646,16 +802,18 @@ export function App() {
                 locale={locale}
                 projectAgents={projectAgents}
                 groups={projectGroups}
+                activeGroupId={activeGroup?.groupId}
                 members={state.collabMembers}
                 tasks={state.tasks}
                 boardMessages={state.boardMessages}
+                onSelectGroup={(groupId) => setActiveCollabGroupId(groupId)}
                 onSelectAgent={(agentId) => {
                   store.selectAgent(agentId);
                   store.setActiveMainView('chat');
                 }}
-                onPostBoardMessage={(groupId, content, mentions) => {
-                  void store.postHumanBoardMessage(groupId, content, mentions);
-                }}
+                onPostBoardMessage={(groupId, content, mentions) =>
+                  store.postHumanBoardMessage(groupId, content, mentions)
+                }
               />
             </div>
           </div>
@@ -683,9 +841,10 @@ export function App() {
             activeActivity={activeAgent ? state.agentActivityById[activeAgent.agentId] : undefined}
             diffs={agentDiffs}
             approvals={projectApprovals}
-            onSendPrompt={(prompt) => {
-              void handleSendFromStage(prompt);
-            }}
+            onSendPrompt={(prompt) => handleSendFromStage(prompt)}
+            onRetryFailedMessage={(errorMsgId, prompt) =>
+              store.retryFailedMessage(errorMsgId, prompt)
+            }
             onAbortRun={(agentId) => {
               void store.abortActiveRun(agentId);
             }}
@@ -729,6 +888,9 @@ export function App() {
         citation={state.activeCitation}
         documents={state.kbDocuments}
         excerpts={state.kbExcerpts}
+        onLoadExcerpt={(docId, startLine, endLine) =>
+          store.loadCitationExcerpt(docId, startLine, endLine)
+        }
         onClose={() => store.closeCitation()}
       />
 
@@ -744,10 +906,9 @@ export function App() {
             ? async () => {
                 const picked = await pickWorkspaceDirectory();
                 if (picked) {
-                  const added = await store.addProjectWorkspace(picked);
-                  if (projectDialogBindToDraft && added) {
-                    store.setDraftProject(added.projectId);
-                  }
+                  await store.addProjectWorkspace(picked, undefined, {
+                    bindToDraft: projectDialogBindToDraft
+                  });
                   setProjectDialogOpen(false);
                   setProjectDialogBindToDraft(false);
                 }
@@ -755,10 +916,9 @@ export function App() {
             : undefined
         }
         onSubmit={async (name, workspaceRoot) => {
-          const added = await store.addProjectWorkspace(workspaceRoot, name || undefined);
-          if (projectDialogBindToDraft && added) {
-            store.setDraftProject(added.projectId);
-          }
+          await store.addProjectWorkspace(workspaceRoot, name || undefined, {
+            bindToDraft: projectDialogBindToDraft
+          });
           setProjectDialogBindToDraft(false);
         }}
       />
@@ -775,6 +935,17 @@ export function App() {
           const lastLine = excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
           store.openCitation(docId, firstLine, lastLine);
         }}
+        onRenameProject={async (projectId, name) => {
+          await store.renameProject(projectId, name);
+        }}
+        onDeleteProject={(projectId) => store.deleteProject(projectId)}
+        onCreateCollection={async (input) => {
+          await store.createKbCollection(input);
+        }}
+        onIngestDocument={async (input) => {
+          await store.ingestKbDocument(input);
+        }}
+        onDeleteDocument={(docId) => store.deleteKbDocument(docId)}
       />
 
       <SettingsDialog
@@ -789,6 +960,7 @@ export function App() {
         credentials={state.providerCredentials}
         providerAccounts={state.providerAccounts}
         bridges={state.bridgeStatuses}
+        models={state.models}
         configuredModels={state.configuredModels}
         fetchedModelsByProvider={state.fetchedModelsByProvider}
         fetchedModelsByAccount={state.fetchedModelsByAccount}
@@ -805,6 +977,9 @@ export function App() {
         onSaveCredential={(provider, apiKey, baseUrl, providerId) =>
           store.setProviderCredential(provider, apiKey, baseUrl, providerId)
         }
+        onUpdateBaseUrl={(provider, baseUrl, providerId) =>
+          store.updateProviderBaseUrl(provider, baseUrl, providerId)
+        }
         onClearCredential={(provider, providerId) =>
           store.clearProviderCredential(provider, providerId)
         }
@@ -812,6 +987,7 @@ export function App() {
           store.fetchProviderModels(provider, apiKey, baseUrl, providerId)
         }
         onUpdateModelConfig={(params) => store.updateModelConfig(params)}
+        onRemoveModel={(modelId) => store.removeModelConfig(modelId)}
         onConfigureBridge={(params) => store.configureBridge(params)}
         onInspectDocument={(docId) => {
           const excerpt = state.kbExcerpts[docId];
@@ -819,6 +995,13 @@ export function App() {
           const lastLine = excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
           store.openCitation(docId, firstLine, lastLine);
         }}
+        onCreateKbCollection={async (input) => {
+          await store.createKbCollection(input);
+        }}
+        onIngestKbDocument={async (input) => {
+          await store.ingestKbDocument(input);
+        }}
+        onDeleteKbDocument={(docId) => store.deleteKbDocument(docId)}
       />
     </div>
   );

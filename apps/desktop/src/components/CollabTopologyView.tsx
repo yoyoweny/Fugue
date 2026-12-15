@@ -8,22 +8,32 @@ import type {
   CollabGroupMember
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../i18n';
+import { SelectMenu } from './ui/SelectMenu';
 
 export interface CollabTopologyViewProps {
   locale: EffectiveLocale;
   projectAgents: AgentInstanceSummary[];
   groups: CollabGroup[];
+  activeGroupId?: string;
   members: CollabGroupMember[];
   tasks: BlackboardTask[];
   boardMessages: BoardMessage[];
+  onSelectGroup?: (groupId: string) => void;
   onSelectAgent: (agentId: string) => void;
-  onPostBoardMessage: (groupId: string, content: string, mentions: string[]) => void;
+  onPostBoardMessage: (
+    groupId: string,
+    content: string,
+    mentions: string[]
+  ) => void | Promise<void>;
 }
 
+const INLINE_MENTION_RE = /(?:^|[\s(（【,，;；:：])@([A-Za-z0-9_.-]+)/g;
+
 function extractAtMentions(text: string): string[] {
-  const matches = text.matchAll(/@([A-Za-z0-9._-]+)/g);
   const unique = new Set<string>();
-  for (const match of matches) {
+  INLINE_MENTION_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = INLINE_MENTION_RE.exec(text)) !== null) {
     if (match[1]) {
       unique.add(match[1]);
     }
@@ -31,21 +41,49 @@ function extractAtMentions(text: string): string[] {
   return Array.from(unique);
 }
 
+function formatMessageTime(timestamp: number): string {
+  try {
+    return new Date(timestamp).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch {
+    return '';
+  }
+}
+
 export function CollabTopologyView({
   locale,
   projectAgents,
   groups,
+  activeGroupId,
   members,
   tasks,
   boardMessages,
+  onSelectGroup,
   onSelectAgent,
   onPostBoardMessage
 }: CollabTopologyViewProps) {
   const m = getMessages(locale);
+  const [localGroupId, setLocalGroupId] = useState<string>('');
   const [boardDraft, setBoardDraft] = useState('');
+  const [posting, setPosting] = useState(false);
+  const [postError, setPostError] = useState<string | null>(null);
   const boardInputId = useId();
 
-  const activeGroup = groups[0];
+  const resolvedGroupId = activeGroupId ?? localGroupId;
+  const activeGroup =
+    groups.find((g) => g.groupId === resolvedGroupId) ?? groups[0];
+
+  const handleGroupChange = (nextGroupId: string) => {
+    setPostError(null);
+    if (onSelectGroup) {
+      onSelectGroup(nextGroupId);
+    } else {
+      setLocalGroupId(nextGroupId);
+    }
+  };
+
   const groupMembers = activeGroup
     ? members.filter((mem) => mem.groupId === activeGroup.groupId)
     : [];
@@ -61,14 +99,23 @@ export function CollabTopologyView({
     aliasByAgentId.set(mem.agentId, mem.memberAlias);
   }
 
-  const handleBoardSubmit = (event: FormEvent) => {
+  const handleBoardSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!activeGroup || !boardDraft.trim()) {
+    const trimmed = boardDraft.trim();
+    if (!activeGroup || !trimmed || posting) {
       return;
     }
-    const mentions = extractAtMentions(boardDraft);
-    onPostBoardMessage(activeGroup.groupId, boardDraft, mentions);
-    setBoardDraft('');
+    const mentions = extractAtMentions(trimmed);
+    setPosting(true);
+    setPostError(null);
+    try {
+      await onPostBoardMessage(activeGroup.groupId, trimmed, mentions);
+      setBoardDraft('');
+    } catch (err) {
+      setPostError(err instanceof Error && err.message ? err.message : m.collab.postFailed);
+    } finally {
+      setPosting(false);
+    }
   };
 
   if (!activeGroup) {
@@ -99,19 +146,33 @@ export function CollabTopologyView({
       {/* Group Overview & Member Switcher */}
       <section className="flex flex-col gap-3.5">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center gap-2">
-              <UsersThree size={16} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
-              <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
-                {activeGroup.name}
-              </h2>
+          <div className="flex flex-col gap-1 min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <UsersThree size={16} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                <h2 className="truncate text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+                  {activeGroup.name}
+                </h2>
+              </div>
+              {groups.length > 1 && (
+                <SelectMenu
+                  ariaLabel={m.collab.selectGroup}
+                  value={activeGroup.groupId}
+                  options={groups.map((grp) => ({
+                    value: grp.groupId,
+                    label: grp.name
+                  }))}
+                  onChange={handleGroupChange}
+                  compact
+                />
+              )}
             </div>
             <p className="text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
               {activeGroup.sharedGoal}
             </p>
           </div>
           {activeGroup.leadAgentId && (
-            <span className="rounded-md bg-[var(--surface-field)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-secondary)]">
+            <span className="shrink-0 rounded-md bg-[var(--surface-field)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-secondary)]">
               {m.collab.leadLabel}: @{aliasByAgentId.get(activeGroup.leadAgentId) ?? activeGroup.leadAgentId}
             </span>
           )}
@@ -229,42 +290,63 @@ export function CollabTopologyView({
           <span className="text-[12px] text-[var(--ink-muted)]">{m.collab.boardHint}</span>
         </div>
 
-        <div className="flex flex-col gap-1.5">
-          {groupBoard.map((post) => {
-            const authorLabel = post.authorAgentId
-              ? `@${aliasByAgentId.get(post.authorAgentId) ?? post.authorAgentId}`
-              : m.collab.humanLabel;
-            return (
-              <article
-                key={post.msgSeq}
-                className="flex flex-col gap-1 rounded-lg bg-[var(--surface-rail)] px-3.5 py-2.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-mono text-[12px] font-semibold text-[var(--ink-primary)]">
-                    {authorLabel}
-                  </span>
-                  {post.mentions.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1">
-                      {post.mentions.map((target) => (
-                        <span
-                          key={target}
-                          className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--accent)]"
-                        >
-                          @{target}
+        {groupBoard.length === 0 ? (
+          <p className="py-2 text-[12.5px] text-[var(--ink-muted)]">{m.collab.emptyBoard}</p>
+        ) : (
+          <div className="flex flex-col gap-1.5">
+            {groupBoard.map((post) => {
+              const authorLabel = post.authorAgentId
+                ? `@${aliasByAgentId.get(post.authorAgentId) ?? post.authorAgentId}`
+                : m.collab.humanLabel;
+              const timeStr = formatMessageTime(post.createdAt);
+              return (
+                <article
+                  key={post.msgSeq}
+                  className="flex flex-col gap-1 rounded-lg bg-[var(--surface-rail)] px-3.5 py-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[12px] font-semibold text-[var(--ink-primary)]">
+                        {authorLabel}
+                      </span>
+                      {timeStr && (
+                        <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                          {timeStr}
                         </span>
-                      ))}
+                      )}
                     </div>
-                  )}
-                </div>
-                <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)]">
-                  {post.content}
-                </p>
-              </article>
-            );
-          })}
-        </div>
+                    {post.mentions.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {post.mentions.map((target) => (
+                          <span
+                            key={target}
+                            className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--accent-ink)]"
+                          >
+                            @{target}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                    {post.content}
+                  </p>
+                </article>
+              );
+            })}
+          </div>
+        )}
 
-        <form onSubmit={handleBoardSubmit} className="flex items-center gap-2">
+        {postError && (
+          <div
+            role="alert"
+            className="rounded-lg bg-[var(--tone-rose-soft)] px-3 py-2 text-[12.5px] text-[var(--tone-rose)]"
+          >
+            {postError}
+          </div>
+        )}
+
+        <form onSubmit={(e) => void handleBoardSubmit(e)} className="flex items-center gap-2">
           <label htmlFor={boardInputId} className="sr-only">
             {m.collab.boardPlaceholder}
           </label>
@@ -272,13 +354,17 @@ export function CollabTopologyView({
             id={boardInputId}
             type="text"
             value={boardDraft}
-            onChange={(e) => setBoardDraft(e.target.value)}
+            disabled={posting}
+            onChange={(e) => {
+              setBoardDraft(e.target.value);
+              if (postError) setPostError(null);
+            }}
             placeholder={m.collab.boardPlaceholder}
-            className="flex-1 min-w-[200px] rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+            className="flex-1 min-w-[200px] rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] disabled:opacity-55"
           />
           <button
             type="submit"
-            disabled={!boardDraft.trim()}
+            disabled={posting || !boardDraft.trim()}
             className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             <PaperPlaneRight size={13} weight="fill" aria-hidden="true" />

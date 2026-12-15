@@ -20,6 +20,13 @@ export function resolveEffectiveLocale(preference: LocalePreference): EffectiveL
   return 'en';
 }
 
+export function modKeyLabel(): string {
+  if (typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+    return '⌘';
+  }
+  return 'Ctrl+';
+}
+
 export interface Messages {
   common: {
     close: string;
@@ -47,6 +54,13 @@ export interface Messages {
   topbar: {
     toggleSidebar: string;
     pendingApprovalCount: (count: number) => string;
+    viewSwitcherLabel: string;
+  };
+  daemon: {
+    daemonErrorTitle: string;
+    daemonErrorDetail: string;
+    daemonRestart: string;
+    daemonRetrying: string;
   };
   sidebar: {
     newChat: string;
@@ -54,6 +68,7 @@ export interface Messages {
     projectsSection: string;
     addProject: string;
     newProjectAgent: string;
+    emptyProjectHint: string;
     projectSettings: string;
     noProjects: string;
     emptyChats: string;
@@ -63,6 +78,8 @@ export interface Messages {
     noModelStatus: string;
     connectionLost: string;
     retryConnection: string;
+    daemonOffline: string;
+    restartDaemon: string;
     renameChat: string;
     deleteChat: string;
   };
@@ -92,11 +109,16 @@ export interface Messages {
     statusThinking: string;
     statusResponding: string;
     statusRunningTool: (toolName: string) => string;
+    toolRunning: string;
     errorTitle: string;
     credentialErrorTitle: string;
+    missingKeyErrorTitle: string;
+    authRejectedErrorTitle: string;
     openProviderSettings: string;
     retryPrompt: string;
     abortedNotice: string;
+    previousTurnRunningError: string;
+    unknownModelError: string;
     fallbackBanner: (fromLabel: string, toModel: string, detail?: string) => string;
     changesTitle: (count: number) => string;
   };
@@ -123,6 +145,7 @@ export interface Messages {
     contextRingTitle: (pct: number, used: string, limit: string) => string;
     send: string;
     stop: string;
+    quickCommandsLabel: string;
     slashTeamHint: string;
     slashNewHint: string;
   };
@@ -145,8 +168,10 @@ export interface Messages {
     contextBudget: string;
     usedOfTrigger: (used: string, trigger: string) => string;
     headroom: string;
+    overflowLabel: string;
     calibration: string;
     compactionHistory: string;
+    compactionHistoryLabel: string;
     noCompactions: string;
     compactionGen: (prev: number | null, next: number) => string;
     tokensSaved: (before: string, after: string) => string;
@@ -154,11 +179,19 @@ export interface Messages {
     cacheRead: string;
     cacheWrite: string;
     ttft: string;
+    latencyLabel: string;
     outputTokens: string;
+    reasoningTokensLabel: string;
+    tokensIn: string;
+    tokensOut: string;
     breakpoints: string;
     rawRequest: string;
+    copyJson: string;
+    copiedJson: string;
     noRequestSnapshot: string;
     turnTimeline: string;
+    turnLabel: (seq: number) => string;
+    inspectingTurnBadge: (seq: number) => string;
     slotNames: {
       goal: string;
       consensus: string;
@@ -173,6 +206,7 @@ export interface Messages {
   collab: {
     noTeamTitle: string;
     noTeamBody: string;
+    selectGroup: string;
     leadLabel: string;
     colTodo: string;
     colDoing: string;
@@ -182,8 +216,10 @@ export interface Messages {
     dependsOn: string;
     boardTitle: string;
     boardHint: string;
+    emptyBoard: string;
     boardPlaceholder: string;
     post: string;
+    postFailed: string;
     humanLabel: string;
   };
   kb: {
@@ -195,13 +231,31 @@ export interface Messages {
     statusAll: string;
     statusActive: string;
     statusSuperseded: string;
+    archivedStatus: string;
     collectionsTitle: string;
+    createCollection: string;
+    collectionName: string;
+    collectionNamePlaceholder: string;
+    collectionTierLabel: string;
+    ingestDocument: string;
+    documentCollectionLabel: string;
+    documentTitle: string;
+    documentTitlePlaceholder: string;
+    documentVersionLabel: string;
+    documentContent: string;
+    documentContentPlaceholder: string;
+    importMarkdownFile: string;
+    deleteDocument: string;
+    deleteDocumentConfirm: string;
+    needCollectionFirst: string;
     timelineTitle: (count: number) => string;
     emptyResults: string;
     inspectSource: string;
     effectiveWindow: string;
     untilPresent: string;
     revisionsCount: (count: number) => string;
+    loadingExcerpt: string;
+    excerptLoadFailed: string;
   };
   settings: {
     title: string;
@@ -269,14 +323,29 @@ export interface Messages {
     bridgeEffortLabel: string;
     bridgeFallbackLabel: string;
     bridgeFallbackNone: string;
+    clearFallback: string;
     bridgeSaveConfig: string;
     configured: string;
     notConfigured: string;
+    verified: string;
+    unverified: string;
+    invalid: string;
+    fromEnv: string;
+    legacyHint: string;
+    updateBaseUrl: string;
+    searchModelsPlaceholder: string;
+    removeModel: string;
   };
   projectSettings: {
     title: (name: string) => string;
     workspacePath: string;
     kbSectionTitle: string;
+    renameProject: string;
+    renameProjectPlaceholder: string;
+    deleteProject: string;
+    deleteProjectHint: string;
+    deleteProjectConfirm: string;
+    newProjectAgent: string;
   };
   citation: {
     titleFallback: (docId: string) => string;
@@ -325,7 +394,14 @@ const ZH_CN: Messages = {
   },
   topbar: {
     toggleSidebar: '切换侧边栏',
-    pendingApprovalCount: (count) => `${count} 项待确认`
+    pendingApprovalCount: (count) => `${count} 项待确认`,
+    viewSwitcherLabel: '对话或协作视图'
+  },
+  daemon: {
+    daemonErrorTitle: '本地引擎未能启动',
+    daemonErrorDetail: 'Fugue 无法连接本地运行引擎，请检查下方诊断信息后重启引擎。',
+    daemonRestart: '重启引擎',
+    daemonRetrying: '正在重启引擎…'
   },
   sidebar: {
     newChat: '新对话',
@@ -333,6 +409,7 @@ const ZH_CN: Messages = {
     projectsSection: '项目',
     addProject: '添加本地项目',
     newProjectAgent: '在此项目新建 Agent',
+    emptyProjectHint: '新建 Agent',
     projectSettings: '项目设置与知识库',
     noProjects: '添加本地项目',
     emptyChats: '暂无对话',
@@ -342,12 +419,14 @@ const ZH_CN: Messages = {
     noModelStatus: '未配置模型',
     connectionLost: '连接已中断',
     retryConnection: '重试',
+    daemonOffline: '引擎已离线',
+    restartDaemon: '重启',
     renameChat: '重命名',
     deleteChat: '删除'
   },
   stage: {
     setupTitle: '连接你的第一个模型',
-    setupDesc: '接入 API 密钥，或在设置中手动启用本地 Codex CLI 后即可开始对话。',
+    setupDesc: '接入 API 密钥，或在设置中手动启用本地 Codex CLI / OpenCode 后即可开始对话。',
     setupCta: '配置模型提供商',
     idleTitle: '选择一个对话，或从左侧开始',
     idleNewChat: '新建对话',
@@ -371,11 +450,16 @@ const ZH_CN: Messages = {
     statusThinking: '正在深度思考…',
     statusResponding: '正在生成回复…',
     statusRunningTool: (toolName) => `正在执行 ${toolName}…`,
+    toolRunning: '正在调用工具…',
     errorTitle: '请求未完成',
     credentialErrorTitle: '尚未配置模型 API 密钥',
+    missingKeyErrorTitle: '尚未配置模型 API 密钥',
+    authRejectedErrorTitle: 'API 密钥鉴权失败',
     openProviderSettings: '前往配置密钥',
     retryPrompt: '重试',
     abortedNotice: '已停止本次生成',
+    previousTurnRunningError: '当前对话已有回复正在生成，请等待完成或先停止。',
+    unknownModelError: '模型请求失败，未返回详细错误信息。',
     fallbackBanner: (fromLabel, toModel, detail) =>
       `${fromLabel} 暂不可用或额度已满，已自动切至 ${toModel} 继续${detail ? ` · ${detail}` : ''}`,
     changesTitle: (count) => `代码改动（${count}）`
@@ -401,9 +485,10 @@ const ZH_CN: Messages = {
     worktreeActive: '已开启独立分支隔离（Git Worktree）',
     worktreeDraftTooltip: '基于所选分支创建独立 Git Worktree，与主目录代码互不干扰',
     contextRingTitle: (pct, used, limit) =>
-      `上下文已用 ${pct}%（${used} / 压缩阈值 ${limit}）· 点击展开透视`,
+      `上下文已用 ${pct}%（${used} / 触发点 ${limit}）· 点击展开透视`,
     send: '发送',
     stop: '停止生成',
+    quickCommandsLabel: '快捷指令',
     slashTeamHint: '/team 让当前项目内的 Agent 结组协作',
     slashNewHint: '/new 开启一个新对话'
   },
@@ -424,10 +509,12 @@ const ZH_CN: Messages = {
     tabRequest: '缓存与请求',
     tabTrace: '轮次记录',
     contextBudget: '当前上下文占用',
-    usedOfTrigger: (used, trigger) => `已用 ${used} / 自动压缩阈值 ${trigger}`,
-    headroom: '距离压缩余量',
+    usedOfTrigger: (used, trigger) => `已用 ${used} / 自动压缩触发点 ${trigger}`,
+    headroom: '距离触发余量',
+    overflowLabel: '超出触发点',
     calibration: '估算校准系数',
     compactionHistory: '记忆压缩记录',
+    compactionHistoryLabel: '选择压缩记录',
     noCompactions: '尚未触发自动压缩。',
     compactionGen: (prev, next) => `第 ${prev ?? 0} → ${next} 代`,
     tokensSaved: (before, after) => `${before} → ${after} tokens`,
@@ -435,11 +522,19 @@ const ZH_CN: Messages = {
     cacheRead: '缓存读取',
     cacheWrite: '缓存写入',
     ttft: '首字耗时',
+    latencyLabel: '总耗时',
     outputTokens: '输出 Tokens',
+    reasoningTokensLabel: '思考 Tokens',
+    tokensIn: '输入',
+    tokensOut: '输出',
     breakpoints: '缓存断点',
     rawRequest: '脱敏请求原文',
+    copyJson: '复制 JSON',
+    copiedJson: '已复制',
     noRequestSnapshot: '本轮暂无请求记录。',
     turnTimeline: '调用轮次',
+    turnLabel: (seq) => `第 ${seq} 次调用`,
+    inspectingTurnBadge: (seq) => `当前查看 · 第 ${seq} 次调用`,
     slotNames: {
       goal: '1. 核心目标与约束',
       consensus: '2. 已达成方案共识',
@@ -454,6 +549,7 @@ const ZH_CN: Messages = {
   collab: {
     noTeamTitle: '当前没有协作小组',
     noTeamBody: '各 Agent 默认独立工作。在项目对话中直接让它协作，即可按需组建任务小组。',
+    selectGroup: '切换协作小组',
     leadLabel: '负责人',
     colTodo: '待办',
     colDoing: '进行中',
@@ -463,8 +559,10 @@ const ZH_CN: Messages = {
     dependsOn: '依赖',
     boardTitle: '小组沟通记录',
     boardHint: '仅唤醒被 @点名 的成员',
+    emptyBoard: '暂无小组沟通记录，可在下方发言或 @某位成员。',
     boardPlaceholder: '在小组内发言或 @某位成员…',
     post: '发送',
+    postFailed: '发送失败，请稍后重试。',
     humanLabel: '你'
   },
   kb: {
@@ -476,13 +574,31 @@ const ZH_CN: Messages = {
     statusAll: '全部版本',
     statusActive: '现行有效',
     statusSuperseded: '已被修订',
+    archivedStatus: '已归档',
     collectionsTitle: '知识集合',
+    createCollection: '新建知识集合',
+    collectionName: '集合名称',
+    collectionNamePlaceholder: '例如：架构规范、产品文档…',
+    collectionTierLabel: '默认权限级别',
+    ingestDocument: '导入文档',
+    documentCollectionLabel: '目标集合',
+    documentTitle: '文档标题',
+    documentTitlePlaceholder: '例如：接口安全规范 v1',
+    documentVersionLabel: '版本号',
+    documentContent: '文档正文（支持 Markdown / 纯文本）',
+    documentContentPlaceholder: '粘贴文档内容，或点击下方按钮导入本地文件…',
+    importMarkdownFile: '从本地导入文件',
+    deleteDocument: '删除文档',
+    deleteDocumentConfirm: '确认删除',
+    needCollectionFirst: '请先创建一个知识集合，再导入文档。',
     timelineTitle: (count) => `文档版本演变（${count}）`,
     emptyResults: '暂无匹配的文档。',
     inspectSource: '查看原文',
     effectiveWindow: '生效时间',
     untilPresent: '至今',
-    revisionsCount: (count) => `${count} 个版本`
+    revisionsCount: (count) => `${count} 个版本`,
+    loadingExcerpt: '正在加载原文片段…',
+    excerptLoadFailed: '加载原文片段失败'
   },
   settings: {
     title: '设置',
@@ -529,7 +645,7 @@ const ZH_CN: Messages = {
     addManualModel: '添加',
     modelSettingsTitle: (name) => `模型参数 · ${name}`,
     maxContextLabel: '最大上下文窗口',
-    sweetSpotLabel: '自动压缩阈值（有效上下文）',
+    sweetSpotLabel: '有效上下文上限',
     maxOutputLabel: '单次最大输出上限',
     advancedParamsToggle: '高级参数',
     advancedParamsHint: '拉取模型时已自动同步接口上限；仅在私有中转未返回时需手动修正。',
@@ -552,14 +668,29 @@ const ZH_CN: Messages = {
     bridgeEffortLabel: '默认思考深度',
     bridgeFallbackLabel: '周额度用尽时自动回退模型',
     bridgeFallbackNone: '不回退（仅提示）',
+    clearFallback: '不回退（仅提示）',
     bridgeSaveConfig: '保存配置',
     configured: '已配置',
-    notConfigured: '未配置'
+    notConfigured: '未配置',
+    verified: '已验证',
+    unverified: '未验证',
+    invalid: '密钥无效',
+    fromEnv: '环境变量',
+    legacyHint: '检测到旧版密钥槽位，建议点击「拉取模型」验证或清除后重新保存。',
+    updateBaseUrl: '保存 Base URL',
+    searchModelsPlaceholder: '筛选模型名称或 ID…',
+    removeModel: '移除模型'
   },
   projectSettings: {
     title: (name) => `项目设置 · ${name}`,
     workspacePath: '项目目录',
-    kbSectionTitle: '项目专属知识库'
+    kbSectionTitle: '项目专属知识库',
+    renameProject: '项目名称',
+    renameProjectPlaceholder: '输入新的项目名称',
+    deleteProject: '移除此项目',
+    deleteProjectHint: '仅从 Fugue 列表中移除项目记录并清理其会话与 worktree，不会删除磁盘上的本地目录。',
+    deleteProjectConfirm: '确认移除项目',
+    newProjectAgent: '在此项目新建 Agent'
   },
   citation: {
     titleFallback: (docId) => `引用溯源 · ${docId}`,
@@ -575,10 +706,10 @@ const ZH_CN: Messages = {
     projectNamePlaceholder: '留空则默认使用文件夹名',
     folderPathLabel: '本地目录路径',
     folderPathPlaceholder: '~/Projects/my-app',
-    folderPathHint: '需填写本机已存在的目录路径。',
+    folderPathHint: '支持绝对路径或以 ~/ 开头的本地目录路径。',
     openProjectSubmit: '添加项目',
     openingProject: '添加中…',
-    pickFromOs: '从访达选择文件夹…'
+    pickFromOs: '选择本地文件夹…'
   }
 };
 
@@ -608,7 +739,14 @@ const EN: Messages = {
   },
   topbar: {
     toggleSidebar: 'Toggle sidebar',
-    pendingApprovalCount: (count) => `${count} pending`
+    pendingApprovalCount: (count) => `${count} pending`,
+    viewSwitcherLabel: 'Conversation or Team View'
+  },
+  daemon: {
+    daemonErrorTitle: 'Local daemon unavailable',
+    daemonErrorDetail: 'Fugue could not connect to its local daemon. Review the diagnostics below and restart.',
+    daemonRestart: 'Restart Daemon',
+    daemonRetrying: 'Restarting daemon…'
   },
   sidebar: {
     newChat: 'New Chat',
@@ -616,6 +754,7 @@ const EN: Messages = {
     projectsSection: 'Projects',
     addProject: 'Add local project',
     newProjectAgent: 'New Agent in this project',
+    emptyProjectHint: 'New Agent',
     projectSettings: 'Project settings & knowledge',
     noProjects: 'Add a local project',
     emptyChats: 'No chats yet',
@@ -625,12 +764,14 @@ const EN: Messages = {
     noModelStatus: 'No model configured',
     connectionLost: 'Connection lost',
     retryConnection: 'Retry',
+    daemonOffline: 'Daemon offline',
+    restartDaemon: 'Restart',
     renameChat: 'Rename',
     deleteChat: 'Delete'
   },
   stage: {
     setupTitle: 'Connect your first model',
-    setupDesc: 'Add an API key or opt in to local Codex CLI in Settings to start chatting.',
+    setupDesc: 'Add an API key or opt in to local Codex CLI / OpenCode in Settings to start chatting.',
     setupCta: 'Configure Model Providers',
     idleTitle: 'Select a conversation, or start a new one',
     idleNewChat: 'New Chat',
@@ -654,11 +795,16 @@ const EN: Messages = {
     statusThinking: 'Thinking…',
     statusResponding: 'Generating reply…',
     statusRunningTool: (toolName) => `Running ${toolName}…`,
+    toolRunning: 'Running tool…',
     errorTitle: 'Request failed',
     credentialErrorTitle: 'API key not configured',
+    missingKeyErrorTitle: 'API key not configured',
+    authRejectedErrorTitle: 'API key rejected',
     openProviderSettings: 'Configure API Key',
     retryPrompt: 'Retry',
     abortedNotice: 'Generation stopped',
+    previousTurnRunningError: 'A previous turn is still running for this conversation.',
+    unknownModelError: 'Model request failed with an unknown error.',
     fallbackBanner: (fromLabel, toModel, detail) =>
       `${fromLabel} reached its quota or is unavailable — switched to ${toModel}${detail ? ` · ${detail}` : ''}`,
     changesTitle: (count) => `Code changes (${count})`
@@ -684,9 +830,10 @@ const EN: Messages = {
     worktreeActive: 'Git worktree isolation enabled',
     worktreeDraftTooltip: 'Create an isolated Git worktree branched from the selected branch',
     contextRingTitle: (pct, used, limit) =>
-      `Context ${pct}% (${used} / ${limit} compaction threshold) · Click to inspect`,
+      `Context ${pct}% (${used} / ${limit} compaction trigger) · Click to inspect`,
     send: 'Send',
     stop: 'Stop generating',
+    quickCommandsLabel: 'Quick commands',
     slashTeamHint: '/team Ask Agents in this project to collaborate',
     slashNewHint: '/new Start a new chat'
   },
@@ -707,10 +854,12 @@ const EN: Messages = {
     tabRequest: 'Cache & Request',
     tabTrace: 'Turns',
     contextBudget: 'Context usage',
-    usedOfTrigger: (used, trigger) => `${used} / ${trigger} compaction threshold`,
+    usedOfTrigger: (used, trigger) => `${used} / ${trigger} compaction trigger`,
     headroom: 'Headroom',
+    overflowLabel: 'Over trigger',
     calibration: 'Calibration factor',
     compactionHistory: 'Memory compaction history',
+    compactionHistoryLabel: 'Select compaction',
     noCompactions: 'No compaction events triggered yet.',
     compactionGen: (prev, next) => `Gen ${prev ?? 0} → ${next}`,
     tokensSaved: (before, after) => `${before} → ${after} tokens`,
@@ -718,11 +867,19 @@ const EN: Messages = {
     cacheRead: 'Cache read',
     cacheWrite: 'Cache write',
     ttft: 'TTFT',
+    latencyLabel: 'Total latency',
     outputTokens: 'Output tokens',
+    reasoningTokensLabel: 'Reasoning tokens',
+    tokensIn: 'in',
+    tokensOut: 'out',
     breakpoints: 'Cache breakpoints',
     rawRequest: 'Redacted request payload',
+    copyJson: 'Copy JSON',
+    copiedJson: 'Copied',
     noRequestSnapshot: 'No request payload recorded for this turn.',
     turnTimeline: 'Recent turns',
+    turnLabel: (seq) => `Call #${seq}`,
+    inspectingTurnBadge: (seq) => `Inspecting · Call #${seq}`,
     slotNames: {
       goal: '1. Goal & Constraints',
       consensus: '2. Architectural Consensus',
@@ -738,6 +895,7 @@ const EN: Messages = {
     noTeamTitle: 'No active team yet',
     noTeamBody:
       'Agents work independently by default. Ask any Agent in a project chat to team up when needed.',
+    selectGroup: 'Switch team',
     leadLabel: 'Lead',
     colTodo: 'To Do',
     colDoing: 'In Progress',
@@ -747,8 +905,10 @@ const EN: Messages = {
     dependsOn: 'Depends on',
     boardTitle: 'Team Feed',
     boardHint: 'Only @mentioned members are woken up',
+    emptyBoard: 'No team messages yet. Post below or @mention a member.',
     boardPlaceholder: 'Message the team or @mention a member…',
     post: 'Send',
+    postFailed: 'Failed to send message. Please retry.',
     humanLabel: 'You'
   },
   kb: {
@@ -760,13 +920,31 @@ const EN: Messages = {
     statusAll: 'All versions',
     statusActive: 'Active',
     statusSuperseded: 'Superseded',
+    archivedStatus: 'Archived',
     collectionsTitle: 'Collections',
+    createCollection: 'New Collection',
+    collectionName: 'Collection name',
+    collectionNamePlaceholder: 'e.g. Architecture Docs, Runbooks…',
+    collectionTierLabel: 'Default access tier',
+    ingestDocument: 'Add Document',
+    documentCollectionLabel: 'Target collection',
+    documentTitle: 'Document title',
+    documentTitlePlaceholder: 'e.g. API Security Policy v1',
+    documentVersionLabel: 'Version',
+    documentContent: 'Document content (Markdown or plain text)',
+    documentContentPlaceholder: 'Paste document content, or import a local Markdown/text file below…',
+    importMarkdownFile: 'Import file',
+    deleteDocument: 'Delete document',
+    deleteDocumentConfirm: 'Confirm delete',
+    needCollectionFirst: 'Create a collection first before adding documents.',
     timelineTitle: (count) => `Version History (${count})`,
     emptyResults: 'No matching documents.',
     inspectSource: 'Inspect',
     effectiveWindow: 'Effective',
     untilPresent: 'present',
-    revisionsCount: (count) => `${count} revisions`
+    revisionsCount: (count) => `${count} revisions`,
+    loadingExcerpt: 'Loading source excerpt…',
+    excerptLoadFailed: 'Failed to load source excerpt'
   },
   settings: {
     title: 'Settings',
@@ -816,7 +994,7 @@ const EN: Messages = {
     addManualModel: 'Add',
     modelSettingsTitle: (name) => `Model Tuning · ${name}`,
     maxContextLabel: 'Max Context Window',
-    sweetSpotLabel: 'Compaction Threshold (Effective Context)',
+    sweetSpotLabel: 'Effective Context Limit',
     maxOutputLabel: 'Max Single-Reply Output',
     advancedParamsToggle: 'Advanced Limits',
     advancedParamsHint: 'Synced automatically from the provider API; only edit manually for custom proxies.',
@@ -840,14 +1018,30 @@ const EN: Messages = {
     bridgeEffortLabel: 'Default Reasoning Effort',
     bridgeFallbackLabel: 'Auto-Fallback Native Model',
     bridgeFallbackNone: 'None (notify only)',
+    clearFallback: 'None (notify only)',
     bridgeSaveConfig: 'Save Bridge Config',
     configured: 'Configured',
-    notConfigured: 'Not configured'
+    notConfigured: 'Not configured',
+    verified: 'Verified',
+    unverified: 'Unverified',
+    invalid: 'Invalid key',
+    fromEnv: 'Env var',
+    legacyHint: 'Legacy key detected. Click Fetch Models to verify, or clear and re-save.',
+    updateBaseUrl: 'Save Base URL',
+    searchModelsPlaceholder: 'Filter models by name or ID…',
+    removeModel: 'Remove model'
   },
   projectSettings: {
     title: (name) => `Project Settings · ${name}`,
     workspacePath: 'Project directory',
-    kbSectionTitle: 'Project Knowledge Base'
+    kbSectionTitle: 'Project Knowledge Base',
+    renameProject: 'Project name',
+    renameProjectPlaceholder: 'Enter project name',
+    deleteProject: 'Remove Project',
+    deleteProjectHint:
+      'Removes this project from Fugue and cleans up its agents/worktrees. Your local files on disk are never deleted.',
+    deleteProjectConfirm: 'Confirm Remove',
+    newProjectAgent: 'New Agent in Project'
   },
   citation: {
     titleFallback: (docId) => `Source · ${docId}`,
@@ -863,10 +1057,10 @@ const EN: Messages = {
     projectNamePlaceholder: 'Defaults to folder name',
     folderPathLabel: 'Local directory path',
     folderPathPlaceholder: '~/Projects/my-app',
-    folderPathHint: 'Must point to an existing local directory.',
+    folderPathHint: 'Must point to an existing local directory (supports ~/ home paths).',
     openProjectSubmit: 'Add Project',
     openingProject: 'Adding…',
-    pickFromOs: 'Choose Folder…'
+    pickFromOs: 'Choose local folder…'
   }
 };
 

@@ -22,6 +22,7 @@ import {
   type FetchRequestInit
 } from './adapter-utils.js';
 import { canonicalizeJsonValue, sanitizeToolSchemas } from './schema-sanitizer.js';
+import { redactKeyFragments } from './url-utils.js';
 
 export interface AnthropicAdapterOptions {
   auth: AuthStrategy;
@@ -50,16 +51,55 @@ const ANTHROPIC_EFFORT_BUDGET_TOKENS: Readonly<Record<ExplicitReasoningEffort, n
   max: 32_768
 };
 
+const ANTHROPIC_EFFORT_RANK_ORDER: readonly Exclude<ExplicitReasoningEffort, 'none'>[] = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+];
+
+function clampAnthropicEffort(
+  effort: ExplicitReasoningEffort,
+  supported: readonly ExplicitReasoningEffort[]
+): ExplicitReasoningEffort | undefined {
+  if (supported.includes(effort)) {
+    return effort;
+  }
+  if (effort === 'none') {
+    return undefined;
+  }
+  const targetRank = ANTHROPIC_EFFORT_RANK_ORDER.indexOf(effort);
+  if (targetRank < 0) {
+    return undefined;
+  }
+  let best: Exclude<ExplicitReasoningEffort, 'none'> | undefined;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < ANTHROPIC_EFFORT_RANK_ORDER.length; i += 1) {
+    const candidate = ANTHROPIC_EFFORT_RANK_ORDER[i];
+    if (!candidate || !supported.includes(candidate)) {
+      continue;
+    }
+    const dist = Math.abs(i - targetRank);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 /**
- * Claude 4.7+ / 5.x models deprecate manual `thinking.budget_tokens` in favor of
- * adaptive thinking with `output_config.effort`.
+ * Claude 4.6+ / 5.x models support adaptive thinking with `output_config.effort`
+ * instead of manual `thinking.budget_tokens`.
  */
 function usesAnthropicAdaptiveEffort(
   modelId: string,
   supportedEfforts: readonly ExplicitReasoningEffort[]
 ): boolean {
   const normalized = modelId.trim().toLowerCase();
-  if (/claude-(?:(?:opus|sonnet|haiku|fable|mythos)-)?(?:5|6|4[.-][789])/.test(normalized)) {
+  if (/claude-(?:(?:opus|sonnet|haiku|fable|mythos)-)?(?:5|6|4[.-][6789])/.test(normalized)) {
     return true;
   }
   return supportedEfforts.includes('xhigh');
@@ -129,7 +169,10 @@ interface AnthropicMessagePayload {
 }
 
 function buildAnthropicMessagesUrl(baseUrl: string): string {
-  const trimmed = baseUrl.replace(/\/+$/, '');
+  let trimmed = baseUrl.replace(/\/+$/, '');
+  if (/\/models$/i.test(trimmed)) {
+    trimmed = trimmed.slice(0, -'/models'.length).replace(/\/+$/, '');
+  }
   if (trimmed.endsWith('/v1/messages')) {
     return trimmed;
   }
@@ -471,17 +514,24 @@ export class AnthropicAdapter implements ModelProviderAdapter {
       normalizedEffort !== 'default'
     ) {
       if (normalizedEffort === 'none') {
-        requestBody.thinking = { type: 'disabled' };
+        if (thinkingSupport.efforts.includes('none')) {
+          requestBody.thinking = { type: 'disabled' };
+        }
         if (request.temperature !== undefined) {
           requestBody.temperature = request.temperature;
         }
       } else {
+        const clampedEffort = clampAnthropicEffort(normalizedEffort, thinkingSupport.efforts);
         const wireEffort =
-          normalizedEffort === 'minimal' && !thinkingSupport.efforts.includes('minimal')
+          clampedEffort === 'minimal' && !thinkingSupport.efforts.includes('minimal')
             ? 'low'
-            : normalizedEffort;
-        requestBody.thinking = { type: 'adaptive' };
-        requestBody.output_config = { effort: wireEffort };
+            : clampedEffort;
+        if (wireEffort !== undefined && wireEffort !== 'none') {
+          requestBody.thinking = { type: 'adaptive' };
+          requestBody.output_config = { effort: wireEffort };
+        } else if (request.temperature !== undefined) {
+          requestBody.temperature = request.temperature;
+        }
       }
     } else {
       let effectiveThinkingBudget: number | undefined;
@@ -501,14 +551,17 @@ export class AnthropicAdapter implements ModelProviderAdapter {
       }
 
       if (effectiveThinkingBudget !== undefined && effectiveThinkingBudget > 0) {
-        // Anthropic requires `max_tokens > budget_tokens` and rejects non-default `temperature`
-        // when Extended Thinking is enabled.
-        if (maxTokens <= effectiveThinkingBudget) {
-          requestBody.max_tokens = effectiveThinkingBudget + 1_024;
+        // Anthropic requires `max_tokens > budget_tokens`, rejects `max_tokens > model.maxOutputTokens`,
+        // and rejects non-default `temperature` when Extended Thinking is enabled.
+        const modelOutputCap = Math.max(2_048, request.model.maxOutputTokens);
+        const maxAllowedBudget = Math.max(1_024, modelOutputCap - 1_024);
+        const clampedBudget = Math.min(effectiveThinkingBudget, maxAllowedBudget);
+        if (maxTokens <= clampedBudget) {
+          requestBody.max_tokens = Math.min(modelOutputCap, clampedBudget + 1_024);
         }
         requestBody.thinking = {
           type: 'enabled',
-          budget_tokens: effectiveThinkingBudget
+          budget_tokens: clampedBudget
         };
       } else if (request.temperature !== undefined) {
         requestBody.temperature = request.temperature;
@@ -537,8 +590,11 @@ export class AnthropicAdapter implements ModelProviderAdapter {
     const response = await this.fetchImpl(url, init);
 
     if (!response.ok) {
-      const errorBody = await response.text().catch(() => '');
-      const summary = extractErrorSummary(errorBody, response.statusText || 'HTTP error');
+      const rawErrorBody = await response.text().catch(() => '');
+      const errorBody = redactKeyFragments(rawErrorBody);
+      const summary = redactKeyFragments(
+        extractErrorSummary(errorBody, response.statusText || 'HTTP error')
+      );
       if (isContextOverflowResponse(response.status, errorBody)) {
         throw new ContextOverflowError(
           `Anthropic context overflow (HTTP ${response.status}): ${summary}`,
@@ -585,11 +641,12 @@ export class AnthropicAdapter implements ModelProviderAdapter {
       const eventType = parsed.type ?? sseEvent.event;
 
       if (eventType === 'error' || parsed.error) {
-        const message = parsed.error?.message ?? 'Anthropic stream error';
-        if (isContextOverflowResponse(400, trimmed)) {
-          throw new ContextOverflowError(`Anthropic context overflow: ${message}`, 400, trimmed);
+        const safeTrimmed = redactKeyFragments(trimmed);
+        const message = redactKeyFragments(parsed.error?.message ?? 'Anthropic stream error');
+        if (isContextOverflowResponse(400, safeTrimmed)) {
+          throw new ContextOverflowError(`Anthropic context overflow: ${message}`, 400, safeTrimmed);
         }
-        throw new ProviderHttpError(`Anthropic stream error: ${message}`, 400, trimmed);
+        throw new ProviderHttpError(`Anthropic stream error: ${message}`, 400, safeTrimmed);
       }
 
       if (eventType === 'message_start') {

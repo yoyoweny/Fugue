@@ -594,6 +594,8 @@ export class GitWorktreeManager {
 
 export interface GitRepositoryInspection {
   isGitRepo: boolean;
+  /** True iff `workspaceRoot` equals the Git repository top-level directory (`--show-toplevel`). */
+  worktreeSupported?: boolean;
   currentBranch?: string;
   branches: string[];
   hasChanges?: boolean;
@@ -612,15 +614,26 @@ export async function inspectGitRepository(
     canonicalRoot = await realpath(workspaceRoot);
     const info = await stat(canonicalRoot);
     if (!info.isDirectory()) {
-      return { isGitRepo: false, branches: [] };
+      return { isGitRepo: false, worktreeSupported: false, branches: [] };
     }
   } catch {
-    return { isGitRepo: false, branches: [] };
+    return { isGitRepo: false, worktreeSupported: false, branches: [] };
   }
 
   const check = await runGit(canonicalRoot, ['rev-parse', '--is-inside-work-tree']);
   if (check.exitCode !== 0 || check.stdout.trim() !== 'true') {
-    return { isGitRepo: false, branches: [] };
+    return { isGitRepo: false, worktreeSupported: false, branches: [] };
+  }
+
+  let worktreeSupported = false;
+  const topLevelRes = await runGit(canonicalRoot, ['rev-parse', '--show-toplevel']);
+  if (topLevelRes.exitCode === 0 && topLevelRes.stdout.trim().length > 0) {
+    try {
+      const gitTopLevel = await realpath(topLevelRes.stdout.trim());
+      worktreeSupported = gitTopLevel === canonicalRoot;
+    } catch {
+      worktreeSupported = false;
+    }
   }
 
   let currentBranch: string | undefined;
@@ -668,6 +681,7 @@ export async function inspectGitRepository(
 
   return {
     isGitRepo: true,
+    worktreeSupported,
     ...(currentBranch !== undefined ? { currentBranch } : {}),
     branches,
     hasChanges

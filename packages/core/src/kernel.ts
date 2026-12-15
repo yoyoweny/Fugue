@@ -59,6 +59,13 @@ export const DEFAULT_SYSTEM_PROMPT = [
   'Use the registered sandboxed tools carefully, inspect errors thoroughly before retrying, and adhere strictly to workspace rules and user constraints.'
 ].join('\n');
 
+export const GENERAL_CHAT_SYSTEM_PROMPT = [
+  'You are Fugue, a helpful, concise, and transparent AI assistant.',
+  'Answer directly in the user\'s language without inventing workspace files, tools, or knowledge bases that are not present.'
+].join('\n');
+
+const GENERAL_WORKSPACE_PROJECT_ID = '__general__';
+
 const ARCHIVED_STUB_PREFIX = '[Archived Tool Output |';
 const COMPACT_RESUME_PREFIX = '[Session compacted into Tier-2 Anchored State Card';
 const DEFAULT_OUTPUT_PREVIEW_CHARS = 400;
@@ -89,6 +96,12 @@ export interface AgentRunInput {
   userPrompt: string;
   groupId?: string;
   sessionId?: string;
+  /** Optional explicit runtime mode: `'general_chat'` avoids workspace/engineering prompt noise and greeting goal-anchor pinning. */
+  mode?: 'general_chat' | 'workspace';
+  /** Optional caller-generated user message ID forwarded into `message.user` for deterministic UI deduplication. */
+  userMessageId?: string;
+  /** Optional provenance tag for `message.user` (default `'user'`). */
+  userMessageSource?: 'user' | 'wakeup';
   /** Verbatim hard constraints appended to Tier-0 SessionGoalAnchor (never rewritten by summaries). */
   hardConstraints?: string[];
   /** Active subdirectory relative path for hierarchical AGENTS.md rule resolution. */
@@ -265,11 +278,35 @@ function truncatePreview(text: string, maxChars: number): string {
   return `${text.slice(0, safeLimit - 3)}...`;
 }
 
+function redactKeyFragments(text: string): string {
+  return text
+    .replace(/\b(?:sk-[A-Za-z0-9*_.-]{8,}|AIza[A-Za-z0-9*_.-]{12,})\b/g, '[REDACTED_KEY]')
+    .replace(/(Bearer\s+)[A-Za-z0-9*_.-]{8,}/gi, '$1[REDACTED_KEY]');
+}
+
 function formatErrorMessage(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message;
+  const raw = err instanceof Error ? err.message : String(err);
+  return redactKeyFragments(raw);
+}
+
+function buildGlobalStaticPrompt(
+  basePrompt: string,
+  model: Pick<ModelProfile, 'id' | 'displayName'>
+): string {
+  const trimmed = basePrompt.trim();
+  const displayName = model.displayName?.trim();
+  const modelLabel =
+    displayName && displayName.length > 0 && displayName !== model.id
+      ? `${displayName} (${model.id})`
+      : model.id;
+  const runtimeLine = `Active Runtime Model: ${modelLabel}`;
+  if (trimmed.length === 0) {
+    return runtimeLine;
   }
-  return String(err);
+  if (trimmed.includes('Active Runtime Model:')) {
+    return trimmed;
+  }
+  return `${trimmed}\n${runtimeLine}`;
 }
 
 function dedupeConstraints(items: readonly string[]): string[] {
@@ -636,8 +673,13 @@ export class NativeRuntimeKernel implements AgentRuntime {
     const sortedToolDefinitions = sortToolDefinitionsDeterministically(this.deps.tools);
     const merger = this.options.stateCardMerger ?? new AnchoredStateCardMerger(this.deps.provider);
     const readFileHeader = this.options.readFileHeader ?? createWorkspaceFileHeaderReader();
-    const globalStaticPrompt =
-      input.systemPrompt ?? this.options.baseSystemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+    const rawGlobalStaticPrompt =
+      input.systemPrompt ??
+      this.options.baseSystemPrompt ??
+      (input.projectId === GENERAL_WORKSPACE_PROJECT_ID
+        ? GENERAL_CHAT_SYSTEM_PROMPT
+        : DEFAULT_SYSTEM_PROMPT);
+    const globalStaticPrompt = buildGlobalStaticPrompt(rawGlobalStaticPrompt, input.model);
 
     const goalAnchor = await this.deps.anchors.loadGoalAnchor(input.projectId, sessionId);
     const projectRules = await this.loadProjectRulesChain(input.workspaceRoot, input.activeSubPath);
@@ -800,13 +842,51 @@ export class NativeRuntimeKernel implements AgentRuntime {
       return;
     }
 
+    let currentUserMessageId: string | undefined;
+    let runProducedAssistantOutput = false;
+    let rollbackCandidateMessages: CanonicalMessage[] | undefined;
+    let notifyRollbackMessages: (() => Promise<void>) | undefined;
+
     try {
-      // Load or persist Tier-0 Session Goal Anchor (append-only verbatim hard constraints)
+      const isGeneralChat =
+        input.mode === 'general_chat' ||
+        (input.mode === undefined && input.projectId === GENERAL_WORKSPACE_PROJECT_ID);
+
+      // Load or persist Tier-0 Session Goal Anchor (append-only verbatim hard constraints).
+      // In general_chat mode, avoid freezing casual greetings (e.g. "你好") as a permanent
+      // Tier-0 objective unless explicit hardConstraints are provided.
       const sessionId = input.sessionId ?? input.runId;
       let goalAnchor = await this.deps.anchors.loadGoalAnchor(input.projectId, sessionId);
       const requestedConstraints = dedupeConstraints(input.hardConstraints ?? []);
 
-      if (!goalAnchor) {
+      if (isGeneralChat) {
+        if (requestedConstraints.length > 0) {
+          if (!goalAnchor) {
+            goalAnchor = {
+              sessionId,
+              initialObjectiveVerbatim: input.userPrompt,
+              hardConstraintsVerbatim: requestedConstraints,
+              updatedAt: Date.now()
+            };
+            await this.deps.anchors.saveGoalAnchor(input.projectId, goalAnchor);
+          } else {
+            const mergedConstraints = dedupeConstraints([
+              ...goalAnchor.hardConstraintsVerbatim,
+              ...requestedConstraints
+            ]);
+            if (mergedConstraints.length !== goalAnchor.hardConstraintsVerbatim.length) {
+              goalAnchor = {
+                ...goalAnchor,
+                hardConstraintsVerbatim: mergedConstraints,
+                updatedAt: Date.now()
+              };
+              await this.deps.anchors.saveGoalAnchor(input.projectId, goalAnchor);
+            }
+          }
+        } else if (goalAnchor && goalAnchor.hardConstraintsVerbatim.length === 0) {
+          goalAnchor = undefined;
+        }
+      } else if (!goalAnchor) {
         goalAnchor = {
           sessionId,
           initialObjectiveVerbatim: input.userPrompt,
@@ -830,10 +910,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
       }
 
       // Load hierarchical project rules, Tier-0 collab snapshot (on-demand), KB catalog map, & historical Tier-2 state card
-      const projectRules = await this.loadProjectRulesChain(
-        input.workspaceRoot,
-        input.activeSubPath
-      );
+      const projectRules = isGeneralChat
+        ? []
+        : await this.loadProjectRulesChain(input.workspaceRoot, input.activeSubPath);
       const collabGroupSnapshot = await this.resolveCollabGroupSnapshot(
         input.projectId,
         input.agentId,
@@ -848,8 +927,11 @@ export class NativeRuntimeKernel implements AgentRuntime {
         await this.deps.anchors.loadStateCard?.(input.projectId, sessionId);
       let dynamicTailSections: string[] = [];
 
-      const globalStaticPrompt =
-        input.systemPrompt ?? this.options.baseSystemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+      const rawGlobalStaticPrompt =
+        input.systemPrompt ??
+        this.options.baseSystemPrompt ??
+        (isGeneralChat ? GENERAL_CHAT_SYSTEM_PROMPT : DEFAULT_SYSTEM_PROMPT);
+      const globalStaticPrompt = buildGlobalStaticPrompt(rawGlobalStaticPrompt, input.model);
 
       const rebuildSystemContext = (): AssembledSystemContext => {
         const segments = assembleContextSegments({
@@ -877,6 +959,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
         (maxTurn, msg) => (msg.turnIndex > maxTurn ? msg.turnIndex : maxTurn),
         0
       );
+      const userTurnIndex = initialTurnBase + 1;
 
       let messagesVersion = 0;
       let lastNotifiedVersion = -1;
@@ -896,14 +979,89 @@ export class NativeRuntimeKernel implements AgentRuntime {
         }
       };
 
-      messages.push({
-        id: `${input.runId}_msg_user_${initialTurnBase}`,
+      const userMessageId =
+        input.userMessageId?.trim() || `${input.runId}_msg_user_${userTurnIndex}`;
+      currentUserMessageId = userMessageId;
+      rollbackCandidateMessages = messages;
+      notifyRollbackMessages = markMessagesMutatedAndNotify;
+
+      const userMessage: CanonicalMessage = {
+        id: userMessageId,
         role: 'user',
-        turnIndex: initialTurnBase,
+        turnIndex: userTurnIndex,
         blocks: [{ type: 'text', text: input.userPrompt }],
         createdAt: Date.now()
-      });
+      };
+      messages.push(userMessage);
       await markMessagesMutatedAndNotify();
+
+      yield await emit({
+        type: 'message.user',
+        turn: userTurnIndex,
+        messageId: userMessage.id,
+        text: input.userPrompt,
+        source: input.userMessageSource ?? 'user'
+      });
+
+      const persistPartialOrRollbackOnAbort = async (
+        turn: number,
+        partialBlocks: readonly ContentBlock[]
+      ): Promise<void> => {
+        const usableBlocks = partialBlocks.filter(
+          (block) =>
+            (block.type === 'text' && block.text.length > 0) ||
+            (block.type === 'thinking' && block.thinking.length > 0)
+        );
+        if (usableBlocks.length > 0) {
+          messages.push({
+            id: `${input.runId}_msg_assistant_${turn}`,
+            role: 'assistant',
+            turnIndex: turn,
+            blocks: usableBlocks.map(cloneContentBlock),
+            createdAt: Date.now()
+          });
+          runProducedAssistantOutput = true;
+          await markMessagesMutatedAndNotify();
+          return;
+        }
+        if (!runProducedAssistantOutput && messages.at(-1)?.id === userMessage.id) {
+          messages.pop();
+          await markMessagesMutatedAndNotify();
+          return;
+        }
+        await flushFinalMessagesIfNeeded();
+      };
+
+      const ensureCompleteToolResults = async (
+        turn: number,
+        parsedCalls: readonly ParsedToolCall[],
+        existingResults: ToolResultContentBlock[],
+        reasonPrefix: string
+      ): Promise<void> => {
+        const completedIds = new Set(existingResults.map((block) => block.callId));
+        for (const call of parsedCalls) {
+          if (completedIds.has(call.callId)) {
+            continue;
+          }
+          existingResults.push({
+            type: 'tool_result',
+            callId: call.callId,
+            toolName: call.toolName,
+            content: `${reasonPrefix}: Tool "${call.toolName}" did not run because execution stopped.`,
+            isError: true
+          });
+        }
+        if (existingResults.length > 0) {
+          messages.push({
+            id: `${input.runId}_msg_tool_${turn}`,
+            role: 'tool',
+            turnIndex: turn,
+            blocks: existingResults,
+            createdAt: Date.now()
+          });
+          await markMessagesMutatedAndNotify();
+        }
+      };
 
       const applyTier2Compaction = async (params: {
         turn: number;
@@ -979,10 +1137,10 @@ export class NativeRuntimeKernel implements AgentRuntime {
         };
       };
 
-      // Unbounded streaming turn loop (no hard round cap, no hard budget kill-switch)
-      for (let turn = 1; ; turn += 1) {
+      // Unbounded streaming turn loop with globally monotonic cross-run turn numbering
+      for (let turn = userTurnIndex; ; turn += 1) {
         if (input.signal?.aborted) {
-          await flushFinalMessagesIfNeeded();
+          await persistPartialOrRollbackOnAbort(turn, []);
           yield await emit({
             type: 'run.finished',
             status: 'aborted',
@@ -1107,6 +1265,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
           try {
             for await (const chunk of this.deps.provider.streamInference(inferenceRequest)) {
               if (input.signal?.aborted) {
+                await persistPartialOrRollbackOnAbort(turn, assistantBlocks);
                 yield await emit({
                   type: 'run.finished',
                   status: 'aborted',
@@ -1262,6 +1421,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
             break;
           } catch (err) {
             if (input.signal?.aborted) {
+              await persistPartialOrRollbackOnAbort(turn, assistantBlocks);
               yield await emit({
                 type: 'run.finished',
                 status: 'aborted',
@@ -1404,13 +1564,19 @@ export class NativeRuntimeKernel implements AgentRuntime {
             blocks: assistantBlocks,
             createdAt: Date.now()
           });
+          runProducedAssistantOutput = true;
           await markMessagesMutatedAndNotify();
         }
 
         // No tool calls -> phase delivery complete
         if (parsedToolCalls.length === 0) {
-          await flushFinalMessagesIfNeeded();
           if (stopReason === 'error') {
+            if (!runProducedAssistantOutput && messages.at(-1)?.id === userMessage.id) {
+              messages.pop();
+              await markMessagesMutatedAndNotify();
+            } else {
+              await flushFinalMessagesIfNeeded();
+            }
             yield await emit({
               type: 'run.finished',
               status: 'failed',
@@ -1420,6 +1586,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
             return;
           }
 
+          await flushFinalMessagesIfNeeded();
           yield await emit({
             type: 'run.finished',
             status: 'completed',
@@ -1484,6 +1651,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
           );
 
           if (input.signal?.aborted) {
+            await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
             yield await emit({
               type: 'run.finished',
               status: 'aborted',
@@ -1517,6 +1685,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
           // Strict serial approval and execution in model-declared order
           for (const call of parsedToolCalls) {
             if (input.signal?.aborted) {
+              await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
               yield await emit({
                 type: 'run.finished',
                 status: 'aborted',
@@ -1596,6 +1765,14 @@ export class NativeRuntimeKernel implements AgentRuntime {
 
                   if (input.signal?.aborted) {
                     yield await emit({
+                      type: 'tool.approval_resolved',
+                      callId: call.callId,
+                      toolName: call.toolName,
+                      approved: false,
+                      feedback: 'Run aborted while awaiting approval.'
+                    });
+                    await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
+                    yield await emit({
                       type: 'run.finished',
                       status: 'aborted',
                       totalUsage: { ...totalUsage }
@@ -1605,6 +1782,15 @@ export class NativeRuntimeKernel implements AgentRuntime {
 
                   approved = decision.approved;
                   denialFeedback = decision.feedback;
+                  yield await emit({
+                    type: 'tool.approval_resolved',
+                    callId: call.callId,
+                    toolName: call.toolName,
+                    approved,
+                    ...(denialFeedback !== undefined && denialFeedback.trim().length > 0
+                      ? { feedback: denialFeedback.trim() }
+                      : {})
+                  });
                 }
 
                 if (!approved) {
@@ -1635,6 +1821,8 @@ export class NativeRuntimeKernel implements AgentRuntime {
                   outcome = await this.executeSingleToolCall(call, toolMap, toolCtx);
 
                   if (input.signal?.aborted) {
+                    toolResultBlocks.push(outcome.toolResult);
+                    await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
                     yield await emit({
                       type: 'run.finished',
                       status: 'aborted',
@@ -1670,16 +1858,8 @@ export class NativeRuntimeKernel implements AgentRuntime {
           }
         }
 
-        messages.push({
-          id: `${input.runId}_msg_tool_${turn}`,
-          role: 'tool',
-          turnIndex: turn,
-          blocks: toolResultBlocks,
-          createdAt: Date.now()
-        });
-        await markMessagesMutatedAndNotify();
-
         if (pauseDetail !== undefined) {
+          await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_PAUSED');
           await flushFinalMessagesIfNeeded();
           yield await emit({
             type: 'run.paused',
@@ -1688,8 +1868,27 @@ export class NativeRuntimeKernel implements AgentRuntime {
           });
           return;
         }
+
+        messages.push({
+          id: `${input.runId}_msg_tool_${turn}`,
+          role: 'tool',
+          turnIndex: turn,
+          blocks: toolResultBlocks,
+          createdAt: Date.now()
+        });
+        await markMessagesMutatedAndNotify();
       }
     } catch (err) {
+      if (
+        !runProducedAssistantOutput &&
+        currentUserMessageId !== undefined &&
+        rollbackCandidateMessages !== undefined &&
+        rollbackCandidateMessages.at(-1)?.id === currentUserMessageId
+      ) {
+        rollbackCandidateMessages.pop();
+        await notifyRollbackMessages?.().catch(() => {});
+      }
+
       if (input.signal?.aborted) {
         yield await emit({
           type: 'run.finished',

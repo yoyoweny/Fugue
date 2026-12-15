@@ -2,6 +2,7 @@ export {
   OrchestratorStore,
   type AgentActiveGroupMembership,
   type OrchestratorStoreOptions,
+  type StoredSessionMessage,
   type TaskUpdatePatch
 } from './store.js';
 
@@ -48,6 +49,7 @@ export {
   type BridgedAgentEngineType,
   type ModelProfileLookup,
   type ModelProfileResolver,
+  type ProviderAuthErrorContext,
   type ProviderResolver,
   type SessionBridge,
   type ToolSetFactory
@@ -73,7 +75,8 @@ export {
 export {
   LocalProviderVault,
   type LocalProviderVaultOptions,
-  type ResolvedProviderAuth
+  type ResolvedProviderAuth,
+  type SetCredentialOptions
 } from './provider-vault.js';
 
 export {
@@ -81,6 +84,7 @@ export {
   type PersistedRuntimeSettings,
   type RuntimeSettingsStoreOptions,
   type StoredBridgeConfig,
+  type StoredBridgeConfigInput,
   type StoredBridgeEngineType
 } from './runtime-config.js';
 

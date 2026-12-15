@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import {
   CaretDown,
   CaretRight,
@@ -19,7 +19,7 @@ import type {
   CollabGroupMember,
   ProjectWorkspace
 } from '@fugue/protocol';
-import { formatLifecycleState, getMessages, type EffectiveLocale } from '../i18n';
+import { formatLifecycleState, getMessages, modKeyLabel, type EffectiveLocale } from '../i18n';
 import type { EventStreamStatus } from '../services/daemon-client';
 import { FugueMark } from './ui/FugueMark';
 
@@ -36,7 +36,7 @@ export interface SidebarProps {
   collabMembers: CollabGroupMember[];
   pendingApprovalAgentIds: ReadonlySet<string>;
   hasAnyActiveModel: boolean;
-  connectionMode: 'connecting' | 'live' | 'demo';
+  connectionMode: 'connecting' | 'live' | 'demo' | 'error';
   streamStatus: EventStreamStatus;
   onSelectProject: (projectId: string) => void;
   onSelectAgent: (agentId: string) => void;
@@ -46,10 +46,11 @@ export interface SidebarProps {
   onOpenProjectSettings: (projectId: string) => void;
   onRenameAgent: (agentId: string, displayName: string) => Promise<void>;
   onDeleteAgent: (agentId: string) => Promise<void>;
-  onOpenCollab: (agentId?: string) => void;
+  onOpenCollab: (agentId?: string, groupId?: string) => void;
   onOpenSettings: () => void;
   onOpenProviders: () => void;
   onRetryConnection: () => void;
+  onRestartDaemon?: () => void;
 }
 
 export function Sidebar({
@@ -78,15 +79,42 @@ export function Sidebar({
   onOpenCollab,
   onOpenSettings,
   onOpenProviders,
-  onRetryConnection
+  onRetryConnection,
+  onRestartDaemon
 }: SidebarProps) {
   const m = getMessages(locale);
+  const mod = modKeyLabel();
 
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [renamingAgentId, setRenamingAgentId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const confirmActionsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!confirmDeleteId) {
+      return;
+    }
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setConfirmDeleteId(null);
+      }
+    };
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && confirmActionsRef.current?.contains(target)) {
+        return;
+      }
+      setConfirmDeleteId(null);
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handlePointerDown, true);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handlePointerDown, true);
+    };
+  }, [confirmDeleteId]);
 
   const beginRename = (agent: AgentInstanceSummary) => {
     setConfirmDeleteId(null);
@@ -98,7 +126,7 @@ export function Sidebar({
     const trimmed = renameDraft.trim();
     setRenamingAgentId(null);
     if (trimmed) {
-      void onRenameAgent(agentId, trimmed);
+      void onRenameAgent(agentId, trimmed).catch(() => undefined);
     }
   };
 
@@ -137,7 +165,7 @@ export function Sidebar({
             onChange={(e) => setRenameDraft(e.target.value)}
             onBlur={() => commitRename(agent.agentId)}
             onKeyDown={(e) => handleRenameKeyDown(e, agent.agentId)}
-            className="mx-1.5 my-0.5 flex-1 min-w-0 rounded-md bg-[var(--surface-elevated)] px-2 py-1 text-[12.5px] text-[var(--ink-primary)] outline-2 outline-[var(--accent)]"
+            className="mx-1.5 my-0.5 flex-1 min-w-0 rounded-md bg-[var(--surface-elevated)] px-2 py-1 text-[12.5px] text-[var(--ink-primary)] outline-2 outline-[var(--accent-ink)]"
           />
         ) : (
           <>
@@ -160,7 +188,14 @@ export function Sidebar({
               )}
             </button>
 
-            <div className="hidden shrink-0 items-center gap-0.5 group-hover:inline-flex group-focus-within:inline-flex">
+            <div
+              ref={isConfirmingDelete ? confirmActionsRef : undefined}
+              className={`shrink-0 items-center gap-0.5 ${
+                isConfirmingDelete
+                  ? 'inline-flex'
+                  : 'hidden group-hover:inline-flex group-focus-within:inline-flex'
+              }`}
+            >
               {isConfirmingDelete ? (
                 <>
                   <button
@@ -169,7 +204,7 @@ export function Sidebar({
                     title={m.common.delete}
                     onClick={() => {
                       setConfirmDeleteId(null);
-                      void onDeleteAgent(agent.agentId);
+                      void onDeleteAgent(agent.agentId).catch(() => undefined);
                     }}
                     className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--tone-rose)] hover:bg-[var(--surface-elevated)] cursor-pointer"
                   >
@@ -215,7 +250,8 @@ export function Sidebar({
   };
 
   // Silent-when-healthy footer status: NEVER display fake "Engine ready" green dot.
-  // Surface an actionable retry link only if an active live stream genuinely disconnects.
+  // Surface actionable recovery only when daemon is offline or live SSE genuinely disconnects.
+  const isDaemonOffline = connectionMode === 'error';
   const isConnectionLost = connectionMode === 'live' && streamStatus === 'error';
 
   return (
@@ -233,7 +269,7 @@ export function Sidebar({
           macOverlay ? 'pl-[114px]' : 'pl-[46px]'
         }`}
       >
-        <div className="flex items-center gap-2 text-[var(--ink-secondary)]">
+        <div className="pointer-events-none flex items-center gap-2 text-[var(--ink-secondary)]">
           <FugueMark size={15} />
           <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
             Fugue
@@ -252,7 +288,7 @@ export function Sidebar({
             <NotePencil size={15} weight="regular" aria-hidden="true" />
             <span>{m.sidebar.newChat}</span>
           </span>
-          <span className="font-mono text-[11px] text-[var(--ink-muted)]">⌘N</span>
+          <span className="font-mono text-[11px] text-[var(--ink-muted)]">{mod}N</span>
         </button>
       </div>
 
@@ -312,13 +348,14 @@ export function Sidebar({
                   }
                 }
                 const ungroupedAgents = projectAgents.filter((a) => !memberByAgentId.has(a.agentId));
+                const isProjectEmpty = projectGroups.length === 0 && ungroupedAgents.length === 0;
 
                 return (
                   <div key={project.projectId} className="flex flex-col gap-0.5">
                     <div
                       className={`group flex items-center gap-0.5 rounded-lg pr-1 transition-colors ${
                         isActiveProject
-                          ? 'text-[var(--ink-primary)]'
+                          ? 'bg-[var(--surface-hover)] text-[var(--ink-primary)] hover:bg-[var(--surface-active)]'
                           : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                       }`}
                     >
@@ -347,7 +384,12 @@ export function Sidebar({
                         ) : (
                           <CaretDown size={12} weight="bold" className="shrink-0 opacity-60" aria-hidden="true" />
                         )}
-                        <FolderSimple size={14} weight="regular" className="shrink-0 opacity-75" aria-hidden="true" />
+                        <FolderSimple
+                          size={14}
+                          weight={isActiveProject ? 'fill' : 'regular'}
+                          className="shrink-0 opacity-75"
+                          aria-hidden="true"
+                        />
                         <span className="truncate">{project.name}</span>
                       </button>
 
@@ -387,7 +429,7 @@ export function Sidebar({
                               <div className="flex items-center gap-0.5">
                                 <button
                                   type="button"
-                                  onClick={() => onOpenCollab(members[0]?.agentId)}
+                                  onClick={() => onOpenCollab(members[0]?.agentId, group.groupId)}
                                   className="flex flex-1 min-w-0 items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                                 >
                                   <span className="flex min-w-0 items-center gap-2">
@@ -445,6 +487,17 @@ export function Sidebar({
                             {ungroupedAgents.map((agent) => renderThreadRow(agent))}
                           </ul>
                         )}
+
+                        {isProjectEmpty && (
+                          <button
+                            type="button"
+                            onClick={() => onCreateProjectAgent(project.projectId)}
+                            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                          >
+                            <Plus size={12} weight="bold" aria-hidden="true" />
+                            <span>{m.sidebar.emptyProjectHint}</span>
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -459,7 +512,7 @@ export function Sidebar({
       <div className="shrink-0 px-3 py-3 flex items-center justify-between gap-2">
         <button
           type="button"
-          title={`${m.sidebar.settings} (⌘,)`}
+          title={`${m.sidebar.settings} (${mod},)`}
           onClick={onOpenSettings}
           className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
         >
@@ -467,7 +520,18 @@ export function Sidebar({
           <span>{m.sidebar.settings}</span>
         </button>
 
-        {isConnectionLost ? (
+        {isDaemonOffline ? (
+          <button
+            type="button"
+            onClick={onRestartDaemon ?? onRetryConnection}
+            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] transition-colors cursor-pointer"
+          >
+            <WarningCircle size={13} weight="fill" aria-hidden="true" />
+            <span>
+              {m.sidebar.daemonOffline} · {m.sidebar.restartDaemon}
+            </span>
+          </button>
+        ) : isConnectionLost ? (
           <button
             type="button"
             onClick={onRetryConnection}

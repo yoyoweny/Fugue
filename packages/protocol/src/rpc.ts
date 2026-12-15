@@ -1,11 +1,12 @@
 import type { AgentEngineType, WorkspaceIsolationMode } from './collaboration.js';
-import type { EventEnvelope } from './events.js';
+import type { EventEnvelope, RedactedRequestSnapshot } from './events.js';
 import type {
   AccessClearanceTier,
   KnowledgeScope,
   ModelTrustDomain,
   TemporalDocStatus
 } from './knowledge.js';
+import type { TokenUsage } from './messages.js';
 import type {
   ExplicitReasoningEffort,
   ModelProfile,
@@ -66,9 +67,32 @@ export interface ProjectInspectGitRpcParams {
 export interface ProjectInspectGitRpcResult {
   projectId: string;
   isGitRepo: boolean;
+  /** True iff `workspaceRoot` is the repository top-level root where managed Git worktrees are supported. */
+  worktreeSupported?: boolean;
   currentBranch?: string;
   branches: string[];
   hasChanges?: boolean;
+}
+
+export interface ProjectDeleteRpcParams {
+  projectId: string;
+}
+
+export interface ProjectDeleteRpcResult {
+  ok: boolean;
+  projectId: string;
+}
+
+export interface ProjectRenameRpcParams {
+  projectId: string;
+  name: string;
+}
+
+export interface ProjectRenameRpcResult {
+  projectId: string;
+  name: string;
+  workspaceRoot: string;
+  createdAt: number;
 }
 
 export interface AgentCreateRpcParams {
@@ -87,11 +111,79 @@ export interface SessionSendRpcParams {
   agentId: string;
   prompt: string;
   runId?: string;
+  /** Optional client-generated message ID for deterministic optimistic UI deduplication against `message.user`. */
+  clientMessageId?: string;
   hardConstraints?: string[];
   activeSubPath?: string;
   compactFocus?: string;
   /** Optional per-turn reasoning effort override (used by native reasoning models and external bridges). */
   reasoningEffort?: ReasoningEffortLevel;
+}
+
+export interface PersistedChatItem {
+  id: string;
+  projectId: string;
+  agentId: string;
+  runId: string;
+  role: 'user' | 'assistant' | 'system';
+  kind?: 'chat' | 'bridge_fallback' | 'error' | 'aborted';
+  turn: number;
+  thinking?: string;
+  text: string;
+  modelId?: string;
+  errorDetail?: string;
+  fallbackNotice?: {
+    fromEngine: Exclude<AgentEngineType, 'native'>;
+    toModelId: string;
+    reason: 'quota_exhausted' | 'rate_limited' | 'unavailable' | 'error';
+    detail: string;
+  };
+  createdAt: number;
+}
+
+export interface PersistedInspectorTurn {
+  id: string;
+  projectId: string;
+  agentId: string;
+  runId: string;
+  turn: number;
+  modelId: string;
+  estimatedInputTokens: number;
+  calibrationFactor: number;
+  effectiveContextLimit: number;
+  triggerThreshold: number;
+  cacheBreakpoints: number[];
+  requestSnapshot?: RedactedRequestSnapshot;
+  usage?: TokenUsage;
+  stopReason?: string;
+  ttftMs?: number;
+  totalLatencyMs?: number;
+  timestamp: number;
+}
+
+export interface PersistedPendingApproval {
+  callId: string;
+  projectId: string;
+  agentId: string;
+  runId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  requestedAt: number;
+}
+
+export interface SessionGetHistoryRpcParams {
+  projectId: string;
+  agentId: string;
+  limit?: number;
+}
+
+export interface SessionGetHistoryRpcResult {
+  projectId: string;
+  agentId: string;
+  latestSeq: number;
+  messages: PersistedChatItem[];
+  inspectorTurns: PersistedInspectorTurn[];
+  pendingApprovals: PersistedPendingApproval[];
 }
 
 export interface SessionSendRpcResult {
@@ -202,6 +294,8 @@ export interface KbReadSectionRpcParams {
   allowedTiers?: AccessClearanceTier[];
 }
 
+export type CredentialVerificationStatus = 'verified' | 'unverified' | 'invalid';
+
 export interface ProviderCredentialStatus {
   provider: ProviderFamily;
   /** Logical provider account / preset slot (e.g. `'openai'`, `'deepseek'`, `'anthropic'`, `'gemini'`, `'custom'`). */
@@ -210,6 +304,10 @@ export interface ProviderCredentialStatus {
   source: 'vault' | 'env' | 'none';
   maskedHint?: string;
   baseUrl?: string;
+  verificationStatus?: CredentialVerificationStatus;
+  verifiedAt?: number;
+  lastError?: string;
+  isLegacy?: boolean;
 }
 
 export interface ProviderListCredentialsRpcResult {
@@ -221,8 +319,11 @@ export interface ProviderListCredentialsRpcResult {
 export interface ProviderSetCredentialRpcParams {
   provider: ProviderFamily;
   providerId?: string;
-  apiKey: string;
+  /** Optional when updating only `baseUrl` on an existing saved credential. */
+  apiKey?: string;
   baseUrl?: string;
+  /** When true, verify the credential against the upstream provider before marking it verified. */
+  verify?: boolean;
 }
 
 export interface ProviderClearCredentialRpcParams {
@@ -252,9 +353,9 @@ export interface BridgeConfigureRpcParams {
   enabled: boolean;
   binaryPath?: string;
   endpointUrl?: string;
-  model?: string;
+  model?: string | null;
   reasoningEffort?: ReasoningEffortLevel;
-  fallbackModelId?: string;
+  fallbackModelId?: string | null;
   /** When enabling, optionally probe local availability immediately (default: true). */
   probeNow?: boolean;
 }
@@ -297,6 +398,8 @@ export interface ProviderModelConfigItem {
   enabled: boolean;
   maxContextWindow: number;
   effectiveContextLimit: number;
+  /** True when the user explicitly customized `effectiveContextLimit` so automatic backfills preserve it. */
+  effectiveContextLimitCustomized?: boolean;
   maxOutputTokens: number;
   trustDomain: ModelTrustDomain;
   baseUrl?: string;
@@ -318,12 +421,22 @@ export interface ModelUpdateConfigRpcParams {
   dialect?: ProviderDialect;
   maxContextWindow?: number;
   effectiveContextLimit?: number;
+  effectiveContextLimitCustomized?: boolean;
   maxOutputTokens?: number;
   trustDomain?: ModelTrustDomain;
   baseUrl?: string;
   thinkingSupport?: ThinkingSupportMode;
   supportedReasoningEfforts?: ExplicitReasoningEffort[];
-  defaultReasoningEffort?: ExplicitReasoningEffort;
+  defaultReasoningEffort?: ExplicitReasoningEffort | null;
+}
+
+export interface ModelRemoveConfigRpcParams {
+  modelId: string;
+}
+
+export interface ModelRemoveConfigRpcResult {
+  ok: boolean;
+  modelId: string;
 }
 
 export interface AgentUpdateConfigRpcParams {

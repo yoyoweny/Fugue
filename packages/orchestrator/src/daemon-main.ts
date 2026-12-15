@@ -39,7 +39,11 @@ import {
   StallWatchdog
 } from './orchestrator.js';
 import { LocalProviderVault } from './provider-vault.js';
-import { RuntimeSettingsStore, type StoredBridgeConfig } from './runtime-config.js';
+import {
+  RuntimeSettingsStore,
+  type StoredBridgeConfig,
+  type StoredBridgeConfigInput
+} from './runtime-config.js';
 import {
   AgentSessionHost,
   type BridgeRegistrationMetadata,
@@ -184,6 +188,8 @@ export async function startLocalDaemonFromEnv(
   const runtimeSettings = new RuntimeSettingsStore({ dataDir });
   const store = new OrchestratorStore(path.join(dataDir, 'orchestrator.sqlite'));
   const orchestrator = new LocalWorkspaceOrchestrator({ store });
+  orchestrator.resetStaleAgentStates();
+  await runtimeSettings.healStaleModelContextLimits();
   const modelRegistry = new ModelRegistry();
 
   // Restore user-persisted model configurations (enablement, sweet spots, custom remote models).
@@ -289,7 +295,8 @@ export async function startLocalDaemonFromEnv(
     }
     return new OpenCodeBridge({
       ...(cfg.endpointUrl !== undefined ? { baseUrl: cfg.endpointUrl } : {}),
-      ...(cfg.model !== undefined ? { modelId: cfg.model } : {})
+      ...(cfg.model !== undefined ? { modelId: cfg.model } : {}),
+      ...(cfg.reasoningEffort !== undefined ? { reasoningEffort: cfg.reasoningEffort } : {})
     });
   };
   const bridgeFactory = overrides.bridgeFactory ?? defaultBridgeFactory;
@@ -306,7 +313,7 @@ export async function startLocalDaemonFromEnv(
       : {}),
     ...(cfg.model !== undefined ? { model: cfg.model } : {}),
     ...(cfg.reasoningEffort !== undefined ? { reasoningEffort: cfg.reasoningEffort } : {}),
-    ...(cfg.fallbackModelId !== undefined ? { fallbackModelId: cfg.fallbackModelId } : {})
+    fallbackModelId: cfg.fallbackModelId ?? null
   });
 
   // Zero cold-start probing: ONLY register bridges that were explicitly overridden or previously opted-in (`enabled: true`).
@@ -320,8 +327,17 @@ export async function startLocalDaemonFromEnv(
     provider: overrides.provider ?? defaultProviderResolver,
     ...(overrides.bridges !== undefined ? { bridges: overrides.bridges } : {}),
     enableBridgeFallbackToNative: true,
-    fallbackModelId: 'gpt-4.1',
     autoStartOnWakeup: overrides.autoStartOnWakeup ?? true,
+    onProviderAuthError: async ({ model, errorMessage }) => {
+      const accountId = inferProviderAccountId({
+        provider: model.provider,
+        providerId: model.providerId,
+        dialect: model.dialect,
+        baseUrl: model.baseUrl,
+        modelId: model.id
+      });
+      await providerVault.markAccountInvalid(model.provider, errorMessage, accountId);
+    },
     onRunError: (err, ctx) => {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(
@@ -337,9 +353,7 @@ export async function startLocalDaemonFromEnv(
       if (cfg.enabled) {
         const instance = bridgeFactory(engineType, cfg);
         sessionHost.registerBridge(instance, toBridgeMetadata(engineType, cfg));
-        if (cfg.fallbackModelId) {
-          sessionHost.setFallbackModelId(cfg.fallbackModelId);
-        }
+        sessionHost.setBridgeFallbackModelId(engineType, cfg.fallbackModelId ?? null);
       }
     }
   }
@@ -361,7 +375,7 @@ export async function startLocalDaemonFromEnv(
       };
     }
 
-    const nextConfig: StoredBridgeConfig = {
+    const nextConfig: StoredBridgeConfigInput = {
       ...existing,
       enabled: true,
       ...(params.binaryPath !== undefined ? { binaryPath: params.binaryPath } : {}),
@@ -373,9 +387,7 @@ export async function startLocalDaemonFromEnv(
     const saved = await runtimeSettings.setBridgeConfig(params.engineType, nextConfig);
     const bridgeInstance = bridgeFactory(params.engineType, saved);
     sessionHost.registerBridge(bridgeInstance, toBridgeMetadata(params.engineType, saved));
-    if (saved.fallbackModelId) {
-      sessionHost.setFallbackModelId(saved.fallbackModelId);
-    }
+    sessionHost.setBridgeFallbackModelId(params.engineType, saved.fallbackModelId ?? null);
     return sessionHost.probeBridgeStatus(params.engineType, params.probeNow !== false);
   };
 

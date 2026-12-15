@@ -22,6 +22,7 @@ import {
   type FetchRequestInit
 } from './adapter-utils.js';
 import { canonicalizeJsonValue, sanitizeToolSchemas } from './schema-sanitizer.js';
+import { normalizeGeminiBaseUrl, redactKeyFragments } from './url-utils.js';
 
 export interface GeminiAdapterOptions {
   /** Optional auth strategy (e.g. `ApiKeyAuth` with `x-goog-api-key` header). */
@@ -40,7 +41,6 @@ export interface GeminiAdapterOptions {
   includeThoughts?: boolean;
 }
 
-const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const GEMINI_EFFORT_BUDGET_TOKENS: Readonly<Record<ExplicitReasoningEffort, number>> = {
   none: 0,
   minimal: 1_024,
@@ -51,6 +51,15 @@ const GEMINI_EFFORT_BUDGET_TOKENS: Readonly<Record<ExplicitReasoningEffort, numb
   max: 24_576
 };
 
+const GEMINI_EFFORT_RANK_ORDER: readonly Exclude<ExplicitReasoningEffort, 'none'>[] = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+];
+
 /**
  * Gemini 3+ / 4+ models control thinking depth via `thinkingConfig.thinkingLevel`
  * (MINIMAL / LOW / MEDIUM / HIGH / XHIGH), whereas Gemini 2.5 models use `thinkingBudget`.
@@ -60,13 +69,50 @@ function usesGeminiThinkingLevel(modelId: string): boolean {
   return /^gemini-(?:[3-9]|\d{2})(?:[.-]|$)/.test(normalized);
 }
 
+function isGemini25ProModel(modelId: string): boolean {
+  const normalized = modelId.trim().toLowerCase().replace(/^models\//, '');
+  return /^gemini-2\.5-pro(?:[-._]|$)/.test(normalized);
+}
+
+function clampGeminiEffort(
+  effort: ExplicitReasoningEffort,
+  supported: readonly ExplicitReasoningEffort[]
+): ExplicitReasoningEffort | undefined {
+  if (supported.includes(effort)) {
+    return effort;
+  }
+  if (effort === 'none') {
+    return undefined;
+  }
+  const targetRank = GEMINI_EFFORT_RANK_ORDER.indexOf(effort);
+  if (targetRank < 0) {
+    return undefined;
+  }
+  let best: Exclude<ExplicitReasoningEffort, 'none'> | undefined;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < GEMINI_EFFORT_RANK_ORDER.length; i += 1) {
+    const candidate = GEMINI_EFFORT_RANK_ORDER[i];
+    if (!candidate || !supported.includes(candidate)) {
+      continue;
+    }
+    const dist = Math.abs(i - targetRank);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 function mapEffortToGeminiThinkingLevel(
   effort: ExplicitReasoningEffort,
   supportedEfforts: readonly ExplicitReasoningEffort[]
 ): 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH' | undefined {
-  switch (effort) {
-    case 'none':
-      return undefined;
+  const clamped = clampGeminiEffort(effort, supportedEfforts);
+  if (!clamped || clamped === 'none') {
+    return undefined;
+  }
+  switch (clamped) {
     case 'minimal':
       return 'MINIMAL';
     case 'low':
@@ -125,11 +171,11 @@ interface GeminiContentPayload {
 }
 
 function buildGeminiStreamUrl(
-  baseUrl: string,
+  baseUrl: string | undefined,
   modelId: string,
   apiKeyQueryParam?: string
 ): string {
-  const parsed = new URL(baseUrl);
+  const parsed = new URL(normalizeGeminiBaseUrl(baseUrl));
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   if (!cleanPath.endsWith(':streamGenerateContent')) {
     const cleanModelId = modelId.replace(/^models\//, '');
@@ -402,7 +448,7 @@ export class GeminiAdapter implements ModelProviderAdapter {
 
   async *streamInference(request: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
     const url = buildGeminiStreamUrl(
-      this.baseUrl ?? request.model.baseUrl ?? DEFAULT_GEMINI_BASE_URL,
+      this.baseUrl ?? request.model.baseUrl,
       request.model.id,
       this.apiKeyQueryParam
     );
@@ -450,6 +496,7 @@ export class GeminiAdapter implements ModelProviderAdapter {
     const thinkingSupport = resolveModelThinkingSupport(request.model.capabilities);
     const normalizedEffort = normalizeReasoningEffort(request.reasoningEffort);
     const useLevelEnum = usesGeminiThinkingLevel(request.model.id);
+    const gemini25Pro = isGemini25ProModel(request.model.id);
 
     if (
       thinkingSupport.mode === 'effort_levels' &&
@@ -457,6 +504,7 @@ export class GeminiAdapter implements ModelProviderAdapter {
       normalizedEffort !== 'default'
     ) {
       if (useLevelEnum) {
+        // Never emit `thinkingBudget: 0` on Gemini 3/4 `thinkingLevel` models (HTTP 400).
         const levelEnum = mapEffortToGeminiThinkingLevel(
           normalizedEffort,
           thinkingSupport.efforts
@@ -468,27 +516,44 @@ export class GeminiAdapter implements ModelProviderAdapter {
           };
         } else {
           generationConfig.thinkingConfig = {
-            thinkingBudget: 0,
-            includeThoughts: false
+            includeThoughts: this.includeThoughts ?? true
+          };
+        }
+      } else if (normalizedEffort === 'none') {
+        // Never emit `thinkingBudget: 0` on `gemini-2.5-pro` (minimum budget is 128) or models disallowing 'none'.
+        if (!gemini25Pro && thinkingSupport.efforts.includes('none')) {
+          generationConfig.thinkingConfig = {
+            includeThoughts: false,
+            thinkingBudget: 0
+          };
+        } else {
+          generationConfig.thinkingConfig = {
+            includeThoughts: this.includeThoughts ?? true
           };
         }
       } else {
-        const resolvedBudget = GEMINI_EFFORT_BUDGET_TOKENS[normalizedEffort];
+        const clampedEffort =
+          clampGeminiEffort(normalizedEffort, thinkingSupport.efforts) ?? normalizedEffort;
+        const rawBudget = GEMINI_EFFORT_BUDGET_TOKENS[clampedEffort];
+        const resolvedBudget = gemini25Pro ? Math.max(128, rawBudget) : rawBudget;
         generationConfig.thinkingConfig = {
           includeThoughts: resolvedBudget === 0 ? false : (this.includeThoughts ?? true),
           thinkingBudget: resolvedBudget
         };
       }
-    } else if (
-      thinkingSupport.mode !== 'none' &&
-      (this.thinkingBudgetTokens !== undefined || this.includeThoughts !== undefined)
-    ) {
+    } else if (thinkingSupport.mode !== 'none') {
+      // Request thought summaries on thinking-capable Gemini models even on `'default'` effort.
+      const disallowZeroBudget = useLevelEnum || gemini25Pro;
+      const safeBudget =
+        this.thinkingBudgetTokens !== undefined &&
+        !(this.thinkingBudgetTokens === 0 && disallowZeroBudget)
+          ? this.thinkingBudgetTokens
+          : undefined;
       const thinkingConfig: Record<string, unknown> = {
-        includeThoughts:
-          this.thinkingBudgetTokens === 0 ? false : (this.includeThoughts ?? true)
+        includeThoughts: safeBudget === 0 ? false : (this.includeThoughts ?? true)
       };
-      if (this.thinkingBudgetTokens !== undefined) {
-        thinkingConfig.thinkingBudget = this.thinkingBudgetTokens;
+      if (safeBudget !== undefined) {
+        thinkingConfig.thinkingBudget = safeBudget;
       }
       generationConfig.thinkingConfig = thinkingConfig;
     }
@@ -519,8 +584,11 @@ export class GeminiAdapter implements ModelProviderAdapter {
     const response = await this.fetchImpl(url, init);
 
     if (!response.ok) {
-      const errorBody = await response.text().catch(() => '');
-      const summary = extractErrorSummary(errorBody, response.statusText || 'HTTP error');
+      const rawErrorBody = await response.text().catch(() => '');
+      const errorBody = redactKeyFragments(rawErrorBody);
+      const summary = redactKeyFragments(
+        extractErrorSummary(errorBody, response.statusText || 'HTTP error')
+      );
       if (isContextOverflowResponse(response.status, errorBody)) {
         throw new ContextOverflowError(
           `Gemini context overflow (HTTP ${response.status}): ${summary}`,
@@ -558,19 +626,20 @@ export class GeminiAdapter implements ModelProviderAdapter {
       }
 
       if (parsed.error && (!parsed.candidates || parsed.candidates.length === 0)) {
+        const safeTrimmed = redactKeyFragments(trimmed);
         const errCode = typeof parsed.error.code === 'number' ? parsed.error.code : 400;
-        const message = parsed.error.message ?? 'Gemini stream error';
-        if (isContextOverflowResponse(errCode, trimmed)) {
+        const message = redactKeyFragments(parsed.error.message ?? 'Gemini stream error');
+        if (isContextOverflowResponse(errCode, safeTrimmed)) {
           throw new ContextOverflowError(
             `Gemini context overflow (HTTP ${errCode}): ${message}`,
             errCode,
-            trimmed
+            safeTrimmed
           );
         }
         throw new ProviderHttpError(
           `Gemini stream error (HTTP ${errCode}): ${message}`,
           errCode,
-          trimmed
+          safeTrimmed
         );
       }
 

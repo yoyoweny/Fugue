@@ -226,7 +226,11 @@ describe('Stage 4 bridge recovery', () => {
     ]) {
       const { run } = await setup(codex().bridge, overrides);
       const result = await run('original');
-      expect(result.events.map((env) => env.payload.type)).toEqual(['run.started', 'run.finished']);
+      expect(result.events.map((env) => env.payload.type)).toEqual([
+        'run.started',
+        'message.user',
+        'run.finished'
+      ]);
       expect(result.events.at(-1)?.payload).toMatchObject({ status: 'failed', error: quota });
     }
   });
@@ -337,7 +341,14 @@ describe('LocalProviderVault', () => {
     await vault.setCredential({ provider: 'gemini', apiKey: savedKey });
     expect(vault.resolveAuth('gemini')?.source).toBe('vault');
     await writeFile(filePath, savedKey);
-    expect(() => new LocalProviderVault({ dataDir, filePath })).toThrow('Invalid provider credentials file.');
+    const recovered = new LocalProviderVault({ dataDir, filePath, env: {} });
+    expect(recovered.resolveAuth('gemini')).toBeUndefined();
+    const filesAfterRecover = await readdir(dataDir);
+    const backupName = filesAfterRecover.find((name) => name.includes('.corrupt.') && name.endsWith('.bak'));
+    expect(backupName).toBeDefined();
+    if (backupName) {
+      expect((await stat(join(dataDir, backupName))).mode & 0o777).toBe(0o600);
+    }
   });
 });
 
@@ -536,6 +547,31 @@ describe('Stage 4 desktop RPCs', () => {
       await rpc('agent.updateConfig', { agentId: 'nonexistent', displayName: 'Renamed' })
     ).toHaveProperty('error');
 
+    // 1b. Switching a non-Git workspace to git_worktree is cleanly rejected (no fake worktree state)
+    expect(
+      await rpc('agent.updateConfig', {
+        agentId: nativeAgent.agentId,
+        isolationMode: 'git_worktree'
+      })
+    ).toHaveProperty('error');
+
+    // Initialize workspace as a real Git repository so switching to git_worktree provisions a real worktree
+    const gitInit = (args: string[]) =>
+      execFileAsync('git', args, {
+        cwd: workspace,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com'
+        }
+      });
+    await gitInit(['init', '-b', 'main']);
+    await writeFile(join(workspace, 'README.md'), '# Fugue v1 UX\n', 'utf8');
+    await gitInit(['add', 'README.md']);
+    await gitInit(['commit', '-m', 'init']);
+
     // 2. Rename, switch native -> bridge:codex, change model to gpt-6.3-astra & set reasoningEffort='high'
     const updatedRes = await rpc<{
       agentId: string;
@@ -543,6 +579,8 @@ describe('Stage 4 desktop RPCs', () => {
       engineType: string;
       modelId: string;
       isolationMode: string;
+      worktreePath?: string;
+      worktreeBranch?: string;
     }>('agent.updateConfig', {
       agentId: nativeAgent.agentId,
       displayName: 'Codex Architect',
@@ -557,7 +595,9 @@ describe('Stage 4 desktop RPCs', () => {
         displayName: 'Codex Architect',
         engineType: 'bridge:codex',
         modelId: 'gpt-6.3-astra',
-        isolationMode: 'git_worktree'
+        isolationMode: 'git_worktree',
+        worktreePath: expect.any(String),
+        worktreeBranch: expect.stringMatching(/^ca\//)
       }
     });
     expect(daemon.sessionHost.getAgentReasoningEffort(nativeAgent.agentId)).toBe('high');
@@ -787,6 +827,7 @@ describe('Stage 4 desktop RPCs', () => {
     const fetched = await rpc('provider.fetchModels', { provider: 'openai-compat' });
     expect(fetchModelsSpy).toHaveBeenCalledWith({
       provider: 'openai-compat',
+      providerId: 'custom',
       apiKey: savedKey,
       baseUrl
     });
@@ -1027,7 +1068,7 @@ describe('Stage 4 desktop RPCs', () => {
     await daemon.sessionHost.waitForAgentIdle(createdAgentRes.result.agentId);
     expect(capturedNativeRequests[0]?.reasoningEffort).toBe('high');
 
-    // Legacy 'auto' normalizes cleanly to 'default' without validation error
+    // Legacy 'auto' normalizes cleanly to 'default' and defers to the agent's stored 'high' effort
     await rpc('session.send', {
       projectId: gitProjRes.result.projectId,
       agentId: createdAgentRes.result.agentId,
@@ -1035,7 +1076,21 @@ describe('Stage 4 desktop RPCs', () => {
       reasoningEffort: 'auto'
     });
     await daemon.sessionHost.waitForAgentIdle(createdAgentRes.result.agentId);
-    expect(capturedNativeRequests[1]?.reasoningEffort).toBe('default');
+    expect(capturedNativeRequests[1]?.reasoningEffort).toBe('high');
+
+    // Resetting effort explicitly via agent.updateConfig('default') clears the stored 'high'
+    await rpc('agent.updateConfig', {
+      agentId: createdAgentRes.result.agentId,
+      reasoningEffort: 'default'
+    });
+    await rpc('session.send', {
+      projectId: gitProjRes.result.projectId,
+      agentId: createdAgentRes.result.agentId,
+      prompt: 'Now using model default effort',
+      reasoningEffort: 'auto'
+    });
+    await daemon.sessionHost.waitForAgentIdle(createdAgentRes.result.agentId);
+    expect(capturedNativeRequests[2]?.reasoningEffort).toBe('default');
 
     // Persisted thinkingSupport override on model.updateConfig survives restart
     const overrideRes = await rpc<{ thinkingSupport?: string; supportedReasoningEfforts?: string[] }>(
@@ -1129,6 +1184,7 @@ describe('Stage 4 desktop RPCs', () => {
     expect(refreshed?.supportedReasoningEfforts).toEqual(['none', 'low', 'high', 'max']);
     expect(refreshed?.defaultReasoningEffort).toBe('high');
     expect(refreshed?.maxContextWindow).toBe(1_000_000);
+    expect(refreshed?.effectiveContextLimit).toBe(512_000);
     expect(
       backfillDaemon.modelRegistry.get('deepseek-flash')?.capabilities.supportedReasoningEfforts
     ).toEqual(['none', 'low', 'high', 'max']);
