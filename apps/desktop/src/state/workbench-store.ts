@@ -68,6 +68,27 @@ export interface NewChatDraftState {
   reasoningEffort: ReasoningEffortLevel;
 }
 
+export interface AgentRunActivity {
+  phase: 'connecting' | 'thinking' | 'responding' | 'tool';
+  toolName?: string;
+  startedAt: number;
+}
+
+function isCredentialFailureMessage(message: string): boolean {
+  return /no api key|api key|credential|unauthorized|invalid_api_key|authentication|forbidden|\b401\b|\b403\b|未配置/i.test(
+    message
+  );
+}
+
+function omitRecordKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) {
+    return record;
+  }
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
 export interface WorkbenchState extends WorkbenchDataset {
   connectionMode: 'connecting' | 'live' | 'demo';
   connectionNote: string;
@@ -87,6 +108,7 @@ export interface WorkbenchState extends WorkbenchDataset {
   localePreference: LocalePreference;
   sendShortcut: SendShortcutPreference;
   reasoningEffortByAgent: Record<string, ReasoningEffortLevel>;
+  agentActivityById: Record<string, AgentRunActivity>;
   fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;
   projectSettingsProjectId: string | null;
   selectedInspectorTurnId?: string;
@@ -617,6 +639,7 @@ export class WorkbenchStore {
         'enter'
       ),
       reasoningEffortByAgent: readStoredReasoningMap(),
+      agentActivityById: {},
       fetchedModelsByProvider: {},
       projectSettingsProjectId: null,
       selectedInspectorTurnId: latestTurn?.id,
@@ -712,9 +735,7 @@ export class WorkbenchStore {
           projectSettingsProjectId: null,
           selectedInspectorTurnId: undefined
         }));
-        if (standaloneAgents.length > 0) {
-          this.connectProjectStream(GENERAL_PROJECT_ID);
-        }
+        this.connectProjectStream(GENERAL_PROJECT_ID);
         return;
       }
 
@@ -954,33 +975,127 @@ export class WorkbenchStore {
       createdAt: Date.now()
     };
 
+    const startedAt = Date.now();
     this.setState((prev) => ({
       ...prev,
       messages: [...prev.messages, userMsg],
       agents: prev.agents.map((a) =>
         a.agentId === activeAgentId ? { ...a, lifecycleState: 'WORKING' } : a
-      )
+      ),
+      agentActivityById: {
+        ...prev.agentActivityById,
+        [activeAgentId]: { phase: 'connecting', startedAt }
+      }
     }));
 
     if (connectionMode === 'live' && this.client) {
       this.connectProjectStream(targetProjectId);
       try {
-        await this.client.sendSessionPrompt({
+        const sendResult = await this.client.sendSessionPrompt({
           projectId: targetProjectId,
           agentId: activeAgentId,
           prompt,
           reasoningEffort
         });
+        if (sendResult && !sendResult.accepted) {
+          const detail = 'A previous turn is still running for this conversation.';
+          this.setState((prev) => ({
+            ...prev,
+            agents: prev.agents.map((a) =>
+              a.agentId === activeAgentId ? { ...a, lifecycleState: 'WAITING' } : a
+            ),
+            agentActivityById: omitRecordKey(prev.agentActivityById, activeAgentId),
+            messages: [
+              ...prev.messages,
+              {
+                id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                projectId: targetProjectId,
+                agentId: activeAgentId,
+                role: 'system',
+                kind: 'error',
+                turn: nextTurn,
+                text: detail,
+                errorDetail: detail,
+                createdAt: Date.now()
+              }
+            ],
+            statusBanner: detail
+          }));
+        }
       } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
         this.setState((prev) => ({
           ...prev,
-          statusBanner: `Failed to send prompt: ${err instanceof Error ? err.message : String(err)}`
+          agents: prev.agents.map((a) =>
+            a.agentId === activeAgentId ? { ...a, lifecycleState: 'WAITING' } : a
+          ),
+          agentActivityById: omitRecordKey(prev.agentActivityById, activeAgentId),
+          messages: [
+            ...prev.messages,
+            {
+              id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              projectId: targetProjectId,
+              agentId: activeAgentId,
+              role: 'system',
+              kind: 'error',
+              turn: nextTurn,
+              text: detail,
+              errorDetail: detail,
+              isCredentialError: isCredentialFailureMessage(detail),
+              createdAt: Date.now()
+            }
+          ],
+          statusBanner: `Failed to send prompt: ${detail}`
         }));
       }
       return;
     }
 
     this.simulateDemoStreamingTurn(targetProjectId, activeAgentId, nextTurn, prompt);
+  }
+
+  async abortActiveRun(agentId: string): Promise<void> {
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    if (!agent) {
+      return;
+    }
+    if (this.state.connectionMode === 'live' && this.client) {
+      try {
+        await this.client.abortSession({
+          projectId: agent.projectId,
+          agentId
+        });
+      } catch {
+        // Fall through to restore UI responsiveness if the run already terminated.
+      }
+      this.setState((prev) => ({
+        ...prev,
+        agents: prev.agents.map((a) =>
+          a.agentId === agentId ? { ...a, lifecycleState: 'WAITING' } : a
+        ),
+        agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
+        messages: prev.messages.map((m) =>
+          m.agentId === agentId && m.streaming ? { ...m, streaming: false } : m
+        )
+      }));
+      return;
+    }
+
+    for (const timer of this.demoStreamTimers) {
+      clearTimeout(timer);
+    }
+    this.demoStreamTimers.clear();
+    this.batcher.flushNow();
+    this.setState((prev) => ({
+      ...prev,
+      agents: prev.agents.map((a) =>
+        a.agentId === agentId ? { ...a, lifecycleState: 'WAITING' } : a
+      ),
+      agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
+      messages: prev.messages.map((m) =>
+        m.agentId === agentId && m.streaming ? { ...m, streaming: false } : m
+      )
+    }));
   }
 
   async sendChatMessage(promptText: string): Promise<void> {
@@ -1779,6 +1894,7 @@ export class WorkbenchStore {
     const cleanKey = apiKey?.trim() || undefined;
     const cleanBaseUrl = baseUrl?.trim() || undefined;
 
+    let refreshedCredentials: ProviderCredentialStatus[] | undefined;
     let result: ProviderFetchModelsRpcResult;
     if (this.state.connectionMode === 'live' && this.client) {
       result = await this.client.fetchProviderModels({
@@ -1786,6 +1902,10 @@ export class WorkbenchStore {
         ...(cleanKey ? { apiKey: cleanKey } : {}),
         ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
       });
+      if (cleanKey && result.source === 'remote') {
+        const credList = await this.client.listProviderCredentials().catch(() => undefined);
+        refreshedCredentials = credList?.credentials;
+      }
     } else {
       result = {
         provider,
@@ -1860,6 +1980,7 @@ export class WorkbenchStore {
 
       return {
         ...prev,
+        ...(refreshedCredentials ? { providerCredentials: refreshedCredentials } : {}),
         fetchedModelsByProvider: {
           ...prev.fetchedModelsByProvider,
           [provider]: result.models
@@ -2193,7 +2314,14 @@ export class WorkbenchStore {
           ...prev,
           agents: prev.agents.map((a) =>
             a.agentId === envelope.agentId ? { ...a, lifecycleState: 'WORKING' } : a
-          )
+          ),
+          agentActivityById: {
+            ...prev.agentActivityById,
+            [envelope.agentId]: prev.agentActivityById[envelope.agentId] ?? {
+              phase: 'connecting',
+              startedAt: envelope.timestamp
+            }
+          }
         }));
         break;
       }
@@ -2208,21 +2336,80 @@ export class WorkbenchStore {
                     payload.reason === 'approval_pending' ? 'AWAITING_APPROVAL' : 'PAUSED'
                 }
               : a
-          )
+          ),
+          agentActivityById: omitRecordKey(prev.agentActivityById, envelope.agentId)
         }));
         break;
       }
       case 'run.finished': {
         this.batcher.flushNow();
-        this.setState((prev) => ({
-          ...prev,
-          agents: prev.agents.map((a) =>
-            a.agentId === envelope.agentId ? { ...a, lifecycleState: 'WAITING' } : a
-          ),
-          messages: prev.messages.map((m) =>
+        this.setState((prev) => {
+          const updatedMessages = prev.messages.map((m) =>
             m.agentId === envelope.agentId && m.streaming ? { ...m, streaming: false } : m
-          )
-        }));
+          );
+          const agentMsgs = updatedMessages.filter(
+            (m) => m.projectId === envelope.projectId && m.agentId === envelope.agentId
+          );
+          const lastMsg = agentMsgs[agentMsgs.length - 1];
+          const currentTurn = lastMsg?.turn ?? 1;
+
+          let nextMessages = updatedMessages;
+          let nextBanner = prev.statusBanner;
+
+          if (payload.status === 'failed') {
+            const detail =
+              payload.error?.trim() || 'Model request failed with an unknown error.';
+            const errId = `run-err-${envelope.runId}-${envelope.seq}`;
+            if (!updatedMessages.some((m) => m.id === errId)) {
+              nextMessages = [
+                ...updatedMessages,
+                {
+                  id: errId,
+                  projectId: envelope.projectId,
+                  agentId: envelope.agentId,
+                  role: 'system',
+                  kind: 'error',
+                  turn: currentTurn,
+                  text: detail,
+                  errorDetail: detail,
+                  isCredentialError: isCredentialFailureMessage(detail),
+                  createdAt: envelope.timestamp
+                }
+              ];
+            }
+            nextBanner = detail;
+          } else if (payload.status === 'aborted') {
+            const hasAssistantOutput =
+              lastMsg?.role === 'assistant' &&
+              (lastMsg.text.trim().length > 0 || Boolean(lastMsg.thinking?.trim()));
+            const abortId = `run-abort-${envelope.runId}-${envelope.seq}`;
+            if (!hasAssistantOutput && !updatedMessages.some((m) => m.id === abortId)) {
+              nextMessages = [
+                ...updatedMessages,
+                {
+                  id: abortId,
+                  projectId: envelope.projectId,
+                  agentId: envelope.agentId,
+                  role: 'system',
+                  kind: 'aborted',
+                  turn: currentTurn,
+                  text: 'Generation stopped.',
+                  createdAt: envelope.timestamp
+                }
+              ];
+            }
+          }
+
+          return {
+            ...prev,
+            agents: prev.agents.map((a) =>
+              a.agentId === envelope.agentId ? { ...a, lifecycleState: 'WAITING' } : a
+            ),
+            agentActivityById: omitRecordKey(prev.agentActivityById, envelope.agentId),
+            messages: nextMessages,
+            statusBanner: nextBanner
+          };
+        });
         break;
       }
       case 'turn.llm_request': {
@@ -2301,7 +2488,31 @@ export class WorkbenchStore {
         }));
         break;
       }
+      case 'tool.started': {
+        this.setState((prev) => ({
+          ...prev,
+          agentActivityById: {
+            ...prev.agentActivityById,
+            [envelope.agentId]: {
+              phase: 'tool',
+              toolName: payload.toolName,
+              startedAt: prev.agentActivityById[envelope.agentId]?.startedAt ?? envelope.timestamp
+            }
+          }
+        }));
+        break;
+      }
       case 'tool.finished': {
+        this.setState((prev) => ({
+          ...prev,
+          agentActivityById: {
+            ...prev.agentActivityById,
+            [envelope.agentId]: {
+              phase: 'connecting',
+              startedAt: prev.agentActivityById[envelope.agentId]?.startedAt ?? envelope.timestamp
+            }
+          }
+        }));
         if (payload.diffPreview && payload.filePath) {
           const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
           const lines = payload.diffPreview.split('\n');
@@ -2427,8 +2638,13 @@ export class WorkbenchStore {
 
     this.setState((prev) => {
       const nextMessages = [...prev.messages];
+      const nextActivity = { ...prev.agentActivityById };
 
       for (const batch of batches) {
+        nextActivity[batch.agentId] = {
+          phase: batch.channel === 'thinking' ? 'thinking' : 'responding',
+          startedAt: nextActivity[batch.agentId]?.startedAt ?? Date.now()
+        };
         const idx = nextMessages.findIndex(
           (m) =>
             m.role === 'assistant' &&
@@ -2466,7 +2682,7 @@ export class WorkbenchStore {
         }
       }
 
-      return { ...prev, messages: nextMessages };
+      return { ...prev, messages: nextMessages, agentActivityById: nextActivity };
     });
   }
 
@@ -2570,6 +2786,7 @@ export class WorkbenchStore {
         agents: prev.agents.map((a) =>
           a.agentId === agentId ? { ...a, lifecycleState: 'WAITING' } : a
         ),
+        agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
         messages: prev.messages.map((m) =>
           m.agentId === agentId && m.turn === turn && m.role === 'assistant'
             ? { ...m, streaming: false }

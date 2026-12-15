@@ -31,12 +31,14 @@ export interface ChatTurnMessage {
   agentId: string;
   projectId: string;
   role: 'user' | 'assistant' | 'system';
-  kind?: 'chat' | 'bridge_fallback';
+  kind?: 'chat' | 'bridge_fallback' | 'error' | 'aborted';
   turn: number;
   thinking?: string;
   text: string;
   streaming?: boolean;
   fallbackNotice?: BridgeFallbackNotice;
+  errorDetail?: string;
+  isCredentialError?: boolean;
   createdAt: number;
 }
 

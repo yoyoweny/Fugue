@@ -1,6 +1,6 @@
 **English** | [简体中文](./DESIGN.zh-CN.md)
 
-# Fugue Desktop Design System (v0.2.4 — Studio Standard)
+# Fugue Desktop Design System (v0.2.5 — Studio Standard)
 
 Fugue（赋格）is a transparent, zero-black-box multi-project, multi-agent desktop workbench. Its visual architecture adopts **Studio Standard (Operate Mode)**—sitting naturally alongside Antigravity, Codex, Grok Build, Claude Desktop, and Linear with zero learning curve, honest state representation, and borderless tonal craft.
 
@@ -42,4 +42,5 @@ Semantic tones (`--tone-emerald`, `--tone-amber`, `--tone-rose`) are reserved ex
 - **Icons**: `@phosphor-icons/react` across all UI chrome (consistent optical stroke weight, `aria-hidden="true"` on decorative glyphs); custom SVG reserved solely for the 3-voice `FugueMark` brand glyph.
 - **Accessible Overlays & Bespoke Controls**: `@radix-ui/react-dialog` (`DialogShell` with `base` and `nested` z-index/backdrop elevation layers and calibrated rim+shadow separation), `@radix-ui/react-switch` (`Switch`), `@radix-ui/react-tabs` (Harness Inspector), bespoke `SegmentedControl` and `SelectMenu` popovers (replacing raw OS `<select>` chevrons), custom `.fg-range` sliders, and collapsible Advanced Limits in `ModelConfigModal`.
 - **Typography**: System native sans stack (`SF Pro Text`, `Inter`, `PingFang SC`) paired with `SF Mono` / `JetBrains Mono` (`tabular-nums`) for token budgets, cache hit rates, and file paths.
+- **Live Run Feedback & Zero Silent Failures**: From millisecond 0 after sending a prompt, `ChatStage` renders a live pulsing activity status row (`Connecting to model…` / `Thinking…` / `Running <tool>…` + elapsed timer), auto-expands streaming thinking traces, swaps the send button into a `Stop` abort control while active, and surfaces every pre-flight or runtime error as an inline error card with one-click `Configure API Key` and `Retry` actions. Successful remote `/models` fetches with a newly entered API key auto-save that verified credential to the local vault.
 - **Defaults & Shortcuts**: Theme `system`, Language `system` (`zh-CN` / `en`), Send `Enter` (with CJK IME composition guard, `Shift+Enter` newline); `⌘B` sidebar, `⌘N` new standalone chat, `⌘I` active-agent inspector, `⌘,` settings.

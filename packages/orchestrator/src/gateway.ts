@@ -1008,6 +1008,28 @@ export class LocalDaemonGateway {
           ...(baseUrl !== undefined ? { baseUrl } : {})
         });
 
+        // If the user supplied an explicit API key and live remote `/models` verification succeeded,
+        // automatically persist that verified credential to the local vault so enabling models works immediately.
+        if (rawKey && rawKey.length > 0 && fetchedResult.source === 'remote' && this.providerVault) {
+          try {
+            for (const project of this.orchestrator.store.listProjects()) {
+              this.providerVault.assertOutsideWorkspace(project.workspaceRoot);
+              for (const agent of this.orchestrator.store.listProjectAgents(project.projectId)) {
+                if (agent.worktreePath) {
+                  this.providerVault.assertOutsideWorkspace(agent.worktreePath);
+                }
+              }
+            }
+            await this.providerVault.setCredential({
+              provider,
+              apiKey: rawKey,
+              ...(baseUrl !== undefined ? { baseUrl } : {})
+            });
+          } catch {
+            // Do not fail model listing if vault persistence encounters a workspace boundary conflict.
+          }
+        }
+
         // Automatically refresh server-published capability/window metadata for already-saved models
         // so re-fetching updates existing entries without wiping user enablement or sweet-spot choices.
         if (this.runtimeSettings && this.modelRegistry) {

@@ -290,7 +290,13 @@ export async function startLocalDaemonFromEnv(
     ...(overrides.bridges !== undefined ? { bridges: overrides.bridges } : {}),
     enableBridgeFallbackToNative: true,
     fallbackModelId: 'gpt-4.1',
-    autoStartOnWakeup: overrides.autoStartOnWakeup ?? true
+    autoStartOnWakeup: overrides.autoStartOnWakeup ?? true,
+    onRunError: (err, ctx) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(
+        `[fugue-daemon] run failed (project=${ctx.projectId} agent=${ctx.agentId} run=${ctx.runId}): ${msg}\n`
+      );
+    }
   });
 
   if (overrides.bridges === undefined) {

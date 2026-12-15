@@ -1114,24 +1114,73 @@ export class AgentSessionHost {
     controller: AbortController,
     params: SessionSendRpcParams
   ): Promise<AgentRunSummary> {
-    // Sync Tier-0 collab-group-snapshot.md (undefined for standalone solo agents -> zero noise).
-    const { groupId, snapshot: collabGroupSnapshot } = await this.syncAgentCollabSnapshot(
-      project.projectId,
-      agent.agentId
-    );
+    let groupId: string | undefined;
+    let terminalEventRecorded = false;
+    try {
+      // Sync Tier-0 collab-group-snapshot.md (undefined for standalone solo agents -> zero noise).
+      const collabInfo = await this.syncAgentCollabSnapshot(project.projectId, agent.agentId);
+      groupId = collabInfo.groupId;
 
-    const effectiveWorkspaceRoot =
-      agent.isolationMode === 'git_worktree' && agent.worktreePath
-        ? agent.worktreePath
-        : project.workspaceRoot;
+      const effectiveWorkspaceRoot =
+        agent.isolationMode === 'git_worktree' && agent.worktreePath
+          ? agent.worktreePath
+          : project.workspaceRoot;
 
-    const context: RunContext = {
-      project, agent, session, runId, controller, params, effectiveWorkspaceRoot, groupId, collabGroupSnapshot
-    };
-    if (agent.engineType !== 'native') {
-      return this.executeBridgeRun(context, agent.engineType);
+      const context: RunContext = {
+        project,
+        agent,
+        session,
+        runId,
+        controller,
+        params,
+        effectiveWorkspaceRoot,
+        groupId,
+        collabGroupSnapshot: collabInfo.snapshot
+      };
+      const summary =
+        agent.engineType !== 'native'
+          ? await this.executeBridgeRun(context, agent.engineType)
+          : await this.executeNativeRun(context, await this.prepareNativeRun(context));
+      terminalEventRecorded = summary.events.some(
+        (ev) => ev.payload.type === 'run.finished' || ev.payload.type === 'run.paused'
+      );
+      return summary;
+    } catch (err) {
+      // Guarantee pre-flight or uncaught run errors ALWAYS emit a terminal `run.finished` failure
+      // envelope over SSE/event_log and restore WAITING state so desktop clients never hang silently.
+      if (!terminalEventRecorded) {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        try {
+          const failureEvent = this.orchestrator.recordEvent({
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            runId,
+            ...(groupId !== undefined ? { groupId } : {}),
+            timestamp: this.nowFn(),
+            payload: {
+              type: 'run.finished',
+              status: controller.signal.aborted ? 'aborted' : 'failed',
+              totalUsage: {
+                inputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                outputTokens: 0
+              },
+              ...(controller.signal.aborted ? {} : { error: errorMessage })
+            }
+          });
+          await this.trace.appendEvent(failureEvent).catch(() => {});
+        } catch {
+          // Best-effort failure broadcast when project/agent was already deleted.
+        }
+        await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((stateErr) => {
+          if (!(stateErr instanceof OrchestratorNotFoundError)) {
+            throw stateErr;
+          }
+        });
+      }
+      throw err;
     }
-    return this.executeNativeRun(context, await this.prepareNativeRun(context));
   }
 
   private async prepareNativeRun(

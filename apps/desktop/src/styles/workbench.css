@@ -192,6 +192,31 @@
   opacity: 1;
 }
 
+@keyframes fg-dot-pulse-anim {
+  0%, 100% {
+    opacity: 0.4;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+.fg-dot-pulse {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  background: var(--accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fg-dot-pulse {
+    animation: fg-dot-pulse-anim 1.4s ease-in-out infinite;
+  }
+}
+
 /* Radix Dialog Animation */
 @keyframes fg-overlay-in {
   from { opacity: 0; }

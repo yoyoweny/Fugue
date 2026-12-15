@@ -628,10 +628,14 @@ export function App() {
             }
             latestGauge={latestGauge}
             messages={agentMessages}
+            activeActivity={activeAgent ? state.agentActivityById[activeAgent.agentId] : undefined}
             diffs={agentDiffs}
             approvals={projectApprovals}
             onSendPrompt={(prompt) => {
               void handleSendFromStage(prompt);
+            }}
+            onAbortRun={(agentId) => {
+              void store.abortActiveRun(agentId);
             }}
             onOpenCitation={(docId, startLine, endLine) =>
               store.openCitation(docId, startLine, endLine)

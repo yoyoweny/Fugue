@@ -88,6 +88,15 @@ export interface Messages {
     you: string;
     streaming: string;
     thinkingSummary: (chars: number) => string;
+    statusConnecting: string;
+    statusThinking: string;
+    statusResponding: string;
+    statusRunningTool: (toolName: string) => string;
+    errorTitle: string;
+    credentialErrorTitle: string;
+    openProviderSettings: string;
+    retryPrompt: string;
+    abortedNotice: string;
     fallbackBanner: (fromLabel: string, toModel: string, detail?: string) => string;
     changesTitle: (count: number) => string;
   };
@@ -113,6 +122,7 @@ export interface Messages {
     worktreeDraftTooltip: string;
     contextRingTitle: (pct: number, used: string, limit: string) => string;
     send: string;
+    stop: string;
     slashTeamHint: string;
     slashNewHint: string;
   };
@@ -229,6 +239,8 @@ export interface Messages {
     fetchModels: string;
     fetchingModels: string;
     fetchSuccess: (count: number, source: 'remote' | 'catalog') => string;
+    fetchSuccessAndSaved: (count: number) => string;
+    missingCredentialToggleWarn: string;
     modelsListTitle: string;
     noModelsYet: string;
     manualModelPlaceholder: string;
@@ -355,6 +367,15 @@ const ZH_CN: Messages = {
     you: '你',
     streaming: '回复中',
     thinkingSummary: (chars) => `思考过程（${chars} 字）`,
+    statusConnecting: '正在连接模型…',
+    statusThinking: '正在深度思考…',
+    statusResponding: '正在生成回复…',
+    statusRunningTool: (toolName) => `正在执行 ${toolName}…`,
+    errorTitle: '请求未完成',
+    credentialErrorTitle: '尚未配置模型 API 密钥',
+    openProviderSettings: '前往配置密钥',
+    retryPrompt: '重试',
+    abortedNotice: '已停止本次生成',
     fallbackBanner: (fromLabel, toModel, detail) =>
       `${fromLabel} 暂不可用或额度已满，已自动切至 ${toModel} 继续${detail ? ` · ${detail}` : ''}`,
     changesTitle: (count) => `代码改动（${count}）`
@@ -382,6 +403,7 @@ const ZH_CN: Messages = {
     contextRingTitle: (pct, used, limit) =>
       `上下文已用 ${pct}%（${used} / 压缩阈值 ${limit}）· 点击展开透视`,
     send: '发送',
+    stop: '停止生成',
     slashTeamHint: '/team 让当前项目内的 Agent 结组协作',
     slashNewHint: '/new 开启一个新对话'
   },
@@ -499,6 +521,8 @@ const ZH_CN: Messages = {
     fetchingModels: '拉取中…',
     fetchSuccess: (count, source) =>
       source === 'remote' ? `已从接口拉取 ${count} 个模型` : `已加载内置列表 ${count} 个模型`,
+    fetchSuccessAndSaved: (count) => `已拉取 ${count} 个模型，并自动保存了当前 API 密钥`,
+    missingCredentialToggleWarn: '该提供商尚未保存 API Key，请先输入并保存密钥后再发起对话。',
     modelsListTitle: '可用模型',
     noModelsYet: '点击「拉取模型」获取列表，或在下方手动添加模型 ID。',
     manualModelPlaceholder: '手动输入模型 ID（如 deepseek-chat）…',
@@ -626,6 +650,15 @@ const EN: Messages = {
     you: 'You',
     streaming: 'Responding',
     thinkingSummary: (chars) => `Thinking (${chars} chars)`,
+    statusConnecting: 'Connecting to model…',
+    statusThinking: 'Thinking…',
+    statusResponding: 'Generating reply…',
+    statusRunningTool: (toolName) => `Running ${toolName}…`,
+    errorTitle: 'Request failed',
+    credentialErrorTitle: 'API key not configured',
+    openProviderSettings: 'Configure API Key',
+    retryPrompt: 'Retry',
+    abortedNotice: 'Generation stopped',
     fallbackBanner: (fromLabel, toModel, detail) =>
       `${fromLabel} reached its quota or is unavailable — switched to ${toModel}${detail ? ` · ${detail}` : ''}`,
     changesTitle: (count) => `Code changes (${count})`
@@ -653,6 +686,7 @@ const EN: Messages = {
     contextRingTitle: (pct, used, limit) =>
       `Context ${pct}% (${used} / ${limit} compaction threshold) · Click to inspect`,
     send: 'Send',
+    stop: 'Stop generating',
     slashTeamHint: '/team Ask Agents in this project to collaborate',
     slashNewHint: '/new Start a new chat'
   },
@@ -773,6 +807,9 @@ const EN: Messages = {
       source === 'remote'
         ? `Fetched ${count} models from endpoint`
         : `Loaded ${count} built-in models`,
+    fetchSuccessAndSaved: (count) => `Fetched ${count} models and saved your API key`,
+    missingCredentialToggleWarn:
+      'No API key saved for this provider yet. Enter and save a key before starting a chat.',
     modelsListTitle: 'Available Models',
     noModelsYet: 'Click Fetch Models or add a model ID below.',
     manualModelPlaceholder: 'Add model ID manually (e.g. deepseek-chat)…',

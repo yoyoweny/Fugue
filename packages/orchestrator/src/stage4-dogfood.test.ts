@@ -1133,4 +1133,101 @@ describe('Stage 4 desktop RPCs', () => {
       backfillDaemon.modelRegistry.get('deepseek-flash')?.capabilities.supportedReasoningEfforts
     ).toEqual(['none', 'low', 'high', 'max']);
   });
+
+  it('emits a run.finished failure event on pre-flight missing API key and auto-saves verified keys on provider.fetchModels', async () => {
+    const dataDir = await tempDir();
+    const daemon = await startLocalDaemonFromEnv(
+      {
+        FUGUE_DATA_DIR: dataDir,
+        FUGUE_DAEMON_PORT: '0',
+        FUGUE_ALLOWED_ORIGINS: 'tauri://localhost'
+      },
+      {
+        emitBeaconToStdout: false,
+        sseHeartbeatMs: 0,
+        fetchProviderModelsImpl: async () => ({
+          provider: 'openai-compat',
+          source: 'remote',
+          models: [
+            {
+              id: 'deepseek-flash',
+              displayName: 'DeepSeek-V4.1-Flash',
+              provider: 'openai-compat',
+              dialect: 'deepseek-reasoning',
+              maxContextWindow: 1_000_000,
+              effectiveContextLimit: 256_000,
+              maxOutputTokens: 393_216,
+              thinkingSupport: 'effort_levels',
+              supportedReasoningEfforts: ['none', 'low', 'high', 'max'],
+              defaultReasoningEffort: 'high'
+            }
+          ]
+        })
+      }
+    );
+    cleanup.push(() => daemon.shutdown());
+
+    const rpc = async <T = unknown>(
+      method: string,
+      params: Record<string, unknown> = {}
+    ): Promise<JsonRpcResponse<T>> => {
+      const response = await fetch(`${daemon.started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${daemon.started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      return (await response.json()) as JsonRpcResponse<T>;
+    };
+
+    // 1. Enable a model WITHOUT saving any API key, then send a message -> must emit run.finished(failed)
+    await rpc('model.updateConfig', {
+      modelId: 'deepseek-flash',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      enabled: true
+    });
+    const chatRes = await rpc<{ agentId: string; projectId: string }>('chat.createStandalone', {
+      displayName: '你好',
+      modelId: 'deepseek-flash'
+    });
+    expect('result' in chatRes).toBe(true);
+    if (!('result' in chatRes)) return;
+
+    const sendRes = await rpc<{ runId: string; accepted: boolean }>('session.send', {
+      projectId: chatRes.result.projectId,
+      agentId: chatRes.result.agentId,
+      prompt: '你好'
+    });
+    expect('result' in sendRes && sendRes.result.accepted).toBe(true);
+    if ('result' in sendRes) {
+      await daemon.sessionHost.waitForRun(sendRes.result.runId).catch(() => {});
+    }
+
+    const events = daemon.orchestrator.listEventsSince(chatRes.result.projectId, 0);
+    const failedEvent = events.find(
+      (ev) => ev.payload.type === 'run.finished' && ev.payload.status === 'failed'
+    );
+    expect(failedEvent).toBeDefined();
+    if (failedEvent?.payload.type === 'run.finished') {
+      expect(failedEvent.payload.error).toContain('No API key configured');
+    }
+    const agentAfter = daemon.orchestrator.store.getAgent(chatRes.result.agentId);
+    expect(agentAfter?.lifecycleState).toBe('WAITING');
+
+    // 2. Calling provider.fetchModels with an explicit apiKey auto-persists verified credentials
+    expect(daemon.providerVault.resolveRawCredential('openai-compat')).toBeUndefined();
+    const fetchRes = await rpc('provider.fetchModels', {
+      provider: 'openai-compat',
+      apiKey: 'demo-verified-key-9999',
+      baseUrl: 'https://api.deepseek.com/v1'
+    });
+    expect('result' in fetchRes).toBe(true);
+    const savedCred = daemon.providerVault.resolveRawCredential('openai-compat');
+    expect(savedCred?.apiKey).toBe('demo-verified-key-9999');
+    expect(savedCred?.baseUrl).toBe('https://api.deepseek.com/v1');
+  });
 });

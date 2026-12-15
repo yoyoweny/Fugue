@@ -7,12 +7,15 @@ import {
   type KeyboardEvent
 } from 'react';
 import {
+  ArrowClockwise,
   ArrowRight,
   ArrowUp,
   CaretDown,
   FolderSimple,
   GitBranch,
+  Key,
   Sparkle,
+  Stop,
   WarningCircle
 } from '@phosphor-icons/react';
 import {
@@ -37,6 +40,7 @@ import type { SweetSpotGaugeMetrics } from '../state/inspector-metrics';
 import {
   GENERAL_PROJECT_ID,
   resolveActiveThinkingCapability,
+  type AgentRunActivity,
   type NewChatDraftState,
   type SendShortcutPreference,
   type UpdateAgentConfigPatch
@@ -59,9 +63,11 @@ export interface ChatStageProps {
   reasoningEffort: ReasoningEffortLevel;
   latestGauge?: SweetSpotGaugeMetrics;
   messages: ChatTurnMessage[];
+  activeActivity?: AgentRunActivity;
   diffs: MultiAgentDiffCard[];
   approvals: PendingToolApproval[];
   onSendPrompt: (prompt: string) => void;
+  onAbortRun?: (agentId: string) => void;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
   onResolveApproval: (callId: string, approved: boolean, feedback?: string) => void;
   onSelectAgent: (agentId: string) => void;
@@ -147,9 +153,11 @@ export function ChatStage({
   reasoningEffort,
   latestGauge,
   messages,
+  activeActivity,
   diffs,
   approvals,
   onSendPrompt,
+  onAbortRun,
   onOpenCitation,
   onResolveApproval,
   onSelectAgent,
@@ -183,12 +191,52 @@ export function ChatStage({
     '';
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
+  const isWorking = activeAgent?.lifecycleState === 'WORKING';
+  const [elapsedSec, setElapsedSec] = useState(0);
 
   useEffect(() => {
-    if (messages.length > 0) {
+    if (!isWorking) {
+      setElapsedSec(0);
+      return;
+    }
+    const baseStartedAt = activeActivity?.startedAt ?? Date.now();
+    const update = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - baseStartedAt) / 1000)));
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [isWorking, activeActivity?.startedAt]);
+
+  const lastMessage = messages[messages.length - 1];
+  const hasActiveStreamingText = Boolean(
+    lastMessage &&
+      lastMessage.role === 'assistant' &&
+      lastMessage.streaming &&
+      lastMessage.text.trim().length > 0
+  );
+  const showWorkingStatusRow = Boolean(isWorking && !hasActiveStreamingText && pendingApprovals.length === 0);
+  const lastUserPrompt = [...messages].reverse().find((item) => item.role === 'user')?.text;
+
+  const workingLabel = (() => {
+    const phase = activeActivity?.phase ?? 'connecting';
+    if (phase === 'tool' && activeActivity?.toolName) {
+      return m.chat.statusRunningTool(activeActivity.toolName);
+    }
+    if (phase === 'thinking') {
+      return m.chat.statusThinking;
+    }
+    if (phase === 'responding') {
+      return m.chat.statusResponding;
+    }
+    return m.chat.statusConnecting;
+  })();
+
+  useEffect(() => {
+    if (messages.length > 0 || showWorkingStatusRow) {
       scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [activeAgent?.agentId, messages.length]);
+  }, [activeAgent?.agentId, messages.length, showWorkingStatusRow]);
 
   useEffect(() => {
     if (isDraftMode) {
@@ -338,6 +386,68 @@ export function ChatStage({
           {messages.length > 0 && (
             <div className="flex flex-col gap-7">
               {messages.map((msg) => {
+                if (msg.kind === 'error') {
+                  return (
+                    <div
+                      key={msg.id}
+                      role="alert"
+                      className="flex flex-col gap-2.5 rounded-xl bg-[var(--tone-rose-soft)] px-4 py-3 text-[13px] ring-1 ring-inset ring-[color-mix(in_oklab,var(--tone-rose)_28%,transparent)]"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <WarningCircle
+                          size={16}
+                          weight="fill"
+                          className="mt-0.5 shrink-0 text-[var(--tone-rose)]"
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0 flex-1 flex flex-col gap-1">
+                          <span className="font-medium text-[var(--tone-rose)]">
+                            {msg.isCredentialError ? m.chat.credentialErrorTitle : m.chat.errorTitle}
+                          </span>
+                          <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] opacity-90">
+                            {msg.errorDetail ?? msg.text}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pl-6">
+                        {msg.isCredentialError && (
+                          <button
+                            type="button"
+                            onClick={onOpenSettings}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+                          >
+                            <Key size={13} weight="regular" aria-hidden="true" />
+                            <span>{m.chat.openProviderSettings}</span>
+                          </button>
+                        )}
+                        {lastUserPrompt && !isWorking && (
+                          <button
+                            type="button"
+                            onClick={() => onSendPrompt(lastUserPrompt)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-elevated)] px-3 py-1 text-[12px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                          >
+                            <ArrowClockwise size={13} weight="regular" aria-hidden="true" />
+                            <span>{m.chat.retryPrompt}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+
+                if (msg.kind === 'aborted') {
+                  return (
+                    <div
+                      key={msg.id}
+                      role="status"
+                      className="text-[12px] text-[var(--ink-muted)] select-none"
+                    >
+                      {m.chat.abortedNotice}
+                    </div>
+                  );
+                }
+
                 if (msg.kind === 'bridge_fallback' || msg.fallbackNotice) {
                   const notice = msg.fallbackNotice;
                   return (
@@ -391,7 +501,10 @@ export function ChatStage({
                     </div>
 
                     {msg.thinking && (
-                      <details className="my-0.5 border-l-2 border-[var(--edge-subtle)] pl-3">
+                      <details
+                        open={Boolean(msg.streaming && !msg.text)}
+                        className="my-0.5 border-l-2 border-[var(--edge-subtle)] pl-3"
+                      >
                         <summary className="cursor-pointer select-none text-[12.5px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]">
                           {m.chat.thinkingSummary(msg.thinking.length)}
                         </summary>
@@ -401,15 +514,33 @@ export function ChatStage({
                       </details>
                     )}
 
-                    <MarkdownContent
-                      text={msg.text}
-                      onOpenCitation={onOpenCitation}
-                      copyLabel={m.common.copy}
-                      copiedLabel={m.common.copied}
-                    />
+                    {msg.text.length > 0 && (
+                      <MarkdownContent
+                        text={msg.text}
+                        onOpenCitation={onOpenCitation}
+                        copyLabel={m.common.copy}
+                        copiedLabel={m.common.copied}
+                      />
+                    )}
                   </article>
                 );
               })}
+            </div>
+          )}
+
+          {showWorkingStatusRow && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mt-6 flex items-center gap-2.5 text-[13px] text-[var(--ink-secondary)]"
+            >
+              <span className="fg-dot-pulse" aria-hidden="true" />
+              <span>{workingLabel}</span>
+              {elapsedSec >= 2 && (
+                <span className="font-mono text-[11.5px] text-[var(--ink-muted)]">
+                  {elapsedSec}s
+                </span>
+              )}
             </div>
           )}
 
@@ -887,15 +1018,27 @@ export function ChatStage({
                     </button>
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={!draft.trim()}
-                    aria-label={m.composer.send}
-                    title={m.composer.send}
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                  >
-                    <ArrowUp size={15} weight="bold" aria-hidden="true" />
-                  </button>
+                  {isWorking && activeAgent ? (
+                    <button
+                      type="button"
+                      onClick={() => onAbortRun?.(activeAgent.agentId)}
+                      aria-label={m.composer.stop}
+                      title={m.composer.stop}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface-active)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] transition-colors cursor-pointer"
+                    >
+                      <Stop size={14} weight="fill" aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={!draft.trim()}
+                      aria-label={m.composer.send}
+                      title={m.composer.send}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                    >
+                      <ArrowUp size={15} weight="bold" aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
               </div>
             </form>

@@ -1499,4 +1499,71 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
 
     store.dispose();
   });
+
+  it('tracks live agent run activity, surfaces run.finished(failed) inline errors with credential hint, and supports abortActiveRun', async () => {
+    const store = new WorkbenchStore();
+    const firstAgent = store.getSnapshot().agents[0]!;
+    store.selectAgent(firstAgent.agentId);
+
+    // 1. run.started & tool.started update live activity state
+    store.applyEnvelope({
+      projectId: firstAgent.projectId,
+      agentId: firstAgent.agentId,
+      runId: 'run-feedback-1',
+      seq: 101,
+      timestamp: Date.now(),
+      payload: { type: 'run.started', modelId: firstAgent.modelId, workspaceRoot: '/tmp/demo' }
+    });
+    expect(store.getSnapshot().agentActivityById[firstAgent.agentId]?.phase).toBe('connecting');
+
+    store.applyEnvelope({
+      projectId: firstAgent.projectId,
+      agentId: firstAgent.agentId,
+      runId: 'run-feedback-1',
+      seq: 102,
+      timestamp: Date.now(),
+      payload: { type: 'tool.started', callId: 'call-1', toolName: 'read_file', args: {} }
+    });
+    expect(store.getSnapshot().agentActivityById[firstAgent.agentId]).toMatchObject({
+      phase: 'tool',
+      toolName: 'read_file'
+    });
+
+    // 2. run.finished(failed) clears activity, restores WAITING, and inserts a visible inline error message
+    store.applyEnvelope({
+      projectId: firstAgent.projectId,
+      agentId: firstAgent.agentId,
+      runId: 'run-feedback-1',
+      seq: 103,
+      timestamp: Date.now(),
+      payload: {
+        type: 'run.finished',
+        status: 'failed',
+        totalUsage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
+        error: 'No API key configured for deepseek-flash. Set a provider credential first.'
+      }
+    });
+    const afterFailure = store.getSnapshot();
+    expect(afterFailure.agentActivityById[firstAgent.agentId]).toBeUndefined();
+    expect(
+      afterFailure.agents.find((a) => a.agentId === firstAgent.agentId)?.lifecycleState
+    ).toBe('WAITING');
+    const errorMsg = afterFailure.messages.find(
+      (m) => m.agentId === firstAgent.agentId && m.kind === 'error'
+    );
+    expect(errorMsg).toBeDefined();
+    expect(errorMsg?.isCredentialError).toBe(true);
+    expect(errorMsg?.errorDetail).toContain('No API key configured');
+
+    // 3. abortActiveRun cancels active demo run cleanly
+    await store.sendPrompt('Test abort');
+    expect(store.getSnapshot().agentActivityById[firstAgent.agentId]?.phase).toBe('connecting');
+    await store.abortActiveRun(firstAgent.agentId);
+    expect(store.getSnapshot().agentActivityById[firstAgent.agentId]).toBeUndefined();
+    expect(
+      store.getSnapshot().agents.find((a) => a.agentId === firstAgent.agentId)?.lifecycleState
+    ).toBe('WAITING');
+
+    store.dispose();
+  });
 });

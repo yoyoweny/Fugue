@@ -269,18 +269,24 @@ export function SettingsDialog({
 
   const handleFetchModels = async () => {
     if (!activePreset) return;
+    const enteredKey = activeKeyDraft.trim();
     setError(null);
     setFetchStatusNote(null);
     setFetchingModels(true);
     try {
       const result = await onFetchProviderModels(
         activePreset.family,
-        activeKeyDraft.trim() || undefined,
+        enteredKey || undefined,
         activeBaseUrlValue.trim() || undefined
       );
-      setFetchStatusNote(
-        result.warning ?? m.settings.fetchSuccess(result.models.length, result.source)
-      );
+      if (enteredKey && result.source === 'remote') {
+        setKeyDrafts((prev) => ({ ...prev, [activePreset.id]: '' }));
+        setFetchStatusNote(result.warning ?? m.settings.fetchSuccessAndSaved(result.models.length));
+      } else {
+        setFetchStatusNote(
+          result.warning ?? m.settings.fetchSuccess(result.models.length, result.source)
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -291,6 +297,14 @@ export function SettingsDialog({
   const handleToggleModel = async (item: ProviderModelConfigItem, nextEnabled: boolean) => {
     setError(null);
     try {
+      if (nextEnabled && !activeCredential?.configured && activeKeyDraft.trim() && activePreset) {
+        await onSaveCredential(
+          activePreset.family,
+          activeKeyDraft.trim(),
+          activeBaseUrlValue.trim() || undefined
+        );
+        setKeyDrafts((prev) => ({ ...prev, [activePreset.id]: '' }));
+      }
       await onUpdateModelConfig({
         modelId: item.modelId,
         enabled: nextEnabled,
@@ -310,6 +324,9 @@ export function SettingsDialog({
           : {}),
         ...(item.baseUrl ? { baseUrl: item.baseUrl } : {})
       });
+      if (nextEnabled && !activeCredential?.configured && !activeKeyDraft.trim()) {
+        setError(m.settings.missingCredentialToggleWarn);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
