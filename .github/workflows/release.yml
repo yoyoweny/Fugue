@@ -152,6 +152,7 @@ jobs:
           mkdir -p apps/desktop/node_modules
           cp -RLp "$STAGE_DIR/node_modules/." apps/desktop/node_modules/
           rm -rf "$STAGE_DIR"
+          find apps/desktop/node_modules/@lydell -name "spawn-helper" -exec chmod +x {} + 2>/dev/null || true
 
           echo "Verifying flat production runtime modules inside apps/desktop/node_modules..."
           node -e '
@@ -204,16 +205,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APP_PATH="${{ matrix.app_dir }}/Fugue.app"
+          APP_PATH="$(pwd)/${{ matrix.app_dir }}/Fugue.app"
           test -d "$APP_PATH"
           test -s "$APP_PATH/Contents/Resources/daemon.mjs"
           test -f "$APP_PATH/Contents/Resources/app.asar"
           echo "Checking unpacked @lydell/node-pty native assets..."
-          find "$APP_PATH/Contents/Resources/app.asar.unpacked" -maxdepth 6 \( -name "*.node" -o -name "spawn-helper" \) -print
+          UNPACKED_PTY="$(find "$APP_PATH/Contents/Resources/app.asar.unpacked" -maxdepth 6 \( -name "*.node" -o -name "spawn-helper" \) -print)"
+          echo "$UNPACKED_PTY"
+          test -n "$UNPACKED_PTY"
           if [[ "${{ matrix.arch }}" == "arm64" ]]; then
             echo "Verifying built-in Electron Node 22 + node:sqlite + ASAR runtime deps..."
             ELECTRON_RUN_AS_NODE=1 "$APP_PATH/Contents/MacOS/Fugue" -e \
-              "const s = require('node:sqlite'); const asar = '$APP_PATH/Contents/Resources/app.asar'; const p = require(asar + '/node_modules/@lydell/node-pty'); const uPath = require.resolve(asar + '/node_modules/electron-updater'); const bPath = require.resolve(asar + '/node_modules/builder-util-runtime'); console.log('ELECTRON_NODE=' + process.versions.node + ' SQLITE=' + typeof s.DatabaseSync + ' PTY=' + typeof p.spawn + ' UPDATER=' + Boolean(uPath && bPath));"
+              "const s = require('node:sqlite'); const asar = process.argv[1] + '/Contents/Resources/app.asar'; const p = require(asar + '/node_modules/@lydell/node-pty'); const uPath = require.resolve(asar + '/node_modules/electron-updater'); const bPath = require.resolve(asar + '/node_modules/builder-util-runtime'); console.log('ELECTRON_NODE=' + process.versions.node + ' SQLITE=' + typeof s.DatabaseSync + ' PTY=' + typeof p.spawn + ' UPDATER=' + Boolean(uPath && bPath));" "$APP_PATH"
           fi
 
       - name: Notarize, staple, re-zip & refresh latest-mac.yml
