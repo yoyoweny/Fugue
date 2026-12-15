@@ -24,9 +24,9 @@ on:
           - macos-arm64
           - all
       draft:
-        description: 'Publish as a draft GitHub Release (release mode only)'
+        description: 'Publish as a draft GitHub Release (release mode only; keep false for auto-updater latest.json)'
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -128,11 +128,26 @@ jobs:
       - name: Run Tauri Rust unit tests
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
+      - name: Compute release metadata
+        id: release_meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+          else
+            PKG_VERSION="$(node -p "require('./apps/desktop/package.json').version")"
+            RELEASE_TAG="v${PKG_VERSION}"
+          fi
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${RELEASE_TAG}"
+
       - name: Build Tauri 2 unsigned preview installer
         if: github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preview'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
           args: ${{ matrix.args }}
@@ -169,11 +184,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ github.ref_name }}
-          releaseName: 'Fugue ${{ github.ref_name }}'
-          releaseBody: 'Cross-platform Fugue desktop release built, signed, and notarized via GitHub Actions.'
-          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || true }}
+          tagName: ${{ steps.release_meta.outputs.tag }}
+          releaseName: 'Fugue ${{ steps.release_meta.outputs.tag }}'
+          releaseBody: 'Cross-platform Fugue desktop release built, signed, and notarized via GitHub Actions. Supports automatic in-app updates.'
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
           prerelease: false
+          includeUpdaterJson: true
           args: ${{ matrix.args }}
 
       - name: Notarize, staple & verify macOS DMG and App bundle
@@ -184,6 +200,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_RELEASE_MODE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release') }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
         shell: bash
         run: |
           APP_PATH=$(ls -d apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app | head -n 1)
@@ -200,6 +219,10 @@ jobs:
           xcrun stapler staple "$DMG_PATH"
           xcrun stapler validate "$DMG_PATH"
           codesign --verify --verbose=2 "$DMG_PATH"
+          if [[ "$IS_RELEASE_MODE" == "true" ]]; then
+            echo "Uploading notarized & stapled DMG to GitHub Release $RELEASE_TAG..."
+            gh release upload "$RELEASE_TAG" "$DMG_PATH" --clobber
+          fi
 
       - name: Upload installer artifacts for direct download
         uses: actions/upload-artifact@v4

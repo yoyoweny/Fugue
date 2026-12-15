@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createEventEnvelope,
   type AnchoredStateCard,
@@ -12,18 +12,25 @@ import {
   DaemonRpcError,
   GENERAL_PROJECT_ID,
   StreamDeltaBatcher,
+  UPDATER_PROGRESS_EVENT,
   WorkbenchStore,
   computeCacheHitMetrics,
   computeStateCardDiff,
   computeSweetSpotGauge,
   createDemoWorkbenchSnapshot,
+  createTauriUpdaterClient,
   parseCitations,
   pickWorkspaceDirectory,
   resolveActiveThinkingCapability,
   resolveDaemonConnection,
+  type AppUpdateInfo,
+  type AppUpdateProgress,
   type FetchFn,
   type FrameScheduler,
-  type StreamDeltaBatchFlush
+  type StreamDeltaBatchFlush,
+  type UpdaterClient,
+  type UpdaterProgressListener,
+  type UpdaterProgressPayload
 } from './index';
 
 function createManualFrameScheduler(): {
@@ -1828,5 +1835,322 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
     });
 
     store.dispose();
+  });
+});
+
+describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', () => {
+  it('createTauriUpdaterClient safely degrades outside Tauri and bridges IPC + progress events inside Tauri', async () => {
+    const unsupported = createTauriUpdaterClient();
+    expect(unsupported.supported).toBe(false);
+    expect(await unsupported.getAppVersion()).toBe('');
+    expect(await unsupported.checkForUpdate()).toBeNull();
+    await expect(unsupported.downloadUpdate()).resolves.toBeUndefined();
+    await expect(unsupported.installAndRestart()).resolves.toBeUndefined();
+
+    const invoked: string[] = [];
+    let activeProgressHandler: ((event: { payload: UpdaterProgressPayload }) => void) | undefined;
+    let unlistenCount = 0;
+
+    const client = createTauriUpdaterClient({
+      invokeTauri: async <T>(command: string): Promise<T> => {
+        invoked.push(command);
+        if (command === 'get_app_version') {
+          return '0.2.8' as T;
+        }
+        if (command === 'check_for_update') {
+          return {
+            version: '0.2.9',
+            currentVersion: '0.2.8',
+            body: 'Auto-updater release',
+            date: '2026-12-15T12:00:00Z'
+          } as T;
+        }
+        if (command === 'download_app_update') {
+          activeProgressHandler?.({ payload: { downloaded: 500, total: 1_000 } });
+          activeProgressHandler?.({ payload: { downloaded: 1_000, total: 1_000 } });
+          return undefined as T;
+        }
+        if (command === 'install_downloaded_update') {
+          return undefined as T;
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      },
+      listenTauri: async <T>(
+        event: string,
+        handler: (event: { payload: T }) => void
+      ): Promise<() => void> => {
+        expect(event).toBe(UPDATER_PROGRESS_EVENT);
+        activeProgressHandler = handler as unknown as (event: {
+          payload: UpdaterProgressPayload;
+        }) => void;
+        return () => {
+          unlistenCount += 1;
+          activeProgressHandler = undefined;
+        };
+      }
+    });
+
+    expect(client.supported).toBe(true);
+    expect(await client.getAppVersion()).toBe('0.2.8');
+    expect(await client.checkForUpdate()).toEqual({
+      version: '0.2.9',
+      currentVersion: '0.2.8',
+      body: 'Auto-updater release',
+      date: '2026-12-15T12:00:00Z'
+    });
+
+    const received: AppUpdateProgress[] = [];
+    await client.downloadUpdate((progress) => received.push(progress));
+    expect(received).toEqual([
+      { downloaded: 500, total: 1_000, percent: 50 },
+      { downloaded: 1_000, total: 1_000, percent: 100 }
+    ]);
+    expect(unlistenCount).toBe(1);
+
+    await client.installAndRestart();
+    expect(invoked).toEqual([
+      'get_app_version',
+      'check_for_update',
+      'download_app_update',
+      'install_downloaded_update'
+    ]);
+  });
+
+  it('auto-downloads discovered updates, streams progress, transitions to ready, and invokes installAndRestartUpdate', async () => {
+    const progressHistory: Array<AppUpdateProgress | undefined> = [];
+    let installCalls = 0;
+
+    const mockClient: UpdaterClient = {
+      supported: true,
+      getAppVersion: async () => '0.2.8',
+      checkForUpdate: async (): Promise<AppUpdateInfo | null> => ({
+        version: '0.2.9',
+        currentVersion: '0.2.8',
+        body: '## Highlights\n- Native auto-updates',
+        date: '2026-12-15T12:00:00Z'
+      }),
+      downloadUpdate: async (onProgress?: UpdaterProgressListener) => {
+        onProgress?.({ downloaded: 250, total: 1_000, percent: 25 });
+        onProgress?.({ downloaded: 750, total: 1_000, percent: 75 });
+        onProgress?.({ downloaded: 1_000, total: 1_000, percent: 100 });
+      },
+      installAndRestart: async () => {
+        installCalls += 1;
+      }
+    };
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot(), {
+      updaterClient: mockClient
+    });
+    const statuses: string[] = [];
+    const unsub = store.subscribe(() => {
+      const u = store.getSnapshot().updateState;
+      statuses.push(u.status);
+      if (u.status === 'downloading') {
+        progressHistory.push(u.downloadProgress);
+      }
+    });
+
+    expect(store.getSnapshot().updateState.supported).toBe(true);
+    expect(store.getSnapshot().updateState.autoDownload).toBe(true);
+
+    await store.checkForUpdate();
+
+    const ready = store.getSnapshot().updateState;
+    expect(ready.status).toBe('ready');
+    expect(ready.currentVersion).toBe('0.2.8');
+    expect(ready.latestVersion).toBe('0.2.9');
+    expect(ready.releaseNotes).toContain('Native auto-updates');
+    expect(ready.pubDate).toBe('2026-12-15T12:00:00Z');
+    expect(ready.downloadProgress).toEqual({ downloaded: 1_000, total: 1_000, percent: 100 });
+    expect(ready.lastCheckedAt).toBeTypeOf('number');
+    expect(statuses).toContain('checking');
+    expect(statuses).toContain('available');
+    expect(statuses).toContain('downloading');
+    expect(statuses).toContain('ready');
+    expect(progressHistory).toContainEqual({ downloaded: 250, total: 1_000, percent: 25 });
+    expect(progressHistory).toContainEqual({ downloaded: 750, total: 1_000, percent: 75 });
+
+    // Once ready, duplicate checkForUpdate calls are ignored
+    let duplicateChecks = 0;
+    store.setUpdaterClient({
+      ...mockClient,
+      checkForUpdate: async () => {
+        duplicateChecks += 1;
+        return null;
+      }
+    });
+    await store.checkForUpdate();
+    expect(duplicateChecks).toBe(0);
+    expect(store.getSnapshot().updateState.status).toBe('ready');
+
+    await store.installAndRestartUpdate();
+    expect(installCalls).toBe(1);
+
+    unsub();
+    store.dispose();
+  });
+
+  it('persists autoDownload preference in localStorage and supports manual download flow', async () => {
+    const backing = new Map<string, string>();
+    const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+    const mockStorage = {
+      get length() {
+        return backing.size;
+      },
+      clear: () => backing.clear(),
+      getItem: (key: string) => backing.get(key) ?? null,
+      key: (index: number) => Array.from(backing.keys())[index] ?? null,
+      removeItem: (key: string) => {
+        backing.delete(key);
+      },
+      setItem: (key: string, value: string) => {
+        backing.set(key, String(value));
+      }
+    } as Storage;
+
+    (globalThis as { localStorage?: Storage }).localStorage = mockStorage;
+    try {
+      let downloadCalls = 0;
+      const mockClient: UpdaterClient = {
+        supported: true,
+        getAppVersion: async () => '0.2.8',
+        checkForUpdate: async () => ({
+          version: '0.2.9',
+          currentVersion: '0.2.8',
+          body: 'Manual download release'
+        }),
+        downloadUpdate: async (onProgress) => {
+          downloadCalls += 1;
+          onProgress?.({ downloaded: 512, total: 512, percent: 100 });
+        },
+        installAndRestart: async () => {}
+      };
+
+      const store1 = new WorkbenchStore(createDemoWorkbenchSnapshot(), {
+        updaterClient: mockClient
+      });
+      store1.setAutoDownloadUpdates(false);
+      expect(backing.get('fugue.pref.autoDownloadUpdates')).toBe('false');
+      expect(store1.getSnapshot().updateState.autoDownload).toBe(false);
+      store1.dispose();
+
+      // New store reads persisted autoDownload=false and stops at 'available'
+      const store2 = new WorkbenchStore(createDemoWorkbenchSnapshot(), {
+        updaterClient: mockClient
+      });
+      expect(store2.getSnapshot().updateState.autoDownload).toBe(false);
+
+      await store2.checkForUpdate();
+      expect(store2.getSnapshot().updateState.status).toBe('available');
+      expect(store2.getSnapshot().updateState.latestVersion).toBe('0.2.9');
+      expect(downloadCalls).toBe(0);
+
+      await store2.downloadUpdate();
+      expect(downloadCalls).toBe(1);
+      expect(store2.getSnapshot().updateState.status).toBe('ready');
+
+      store2.dispose();
+    } finally {
+      if (prevStorage === undefined) {
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      } else {
+        (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
+      }
+    }
+  });
+
+  it('suppresses silent check errors while surfacing manual check errors and READ_ONLY_VOLUME install errors', async () => {
+    let failCheck = true;
+    const mockClient: UpdaterClient = {
+      supported: true,
+      getAppVersion: async () => '0.2.8',
+      checkForUpdate: async () => {
+        if (failCheck) {
+          throw new Error('GitHub releases unreachable');
+        }
+        return {
+          version: '0.2.9',
+          currentVersion: '0.2.8'
+        };
+      },
+      downloadUpdate: async () => {},
+      installAndRestart: async () => {
+        throw new Error(
+          'READ_ONLY_VOLUME: Move Fugue.app to /Applications before installing in-app updates.'
+        );
+      }
+    };
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot(), {
+      updaterClient: mockClient
+    });
+
+    // Silent background check failure stays quiet (does NOT enter 'error')
+    await store.checkForUpdate({ silent: true });
+    expect(store.getSnapshot().updateState.status).toBe('idle');
+    expect(store.getSnapshot().updateState.error).toBeUndefined();
+
+    // Manual check failure surfaces crisp error state
+    await store.checkForUpdate({ silent: false });
+    expect(store.getSnapshot().updateState.status).toBe('error');
+    expect(store.getSnapshot().updateState.error).toBe('GitHub releases unreachable');
+    expect(store.getSnapshot().updateState.isReadOnlyVolume).toBe(false);
+
+    // Next check succeeds -> auto-downloads -> ready -> install hits READ_ONLY_VOLUME
+    failCheck = false;
+    await store.checkForUpdate();
+    expect(store.getSnapshot().updateState.status).toBe('ready');
+
+    await store.installAndRestartUpdate();
+    const roState = store.getSnapshot().updateState;
+    expect(roState.status).toBe('error');
+    expect(roState.isReadOnlyVolume).toBe(true);
+    expect(roState.error).toBe(
+      'Move Fugue.app to /Applications before installing in-app updates.'
+    );
+
+    store.dispose();
+  });
+
+  it('fetches currentVersion on bootstrap, schedules 8s + 4h silent checks, and cancels timers on dispose', async () => {
+    vi.useFakeTimers();
+    try {
+      let checkCalls = 0;
+      const mockClient: UpdaterClient = {
+        supported: true,
+        getAppVersion: async () => '0.2.8',
+        checkForUpdate: async () => {
+          checkCalls += 1;
+          return null;
+        },
+        downloadUpdate: async () => {},
+        installAndRestart: async () => {}
+      };
+
+      const store = new WorkbenchStore(createDemoWorkbenchSnapshot(), {
+        updaterClient: mockClient
+      });
+
+      await store.bootstrap();
+      expect(store.getSnapshot().updateState.currentVersion).toBe('0.2.8');
+      expect(checkCalls).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(7_999);
+      expect(checkCalls).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(checkCalls).toBe(1);
+      expect(store.getSnapshot().updateState.status).toBe('up-to-date');
+
+      await vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1_000);
+      expect(checkCalls).toBe(2);
+
+      store.dispose();
+      await vi.advanceTimersByTimeAsync(8 * 60 * 60 * 1_000);
+      expect(checkCalls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

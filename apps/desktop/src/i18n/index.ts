@@ -456,6 +456,26 @@ export interface Messages {
     openingProject: string;
     pickFromOs: string;
   };
+  updater: {
+    sectionTitle: string;
+    currentVersion: (version: string) => string;
+    checkNow: string;
+    checking: string;
+    upToDate: string;
+    available: (version: string) => string;
+    downloading: (version: string, percent?: number) => string;
+    readyTitle: (version: string) => string;
+    readySidebarCta: (version: string) => string;
+    availableSidebarCta: (version: string) => string;
+    downloadNow: string;
+    restartToUpdate: string;
+    restarting: string;
+    autoDownloadLabel: string;
+    autoDownloadDesc: string;
+    releaseNotes: string;
+    readOnlyVolumeHint: string;
+    unavailableInWeb: string;
+  };
 }
 
 const ZH_CN: Messages = {
@@ -921,6 +941,28 @@ const ZH_CN: Messages = {
     openProjectSubmit: '添加项目',
     openingProject: '添加中…',
     pickFromOs: '选择本地文件夹…'
+  },
+  updater: {
+    sectionTitle: '软件更新',
+    currentVersion: (version) => `当前版本 v${version}`,
+    checkNow: '检查更新',
+    checking: '正在检查更新…',
+    upToDate: '已是最新版本',
+    available: (version) => `发现新版本 v${version}`,
+    downloading: (version, percent) =>
+      percent !== undefined ? `正在下载 v${version} · ${percent}%` : `正在下载 v${version}…`,
+    readyTitle: (version) => `v${version} 已就绪，重启即可完成更新`,
+    readySidebarCta: (version) => `重启更新 v${version}`,
+    availableSidebarCta: (version) => `下载新版本 v${version}`,
+    downloadNow: '下载更新',
+    restartToUpdate: '立即重启并更新',
+    restarting: '正在安装并重启…',
+    autoDownloadLabel: '后台自动下载更新',
+    autoDownloadDesc: '检测到新版本时在后台静默下载，准备好后再由你决定何时重启安装',
+    releaseNotes: '更新说明',
+    readOnlyVolumeHint:
+      '当前正在只读磁盘映像中运行。请先将 Fugue.app 拖入「应用程序」文件夹后，再使用应用内自动更新。',
+    unavailableInWeb: '应用内自动更新仅在桌面客户端中可用。'
   }
 };
 
@@ -1400,6 +1442,29 @@ const EN: Messages = {
     openProjectSubmit: 'Add Project',
     openingProject: 'Adding…',
     pickFromOs: 'Choose local folder…'
+  },
+  updater: {
+    sectionTitle: 'Software Updates',
+    currentVersion: (version) => `Current version v${version}`,
+    checkNow: 'Check for Updates',
+    checking: 'Checking for updates…',
+    upToDate: 'You’re up to date',
+    available: (version) => `Update v${version} available`,
+    downloading: (version, percent) =>
+      percent !== undefined ? `Downloading v${version} · ${percent}%` : `Downloading v${version}…`,
+    readyTitle: (version) => `v${version} is ready to install`,
+    readySidebarCta: (version) => `Restart to v${version}`,
+    availableSidebarCta: (version) => `Update v${version}`,
+    downloadNow: 'Download Update',
+    restartToUpdate: 'Restart & Update',
+    restarting: 'Installing & restarting…',
+    autoDownloadLabel: 'Download updates automatically',
+    autoDownloadDesc:
+      'Quietly downloads new releases in the background so you can restart whenever convenient',
+    releaseNotes: 'Release notes',
+    readOnlyVolumeHint:
+      'Fugue is running from a read-only disk image. Move Fugue.app into /Applications before installing in-app updates.',
+    unavailableInWeb: 'In-app updates are only available in the desktop app.'
   }
 };
 

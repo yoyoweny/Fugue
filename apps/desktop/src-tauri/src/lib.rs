@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -49,6 +50,36 @@ pub struct DaemonConnectionInfo {
     pub port: u16,
     pub daemon_token: String,
     pub base_url: String,
+}
+
+/// Metadata for an available application update returned by `check_for_update`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInfo {
+    pub version: String,
+    pub current_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+}
+
+/// Download progress payload emitted over Tauri event `"updater://progress"`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterProgressEvent {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
+struct PendingAppUpdate {
+    update: Update,
+    bytes: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct UpdaterState {
+    pending: Mutex<Option<PendingAppUpdate>>,
 }
 
 #[derive(Default)]
@@ -203,6 +234,10 @@ impl DaemonManager {
         } else {
             self.stop_locked();
         }
+    }
+
+    fn reset_exiting(&self) {
+        self.exiting.store(false, Ordering::SeqCst);
     }
 
     fn stop_locked(&self) {
@@ -938,6 +973,274 @@ fn open_external_url(url: String) -> Result<(), String> {
         .map_err(|err| format!("Failed to open external URL: {err}"))
 }
 
+/// Returns true when the executable resides inside a mounted macOS disk image (`/Volumes/...`)
+/// or Gatekeeper App Translocation directory (`/AppTranslocation/`).
+pub fn is_read_only_bundle_path(path: &Path) -> bool {
+    let normalized = path.to_string_lossy();
+    normalized.starts_with("/Volumes/") || normalized.contains("/AppTranslocation/")
+}
+
+fn is_current_bundle_read_only() -> bool {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return false;
+    };
+    if is_read_only_bundle_path(&exe_path) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for ancestor in exe_path.ancestors() {
+            if ancestor
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            {
+                if let Some(parent) = ancestor.parent() {
+                    if let Ok(meta) = std::fs::metadata(parent) {
+                        if meta.permissions().readonly() {
+                            return true;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn format_install_error(err_msg: &str) -> String {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("read-only")
+        || lower.contains("read only")
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("erofs")
+        || lower.contains("eacces")
+    {
+        format!(
+            "READ_ONLY_VOLUME: Move Fugue.app to /Applications before installing in-app updates. ({err_msg})"
+        )
+    } else {
+        format!("Failed to install update: {err_msg}")
+    }
+}
+
+/// Returns the running desktop bundle version compiled into the Tauri host.
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Checks GitHub Releases (`latest.json`) for a signed update newer than the running version.
+#[tauri::command]
+async fn check_for_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, UpdaterState>,
+) -> Result<Option<AppUpdateInfo>, String> {
+    let updater = app
+        .updater()
+        .map_err(|err| format!("Updater unavailable: {err}"))?;
+    let maybe_update = updater
+        .check()
+        .await
+        .map_err(|err| format!("Failed to check for updates: {err}"))?;
+
+    let mut guard = state
+        .pending
+        .lock()
+        .map_err(|_| "Updater state lock poisoned.".to_string())?;
+
+    let Some(update) = maybe_update else {
+        *guard = None;
+        return Ok(None);
+    };
+
+    let date = update
+        .raw_json
+        .get("pub_date")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .or_else(|| update.date.map(|d| d.to_string()));
+
+    let info = AppUpdateInfo {
+        version: update.version.clone(),
+        current_version: update.current_version.clone(),
+        body: update.body.clone(),
+        date,
+    };
+
+    let existing_bytes = match guard.take() {
+        Some(prev) if prev.update.version == update.version => prev.bytes,
+        _ => None,
+    };
+    *guard = Some(PendingAppUpdate {
+        update,
+        bytes: existing_bytes,
+    });
+
+    Ok(Some(info))
+}
+
+/// Downloads and Ed25519-verifies the pending update payload while streaming throttled progress events.
+#[tauri::command]
+async fn download_app_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, UpdaterState>,
+) -> Result<(), String> {
+    let (update, already_downloaded_len) = {
+        let guard = state
+            .pending
+            .lock()
+            .map_err(|_| "Updater state lock poisoned.".to_string())?;
+        let Some(pending) = guard.as_ref() else {
+            return Err("No pending update available. Check for updates first.".to_string());
+        };
+        (
+            pending.update.clone(),
+            pending.bytes.as_ref().map(|b| b.len() as u64),
+        )
+    };
+
+    if let Some(len) = already_downloaded_len {
+        let _ = app.emit(
+            "updater://progress",
+            UpdaterProgressEvent {
+                downloaded: len,
+                total: Some(len),
+            },
+        );
+        return Ok(());
+    }
+
+    let progress_app = app.clone();
+    let mut downloaded: u64 = 0;
+    let mut last_emit: Option<Instant> = None;
+
+    let bytes = update
+        .download(
+            move |chunk_len, content_len| {
+                downloaded = downloaded.saturating_add(chunk_len as u64);
+                let now = Instant::now();
+                let should_emit = match last_emit {
+                    None => true,
+                    Some(prev) => {
+                        now.duration_since(prev) >= Duration::from_millis(80)
+                            || content_len.is_some_and(|total| downloaded >= total)
+                    }
+                };
+                if should_emit {
+                    last_emit = Some(now);
+                    let _ = progress_app.emit(
+                        "updater://progress",
+                        UpdaterProgressEvent {
+                            downloaded,
+                            total: content_len,
+                        },
+                    );
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|err| format!("Failed to download update: {err}"))?;
+
+    let total_bytes = bytes.len() as u64;
+    {
+        let mut guard = state
+            .pending
+            .lock()
+            .map_err(|_| "Updater state lock poisoned.".to_string())?;
+        *guard = Some(PendingAppUpdate {
+            update,
+            bytes: Some(bytes),
+        });
+    }
+
+    let _ = app.emit(
+        "updater://progress",
+        UpdaterProgressEvent {
+            downloaded: total_bytes,
+            total: Some(total_bytes),
+        },
+    );
+
+    Ok(())
+}
+
+/// Gracefully stops the local daemon (flushing SQLite WAL), installs the verified update bytes,
+/// and relaunches the application.
+#[tauri::command]
+async fn install_downloaded_update(
+    app: tauri::AppHandle,
+    daemon_state: tauri::State<'_, Arc<DaemonManager>>,
+    updater_state: tauri::State<'_, UpdaterState>,
+) -> Result<(), String> {
+    if is_current_bundle_read_only() {
+        return Err(
+            "READ_ONLY_VOLUME: Move Fugue.app to /Applications before installing in-app updates."
+                .to_string(),
+        );
+    }
+
+    let (update, bytes) = {
+        let mut guard = updater_state
+            .pending
+            .lock()
+            .map_err(|_| "Updater state lock poisoned.".to_string())?;
+        let Some(mut pending) = guard.take() else {
+            return Err("No downloaded update is ready to install.".to_string());
+        };
+        match pending.bytes.take() {
+            Some(bytes) => (pending.update, bytes),
+            None => {
+                *guard = Some(pending);
+                return Err(
+                    "Update has not been downloaded yet. Download the update first.".to_string(),
+                );
+            }
+        }
+    };
+
+    let daemon_manager = Arc::clone(daemon_state.inner());
+    let stop_manager = Arc::clone(&daemon_manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        stop_manager.terminate();
+    })
+    .await
+    .map_err(|err| {
+        daemon_manager.reset_exiting();
+        format!("Failed to stop local daemon before update: {err}")
+    })?;
+
+    let install_update = update.clone();
+    let install_result = tauri::async_runtime::spawn_blocking(move || {
+        let res = install_update.install(&bytes);
+        (res, bytes)
+    })
+    .await;
+
+    match install_result {
+        Ok((Ok(()), _)) => {
+            app.restart();
+        }
+        Ok((Err(err), bytes)) => {
+            if let Ok(mut guard) = updater_state.pending.lock() {
+                *guard = Some(PendingAppUpdate {
+                    update,
+                    bytes: Some(bytes),
+                });
+            }
+            daemon_manager.reset_exiting();
+            Err(format_install_error(&err.to_string()))
+        }
+        Err(join_err) => {
+            daemon_manager.reset_exiting();
+            Err(format!("Update installer task failed: {join_err}"))
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let daemon_manager = Arc::new(DaemonManager::new());
@@ -946,8 +1249,11 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             app.manage(Arc::clone(&setup_manager));
+            app.manage(UpdaterState::default());
 
             // Spawn sidecar asynchronously so cold boot never blocks AppKit/window creation for up to 10s.
             let bg_manager = Arc::clone(&setup_manager);
@@ -962,7 +1268,11 @@ pub fn run() {
             get_daemon_connection,
             restart_daemon,
             pick_workspace_directory,
-            open_external_url
+            open_external_url,
+            get_app_version,
+            check_for_update,
+            download_app_update,
+            install_downloaded_update
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Fugue Tauri application");
@@ -1091,5 +1401,53 @@ mod tests {
             status.success(),
             "expected clean exit code 0 from SIGTERM trap, got {status:?}"
         );
+    }
+
+    #[test]
+    fn serializes_app_update_info_in_camel_case() {
+        let info = AppUpdateInfo {
+            version: "0.2.9".to_string(),
+            current_version: "0.2.8".to_string(),
+            body: Some("Native auto-updates".to_string()),
+            date: Some("2026-12-15T20:00:00Z".to_string()),
+        };
+        let value = serde_json::to_value(&info).expect("serialize AppUpdateInfo");
+        assert_eq!(value["version"], "0.2.9");
+        assert_eq!(value["currentVersion"], "0.2.8");
+        assert_eq!(value["body"], "Native auto-updates");
+        assert_eq!(value["date"], "2026-12-15T20:00:00Z");
+        assert!(value.get("current_version").is_none());
+
+        let minimal = AppUpdateInfo {
+            version: "0.2.9".to_string(),
+            current_version: "0.2.8".to_string(),
+            body: None,
+            date: None,
+        };
+        let minimal_val = serde_json::to_value(&minimal).expect("serialize minimal AppUpdateInfo");
+        assert!(minimal_val.get("body").is_none());
+        assert!(minimal_val.get("date").is_none());
+    }
+
+    #[test]
+    fn detects_read_only_bundle_paths() {
+        assert!(is_read_only_bundle_path(Path::new(
+            "/Volumes/Fugue/Fugue.app/Contents/MacOS/fugue-desktop"
+        )));
+        assert!(is_read_only_bundle_path(Path::new(
+            "/private/var/folders/ab/cd/T/AppTranslocation/12345/d/Fugue.app/Contents/MacOS/fugue-desktop"
+        )));
+        assert!(!is_read_only_bundle_path(Path::new(
+            "/Applications/Fugue.app/Contents/MacOS/fugue-desktop"
+        )));
+        assert!(!is_read_only_bundle_path(Path::new(
+            "/Applications/Utilities/Fugue.app/Contents/MacOS/fugue-desktop"
+        )));
+
+        assert!(format_install_error("Read-only file system (os error 30)")
+            .starts_with("READ_ONLY_VOLUME:"));
+        assert!(format_install_error("Permission denied (os error 13)")
+            .starts_with("READ_ONLY_VOLUME:"));
+        assert!(!format_install_error("invalid signature").starts_with("READ_ONLY_VOLUME:"));
     }
 }

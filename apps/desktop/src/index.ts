@@ -28,6 +28,22 @@ export {
 } from './services/daemon-client';
 
 export {
+  READ_ONLY_VOLUME_PREFIX,
+  UPDATER_PROGRESS_EVENT,
+  computeUpdateProgress,
+  createTauriUpdaterClient,
+  parseUpdaterError,
+  type AppUpdateInfo,
+  type AppUpdateProgress,
+  type AppUpdateState,
+  type AppUpdateStatus,
+  type CreateTauriUpdaterClientOptions,
+  type UpdaterClient,
+  type UpdaterProgressListener,
+  type UpdaterProgressPayload
+} from './services/updater-client';
+
+export {
   StreamDeltaBatcher,
   type FrameScheduler,
   type StreamDeltaBatchFlush,
@@ -86,5 +102,6 @@ export {
   type SendShortcutPreference,
   type ThemePreference,
   type UpdateAgentConfigPatch,
-  type WorkbenchState
+  type WorkbenchState,
+  type WorkbenchStoreOptions
 } from './state/workbench-store';

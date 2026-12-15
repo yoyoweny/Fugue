@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import {
+  ArrowCircleUp,
   CaretDown,
   CaretRight,
   Check,
+  CircleNotch,
   FolderSimple,
   GearSix,
   NotePencil,
@@ -21,6 +23,7 @@ import type {
 } from '@fugue/protocol';
 import { formatLifecycleState, getMessages, modKeyLabel, type EffectiveLocale } from '../i18n';
 import type { EventStreamStatus } from '../services/daemon-client';
+import type { AppUpdateState } from '../services/updater-client';
 import { FugueMark } from './ui/FugueMark';
 
 export interface SidebarProps {
@@ -53,6 +56,10 @@ export interface SidebarProps {
   onOpenProviders: () => void;
   onRetryConnection: () => void;
   onRestartDaemon?: () => void;
+  updateState?: AppUpdateState;
+  onDownloadUpdate?: () => void;
+  onInstallUpdate?: () => void;
+  onOpenUpdateSettings?: () => void;
 }
 
 export function Sidebar({
@@ -84,7 +91,11 @@ export function Sidebar({
   onOpenSettings,
   onOpenProviders,
   onRetryConnection,
-  onRestartDaemon
+  onRestartDaemon,
+  updateState,
+  onDownloadUpdate,
+  onInstallUpdate,
+  onOpenUpdateSettings
 }: SidebarProps) {
   const m = getMessages(locale);
   const mod = modKeyLabel();
@@ -266,6 +277,14 @@ export function Sidebar({
   // Surface actionable recovery only when daemon is offline or live SSE genuinely disconnects.
   const isDaemonOffline = connectionMode === 'error';
   const isConnectionLost = connectionMode === 'live' && streamStatus === 'error';
+  const updateVersion = updateState?.latestVersion;
+  const showUpdatePill = Boolean(
+    updateState?.supported &&
+      updateVersion &&
+      (updateState.status === 'downloading' ||
+        updateState.status === 'ready' ||
+        updateState.status === 'available')
+  );
 
   return (
     <nav
@@ -554,6 +573,69 @@ export function Sidebar({
           )}
         </section>
       </div>
+
+      {/* Quiet Non-Intrusive Update Pill (visible only while downloading / available / ready) */}
+      {showUpdatePill && updateState && updateVersion && (
+        <div className="shrink-0 px-3 pt-1">
+          {updateState.status === 'ready' ? (
+            <button
+              type="button"
+              onClick={onInstallUpdate ?? onOpenUpdateSettings}
+              className="flex w-full items-center gap-2 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1.5 text-left text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-selection)] transition-colors cursor-pointer"
+            >
+              <ArrowCircleUp size={14} weight="fill" className="shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">
+                {m.updater.readySidebarCta(updateVersion)}
+              </span>
+            </button>
+          ) : updateState.status === 'available' ? (
+            <button
+              type="button"
+              onClick={onDownloadUpdate ?? onOpenUpdateSettings}
+              className="flex w-full items-center gap-2 rounded-lg bg-[var(--surface-hover)] px-2.5 py-1.5 text-left text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+            >
+              <ArrowCircleUp
+                size={14}
+                weight="regular"
+                className="shrink-0 text-[var(--accent-ink)]"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1 truncate">
+                {m.updater.availableSidebarCta(updateVersion)}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenUpdateSettings}
+              className="flex w-full flex-col gap-1.5 rounded-lg bg-[var(--surface-hover)] px-2.5 py-1.5 text-left text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+            >
+              <span className="flex w-full items-center gap-2">
+                <CircleNotch
+                  size={13}
+                  weight="bold"
+                  className="shrink-0 animate-spin text-[var(--accent-ink)]"
+                  aria-hidden="true"
+                />
+                <span className="min-w-0 flex-1 truncate">
+                  {m.updater.downloading(updateVersion, updateState.downloadProgress?.percent)}
+                </span>
+              </span>
+              {updateState.downloadProgress?.percent !== undefined && (
+                <span
+                  aria-hidden="true"
+                  className="h-[2px] w-full overflow-hidden rounded-full bg-[var(--surface-active)]"
+                >
+                  <span
+                    className="block h-full rounded-full bg-[var(--accent-ink)] transition-[width] duration-150"
+                    style={{ width: `${updateState.downloadProgress.percent}%` }}
+                  />
+                </span>
+              )}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Silent-When-Healthy Sidebar Footer */}
       <div className="shrink-0 px-3 py-3 flex items-center justify-between gap-2">

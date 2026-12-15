@@ -643,6 +643,14 @@ export function App() {
         onRestartDaemon={() => {
           void handleRestartDaemon();
         }}
+        updateState={state.updateState}
+        onDownloadUpdate={() => {
+          void store.downloadUpdate({ silent: false });
+        }}
+        onInstallUpdate={() => {
+          void store.installAndRestartUpdate();
+        }}
+        onOpenUpdateSettings={() => openSettings('general')}
       />
 
       <main className="relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)]">
@@ -1010,6 +1018,7 @@ export function App() {
         localePreference={state.localePreference}
         sendShortcut={state.sendShortcut}
         permissionPolicy={state.permissionPolicy}
+        updateState={state.updateState}
         credentials={state.providerCredentials}
         providerAccounts={state.providerAccounts}
         bridges={state.bridgeStatuses}
@@ -1028,6 +1037,10 @@ export function App() {
         onChangeLocale={(pref) => store.setLocalePreference(pref)}
         onChangeSendShortcut={(pref) => store.setSendShortcut(pref)}
         onUpdatePermissionPolicy={(patch) => store.updatePermissionPolicy(patch)}
+        onCheckForUpdate={() => store.checkForUpdate({ silent: false })}
+        onDownloadUpdate={() => store.downloadUpdate({ silent: false })}
+        onInstallUpdate={() => store.installAndRestartUpdate()}
+        onSetAutoDownloadUpdates={(enabled) => store.setAutoDownloadUpdates(enabled)}
         onSaveCredential={(provider, apiKey, baseUrl, providerId) =>
           store.setProviderCredential(provider, apiKey, baseUrl, providerId)
         }

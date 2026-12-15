@@ -52,6 +52,12 @@ import {
   type EventStreamSubscription
 } from '../services/daemon-client';
 import {
+  createTauriUpdaterClient,
+  parseUpdaterError,
+  type AppUpdateState,
+  type UpdaterClient
+} from '../services/updater-client';
+import {
   createDemoWorkbenchSnapshot,
   createEmptyWorkbenchDataset,
   type ChatTurnMessage,
@@ -328,6 +334,7 @@ export interface WorkbenchState extends WorkbenchDataset {
   selectedInspectorTurnId?: string;
   activeCitation: ActiveCitationModal | null;
   statusBanner?: string;
+  updateState: AppUpdateState;
 }
 
 type StoreListener = () => void;
@@ -336,8 +343,12 @@ const STORAGE_KEYS = {
   theme: 'fugue.pref.theme',
   locale: 'fugue.pref.locale',
   sendShortcut: 'fugue.pref.sendShortcut',
-  reasoningEffortByAgent: 'fugue.pref.reasoningEffortByAgent'
+  reasoningEffortByAgent: 'fugue.pref.reasoningEffortByAgent',
+  autoDownloadUpdates: 'fugue.pref.autoDownloadUpdates'
 } as const;
+
+const INITIAL_UPDATE_CHECK_DELAY_MS = 8_000;
+const PERIODIC_UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1_000;
 
 const VALID_THEMES: ReadonlySet<string> = new Set<ThemePreference>(['system', 'dark', 'light']);
 const VALID_LOCALES: ReadonlySet<string> = new Set<LocalePreference>(['system', 'zh-CN', 'en']);
@@ -392,6 +403,25 @@ function writeStoredValue(key: string, value: string): void {
   } catch {
     // Ignore quota or privacy-mode storage errors.
   }
+}
+
+function readStoredBooleanPreference(key: string, fallback: boolean): boolean {
+  const storage = getSafeStorage();
+  if (!storage) {
+    return fallback;
+  }
+  try {
+    const raw = storage.getItem(key);
+    if (raw === 'true') {
+      return true;
+    }
+    if (raw === 'false') {
+      return false;
+    }
+  } catch {
+    // Ignore read failure.
+  }
+  return fallback;
 }
 
 function readStoredReasoningMap(): Record<string, ReasoningEffortLevel> {
@@ -878,6 +908,15 @@ export interface UpdateAgentConfigPatch {
   isolationMode?: WorkspaceIsolationMode;
 }
 
+export interface WorkbenchStoreOptions {
+  /** Optional injectable updater client for deterministic tests. */
+  updaterClient?: UpdaterClient;
+  /** Optional initial silent update check delay override in ms (defaults to 8_000). */
+  initialUpdateCheckDelayMs?: number;
+  /** Optional periodic silent update check interval override in ms (defaults to 4 hours). */
+  periodicUpdateCheckIntervalMs?: number;
+}
+
 /**
  * Reactive Desktop Workbench state engine supporting both:
  * - Live authenticated daemon mode (JSON-RPC 2.0 + gapless SSE + 60fps rAF stream coalescing)
@@ -893,9 +932,20 @@ export class WorkbenchStore {
   private demoStreamTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly hydratedAgents = new Set<string>();
   private readonly promptByRunId = new Map<string, string>();
+  private updaterClient: UpdaterClient;
+  private readonly initialUpdateCheckDelayMs: number;
+  private readonly periodicUpdateCheckIntervalMs: number;
+  private initialUpdateCheckTimer: ReturnType<typeof setTimeout> | undefined;
+  private periodicUpdateCheckTimer: ReturnType<typeof setInterval> | undefined;
+  private disposed = false;
 
-  constructor(initialDataset?: WorkbenchDataset) {
+  constructor(initialDataset?: WorkbenchDataset, options?: WorkbenchStoreOptions) {
     const inTauri = isTauriRuntime();
+    this.updaterClient = options?.updaterClient ?? createTauriUpdaterClient();
+    this.initialUpdateCheckDelayMs =
+      options?.initialUpdateCheckDelayMs ?? INITIAL_UPDATE_CHECK_DELAY_MS;
+    this.periodicUpdateCheckIntervalMs =
+      options?.periodicUpdateCheckIntervalMs ?? PERIODIC_UPDATE_CHECK_INTERVAL_MS;
     const dataset =
       initialDataset ?? (inTauri ? createEmptyWorkbenchDataset() : createDemoWorkbenchSnapshot());
     const initialConnectionMode: WorkbenchState['connectionMode'] =
@@ -959,7 +1009,13 @@ export class WorkbenchStore {
       fetchedModelsByAccount: {},
       projectSettingsProjectId: null,
       selectedInspectorTurnId: latestTurn?.id,
-      activeCitation: null
+      activeCitation: null,
+      updateState: {
+        supported: this.updaterClient.supported,
+        currentVersion: '',
+        status: 'idle',
+        autoDownload: readStoredBooleanPreference(STORAGE_KEYS.autoDownloadUpdates, true)
+      }
     };
 
     this.batcher = new StreamDeltaBatcher({
@@ -977,6 +1033,7 @@ export class WorkbenchStore {
   getSnapshot = (): WorkbenchState => this.state;
 
   async bootstrap(): Promise<void> {
+    this.disposed = false;
     this.resetConnectionTransport();
     this.setState((prev) => ({
       ...prev,
@@ -984,8 +1041,11 @@ export class WorkbenchStore {
       connectionNote: 'Checking local Tauri daemon IPC handshake...'
     }));
 
+    const updaterInitPromise = this.initUpdaterOnBootstrap();
+
     const resolved = await resolveDaemonConnection();
     if (resolved.mode === 'demo') {
+      await updaterInitPromise;
       this.setState((prev) => ({
         ...prev,
         connectionMode: 'demo',
@@ -996,6 +1056,7 @@ export class WorkbenchStore {
     }
 
     if (resolved.mode === 'error') {
+      await updaterInitPromise;
       this.setState((prev) => ({
         ...prev,
         connectionMode: 'error',
@@ -1009,7 +1070,10 @@ export class WorkbenchStore {
       baseUrl: resolved.connection.baseUrl,
       daemonToken: resolved.connection.daemonToken
     });
-    await this.hydrateLiveSession(client, resolved.connection, resolved.source);
+    await Promise.all([
+      updaterInitPromise,
+      this.hydrateLiveSession(client, resolved.connection, resolved.source)
+    ]);
   }
 
   async restartDaemon(): Promise<void> {
@@ -1473,6 +1537,332 @@ export class WorkbenchStore {
         ...prev,
         permissionPolicy: clonePermissionPolicy(res.policy)
       }));
+    }
+  }
+
+  setUpdaterClient(client: UpdaterClient): void {
+    this.updaterClient = client;
+    this.setState((prev) => ({
+      ...prev,
+      updateState: {
+        ...prev.updateState,
+        supported: client.supported
+      }
+    }));
+  }
+
+  setAutoDownloadUpdates(enabled: boolean): void {
+    writeStoredValue(STORAGE_KEYS.autoDownloadUpdates, enabled ? 'true' : 'false');
+    this.setState((prev) => ({
+      ...prev,
+      updateState: {
+        ...prev.updateState,
+        autoDownload: enabled
+      }
+    }));
+  }
+
+  async checkForUpdate(options?: { silent?: boolean }): Promise<void> {
+    const silent = options?.silent === true;
+    if (!this.updaterClient.supported) {
+      if (this.state.updateState.supported) {
+        this.setState((prev) => ({
+          ...prev,
+          updateState: {
+            ...prev.updateState,
+            supported: false
+          }
+        }));
+      }
+      return;
+    }
+
+    const currentStatus = this.state.updateState.status;
+    if (
+      currentStatus === 'checking' ||
+      currentStatus === 'downloading' ||
+      currentStatus === 'ready'
+    ) {
+      return;
+    }
+
+    const previousState = this.state.updateState;
+    this.setState((prev) => ({
+      ...prev,
+      updateState: {
+        ...prev.updateState,
+        supported: true,
+        status: 'checking',
+        ...(silent ? {} : { error: undefined, isReadOnlyVolume: false })
+      }
+    }));
+
+    try {
+      const info = await this.updaterClient.checkForUpdate();
+      if (this.disposed) {
+        return;
+      }
+
+      const checkedAt = Date.now();
+      if (!info) {
+        const resolvedVersion =
+          this.state.updateState.currentVersion ||
+          (await this.updaterClient.getAppVersion().catch(() => ''));
+        if (this.disposed) {
+          return;
+        }
+        this.setState((prev) => ({
+          ...prev,
+          updateState: {
+            ...prev.updateState,
+            supported: true,
+            currentVersion: resolvedVersion || prev.updateState.currentVersion,
+            status: 'up-to-date',
+            latestVersion: undefined,
+            releaseNotes: undefined,
+            pubDate: undefined,
+            downloadProgress: undefined,
+            error: undefined,
+            isReadOnlyVolume: false,
+            lastCheckedAt: checkedAt
+          }
+        }));
+        return;
+      }
+
+      this.setState((prev) => ({
+        ...prev,
+        updateState: {
+          ...prev.updateState,
+          supported: true,
+          currentVersion: info.currentVersion || prev.updateState.currentVersion,
+          status: 'available',
+          latestVersion: info.version,
+          releaseNotes: info.body,
+          pubDate: info.date,
+          downloadProgress: undefined,
+          error: undefined,
+          isReadOnlyVolume: false,
+          lastCheckedAt: checkedAt
+        }
+      }));
+
+      if (this.state.updateState.autoDownload) {
+        await this.downloadUpdate({ silent });
+      }
+    } catch (err) {
+      if (this.disposed) {
+        return;
+      }
+      if (silent) {
+        this.setState((prev) => ({
+          ...prev,
+          updateState: {
+            ...prev.updateState,
+            status: previousState.status === 'checking' ? 'idle' : previousState.status
+          }
+        }));
+        return;
+      }
+      const parsed = parseUpdaterError(err);
+      this.setState((prev) => ({
+        ...prev,
+        updateState: {
+          ...prev.updateState,
+          supported: true,
+          status: 'error',
+          error: parsed.message,
+          isReadOnlyVolume: parsed.isReadOnlyVolume,
+          lastCheckedAt: Date.now()
+        }
+      }));
+    }
+  }
+
+  async downloadUpdate(options?: { silent?: boolean }): Promise<void> {
+    const silent = options?.silent === true;
+    if (!this.updaterClient.supported) {
+      return;
+    }
+
+    const currentStatus = this.state.updateState.status;
+    if (currentStatus === 'downloading' || currentStatus === 'ready') {
+      return;
+    }
+
+    const previousStatus = currentStatus;
+    this.setState((prev) => ({
+      ...prev,
+      updateState: {
+        ...prev.updateState,
+        supported: true,
+        status: 'downloading',
+        downloadProgress: { downloaded: 0 },
+        error: undefined,
+        isReadOnlyVolume: false
+      }
+    }));
+
+    try {
+      await this.updaterClient.downloadUpdate((progress) => {
+        if (this.disposed) {
+          return;
+        }
+        this.setState((prev) => {
+          if (prev.updateState.status !== 'downloading') {
+            return prev;
+          }
+          return {
+            ...prev,
+            updateState: {
+              ...prev.updateState,
+              downloadProgress: progress
+            }
+          };
+        });
+      });
+
+      if (this.disposed) {
+        return;
+      }
+
+      this.setState((prev) => {
+        const lastProgress = prev.updateState.downloadProgress;
+        return {
+          ...prev,
+          updateState: {
+            ...prev.updateState,
+            supported: true,
+            status: 'ready',
+            downloadProgress:
+              lastProgress?.total !== undefined
+                ? {
+                    downloaded: lastProgress.total,
+                    total: lastProgress.total,
+                    percent: 100
+                  }
+                : {
+                    downloaded: lastProgress?.downloaded ?? 0,
+                    percent: 100
+                  },
+            error: undefined,
+            isReadOnlyVolume: false
+          }
+        };
+      });
+    } catch (err) {
+      if (this.disposed) {
+        return;
+      }
+      if (silent) {
+        this.setState((prev) => ({
+          ...prev,
+          updateState: {
+            ...prev.updateState,
+            status: prev.updateState.latestVersion ? 'available' : previousStatus,
+            downloadProgress: undefined
+          }
+        }));
+        return;
+      }
+      const parsed = parseUpdaterError(err);
+      this.setState((prev) => ({
+        ...prev,
+        updateState: {
+          ...prev.updateState,
+          supported: true,
+          status: 'error',
+          downloadProgress: undefined,
+          error: parsed.message,
+          isReadOnlyVolume: parsed.isReadOnlyVolume
+        }
+      }));
+    }
+  }
+
+  async installAndRestartUpdate(): Promise<void> {
+    if (!this.updaterClient.supported) {
+      return;
+    }
+
+    const currentStatus = this.state.updateState.status;
+    if (currentStatus !== 'ready' && !this.state.updateState.isReadOnlyVolume) {
+      return;
+    }
+
+    try {
+      await this.updaterClient.installAndRestart();
+    } catch (err) {
+      if (this.disposed) {
+        return;
+      }
+      const parsed = parseUpdaterError(err);
+      this.setState((prev) => ({
+        ...prev,
+        updateState: {
+          ...prev.updateState,
+          supported: true,
+          status: 'error',
+          error: parsed.message,
+          isReadOnlyVolume: parsed.isReadOnlyVolume
+        }
+      }));
+    }
+  }
+
+  private clearUpdateCheckTimers(): void {
+    if (this.initialUpdateCheckTimer !== undefined) {
+      clearTimeout(this.initialUpdateCheckTimer);
+      this.initialUpdateCheckTimer = undefined;
+    }
+    if (this.periodicUpdateCheckTimer !== undefined) {
+      clearInterval(this.periodicUpdateCheckTimer);
+      this.periodicUpdateCheckTimer = undefined;
+    }
+  }
+
+  private scheduleUpdateChecks(): void {
+    this.clearUpdateCheckTimers();
+    if (!this.updaterClient.supported || this.disposed) {
+      return;
+    }
+    const initialTimer = setTimeout(() => {
+      this.initialUpdateCheckTimer = undefined;
+      if (!this.disposed) {
+        void this.checkForUpdate({ silent: true });
+      }
+    }, this.initialUpdateCheckDelayMs);
+    (initialTimer as { unref?: () => void }).unref?.();
+    this.initialUpdateCheckTimer = initialTimer;
+
+    const periodicTimer = setInterval(() => {
+      if (!this.disposed) {
+        void this.checkForUpdate({ silent: true });
+      }
+    }, this.periodicUpdateCheckIntervalMs);
+    (periodicTimer as { unref?: () => void }).unref?.();
+    this.periodicUpdateCheckTimer = periodicTimer;
+  }
+
+  private async initUpdaterOnBootstrap(): Promise<void> {
+    if (!this.updaterClient.supported || this.disposed) {
+      return;
+    }
+    this.scheduleUpdateChecks();
+    try {
+      const version = await this.updaterClient.getAppVersion();
+      if (!this.disposed && version.trim().length > 0) {
+        this.setState((prev) => ({
+          ...prev,
+          updateState: {
+            ...prev.updateState,
+            supported: this.updaterClient.supported,
+            currentVersion: version.trim()
+          }
+        }));
+      }
+    } catch {
+      // Ignore startup version lookup failures (e.g. non-updater mocks).
     }
   }
 
@@ -4349,6 +4739,8 @@ export class WorkbenchStore {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.clearUpdateCheckTimers();
     this.activeSubscription?.close();
     this.activeSubscription = undefined;
     this.activeStreamProjectId = undefined;
