@@ -3,6 +3,7 @@ import {
   computeOutputReserve,
   computeTriggerThreshold,
   DEFAULT_REASONING_EFFORTS,
+  inferProviderAccountId,
   normalizeReasoningEffort,
   resolveModelThinkingSupport,
   type AgentEngineType,
@@ -109,7 +110,9 @@ export interface WorkbenchState extends WorkbenchDataset {
   sendShortcut: SendShortcutPreference;
   reasoningEffortByAgent: Record<string, ReasoningEffortLevel>;
   agentActivityById: Record<string, AgentRunActivity>;
+  providerAccounts: ProviderCredentialStatus[];
   fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;
+  fetchedModelsByAccount: Record<string, ProviderFetchedModelItem[]>;
   projectSettingsProjectId: string | null;
   selectedInspectorTurnId?: string;
   activeCitation: ActiveCitationModal | null;
@@ -269,6 +272,42 @@ function defaultProviderCredentials(): ProviderCredentialStatus[] {
   ];
 }
 
+function defaultProviderAccounts(): ProviderCredentialStatus[] {
+  return [
+    { provider: 'openai-compat', providerId: 'openai', configured: false, source: 'none' },
+    { provider: 'openai-compat', providerId: 'deepseek', configured: false, source: 'none' },
+    { provider: 'anthropic', providerId: 'anthropic', configured: false, source: 'none' },
+    { provider: 'gemini', providerId: 'gemini', configured: false, source: 'none' },
+    { provider: 'openai-compat', providerId: 'custom', configured: false, source: 'none' }
+  ];
+}
+
+function deriveAccountsFromFamilyCredentials(
+  credentials: readonly ProviderCredentialStatus[]
+): ProviderCredentialStatus[] {
+  const canonical = defaultProviderAccounts();
+  return canonical.map((slot) => {
+    const direct = credentials.find((c) => c.providerId === slot.providerId);
+    if (direct) {
+      return { ...direct, provider: slot.provider, providerId: slot.providerId };
+    }
+    const familyMatch = credentials.find(
+      (c) =>
+        c.provider === slot.provider &&
+        c.configured &&
+        inferProviderAccountId({
+          provider: c.provider,
+          providerId: c.providerId,
+          baseUrl: c.baseUrl
+        }) === slot.providerId
+    );
+    if (familyMatch) {
+      return { ...familyMatch, provider: slot.provider, providerId: slot.providerId };
+    }
+    return slot;
+  });
+}
+
 function defaultDisabledBridgeStatuses(): BridgeStatusSummary[] {
   return [
     {
@@ -319,13 +358,17 @@ function defaultDialectForProvider(provider: ProviderFamily): ProviderDialect {
   return 'openai-standard';
 }
 
-function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModelItem[] {
+function createDemoFetchedModels(
+  provider: ProviderFamily,
+  accountId?: string
+): ProviderFetchedModelItem[] {
   if (provider === 'anthropic') {
     return [
       {
         id: 'claude-sonnet-4-5',
         displayName: 'Anthropic Claude Sonnet 4.5',
         provider: 'anthropic',
+        providerId: 'anthropic',
         dialect: 'anthropic-messages',
         maxContextWindow: 200_000,
         effectiveContextLimit: 180_000,
@@ -337,6 +380,7 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
         id: 'claude-opus-4-1',
         displayName: 'Anthropic Claude Opus 4.1',
         provider: 'anthropic',
+        providerId: 'anthropic',
         dialect: 'anthropic-messages',
         maxContextWindow: 200_000,
         effectiveContextLimit: 160_000,
@@ -352,6 +396,7 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
         id: 'gemini-2.5-pro',
         displayName: 'Google Gemini 2.5 Pro',
         provider: 'gemini',
+        providerId: 'gemini',
         dialect: 'gemini-native',
         maxContextWindow: 1_048_576,
         effectiveContextLimit: 320_000,
@@ -363,10 +408,54 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
         id: 'gemini-2.5-flash',
         displayName: 'Google Gemini 2.5 Flash',
         provider: 'gemini',
+        providerId: 'gemini',
         dialect: 'gemini-native',
         maxContextWindow: 1_048_576,
         effectiveContextLimit: 256_000,
         maxOutputTokens: 65_536,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high']
+      }
+    ];
+  }
+  const resolvedAccount = accountId?.trim().toLowerCase() || 'openai';
+  if (resolvedAccount === 'deepseek') {
+    return [
+      {
+        id: 'deepseek-chat',
+        displayName: 'DeepSeek Chat (V3)',
+        provider: 'openai-compat',
+        providerId: 'deepseek',
+        dialect: 'deepseek-reasoning',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 104_000,
+        maxOutputTokens: 8_192,
+        thinkingSupport: 'none'
+      },
+      {
+        id: 'deepseek-reasoner',
+        displayName: 'DeepSeek Reasoner',
+        provider: 'openai-compat',
+        providerId: 'deepseek',
+        dialect: 'deepseek-reasoning',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 104_000,
+        maxOutputTokens: 16_384,
+        thinkingSupport: 'always_on'
+      }
+    ];
+  }
+  if (resolvedAccount !== 'openai') {
+    return [
+      {
+        id: 'qwen3-coder-plus',
+        displayName: 'Qwen3 Coder Plus',
+        provider: 'openai-compat',
+        providerId: resolvedAccount,
+        dialect: 'openai-standard',
+        maxContextWindow: 262_144,
+        effectiveContextLimit: 192_000,
+        maxOutputTokens: 16_384,
         thinkingSupport: 'effort_levels',
         supportedReasoningEfforts: ['low', 'medium', 'high']
       }
@@ -377,6 +466,7 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
       id: 'gpt-4.1',
       displayName: 'OpenAI GPT-4.1',
       provider: 'openai-compat',
+      providerId: 'openai',
       dialect: 'openai-standard',
       maxContextWindow: 1_047_576,
       effectiveContextLimit: 256_000,
@@ -387,22 +477,13 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
       id: 'o3',
       displayName: 'OpenAI o3',
       provider: 'openai-compat',
+      providerId: 'openai',
       dialect: 'openai-standard',
       maxContextWindow: 200_000,
       effectiveContextLimit: 160_000,
       maxOutputTokens: 100_000,
       thinkingSupport: 'effort_levels',
       supportedReasoningEfforts: ['low', 'medium', 'high']
-    },
-    {
-      id: 'deepseek-reasoner',
-      displayName: 'DeepSeek Reasoner',
-      provider: 'openai-compat',
-      dialect: 'deepseek-reasoning',
-      maxContextWindow: 128_000,
-      effectiveContextLimit: 104_000,
-      maxOutputTokens: 16_384,
-      thinkingSupport: 'always_on'
     }
   ];
 }
@@ -412,6 +493,13 @@ function syncModelProfileFromConfig(
   config: ProviderModelConfigItem
 ): ModelProfile[] {
   const existing = existingModels.find((m) => m.id === config.modelId);
+  const resolvedProviderId = inferProviderAccountId({
+    provider: config.provider,
+    providerId: config.providerId ?? existing?.providerId,
+    dialect: config.dialect,
+    baseUrl: config.baseUrl ?? existing?.baseUrl,
+    modelId: config.modelId
+  });
   const resolvedMode =
     config.thinkingSupport ??
     existing?.capabilities.thinkingSupport ??
@@ -438,6 +526,7 @@ function syncModelProfileFromConfig(
             ...m,
             displayName: config.displayName,
             provider: config.provider,
+            providerId: resolvedProviderId,
             dialect: config.dialect,
             maxContextWindow: config.maxContextWindow,
             effectiveContextLimit: config.effectiveContextLimit,
@@ -463,6 +552,7 @@ function syncModelProfileFromConfig(
     id: config.modelId,
     displayName: config.displayName,
     provider: config.provider,
+    providerId: resolvedProviderId,
     dialect: config.dialect,
     ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
     maxContextWindow: config.maxContextWindow,
@@ -640,7 +730,9 @@ export class WorkbenchStore {
       ),
       reasoningEffortByAgent: readStoredReasoningMap(),
       agentActivityById: {},
+      providerAccounts: deriveAccountsFromFamilyCredentials(initialDataset.providerCredentials),
       fetchedModelsByProvider: {},
+      fetchedModelsByAccount: {},
       projectSettingsProjectId: null,
       selectedInspectorTurnId: latestTurn?.id,
       activeCitation: null
@@ -694,7 +786,10 @@ export class WorkbenchStore {
           client.listConfiguredModels().catch(() => ({ models: [] })),
           client
             .listProviderCredentials()
-            .catch(() => ({ credentials: defaultProviderCredentials() })),
+            .catch(() => ({
+              credentials: defaultProviderCredentials(),
+              accounts: defaultProviderAccounts()
+            })),
           client.listBridgeStatus().catch(() => ({ bridges: defaultDisabledBridgeStatuses() }))
         ]);
 
@@ -703,6 +798,10 @@ export class WorkbenchStore {
         bridgeRes.bridges.length > 0 ? bridgeRes.bridges : defaultDisabledBridgeStatuses();
       const providerCredentials =
         credRes.credentials.length > 0 ? credRes.credentials : defaultProviderCredentials();
+      const providerAccounts =
+        credRes.accounts && credRes.accounts.length > 0
+          ? credRes.accounts
+          : deriveAccountsFromFamilyCredentials(providerCredentials);
 
       if (projects.length === 0) {
         const firstStandalone = standaloneAgents[0];
@@ -725,7 +824,9 @@ export class WorkbenchStore {
           models: modelRes.models.length > 0 ? modelRes.models : prev.models,
           configuredModels: configuredModelsRes.models,
           fetchedModelsByProvider: {},
+          fetchedModelsByAccount: {},
           providerCredentials,
+          providerAccounts,
           bridgeStatuses,
           kbCollections: [],
           kbDocuments: [],
@@ -783,7 +884,9 @@ export class WorkbenchStore {
         models: modelRes.models.length > 0 ? modelRes.models : prev.models,
         configuredModels: configuredModelsRes.models,
         fetchedModelsByProvider: {},
+        fetchedModelsByAccount: {},
         providerCredentials,
+        providerAccounts,
         bridgeStatuses,
         kbCollections,
         kbDocuments: kbDocLists.flat(),
@@ -1889,31 +1992,52 @@ export class WorkbenchStore {
   async fetchProviderModels(
     provider: ProviderFamily,
     apiKey?: string,
-    baseUrl?: string
+    baseUrl?: string,
+    providerId?: string
   ): Promise<ProviderFetchModelsRpcResult> {
     const cleanKey = apiKey?.trim() || undefined;
     const cleanBaseUrl = baseUrl?.trim() || undefined;
+    const cleanProviderId = providerId?.trim().toLowerCase() || undefined;
+    const accountId =
+      cleanProviderId ?? inferProviderAccountId({ provider, baseUrl: cleanBaseUrl });
 
     let refreshedCredentials: ProviderCredentialStatus[] | undefined;
+    let refreshedAccounts: ProviderCredentialStatus[] | undefined;
     let result: ProviderFetchModelsRpcResult;
     if (this.state.connectionMode === 'live' && this.client) {
       result = await this.client.fetchProviderModels({
         provider,
+        ...(cleanProviderId ? { providerId: cleanProviderId } : {}),
         ...(cleanKey ? { apiKey: cleanKey } : {}),
         ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
       });
       if (cleanKey && result.source === 'remote') {
         const credList = await this.client.listProviderCredentials().catch(() => undefined);
         refreshedCredentials = credList?.credentials;
+        refreshedAccounts = credList?.accounts;
       }
     } else {
       result = {
         provider,
-        models: createDemoFetchedModels(provider),
+        providerId: accountId,
+        models: createDemoFetchedModels(provider, accountId),
         source: 'catalog'
       };
     }
 
+    const resolvedAccountId = result.providerId?.trim().toLowerCase() || accountId;
+    const taggedFetchedModels: ProviderFetchedModelItem[] = result.models.map((item) => ({
+      ...item,
+      providerId:
+        item.providerId?.trim().toLowerCase() ||
+        resolvedAccountId ||
+        inferProviderAccountId({
+          provider: item.provider,
+          dialect: item.dialect,
+          baseUrl: cleanBaseUrl,
+          modelId: item.id
+        })
+    }));
     const trustDomain = inferTrustDomainFromBaseUrl(cleanBaseUrl);
 
     this.setState((prev) => {
@@ -1921,13 +2045,23 @@ export class WorkbenchStore {
       const mergedById = new Map(prev.configuredModels.map((item) => [item.modelId, item]));
       let nextModels = prev.models;
 
-      for (const fetched of result.models) {
+      for (const fetched of taggedFetchedModels) {
+        const itemProviderId =
+          fetched.providerId ??
+          resolvedAccountId ??
+          inferProviderAccountId({
+            provider: fetched.provider,
+            dialect: fetched.dialect,
+            baseUrl: cleanBaseUrl,
+            modelId: fetched.id
+          });
         const existing = existingById.get(fetched.id);
         if (!existing) {
           const added: ProviderModelConfigItem = {
             modelId: fetched.id,
             displayName: fetched.displayName,
             provider: fetched.provider,
+            providerId: itemProviderId,
             dialect: fetched.dialect,
             enabled: false,
             maxContextWindow: fetched.maxContextWindow,
@@ -1947,63 +2081,113 @@ export class WorkbenchStore {
           };
           mergedById.set(fetched.id, added);
           nextModels = syncModelProfileFromConfig(nextModels, added);
-        } else if (existing.provider === fetched.provider) {
-          // Backfill live server-published effort levels & context bounds onto already-saved models
-          const nextThinkingSupport = fetched.thinkingSupport ?? existing.thinkingSupport;
-          const nextSupportedEfforts =
-            nextThinkingSupport === 'effort_levels'
-              ? (fetched.supportedReasoningEfforts ?? existing.supportedReasoningEfforts)
-              : undefined;
-          const nextDefaultEffort =
-            nextThinkingSupport === 'effort_levels'
-              ? (fetched.defaultReasoningEffort ?? existing.defaultReasoningEffort)
-              : undefined;
-          const refreshed: ProviderModelConfigItem = {
-            ...existing,
-            displayName: fetched.displayName || existing.displayName,
-            dialect: fetched.dialect,
-            maxContextWindow: fetched.maxContextWindow,
-            effectiveContextLimit: Math.min(existing.effectiveContextLimit, fetched.maxContextWindow),
-            maxOutputTokens: fetched.maxOutputTokens,
-            ...(nextThinkingSupport !== undefined ? { thinkingSupport: nextThinkingSupport } : {}),
-            ...(nextSupportedEfforts !== undefined
-              ? { supportedReasoningEfforts: [...nextSupportedEfforts] }
-              : { supportedReasoningEfforts: undefined }),
-            ...(nextDefaultEffort !== undefined
-              ? { defaultReasoningEffort: nextDefaultEffort }
-              : { defaultReasoningEffort: undefined })
-          };
-          mergedById.set(fetched.id, refreshed);
-          nextModels = syncModelProfileFromConfig(nextModels, refreshed);
+        } else {
+          const existingAccountId = inferProviderAccountId({
+            provider: existing.provider,
+            providerId: existing.providerId,
+            dialect: existing.dialect,
+            baseUrl: existing.baseUrl,
+            modelId: existing.modelId
+          });
+          if (existing.provider === fetched.provider && existingAccountId === itemProviderId) {
+            // Backfill live server-published effort levels & context bounds onto already-saved models
+            const nextThinkingSupport = fetched.thinkingSupport ?? existing.thinkingSupport;
+            const nextSupportedEfforts =
+              nextThinkingSupport === 'effort_levels'
+                ? (fetched.supportedReasoningEfforts ?? existing.supportedReasoningEfforts)
+                : undefined;
+            const nextDefaultEffort =
+              nextThinkingSupport === 'effort_levels'
+                ? (fetched.defaultReasoningEffort ?? existing.defaultReasoningEffort)
+                : undefined;
+            const refreshed: ProviderModelConfigItem = {
+              ...existing,
+              providerId: existing.providerId ?? itemProviderId,
+              displayName: fetched.displayName || existing.displayName,
+              dialect: fetched.dialect,
+              maxContextWindow: fetched.maxContextWindow,
+              effectiveContextLimit: Math.min(existing.effectiveContextLimit, fetched.maxContextWindow),
+              maxOutputTokens: fetched.maxOutputTokens,
+              ...(existing.baseUrl
+                ? { baseUrl: existing.baseUrl }
+                : cleanBaseUrl
+                  ? { baseUrl: cleanBaseUrl }
+                  : {}),
+              ...(nextThinkingSupport !== undefined ? { thinkingSupport: nextThinkingSupport } : {}),
+              ...(nextSupportedEfforts !== undefined
+                ? { supportedReasoningEfforts: [...nextSupportedEfforts] }
+                : { supportedReasoningEfforts: undefined }),
+              ...(nextDefaultEffort !== undefined
+                ? { defaultReasoningEffort: nextDefaultEffort }
+                : { defaultReasoningEffort: undefined })
+            };
+            mergedById.set(fetched.id, refreshed);
+            nextModels = syncModelProfileFromConfig(nextModels, refreshed);
+          }
         }
       }
 
+      const nextProviderCredentials = refreshedCredentials ?? prev.providerCredentials;
+      const nextProviderAccounts =
+        refreshedAccounts && refreshedAccounts.length > 0
+          ? refreshedAccounts
+          : refreshedCredentials
+            ? deriveAccountsFromFamilyCredentials(nextProviderCredentials)
+            : prev.providerAccounts;
+
       return {
         ...prev,
-        ...(refreshedCredentials ? { providerCredentials: refreshedCredentials } : {}),
+        providerCredentials: nextProviderCredentials,
+        providerAccounts: nextProviderAccounts,
         fetchedModelsByProvider: {
           ...prev.fetchedModelsByProvider,
-          [provider]: result.models
+          [provider]: taggedFetchedModels
+        },
+        fetchedModelsByAccount: {
+          ...prev.fetchedModelsByAccount,
+          [resolvedAccountId]: taggedFetchedModels
         },
         configuredModels: Array.from(mergedById.values()),
         models: nextModels
       };
     });
 
-    return result;
+    return {
+      ...result,
+      providerId: resolvedAccountId,
+      models: taggedFetchedModels
+    };
   }
 
   async updateModelConfig(params: ModelUpdateConfigRpcParams): Promise<void> {
     let saved: ProviderModelConfigItem;
 
     if (this.state.connectionMode === 'live' && this.client) {
-      saved = await this.client.updateModelConfig(params);
+      const rpcSaved = await this.client.updateModelConfig(params);
+      const resolvedProviderId = inferProviderAccountId({
+        provider: rpcSaved.provider,
+        providerId: rpcSaved.providerId ?? params.providerId,
+        dialect: rpcSaved.dialect,
+        baseUrl: rpcSaved.baseUrl,
+        modelId: rpcSaved.modelId
+      });
+      saved = { ...rpcSaved, providerId: resolvedProviderId };
     } else {
       const existing = this.state.configuredModels.find((m) => m.modelId === params.modelId);
       const profileFallback = this.state.models.find((m) => m.id === params.modelId);
-      const fetchedFallback = Object.values(this.state.fetchedModelsByProvider)
-        .flatMap((list) => list ?? [])
-        .find((item) => item.id === params.modelId);
+      const normalizedParamAccount = params.providerId?.trim().toLowerCase();
+      const fetchedFallback =
+        (normalizedParamAccount
+          ? this.state.fetchedModelsByAccount[normalizedParamAccount]?.find(
+              (item) => item.id === params.modelId
+            )
+          : undefined) ??
+        Object.values(this.state.fetchedModelsByAccount)
+          .flat()
+          .find((item) => item.id === params.modelId) ??
+        Object.values(this.state.fetchedModelsByProvider)
+          .flatMap((list) => list ?? [])
+          .find((item) => item.id === params.modelId);
 
       const provider =
         params.provider ??
@@ -2048,6 +2232,25 @@ export class WorkbenchStore {
           ? params.baseUrl.trim() || undefined
           : existing?.baseUrl ?? profileFallback?.baseUrl;
 
+      const resolvedDialect =
+        params.dialect ??
+        existing?.dialect ??
+        fetchedFallback?.dialect ??
+        profileFallback?.dialect ??
+        defaultDialectForProvider(provider);
+
+      const resolvedProviderId = inferProviderAccountId({
+        provider,
+        providerId:
+          params.providerId ??
+          existing?.providerId ??
+          fetchedFallback?.providerId ??
+          profileFallback?.providerId,
+        dialect: resolvedDialect,
+        baseUrl: resolvedBaseUrl,
+        modelId: params.modelId
+      });
+
       const resolvedThinkingSupport =
         params.thinkingSupport ??
         existing?.thinkingSupport ??
@@ -2085,12 +2288,8 @@ export class WorkbenchStore {
           profileFallback?.displayName ||
           params.modelId,
         provider,
-        dialect:
-          params.dialect ??
-          existing?.dialect ??
-          fetchedFallback?.dialect ??
-          profileFallback?.dialect ??
-          defaultDialectForProvider(provider),
+        providerId: resolvedProviderId,
+        dialect: resolvedDialect,
         enabled: params.enabled ?? existing?.enabled ?? false,
         maxContextWindow,
         effectiveContextLimit,
@@ -2199,69 +2398,127 @@ export class WorkbenchStore {
   async setProviderCredential(
     provider: ProviderFamily,
     apiKey: string,
-    baseUrl?: string
+    baseUrl?: string,
+    providerId?: string
   ): Promise<void> {
     const cleanKey = apiKey.trim();
     const cleanBaseUrl = baseUrl?.trim() || undefined;
+    const cleanProviderId = providerId?.trim().toLowerCase() || undefined;
     if (!cleanKey) {
       throw new Error('API key must be non-empty.');
     }
+    const accountId =
+      cleanProviderId ?? inferProviderAccountId({ provider, baseUrl: cleanBaseUrl });
 
     if (this.state.connectionMode === 'live' && this.client) {
       await this.client.setProviderCredential({
         provider,
+        ...(cleanProviderId ? { providerId: cleanProviderId } : {}),
         apiKey: cleanKey,
         ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
       });
       await this.refreshRuntimeSettings();
       this.setState((prev) => ({
         ...prev,
-        statusBanner: `Saved ${provider} API credential to local 0o600 vault.`
+        statusBanner: `Saved ${accountId} API credential to local 0o600 vault.`
       }));
       return;
     }
 
-    const updatedStatus: ProviderCredentialStatus = {
+    const maskedHint = maskApiKey(cleanKey);
+    const updatedFamilyStatus: ProviderCredentialStatus = {
       provider,
       configured: true,
       source: 'vault',
-      maskedHint: maskApiKey(cleanKey),
+      maskedHint,
       ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
+    };
+    const updatedAccountStatus: ProviderCredentialStatus = {
+      ...updatedFamilyStatus,
+      providerId: accountId
     };
 
     this.setState((prev) => {
-      const exists = prev.providerCredentials.some((c) => c.provider === provider);
-      const nextCreds = exists
-        ? prev.providerCredentials.map((c) => (c.provider === provider ? updatedStatus : c))
-        : [...prev.providerCredentials, updatedStatus];
+      const shouldUpdateFamily = provider !== 'openai-compat' || !cleanProviderId;
+      const nextCreds = shouldUpdateFamily
+        ? prev.providerCredentials.some((c) => c.provider === provider)
+          ? prev.providerCredentials.map((c) => (c.provider === provider ? updatedFamilyStatus : c))
+          : [...prev.providerCredentials, updatedFamilyStatus]
+        : prev.providerCredentials;
+
+      const accountExists = prev.providerAccounts.some((a) => a.providerId === accountId);
+      const nextAccounts = accountExists
+        ? prev.providerAccounts.map((a) =>
+            a.providerId === accountId ? updatedAccountStatus : a
+          )
+        : [...prev.providerAccounts, updatedAccountStatus];
+
       return {
         ...prev,
         providerCredentials: nextCreds,
-        statusBanner: `Updated ${provider} credential (${updatedStatus.maskedHint}) in demo state.`
+        providerAccounts: nextAccounts,
+        statusBanner: `Updated ${accountId} credential (${maskedHint}) in demo state.`
       };
     });
   }
 
-  async clearProviderCredential(provider: ProviderFamily): Promise<void> {
+  async clearProviderCredential(provider: ProviderFamily, providerId?: string): Promise<void> {
+    const cleanProviderId = providerId?.trim().toLowerCase() || undefined;
+
     if (this.state.connectionMode === 'live' && this.client) {
-      await this.client.clearProviderCredential({ provider });
+      await this.client.clearProviderCredential({
+        provider,
+        ...(cleanProviderId ? { providerId: cleanProviderId } : {})
+      });
       await this.refreshRuntimeSettings();
       this.setState((prev) => ({
         ...prev,
-        statusBanner: `Cleared ${provider} credential from local vault.`
+        statusBanner: `Cleared ${cleanProviderId ?? provider} credential from local vault.`
       }));
       return;
     }
 
-    this.setState((prev) => ({
-      ...prev,
-      providerCredentials: prev.providerCredentials.map((c) =>
-        c.provider === provider
-          ? { provider, configured: false, source: 'none' }
-          : c
-      ),
-      statusBanner: `Cleared ${provider} credential in demo state.`
-    }));
+    this.setState((prev) => {
+      const legacyFamilyCred = prev.providerCredentials.find((c) => c.provider === provider);
+      const inferredLegacyAccount =
+        legacyFamilyCred?.configured
+          ? inferProviderAccountId({
+              provider: legacyFamilyCred.provider,
+              providerId: legacyFamilyCred.providerId,
+              baseUrl: legacyFamilyCred.baseUrl
+            })
+          : undefined;
+
+      const targetAccountId =
+        cleanProviderId ??
+        (provider !== 'openai-compat' ? provider : inferredLegacyAccount);
+
+      const shouldClearFamily =
+        !cleanProviderId ||
+        provider !== 'openai-compat' ||
+        inferredLegacyAccount === cleanProviderId;
+
+      const nextCreds = shouldClearFamily
+        ? prev.providerCredentials.map((c) =>
+            c.provider === provider ? { provider, configured: false, source: 'none' as const } : c
+          )
+        : prev.providerCredentials;
+
+      const nextAccounts = targetAccountId
+        ? prev.providerAccounts.map((a) =>
+            a.providerId === targetAccountId
+              ? { provider, providerId: targetAccountId, configured: false, source: 'none' as const }
+              : a
+          )
+        : prev.providerAccounts;
+
+      return {
+        ...prev,
+        providerCredentials: nextCreds,
+        providerAccounts: nextAccounts,
+        statusBanner: `Cleared ${cleanProviderId ?? provider} credential in demo state.`
+      };
+    });
   }
 
   async refreshRuntimeSettings(): Promise<void> {
@@ -2276,14 +2533,23 @@ export class WorkbenchStore {
       client.listConfiguredModels().catch(() => undefined)
     ]);
 
-    this.setState((prev) => ({
-      ...prev,
-      providerCredentials: credRes?.credentials ?? prev.providerCredentials,
-      bridgeStatuses:
-        bridgeRes && bridgeRes.bridges.length > 0 ? bridgeRes.bridges : prev.bridgeStatuses,
-      models: modelRes && modelRes.models.length > 0 ? modelRes.models : prev.models,
-      configuredModels: configuredRes?.models ?? prev.configuredModels
-    }));
+    this.setState((prev) => {
+      const providerCredentials = credRes?.credentials ?? prev.providerCredentials;
+      const providerAccounts = credRes
+        ? credRes.accounts && credRes.accounts.length > 0
+          ? credRes.accounts
+          : deriveAccountsFromFamilyCredentials(providerCredentials)
+        : prev.providerAccounts;
+      return {
+        ...prev,
+        providerCredentials,
+        providerAccounts,
+        bridgeStatuses:
+          bridgeRes && bridgeRes.bridges.length > 0 ? bridgeRes.bridges : prev.bridgeStatuses,
+        models: modelRes && modelRes.models.length > 0 ? modelRes.models : prev.models,
+        configuredModels: configuredRes?.models ?? prev.configuredModels
+      };
+    });
   }
 
   applyEnvelope(envelope: EventEnvelope): void {
@@ -2927,6 +3193,29 @@ export class WorkbenchStore {
       return {
         engineType: 'native',
         modelId: enabledModel.modelId
+      };
+    }
+
+    const configuredAccountIds = new Set(
+      this.state.providerAccounts
+        .filter((acct) => acct.configured && acct.providerId)
+        .map((acct) => acct.providerId as string)
+    );
+    const configuredAccountModel = this.state.models.find((model) =>
+      configuredAccountIds.has(
+        inferProviderAccountId({
+          provider: model.provider,
+          providerId: model.providerId,
+          dialect: model.dialect,
+          baseUrl: model.baseUrl,
+          modelId: model.id
+        })
+      )
+    );
+    if (configuredAccountModel) {
+      return {
+        engineType: 'native',
+        modelId: configuredAccountModel.id
       };
     }
 

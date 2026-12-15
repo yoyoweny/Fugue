@@ -155,6 +155,7 @@ export function ModelConfigModal({
         modelId: model.modelId,
         displayName: model.displayName,
         provider: model.provider,
+        ...(model.providerId ? { providerId: model.providerId } : {}),
         dialect: model.dialect,
         maxContextWindow: safeMaxWindow,
         effectiveContextLimit: clampedSweetSpot,

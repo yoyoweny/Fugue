@@ -204,6 +204,8 @@ export interface KbReadSectionRpcParams {
 
 export interface ProviderCredentialStatus {
   provider: ProviderFamily;
+  /** Logical provider account / preset slot (e.g. `'openai'`, `'deepseek'`, `'anthropic'`, `'gemini'`, `'custom'`). */
+  providerId?: string;
   configured: boolean;
   source: 'vault' | 'env' | 'none';
   maskedHint?: string;
@@ -212,16 +214,20 @@ export interface ProviderCredentialStatus {
 
 export interface ProviderListCredentialsRpcResult {
   credentials: ProviderCredentialStatus[];
+  /** Per-provider-account statuses keeping OpenAI, DeepSeek, Custom, Anthropic, and Gemini isolated. */
+  accounts?: ProviderCredentialStatus[];
 }
 
 export interface ProviderSetCredentialRpcParams {
   provider: ProviderFamily;
+  providerId?: string;
   apiKey: string;
   baseUrl?: string;
 }
 
 export interface ProviderClearCredentialRpcParams {
   provider: ProviderFamily;
+  providerId?: string;
 }
 
 export interface BridgeStatusSummary {
@@ -255,6 +261,7 @@ export interface BridgeConfigureRpcParams {
 
 export interface ProviderFetchModelsRpcParams {
   provider: ProviderFamily;
+  providerId?: string;
   apiKey?: string;
   baseUrl?: string;
 }
@@ -263,6 +270,7 @@ export interface ProviderFetchedModelItem {
   id: string;
   displayName: string;
   provider: ProviderFamily;
+  providerId?: string;
   dialect: ProviderDialect;
   maxContextWindow: number;
   effectiveContextLimit: number;
@@ -274,6 +282,7 @@ export interface ProviderFetchedModelItem {
 
 export interface ProviderFetchModelsRpcResult {
   provider: ProviderFamily;
+  providerId?: string;
   models: ProviderFetchedModelItem[];
   source: 'remote' | 'catalog';
   warning?: string;
@@ -283,6 +292,7 @@ export interface ProviderModelConfigItem {
   modelId: string;
   displayName: string;
   provider: ProviderFamily;
+  providerId?: string;
   dialect: ProviderDialect;
   enabled: boolean;
   maxContextWindow: number;
@@ -304,6 +314,7 @@ export interface ModelUpdateConfigRpcParams {
   enabled?: boolean;
   displayName?: string;
   provider?: ProviderFamily;
+  providerId?: string;
   dialect?: ProviderDialect;
   maxContextWindow?: number;
   effectiveContextLimit?: number;

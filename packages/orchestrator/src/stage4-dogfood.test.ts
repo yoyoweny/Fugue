@@ -1230,4 +1230,265 @@ describe('Stage 4 desktop RPCs', () => {
     expect(savedCred?.apiKey).toBe('demo-verified-key-9999');
     expect(savedCred?.baseUrl).toBe('https://api.deepseek.com/v1');
   });
+
+  it('isolates per-providerId credentials across OpenAI and DeepSeek without leaking keys or baseUrls', async () => {
+    const dataDir = await tempDir();
+    const workspace = await tempDir();
+    const openAiKey = 'sk-openai-isolated-1111';
+    const deepSeekKey = 'sk-deepseek-isolated-2222';
+    const openAiBaseUrl = 'https://api.openai.com/v1';
+    const deepSeekBaseUrl = 'https://api.deepseek.com/v1';
+
+    const daemon = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dataDir },
+      {
+        emitBeaconToStdout: false,
+        sseHeartbeatMs: 0
+      }
+    );
+    cleanup.push(() => daemon.shutdown());
+
+    const rpcFetch = globalThis.fetch;
+    const rpc = async <T = unknown>(
+      method: string,
+      params: Record<string, unknown> = {}
+    ): Promise<JsonRpcResponse<T>> => {
+      const response = await rpcFetch(`${daemon.started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${daemon.started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      expect(response.status).toBe(200);
+      const raw = await response.text();
+      expect(raw).not.toContain(openAiKey);
+      expect(raw).not.toContain(deepSeekKey);
+      return JSON.parse(raw) as JsonRpcResponse<T>;
+    };
+
+    // Configure deepseek-flash model with providerId='deepseek' and verify persistence
+    const dsModelRes = await rpc('model.updateConfig', {
+      modelId: 'deepseek-flash',
+      displayName: 'DeepSeek-V4.1-Flash',
+      provider: 'openai-compat',
+      providerId: 'deepseek',
+      dialect: 'deepseek-reasoning',
+      enabled: true,
+      maxContextWindow: 1_000_000,
+      effectiveContextLimit: 256_000,
+      maxOutputTokens: 64_000
+    });
+    expect(dsModelRes).toMatchObject({
+      result: {
+        modelId: 'deepseek-flash',
+        provider: 'openai-compat',
+        providerId: 'deepseek'
+      }
+    });
+    expect(await rpc('model.listConfigured')).toMatchObject({
+      result: {
+        models: [
+          expect.objectContaining({
+            modelId: 'deepseek-flash',
+            provider: 'openai-compat',
+            providerId: 'deepseek'
+          })
+        ]
+      }
+    });
+
+    const { projectId } = await daemon.orchestrator.registerProject('Provider Isolation', workspace);
+    const { agentId: dsAgentId } = await daemon.orchestrator.createAgent({
+      projectId,
+      modelId: 'deepseek-flash',
+      displayName: 'DeepSeek Agent'
+    });
+    const { agentId: openaiAgentId } = await daemon.orchestrator.createAgent({
+      projectId,
+      modelId: 'gpt-4.1',
+      displayName: 'OpenAI Agent'
+    });
+
+    const inference = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(
+        'data: {"choices":[{"delta":{"content":"Isolated OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } }
+      )
+    );
+
+    // 1. Save OpenAI and DeepSeek credentials simultaneously; BOTH remain intact in listCredentials().accounts
+    expect(
+      await rpc('provider.setCredential', {
+        provider: 'openai-compat',
+        providerId: 'openai',
+        apiKey: openAiKey,
+        baseUrl: openAiBaseUrl
+      })
+    ).toMatchObject({
+      result: {
+        provider: 'openai-compat',
+        providerId: 'openai',
+        configured: true,
+        source: 'vault',
+        maskedHint: 'sk-***1111',
+        baseUrl: openAiBaseUrl
+      }
+    });
+
+    expect(
+      await rpc('provider.setCredential', {
+        provider: 'openai-compat',
+        providerId: 'deepseek',
+        apiKey: deepSeekKey,
+        baseUrl: deepSeekBaseUrl
+      })
+    ).toMatchObject({
+      result: {
+        provider: 'openai-compat',
+        providerId: 'deepseek',
+        configured: true,
+        source: 'vault',
+        maskedHint: 'sk-***2222',
+        baseUrl: deepSeekBaseUrl
+      }
+    });
+
+    const credsRes = await rpc<{
+      credentials: Array<{ provider: string; configured: boolean }>;
+      accounts?: Array<{
+        provider: string;
+        providerId?: string;
+        configured: boolean;
+        source: string;
+        maskedHint?: string;
+        baseUrl?: string;
+      }>;
+    }>('provider.listCredentials');
+    expect('result' in credsRes).toBe(true);
+    if ('result' in credsRes) {
+      expect(credsRes.result.accounts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            provider: 'openai-compat',
+            providerId: 'openai',
+            configured: true,
+            source: 'vault',
+            maskedHint: 'sk-***1111',
+            baseUrl: openAiBaseUrl
+          }),
+          expect.objectContaining({
+            provider: 'openai-compat',
+            providerId: 'deepseek',
+            configured: true,
+            source: 'vault',
+            maskedHint: 'sk-***2222',
+            baseUrl: deepSeekBaseUrl
+          })
+        ])
+      );
+    }
+
+    // 2. Running deepseek-flash ALWAYS resolves DeepSeek's key & baseUrl, NEVER OpenAI's
+    const dsRun = await daemon.sessionHost.runAgent({
+      projectId,
+      agentId: dsAgentId,
+      prompt: 'Ping DeepSeek'
+    });
+    expect(dsRun.events.at(-1)?.payload).toMatchObject({ type: 'run.finished', status: 'completed' });
+    expect(inference).toHaveBeenLastCalledWith(
+      `${deepSeekBaseUrl}/chat/completions`,
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: `Bearer ${deepSeekKey}` })
+      })
+    );
+
+    // And gpt-4.1 resolves OpenAI's key & baseUrl independently
+    const oaiRun = await daemon.sessionHost.runAgent({
+      projectId,
+      agentId: openaiAgentId,
+      prompt: 'Ping OpenAI'
+    });
+    expect(oaiRun.events.at(-1)?.payload).toMatchObject({ type: 'run.finished', status: 'completed' });
+    expect(inference).toHaveBeenLastCalledWith(
+      `${openAiBaseUrl}/chat/completions`,
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: `Bearer ${openAiKey}` })
+      })
+    );
+
+    // 3. Clearing DeepSeek leaves OpenAI intact; deepseek-flash fails cleanly instead of leaking OpenAI's key
+    expect(
+      await rpc('provider.clearCredential', { provider: 'openai-compat', providerId: 'deepseek' })
+    ).toMatchObject({
+      result: { ok: true, provider: 'openai-compat', providerId: 'deepseek' }
+    });
+
+    await expect(
+      daemon.sessionHost.runAgent({
+        projectId,
+        agentId: dsAgentId,
+        prompt: 'Should not leak OpenAI key'
+      })
+    ).rejects.toThrow('No API key configured for DeepSeek');
+    expect(inference).toHaveBeenCalledTimes(2);
+
+    // 4. Even when ONLY an OpenAI key is saved in the legacy 'openai-compat' slot (no providerId),
+    // deepseek-flash still fails cleanly with "No API key configured for DeepSeek" and NEVER hits api.openai.com
+    await rpc('provider.clearCredential', { provider: 'openai-compat', providerId: 'openai' });
+    await rpc('provider.setCredential', {
+      provider: 'openai-compat',
+      apiKey: openAiKey,
+      baseUrl: openAiBaseUrl
+    });
+
+    await expect(
+      daemon.sessionHost.runAgent({
+        projectId,
+        agentId: dsAgentId,
+        prompt: 'Should not leak legacy OpenAI key'
+      })
+    ).rejects.toThrow('No API key configured for DeepSeek');
+    expect(inference).toHaveBeenCalledTimes(2);
+
+    // Verify legacy OpenAI slot still works for gpt-4.1
+    const legacyOaiRun = await daemon.sessionHost.runAgent({
+      projectId,
+      agentId: openaiAgentId,
+      prompt: 'Legacy OpenAI still works'
+    });
+    expect(legacyOaiRun.events.at(-1)?.payload).toMatchObject({
+      type: 'run.finished',
+      status: 'completed'
+    });
+    expect(inference).toHaveBeenLastCalledWith(
+      `${openAiBaseUrl}/chat/completions`,
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: `Bearer ${openAiKey}` })
+      })
+    );
+    expect(inference).toHaveBeenCalledTimes(3);
+
+    // 5. Daemon restart restores persisted providerId onto ModelRegistry and retains isolation
+    await daemon.shutdown();
+    const restarted = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dataDir },
+      { emitBeaconToStdout: false, sseHeartbeatMs: 0 }
+    );
+    cleanup.push(() => restarted.shutdown());
+    expect(restarted.runtimeSettings.getConfiguredModel('deepseek-flash')?.providerId).toBe(
+      'deepseek'
+    );
+    expect(restarted.modelRegistry.get('deepseek-flash')?.providerId).toBe('deepseek');
+    await expect(
+      restarted.sessionHost.runAgent({
+        projectId,
+        agentId: dsAgentId,
+        prompt: 'Still isolated after restart'
+      })
+    ).rejects.toThrow('No API key configured for DeepSeek');
+    expect(inference).toHaveBeenCalledTimes(3);
+  });
 });

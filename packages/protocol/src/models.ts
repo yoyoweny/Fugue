@@ -157,6 +157,8 @@ export interface ModelProfile {
   id: string;
   displayName: string;
   provider: ProviderFamily;
+  /** Logical provider account / preset slot (e.g. `'openai'`, `'deepseek'`, `'anthropic'`, `'gemini'`, `'custom'`). */
+  providerId?: string;
   dialect: ProviderDialect;
   baseUrl?: string;
   maxContextWindow: number;
@@ -166,6 +168,57 @@ export interface ModelProfile {
   pricingPerMillion?: ModelPricingPerMillion;
   /** Optional trust domain used by Layer 2 ACL to determine allowed KB clearance tiers. */
   trustDomain?: ModelTrustDomain;
+}
+
+/**
+ * Deterministically resolves the logical provider account ID (`'openai'`, `'deepseek'`,
+ * `'anthropic'`, `'gemini'`, `'custom'`, or explicit custom slug) so credentials and model
+ * lists stay strictly isolated across OpenAI-compatible vendors.
+ */
+export function inferProviderAccountId(input: {
+  provider: ProviderFamily;
+  providerId?: string;
+  dialect?: ProviderDialect;
+  baseUrl?: string;
+  modelId?: string;
+}): string {
+  const explicit = input.providerId?.trim().toLowerCase();
+  if (explicit && explicit.length > 0) {
+    if (explicit === 'openai-compat') {
+      // Fall through to infer concrete preset from dialect/baseUrl/modelId.
+    } else {
+      return explicit;
+    }
+  }
+  if (input.provider === 'anthropic') {
+    return 'anthropic';
+  }
+  if (input.provider === 'gemini') {
+    return 'gemini';
+  }
+  const normalizedUrl = (input.baseUrl ?? '').trim().toLowerCase();
+  const normalizedModel = (input.modelId ?? '').trim().toLowerCase();
+  if (
+    input.dialect === 'deepseek-reasoning' ||
+    normalizedUrl.includes('deepseek') ||
+    /(?:^|\/)deepseek/i.test(normalizedModel)
+  ) {
+    return 'deepseek';
+  }
+  if (
+    normalizedUrl.length > 0 &&
+    !normalizedUrl.includes('api.openai.com') &&
+    !normalizedUrl.includes('openai.com')
+  ) {
+    return 'custom';
+  }
+  if (
+    input.dialect &&
+    input.dialect !== 'openai-standard'
+  ) {
+    return 'custom';
+  }
+  return 'openai';
 }
 
 export const DEFAULT_OUTPUT_RESERVE_CAP = 16_384;

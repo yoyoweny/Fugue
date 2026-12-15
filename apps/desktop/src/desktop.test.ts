@@ -1566,4 +1566,135 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
 
     store.dispose();
   });
+
+  it('isolates providerAccounts and fetchedModelsByAccount strictly between openai and deepseek', async () => {
+    const cleanDataset = {
+      ...createDemoWorkbenchSnapshot(),
+      configuredModels: [],
+      providerCredentials: [
+        { provider: 'openai-compat' as const, configured: false, source: 'none' as const },
+        { provider: 'anthropic' as const, configured: false, source: 'none' as const },
+        { provider: 'gemini' as const, configured: false, source: 'none' as const }
+      ]
+    };
+    const store = new WorkbenchStore(cleanDataset);
+
+    const initialAccounts = store.getSnapshot().providerAccounts;
+    expect(initialAccounts.map((a) => a.providerId)).toEqual([
+      'openai',
+      'deepseek',
+      'anthropic',
+      'gemini',
+      'custom'
+    ]);
+    expect(initialAccounts.every((a) => !a.configured)).toBe(true);
+
+    // 1. Setting DeepSeek credential never touches OpenAI or Custom
+    await store.setProviderCredential(
+      'openai-compat',
+      'sk-deepseek-demo-2222',
+      'https://api.deepseek.com/v1',
+      'deepseek'
+    );
+    const afterDeepSeek = store.getSnapshot().providerAccounts;
+    expect(afterDeepSeek.find((a) => a.providerId === 'deepseek')).toEqual({
+      provider: 'openai-compat',
+      providerId: 'deepseek',
+      configured: true,
+      source: 'vault',
+      maskedHint: '****2222',
+      baseUrl: 'https://api.deepseek.com/v1'
+    });
+    expect(afterDeepSeek.find((a) => a.providerId === 'openai')).toMatchObject({
+      provider: 'openai-compat',
+      providerId: 'openai',
+      configured: false,
+      source: 'none'
+    });
+    expect(afterDeepSeek.find((a) => a.providerId === 'openai')?.baseUrl).toBeUndefined();
+
+    // 2. Setting OpenAI credential never overwrites DeepSeek
+    await store.setProviderCredential(
+      'openai-compat',
+      'sk-openai-demo-1111',
+      'https://api.openai.com/v1',
+      'openai'
+    );
+    const afterBoth = store.getSnapshot().providerAccounts;
+    expect(afterBoth.find((a) => a.providerId === 'openai')).toEqual({
+      provider: 'openai-compat',
+      providerId: 'openai',
+      configured: true,
+      source: 'vault',
+      maskedHint: '****1111',
+      baseUrl: 'https://api.openai.com/v1'
+    });
+    expect(afterBoth.find((a) => a.providerId === 'deepseek')).toEqual({
+      provider: 'openai-compat',
+      providerId: 'deepseek',
+      configured: true,
+      source: 'vault',
+      maskedHint: '****2222',
+      baseUrl: 'https://api.deepseek.com/v1'
+    });
+
+    // 3. Fetching OpenAI and DeepSeek models populates isolated fetchedModelsByAccount buckets
+    const openAiRes = await store.fetchProviderModels(
+      'openai-compat',
+      undefined,
+      'https://api.openai.com/v1',
+      'openai'
+    );
+    const deepSeekRes = await store.fetchProviderModels(
+      'openai-compat',
+      undefined,
+      'https://api.deepseek.com/v1',
+      'deepseek'
+    );
+
+    const snapAfterFetch = store.getSnapshot();
+    const openAiModels = snapAfterFetch.fetchedModelsByAccount.openai ?? [];
+    const deepSeekModels = snapAfterFetch.fetchedModelsByAccount.deepseek ?? [];
+
+    expect(openAiRes.providerId).toBe('openai');
+    expect(deepSeekRes.providerId).toBe('deepseek');
+    expect(openAiModels.some((m) => m.id === 'gpt-4.1')).toBe(true);
+    expect(openAiModels.some((m) => m.id.includes('deepseek'))).toBe(false);
+    expect(openAiModels.every((m) => m.providerId === 'openai')).toBe(true);
+
+    expect(deepSeekModels.some((m) => m.id === 'deepseek-reasoner')).toBe(true);
+    expect(deepSeekModels.some((m) => m.id === 'gpt-4.1')).toBe(false);
+    expect(deepSeekModels.every((m) => m.providerId === 'deepseek')).toBe(true);
+
+    // 4. Updating a DeepSeek model config preserves providerId across configuredModels and models
+    await store.updateModelConfig({
+      modelId: 'deepseek-reasoner',
+      enabled: true,
+      provider: 'openai-compat',
+      providerId: 'deepseek',
+      baseUrl: 'https://api.deepseek.com/v1'
+    });
+    expect(
+      store.getSnapshot().configuredModels.find((m) => m.modelId === 'deepseek-reasoner')
+        ?.providerId
+    ).toBe('deepseek');
+    expect(
+      store.getSnapshot().models.find((m) => m.id === 'deepseek-reasoner')?.providerId
+    ).toBe('deepseek');
+
+    // 5. Clearing DeepSeek credential leaves OpenAI credential completely intact
+    await store.clearProviderCredential('openai-compat', 'deepseek');
+    const afterClear = store.getSnapshot().providerAccounts;
+    expect(afterClear.find((a) => a.providerId === 'deepseek')?.configured).toBe(false);
+    expect(afterClear.find((a) => a.providerId === 'openai')).toEqual({
+      provider: 'openai-compat',
+      providerId: 'openai',
+      configured: true,
+      source: 'vault',
+      maskedHint: '****1111',
+      baseUrl: 'https://api.openai.com/v1'
+    });
+
+    store.dispose();
+  });
 });

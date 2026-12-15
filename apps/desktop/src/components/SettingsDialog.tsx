@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowClockwise,
   Books,
@@ -12,6 +12,7 @@ import {
   X
 } from '@phosphor-icons/react';
 import {
+  inferProviderAccountId,
   normalizeReasoningEffort,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
@@ -45,27 +46,36 @@ export type SettingsSection = 'general' | 'providers' | 'global-kb';
 export interface SettingsDialogProps {
   open: boolean;
   initialSection?: SettingsSection;
+  initialProviderId?: string | null;
   notice?: string | null;
   locale: EffectiveLocale;
   themePreference: ThemePreference;
   localePreference: LocalePreference;
   sendShortcut: SendShortcutPreference;
   credentials: ProviderCredentialStatus[];
+  providerAccounts?: ProviderCredentialStatus[];
   bridges: BridgeStatusSummary[];
   configuredModels: ProviderModelConfigItem[];
   fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;
+  fetchedModelsByAccount?: Record<string, ProviderFetchedModelItem[]>;
   collections: KnowledgeCollection[];
   documents: KnowledgeDocumentMeta[];
   onClose: () => void;
   onChangeTheme: (pref: ThemePreference) => void;
   onChangeLocale: (pref: LocalePreference) => void;
   onChangeSendShortcut: (pref: SendShortcutPreference) => void;
-  onSaveCredential: (provider: ProviderFamily, apiKey: string, baseUrl?: string) => Promise<void>;
-  onClearCredential: (provider: ProviderFamily) => Promise<void>;
+  onSaveCredential: (
+    provider: ProviderFamily,
+    apiKey: string,
+    baseUrl?: string,
+    providerId?: string
+  ) => Promise<void>;
+  onClearCredential: (provider: ProviderFamily, providerId?: string) => Promise<void>;
   onFetchProviderModels: (
     provider: ProviderFamily,
     apiKey?: string,
-    baseUrl?: string
+    baseUrl?: string,
+    providerId?: string
   ) => Promise<ProviderFetchModelsRpcResult>;
   onUpdateModelConfig: (params: ModelUpdateConfigRpcParams) => Promise<void>;
   onConfigureBridge: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
@@ -130,18 +140,62 @@ const API_PRESETS: readonly ApiProviderPreset[] = [
 
 const EFFORT_LEVELS: readonly ReasoningEffortLevel[] = ['default', 'low', 'medium', 'high', 'max'];
 
+const VALID_PROVIDER_SELECTIONS: ReadonlySet<string> = new Set<ProviderSelectionId>([
+  'openai',
+  'deepseek',
+  'anthropic',
+  'gemini',
+  'custom',
+  'bridge:codex',
+  'bridge:opencode',
+  'oauth'
+]);
+
+function isProviderSelectionId(value: string | null | undefined): value is ProviderSelectionId {
+  return typeof value === 'string' && VALID_PROVIDER_SELECTIONS.has(value);
+}
+
+function resolveCredentialForPreset(
+  preset: ApiProviderPreset,
+  providerAccounts: readonly ProviderCredentialStatus[] | undefined,
+  legacyCredentials: readonly ProviderCredentialStatus[]
+): ProviderCredentialStatus | undefined {
+  if (providerAccounts && providerAccounts.length > 0) {
+    return providerAccounts.find((account) => account.providerId === preset.id);
+  }
+  const familyCred = legacyCredentials.find((c) => c.provider === preset.family);
+  if (!familyCred) {
+    return undefined;
+  }
+  if (preset.family !== 'openai-compat') {
+    return familyCred;
+  }
+  if (!familyCred.configured) {
+    return undefined;
+  }
+  const inferred = inferProviderAccountId({
+    provider: familyCred.provider,
+    providerId: familyCred.providerId,
+    baseUrl: familyCred.baseUrl
+  });
+  return inferred === preset.id ? familyCred : undefined;
+}
+
 export function SettingsDialog({
   open,
   initialSection = 'general',
+  initialProviderId = null,
   notice = null,
   locale,
   themePreference,
   localePreference,
   sendShortcut,
   credentials,
+  providerAccounts,
   bridges,
   configuredModels,
   fetchedModelsByProvider,
+  fetchedModelsByAccount,
   collections,
   documents,
   onClose,
@@ -159,6 +213,7 @@ export function SettingsDialog({
 
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [selectedProvider, setSelectedProvider] = useState<ProviderSelectionId>('openai');
+  const wasOpenRef = useRef(false);
 
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
@@ -176,16 +231,49 @@ export function SettingsDialog({
   const [bridgeFallbackDrafts, setBridgeFallbackDrafts] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    if (open) {
-      setSection(initialSection);
-      setError(null);
-      setFetchStatusNote(null);
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!justOpened) {
+      return;
     }
-  }, [open, initialSection]);
+
+    setSection(initialSection);
+    setError(null);
+    setFetchStatusNote(null);
+
+    const normalizedInitial = initialProviderId?.trim().toLowerCase();
+    if (isProviderSelectionId(normalizedInitial)) {
+      setSelectedProvider(normalizedInitial);
+      return;
+    }
+
+    if (initialSection === 'providers') {
+      for (const cfg of configuredModels) {
+        if (!cfg.enabled) {
+          continue;
+        }
+        const inferred = inferProviderAccountId({
+          provider: cfg.provider,
+          providerId: cfg.providerId,
+          dialect: cfg.dialect,
+          baseUrl: cfg.baseUrl,
+          modelId: cfg.modelId
+        });
+        if (isProviderSelectionId(inferred)) {
+          setSelectedProvider(inferred);
+          return;
+        }
+        if (cfg.provider === 'openai-compat') {
+          setSelectedProvider('custom');
+          return;
+        }
+      }
+    }
+  }, [open, initialSection, initialProviderId, configuredModels]);
 
   const activePreset = API_PRESETS.find((p) => p.id === selectedProvider);
   const activeCredential = activePreset
-    ? credentials.find((c) => c.provider === activePreset.family)
+    ? resolveCredentialForPreset(activePreset, providerAccounts, credentials)
     : undefined;
 
   const activeBaseUrlValue = activePreset
@@ -198,12 +286,35 @@ export function SettingsDialog({
       return [];
     }
     const merged = new Map<string, ProviderModelConfigItem>();
-    const fetched = fetchedModelsByProvider[activePreset.family] ?? [];
+    const fetched =
+      fetchedModelsByAccount !== undefined
+        ? (fetchedModelsByAccount[activePreset.id] ?? [])
+        : (fetchedModelsByProvider[activePreset.family] ?? []).filter(
+            (item) =>
+              inferProviderAccountId({
+                provider: item.provider,
+                providerId: item.providerId,
+                dialect: item.dialect,
+                modelId: item.id
+              }) === activePreset.id
+          );
+
     for (const item of fetched) {
+      const itemAccountId = inferProviderAccountId({
+        provider: item.provider,
+        providerId: item.providerId ?? activePreset.id,
+        dialect: item.dialect,
+        baseUrl: activeBaseUrlValue.trim() || undefined,
+        modelId: item.id
+      });
+      if (itemAccountId !== activePreset.id) {
+        continue;
+      }
       merged.set(item.id, {
         modelId: item.id,
         displayName: item.displayName,
         provider: item.provider,
+        providerId: activePreset.id,
         dialect: item.dialect,
         enabled: false,
         maxContextWindow: item.maxContextWindow,
@@ -221,12 +332,25 @@ export function SettingsDialog({
       });
     }
     for (const cfg of configuredModels) {
-      if (cfg.provider === activePreset.family) {
+      const cfgAccountId = inferProviderAccountId({
+        provider: cfg.provider,
+        providerId: cfg.providerId,
+        dialect: cfg.dialect,
+        baseUrl: cfg.baseUrl,
+        modelId: cfg.modelId
+      });
+      if (cfgAccountId === activePreset.id) {
         merged.set(cfg.modelId, cfg);
       }
     }
     return Array.from(merged.values());
-  }, [activePreset, fetchedModelsByProvider, configuredModels, activeBaseUrlValue]);
+  }, [
+    activePreset,
+    fetchedModelsByAccount,
+    fetchedModelsByProvider,
+    configuredModels,
+    activeBaseUrlValue
+  ]);
 
   const enabledNativeModels = useMemo(
     () => configuredModels.filter((item) => item.enabled),
@@ -243,7 +367,8 @@ export function SettingsDialog({
       await onSaveCredential(
         activePreset.family,
         apiKey,
-        activeBaseUrlValue.trim() || undefined
+        activeBaseUrlValue.trim() || undefined,
+        activePreset.id
       );
       setKeyDrafts((prev) => ({ ...prev, [activePreset.id]: '' }));
     } catch (err) {
@@ -258,7 +383,7 @@ export function SettingsDialog({
     setError(null);
     setBusyKey(true);
     try {
-      await onClearCredential(activePreset.family);
+      await onClearCredential(activePreset.family, activePreset.id);
       setKeyDrafts((prev) => ({ ...prev, [activePreset.id]: '' }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -277,7 +402,8 @@ export function SettingsDialog({
       const result = await onFetchProviderModels(
         activePreset.family,
         enteredKey || undefined,
-        activeBaseUrlValue.trim() || undefined
+        activeBaseUrlValue.trim() || undefined,
+        activePreset.id
       );
       if (enteredKey && result.source === 'remote') {
         setKeyDrafts((prev) => ({ ...prev, [activePreset.id]: '' }));
@@ -301,15 +427,19 @@ export function SettingsDialog({
         await onSaveCredential(
           activePreset.family,
           activeKeyDraft.trim(),
-          activeBaseUrlValue.trim() || undefined
+          activeBaseUrlValue.trim() || undefined,
+          activePreset.id
         );
         setKeyDrafts((prev) => ({ ...prev, [activePreset.id]: '' }));
       }
+      const targetProviderId = activePreset?.id ?? item.providerId;
+      const targetBaseUrl = item.baseUrl || activeBaseUrlValue.trim() || undefined;
       await onUpdateModelConfig({
         modelId: item.modelId,
         enabled: nextEnabled,
         displayName: item.displayName,
         provider: item.provider,
+        ...(targetProviderId ? { providerId: targetProviderId } : {}),
         dialect: item.dialect,
         maxContextWindow: item.maxContextWindow,
         effectiveContextLimit: item.effectiveContextLimit,
@@ -322,7 +452,7 @@ export function SettingsDialog({
         ...(item.defaultReasoningEffort !== undefined
           ? { defaultReasoningEffort: item.defaultReasoningEffort }
           : {}),
-        ...(item.baseUrl ? { baseUrl: item.baseUrl } : {})
+        ...(targetBaseUrl ? { baseUrl: targetBaseUrl } : {})
       });
       if (nextEnabled && !activeCredential?.configured && !activeKeyDraft.trim()) {
         setError(m.settings.missingCredentialToggleWarn);
@@ -343,6 +473,7 @@ export function SettingsDialog({
         enabled: true,
         displayName: modelId,
         provider: activePreset.family,
+        providerId: activePreset.id,
         dialect: activePreset.dialect,
         maxContextWindow: 128_000,
         effectiveContextLimit: 96_000,
@@ -561,20 +692,12 @@ export function SettingsDialog({
                         {m.settings.providersGroupApi}
                       </div>
                       {API_PRESETS.map((preset) => {
-                        const cred = credentials.find((c) => c.provider === preset.family);
-                        const presetConfigured = Boolean(
-                          cred?.configured &&
-                            (preset.family !== 'openai-compat' ||
-                              (preset.id === 'deepseek'
-                                ? Boolean(cred.baseUrl?.toLowerCase().includes('deepseek'))
-                                : preset.id === 'openai'
-                                  ? !cred.baseUrl || cred.baseUrl.toLowerCase().includes('openai.com')
-                                  : Boolean(
-                                      cred.baseUrl &&
-                                        !cred.baseUrl.toLowerCase().includes('openai.com') &&
-                                        !cred.baseUrl.toLowerCase().includes('deepseek')
-                                    )))
+                        const cred = resolveCredentialForPreset(
+                          preset,
+                          providerAccounts,
+                          credentials
                         );
+                        const presetConfigured = Boolean(cred?.configured);
                         const display =
                           preset.id === 'custom' ? m.settings.providerCustomName : preset.label;
                         const selected = selectedProvider === preset.id;
@@ -816,7 +939,13 @@ export function SettingsDialog({
                                       type="button"
                                       aria-label={m.settings.modelSettingsTitle(item.displayName)}
                                       title={m.settings.modelSettingsTitle(item.displayName)}
-                                      onClick={() => setEditingModel(item)}
+                                      onClick={() =>
+                                        setEditingModel(
+                                          activePreset
+                                            ? { ...item, providerId: item.providerId ?? activePreset.id }
+                                            : item
+                                        )
+                                      }
                                       className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                                     >
                                       <GearSix size={14} weight="regular" aria-hidden="true" />

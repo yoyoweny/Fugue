@@ -8,6 +8,7 @@ import type {
 } from '@fugue/knowledge';
 import {
   DEFAULT_REASONING_EFFORTS,
+  inferProviderAccountId,
   normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
   validateSweetSpotConfig,
@@ -55,7 +56,7 @@ import {
   inferModelThinkingCapabilities,
   type ModelRegistry
 } from '@fugue/providers';
-import { requireProvider, type LocalProviderVault } from './provider-vault.js';
+import { normalizeProviderId, requireProvider, type LocalProviderVault } from './provider-vault.js';
 import type { RuntimeSettingsStore, StoredBridgeEngineType } from './runtime-config.js';
 import {
   GitWorktreeManager,
@@ -990,23 +991,42 @@ export class LocalDaemonGateway {
       'provider.fetchModels',
       async (params): Promise<ProviderFetchModelsRpcResult> => {
         const provider = requireProvider(params.provider);
+        const providerId = normalizeProviderId(params.providerId);
         const rawKey = readRpcOptionalString(params, 'apiKey')?.trim();
         const rawBaseUrl = readRpcOptionalString(params, 'baseUrl')?.trim();
-        const fallbackCred = this.providerVault?.resolveRawCredential(provider);
+        const fallbackCred = providerId
+          ? this.providerVault?.resolveRawCredential(provider, providerId)
+          : this.providerVault?.resolveRawCredential(provider);
         const apiKey = rawKey && rawKey.length > 0 ? rawKey : fallbackCred?.apiKey;
         if (!apiKey) {
           throw new OrchestratorValidationError(
-            `No API key provided or saved for provider "${provider}".`
+            `No API key provided or saved for provider "${providerId ?? provider}".`
           );
         }
         const baseUrl =
           rawBaseUrl && rawBaseUrl.length > 0 ? rawBaseUrl : fallbackCred?.baseUrl;
+        const effectiveProviderId =
+          providerId ??
+          inferProviderAccountId({
+            provider,
+            ...(baseUrl !== undefined ? { baseUrl } : {})
+          });
 
         const fetchedResult = await this.fetchProviderModelsImpl({
           provider,
           apiKey,
           ...(baseUrl !== undefined ? { baseUrl } : {})
         });
+
+        const stampedModels = fetchedResult.models.map((item) => ({
+          ...item,
+          providerId: effectiveProviderId
+        }));
+        const stampedResult: ProviderFetchModelsRpcResult = {
+          ...fetchedResult,
+          providerId: effectiveProviderId,
+          models: stampedModels
+        };
 
         // If the user supplied an explicit API key and live remote `/models` verification succeeded,
         // automatically persist that verified credential to the local vault so enabling models works immediately.
@@ -1022,6 +1042,7 @@ export class LocalDaemonGateway {
             }
             await this.providerVault.setCredential({
               provider,
+              ...(providerId ? { providerId } : {}),
               apiKey: rawKey,
               ...(baseUrl !== undefined ? { baseUrl } : {})
             });
@@ -1033,9 +1054,19 @@ export class LocalDaemonGateway {
         // Automatically refresh server-published capability/window metadata for already-saved models
         // so re-fetching updates existing entries without wiping user enablement or sweet-spot choices.
         if (this.runtimeSettings && this.modelRegistry) {
-          for (const fetched of fetchedResult.models) {
+          for (const fetched of stampedModels) {
             const existingCfg = this.runtimeSettings.getConfiguredModel(fetched.id);
             if (!existingCfg || existingCfg.provider !== fetched.provider) {
+              continue;
+            }
+            const existingProviderId = inferProviderAccountId({
+              provider: existingCfg.provider,
+              providerId: existingCfg.providerId,
+              dialect: existingCfg.dialect,
+              baseUrl: existingCfg.baseUrl,
+              modelId: existingCfg.modelId
+            });
+            if (existingProviderId !== effectiveProviderId) {
               continue;
             }
             const nextMaxContext = fetched.maxContextWindow;
@@ -1053,6 +1084,7 @@ export class LocalDaemonGateway {
 
             const refreshedItem: ProviderModelConfigItem = {
               ...existingCfg,
+              providerId: existingProviderId,
               displayName: fetched.displayName || existingCfg.displayName,
               dialect: fetched.dialect,
               maxContextWindow: nextMaxContext,
@@ -1072,6 +1104,7 @@ export class LocalDaemonGateway {
               id: refreshedItem.modelId,
               displayName: refreshedItem.displayName,
               provider: refreshedItem.provider,
+              providerId: existingProviderId,
               dialect: refreshedItem.dialect,
               maxContextWindow: refreshedItem.maxContextWindow,
               effectiveContextLimit: refreshedItem.effectiveContextLimit,
@@ -1110,7 +1143,7 @@ export class LocalDaemonGateway {
           }
         }
 
-        return fetchedResult;
+        return stampedResult;
       }
     );
 
@@ -1125,10 +1158,12 @@ export class LocalDaemonGateway {
         }
       };
       this.registerMethod('provider.listCredentials', (): ProviderListCredentialsRpcResult => ({
-        credentials: vault.listStatuses()
+        credentials: vault.listStatuses(),
+        accounts: vault.listAccountStatuses()
       }));
       this.registerMethod('provider.setCredential', (params): Promise<ProviderCredentialStatus> => {
         const provider = requireProvider(params.provider);
+        const providerId = normalizeProviderId(params.providerId);
         const apiKey = readRpcRequiredString(params, 'apiKey');
         let baseUrl: string | undefined;
         if (params.baseUrl !== undefined && params.baseUrl !== null) {
@@ -1141,12 +1176,18 @@ export class LocalDaemonGateway {
           }
         }
         checkVaultLocation();
-        return vault.setCredential({ provider, apiKey, ...(baseUrl !== undefined ? { baseUrl } : {}) });
+        return vault.setCredential({
+          provider,
+          ...(providerId ? { providerId } : {}),
+          apiKey,
+          ...(baseUrl !== undefined ? { baseUrl } : {})
+        });
       });
       this.registerMethod('provider.clearCredential', (params) => {
         const provider = requireProvider(params.provider);
+        const providerId = normalizeProviderId(params.providerId);
         checkVaultLocation();
-        return vault.clearCredential(provider);
+        return vault.clearCredential(provider, providerId);
       });
     }
 
@@ -1180,8 +1221,15 @@ export class LocalDaemonGateway {
     if (runtimeSettings) {
       this.registerMethod('model.listConfigured', (): ModelListConfiguredRpcResult => ({
         models: runtimeSettings.listConfiguredModels().map((item) => {
+          const providerId = inferProviderAccountId({
+            provider: item.provider,
+            providerId: item.providerId,
+            dialect: item.dialect,
+            baseUrl: item.baseUrl,
+            modelId: item.modelId
+          });
           if (item.thinkingSupport !== undefined) {
-            return item;
+            return item.providerId === providerId ? item : { ...item, providerId };
           }
           const profile = modelRegistry?.get(item.modelId);
           const inferred = inferModelThinkingCapabilities(item.modelId, item.provider, item.dialect);
@@ -1199,6 +1247,7 @@ export class LocalDaemonGateway {
               : undefined;
           return {
             ...item,
+            providerId,
             thinkingSupport,
             ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
             ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
@@ -1291,6 +1340,21 @@ export class LocalDaemonGateway {
               }
             }
 
+            const explicitProviderId = normalizeProviderId(params.providerId);
+            const inheritedProviderId =
+              existingCfg?.provider === provider
+                ? existingCfg.providerId
+                : existingProfile?.provider === provider
+                  ? existingProfile.providerId
+                  : undefined;
+            const resolvedProviderId = inferProviderAccountId({
+              provider,
+              providerId: explicitProviderId ?? inheritedProviderId,
+              dialect,
+              baseUrl,
+              modelId
+            });
+
             const rawThinkingSupport = readRpcOptionalString(params, 'thinkingSupport');
             if (
               rawThinkingSupport !== undefined &&
@@ -1335,6 +1399,7 @@ export class LocalDaemonGateway {
               id: modelId,
               displayName,
               provider,
+              providerId: resolvedProviderId,
               dialect,
               maxContextWindow,
               effectiveContextLimit,
@@ -1363,6 +1428,7 @@ export class LocalDaemonGateway {
               modelId,
               displayName,
               provider,
+              providerId: resolvedProviderId,
               dialect,
               enabled,
               maxContextWindow,

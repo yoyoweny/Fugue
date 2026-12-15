@@ -81,10 +81,15 @@ function cloneBridgeConfig(cfg: StoredBridgeConfig): StoredBridgeConfig {
 }
 
 function cloneModelConfig(item: ProviderModelConfigItem): ProviderModelConfigItem {
+  const providerId =
+    typeof item.providerId === 'string' && item.providerId.trim().length > 0
+      ? item.providerId.trim().toLowerCase()
+      : undefined;
   return {
     modelId: item.modelId,
     displayName: item.displayName,
     provider: item.provider,
+    ...(providerId !== undefined ? { providerId } : {}),
     dialect: item.dialect,
     enabled: item.enabled,
     maxContextWindow: item.maxContextWindow,
@@ -160,6 +165,10 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
   ) {
     return undefined;
   }
+  const providerId =
+    typeof obj.providerId === 'string' && obj.providerId.trim().length > 0
+      ? obj.providerId.trim().toLowerCase()
+      : undefined;
   const baseUrl =
     typeof obj.baseUrl === 'string' && obj.baseUrl.trim().length > 0
       ? obj.baseUrl.trim()
@@ -179,6 +188,7 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
     modelId: obj.modelId.trim(),
     displayName: obj.displayName.trim(),
     provider: obj.provider as ProviderFamily,
+    ...(providerId !== undefined ? { providerId } : {}),
     dialect: obj.dialect as ProviderDialect,
     enabled: obj.enabled,
     maxContextWindow: obj.maxContextWindow,

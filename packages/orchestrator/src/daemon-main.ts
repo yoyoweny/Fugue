@@ -14,6 +14,7 @@ import {
 } from '@fugue/knowledge';
 import {
   DEFAULT_REASONING_EFFORTS,
+  inferProviderAccountId,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
   type ModelProfile,
@@ -98,6 +99,18 @@ export interface RunningLocalDaemon {
   gateway: LocalDaemonGateway;
   started: StartedDaemonGateway;
   shutdown(): Promise<void>;
+}
+
+const PROVIDER_ACCOUNT_LABELS: Readonly<Record<string, string>> = {
+  deepseek: 'DeepSeek',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic Claude',
+  gemini: 'Google Gemini',
+  custom: 'Custom OpenAI-Compatible'
+};
+
+function formatProviderAccountLabel(accountId: string): string {
+  return PROVIDER_ACCOUNT_LABELS[accountId] ?? accountId;
 }
 
 function parsePort(raw: string | undefined): number {
@@ -194,10 +207,18 @@ export async function startLocalDaemonFromEnv(
           existing?.capabilities.defaultReasoningEffort ??
           inferred.defaultReasoningEffort)
         : undefined;
+    const providerId = inferProviderAccountId({
+      provider: item.provider,
+      providerId: item.providerId,
+      dialect: item.dialect,
+      baseUrl: item.baseUrl,
+      modelId: item.modelId
+    });
     const restoredProfile: ModelProfile = {
       id: item.modelId,
       displayName: item.displayName,
       provider: item.provider,
+      providerId,
       dialect: item.dialect,
       maxContextWindow: item.maxContextWindow,
       effectiveContextLimit: item.effectiveContextLimit,
@@ -243,7 +264,17 @@ export async function startLocalDaemonFromEnv(
   const defaultProviderResolver: ProviderResolver = (_agent, model) => {
     const credential = providerVault.resolveAuthForModel(model);
     if (!credential) {
-      throw new OrchestratorValidationError(`No API key configured for ${model.id}. Set a provider credential first.`);
+      const accountId = inferProviderAccountId({
+        provider: model.provider,
+        providerId: model.providerId,
+        dialect: model.dialect,
+        baseUrl: model.baseUrl,
+        modelId: model.id
+      });
+      const accountLabel = formatProviderAccountLabel(accountId);
+      throw new OrchestratorValidationError(
+        `No API key configured for ${accountLabel} (${model.id}). Open Settings → Model Providers → ${accountLabel} to save your API key.`
+      );
     }
     return createProviderAdapter(model, credential);
   };

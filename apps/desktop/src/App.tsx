@@ -8,6 +8,7 @@ import {
   SlidersHorizontal,
   Sparkle
 } from '@phosphor-icons/react';
+import { inferProviderAccountId } from '@fugue/protocol';
 import { ChatStage } from './components/ChatStage';
 import { CitationDialog } from './components/CitationDialog';
 import { CollabTopologyView } from './components/CollabTopologyView';
@@ -49,6 +50,7 @@ export function App() {
   const [projectDialogBindToDraft, setProjectDialogBindToDraft] = useState(false);
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
+  const [settingsInitialProviderId, setSettingsInitialProviderId] = useState<string | null>(null);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
 
   const macOverlay = useMemo(() => isMacOverlayWindow(), []);
@@ -111,9 +113,14 @@ export function App() {
   const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
 
   const openSettings = useCallback(
-    (section: SettingsSection = 'general', notice: string | null = null) => {
+    (
+      section: SettingsSection = 'general',
+      notice: string | null = null,
+      providerId: string | null = null
+    ) => {
       setSettingsSection(section);
       setSettingsNotice(notice);
+      setSettingsInitialProviderId(providerId);
       setSettingsDialogOpen(true);
     },
     []
@@ -162,6 +169,7 @@ export function App() {
           if (!prev) {
             setSettingsSection('general');
             setSettingsNotice(null);
+            setSettingsInitialProviderId(null);
           }
           return !prev;
         });
@@ -272,6 +280,50 @@ export function App() {
     () => state.models.find((model) => model.id === activeAgent?.modelId),
     [state.models, activeAgent]
   );
+
+  const resolveActiveProviderTarget = useCallback((): string | null => {
+    const engineType = activeAgent?.engineType ?? state.newChatDraft?.engineType;
+    if (engineType === 'bridge:codex' || engineType === 'bridge:opencode') {
+      return engineType;
+    }
+    const modelId = activeAgent?.modelId ?? state.newChatDraft?.modelId;
+    if (!modelId) {
+      return null;
+    }
+    const configured = state.configuredModels.find((item) => item.modelId === modelId);
+    if (configured) {
+      return inferProviderAccountId({
+        provider: configured.provider,
+        providerId: configured.providerId,
+        dialect: configured.dialect,
+        baseUrl: configured.baseUrl,
+        modelId: configured.modelId
+      });
+    }
+    const profile =
+      activeModel?.id === modelId
+        ? activeModel
+        : state.models.find((item) => item.id === modelId);
+    if (profile) {
+      return inferProviderAccountId({
+        provider: profile.provider,
+        providerId: profile.providerId,
+        dialect: profile.dialect,
+        baseUrl: profile.baseUrl,
+        modelId: profile.id
+      });
+    }
+    const lower = modelId.toLowerCase();
+    const guessedProvider = lower.includes('claude')
+      ? 'anthropic'
+      : lower.includes('gemini')
+        ? 'gemini'
+        : 'openai-compat';
+    return inferProviderAccountId({
+      provider: guessedProvider,
+      modelId
+    });
+  }, [activeAgent, state.newChatDraft, state.configuredModels, activeModel, state.models]);
 
   const agentInspectorTurns = useMemo(() => {
     if (!activeAgent) {
@@ -644,7 +696,7 @@ export function App() {
               void store.resolveToolApproval(callId, approved, feedback);
             }}
             onSelectAgent={(agentId) => store.selectAgent(agentId)}
-            onOpenSettings={() => openSettings('providers')}
+            onOpenSettings={() => openSettings('providers', null, resolveActiveProviderTarget())}
             onOpenInspector={() => store.toggleInspector(true)}
             onNewStandaloneChat={handleNewStandaloneChat}
             onUpdateAgentConfig={(agentId, patch) => store.updateAgentConfig(agentId, patch)}
@@ -728,30 +780,36 @@ export function App() {
       <SettingsDialog
         open={settingsDialogOpen}
         initialSection={settingsSection}
+        initialProviderId={settingsInitialProviderId}
         notice={settingsNotice}
         locale={locale}
         themePreference={state.themePreference}
         localePreference={state.localePreference}
         sendShortcut={state.sendShortcut}
         credentials={state.providerCredentials}
+        providerAccounts={state.providerAccounts}
         bridges={state.bridgeStatuses}
         configuredModels={state.configuredModels}
         fetchedModelsByProvider={state.fetchedModelsByProvider}
+        fetchedModelsByAccount={state.fetchedModelsByAccount}
         collections={state.kbCollections}
         documents={state.kbDocuments}
         onClose={() => {
           setSettingsDialogOpen(false);
           setSettingsNotice(null);
+          setSettingsInitialProviderId(null);
         }}
         onChangeTheme={(pref) => store.setThemePreference(pref)}
         onChangeLocale={(pref) => store.setLocalePreference(pref)}
         onChangeSendShortcut={(pref) => store.setSendShortcut(pref)}
-        onSaveCredential={(provider, apiKey, baseUrl) =>
-          store.setProviderCredential(provider, apiKey, baseUrl)
+        onSaveCredential={(provider, apiKey, baseUrl, providerId) =>
+          store.setProviderCredential(provider, apiKey, baseUrl, providerId)
         }
-        onClearCredential={(provider) => store.clearProviderCredential(provider)}
-        onFetchProviderModels={(provider, apiKey, baseUrl) =>
-          store.fetchProviderModels(provider, apiKey, baseUrl)
+        onClearCredential={(provider, providerId) =>
+          store.clearProviderCredential(provider, providerId)
+        }
+        onFetchProviderModels={(provider, apiKey, baseUrl, providerId) =>
+          store.fetchProviderModels(provider, apiKey, baseUrl, providerId)
         }
         onUpdateModelConfig={(params) => store.updateModelConfig(params)}
         onConfigureBridge={(params) => store.configureBridge(params)}
