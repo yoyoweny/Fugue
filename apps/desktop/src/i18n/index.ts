@@ -541,6 +541,10 @@ export interface Messages {
     checkNow: string;
     checking: string;
     upToDate: string;
+    upToDateToast: (version?: string) => string;
+    checkFailedToast: string;
+    toastOk: string;
+    toastRetry: string;
     available: (version: string) => string;
     downloading: (version: string, percent?: number) => string;
     readyTitle: (version: string) => string;
@@ -686,6 +690,7 @@ export interface Messages {
       back: string;
       forward: string;
       reload: string;
+      devtools: string;
       urlPlaceholder: string;
       openExternal: string;
       emptyTitle: string;
@@ -1066,7 +1071,7 @@ const ZH_CN: Messages = {
     documentTitlePlaceholder: '例如：接口安全规范 v1',
     documentVersionLabel: '版本号',
     documentContent: '文档正文（支持 Markdown / 纯文本）',
-    documentContentPlaceholder: '粘贴文档内容，或点击下方按钮导入本地文件…',
+    documentContentPlaceholder: '粘贴文档内容，或点击右上角按钮导入本地文件…',
     importMarkdownFile: '从本地导入文件',
     deleteDocument: '删除文档',
     deleteDocumentConfirm: '确认删除',
@@ -1244,11 +1249,16 @@ const ZH_CN: Messages = {
     checkNow: '检查更新',
     checking: '正在检查更新…',
     upToDate: '已是最新版本',
+    upToDateToast: (version) =>
+      version ? `当前已是最新版本 v${version}` : '当前已是最新版本',
+    checkFailedToast: '检查更新失败',
+    toastOk: '好',
+    toastRetry: '重试',
     available: (version) => `发现新版本 v${version}`,
     downloading: (version, percent) =>
-      percent !== undefined ? `正在下载 v${version} · ${percent}%` : `正在下载 v${version}…`,
+      percent !== undefined ? `正在下载 v${version} (${percent}%)` : `正在下载 v${version}…`,
     readyTitle: (version) => `v${version} 已就绪，重启即可完成更新`,
-    readySidebarCta: (version) => `重启更新 v${version}`,
+    readySidebarCta: (version) => `v${version} 已就绪 · 重启并更新`,
     availableSidebarCta: (version) => `下载新版本 v${version}`,
     downloadNow: '下载更新',
     restartToUpdate: '立即重启并更新',
@@ -1392,6 +1402,7 @@ const ZH_CN: Messages = {
       back: '后退',
       forward: '前进',
       reload: '刷新',
+      devtools: '开发者工具',
       urlPlaceholder: '输入网址或本地地址（如 localhost:3000）…',
       openExternal: '在外部浏览器中打开',
       emptyTitle: '内嵌浏览器',
@@ -1782,7 +1793,7 @@ const EN: Messages = {
     documentTitlePlaceholder: 'e.g. API Security Policy v1',
     documentVersionLabel: 'Version',
     documentContent: 'Document content (Markdown or plain text)',
-    documentContentPlaceholder: 'Paste document content, or import a local Markdown/text file below…',
+    documentContentPlaceholder: 'Paste document content, or import a local file above…',
     importMarkdownFile: 'Import file',
     deleteDocument: 'Delete document',
     deleteDocumentConfirm: 'Confirm delete',
@@ -1969,11 +1980,16 @@ const EN: Messages = {
     checkNow: 'Check for Updates',
     checking: 'Checking for updates…',
     upToDate: 'You’re up to date',
+    upToDateToast: (version) =>
+      version ? `You’re up to date (v${version})` : 'You’re up to date',
+    checkFailedToast: 'Update check failed',
+    toastOk: 'OK',
+    toastRetry: 'Retry',
     available: (version) => `Update v${version} available`,
     downloading: (version, percent) =>
-      percent !== undefined ? `Downloading v${version} · ${percent}%` : `Downloading v${version}…`,
+      percent !== undefined ? `Downloading v${version} (${percent}%)` : `Downloading v${version}…`,
     readyTitle: (version) => `v${version} is ready to install`,
-    readySidebarCta: (version) => `Restart to v${version}`,
+    readySidebarCta: (version) => `v${version} ready · Restart`,
     availableSidebarCta: (version) => `Update v${version}`,
     downloadNow: 'Download Update',
     restartToUpdate: 'Restart & Update',
@@ -2119,6 +2135,7 @@ const EN: Messages = {
       back: 'Back',
       forward: 'Forward',
       reload: 'Reload',
+      devtools: 'Toggle DevTools',
       urlPlaceholder: 'Enter URL or local address (e.g. localhost:3000)…',
       openExternal: 'Open in external browser',
       emptyTitle: 'Embedded Browser',

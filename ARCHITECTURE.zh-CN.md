@@ -56,26 +56,31 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    Host["跨平台宿主外壳: Tauri 2 Rust Shell (macOS 公证 .dmg / Windows .msi) · Web 预览端 · 无头 CLI"]
+    Host["跨平台宿主外壳: Electron 35+ Shell (Chromium 134 + 内置 Node.js 22 · macOS 公证 .dmg/.zip · Windows/Linux) · Web 预览端 · 无头 CLI"]
 
-    Host --> Boot["Sidecar 守护进程管理器 (随机端口绑定 + 一次性 256-bit 会话令牌握手)"]
-    Host --> StoreUI["前端状态同步引擎 (全局复用 SSE + seq 游标补齐 + 自适应流式合批缓冲)"]
-    StoreUI --> Views["四大核心视图: 多项目/Agent 导航树 · 会话与 Diff 审批台 · 知识库管理与引用溯源卡片 · Harness 透视抽屉"]
+    Host --> Boot["Sidecar 守护进程管理器 (ELECTRON_RUN_AS_NODE=1 · 随机端口 + 256-bit 令牌 + safeStorage AES-256-GCM 保险箱密钥)"]
+    Host --> NativeWB["嵌入式原生工作台 (WebContentsView 多标签 Chrome + DevTools · @lydell/node-pty + xterm.js · electron-updater)"]
+    Host --> StoreUI["前端状态同步引擎 (全局复用 SSE + seq 游标补齐 + 自适应流式合批缓冲 + GPU 零重排 Ghost 拖拽标尺)"]
+    StoreUI --> Views["核心工作视图: 多项目/Agent 导航树 · 会话与 Diff 审批台 · 四标签 Swarm 蜂巢驾驶舱 · 知识库配置台 · Harness 透视抽屉"]
 ```
 
 ### 2.2 关键技术实现细节
 
-1. **Tauri Sidecar 启动与本地 HTTP/SSE 安全握手（防跨站请求伪造与 DNS 重绑定攻击）**：
+1. **Electron Sidecar 零前置依赖启动、OS 钥匙串保险箱与本地 HTTP/SSE 安全握手（防 CSRF / DNS 重绑定攻击）**：
    * 如果后台守护进程固定监听本机某个无鉴权端口（如 `localhost:3000`），用户浏览器里打开的任意恶意网页都可能通过跨站请求或 DNS 重绑定攻击连接本地 Agent 执行任意 Shell 命令。
    * **具体实现方案**：
-     1. Tauri 主进程启动时生成随机 32 字节（256-bit）`daemonToken`，并通过环境变量拉起编译好的无头守护进程 Sidecar，指定监听 `127.0.0.1:0`（由操作系统分配空闲随机端口）。
-     2. Sidecar 就绪后向 `stdout` 输出单行启动信标：`{"port": 54321, "status": "ready"}`。
-     3. 前端 WebView 通过 Tauri IPC 获取 `{ port, daemonToken }`，所有 `POST /rpc`（JSON-RPC 2.0）指令与 `GET /events?scope=all&clientId=<id>` Server-Sent Events（SSE）事件流均携带 `Authorization: Bearer <daemonToken>` 请求头，并在网关层强制校验 `Origin` 白名单与回环 `Host` 头；非法来源或 Host 直接返回 `HTTP 403 Forbidden`，缺失或无效令牌返回 `HTTP 401 Unauthorized`。
-2. **自适应流式渲染合批与高可靠全局复用 SSE**：
-   * 当同项目下多个 Agent 同时高速吐出流式 Token 时，若每收到一个字符就触发一次 React 全树重渲染会导致界面掉帧。内存级实时 `message.delta` 帧进入 `StreamDeltaBatcher` 按前景 24ms / 背景 96ms 节奏合批，并结合按 Agent 隔离的 `messagesByAgent` 数组引用稳定策略，确保后台 Agent 流式输出绝不触发前台对话区无效重渲染。
-   * 客户端通过单一全局复用 SSE 长连接（`GET /events?scope=all&clientId=<id>`）接收全部项目事件，切换项目零建连开销且永不触及浏览器 HTTP/1.1 并发连接上限；辅以网关侧基于 `clientId` 的旧连接主动驱逐、15 秒 `: ping` 保活心跳与 35 秒客户端死流看门狗。持久化 `EventEnvelope` 均携带按项目单调递增的 `seq` 序号并落盘 SQLite `event_log`；关闭窗口后后台守护进程持续运行，重新打开窗口即可通过 `session.getHistory` 与 `lastSeenSeq` 游标（`GET /events?projectId=<id>&lastSeenSeq=<n>`）无损衔接。
-3. **Harness 运行时透视抽屉（Inspector）数据源**：
-   * Inspector 不做任何前端猜测，直接订阅内核发出的 `turn.llm_request`（含实际发往厂商接口的完整 JSON 快照与前缀缓存断点位置）、`turn.llm_response`（含 `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `ttftMs`）以及 `context.compacted`（压缩前后槽位 Diff）。
+     1. Electron 35+ 主进程启动时生成随机 32 字节（256-bit）`daemonToken`，并通过 Electron `safeStorage`（macOS 钥匙串 / Windows DPAPI / Linux libsecret）生成或解密持久化的 256-bit 主密钥注入 `FUGUE_VAULT_KEY`，随后直接利用 Electron 内置的 Node.js 22 运行时（`process.execPath` + `ELECTRON_RUN_AS_NODE=1`，**桌面用户零外部 Node.js 依赖**）拉起打包好的无头守护进程 `daemon.mjs`，绑定至 `127.0.0.1:0`（操作系统分配空闲随机端口）。
+     2. `LocalProviderVault` 使用 `FUGUE_VAULT_KEY` 将 `provider-credentials.json` 加密为带完整性校验的 AES-256-GCM 信封（`{ version: 2, algorithm: 'aes-256-gcm', iv, tag, ciphertext }`，原子 `0o600` 写入），并在首次升级启动时将旧版明文 v1 凭证无损自动迁移至 v2 密文。
+     3. Sidecar 就绪后向 `stdout` 输出单行启动信标：`{"port": 54321, "status": "ready"}`。
+     4. 渲染进程运行在特权协议源 `fugue://app` 下（规避 `file://` 导致的 `Origin: null` 安全隐患），通过严格上下文隔离的 preload IPC（`window.fugueDesktop`）获取 `{ port, daemonToken }`，所有 `POST /rpc`（JSON-RPC 2.0）指令与 `GET /events?scope=all&clientId=<id>` Server-Sent Events（SSE）事件流均携带 `Authorization: Bearer <daemonToken>` 请求头，并在网关层强制校验 `Origin` 白名单与回环 `Host` 头（非法来源直接返回 `HTTP 403 Forbidden`）。
+2. **嵌入式 Chromium 浏览器、真实交互终端、就地自动更新与 120 FPS 交互工程**：
+   * **多标签内嵌浏览器（`WebContentsView`）**：提供隔离持久化会话分区（`persist:fugue-browser`）、严格 `http://`/`https://` 导航校验、前进/后退/刷新与内置 DevTools 调试能力。
+   * **交互式终端**：基于 `@lydell/node-pty` + `xterm.js` 实现多标签真实 PTY 终端并在退出时彻底回收子进程树。
+   * **就地无打扰自动更新（`electron-updater`）**：对接 GitHub Releases（`latest-mac.yml`），菜单栏点击“检查更新…”原地静默检查并自动下载（侧边栏左下角轻提示进度条，已是最新版时弹出右上角轻提示 Toast，绝不强制跳进设置页），安装重启前优雅等待守护进程 SQLite WAL 刷盘关闭。
+   * **自适应流式合批、GPU 零重排拖拽与高可靠全局复用 SSE**：内存级实时 `message.delta` 帧进入 `StreamDeltaBatcher` 按前景 24ms / 背景 96ms 合批，配合按 Agent 隔离的 `messagesByAgent` 引用稳定策略隔离后台流式渲染；右侧工作台拖拽改宽采用 GPU 合成层 `translate3d` Ghost 垂直标尺线（拖拽期间 0 次 CSS Grid 重排、0 次 `localStorage` 写入）。单一全局复用 SSE 长连接（`GET /events?scope=all&clientId=<id>`）配合 `clientId` 旧连接驱逐、15 秒 `: ping` 心跳、35 秒死流看门狗与 `session.getHistory` + `lastSeenSeq` 游标回放确保零丢消息。
+3. **Harness 运行时透视抽屉与四标签 Swarm 蜂巢驾驶舱**：
+   * **Harness Inspector** 直接订阅内核发出的 `turn.llm_request`（原始 JSON 快照与缓存断点）、`turn.llm_response`（精确 Token、缓存命中、TTFT 与只读美元成本估算）及 `context.compacted`（槽位 Diff），零前端猜测。
+   * **Native Swarm 驾驶舱**采用扁平无嵌套的四标签下划线布局（`概览 · 公告板 · 成员 · 蜂巢图`），其中**蜂巢图**通过响应式六边形 SVG 拓扑展示中心协调者与周边 Worker 状态环、带箭头的贝塞尔 `@mention` 消息弧线以及可逐条回放 `#1..#N` 公告板消息的时间轴滑块，点击任意 Worker 六边形可直接下钻只读对话轨迹。
 
 ---
 
@@ -243,7 +248,8 @@ CREATE TABLE event_log (
 无论同项目下的多个 Agent 是在同一个协作组内并行、分属两个不同的协作组，还是独立会话碰巧操作代码库，底层都透明提供三道物理安全兜底（无需用户操心配置）：
 1. **跨项目软链接安全沙箱校验（Symlink-Safe Canonical Sandbox）**：拼接路径后强制调用系统级 `fs.realpath` 解析所有软链接，严格锁定在当前 `projectId` 的 `workspace_root` 之内，并硬拦截 `.git/hooks`、`.git/config` 等执行逃逸路径，确保不同项目间 100% 物理隔离。
 2. **同目录共享乐观锁（`File Lease + OCC`）**：每次 `read_file` 自动记录 `(agentId, path) -> lastReadSha256`；执行 `edit_file` 时获取毫秒级互斥租约并核对当前磁盘哈希。若两个后端 Agent 恰巧同时改到了同一个公共工具文件，后写入者不会静默覆盖前者的代码，而是收到 `STALE_FILE_STATE` 与最新行上下文，自动基于最新代码安全合入。
-3. **按需 `Git Worktree` 物理分支隔离**：针对大型重度并行开发任务，负责人或用户可为指定成员开启 `git_worktree` 隔离模式，自动挂载独立工作树分支并行编译测试，完成后经 `git merge-tree` 内存冲突预检汇总合入。
+3. **按需 `Git Worktree` 物理分支隔离与脏检查保护**：针对大型重度并行开发任务，负责人或用户可为指定成员开启 `git_worktree` 隔离模式，自动挂载独立工作树分支并行编译测试，完成后经 `git merge-tree` 内存冲突预检汇总合入；切回 `shared_tree` 前自动检查未提交变更与未合并提交，未显式强制时拒绝误删工作区。
+4. **持久化原生 Swarm 蜂巢会话**：将活跃 Swarm 拓扑、成员统计与 `#seq` 公告板记录持久化至 SQLite（`swarm_sessions`），守护进程重启后自动将中断中的会话安全收敛为 `stopped` 态并完整保留历史，支撑四标签蜂巢驾驶舱与时间轴回放。
 
 ---
 
@@ -311,7 +317,7 @@ stateDiagram-v2
   存储于 `<projectData>/anchors/` 下，每次组包与每次压缩重建时直接从磁盘读取最新原文：
   1. `project-rules.md`：自动扫描工作区根目录及子目录规则文件（如 `AGENTS.md`）。
   2. `session-goal-anchor.json`：会话创建时的**初始需求原文**，以及对话中用户显式确认的**硬约束条款列表**（只增不减，逐字保留，绝不交给摘要模型二次改写）。
-  3. `collab-group-snapshot.md`（仅当该 Agent 已加入某个 `CollabGroup` 时按需挂载；独立闲聊 Agent 不挂载此文件）：同步所属协作组的成员名册（`member_alias` 与各自 `role_directive`）、用户赋予本实例的角色职责锚点，以及组内关联的任务简报与接口契约引用。
+  3. `collab-group-snapshot.md`（仅当该 Agent 已加入某个 `CollabGroup` 时按需挂载；独立闲聊 Agent 不挂载此文件）：同步所属协作组的成员名册（`member_alias` 与各自 `role_directive`）、用户赋予本实例的角色职责锚点，以及组内关联的任务简报与接口契约引用——置于非缓存 **段 4（`dynamic_tail`）**，避免多 Agent 任务与看板动态更新导致段 1–3 前缀缓存雪崩。
 
 * **Tier 1：滑动窗口负载归档器（零推理调用开销）**  
   * **保留热区**：最近 `R = 6` 个完整交互轮次内的所有工具输出保持原样不动（既保证当前排障细节 100% 完整，又避免修改近期消息破坏前缀缓存）。
@@ -416,10 +422,10 @@ stateDiagram-v2
 ```mermaid
 flowchart TB
     subgraph Ingest["链路一：后台低优先级异步摄入流水线 (Background Ingestion Worker — 零 UI 阻塞)"]
-        RawDoc["原始知识源 (Markdown / PDF / Word / HTML / 代码规范)"]
+        RawDoc["原始知识源 (纯 Node 解析 .pdf / .docx / .html / .md / .txt · kb.ingestFile)"]
         HashChk["1. SHA-256 增量指纹比对 & 版本族谱状态流转 (旧版自动置为 superseded)"]
         Parser["2. 结构树解析与语义切块 (保留章节路径树 · 表格/代码块原子保护 · 头部语境注入)"]
-        EmbedAPI["3. 异步分批向量化队列 (Batch=32 调用远程或企业内网 Embedding 端点 · 本机零算力抢占)"]
+        EmbedAPI["3. 可热切换 Embedding 向量化管线 (OpenAI 兼容 / Google Gemini / 本地哈希 · kb.updateEmbeddingConfig)"]
         AtomicWrite["4. SQLite WAL 单事务双索引原子写入 (元数据表 + FTS5 倒排表 + BLOB 向量表)"]
 
         RawDoc --> HashChk --> Parser --> EmbedAPI --> AtomicWrite
@@ -429,7 +435,7 @@ flowchart TB
         QIn["Agent 发起检索 (kb_search / kb_history / kb_read_section)"]
         ACL["1. 前置硬过滤 (作用域 Global+Project · Agent 密级白名单 · 时态版本 status='active' 或 asOfDate)"]
         Lex["2A. 词法精确召回: SQLite FTS5 (BM25 算法 · 精准命中条款号/专有名词/错误码 -> Top-30)"]
-        Vec["2B. 语义向量召回: InProcessBlobVectorIndex (TypedArray 余弦 KNN · 命中同义异构表达 -> Top-30)"]
+        Vec["2B. 语义向量召回: InProcessBlobVectorIndex (缓存连续 Float32Array 向量矩阵 KNN · 命中同义异构表达 -> Top-30)"]
         Fusion["3. RRF 倒数秩融合算法 (+ 可选企业内网 Cross-Encoder Reranker 精排 -> Top-6)"]
         CiteOut["4. 章节树上下文拼装与强制溯源封装 (附文档名 / 版本号 / 生效期 / 章节路径 / 行号)"]
 
@@ -446,7 +452,7 @@ flowchart TB
 
 #### 2. 为什么绝不捆绑独立向量数据库？嵌入式单文件双索引存储模型与内存账本
 
-很多桌面 AI 软件卡顿的根源是在后台启动了 Chroma、Qdrant、Milvus Lite 或 Python `sentence-transformers` 进程，空载就要吃掉 `1.5 GB ~ 3 GB` 内存。本系统直接采用 **嵌入式 SQLite（WAL 模式）+ 内置 `FTS5` 全文检索引擎 + 零原生 C 依赖的 `InProcessBlobVectorIndex`**（在可插拔 `VectorIndexBackend` 接口下，直接将 Int8 量化或 Float32 归一化向量存为 SQLite `BLOB` 并基于 TypedArray 执行候选集余弦扫描）。该设计刻意规避了原生 C 扩展在 macOS/Windows 跨平台打包、ABI 兼容与苹果公证签名中的摩擦，同时保持零常驻外置进程；面向超大规模语料场景亦规划了 Worker Thread 离线计算分流：
+很多桌面 AI 软件卡顿的根源是在后台启动了 Chroma、Qdrant、Milvus Lite 或 Python `sentence-transformers` 进程，空载就要吃掉 `1.5 GB ~ 3 GB` 内存。本系统直接采用 **嵌入式 SQLite（WAL 模式）+ 内置 `FTS5` 全文检索引擎 + 零原生 C 依赖的 `InProcessBlobVectorIndex`**（在可插拔 `VectorIndexBackend` 接口下，将 Int8 量化或 Float32 向量持久化为 SQLite `BLOB`，并在查询侧通过**按作用域缓存的连续 `Float32Array` 矩阵 + `Float64Array` rowid 索引**执行高速点积扫描，写入/删除时按文档粒度增量失效）。同时内置纯 Node 文档解析器（`packages/knowledge/src/extractors.ts`），支持通过 `kb.ingestFile` 直接解析 `.pdf`（原生与 `FlateDecode` 流、`ToUnicode` CMap、UTF-16BE）、`.docx`（内置 `node:zlib` ZIP 与 OOXML 表格/标题转 Markdown）及 `.html`（最大 20 MiB），并通过 `kb.getEmbeddingConfig` / `kb.updateEmbeddingConfig` 实时热切换 `OpenAI 兼容`、`Google Gemini` 或 `本地轻量哈希` 向量模型（支持直接复用 OS 钥匙串保险箱中的 Provider 凭证）：
 
 * **真实资源占用测算（硬数据说话）**：
   * 假设一家企业或大型项目导入了 **5,000 篇制度与技术文档**，切分为 **100,000 个知识切片（Chunks）**，采用主流 `1024` 维 Embedding 模型：
@@ -544,7 +550,7 @@ CREATE TABLE IF NOT EXISTS kb_chunks_vec (
      * **版本演变对比模式（调用 `kb_history(lineageId)`）**：直接沿 `lineage_id` 拉取从 `v1.0 -> v2.0 -> v3.1` 的完整版本元数据链及变更章节做结构化 Diff。
 2. **第二步：词法 BM25 + 语义向量双路并行 Top-K 召回**  
    * **词法路（FTS5 BM25）**：取满足过滤条件的 `Top-30` 切片及排名 $\text{rank}_{\text{lex}}(c) \in \{1..30\}$（确保专有编码如 `ISO-27701`、内部系统代号、精确条款号 100% 召回）。
-   * **语义路（`InProcessBlobVectorIndex` Cosine KNN）**：对查询语句生成查询向量（带本地 LRU 查询向量缓存），对 SQL 前置过滤后的候选文档分批读取 `kb_chunks_vec` 中的 Int8/Float32 向量 BLOB，通过 TypedArray 余弦相似度扫描召回 `Top-30` 切片及排名 $\text{rank}_{\text{vec}}(c) \in \{1..30\}$（面向海量语料规划支持 Worker Thread 异步分流）。
+   * **语义路（`InProcessBlobVectorIndex` 缓存连续 Float32Array 矩阵 KNN）**：使用当前活跃 Embedding 提供商（`OpenAI 兼容` / `Google Gemini` / `HashEmbeddingProvider`，带本地 LRU 查询向量缓存）编码查询，在按作用域缓存的 L2 归一化连续 `Float32Array` 矩阵上执行紧凑点积扫描召回 `Top-30` 切片及排名 $\text{rank}_{\text{vec}}(c) \in \{1..30\}$（写入或删除文档时按文档粒度增量失效缓存，彻底消除每次查询的 SQL BLOB 重复反序列化开销）。
 3. **第三步：倒数秩融合（Reciprocal Rank Fusion, RRF）与可选精排**  
    * BM25 的无界对数得分与向量余弦距离 `[0, 2]` 量纲完全不同，直接线性相加极不稳定。采用工业界最稳健的 **RRF 秩融合公式**（平滑常数 $k = 60$，默认词法权重 $w_{\text{lex}} = 1.0$、语义权重 $w_{\text{vec}} = 1.0$）：
      $$\text{Score}_{\text{RRF}}(c) = \frac{w_{\text{lex}}}{60 + \text{rank}_{\text{lex}}(c)} + \frac{w_{\text{vec}}}{60 + \text{rank}_{\text{vec}}(c)}$$
@@ -604,7 +610,7 @@ Fugue/
 ├── package.json & pnpm-workspace.yaml
 ├── .github/workflows/                      # CI 校验、密钥扫描与 macOS(公证.dmg)/Windows 发布流水线
 ├── apps/
-│   └── desktop/                            # [Layer 1] Tauri 2 + React 桌面客户端 (含 Sidecar 握手与 60fps 流式缓冲)
+│   └── desktop/                            # [Layer 1] Electron 35+ + React 桌面外壳 (内置 Node 22 Sidecar / WebContentsView / node-pty / safeStorage 钥匙串与 120fps 流式/拖拽)
 └── packages/
     ├── cli/                                # [Layer 1] 无头终端交互与自动化脚本客户端
     ├── protocol/                           # [公共契约] JSON-RPC 帧 / EventEnvelope / AnchoredStateCard / KB 类型定义

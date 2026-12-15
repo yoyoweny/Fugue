@@ -1,12 +1,20 @@
-import type { CreateTauriUpdaterClientOptions } from './updater-client';
+import {
+  getDesktopBridge,
+  hasLegacyTestIpcBridge,
+  invokeLegacyTestIpc,
+  type DesktopBridgeTestOptions,
+  type DesktopBrowserAction,
+  type DesktopBrowserTitleChangedEvent
+} from './desktop-bridge';
 
 export const BROWSER_URL_CHANGED_EVENT = 'browser://url-changed';
+export const BROWSER_TITLE_CHANGED_EVENT = 'browser://title-changed';
 export const PTY_OUTPUT_EVENT = 'pty://output';
 export const PTY_EXIT_EVENT = 'pty://exit';
 
-export type NativeWorkbenchClientOptions = CreateTauriUpdaterClientOptions;
-
-export type NativeBrowserAction = 'back' | 'forward' | 'reload';
+export type NativeWorkbenchClientOptions = DesktopBridgeTestOptions;
+export type NativeBrowserAction = DesktopBrowserAction;
+export type BrowserTitleChangedEvent = DesktopBrowserTitleChangedEvent;
 
 export interface BrowserTabOpenParams {
   tabId: string;
@@ -56,14 +64,6 @@ export interface PtyOutputEvent {
 export interface PtyExitEvent {
   sessionId: string;
   code: number | null;
-}
-
-function isRunningInsideTauriWebView(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window === 'object' &&
-    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
-  );
 }
 
 function normalizeHttpUrl(rawUrl: string): string {
@@ -117,36 +117,22 @@ function clampRows(rows?: number): number {
   return Math.min(200, Math.max(5, Math.round(rows)));
 }
 
-async function invokeNative<T>(
-  command: string,
-  args: Record<string, unknown> | undefined,
-  options: NativeWorkbenchClientOptions
-): Promise<T> {
-  if (options.invokeTauri) {
-    return options.invokeTauri<T>(command, args);
-  }
-  const { invoke } = await import('@tauri-apps/api/core');
-  return invoke<T>(command, args);
-}
-
-async function listenNative<T>(
-  eventName: string,
-  handler: (event: { payload: T }) => void,
-  options: NativeWorkbenchClientOptions
-): Promise<() => void> {
-  if (options.listenTauri) {
-    return options.listenTauri<T>(eventName, handler);
-  }
-  const { listen } = await import('@tauri-apps/api/event');
-  return listen<T>(eventName, handler);
-}
-
 export function isNativeBrowserSupported(options: NativeWorkbenchClientOptions = {}): boolean {
-  return Boolean(options.invokeTauri) || isRunningInsideTauriWebView();
+  const bridge = getDesktopBridge(options);
+  return (
+    Boolean(bridge && typeof bridge.browserTabOpen === 'function') ||
+    Boolean(options.invokeTauri) ||
+    hasLegacyTestIpcBridge()
+  );
 }
 
 export function isNativePtySupported(options: NativeWorkbenchClientOptions = {}): boolean {
-  return Boolean(options.invokeTauri) || isRunningInsideTauriWebView();
+  const bridge = getDesktopBridge(options);
+  return (
+    Boolean(bridge && typeof bridge.ptySpawn === 'function') ||
+    Boolean(options.invokeTauri) ||
+    hasLegacyTestIpcBridge()
+  );
 }
 
 export async function browserTabOpen(
@@ -158,21 +144,27 @@ export async function browserTabOpen(
     throw new Error('browserTabOpen requires a non-empty tabId.');
   }
   const url = normalizeHttpUrl(params.url);
-  if (!isNativeBrowserSupported(options)) {
+  const payload = {
+    tabId,
+    url,
+    x: clampCoordinate(params.x),
+    y: clampCoordinate(params.y),
+    width: clampDimension(params.width),
+    height: clampDimension(params.height)
+  };
+
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.browserTabOpen === 'function') {
+    await bridge.browserTabOpen(payload);
     return;
   }
-  await invokeNative<void>(
-    'browser_tab_open',
-    {
-      tabId,
-      url,
-      x: clampCoordinate(params.x),
-      y: clampCoordinate(params.y),
-      width: clampDimension(params.width),
-      height: clampDimension(params.height)
-    },
-    options
-  );
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('browser_tab_open', payload);
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('browser_tab_open', payload);
+  }
 }
 
 export async function browserTabBounds(
@@ -180,21 +172,30 @@ export async function browserTabBounds(
   options: NativeWorkbenchClientOptions = {}
 ): Promise<void> {
   const tabId = params.tabId.trim();
-  if (!tabId || !isNativeBrowserSupported(options)) {
+  if (!tabId) {
     return;
   }
-  await invokeNative<void>(
-    'browser_tab_bounds',
-    {
-      tabId,
-      x: clampCoordinate(params.x),
-      y: clampCoordinate(params.y),
-      width: clampDimension(params.width),
-      height: clampDimension(params.height),
-      visible: Boolean(params.visible)
-    },
-    options
-  );
+  const payload = {
+    tabId,
+    x: clampCoordinate(params.x),
+    y: clampCoordinate(params.y),
+    width: clampDimension(params.width),
+    height: clampDimension(params.height),
+    visible: Boolean(params.visible)
+  };
+
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.browserTabBounds === 'function') {
+    await bridge.browserTabBounds(payload);
+    return;
+  }
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('browser_tab_bounds', payload);
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('browser_tab_bounds', payload);
+  }
 }
 
 export async function browserTabNavigate(
@@ -206,10 +207,19 @@ export async function browserTabNavigate(
     throw new Error('browserTabNavigate requires a non-empty tabId.');
   }
   const url = normalizeHttpUrl(params.url);
-  if (!isNativeBrowserSupported(options)) {
+
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.browserTabNavigate === 'function') {
+    await bridge.browserTabNavigate({ tabId, url });
     return;
   }
-  await invokeNative<void>('browser_tab_navigate', { tabId, url }, options);
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('browser_tab_navigate', { tabId, url });
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('browser_tab_navigate', { tabId, url });
+  }
 }
 
 export async function browserTabAction(
@@ -217,14 +227,21 @@ export async function browserTabAction(
   options: NativeWorkbenchClientOptions = {}
 ): Promise<void> {
   const tabId = params.tabId.trim();
-  if (!tabId || !isNativeBrowserSupported(options)) {
+  if (!tabId) {
     return;
   }
-  await invokeNative<void>(
-    'browser_tab_action',
-    { tabId, action: params.action },
-    options
-  );
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.browserTabAction === 'function') {
+    await bridge.browserTabAction({ tabId, action: params.action });
+    return;
+  }
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('browser_tab_action', { tabId, action: params.action });
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('browser_tab_action', { tabId, action: params.action });
+  }
 }
 
 export async function browserTabClose(
@@ -232,33 +249,48 @@ export async function browserTabClose(
   options: NativeWorkbenchClientOptions = {}
 ): Promise<void> {
   const cleanTabId = tabId.trim();
-  if (!cleanTabId || !isNativeBrowserSupported(options)) {
+  if (!cleanTabId) {
     return;
   }
-  await invokeNative<void>('browser_tab_close', { tabId: cleanTabId }, options);
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.browserTabClose === 'function') {
+    await bridge.browserTabClose(cleanTabId);
+    return;
+  }
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('browser_tab_close', { tabId: cleanTabId });
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('browser_tab_close', { tabId: cleanTabId });
+  }
 }
 
 export async function browserHideAll(
   options: NativeWorkbenchClientOptions = {}
 ): Promise<void> {
-  if (!isNativeBrowserSupported(options)) {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.browserHideAll === 'function') {
+    await bridge.browserHideAll();
     return;
   }
-  await invokeNative<void>('browser_hide_all', undefined, options);
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('browser_hide_all', undefined);
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('browser_hide_all', undefined);
+  }
 }
 
 export async function listenBrowserUrlChanged(
   listener: (event: BrowserUrlChangedEvent) => void,
   options: NativeWorkbenchClientOptions = {}
 ): Promise<() => void> {
-  if (!options.listenTauri && !isRunningInsideTauriWebView()) {
-    return () => {};
-  }
-  try {
-    return await listenNative<BrowserUrlChangedEvent>(
-      BROWSER_URL_CHANGED_EVENT,
-      (event) => {
-        const payload = event?.payload;
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.onBrowserUrlChanged === 'function') {
+    try {
+      return bridge.onBrowserUrlChanged((payload) => {
         if (
           payload &&
           typeof payload.tabId === 'string' &&
@@ -268,12 +300,83 @@ export async function listenBrowserUrlChanged(
         ) {
           listener({ tabId: payload.tabId, url: payload.url });
         }
-      },
-      options
-    );
-  } catch {
-    return () => {};
+      });
+    } catch {
+      return () => {};
+    }
   }
+
+  if (options.listenTauri) {
+    try {
+      return await options.listenTauri<BrowserUrlChangedEvent>(
+        BROWSER_URL_CHANGED_EVENT,
+        (event) => {
+          const payload = event?.payload;
+          if (
+            payload &&
+            typeof payload.tabId === 'string' &&
+            typeof payload.url === 'string' &&
+            payload.tabId.trim().length > 0 &&
+            payload.url.trim().length > 0
+          ) {
+            listener({ tabId: payload.tabId, url: payload.url });
+          }
+        }
+      );
+    } catch {
+      return () => {};
+    }
+  }
+
+  return () => {};
+}
+
+export async function listenBrowserTitleChanged(
+  listener: (event: BrowserTitleChangedEvent) => void,
+  options: NativeWorkbenchClientOptions = {}
+): Promise<() => void> {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.onBrowserTitleChanged === 'function') {
+    try {
+      return bridge.onBrowserTitleChanged((payload) => {
+        if (
+          payload &&
+          typeof payload.tabId === 'string' &&
+          typeof payload.title === 'string' &&
+          payload.tabId.trim().length > 0 &&
+          payload.title.trim().length > 0
+        ) {
+          listener({ tabId: payload.tabId, title: payload.title.trim() });
+        }
+      });
+    } catch {
+      return () => {};
+    }
+  }
+
+  if (options.listenTauri) {
+    try {
+      return await options.listenTauri<BrowserTitleChangedEvent>(
+        BROWSER_TITLE_CHANGED_EVENT,
+        (event) => {
+          const payload = event?.payload;
+          if (
+            payload &&
+            typeof payload.tabId === 'string' &&
+            typeof payload.title === 'string' &&
+            payload.tabId.trim().length > 0 &&
+            payload.title.trim().length > 0
+          ) {
+            listener({ tabId: payload.tabId, title: payload.title.trim() });
+          }
+        }
+      );
+    } catch {
+      return () => {};
+    }
+  }
+
+  return () => {};
 }
 
 export async function ptySpawn(
@@ -285,19 +388,25 @@ export async function ptySpawn(
   if (!sessionId || !cwd) {
     throw new Error('ptySpawn requires non-empty sessionId and cwd.');
   }
-  if (!isNativePtySupported(options)) {
+  const payload = {
+    sessionId,
+    cwd,
+    cols: clampCols(params.cols),
+    rows: clampRows(params.rows)
+  };
+
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.ptySpawn === 'function') {
+    await bridge.ptySpawn(payload);
     return;
   }
-  await invokeNative<void>(
-    'pty_spawn',
-    {
-      sessionId,
-      cwd,
-      cols: clampCols(params.cols),
-      rows: clampRows(params.rows)
-    },
-    options
-  );
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('pty_spawn', payload);
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('pty_spawn', payload);
+  }
 }
 
 export async function ptyWrite(
@@ -306,10 +415,21 @@ export async function ptyWrite(
   options: NativeWorkbenchClientOptions = {}
 ): Promise<void> {
   const cleanSessionId = sessionId.trim();
-  if (!cleanSessionId || !isNativePtySupported(options)) {
+  if (!cleanSessionId) {
     return;
   }
-  await invokeNative<void>('pty_write', { sessionId: cleanSessionId, data }, options);
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.ptyWrite === 'function') {
+    await bridge.ptyWrite(cleanSessionId, data);
+    return;
+  }
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('pty_write', { sessionId: cleanSessionId, data });
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('pty_write', { sessionId: cleanSessionId, data });
+  }
 }
 
 export async function ptyResize(
@@ -319,18 +439,31 @@ export async function ptyResize(
   options: NativeWorkbenchClientOptions = {}
 ): Promise<void> {
   const cleanSessionId = sessionId.trim();
-  if (!cleanSessionId || !isNativePtySupported(options)) {
+  if (!cleanSessionId) {
     return;
   }
-  await invokeNative<void>(
-    'pty_resize',
-    {
+  const safeCols = clampCols(cols);
+  const safeRows = clampRows(rows);
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.ptyResize === 'function') {
+    await bridge.ptyResize(cleanSessionId, safeCols, safeRows);
+    return;
+  }
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('pty_resize', {
       sessionId: cleanSessionId,
-      cols: clampCols(cols),
-      rows: clampRows(rows)
-    },
-    options
-  );
+      cols: safeCols,
+      rows: safeRows
+    });
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('pty_resize', {
+      sessionId: cleanSessionId,
+      cols: safeCols,
+      rows: safeRows
+    });
+  }
 }
 
 export async function ptyKill(
@@ -338,23 +471,47 @@ export async function ptyKill(
   options: NativeWorkbenchClientOptions = {}
 ): Promise<void> {
   const cleanSessionId = sessionId.trim();
-  if (!cleanSessionId || !isNativePtySupported(options)) {
+  if (!cleanSessionId) {
     return;
   }
-  await invokeNative<void>('pty_kill', { sessionId: cleanSessionId }, options);
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.ptyKill === 'function') {
+    await bridge.ptyKill(cleanSessionId);
+    return;
+  }
+  if (options.invokeTauri) {
+    await options.invokeTauri<void>('pty_kill', { sessionId: cleanSessionId });
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('pty_kill', { sessionId: cleanSessionId });
+  }
 }
 
 export async function listenPtyOutput(
   listener: (event: PtyOutputEvent) => void,
   options: NativeWorkbenchClientOptions = {}
 ): Promise<() => void> {
-  if (!options.listenTauri && !isRunningInsideTauriWebView()) {
-    return () => {};
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.onPtyOutput === 'function') {
+    try {
+      return bridge.onPtyOutput((payload) => {
+        if (
+          payload &&
+          typeof payload.sessionId === 'string' &&
+          typeof payload.data === 'string'
+        ) {
+          listener({ sessionId: payload.sessionId, data: payload.data });
+        }
+      });
+    } catch {
+      return () => {};
+    }
   }
-  try {
-    return await listenNative<PtyOutputEvent>(
-      PTY_OUTPUT_EVENT,
-      (event) => {
+
+  if (options.listenTauri) {
+    try {
+      return await options.listenTauri<PtyOutputEvent>(PTY_OUTPUT_EVENT, (event) => {
         const payload = event?.payload;
         if (
           payload &&
@@ -363,25 +520,38 @@ export async function listenPtyOutput(
         ) {
           listener({ sessionId: payload.sessionId, data: payload.data });
         }
-      },
-      options
-    );
-  } catch {
-    return () => {};
+      });
+    } catch {
+      return () => {};
+    }
   }
+
+  return () => {};
 }
 
 export async function listenPtyExit(
   listener: (event: PtyExitEvent) => void,
   options: NativeWorkbenchClientOptions = {}
 ): Promise<() => void> {
-  if (!options.listenTauri && !isRunningInsideTauriWebView()) {
-    return () => {};
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.onPtyExit === 'function') {
+    try {
+      return bridge.onPtyExit((payload) => {
+        if (payload && typeof payload.sessionId === 'string') {
+          listener({
+            sessionId: payload.sessionId,
+            code: typeof payload.code === 'number' ? payload.code : null
+          });
+        }
+      });
+    } catch {
+      return () => {};
+    }
   }
-  try {
-    return await listenNative<PtyExitEvent>(
-      PTY_EXIT_EVENT,
-      (event) => {
+
+  if (options.listenTauri) {
+    try {
+      return await options.listenTauri<PtyExitEvent>(PTY_EXIT_EVENT, (event) => {
         const payload = event?.payload;
         if (payload && typeof payload.sessionId === 'string') {
           listener({
@@ -389,10 +559,11 @@ export async function listenPtyExit(
             code: typeof payload.code === 'number' ? payload.code : null
           });
         }
-      },
-      options
-    );
-  } catch {
-    return () => {};
+      });
+    } catch {
+      return () => {};
+    }
   }
+
+  return () => {};
 }

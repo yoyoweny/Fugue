@@ -1,0 +1,86 @@
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+
+function subscribeChannel<T>(channel: string, listener: (payload: T) => void): () => void {
+  const wrapped = (_event: IpcRendererEvent, payload: T) => {
+    listener(payload);
+  };
+  ipcRenderer.on(channel, wrapped);
+  return () => {
+    ipcRenderer.removeListener(channel, wrapped);
+  };
+}
+
+const fugueDesktop = {
+  runtime: 'electron' as const,
+  platform: process.platform,
+
+  // Daemon lifecycle
+  getDaemonConnection: () => ipcRenderer.invoke('daemon:get-connection'),
+  restartDaemon: () => ipcRenderer.invoke('daemon:restart'),
+
+  // App metadata & OS helpers
+  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  getDataDirPath: () => ipcRenderer.invoke('app:get-data-dir'),
+  revealDataDir: () => ipcRenderer.invoke('app:reveal-data-dir'),
+  openExternalUrl: (url: string) => ipcRenderer.invoke('app:open-external-url', url),
+
+  // Native dialogs
+  pickWorkspaceDirectory: () => ipcRenderer.invoke('dialog:pick-workspace-dir'),
+  pickKbFile: () => ipcRenderer.invoke('dialog:pick-kb-file'),
+
+  // Native menu bar
+  setMenuLocale: (locale: string) => ipcRenderer.invoke('menu:set-locale', locale),
+  onMenuAction: (listener: (actionId: string) => void) =>
+    subscribeChannel<string>('menu:action', listener),
+
+  // Native auto-updater (`electron-updater`)
+  checkForUpdate: () => ipcRenderer.invoke('updater:check'),
+  downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+  installAndRestart: () => ipcRenderer.invoke('updater:install-and-restart'),
+  onUpdateProgress: (listener: (payload: { downloaded: number; total?: number | null }) => void) =>
+    subscribeChannel<{ downloaded: number; total?: number | null }>('updater:progress', listener),
+
+  // Native Chromium `WebContentsView` multi-tab browser
+  browserTabOpen: (params: {
+    tabId: string;
+    url: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }) => ipcRenderer.invoke('browser:open', params),
+  browserTabBounds: (params: {
+    tabId: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    visible: boolean;
+  }) => ipcRenderer.invoke('browser:bounds', params),
+  browserTabNavigate: (params: { tabId: string; url: string }) =>
+    ipcRenderer.invoke('browser:navigate', params),
+  browserTabAction: (params: {
+    tabId: string;
+    action: 'back' | 'forward' | 'reload' | 'devtools';
+  }) => ipcRenderer.invoke('browser:action', params),
+  browserTabClose: (tabId: string) => ipcRenderer.invoke('browser:close', tabId),
+  browserHideAll: () => ipcRenderer.invoke('browser:hide-all'),
+  onBrowserUrlChanged: (listener: (event: { tabId: string; url: string }) => void) =>
+    subscribeChannel<{ tabId: string; url: string }>('browser:url-changed', listener),
+  onBrowserTitleChanged: (listener: (event: { tabId: string; title: string }) => void) =>
+    subscribeChannel<{ tabId: string; title: string }>('browser:title-changed', listener),
+
+  // Native interactive PTY terminal (`@lydell/node-pty`)
+  ptySpawn: (params: { sessionId: string; cwd: string; cols?: number; rows?: number }) =>
+    ipcRenderer.invoke('pty:spawn', params),
+  ptyWrite: (sessionId: string, data: string) => ipcRenderer.invoke('pty:write', sessionId, data),
+  ptyResize: (sessionId: string, cols: number, rows: number) =>
+    ipcRenderer.invoke('pty:resize', sessionId, cols, rows),
+  ptyKill: (sessionId: string) => ipcRenderer.invoke('pty:kill', sessionId),
+  onPtyOutput: (listener: (event: { sessionId: string; data: string }) => void) =>
+    subscribeChannel<{ sessionId: string; data: string }>('pty:output', listener),
+  onPtyExit: (listener: (event: { sessionId: string; code: number | null }) => void) =>
+    subscribeChannel<{ sessionId: string; code: number | null }>('pty:exit', listener)
+};
+
+contextBridge.exposeInMainWorld('fugueDesktop', fugueDesktop);

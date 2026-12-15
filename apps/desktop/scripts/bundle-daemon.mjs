@@ -9,7 +9,7 @@ const desktopDir = path.resolve(scriptDir, '..');
 const repoRoot = path.resolve(desktopDir, '..', '..');
 
 const entryPoint = path.resolve(repoRoot, 'packages/orchestrator/src/daemon-main.ts');
-const outDir = path.resolve(desktopDir, 'src-tauri/resources');
+const outDir = path.resolve(desktopDir, 'resources');
 const outFile = path.resolve(outDir, 'daemon.mjs');
 
 if (!existsSync(entryPoint)) {

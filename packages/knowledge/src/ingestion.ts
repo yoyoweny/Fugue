@@ -84,13 +84,21 @@ function generateDocId(
  */
 export class KnowledgeIngestionPipeline {
   private readonly store: SqliteKnowledgeStore;
-  private readonly embedder: EmbeddingProvider;
+  private embedder: EmbeddingProvider;
   private readonly defaultChunkerOptions: ChunkerOptions;
 
   constructor(options: KnowledgeIngestionPipelineOptions) {
     this.store = options.store;
     this.embedder = options.embedder;
     this.defaultChunkerOptions = { ...(options.chunkerOptions ?? {}) };
+  }
+
+  getEmbedder(): EmbeddingProvider {
+    return this.embedder;
+  }
+
+  setEmbedder(embedder: EmbeddingProvider): void {
+    this.embedder = embedder;
   }
 
   async ingestDocument(input: IngestDocumentInput): Promise<IngestDocumentResult> {

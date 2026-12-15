@@ -18,12 +18,17 @@ import type {
   JsonRpcResponse,
   KbCreateCollectionRpcParams,
   KbDeleteDocumentRpcParams,
+  KbGetEmbeddingConfigRpcResult,
   KbHistoryRpcParams,
   KbIngestDocumentRpcParams,
+  KbIngestFileRpcParams,
+  KbIngestFileRpcResult,
   KbListCollectionsRpcParams,
   KbListDocumentsRpcParams,
   KbReadSectionRpcParams,
   KbSearchRpcParams,
+  KbUpdateEmbeddingConfigRpcParams,
+  KbUpdateEmbeddingConfigRpcResult,
   KnowledgeChunkHit,
   KnowledgeCollection,
   KnowledgeDocumentMeta,
@@ -92,6 +97,12 @@ import type {
   WorkspaceRunCommandRpcResult
 } from '@fugue/protocol';
 import type { EnvelopeSubscriber } from '../index';
+import {
+  getDesktopBridge,
+  hasLegacyTestIpcBridge,
+  invokeLegacyTestIpc,
+  type DesktopBridgeTestOptions
+} from './desktop-bridge';
 
 export type FetchFn = (
   input: string | URL | Request,
@@ -121,7 +132,9 @@ export type ResolvedDaemonConnection =
     };
 
 export interface ResolveDaemonConnectionOptions {
-  /** Optional injectable Tauri IPC invoker for deterministic tests. */
+  /** Optional injectable Electron desktop API bridge for deterministic tests. */
+  desktopBridge?: DesktopBridgeTestOptions['desktopBridge'];
+  /** Optional injectable legacy IPC invoker for deterministic tests. */
   invokeTauri?: <T>(command: string) => Promise<T>;
   /** Optional explicit fallback URL & token (e.g., remote preview dev env). */
   envBaseUrl?: string;
@@ -129,7 +142,9 @@ export interface ResolveDaemonConnectionOptions {
 }
 
 export interface PickWorkspaceDirectoryOptions {
-  /** Optional injectable Tauri IPC invoker for deterministic tests. */
+  /** Optional injectable Electron desktop API bridge for deterministic tests. */
+  desktopBridge?: DesktopBridgeTestOptions['desktopBridge'];
+  /** Optional injectable legacy IPC invoker for deterministic tests. */
   invokeTauri?: <T>(command: string) => Promise<T>;
 }
 
@@ -1086,6 +1101,32 @@ export class DaemonGatewayClient {
     return res as KnowledgeDocumentMeta;
   }
 
+  ingestKbFile(
+    params: KbIngestFileRpcParams,
+    signal?: AbortSignal
+  ): Promise<KbIngestFileRpcResult> {
+    return this.call<KbIngestFileRpcResult, KbIngestFileRpcParams>('kb.ingestFile', params, signal);
+  }
+
+  getKbEmbeddingConfig(signal?: AbortSignal): Promise<KbGetEmbeddingConfigRpcResult> {
+    return this.call<KbGetEmbeddingConfigRpcResult, Record<string, never>>(
+      'kb.getEmbeddingConfig',
+      {},
+      signal
+    );
+  }
+
+  updateKbEmbeddingConfig(
+    params: KbUpdateEmbeddingConfigRpcParams,
+    signal?: AbortSignal
+  ): Promise<KbUpdateEmbeddingConfigRpcResult> {
+    return this.call<KbUpdateEmbeddingConfigRpcResult, KbUpdateEmbeddingConfigRpcParams>(
+      'kb.updateEmbeddingConfig',
+      params,
+      signal
+    );
+  }
+
   deleteKbDocument(
     params: KbDeleteDocumentRpcParams,
     signal?: AbortSignal
@@ -1249,31 +1290,25 @@ export class DaemonGatewayClient {
   }
 }
 
-function isRunningInsideTauriWebView(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window === 'object' &&
-    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
-  );
-}
-
 /**
  * Resolves the active local daemon connection:
- * 1. Inside Tauri 2 WebView, queries IPC command `get_daemon_connection` and surfaces
- *    an explicit `'error'` state if the local sidecar failed to start (never silently falling back to Demo Mode).
+ * 1. Inside the desktop shell (Electron preload `window.fugueDesktop` or legacy test IPC stub),
+ *    queries daemon connection details and surfaces an explicit `'error'` state on failure
+ *    (never silently falling back to Demo Mode).
  * 2. In browser preview, honors explicit env configuration if provided.
  * 3. Otherwise falls back cleanly to Interactive Demo Mode without throwing.
  */
 export async function resolveDaemonConnection(
   options: ResolveDaemonConnectionOptions = {}
 ): Promise<ResolvedDaemonConnection> {
-  if (options.invokeTauri || isRunningInsideTauriWebView()) {
+  const bridge = getDesktopBridge(options);
+  if (bridge || options.invokeTauri || hasLegacyTestIpcBridge()) {
     try {
-      const info = options.invokeTauri
-        ? await options.invokeTauri<DaemonConnectionInfo>('get_daemon_connection')
-        : await (await import('@tauri-apps/api/core')).invoke<DaemonConnectionInfo>(
-            'get_daemon_connection'
-          );
+      const info = bridge
+        ? await bridge.getDaemonConnection()
+        : options.invokeTauri
+          ? await options.invokeTauri<DaemonConnectionInfo>('get_daemon_connection')
+          : await invokeLegacyTestIpc<DaemonConnectionInfo>('get_daemon_connection');
       if (info && info.port > 0 && info.daemonToken && info.baseUrl) {
         return {
           mode: 'live',
@@ -1284,7 +1319,7 @@ export async function resolveDaemonConnection(
       return {
         mode: 'error',
         source: 'tauri-ipc',
-        reason: 'Tauri sidecar handshake returned incomplete daemon connection details.'
+        reason: 'Desktop daemon handshake returned incomplete connection details.'
       };
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -1323,27 +1358,28 @@ export async function resolveDaemonConnection(
 
   return {
     mode: 'demo',
-    reason: 'Running in browser preview without Tauri IPC; Interactive Demo Mode enabled.'
+    reason: 'Running in browser preview without desktop IPC; Interactive Demo Mode enabled.'
   };
 }
 
 /**
- * Restarts the managed local Fugue daemon sidecar via Tauri IPC (`restart_daemon`)
+ * Restarts the managed local Fugue daemon sidecar via Electron preload IPC (or legacy test stub)
  * and returns the refreshed live connection info or an explicit error state.
  */
 export async function restartDaemonConnection(
   options: ResolveDaemonConnectionOptions = {}
 ): Promise<ResolvedDaemonConnection> {
-  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+  const bridge = getDesktopBridge(options);
+  if (!bridge && !options.invokeTauri && !hasLegacyTestIpcBridge()) {
     return resolveDaemonConnection(options);
   }
 
   try {
-    const info = options.invokeTauri
-      ? await options.invokeTauri<DaemonConnectionInfo>('restart_daemon')
-      : await (await import('@tauri-apps/api/core')).invoke<DaemonConnectionInfo>(
-          'restart_daemon'
-        );
+    const info = bridge
+      ? await bridge.restartDaemon()
+      : options.invokeTauri
+        ? await options.invokeTauri<DaemonConnectionInfo>('restart_daemon')
+        : await invokeLegacyTestIpc<DaemonConnectionInfo>('restart_daemon');
     if (info && info.port > 0 && info.daemonToken && info.baseUrl) {
       return {
         mode: 'live',
@@ -1367,22 +1403,23 @@ export async function restartDaemonConnection(
 }
 
 /**
- * Opens the native macOS/Windows folder picker via Tauri IPC (`pick_workspace_directory`).
- * Returns the selected absolute directory path, or `null` if cancelled or running outside Tauri.
+ * Opens the native macOS/Windows/Linux folder picker via Electron preload IPC (or legacy test stub).
+ * Returns the selected absolute directory path, or `null` if cancelled or running outside desktop shell.
  */
 export async function pickWorkspaceDirectory(
   options: PickWorkspaceDirectoryOptions = {}
 ): Promise<string | null> {
-  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+  const bridge = getDesktopBridge(options);
+  if (!bridge && !options.invokeTauri && !hasLegacyTestIpcBridge()) {
     return null;
   }
 
   try {
-    const selected = options.invokeTauri
-      ? await options.invokeTauri<string | null>('pick_workspace_directory')
-      : await (await import('@tauri-apps/api/core')).invoke<string | null>(
-          'pick_workspace_directory'
-        );
+    const selected = bridge
+      ? await bridge.pickWorkspaceDirectory()
+      : options.invokeTauri
+        ? await options.invokeTauri<string | null>('pick_workspace_directory')
+        : await invokeLegacyTestIpc<string | null>('pick_workspace_directory');
     if (typeof selected === 'string') {
       const trimmed = selected.trim();
       return trimmed.length > 0 ? trimmed : null;

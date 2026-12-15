@@ -3,6 +3,7 @@ import {
   clampSwarmMaxWorkers,
   computeOutputReserve,
   computeTriggerThreshold,
+  DEFAULT_EMBEDDING_PROVIDER_CONFIG,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_GENERAL_USER_PREFERENCES,
   DEFAULT_REASONING_EFFORTS,
@@ -16,11 +17,18 @@ import {
   type AgentUpdateConfigRpcParams,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
+  type EmbeddingProviderConfig,
   type EventEnvelope,
   type ExecutionPermissionMode,
   type ExecutionPermissionPolicy,
   type ExplicitReasoningEffort,
+  type ExtractedDocumentFormat,
   type GeneralUserPreferences,
+  type KbEmbeddingActiveStatus,
+  type KbGetEmbeddingConfigRpcResult,
+  type KbIngestFileRpcResult,
+  type KbUpdateEmbeddingConfigRpcParams,
+  type KbUpdateEmbeddingConfigRpcResult,
   type KnowledgeCollection,
   type KnowledgeDocumentMeta,
   type McpServerConfigItem,
@@ -60,7 +68,8 @@ import {
 } from '@fugue/protocol';
 import type {
   CreateKbCollectionInput,
-  IngestKbDocumentInput
+  IngestKbDocumentInput,
+  IngestKbFileInput
 } from '../components/KnowledgeManagerView';
 import {
   DaemonGatewayClient,
@@ -70,6 +79,7 @@ import {
   type EventStreamStatus,
   type EventStreamSubscription
 } from '../services/daemon-client';
+import { isDesktopShell } from '../services/desktop-bridge';
 import {
   createTauriUpdaterClient,
   openExternalUrl,
@@ -129,12 +139,46 @@ export interface AgentRunActivity {
   startedAt: number;
 }
 
-function isTauriRuntime(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window === 'object' &&
-    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
-  );
+export type UpdateCheckSource = 'menu' | 'settings' | 'auto';
+
+export interface AppUpdateNotice {
+  kind: 'up-to-date' | 'error';
+  version?: string;
+  message?: string;
+  nonce: number;
+}
+
+function defaultKbEmbeddingStatus(): KbEmbeddingActiveStatus {
+  return {
+    activeMode: 'hash',
+    modelId: 'local-hash-256',
+    dimensions: 256,
+    configured: false
+  };
+}
+
+function defaultKbEmbeddingResult(): KbGetEmbeddingConfigRpcResult {
+  return {
+    config: { ...DEFAULT_EMBEDDING_PROVIDER_CONFIG },
+    status: defaultKbEmbeddingStatus()
+  };
+}
+
+function inferFormatFromFileName(fileName: string): ExtractedDocumentFormat {
+  const lower = fileName.trim().toLowerCase();
+  if (lower.endsWith('.pdf')) {
+    return 'pdf';
+  }
+  if (lower.endsWith('.docx')) {
+    return 'docx';
+  }
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+    return 'html';
+  }
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+    return 'markdown';
+  }
+  return 'text';
 }
 
 function generateClientId(prefix: string): string {
@@ -572,7 +616,10 @@ export interface WorkbenchState extends WorkbenchDataset {
   selectedInspectorTurnId?: string;
   activeCitation: ActiveCitationModal | null;
   statusBanner?: string;
-  updateState: AppUpdateState;
+  updateState: AppUpdateState & { checkSource?: UpdateCheckSource };
+  updateNotice: AppUpdateNotice | null;
+  kbEmbeddingConfig: EmbeddingProviderConfig;
+  kbEmbeddingStatus: KbEmbeddingActiveStatus;
   generalPreferences: GeneralUserPreferences;
   mcpServers: McpServerConfigItem[];
   mcpStatuses: McpServerRuntimeStatus[];
@@ -1290,6 +1337,7 @@ export class WorkbenchStore {
   private readonly seenUiActionKeys = new Set<string>();
   private readonly openExternalUrlImpl: (url: string) => Promise<void>;
   private composerInsertNonce = 0;
+  private updateNoticeNonce = 0;
   private updaterClient: UpdaterClient;
   private readonly initialUpdateCheckDelayMs: number;
   private readonly periodicUpdateCheckIntervalMs: number;
@@ -1306,7 +1354,7 @@ export class WorkbenchStore {
   private disposed = false;
 
   constructor(initialDataset?: WorkbenchDataset, options?: WorkbenchStoreOptions) {
-    const inTauri = isTauriRuntime();
+    const inDesktop = isDesktopShell();
     this.updaterClient = options?.updaterClient ?? createTauriUpdaterClient();
     this.openExternalUrlImpl = options?.openExternalUrl ?? ((url) => openExternalUrl(url));
     this.initialUpdateCheckDelayMs =
@@ -1318,9 +1366,9 @@ export class WorkbenchStore {
       options?.workspaceDiffDebounceMs ?? WORKSPACE_DIFF_DEBOUNCE_MS
     );
     const dataset =
-      initialDataset ?? (inTauri ? createEmptyWorkbenchDataset() : createDemoWorkbenchSnapshot());
+      initialDataset ?? (inDesktop ? createEmptyWorkbenchDataset() : createDemoWorkbenchSnapshot());
     const initialConnectionMode: WorkbenchState['connectionMode'] =
-      !initialDataset && inTauri ? 'connecting' : 'demo';
+      !initialDataset && inDesktop ? 'connecting' : 'demo';
 
     const visibleProjects = dataset.projects.filter((p) => p.projectId !== GENERAL_PROJECT_ID);
     const firstProject = visibleProjects[0];
@@ -1389,6 +1437,9 @@ export class WorkbenchStore {
         status: 'idle',
         autoDownload: readStoredBooleanPreference(STORAGE_KEYS.autoDownloadUpdates, true)
       },
+      updateNotice: null,
+      kbEmbeddingConfig: { ...DEFAULT_EMBEDDING_PROVIDER_CONFIG },
+      kbEmbeddingStatus: defaultKbEmbeddingStatus(),
       generalPreferences: cloneGeneralPreferences(),
       mcpServers: [],
       mcpStatuses: [],
@@ -1559,7 +1610,8 @@ export class WorkbenchStore {
         globalKbCollections,
         permissionRes,
         generalPrefsRes,
-        mcpServersRes
+        mcpServersRes,
+        kbEmbeddingRes
       ] = await Promise.all([
         client.listProjects(),
         client.listAgents(GENERAL_PROJECT_ID).catch(() => []),
@@ -1579,7 +1631,8 @@ export class WorkbenchStore {
         client
           .getGeneralPreferences()
           .catch(() => ({ preferences: cloneGeneralPreferences(this.state.generalPreferences) })),
-        client.listMcpServers().catch(() => ({ servers: [], statuses: [] }))
+        client.listMcpServers().catch(() => ({ servers: [], statuses: [] })),
+        client.getKbEmbeddingConfig().catch(() => defaultKbEmbeddingResult())
       ]);
 
       const projects = rawProjects.filter((p) => p.projectId !== GENERAL_PROJECT_ID);
@@ -1589,6 +1642,13 @@ export class WorkbenchStore {
       const generalPreferences = cloneGeneralPreferences(generalPrefsRes.preferences);
       const mcpServers = mcpServersRes.servers;
       const mcpStatuses = mcpServersRes.statuses;
+      const kbEmbedding =
+        kbEmbeddingRes &&
+        typeof kbEmbeddingRes === 'object' &&
+        kbEmbeddingRes.config &&
+        kbEmbeddingRes.status
+          ? kbEmbeddingRes
+          : defaultKbEmbeddingResult();
       const providerCredentials =
         credRes.credentials.length > 0 ? credRes.credentials : defaultProviderCredentials();
       const providerAccounts =
@@ -1638,6 +1698,8 @@ export class WorkbenchStore {
           generalPreferences,
           mcpServers,
           mcpStatuses,
+          kbEmbeddingConfig: kbEmbedding.config,
+          kbEmbeddingStatus: kbEmbedding.status,
           kbCollections: globalKbCollections,
           kbDocuments: globalKbDocLists.flat(),
           kbExcerpts: {},
@@ -1719,6 +1781,8 @@ export class WorkbenchStore {
         generalPreferences,
         mcpServers,
         mcpStatuses,
+        kbEmbeddingConfig: kbEmbedding.config,
+        kbEmbeddingStatus: kbEmbedding.status,
         kbCollections,
         kbDocuments: kbDocLists.flat(),
         kbExcerpts: {},
@@ -1758,7 +1822,7 @@ export class WorkbenchStore {
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       this.client = undefined;
-      if (source === 'tauri-ipc' || isTauriRuntime()) {
+      if (source === 'tauri-ipc' || isDesktopShell()) {
         this.setState((prev) => ({
           ...prev,
           connectionMode: 'error',
@@ -2058,16 +2122,43 @@ export class WorkbenchStore {
     }));
   }
 
-  async checkForUpdate(options?: { silent?: boolean }): Promise<void> {
-    const silent = options?.silent === true;
+  dismissUpdateNotice(): void {
+    if (!this.state.updateNotice) {
+      return;
+    }
+    this.setState((prev) => ({
+      ...prev,
+      updateNotice: null
+    }));
+  }
+
+  async checkForUpdate(options?: {
+    silent?: boolean;
+    source?: UpdateCheckSource;
+  }): Promise<void> {
+    const source: UpdateCheckSource =
+      options?.source ?? (options?.silent === true ? 'auto' : 'settings');
+    const silent = options?.silent ?? source === 'auto';
     if (!this.updaterClient.supported) {
-      if (this.state.updateState.supported) {
+      if (this.state.updateState.supported || (!silent && source === 'menu')) {
         this.setState((prev) => ({
           ...prev,
           updateState: {
             ...prev.updateState,
-            supported: false
-          }
+            supported: false,
+            checkSource: source
+          },
+          ...(!silent && source === 'menu'
+            ? {
+                updateNotice: {
+                  kind: 'error',
+                  message: this.preferChineseLocale()
+                    ? '当前运行环境不支持应用内自动更新。'
+                    : 'In-app auto-updates are only available in packaged desktop builds.',
+                  nonce: ++this.updateNoticeNonce
+                }
+              }
+            : {})
         }));
       }
       return;
@@ -2085,10 +2176,12 @@ export class WorkbenchStore {
     const previousState = this.state.updateState;
     this.setState((prev) => ({
       ...prev,
+      ...(source === 'menu' ? { updateNotice: null } : {}),
       updateState: {
         ...prev.updateState,
         supported: true,
         status: 'checking',
+        checkSource: source,
         ...(silent ? {} : { error: undefined, isReadOnlyVolume: false })
       }
     }));
@@ -2107,6 +2200,7 @@ export class WorkbenchStore {
         if (this.disposed) {
           return;
         }
+        const effectiveVersion = resolvedVersion || this.state.updateState.currentVersion;
         this.setState((prev) => ({
           ...prev,
           updateState: {
@@ -2114,6 +2208,7 @@ export class WorkbenchStore {
             supported: true,
             currentVersion: resolvedVersion || prev.updateState.currentVersion,
             status: 'up-to-date',
+            checkSource: source,
             latestVersion: undefined,
             releaseNotes: undefined,
             pubDate: undefined,
@@ -2121,18 +2216,29 @@ export class WorkbenchStore {
             error: undefined,
             isReadOnlyVolume: false,
             lastCheckedAt: checkedAt
-          }
+          },
+          ...(!silent && source === 'menu'
+            ? {
+                updateNotice: {
+                  kind: 'up-to-date',
+                  ...(effectiveVersion ? { version: effectiveVersion } : {}),
+                  nonce: ++this.updateNoticeNonce
+                }
+              }
+            : {})
         }));
         return;
       }
 
       this.setState((prev) => ({
         ...prev,
+        updateNotice: null,
         updateState: {
           ...prev.updateState,
           supported: true,
           currentVersion: info.currentVersion || prev.updateState.currentVersion,
           status: 'available',
+          checkSource: source,
           latestVersion: info.version,
           releaseNotes: info.body,
           pubDate: info.date,
@@ -2143,7 +2249,7 @@ export class WorkbenchStore {
         }
       }));
 
-      if (this.state.updateState.autoDownload) {
+      if (this.state.updateState.autoDownload || source === 'menu') {
         await this.downloadUpdate({ silent });
       }
     } catch (err) {
@@ -2167,10 +2273,20 @@ export class WorkbenchStore {
           ...prev.updateState,
           supported: true,
           status: 'error',
+          checkSource: source,
           error: parsed.message,
           isReadOnlyVolume: parsed.isReadOnlyVolume,
           lastCheckedAt: Date.now()
-        }
+        },
+        ...(source === 'menu'
+          ? {
+              updateNotice: {
+                kind: 'error',
+                message: parsed.message,
+                nonce: ++this.updateNoticeNonce
+              }
+            }
+          : {})
       }));
     }
   }
@@ -5759,6 +5875,208 @@ export class WorkbenchStore {
     });
 
     return ingested;
+  }
+
+  async ingestKbFile(input: IngestKbFileInput): Promise<KbIngestFileRpcResult> {
+    let resolvedCollectionId = input.collectionId.trim();
+    if (!resolvedCollectionId) {
+      const scope = input.scope ?? (input.projectId ? 'project' : 'global');
+      const targetProjectId = scope === 'project' ? input.projectId?.trim() || undefined : undefined;
+      const existingMatch = this.state.kbCollections.find((col) =>
+        scope === 'global'
+          ? col.scope === 'global'
+          : col.scope === 'project' && Boolean(targetProjectId) && col.projectId === targetProjectId
+      );
+      if (existingMatch) {
+        resolvedCollectionId = existingMatch.collectionId;
+      } else {
+        const project = targetProjectId
+          ? this.state.projects.find((p) => p.projectId === targetProjectId)
+          : undefined;
+        const preferZh = this.preferChineseLocale();
+        const defaultName =
+          project?.name
+            ? preferZh
+              ? `${project.name} 知识库`
+              : `${project.name} Knowledge`
+            : input.defaultCollectionName?.trim() ||
+              (scope === 'project'
+                ? preferZh
+                  ? '项目知识库'
+                  : 'Project Knowledge'
+                : preferZh
+                  ? '全局知识库'
+                  : 'Global Knowledge');
+        const createdCollection = await this.createKbCollection({
+          name: defaultName,
+          scope,
+          ...(targetProjectId ? { projectId: targetProjectId } : {}),
+          defaultTier: input.accessTier
+        });
+        resolvedCollectionId = createdCollection.collectionId;
+      }
+    }
+
+    let result: KbIngestFileRpcResult;
+    let refreshedCollectionDocs: KnowledgeDocumentMeta[] | undefined;
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      result = await this.client.ingestKbFile({
+        collectionId: resolvedCollectionId,
+        ...(input.filePath ? { filePath: input.filePath } : {}),
+        fileName: input.fileName,
+        ...(input.contentBase64 ? { contentBase64: input.contentBase64 } : {}),
+        ...(input.contentText !== undefined ? { contentText: input.contentText } : {}),
+        title: input.title,
+        version: input.version,
+        accessTier: input.accessTier,
+        effectiveFrom: input.effectiveFrom,
+        lineageId: input.lineageId,
+        ...(input.changeSummary ? { changeSummary: input.changeSummary } : {})
+      });
+      refreshedCollectionDocs = await this.client
+        .listKbDocuments({ collectionId: resolvedCollectionId })
+        .catch(() => undefined);
+    } else {
+      const demoDoc: KnowledgeDocumentMeta = {
+        docId: generateClientId('doc'),
+        collectionId: resolvedCollectionId,
+        lineageId: input.lineageId,
+        title: input.title,
+        version: input.version,
+        status: 'active',
+        effectiveFrom: input.effectiveFrom,
+        accessTier: input.accessTier,
+        sourceUri: input.filePath || input.fileName,
+        fileSha256: generateClientId('sha'),
+        indexedAt: Date.now()
+      };
+      const textLen = input.contentText?.length ?? input.contentBase64?.length ?? 0;
+      result = {
+        status: 'ingested',
+        doc: demoDoc,
+        chunkCount: Math.max(1, Math.ceil(textLen / 1200)),
+        sectionCount: 1,
+        format: inferFormatFromFileName(input.fileName),
+        extractedChars: textLen
+      };
+    }
+
+    const ingested = result.doc;
+    const maybeExcerpt: KnowledgeDocumentExcerpt | undefined =
+      input.contentText !== undefined
+        ? {
+            docId: ingested.docId,
+            sectionId: 'full',
+            sectionPath: ingested.title,
+            lines: input.contentText
+              .replace(/\r\n/g, '\n')
+              .split('\n')
+              .map((content, idx) => ({ lineNumber: idx + 1, content }))
+          }
+        : undefined;
+
+    this.setState((prev) => {
+      const nextDocs = refreshedCollectionDocs
+        ? [
+            ...prev.kbDocuments.filter((d) => d.collectionId !== resolvedCollectionId),
+            ...refreshedCollectionDocs
+          ]
+        : [...prev.kbDocuments.filter((d) => d.docId !== ingested.docId), ingested];
+      return {
+        ...prev,
+        kbDocuments: nextDocs,
+        ...(maybeExcerpt
+          ? {
+              kbExcerpts: {
+                ...prev.kbExcerpts,
+                [ingested.docId]: maybeExcerpt
+              }
+            }
+          : {}),
+        statusBanner: `Ingested "${ingested.title}" (${ingested.version}).`
+      };
+    });
+
+    return result;
+  }
+
+  async refreshKbEmbeddingConfig(): Promise<KbGetEmbeddingConfigRpcResult> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      const raw = await this.client.getKbEmbeddingConfig();
+      const res =
+        raw && typeof raw === 'object' && raw.config && raw.status
+          ? raw
+          : defaultKbEmbeddingResult();
+      this.setState((prev) => ({
+        ...prev,
+        kbEmbeddingConfig: res.config,
+        kbEmbeddingStatus: res.status
+      }));
+      return res;
+    }
+    return {
+      config: this.state.kbEmbeddingConfig,
+      status: this.state.kbEmbeddingStatus
+    };
+  }
+
+  async updateKbEmbeddingConfig(
+    params: KbUpdateEmbeddingConfigRpcParams
+  ): Promise<KbUpdateEmbeddingConfigRpcResult> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.updateKbEmbeddingConfig(params);
+      this.setState((prev) => ({
+        ...prev,
+        kbEmbeddingConfig: res.config,
+        kbEmbeddingStatus: res.status,
+        statusBanner: `Updated knowledge embedding engine (${res.status.activeMode}).`
+      }));
+      return res;
+    }
+
+    const nextConfig: EmbeddingProviderConfig = {
+      mode: params.mode,
+      ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
+      ...(params.model ? { model: params.model } : {}),
+      ...(params.credentialProviderId
+        ? { credentialProviderId: params.credentialProviderId }
+        : {}),
+      ...(typeof params.dimensions === 'number' && params.dimensions > 0
+        ? { dimensions: params.dimensions }
+        : {})
+    };
+    const activeMode: KbEmbeddingActiveStatus['activeMode'] =
+      params.mode === 'openai-compat'
+        ? 'openai-compat'
+        : params.mode === 'gemini'
+          ? 'gemini'
+          : 'hash';
+    const nextStatus: KbEmbeddingActiveStatus = {
+      activeMode,
+      modelId:
+        nextConfig.model ??
+        (activeMode === 'openai-compat'
+          ? 'text-embedding-3-small'
+          : activeMode === 'gemini'
+            ? 'text-embedding-004'
+            : 'local-hash-256'),
+      dimensions:
+        nextConfig.dimensions ??
+        (activeMode === 'openai-compat' ? 1536 : activeMode === 'gemini' ? 768 : 256),
+      configured: activeMode !== 'hash',
+      ...(nextConfig.baseUrl ? { baseUrl: nextConfig.baseUrl } : {}),
+      ...(nextConfig.credentialProviderId
+        ? { credentialProviderId: nextConfig.credentialProviderId }
+        : {})
+    };
+    this.setState((prev) => ({
+      ...prev,
+      kbEmbeddingConfig: nextConfig,
+      kbEmbeddingStatus: nextStatus,
+      statusBanner: `Updated knowledge embedding engine (${nextStatus.activeMode}).`
+    }));
+    return { config: nextConfig, status: nextStatus };
   }
 
   async deleteKbDocument(docId: string): Promise<void> {

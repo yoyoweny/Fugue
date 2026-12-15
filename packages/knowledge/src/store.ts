@@ -26,6 +26,13 @@ export interface VectorUpsertEntry {
   vector: Float32Array;
 }
 
+export interface VectorIndexCacheStats {
+  cachedDocs: number;
+  cachedScopes: number;
+  cacheHits: number;
+  cacheMisses: number;
+}
+
 /**
  * Pluggable vector index backend abstraction.
  * Defaults to InProcessBlobVectorIndex (zero native C++ deps over kb_chunks_vec BLOBs);
@@ -35,6 +42,7 @@ export interface VectorIndexBackend {
   readonly quantization: VectorQuantizationMode;
   upsertVectors(db: DatabaseSync, entries: readonly VectorUpsertEntry[]): void;
   deleteByDocId(db: DatabaseSync, docId: string): void;
+  invalidateAll?(db: DatabaseSync): void;
   searchKnn(
     db: DatabaseSync,
     queryVector: Float32Array,
@@ -326,60 +334,152 @@ function escapeSqlLikePattern(term: string): string {
   return term.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
-function cosineWithInt8(queryVec: Float32Array, queryNorm: number, blob: Uint8Array, dim: number): number {
-  if (blob.byteLength !== dim || queryNorm <= 0) {
-    return 0;
-  }
-  const int8 = new Int8Array(blob.buffer, blob.byteOffset, dim);
-  let dot = 0;
-  let normB = 0;
-  for (let i = 0; i < dim; i += 1) {
-    const bv = int8[i] ?? 0;
-    dot += (queryVec[i] ?? 0) * bv;
-    normB += bv * bv;
-  }
-  if (normB <= 0) {
-    return 0;
-  }
-  const sim = dot / (queryNorm * Math.sqrt(normB));
-  return Math.max(-1, Math.min(1, sim));
+interface CachedDocVectorSlice {
+  dim: number;
+  count: number;
+  chunkRowids: Float64Array;
+  /** Contiguous L2-normalized vectors: row `i` starts at `i * dim`. */
+  matrix: Float32Array;
 }
 
-function cosineWithFloat32(
-  queryVec: Float32Array,
-  queryNorm: number,
+interface CachedScopeVectorMatrix {
+  dim: number;
+  count: number;
+  chunkRowids: Float64Array;
+  /** Contiguous L2-normalized matrix across all candidate documents in this scope. */
+  matrix: Float32Array;
+  docIds: Set<string>;
+}
+
+interface DbVectorCacheState {
+  docBuckets: Map<string, Map<number, CachedDocVectorSlice>>;
+  scopeMatrices: Map<string, CachedScopeVectorMatrix>;
+  cacheHits: number;
+  cacheMisses: number;
+}
+
+const MAX_CACHED_SCOPE_MATRICES = 32;
+
+function decodeBlobToNormalizedFloat32(
+  quantType: string,
   blob: Uint8Array,
-  dim: number
-): number {
-  if (blob.byteLength !== dim * 4 || queryNorm <= 0) {
-    return 0;
+  dim: number,
+  target: Float32Array,
+  targetOffset: number
+): boolean {
+  if (dim <= 0) {
+    return false;
   }
-  // Ensure 4-byte alignment before constructing Float32Array view
+  if (quantType === 'int8') {
+    if (blob.byteLength !== dim) {
+      return false;
+    }
+    const int8 = new Int8Array(blob.buffer, blob.byteOffset, dim);
+    let normSq = 0;
+    for (let i = 0; i < dim; i += 1) {
+      const v = int8[i] ?? 0;
+      normSq += v * v;
+    }
+    if (normSq <= 0) {
+      return false;
+    }
+    const invNorm = 1 / Math.sqrt(normSq);
+    for (let i = 0; i < dim; i += 1) {
+      target[targetOffset + i] = (int8[i] ?? 0) * invNorm;
+    }
+    return true;
+  }
+
+  if (blob.byteLength !== dim * 4) {
+    return false;
+  }
   const aligned = blob.byteOffset % 4 === 0 ? blob : blob.slice();
   const f32 = new Float32Array(aligned.buffer, aligned.byteOffset, dim);
-  let dot = 0;
-  let normB = 0;
+  let normSq = 0;
   for (let i = 0; i < dim; i += 1) {
-    const bv = f32[i] ?? 0;
-    dot += (queryVec[i] ?? 0) * bv;
-    normB += bv * bv;
+    const v = f32[i] ?? 0;
+    normSq += v * v;
   }
-  if (normB <= 0) {
-    return 0;
+  if (normSq <= 0 || !Number.isFinite(normSq)) {
+    return false;
   }
-  const sim = dot / (queryNorm * Math.sqrt(normB));
-  return Math.max(-1, Math.min(1, sim));
+  const invNorm = 1 / Math.sqrt(normSq);
+  for (let i = 0; i < dim; i += 1) {
+    target[targetOffset + i] = (f32[i] ?? 0) * invNorm;
+  }
+  return true;
 }
 
 /**
  * Default zero-dependency vector index storing Int8-quantized or Float32 unit vectors
- * inside SQLite `kb_chunks_vec` BLOBs and scanning candidate subsets via TypedArrays.
+ * inside SQLite `kb_chunks_vec` BLOBs, backed by an in-memory per-scope contiguous
+ * `Float32Array` matrix + chunkRowid index with incremental invalidation on upsert/delete.
  */
 export class InProcessBlobVectorIndex implements VectorIndexBackend {
   readonly quantization: VectorQuantizationMode;
+  private readonly cachesByDb = new WeakMap<DatabaseSync, DbVectorCacheState>();
 
   constructor(quantization: VectorQuantizationMode = 'int8') {
     this.quantization = quantization;
+  }
+
+  private getOrCreateCache(db: DatabaseSync): DbVectorCacheState {
+    let state = this.cachesByDb.get(db);
+    if (!state) {
+      state = {
+        docBuckets: new Map(),
+        scopeMatrices: new Map(),
+        cacheHits: 0,
+        cacheMisses: 0
+      };
+      this.cachesByDb.set(db, state);
+    }
+    return state;
+  }
+
+  getCacheStats(db: DatabaseSync): VectorIndexCacheStats {
+    const state = this.cachesByDb.get(db);
+    if (!state) {
+      return { cachedDocs: 0, cachedScopes: 0, cacheHits: 0, cacheMisses: 0 };
+    }
+    return {
+      cachedDocs: state.docBuckets.size,
+      cachedScopes: state.scopeMatrices.size,
+      cacheHits: state.cacheHits,
+      cacheMisses: state.cacheMisses
+    };
+  }
+
+  invalidateAll(db: DatabaseSync): void {
+    const state = this.cachesByDb.get(db);
+    if (!state) {
+      return;
+    }
+    state.docBuckets.clear();
+    state.scopeMatrices.clear();
+  }
+
+  private invalidateDocs(db: DatabaseSync, docIds: Iterable<string>): void {
+    const state = this.cachesByDb.get(db);
+    if (!state) {
+      return;
+    }
+    const invalidated = new Set<string>();
+    for (const docId of docIds) {
+      invalidated.add(docId);
+      state.docBuckets.delete(docId);
+    }
+    if (invalidated.size === 0) {
+      return;
+    }
+    for (const [scopeKey, cachedScope] of state.scopeMatrices.entries()) {
+      for (const docId of invalidated) {
+        if (cachedScope.docIds.has(docId)) {
+          state.scopeMatrices.delete(scopeKey);
+          break;
+        }
+      }
+    }
   }
 
   upsertVectors(db: DatabaseSync, entries: readonly VectorUpsertEntry[]): void {
@@ -411,6 +511,33 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
         stmt.run(entry.chunkRowid, 'float32', dim, 1.0, bytes);
       }
     }
+
+    // Incrementally invalidate only the documents touched by these upserted chunk rowids
+    const state = this.cachesByDb.get(db);
+    if (state && (state.docBuckets.size > 0 || state.scopeMatrices.size > 0)) {
+      const affectedDocIds = new Set<string>();
+      const rowidBatches = chunkArray(
+        entries.map((e) => e.chunkRowid),
+        DOC_ID_BATCH_SIZE
+      );
+      for (const batch of rowidBatches) {
+        const placeholders = makePlaceholders(batch.length);
+        const rows = db
+          .prepare(`SELECT DISTINCT doc_id FROM kb_chunks WHERE chunk_rowid IN (${placeholders})`)
+          .all(...batch);
+        for (const row of rows) {
+          const docId = asOptionalString(row['doc_id']);
+          if (docId) {
+            affectedDocIds.add(docId);
+          }
+        }
+      }
+      if (affectedDocIds.size > 0) {
+        this.invalidateDocs(db, affectedDocIds);
+      } else {
+        this.invalidateAll(db);
+      }
+    }
   }
 
   deleteByDocId(db: DatabaseSync, docId: string): void {
@@ -418,6 +545,158 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
       DELETE FROM kb_chunks_vec
       WHERE chunk_rowid IN (SELECT chunk_rowid FROM kb_chunks WHERE doc_id = ?)
     `).run(docId);
+    this.invalidateDocs(db, [docId]);
+  }
+
+  private ensureDocsLoaded(
+    db: DatabaseSync,
+    state: DbVectorCacheState,
+    docIds: readonly string[]
+  ): void {
+    const missing: string[] = [];
+    for (const docId of docIds) {
+      if (!state.docBuckets.has(docId)) {
+        missing.push(docId);
+      }
+    }
+    if (missing.length === 0) {
+      return;
+    }
+
+    const grouped = new Map<
+      string,
+      Map<number, Array<{ chunkRowid: number; quantType: string; blob: Uint8Array }>>
+    >();
+    for (const docId of missing) {
+      state.docBuckets.set(docId, new Map());
+      grouped.set(docId, new Map());
+    }
+
+    for (const batch of chunkArray(missing, DOC_ID_BATCH_SIZE)) {
+      const placeholders = makePlaceholders(batch.length);
+      const rows = db
+        .prepare(`
+          SELECT c.doc_id, v.chunk_rowid, v.quant_type, v.dim, v.embedding
+          FROM kb_chunks_vec v
+          INNER JOIN kb_chunks c ON c.chunk_rowid = v.chunk_rowid
+          WHERE c.doc_id IN (${placeholders})
+          ORDER BY c.doc_id ASC, v.chunk_rowid ASC
+        `)
+        .all(...batch);
+
+      for (const row of rows) {
+        const docId = asString(row['doc_id'], 'doc_id');
+        const dim = asNumber(row['dim'], 'dim');
+        const chunkRowid = asNumber(row['chunk_rowid'], 'chunk_rowid');
+        const quantType = asString(row['quant_type'], 'quant_type');
+        const blob = asUint8Array(row['embedding'], 'embedding');
+
+        const byDim = grouped.get(docId);
+        if (!byDim) continue;
+        let list = byDim.get(dim);
+        if (!list) {
+          list = [];
+          byDim.set(dim, list);
+        }
+        list.push({ chunkRowid, quantType, blob });
+      }
+    }
+
+    for (const [docId, byDim] of grouped.entries()) {
+      const dimSlices = new Map<number, CachedDocVectorSlice>();
+      for (const [dim, rawItems] of byDim.entries()) {
+        if (dim <= 0 || rawItems.length === 0) {
+          continue;
+        }
+        const tempRowids = new Float64Array(rawItems.length);
+        const tempMatrix = new Float32Array(rawItems.length * dim);
+        let validCount = 0;
+        for (const item of rawItems) {
+          if (
+            decodeBlobToNormalizedFloat32(
+              item.quantType,
+              item.blob,
+              dim,
+              tempMatrix,
+              validCount * dim
+            )
+          ) {
+            tempRowids[validCount] = item.chunkRowid;
+            validCount += 1;
+          }
+        }
+        if (validCount > 0) {
+          dimSlices.set(dim, {
+            dim,
+            count: validCount,
+            chunkRowids:
+              validCount === rawItems.length ? tempRowids : tempRowids.slice(0, validCount),
+            matrix:
+              validCount === rawItems.length
+                ? tempMatrix
+                : tempMatrix.slice(0, validCount * dim)
+          });
+        }
+      }
+      state.docBuckets.set(docId, dimSlices);
+    }
+  }
+
+  private getOrBuildScopeMatrix(
+    db: DatabaseSync,
+    dim: number,
+    candidateDocIds: readonly string[]
+  ): CachedScopeVectorMatrix {
+    const state = this.getOrCreateCache(db);
+    const uniqueSorted = [...new Set(candidateDocIds)].sort();
+    const scopeKey = `${dim}\u0000${uniqueSorted.join('\u0001')}`;
+
+    const cached = state.scopeMatrices.get(scopeKey);
+    if (cached) {
+      state.cacheHits += 1;
+      state.scopeMatrices.delete(scopeKey);
+      state.scopeMatrices.set(scopeKey, cached);
+      return cached;
+    }
+
+    state.cacheMisses += 1;
+    this.ensureDocsLoaded(db, state, uniqueSorted);
+
+    let totalCount = 0;
+    const matchedSlices: CachedDocVectorSlice[] = [];
+    for (const docId of uniqueSorted) {
+      const slice = state.docBuckets.get(docId)?.get(dim);
+      if (slice && slice.count > 0) {
+        matchedSlices.push(slice);
+        totalCount += slice.count;
+      }
+    }
+
+    const chunkRowids = new Float64Array(totalCount);
+    const matrix = new Float32Array(totalCount * dim);
+    let rowCursor = 0;
+    for (const slice of matchedSlices) {
+      chunkRowids.set(slice.chunkRowids, rowCursor);
+      matrix.set(slice.matrix, rowCursor * dim);
+      rowCursor += slice.count;
+    }
+
+    const built: CachedScopeVectorMatrix = {
+      dim,
+      count: totalCount,
+      chunkRowids,
+      matrix,
+      docIds: new Set(uniqueSorted)
+    };
+
+    if (state.scopeMatrices.size >= MAX_CACHED_SCOPE_MATRICES) {
+      const oldestKey = state.scopeMatrices.keys().next().value;
+      if (oldestKey !== undefined) {
+        state.scopeMatrices.delete(oldestKey);
+      }
+    }
+    state.scopeMatrices.set(scopeKey, built);
+    return built;
   }
 
   searchKnn(
@@ -431,46 +710,36 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
     }
 
     const qNormVec = l2Normalize(queryVector);
+    const dim = qNormVec.length;
     let qNormSq = 0;
-    for (let i = 0; i < qNormVec.length; i += 1) {
+    for (let i = 0; i < dim; i += 1) {
       const v = qNormVec[i] ?? 0;
       qNormSq += v * v;
     }
-    const qNorm = Math.sqrt(qNormSq);
-    if (qNorm <= 0) {
+    if (qNormSq <= 0) {
       return [];
     }
 
+    const scopeMatrix = this.getOrBuildScopeMatrix(db, dim, candidateDocIds);
+    if (scopeMatrix.count === 0) {
+      return [];
+    }
+
+    const { matrix, chunkRowids, count } = scopeMatrix;
     const scored: VectorSearchResult[] = [];
-    const docBatches = chunkArray(candidateDocIds, DOC_ID_BATCH_SIZE);
 
-    for (const batch of docBatches) {
-      const placeholders = makePlaceholders(batch.length);
-      const stmt = db.prepare(`
-        SELECT v.chunk_rowid, v.quant_type, v.dim, v.embedding
-        FROM kb_chunks_vec v
-        INNER JOIN kb_chunks c ON c.chunk_rowid = v.chunk_rowid
-        WHERE c.doc_id IN (${placeholders})
-      `);
-      const rows = stmt.all(...batch);
-
-      for (const row of rows) {
-        const dim = asNumber(row['dim'], 'dim');
-        if (dim !== qNormVec.length) {
-          continue;
-        }
-        const chunkRowid = asNumber(row['chunk_rowid'], 'chunk_rowid');
-        const quantType = asString(row['quant_type'], 'quant_type');
-        const blob = asUint8Array(row['embedding'], 'embedding');
-
-        const similarity =
-          quantType === 'int8'
-            ? cosineWithInt8(qNormVec, qNorm, blob, dim)
-            : cosineWithFloat32(qNormVec, qNorm, blob, dim);
-
-        if (similarity > 1e-6) {
-          scored.push({ chunkRowid, similarity });
-        }
+    for (let row = 0; row < count; row += 1) {
+      const base = row * dim;
+      let dot = 0;
+      for (let d = 0; d < dim; d += 1) {
+        dot += (qNormVec[d] ?? 0) * (matrix[base + d] ?? 0);
+      }
+      if (dot > 1e-6) {
+        const clamped = dot > 1 ? 1 : dot;
+        scored.push({
+          chunkRowid: chunkRowids[row] ?? 0,
+          similarity: clamped
+        });
       }
     }
 
@@ -520,6 +789,10 @@ export class SqliteKnowledgeStore {
     return this.db;
   }
 
+  get vectorIndex(): VectorIndexBackend {
+    return this.vectorBackend;
+  }
+
   get journalMode(): string {
     const row = this.db.prepare('PRAGMA journal_mode').get();
     return row && typeof row['journal_mode'] === 'string' ? row['journal_mode'] : 'unknown';
@@ -561,6 +834,7 @@ export class SqliteKnowledgeStore {
       } catch {
         // Ignore rollback cleanup errors so the original error surfaces
       }
+      this.vectorBackend.invalidateAll?.(this.db);
       throw err;
     }
   }

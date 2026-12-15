@@ -5,18 +5,25 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { CodexBridge, OpenCodeBridge } from '@fugue/bridges';
 import {
+  GeminiEmbeddingProvider,
   HashEmbeddingProvider,
   KnowledgeIngestionPipeline,
   OpenAICompatEmbeddingProvider,
   SqliteKnowledgeStore,
   SqliteTemporalKnowledgeEngine,
-  type EmbeddingProvider
+  type EmbeddingProvider,
+  type FetchLike
 } from '@fugue/knowledge';
 import {
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
+  type EmbeddingProviderConfig,
+  type KbEmbeddingActiveStatus,
+  type KbGetEmbeddingConfigRpcResult,
+  type KbUpdateEmbeddingConfigRpcParams,
+  type KbUpdateEmbeddingConfigRpcResult,
   type McpServerConfig,
   type McpServerConfigItem,
   type McpServerRuntimeStatus,
@@ -35,6 +42,7 @@ import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 import {
   DEFAULT_ALLOWED_ORIGINS,
   LocalDaemonGateway,
+  type GatewayKnowledgeEmbeddingController,
   type GatewayMcpController,
   type StartedDaemonGateway
 } from './gateway.js';
@@ -83,6 +91,8 @@ export interface StartLocalDaemonOverrides {
   fetchProviderModelsImpl?: typeof fetchProviderModels;
   /** Optional custom EmbeddingProvider for the temporal knowledge engine. */
   embedder?: EmbeddingProvider;
+  /** Optional custom fetch implementation for embedding HTTP requests (offline tests). */
+  embeddingFetchImpl?: FetchLike;
   /** Optional SSE heartbeat interval override (ms). */
   sseHeartbeatMs?: number;
   /** Attach SIGINT/SIGTERM graceful shutdown handlers (default: false when called programmatically; true when executed directly). */
@@ -241,23 +251,214 @@ function parseAllowedOrigins(raw: string | undefined): readonly string[] {
   return parsed.length > 0 ? parsed : DEFAULT_ALLOWED_ORIGINS;
 }
 
-function resolveEmbedderFromEnv(env: DaemonEnv): EmbeddingProvider {
-  const embedBaseUrl = env.FUGUE_EMBEDDING_BASE_URL?.trim();
-  const embedModel = env.FUGUE_EMBEDDING_MODEL?.trim();
-  const embedDimRaw = env.FUGUE_EMBEDDING_DIM?.trim();
-  if (embedBaseUrl && embedModel && embedDimRaw && /^\d+$/.test(embedDimRaw)) {
-    const dimensions = Number.parseInt(embedDimRaw, 10);
-    if (dimensions > 0) {
-      const apiKey = env.FUGUE_EMBEDDING_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
-      return new OpenAICompatEmbeddingProvider({
-        modelId: embedModel,
-        dimensions,
-        baseUrl: embedBaseUrl,
-        ...(apiKey ? { apiKey } : {})
-      });
+function isLoopbackEmbeddingUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function inferDefaultEmbeddingDimensions(
+  mode: 'openai-compat' | 'gemini' | 'hash',
+  modelId?: string
+): number {
+  if (mode === 'hash') {
+    return 128;
+  }
+  if (mode === 'gemini') {
+    return 768;
+  }
+  const lower = (modelId ?? '').toLowerCase();
+  if (lower.includes('3-large')) return 3072;
+  if (lower.includes('bge-m3') || lower.includes('bge-large') || lower.includes('e5-large')) {
+    return 1024;
+  }
+  if (lower.includes('nomic-embed') || lower.includes('bge-base') || lower.includes('m3e')) {
+    return 768;
+  }
+  return 1536;
+}
+
+export interface ResolvedEmbeddingRuntime {
+  embedder: EmbeddingProvider;
+  status: KbEmbeddingActiveStatus;
+}
+
+export function resolveConfiguredEmbeddingProvider(
+  config: EmbeddingProviderConfig,
+  options: {
+    env: DaemonEnv;
+    providerVault?: LocalProviderVault;
+    fetchImpl?: FetchLike;
+  }
+): ResolvedEmbeddingRuntime {
+  const { env, providerVault, fetchImpl } = options;
+
+  const buildHashFallback = (configured: boolean, detail: string): ResolvedEmbeddingRuntime => {
+    const dimensions = config.mode === 'hash' && config.dimensions ? config.dimensions : 128;
+    const embedder = new HashEmbeddingProvider({ dimensions });
+    return {
+      embedder,
+      status: {
+        activeMode: 'hash',
+        modelId: embedder.modelId,
+        dimensions: embedder.dimensions,
+        configured,
+        detail
+      }
+    };
+  };
+
+  if (config.mode === 'hash') {
+    return buildHashFallback(true, 'Local zero-dependency hash projection.');
+  }
+
+  const buildOpenAiCompat = (
+    explicitBaseUrl?: string,
+    explicitModel?: string,
+    explicitDims?: number,
+    credentialProviderId?: string
+  ): ResolvedEmbeddingRuntime => {
+    const vaultCred = credentialProviderId
+      ? providerVault?.resolveRawCredentialByAccountId(credentialProviderId)
+      : (providerVault?.resolveRawCredential('openai-compat', 'openai') ??
+        providerVault?.resolveRawCredential('openai-compat'));
+    const envApiKey = env.FUGUE_EMBEDDING_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
+    const apiKey = vaultCred?.apiKey || envApiKey;
+    const baseUrl =
+      explicitBaseUrl?.trim() ||
+      vaultCred?.baseUrl ||
+      env.FUGUE_EMBEDDING_BASE_URL?.trim() ||
+      'https://api.openai.com/v1';
+    const modelId =
+      explicitModel?.trim() || env.FUGUE_EMBEDDING_MODEL?.trim() || 'text-embedding-3-small';
+    const dimensions = explicitDims ?? inferDefaultEmbeddingDimensions('openai-compat', modelId);
+    const allowKeyless = isLoopbackEmbeddingUrl(baseUrl);
+
+    if (!apiKey && !allowKeyless) {
+      return buildHashFallback(
+        false,
+        `Missing API key for OpenAI-compatible embedding endpoint (${baseUrl}); using local hash fallback.`
+      );
+    }
+
+    const embedder = new OpenAICompatEmbeddingProvider({
+      modelId,
+      dimensions,
+      baseUrl,
+      ...(apiKey ? { apiKey } : {}),
+      ...(fetchImpl ? { fetchImpl } : {})
+    });
+    return {
+      embedder,
+      status: {
+        activeMode: 'openai-compat',
+        modelId: embedder.modelId,
+        dimensions: embedder.dimensions,
+        configured: true,
+        baseUrl,
+        ...(credentialProviderId ? { credentialProviderId } : {}),
+        detail: allowKeyless && !apiKey ? 'Local OpenAI-compatible endpoint' : 'OpenAI-compatible /embeddings'
+      }
+    };
+  };
+
+  const buildGemini = (
+    explicitBaseUrl?: string,
+    explicitModel?: string,
+    explicitDims?: number,
+    credentialProviderId?: string
+  ): ResolvedEmbeddingRuntime => {
+    const vaultCred = credentialProviderId
+      ? providerVault?.resolveRawCredentialByAccountId(credentialProviderId)
+      : providerVault?.resolveRawCredential('gemini', 'gemini');
+    const apiKey =
+      vaultCred?.apiKey || env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim();
+    const baseUrl =
+      explicitBaseUrl?.trim() ||
+      vaultCred?.baseUrl ||
+      'https://generativelanguage.googleapis.com/v1beta';
+    const modelId = explicitModel?.trim() || 'text-embedding-004';
+    const dimensions = explicitDims ?? inferDefaultEmbeddingDimensions('gemini', modelId);
+
+    if (!apiKey) {
+      return buildHashFallback(
+        false,
+        'Missing Google Gemini API key for embeddings; using local hash fallback.'
+      );
+    }
+
+    const embedder = new GeminiEmbeddingProvider({
+      modelId,
+      dimensions,
+      baseUrl,
+      apiKey,
+      ...(fetchImpl ? { fetchImpl } : {})
+    });
+    return {
+      embedder,
+      status: {
+        activeMode: 'gemini',
+        modelId: embedder.modelId,
+        dimensions: embedder.dimensions,
+        configured: true,
+        baseUrl,
+        ...(credentialProviderId ? { credentialProviderId } : {}),
+        detail: 'Google Gemini :embedContent'
+      }
+    };
+  };
+
+  if (config.mode === 'openai-compat') {
+    return buildOpenAiCompat(
+      config.baseUrl,
+      config.model,
+      config.dimensions,
+      config.credentialProviderId
+    );
+  }
+
+  if (config.mode === 'gemini') {
+    return buildGemini(
+      config.baseUrl,
+      config.model,
+      config.dimensions,
+      config.credentialProviderId
+    );
+  }
+
+  // mode === 'auto'
+  const envBaseUrl = env.FUGUE_EMBEDDING_BASE_URL?.trim();
+  const envModel = env.FUGUE_EMBEDDING_MODEL?.trim();
+  const envDimRaw = env.FUGUE_EMBEDDING_DIM?.trim();
+  if (envBaseUrl && envModel && envDimRaw && /^\d+$/.test(envDimRaw)) {
+    const parsedDim = Number.parseInt(envDimRaw, 10);
+    if (parsedDim > 0) {
+      return buildOpenAiCompat(envBaseUrl, envModel, parsedDim, config.credentialProviderId);
     }
   }
-  return new HashEmbeddingProvider({ dimensions: 128 });
+
+  if (config.credentialProviderId || config.baseUrl) {
+    const looksGemini =
+      config.credentialProviderId === 'gemini' ||
+      config.credentialProviderId === 'google' ||
+      Boolean(config.baseUrl?.toLowerCase().includes('generativelanguage.googleapis.com'));
+    return looksGemini
+      ? buildGemini(config.baseUrl, config.model, config.dimensions, config.credentialProviderId)
+      : buildOpenAiCompat(
+          config.baseUrl,
+          config.model,
+          config.dimensions,
+          config.credentialProviderId
+        );
+  }
+
+  return buildHashFallback(
+    true,
+    'Auto mode using local hash projection (configure OpenAI-compatible or Gemini for neural embeddings).'
+  );
 }
 
 /**
@@ -348,15 +549,75 @@ export async function startLocalDaemonFromEnv(
   const knowledgeStore = new SqliteKnowledgeStore({
     dbPath: path.join(dataDir, 'knowledge.sqlite')
   });
-  const embedder = overrides.embedder ?? resolveEmbedderFromEnv(env);
+  const initialEmbeddingResolved: ResolvedEmbeddingRuntime = overrides.embedder
+    ? {
+        embedder: overrides.embedder,
+        status: {
+          activeMode: 'hash',
+          modelId: overrides.embedder.modelId,
+          dimensions: overrides.embedder.dimensions,
+          configured: true,
+          detail: 'Custom injected embedding provider.'
+        }
+      }
+    : resolveConfiguredEmbeddingProvider(runtimeSettings.getEmbeddingConfig(), {
+        env,
+        providerVault,
+        ...(overrides.embeddingFetchImpl ? { fetchImpl: overrides.embeddingFetchImpl } : {})
+      });
+  let activeEmbedder = initialEmbeddingResolved.embedder;
+  let activeEmbeddingStatus = initialEmbeddingResolved.status;
+
   const knowledgeIngestion = new KnowledgeIngestionPipeline({
     store: knowledgeStore,
-    embedder
+    embedder: activeEmbedder
   });
   const knowledgeEngine = new SqliteTemporalKnowledgeEngine({
     store: knowledgeStore,
-    embedder
+    embedder: activeEmbedder
   });
+
+  const kbEmbeddingController: GatewayKnowledgeEmbeddingController = {
+    getConfig: (): KbGetEmbeddingConfigRpcResult => {
+      const savedConfig = runtimeSettings.getEmbeddingConfig();
+      if (!overrides.embedder && !activeEmbeddingStatus.configured && savedConfig.mode !== 'hash') {
+        const refreshed = resolveConfiguredEmbeddingProvider(savedConfig, {
+          env,
+          providerVault,
+          ...(overrides.embeddingFetchImpl ? { fetchImpl: overrides.embeddingFetchImpl } : {})
+        });
+        if (refreshed.status.configured) {
+          activeEmbedder = refreshed.embedder;
+          activeEmbeddingStatus = refreshed.status;
+          knowledgeEngine.setEmbedder(activeEmbedder);
+          knowledgeIngestion.setEmbedder(activeEmbedder);
+        }
+      }
+      return {
+        config: savedConfig,
+        status: { ...activeEmbeddingStatus }
+      };
+    },
+    updateConfig: async (
+      params: KbUpdateEmbeddingConfigRpcParams
+    ): Promise<KbUpdateEmbeddingConfigRpcResult> => {
+      const savedConfig = await runtimeSettings.updateEmbeddingConfig(params);
+      const next = resolveConfiguredEmbeddingProvider(savedConfig, {
+        env,
+        providerVault,
+        ...(overrides.embeddingFetchImpl ? { fetchImpl: overrides.embeddingFetchImpl } : {})
+      });
+      activeEmbedder = next.embedder;
+      activeEmbeddingStatus = next.status;
+      knowledgeEngine.setEmbedder(activeEmbedder);
+      knowledgeIngestion.setEmbedder(activeEmbedder);
+      return {
+        config: savedConfig,
+        status: { ...activeEmbeddingStatus }
+      };
+    },
+    getActiveEmbedder: () => activeEmbedder
+  };
 
   const anchors = new FileTier0AnchorStore({ baseDir: path.join(dataDir, 'anchors') });
   const trace = new JsonlTraceRecorder({ baseDir: path.join(dataDir, 'traces') });
@@ -410,7 +671,7 @@ export async function startLocalDaemonFromEnv(
     fallbackModelId: cfg.fallbackModelId ?? null
   });
 
-  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.3.3';
+  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.4.0';
   const mcpManager = new McpToolManager({
     clientInfo: { name: 'fugue-daemon', version: mcpClientVersion }
   });
@@ -656,8 +917,9 @@ export async function startLocalDaemonFromEnv(
     knowledgeEngine,
     knowledgeStore,
     knowledgeIngestion,
-    defaultEmbeddingModel: embedder.modelId,
-    defaultEmbeddingDim: embedder.dimensions,
+    kbEmbeddingController,
+    defaultEmbeddingModel: activeEmbedder.modelId,
+    defaultEmbeddingDim: activeEmbedder.dimensions,
     emitBeaconToStdout: overrides.emitBeaconToStdout ?? true,
     ...(overrides.beaconWriter !== undefined ? { beaconWriter: overrides.beaconWriter } : {}),
     ...(overrides.sseHeartbeatMs !== undefined ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {})

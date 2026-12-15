@@ -46,10 +46,13 @@ traces/
 node_modules/
 .pnpm-store/
 dist/
+dist-electron/
 build/
+!apps/desktop/build/
 out/
 target/
-apps/desktop/src-tauri/resources/daemon.mjs
+apps/desktop/resources/daemon.mjs
+apps/desktop/release/
 .turbo/
 coverage/
 *.tsbuildinfo

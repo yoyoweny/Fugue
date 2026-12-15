@@ -1,5 +1,13 @@
-import { randomUUID } from 'node:crypto';
-import { chmodSync, readFileSync, realpathSync, renameSync } from 'node:fs';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -23,6 +31,8 @@ export interface LocalProviderVaultOptions {
   dataDir: string;
   filePath?: string;
   env?: Readonly<Record<string, string | undefined>>;
+  /** Optional 64-char hex (32-byte) AES-256-GCM master key (defaults to `env.FUGUE_VAULT_KEY`). */
+  encryptionKeyHex?: string;
 }
 
 export interface SetCredentialOptions {
@@ -51,6 +61,90 @@ interface AccountCredential extends Credential {
 interface VaultData {
   families: Partial<Record<ProviderFamily, Credential>>;
   accounts: Record<string, AccountCredential>;
+}
+
+interface EncryptedVaultEnvelopeV2 {
+  version: 2;
+  algorithm: 'aes-256-gcm';
+  iv: string;
+  tag: string;
+  ciphertext: string;
+}
+
+const VAULT_ENCRYPTION_KEY_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
+
+function parseVaultEncryptionKey(rawHex: string | undefined): Buffer | undefined {
+  if (rawHex === undefined) {
+    return undefined;
+  }
+  const trimmed = rawHex.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (!VAULT_ENCRYPTION_KEY_HEX_REGEX.test(trimmed)) {
+    throw new OrchestratorValidationError(
+      'FUGUE_VAULT_KEY must be a 64-character hex string (32-byte AES-256 key).'
+    );
+  }
+  return Buffer.from(trimmed, 'hex');
+}
+
+function isEncryptedEnvelopeV2(value: unknown): value is EncryptedVaultEnvelopeV2 {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const rec = value as Record<string, unknown>;
+  return (
+    rec.version === 2 &&
+    rec.algorithm === 'aes-256-gcm' &&
+    typeof rec.iv === 'string' &&
+    typeof rec.tag === 'string' &&
+    typeof rec.ciphertext === 'string'
+  );
+}
+
+function encryptVaultJson(plaintextJson: string, key: Buffer): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintextJson, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const envelope: EncryptedVaultEnvelopeV2 = {
+    version: 2,
+    algorithm: 'aes-256-gcm',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ciphertext: encrypted.toString('base64')
+  };
+  return JSON.stringify(envelope);
+}
+
+function decryptVaultEnvelopeV2(envelope: EncryptedVaultEnvelopeV2, key: Buffer): string {
+  const iv = Buffer.from(envelope.iv, 'base64');
+  const tag = Buffer.from(envelope.tag, 'base64');
+  const ciphertext = Buffer.from(envelope.ciphertext, 'base64');
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error('Invalid AES-256-GCM envelope parameters.');
+  }
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+}
+
+function writeVaultFileSync(filePath: string, payload: string): void {
+  mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const temp = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, payload, { mode: 0o600, flag: 'wx' });
+    chmodSync(temp, 0o600);
+    renameSync(temp, filePath);
+    chmodSync(filePath, 0o600);
+  } finally {
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // Best-effort cleanup of temp file.
+    }
+  }
 }
 
 const VALID_VERIFICATION_STATUSES = new Set<CredentialVerificationStatus>([
@@ -279,13 +373,16 @@ function backupCorruptFile(filePath: string): void {
   }
 }
 
-function loadVaultData(filePath: string): { data: VaultData; dirty: boolean } {
+function loadVaultData(
+  filePath: string,
+  encryptionKey?: Buffer
+): { data: VaultData; dirty: boolean; needsEncryptionMigration: boolean } {
   let contents: string;
   try {
     contents = readFileSync(filePath, 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { data: { families: {}, accounts: {} }, dirty: false };
+      return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
     }
     throw err;
   }
@@ -296,12 +393,34 @@ function loadVaultData(filePath: string): { data: VaultData; dirty: boolean } {
     parsed = JSON.parse(contents);
   } catch {
     backupCorruptFile(filePath);
-    return { data: { families: {}, accounts: {} }, dirty: false };
+    return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     backupCorruptFile(filePath);
-    return { data: { families: {}, accounts: {} }, dirty: false };
+    return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+  }
+
+  let needsEncryptionMigration = false;
+  if (isEncryptedEnvelopeV2(parsed)) {
+    if (!encryptionKey) {
+      // Encrypted v2 vault opened without OS keychain master key: do not destroy the file on disk.
+      return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+    }
+    try {
+      const decryptedJson = decryptVaultEnvelopeV2(parsed, encryptionKey);
+      parsed = JSON.parse(decryptedJson);
+    } catch {
+      backupCorruptFile(filePath);
+      return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      backupCorruptFile(filePath);
+      return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+    }
+  } else if (encryptionKey) {
+    // Plain-text v1 vault loaded with an active OS keychain master key -> migrate seamlessly to v2!
+    needsEncryptionMigration = true;
   }
 
   const families: VaultData['families'] = {};
@@ -357,10 +476,10 @@ function loadVaultData(filePath: string): { data: VaultData; dirty: boolean } {
     }
   }
 
-  return { data: { families, accounts }, dirty };
+  return { data: { families, accounts }, dirty, needsEncryptionMigration };
 }
 
-function serializeVaultData(data: VaultData): string {
+function serializeVaultData(data: VaultData, encryptionKey?: Buffer): string {
   const raw: Record<string, unknown> = {};
   for (const provider of PROVIDERS) {
     if (data.families[provider]) {
@@ -370,7 +489,8 @@ function serializeVaultData(data: VaultData): string {
   if (Object.keys(data.accounts).length > 0) {
     raw.accounts = data.accounts;
   }
-  return JSON.stringify(raw);
+  const plaintext = JSON.stringify(raw);
+  return encryptionKey ? encryptVaultJson(plaintext, encryptionKey) : plaintext;
 }
 
 function parseHostname(rawUrl?: string): string | undefined {
@@ -427,6 +547,7 @@ function legacyOpenAiCompatMatchesAccount(
 export class LocalProviderVault {
   private readonly filePath: string;
   private readonly env: NonNullable<LocalProviderVaultOptions['env']>;
+  private readonly encryptionKey?: Buffer;
   private vault: VaultData;
   private pending: Promise<void> = Promise.resolve();
 
@@ -436,11 +557,25 @@ export class LocalProviderVault {
     }
     this.filePath = path.resolve(options.dataDir, options.filePath ?? 'provider-credentials.json');
     this.env = options.env ?? process.env;
-    const loaded = loadVaultData(this.filePath);
+    this.encryptionKey = parseVaultEncryptionKey(
+      options.encryptionKeyHex ?? this.env.FUGUE_VAULT_KEY
+    );
+    const loaded = loadVaultData(this.filePath, this.encryptionKey);
     this.vault = loaded.data;
-    if (loaded.dirty) {
+    if (loaded.needsEncryptionMigration) {
+      try {
+        writeVaultFileSync(this.filePath, serializeVaultData(this.vault, this.encryptionKey));
+      } catch {
+        void this.mutateVault(() => true).catch(() => {});
+      }
+    } else if (loaded.dirty) {
       void this.mutateVault(() => true).catch(() => {});
     }
+  }
+
+  /** True when AES-256-GCM at-rest encryption is active via FUGUE_VAULT_KEY / encryptionKeyHex. */
+  isEncrypted(): boolean {
+    return this.encryptionKey !== undefined;
   }
 
   /** Guard both project registration and credential writes for existing projects. */
@@ -740,6 +875,43 @@ export class LocalProviderVault {
     };
   }
 
+  /**
+   * Resolves a saved or env credential purely by logical account ID (e.g. `'openai'`,
+   * `'gemini'`, `'custom'`, `'deepseek'`) for subsystems such as Knowledge Embeddings.
+   * Never expose the returned `apiKey` over JSON-RPC or event logs.
+   */
+  resolveRawCredentialByAccountId(
+    accountId: string
+  ): { apiKey: string; baseUrl?: string; provider: ProviderFamily; source: 'vault' | 'env' } | undefined {
+    const normalizedId = normalizeProviderId(accountId);
+    if (!normalizedId) {
+      return undefined;
+    }
+    const directAccount = this.vault.accounts[normalizedId];
+    if (directAccount) {
+      return {
+        apiKey: directAccount.apiKey,
+        provider: directAccount.provider,
+        source: 'vault',
+        ...(directAccount.baseUrl ? { baseUrl: directAccount.baseUrl } : {})
+      };
+    }
+    const inferredProvider: ProviderFamily =
+      normalizedId === 'gemini' || normalizedId === 'google'
+        ? 'gemini'
+        : normalizedId === 'anthropic' || normalizedId === 'claude'
+          ? 'anthropic'
+          : 'openai-compat';
+    const resolved = this.resolveRawCredential(inferredProvider, normalizedId);
+    if (!resolved) {
+      return undefined;
+    }
+    return {
+      ...resolved,
+      provider: inferredProvider
+    };
+  }
+
   resolveAuthForModel(model: ModelProfile): ResolvedProviderAuth | undefined {
     const provider = requireProvider(model.provider);
     const accountId = inferProviderAccountId({
@@ -960,7 +1132,10 @@ export class LocalProviderVault {
       await mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
       const temp = `${this.filePath}.${randomUUID()}.tmp`;
       try {
-        await writeFile(temp, serializeVaultData(next), { mode: 0o600, flag: 'wx' });
+        await writeFile(temp, serializeVaultData(next, this.encryptionKey), {
+          mode: 0o600,
+          flag: 'wx'
+        });
         await chmod(temp, 0o600);
         await rename(temp, this.filePath);
         this.vault = next;

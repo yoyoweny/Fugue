@@ -24,7 +24,7 @@ on:
           - macos-arm64
           - all
       draft:
-        description: 'Publish as a draft GitHub Release (release mode only; keep false for auto-updater latest.json)'
+        description: 'Publish as a draft GitHub Release (release mode only; keep false for auto-updater)'
         required: false
         default: false
         type: boolean
@@ -48,11 +48,11 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.platforms }}" == "macos-arm64" ]]; then
             cat <<'EOF' >> "$GITHUB_OUTPUT"
-          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"}]}
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15","arch":"arm64","builder_args":"--mac --arm64 --publish never","app_dir":"apps/desktop/release/mac-arm64","artifact_glob":"apps/desktop/release/*.dmg"}]}
           EOF
           else
             cat <<'EOF' >> "$GITHUB_OUTPUT"
-          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"macos-x64","label":"macOS Intel (.dmg)","artifact_name":"fugue-macos-x64","os":"macos-15","target":"x86_64-apple-darwin","args":"--target x86_64-apple-darwin --bundles dmg,app","bundle_glob":"apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.msi / .exe)","artifact_name":"fugue-windows-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","args":"--target x86_64-pc-windows-msvc --bundles msi,nsis","bundle_glob":"apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi\napps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"}]}
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15","arch":"arm64","builder_args":"--mac --arm64 --publish never","app_dir":"apps/desktop/release/mac-arm64","artifact_glob":"apps/desktop/release/*.dmg"},{"id":"macos-x64","label":"macOS Intel (.dmg)","artifact_name":"fugue-macos-x64","os":"macos-15","arch":"x64","builder_args":"--mac --x64 --publish never","app_dir":"apps/desktop/release/mac","artifact_glob":"apps/desktop/release/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.exe)","artifact_name":"fugue-windows-x64","os":"windows-latest","arch":"x64","builder_args":"--win --x64 --publish never","app_dir":"apps/desktop/release/win-unpacked","artifact_glob":"apps/desktop/release/*.exe"}]}
           EOF
           fi
 
@@ -71,15 +71,17 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: pnpm install --frozen-lockfile
 
-      - name: Build all workspace packages
+      - name: Build all workspace packages & Electron shell
         run: pnpm build
 
       - name: Bundle desktop sidecar daemon
         run: pnpm --filter @fugue/desktop bundle:daemon
 
-      - name: Typecheck all workspace packages
+      - name: Typecheck all workspace packages & Electron main/preload
         run: pnpm typecheck
 
       - name: Run unit and integration tests
@@ -107,92 +109,63 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: Install workspace dependencies (hoisted for electron-builder ASAR packaging)
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: pnpm install --frozen-lockfile --config.node-linker=hoisted
 
-      - name: Cache Rust build artifacts
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './apps/desktop/src-tauri -> target'
-
-      - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build TypeScript workspace, desktop web bundle & sidecar daemon
+      - name: Build TypeScript workspace, Electron shell & sidecar daemon
         run: |
           pnpm build
           pnpm --filter @fugue/desktop bundle:daemon
-
-      - name: Run Tauri Rust unit tests
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
       - name: Compute release metadata
         id: release_meta
         shell: bash
         run: |
+          PKG_VERSION="$(node -p "require('./apps/desktop/package.json').version")"
           if [[ "${{ github.event_name }}" == "push" ]]; then
             RELEASE_TAG="${{ github.ref_name }}"
           else
-            PKG_VERSION="$(node -p "require('./apps/desktop/package.json').version")"
             RELEASE_TAG="v${PKG_VERSION}"
           fi
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag: ${RELEASE_TAG}"
+          echo "Resolved release tag: ${RELEASE_TAG} (version ${PKG_VERSION})"
 
-      - name: Build Tauri 2 unsigned preview installer
+      - name: Package Electron installer (unsigned preview)
         if: github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preview'
-        uses: tauri-apps/tauri-action@v0
+        working-directory: apps/desktop
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: apps/desktop
-          args: ${{ matrix.args }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: pnpm exec electron-builder ${{ matrix.builder_args }}
 
-      - name: Build & notarize Tauri 2 signed preview installer (artifact only)
-        if: github.event_name == 'workflow_dispatch' && inputs.release_mode == 'signed-preview'
-        uses: tauri-apps/tauri-action@v0
+      - name: Package & sign Electron installer
+        if: github.event_name != 'workflow_dispatch' || inputs.release_mode != 'preview'
+        working-directory: apps/desktop
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: apps/desktop
-          args: ${{ matrix.args }}
+          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: pnpm exec electron-builder ${{ matrix.builder_args }}
 
-      - name: Build, sign & publish Tauri 2 GitHub Release installer
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release')
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: apps/desktop
-          tagName: ${{ steps.release_meta.outputs.tag }}
-          releaseName: 'Fugue ${{ steps.release_meta.outputs.tag }}'
-          releaseBody: 'Cross-platform Fugue desktop release built, signed, and notarized via GitHub Actions. Supports automatic in-app updates.'
-          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
-          prerelease: false
-          includeUpdaterJson: true
-          args: ${{ matrix.args }}
+      - name: Verify packaged macOS Electron bundle & built-in Node 22 runtime
+        if: startsWith(matrix.os, 'macos-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="${{ matrix.app_dir }}/Fugue.app"
+          test -d "$APP_PATH"
+          test -s "$APP_PATH/Contents/Resources/daemon.mjs"
+          test -f "$APP_PATH/Contents/Resources/app.asar"
+          echo "Checking unpacked @lydell/node-pty native assets..."
+          find "$APP_PATH/Contents/Resources/app.asar.unpacked" -maxdepth 6 \( -name "*.node" -o -name "spawn-helper" \) -print
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            echo "Verifying built-in Electron Node 22 + node:sqlite + ASAR runtime deps..."
+            ELECTRON_RUN_AS_NODE=1 "$APP_PATH/Contents/MacOS/Fugue" -e \
+              "const s = require('node:sqlite'); const p = require('$APP_PATH/Contents/Resources/app.asar/node_modules/@lydell/node-pty'); const u = require('$APP_PATH/Contents/Resources/app.asar/node_modules/electron-updater'); console.log('ELECTRON_NODE=' + process.versions.node + ' SQLITE=' + typeof s.DatabaseSync + ' PTY=' + typeof p.spawn + ' UPDATER=' + typeof u.autoUpdater);"
+          fi
 
-      - name: Notarize, staple & verify macOS DMG and App bundle
+      - name: Notarize, staple, re-zip & refresh latest-mac.yml
         if: >-
           startsWith(matrix.os, 'macos-') &&
           (github.event_name == 'push' || inputs.release_mode != 'preview')
@@ -200,17 +173,40 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IS_RELEASE_MODE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release') }}
-          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+          PKG_VERSION: ${{ steps.release_meta.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          APP_DIR: ${{ matrix.app_dir }}
         shell: bash
         run: |
-          APP_PATH=$(ls -d apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app | head -n 1)
-          DMG_PATH=$(ls apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -n 1)
-          echo "Validating notarized app bundle: $APP_PATH"
+          set -euo pipefail
+          APP_PATH="${APP_DIR}/Fugue.app"
+          DMG_PATH="$(ls apps/desktop/release/Fugue-${PKG_VERSION}-${TARGET_ARCH}.dmg | head -n 1)"
+          ZIP_PATH="$(ls apps/desktop/release/Fugue-${PKG_VERSION}-${TARGET_ARCH}-mac.zip apps/desktop/release/Fugue-${PKG_VERSION}-mac.zip 2>/dev/null | head -n 1)"
+
+          echo "Verifying code signature on $APP_PATH..."
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+          echo "Notarizing & stapling $APP_PATH..."
+          NOTARIZE_ZIP="/tmp/Fugue-${TARGET_ARCH}-notarize.zip"
+          rm -f "$NOTARIZE_ZIP"
+          ditto -c -k --keepParent "$APP_PATH" "$NOTARIZE_ZIP"
+          xcrun notarytool submit "$NOTARIZE_ZIP" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          rm -f "$NOTARIZE_ZIP"
+          xcrun stapler staple "$APP_PATH"
           xcrun stapler validate "$APP_PATH"
-          echo "Notarizing and stapling outer DMG: $DMG_PATH"
+
+          if [[ -n "${ZIP_PATH:-}" && -f "$ZIP_PATH" ]]; then
+            echo "Re-zipping stapled Fugue.app -> $ZIP_PATH..."
+            rm -f "$ZIP_PATH" "${ZIP_PATH}.blockmap"
+            ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
+          fi
+
+          echo "Notarizing & stapling outer DMG: $DMG_PATH..."
+          rm -f "${DMG_PATH}.blockmap"
           xcrun notarytool submit "$DMG_PATH" \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_PASSWORD" \
@@ -219,15 +215,152 @@ jobs:
           xcrun stapler staple "$DMG_PATH"
           xcrun stapler validate "$DMG_PATH"
           codesign --verify --verbose=2 "$DMG_PATH"
-          if [[ "$IS_RELEASE_MODE" == "true" ]]; then
-            echo "Uploading notarized & stapled DMG to GitHub Release $RELEASE_TAG..."
-            gh release upload "$RELEASE_TAG" "$DMG_PATH" --clobber
+
+          # Always synthesize/refresh latest-mac.yml directly from the notarized & stapled .zip + .dmg
+          # (`electron-builder --publish never` may skip generating latest-mac.yml, and stapling changes bytes/sha512).
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const version = process.env.PKG_VERSION;
+            const releaseDir = "apps/desktop/release";
+            const ymlPath = path.join(releaseDir, "latest-mac.yml");
+            const zipFile = path.basename(process.argv[1]);
+            const dmgFile = path.basename(process.argv[2]);
+
+            const hashFile = (fileName) => {
+              const buf = fs.readFileSync(path.join(releaseDir, fileName));
+              return {
+                url: fileName,
+                sha512: crypto.createHash("sha512").update(buf).digest("base64"),
+                size: buf.length
+              };
+            };
+
+            const entries = [];
+            if (zipFile && fs.existsSync(path.join(releaseDir, zipFile))) {
+              entries.push(hashFile(zipFile));
+            }
+            if (dmgFile && fs.existsSync(path.join(releaseDir, dmgFile))) {
+              entries.push(hashFile(dmgFile));
+            }
+            if (entries.length === 0) {
+              throw new Error("Cannot synthesize latest-mac.yml: no .zip or .dmg artifacts found.");
+            }
+
+            const primary = entries.find((e) => e.url.endsWith(".zip")) || entries[0];
+            const lines = [
+              `version: ${version}`,
+              "files:",
+              ...entries.flatMap((e) => [
+                `  - url: ${e.url}`,
+                `    sha512: ${e.sha512}`,
+                `    size: ${e.size}`
+              ]),
+              `path: ${primary.url}`,
+              `sha512: ${primary.sha512}`,
+              `releaseDate: \x27${new Date().toISOString()}\x27`,
+              ""
+            ];
+            fs.writeFileSync(ymlPath, lines.join("\n"), "utf8");
+            console.log("Synthesized latest-mac.yml:\n" + fs.readFileSync(ymlPath, "utf8"));
+          ' "${ZIP_PATH:-}" "$DMG_PATH"
+          test -s apps/desktop/release/latest-mac.yml
+
+      - name: Build one-time Tauri v0.3.x -> Electron v0.4.x Ed25519 bridge archive (macOS arm64)
+        if: >-
+          matrix.id == 'macos-arm64' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release'))
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          PKG_VERSION: ${{ steps.release_meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+          APP_DIR: ${{ matrix.app_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY not configured; skipping Tauri->Electron bridge archive."
+            exit 0
           fi
+
+          BRIDGE_DIR="apps/desktop/release/tauri-bridge"
+          mkdir -p "$BRIDGE_DIR"
+          TAR_PATH="${BRIDGE_DIR}/Fugue_aarch64.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$TAR_PATH" -C "$APP_DIR" "Fugue.app"
+
+          echo "Signing ${TAR_PATH} with Tauri v2 minisign key..."
+          npx --yes @tauri-apps/cli@2 signer sign "$TAR_PATH"
+          SIG_PATH="${TAR_PATH}.sig"
+          test -s "$SIG_PATH"
+
+          node -e '
+            const fs = require("node:fs");
+            const version = process.env.PKG_VERSION;
+            const tag = process.env.RELEASE_TAG;
+            const sig = fs.readFileSync(process.argv[1], "utf8").trim();
+            const manifest = {
+              version,
+              notes: `Fugue ${tag} — upgraded to Electron 35+ with built-in Node 22, native Chromium browser, node-pty terminal, OS Keychain vault, PDF/DOCX knowledge base, and Swarm Hive Graph.`,
+              pub_date: new Date().toISOString(),
+              platforms: {
+                "darwin-aarch64": {
+                  signature: sig,
+                  url: `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/${tag}/Fugue_aarch64.app.tar.gz`
+                }
+              }
+            };
+            fs.writeFileSync(process.argv[2], JSON.stringify(manifest, null, 2) + "\n", "utf8");
+            console.log("Generated Tauri->Electron bridge latest.json (signature length " + sig.length + ")");
+          ' "$SIG_PATH" "${BRIDGE_DIR}/latest.json"
+
+      - name: Publish installers & auto-update manifests to GitHub Release
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+          IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            DRAFT_FLAG=""
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              DRAFT_FLAG="--draft"
+            fi
+            gh release create "$RELEASE_TAG" \
+              --title "Fugue ${RELEASE_TAG}" \
+              --notes "Cross-platform Fugue desktop release built on Electron 35+ (built-in Node 22, native Chromium WebContentsView, node-pty terminal, OS Keychain vault), Apple signed and notarized via GitHub Actions." \
+              $DRAFT_FLAG || true
+          fi
+
+          shopt -s nullglob
+          ASSETS=(
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*-mac.zip
+            apps/desktop/release/*.exe
+            apps/desktop/release/latest-mac.yml
+            apps/desktop/release/latest.yml
+            apps/desktop/release/tauri-bridge/Fugue_aarch64.app.tar.gz
+            apps/desktop/release/tauri-bridge/Fugue_aarch64.app.tar.gz.sig
+            apps/desktop/release/tauri-bridge/latest.json
+          )
+          shopt -u nullglob
+
+          if [[ ${#ASSETS[@]} -eq 0 ]]; then
+            echo "No release assets found to upload!" >&2
+            exit 1
+          fi
+
+          echo "Uploading ${#ASSETS[@]} release assets to ${RELEASE_TAG}:"
+          printf '  - %s\n' "${ASSETS[@]}"
+          gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
 
       - name: Upload installer artifacts for direct download
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.bundle_glob }}
+          path: ${{ matrix.artifact_glob }}
           if-no-files-found: warn
           retention-days: 14

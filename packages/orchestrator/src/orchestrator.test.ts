@@ -1,8 +1,10 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import type {
   AgentInstanceSummary,
@@ -11,6 +13,10 @@ import type {
   EventEnvelope,
   InferenceRequest,
   JsonRpcResponse,
+  KbGetEmbeddingConfigRpcResult,
+  KbIngestFileRpcResult,
+  KbUpdateEmbeddingConfigRpcResult,
+  KnowledgeCollection,
   ModelProfile,
   ModelProviderAdapter,
   ProviderStreamChunk,
@@ -24,6 +30,7 @@ import {
   CrossProjectIsolationError,
   GitWorktreeManager,
   LocalDaemonGateway,
+  LocalProviderVault,
   LocalWorkspaceOrchestrator,
   OrchestratorStore,
   StallWatchdog,
@@ -33,6 +40,7 @@ import {
   computeHardwareResourceProfile,
   createCollaborationTools,
   reconcileReasoningEffortForModel,
+  startLocalDaemonFromEnv,
   type AgentWakeupEvent
 } from './index.js';
 import { createRecallSessionHistoryTool } from './session-host.js';
@@ -2079,6 +2087,347 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     if (!('error' in cleanBackRes)) {
       expect(cleanBackRes.result.isolationMode).toBe('shared_tree');
       expect(cleanBackRes.result.worktreePath).toBeUndefined();
+    }
+  });
+
+  it('encrypts provider-credentials.json with AES-256-GCM when FUGUE_VAULT_KEY is present and migrates v1 plaintext seamlessly', async () => {
+    const dataDir = await makeTempDir('ca-v040-vault-gcm-');
+    const vaultPath = join(dataDir, 'provider-credentials.json');
+    const masterKeyHex = randomBytes(32).toString('hex');
+
+    // 1. Legacy v1 plaintext vault (no FUGUE_VAULT_KEY)
+    const legacyVault = new LocalProviderVault({ dataDir, env: {} });
+    expect(legacyVault.isEncrypted()).toBe(false);
+    await legacyVault.setCredential({
+      provider: 'openai-compat',
+      providerId: 'openai',
+      apiKey: 'fixture-openai-legacy-v1-9999'
+    });
+    await legacyVault.setCredential({
+      provider: 'gemini',
+      providerId: 'gemini',
+      apiKey: 'fixture-gemini-legacy-v1-8888'
+    });
+
+    const plainDisk = await readFile(vaultPath, 'utf8');
+    expect(plainDisk).toContain('fixture-openai-legacy-v1-9999');
+    expect(plainDisk).toContain('fixture-gemini-legacy-v1-8888');
+
+    // 2. Reopen WITH AES-256-GCM master key -> loads all v1 creds intact AND immediately migrates file on disk to v2!
+    const encryptedVault = new LocalProviderVault({
+      dataDir,
+      env: { FUGUE_VAULT_KEY: masterKeyHex }
+    });
+    expect(encryptedVault.isEncrypted()).toBe(true);
+    expect(encryptedVault.resolveRawCredential('openai-compat', 'openai')?.apiKey).toBe(
+      'fixture-openai-legacy-v1-9999'
+    );
+    expect(encryptedVault.resolveRawCredential('gemini', 'gemini')?.apiKey).toBe(
+      'fixture-gemini-legacy-v1-8888'
+    );
+
+    const migratedDiskRaw = await readFile(vaultPath, 'utf8');
+    expect(migratedDiskRaw).not.toContain('fixture-openai-legacy-v1-9999');
+    expect(migratedDiskRaw).not.toContain('fixture-gemini-legacy-v1-8888');
+    const envelope = JSON.parse(migratedDiskRaw) as Record<string, unknown>;
+    expect(envelope.version).toBe(2);
+    expect(envelope.algorithm).toBe('aes-256-gcm');
+    expect(typeof envelope.iv).toBe('string');
+    expect(typeof envelope.tag).toBe('string');
+    expect(typeof envelope.ciphertext).toBe('string');
+
+    // 3. Subsequent writes stay AES-256-GCM encrypted and decrypt cleanly across restarts
+    await encryptedVault.setCredential({
+      provider: 'openai-compat',
+      providerId: 'deepseek',
+      apiKey: 'fixture-deepseek-v2-7777',
+      baseUrl: 'https://api.deepseek.com/v1'
+    });
+    const postWriteDisk = await readFile(vaultPath, 'utf8');
+    expect(postWriteDisk).not.toContain('fixture-deepseek-v2-7777');
+
+    const reopened = new LocalProviderVault({
+      dataDir,
+      encryptionKeyHex: masterKeyHex,
+      env: {}
+    });
+    expect(reopened.resolveRawCredential('openai-compat', 'openai')?.apiKey).toBe(
+      'fixture-openai-legacy-v1-9999'
+    );
+    expect(reopened.resolveRawCredential('openai-compat', 'deepseek')?.apiKey).toBe(
+      'fixture-deepseek-v2-7777'
+    );
+    expect(reopened.resolveRawCredentialByAccountId('gemini')?.apiKey).toBe(
+      'fixture-gemini-legacy-v1-8888'
+    );
+
+    // 4. Opening an encrypted v2 vault WITHOUT FUGUE_VAULT_KEY does not corrupt or overwrite the encrypted file
+    const locked = new LocalProviderVault({ dataDir, env: {} });
+    expect(locked.isEncrypted()).toBe(false);
+    expect(locked.resolveRawCredential('openai-compat', 'openai')).toBeUndefined();
+    expect(await readFile(vaultPath, 'utf8')).toBe(postWriteDisk);
+  });
+
+  it('ingests .docx and FlateDecode .pdf via kb.ingestFile and hot-swaps live Embedding providers via kb.updateEmbeddingConfig', async () => {
+    const dataDir = await makeTempDir('ca-v040-kb-rpc-');
+    const filesDir = await makeTempDir('ca-v040-kb-files-');
+    const masterKeyHex = randomBytes(32).toString('hex');
+
+    const embeddingCalls: Array<{ url: string; auth?: string; googKey?: string }> = [];
+    const mockEmbeddingFetch = async (
+      url: string,
+      init?: { headers?: Record<string, string>; body?: string }
+    ): Promise<Response> => {
+      embeddingCalls.push({
+        url,
+        ...(init?.headers?.['Authorization'] ? { auth: init.headers['Authorization'] } : {}),
+        ...(init?.headers?.['x-goog-api-key'] ? { googKey: init.headers['x-goog-api-key'] } : {})
+      });
+      const parsed = JSON.parse(init?.body ?? '{}') as {
+        input?: string[];
+        requests?: unknown[];
+      };
+      if (url.endsWith('/embeddings')) {
+        const inputs = Array.isArray(parsed.input) ? parsed.input : [''];
+        return new Response(
+          JSON.stringify({
+            data: inputs.map((_, index) => ({
+              index,
+              embedding: Array.from({ length: 16 }, (__, d) => (d === 0 ? 1 : (d + 1) * 0.01))
+            }))
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith(':batchEmbedContents')) {
+        const count = Array.isArray(parsed.requests) ? parsed.requests.length : 0;
+        return new Response(
+          JSON.stringify({
+            embeddings: Array.from({ length: count }, () => ({
+              values: Array.from({ length: 16 }, (_, d) => (d === 1 ? 1 : (d + 1) * 0.01))
+            }))
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          embedding: {
+            values: Array.from({ length: 16 }, (_, d) => (d === 1 ? 1 : (d + 1) * 0.01))
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const daemon = await startLocalDaemonFromEnv(
+      {
+        FUGUE_DATA_DIR: dataDir,
+        FUGUE_VAULT_KEY: masterKeyHex
+      },
+      {
+        emitBeaconToStdout: false,
+        sseHeartbeatMs: 0,
+        embeddingFetchImpl: mockEmbeddingFetch
+      }
+    );
+
+    const callRpc = async <T>(
+      method: string,
+      params: Record<string, unknown>
+    ): Promise<JsonRpcResponse<T>> => {
+      const res = await fetch(`${daemon.started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${daemon.started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `${method}_${Date.now()}`,
+          method,
+          params
+        })
+      });
+      return (await res.json()) as JsonRpcResponse<T>;
+    };
+
+    try {
+      // Save OpenAI & Gemini credentials into AES-256-GCM encrypted vault
+      await daemon.providerVault.setCredential({
+        provider: 'openai-compat',
+        providerId: 'openai',
+        apiKey: 'fixture-embed-openai-1234'
+      });
+      await daemon.providerVault.setCredential({
+        provider: 'gemini',
+        providerId: 'gemini',
+        apiKey: 'fixture-embed-gemini-5678'
+      });
+
+      // 1. Default embedding config is auto -> local hash (128-dim)
+      const initialCfgRes = await callRpc<KbGetEmbeddingConfigRpcResult>(
+        'kb.getEmbeddingConfig',
+        {}
+      );
+      expect('error' in initialCfgRes).toBe(false);
+      if (!('error' in initialCfgRes)) {
+        expect(initialCfgRes.result.config.mode).toBe('auto');
+        expect(initialCfgRes.result.status.activeMode).toBe('hash');
+        expect(initialCfgRes.result.status.dimensions).toBe(128);
+      }
+
+      // 2. Create collection & ingest real .docx via filePath + FlateDecode .pdf via contentBase64
+      const colRes = await callRpc<KnowledgeCollection>('kb.createCollection', {
+        name: 'Global Files KB',
+        scope: 'global',
+        defaultTier: 'public'
+      });
+      expect('error' in colRes).toBe(false);
+      if ('error' in colRes) {
+        throw new Error(colRes.error.message);
+      }
+      const collectionId = colRes.result.collectionId;
+
+      // Build minimal valid DOCX ZIP on disk
+      const docXml = Buffer.from(
+        '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Electron Migration Guide</w:t></w:r></w:p><w:p><w:r><w:t>Built-in Node 22 sidecar requires zero external runtime.</w:t></w:r></w:p></w:body></w:document>',
+        'utf8'
+      );
+      const nameBuf = Buffer.from('word/document.xml', 'utf8');
+      const compressed = deflateRawSync(docXml);
+      const localHdr = Buffer.alloc(30);
+      localHdr.writeUInt32LE(0x04034b50, 0);
+      localHdr.writeUInt16LE(20, 4);
+      localHdr.writeUInt16LE(8, 8);
+      localHdr.writeUInt32LE(compressed.length, 18);
+      localHdr.writeUInt32LE(docXml.length, 22);
+      localHdr.writeUInt16LE(nameBuf.length, 26);
+      const centralHdr = Buffer.alloc(46);
+      centralHdr.writeUInt32LE(0x02014b50, 0);
+      centralHdr.writeUInt16LE(20, 4);
+      centralHdr.writeUInt16LE(20, 6);
+      centralHdr.writeUInt16LE(8, 10);
+      centralHdr.writeUInt32LE(compressed.length, 20);
+      centralHdr.writeUInt32LE(docXml.length, 24);
+      centralHdr.writeUInt16LE(nameBuf.length, 28);
+      centralHdr.writeUInt32LE(0, 42);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(1, 8);
+      eocd.writeUInt16LE(1, 10);
+      eocd.writeUInt32LE(centralHdr.length + nameBuf.length, 12);
+      eocd.writeUInt32LE(localHdr.length + nameBuf.length + compressed.length, 16);
+      const docxPath = join(filesDir, 'migration.docx');
+      await writeFile(docxPath, Buffer.concat([localHdr, nameBuf, compressed, centralHdr, nameBuf, eocd]));
+
+      const docxIngestRes = await callRpc<KbIngestFileRpcResult>('kb.ingestFile', {
+        collectionId,
+        filePath: docxPath,
+        fileName: 'migration.docx'
+      });
+      expect('error' in docxIngestRes).toBe(false);
+      if (!('error' in docxIngestRes)) {
+        expect(docxIngestRes.result.format).toBe('docx');
+        expect(docxIngestRes.result.status).toBe('ingested');
+        expect(docxIngestRes.result.extractedChars).toBeGreaterThan(20);
+      }
+
+      // Build minimal FlateDecode PDF & send via contentBase64
+      const pdfStream = deflateSync(
+        Buffer.from('BT /F1 12 Tf (WebContentsView Native Chrome) Tj ET', 'latin1')
+      );
+      const pdfBuf = Buffer.concat([
+        Buffer.from('%PDF-1.7\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Filter /FlateDecode /Length ', 'latin1'),
+        Buffer.from(String(pdfStream.length), 'latin1'),
+        Buffer.from(' >>\nstream\n', 'latin1'),
+        pdfStream,
+        Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1')
+      ]);
+
+      const pdfIngestRes = await callRpc<KbIngestFileRpcResult>('kb.ingestFile', {
+        collectionId,
+        fileName: 'chrome-notes.pdf',
+        contentBase64: pdfBuf.toString('base64')
+      });
+      expect('error' in pdfIngestRes).toBe(false);
+      if (!('error' in pdfIngestRes)) {
+        expect(pdfIngestRes.result.format).toBe('pdf');
+        expect(pdfIngestRes.result.pageCount).toBe(1);
+        expect(pdfIngestRes.result.status).toBe('ingested');
+      }
+
+      // 3. Hot-swap to OpenAI-compatible embeddings reusing vault credential
+      const openaiUpdateRes = await callRpc<KbUpdateEmbeddingConfigRpcResult>(
+        'kb.updateEmbeddingConfig',
+        {
+          mode: 'openai-compat',
+          model: 'text-embedding-3-small',
+          credentialProviderId: 'openai',
+          dimensions: 16
+        }
+      );
+      expect('error' in openaiUpdateRes).toBe(false);
+      if (!('error' in openaiUpdateRes)) {
+        expect(openaiUpdateRes.result.status.activeMode).toBe('openai-compat');
+        expect(openaiUpdateRes.result.status.dimensions).toBe(16);
+        expect(openaiUpdateRes.result.status.configured).toBe(true);
+      }
+
+      const colOpenAiRes = await callRpc<KnowledgeCollection>('kb.createCollection', {
+        name: 'OpenAI Neural KB',
+        scope: 'global',
+        defaultTier: 'public'
+      });
+      expect('error' in colOpenAiRes).toBe(false);
+      if ('error' in colOpenAiRes) {
+        throw new Error(colOpenAiRes.error.message);
+      }
+      expect(colOpenAiRes.result.embeddingModel).toBe('text-embedding-3-small');
+      expect(colOpenAiRes.result.embeddingDim).toBe(16);
+
+      const neuralIngest = await callRpc<KbIngestFileRpcResult>('kb.ingestFile', {
+        collectionId: colOpenAiRes.result.collectionId,
+        fileName: 'neural.md',
+        contentText: '# Neural Search\nLive hot-swapped OpenAI embeddings.'
+      });
+      expect('error' in neuralIngest).toBe(false);
+      expect(
+        embeddingCalls.some(
+          (c) => c.url.endsWith('/embeddings') && c.auth === 'Bearer fixture-embed-openai-1234'
+        )
+      ).toBe(true);
+
+      // 4. Hot-swap to Gemini embeddings reusing vault Gemini credential
+      const geminiUpdateRes = await callRpc<KbUpdateEmbeddingConfigRpcResult>(
+        'kb.updateEmbeddingConfig',
+        {
+          mode: 'gemini',
+          model: 'text-embedding-004',
+          credentialProviderId: 'gemini',
+          dimensions: 16
+        }
+      );
+      expect('error' in geminiUpdateRes).toBe(false);
+      if (!('error' in geminiUpdateRes)) {
+        expect(geminiUpdateRes.result.status.activeMode).toBe('gemini');
+        expect(geminiUpdateRes.result.status.dimensions).toBe(16);
+        expect(geminiUpdateRes.result.status.configured).toBe(true);
+      }
+
+      const geminiSearchRes = await callRpc<unknown[]>('kb.search', {
+        projectId: 'proj_any',
+        query: 'Neural Search'
+      });
+      expect('error' in geminiSearchRes).toBe(false);
+      expect(
+        embeddingCalls.some(
+          (c) => c.url.includes(':embedContent') && c.googKey === 'fixture-embed-gemini-5678'
+        )
+      ).toBe(true);
+    } finally {
+      await daemon.shutdown();
     }
   });
 });

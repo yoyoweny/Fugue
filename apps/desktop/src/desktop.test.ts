@@ -8,6 +8,10 @@ import {
 } from '@fugue/protocol';
 import { parseMarkdownBlocks } from './components/MarkdownContent';
 import {
+  buildSwarmHiveStepSnapshot,
+  computeSwarmHiveHexPoints
+} from './components/SwarmHiveGraph';
+import {
   AUTO_CHECK_INTERVAL_MS,
   BROWSER_URL_CHANGED_EVENT,
   DaemonGatewayClient,
@@ -49,6 +53,7 @@ import {
   ptyWrite,
   resolveActiveThinkingCapability,
   resolveDaemonConnection,
+  restartDaemonConnection,
   syncNativeMenuLocale,
   type AppUpdateInfo,
   type AppUpdateProgress,
@@ -3583,5 +3588,456 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
     expect(formatUsdCost(0.0042)).toBe('$0.0042');
     expect(formatUsdCost(0.1206)).toBe('$0.121');
     expect(formatUsdCost(1.246)).toBe('$1.25');
+  });
+
+  it('v0.4.0 wires kb.ingestFile, kb.updateEmbeddingConfig, and Electron desktopBridge IPC without @tauri-apps', async () => {
+    const bridgeResolved = await resolveDaemonConnection({
+      desktopBridge: {
+        getDaemonConnection: async () => ({
+          port: 55200,
+          daemonToken: 'e'.repeat(64),
+          baseUrl: 'http://127.0.0.1:55200'
+        })
+      }
+    });
+    expect(bridgeResolved.mode).toBe('live');
+    if (bridgeResolved.mode === 'live') {
+      expect(bridgeResolved.connection.port).toBe(55200);
+    }
+
+    const bridgeRestarted = await restartDaemonConnection({
+      desktopBridge: {
+        restartDaemon: async () => ({
+          port: 55201,
+          daemonToken: 'f'.repeat(64),
+          baseUrl: 'http://127.0.0.1:55201'
+        })
+      }
+    });
+    expect(bridgeRestarted.mode).toBe('live');
+    if (bridgeRestarted.mode === 'live') {
+      expect(bridgeRestarted.connection.port).toBe(55201);
+    }
+
+    const pickedDir = await pickWorkspaceDirectory({
+      desktopBridge: {
+        pickWorkspaceDirectory: async () => '/workspaces/fugue-electron'
+      }
+    });
+    expect(pickedDir).toBe('/workspaces/fugue-electron');
+
+    const rpcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55200',
+      daemonToken: 'e'.repeat(64),
+      clientId: 'fugue_wb_kb_v040',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/events')) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+            }
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        const req = JSON.parse(String(init?.body ?? '{}')) as {
+          id: string;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        rpcCalls.push({ method: req.method, params: req.params });
+        let result: unknown = null;
+        switch (req.method) {
+          case 'gateway.ping':
+            result = { ok: true };
+            break;
+          case 'project.list':
+          case 'agent.list':
+          case 'collab.listGroups':
+          case 'collab.listMembers':
+          case 'collab.listTasks':
+          case 'collab.listBoardMessages':
+          case 'kb.listCollections':
+            result = [];
+            break;
+          case 'kb.createCollection':
+            result = {
+              collectionId: 'col-global-1',
+              name: String(req.params?.name ?? 'Global Knowledge'),
+              scope: 'global',
+              defaultTier: 'internal',
+              embeddingModel: 'text-embedding-3-small',
+              embeddingDim: 1536,
+              createdAt: 1_700_000_000_000
+            };
+            break;
+          case 'kb.ingestFile':
+            result = {
+              status: 'ingested',
+              doc: {
+                docId: 'doc-pdf-1',
+                collectionId: String(req.params?.collectionId ?? 'col-global-1'),
+                lineageId: String(req.params?.lineageId ?? 'lin-spec'),
+                title: String(req.params?.title ?? 'Spec'),
+                version: String(req.params?.version ?? 'v1.0'),
+                status: 'active',
+                effectiveFrom: String(req.params?.effectiveFrom ?? '2026-12-16'),
+                accessTier: 'internal',
+                sourceUri: String(req.params?.filePath ?? req.params?.fileName ?? 'spec.pdf'),
+                fileSha256: 'abc123',
+                indexedAt: 1_700_000_000_100
+              },
+              chunkCount: 4,
+              sectionCount: 2,
+              format: 'pdf',
+              extractedChars: 4_820,
+              pageCount: 3
+            };
+            break;
+          case 'kb.listDocuments':
+            result = [
+              {
+                docId: 'doc-pdf-1',
+                collectionId: 'col-global-1',
+                lineageId: 'lin-spec',
+                title: 'Architecture Spec',
+                version: 'v1.0',
+                status: 'active',
+                effectiveFrom: '2026-12-16',
+                accessTier: 'internal',
+                sourceUri: '/docs/spec.pdf',
+                fileSha256: 'abc123',
+                indexedAt: 1_700_000_000_100
+              }
+            ];
+            break;
+          case 'kb.getEmbeddingConfig':
+            result = {
+              config: { mode: 'auto' },
+              status: {
+                activeMode: 'hash',
+                modelId: 'local-hash-256',
+                dimensions: 256,
+                configured: false
+              }
+            };
+            break;
+          case 'kb.updateEmbeddingConfig':
+            result = {
+              config: {
+                mode: 'openai-compat',
+                baseUrl: 'https://api.openai.com/v1',
+                model: 'text-embedding-3-small',
+                credentialProviderId: 'openai'
+              },
+              status: {
+                activeMode: 'openai-compat',
+                modelId: 'text-embedding-3-small',
+                dimensions: 1536,
+                configured: true,
+                baseUrl: 'https://api.openai.com/v1',
+                credentialProviderId: 'openai'
+              }
+            };
+            break;
+          case 'model.listProfiles':
+          case 'model.listConfigured':
+            result = { models: [] };
+            break;
+          case 'provider.listCredentials':
+            result = { credentials: [], accounts: [] };
+            break;
+          case 'bridge.listStatus':
+            result = { bridges: [] };
+            break;
+          case 'permissions.getPolicy':
+            result = {
+              policy: {
+                mode: 'auto',
+                workspaceWritePolicy: 'auto',
+                allowSafeReadOnlyShell: true,
+                allowedCommandPrefixes: [],
+                deniedCommandPatterns: []
+              }
+            };
+            break;
+          case 'preferences.get':
+            result = {
+              preferences: {
+                customInstructions: '',
+                defaultExpandThinking: false,
+                desktopNotifications: true
+              }
+            };
+            break;
+          case 'mcp.listServers':
+            result = { servers: [], statuses: [] };
+            break;
+          default:
+            result = null;
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    await (
+      store as unknown as {
+        hydrateLiveSession: (
+          client: DaemonGatewayClient,
+          conn: { port: number; baseUrl: string; daemonToken: string },
+          source: 'env'
+        ) => Promise<void>;
+      }
+    ).hydrateLiveSession(
+      client,
+      { port: 55200, baseUrl: 'http://127.0.0.1:55200', daemonToken: 'e'.repeat(64) },
+      'env'
+    );
+
+    expect(store.getSnapshot().kbEmbeddingConfig.mode).toBe('auto');
+    expect(store.getSnapshot().kbEmbeddingStatus.activeMode).toBe('hash');
+
+    const ingestRes = await store.ingestKbFile({
+      collectionId: '',
+      filePath: '/docs/spec.pdf',
+      fileName: 'spec.pdf',
+      lineageId: 'lin-spec',
+      title: 'Architecture Spec',
+      version: 'v1.0',
+      effectiveFrom: '2026-12-16',
+      accessTier: 'internal',
+      scope: 'global'
+    });
+    expect(ingestRes.format).toBe('pdf');
+    expect(ingestRes.pageCount).toBe(3);
+    expect(ingestRes.extractedChars).toBe(4_820);
+    expect(store.getSnapshot().kbDocuments.some((d) => d.docId === 'doc-pdf-1')).toBe(true);
+    expect(rpcCalls.some((c) => c.method === 'kb.ingestFile' && c.params?.filePath === '/docs/spec.pdf')).toBe(
+      true
+    );
+
+    const embedRes = await store.updateKbEmbeddingConfig({
+      mode: 'openai-compat',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'text-embedding-3-small',
+      credentialProviderId: 'openai'
+    });
+    expect(embedRes.status.activeMode).toBe('openai-compat');
+    expect(embedRes.status.dimensions).toBe(1536);
+    expect(store.getSnapshot().kbEmbeddingConfig.mode).toBe('openai-compat');
+    expect(store.getSnapshot().kbEmbeddingStatus.configured).toBe(true);
+
+    store.dispose();
+  });
+
+  it('v0.4.0 handles in-place menu checkForUpdate up-to-date toast, error toast, and auto-download', async () => {
+    let nextCheckResult: { version: string; currentVersion: string } | null = null;
+    let shouldThrow = false;
+    let downloadCalls = 0;
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot(), {
+      updaterClient: {
+        supported: true,
+        getAppVersion: async () => '0.4.0',
+        checkForUpdate: async () => {
+          if (shouldThrow) {
+            throw new Error('Network unreachable');
+          }
+          return nextCheckResult;
+        },
+        downloadUpdate: async (onProgress) => {
+          downloadCalls += 1;
+          onProgress?.({ downloaded: 50, total: 100, percent: 50 });
+          onProgress?.({ downloaded: 100, total: 100, percent: 100 });
+        },
+        installAndRestart: async () => undefined
+      }
+    });
+
+    // Background silent check returning up-to-date MUST NOT pop floating toast
+    await store.checkForUpdate({ silent: true, source: 'auto' });
+    expect(store.getSnapshot().updateState.status).toBe('up-to-date');
+    expect(store.getSnapshot().updateNotice).toBeNull();
+
+    // Menu check returning up-to-date emits compact up-to-date toast and dismisses cleanly
+    await store.checkForUpdate({ silent: false, source: 'menu' });
+    expect(store.getSnapshot().updateState.checkSource).toBe('menu');
+    expect(store.getSnapshot().updateNotice).toMatchObject({
+      kind: 'up-to-date',
+      version: '0.4.0'
+    });
+    store.dismissUpdateNotice();
+    expect(store.getSnapshot().updateNotice).toBeNull();
+
+    // Menu check encountering an error surfaces error notice
+    shouldThrow = true;
+    await store.checkForUpdate({ silent: false, source: 'menu' });
+    expect(store.getSnapshot().updateState.status).toBe('error');
+    expect(store.getSnapshot().updateNotice).toMatchObject({
+      kind: 'error',
+      message: 'Network unreachable'
+    });
+
+    // Menu check discovering an update auto-downloads even when background autoDownload is off
+    shouldThrow = false;
+    store.setAutoDownloadUpdates(false);
+    nextCheckResult = { version: '0.4.1', currentVersion: '0.4.0' };
+    await store.checkForUpdate({ silent: false, source: 'menu' });
+    expect(downloadCalls).toBe(1);
+    expect(store.getSnapshot().updateState.status).toBe('ready');
+    expect(store.getSnapshot().updateState.latestVersion).toBe('0.4.1');
+    expect(store.getSnapshot().updateNotice).toBeNull();
+
+    store.dispose();
+  });
+
+  it('v0.4.0 computes Swarm Hive hex geometry and deterministic timeline scrubber step snapshots', () => {
+    const hexPts = computeSwarmHiveHexPoints(0, 0, 44).split(' ');
+    expect(hexPts).toHaveLength(6);
+
+    const session: SwarmSessionSnapshot = {
+      swarmId: 'swarm-hive-1',
+      groupId: 'grp-hive-1',
+      projectId: 'proj-1',
+      coordinatorAgentId: 'ag-coord',
+      title: 'v0.4.0 Electron Launch',
+      goal: 'Ship Electron shell, encrypted vault, and Swarm Hive Graph',
+      status: 'active',
+      maxWorkers: 5,
+      workers: [
+        {
+          agentId: 'ag-w1',
+          name: 'chat-flow',
+          roleDirective: 'Vault & KB extractors',
+          modelId: 'claude-sonnet-4-5',
+          state: 'done',
+          workspaceMode: 'inherit',
+          tokensUsed: 12_400,
+          turnsCompleted: 4,
+          lastBoardSeq: 3
+        },
+        {
+          agentId: 'ag-w2',
+          name: 'shell-ux',
+          roleDirective: 'Electron shell',
+          modelId: 'gpt-5',
+          state: 'working',
+          workspaceMode: 'worktree',
+          tokensUsed: 18_900,
+          turnsCompleted: 6,
+          lastBoardSeq: 2
+        },
+        {
+          agentId: 'ag-w3',
+          name: 'verifier',
+          roleDirective: 'QA gate',
+          modelId: 'deepseek-v4-pro',
+          state: 'waiting',
+          workspaceMode: 'inherit',
+          tokensUsed: 3_100,
+          turnsCompleted: 1
+        }
+      ],
+      boardMessages: [
+        {
+          seq: 1,
+          authorName: 'coordinator',
+          authorAgentId: 'ag-coord',
+          content: '@all Kickoff v0.4.0 Electron sprint.',
+          mentions: ['all'],
+          timestamp: 1_700_000_000_000
+        },
+        {
+          seq: 2,
+          authorName: 'shell-ux',
+          authorAgentId: 'ag-w2',
+          content: '@chat-flow Saved desktop-bridge.ts.',
+          mentions: ['chat-flow'],
+          timestamp: 1_700_000_060_000
+        },
+        {
+          seq: 3,
+          authorName: 'chat-flow',
+          authorAgentId: 'ag-w1',
+          content: '@coordinator [done] Vault & extractors complete.',
+          mentions: ['coordinator'],
+          timestamp: 1_700_000_120_000
+        },
+        {
+          seq: 4,
+          authorName: 'shell-ux',
+          authorAgentId: 'ag-w2',
+          content: '@verifier Ready for live Electron check.',
+          mentions: ['verifier'],
+          timestamp: 1_700_000_180_000
+        }
+      ],
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_180_000
+    };
+
+    // Step 0 (#1): coordinator -> @all fans out to all 3 workers
+    const step0 = buildSwarmHiveStepSnapshot(session, 0);
+    expect(step0.isLive).toBe(false);
+    expect(step0.activeSenderId).toBe('coordinator');
+    expect(step0.activeRecipientIds).toEqual(['ag-w1', 'ag-w2', 'ag-w3']);
+    expect(step0.edges.filter((e) => e.kind === 'sent')).toHaveLength(3);
+    expect(step0.doneWorkerCount).toBe(0);
+
+    // Step 1 (#2): shell-ux -> @chat-flow
+    const step1 = buildSwarmHiveStepSnapshot(session, 1);
+    expect(step1.activeSenderId).toBe('ag-w2');
+    expect(step1.activeRecipientIds).toEqual(['ag-w1']);
+    expect(step1.edges).toContainEqual({
+      id: 'sent:ag-w2->ag-w1',
+      fromId: 'ag-w2',
+      toId: 'ag-w1',
+      kind: 'sent'
+    });
+
+    // Step 2 (#3): chat-flow posts [done] -> coordinator
+    const step2 = buildSwarmHiveStepSnapshot(session, 2);
+    expect(step2.doneWorkerCount).toBe(1);
+    expect(step2.nodes.find((n) => n.id === 'ag-w1')?.state).toBe('done');
+    expect(step2.edges).toContainEqual({
+      id: 'sent:ag-w1->coordinator',
+      fromId: 'ag-w1',
+      toId: 'coordinator',
+      kind: 'sent'
+    });
+
+    // Step 3 (#4, live tail): reflects live worker states & shell-ux -> verifier arc
+    const stepLive = buildSwarmHiveStepSnapshot(session, 99);
+    expect(stepLive.isLive).toBe(true);
+    expect(stepLive.stepIndex).toBe(3);
+    expect(stepLive.nodes).toHaveLength(4);
+    expect(stepLive.nodes.find((n) => n.id === 'ag-w2')?.state).toBe('working');
+    expect(stepLive.edges).toContainEqual({
+      id: 'sent:ag-w2->ag-w3',
+      fromId: 'ag-w2',
+      toId: 'ag-w3',
+      kind: 'sent'
+    });
+
+    // Live waiting worker that posted [done] promotes cleanly to done in Live view
+    const liveWaitingAfterDone = buildSwarmHiveStepSnapshot(
+      {
+        ...session,
+        workers: session.workers.map((w) =>
+          w.agentId === 'ag-w1' ? { ...w, state: 'waiting' as const } : w
+        )
+      },
+      99
+    );
+    expect(liveWaitingAfterDone.nodes.find((n) => n.id === 'ag-w1')?.state).toBe('done');
+    expect(liveWaitingAfterDone.doneWorkerCount).toBe(1);
   });
 });

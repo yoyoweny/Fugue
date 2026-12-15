@@ -1,6 +1,7 @@
 import { useEffect, useId, useState, type FormEvent } from 'react';
 import { Trash } from '@phosphor-icons/react';
 import type {
+  KbIngestFileRpcResult,
   KnowledgeCollection,
   KnowledgeDocumentMeta,
   ProjectWorkspace
@@ -9,7 +10,8 @@ import { getMessages, type EffectiveLocale } from '../i18n';
 import {
   KnowledgeManagerView,
   type CreateKbCollectionInput,
-  type IngestKbDocumentInput
+  type IngestKbDocumentInput,
+  type IngestKbFileInput
 } from './KnowledgeManagerView';
 import { DialogShell } from './ui/DialogShell';
 
@@ -24,6 +26,7 @@ export interface ProjectSettingsDialogProps {
   onDeleteProject?: (projectId: string) => Promise<void>;
   onCreateCollection?: (input: CreateKbCollectionInput) => Promise<void>;
   onIngestDocument?: (input: IngestKbDocumentInput) => Promise<void>;
+  onIngestFile?: (input: IngestKbFileInput) => Promise<KbIngestFileRpcResult | void>;
   onDeleteDocument?: (docId: string) => Promise<void>;
 }
 
@@ -38,6 +41,7 @@ export function ProjectSettingsDialog({
   onDeleteProject,
   onCreateCollection,
   onIngestDocument,
+  onIngestFile,
   onDeleteDocument
 }: ProjectSettingsDialogProps) {
   const m = getMessages(locale);
@@ -167,6 +171,7 @@ export function ProjectSettingsDialog({
             onInspectDocument={onInspectDocument}
             onCreateCollection={onCreateCollection}
             onIngestDocument={onIngestDocument}
+            onIngestFile={onIngestFile}
             onDeleteDocument={onDeleteDocument}
           />
 

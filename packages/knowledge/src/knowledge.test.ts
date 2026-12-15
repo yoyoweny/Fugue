@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 import {
   resolveAllowedClearanceTiers,
   type ModelTrustDomain,
@@ -12,7 +13,10 @@ import {
   createKnowledgeTools,
   createKnowledgeToolsForTrustDomain,
   estimateTextTokens,
+  extractDocumentTextFromBuffer,
+  GeminiEmbeddingProvider,
   HashEmbeddingProvider,
+  InProcessBlobVectorIndex,
   KnowledgeIngestionPipeline,
   OpenAICompatEmbeddingProvider,
   resolveEffectiveClearanceTiers,
@@ -1294,5 +1298,350 @@ describe('@fugue/knowledge (Layer 3D Temporal Hybrid RAG)', () => {
       query: 'KEEP-TOK-111'
     });
     expect(postColDelHits).toEqual([]);
+  });
+
+  it('extracts structured Markdown from generated .docx ZIP archives, FlateDecode + CMap .pdf files, scanned PDFs, and .html', () => {
+    // Helper to build a real standards-compliant ZIP archive (method 8 deflate)
+    const buildZip = (files: ReadonlyArray<{ name: string; content: string }>): Uint8Array => {
+      const localParts: Buffer[] = [];
+      const centralParts: Buffer[] = [];
+      let offset = 0;
+
+      for (const file of files) {
+        const nameBuf = Buffer.from(file.name, 'utf8');
+        const rawBuf = Buffer.from(file.content, 'utf8');
+        const compressed = deflateRawSync(rawBuf);
+
+        const localHeader = Buffer.alloc(30);
+        localHeader.writeUInt32LE(0x04034b50, 0);
+        localHeader.writeUInt16LE(20, 4);
+        localHeader.writeUInt16LE(0, 6);
+        localHeader.writeUInt16LE(8, 8);
+        localHeader.writeUInt32LE(compressed.length, 18);
+        localHeader.writeUInt32LE(rawBuf.length, 22);
+        localHeader.writeUInt16LE(nameBuf.length, 26);
+        localHeader.writeUInt16LE(0, 28);
+
+        localParts.push(localHeader, nameBuf, compressed);
+
+        const centralHeader = Buffer.alloc(46);
+        centralHeader.writeUInt32LE(0x02014b50, 0);
+        centralHeader.writeUInt16LE(20, 4);
+        centralHeader.writeUInt16LE(20, 6);
+        centralHeader.writeUInt16LE(0, 8);
+        centralHeader.writeUInt16LE(8, 10);
+        centralHeader.writeUInt32LE(compressed.length, 20);
+        centralHeader.writeUInt32LE(rawBuf.length, 24);
+        centralHeader.writeUInt16LE(nameBuf.length, 28);
+        centralHeader.writeUInt16LE(0, 30);
+        centralHeader.writeUInt16LE(0, 32);
+        centralHeader.writeUInt32LE(offset, 42);
+
+        centralParts.push(centralHeader, nameBuf);
+        offset += localHeader.length + nameBuf.length + compressed.length;
+      }
+
+      const centralDir = Buffer.concat(centralParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(files.length, 8);
+      eocd.writeUInt16LE(files.length, 10);
+      eocd.writeUInt32LE(centralDir.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+
+      const full = Buffer.concat([...localParts, centralDir, eocd]);
+      return new Uint8Array(full.buffer, full.byteOffset, full.byteLength);
+    };
+
+    // 1. Real .docx ZIP with heading, paragraph, XML entities, table, and footnote
+    const docxBytes = buildZip([
+      {
+        name: 'word/document.xml',
+        content: `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>Architecture &amp; Security Policy</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Zero local build artifacts &lt;v0.4.0&gt;.</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Layer</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Storage</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Vault</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>AES-256-GCM</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>`
+      },
+      {
+        name: 'word/footnotes.xml',
+        content: `<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1"><w:p><w:r><w:t>Keychain backed encryption note.</w:t></w:r></w:p></w:footnote>
+</w:footnotes>`
+      }
+    ]);
+
+    const docxResult = extractDocumentTextFromBuffer(docxBytes, 'security-handbook.docx');
+    expect(docxResult.format).toBe('docx');
+    expect(docxResult.warning).toBeUndefined();
+    expect(docxResult.text).toContain('# Architecture & Security Policy');
+    expect(docxResult.text).toContain('Zero local build artifacts <v0.4.0>.');
+    expect(docxResult.text).toContain('| Layer | Storage |');
+    expect(docxResult.text).toContain('| Vault | AES-256-GCM |');
+    expect(docxResult.text).toContain('Keychain backed encryption note.');
+
+    // 2. Real FlateDecode PDF with ToUnicode CMap, TJ kerning, literal escapes, and UTF-16BE hex
+    const cmapPayload = [
+      'begincmap',
+      '2 beginbfchar',
+      '<0001> <4E2D>',
+      '<0002> <6587>',
+      'endbfchar',
+      'endcmap'
+    ].join('\n');
+    const contentStream = [
+      'BT',
+      '/F1 12 Tf',
+      '72 720 Td',
+      '(Fugue \\(v0.4.0\\) Spec) Tj',
+      '0 -18 Td',
+      '[(Cached) -250 (Vector) -250 (Index)] TJ',
+      '0 -18 Td',
+      '<00010002> Tj',
+      '0 -18 Td',
+      '<FEFF004F004B> Tj',
+      'ET'
+    ].join('\n');
+    const compressedCmap = deflateSync(Buffer.from(cmapPayload, 'latin1'));
+    const compressedContent = deflateSync(Buffer.from(contentStream, 'latin1'));
+    const pdfBuffer = Buffer.concat([
+      Buffer.from('%PDF-1.7\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Filter /FlateDecode /Length ', 'latin1'),
+      Buffer.from(String(compressedCmap.length), 'latin1'),
+      Buffer.from(' >>\nstream\n', 'latin1'),
+      compressedCmap,
+      Buffer.from('\nendstream\nendobj\n3 0 obj\n<< /Filter /FlateDecode /Length ', 'latin1'),
+      Buffer.from(String(compressedContent.length), 'latin1'),
+      Buffer.from(' >>\nstream\n', 'latin1'),
+      compressedContent,
+      Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1')
+    ]);
+
+    const pdfResult = extractDocumentTextFromBuffer(
+      new Uint8Array(pdfBuffer.buffer, pdfBuffer.byteOffset, pdfBuffer.byteLength),
+      'fugue-spec.pdf'
+    );
+    expect(pdfResult.format).toBe('pdf');
+    expect(pdfResult.pageCount).toBe(1);
+    expect(pdfResult.warning).toBeUndefined();
+    expect(pdfResult.text).toContain('Fugue (v0.4.0) Spec');
+    expect(pdfResult.text).toContain('Cached Vector Index');
+    expect(pdfResult.text).toContain('中文');
+    expect(pdfResult.text).toContain('OK');
+
+    // 3. Scanned image-only PDF yields empty text + clear user warning
+    const scannedPdf = Buffer.from(
+      '%PDF-1.7\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Subtype /Image /Filter /DCTDecode /Length 4 >>\nstream\n\xff\xd8\xff\xd9\nendstream\nendobj\n%%EOF\n',
+      'latin1'
+    );
+    const scannedRes = extractDocumentTextFromBuffer(
+      new Uint8Array(scannedPdf.buffer, scannedPdf.byteOffset, scannedPdf.byteLength),
+      'scan.pdf'
+    );
+    expect(scannedRes.format).toBe('pdf');
+    expect(scannedRes.text).toBe('');
+    expect(scannedRes.pageCount).toBe(1);
+    expect(scannedRes.warning).toMatch(/scanned image-only/i);
+
+    // 4. HTML extraction strips script/style and preserves Markdown headings
+    const htmlBytes = new TextEncoder().encode(
+      '<html><head><style>.x{color:red}</style><script>alert(1)</script></head><body><h1>Release Notes</h1><p>Fast &amp; clean.</p><ul><li>Item One</li></ul></body></html>'
+    );
+    const htmlRes = extractDocumentTextFromBuffer(htmlBytes, 'notes.html');
+    expect(htmlRes.format).toBe('html');
+    expect(htmlRes.text).toContain('# Release Notes');
+    expect(htmlRes.text).toContain('Fast & clean.');
+    expect(htmlRes.text).toContain('- Item One');
+    expect(htmlRes.text).not.toContain('alert(1)');
+    expect(htmlRes.text).not.toContain('color:red');
+  });
+
+  it('serves cached contiguous Float32Array KNN hits accurately and invalidates incrementally on upsert & delete', async () => {
+    const vectorBackend = new InProcessBlobVectorIndex('int8');
+    const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:', vectorBackend }));
+    const embedder = new HashEmbeddingProvider({ dimensions: 64 });
+    const pipeline = new KnowledgeIngestionPipeline({ store, embedder });
+
+    store.createCollection({
+      collectionId: 'col_vec_cache',
+      name: 'Vector Cache Test',
+      scope: 'global',
+      defaultTier: 'public',
+      embeddingModel: embedder.modelId,
+      embeddingDim: embedder.dimensions
+    });
+
+    const docA = await pipeline.ingestDocument({
+      collectionId: 'col_vec_cache',
+      lineageId: 'CACHE-A',
+      title: 'Cache Doc A',
+      version: 'v1',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'public',
+      sourceUri: 'kb://cache-a.md',
+      content: '# Cache Alpha\nContiguous Float32Array matrix enables rapid vector similarity search.'
+    });
+    const docB = await pipeline.ingestDocument({
+      collectionId: 'col_vec_cache',
+      lineageId: 'CACHE-B',
+      title: 'Cache Doc B',
+      version: 'v1',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'public',
+      sourceUri: 'kb://cache-b.md',
+      content: '# Cache Beta\nCompletely unrelated culinary recipe about sourdough bread baking.'
+    });
+
+    const queryVec = (await embedder.embedTexts(['Contiguous Float32Array vector search']))[0]!;
+    const scopeDocs = [docA.doc.docId, docB.doc.docId];
+
+    // Cold query -> cache miss (1), loads docs into contiguous matrix
+    const firstHits = store.searchVector(queryVec, scopeDocs, 5);
+    expect(firstHits.length).toBeGreaterThan(0);
+    expect(vectorBackend.getCacheStats(store.database)).toMatchObject({
+      cachedDocs: 2,
+      cachedScopes: 1,
+      cacheMisses: 1,
+      cacheHits: 0
+    });
+
+    // Second query on same scope -> pure in-memory cache hit with identical scores
+    const secondHits = store.searchVector(queryVec, scopeDocs, 5);
+    expect(secondHits).toEqual(firstHits);
+    expect(vectorBackend.getCacheStats(store.database)).toMatchObject({
+      cacheHits: 1,
+      cacheMisses: 1
+    });
+
+    // Incremental invalidation on delete: deleting docA evicts docA & invalidates affected scope
+    expect(store.deleteDocument(docA.doc.docId)).toBe(true);
+    expect(vectorBackend.getCacheStats(store.database).cachedDocs).toBe(1);
+    expect(vectorBackend.getCacheStats(store.database).cachedScopes).toBe(0);
+
+    const afterDeleteHits = store.searchVector(queryVec, [docA.doc.docId, docB.doc.docId], 5);
+    const hydrated = store.getHydratedChunks(afterDeleteHits.map((h) => h.chunkRowid));
+    expect([...hydrated.values()].every((row) => row.citation.docId !== docA.doc.docId)).toBe(true);
+
+    // Incremental invalidation on upsert: ingesting docC makes it immediately searchable
+    const docC = await pipeline.ingestDocument({
+      collectionId: 'col_vec_cache',
+      lineageId: 'CACHE-C',
+      title: 'Cache Doc C',
+      version: 'v1',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'public',
+      sourceUri: 'kb://cache-c.md',
+      content: '# Cache Gamma\nContiguous Float32Array matrix vector similarity upgrade.'
+    });
+    const afterUpsertHits = store.searchVector(queryVec, [docB.doc.docId, docC.doc.docId], 5);
+    const hydratedAfterUpsert = store.getHydratedChunks(afterUpsertHits.map((h) => h.chunkRowid));
+    const topHitRowid = afterUpsertHits[0]?.chunkRowid;
+    expect(
+      topHitRowid !== undefined ? hydratedAfterUpsert.get(topHitRowid)?.citation.docId : undefined
+    ).toBe(docC.doc.docId);
+  });
+
+  it('calls Gemini :embedContent / :batchEmbedContents with x-goog-api-key header and supports engine/pipeline hot-swap', async () => {
+    const seenUrls: string[] = [];
+    const seenHeaders: Array<Record<string, string> | undefined> = [];
+
+    const mockFetch = async (url: string, init?: FetchRequestInit): Promise<Response> => {
+      seenUrls.push(url);
+      seenHeaders.push(init?.headers);
+      const parsed = JSON.parse(init?.body ?? '{}') as {
+        requests?: Array<unknown>;
+      };
+      if (url.endsWith(':batchEmbedContents')) {
+        const count = parsed.requests?.length ?? 0;
+        return new Response(
+          JSON.stringify({
+            embeddings: Array.from({ length: count }, (_, idx) => ({
+              values: [idx + 1, 2, 3, 4]
+            }))
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          embedding: { values: [1, 2, 3, 4] }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const gemini = new GeminiEmbeddingProvider({
+      modelId: 'text-embedding-004',
+      dimensions: 4,
+      apiKey: 'gm-test-secret',
+      fetchImpl: mockFetch
+    });
+
+    const single = await gemini.embedQuery('hello gemini');
+    expect(single.length).toBe(4);
+    const batch = await gemini.embedTexts(['doc one', 'doc two']);
+    expect(batch).toHaveLength(2);
+    expect(seenUrls[0]).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent'
+    );
+    expect(seenUrls[1]).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:batchEmbedContents'
+    );
+    expect(seenUrls.every((u) => !u.includes('gm-test-secret'))).toBe(true);
+    expect(seenHeaders[0]?.['x-goog-api-key']).toBe('gm-test-secret');
+
+    // Verify hot-swap on KnowledgeIngestionPipeline + SqliteTemporalKnowledgeEngine
+    const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:' }));
+    const initialHash = new HashEmbeddingProvider({ dimensions: 128 });
+    const pipeline = new KnowledgeIngestionPipeline({ store, embedder: initialHash });
+    const engine = new SqliteTemporalKnowledgeEngine({ store, embedder: initialHash });
+
+    pipeline.setEmbedder(gemini);
+    engine.setEmbedder(gemini);
+    expect(pipeline.getEmbedder().modelId).toBe('text-embedding-004');
+    expect(engine.getEmbedder().dimensions).toBe(4);
+
+    store.createCollection({
+      collectionId: 'col_gemini',
+      name: 'Gemini Collection',
+      scope: 'global',
+      defaultTier: 'public',
+      embeddingModel: gemini.modelId,
+      embeddingDim: gemini.dimensions
+    });
+    await pipeline.ingestDocument({
+      collectionId: 'col_gemini',
+      lineageId: 'GEM-1',
+      title: 'Gemini Doc',
+      version: 'v1',
+      effectiveFrom: '2026-01-01',
+      accessTier: 'public',
+      sourceUri: 'kb://gem.md',
+      content: '# Gemini\nNative embedding test.'
+    });
+    const hits = await engine.search({
+      projectId: 'proj_any',
+      allowedTiers: ['public'],
+      query: 'Native embedding'
+    });
+    expect(hits.length).toBeGreaterThan(0);
+    expect(hits[0]?.citation.lineageId).toBe('GEM-1');
   });
 });

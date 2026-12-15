@@ -7,6 +7,7 @@ import {
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowBendUpLeft,
   ArrowClockwise,
@@ -533,6 +534,9 @@ export function RightWorkbenchDrawer({
   const sideEndRef = useRef<HTMLDivElement | null>(null);
   const sideComposingRef = useRef(false);
   const activeTabElRef = useRef<HTMLDivElement | null>(null);
+  const ghostGuideRef = useRef<HTMLDivElement | null>(null);
+  const ghostBadgeRef = useRef<HTMLSpanElement | null>(null);
+  const ghostStartWidthRef = useRef<number>(width);
 
   const activeTab: WorkbenchPaneTab | undefined =
     tabs.find((t) => t.id === activeTabId) ?? tabs[0];
@@ -723,7 +727,8 @@ export function RightWorkbenchDrawer({
     }
   }, [activeKind, sideChatMessages.length, sideChatBusy]);
 
-  // 120 FPS zero-reflow drag resize: mutates CSS custom property via RAF, commits once on pointerup
+  // 120 FPS zero-reflow ghost drag resize: moves GPU-composited vertical guide via translate3d in RAF,
+  // zero CSS grid / KaTeX / xterm reflows during drag, commits final width once on pointerup.
   const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) {
       return;
@@ -735,13 +740,26 @@ export function RightWorkbenchDrawer({
     let pendingWidth = startWidth;
     let rafId = 0;
 
+    ghostStartWidthRef.current = startWidth;
     setDragging(true);
     onResizingChange?.(true);
 
-    const flushPreview = () => {
+    const updateGhostDom = (nextW: number) => {
+      const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1440;
+      const guideX = Math.max(0, Math.round(viewportW - nextW));
+      if (ghostGuideRef.current) {
+        ghostGuideRef.current.style.transform = `translate3d(${guideX}px, 0, 0)`;
+      }
+      if (ghostBadgeRef.current) {
+        ghostBadgeRef.current.textContent = `${Math.round(nextW)}px`;
+      }
+    };
+
+    const flushGhost = () => {
       rafId = 0;
       if (pendingWidth !== latestWidth) {
         latestWidth = pendingWidth;
+        updateGhostDom(latestWidth);
         onPreviewWidthChange?.(latestWidth);
       }
     };
@@ -749,13 +767,8 @@ export function RightWorkbenchDrawer({
     const handleMove = (moveEvent: PointerEvent) => {
       const delta = startX - moveEvent.clientX;
       pendingWidth = clampPanelWidth(startWidth + delta);
-      if (onPreviewWidthChange) {
-        if (rafId === 0) {
-          rafId = window.requestAnimationFrame(flushPreview);
-        }
-      } else {
-        latestWidth = pendingWidth;
-        onWidthChange(latestWidth);
+      if (rafId === 0) {
+        rafId = window.requestAnimationFrame(flushGhost);
       }
     };
 
@@ -1146,7 +1159,7 @@ export function RightWorkbenchDrawer({
           aria-hidden="true"
           className={`w-[1.5px] transition-colors ${
             dragging
-              ? 'bg-[var(--accent-ink)]'
+              ? 'bg-[var(--edge-subtle)]'
               : 'bg-transparent group-hover:bg-[var(--edge-subtle)] group-focus-visible:bg-[var(--accent-ink)]'
           }`}
         />
@@ -2206,6 +2219,37 @@ export function RightWorkbenchDrawer({
           onClose={onClose}
         />
       )}
+
+      {/* True 120 FPS Zero-Reflow GPU-Composited Ghost Resize Guide */}
+      {dragging &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={ghostGuideRef}
+            data-ghost-resize-guide="true"
+            aria-hidden="true"
+            style={{
+              transform: `translate3d(${Math.max(
+                0,
+                Math.round(
+                  (typeof window !== 'undefined' ? window.innerWidth : 1440) -
+                    ghostStartWidthRef.current
+                )
+              )}px, 0, 0)`
+            }}
+            className="pointer-events-none fixed inset-y-0 left-0 z-40 flex items-center will-change-transform"
+          >
+            <div className="h-full w-[2px] bg-[var(--accent-ink)] opacity-85" />
+            <span
+              ref={ghostBadgeRef}
+              data-ghost-resize-badge="true"
+              className="ml-2 rounded-md bg-[var(--surface-modal-nested)] px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-popover)]"
+            >
+              {Math.round(ghostStartWidthRef.current)}px
+            </span>
+          </div>,
+          document.body
+        )}
     </aside>
   );
 }

@@ -1,0 +1,49 @@
+appId: dev.fugue.workbench
+productName: Fugue
+copyright: Copyright © 2026 Fugue Contributors
+npmRebuild: false
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+asar: true
+asarUnpack:
+  - "**/node_modules/@lydell/**"
+  - "**/*.node"
+  - "**/spawn-helper"
+extraResources:
+  - from: resources/daemon.mjs
+    to: daemon.mjs
+mac:
+  category: public.app-category.developer-tools
+  icon: build/icon.icns
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  notarize: false
+  artifactName: Fugue-${version}-${arch}-mac.${ext}
+  target:
+    - dmg
+    - zip
+dmg:
+  title: Fugue
+  artifactName: Fugue-${version}-${arch}.dmg
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+publish:
+  provider: github
+  owner: yoyoweny
+  repo: Fugue
+  releaseType: release

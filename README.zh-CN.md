@@ -10,11 +10,12 @@ Fugue（赋格）从第一性原理正向构建（拒绝引入重度黑盒 Agent
 
 ## 核心特性
 
-* **零黑盒原生内核 + Harness 实时透视面板**：原生状态机驱动，内置 **Harness Inspector** 抽屉，实时透视每一轮发往大模型的原始 JSON 报文、前缀缓存命中率、工具执行耗时与上下文压缩前后差异。
-* **多项目严格隔离 + 同项目多 Agent 并发互通**：不同 `Project Workspace` 之间实现路径沙箱、SQLite 分区与记忆锚点的硬隔离；同一项目内部支持多 Agent 通过**项目级消息总线**、**共享黑板（Task DAG 与结构化产物）**、`File Lease` 文件租约锁与 `Git Worktree` 分支隔离实现高并发分工协同。
+* **零前置依赖 Electron 35+ 桌面壳与一体化工作台**：内置 Chromium 134 与 Node.js 22（通过 `ELECTRON_RUN_AS_NODE=1` 直接拉起守护进程 Sidecar，桌面用户无需额外安装 Node.js），原生集成支持 DevTools 的多标签 `WebContentsView` 浏览器、`@lydell/node-pty` + `xterm.js` 交互式终端、基于系统钥匙串（`safeStorage`）AES-256-GCM 加密的 `provider-credentials.json` 凭证保险箱，以及就地无打扰的 `electron-updater` GitHub Releases 自动更新。
+* **零黑盒原生内核 + Harness 实时透视面板**：原生状态机驱动，内置 **Harness Inspector** 抽屉，实时透视每一轮发往大模型的原始 JSON 报文、前缀缓存命中率、只读美元成本估算、工具执行耗时与上下文压缩前后差异。
+* **多项目严格隔离、按需协同与原生 Swarm 蜂巢视图**：不同 `Project Workspace` 之间实现路径沙箱、SQLite 分区与记忆锚点的硬隔离；同一项目内部支持多 Agent 通过**项目级消息总线**、**共享黑板（Task DAG 与结构化产物）**、`File Lease` 文件租约锁、带脏检查保护的 `Git Worktree` 分支隔离以及持久化 **Native Swarm 引擎**高效协同，并提供 `概览 · 公告板 · 成员 · 蜂巢图` 四标签驾驶舱、六边形 SVG 蜂巢拓扑图与时间轴回放条。
 * **无限长程连续会话 + 四层防漂移上下文引擎**：无人工对话轮次上限与强制阻断锁；支持按模型自由配置有效上下文“甜品区”（`effectiveContextLimit`），配合 **Tier-0 三锚点磁盘状态库**、**Tier-1 零推理开销滑动负载归档**、**Tier-2 七段式状态卡增量合并**与 **Tier-3 溢出异常自愈**，跨越数百轮与十余次压缩依然保持目标零偏移。
 * **自研内核与外部桥接混编协同**：支持在同一项目空间内将自研 Native Agent 与通过公开协议桥接的外部运行时（如 OpenCode 本地服务 / ACP、Codex CLI）并排混编分工。
-* **全局/项目分级与时态版本化知识库**：支持企业全局级与项目专属级双层挂载、密级权限隔离、确定性时态版本链溯源（精准区分现行有效制度与历史修订演变），采用嵌入式 `SQLite FTS5 + Vector` 双路混合检索与后台静默增量索引，保证高准确率与客户端零启动卡顿。
+* **全局/项目分级与时态版本化知识库**：支持企业全局级与项目专属级双层挂载、密级权限隔离、纯 Node 零原生依赖 `.pdf` / `.docx` / `.html` / `.md` / `.txt` 文档解析导入（`kb.ingestFile`）、可热切换的 Embedding 向量模型（`OpenAI 兼容` / `Google Gemini` / `本地轻量哈希`）、确定性时态版本链溯源（精准区分现行有效制度与历史修订演变），采用嵌入式 `SQLite FTS5 + 缓存连续 Float32Array 向量矩阵` 双路混合检索与后台增量索引，保障高准确率与客户端零卡顿。
 * **外围量化评测闭环**：配备独立的 `packages/evals` 自动化基准套件，覆盖多文件工程修复、长程跨多次压缩约束保真与多 Agent 协同评测。
 
 ---

@@ -305,6 +305,7 @@
 .fg-shell-grid[data-resizing="true"] {
   transition: none !important;
   user-select: none;
+  cursor: col-resize;
 }
 
 @keyframes fg-panel-reveal-in {

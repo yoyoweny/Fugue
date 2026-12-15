@@ -10,13 +10,15 @@ import {
 import {
   ArrowClockwise,
   ArrowRight,
+  CheckCircle,
   FolderPlus,
   FolderSimple,
   GitBranch,
   NotePencil,
   SidebarSimple,
   Sparkle,
-  WarningCircle
+  WarningCircle,
+  X
 } from '@phosphor-icons/react';
 import { computeTriggerThreshold, inferProviderAccountId } from '@fugue/protocol';
 import { ChatStage } from './components/ChatStage';
@@ -30,29 +32,16 @@ import { Sidebar } from './components/Sidebar';
 import { FugueMark } from './components/ui/FugueMark';
 import { getMessages, modKeyLabel, resolveEffectiveLocale } from './i18n';
 import { pickWorkspaceDirectory } from './services/daemon-client';
+import { isDesktopShell, isMacDesktopShell } from './services/desktop-bridge';
 import { browserHideAll } from './services/native-workbench-client';
 import {
   getDataDirPath,
   listenNativeMenuActions,
-  revealDataDir
+  revealDataDir,
+  syncNativeMenuLocale
 } from './services/updater-client';
 import { computeSweetSpotGauge } from './state/inspector-metrics';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
-
-function isTauriEnvironment(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
-  );
-}
-
-function isMacOverlayWindow(): boolean {
-  return (
-    isTauriEnvironment() &&
-    typeof navigator !== 'undefined' &&
-    /Mac/i.test(navigator.userAgent)
-  );
-}
 
 export function App() {
   const storeRef = useRef<WorkbenchStore | null>(null);
@@ -72,9 +61,9 @@ export function App() {
   const [restartingDaemon, setRestartingDaemon] = useState(false);
   const [isResizingRightPanel, setIsResizingRightPanel] = useState(false);
   const [dataDirPath, setDataDirPath] = useState<string | null>(null);
-  const shellGridRef = useRef<HTMLDivElement | null>(null);
+  const [updateToastHovered, setUpdateToastHovered] = useState(false);
 
-  const macOverlay = useMemo(() => isMacOverlayWindow(), []);
+  const macOverlay = useMemo(() => isMacDesktopShell(), []);
   const mod = useMemo(() => modKeyLabel(), []);
 
   const locale = useMemo(
@@ -133,14 +122,24 @@ export function App() {
     }
   }, [state.themePreference]);
 
+  // Auto-dismiss transient "up-to-date" update toast after 4.5s (paused on hover)
+  useEffect(() => {
+    const notice = state.updateNotice;
+    if (!notice || notice.kind !== 'up-to-date' || updateToastHovered) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      store.dismissUpdateNotice();
+    }, 4500);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [state.updateNotice, updateToastHovered, store]);
+
   // Sync resolved locale -> <html lang> and native macOS/desktop top menu bar
   useEffect(() => {
     document.documentElement.lang = locale;
-    if (isTauriEnvironment()) {
-      void import('@tauri-apps/api/core')
-        .then(({ invoke }) => invoke('set_menu_locale', { locale }))
-        .catch(() => undefined);
-    }
+    void syncNativeMenuLocale(locale);
   }, [locale]);
 
   const realProjects = useMemo(
@@ -294,7 +293,7 @@ export function App() {
 
   const handleAddProjectFlow = useCallback(
     async (bindToDraft = false) => {
-      if (isTauriEnvironment()) {
+      if (isDesktopShell()) {
         try {
           const pickedPath = await pickWorkspaceDirectory();
           if (pickedPath) {
@@ -335,8 +334,7 @@ export function App() {
       const current = menuHandlersRef.current;
       switch (actionId) {
         case 'check-updates':
-          current.openSettings('general');
-          void store.checkForUpdate({ silent: false });
+          void store.checkForUpdate({ silent: false, source: 'menu' });
           break;
         case 'open-settings':
           current.openSettings('general');
@@ -419,15 +417,23 @@ export function App() {
     [state.tasks, activeGroup]
   );
 
+  const EMPTY_MESSAGES = useMemo(() => [] as typeof state.messages, []);
+  const activeAgentRawMessages = activeAgent
+    ? state.messagesByAgent[activeAgent.agentId]
+    : undefined;
   const agentMessages = useMemo(
-    () =>
-      activeAgent
-        ? state.messages.filter(
-            (msg) =>
-              msg.projectId === activeAgent.projectId && msg.agentId === activeAgent.agentId
-          )
-        : [],
-    [state.messages, activeAgent]
+    () => {
+      if (!activeAgent) {
+        return EMPTY_MESSAGES;
+      }
+      if (!activeAgentRawMessages) {
+        return EMPTY_MESSAGES;
+      }
+      return activeAgentRawMessages.every((msg) => msg.projectId === activeAgent.projectId)
+        ? activeAgentRawMessages
+        : activeAgentRawMessages.filter((msg) => msg.projectId === activeAgent.projectId);
+    },
+    [activeAgentRawMessages, activeAgent, EMPTY_MESSAGES]
   );
 
   const agentDiffs = useMemo(
@@ -674,18 +680,20 @@ export function App() {
   );
   const isSwarmLive = activeSwarmSession?.status === 'active';
 
-  // Hide any native child WKWebView whenever overlays open, panel collapses, or drag resizing runs
+  const browserOccluded = anyDialogOpen || isResizingRightPanel || Boolean(state.updateNotice);
+
+  // Hide any native Chromium WebContentsView whenever overlays/toasts open, panel collapses, or drag resizing runs
   useEffect(() => {
-    if (anyDialogOpen || isResizingRightPanel || !showRightWorkbench) {
+    if (browserOccluded || !showRightWorkbench) {
       void browserHideAll().catch(() => undefined);
     }
-  }, [anyDialogOpen, isResizingRightPanel, showRightWorkbench]);
+  }, [browserOccluded, showRightWorkbench]);
   const stageHeaderLeftPad = state.sidebarOpen
     ? 'pl-7'
     : macOverlay
       ? 'pl-[150px]'
       : 'pl-[84px]';
-  const isBootingDesktop = isTauriEnvironment() && state.connectionMode === 'connecting';
+  const isBootingDesktop = isDesktopShell() && state.connectionMode === 'connecting';
   const hasRealWorktree = Boolean(
     activeAgent &&
       activeAgent.isolationMode === 'git_worktree' &&
@@ -753,7 +761,6 @@ export function App() {
 
   return (
     <div
-      ref={shellGridRef}
       className="fg-shell-grid relative"
       style={{ '--right-panel-width': `${state.rightPanelWidth}px` } as CSSProperties}
       data-sidebar-open={state.sidebarOpen ? 'true' : 'false'}
@@ -1215,10 +1222,7 @@ export function App() {
           onUpdateTab={(tabId, patch) => store.updateWorkbenchTab(activeAgent.agentId, tabId, patch)}
           width={state.rightPanelWidth}
           sidebarOpen={state.sidebarOpen}
-          occluded={anyDialogOpen || isResizingRightPanel}
-          onPreviewWidthChange={(nextWidth) => {
-            shellGridRef.current?.style.setProperty('--right-panel-width', `${nextWidth}px`);
-          }}
+          occluded={browserOccluded}
           onWidthChange={(nextWidth) => store.setRightPanelWidth(nextWidth)}
           onResizingChange={setIsResizingRightPanel}
           onClose={() => store.toggleInspector(false)}
@@ -1280,7 +1284,7 @@ export function App() {
           setProjectDialogBindToDraft(false);
         }}
         onPickNativeFolder={
-          isTauriEnvironment()
+          isDesktopShell()
             ? async () => {
                 const picked = await pickWorkspaceDirectory();
                 if (picked) {
@@ -1323,6 +1327,7 @@ export function App() {
         onIngestDocument={async (input) => {
           await store.ingestKbDocument(input);
         }}
+        onIngestFile={(input) => store.ingestKbFile(input)}
         onDeleteDocument={(docId) => store.deleteKbDocument(docId)}
       />
 
@@ -1351,6 +1356,8 @@ export function App() {
         fetchedModelsByAccount={state.fetchedModelsByAccount}
         collections={state.kbCollections}
         documents={state.kbDocuments}
+        kbEmbeddingConfig={state.kbEmbeddingConfig}
+        kbEmbeddingStatus={state.kbEmbeddingStatus}
         onClose={() => {
           setSettingsDialogOpen(false);
           setSettingsNotice(null);
@@ -1369,7 +1376,7 @@ export function App() {
           await store.testMcpServer(id);
         }}
         onRevealDataDir={() => revealDataDir()}
-        onCheckForUpdate={() => store.checkForUpdate({ silent: false })}
+        onCheckForUpdate={() => store.checkForUpdate({ silent: false, source: 'settings' })}
         onDownloadUpdate={() => store.downloadUpdate({ silent: false })}
         onInstallUpdate={() => store.installAndRestartUpdate()}
         onSetAutoDownloadUpdates={(enabled) => store.setAutoDownloadUpdates(enabled)}
@@ -1400,8 +1407,82 @@ export function App() {
         onIngestKbDocument={async (input) => {
           await store.ingestKbDocument(input);
         }}
+        onIngestKbFile={(input) => store.ingestKbFile(input)}
+        onUpdateKbEmbeddingConfig={(params) => store.updateKbEmbeddingConfig(params)}
         onDeleteKbDocument={(docId) => store.deleteKbDocument(docId)}
       />
+
+      {/* Codex-Style Floating Top-Right Update Notice Toast (beneath 40px header, never collides with composer) */}
+      {state.updateNotice && (
+        <div
+          role={state.updateNotice.kind === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          data-update-toast={state.updateNotice.kind}
+          onMouseEnter={() => setUpdateToastHovered(true)}
+          onMouseLeave={() => setUpdateToastHovered(false)}
+          className="fg-popover-menu fixed top-[52px] right-4 z-40 flex max-w-[340px] items-center gap-2.5 px-3.5 py-2.5 ring-1 ring-inset ring-[var(--edge-subtle)]"
+        >
+          {state.updateNotice.kind === 'up-to-date' ? (
+            <>
+              <CheckCircle
+                size={16}
+                weight="fill"
+                className="shrink-0 text-[var(--tone-emerald)]"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--ink-primary)]">
+                {m.updater.upToDateToast(
+                  state.updateNotice.version || state.updateState.currentVersion || undefined
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => store.dismissUpdateNotice()}
+                className="shrink-0 rounded-md px-2 py-1 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+              >
+                {m.updater.toastOk}
+              </button>
+            </>
+          ) : (
+            <>
+              <WarningCircle
+                size={16}
+                weight="fill"
+                className="shrink-0 text-[var(--tone-rose)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                  {m.updater.checkFailedToast}
+                </p>
+                {state.updateNotice.message && (
+                  <p className="mt-0.5 line-clamp-2 text-[11.5px] text-[var(--ink-muted)]">
+                    {state.updateNotice.message}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  store.dismissUpdateNotice();
+                  void store.checkForUpdate({ silent: false, source: 'menu' });
+                }}
+                className="shrink-0 rounded-md px-2 py-1 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+              >
+                {m.updater.toastRetry}
+              </button>
+              <button
+                type="button"
+                aria-label={m.common.close}
+                onClick={() => store.dismissUpdateNotice()}
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+              >
+                <X size={13} weight="bold" aria-hidden="true" />
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

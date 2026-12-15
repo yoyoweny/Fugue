@@ -1,10 +1,15 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type {
-  KnowledgeIngestionPipeline,
-  SqliteKnowledgeStore,
-  SqliteTemporalKnowledgeEngine
+import { basename, extname, resolve as resolvePath } from 'node:path';
+import {
+  extractDocumentTextFromBuffer,
+  type EmbeddingProvider,
+  type ExtractedDocumentResult,
+  type KnowledgeIngestionPipeline,
+  type SqliteKnowledgeStore,
+  type SqliteTemporalKnowledgeEngine
 } from '@fugue/knowledge';
 import {
   clampSwarmMaxWorkers,
@@ -27,6 +32,7 @@ import {
   type BridgeListStatusRpcResult,
   type BridgeStatusSummary,
   type DaemonHandshakeBeacon,
+  type EmbeddingProviderMode,
   type EventEnvelope,
   type ExecutionPermissionMode,
   type ExplicitReasoningEffort,
@@ -34,6 +40,10 @@ import {
   type JsonRpcRequest,
   type JsonRpcResponse,
   type JsonRpcSuccess,
+  type KbGetEmbeddingConfigRpcResult,
+  type KbIngestFileRpcResult,
+  type KbUpdateEmbeddingConfigRpcParams,
+  type KbUpdateEmbeddingConfigRpcResult,
   type KnowledgeScope,
   type McpListServersRpcResult,
   type McpRemoveServerRpcResult,
@@ -175,6 +185,14 @@ export interface GatewayMcpController {
   ): Promise<McpServerRuntimeStatus>;
 }
 
+export interface GatewayKnowledgeEmbeddingController {
+  getConfig(): KbGetEmbeddingConfigRpcResult;
+  updateConfig(
+    params: KbUpdateEmbeddingConfigRpcParams
+  ): Promise<KbUpdateEmbeddingConfigRpcResult>;
+  getActiveEmbedder(): EmbeddingProvider;
+}
+
 export interface LocalDaemonGatewayOptions {
   /** Pre-generated 256-bit (or >= 32-char) token; randomly generated if omitted. */
   daemonToken?: string;
@@ -219,8 +237,10 @@ export interface LocalDaemonGatewayOptions {
   knowledgeEngine?: SqliteTemporalKnowledgeEngine;
   /** Optional SqliteKnowledgeStore enabling `kb.createCollection` and fallback KB metadata management RPCs. */
   knowledgeStore?: SqliteKnowledgeStore;
-  /** Optional KnowledgeIngestionPipeline enabling `kb.ingestDocument` RPC. */
+  /** Optional KnowledgeIngestionPipeline enabling `kb.ingestDocument` & `kb.ingestFile` RPCs. */
   knowledgeIngestion?: KnowledgeIngestionPipeline;
+  /** Optional live Knowledge Embedding controller enabling `kb.getEmbeddingConfig` & `kb.updateEmbeddingConfig` hot-swap RPCs. */
+  kbEmbeddingController?: GatewayKnowledgeEmbeddingController;
   /** Default embedding model ID used by `kb.createCollection` when omitted by caller. Default: `'hash-embed-v1'`. */
   defaultEmbeddingModel?: string;
   /** Default embedding dimension used by `kb.createCollection` when omitted by caller. Default: `128`. */
@@ -266,6 +286,13 @@ const VALID_CLEARANCE_TIERS = new Set<AccessClearanceTier>([
   'confidential'
 ]);
 const VALID_KB_SCOPES = new Set<KnowledgeScope>(['global', 'project']);
+const VALID_EMBEDDING_MODES = new Set<EmbeddingProviderMode>([
+  'auto',
+  'openai-compat',
+  'gemini',
+  'hash'
+]);
+const MAX_KB_INGEST_FILE_BYTES = 20 * 1024 * 1024;
 const VALID_TEMPORAL_STATUSES = new Set<TemporalDocStatus>(['active', 'superseded', 'archived']);
 const VALID_THINKING_SUPPORT = new Set<ThinkingSupportMode>(['none', 'always_on', 'effort_levels']);
 const VALID_THINKING_METADATA_SOURCES = new Set<ThinkingMetadataSource>([
@@ -661,6 +688,7 @@ export class LocalDaemonGateway {
   private readonly knowledgeEngine?: SqliteTemporalKnowledgeEngine;
   private readonly knowledgeStore?: SqliteKnowledgeStore;
   private readonly knowledgeIngestion?: KnowledgeIngestionPipeline;
+  private readonly kbEmbeddingController?: GatewayKnowledgeEmbeddingController;
   private readonly defaultEmbeddingModel: string;
   private readonly defaultEmbeddingDim: number;
   private readonly daemonToken: string;
@@ -697,6 +725,7 @@ export class LocalDaemonGateway {
     this.knowledgeEngine = options.knowledgeEngine;
     this.knowledgeStore = options.knowledgeStore;
     this.knowledgeIngestion = options.knowledgeIngestion;
+    this.kbEmbeddingController = options.kbEmbeddingController;
     this.defaultEmbeddingModel = options.defaultEmbeddingModel ?? 'hash-embed-v1';
     this.defaultEmbeddingDim = options.defaultEmbeddingDim ?? 128;
 
@@ -2642,10 +2671,15 @@ export class LocalDaemonGateway {
         const collectionId =
           readRpcOptionalString(params, 'collectionId')?.trim() ||
           `col_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const activeEmbedder = this.kbEmbeddingController?.getActiveEmbedder();
         const embeddingModel =
-          readRpcOptionalString(params, 'embeddingModel')?.trim() || this.defaultEmbeddingModel;
+          readRpcOptionalString(params, 'embeddingModel')?.trim() ||
+          activeEmbedder?.modelId ||
+          this.defaultEmbeddingModel;
         const embeddingDim =
-          readRpcOptionalFiniteNumber(params, 'embeddingDim') ?? this.defaultEmbeddingDim;
+          readRpcOptionalFiniteNumber(params, 'embeddingDim') ??
+          activeEmbedder?.dimensions ??
+          this.defaultEmbeddingDim;
 
         return kbStore.createCollection({
           collectionId,
@@ -2688,6 +2722,197 @@ export class LocalDaemonGateway {
           ...(changeSummary !== undefined ? { changeSummary } : {})
         });
       });
+
+      this.registerMethod('kb.ingestFile', async (params): Promise<KbIngestFileRpcResult> => {
+        const collectionId = readRpcRequiredString(params, 'collectionId');
+        const fileName = readRpcRequiredString(params, 'fileName').trim();
+        const rawFilePath = readRpcOptionalString(params, 'filePath')?.trim();
+        const rawContentBase64 = readRpcOptionalString(params, 'contentBase64');
+        const rawContentText = readRpcOptionalString(params, 'contentText');
+
+        let bytes: Uint8Array;
+        let sourceUri: string;
+
+        if (rawFilePath && rawFilePath.length > 0) {
+          const resolved = resolvePath(rawFilePath);
+          const lowerBase = basename(resolved).toLowerCase();
+          if (lowerBase === 'provider-credentials.json' || lowerBase === 'vault-key.bin') {
+            throw new OrchestratorValidationError(
+              'Refusing to ingest private daemon credential storage files.'
+            );
+          }
+          const fileStat = await stat(resolved).catch(() => undefined);
+          if (!fileStat) {
+            throw new OrchestratorNotFoundError(`File not found: ${resolved}`);
+          }
+          if (!fileStat.isFile()) {
+            throw new OrchestratorValidationError(`Path is not a readable file: ${resolved}`);
+          }
+          if (fileStat.size > MAX_KB_INGEST_FILE_BYTES) {
+            throw new OrchestratorValidationError(
+              `File "${fileName}" exceeds the 20 MiB knowledge ingestion limit (${fileStat.size} bytes).`
+            );
+          }
+          const buf = await readFile(resolved);
+          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          sourceUri = `file://${resolved}`;
+        } else if (rawContentBase64 !== undefined) {
+          const buf = Buffer.from(rawContentBase64, 'base64');
+          if (buf.byteLength > MAX_KB_INGEST_FILE_BYTES) {
+            throw new OrchestratorValidationError(
+              `File "${fileName}" exceeds the 20 MiB knowledge ingestion limit.`
+            );
+          }
+          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          sourceUri = `upload://${fileName}`;
+        } else if (rawContentText !== undefined) {
+          const buf = Buffer.from(rawContentText, 'utf8');
+          if (buf.byteLength > MAX_KB_INGEST_FILE_BYTES) {
+            throw new OrchestratorValidationError(
+              `File "${fileName}" exceeds the 20 MiB knowledge ingestion limit.`
+            );
+          }
+          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          sourceUri = `upload://${fileName}`;
+        } else {
+          throw new OrchestratorValidationError(
+            'RPC method "kb.ingestFile" requires at least one of "filePath", "contentBase64", or "contentText".'
+          );
+        }
+
+        let extracted: ExtractedDocumentResult;
+        try {
+          extracted = extractDocumentTextFromBuffer(bytes, fileName);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new OrchestratorValidationError(
+            `Failed to extract text from "${fileName}": ${detail}`
+          );
+        }
+
+        if (extracted.text.trim().length === 0) {
+          throw new OrchestratorValidationError(
+            extracted.warning ?? `No extractable text found in "${fileName}".`
+          );
+        }
+
+        const rawTier = readRpcOptionalString(params, 'accessTier');
+        if (rawTier !== undefined && !VALID_CLEARANCE_TIERS.has(rawTier as AccessClearanceTier)) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "accessTier" must be "public", "internal", or "confidential", got "${rawTier}".`
+          );
+        }
+        const collectionMeta = kbStore?.getCollection(collectionId);
+        const accessTier: AccessClearanceTier =
+          (rawTier as AccessClearanceTier | undefined) ?? collectionMeta?.defaultTier ?? 'internal';
+
+        const baseTitle = basename(fileName, extname(fileName)).trim() || fileName;
+        const title = readRpcOptionalString(params, 'title')?.trim() || baseTitle;
+        const version = readRpcOptionalString(params, 'version')?.trim() || 'v1';
+        const effectiveFrom =
+          readRpcOptionalString(params, 'effectiveFrom')?.trim() ||
+          new Date().toISOString().slice(0, 10);
+        const explicitLineage = readRpcOptionalString(params, 'lineageId')?.trim();
+        const slug = baseTitle
+          .toLowerCase()
+          .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 36);
+        const lineageHash = createHash('sha256').update(fileName).digest('hex').slice(0, 8);
+        const lineageId =
+          explicitLineage && explicitLineage.length > 0
+            ? explicitLineage
+            : `file_${slug || 'doc'}_${lineageHash}`;
+        const changeSummary = readRpcOptionalString(params, 'changeSummary');
+
+        const ingestResult = await kbIngestion.ingestDocument({
+          collectionId,
+          lineageId,
+          title,
+          version,
+          effectiveFrom,
+          accessTier,
+          sourceUri,
+          content: extracted.text,
+          ...(changeSummary !== undefined ? { changeSummary } : {})
+        });
+
+        return {
+          ...ingestResult,
+          format: extracted.format,
+          extractedChars: extracted.text.length,
+          ...(extracted.pageCount !== undefined ? { pageCount: extracted.pageCount } : {}),
+          ...(extracted.warning !== undefined ? { warning: extracted.warning } : {})
+        };
+      });
+    }
+
+    const kbEmbeddingController = this.kbEmbeddingController;
+    if (kbEmbeddingController) {
+      this.registerMethod('kb.getEmbeddingConfig', (): KbGetEmbeddingConfigRpcResult => {
+        return kbEmbeddingController.getConfig();
+      });
+
+      this.registerMethod(
+        'kb.updateEmbeddingConfig',
+        async (params): Promise<KbUpdateEmbeddingConfigRpcResult> => {
+          const rawMode = readRpcRequiredString(params, 'mode');
+          if (!VALID_EMBEDDING_MODES.has(rawMode as EmbeddingProviderMode)) {
+            throw new OrchestratorValidationError(
+              `RPC parameter "mode" must be auto|openai-compat|gemini|hash, got "${rawMode}".`
+            );
+          }
+          const readNullableString = (field: string): string | null | undefined => {
+            if (!(field in params)) {
+              return undefined;
+            }
+            const val = params[field];
+            if (val === null) {
+              return null;
+            }
+            if (val === undefined) {
+              return undefined;
+            }
+            if (typeof val !== 'string') {
+              throw new OrchestratorValidationError(
+                `RPC parameter "${field}" must be a string or null.`
+              );
+            }
+            return val;
+          };
+          const readNullableNumber = (field: string): number | null | undefined => {
+            if (!(field in params)) {
+              return undefined;
+            }
+            const val = params[field];
+            if (val === null) {
+              return null;
+            }
+            if (val === undefined) {
+              return undefined;
+            }
+            if (typeof val !== 'number' || !Number.isFinite(val)) {
+              throw new OrchestratorValidationError(
+                `RPC parameter "${field}" must be a finite number or null.`
+              );
+            }
+            return val;
+          };
+
+          const baseUrl = readNullableString('baseUrl');
+          const model = readNullableString('model');
+          const credentialProviderId = readNullableString('credentialProviderId');
+          const dimensions = readNullableNumber('dimensions');
+
+          return kbEmbeddingController.updateConfig({
+            mode: rawMode as EmbeddingProviderMode,
+            ...(baseUrl !== undefined ? { baseUrl } : {}),
+            ...(model !== undefined ? { model } : {}),
+            ...(credentialProviderId !== undefined ? { credentialProviderId } : {}),
+            ...(dimensions !== undefined ? { dimensions } : {})
+          });
+        }
+      );
     }
 
     if (kbEngine) {

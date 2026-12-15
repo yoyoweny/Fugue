@@ -56,26 +56,31 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    Host["Cross-Platform Host Container: Tauri 2 Rust Shell (Notarized macOS .dmg / Windows .msi) · Web Preview · Headless CLI"]
+    Host["Cross-Platform Host Container: Electron 35+ Shell (Chromium 134 + Built-in Node.js 22 · Notarized macOS .dmg/.zip · Windows/Linux) · Web Preview · Headless CLI"]
 
-    Host --> Boot["Sidecar Daemon Supervisor (Ephemeral Port Binding + Per-Launch 256-bit Bearer Token Handshake)"]
-    Host --> StoreUI["Frontend State Sync Engine (Global SSE + seq-Cursor Catch-Up + Adaptive Stream Batcher)"]
-    StoreUI --> Views["Core Workviews: Multi-Project/Agent Tree · Chat & Unified Diff Review · Scoped KB & Citation Cards · Harness Inspector"]
+    Host --> Boot["Sidecar Daemon Supervisor (ELECTRON_RUN_AS_NODE=1 · Ephemeral Port + 256-bit Bearer Token + safeStorage AES-256-GCM Vault Key)"]
+    Host --> NativeWB["Embedded Native Workbench (WebContentsView Multi-Tab Chrome + DevTools · @lydell/node-pty + xterm.js · electron-updater)"]
+    Host --> StoreUI["Frontend State Sync Engine (Global SSE + seq-Cursor Catch-Up + Adaptive Stream Batcher + GPU Ghost Resize Guide)"]
+    StoreUI --> Views["Core Workviews: Multi-Project/Agent Tree · Chat & Diff Review · 4-Tab Swarm Hive Cockpit · Scoped KB Manager · Harness Inspector"]
 ```
 
 ### 2.2 Low-Level Implementation Details
 
-1. **Sidecar Daemon Bootstrap & Local HTTP/SSE IPC Security (Anti-CSRF / Anti-DNS-Rebinding)**:
+1. **Electron Sidecar Daemon Bootstrap, OS-Keychain Vault & Local HTTP/SSE Security (Anti-CSRF / Anti-DNS-Rebinding)**:
    * Listening on a static unauthenticated localhost port exposes local coding agents to cross-origin request forgery or DNS rebinding attacks from malicious browser tabs.
-   * **Handshake & Transport Protocol**:
-     1. On launch, the Tauri host generates a cryptographic 32-byte (256-bit) `daemonToken` and spawns the headless daemon sidecar bound to `127.0.0.1:0` (OS-assigned ephemeral port).
-     2. The sidecar prints a single readiness beacon `{ "port": 54321, "status": "ready" }` to `stdout`.
-     3. The frontend retrieves `{ port, daemonToken }` via Tauri IPC and authenticates every `POST /rpc` (JSON-RPC 2.0) command and `GET /events?scope=all&clientId=<id>` Server-Sent Events (SSE) stream using `Authorization: Bearer <daemonToken>` plus strict `Origin` and loopback `Host` allowlist validation; unauthorized origins or hosts are rejected immediately (`403 Forbidden`), and missing/invalid bearer tokens fail with `401 Unauthorized`.
-2. **Adaptive Batched Stream Rendering & Resilient Multiplexed SSE**:
-   * When multiple concurrent agents stream tokens simultaneously, per-token React re-renders cause UI jank. Ephemeral in-memory `message.delta` frames accumulate inside `StreamDeltaBatcher` (24ms foreground / 96ms background flush cadence) with per-agent `messagesByAgent` array isolation so background streaming never triggers foreground re-renders.
-   * A single multiplexed SSE connection (`GET /events?scope=all&clientId=<id>`) delivers events across all projects without hitting browser HTTP/1.1 connection caps, hardened with server-side `clientId` socket eviction on reconnect, 15-second `: ping` keep-alive heartbeats, and a 35-second client stale-stream watchdog. Durable `EventEnvelope` frames carry monotonically increasing per-project sequence numbers `seq` persisted in SQLite `event_log`; closing the window leaves the background daemon running, and reopening catches up cleanly via `session.getHistory` and `lastSeenSeq` replay cursors (`GET /events?projectId=<id>&lastSeenSeq=<n>`).
-3. **Harness Runtime Inspector Data Plumbing**:
-   * Consumes exact kernel telemetry events (`turn.llm_request` with raw JSON payload and cache breakpoint markers, `turn.llm_response` with `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `ttftMs`, and `context.compacted` slot diffs) without client-side guesswork.
+   * **Zero-Prerequisite Handshake & Transport Protocol**:
+     1. On launch, the Electron 35+ main process generates a cryptographic 32-byte (256-bit) `daemonToken`, provisions/loads a persistent 256-bit master key via Electron `safeStorage` (macOS Keychain / Windows DPAPI / Linux libsecret) as `FUGUE_VAULT_KEY`, and spawns the bundled `daemon.mjs` sidecar using Electron's built-in Node.js 22 runtime (`process.execPath` with `ELECTRON_RUN_AS_NODE=1` — zero external Node.js installation required) bound strictly to `127.0.0.1:0` (OS-assigned ephemeral port).
+     2. `LocalProviderVault` encrypts `provider-credentials.json` at rest as an authenticated AES-256-GCM envelope (`{ version: 2, algorithm: 'aes-256-gcm', iv, tag, ciphertext }`, atomic `0o600` writes) and seamlessly migrates existing v1 plain-text vaults on startup.
+     3. The sidecar prints a single readiness beacon `{ "port": 54321, "status": "ready" }` to `stdout`.
+     4. The renderer loads from the privileged `fugue://app` origin (avoiding `file://` opaque origin pitfalls), retrieves `{ port, daemonToken }` through context-isolated preload IPC (`window.fugueDesktop`), and authenticates every `POST /rpc` (JSON-RPC 2.0) command and `GET /events?scope=all&clientId=<id>` Server-Sent Events (SSE) stream using `Authorization: Bearer <daemonToken>` plus strict `Origin` and loopback `Host` allowlist validation (`403 Forbidden` on mismatch).
+2. **Embedded Chromium Browser, Interactive PTY, Auto-Update & 120 FPS UI Ergonomics**:
+   * **Multi-Tab Browser (`WebContentsView`)**: Renders real isolated Chromium tabs (`persist:fugue-browser` session partition, strict `http://`/`https://` navigation validation, back/forward/reload and live DevTools inspector).
+   * **Interactive Terminal**: Backed by `@lydell/node-pty` + `xterm.js` with multi-tab shells and clean process teardown on exit.
+   * **In-Place Auto-Update (`electron-updater`)**: Native GitHub Releases update pipeline (`latest-mac.yml`) with in-place menu bar checking (quiet Sidebar progress pill + non-disruptive floating toast on `up-to-date`, never forcing navigation to Settings) and graceful daemon shutdown before restart.
+   * **Adaptive Batched Stream Rendering, 120 FPS Ghost Resize & Resilient Multiplexed SSE**: Ephemeral in-memory `message.delta` frames accumulate inside `StreamDeltaBatcher` (24ms foreground / 96ms background flush cadence) with per-agent `messagesByAgent` array isolation so background streaming never triggers foreground re-renders; right-workbench resizing renders a GPU-composited `translate3d` ghost vertical hairline guide with zero CSS Grid layout reflows during drag. A single multiplexed SSE connection (`GET /events?scope=all&clientId=<id>`) delivers events across all projects with `clientId` socket eviction, 15-second `: ping` heartbeats, 35-second stale-stream watchdog, and `session.getHistory` + `lastSeenSeq` catch-up replay.
+3. **Harness Runtime Inspector & 4-Tab Swarm Hive Cockpit**:
+   * **Harness Inspector** consumes exact kernel telemetry events (`turn.llm_request` with raw JSON payload and cache breakpoints, `turn.llm_response` with `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `ttftMs`, read-only estimated USD turn/session cost, and `context.compacted` slot diffs) without client-side guesswork.
+   * **Native Swarm Cockpit** presents a flat 4-tab underline interface (`Overview · Board · Members · Graph`) featuring a responsive hexagonal SVG **Swarm Hive Graph** (central Coordinator + surrounding worker hex tiles, semantic status rings, curved directed `@mention` edges, and an interactive timeline scrubber stepping through `#1..#N` board messages or drilling directly into worker transcripts).
 
 ---
 
@@ -240,7 +245,8 @@ CREATE TABLE event_log (
 Underneath flexible collaboration (whether two agents belong to the same `CollabGroup`, separate groups, or standalone sessions), Layer 2 transparently enforces three physical safeguards across the workspace:
 1. **Symlink-Safe Canonical Sandbox Validation**: Resolves `fs.realpath` on every target path, guaranteeing strict containment within `projectId`'s `workspace_root` and blocking `.git/hooks` / `.git/config` escape vectors.
 2. **Same-Tree Optimistic Concurrency (`File Lease + OCC`)**: Tracks `(agentId, path) -> lastReadSha256` on `read_file` and validates current disk hashes inside an atomic in-process `Lease(projectId, path)` mutex on `edit_file`, returning `STALE_FILE_STATE` with fresh surrounding lines if two agents touch the same shared file concurrently.
-3. **On-Demand `Git Worktree` Branch Isolation**: Allows heavy parallel tasks to mount isolated `git worktree` branches (`ca/<proj>/<alias>`) with `git merge-tree` conflict dry-runs prior to unified Diff review.
+3. **On-Demand `Git Worktree` Branch Isolation with Dirty-Check Safety**: Allows heavy parallel tasks to mount isolated `git worktree` branches (`ca/<proj>/<alias>`) with `git merge-tree` conflict dry-runs prior to unified Diff review, and inspects uncommitted changes and unmerged commits before switching back to `shared_tree` (refusing unsafe removal unless explicitly forced).
+4. **Persistent Native Swarm Sessions**: Persists active Swarm topologies, worker telemetry, and sequential `#seq` board histories in SQLite (`swarm_sessions`), cleanly reconciling interrupted sessions across daemon restarts while keeping the 4-tab Swarm Cockpit (`Overview · Board · Members · Graph`) and hexagonal Hive Graph replayable.
 
 ---
 
@@ -306,7 +312,7 @@ stateDiagram-v2
   Persisted under `<projectData>/anchors/` and mounted verbatim on every turn:
   1. `project-rules.md`: Hierarchical repository rule files (`AGENTS.md`).
   2. `session-goal-anchor.json`: Verbatim initial prompt plus an append-only list of explicit user hard constraints—never paraphrased by summarization calls.
-  3. `collab-group-snapshot.md` (mounted **only** if the agent belongs to an active `CollabGroup`; omitted for standalone agents): Live group roster (`member_alias` & natural-language `role_directive`), this member's agreed collaboration role, active group task briefs, and pinned contracts.
+  3. `collab-group-snapshot.md` (mounted **only** if the agent belongs to an active `CollabGroup`; omitted for standalone agents): Live group roster (`member_alias` & natural-language `role_directive`), this member's agreed collaboration role, active group task briefs, and pinned contracts—placed inside uncached **Segment 4 (`dynamic_tail`)** so dynamic task/board updates never invalidate prompt-cached Segments 1–3.
 
 * **Tier 1: Sliding-Window Payload Archiver (Zero Inference Cost)**  
   * Preserves all tool outputs verbatim inside the hot window of the most recent `R = 6` turns (protecting active debugging context and recent cache prefixes).
@@ -397,10 +403,10 @@ To achieve >80% Prompt Cache hit rates across Anthropic, OpenAI, DeepSeek, Qwen,
 ```mermaid
 flowchart TB
     subgraph Ingest["Pipeline 1: Low-Priority Background Ingestion Worker (Zero UI Blocking)"]
-        RawDoc["Source Corpora (Markdown / PDF / DOCX / HTML / Policy Specs)"]
+        RawDoc["Source Corpora (Pure-Node .pdf / .docx / .html / .md / .txt via kb.ingestFile)"]
         HashChk["1. SHA-256 Incremental Diff & Temporal Lineage Transition (Marks prior version superseded)"]
         Parser["2. AST Structure-Aware Chunking (Section Breadcrumbs · Atomic Tables/Code · Contextual Header Prepending)"]
-        EmbedAPI["3. Batched Async Embedding Queue (Batch=32 to Remote or LAN Endpoint · Zero Local CPU Contention)"]
+        EmbedAPI["3. Live Configurable Embedding Pipeline (OpenAI-Compat / Google Gemini / Local Hash · Hot-Swappable via kb.updateEmbeddingConfig)"]
         AtomicWrite["4. Single-Transaction SQLite WAL Dual-Index Commit (Metadata + FTS5 Inverted Index + BLOB Vector Table)"]
 
         RawDoc --> HashChk --> Parser --> EmbedAPI --> AtomicWrite
@@ -410,7 +416,7 @@ flowchart TB
         QIn["Agent Tool Invocation (kb_search / kb_history / kb_read_section)"]
         ACL["1. Hard SQL Pre-Filter (Global+Project Scope · Agent Clearance Tier · status='active' or asOfDate)"]
         Lex["2A. Lexical Recall: SQLite FTS5 (BM25 · Exact Policy IDs, Acronyms & Clauses -> Top-30)"]
-        Vec["2B. Semantic Vector Recall: InProcessBlobVectorIndex (TypedArray Cosine KNN · Paraphrased Intent -> Top-30)"]
+        Vec["2B. Semantic Vector Recall: InProcessBlobVectorIndex (Cached Contiguous Float32Array Matrix KNN · Paraphrased Intent -> Top-30)"]
         Fusion["3. Reciprocal Rank Fusion (RRF) (+ Optional Enterprise Cross-Encoder Reranker -> Top-6)"]
         CiteOut["4. Section Context Assembly & Mandatory Citation Envelope (Title / Version / Effective Date / Lines)"]
 
@@ -427,7 +433,7 @@ flowchart TB
 
 #### 2. Storage Engine & Exact Memory Footprint Budget (Why App Launch Never Lags)
 
-Desktop AI clients lag when they bundle standalone vector databases (Chroma, Qdrant, Milvus) or local Python PyTorch processes consuming `1.5 GB – 3 GB` RAM idle. Fugue unifies relational metadata, lexical inverted search, and vector KNN inside a **single embedded SQLite (WAL) file using built-in `FTS5` + `InProcessBlobVectorIndex`** (a zero-native-dependency TypedArray cosine scan over SQLite `BLOB` vectors behind the pluggable `VectorIndexBackend` interface). Storing quantized vectors directly as SQLite BLOBs intentionally eliminates native C extension ABI and cross-platform code-signing/notarization friction across macOS and Windows, with Worker Thread offloading planned when scaling to very large corpora:
+Desktop AI clients lag when they bundle standalone vector databases (Chroma, Qdrant, Milvus) or local Python PyTorch processes consuming `1.5 GB – 3 GB` RAM idle. Fugue unifies relational metadata, lexical inverted search, and vector KNN inside a **single embedded SQLite (WAL) file using built-in `FTS5` + `InProcessBlobVectorIndex`** (a zero-native-dependency vector backend persisting Int8/Float32 SQLite `BLOB` vectors and serving queries from a **cached per-scope contiguous `Float32Array` matrix + `Float64Array` rowid index** with incremental invalidation on upsert/delete). Pure-Node document extractors (`packages/knowledge/src/extractors.ts`) parse `.pdf` (raw & `FlateDecode` streams, `ToUnicode` CMaps, UTF-16BE), `.docx` (built-in `node:zlib` ZIP + OOXML tables/headings), and `.html` cleanly up to 20 MiB via `kb.ingestFile`, while `kb.getEmbeddingConfig` / `kb.updateEmbeddingConfig` hot-swap between `OpenAI-compatible`, `Google Gemini`, and `local hash` embedding providers reusing OS-keychain vault credentials:
 
 * **Concrete Resource Footprint Calculation**:
   * For a large enterprise corpus of **5,000 policy/spec documents** (~**100,000 chunks**) indexed at `1024` dimensions:
@@ -517,7 +523,7 @@ Naive fixed-character splitting shatters tables and strips subject context (e.g.
      * *Lineage Evolution Mode (`kb_history(lineageId)`)*: Walks `supersedes_doc_id` links to return the complete version timeline (`v1.0 -> v2.0 -> v3.1`) and clause diffs.
 2. **Step 2 — Dual-Path Top-K Recall**:
    * **Lexical Path (FTS5 BM25)**: Retrieves `Top-30` filtered chunks ranked $\text{rank}_{\text{lex}}(c) \in \{1..30\}$ (guaranteeing exact hits on policy numbers like `SEC-2026-04`, acronyms, and error codes).
-   * **Vector Path (`InProcessBlobVectorIndex` Cosine KNN)**: Embeds the query (backed by an LRU query-embedding cache) and scans SQLite `kb_chunks_vec` Int8/Float32 BLOBs restricted to the SQL pre-filtered candidate documents via TypedArray cosine similarity to retrieve `Top-30` chunks ranked $\text{rank}_{\text{vec}}(c) \in \{1..30\}$ (with Worker Thread offloading planned for massive corpora).
+   * **Vector Path (`InProcessBlobVectorIndex` Cached Contiguous Float32Array KNN)**: Embeds the query using the active live Embedding provider (`OpenAI-compatible`, `Google Gemini`, or `HashEmbeddingProvider`, backed by an LRU query-embedding cache) and runs a tight dot-product scan over the cached L2-normalized contiguous `Float32Array` matrix for the SQL pre-filtered candidate documents (incrementally invalidated on document upsert/delete) to retrieve `Top-30` chunks ranked $\text{rank}_{\text{vec}}(c) \in \{1..30\}$.
 3. **Step 3 — Reciprocal Rank Fusion (RRF) & Optional Cross-Encoder Reranking**:
    * Because unbounded BM25 scores and `[0, 2]` cosine distances are incommensurable, results merge via scale-invariant **Reciprocal Rank Fusion** ($k = 60$, configurable weights $w_{\text{lex}} = 1.0, w_{\text{vec}} = 1.0$):
      $$\text{Score}_{\text{RRF}}(c) = \frac{w_{\text{lex}}}{60 + \text{rank}_{\text{lex}}(c)} + \frac{w_{\text{vec}}}{60 + \text{rank}_{\text{vec}}(c)}$$
@@ -573,7 +579,7 @@ Fugue/
 ├── package.json & pnpm-workspace.yaml
 ├── .github/workflows/                      # CI Verification, Secret Scanning & Signed/Notarized Release Pipelines
 ├── apps/
-│   └── desktop/                            # [Layer 1] Tauri 2 + React Client (Sidecar Handshake & 60fps Stream Buffer)
+│   └── desktop/                            # [Layer 1] Electron 35+ + React Desktop Shell (Built-in Node 22 Sidecar, WebContentsView, node-pty, safeStorage Keychain & 120fps Stream/Resize)
 └── packages/
     ├── cli/                                # [Layer 1] Headless Terminal Client & Automation Entry
     ├── protocol/                           # [Shared Contract] JSON-RPC / EventEnvelope / AnchoredStateCard / KB Schemas

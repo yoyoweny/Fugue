@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   ArrowUpRight,
   Books,
@@ -7,17 +7,25 @@ import {
   FolderPlus,
   MagnifyingGlass,
   Trash,
-  UploadSimple
+  UploadSimple,
+  WarningCircle
 } from '@phosphor-icons/react';
 import type {
   AccessClearanceTier,
+  EmbeddingProviderConfig,
+  EmbeddingProviderMode,
+  KbEmbeddingActiveStatus,
+  KbIngestFileRpcResult,
+  KbUpdateEmbeddingConfigRpcParams,
+  KbUpdateEmbeddingConfigRpcResult,
   KnowledgeCollection,
   KnowledgeDocumentMeta,
   KnowledgeScope,
+  ProviderCredentialStatus,
   TemporalDocStatus
 } from '@fugue/protocol';
 import { formatAccessTier, getMessages, type EffectiveLocale } from '../i18n';
-import { isTauriWebView, pickAndReadTextFile } from '../services/updater-client';
+import { isDesktopShell, pickKbFile } from '../services/desktop-bridge';
 import { SelectMenu } from './ui/SelectMenu';
 
 export interface CreateKbCollectionInput {
@@ -45,16 +53,107 @@ export interface IngestKbDocumentInput {
   defaultCollectionName?: string;
 }
 
+export interface IngestKbFileInput {
+  collectionId: string;
+  filePath?: string;
+  fileName: string;
+  contentBase64?: string;
+  contentText?: string;
+  lineageId: string;
+  title: string;
+  version: string;
+  effectiveFrom: string;
+  accessTier: AccessClearanceTier;
+  changeSummary?: string;
+  scope?: KnowledgeScope;
+  projectId?: string;
+  defaultCollectionName?: string;
+}
+
 export interface KnowledgeManagerViewProps {
   locale: EffectiveLocale;
   scopeMode: KnowledgeScope;
   projectId?: string;
   collections: KnowledgeCollection[];
   documents: KnowledgeDocumentMeta[];
+  embeddingConfig?: EmbeddingProviderConfig;
+  embeddingStatus?: KbEmbeddingActiveStatus;
+  providerAccounts?: ProviderCredentialStatus[];
   onInspectDocument: (docId: string) => void;
   onCreateCollection?: (input: CreateKbCollectionInput) => Promise<KnowledgeCollection | void>;
   onIngestDocument?: (input: IngestKbDocumentInput) => Promise<void>;
+  onIngestFile?: (input: IngestKbFileInput) => Promise<KbIngestFileRpcResult | void>;
+  onUpdateEmbeddingConfig?: (
+    params: KbUpdateEmbeddingConfigRpcParams
+  ) => Promise<KbUpdateEmbeddingConfigRpcResult | void>;
   onDeleteDocument?: (docId: string) => Promise<void>;
+}
+
+const SUPPORTED_DOC_EXTENSIONS = new Set([
+  '.pdf',
+  '.docx',
+  '.md',
+  '.markdown',
+  '.txt',
+  '.html',
+  '.htm',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.rst',
+  '.csv',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.py'
+]);
+
+const DAEMON_EXTRACTED_EXTENSIONS = new Set(['.pdf', '.docx', '.html', '.htm']);
+
+function getFileExtension(fileName: string): string {
+  const idx = fileName.lastIndexOf('.');
+  return idx >= 0 ? fileName.slice(idx).toLowerCase() : '';
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function formatEmbeddingStatusBadge(
+  status: KbEmbeddingActiveStatus | undefined,
+  isZh: boolean
+): string {
+  if (!status) {
+    return isZh ? '本地哈希 · 256d' : 'Hash · 256d';
+  }
+  const modeLabel =
+    status.activeMode === 'openai-compat'
+      ? 'OpenAI'
+      : status.activeMode === 'gemini'
+        ? 'Gemini'
+        : isZh
+          ? '本地哈希'
+          : 'Hash';
+  return `${modeLabel} · ${status.dimensions}d`;
 }
 
 function deriveLineageId(title: string): string {
@@ -82,11 +181,11 @@ function hasBinaryBytes(bytes: Uint8Array): boolean {
   return false;
 }
 
-function formatBinaryFileError(fileName: string, locale: EffectiveLocale): string {
+function formatUnsupportedBinaryError(fileName: string, locale: EffectiveLocale): string {
   if (locale === 'zh-CN') {
-    return `检测到二进制文件「${fileName}」：暂不支持直接解析 .pdf / .docx / 图片等二进制格式，请先导出为纯文本或 Markdown (.md / .txt) 后再导入。`;
+    return `暂不支持解析「${fileName}」：目前支持 .pdf、.docx、.md、.txt、.html、.json、.csv、.yaml 文档格式。`;
   }
-  return `Binary file detected ("${fileName}"): binary formats (.pdf, .docx, images) cannot be imported directly. Please export as plain text or Markdown (.md / .txt) first.`;
+  return `Unsupported binary format ("${fileName}"): supported formats are .pdf, .docx, .md, .txt, .html, .json, .csv, and .yaml.`;
 }
 
 function getDefaultCollectionName(scopeMode: KnowledgeScope, locale: EffectiveLocale): string {
@@ -102,12 +201,18 @@ export function KnowledgeManagerView({
   projectId,
   collections,
   documents,
+  embeddingConfig,
+  embeddingStatus,
+  providerAccounts,
   onInspectDocument,
   onCreateCollection,
   onIngestDocument,
+  onIngestFile,
+  onUpdateEmbeddingConfig,
   onDeleteDocument
 }: KnowledgeManagerViewProps) {
   const m = getMessages(locale);
+  const isZh = locale === 'zh-CN';
   const [statusFilter, setStatusFilter] = useState<'all' | TemporalDocStatus>('all');
   const [query, setQuery] = useState('');
   const searchId = useId();
@@ -116,6 +221,35 @@ export function KnowledgeManagerView({
   const [activeForm, setActiveForm] = useState<'none' | 'collection' | 'document'>('none');
   const [formBusy, setFormBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [ingestFeedback, setIngestFeedback] = useState<{
+    tone: 'success' | 'warning';
+    text: string;
+  } | null>(null);
+
+  // Embedding provider configuration state (Global KB only)
+  const [embedMode, setEmbedMode] = useState<EmbeddingProviderMode>(
+    embeddingConfig?.mode ?? 'auto'
+  );
+  const [embedBaseUrl, setEmbedBaseUrl] = useState(embeddingConfig?.baseUrl ?? '');
+  const [embedModel, setEmbedModel] = useState(embeddingConfig?.model ?? '');
+  const [embedCredentialId, setEmbedCredentialId] = useState(
+    embeddingConfig?.credentialProviderId ?? ''
+  );
+  const [embedSaving, setEmbedSaving] = useState(false);
+  const [embedError, setEmbedError] = useState<string | null>(null);
+  const [embedSaved, setEmbedSaved] = useState(false);
+
+  useEffect(() => {
+    setEmbedMode(embeddingConfig?.mode ?? 'auto');
+    setEmbedBaseUrl(embeddingConfig?.baseUrl ?? '');
+    setEmbedModel(embeddingConfig?.model ?? '');
+    setEmbedCredentialId(embeddingConfig?.credentialProviderId ?? '');
+  }, [
+    embeddingConfig?.mode,
+    embeddingConfig?.baseUrl,
+    embeddingConfig?.model,
+    embeddingConfig?.credentialProviderId
+  ]);
 
   // Create collection draft
   const [colName, setColName] = useState('');
@@ -128,9 +262,20 @@ export function KnowledgeManagerView({
   const [docTier, setDocTier] = useState<AccessClearanceTier>('internal');
   const [docSourceUri, setDocSourceUri] = useState('');
   const [docContent, setDocContent] = useState('');
-  const [loadedFileMeta, setLoadedFileMeta] = useState<{ fileName: string; chars: number } | null>(
-    null
-  );
+  const [stagedFile, setStagedFile] = useState<{
+    fileName: string;
+    filePath?: string;
+    contentBase64?: string;
+    contentText?: string;
+    sizeBytes: number;
+    isDaemonExtracted: boolean;
+  } | null>(null);
+  const [loadedFileMeta, setLoadedFileMeta] = useState<{
+    fileName: string;
+    chars?: number;
+    sizeBytes?: number;
+    daemonExtracted?: boolean;
+  } | null>(null);
   const [pickingFile, setPickingFile] = useState(false);
 
   // Document delete 2-step confirmation
@@ -231,29 +376,129 @@ export function KnowledgeManagerView({
     }
   };
 
+  const embedDirty =
+    embedMode !== (embeddingConfig?.mode ?? 'auto') ||
+    embedBaseUrl.trim() !== (embeddingConfig?.baseUrl ?? '').trim() ||
+    embedModel.trim() !== (embeddingConfig?.model ?? '').trim() ||
+    embedCredentialId.trim() !== (embeddingConfig?.credentialProviderId ?? '').trim();
+
+  const embedCredentialOptions = useMemo(() => {
+    const base: Array<{ value: string; label: string }> = [
+      { value: '', label: isZh ? '自动匹配已配置凭证' : 'Auto-match configured key' }
+    ];
+    for (const acc of providerAccounts ?? []) {
+      const id = (acc.providerId ?? acc.provider).trim();
+      if (!id || base.some((opt) => opt.value === id)) {
+        continue;
+      }
+      const displayName =
+        id === 'openai'
+          ? 'OpenAI'
+          : id === 'deepseek'
+            ? 'DeepSeek'
+            : id === 'anthropic'
+              ? 'Anthropic Claude'
+              : id === 'gemini'
+                ? 'Google Gemini'
+                : id === 'custom'
+                  ? isZh
+                    ? '自定义 OpenAI 兼容'
+                    : 'Custom OpenAI-Compatible'
+                  : id;
+      const statusSuffix = acc.configured
+        ? isZh
+          ? '（已配置）'
+          : ' (configured)'
+        : '';
+      base.push({
+        value: id,
+        label: `${displayName}${statusSuffix}`
+      });
+    }
+    return base;
+  }, [providerAccounts, isZh]);
+
+  const handleSaveEmbeddingConfig = async () => {
+    if (!onUpdateEmbeddingConfig || embedSaving || !embedDirty) {
+      return;
+    }
+    setEmbedSaving(true);
+    setEmbedError(null);
+    setEmbedSaved(false);
+    try {
+      const needsRemoteFields = embedMode === 'openai-compat' || embedMode === 'gemini';
+      await onUpdateEmbeddingConfig({
+        mode: embedMode,
+        baseUrl: needsRemoteFields ? embedBaseUrl.trim() || null : null,
+        model: needsRemoteFields ? embedModel.trim() || null : null,
+        credentialProviderId: needsRemoteFields ? embedCredentialId.trim() || null : null
+      });
+      setEmbedSaved(true);
+    } catch (err) {
+      setEmbedError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEmbedSaving(false);
+    }
+  };
+
   const handleTriggerLocalFilePick = async () => {
     if (pickingFile || formBusy) {
       return;
     }
-    if (isTauriWebView()) {
+    if (isDesktopShell()) {
       setPickingFile(true);
       try {
-        const picked = await pickAndReadTextFile();
+        const picked = await pickKbFile();
         if (!picked) {
           return;
         }
-        if (picked.isBinary) {
+        const ext = getFileExtension(picked.fileName);
+        const isDaemonExtracted =
+          picked.isBinary || DAEMON_EXTRACTED_EXTENSIONS.has(ext);
+        if (picked.isBinary && !DAEMON_EXTRACTED_EXTENSIONS.has(ext)) {
+          setStagedFile(null);
           setLoadedFileMeta(null);
-          setFormError(formatBinaryFileError(picked.fileName, locale));
+          setFormError(formatUnsupportedBinaryError(picked.fileName, locale));
           return;
         }
-        setDocContent(picked.content);
+        if (isDaemonExtracted) {
+          setStagedFile({
+            fileName: picked.fileName,
+            ...(picked.path ? { filePath: picked.path } : {}),
+            ...(picked.contentBase64 ? { contentBase64: picked.contentBase64 } : {}),
+            ...(picked.content !== undefined ? { contentText: picked.content } : {}),
+            sizeBytes: picked.sizeBytes,
+            isDaemonExtracted: true
+          });
+          setDocContent('');
+          setLoadedFileMeta({
+            fileName: picked.fileName,
+            sizeBytes: picked.sizeBytes,
+            daemonExtracted: true
+          });
+        } else {
+          const text = picked.content ?? '';
+          setStagedFile({
+            fileName: picked.fileName,
+            ...(picked.path ? { filePath: picked.path } : {}),
+            contentText: text,
+            sizeBytes: picked.sizeBytes,
+            isDaemonExtracted: false
+          });
+          setDocContent(text);
+          setLoadedFileMeta({
+            fileName: picked.fileName,
+            chars: text.length,
+            sizeBytes: picked.sizeBytes,
+            daemonExtracted: false
+          });
+        }
         if (!docTitle.trim() || loadedFileMeta !== null) {
           setDocTitle(stripFileExtension(picked.fileName));
         }
         setDocSourceUri(picked.path || picked.fileName);
-        setLoadedFileMeta({ fileName: picked.fileName, chars: picked.content.length });
         setFormError(null);
+        setIngestFeedback(null);
       } catch (err) {
         setFormError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -271,21 +516,58 @@ export function KnowledgeManagerView({
       return;
     }
     try {
+      const ext = getFileExtension(file.name);
       const buffer = await file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
-      if (hasBinaryBytes(bytes)) {
+      const looksBinary = hasBinaryBytes(bytes);
+
+      if (looksBinary && !DAEMON_EXTRACTED_EXTENSIONS.has(ext)) {
+        setStagedFile(null);
         setLoadedFileMeta(null);
-        setFormError(formatBinaryFileError(file.name, locale));
+        setFormError(formatUnsupportedBinaryError(file.name, locale));
         return;
       }
-      const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-      setDocContent(text);
+
+      if (DAEMON_EXTRACTED_EXTENSIONS.has(ext) || looksBinary) {
+        setStagedFile({
+          fileName: file.name,
+          contentBase64: uint8ArrayToBase64(bytes),
+          sizeBytes: bytes.byteLength,
+          isDaemonExtracted: true
+        });
+        setDocContent('');
+        setLoadedFileMeta({
+          fileName: file.name,
+          sizeBytes: bytes.byteLength,
+          daemonExtracted: true
+        });
+      } else {
+        const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        setStagedFile(
+          SUPPORTED_DOC_EXTENSIONS.has(ext)
+            ? {
+                fileName: file.name,
+                contentText: text,
+                sizeBytes: bytes.byteLength,
+                isDaemonExtracted: false
+              }
+            : null
+        );
+        setDocContent(text);
+        setLoadedFileMeta({
+          fileName: file.name,
+          chars: text.length,
+          sizeBytes: bytes.byteLength,
+          daemonExtracted: false
+        });
+      }
+
       if (!docTitle.trim() || loadedFileMeta !== null) {
         setDocTitle(stripFileExtension(file.name));
       }
       setDocSourceUri(file.name);
-      setLoadedFileMeta({ fileName: file.name, chars: text.length });
       setFormError(null);
+      setIngestFeedback(null);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -295,16 +577,22 @@ export function KnowledgeManagerView({
 
   const handleIngestDocumentSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!onIngestDocument || formBusy) {
+    if ((!onIngestDocument && !onIngestFile) || formBusy) {
       return;
     }
     const cleanTitle = docTitle.trim();
     const cleanContent = docContent.trim();
-    if (!cleanTitle || !cleanContent) {
+    const useFileIngest =
+      Boolean(onIngestFile) &&
+      stagedFile !== null &&
+      (stagedFile.isDaemonExtracted || (!cleanContent && Boolean(stagedFile.filePath || stagedFile.contentBase64)));
+
+    if (!cleanTitle || (!useFileIngest && !cleanContent)) {
       return;
     }
     setFormBusy(true);
     setFormError(null);
+    setIngestFeedback(null);
     try {
       const defaultColName = getDefaultCollectionName(scopeMode, locale);
       let targetCollectionId = effectiveDocCollectionId;
@@ -320,23 +608,60 @@ export function KnowledgeManagerView({
         }
       }
       const today = new Date().toISOString().slice(0, 10);
-      await onIngestDocument({
-        collectionId: targetCollectionId,
-        lineageId: deriveLineageId(cleanTitle),
-        title: cleanTitle,
-        version: docVersion.trim() || 'v1.0',
-        effectiveFrom: today,
-        accessTier: docTier,
-        sourceUri: docSourceUri.trim() || `local://${cleanTitle}`,
-        content: cleanContent,
-        scope: scopeMode,
-        ...(scopeMode === 'project' && projectId ? { projectId } : {}),
-        defaultCollectionName: defaultColName
-      });
+      if (useFileIngest && onIngestFile && stagedFile) {
+        const result = await onIngestFile({
+          collectionId: targetCollectionId,
+          ...(stagedFile.filePath ? { filePath: stagedFile.filePath } : {}),
+          fileName: stagedFile.fileName,
+          ...(stagedFile.contentBase64 ? { contentBase64: stagedFile.contentBase64 } : {}),
+          ...(stagedFile.contentText !== undefined ? { contentText: stagedFile.contentText } : {}),
+          lineageId: deriveLineageId(cleanTitle),
+          title: cleanTitle,
+          version: docVersion.trim() || 'v1.0',
+          effectiveFrom: today,
+          accessTier: docTier,
+          scope: scopeMode,
+          ...(scopeMode === 'project' && projectId ? { projectId } : {}),
+          defaultCollectionName: defaultColName
+        });
+        if (result) {
+          if (result.warning) {
+            setIngestFeedback({ tone: 'warning', text: result.warning });
+          } else {
+            const pageNote =
+              result.pageCount && result.pageCount > 0
+                ? isZh
+                  ? `（${result.pageCount} 页）`
+                  : ` (${result.pageCount} pages)`
+                : '';
+            setIngestFeedback({
+              tone: 'success',
+              text: isZh
+                ? `已导入「${stagedFile.fileName}」· 提取 ${result.extractedChars.toLocaleString()} 字符${pageNote}`
+                : `Imported "${stagedFile.fileName}" · extracted ${result.extractedChars.toLocaleString()} chars${pageNote}`
+            });
+          }
+        }
+      } else if (onIngestDocument) {
+        await onIngestDocument({
+          collectionId: targetCollectionId,
+          lineageId: deriveLineageId(cleanTitle),
+          title: cleanTitle,
+          version: docVersion.trim() || 'v1.0',
+          effectiveFrom: today,
+          accessTier: docTier,
+          sourceUri: docSourceUri.trim() || `local://${cleanTitle}`,
+          content: cleanContent,
+          scope: scopeMode,
+          ...(scopeMode === 'project' && projectId ? { projectId } : {}),
+          defaultCollectionName: defaultColName
+        });
+      }
       setDocTitle('');
       setDocVersion('v1.0');
       setDocSourceUri('');
       setDocContent('');
+      setStagedFile(null);
       setLoadedFileMeta(null);
       setActiveForm('none');
     } catch (err) {
@@ -397,7 +722,7 @@ export function KnowledgeManagerView({
           </p>
         </div>
 
-        {(onCreateCollection || onIngestDocument) && (
+        {(onCreateCollection || onIngestDocument || onIngestFile) && (
           <div className="flex flex-wrap items-center gap-1.5">
             {onCreateCollection && (
               <button
@@ -416,7 +741,7 @@ export function KnowledgeManagerView({
                 <span>{m.kb.createCollection}</span>
               </button>
             )}
-            {onIngestDocument && (
+            {(onIngestDocument || onIngestFile) && (
               <button
                 type="button"
                 onClick={() => {
@@ -437,6 +762,171 @@ export function KnowledgeManagerView({
           </div>
         )}
       </div>
+
+      {/* Flat Embedding Model Configuration Section (Global KB only — zero nested cards) */}
+      {scopeMode === 'global' && onUpdateEmbeddingConfig && (
+        <section
+          data-testid="kb-embedding-section"
+          className="flex flex-col gap-3 border-b border-[var(--edge-whisper)] pb-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                {isZh ? '向量索引模型' : 'Embedding Model'}
+              </span>
+              <span
+                data-testid="kb-embedding-status-pill"
+                className="rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]"
+              >
+                {formatEmbeddingStatusBadge(embeddingStatus, isZh)}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              disabled={!embedDirty || embedSaving}
+              onClick={() => void handleSaveEmbeddingConfig()}
+              className="rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              {embedSaving ? m.common.saving : isZh ? '保存配置' : 'Save'}
+            </button>
+          </div>
+
+          <div
+            role="radiogroup"
+            aria-label={isZh ? '向量索引模型模式' : 'Embedding provider mode'}
+            className="inline-flex w-fit flex-wrap items-center gap-0.5 rounded-lg bg-[var(--surface-field)] p-0.5"
+          >
+            {(
+              [
+                { value: 'auto', label: isZh ? '自动' : 'Auto' },
+                { value: 'openai-compat', label: isZh ? 'OpenAI 兼容' : 'OpenAI Compat' },
+                { value: 'gemini', label: 'Google Gemini' },
+                { value: 'hash', label: isZh ? '本地哈希' : 'Local Hash' }
+              ] as const
+            ).map((opt) => {
+              const active = embedMode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => {
+                    setEmbedMode(opt.value);
+                    setEmbedSaved(false);
+                    setEmbedError(null);
+                  }}
+                  className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {(embedMode === 'openai-compat' || embedMode === 'gemini') && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="flex flex-col gap-1">
+                <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  Base URL
+                </label>
+                <input
+                  type="url"
+                  value={embedBaseUrl}
+                  onChange={(e) => {
+                    setEmbedBaseUrl(e.target.value);
+                    setEmbedSaved(false);
+                  }}
+                  placeholder={
+                    embedMode === 'gemini'
+                      ? 'https://generativelanguage.googleapis.com/v1beta'
+                      : 'https://api.openai.com/v1'
+                  }
+                  className="w-full rounded-lg bg-[var(--surface-field)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  {isZh ? '模型 ID' : 'Model ID'}
+                </label>
+                <input
+                  type="text"
+                  value={embedModel}
+                  onChange={(e) => {
+                    setEmbedModel(e.target.value);
+                    setEmbedSaved(false);
+                  }}
+                  placeholder={
+                    embedMode === 'gemini' ? 'text-embedding-004' : 'text-embedding-3-small'
+                  }
+                  className="w-full rounded-lg bg-[var(--surface-field)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  {isZh ? '复用已有 Provider 凭证' : 'Provider Credential'}
+                </span>
+                <SelectMenu
+                  ariaLabel={isZh ? '复用已有 Provider 凭证' : 'Provider Credential'}
+                  value={embedCredentialId}
+                  options={embedCredentialOptions}
+                  onChange={(val) => {
+                    setEmbedCredentialId(val);
+                    setEmbedSaved(false);
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          <p className="text-[11.5px] leading-relaxed text-[var(--ink-muted)]">
+            {embedError ? (
+              <span className="text-[var(--tone-rose)]">{embedError}</span>
+            ) : embedSaved ? (
+              <span className="text-[var(--tone-emerald)]">
+                {isZh
+                  ? '向量索引配置已实时生效，后续导入与检索将使用新引擎。'
+                  : 'Embedding configuration applied live for upcoming ingests and searches.'}
+              </span>
+            ) : embeddingStatus?.detail ? (
+              embeddingStatus.detail
+            ) : embedMode === 'hash' ? (
+              isZh
+                ? '本地零依赖轻量哈希向量（256 维），与 FTS5 词法索引共同运行且无需网络。'
+                : 'Zero-dependency local 256-dim hash vectors paired with SQLite FTS5 offline.'
+            ) : (
+              isZh
+                ? '自动模式优先复用已配置的 OpenAI / Gemini 凭证执行语义向量化，未配置时平滑回退至本地哈希。'
+                : 'Auto mode reuses configured OpenAI or Gemini credentials for semantic vectors, falling back cleanly to local hash.'
+            )}
+          </p>
+        </section>
+      )}
+
+      {ingestFeedback && (
+        <div
+          role="status"
+          className={`flex items-center gap-2 rounded-lg px-3 py-2 text-[12.5px] ${
+            ingestFeedback.tone === 'warning'
+              ? 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+              : 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+          }`}
+        >
+          {ingestFeedback.tone === 'warning' ? (
+            <WarningCircle size={15} weight="fill" aria-hidden="true" className="shrink-0" />
+          ) : (
+            <CheckCircle size={15} weight="fill" aria-hidden="true" className="shrink-0" />
+          )}
+          <span>{ingestFeedback.text}</span>
+        </div>
+      )}
 
       {formError && (
         <div
@@ -503,19 +993,24 @@ export function KnowledgeManagerView({
       )}
 
       {/* Inline Ingest Document Form */}
-      {activeForm === 'document' && onIngestDocument && (
+      {activeForm === 'document' && (onIngestDocument || onIngestFile) && (
         <form
           onSubmit={(e) => void handleIngestDocumentSubmit(e)}
           className="flex flex-col gap-3 rounded-xl bg-[var(--surface-rail)] p-4"
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
-              {m.kb.ingestDocument}
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                {m.kb.ingestDocument}
+              </span>
+              <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                .pdf · .docx · .md · .txt · .html
+              </span>
+            </div>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".md,.markdown,.txt,.json,.yaml,.yml,.rst,.csv,.ts,.tsx,.js,.py"
+              accept=".pdf,.docx,.md,.markdown,.txt,.html,.htm,.json,.yaml,.yml,.rst,.csv,.ts,.tsx,.js,.py"
               onChange={(e) => void handleImportLocalFile(e)}
               className="hidden"
             />
@@ -526,18 +1021,34 @@ export function KnowledgeManagerView({
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
             >
               <UploadSimple size={13} weight="regular" aria-hidden="true" />
-              <span>{m.kb.importMarkdownFile}</span>
+              <span>{isZh ? '导入本地文件' : 'Import local file'}</span>
             </button>
           </div>
 
           {loadedFileMeta && (
-            <div className="flex items-center gap-1.5 rounded-lg bg-[var(--tone-emerald-soft)] px-2.5 py-1.5 text-[12px] text-[var(--tone-emerald)]">
-              <CheckCircle size={14} weight="fill" aria-hidden="true" className="shrink-0" />
-              <span className="truncate">
-                {locale === 'zh-CN'
-                  ? `已载入 ${loadedFileMeta.fileName} · ${loadedFileMeta.chars.toLocaleString()} 字符`
-                  : `Loaded ${loadedFileMeta.fileName} · ${loadedFileMeta.chars.toLocaleString()} chars`}
-              </span>
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--tone-emerald-soft)] px-2.5 py-1.5 text-[12px] text-[var(--tone-emerald)]">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <CheckCircle size={14} weight="fill" aria-hidden="true" className="shrink-0" />
+                <span className="truncate">
+                  {loadedFileMeta.daemonExtracted
+                    ? isZh
+                      ? `已选择 ${loadedFileMeta.fileName} (${formatByteSize(loadedFileMeta.sizeBytes ?? 0)}) · 提交后由后台自动提取正文`
+                      : `Selected ${loadedFileMeta.fileName} (${formatByteSize(loadedFileMeta.sizeBytes ?? 0)}) · daemon will extract text`
+                    : isZh
+                      ? `已载入 ${loadedFileMeta.fileName} · ${(loadedFileMeta.chars ?? 0).toLocaleString()} 字符`
+                      : `Loaded ${loadedFileMeta.fileName} · ${(loadedFileMeta.chars ?? 0).toLocaleString()} chars`}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setStagedFile(null);
+                  setLoadedFileMeta(null);
+                }}
+                className="shrink-0 text-[11px] underline opacity-85 hover:opacity-100 cursor-pointer"
+              >
+                {isZh ? '清除' : 'Clear'}
+              </button>
             </div>
           )}
 
@@ -611,23 +1122,30 @@ export function KnowledgeManagerView({
               </div>
             </div>
 
-            <div className="flex flex-col gap-1">
-              <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                {m.kb.documentContent}
-              </label>
-              <textarea
-                rows={5}
-                value={docContent}
-                onChange={(e) => setDocContent(e.target.value)}
-                placeholder={m.kb.documentContentPlaceholder}
-                className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-              />
-            </div>
+            {!stagedFile?.isDaemonExtracted && (
+              <div className="flex flex-col gap-1">
+                <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  {m.kb.documentContent}
+                </label>
+                <textarea
+                  rows={5}
+                  value={docContent}
+                  onChange={(e) => setDocContent(e.target.value)}
+                  placeholder={
+                    isZh
+                      ? '粘贴文档内容，或点击右上角按钮导入本地文件（支持 .pdf / .docx / .md / .txt / .html）…'
+                      : 'Paste document content, or click "Import local file" above (.pdf / .docx / .md / .txt / .html)…'
+                  }
+                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                />
+              </div>
+            )}
 
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => {
+                  setStagedFile(null);
                   setLoadedFileMeta(null);
                   setActiveForm('none');
                 }}
@@ -638,7 +1156,11 @@ export function KnowledgeManagerView({
               </button>
               <button
                 type="submit"
-                disabled={formBusy || !docTitle.trim() || !docContent.trim()}
+                disabled={
+                  formBusy ||
+                  !docTitle.trim() ||
+                  (!docContent.trim() && !stagedFile?.isDaemonExtracted)
+                }
                 className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
               >
                 {formBusy ? m.common.saving : m.kb.ingestDocument}

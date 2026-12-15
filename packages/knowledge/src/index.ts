@@ -14,6 +14,7 @@ export {
   cosineSimilarity,
   EmbeddingProviderError,
   embedSingleQuery,
+  GeminiEmbeddingProvider,
   HashEmbeddingProvider,
   HttpRerankerProvider,
   l2Normalize,
@@ -22,6 +23,7 @@ export {
   type EmbeddingProvider,
   type FetchLike,
   type FetchRequestInit,
+  type GeminiEmbeddingOptions,
   type HashEmbeddingProviderOptions,
   type HttpRerankerOptions,
   type OpenAICompatEmbeddingOptions,
@@ -30,6 +32,14 @@ export {
   type RerankResult,
   type RerankerProvider
 } from './embedding.js';
+
+export {
+  extractDocumentTextFromBuffer,
+  extractDocxText,
+  extractHtmlText,
+  extractPdfText,
+  type ExtractedDocumentResult
+} from './extractors.js';
 
 export {
   escapeFts5Phrase,
@@ -51,6 +61,7 @@ export {
   type ReadSectionOptions,
   type SqliteKnowledgeStoreOptions,
   type VectorIndexBackend,
+  type VectorIndexCacheStats,
   type VectorQuantizationMode,
   type VectorSearchResult,
   type VectorUpsertEntry

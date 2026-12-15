@@ -8,9 +8,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SwarmSessionSnapshot } from '@fugue/protocol';
 import {
   MarkdownContent,
   hasRichMarkdownOrMath,
@@ -18,10 +20,19 @@ import {
   renderKatexHtml
 } from './components/MarkdownContent';
 import {
+  SwarmHiveGraph,
+  buildSwarmHiveStepSnapshot,
+  computeSwarmHiveHexPoints
+} from './components/SwarmHiveGraph';
+import {
   AUTO_CHECK_INTERVAL_MS,
   GENERAL_PROJECT_ID,
   WorkbenchStore,
+  isDesktopShell,
+  isElectronShell,
+  pickKbFile,
   syncNativeMenuLocale,
+  type FugueDesktopApi,
   type UpdaterClient,
   type WorkbenchState
 } from './index';
@@ -29,7 +40,9 @@ import {
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..', '..', '..');
 const BUILT_DAEMON_ENTRY = path.resolve(REPO_ROOT, 'packages/orchestrator/dist/daemon-main.js');
-const BUNDLED_DAEMON_ENTRY = path.resolve(REPO_ROOT, 'apps/desktop/src-tauri/resources/daemon.mjs');
+const BUNDLED_DAEMON_ENTRY = path.resolve(REPO_ROOT, 'apps/desktop/resources/daemon.mjs');
+const BUILT_ELECTRON_MAIN = path.resolve(REPO_ROOT, 'apps/desktop/dist-electron/main.cjs');
+const BUILT_ELECTRON_PRELOAD = path.resolve(REPO_ROOT, 'apps/desktop/dist-electron/preload.cjs');
 
 // Avoid triggering secret hygiene regex (sk-[A-Za-z0-9]{20,}) with static literals.
 const VALID_DS_KEY = ['sk', 'demo', 'deepseek', 'live', '9001'].join('-');
@@ -56,8 +69,12 @@ interface MockUpstreamServer {
   requests: CapturedUpstreamRequest[];
   chatRequests: CapturedUpstreamRequest[];
   anthropicRequests: CapturedUpstreamRequest[];
+  embeddingsRequests: CapturedUpstreamRequest[];
   setChatHandler(handler: UpstreamChatHandler): void;
   setAnthropicHandler(handler: UpstreamChatHandler): void;
+  setEmbeddingsHandler(
+    handler: (req: CapturedUpstreamRequest, res: ServerResponse) => void | Promise<void>
+  ): void;
   setModelsHandler(
     handler: (req: CapturedUpstreamRequest, res: ServerResponse) => void | Promise<void>
   ): void;
@@ -252,6 +269,7 @@ async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
   const requests: CapturedUpstreamRequest[] = [];
   const chatRequests: CapturedUpstreamRequest[] = [];
   const anthropicRequests: CapturedUpstreamRequest[] = [];
+  const embeddingsRequests: CapturedUpstreamRequest[] = [];
   let chatCallIndex = 0;
   let anthropicCallIndex = 0;
 
@@ -329,6 +347,34 @@ async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
     });
   };
 
+  let embeddingsHandler: (req: CapturedUpstreamRequest, res: ServerResponse) => void | Promise<void> = (
+    req,
+    res
+  ) => {
+    const rawInput = req.body?.input;
+    const inputs = Array.isArray(rawInput) ? rawInput.map((item) => String(item)) : [String(rawInput ?? '')];
+    const data = inputs.map((text, index) => {
+      const vec = new Array<number>(16).fill(0);
+      for (let i = 0; i < text.length; i += 1) {
+        vec[i % 16] = (vec[i % 16] ?? 0) + ((text.charCodeAt(i) % 31) + 1) / 31;
+      }
+      const norm = Math.hypot(...vec) || 1;
+      return {
+        object: 'embedding',
+        index,
+        embedding: vec.map((v) => v / norm)
+      };
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        object: 'list',
+        model: String(req.body?.model ?? 'text-embedding-3-small'),
+        data
+      })
+    );
+  };
+
   const server: Server = createServer((req, res) => {
     void (async () => {
       const rawBody = req.method === 'POST' ? await readHttpBody(req) : '';
@@ -365,6 +411,11 @@ async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
         await anthropicHandler(captured, idx, res);
         return;
       }
+      if (captured.method === 'POST' && captured.url.split('?')[0]?.endsWith('/embeddings')) {
+        embeddingsRequests.push(captured);
+        await embeddingsHandler(captured, res);
+        return;
+      }
 
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: `Unhandled mock path ${captured.method} ${captured.url}` }));
@@ -390,11 +441,15 @@ async function startMockUpstreamServer(): Promise<MockUpstreamServer> {
     requests,
     chatRequests,
     anthropicRequests,
+    embeddingsRequests,
     setChatHandler(handler) {
       chatHandler = handler;
     },
     setAnthropicHandler(handler) {
       anthropicHandler = handler;
+    },
+    setEmbeddingsHandler(handler) {
+      embeddingsHandler = handler;
     },
     setModelsHandler(handler) {
       modelsHandler = handler;
@@ -429,7 +484,11 @@ function resolveDaemonScriptPath(): string {
   );
 }
 
-async function spawnRealDaemon(dataDir: string, entryPath = resolveDaemonScriptPath()): Promise<SpawnedDaemonHandle> {
+async function spawnRealDaemon(
+  dataDir: string,
+  entryPath = resolveDaemonScriptPath(),
+  extraEnv: Record<string, string> = {}
+): Promise<SpawnedDaemonHandle> {
   const token = randomBytes(32).toString('hex');
   const child = spawn(process.execPath, [entryPath], {
     env: {
@@ -438,7 +497,8 @@ async function spawnRealDaemon(dataDir: string, entryPath = resolveDaemonScriptP
       FUGUE_DATA_DIR: dataDir,
       FUGUE_DAEMON_TOKEN: token,
       FUGUE_DAEMON_PORT: '0',
-      FUGUE_ALLOWED_ORIGINS: 'tauri://localhost,http://127.0.0.1:5173'
+      FUGUE_ALLOWED_ORIGINS: 'fugue://app,tauri://localhost,http://127.0.0.1:5173',
+      ...extraEnv
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -3460,6 +3520,621 @@ describe(
     expect(immediateSnap.agentActivityById[agentId]).toBeUndefined();
     await abortPromise;
     expect(store.getSnapshot().agents.find((a) => a.agentId === agentId)?.lifecycleState).toBe('WAITING');
+  });
+
+  it('E2E-25: encrypts provider vault with AES-256-GCM (seamless v1->v2 migration), ingests real .docx & FlateDecode .pdf via kb.ingestFile, hot-swaps embedding config, and persists across restart', async () => {
+    const buildZipBytes = (files: ReadonlyArray<{ name: string; content: string }>): Uint8Array => {
+      const localParts: Buffer[] = [];
+      const centralParts: Buffer[] = [];
+      let offset = 0;
+
+      for (const file of files) {
+        const nameBuf = Buffer.from(file.name, 'utf8');
+        const rawBuf = Buffer.from(file.content, 'utf8');
+        const compressed = deflateRawSync(rawBuf);
+
+        const localHeader = Buffer.alloc(30);
+        localHeader.writeUInt32LE(0x04034b50, 0);
+        localHeader.writeUInt16LE(20, 4);
+        localHeader.writeUInt16LE(0, 6);
+        localHeader.writeUInt16LE(8, 8);
+        localHeader.writeUInt32LE(compressed.length, 18);
+        localHeader.writeUInt32LE(rawBuf.length, 22);
+        localHeader.writeUInt16LE(nameBuf.length, 26);
+        localHeader.writeUInt16LE(0, 28);
+        localParts.push(localHeader, nameBuf, compressed);
+
+        const centralHeader = Buffer.alloc(46);
+        centralHeader.writeUInt32LE(0x02014b50, 0);
+        centralHeader.writeUInt16LE(20, 4);
+        centralHeader.writeUInt16LE(20, 6);
+        centralHeader.writeUInt16LE(0, 8);
+        centralHeader.writeUInt16LE(8, 10);
+        centralHeader.writeUInt32LE(compressed.length, 20);
+        centralHeader.writeUInt32LE(rawBuf.length, 24);
+        centralHeader.writeUInt16LE(nameBuf.length, 28);
+        centralHeader.writeUInt16LE(0, 30);
+        centralHeader.writeUInt16LE(0, 32);
+        centralHeader.writeUInt32LE(offset, 42);
+        centralParts.push(centralHeader, nameBuf);
+
+        offset += localHeader.length + nameBuf.length + compressed.length;
+      }
+
+      const centralDir = Buffer.concat(centralParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(files.length, 8);
+      eocd.writeUInt16LE(files.length, 10);
+      eocd.writeUInt32LE(centralDir.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+
+      const full = Buffer.concat([...localParts, centralDir, eocd]);
+      return new Uint8Array(full.buffer, full.byteOffset, full.byteLength);
+    };
+
+    const dataDir = await makeTempDir('fugue-live-e2e25-data-');
+    const docsDir = await makeTempDir('fugue-live-e2e25-docs-');
+    const upstream = await startMockUpstreamServer();
+    cleanups.push(() => upstream.close());
+
+    // Part A: Start daemon WITHOUT FUGUE_VAULT_KEY -> save plain-text v1 credential
+    const daemonV1 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemonV1.stopGracefully();
+    });
+    const storeV1 = await connectLiveStore(daemonV1);
+    cleanups.push(() => storeV1.dispose());
+    await enableDeepSeekFlash(storeV1, upstream);
+
+    const vaultPath = path.join(dataDir, 'provider-credentials.json');
+    expect(existsSync(vaultPath)).toBe(true);
+    const v1Raw = await readFile(vaultPath, 'utf8');
+    expect(v1Raw).toContain(VALID_DS_KEY);
+
+    storeV1.dispose();
+    expect(await daemonV1.stopGracefully()).toBe(0);
+
+    // Restart daemon WITH 64-char hex FUGUE_VAULT_KEY -> automatic lossless v1 -> v2 AES-256-GCM migration!
+    const vaultKeyHex = randomBytes(32).toString('hex');
+    const daemonV2 = await spawnRealDaemon(dataDir, resolveDaemonScriptPath(), {
+      FUGUE_VAULT_KEY: vaultKeyHex
+    });
+    cleanups.push(async () => {
+      await daemonV2.stopGracefully();
+    });
+
+    const v2Raw = await readFile(vaultPath, 'utf8');
+    expect(v2Raw).not.toContain(VALID_DS_KEY);
+    const v2Parsed = JSON.parse(v2Raw) as {
+      version?: number;
+      algorithm?: string;
+      iv?: string;
+      tag?: string;
+      ciphertext?: string;
+    };
+    expect(v2Parsed.version).toBe(2);
+    expect(v2Parsed.algorithm).toBe('aes-256-gcm');
+    expect(typeof v2Parsed.iv).toBe('string');
+    expect(typeof v2Parsed.tag).toBe('string');
+    expect(typeof v2Parsed.ciphertext).toBe('string');
+
+    const storeV2 = await connectLiveStore(daemonV2);
+    cleanups.push(() => storeV2.dispose());
+    const deepseekCred = storeV2
+      .getSnapshot()
+      .providerAccounts.find((c) => c.providerId === 'deepseek');
+    expect(deepseekCred?.configured).toBe(true);
+
+    // Part B: Generate real ZIP .docx & FlateDecode .pdf and ingest via store.ingestKbFile (kb.ingestFile RPC)
+    const docxBytes = buildZipBytes([
+      {
+        name: 'word/document.xml',
+        content: `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>Navier-Stokes Vortex Boundary Specification</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Axisymmetric laminar shear stress calibration constant K-9942 applies under v0.4.0.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`
+      }
+    ]);
+    const docxPath = path.join(docsDir, 'fluid-spec.docx');
+    await writeFile(docxPath, docxBytes);
+
+    const pdfStreamText = [
+      'BT',
+      '/F1 12 Tf',
+      '72 720 Td',
+      '(Quantum Lattice Acoustic Impedance Calibration Z-7718) Tj',
+      'ET'
+    ].join('\n');
+    const compressedPdfStream = deflateSync(Buffer.from(pdfStreamText, 'latin1'));
+    const pdfBytes = Buffer.concat([
+      Buffer.from('%PDF-1.7\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Filter /FlateDecode /Length ', 'latin1'),
+      Buffer.from(String(compressedPdfStream.length), 'latin1'),
+      Buffer.from(' >>\nstream\n', 'latin1'),
+      compressedPdfStream,
+      Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1')
+    ]);
+    const pdfPath = path.join(docsDir, 'acoustic-cal.pdf');
+    await writeFile(pdfPath, pdfBytes);
+
+    // Part C: Hot-swap Embedding provider to OpenAI-compat reusing migrated DeepSeek vault credential!
+    const embedUpdated = await storeV2.updateKbEmbeddingConfig({
+      mode: 'openai-compat',
+      baseUrl: upstream.baseUrl,
+      model: 'text-embedding-3-small',
+      credentialProviderId: 'deepseek',
+      dimensions: 16
+    });
+    expect(embedUpdated.config.mode).toBe('openai-compat');
+    expect(embedUpdated.status.activeMode).toBe('openai-compat');
+    expect(embedUpdated.status.configured).toBe(true);
+
+    const docxRes = await storeV2.ingestKbFile({
+      collectionId: '',
+      scope: 'global',
+      filePath: docxPath,
+      fileName: 'fluid-spec.docx',
+      lineageId: 'e2e25-docx',
+      title: 'Fluid Spec DOCX',
+      version: '1.0.0',
+      effectiveFrom: '2026-12-16',
+      accessTier: 'internal'
+    });
+    expect(docxRes.status).toBe('ingested');
+    expect(docxRes.format).toBe('docx');
+    expect(docxRes.extractedChars).toBeGreaterThan(30);
+    expect(docxRes.chunkCount).toBeGreaterThanOrEqual(1);
+
+    const pdfRes = await storeV2.ingestKbFile({
+      collectionId: docxRes.doc.collectionId,
+      scope: 'global',
+      filePath: pdfPath,
+      fileName: 'acoustic-cal.pdf',
+      lineageId: 'e2e25-pdf',
+      title: 'Acoustic Calibration PDF',
+      version: '1.0.0',
+      effectiveFrom: '2026-12-16',
+      accessTier: 'internal'
+    });
+    expect(pdfRes.status).toBe('ingested');
+    expect(pdfRes.format).toBe('pdf');
+    expect(pdfRes.pageCount).toBe(1);
+    expect(pdfRes.warning).toBeUndefined();
+    expect(pdfRes.extractedChars).toBeGreaterThan(20);
+
+    // Upstream /embeddings received authenticated calls using the decrypted v2 vault credential!
+    expect(upstream.embeddingsRequests.length).toBeGreaterThanOrEqual(2);
+    expect(
+      upstream.embeddingsRequests.some((r) => r.authorization === `Bearer ${VALID_DS_KEY}`)
+    ).toBe(true);
+
+    // Live kb.search over cached contiguous Float32Array vector index retrieves both DOCX & PDF!
+    const runKbSearch = async (daemon: SpawnedDaemonHandle, query: string) => {
+      const res = await fetch(`${daemon.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemon.token}`
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `e2e25-search-${Math.random().toString(36).slice(2)}`,
+          method: 'kb.search',
+          params: {
+            projectId: GENERAL_PROJECT_ID,
+            query,
+            scope: 'global',
+            allowedTiers: ['public', 'internal'],
+            topK: 5
+          }
+        })
+      });
+      const json = (await res.json()) as {
+        result?: Array<{ content: string; citation?: { docId?: string } }>;
+        error?: unknown;
+      };
+      expect(json.error).toBeUndefined();
+      return Array.isArray(json.result) ? json.result : [];
+    };
+
+    const docxHits = await runKbSearch(daemonV2, 'K-9942 laminar shear stress');
+    expect(docxHits.some((h) => h.citation?.docId === docxRes.doc.docId)).toBe(true);
+    const pdfHits = await runKbSearch(daemonV2, 'Z-7718 Acoustic Impedance');
+    expect(pdfHits.some((h) => h.citation?.docId === pdfRes.doc.docId)).toBe(true);
+
+    // Restart daemon again with same FUGUE_VAULT_KEY -> verify embedding config & KB docs persist cleanly!
+    storeV2.dispose();
+    expect(await daemonV2.stopGracefully()).toBe(0);
+
+    const daemonV3 = await spawnRealDaemon(dataDir, resolveDaemonScriptPath(), {
+      FUGUE_VAULT_KEY: vaultKeyHex
+    });
+    cleanups.push(async () => {
+      await daemonV3.stopGracefully();
+    });
+    const storeV3 = await connectLiveStore(daemonV3);
+    cleanups.push(() => storeV3.dispose());
+
+    const reloadedEmbed = await storeV3.refreshKbEmbeddingConfig();
+    expect(reloadedEmbed.config.mode).toBe('openai-compat');
+    expect(reloadedEmbed.config.model).toBe('text-embedding-3-small');
+    expect(reloadedEmbed.config.credentialProviderId).toBe('deepseek');
+    expect(reloadedEmbed.status.activeMode).toBe('openai-compat');
+    expect(storeV3.getSnapshot().kbDocuments.some((d) => d.docId === docxRes.doc.docId)).toBe(true);
+    expect(storeV3.getSnapshot().kbDocuments.some((d) => d.docId === pdfRes.doc.docId)).toBe(true);
+  });
+
+  it('E2E-26: verifies SwarmHiveGraph timeline/topology determinism, in-place menu check-updates UX without opening Settings, and Electron desktop-bridge wrappers', async () => {
+    // Part A: SwarmHiveGraph timeline scrubber & hexagonal topology determinism
+    const swarmSession: SwarmSessionSnapshot = {
+      swarmId: 'swarm-e2e26',
+      groupId: 'grp-e2e26',
+      projectId: 'proj-e2e26',
+      coordinatorAgentId: 'ag-coord',
+      title: 'v0.4.0 Electron 迁移蜂群',
+      goal: '完成 Electron 壳层、Vault 加密与蜂巢图联调',
+      status: 'active',
+      maxWorkers: 4,
+      createdAt: 1_765_840_000_000,
+      updatedAt: 1_765_840_050_000,
+      workers: [
+        {
+          agentId: 'ag-res',
+          name: 'researcher',
+          modelId: 'claude-sonnet-4-6',
+          state: 'done',
+          roleDirective: '安全协议审查',
+          workspaceMode: 'inherit',
+          tokensUsed: 1200,
+          turnsCompleted: 2,
+          lastBoardSeq: 2
+        },
+        {
+          agentId: 'ag-cod',
+          name: 'coder',
+          modelId: 'deepseek-v4-pro',
+          state: 'working',
+          roleDirective: 'Electron 主进程落地',
+          workspaceMode: 'inherit',
+          tokensUsed: 2100,
+          turnsCompleted: 3,
+          lastBoardSeq: 3
+        },
+        {
+          agentId: 'ag-ver',
+          name: 'verifier',
+          modelId: 'gemini-3-pro',
+          state: 'waiting',
+          roleDirective: '独立端到端验证',
+          workspaceMode: 'inherit',
+          tokensUsed: 950,
+          turnsCompleted: 1,
+          lastBoardSeq: 4
+        }
+      ],
+      boardMessages: [
+        {
+          seq: 1,
+          authorAgentId: 'ag-coord',
+          authorName: 'coordinator',
+          content: '@researcher 请审查 AES-256-GCM Vault 边界',
+          mentions: ['researcher'],
+          timestamp: 1_765_840_005_000
+        },
+        {
+          seq: 2,
+          authorAgentId: 'ag-res',
+          authorName: 'researcher',
+          content: '@coder [done] 协议边界安全无缺陷，可落地实现',
+          mentions: ['coder'],
+          timestamp: 1_765_840_020_000
+        },
+        {
+          seq: 3,
+          authorAgentId: 'ag-cod',
+          authorName: 'coder',
+          content: '@verifier 已完成主进程模块，请运行 E2E',
+          mentions: ['verifier'],
+          timestamp: 1_765_840_035_000
+        },
+        {
+          seq: 4,
+          authorAgentId: 'ag-ver',
+          authorName: 'verifier',
+          content: '@coordinator [done] 全部端到端与视觉验证通过',
+          mentions: ['coordinator'],
+          timestamp: 1_765_840_045_000
+        }
+      ]
+    };
+
+    const step1 = buildSwarmHiveStepSnapshot(swarmSession, 1);
+    expect(step1.isLive).toBe(false);
+    expect(step1.nodes).toHaveLength(4);
+    expect(step1.activeSenderId).toBe('ag-res');
+    expect(step1.activeRecipientIds).toEqual(['ag-cod']);
+    expect(step1.edges).toEqual(
+      expect.arrayContaining([expect.objectContaining({ fromId: 'ag-res', toId: 'ag-cod' })])
+    );
+    expect(step1.doneWorkerCount).toBe(1);
+
+    const stepLive = buildSwarmHiveStepSnapshot(swarmSession, 99);
+    expect(stepLive.isLive).toBe(true);
+    expect(stepLive.stepIndex).toBe(3);
+    expect(stepLive.activeSenderId).toBe('ag-ver');
+    expect(stepLive.activeRecipientIds).toEqual(['coordinator']);
+
+    const hexPts = computeSwarmHiveHexPoints(210, 165, 44).split(' ');
+    expect(hexPts).toHaveLength(6);
+
+    const html = renderToStaticMarkup(
+      createElement(SwarmHiveGraph, {
+        session: swarmSession,
+        locale: 'zh-CN',
+        onSelectWorker: () => {}
+      })
+    );
+    expect(html).toContain('<svg');
+    expect(html).toContain('<polygon');
+    expect(html).toContain('已完成');
+    expect(html).toContain('刚发送');
+    expect(html).toContain('等待中');
+
+    // Part B: Electron window.fugueDesktop bridge wrappers + in-place menu check-updates UX
+    const setMenuLocaleSpy = vi.fn(async (_locale: string) => {});
+    const pickKbFileSpy = vi.fn(async () => ({
+      path: '/tmp/sample-spec.pdf',
+      fileName: 'sample-spec.pdf',
+      sizeBytes: 4096,
+      isBinary: true
+    }));
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const mockBridge: FugueDesktopApi = {
+      runtime: 'electron',
+      platform: 'darwin',
+      getDaemonConnection: async () => ({ port: 50999, daemonToken: 't', baseUrl: 'http://127.0.0.1:50999' }),
+      restartDaemon: async () => ({ port: 50999, daemonToken: 't', baseUrl: 'http://127.0.0.1:50999' }),
+      getAppVersion: async () => '0.4.0',
+      getDataDirPath: async () => '/tmp/fugue',
+      revealDataDir: async () => {},
+      openExternalUrl: async () => {},
+      pickWorkspaceDirectory: async () => '/tmp/workspace',
+      pickKbFile: pickKbFileSpy,
+      setMenuLocale: setMenuLocaleSpy,
+      onMenuAction: () => () => {},
+      checkForUpdate: async () => null,
+      downloadUpdate: async () => {},
+      installAndRestart: async () => {},
+      onUpdateProgress: () => () => {},
+      browserTabOpen: async () => {},
+      browserTabBounds: async () => {},
+      browserTabNavigate: async () => {},
+      browserTabAction: async () => {},
+      browserTabClose: async () => {},
+      browserHideAll: async () => {},
+      onBrowserUrlChanged: () => () => {},
+      onBrowserTitleChanged: () => () => {},
+      ptySpawn: async () => {},
+      ptyWrite: async () => {},
+      ptyResize: async () => {},
+      ptyKill: async () => {},
+      onPtyOutput: () => () => {},
+      onPtyExit: () => () => {}
+    };
+
+    try {
+      (globalThis as { window?: unknown }).window = { fugueDesktop: mockBridge };
+      expect(isElectronShell()).toBe(true);
+      expect(isDesktopShell()).toBe(true);
+
+      await syncNativeMenuLocale('zh-CN');
+      expect(setMenuLocaleSpy).toHaveBeenCalledWith('zh-CN');
+
+      const picked = await pickKbFile();
+      expect(picked).toMatchObject({
+        path: '/tmp/sample-spec.pdf',
+        fileName: 'sample-spec.pdf',
+        isBinary: true
+      });
+      expect(pickKbFileSpy).toHaveBeenCalledTimes(1);
+
+      // In-place menu check -> up-to-date notice WITHOUT opening Settings!
+      let availableUpdate: { version: string; currentVersion: string } | null = null;
+      let downloadCalls = 0;
+      const updater: UpdaterClient = {
+        supported: true,
+        getAppVersion: async () => '0.4.0',
+        checkForUpdate: async () => availableUpdate,
+        downloadUpdate: async (onProgress) => {
+          downloadCalls += 1;
+          onProgress?.({ downloaded: 512, total: 1024, percent: 50 });
+          onProgress?.({ downloaded: 1024, total: 1024, percent: 100 });
+        },
+        installAndRestart: async () => {}
+      };
+
+      const store = new WorkbenchStore(undefined, { updaterClient: updater });
+      cleanups.push(() => store.dispose());
+
+      await store.checkForUpdate({ silent: false, source: 'menu' });
+      const snapUpToDate = store.getSnapshot();
+      expect(snapUpToDate.updateState.status).toBe('up-to-date');
+      expect(snapUpToDate.updateState.checkSource).toBe('menu');
+      expect(snapUpToDate.updateNotice?.kind).toBe('up-to-date');
+      expect(snapUpToDate.updateNotice?.version).toBe('0.4.0');
+
+      store.dismissUpdateNotice();
+      expect(store.getSnapshot().updateNotice).toBeNull();
+
+      // In-place menu check when update exists -> auto-downloads silently to 'ready' without navigating to Settings!
+      availableUpdate = { version: '0.4.1', currentVersion: '0.4.0' };
+      await store.checkForUpdate({ silent: false, source: 'menu' });
+      const snapReady = store.getSnapshot();
+      expect(downloadCalls).toBe(1);
+      expect(snapReady.updateState.status).toBe('ready');
+      expect(snapReady.updateState.latestVersion).toBe('0.4.1');
+      expect(snapReady.updateState.checkSource).toBe('menu');
+      expect(snapReady.updateNotice).toBeNull();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+
+  it('E2E-27: validates built Electron main/preload bundles and bundled daemon.mjs sidecar with FUGUE_VAULT_KEY & strict fugue://app Origin enforcement', async () => {
+    // Part A: Ensure Electron bundles exist (building if needed) and verify syntax + key security markers
+    if (!existsSync(BUILT_ELECTRON_MAIN) || !existsSync(BUILT_ELECTRON_PRELOAD)) {
+      execFileSync(
+        process.execPath,
+        [path.resolve(REPO_ROOT, 'apps/desktop/scripts/build-electron.mjs')],
+        {
+          cwd: path.resolve(REPO_ROOT, 'apps/desktop'),
+          stdio: 'pipe'
+        }
+      );
+    }
+    expect(existsSync(BUILT_ELECTRON_MAIN)).toBe(true);
+    expect(existsSync(BUILT_ELECTRON_PRELOAD)).toBe(true);
+
+    const [mainStat, preloadStat] = await Promise.all([
+      stat(BUILT_ELECTRON_MAIN),
+      stat(BUILT_ELECTRON_PRELOAD)
+    ]);
+    expect(mainStat.size).toBeGreaterThan(4_000);
+    expect(preloadStat.size).toBeGreaterThan(1_000);
+
+    // Syntax-check both compiled CommonJS bundles with Node 22
+    execFileSync(process.execPath, ['--check', BUILT_ELECTRON_MAIN], { stdio: 'pipe' });
+    execFileSync(process.execPath, ['--check', BUILT_ELECTRON_PRELOAD], { stdio: 'pipe' });
+
+    const [mainCode, preloadCode] = await Promise.all([
+      readFile(BUILT_ELECTRON_MAIN, 'utf8'),
+      readFile(BUILT_ELECTRON_PRELOAD, 'utf8')
+    ]);
+    expect(mainCode).toContain('ELECTRON_RUN_AS_NODE');
+    expect(mainCode).toContain('registerSchemesAsPrivileged');
+    expect(mainCode).toContain('FUGUE_VAULT_KEY');
+    expect(preloadCode).toContain('exposeInMainWorld');
+    expect(preloadCode).toContain('fugueDesktop');
+
+    // Part B: Bundled daemon.mjs sidecar handshake with FUGUE_VAULT_KEY & strict Origin: fugue://app
+    if (!existsSync(BUNDLED_DAEMON_ENTRY)) {
+      execFileSync(
+        process.execPath,
+        [path.resolve(REPO_ROOT, 'apps/desktop/scripts/bundle-daemon.mjs')],
+        {
+          cwd: path.resolve(REPO_ROOT, 'apps/desktop'),
+          stdio: 'pipe'
+        }
+      );
+    }
+    expect(existsSync(BUNDLED_DAEMON_ENTRY)).toBe(true);
+
+    const dataDir = await makeTempDir('fugue-e2e27-sidecar-');
+    const vaultKeyHex = randomBytes(32).toString('hex');
+    const daemon = await spawnRealDaemon(dataDir, BUNDLED_DAEMON_ENTRY, {
+      FUGUE_VAULT_KEY: vaultKeyHex,
+      FUGUE_ALLOWED_ORIGINS: 'fugue://app'
+    });
+    cleanups.push(async () => {
+      await daemon.stopGracefully();
+    });
+
+    // Allowed Origin: fugue://app -> 200 OK
+    const allowedPing = await fetch(`${daemon.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.token}`,
+        Origin: 'fugue://app'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e27-ping-ok',
+        method: 'gateway.ping',
+        params: {}
+      })
+    });
+    expect(allowedPing.status).toBe(200);
+    const allowedJson = (await allowedPing.json()) as { result?: unknown; error?: unknown };
+    expect(allowedJson.error).toBeUndefined();
+
+    // Disallowed foreign Origin -> 403 Forbidden (CSWSH / cross-origin RPC protection)
+    const evilPing = await fetch(`${daemon.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.token}`,
+        Origin: 'https://evil.example'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e27-ping-evil',
+        method: 'gateway.ping',
+        params: {}
+      })
+    });
+    expect(evilPing.status).toBe(403);
+
+    // Multiplexed SSE endpoint accepts Origin: fugue://app
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${daemon.baseUrl}/events?scope=all&clientId=e2e27_electron`, {
+      headers: {
+        Authorization: `Bearer ${daemon.token}`,
+        Origin: 'fugue://app'
+      },
+      signal: sseAbort.signal
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type') ?? '').toContain('text/event-stream');
+    sseAbort.abort();
+
+    // Saving a provider credential writes AES-256-GCM v2 ciphertext on disk
+    const credRes = await fetch(`${daemon.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.token}`,
+        Origin: 'fugue://app'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e27-cred',
+        method: 'provider.setCredential',
+        params: {
+          provider: 'openai-compat',
+          providerId: 'deepseek',
+          apiKey: VALID_DS_KEY,
+          baseUrl: 'https://api.deepseek.com/v1'
+        }
+      })
+    });
+    expect(credRes.status).toBe(200);
+    const credJson = (await credRes.json()) as { error?: unknown };
+    expect(credJson.error).toBeUndefined();
+
+    const vaultFile = await readFile(path.join(dataDir, 'provider-credentials.json'), 'utf8');
+    expect(vaultFile).not.toContain(VALID_DS_KEY);
+    expect(JSON.parse(vaultFile)).toMatchObject({ version: 2, algorithm: 'aes-256-gcm' });
+
+    const exitCode = await daemon.stopGracefully();
+    expect(exitCode).toBe(0);
+    const walPath = path.join(dataDir, 'orchestrator.sqlite-wal');
+    if (existsSync(walPath)) {
+      expect((await stat(walPath)).size).toBe(0);
+    }
   });
   }
 );

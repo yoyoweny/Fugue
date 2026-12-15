@@ -130,7 +130,7 @@ function summarizeSnippet(text: string, maxChars = 140): string {
  */
 export class SqliteTemporalKnowledgeEngine implements TemporalKnowledgeEngine {
   private readonly store: SqliteKnowledgeStore;
-  private readonly embedder: EmbeddingProvider;
+  private embedder: EmbeddingProvider;
   private readonly reranker?: RerankerProvider;
   private readonly channelTopK: number;
   private readonly defaultTopK: number;
@@ -158,6 +158,15 @@ export class SqliteTemporalKnowledgeEngine implements TemporalKnowledgeEngine {
       0,
       Math.floor(options.queryCacheSize ?? DEFAULT_QUERY_CACHE_SIZE)
     );
+  }
+
+  getEmbedder(): EmbeddingProvider {
+    return this.embedder;
+  }
+
+  setEmbedder(embedder: EmbeddingProvider): void {
+    this.embedder = embedder;
+    this.queryCache.clear();
   }
 
   clearQueryCache(): void {

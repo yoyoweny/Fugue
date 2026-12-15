@@ -8,6 +8,32 @@ export interface DesktopGatewayConnectionConfig {
 export type EnvelopeSubscriber = (envelope: EventEnvelope) => void;
 
 export {
+  getDesktopBridge,
+  hasLegacyTestIpcBridge,
+  invokeLegacyTestIpc,
+  isDesktopShell,
+  isElectronShell,
+  isMacDesktopShell,
+  pickKbFile,
+  type DesktopBridgeTestOptions,
+  type DesktopBrowserAction,
+  type DesktopBrowserTabActionParams,
+  type DesktopBrowserTabBoundsParams,
+  type DesktopBrowserTabNavigateParams,
+  type DesktopBrowserTabOpenParams,
+  type DesktopBrowserTitleChangedEvent,
+  type DesktopBrowserUrlChangedEvent,
+  type DesktopDaemonConnectionInfo,
+  type DesktopPtyExitEvent,
+  type DesktopPtyOutputEvent,
+  type DesktopPtySpawnParams,
+  type DesktopUpdateInfo,
+  type DesktopUpdateProgressPayload,
+  type FugueDesktopApi,
+  type PickedKbFileResult
+} from './services/desktop-bridge';
+
+export {
   ABORT_RPC_TIMEOUT_MS,
   DEFAULT_RPC_TIMEOUT_MS,
   DEFAULT_SSE_STALE_TIMEOUT_MS,
@@ -36,6 +62,7 @@ export {
   READ_ONLY_VOLUME_PREFIX,
   UPDATER_PROGRESS_EVENT,
   computeUpdateProgress,
+  createDesktopUpdaterClient,
   createTauriUpdaterClient,
   getDataDirPath,
   isTauriWebView,
@@ -45,10 +72,12 @@ export {
   pickAndReadTextFile,
   revealDataDir,
   syncNativeMenuLocale,
+  type AppUpdateCheckSource,
   type AppUpdateInfo,
   type AppUpdateProgress,
   type AppUpdateState,
   type AppUpdateStatus,
+  type CreateDesktopUpdaterClientOptions,
   type CreateTauriUpdaterClientOptions,
   type PickedTextFileResult,
   type UpdaterClient,
@@ -57,6 +86,7 @@ export {
 } from './services/updater-client';
 
 export {
+  BROWSER_TITLE_CHANGED_EVENT,
   BROWSER_URL_CHANGED_EVENT,
   PTY_EXIT_EVENT,
   PTY_OUTPUT_EVENT,
@@ -68,6 +98,7 @@ export {
   browserTabOpen,
   isNativeBrowserSupported,
   isNativePtySupported,
+  listenBrowserTitleChanged,
   listenBrowserUrlChanged,
   listenPtyExit,
   listenPtyOutput,
@@ -79,6 +110,7 @@ export {
   type BrowserTabBoundsParams,
   type BrowserTabNavigateParams,
   type BrowserTabOpenParams,
+  type BrowserTitleChangedEvent,
   type BrowserUrlChangedEvent,
   type NativeBrowserAction,
   type NativeWorkbenchClientOptions,
@@ -153,6 +185,7 @@ export {
   type ActiveMainView,
   type AgentContextProjectionStatus,
   type AgentRunActivity,
+  type AppUpdateNotice,
   type CreateNewChatOptions,
   type CreateStandaloneChatOptions,
   type CreateWorkbenchAgentInput,
@@ -162,6 +195,7 @@ export {
   type SendShortcutPreference,
   type ThemePreference,
   type UpdateAgentConfigPatch,
+  type UpdateCheckSource,
   type WorkbenchState,
   type WorkbenchStoreOptions
 } from './state/workbench-store';

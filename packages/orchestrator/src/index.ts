@@ -114,6 +114,7 @@ export {
 export {
   DEFAULT_ALLOWED_ORIGINS,
   LocalDaemonGateway,
+  type GatewayKnowledgeEmbeddingController,
   type GatewayMcpController,
   type GatewaySessionController,
   type GatewaySwarmController,
@@ -133,9 +134,11 @@ export {
 } from './workspace-inspector.js';
 
 export {
+  resolveConfiguredEmbeddingProvider,
   startLocalDaemonFromEnv,
   type DaemonBridgeFactory,
   type DaemonEnv,
+  type ResolvedEmbeddingRuntime,
   type RunningLocalDaemon,
   type StartLocalDaemonOverrides
 } from './daemon-main.js';

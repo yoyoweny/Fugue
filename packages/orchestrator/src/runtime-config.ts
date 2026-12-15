@@ -5,15 +5,19 @@ import path from 'node:path';
 import {
   clampSwarmMaxWorkers,
   computeDefaultEffectiveContextLimit,
+  DEFAULT_EMBEDDING_PROVIDER_CONFIG,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_GENERAL_USER_PREFERENCES,
   normalizeExecutionPermissionMode,
   normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
   type AgentEngineType,
+  type EmbeddingProviderConfig,
+  type EmbeddingProviderMode,
   type ExecutionPermissionPolicy,
   type ExplicitReasoningEffort,
   type GeneralUserPreferences,
+  type KbUpdateEmbeddingConfigRpcParams,
   type McpServerConfigItem,
   type McpServerTransport,
   type McpUpsertServerRpcParams,
@@ -57,6 +61,7 @@ export interface PersistedRuntimeSettings {
   permissionPolicy: ExecutionPermissionPolicy;
   generalPreferences: GeneralUserPreferences;
   mcpServers: McpServerConfigItem[];
+  embeddingConfig: EmbeddingProviderConfig;
 }
 
 export interface RuntimeSettingsStoreOptions {
@@ -73,6 +78,12 @@ const VALID_THINKING_METADATA_SOURCES = new Set<ThinkingMetadataSource>([
   'manual'
 ]);
 const VALID_MCP_TRANSPORTS = new Set<McpServerTransport>(['stdio', 'http']);
+const VALID_EMBEDDING_MODES = new Set<EmbeddingProviderMode>([
+  'auto',
+  'openai-compat',
+  'gemini',
+  'hash'
+]);
 const MAX_CUSTOM_INSTRUCTIONS_CHARS = 16_000;
 const VALID_PROVIDERS = new Set<ProviderFamily>(['openai-compat', 'anthropic', 'gemini']);
 const VALID_DIALECTS = new Set<ProviderDialect>([
@@ -369,6 +380,131 @@ function normalizeMcpServer(raw: unknown): McpServerConfigItem | undefined {
   }
 }
 
+function cloneEmbeddingConfig(cfg: EmbeddingProviderConfig): EmbeddingProviderConfig {
+  return {
+    mode: cfg.mode,
+    ...(cfg.baseUrl !== undefined ? { baseUrl: cfg.baseUrl } : {}),
+    ...(cfg.model !== undefined ? { model: cfg.model } : {}),
+    ...(cfg.credentialProviderId !== undefined
+      ? { credentialProviderId: cfg.credentialProviderId }
+      : {}),
+    ...(cfg.dimensions !== undefined ? { dimensions: cfg.dimensions } : {})
+  };
+}
+
+function sanitizeEmbeddingBaseUrl(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw !== 'string') {
+    throw new OrchestratorValidationError('Embedding "baseUrl" must be a string.');
+  }
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new OrchestratorValidationError(`Invalid embedding baseUrl: "${trimmed}".`);
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new OrchestratorValidationError(
+      'Embedding baseUrl must be an HTTP(S) URL without embedded credentials, query, or fragment.'
+    );
+  }
+  return trimmed;
+}
+
+function sanitizeEmbeddingConfigInput(raw: unknown, strict: boolean): EmbeddingProviderConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (strict) {
+      throw new OrchestratorValidationError('Embedding configuration must be an object.');
+    }
+    return cloneEmbeddingConfig(DEFAULT_EMBEDDING_PROVIDER_CONFIG);
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawMode = obj.mode;
+  let mode: EmbeddingProviderMode;
+  if (typeof rawMode === 'string' && VALID_EMBEDDING_MODES.has(rawMode as EmbeddingProviderMode)) {
+    mode = rawMode as EmbeddingProviderMode;
+  } else if (strict) {
+    throw new OrchestratorValidationError(
+      `Embedding "mode" must be auto|openai-compat|gemini|hash, got "${String(rawMode)}".`
+    );
+  } else {
+    mode = DEFAULT_EMBEDDING_PROVIDER_CONFIG.mode;
+  }
+
+  let baseUrl: string | undefined;
+  try {
+    baseUrl = sanitizeEmbeddingBaseUrl(obj.baseUrl);
+  } catch (err) {
+    if (strict) {
+      throw err;
+    }
+    baseUrl = undefined;
+  }
+
+  const rawModel = obj.model;
+  let model: string | undefined;
+  if (typeof rawModel === 'string') {
+    const trimmed = rawModel.replace(/[\r\n]+/g, ' ').trim();
+    if (trimmed.length > 0) {
+      model = trimmed.slice(0, 128);
+    }
+  } else if (strict && rawModel !== undefined && rawModel !== null) {
+    throw new OrchestratorValidationError('Embedding "model" must be a string.');
+  }
+
+  const rawCredId = obj.credentialProviderId;
+  let credentialProviderId: string | undefined;
+  if (typeof rawCredId === 'string') {
+    const trimmed = rawCredId.trim().toLowerCase();
+    if (trimmed.length > 0) {
+      if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(trimmed)) {
+        credentialProviderId = trimmed;
+      } else if (strict) {
+        throw new OrchestratorValidationError(
+          `Invalid embedding "credentialProviderId": "${rawCredId}".`
+        );
+      }
+    }
+  } else if (strict && rawCredId !== undefined && rawCredId !== null) {
+    throw new OrchestratorValidationError('Embedding "credentialProviderId" must be a string.');
+  }
+
+  const rawDims = obj.dimensions;
+  let dimensions: number | undefined;
+  if (typeof rawDims === 'number' && Number.isFinite(rawDims)) {
+    const intDims = Math.floor(rawDims);
+    if (intDims >= 16 && intDims <= 8192) {
+      dimensions = intDims;
+    } else if (strict) {
+      throw new OrchestratorValidationError(
+        `Embedding "dimensions" must be an integer between 16 and 8192, got ${rawDims}.`
+      );
+    }
+  } else if (strict && rawDims !== undefined && rawDims !== null) {
+    throw new OrchestratorValidationError('Embedding "dimensions" must be a positive integer.');
+  }
+
+  return {
+    mode,
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(credentialProviderId !== undefined ? { credentialProviderId } : {}),
+    ...(dimensions !== undefined ? { dimensions } : {})
+  };
+}
+
 function defaultSettings(): PersistedRuntimeSettings {
   return {
     version: 1,
@@ -379,7 +515,8 @@ function defaultSettings(): PersistedRuntimeSettings {
     configuredModels: {},
     permissionPolicy: clonePermissionPolicy(DEFAULT_EXECUTION_PERMISSION_POLICY),
     generalPreferences: cloneGeneralPreferences(DEFAULT_GENERAL_USER_PREFERENCES),
-    mcpServers: []
+    mcpServers: [],
+    embeddingConfig: cloneEmbeddingConfig(DEFAULT_EMBEDDING_PROVIDER_CONFIG)
   };
 }
 
@@ -617,6 +754,10 @@ function loadSettings(filePath: string): PersistedRuntimeSettings {
     }
   }
 
+  if (obj.embeddingConfig !== undefined) {
+    settings.embeddingConfig = sanitizeEmbeddingConfigInput(obj.embeddingConfig, false);
+  }
+
   return settings;
 }
 
@@ -849,6 +990,31 @@ export class RuntimeSettingsStore {
     return existed;
   }
 
+  getEmbeddingConfig(): EmbeddingProviderConfig {
+    return cloneEmbeddingConfig(this.settings.embeddingConfig);
+  }
+
+  async updateEmbeddingConfig(
+    patch: KbUpdateEmbeddingConfigRpcParams
+  ): Promise<EmbeddingProviderConfig> {
+    const current = this.settings.embeddingConfig;
+    const merged: Record<string, unknown> = {
+      mode: patch.mode,
+      baseUrl: patch.baseUrl === undefined ? current.baseUrl : patch.baseUrl,
+      model: patch.model === undefined ? current.model : patch.model,
+      credentialProviderId:
+        patch.credentialProviderId === undefined
+          ? current.credentialProviderId
+          : patch.credentialProviderId,
+      dimensions: patch.dimensions === undefined ? current.dimensions : patch.dimensions
+    };
+    const sanitized = sanitizeEmbeddingConfigInput(merged, true);
+    await this.mutate((draft) => {
+      draft.embeddingConfig = cloneEmbeddingConfig(sanitized);
+    });
+    return this.getEmbeddingConfig();
+  }
+
   getSnapshot(): PersistedRuntimeSettings {
     const configuredModels: Record<string, ProviderModelConfigItem> = {};
     for (const [id, item] of Object.entries(this.settings.configuredModels)) {
@@ -860,7 +1026,8 @@ export class RuntimeSettingsStore {
       configuredModels,
       permissionPolicy: this.getPermissionPolicy(),
       generalPreferences: this.getGeneralPreferences(),
-      mcpServers: this.listMcpServers()
+      mcpServers: this.listMcpServers(),
+      embeddingConfig: this.getEmbeddingConfig()
     };
   }
 

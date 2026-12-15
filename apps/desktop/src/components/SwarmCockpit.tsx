@@ -18,6 +18,9 @@ import type {
 import { getMessages, type EffectiveLocale } from '../i18n';
 import type { ChatTurnMessage } from '../state/demo-data';
 import { MarkdownContent, hasRichMarkdownOrMath } from './MarkdownContent';
+import { SwarmHiveGraph } from './SwarmHiveGraph';
+
+type SwarmCockpitTab = 'overview' | 'board' | 'members' | 'graph';
 
 export interface SwarmCockpitProps {
   locale: EffectiveLocale;
@@ -132,6 +135,8 @@ export function SwarmCockpit({
   onOpenCitation
 }: SwarmCockpitProps) {
   const m = getMessages(locale);
+  const isZh = locale === 'zh-CN';
+  const [activeTab, setActiveTab] = useState<SwarmCockpitTab>('overview');
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
   const [loadingWorkerId, setLoadingWorkerId] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
@@ -149,13 +154,13 @@ export function SwarmCockpit({
     return swarmSession.workers.find((w) => w.agentId === selectedWorkerId) ?? null;
   }, [swarmSession, selectedWorkerId]);
 
-  // Auto-scroll shared board timeline when new messages arrive in overview mode
+  // Auto-scroll shared board timeline when new messages arrive in Board tab
   const boardCount = swarmSession?.boardMessages.length ?? 0;
   useEffect(() => {
-    if (!selectedWorker && boardCount > 0) {
+    if (!selectedWorker && activeTab === 'board' && boardCount > 0) {
       boardEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [boardCount, selectedWorker]);
+  }, [boardCount, selectedWorker, activeTab]);
 
   const handleOpenWorker = async (worker: SwarmWorkerStatus) => {
     setSelectedWorkerId(worker.agentId);
@@ -327,7 +332,7 @@ export function SwarmCockpit({
     );
   }
 
-  // State 1: Overview (Top Control Strip + Live Roster + Shared Board Timeline)
+  // State 1: 4-Tab Swarm Cockpit (Overview · Board N · Members M · Graph)
   const totalTokens = swarmSession.workers.reduce((sum, w) => sum + (w.tokensUsed || 0), 0);
   const totalTurns = swarmSession.workers.reduce((sum, w) => sum + (w.turnsCompleted || 0), 0);
   const statusPillClass =
@@ -343,10 +348,19 @@ export function SwarmCockpit({
         ? m.rightPanel.swarm.statusStopped
         : m.rightPanel.swarm.statusCompleted;
 
+  const tabs: ReadonlyArray<{ id: SwarmCockpitTab; label: string; count?: number }> = [
+    { id: 'overview', label: isZh ? '概览' : 'Overview' },
+    { id: 'board', label: isZh ? '公告板' : 'Board', count: swarmSession.boardMessages.length },
+    { id: 'members', label: isZh ? '成员' : 'Members', count: swarmSession.workers.length },
+    { id: 'graph', label: isZh ? '蜂巢图' : 'Graph' }
+  ];
+
+  const recentBoardMessages = swarmSession.boardMessages.slice(-5);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Top Control Strip */}
-      <div className="shrink-0 border-b border-[var(--edge-whisper)] bg-[var(--surface-elevated)] px-3.5 py-3">
+      {/* Flat Header + Underline 4-Tab Bar (Zero Pill Boxes) */}
+      <div className="shrink-0 border-b border-[var(--edge-whisper)] px-4 pt-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <h3 className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
@@ -384,100 +398,177 @@ export function SwarmCockpit({
           </div>
         </div>
 
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 font-mono text-[11.5px] tabular-nums text-[var(--ink-muted)]">
-          <span>
-            {m.rightPanel.swarm.statsSummary(
-              swarmSession.workers.length,
-              swarmSession.maxWorkers,
-              totalTurns,
-              formatCompactTokens(totalTokens)
+        {/* Underline 4-Tab Bar */}
+        <div
+          role="tablist"
+          aria-label={isZh ? '协作视图' : 'Swarm views'}
+          className="mt-2.5 flex items-center gap-4"
+        >
+          {tabs.map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                data-swarm-tab={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex items-center gap-1.5 border-b-2 pb-2 text-[12px] transition-colors cursor-pointer ${
+                  isActive
+                    ? 'border-[var(--ink-primary)] font-medium text-[var(--ink-primary)]'
+                    : 'border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <span>{tab.label}</span>
+                {tab.count !== undefined && (
+                  <span className="font-mono text-[11px] tabular-nums opacity-75">{tab.count}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Tab 1: Overview */}
+      {activeTab === 'overview' && (
+        <div className="fg-scroll-contain flex min-h-0 flex-1 flex-col overflow-y-auto">
+          <div className="shrink-0 border-b border-[var(--edge-whisper)] px-3.5 py-3">
+            <div className="flex flex-wrap items-center gap-x-3 font-mono text-[11.5px] tabular-nums text-[var(--ink-muted)]">
+              <span>
+                {m.rightPanel.swarm.statsSummary(
+                  swarmSession.workers.length,
+                  swarmSession.maxWorkers,
+                  totalTurns,
+                  formatCompactTokens(totalTokens)
+                )}
+              </span>
+            </div>
+            {swarmSession.goal && (
+              <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
+                {swarmSession.goal}
+              </p>
             )}
-          </span>
-        </div>
-
-        {swarmSession.goal && (
-          <p className="mt-1 line-clamp-2 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
-            {swarmSession.goal}
-          </p>
-        )}
-      </div>
-
-      {/* Live Roster */}
-      <div className="shrink-0 border-b border-[var(--edge-whisper)] px-3 py-2.5">
-        <div className="mb-1.5 flex items-center justify-between px-2">
-          <span className="text-[11px] font-medium text-[var(--ink-muted)]">
-            {m.rightPanel.swarm.rosterTitle}
-          </span>
-          <span className="font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">
-            {swarmSession.workers.length}/{swarmSession.maxWorkers}
-          </span>
-        </div>
-
-        {swarmSession.workers.length === 0 ? (
-          <p className="px-2 py-2 text-[12px] text-[var(--ink-muted)]">
-            {m.rightPanel.swarm.noWorkers}
-          </p>
-        ) : (
-          <div className="fg-scroll-contain flex max-h-[208px] flex-col gap-0.5 overflow-y-auto">
-            {swarmSession.workers.map((worker) => {
-              const stateLabel = formatWorkerStateLabel(worker.state, m);
-              return (
-                <button
-                  key={worker.agentId}
-                  type="button"
-                  onClick={() => void handleOpenWorker(worker)}
-                  className="group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    {renderWorkerStateGlyph(worker.state, stateLabel)}
-                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                      {worker.name}
-                    </span>
-                    {worker.workspaceMode === 'worktree' && (
-                      <span title={m.rightPanel.swarm.worktreeBadge} className="shrink-0 text-[var(--ink-muted)]">
-                        <GitBranch size={11} weight="regular" aria-hidden="true" />
-                      </span>
-                    )}
-                  </span>
-
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    <span
-                      title={worker.modelId}
-                      className="max-w-[116px] truncate rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]"
-                    >
-                      {worker.modelId}
-                    </span>
-                    <span className="font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">
-                      {formatCompactTokens(worker.tokensUsed)}
-                    </span>
-                    <CaretRight
-                      size={11}
-                      weight="bold"
-                      className="text-[var(--ink-muted)] opacity-50 group-hover:opacity-100 transition-opacity"
-                      aria-hidden="true"
-                    />
-                  </span>
-                </button>
-              );
-            })}
           </div>
-        )}
-      </div>
 
-      {/* Shared Board Timeline */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <div className="flex shrink-0 items-center justify-between px-3.5 pt-2.5 pb-1.5">
-          <span className="text-[11px] font-medium text-[var(--ink-muted)]">
-            {m.rightPanel.swarm.boardTitle}
-          </span>
-          <span className="font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">
-            {swarmSession.boardMessages.length}
-          </span>
+          {/* Live Roster Summary */}
+          <div className="shrink-0 border-b border-[var(--edge-whisper)] px-3 py-2.5">
+            <div className="mb-1.5 flex items-center justify-between px-2">
+              <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+                {m.rightPanel.swarm.rosterTitle}
+              </span>
+              <span className="font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">
+                {swarmSession.workers.length}/{swarmSession.maxWorkers}
+              </span>
+            </div>
+
+            {swarmSession.workers.length === 0 ? (
+              <p className="px-2 py-2 text-[12px] text-[var(--ink-muted)]">
+                {m.rightPanel.swarm.noWorkers}
+              </p>
+            ) : (
+              <div className="flex flex-col gap-0.5">
+                {swarmSession.workers.map((worker) => {
+                  const stateLabel = formatWorkerStateLabel(worker.state, m);
+                  return (
+                    <button
+                      key={worker.agentId}
+                      type="button"
+                      onClick={() => void handleOpenWorker(worker)}
+                      className="group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        {renderWorkerStateGlyph(worker.state, stateLabel)}
+                        <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                          {worker.name}
+                        </span>
+                        {worker.workspaceMode === 'worktree' && (
+                          <span title={m.rightPanel.swarm.worktreeBadge} className="shrink-0 text-[var(--ink-muted)]">
+                            <GitBranch size={11} weight="regular" aria-hidden="true" />
+                          </span>
+                        )}
+                      </span>
+
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <span
+                          title={worker.modelId}
+                          className="max-w-[116px] truncate rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]"
+                        >
+                          {worker.modelId}
+                        </span>
+                        <span className="font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">
+                          {formatCompactTokens(worker.tokensUsed)}
+                        </span>
+                        <CaretRight
+                          size={11}
+                          weight="bold"
+                          className="text-[var(--ink-muted)] opacity-50 group-hover:opacity-100 transition-opacity"
+                          aria-hidden="true"
+                        />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Recent Board Posts */}
+          <div className="px-3.5 py-2.5">
+            <div className="mb-1 flex items-center justify-between">
+              <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+                {m.rightPanel.swarm.boardTitle}
+              </span>
+              {swarmSession.boardMessages.length > recentBoardMessages.length && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('board')}
+                  className="text-[11px] font-medium text-[var(--accent-ink)] hover:underline cursor-pointer"
+                >
+                  {isZh
+                    ? `查看全部 ${swarmSession.boardMessages.length} 条`
+                    : `View all ${swarmSession.boardMessages.length}`}
+                </button>
+              )}
+            </div>
+
+            {recentBoardMessages.length === 0 ? (
+              <p className="py-5 text-center text-[12px] text-[var(--ink-muted)]">
+                {m.rightPanel.swarm.emptyBoard}
+              </p>
+            ) : (
+              <div className="divide-y divide-[var(--edge-whisper)]">
+                {recentBoardMessages.map((entry: SwarmBoardEntry) => (
+                  <article key={entry.seq} className="py-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">
+                          #{entry.seq}
+                        </span>
+                        <span className="truncate text-[12px] font-semibold text-[var(--ink-primary)]">
+                          {entry.authorName}
+                        </span>
+                      </div>
+                      <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">
+                        {formatBoardTimestamp(entry.timestamp)}
+                      </span>
+                    </div>
+                    <p className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
+                      {renderMentionHighlightedText(entry.content)}
+                    </p>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
+      )}
 
+      {/* Tab 2: Full Shared Board Timeline */}
+      {activeTab === 'board' && (
         <div className="fg-scroll-contain min-h-0 flex-1 overflow-y-auto px-3.5 pb-4 divide-y divide-[var(--edge-whisper)]">
           {swarmSession.boardMessages.length === 0 ? (
-            <p className="py-6 text-center text-[12px] text-[var(--ink-muted)]">
+            <p className="py-8 text-center text-[12px] text-[var(--ink-muted)]">
               {m.rightPanel.swarm.emptyBoard}
             </p>
           ) : (
@@ -504,7 +595,82 @@ export function SwarmCockpit({
           )}
           <div ref={boardEndRef} />
         </div>
-      </div>
+      )}
+
+      {/* Tab 3: Full Members Roster */}
+      {activeTab === 'members' && (
+        <div className="fg-scroll-contain min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+          {swarmSession.workers.length === 0 ? (
+            <p className="py-8 text-center text-[12px] text-[var(--ink-muted)]">
+              {m.rightPanel.swarm.noWorkers}
+            </p>
+          ) : (
+            <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
+              {swarmSession.workers.map((worker) => {
+                const stateLabel = formatWorkerStateLabel(worker.state, m);
+                return (
+                  <button
+                    key={worker.agentId}
+                    type="button"
+                    onClick={() => void handleOpenWorker(worker)}
+                    className="group flex w-full flex-col gap-1 py-2.5 px-1.5 text-left hover:bg-[var(--surface-hover)] rounded-lg transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-2">
+                        {renderWorkerStateGlyph(worker.state, stateLabel)}
+                        <span className="truncate text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                          {worker.name}
+                        </span>
+                        <span className="text-[11px] text-[var(--ink-muted)]">{stateLabel}</span>
+                        {worker.workspaceMode === 'worktree' && (
+                          <span title={m.rightPanel.swarm.worktreeBadge} className="shrink-0 text-[var(--ink-muted)]">
+                            <GitBranch size={11} weight="regular" aria-hidden="true" />
+                          </span>
+                        )}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <span
+                          title={worker.modelId}
+                          className="max-w-[128px] truncate rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]"
+                        >
+                          {worker.modelId}
+                        </span>
+                        <CaretRight
+                          size={11}
+                          weight="bold"
+                          className="text-[var(--ink-muted)] opacity-50 group-hover:opacity-100 transition-opacity"
+                          aria-hidden="true"
+                        />
+                      </span>
+                    </div>
+                    {worker.roleDirective && (
+                      <p className="line-clamp-2 pl-4 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
+                        {worker.roleDirective}
+                      </p>
+                    )}
+                    <div className="flex items-center gap-3 pl-4 font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">
+                      <span>
+                        {isZh ? `${worker.turnsCompleted} 轮` : `${worker.turnsCompleted} turns`}
+                      </span>
+                      <span>{formatCompactTokens(worker.tokensUsed)} tokens</span>
+                      {worker.lastBoardSeq !== undefined && <span>#{worker.lastBoardSeq}</span>}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 4: Interactive Swarm Hive Visual Graph */}
+      {activeTab === 'graph' && (
+        <SwarmHiveGraph
+          session={swarmSession}
+          locale={locale}
+          onSelectWorker={(worker) => void handleOpenWorker(worker)}
+        />
+      )}
     </div>
   );
 }

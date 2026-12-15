@@ -1,6 +1,8 @@
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Check, Copy } from '@phosphor-icons/react';
 import katex from 'katex';
+import { isDesktopShell } from '../services/desktop-bridge';
+import { openExternalUrl } from '../services/updater-client';
 import { parseCitations } from '../state/inspector-metrics';
 
 export interface MarkdownContentProps {
@@ -654,23 +656,14 @@ function isSafeHttpUrl(url: string): boolean {
   }
 }
 
-function isRunningInTauri(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
-  );
-}
-
 function handleExternalLinkClick(event: MouseEvent<HTMLAnchorElement>, url: string): void {
-  if (!isRunningInTauri()) {
+  if (!isDesktopShell()) {
     return;
   }
   event.preventDefault();
-  void import('@tauri-apps/api/core')
-    .then(({ invoke }) => invoke('open_external_url', { url }))
-    .catch(() => {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    });
+  void openExternalUrl(url).catch(() => {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  });
 }
 
 function findMatchingBracket(text: string, openIndex: number): number {

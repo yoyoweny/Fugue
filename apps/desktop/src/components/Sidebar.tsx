@@ -278,12 +278,18 @@ export function Sidebar({
   const isDaemonOffline = connectionMode === 'error';
   const isConnectionLost = connectionMode === 'live' && streamStatus === 'error';
   const updateVersion = updateState?.latestVersion;
-  const showUpdatePill = Boolean(
+  const isManualMenuChecking = Boolean(
     updateState?.supported &&
-      updateVersion &&
-      (updateState.status === 'downloading' ||
-        updateState.status === 'ready' ||
-        updateState.status === 'available')
+      updateState.status === 'checking' &&
+      updateState.checkSource === 'menu'
+  );
+  const showUpdatePill = Boolean(
+    isManualMenuChecking ||
+      (updateState?.supported &&
+        updateVersion &&
+        (updateState.status === 'downloading' ||
+          updateState.status === 'ready' ||
+          updateState.status === 'available'))
   );
 
   return (
@@ -577,10 +583,24 @@ export function Sidebar({
         </section>
       </div>
 
-      {/* Quiet Non-Intrusive Update Pill (visible only while downloading / available / ready) */}
-      {showUpdatePill && updateState && updateVersion && (
-        <div className="shrink-0 px-3 pt-1">
-          {updateState.status === 'ready' ? (
+      {/* Quiet Non-Intrusive Update Pill (visible for manual menu checking / downloading / available / ready) */}
+      {showUpdatePill && updateState && (
+        <div className="shrink-0 px-3 pt-1" data-sidebar-update-pill={updateState.status}>
+          {isManualMenuChecking ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex w-full items-center gap-2 rounded-lg bg-[var(--surface-hover)] px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-secondary)]"
+            >
+              <CircleNotch
+                size={13}
+                weight="bold"
+                className="shrink-0 animate-spin text-[var(--accent-ink)]"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1 truncate">{m.updater.checking}</span>
+            </div>
+          ) : updateState.status === 'ready' && updateVersion ? (
             <button
               type="button"
               onClick={onInstallUpdate ?? onOpenUpdateSettings}
@@ -591,7 +611,7 @@ export function Sidebar({
                 {m.updater.readySidebarCta(updateVersion)}
               </span>
             </button>
-          ) : updateState.status === 'available' ? (
+          ) : updateState.status === 'available' && updateVersion ? (
             <button
               type="button"
               onClick={onDownloadUpdate ?? onOpenUpdateSettings}
@@ -607,7 +627,7 @@ export function Sidebar({
                 {m.updater.availableSidebarCta(updateVersion)}
               </span>
             </button>
-          ) : (
+          ) : updateVersion ? (
             <button
               type="button"
               onClick={onOpenUpdateSettings}
@@ -636,7 +656,7 @@ export function Sidebar({
                 </span>
               )}
             </button>
-          )}
+          ) : null}
         </div>
       )}
 

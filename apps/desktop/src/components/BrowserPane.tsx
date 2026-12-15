@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowSquareOut,
+  Code,
   Globe
 } from '@phosphor-icons/react';
 import { getMessages, type EffectiveLocale } from '../i18n';
@@ -13,6 +14,7 @@ import {
   browserTabNavigate,
   browserTabOpen,
   isNativeBrowserSupported,
+  listenBrowserTitleChanged,
   listenBrowserUrlChanged
 } from '../services/native-workbench-client';
 import { openExternalUrl } from '../services/updater-client';
@@ -91,13 +93,15 @@ export function BrowserPane({
     setCurrentUrl((prev) => (prev === normalized ? prev : normalized));
   }, [url]);
 
-  // Listen to native child WKWebView URL changes to keep address bar & tab title live
+  // Listen to native Chromium WebContentsView URL & title changes to keep address bar & tab title live
   useEffect(() => {
     if (!nativeSupported) {
       return;
     }
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    let unlistenUrl: (() => void) | null = null;
+    let unlistenTitle: (() => void) | null = null;
+
     void listenBrowserUrlChanged((ev) => {
       if (disposed || ev.tabId !== tabId) {
         return;
@@ -110,12 +114,30 @@ export function BrowserPane({
       if (disposed) {
         off();
       } else {
-        unlisten = off;
+        unlistenUrl = off;
       }
     });
+
+    void listenBrowserTitleChanged((ev) => {
+      if (disposed || ev.tabId !== tabId) {
+        return;
+      }
+      const activeUrl = lastLoadedUrlRef.current;
+      if (activeUrl && ev.title) {
+        onUrlChangeRef.current(activeUrl, ev.title);
+      }
+    }).then((off) => {
+      if (disposed) {
+        off();
+      } else {
+        unlistenTitle = off;
+      }
+    });
+
     return () => {
       disposed = true;
-      unlisten?.();
+      unlistenUrl?.();
+      unlistenTitle?.();
     };
   }, [nativeSupported, tabId]);
 
@@ -239,7 +261,7 @@ export function BrowserPane({
     onUrlChange(normalized, extractBrowserTabTitle(normalized));
   };
 
-  const handleAction = (action: 'back' | 'forward' | 'reload') => {
+  const handleAction = (action: 'back' | 'forward' | 'reload' | 'devtools') => {
     if (!currentUrl) {
       return;
     }
@@ -301,6 +323,19 @@ export function BrowserPane({
           aria-label={m.rightPanel.browser.urlPlaceholder}
           className="mx-1 h-7 min-w-0 flex-1 rounded-full bg-[var(--surface-field)] px-3 font-mono text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--edge-subtle)]"
         />
+
+        {nativeSupported && (
+          <button
+            type="button"
+            disabled={!currentUrl}
+            aria-label={m.rightPanel.browser.devtools}
+            title={m.rightPanel.browser.devtools}
+            onClick={() => handleAction('devtools')}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 transition-colors cursor-pointer"
+          >
+            <Code size={14} weight="regular" aria-hidden="true" />
+          </button>
+        )}
 
         <button
           type="button"

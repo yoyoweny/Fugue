@@ -1,3 +1,12 @@
+import {
+  getDesktopBridge,
+  hasLegacyTestIpcBridge,
+  invokeLegacyTestIpc,
+  isDesktopShell,
+  pickKbFile,
+  type DesktopBridgeTestOptions
+} from './desktop-bridge';
+
 export const UPDATER_PROGRESS_EVENT = 'updater://progress';
 export const NATIVE_MENU_ACTION_EVENT = 'menu://action';
 export const READ_ONLY_VOLUME_PREFIX = 'READ_ONLY_VOLUME:';
@@ -10,6 +19,8 @@ export type AppUpdateStatus =
   | 'ready'
   | 'up-to-date'
   | 'error';
+
+export type AppUpdateCheckSource = 'menu' | 'settings' | 'auto';
 
 export interface AppUpdateProgress {
   downloaded: number;
@@ -28,6 +39,7 @@ export interface AppUpdateState {
   supported: boolean;
   currentVersion: string;
   status: AppUpdateStatus;
+  checkSource?: AppUpdateCheckSource;
   latestVersion?: string;
   releaseNotes?: string;
   pubDate?: string;
@@ -53,23 +65,8 @@ export interface UpdaterClient {
   installAndRestart(): Promise<void>;
 }
 
-export interface CreateTauriUpdaterClientOptions {
-  /** Optional injectable Tauri IPC invoker for deterministic tests. */
-  invokeTauri?: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
-  /** Optional injectable Tauri event listener for deterministic tests. */
-  listenTauri?: <T>(
-    event: string,
-    handler: (event: { payload: T }) => void
-  ) => Promise<() => void>;
-}
-
-function isRunningInsideTauriWebView(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window === 'object' &&
-    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
-  );
-}
+export type CreateDesktopUpdaterClientOptions = DesktopBridgeTestOptions;
+export type CreateTauriUpdaterClientOptions = DesktopBridgeTestOptions;
 
 export function computeUpdateProgress(
   downloaded: number,
@@ -148,117 +145,152 @@ function normalizeAppUpdateInfo(raw: unknown): AppUpdateInfo | null {
 }
 
 /**
- * Creates the Tauri 2 native updater IPC client.
- * Safely degrades to `{ supported: false }` outside Tauri WebView (web preview / Node tests).
+ * Creates the native Electron (`electron-updater`) desktop updater client.
+ * Safely degrades to `{ supported: false }` in web preview / Node tests unless
+ * a desktop bridge or injectable test stub is provided.
  */
-export function createTauriUpdaterClient(
-  options: CreateTauriUpdaterClientOptions = {}
+export function createDesktopUpdaterClient(
+  options: CreateDesktopUpdaterClientOptions = {}
 ): UpdaterClient {
-  const supported = Boolean(options.invokeTauri || isRunningInsideTauriWebView());
-  if (!supported) {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.checkForUpdate === 'function') {
     return {
-      supported: false,
+      supported: true,
       async getAppVersion(): Promise<string> {
-        return '';
+        try {
+          const version = await bridge.getAppVersion();
+          return typeof version === 'string' ? version.trim() : '';
+        } catch {
+          return '';
+        }
       },
       async checkForUpdate(): Promise<AppUpdateInfo | null> {
-        return null;
+        const info = await bridge.checkForUpdate();
+        return normalizeAppUpdateInfo(info);
       },
-      async downloadUpdate(): Promise<void> {
-        return;
+      async downloadUpdate(onProgress?: UpdaterProgressListener): Promise<void> {
+        let unlisten: (() => void) | undefined;
+        if (onProgress && typeof bridge.onUpdateProgress === 'function') {
+          try {
+            unlisten = bridge.onUpdateProgress((payload) => {
+              if (payload && typeof payload === 'object') {
+                onProgress(computeUpdateProgress(payload.downloaded, payload.total));
+              }
+            });
+          } catch {
+            // Proceed even if progress listener registration fails.
+          }
+        }
+        try {
+          await bridge.downloadUpdate();
+        } finally {
+          try {
+            unlisten?.();
+          } catch {
+            // Ignore cleanup errors.
+          }
+        }
       },
       async installAndRestart(): Promise<void> {
-        return;
+        await bridge.installAndRestart();
       }
     };
   }
 
-  const invokeCommand = async <T>(
-    command: string,
-    args?: Record<string, unknown>
-  ): Promise<T> => {
-    if (options.invokeTauri) {
-      return options.invokeTauri<T>(command, args);
-    }
-    const { invoke } = await import('@tauri-apps/api/core');
-    return invoke<T>(command, args);
-  };
+  // Legacy injectable test invoker support (zero `@tauri-apps/api` dependency)
+  if (options.invokeTauri) {
+    const invokeCommand = options.invokeTauri;
+    const listenEvent = options.listenTauri;
+    return {
+      supported: true,
+      async getAppVersion(): Promise<string> {
+        try {
+          const version = await invokeCommand<string>('get_app_version');
+          return typeof version === 'string' ? version.trim() : '';
+        } catch {
+          return '';
+        }
+      },
+      async checkForUpdate(): Promise<AppUpdateInfo | null> {
+        const info = await invokeCommand<AppUpdateInfo | null>('check_for_update');
+        return normalizeAppUpdateInfo(info);
+      },
+      async downloadUpdate(onProgress?: UpdaterProgressListener): Promise<void> {
+        let unlisten: (() => void) | undefined;
+        if (onProgress && listenEvent) {
+          try {
+            unlisten = await listenEvent<UpdaterProgressPayload>(
+              UPDATER_PROGRESS_EVENT,
+              (event) => {
+                const payload = event?.payload;
+                if (payload && typeof payload === 'object') {
+                  onProgress(computeUpdateProgress(payload.downloaded, payload.total));
+                }
+              }
+            );
+          } catch {
+            // Proceed with download even if event listener registration fails.
+          }
+        }
 
-  const listenEvent = async <T>(
-    event: string,
-    handler: (event: { payload: T }) => void
-  ): Promise<() => void> => {
-    if (options.listenTauri) {
-      return options.listenTauri<T>(event, handler);
-    }
-    const { listen } = await import('@tauri-apps/api/event');
-    return listen<T>(event, handler);
-  };
+        try {
+          await invokeCommand<void>('download_app_update');
+        } finally {
+          try {
+            unlisten?.();
+          } catch {
+            // Ignore listener cleanup errors.
+          }
+        }
+      },
+      async installAndRestart(): Promise<void> {
+        await invokeCommand<void>('install_downloaded_update');
+      }
+    };
+  }
 
   return {
-    supported: true,
+    supported: false,
     async getAppVersion(): Promise<string> {
-      try {
-        const version = await invokeCommand<string>('get_app_version');
-        return typeof version === 'string' ? version.trim() : '';
-      } catch {
-        return '';
-      }
+      return '';
     },
     async checkForUpdate(): Promise<AppUpdateInfo | null> {
-      const info = await invokeCommand<AppUpdateInfo | null>('check_for_update');
-      return normalizeAppUpdateInfo(info);
+      return null;
     },
-    async downloadUpdate(onProgress?: UpdaterProgressListener): Promise<void> {
-      let unlisten: (() => void) | undefined;
-      if (onProgress) {
-        try {
-          unlisten = await listenEvent<UpdaterProgressPayload>(
-            UPDATER_PROGRESS_EVENT,
-            (event) => {
-              const payload = event?.payload;
-              if (payload && typeof payload === 'object') {
-                onProgress(computeUpdateProgress(payload.downloaded, payload.total));
-              }
-            }
-          );
-        } catch {
-          // Proceed with download even if event listener registration fails.
-        }
-      }
-
-      try {
-        await invokeCommand<void>('download_app_update');
-      } finally {
-        try {
-          unlisten?.();
-        } catch {
-          // Ignore listener cleanup errors.
-        }
-      }
+    async downloadUpdate(): Promise<void> {
+      return;
     },
     async installAndRestart(): Promise<void> {
-      await invokeCommand<void>('install_downloaded_update');
+      return;
     }
   };
 }
 
+/** Backward-compatible alias for `createDesktopUpdaterClient`. */
+export const createTauriUpdaterClient = createDesktopUpdaterClient;
+
 /**
- * Returns the resolved Fugue application data directory path from Tauri IPC (`get_data_dir_path`),
- * or `null` when running outside Tauri WebView.
+ * Returns the resolved Fugue application data directory path from Electron IPC,
+ * or `null` when running outside the desktop shell.
  */
 export async function getDataDirPath(
-  options: CreateTauriUpdaterClientOptions = {}
+  options: CreateDesktopUpdaterClientOptions = {}
 ): Promise<string | null> {
-  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
-    return null;
-  }
   try {
-    const raw = options.invokeTauri
-      ? await options.invokeTauri<string>('get_data_dir_path')
-      : await (await import('@tauri-apps/api/core')).invoke<string>('get_data_dir_path');
-    if (typeof raw === 'string') {
-      const trimmed = raw.trim();
+    const bridge = getDesktopBridge(options);
+    if (bridge && typeof bridge.getDataDirPath === 'function') {
+      const raw = await bridge.getDataDirPath();
+      const trimmed = typeof raw === 'string' ? raw.trim() : '';
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    if (options.invokeTauri) {
+      const raw = await options.invokeTauri<string>('get_data_dir_path');
+      const trimmed = typeof raw === 'string' ? raw.trim() : '';
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    if (hasLegacyTestIpcBridge()) {
+      const raw = await invokeLegacyTestIpc<string>('get_data_dir_path');
+      const trimmed = typeof raw === 'string' ? raw.trim() : '';
       return trimmed.length > 0 ? trimmed : null;
     }
     return null;
@@ -268,88 +300,106 @@ export async function getDataDirPath(
 }
 
 /**
- * Reveals the Fugue application data & logs directory in Finder / OS file manager (`reveal_data_dir`).
- * Safe no-op outside Tauri WebView.
+ * Reveals the Fugue application data & logs directory in Finder / OS file manager.
+ * Safe no-op outside the desktop shell.
  */
 export async function revealDataDir(
-  options: CreateTauriUpdaterClientOptions = {}
+  options: CreateDesktopUpdaterClientOptions = {}
 ): Promise<void> {
-  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.revealDataDir === 'function') {
+    await bridge.revealDataDir();
     return;
   }
   if (options.invokeTauri) {
     await options.invokeTauri<void>('reveal_data_dir');
     return;
   }
-  const { invoke } = await import('@tauri-apps/api/core');
-  await invoke<void>('reveal_data_dir');
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('reveal_data_dir');
+  }
 }
 
 /**
- * Synchronizes the native macOS/desktop top menu bar language via Tauri IPC (`set_menu_locale`).
- * Safe no-op outside Tauri WebView.
+ * Synchronizes the native macOS/desktop top menu bar language via Electron IPC (`menu:set-locale`).
+ * Safe no-op outside the desktop shell.
  */
 export async function syncNativeMenuLocale(
   locale: string,
-  options: CreateTauriUpdaterClientOptions = {}
+  options: CreateDesktopUpdaterClientOptions = {}
 ): Promise<void> {
   const cleanLocale = locale.trim();
   if (!cleanLocale) {
     return;
   }
-  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
-    return;
-  }
   try {
+    const bridge = getDesktopBridge(options);
+    if (bridge && typeof bridge.setMenuLocale === 'function') {
+      await bridge.setMenuLocale(cleanLocale);
+      return;
+    }
     if (options.invokeTauri) {
       await options.invokeTauri<void>('set_menu_locale', { locale: cleanLocale });
       return;
     }
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke<void>('set_menu_locale', { locale: cleanLocale });
+    if (hasLegacyTestIpcBridge()) {
+      await invokeLegacyTestIpc<void>('set_menu_locale', { locale: cleanLocale });
+    }
   } catch {
     // Best-effort native menu sync; never fail UI rendering.
   }
 }
 
 /**
- * Subscribes to native macOS/desktop top menu bar UI actions emitted on `'menu://action'`.
- * Safely returns a no-op unsubscribe callback outside Tauri WebView.
+ * Subscribes to native macOS/desktop top menu bar UI actions.
+ * Safely returns a no-op unsubscribe callback outside the desktop shell.
  */
 export async function listenNativeMenuActions(
   listener: (actionId: string) => void,
-  options: CreateTauriUpdaterClientOptions = {}
+  options: CreateDesktopUpdaterClientOptions = {}
 ): Promise<() => void> {
-  if (!options.listenTauri && !isRunningInsideTauriWebView()) {
-    return () => {};
-  }
-  const handler = (event: { payload: string }): void => {
-    if (typeof event?.payload === 'string') {
-      const actionId = event.payload.trim();
-      if (actionId.length > 0) {
-        listener(actionId);
-      }
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.onMenuAction === 'function') {
+    try {
+      return bridge.onMenuAction((rawAction) => {
+        if (typeof rawAction === 'string') {
+          const actionId = rawAction.trim();
+          if (actionId.length > 0) {
+            listener(actionId);
+          }
+        }
+      });
+    } catch {
+      return () => {};
     }
-  };
-  try {
-    if (options.listenTauri) {
-      return await options.listenTauri<string>(NATIVE_MENU_ACTION_EVENT, handler);
-    }
-    const { listen } = await import('@tauri-apps/api/event');
-    return await listen<string>(NATIVE_MENU_ACTION_EVENT, handler);
-  } catch {
-    return () => {};
   }
+
+  if (options.listenTauri) {
+    try {
+      return await options.listenTauri<string>(NATIVE_MENU_ACTION_EVENT, (event) => {
+        if (typeof event?.payload === 'string') {
+          const actionId = event.payload.trim();
+          if (actionId.length > 0) {
+            listener(actionId);
+          }
+        }
+      });
+    } catch {
+      return () => {};
+    }
+  }
+
+  return () => {};
 }
 
 /**
  * Validates and opens an `http://` or `https://` URL in the user's OS default browser.
- * Uses Tauri IPC (`open_external_url`) inside the desktop shell and falls back safely to
- * `window.open(..., '_blank', 'noopener,noreferrer')` outside Tauri.
+ * Uses Electron IPC inside the desktop shell and falls back safely to
+ * `window.open(..., '_blank', 'noopener,noreferrer')` outside desktop.
  */
 export async function openExternalUrl(
   url: string,
-  options: CreateTauriUpdaterClientOptions = {}
+  options: CreateDesktopUpdaterClientOptions = {}
 ): Promise<void> {
   const trimmed = url.trim();
   if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) {
@@ -374,14 +424,19 @@ export async function openExternalUrl(
 
   const safeUrl = parsed.toString();
 
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.openExternalUrl === 'function') {
+    await bridge.openExternalUrl(safeUrl);
+    return;
+  }
+
   if (options.invokeTauri) {
     await options.invokeTauri<void>('open_external_url', { url: safeUrl });
     return;
   }
 
-  if (isRunningInsideTauriWebView()) {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke<void>('open_external_url', { url: safeUrl });
+  if (hasLegacyTestIpcBridge()) {
+    await invokeLegacyTestIpc<void>('open_external_url', { url: safeUrl });
     return;
   }
 
@@ -399,45 +454,27 @@ export interface PickedTextFileResult {
 }
 
 /**
- * Returns true when running inside the native Tauri desktop WebView.
+ * Backward-compatible alias returning true when running inside the native desktop shell.
  */
 export function isTauriWebView(): boolean {
-  return isRunningInsideTauriWebView();
+  return isDesktopShell();
 }
 
 /**
- * Opens a native OS file picker and reads a local text/Markdown file via Tauri IPC
- * (`pick_and_read_text_file`), bypassing macOS WKWebView `<input type="file">` quirks.
- * Returns `null` when outside Tauri or when the user cancels the dialog.
+ * Backward-compatible text file picker wrapper delegating to `pickKbFile`.
  */
 export async function pickAndReadTextFile(
-  options: CreateTauriUpdaterClientOptions = {}
+  options: CreateDesktopUpdaterClientOptions = {}
 ): Promise<PickedTextFileResult | null> {
-  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+  const picked = await pickKbFile(options);
+  if (!picked) {
     return null;
   }
-
-  const raw = options.invokeTauri
-    ? await options.invokeTauri<PickedTextFileResult | null>('pick_and_read_text_file')
-    : await (await import('@tauri-apps/api/core')).invoke<PickedTextFileResult | null>(
-        'pick_and_read_text_file'
-      );
-
-  if (!raw || typeof raw !== 'object') {
-    return null;
-  }
-
-  const path = typeof raw.path === 'string' ? raw.path : '';
-  const fileName =
-    typeof raw.fileName === 'string' && raw.fileName.trim().length > 0
-      ? raw.fileName.trim()
-      : path.split(/[\\/]/).pop() ?? 'document.txt';
-
   return {
-    path,
-    fileName,
-    content: typeof raw.content === 'string' ? raw.content : '',
-    sizeBytes: typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
-    isBinary: Boolean(raw.isBinary)
+    path: picked.path,
+    fileName: picked.fileName,
+    content: picked.content ?? '',
+    sizeBytes: picked.sizeBytes,
+    isBinary: picked.isBinary
   };
 }
