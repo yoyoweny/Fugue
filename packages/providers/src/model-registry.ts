@@ -374,8 +374,9 @@ export function inferModelThinkingCapabilities(
 
   // Always-on fixed reasoning models (never accept effort tier params)
   if (
-    /(?:^|\/)(?:deepseek-reasoner|deepseek-r1|qwq|minimax-m1)(?:[-._:]|$)/.test(normalized) ||
-    /(?:^|[-/_])reasoner(?:$|[-._])/.test(normalized)
+    /(?:^|\/)(?:deepseek-reasoner|deepseek-r1|qwq|minimax-m[12])(?:[-._:]|$)/.test(normalized) ||
+    /(?:^|[-/_])reasoner(?:$|[-._])/.test(normalized) ||
+    /(?:^|\/)kimi-k2-thinking(?:[-._]|$)/.test(normalized)
   ) {
     return {
       thinking: true,
@@ -383,10 +384,18 @@ export function inferModelThinkingCapabilities(
     };
   }
 
+  // Anthropic Claude family (fallback when /v1/models omits capabilities.effort)
   if (provider === 'anthropic' || /(?:^|\/)claude/.test(normalized)) {
     if (
-      /claude-(?:3[.-]7|4|sonnet-4|opus-4|haiku-4)/.test(normalized)
+      /claude-(?:(?:opus|sonnet|haiku|fable|mythos)-)?(?:5|6|4[.-][789])/.test(normalized)
     ) {
+      return {
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max']
+      };
+    }
+    if (/claude-(?:3[.-]7|4|sonnet-4|opus-4|haiku-4)/.test(normalized)) {
       return {
         thinking: true,
         thinkingSupport: 'effort_levels',
@@ -396,7 +405,51 @@ export function inferModelThinkingCapabilities(
     return { thinking: false, thinkingSupport: 'none' };
   }
 
+  // Google Gemini family (aligned with official 2026 thinking_level table)
   if (provider === 'gemini' || /(?:^|\/)gemini/.test(normalized)) {
+    if (/gemini-4-(?:neon|hydrogen)/.test(normalized)) {
+      return {
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+        defaultReasoningEffort: 'high'
+      };
+    }
+    if (/gemini-4(?:[-._]|$)/.test(normalized)) {
+      return {
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high'],
+        defaultReasoningEffort: 'medium'
+      };
+    }
+    if (/gemini-3[.-]1-flash-lite-image/.test(normalized)) {
+      return {
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['minimal', 'high'],
+        defaultReasoningEffort: 'minimal'
+      };
+    }
+    if (
+      /gemini-(?:3[.-]6-flash|3[.-]5-flash-lite|3[.-]1-flash-lite|3-flash|robotics-er)/.test(
+        normalized
+      )
+    ) {
+      return {
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high']
+      };
+    }
+    if (/gemini-3-pro/.test(normalized)) {
+      return {
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'high'],
+        defaultReasoningEffort: 'high'
+      };
+    }
     if (/gemini-(?:2\.5|3|2\.0-flash-thinking)/.test(normalized)) {
       return {
         thinking: true,
@@ -407,7 +460,7 @@ export function inferModelThinkingCapabilities(
     return { thinking: false, thinkingSupport: 'none' };
   }
 
-  // OpenAI / OpenAI-compatible reasoning models
+  // DeepSeek V4 / Flash reasoning models (fallback when proxy omits /models effort metadata)
   if (/(?:^|\/)deepseek-(?:flash|v4)(?:[-._]|$)/.test(normalized)) {
     return {
       thinking: true,
@@ -416,23 +469,48 @@ export function inferModelThinkingCapabilities(
       defaultReasoningEffort: 'high'
     };
   }
+
+  // OpenAI GPT-6 / Codex / GPT-5 / o-series reasoning models
   if (/(?:^|\/)gpt-6/.test(normalized) || /codex/.test(normalized)) {
     return {
       thinking: true,
       thinkingSupport: 'effort_levels',
-      supportedReasoningEfforts: [...ALL_REASONING_EFFORTS]
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max']
     };
   }
-  if (
-    /(?:^|\/)(?:o1|o3|o4)(?:[-._]|$)/.test(normalized) ||
-    /(?:^|\/)gpt-5(?:[-._]|$)/.test(normalized)
-  ) {
+  if (/(?:^|\/)gpt-5(?:[-._]|$)/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+      defaultReasoningEffort: 'medium'
+    };
+  }
+  if (/(?:^|\/)(?:o1|o3|o4)(?:[-._]|$)/.test(normalized)) {
     return {
       thinking: true,
       thinkingSupport: 'effort_levels',
       supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
     };
   }
+
+  // xAI Grok reasoning models
+  if (/(?:^|\/)grok-4(?:[-._]|$)/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh']
+    };
+  }
+  if (/(?:^|\/)grok-3-mini(?:[-._]|$)/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'high']
+    };
+  }
+
+  // Alibaba Qwen reasoning models
   if (/(?:^|\/)qwen3(?:[-._]|$)/.test(normalized) && !/instruct/.test(normalized)) {
     return {
       thinking: true,
@@ -440,13 +518,34 @@ export function inferModelThinkingCapabilities(
       supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
     };
   }
-  if (/(?:^|\/)glm-(?:4\.5|4\.6|z1)/.test(normalized)) {
+
+  // Zhipu GLM reasoning models
+  if (/(?:^|\/)glm-5(?:[-._]|$)/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'high', 'max'],
+      defaultReasoningEffort: 'max'
+    };
+  }
+  if (/(?:^|\/)glm-(?:4\.5|4\.6|4\.7|z1)/.test(normalized)) {
     return {
       thinking: true,
       thinkingSupport: 'effort_levels',
       supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
     };
   }
+
+  // Moonshot Kimi reasoning models
+  if (/(?:^|\/)kimi-k3(?:[-._]|$)/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'high', 'max'],
+      defaultReasoningEffort: 'max'
+    };
+  }
+
   if (/(?:^|[-/_])thinking(?:$|[-._])/.test(normalized)) {
     return {
       thinking: true,

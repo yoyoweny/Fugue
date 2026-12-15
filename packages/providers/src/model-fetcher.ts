@@ -1,5 +1,7 @@
 import {
   computeOutputReserve,
+  DEFAULT_REASONING_EFFORTS,
+  EXPLICIT_REASONING_EFFORTS,
   normalizeExplicitReasoningEffort,
   type ExplicitReasoningEffort,
   type ModelProfile,
@@ -182,26 +184,129 @@ function parseExplicitEffortList(raw: unknown): ExplicitReasoningEffort[] {
   if (!Array.isArray(raw)) {
     return [];
   }
-  const out: ExplicitReasoningEffort[] = [];
+  const seen = new Set<ExplicitReasoningEffort>();
   for (const item of raw) {
     const normalized = normalizeExplicitReasoningEffort(item);
-    if (normalized && !out.includes(normalized)) {
-      out.push(normalized);
+    if (normalized) {
+      seen.add(normalized);
     }
   }
-  return out;
+  return EXPLICIT_REASONING_EFFORTS.filter((tier) => seen.has(tier));
+}
+
+function readBooleanFlag(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (isRecord(value) && typeof value.supported === 'boolean') {
+    return value.supported;
+  }
+  return undefined;
+}
+
+function sanitizeTokenLimits(
+  rawContextWindow: number | undefined,
+  rawMaxOutput: number | undefined,
+  preset: ModelProfile | undefined
+): {
+  maxContextWindow: number;
+  maxOutputTokens: number;
+  effectiveContextLimit: number;
+} {
+  const maxContextWindow = Math.max(
+    8_192,
+    rawContextWindow ?? preset?.maxContextWindow ?? DEFAULT_MAX_CONTEXT_WINDOW
+  );
+  const candidateOutput = rawMaxOutput ?? preset?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+  // Guard against anomalous payloads where output limit exceeds or crowds out the context window.
+  const maxAllowedOutput = Math.max(1_024, maxContextWindow - 4_096);
+  const maxOutputTokens = Math.max(1_024, Math.min(candidateOutput, maxAllowedOutput));
+  const effectiveContextLimit =
+    rawContextWindow !== undefined
+      ? computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens)
+      : preset && preset.effectiveContextLimit <= maxContextWindow
+        ? preset.effectiveContextLimit
+        : computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens);
+
+  return {
+    maxContextWindow,
+    maxOutputTokens,
+    effectiveContextLimit
+  };
+}
+
+function extractRemoteTokenLimits(entry: Record<string, unknown>): {
+  contextWindow?: number;
+  maxOutputTokens?: number;
+} {
+  const topProvider = isRecord(entry.top_provider) ? entry.top_provider : undefined;
+  const perRequestLimits = isRecord(entry.per_request_limits)
+    ? entry.per_request_limits
+    : undefined;
+  const limits = isRecord(entry.limits) ? entry.limits : undefined;
+
+  const contextWindow =
+    readPositiveInteger(entry, [
+      'context_window',
+      'max_input_tokens',
+      'inputTokenLimit',
+      'input_token_limit',
+      'context_length',
+      'max_context_length',
+      'max_model_len',
+      'max_prompt_length',
+      'maxContextWindow'
+    ]) ??
+    (topProvider
+      ? readPositiveInteger(topProvider, ['context_length', 'context_window', 'max_input_tokens'])
+      : undefined) ??
+    (limits
+      ? readPositiveInteger(limits, ['context_window', 'max_input_tokens', 'context_length'])
+      : undefined);
+
+  const maxOutputTokens =
+    readPositiveInteger(entry, [
+      'max_output_tokens',
+      'max_completion_tokens',
+      'outputTokenLimit',
+      'output_token_limit',
+      'max_tokens',
+      'maxOutputTokens'
+    ]) ??
+    (topProvider
+      ? readPositiveInteger(topProvider, [
+          'max_completion_tokens',
+          'max_output_tokens',
+          'max_tokens'
+        ])
+      : undefined) ??
+    (perRequestLimits
+      ? readPositiveInteger(perRequestLimits, ['completion_tokens', 'max_output_tokens'])
+      : undefined) ??
+    (limits ? readPositiveInteger(limits, ['max_output_tokens', 'max_tokens']) : undefined);
+
+  return {
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {})
+  };
 }
 
 /**
- * Extracts authoritative thinking / reasoning-effort metadata directly from an upstream
- * `/models` entry when the provider publishes it (for example DeepSeek's official
- * `effort: { supported_levels: ["low", "high", "max"], default_level: "high" }`,
- * or compatible gateway variants under `capabilities.effort`, `reasoning`, or
- * `supported_reasoning_efforts`). Returns `undefined` when the endpoint omits it so
- * callers can fall back to built-in profiles and ID heuristics.
+ * Universally extracts authoritative thinking / reasoning-effort metadata directly from an
+ * upstream `/models` entry across all current and future providers:
+ * - DeepSeek (`effort: { supported_levels, default_level }`)
+ * - Anthropic (`capabilities.effort: { supported, levels, default }` + `capabilities.thinking.types`)
+ * - OpenRouter & aggregators (`reasoning: { supported_efforts, default_effort, mandatory }` + `supported_parameters`)
+ * - Google Gemini (`thinking: boolean`, plus optional future `supportedThinkingLevels`)
+ * - xAI / Ollama / gateways (`capabilities: string[]`, `capabilities.reasoning_effort`, `supported_reasoning_efforts`, `supports_thinking`)
+ *
+ * Returns `undefined` when the endpoint publishes no thinking metadata so callers cleanly fall back
+ * to built-in profiles and model-family heuristics.
  */
 function extractRemoteThinkingMetadata(
   entry: Record<string, unknown>,
+  modelId: string,
+  provider: ProviderFamily,
   dialect: ProviderDialect
 ):
   | {
@@ -211,56 +316,169 @@ function extractRemoteThinkingMetadata(
     }
   | undefined {
   const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
+  const capabilityTags = Array.isArray(entry.capabilities)
+    ? entry.capabilities
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim().toLowerCase())
+    : undefined;
+
+  const capEffortObj =
+    capabilities && isRecord(capabilities.effort) ? capabilities.effort : undefined;
+  const capThinkingObj =
+    capabilities && isRecord(capabilities.thinking) ? capabilities.thinking : undefined;
+  const capThinkingTypes =
+    capThinkingObj && isRecord(capThinkingObj.types) ? capThinkingObj.types : undefined;
+  const disabledTypeSupported = capThinkingTypes
+    ? readBooleanFlag(capThinkingTypes.disabled)
+    : undefined;
+
+  const reasoningObj = isRecord(entry.reasoning) ? entry.reasoning : undefined;
   const effortObj =
     (isRecord(entry.effort) ? entry.effort : undefined) ??
-    (capabilities && isRecord(capabilities.effort) ? capabilities.effort : undefined) ??
+    (capEffortObj && capEffortObj.supported !== false ? capEffortObj : undefined) ??
+    (capabilities && isRecord(capabilities.reasoning_effort)
+      ? capabilities.reasoning_effort
+      : undefined) ??
     (isRecord(entry.reasoning_effort) ? entry.reasoning_effort : undefined) ??
-    (isRecord(entry.reasoning) ? entry.reasoning : undefined) ??
+    reasoningObj ??
+    (capabilities && isRecord(capabilities.reasoning) ? capabilities.reasoning : undefined) ??
     (isRecord(entry.thinking) ? entry.thinking : undefined);
 
   const rawLevels =
     effortObj?.supported_levels ??
+    effortObj?.supported_efforts ??
     effortObj?.levels ??
     effortObj?.supportedLevels ??
+    effortObj?.supportedEfforts ??
     entry.supported_reasoning_efforts ??
     entry.supportedReasoningEfforts ??
+    entry.supported_thinking_levels ??
+    entry.supportedThinkingLevels ??
     entry.effort_levels ??
-    entry.reasoning_effort_levels;
+    entry.reasoning_effort_levels ??
+    entry.thinking_levels;
 
   const parsedLevels = parseExplicitEffortList(rawLevels);
   if (parsedLevels.length > 0) {
     const defaultLevel = normalizeExplicitReasoningEffort(
       effortObj?.default_level ??
+        effortObj?.default_effort ??
         effortObj?.defaultLevel ??
+        effortObj?.defaultEffort ??
         effortObj?.default ??
         entry.default_reasoning_effort ??
-        entry.defaultReasoningEffort
+        entry.defaultReasoningEffort ??
+        entry.default_thinking_level ??
+        entry.defaultThinkingLevel
     );
-    // DeepSeek's `GET /models` documents `effort.supported_levels` as the thinking-enabled levels
-    // (excluding `none`, which disables thinking mode via `reasoning_effort: "none"`).
-    const includeOffToggle =
-      (dialect === 'deepseek-reasoning' || isRecord(entry.effort)) &&
-      !parsedLevels.includes('none');
-    const supportedReasoningEfforts: ExplicitReasoningEffort[] = includeOffToggle
-      ? ['none', ...parsedLevels]
-      : parsedLevels;
+
+    const disableDisallowed =
+      effortObj?.mandatory === true ||
+      effortObj?.allow_disable === false ||
+      disabledTypeSupported === false;
+    const disableAllowed =
+      disabledTypeSupported === true ||
+      effortObj?.mandatory === false ||
+      effortObj?.default_enabled === false ||
+      effortObj?.allow_disable === true ||
+      ((dialect === 'deepseek-reasoning' || isRecord(entry.effort)) && !disableDisallowed);
+
+    const supportedReasoningEfforts: ExplicitReasoningEffort[] =
+      disableAllowed && !disableDisallowed && !parsedLevels.includes('none')
+        ? ['none', ...parsedLevels]
+        : parsedLevels;
 
     return {
       thinkingSupport: 'effort_levels',
       supportedReasoningEfforts,
-      ...(defaultLevel !== undefined ? { defaultReasoningEffort: defaultLevel } : {})
+      ...(defaultLevel !== undefined && supportedReasoningEfforts.includes(defaultLevel)
+        ? { defaultReasoningEffort: defaultLevel }
+        : {})
     };
   }
 
-  // Some providers explicitly declare a boolean thinking capability without effort tiers.
-  const explicitThinkingFlag =
-    typeof entry.supports_thinking === 'boolean'
-      ? entry.supports_thinking
-      : capabilities && typeof capabilities.thinking === 'boolean'
-        ? capabilities.thinking
-        : undefined;
+  // OpenRouter / aggregator mandatory thinking without explicit effort tiers
+  if (reasoningObj && reasoningObj.mandatory === true) {
+    return { thinkingSupport: 'always_on' };
+  }
+
+  // Explicit supported_parameters list (e.g., OpenRouter)
+  const supportedParams = Array.isArray(entry.supported_parameters)
+    ? entry.supported_parameters
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim().toLowerCase())
+    : undefined;
+
+  if (entry.reasoning === null && supportedParams && supportedParams.length > 0) {
+    return { thinkingSupport: 'none' };
+  }
+  if (supportedParams && supportedParams.length > 0) {
+    const hasReasoningParam = supportedParams.some(
+      (param) =>
+        param === 'reasoning' || param === 'reasoning_effort' || param === 'include_reasoning'
+    );
+    if (!hasReasoningParam) {
+      return { thinkingSupport: 'none' };
+    }
+    const inferred = inferModelThinkingCapabilities(modelId, provider, dialect);
+    if (inferred.thinkingSupport !== 'none') {
+      return {
+        thinkingSupport: inferred.thinkingSupport,
+        ...(inferred.supportedReasoningEfforts
+          ? { supportedReasoningEfforts: inferred.supportedReasoningEfforts }
+          : {}),
+        ...(inferred.defaultReasoningEffort !== undefined
+          ? { defaultReasoningEffort: inferred.defaultReasoningEffort }
+          : {})
+      };
+    }
+    return {
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
+    };
+  }
+
+  // Explicit boolean thinking/reasoning flags (Gemini `thinking: true|false`, Ollama tags, Anthropic capabilities)
+  let explicitThinkingFlag: boolean | undefined;
+  if (typeof entry.thinking === 'boolean') {
+    explicitThinkingFlag = entry.thinking;
+  } else if (typeof entry.supports_thinking === 'boolean') {
+    explicitThinkingFlag = entry.supports_thinking;
+  } else if (typeof entry.supports_reasoning === 'boolean') {
+    explicitThinkingFlag = entry.supports_reasoning;
+  } else if (capabilities) {
+    const capThink = readBooleanFlag(capabilities.thinking);
+    const capReason = readBooleanFlag(capabilities.reasoning);
+    const capEnabledType = capThinkingTypes ? readBooleanFlag(capThinkingTypes.enabled) : undefined;
+    explicitThinkingFlag = capThink ?? capEnabledType ?? capReason;
+  } else if (capabilityTags && capabilityTags.length > 0) {
+    explicitThinkingFlag = capabilityTags.includes('thinking') || capabilityTags.includes('reasoning');
+  }
+
   if (explicitThinkingFlag === false) {
     return { thinkingSupport: 'none' };
+  }
+
+  if (explicitThinkingFlag === true) {
+    if (capEffortObj?.supported === false && disabledTypeSupported === false) {
+      return { thinkingSupport: 'always_on' };
+    }
+    const inferred = inferModelThinkingCapabilities(modelId, provider, dialect);
+    if (inferred.thinkingSupport !== 'none') {
+      return {
+        thinkingSupport: inferred.thinkingSupport,
+        ...(inferred.supportedReasoningEfforts
+          ? { supportedReasoningEfforts: inferred.supportedReasoningEfforts }
+          : {}),
+        ...(inferred.defaultReasoningEffort !== undefined
+          ? { defaultReasoningEffort: inferred.defaultReasoningEffort }
+          : {})
+      };
+    }
+    return {
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
+    };
   }
 
   return undefined;
@@ -323,36 +541,19 @@ function parseOpenAICompatModels(
 
     const preset = builtinById.get(id);
     const rawDisplayName = readNonEmptyString(entry, ['display_name', 'displayName', 'name']);
-    const rawContextWindow = readPositiveInteger(entry, [
-      'context_window',
-      'maxContextWindow',
-      'context_length',
-      'max_context_length',
-      'max_model_len',
-      'input_token_limit'
-    ]);
-    const rawMaxOutput = readPositiveInteger(entry, [
-      'maxOutputTokens',
-      'max_output_tokens',
-      'max_completion_tokens',
-      'output_token_limit'
-    ]);
-
-    const maxContextWindow =
-      rawContextWindow ?? preset?.maxContextWindow ?? DEFAULT_MAX_CONTEXT_WINDOW;
-    const maxOutputTokens = rawMaxOutput ?? preset?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
-    const effectiveContextLimit =
-      rawContextWindow !== undefined
-        ? computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens)
-        : (preset?.effectiveContextLimit ??
-          computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens));
+    const remoteLimits = extractRemoteTokenLimits(entry);
+    const { maxContextWindow, maxOutputTokens, effectiveContextLimit } = sanitizeTokenLimits(
+      remoteLimits.contextWindow,
+      remoteLimits.maxOutputTokens,
+      preset
+    );
 
     const dialect: ProviderDialect =
       preset && preset.provider === 'openai-compat'
         ? preset.dialect
         : inferOpenAICompatDialect(id, baseUrl);
 
-    const remoteThinking = extractRemoteThinkingMetadata(entry, dialect);
+    const remoteThinking = extractRemoteThinkingMetadata(entry, id, 'openai-compat', dialect);
     const thinkingMeta = remoteThinking ?? inferModelThinkingCapabilities(id, 'openai-compat', dialect);
 
     deduped.set(id, {
@@ -402,14 +603,19 @@ function parseAnthropicModels(
 
     const preset = builtinById.get(id);
     const rawDisplayName = readNonEmptyString(entry, ['display_name', 'displayName', 'name']);
+    const remoteLimits = extractRemoteTokenLimits(entry);
+    const { maxContextWindow, maxOutputTokens, effectiveContextLimit } = sanitizeTokenLimits(
+      remoteLimits.contextWindow,
+      remoteLimits.maxOutputTokens,
+      preset
+    );
 
-    const maxContextWindow = preset?.maxContextWindow ?? DEFAULT_MAX_CONTEXT_WINDOW;
-    const maxOutputTokens = preset?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
-    const effectiveContextLimit =
-      preset?.effectiveContextLimit ??
-      computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens);
-
-    const remoteThinking = extractRemoteThinkingMetadata(entry, 'anthropic-messages');
+    const remoteThinking = extractRemoteThinkingMetadata(
+      entry,
+      id,
+      'anthropic',
+      'anthropic-messages'
+    );
     const thinkingMeta =
       remoteThinking ?? inferModelThinkingCapabilities(id, 'anthropic', 'anthropic-messages');
 
@@ -474,18 +680,14 @@ function parseGeminiModels(
 
     const preset = builtinById.get(id);
     const rawDisplayName = readNonEmptyString(entry, ['displayName', 'display_name']);
-    const rawInputLimit = readPositiveInteger(entry, ['inputTokenLimit', 'input_token_limit']);
-    const rawOutputLimit = readPositiveInteger(entry, ['outputTokenLimit', 'output_token_limit']);
+    const remoteLimits = extractRemoteTokenLimits(entry);
+    const { maxContextWindow, maxOutputTokens, effectiveContextLimit } = sanitizeTokenLimits(
+      remoteLimits.contextWindow,
+      remoteLimits.maxOutputTokens,
+      preset
+    );
 
-    const maxContextWindow =
-      preset?.maxContextWindow ?? rawInputLimit ?? DEFAULT_MAX_CONTEXT_WINDOW;
-    const maxOutputTokens =
-      preset?.maxOutputTokens ?? rawOutputLimit ?? DEFAULT_MAX_OUTPUT_TOKENS;
-    const effectiveContextLimit =
-      preset?.effectiveContextLimit ??
-      computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens);
-
-    const remoteThinking = extractRemoteThinkingMetadata(entry, 'gemini-native');
+    const remoteThinking = extractRemoteThinkingMetadata(entry, id, 'gemini', 'gemini-native');
     const thinkingMeta =
       remoteThinking ?? inferModelThinkingCapabilities(id, 'gemini', 'gemini-native');
 

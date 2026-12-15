@@ -2405,4 +2405,282 @@ describe('@fugue/providers capability-driven reasoningEffort forwarding', () => 
       'max'
     ]);
   });
+
+  it('parses Anthropic 2026 /v1/models capabilities & limits and sends output_config.effort on Claude 5.x', async () => {
+    const fetched = await fetchProviderModels({
+      provider: 'anthropic',
+      apiKey: 'demo-ant-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'claude-opus-5-5',
+                type: 'model',
+                display_name: 'Claude Opus 5.5',
+                max_input_tokens: 1_000_000,
+                max_tokens: 128_000,
+                capabilities: {
+                  thinking: {
+                    types: {
+                      disabled: { supported: false },
+                      enabled: { supported: true }
+                    }
+                  },
+                  effort: {
+                    supported: true,
+                    default: 'medium',
+                    levels: ['low', 'medium', 'high', 'xhigh', 'max']
+                  }
+                }
+              },
+              {
+                id: 'claude-fast-lite',
+                type: 'model',
+                display_name: 'Claude Fast Lite',
+                max_input_tokens: 200_000,
+                max_tokens: 16_384,
+                capabilities: {
+                  thinking: { supported: false },
+                  effort: { supported: false }
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    });
+
+    const opus55 = fetched.models.find((m) => m.id === 'claude-opus-5-5');
+    expect(opus55).toMatchObject({
+      id: 'claude-opus-5-5',
+      displayName: 'Claude Opus 5.5',
+      maxContextWindow: 1_000_000,
+      maxOutputTokens: 128_000,
+      thinkingSupport: 'effort_levels',
+      // disabled.supported === false so 'none' must NOT be injected
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      defaultReasoningEffort: 'medium'
+    });
+
+    const lite = fetched.models.find((m) => m.id === 'claude-fast-lite');
+    expect(lite?.thinkingSupport).toBe('none');
+    expect(lite?.maxContextWindow).toBe(200_000);
+
+    // Claude 5.5 uses adaptive thinking + output_config.effort instead of deprecated budget_tokens
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const adapter = new AnthropicAdapter({
+      auth: new ApiKeyAuth('demo-ant-key', { headerName: 'x-api-key', prefix: '' }),
+      fetchImpl: async (_url, init) => {
+        sentBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        ]);
+      }
+    });
+    const opus55Profile: ModelProfile = {
+      id: 'claude-opus-5-5',
+      displayName: 'Claude Opus 5.5',
+      provider: 'anthropic',
+      dialect: 'anthropic-messages',
+      maxContextWindow: 1_000_000,
+      effectiveContextLimit: 256_000,
+      maxOutputTokens: 128_000,
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        defaultReasoningEffort: 'medium'
+      }
+    };
+
+    await collectChunks(
+      adapter.streamInference({
+        model: opus55Profile,
+        messages: userMessage,
+        tools: [],
+        reasoningEffort: 'xhigh'
+      })
+    );
+    expect(sentBodies[0]?.output_config).toEqual({ effort: 'xhigh' });
+    expect(sentBodies[0]?.thinking).toEqual({ type: 'adaptive' });
+  });
+
+  it('parses Google Gemini /v1beta/models thinking boolean & limits and sends thinkingLevel on Gemini 4', async () => {
+    const fetched = await fetchProviderModels({
+      provider: 'gemini',
+      apiKey: 'demo-gem-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-4-neon',
+                displayName: 'Gemini 4 Neon',
+                inputTokenLimit: 2_000_000,
+                outputTokenLimit: 131_072,
+                supportedGenerationMethods: ['generateContent'],
+                thinking: true
+              },
+              {
+                name: 'models/gemini-2.0-flash',
+                displayName: 'Gemini 2.0 Flash',
+                inputTokenLimit: 1_048_576,
+                outputTokenLimit: 8_192,
+                supportedGenerationMethods: ['generateContent'],
+                thinking: false
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    });
+
+    const neon = fetched.models.find((m) => m.id === 'gemini-4-neon');
+    expect(neon).toMatchObject({
+      maxContextWindow: 2_000_000,
+      maxOutputTokens: 131_072,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultReasoningEffort: 'high'
+    });
+    const flash20 = fetched.models.find((m) => m.id === 'gemini-2.0-flash');
+    expect(flash20?.thinkingSupport).toBe('none');
+
+    // Gemini 4 sends thinkingConfig.thinkingLevel instead of legacy thinkingBudget
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const adapter = new GeminiAdapter({
+      auth: new ApiKeyAuth('demo-gem-key', { headerName: 'x-goog-api-key', prefix: '' }),
+      fetchImpl: async (_url, init) => {
+        sentBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'
+        ]);
+      }
+    });
+    const neonProfile: ModelProfile = {
+      id: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon',
+      provider: 'gemini',
+      dialect: 'gemini-native',
+      maxContextWindow: 2_000_000,
+      effectiveContextLimit: 256_000,
+      maxOutputTokens: 131_072,
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+        defaultReasoningEffort: 'high'
+      }
+    };
+
+    await collectChunks(
+      adapter.streamInference({
+        model: neonProfile,
+        messages: userMessage,
+        tools: [],
+        reasoningEffort: 'xhigh'
+      })
+    );
+    const genCfg = sentBodies[0]?.generationConfig as Record<string, unknown> | undefined;
+    expect(genCfg?.thinkingConfig).toEqual({
+      thinkingLevel: 'XHIGH',
+      includeThoughts: true
+    });
+  });
+
+  it('parses OpenRouter, Ollama capability arrays, and guards anomalous output > context limits', async () => {
+    const fetched = await fetchProviderModels({
+      provider: 'openai-compat',
+      apiKey: 'demo-or-key',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'openai/gpt-5.4-mini',
+                name: 'OpenAI GPT-5.4 Mini',
+                context_length: 400_000,
+                top_provider: { max_completion_tokens: 128_000 },
+                supported_parameters: ['tools', 'reasoning'],
+                reasoning: {
+                  default_effort: 'medium',
+                  default_enabled: true,
+                  mandatory: false,
+                  supported_efforts: ['high', 'medium', 'low', 'minimal']
+                }
+              },
+              {
+                id: 'x-ai/grok-4.6',
+                name: 'Grok 4.6',
+                context_length: 256_000,
+                top_provider: { max_completion_tokens: 64_000 },
+                supported_parameters: ['tools', 'reasoning'],
+                reasoning: {
+                  default_effort: 'high',
+                  mandatory: true,
+                  supported_efforts: ['xhigh', 'high', 'medium', 'low']
+                }
+              },
+              {
+                id: 'meta-llama/llama-4-scout',
+                name: 'Llama 4 Scout',
+                context_length: 131_072,
+                supported_parameters: ['tools', 'temperature'],
+                reasoning: null
+              },
+              {
+                id: 'local/future-thinker',
+                name: 'Local Future Thinker',
+                context_length: 65_536,
+                max_output_tokens: 393_216,
+                capabilities: ['completion', 'tools', 'thinking']
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    });
+
+    const gpt54 = fetched.models.find((m) => m.id === 'openai/gpt-5.4-mini');
+    expect(gpt54).toMatchObject({
+      maxContextWindow: 400_000,
+      maxOutputTokens: 128_000,
+      thinkingSupport: 'effort_levels',
+      // Sorted canonically + 'none' prepended because mandatory === false
+      supportedReasoningEfforts: ['none', 'minimal', 'low', 'medium', 'high'],
+      defaultReasoningEffort: 'medium'
+    });
+
+    const grok = fetched.models.find((m) => m.id === 'x-ai/grok-4.6');
+    expect(grok).toMatchObject({
+      maxContextWindow: 256_000,
+      maxOutputTokens: 64_000,
+      thinkingSupport: 'effort_levels',
+      // mandatory === true -> no 'none' injected, sorted canonically
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultReasoningEffort: 'high'
+    });
+
+    const llama = fetched.models.find((m) => m.id === 'meta-llama/llama-4-scout');
+    expect(llama?.thinkingSupport).toBe('none');
+
+    // Ollama capability array + anomalous max_output_tokens clamped safely below context_window
+    const local = fetched.models.find((m) => m.id === 'local/future-thinker');
+    expect(local?.thinkingSupport).toBe('effort_levels');
+    expect(local?.supportedReasoningEfforts).toEqual(['low', 'medium', 'high']);
+    expect(local?.maxContextWindow).toBe(65_536);
+    expect(local?.maxOutputTokens).toBeLessThan(65_536);
+  });
 });

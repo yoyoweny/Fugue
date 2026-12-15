@@ -9,6 +9,8 @@ export interface DialogShellProps {
   description?: string;
   closeLabel: string;
   size?: 'sm' | 'md' | 'wide';
+  /** Visual stacking layer: `'nested'` elevates above base dialogs with its own dimmed scrim and brighter surface. */
+  layer?: 'base' | 'nested';
   /** Hide default header when the dialog renders its own integrated two-pane chrome (e.g. Settings). */
   hideHeader?: boolean;
   headerExtra?: ReactNode;
@@ -28,6 +30,7 @@ export function DialogShell({
   description,
   closeLabel,
   size = 'md',
+  layer = 'base',
   hideHeader = false,
   headerExtra,
   children
@@ -35,9 +38,10 @@ export function DialogShell({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fg-radix-overlay" />
+        <Dialog.Overlay className="fg-radix-overlay" data-layer={layer} />
         <Dialog.Content
           className={`fg-radix-content ${SIZE_CLASSES[size]}`}
+          data-layer={layer}
           aria-describedby={description ? undefined : undefined}
         >
           {hideHeader ? (

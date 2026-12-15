@@ -36,6 +36,8 @@ import type { SendShortcutPreference, ThemePreference } from '../state/workbench
 import { KnowledgeManagerView } from './KnowledgeManagerView';
 import { ModelConfigModal } from './ModelConfigModal';
 import { DialogShell } from './ui/DialogShell';
+import { SegmentedControl } from './ui/SegmentedControl';
+import { SelectMenu } from './ui/SelectMenu';
 import { Switch } from './ui/Switch';
 
 export type SettingsSection = 'general' | 'providers' | 'global-kb';
@@ -477,33 +479,16 @@ export function SettingsDialog({
                         {m.settings.appearanceHint}
                       </span>
                     </div>
-                    <div
-                      role="group"
-                      aria-label={m.settings.appearanceLabel}
-                      className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-field)] p-0.5"
-                    >
-                      {(
-                        [
-                          { id: 'system', label: m.settings.themeSystem },
-                          { id: 'light', label: m.settings.themeLight },
-                          { id: 'dark', label: m.settings.themeDark }
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          aria-pressed={themePreference === opt.id}
-                          onClick={() => onChangeTheme(opt.id)}
-                          className={`rounded-md px-3 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
-                            themePreference === opt.id
-                              ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                              : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
+                    <SegmentedControl
+                      ariaLabel={m.settings.appearanceLabel}
+                      value={themePreference}
+                      options={[
+                        { value: 'system' as const, label: m.settings.themeSystem },
+                        { value: 'light' as const, label: m.settings.themeLight },
+                        { value: 'dark' as const, label: m.settings.themeDark }
+                      ]}
+                      onChange={onChangeTheme}
+                    />
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-4 py-4">
@@ -515,33 +500,16 @@ export function SettingsDialog({
                         {m.settings.languageHint}
                       </span>
                     </div>
-                    <div
-                      role="group"
-                      aria-label={m.settings.languageLabel}
-                      className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-field)] p-0.5"
-                    >
-                      {(
-                        [
-                          { id: 'system', label: m.settings.langSystem },
-                          { id: 'zh-CN', label: m.settings.langZh },
-                          { id: 'en', label: m.settings.langEn }
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          aria-pressed={localePreference === opt.id}
-                          onClick={() => onChangeLocale(opt.id)}
-                          className={`rounded-md px-3 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
-                            localePreference === opt.id
-                              ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-2xs'
-                              : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
+                    <SegmentedControl
+                      ariaLabel={m.settings.languageLabel}
+                      value={localePreference}
+                      options={[
+                        { value: 'system' as const, label: m.settings.langSystem },
+                        { value: 'zh-CN' as const, label: m.settings.langZh },
+                        { value: 'en' as const, label: m.settings.langEn }
+                      ]}
+                      onChange={onChangeLocale}
+                    />
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-4 py-4">
@@ -553,15 +521,15 @@ export function SettingsDialog({
                         {m.settings.sendKeyHint}
                       </span>
                     </div>
-                    <select
-                      aria-label={m.settings.sendKeyLabel}
+                    <SegmentedControl
+                      ariaLabel={m.settings.sendKeyLabel}
                       value={sendShortcut}
-                      onChange={(e) => onChangeSendShortcut(e.target.value as SendShortcutPreference)}
-                      className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
-                    >
-                      <option value="enter">{m.settings.sendEnter}</option>
-                      <option value="mod-enter">{m.settings.sendModEnter}</option>
-                    </select>
+                      options={[
+                        { value: 'enter' as const, label: m.settings.sendEnterShort },
+                        { value: 'mod-enter' as const, label: m.settings.sendModEnterShort }
+                      ]}
+                      onChange={onChangeSendShortcut}
+                    />
                   </div>
                 </div>
               )}
@@ -952,53 +920,52 @@ export function SettingsDialog({
                               <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
                                 {m.settings.bridgeEffortLabel}
                               </label>
-                              <select
+                              <SelectMenu
+                                ariaLabel={m.settings.bridgeEffortLabel}
                                 value={
                                   bridgeEffortDrafts[activeBridgeType] ??
                                   normalizeReasoningEffort(activeBridge.reasoningEffort) ??
                                   'default'
                                 }
-                                onChange={(e) =>
+                                options={EFFORT_LEVELS.map((lvl) => ({
+                                  value: lvl,
+                                  label: formatEffortLabel(lvl, locale)
+                                }))}
+                                onChange={(nextEffort) =>
                                   setBridgeEffortDrafts((prev) => ({
                                     ...prev,
-                                    [activeBridgeType]: e.target.value as ReasoningEffortLevel
+                                    [activeBridgeType]: nextEffort
                                   }))
                                 }
-                                className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
-                              >
-                                {EFFORT_LEVELS.map((lvl) => (
-                                  <option key={lvl} value={lvl}>
-                                    {formatEffortLabel(lvl, locale)}
-                                  </option>
-                                ))}
-                              </select>
+                              />
                             </div>
 
                             <div className="flex flex-col gap-1.5">
                               <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
                                 {m.settings.bridgeFallbackLabel}
                               </label>
-                              <select
+                              <SelectMenu
+                                ariaLabel={m.settings.bridgeFallbackLabel}
                                 value={
                                   bridgeFallbackDrafts[activeBridgeType] ??
                                   activeBridge.fallbackModelId ??
                                   ''
                                 }
-                                onChange={(e) =>
+                                options={[
+                                  { value: '', label: m.settings.bridgeFallbackNone },
+                                  ...enabledNativeModels.map((item) => ({
+                                    value: item.modelId,
+                                    label: item.displayName,
+                                    description: item.modelId
+                                  }))
+                                ]}
+                                onChange={(nextFallback) =>
                                   setBridgeFallbackDrafts((prev) => ({
                                     ...prev,
-                                    [activeBridgeType]: e.target.value
+                                    [activeBridgeType]: nextFallback
                                   }))
                                 }
-                                className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
-                              >
-                                <option value="">{m.settings.bridgeFallbackNone}</option>
-                                {enabledNativeModels.map((item) => (
-                                  <option key={item.modelId} value={item.modelId}>
-                                    {item.displayName} ({item.modelId})
-                                  </option>
-                                ))}
-                              </select>
+                              />
                             </div>
 
                             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

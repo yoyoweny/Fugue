@@ -47,6 +47,7 @@ export function CitationDialog({
       title={citation ? (doc ? doc.title : m.citation.titleFallback(citation.docId)) : ''}
       closeLabel={m.common.close}
       size="md"
+      layer="nested"
       headerExtra={
         citation ? (
           <div className="flex flex-wrap items-center gap-1.5 pt-1">

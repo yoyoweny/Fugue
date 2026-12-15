@@ -51,6 +51,37 @@ const GEMINI_EFFORT_BUDGET_TOKENS: Readonly<Record<ExplicitReasoningEffort, numb
   max: 24_576
 };
 
+/**
+ * Gemini 3+ / 4+ models control thinking depth via `thinkingConfig.thinkingLevel`
+ * (MINIMAL / LOW / MEDIUM / HIGH / XHIGH), whereas Gemini 2.5 models use `thinkingBudget`.
+ */
+function usesGeminiThinkingLevel(modelId: string): boolean {
+  const normalized = modelId.trim().toLowerCase().replace(/^models\//, '');
+  return /^gemini-(?:[3-9]|\d{2})(?:[.-]|$)/.test(normalized);
+}
+
+function mapEffortToGeminiThinkingLevel(
+  effort: ExplicitReasoningEffort,
+  supportedEfforts: readonly ExplicitReasoningEffort[]
+): 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH' | undefined {
+  switch (effort) {
+    case 'none':
+      return undefined;
+    case 'minimal':
+      return 'MINIMAL';
+    case 'low':
+      return 'LOW';
+    case 'medium':
+      return 'MEDIUM';
+    case 'high':
+      return 'HIGH';
+    case 'xhigh':
+      return 'XHIGH';
+    case 'max':
+      return supportedEfforts.includes('xhigh') ? 'XHIGH' : 'HIGH';
+  }
+}
+
 interface GeminiPartPayload {
   text?: string;
   thought?: boolean;
@@ -418,25 +449,46 @@ export class GeminiAdapter implements ModelProviderAdapter {
     }
     const thinkingSupport = resolveModelThinkingSupport(request.model.capabilities);
     const normalizedEffort = normalizeReasoningEffort(request.reasoningEffort);
-    const effortBudget =
+    const useLevelEnum = usesGeminiThinkingLevel(request.model.id);
+
+    if (
       thinkingSupport.mode === 'effort_levels' &&
       normalizedEffort !== undefined &&
       normalizedEffort !== 'default'
-        ? GEMINI_EFFORT_BUDGET_TOKENS[normalizedEffort]
-        : undefined;
-
-    if (
-      thinkingSupport.mode !== 'none' &&
-      (effortBudget !== undefined ||
-        this.thinkingBudgetTokens !== undefined ||
-        this.includeThoughts !== undefined)
     ) {
-      const resolvedBudget = effortBudget ?? this.thinkingBudgetTokens;
+      if (useLevelEnum) {
+        const levelEnum = mapEffortToGeminiThinkingLevel(
+          normalizedEffort,
+          thinkingSupport.efforts
+        );
+        if (levelEnum !== undefined) {
+          generationConfig.thinkingConfig = {
+            thinkingLevel: levelEnum,
+            includeThoughts: this.includeThoughts ?? true
+          };
+        } else {
+          generationConfig.thinkingConfig = {
+            thinkingBudget: 0,
+            includeThoughts: false
+          };
+        }
+      } else {
+        const resolvedBudget = GEMINI_EFFORT_BUDGET_TOKENS[normalizedEffort];
+        generationConfig.thinkingConfig = {
+          includeThoughts: resolvedBudget === 0 ? false : (this.includeThoughts ?? true),
+          thinkingBudget: resolvedBudget
+        };
+      }
+    } else if (
+      thinkingSupport.mode !== 'none' &&
+      (this.thinkingBudgetTokens !== undefined || this.includeThoughts !== undefined)
+    ) {
       const thinkingConfig: Record<string, unknown> = {
-        includeThoughts: resolvedBudget === 0 ? false : (this.includeThoughts ?? true)
+        includeThoughts:
+          this.thinkingBudgetTokens === 0 ? false : (this.includeThoughts ?? true)
       };
-      if (resolvedBudget !== undefined) {
-        thinkingConfig.thinkingBudget = resolvedBudget;
+      if (this.thinkingBudgetTokens !== undefined) {
+        thinkingConfig.thinkingBudget = this.thinkingBudgetTokens;
       }
       generationConfig.thinkingConfig = thinkingConfig;
     }

@@ -1,6 +1,6 @@
 **English** | [简体中文](./DESIGN.zh-CN.md)
 
-# Fugue Desktop Design System (v0.2.3 — Studio Standard)
+# Fugue Desktop Design System (v0.2.4 — Studio Standard)
 
 Fugue（赋格）is a transparent, zero-black-box multi-project, multi-agent desktop workbench. Its visual architecture adopts **Studio Standard (Operate Mode)**—sitting naturally alongside Antigravity, Codex, Grok Build, Claude Desktop, and Linear with zero learning curve, honest state representation, and borderless tonal craft.
 
@@ -12,7 +12,7 @@ Fugue（赋格）is a transparent, zero-black-box multi-project, multi-agent des
    - **Ready & Idle (`hasAnyActiveModel && !activeAgent && !newChatDraft`)**: Quiet open canvas with understated inline triggers (`New Chat`, `Add Local Project`). **No disembodied composer.**
    - **New-Chat Draft (`Boolean(newChatDraft)`)**: Lightweight borderless context strip directly above the floating composer (`Project: No project ▾`, dynamically revealing local `Branch ▾` + `Worktree` toggle only when the chosen project directory is a verified Git repository via on-demand `project.inspectGit`). No empty conversation is persisted until the first message is sent.
    - **Active Agent (`Boolean(activeAgent)`)**: Full conversation or team topology stage with borderless elevated bottom composer, locked project/branch badge in the `40px` header, and contextual `⌘I` Harness Inspector drawer.
-3. **Capability-Driven Reasoning Effort (Zero Ambiguity)**: Never display an ambiguous `Auto` effort mode or fake sliders. When a provider's `/models` endpoint returns native reasoning metadata (such as DeepSeek's `effort.supported_levels` & `effort.default_level`), Fugue parses and renders those exact server-supported tiers directly (automatically backfilling already-saved models on refresh); otherwise it falls back to curated built-in profiles and per-model overrides in `ModelConfigModal`. Wired end-to-end into OpenAI-compatible, Anthropic, Gemini, and Codex CLI requests.
+3. **Universal Multi-Provider Reasoning Discovery (Zero Ambiguity)**: Never display an ambiguous `Auto` effort mode or fake sliders. Across all current and future providers (Anthropic `capabilities.effort`, DeepSeek `effort`, OpenRouter `reasoning` & `supported_parameters`, Google Gemini `thinking`, xAI/Ollama `capabilities`, and OpenAI-compatible gateways), Fugue parses live `/models` capability & context-window metadata directly (automatically backfilling already-saved models on refresh), falls back to curated family profiles when omitted, and wires native modern protocols (`output_config.effort` on Claude 4.7+/5.x, `thinkingConfig.thinkingLevel` on Gemini 3+/4+, `reasoning_effort` on OpenAI/DeepSeek/Grok/GLM/Kimi, and Codex CLI).
 4. **Silent-When-Healthy Status**: Never show a green "Engine ready" badge for local daemon IPC. The sidebar footer displays only `Settings` when healthy and ready; subtle inline status appears exclusively when zero models are configured (`No model configured`, clickable to Model Providers) or when local service connectivity degrades.
 5. **Borderless Tonal Hierarchy**: Eliminate nested rounded-border card cages. Separate regions via calibrated luminance steps (`--surface-canvas`, `--surface-rail`, `--surface-elevated`, `--surface-field`), generous whitespace, optical alignment, and crisp typography.
 6. **Native macOS Overlay Fusion**: Full-height seamless sidebar extending directly underneath native macOS traffic lights (`titleBarStyle: "Overlay"`, `hiddenTitle: true`, `core:window:allow-start-dragging`) with a unified `40px` top chrome band centered on the traffic lights and a fixed, non-teleporting top-left toolbar (`SidebarSimple` toggle + collapsed `NotePencil` quick chat).
@@ -25,8 +25,10 @@ Defined in [apps/desktop/src/styles/workbench.css](../apps/desktop/src/styles/wo
 |---|---|---|---|
 | `--surface-canvas` | `#FAFAFB` | `#0E0F12` | Primary workspace stage |
 | `--surface-rail` | `#F1F2F5` | `#141519` | Full-height sidebar, Inspector drawer, Settings nav rail |
-| `--surface-elevated` | `#FFFFFF` | `#191B22` | Floating composer, dialogs, approval surfaces |
-| `--surface-field` | `#EBEDF2` | `#20232C` | Recessed borderless inputs, selects, inline chips |
+| `--surface-elevated` | `#FFFFFF` | `#191B22` | Floating composer, base dialogs, approval surfaces |
+| `--surface-modal-nested` | `#FFFFFF` | `#20232D` | Nested dialogs (`ModelConfigModal`, `CitationDialog`) & popovers |
+| `--surface-field` | `#EBEDF2` | `#20232C` | Recessed inputs, selects, inline chips on base surfaces |
+| `--surface-field-nested` | `#F2F3F7` | `#171921` | Recessed inputs, segmented tracks, and menus inside nested modals |
 | `--surface-code` | `#F3F4F7` | `#12141A` | Code blocks and unified diff views |
 | `--ink-primary` | `#111318` | `#F2F3F6` | Primary text (>15:1 contrast) |
 | `--ink-secondary` | `#4A5160` | `#9EA4B2` | Supporting text (>6.5:1 contrast) |
@@ -38,6 +40,6 @@ Semantic tones (`--tone-emerald`, `--tone-amber`, `--tone-rose`) are reserved ex
 ## 3. Component & Iconography Standards
 
 - **Icons**: `@phosphor-icons/react` across all UI chrome (consistent optical stroke weight, `aria-hidden="true"` on decorative glyphs); custom SVG reserved solely for the 3-voice `FugueMark` brand glyph.
-- **Accessible Overlays & Controls**: `@radix-ui/react-dialog` (`DialogShell`), `@radix-ui/react-switch` (`Switch`), and `@radix-ui/react-tabs` (Harness Inspector) ensuring reliable focus traps, Escape dismissal, and portal-escaped layering.
+- **Accessible Overlays & Bespoke Controls**: `@radix-ui/react-dialog` (`DialogShell` with `base` and `nested` z-index/backdrop elevation layers and calibrated rim+shadow separation), `@radix-ui/react-switch` (`Switch`), `@radix-ui/react-tabs` (Harness Inspector), bespoke `SegmentedControl` and `SelectMenu` popovers (replacing raw OS `<select>` chevrons), custom `.fg-range` sliders, and collapsible Advanced Limits in `ModelConfigModal`.
 - **Typography**: System native sans stack (`SF Pro Text`, `Inter`, `PingFang SC`) paired with `SF Mono` / `JetBrains Mono` (`tabular-nums`) for token budgets, cache hit rates, and file paths.
 - **Defaults & Shortcuts**: Theme `system`, Language `system` (`zh-CN` / `en`), Send `Enter` (with CJK IME composition guard, `Shift+Enter` newline); `⌘B` sidebar, `⌘N` new standalone chat, `⌘I` active-agent inspector, `⌘,` settings.

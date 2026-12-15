@@ -212,6 +212,8 @@ export interface Messages {
     sendKeyHint: string;
     sendEnter: string;
     sendModEnter: string;
+    sendEnterShort: string;
+    sendModEnterShort: string;
     providersGroupApi: string;
     providersGroupCli: string;
     providersGroupOauth: string;
@@ -235,6 +237,10 @@ export interface Messages {
     maxContextLabel: string;
     sweetSpotLabel: string;
     maxOutputLabel: string;
+    advancedParamsToggle: string;
+    advancedParamsHint: string;
+    contextSpecShort: (ctx: string) => string;
+    advancedSpecSummary: (ctx: string, out: string) => string;
     trustDomainLabel: string;
     thinkingSupportLabel: string;
     thinkingNone: string;
@@ -475,6 +481,8 @@ const ZH_CN: Messages = {
     sendKeyHint: '已开启中文输入法选词防误发保护',
     sendEnter: 'Enter 发送 · Shift+Enter 换行',
     sendModEnter: '⌘/Ctrl+Enter 发送 · Enter 换行',
+    sendEnterShort: 'Enter 发送',
+    sendModEnterShort: '⌘/Ctrl+Enter',
     providersGroupApi: 'API 接口',
     providersGroupCli: '本地 CLI',
     providersGroupOauth: '账号授权',
@@ -496,17 +504,21 @@ const ZH_CN: Messages = {
     manualModelPlaceholder: '手动输入模型 ID（如 deepseek-chat）…',
     addManualModel: '添加',
     modelSettingsTitle: (name) => `模型参数 · ${name}`,
-    maxContextLabel: '最大上下文窗口（Tokens）',
-    sweetSpotLabel: '自动压缩阈值（有效上下文上限）',
-    maxOutputLabel: '最大输出预留（Max Output）',
+    maxContextLabel: '最大上下文窗口',
+    sweetSpotLabel: '自动压缩阈值（有效上下文）',
+    maxOutputLabel: '单次最大输出上限',
+    advancedParamsToggle: '高级参数',
+    advancedParamsHint: '拉取模型时已自动同步接口上限；仅在私有中转未返回时需手动修正。',
+    contextSpecShort: (ctx) => `${ctx} 上下文`,
+    advancedSpecSummary: (ctx, out) => `${ctx} 窗口 · ${out} 输出`,
     trustDomainLabel: '数据隐私与知识库权限',
     thinkingSupportLabel: '思考能力',
-    thinkingNone: '不支持思考',
-    thinkingAlwaysOn: '固定深度思考（不可调档）',
-    thinkingEffortLevels: '支持多档思考强度调节',
-    thinkingTiersLabel: '支持的思考档位',
-    thinkingSupportHint: '厂商 /models 接口通常不返回思考能力，若使用中转或自定义模型可在此显式校准。',
-    triggerPreview: (tokens) => `当上下文接近 ${tokens} tokens 时自动触发增量压缩`,
+    thinkingNone: '不支持',
+    thinkingAlwaysOn: '固定开启',
+    thinkingEffortLevels: '多档调节',
+    thinkingTiersLabel: '可用思考档位',
+    thinkingSupportHint: '拉取模型时会自动同步官方思考配置；中转或自定义模型可在此校准。',
+    triggerPreview: (tokens) => `接近 ${tokens} tokens 时自动触发增量压缩`,
     bridgeOptInDesc:
       '默认关闭，Fugue 不会在后台自动扫描本机环境。点击下方按钮后才会检测安装状态并启用。',
     detectAndEnable: '检测并启用',
@@ -741,6 +753,8 @@ const EN: Messages = {
     sendKeyHint: 'IME composition protection prevents accidental sends while typing CJK characters',
     sendEnter: 'Enter to send · Shift+Enter for newline',
     sendModEnter: '⌘/Ctrl+Enter to send · Enter for newline',
+    sendEnterShort: 'Enter',
+    sendModEnterShort: '⌘/Ctrl+Enter',
     providersGroupApi: 'API Providers',
     providersGroupCli: 'Local CLI',
     providersGroupOauth: 'Account Sign-In',
@@ -764,16 +778,20 @@ const EN: Messages = {
     manualModelPlaceholder: 'Add model ID manually (e.g. deepseek-chat)…',
     addManualModel: 'Add',
     modelSettingsTitle: (name) => `Model Tuning · ${name}`,
-    maxContextLabel: 'Max Context Window (Tokens)',
+    maxContextLabel: 'Max Context Window',
     sweetSpotLabel: 'Compaction Threshold (Effective Context)',
-    maxOutputLabel: 'Max Output Reserve',
+    maxOutputLabel: 'Max Single-Reply Output',
+    advancedParamsToggle: 'Advanced Limits',
+    advancedParamsHint: 'Synced automatically from the provider API; only edit manually for custom proxies.',
+    contextSpecShort: (ctx) => `${ctx} context`,
+    advancedSpecSummary: (ctx, out) => `${ctx} ctx · ${out} out`,
     trustDomainLabel: 'Data Privacy & Knowledge Access',
     thinkingSupportLabel: 'Reasoning Capability',
-    thinkingNone: 'No reasoning mode',
-    thinkingAlwaysOn: 'Always-on deep thinking (fixed)',
-    thinkingEffortLevels: 'Selectable reasoning effort tiers',
-    thinkingTiersLabel: 'Supported effort tiers',
-    thinkingSupportHint: 'Provider /models endpoints rarely publish reasoning tiers. Override here for custom or proxied models.',
+    thinkingNone: 'Off',
+    thinkingAlwaysOn: 'Always on',
+    thinkingEffortLevels: 'Effort tiers',
+    thinkingTiersLabel: 'Available effort tiers',
+    thinkingSupportHint: 'Synced automatically when published by /models; override here for custom or proxied models.',
     triggerPreview: (tokens) =>
       `Incremental compaction triggers automatically near ${tokens} input tokens`,
     bridgeOptInDesc:
@@ -900,31 +918,63 @@ export function formatEffortLabel(
   }
 }
 
-export function formatTrustDomain(domain: ModelTrustDomain | undefined, locale: EffectiveLocale): string {
+export function formatTrustDomainOption(
+  domain: ModelTrustDomain | undefined,
+  locale: EffectiveLocale
+): { label: string; description: string } {
   if (locale === 'zh-CN') {
     switch (domain) {
       case 'private_local':
-        return '仅本地运行（可访问机密文档）';
+        return {
+          label: '仅本地运行',
+          description: '数据不出本机，允许访问全部含机密文档'
+        };
       case 'enterprise_lan':
-        return '内网部署（可访问内部与公开文档）';
+        return {
+          label: '内网私有部署',
+          description: '允许访问内部与公开文档，自动屏蔽机密文档'
+        };
       case 'external_bridge':
-        return '本地 CLI 桥接';
+        return {
+          label: '本地 CLI 桥接',
+          description: '通过外部本地工具执行，默认屏蔽机密文档'
+        };
       case 'public_cloud':
       default:
-        return '公有云接口（自动屏蔽机密文档）';
+        return {
+          label: '公有云接口',
+          description: '自动屏蔽机密文档，仅允许公开与非机密上下文'
+        };
     }
   }
   switch (domain) {
     case 'private_local':
-      return 'Private local (confidential allowed)';
+      return {
+        label: 'Private local',
+        description: 'Stays on this device — confidential knowledge allowed'
+      };
     case 'enterprise_lan':
-      return 'Private LAN (internal & public)';
+      return {
+        label: 'Private LAN',
+        description: 'Internal and public knowledge allowed; confidential blocked'
+      };
     case 'external_bridge':
-      return 'Local CLI bridge';
+      return {
+        label: 'Local CLI bridge',
+        description: 'Routed through local CLI tool; confidential blocked by default'
+      };
     case 'public_cloud':
     default:
-      return 'Public cloud (confidential blocked)';
+      return {
+        label: 'Public cloud',
+        description: 'Automatically blocks confidential knowledge documents'
+      };
   }
+}
+
+export function formatTrustDomain(domain: ModelTrustDomain | undefined, locale: EffectiveLocale): string {
+  const opt = formatTrustDomainOption(domain, locale);
+  return locale === 'zh-CN' ? `${opt.label}（${opt.description}）` : `${opt.label} (${opt.description})`;
 }
 
 export function formatAccessTier(tier: AccessClearanceTier, locale: EffectiveLocale): string {

@@ -23,14 +23,18 @@
     --p-light-canvas: #fafafb;
     --p-light-rail: #f1f2f5;
     --p-light-elevated: #ffffff;
+    --p-light-modal-nested: #ffffff;
     --p-light-field: #ebedf2;
+    --p-light-field-nested: #f2f3f7;
     --p-light-code: #f3f4f7;
     --p-light-user: #edeff8;
 
     --p-dark-canvas: #0e0f12;
     --p-dark-rail: #141519;
     --p-dark-elevated: #191b22;
+    --p-dark-modal-nested: #20232d;
     --p-dark-field: #20232c;
+    --p-dark-field-nested: #171921;
     --p-dark-code: #12141a;
     --p-dark-user: #1b1e28;
 
@@ -38,7 +42,9 @@
     --surface-canvas: light-dark(var(--p-light-canvas), var(--p-dark-canvas));
     --surface-rail: light-dark(var(--p-light-rail), var(--p-dark-rail));
     --surface-elevated: light-dark(var(--p-light-elevated), var(--p-dark-elevated));
+    --surface-modal-nested: light-dark(var(--p-light-modal-nested), var(--p-dark-modal-nested));
     --surface-field: light-dark(var(--p-light-field), var(--p-dark-field));
+    --surface-field-nested: light-dark(var(--p-light-field-nested), var(--p-dark-field-nested));
     --surface-code: light-dark(var(--p-light-code), var(--p-dark-code));
     --surface-user: light-dark(var(--p-light-user), var(--p-dark-user));
 
@@ -63,15 +69,20 @@
     --tone-rose: light-dark(#be123c, #f87171);
     --tone-rose-soft: light-dark(rgba(190, 18, 60, 0.1), rgba(248, 113, 113, 0.14));
 
-    /* Layer 3: Component elevation & motion tokens */
-    --shadow-composer: light-dark(
-      0 8px 28px rgba(17, 19, 24, 0.07), 0 1px 2px rgba(17, 19, 24, 0.05),
-      0 14px 36px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24)
-    );
-    --shadow-dialog: light-dark(
-      0 24px 64px rgba(17, 19, 24, 0.18), 0 2px 8px rgba(17, 19, 24, 0.08),
-      0 28px 72px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.06)
-    );
+    /* Layer 3: Component elevation & motion tokens (strict valid CSS Color 5 light-dark() on <color> only) */
+    --shadow-composer-ambient: light-dark(rgba(17, 19, 24, 0.08), rgba(0, 0, 0, 0.42));
+    --shadow-composer-key: light-dark(rgba(17, 19, 24, 0.05), rgba(0, 0, 0, 0.26));
+    --shadow-dialog-ambient: light-dark(rgba(17, 19, 24, 0.2), rgba(0, 0, 0, 0.68));
+    --shadow-dialog-key: light-dark(rgba(17, 19, 24, 0.08), rgba(0, 0, 0, 0.42));
+    --shadow-nested-ambient: light-dark(rgba(17, 19, 24, 0.28), rgba(0, 0, 0, 0.84));
+    --shadow-popover-ambient: light-dark(rgba(17, 19, 24, 0.16), rgba(0, 0, 0, 0.58));
+    --dialog-rim: light-dark(rgba(17, 19, 24, 0.1), rgba(255, 255, 255, 0.09));
+    --dialog-nested-rim: light-dark(rgba(17, 19, 24, 0.14), rgba(255, 255, 255, 0.14));
+
+    --shadow-composer: 0 8px 28px var(--shadow-composer-ambient), 0 1px 2px var(--shadow-composer-key);
+    --shadow-dialog: 0 24px 64px var(--shadow-dialog-ambient), 0 4px 16px var(--shadow-dialog-key), 0 0 0 1px var(--dialog-rim);
+    --shadow-dialog-nested: 0 32px 84px var(--shadow-nested-ambient), 0 8px 24px var(--shadow-dialog-key), 0 0 0 1px var(--dialog-nested-rim);
+    --shadow-popover: 0 16px 40px var(--shadow-popover-ambient), 0 2px 8px var(--shadow-composer-key), 0 0 0 1px var(--dialog-nested-rim);
     --scrollbar-thumb: light-dark(rgba(17, 19, 24, 0.16), rgba(255, 255, 255, 0.16));
 
     accent-color: var(--accent);
@@ -196,8 +207,14 @@
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: light-dark(rgba(15, 17, 24, 0.32), rgba(6, 7, 10, 0.64));
+  background: light-dark(rgba(15, 17, 24, 0.32), rgba(4, 5, 9, 0.66));
   backdrop-filter: blur(6px);
+}
+
+.fg-radix-overlay[data-layer="nested"] {
+  z-index: 60;
+  background: light-dark(rgba(15, 17, 24, 0.36), rgba(4, 5, 9, 0.62));
+  backdrop-filter: blur(4px);
 }
 
 .fg-radix-content {
@@ -216,6 +233,12 @@
   outline: none;
 }
 
+.fg-radix-content[data-layer="nested"] {
+  z-index: 61;
+  background: var(--surface-modal-nested);
+  box-shadow: var(--shadow-dialog-nested);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .fg-radix-overlay[data-state="open"] {
     animation: fg-overlay-in 140ms ease-out;
@@ -223,6 +246,94 @@
   .fg-radix-content[data-state="open"] {
     animation: fg-dialog-in 160ms cubic-bezier(0.2, 0, 0, 1);
   }
+}
+
+/* Bespoke Range Slider (consistent across macOS WKWebView & Chromium) */
+.fg-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--range-pct, 50%),
+    var(--surface-active) var(--range-pct, 50%),
+    var(--surface-active) 100%
+  );
+  cursor: pointer;
+  outline: none;
+}
+
+.fg-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--ink-primary);
+  border: 2px solid var(--surface-modal-nested);
+  box-shadow: 0 1px 4px var(--shadow-dialog-key), 0 0 0 1px var(--edge-subtle);
+  transition: transform 140ms cubic-bezier(0.2, 0, 0, 1), background-color 140ms ease;
+}
+
+.fg-range:hover::-webkit-slider-thumb {
+  transform: scale(1.1);
+}
+
+.fg-range:focus-visible {
+  outline: none;
+}
+
+.fg-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px var(--accent-soft), 0 0 0 1.5px var(--accent);
+}
+
+.fg-range::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+.fg-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--ink-primary);
+  border: 2px solid var(--surface-modal-nested);
+  box-shadow: 0 1px 4px var(--shadow-dialog-key), 0 0 0 1px var(--edge-subtle);
+}
+
+/* Strip native WebKit/Firefox spinner arrows on numeric fields */
+.fg-number-input {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+.fg-number-input::-webkit-inner-spin-button,
+.fg-number-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* Floating Popover Menu */
+@keyframes fg-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.fg-popover-menu {
+  background: var(--surface-modal-nested);
+  box-shadow: var(--shadow-popover);
+  border-radius: 12px;
+  animation: fg-popover-in 120ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 /* Markdown Prose inside Assistant Messages (borderless tonal style) */

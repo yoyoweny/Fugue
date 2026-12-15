@@ -50,6 +50,21 @@ const ANTHROPIC_EFFORT_BUDGET_TOKENS: Readonly<Record<ExplicitReasoningEffort, n
   max: 32_768
 };
 
+/**
+ * Claude 4.7+ / 5.x models deprecate manual `thinking.budget_tokens` in favor of
+ * adaptive thinking with `output_config.effort`.
+ */
+function usesAnthropicAdaptiveEffort(
+  modelId: string,
+  supportedEfforts: readonly ExplicitReasoningEffort[]
+): boolean {
+  const normalized = modelId.trim().toLowerCase();
+  if (/claude-(?:(?:opus|sonnet|haiku|fable|mythos)-)?(?:5|6|4[.-][789])/.test(normalized)) {
+    return true;
+  }
+  return supportedEfforts.includes('xhigh');
+}
+
 interface AnthropicUsagePayload {
   input_tokens?: number;
   output_tokens?: number;
@@ -444,35 +459,60 @@ export class AnthropicAdapter implements ModelProviderAdapter {
 
     const thinkingSupport = resolveModelThinkingSupport(request.model.capabilities);
     const normalizedEffort = normalizeReasoningEffort(request.reasoningEffort);
+    const adaptiveEffortMode = usesAnthropicAdaptiveEffort(
+      request.model.id,
+      thinkingSupport.efforts
+    );
 
-    let effectiveThinkingBudget: number | undefined;
     if (
+      adaptiveEffortMode &&
       thinkingSupport.mode === 'effort_levels' &&
       normalizedEffort !== undefined &&
       normalizedEffort !== 'default'
     ) {
-      effectiveThinkingBudget =
-        normalizedEffort === 'none' ? 0 : ANTHROPIC_EFFORT_BUDGET_TOKENS[normalizedEffort];
-    } else if (
-      this.thinkingBudgetTokens !== undefined &&
-      this.thinkingBudgetTokens > 0 &&
-      thinkingSupport.mode !== 'none'
-    ) {
-      effectiveThinkingBudget = this.thinkingBudgetTokens;
-    }
-
-    if (effectiveThinkingBudget !== undefined && effectiveThinkingBudget > 0) {
-      // Anthropic requires `max_tokens > budget_tokens` and rejects non-default `temperature`
-      // when Extended Thinking is enabled.
-      if (maxTokens <= effectiveThinkingBudget) {
-        requestBody.max_tokens = effectiveThinkingBudget + 1_024;
+      if (normalizedEffort === 'none') {
+        requestBody.thinking = { type: 'disabled' };
+        if (request.temperature !== undefined) {
+          requestBody.temperature = request.temperature;
+        }
+      } else {
+        const wireEffort =
+          normalizedEffort === 'minimal' && !thinkingSupport.efforts.includes('minimal')
+            ? 'low'
+            : normalizedEffort;
+        requestBody.thinking = { type: 'adaptive' };
+        requestBody.output_config = { effort: wireEffort };
       }
-      requestBody.thinking = {
-        type: 'enabled',
-        budget_tokens: effectiveThinkingBudget
-      };
-    } else if (request.temperature !== undefined) {
-      requestBody.temperature = request.temperature;
+    } else {
+      let effectiveThinkingBudget: number | undefined;
+      if (
+        thinkingSupport.mode === 'effort_levels' &&
+        normalizedEffort !== undefined &&
+        normalizedEffort !== 'default'
+      ) {
+        effectiveThinkingBudget =
+          normalizedEffort === 'none' ? 0 : ANTHROPIC_EFFORT_BUDGET_TOKENS[normalizedEffort];
+      } else if (
+        this.thinkingBudgetTokens !== undefined &&
+        this.thinkingBudgetTokens > 0 &&
+        thinkingSupport.mode !== 'none'
+      ) {
+        effectiveThinkingBudget = this.thinkingBudgetTokens;
+      }
+
+      if (effectiveThinkingBudget !== undefined && effectiveThinkingBudget > 0) {
+        // Anthropic requires `max_tokens > budget_tokens` and rejects non-default `temperature`
+        // when Extended Thinking is enabled.
+        if (maxTokens <= effectiveThinkingBudget) {
+          requestBody.max_tokens = effectiveThinkingBudget + 1_024;
+        }
+        requestBody.thinking = {
+          type: 'enabled',
+          budget_tokens: effectiveThinkingBudget
+        };
+      } else if (request.temperature !== undefined) {
+        requestBody.temperature = request.temperature;
+      }
     }
 
     const serializedBody = JSON.stringify(requestBody);

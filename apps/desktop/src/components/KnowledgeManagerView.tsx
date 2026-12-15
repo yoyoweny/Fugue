@@ -7,6 +7,7 @@ import type {
   TemporalDocStatus
 } from '@fugue/protocol';
 import { formatAccessTier, getMessages, type EffectiveLocale } from '../i18n';
+import { SelectMenu } from './ui/SelectMenu';
 
 export interface KnowledgeManagerViewProps {
   locale: EffectiveLocale;
@@ -123,16 +124,17 @@ export function KnowledgeManagerView({
           />
         </div>
 
-        <select
-          aria-label={m.kb.statusAll}
+        <SelectMenu
+          ariaLabel={m.kb.statusAll}
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as 'all' | TemporalDocStatus)}
-          className="rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
-        >
-          <option value="all">{m.kb.statusAll}</option>
-          <option value="active">{m.kb.statusActive}</option>
-          <option value="superseded">{m.kb.statusSuperseded}</option>
-        </select>
+          options={[
+            { value: 'all' as const, label: m.kb.statusAll },
+            { value: 'active' as const, label: m.kb.statusActive },
+            { value: 'superseded' as const, label: m.kb.statusSuperseded }
+          ]}
+          onChange={setStatusFilter}
+          compact
+        />
       </div>
 
       {/* Authorized Collections Strip (flat tonal tiles, zero nested boxes) */}

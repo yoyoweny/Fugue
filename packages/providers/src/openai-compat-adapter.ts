@@ -101,14 +101,19 @@ function buildCompletionsUrl(baseUrl: string): string {
   return `${trimmed}/chat/completions`;
 }
 
-function shouldRoundTripReasoningContent(dialect: ProviderDialect): boolean {
-  return dialect === 'deepseek-reasoning' || dialect === 'glm-compatible';
+function shouldRoundTripReasoningContent(dialect: ProviderDialect, modelId: string): boolean {
+  if (dialect === 'deepseek-reasoning' || dialect === 'glm-compatible') {
+    return true;
+  }
+  const normalized = modelId.trim().toLowerCase();
+  return /(?:^|\/)(?:kimi|moonshot)/.test(normalized);
 }
 
 function convertMessagesToOpenAI(
   messages: readonly CanonicalMessage[],
   systemPrompt: string | undefined,
-  dialect: ProviderDialect
+  dialect: ProviderDialect,
+  modelId: string
 ): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
 
@@ -126,7 +131,7 @@ function convertMessagesToOpenAI(
     }
   }
 
-  const preserveSubturnReasoning = shouldRoundTripReasoningContent(dialect);
+  const preserveSubturnReasoning = shouldRoundTripReasoningContent(dialect, modelId);
 
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
@@ -340,7 +345,8 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
       messages: convertMessagesToOpenAI(
         request.messages,
         effectiveSystemPrompt,
-        request.model.dialect
+        request.model.dialect,
+        request.model.id
       ),
       stream: true,
       stream_options: {
