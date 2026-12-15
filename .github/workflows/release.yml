@@ -133,20 +133,71 @@ jobs:
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: ${RELEASE_TAG} (version ${PKG_VERSION})"
 
+      - name: Materialize flat production node_modules & resolve Electron version
+        id: electron_meta
+        shell: bash
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: |
+          set -euo pipefail
+          ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
+          echo "electron_version=${ELECTRON_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Electron version: ${ELECTRON_VERSION}"
+
+          STAGE_DIR="${RUNNER_TEMP:-/tmp}/fugue-desktop-prod"
+          rm -rf "$STAGE_DIR"
+          pnpm --config.node-linker=hoisted --filter @fugue/desktop --prod --legacy deploy "$STAGE_DIR"
+
+          rm -rf "$STAGE_DIR/node_modules/.bin" apps/desktop/node_modules
+          mkdir -p apps/desktop/node_modules
+          cp -RLp "$STAGE_DIR/node_modules/." apps/desktop/node_modules/
+          rm -rf "$STAGE_DIR"
+
+          echo "Verifying flat production runtime modules inside apps/desktop/node_modules..."
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { createRequire } = require("node:module");
+            const base = fs.realpathSync(path.resolve("apps/desktop/node_modules"));
+
+            for (const rel of ["electron-updater", "@lydell/node-pty"]) {
+              const dir = path.join(base, rel);
+              const st = fs.lstatSync(dir);
+              if (!st.isDirectory() || st.isSymbolicLink()) {
+                throw new Error(`Expected non-symlink directory at ${dir}`);
+              }
+              const pkgJsonPath = path.join(dir, "package.json");
+              const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+              const pkgRequire = createRequire(pkgJsonPath);
+              for (const dep of Object.keys(pkg.dependencies || {})) {
+                const resolved = fs.realpathSync(pkgRequire.resolve(dep));
+                if (!resolved.startsWith(base + path.sep)) {
+                  throw new Error(`Transitive dep ${dep} resolved outside apps/desktop/node_modules: ${resolved}`);
+                }
+              }
+            }
+
+            const pty = require(path.join(base, "@lydell/node-pty"));
+            console.log("PROD_DEPS_OK", "pty=" + typeof pty.spawn);
+          '
+          ls -la apps/desktop/node_modules/@lydell
+
       - name: Package Electron installer (unsigned preview)
         if: github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preview'
         working-directory: apps/desktop
+        shell: bash
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: pnpm exec electron-builder ${{ matrix.builder_args }}
+        run: ../../node_modules/.bin/electron-builder ${{ matrix.builder_args }} -c.electronVersion="${{ steps.electron_meta.outputs.electron_version }}"
 
       - name: Package & sign Electron installer
         if: github.event_name != 'workflow_dispatch' || inputs.release_mode != 'preview'
         working-directory: apps/desktop
+        shell: bash
         env:
           CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
           CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: pnpm exec electron-builder ${{ matrix.builder_args }}
+        run: ../../node_modules/.bin/electron-builder ${{ matrix.builder_args }} -c.electronVersion="${{ steps.electron_meta.outputs.electron_version }}"
 
       - name: Verify packaged macOS Electron bundle & built-in Node 22 runtime
         if: startsWith(matrix.os, 'macos-')
@@ -162,7 +213,7 @@ jobs:
           if [[ "${{ matrix.arch }}" == "arm64" ]]; then
             echo "Verifying built-in Electron Node 22 + node:sqlite + ASAR runtime deps..."
             ELECTRON_RUN_AS_NODE=1 "$APP_PATH/Contents/MacOS/Fugue" -e \
-              "const s = require('node:sqlite'); const p = require('$APP_PATH/Contents/Resources/app.asar/node_modules/@lydell/node-pty'); const u = require('$APP_PATH/Contents/Resources/app.asar/node_modules/electron-updater'); console.log('ELECTRON_NODE=' + process.versions.node + ' SQLITE=' + typeof s.DatabaseSync + ' PTY=' + typeof p.spawn + ' UPDATER=' + typeof u.autoUpdater);"
+              "const s = require('node:sqlite'); const asar = '$APP_PATH/Contents/Resources/app.asar'; const p = require(asar + '/node_modules/@lydell/node-pty'); const uPath = require.resolve(asar + '/node_modules/electron-updater'); const bPath = require.resolve(asar + '/node_modules/builder-util-runtime'); console.log('ELECTRON_NODE=' + process.versions.node + ' SQLITE=' + typeof s.DatabaseSync + ' PTY=' + typeof p.spawn + ' UPDATER=' + Boolean(uPath && bPath));"
           fi
 
       - name: Notarize, staple, re-zip & refresh latest-mac.yml

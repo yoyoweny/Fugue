@@ -1,6 +1,8 @@
 {
   "name": "@fugue/desktop",
   "version": "0.4.0",
+  "description": "Fugue — Local-First Multi-Agent Desktop Workbench",
+  "author": "Fugue Contributors",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",

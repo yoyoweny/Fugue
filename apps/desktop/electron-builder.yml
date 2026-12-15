@@ -1,6 +1,7 @@
 appId: dev.fugue.workbench
 productName: Fugue
 copyright: Copyright © 2026 Fugue Contributors
+electronVersion: "35.7.5"
 npmRebuild: false
 directories:
   output: release
