@@ -1,6 +1,6 @@
 [English](./DESIGN.md) | **简体中文**
 
-# Fugue（赋格）桌面端设计系统（v0.2.0 · Studio Standard）
+# Fugue（赋格）桌面端设计系统（v0.2.2 · Studio Standard）
 
 Fugue（赋格）是一款透明、零黑盒的多项目多 Agent 桌面工作台。`v0.2.0` 视觉与交互体系全面采用 **Studio Standard（Operate 模式）**——对标 Antigravity、Codex、Grok Build、Claude Desktop 与 Linear 的当代无框 macOS 桌面端水准，实现零学习成本、诚实状态反馈与克制明净的色调层级。
 
@@ -9,11 +9,13 @@ Fugue（赋格）是一款透明、零黑盒的多项目多 Agent 桌面工作�
 1. **信任优先、冷启动零探测**：首次启动绝不在后台静默扫描本机 CLI 或软件。本地桥接（`Codex CLI`、`OpenCode`）默认保持关闭，仅当用户在「设置 → 模型提供商」主动点击启用并检测后才会探测与挂载。
 2. **主画布严格三态（诚实状态机）**：
    - **未接入模型态（`!hasAnyActiveModel && !activeAgent`）**：居中无框极简引导，提供唯一主操作「配置模型提供商」并直达模型提供商页，**绝不显示聊天输入框**。
-   - **有模型未选中态（`hasAnyActiveModel && !activeAgent`）**：安静开放留白，提供轻量内联入口（`新建对话`、`添加本地项目`），**绝不悬浮无主输入框**。
-   - **活跃 Agent 态（`Boolean(activeAgent)`）**：呈现无缝顶栏、阅读宽度对话流、无边框悬浮底部输入框（顶沿内嵌 2px 甜品区上下文色带），以及按需呼出的 `⌘I` 透视抽屉。
-3. **静默即健康（消除假绿灯）**：彻底移除面向工程师的底层进程「引擎已就绪」绿点。服务与模型均就绪时侧栏底部保持静默（仅保留左下角 `⚙ 设置`）；仅在未接入模型（可点击直达设置）或本地服务连接异常时呈现轻提示。
-4. **无边框色调层级**：彻底废除卡片套卡片与 1px 边框围栏，纯靠明暗面差（`--surface-canvas` / `--surface-rail` / `--surface-elevated` / `--surface-field`）、呼吸留白与字阶立起结构。
-5. **macOS 原生 Overlay 融合窗口**：侧栏全高无缝延伸至 macOS 红黄绿窗口按钮下方（`titleBarStyle: "Overlay"`、`hiddenTitle: true`、`core:window:allow-start-dragging`），统一 `40px` 顶栏高度与红黄绿三点垂直居中对齐，并固定左上角工具组位置（侧栏展开/收起零位移，收起态自动配对新建对话入口）。
+   - **有模型未选中态（`hasAnyActiveModel && !activeAgent && !newChatDraft`）**：安静开放留白，提供轻量内联入口（`新建对话`、`添加本地项目`），**绝不悬浮无主输入框**。
+   - **新建对话草稿态（`Boolean(newChatDraft)`）**：在悬浮输入框正上方提供无边框单行上下文条（`归属项目：无项目 ▾`，仅当所选项目目录通过按需 `project.inspectGit` 确认为真实 Git 仓库时自动展开本地 `分支 ▾` 与 `分支隔离` 开关；普通目录自动隐藏假分支项）。发出第一条消息前绝不在侧栏残留空白会话。
+   - **活跃 Agent 态（`Boolean(activeAgent)`）**：呈现无缝 `40px` 顶栏（锁定展示归属项目与分支徽章）、阅读宽度对话流、无边框悬浮底部输入框（顶沿内嵌 2px 甜品区上下文色带），以及按需呼出的 `⌘I` 透视抽屉。
+3. **按模型真实能力驱动思考档位（消除「自动」歧义）**：彻底移除含糊的「自动」选项与无效控件，严格依据模型 `ThinkingSupportMode` 渲染（`none` 隐藏；`always_on` 如 `deepseek-reasoner` 仅展示只读「深度思考」；`effort_levels` 仅展示「模型默认」+ 真实支持的显式档位），端到端真实透传至 OpenAI 兼容 / Anthropic / Gemini 原生接口及 Codex CLI，并支持在模型参数弹窗手动校准。
+4. **静默即健康（消除假绿灯）**：彻底移除面向工程师的底层进程「引擎已就绪」绿点。服务与模型均就绪时侧栏底部保持静默（仅保留左下角 `⚙ 设置`）；仅在未接入模型（可点击直达设置）或本地服务连接异常时呈现轻提示。
+5. **无边框色调层级**：彻底废除卡片套卡片与 1px 边框围栏，纯靠明暗面差（`--surface-canvas` / `--surface-rail` / `--surface-elevated` / `--surface-field`）、呼吸留白与字阶立起结构。
+6. **macOS 原生 Overlay 融合窗口**：侧栏全高无缝延伸至 macOS 红黄绿窗口按钮下方（`titleBarStyle: "Overlay"`、`hiddenTitle: true`、`core:window:allow-start-dragging`），统一 `40px` 顶栏高度与红黄绿三点垂直居中对齐，并固定左上角工具组位置（侧栏展开/收起零位移，收起态自动配对新建对话入口）。
 
 ## 2. 三层 Design Token 体系
 

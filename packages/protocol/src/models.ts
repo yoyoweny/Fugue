@@ -11,11 +11,103 @@ export type ProviderDialect =
   | 'anthropic-messages'
   | 'gemini-native';
 
+export type ExplicitReasoningEffort = 'low' | 'medium' | 'high' | 'max';
+
+/**
+ * Canonical reasoning effort level across RPC, runtime kernel, native providers, and bridges.
+ * `'default'` defers strictly to the model/provider's native default behavior without heuristic guessing.
+ */
+export type ReasoningEffortLevel = 'default' | ExplicitReasoningEffort;
+
+export type ThinkingSupportMode = 'none' | 'always_on' | 'effort_levels';
+
+export const DEFAULT_REASONING_EFFORTS: readonly ExplicitReasoningEffort[] = [
+  'low',
+  'medium',
+  'high'
+] as const;
+
+export const ALL_REASONING_EFFORTS: readonly ExplicitReasoningEffort[] = [
+  'low',
+  'medium',
+  'high',
+  'max'
+] as const;
+
+/**
+ * Normalizes persisted or external reasoning effort values (including legacy `'auto'`
+ * from v0.1.x–v0.2.1 configs) into the canonical `ReasoningEffortLevel`.
+ */
+export function normalizeReasoningEffort(value: unknown): ReasoningEffortLevel | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'default' || normalized === 'auto') {
+    return 'default';
+  }
+  if (
+    normalized === 'low' ||
+    normalized === 'medium' ||
+    normalized === 'high' ||
+    normalized === 'max'
+  ) {
+    return normalized;
+  }
+  return undefined;
+}
+
 export interface ModelCapabilities {
   tools: boolean;
   thinking: boolean;
   vision: boolean;
   promptCaching: boolean;
+  /**
+   * Explicit thinking capability mode driving both UI controls and provider wire payloads:
+   * - `'none'`: non-reasoning model (hide effort picker, never send effort params)
+   * - `'always_on'`: fixed reasoning model (read-only indicator, no effort parameter)
+   * - `'effort_levels'`: supports selectable explicit tiers listed in `supportedReasoningEfforts`
+   */
+  thinkingSupport?: ThinkingSupportMode;
+  /** Exact explicit effort levels supported when `thinkingSupport === 'effort_levels'`. */
+  supportedReasoningEfforts?: readonly ExplicitReasoningEffort[];
+}
+
+export function resolveModelThinkingSupport(
+  capabilities?: Pick<
+    ModelCapabilities,
+    'thinking' | 'thinkingSupport' | 'supportedReasoningEfforts'
+  >
+): {
+  mode: ThinkingSupportMode;
+  efforts: readonly ExplicitReasoningEffort[];
+} {
+  if (!capabilities) {
+    return { mode: 'none', efforts: [] };
+  }
+  if (capabilities.thinkingSupport === 'none') {
+    return { mode: 'none', efforts: [] };
+  }
+  if (capabilities.thinkingSupport === 'always_on') {
+    return { mode: 'always_on', efforts: [] };
+  }
+  if (capabilities.thinkingSupport === 'effort_levels') {
+    const efforts =
+      capabilities.supportedReasoningEfforts && capabilities.supportedReasoningEfforts.length > 0
+        ? capabilities.supportedReasoningEfforts
+        : DEFAULT_REASONING_EFFORTS;
+    return { mode: 'effort_levels', efforts };
+  }
+  if (capabilities.thinking) {
+    return {
+      mode: 'effort_levels',
+      efforts:
+        capabilities.supportedReasoningEfforts && capabilities.supportedReasoningEfforts.length > 0
+          ? capabilities.supportedReasoningEfforts
+          : DEFAULT_REASONING_EFFORTS
+    };
+  }
+  return { mode: 'none', efforts: [] };
 }
 
 export interface ModelPricingPerMillion {

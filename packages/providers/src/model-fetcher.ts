@@ -12,7 +12,10 @@ import {
   redactSnapshotUrl,
   type FetchLike
 } from './adapter-utils.js';
-import { BUILTIN_MODEL_PROFILES } from './model-registry.js';
+import {
+  BUILTIN_MODEL_PROFILES,
+  inferModelThinkingCapabilities
+} from './model-registry.js';
 
 export interface FetchProviderModelsOptions {
   provider: ProviderFamily;
@@ -174,17 +177,26 @@ function buildBuiltinIndex(): Map<string, ModelProfile> {
 
 function buildCatalogModelsForProvider(provider: ProviderFamily): ProviderFetchedModelItem[] {
   return BUILTIN_MODEL_PROFILES.filter((profile) => profile.provider === provider)
-    .map(
-      (profile): ProviderFetchedModelItem => ({
+    .map((profile): ProviderFetchedModelItem => {
+      const thinkingMeta = inferModelThinkingCapabilities(
+        profile.id,
+        profile.provider,
+        profile.dialect
+      );
+      return {
         id: profile.id,
         displayName: profile.displayName,
         provider: profile.provider,
         dialect: profile.dialect,
         maxContextWindow: profile.maxContextWindow,
         effectiveContextLimit: profile.effectiveContextLimit,
-        maxOutputTokens: profile.maxOutputTokens
-      })
-    )
+        maxOutputTokens: profile.maxOutputTokens,
+        thinkingSupport: thinkingMeta.thinkingSupport,
+        ...(thinkingMeta.supportedReasoningEfforts
+          ? { supportedReasoningEfforts: thinkingMeta.supportedReasoningEfforts }
+          : {})
+      };
+    })
     .sort((a, b) => compareIds(a.id, b.id));
 }
 
@@ -243,6 +255,8 @@ function parseOpenAICompatModels(
         ? preset.dialect
         : inferOpenAICompatDialect(id, baseUrl);
 
+    const thinkingMeta = inferModelThinkingCapabilities(id, 'openai-compat', dialect);
+
     deduped.set(id, {
       id,
       displayName: preset?.displayName ?? rawDisplayName ?? id,
@@ -250,7 +264,11 @@ function parseOpenAICompatModels(
       dialect,
       maxContextWindow,
       effectiveContextLimit,
-      maxOutputTokens
+      maxOutputTokens,
+      thinkingSupport: thinkingMeta.thinkingSupport,
+      ...(thinkingMeta.supportedReasoningEfforts
+        ? { supportedReasoningEfforts: thinkingMeta.supportedReasoningEfforts }
+        : {})
     });
   }
 
@@ -290,6 +308,8 @@ function parseAnthropicModels(
       preset?.effectiveContextLimit ??
       computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens);
 
+    const thinkingMeta = inferModelThinkingCapabilities(id, 'anthropic', 'anthropic-messages');
+
     deduped.set(id, {
       id,
       displayName: rawDisplayName ?? preset?.displayName ?? id,
@@ -297,7 +317,11 @@ function parseAnthropicModels(
       dialect: 'anthropic-messages',
       maxContextWindow,
       effectiveContextLimit,
-      maxOutputTokens
+      maxOutputTokens,
+      thinkingSupport: thinkingMeta.thinkingSupport,
+      ...(thinkingMeta.supportedReasoningEfforts
+        ? { supportedReasoningEfforts: thinkingMeta.supportedReasoningEfforts }
+        : {})
     });
   }
 
@@ -355,6 +379,8 @@ function parseGeminiModels(
       preset?.effectiveContextLimit ??
       computeSafeEffectiveLimit(maxContextWindow, maxOutputTokens);
 
+    const thinkingMeta = inferModelThinkingCapabilities(id, 'gemini', 'gemini-native');
+
     deduped.set(id, {
       id,
       displayName: rawDisplayName ?? preset?.displayName ?? id,
@@ -362,7 +388,11 @@ function parseGeminiModels(
       dialect: 'gemini-native',
       maxContextWindow,
       effectiveContextLimit,
-      maxOutputTokens
+      maxOutputTokens,
+      thinkingSupport: thinkingMeta.thinkingSupport,
+      ...(thinkingMeta.supportedReasoningEfforts
+        ? { supportedReasoningEfforts: thinkingMeta.supportedReasoningEfforts }
+        : {})
     });
   }
 

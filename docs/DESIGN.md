@@ -1,6 +1,6 @@
 **English** | [简体中文](./DESIGN.zh-CN.md)
 
-# Fugue Desktop Design System (v0.2.0 — Studio Standard)
+# Fugue Desktop Design System (v0.2.2 — Studio Standard)
 
 Fugue（赋格）is a transparent, zero-black-box multi-project, multi-agent desktop workbench. Its visual architecture adopts **Studio Standard (Operate Mode)**—sitting naturally alongside Antigravity, Codex, Grok Build, Claude Desktop, and Linear with zero learning curve, honest state representation, and borderless tonal craft.
 
@@ -9,11 +9,13 @@ Fugue（赋格）is a transparent, zero-black-box multi-project, multi-agent des
 1. **Trust Before Convenience**: Zero unsolicited scanning of local CLIs or apps on cold start. Local bridges (`Codex CLI`, `OpenCode`) stay disabled until explicitly enabled and probed by the user in Settings → Model Providers.
 2. **State Honesty (Strict 3-State Main Canvas)**:
    - **Unconfigured (`!hasAnyActiveModel && !activeAgent`)**: Borderless typographic arrival with a single CTA (`Configure Model Providers`) landing directly on Settings → Model Providers. **No chat composer.**
-   - **Ready & Idle (`hasAnyActiveModel && !activeAgent`)**: Quiet open canvas with understated inline triggers (`New Chat`, `Add Local Project`). **No disembodied composer.**
-   - **Active Agent (`Boolean(activeAgent)`)**: Full conversation or team topology stage with borderless elevated bottom composer and contextual `⌘I` Harness Inspector drawer.
-3. **Silent-When-Healthy Status**: Never show a green "Engine ready" badge for local daemon IPC. The sidebar footer displays only `Settings` when healthy and ready; subtle inline status appears exclusively when zero models are configured (`No model configured`, clickable to Model Providers) or when local service connectivity degrades.
-4. **Borderless Tonal Hierarchy**: Eliminate nested rounded-border card cages. Separate regions via calibrated luminance steps (`--surface-canvas`, `--surface-rail`, `--surface-elevated`, `--surface-field`), generous whitespace, optical alignment, and crisp typography.
-5. **Native macOS Overlay Fusion**: Full-height seamless sidebar extending directly underneath native macOS traffic lights (`titleBarStyle: "Overlay"`, `hiddenTitle: true`, `core:window:allow-start-dragging`) with a unified `40px` top chrome band centered on the traffic lights and a fixed, non-teleporting top-left toolbar (`SidebarSimple` toggle + collapsed `NotePencil` quick chat).
+   - **Ready & Idle (`hasAnyActiveModel && !activeAgent && !newChatDraft`)**: Quiet open canvas with understated inline triggers (`New Chat`, `Add Local Project`). **No disembodied composer.**
+   - **New-Chat Draft (`Boolean(newChatDraft)`)**: Lightweight borderless context strip directly above the floating composer (`Project: No project ▾`, dynamically revealing local `Branch ▾` + `Worktree` toggle only when the chosen project directory is a verified Git repository via on-demand `project.inspectGit`). No empty conversation is persisted until the first message is sent.
+   - **Active Agent (`Boolean(activeAgent)`)**: Full conversation or team topology stage with borderless elevated bottom composer, locked project/branch badge in the `40px` header, and contextual `⌘I` Harness Inspector drawer.
+3. **Capability-Driven Reasoning Effort (Zero Ambiguity)**: Never display an ambiguous `Auto` effort mode or fake sliders. The composer adapts strictly to each model's declared `ThinkingSupportMode` (`none` → hidden; `always_on` such as `deepseek-reasoner` → read-only `Deep thinking` indicator; `effort_levels` → `Model default` plus only the exact supported tiers), wired end-to-end into OpenAI-compatible, Anthropic, Gemini, and Codex CLI requests and overridable per model in `ModelConfigModal`.
+4. **Silent-When-Healthy Status**: Never show a green "Engine ready" badge for local daemon IPC. The sidebar footer displays only `Settings` when healthy and ready; subtle inline status appears exclusively when zero models are configured (`No model configured`, clickable to Model Providers) or when local service connectivity degrades.
+5. **Borderless Tonal Hierarchy**: Eliminate nested rounded-border card cages. Separate regions via calibrated luminance steps (`--surface-canvas`, `--surface-rail`, `--surface-elevated`, `--surface-field`), generous whitespace, optical alignment, and crisp typography.
+6. **Native macOS Overlay Fusion**: Full-height seamless sidebar extending directly underneath native macOS traffic lights (`titleBarStyle: "Overlay"`, `hiddenTitle: true`, `core:window:allow-start-dragging`) with a unified `40px` top chrome band centered on the traffic lights and a fixed, non-teleporting top-left toolbar (`SidebarSimple` toggle + collapsed `NotePencil` quick chat).
 
 ## 2. Three-Layer Token Architecture
 

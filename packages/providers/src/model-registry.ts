@@ -1,4 +1,14 @@
-import { validateSweetSpotConfig, type ModelProfile } from '@fugue/protocol';
+import {
+  ALL_REASONING_EFFORTS,
+  DEFAULT_REASONING_EFFORTS,
+  resolveModelThinkingSupport,
+  validateSweetSpotConfig,
+  type ExplicitReasoningEffort,
+  type ModelProfile,
+  type ProviderDialect,
+  type ProviderFamily,
+  type ThinkingSupportMode
+} from '@fugue/protocol';
 
 /**
  * Curated built-in specifications for mainstream international and domestic models.
@@ -20,7 +30,8 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: false,
       vision: true,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'none'
     },
     pricingPerMillion: {
       input: 2.0,
@@ -42,7 +53,8 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: false,
       vision: true,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'none'
     },
     pricingPerMillion: {
       input: 2.5,
@@ -64,7 +76,9 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: true,
       vision: true,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high']
     },
     pricingPerMillion: {
       input: 2.0,
@@ -88,7 +102,8 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: false,
       vision: false,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'none'
     },
     pricingPerMillion: {
       input: 0.27,
@@ -110,7 +125,8 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: true,
       vision: false,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'always_on'
     },
     pricingPerMillion: {
       input: 0.55,
@@ -134,7 +150,9 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: true,
       vision: false,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high']
     },
     pricingPerMillion: {
       input: 0.5,
@@ -156,7 +174,8 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: false,
       vision: false,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'none'
     },
     pricingPerMillion: {
       input: 0.35,
@@ -180,7 +199,9 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: true,
       vision: false,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high']
     },
     pricingPerMillion: {
       input: 0.6,
@@ -204,7 +225,8 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: true,
       vision: false,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'always_on'
     },
     pricingPerMillion: {
       input: 0.4,
@@ -228,7 +250,9 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: true,
       vision: true,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
     },
     pricingPerMillion: {
       input: 3.0,
@@ -251,7 +275,9 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: true,
       vision: true,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
     },
     pricingPerMillion: {
       input: 15.0,
@@ -276,7 +302,9 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: true,
       vision: true,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high']
     },
     pricingPerMillion: {
       input: 1.25,
@@ -298,7 +326,9 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
       tools: true,
       thinking: true,
       vision: true,
-      promptCaching: true
+      promptCaching: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high']
     },
     pricingPerMillion: {
       input: 0.3,
@@ -309,10 +339,121 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfile[] = [
   }
 ];
 
+/**
+ * Infers honest thinking capability metadata for a model ID when the upstream `/models`
+ * endpoint does not publish a reasoning-tier schema. Built-in profiles take exact precedence;
+ * unknown models default to `'none'` and can be explicitly overridden by the user.
+ */
+export function inferModelThinkingCapabilities(
+  modelId: string,
+  provider: ProviderFamily,
+  _dialect?: ProviderDialect
+): {
+  thinking: boolean;
+  thinkingSupport: ThinkingSupportMode;
+  supportedReasoningEfforts?: ExplicitReasoningEffort[];
+} {
+  const trimmed = modelId.trim();
+  const preset = BUILTIN_MODEL_PROFILES.find((p) => p.id === trimmed);
+  if (preset) {
+    const resolved = resolveModelThinkingSupport(preset.capabilities);
+    return {
+      thinking: resolved.mode !== 'none',
+      thinkingSupport: resolved.mode,
+      ...(resolved.mode === 'effort_levels'
+        ? { supportedReasoningEfforts: [...resolved.efforts] }
+        : {})
+    };
+  }
+
+  const normalized = trimmed.toLowerCase();
+
+  // Always-on fixed reasoning models (never accept effort tier params)
+  if (
+    /(?:^|\/)(?:deepseek-reasoner|deepseek-r1|qwq|minimax-m1)(?:[-._:]|$)/.test(normalized) ||
+    /(?:^|[-/_])reasoner(?:$|[-._])/.test(normalized)
+  ) {
+    return {
+      thinking: true,
+      thinkingSupport: 'always_on'
+    };
+  }
+
+  if (provider === 'anthropic' || /(?:^|\/)claude/.test(normalized)) {
+    if (
+      /claude-(?:3[.-]7|4|sonnet-4|opus-4|haiku-4)/.test(normalized)
+    ) {
+      return {
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: [...ALL_REASONING_EFFORTS]
+      };
+    }
+    return { thinking: false, thinkingSupport: 'none' };
+  }
+
+  if (provider === 'gemini' || /(?:^|\/)gemini/.test(normalized)) {
+    if (/gemini-(?:2\.5|3|2\.0-flash-thinking)/.test(normalized)) {
+      return {
+        thinking: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
+      };
+    }
+    return { thinking: false, thinkingSupport: 'none' };
+  }
+
+  // OpenAI / OpenAI-compatible reasoning models
+  if (/(?:^|\/)gpt-6/.test(normalized) || /codex/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: [...ALL_REASONING_EFFORTS]
+    };
+  }
+  if (
+    /(?:^|\/)(?:o1|o3|o4)(?:[-._]|$)/.test(normalized) ||
+    /(?:^|\/)gpt-5(?:[-._]|$)/.test(normalized)
+  ) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
+    };
+  }
+  if (/(?:^|\/)qwen3(?:[-._]|$)/.test(normalized) && !/instruct/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
+    };
+  }
+  if (/(?:^|\/)glm-(?:4\.5|4\.6|z1)/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS]
+    };
+  }
+  if (/(?:^|[-/_])thinking(?:$|[-._])/.test(normalized)) {
+    return {
+      thinking: true,
+      thinkingSupport: 'always_on'
+    };
+  }
+
+  return { thinking: false, thinkingSupport: 'none' };
+}
+
 function cloneModelProfile(profile: ModelProfile): ModelProfile {
   return {
     ...profile,
-    capabilities: { ...profile.capabilities },
+    capabilities: {
+      ...profile.capabilities,
+      ...(profile.capabilities.supportedReasoningEfforts
+        ? { supportedReasoningEfforts: [...profile.capabilities.supportedReasoningEfforts] }
+        : {})
+    },
     ...(profile.pricingPerMillion
       ? { pricingPerMillion: { ...profile.pricingPerMillion } }
       : {})

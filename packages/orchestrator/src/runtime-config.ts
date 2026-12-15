@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type {
-  AgentEngineType,
-  ModelTrustDomain,
-  ProviderDialect,
-  ProviderFamily,
-  ProviderModelConfigItem,
-  ReasoningEffortLevel
+import {
+  normalizeReasoningEffort,
+  type AgentEngineType,
+  type ExplicitReasoningEffort,
+  type ModelTrustDomain,
+  type ProviderDialect,
+  type ProviderFamily,
+  type ProviderModelConfigItem,
+  type ReasoningEffortLevel,
+  type ThinkingSupportMode
 } from '@fugue/protocol';
 import { OrchestratorValidationError } from './orchestrator.js';
 
@@ -36,7 +39,8 @@ export interface RuntimeSettingsStoreOptions {
 }
 
 const VALID_BRIDGES: readonly StoredBridgeEngineType[] = ['bridge:codex', 'bridge:opencode'];
-const VALID_EFFORTS = new Set<ReasoningEffortLevel>(['auto', 'low', 'medium', 'high', 'max']);
+const VALID_THINKING_SUPPORT = new Set<ThinkingSupportMode>(['none', 'always_on', 'effort_levels']);
+const VALID_EXPLICIT_EFFORTS = new Set<ExplicitReasoningEffort>(['low', 'medium', 'high', 'max']);
 const VALID_PROVIDERS = new Set<ProviderFamily>(['openai-compat', 'anthropic', 'gemini']);
 const VALID_DIALECTS = new Set<ProviderDialect>([
   'openai-standard',
@@ -87,7 +91,11 @@ function cloneModelConfig(item: ProviderModelConfigItem): ProviderModelConfigIte
     effectiveContextLimit: item.effectiveContextLimit,
     maxOutputTokens: item.maxOutputTokens,
     trustDomain: item.trustDomain,
-    ...(item.baseUrl !== undefined ? { baseUrl: item.baseUrl } : {})
+    ...(item.baseUrl !== undefined ? { baseUrl: item.baseUrl } : {}),
+    ...(item.thinkingSupport !== undefined ? { thinkingSupport: item.thinkingSupport } : {}),
+    ...(item.supportedReasoningEfforts !== undefined
+      ? { supportedReasoningEfforts: [...item.supportedReasoningEfforts] }
+      : {})
   };
 }
 
@@ -107,11 +115,7 @@ function normalizeBridgeConfig(raw: unknown): StoredBridgeConfig {
       : undefined;
   const model =
     typeof obj.model === 'string' && obj.model.trim().length > 0 ? obj.model.trim() : undefined;
-  const reasoningEffort =
-    typeof obj.reasoningEffort === 'string' &&
-    VALID_EFFORTS.has(obj.reasoningEffort as ReasoningEffortLevel)
-      ? (obj.reasoningEffort as ReasoningEffortLevel)
-      : undefined;
+  const reasoningEffort = normalizeReasoningEffort(obj.reasoningEffort);
   const fallbackModelId =
     typeof obj.fallbackModelId === 'string' && obj.fallbackModelId.trim().length > 0
       ? obj.fallbackModelId.trim()
@@ -157,6 +161,18 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
     typeof obj.baseUrl === 'string' && obj.baseUrl.trim().length > 0
       ? obj.baseUrl.trim()
       : undefined;
+  const thinkingSupport =
+    typeof obj.thinkingSupport === 'string' &&
+    VALID_THINKING_SUPPORT.has(obj.thinkingSupport as ThinkingSupportMode)
+      ? (obj.thinkingSupport as ThinkingSupportMode)
+      : undefined;
+  const supportedReasoningEfforts = Array.isArray(obj.supportedReasoningEfforts)
+    ? obj.supportedReasoningEfforts.filter(
+        (effort): effort is ExplicitReasoningEffort =>
+          typeof effort === 'string' &&
+          VALID_EXPLICIT_EFFORTS.has(effort as ExplicitReasoningEffort)
+      )
+    : undefined;
   return {
     modelId: obj.modelId.trim(),
     displayName: obj.displayName.trim(),
@@ -167,7 +183,11 @@ function normalizeModelConfig(raw: unknown): ProviderModelConfigItem | undefined
     effectiveContextLimit: obj.effectiveContextLimit,
     maxOutputTokens: obj.maxOutputTokens,
     trustDomain: obj.trustDomain as ModelTrustDomain,
-    ...(baseUrl !== undefined ? { baseUrl } : {})
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    ...(thinkingSupport !== undefined ? { thinkingSupport } : {}),
+    ...(supportedReasoningEfforts !== undefined && supportedReasoningEfforts.length > 0
+      ? { supportedReasoningEfforts }
+      : {})
   };
 }
 

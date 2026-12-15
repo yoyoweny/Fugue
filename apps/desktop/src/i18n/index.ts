@@ -73,11 +73,14 @@ export interface Messages {
     idleNewChat: string;
     idleAddProject: string;
     needModelBanner: string;
+    draftReadyTitle: string;
+    draftReadySubtitle: string;
   };
   chat: {
     viewChat: string;
     viewTeam: (done: number, total: number) => string;
     isolatedBranch: (branch: string) => string;
+    branchBadge: (branch: string) => string;
     inspectorBtn: string;
     inspectorBtnActive: string;
     standaloneLabel: string;
@@ -90,13 +93,23 @@ export interface Messages {
   composer: {
     placeholderEnter: string;
     placeholderModEnter: string;
+    draftPlaceholderEnter: string;
+    draftPlaceholderModEnter: string;
     noModelsHint: string;
     goToSettings: string;
     modelAndEffort: string;
     noModelOption: string;
     effortPrefix: string;
+    alwaysThinkingBadge: string;
+    alwaysThinkingTooltip: string;
+    projectLabel: string;
+    noProjectOption: string;
+    addProjectOption: string;
+    branchLabel: string;
+    checkingGit: string;
     worktreeToggle: string;
     worktreeActive: string;
+    worktreeDraftTooltip: string;
     contextRingTitle: (pct: number, used: string, limit: string) => string;
     send: string;
     slashTeamHint: string;
@@ -222,6 +235,12 @@ export interface Messages {
     sweetSpotLabel: string;
     maxOutputLabel: string;
     trustDomainLabel: string;
+    thinkingSupportLabel: string;
+    thinkingNone: string;
+    thinkingAlwaysOn: string;
+    thinkingEffortLevels: string;
+    thinkingTiersLabel: string;
+    thinkingSupportHint: string;
     triggerPreview: (tokens: string) => string;
     bridgeOptInDesc: string;
     detectAndEnable: string;
@@ -314,12 +333,15 @@ const ZH_CN: Messages = {
     idleTitle: '选择一个对话，或从左侧开始',
     idleNewChat: '新建对话',
     idleAddProject: '添加本地项目',
-    needModelBanner: '请先启用至少一个模型，随后即可开始对话。'
+    needModelBanner: '请先启用至少一个模型，随后即可开始对话。',
+    draftReadyTitle: '新对话',
+    draftReadySubtitle: '可先选择归属项目与分支，发出第一条消息即创建对话。'
   },
   chat: {
     viewChat: '对话',
     viewTeam: (done, total) => `协作任务 ${done}/${total}`,
     isolatedBranch: (branch) => `独立分支 · ${branch}`,
+    branchBadge: (branch) => branch,
     inspectorBtn: '透视',
     inspectorBtnActive: '透视',
     standaloneLabel: '对话',
@@ -333,13 +355,23 @@ const ZH_CN: Messages = {
   composer: {
     placeholderEnter: '给当前 Agent 发消息…',
     placeholderModEnter: '给当前 Agent 发消息…（⌘/Ctrl+Enter 发送）',
+    draftPlaceholderEnter: '输入第一条消息开始新对话…',
+    draftPlaceholderModEnter: '输入第一条消息开始新对话…（⌘/Ctrl+Enter 发送）',
     noModelsHint: '尚未启用可用模型，请前往模型提供商配置',
     goToSettings: '前往配置',
     modelAndEffort: '切换模型',
     noModelOption: '请先在设置中启用模型',
     effortPrefix: '思考',
+    alwaysThinkingBadge: '深度思考',
+    alwaysThinkingTooltip: '该模型固定开启深度思考，不支持强度档位调节',
+    projectLabel: '归属项目',
+    noProjectOption: '无项目',
+    addProjectOption: '+ 添加本地项目…',
+    branchLabel: '分支',
+    checkingGit: '检测仓库…',
     worktreeToggle: '分支隔离',
     worktreeActive: '已开启独立分支隔离（Git Worktree）',
+    worktreeDraftTooltip: '基于所选分支创建独立 Git Worktree，与主目录代码互不干扰',
     contextRingTitle: (pct, used, limit) =>
       `上下文已用 ${pct}%（${used} / 压缩阈值 ${limit}）· 点击展开透视`,
     send: '发送',
@@ -467,6 +499,12 @@ const ZH_CN: Messages = {
     sweetSpotLabel: '自动压缩阈值（有效上下文上限）',
     maxOutputLabel: '最大输出预留（Max Output）',
     trustDomainLabel: '数据隐私与知识库权限',
+    thinkingSupportLabel: '思考能力',
+    thinkingNone: '不支持思考',
+    thinkingAlwaysOn: '固定深度思考（不可调档）',
+    thinkingEffortLevels: '支持多档思考强度调节',
+    thinkingTiersLabel: '支持的思考档位',
+    thinkingSupportHint: '厂商 /models 接口通常不返回思考能力，若使用中转或自定义模型可在此显式校准。',
     triggerPreview: (tokens) => `当上下文接近 ${tokens} tokens 时自动触发增量压缩`,
     bridgeOptInDesc:
       '默认关闭，Fugue 不会在后台自动扫描本机环境。点击下方按钮后才会检测安装状态并启用。',
@@ -560,12 +598,15 @@ const EN: Messages = {
     idleTitle: 'Select a conversation, or start a new one',
     idleNewChat: 'New Chat',
     idleAddProject: 'Add Local Project',
-    needModelBanner: 'Enable at least one model to start chatting.'
+    needModelBanner: 'Enable at least one model to start chatting.',
+    draftReadyTitle: 'New Chat',
+    draftReadySubtitle: 'Pick a project and branch if needed, then send your first message.'
   },
   chat: {
     viewChat: 'Chat',
     viewTeam: (done, total) => `Team ${done}/${total}`,
     isolatedBranch: (branch) => `Branch · ${branch}`,
+    branchBadge: (branch) => branch,
     inspectorBtn: 'Inspector',
     inspectorBtnActive: 'Inspector',
     standaloneLabel: 'Chat',
@@ -579,13 +620,23 @@ const EN: Messages = {
   composer: {
     placeholderEnter: 'Message this Agent…',
     placeholderModEnter: 'Message this Agent… (⌘/Ctrl+Enter to send)',
+    draftPlaceholderEnter: 'Send a message to start a new conversation…',
+    draftPlaceholderModEnter: 'Send a message to start a new conversation… (⌘/Ctrl+Enter)',
     noModelsHint: 'No active model yet — open Model Providers to enable one',
     goToSettings: 'Configure',
     modelAndEffort: 'Model',
     noModelOption: 'Enable a model in Settings',
     effortPrefix: 'Effort',
+    alwaysThinkingBadge: 'Deep thinking',
+    alwaysThinkingTooltip: 'This model always uses deep reasoning and does not support effort tiers',
+    projectLabel: 'Project',
+    noProjectOption: 'No project',
+    addProjectOption: '+ Add local project…',
+    branchLabel: 'Branch',
+    checkingGit: 'Checking repo…',
     worktreeToggle: 'Worktree',
     worktreeActive: 'Git worktree isolation enabled',
+    worktreeDraftTooltip: 'Create an isolated Git worktree branched from the selected branch',
     contextRingTitle: (pct, used, limit) =>
       `Context ${pct}% (${used} / ${limit} compaction threshold) · Click to inspect`,
     send: 'Send',
@@ -716,6 +767,12 @@ const EN: Messages = {
     sweetSpotLabel: 'Compaction Threshold (Effective Context)',
     maxOutputLabel: 'Max Output Reserve',
     trustDomainLabel: 'Data Privacy & Knowledge Access',
+    thinkingSupportLabel: 'Reasoning Capability',
+    thinkingNone: 'No reasoning mode',
+    thinkingAlwaysOn: 'Always-on deep thinking (fixed)',
+    thinkingEffortLevels: 'Selectable reasoning effort tiers',
+    thinkingTiersLabel: 'Supported effort tiers',
+    thinkingSupportHint: 'Provider /models endpoints rarely publish reasoning tiers. Override here for custom or proxied models.',
     triggerPreview: (tokens) =>
       `Incremental compaction triggers automatically near ${tokens} input tokens`,
     bridgeOptInDesc:
@@ -797,8 +854,8 @@ export function formatEngineLabel(engine: AgentEngineType, locale: EffectiveLoca
 export function formatEffortLabel(effort: ReasoningEffortLevel, locale: EffectiveLocale): string {
   if (locale === 'zh-CN') {
     switch (effort) {
-      case 'auto':
-        return '自动';
+      case 'default':
+        return '模型默认';
       case 'low':
         return '低';
       case 'medium':
@@ -810,8 +867,8 @@ export function formatEffortLabel(effort: ReasoningEffortLevel, locale: Effectiv
     }
   }
   switch (effort) {
-    case 'auto':
-      return 'Auto';
+    case 'default':
+      return 'Model default';
     case 'low':
       return 'Low';
     case 'medium':

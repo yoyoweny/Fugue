@@ -31,6 +31,7 @@ import type {
   ModelProfile,
   ModelUpdateConfigRpcParams,
   ModelUpdateSweetSpotRpcParams,
+  ProjectInspectGitRpcResult,
   ProjectWorkspace,
   ProviderClearCredentialRpcParams,
   ProviderCredentialStatus,
@@ -144,8 +145,10 @@ export interface CreateAgentRpcParams {
   engineType?: AgentEngineType;
   modelId: string;
   isolationMode?: WorkspaceIsolationMode;
+  baseBranch?: string;
   worktreePath?: string;
   worktreeBranch?: string;
+  reasoningEffort?: ReasoningEffortLevel;
 }
 
 export interface CreateStandaloneChatRpcParams {
@@ -542,6 +545,10 @@ export class DaemonGatewayClient {
 
   registerProject(name: string, workspaceRoot: string, signal?: AbortSignal): Promise<ProjectWorkspace> {
     return this.call('project.register', { name, workspaceRoot }, signal);
+  }
+
+  inspectProjectGit(projectId: string, signal?: AbortSignal): Promise<ProjectInspectGitRpcResult> {
+    return this.call('project.inspectGit', { projectId }, signal);
   }
 
   listAgents(projectId: string, signal?: AbortSignal): Promise<AgentInstanceSummary[]> {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import {
   ArrowRight,
   FolderPlus,
+  GitBranch,
   NotePencil,
   SidebarSimple,
   SlidersHorizontal,
@@ -45,6 +46,7 @@ export function App() {
 
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
+  const [projectDialogBindToDraft, setProjectDialogBindToDraft] = useState(false);
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
@@ -122,8 +124,7 @@ export function App() {
       openSettings('providers', m.stage.needModelBanner);
       return;
     }
-    store.setActiveMainView('chat');
-    void store.createStandaloneChat();
+    store.startNewChatDraft(null);
   }, [hasAnyActiveModel, openSettings, m.stage.needModelBanner, store]);
 
   const handleCreateProjectAgent = useCallback(
@@ -132,8 +133,7 @@ export function App() {
         openSettings('providers', m.stage.needModelBanner);
         return;
       }
-      store.setActiveMainView('chat');
-      void store.createProjectAgent(projectId);
+      store.startNewChatDraft(projectId);
     },
     [hasAnyActiveModel, openSettings, m.stage.needModelBanner, store]
   );
@@ -173,16 +173,23 @@ export function App() {
     };
   }, [store, activeAgent, handleNewStandaloneChat]);
 
-  const handleAddProjectFlow = useCallback(async () => {
-    if (isTauriEnvironment()) {
-      const pickedPath = await pickWorkspaceDirectory();
-      if (pickedPath) {
-        await store.addProjectWorkspace(pickedPath);
+  const handleAddProjectFlow = useCallback(
+    async (bindToDraft = false) => {
+      if (isTauriEnvironment()) {
+        const pickedPath = await pickWorkspaceDirectory();
+        if (pickedPath) {
+          const added = await store.addProjectWorkspace(pickedPath);
+          if (bindToDraft && added) {
+            store.setDraftProject(added.projectId);
+          }
+        }
+        return;
       }
-      return;
-    }
-    setProjectDialogOpen(true);
-  }, [store]);
+      setProjectDialogBindToDraft(bindToDraft);
+      setProjectDialogOpen(true);
+    },
+    [store]
+  );
 
   const projectAgents = useMemo(() => {
     const targetProjectId = activeAgent?.projectId ?? state.activeProjectId;
@@ -316,12 +323,23 @@ export function App() {
         openSettings('providers', m.stage.needModelBanner);
         return;
       }
+      if (!activeAgent && state.newChatDraft) {
+        await store.submitDraftPrompt(prompt);
+        return;
+      }
       if (!activeAgent) {
         return;
       }
       await store.sendChatMessage(prompt);
     },
-    [hasAnyActiveModel, openSettings, m.stage.needModelBanner, activeAgent, store]
+    [hasAnyActiveModel, openSettings, m.stage.needModelBanner, activeAgent, state.newChatDraft, store]
+  );
+
+  const draftProjectGit = state.newChatDraft?.projectId
+    ? state.projectGitById[state.newChatDraft.projectId]
+    : undefined;
+  const draftProjectGitLoading = Boolean(
+    state.newChatDraft?.projectId && state.projectGitLoadingById[state.newChatDraft.projectId]
   );
 
   const showInspectorDrawer = Boolean(activeAgent && state.inspectorOpen);
@@ -438,11 +456,17 @@ export function App() {
                 <span className="shrink-0 text-[12.5px] text-[var(--ink-muted)]">
                   {isStandaloneActive ? m.chat.standaloneLabel : activeProject?.name}
                 </span>
-                {activeAgent.isolationMode === 'git_worktree' && (
-                  <span className="shrink-0 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-                    {m.chat.isolatedBranch(activeAgent.worktreeBranch ?? 'worktree')}
+                {activeAgent.isolationMode === 'git_worktree' ? (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                    <GitBranch size={11} weight="regular" aria-hidden="true" />
+                    <span>{m.chat.isolatedBranch(activeAgent.worktreeBranch ?? 'worktree')}</span>
                   </span>
-                )}
+                ) : activeAgent.baseBranch ? (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                    <GitBranch size={11} weight="regular" aria-hidden="true" />
+                    <span>{m.chat.branchBadge(activeAgent.baseBranch)}</span>
+                  </span>
+                ) : null}
               </div>
             )}
           </div>
@@ -511,8 +535,8 @@ export function App() {
           </div>
         </header>
 
-        {/* Strict 3-State Stage Machine */}
-        {!activeAgent ? (
+        {/* Strict 3-State Stage Machine (+ New-Chat Draft Stage) */}
+        {!activeAgent && !state.newChatDraft ? (
           !hasAnyActiveModel ? (
             /* State 1: Unconfigured — zero models enabled (NO chat composer) */
             <section className="flex flex-1 flex-col items-center justify-center px-8 pb-16 text-center">
@@ -552,7 +576,7 @@ export function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleAddProjectFlow()}
+                    onClick={() => void handleAddProjectFlow(false)}
                     className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[13px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                   >
                     <FolderPlus size={15} weight="regular" aria-hidden="true" />
@@ -562,7 +586,7 @@ export function App() {
               </div>
             </section>
           )
-        ) : state.activeMainView === 'collab' ? (
+        ) : activeAgent && state.activeMainView === 'collab' ? (
           /* State 3a: Active Project Team Topology */
           <div className="flex-1 overflow-y-auto px-7 pt-3 pb-10">
             <div className="mx-auto max-w-[980px]">
@@ -584,16 +608,24 @@ export function App() {
             </div>
           </div>
         ) : (
-          /* State 3b: Active Agent Conversation Stage */
+          /* State 3b: New-Chat Draft Stage or Active Agent Conversation Stage */
           <ChatStage
             locale={locale}
-            activeAgent={activeAgent}
+            activeAgent={activeAgent ?? null}
+            newChatDraft={state.newChatDraft}
+            projects={realProjects}
+            draftProjectGit={draftProjectGit}
+            draftProjectGitLoading={draftProjectGitLoading}
             projectAgents={projectAgents}
             enabledModels={enabledModels}
             enabledBridges={enabledBridges}
             models={state.models}
             sendShortcut={state.sendShortcut}
-            reasoningEffort={state.reasoningEffortByAgent[activeAgent.agentId] ?? 'auto'}
+            reasoningEffort={
+              activeAgent
+                ? (state.reasoningEffortByAgent[activeAgent.agentId] ?? 'default')
+                : (state.newChatDraft?.reasoningEffort ?? 'default')
+            }
             latestGauge={latestGauge}
             messages={agentMessages}
             diffs={agentDiffs}
@@ -612,6 +644,14 @@ export function App() {
             onOpenInspector={() => store.toggleInspector(true)}
             onNewStandaloneChat={handleNewStandaloneChat}
             onUpdateAgentConfig={(agentId, patch) => store.updateAgentConfig(agentId, patch)}
+            onDraftProjectChange={(projectId) => store.setDraftProject(projectId)}
+            onDraftAddProject={() => {
+              void handleAddProjectFlow(true);
+            }}
+            onDraftBranchChange={(branch) => store.setDraftBranch(branch)}
+            onDraftIsolationChange={(mode) => store.setDraftIsolationMode(mode)}
+            onDraftModelChange={(engineType, modelId) => store.setDraftModel(engineType, modelId)}
+            onDraftEffortChange={(effort) => store.setDraftReasoningEffort(effort)}
           />
         )}
       </main>
@@ -639,20 +679,31 @@ export function App() {
       <RegisterProjectDialog
         locale={locale}
         open={projectDialogOpen}
-        onClose={() => setProjectDialogOpen(false)}
+        onClose={() => {
+          setProjectDialogOpen(false);
+          setProjectDialogBindToDraft(false);
+        }}
         onPickNativeFolder={
           isTauriEnvironment()
             ? async () => {
                 const picked = await pickWorkspaceDirectory();
                 if (picked) {
-                  await store.addProjectWorkspace(picked);
+                  const added = await store.addProjectWorkspace(picked);
+                  if (projectDialogBindToDraft && added) {
+                    store.setDraftProject(added.projectId);
+                  }
                   setProjectDialogOpen(false);
+                  setProjectDialogBindToDraft(false);
                 }
               }
             : undefined
         }
         onSubmit={async (name, workspaceRoot) => {
-          await store.addProjectWorkspace(workspaceRoot, name || undefined);
+          const added = await store.addProjectWorkspace(workspaceRoot, name || undefined);
+          if (projectDialogBindToDraft && added) {
+            store.setDraftProject(added.projectId);
+          }
+          setProjectDialogBindToDraft(false);
         }}
       />
 

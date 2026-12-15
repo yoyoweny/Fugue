@@ -1,5 +1,7 @@
 import {
   ContextOverflowError,
+  normalizeReasoningEffort,
+  resolveModelThinkingSupport,
   type AuthStrategy,
   type CanonicalMessage,
   type InferenceRequest,
@@ -363,6 +365,20 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
 
     if (request.maxOutputTokens !== undefined) {
       requestBody.max_tokens = request.maxOutputTokens;
+    }
+
+    const thinkingSupport = resolveModelThinkingSupport(request.model.capabilities);
+    const normalizedEffort = normalizeReasoningEffort(request.reasoningEffort);
+    if (
+      thinkingSupport.mode === 'effort_levels' &&
+      normalizedEffort !== undefined &&
+      normalizedEffort !== 'default'
+    ) {
+      const wireEffort =
+        normalizedEffort === 'max' && !thinkingSupport.efforts.includes('max')
+          ? 'high'
+          : normalizedEffort;
+      requestBody.reasoning_effort = wireEffort;
     }
 
     const serializedBody = JSON.stringify(requestBody);

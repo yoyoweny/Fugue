@@ -1,15 +1,21 @@
 import {
+  ALL_REASONING_EFFORTS,
   computeOutputReserve,
   computeTriggerThreshold,
+  DEFAULT_REASONING_EFFORTS,
+  normalizeReasoningEffort,
+  resolveModelThinkingSupport,
   type AgentEngineType,
   type AgentInstanceSummary,
   type AgentUpdateConfigRpcParams,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
   type EventEnvelope,
+  type ExplicitReasoningEffort,
   type ModelProfile,
   type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
+  type ProjectInspectGitRpcResult,
   type ProjectWorkspace,
   type ProviderCredentialStatus,
   type ProviderDialect,
@@ -18,6 +24,7 @@ import {
   type ProviderFetchedModelItem,
   type ProviderModelConfigItem,
   type ReasoningEffortLevel,
+  type ThinkingSupportMode,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
 import {
@@ -52,6 +59,15 @@ export interface ActiveCitationModal {
   endLine: number;
 }
 
+export interface NewChatDraftState {
+  projectId: string | null;
+  baseBranch: string | null;
+  isolationMode: WorkspaceIsolationMode;
+  engineType: AgentEngineType;
+  modelId: string;
+  reasoningEffort: ReasoningEffortLevel;
+}
+
 export interface WorkbenchState extends WorkbenchDataset {
   connectionMode: 'connecting' | 'live' | 'demo';
   connectionNote: string;
@@ -60,6 +76,9 @@ export interface WorkbenchState extends WorkbenchDataset {
   lastSeenSeqByProject: Record<string, number>;
   activeProjectId: string;
   activeAgentId: string;
+  newChatDraft: NewChatDraftState | null;
+  projectGitById: Record<string, ProjectInspectGitRpcResult>;
+  projectGitLoadingById: Record<string, boolean>;
   activeMainView: ActiveMainView;
   activeTab: WorkbenchTabId;
   sidebarOpen: boolean;
@@ -89,13 +108,6 @@ const VALID_LOCALES: ReadonlySet<string> = new Set<LocalePreference>(['system', 
 const VALID_SHORTCUTS: ReadonlySet<string> = new Set<SendShortcutPreference>([
   'enter',
   'mod-enter'
-]);
-const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set<ReasoningEffortLevel>([
-  'auto',
-  'low',
-  'medium',
-  'high',
-  'max'
 ]);
 
 function getSafeStorage(): Storage | undefined {
@@ -162,8 +174,9 @@ function readStoredReasoningMap(): Record<string, ReasoningEffortLevel> {
     }
     const result: Record<string, ReasoningEffortLevel> = {};
     for (const [agentId, level] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof level === 'string' && VALID_REASONING_EFFORTS.has(level)) {
-        result[agentId] = level as ReasoningEffortLevel;
+      const normalized = normalizeReasoningEffort(level);
+      if (normalized) {
+        result[agentId] = normalized;
       }
     }
     return result;
@@ -241,7 +254,7 @@ function defaultDisabledBridgeStatuses(): BridgeStatusSummary[] {
       enabled: false,
       available: false,
       model: 'gpt-6.3-astra',
-      reasoningEffort: 'auto',
+      reasoningEffort: 'default',
       quotaExhausted: false,
       detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
     },
@@ -294,7 +307,9 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
         dialect: 'anthropic-messages',
         maxContextWindow: 200_000,
         effectiveContextLimit: 180_000,
-        maxOutputTokens: 16_384
+        maxOutputTokens: 16_384,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
       },
       {
         id: 'claude-opus-4-1',
@@ -303,7 +318,9 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
         dialect: 'anthropic-messages',
         maxContextWindow: 200_000,
         effectiveContextLimit: 160_000,
-        maxOutputTokens: 16_384
+        maxOutputTokens: 16_384,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
       }
     ];
   }
@@ -316,7 +333,9 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
         dialect: 'gemini-native',
         maxContextWindow: 1_048_576,
         effectiveContextLimit: 320_000,
-        maxOutputTokens: 65_536
+        maxOutputTokens: 65_536,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high']
       },
       {
         id: 'gemini-2.5-flash',
@@ -325,7 +344,9 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
         dialect: 'gemini-native',
         maxContextWindow: 1_048_576,
         effectiveContextLimit: 256_000,
-        maxOutputTokens: 65_536
+        maxOutputTokens: 65_536,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high']
       }
     ];
   }
@@ -337,7 +358,8 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
       dialect: 'openai-standard',
       maxContextWindow: 1_047_576,
       effectiveContextLimit: 256_000,
-      maxOutputTokens: 32_768
+      maxOutputTokens: 32_768,
+      thinkingSupport: 'none'
     },
     {
       id: 'o3',
@@ -346,7 +368,9 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
       dialect: 'openai-standard',
       maxContextWindow: 200_000,
       effectiveContextLimit: 160_000,
-      maxOutputTokens: 100_000
+      maxOutputTokens: 100_000,
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'medium', 'high']
     },
     {
       id: 'deepseek-reasoner',
@@ -355,7 +379,8 @@ function createDemoFetchedModels(provider: ProviderFamily): ProviderFetchedModel
       dialect: 'deepseek-reasoning',
       maxContextWindow: 128_000,
       effectiveContextLimit: 104_000,
-      maxOutputTokens: 16_384
+      maxOutputTokens: 16_384,
+      thinkingSupport: 'always_on'
     }
   ];
 }
@@ -365,6 +390,20 @@ function syncModelProfileFromConfig(
   config: ProviderModelConfigItem
 ): ModelProfile[] {
   const existing = existingModels.find((m) => m.id === config.modelId);
+  const resolvedMode =
+    config.thinkingSupport ??
+    existing?.capabilities.thinkingSupport ??
+    (existing?.capabilities.thinking ? 'effort_levels' : 'none');
+  const resolvedEfforts =
+    resolvedMode === 'effort_levels'
+      ? config.supportedReasoningEfforts && config.supportedReasoningEfforts.length > 0
+        ? [...config.supportedReasoningEfforts]
+        : existing?.capabilities.supportedReasoningEfforts &&
+            existing.capabilities.supportedReasoningEfforts.length > 0
+          ? [...existing.capabilities.supportedReasoningEfforts]
+          : [...DEFAULT_REASONING_EFFORTS]
+      : undefined;
+
   if (existing) {
     return existingModels.map((m) =>
       m.id === config.modelId
@@ -376,6 +415,14 @@ function syncModelProfileFromConfig(
             maxContextWindow: config.maxContextWindow,
             effectiveContextLimit: config.effectiveContextLimit,
             maxOutputTokens: config.maxOutputTokens,
+            capabilities: {
+              ...m.capabilities,
+              thinking: resolvedMode !== 'none',
+              thinkingSupport: resolvedMode,
+              ...(resolvedEfforts !== undefined
+                ? { supportedReasoningEfforts: resolvedEfforts }
+                : { supportedReasoningEfforts: undefined })
+            },
             trustDomain: config.trustDomain,
             ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {})
           }
@@ -393,16 +440,63 @@ function syncModelProfileFromConfig(
     maxOutputTokens: config.maxOutputTokens,
     capabilities: {
       tools: true,
-      thinking:
-        config.dialect === 'anthropic-messages' ||
-        config.dialect === 'gemini-native' ||
-        config.dialect === 'deepseek-reasoning',
+      thinking: resolvedMode !== 'none',
       vision: config.provider !== 'openai-compat' || config.dialect === 'openai-standard',
-      promptCaching: config.trustDomain !== 'private_local'
+      promptCaching: config.trustDomain !== 'private_local',
+      thinkingSupport: resolvedMode,
+      ...(resolvedEfforts !== undefined ? { supportedReasoningEfforts: resolvedEfforts } : {})
     },
     trustDomain: config.trustDomain
   };
   return [...existingModels, created];
+}
+
+export interface ResolvedThinkingCapability {
+  mode: ThinkingSupportMode;
+  efforts: readonly ExplicitReasoningEffort[];
+}
+
+/**
+ * Resolves the authoritative thinking capability for an engine + model pair across
+ * Codex CLI bridges, configured user overrides, and built-in model profiles.
+ */
+export function resolveActiveThinkingCapability(
+  engineType: AgentEngineType,
+  modelId: string,
+  models: readonly ModelProfile[],
+  configuredModels: readonly ProviderModelConfigItem[]
+): ResolvedThinkingCapability {
+  if (engineType === 'bridge:codex') {
+    return {
+      mode: 'effort_levels',
+      efforts: ALL_REASONING_EFFORTS
+    };
+  }
+  if (engineType === 'bridge:opencode') {
+    return { mode: 'none', efforts: [] };
+  }
+
+  const configured = configuredModels.find((item) => item.modelId === modelId);
+  if (configured?.thinkingSupport !== undefined) {
+    if (configured.thinkingSupport === 'none') {
+      return { mode: 'none', efforts: [] };
+    }
+    if (configured.thinkingSupport === 'always_on') {
+      return { mode: 'always_on', efforts: [] };
+    }
+    const efforts =
+      configured.supportedReasoningEfforts && configured.supportedReasoningEfforts.length > 0
+        ? configured.supportedReasoningEfforts
+        : DEFAULT_REASONING_EFFORTS;
+    return { mode: 'effort_levels', efforts };
+  }
+
+  const profile = models.find((m) => m.id === modelId);
+  if (profile) {
+    return resolveModelThinkingSupport(profile.capabilities);
+  }
+
+  return { mode: 'none', efforts: [] };
 }
 
 export interface CreateWorkbenchAgentInput {
@@ -411,6 +505,8 @@ export interface CreateWorkbenchAgentInput {
   modelId: string;
   projectId?: string;
   isolationMode?: WorkspaceIsolationMode;
+  baseBranch?: string;
+  reasoningEffort?: ReasoningEffortLevel;
 }
 
 export interface CreateStandaloneChatOptions {
@@ -426,6 +522,7 @@ export interface CreateNewChatOptions {
   modelId?: string;
   reasoningEffort?: ReasoningEffortLevel;
   isolationMode?: WorkspaceIsolationMode;
+  baseBranch?: string;
 }
 
 export interface UpdateAgentConfigPatch {
@@ -479,6 +576,9 @@ export class WorkbenchStore {
           ? ''
           : (firstProject?.projectId ?? ''),
       activeAgentId: firstAgent?.agentId ?? '',
+      newChatDraft: null,
+      projectGitById: {},
+      projectGitLoadingById: {},
       activeMainView: 'chat',
       activeTab: 'chat',
       sidebarOpen: true,
@@ -684,6 +784,7 @@ export class WorkbenchStore {
       ...prev,
       activeProjectId: projectId,
       activeAgentId: nextAgentId,
+      newChatDraft: null,
       selectedInspectorTurnId: latestTurn?.id
     }));
 
@@ -707,6 +808,7 @@ export class WorkbenchStore {
       ...prev,
       activeProjectId: nextProjectId,
       activeAgentId: agentId,
+      newChatDraft: null,
       selectedInspectorTurnId: latestTurn?.id
     }));
 
@@ -822,7 +924,7 @@ export class WorkbenchStore {
     const agentMessages = this.state.messages.filter((m) => m.agentId === activeAgentId);
     const nextTurn = (agentMessages[agentMessages.length - 1]?.turn ?? 0) + 1;
     const reasoningEffort: ReasoningEffortLevel =
-      this.state.reasoningEffortByAgent[activeAgentId] ?? 'auto';
+      normalizeReasoningEffort(this.state.reasoningEffortByAgent[activeAgentId]) ?? 'default';
 
     const userMsg: ChatTurnMessage = {
       id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1047,9 +1149,16 @@ export class WorkbenchStore {
         displayName: cleanName,
         engineType: input.engineType,
         modelId: cleanModelId,
-        ...(input.isolationMode ? { isolationMode: input.isolationMode } : {})
+        ...(input.isolationMode ? { isolationMode: input.isolationMode } : {}),
+        ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
+        ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {})
       });
     } else {
+      const slug = cleanName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 18) || 'agent';
       created = {
         agentId: `agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         projectId,
@@ -1057,6 +1166,10 @@ export class WorkbenchStore {
         engineType: input.engineType,
         modelId: cleanModelId,
         isolationMode: input.isolationMode ?? 'shared_tree',
+        ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
+        ...(input.isolationMode === 'git_worktree'
+          ? { worktreeBranch: `ca/${projectId.replace(/^proj[-_]?/, '').slice(0, 10)}/${slug}` }
+          : {}),
         lifecycleState: 'WAITING',
         createdAt: Date.now()
       };
@@ -1102,7 +1215,8 @@ export class WorkbenchStore {
     const displayName = options?.displayName?.trim() || this.getDefaultChatTitle();
     const engineType = options?.engineType ?? defaults.engineType;
     const modelId = options?.modelId?.trim() || defaults.modelId;
-    const reasoningEffort: ReasoningEffortLevel = options?.reasoningEffort ?? 'auto';
+    const reasoningEffort: ReasoningEffortLevel =
+      normalizeReasoningEffort(options?.reasoningEffort) ?? 'default';
 
     let created: AgentInstanceSummary;
     if (this.state.connectionMode === 'live' && this.client) {
@@ -1138,6 +1252,7 @@ export class WorkbenchStore {
       reasoningEffortByAgent: nextEffortMap,
       activeProjectId: '',
       activeAgentId: created.agentId,
+      newChatDraft: null,
       activeMainView: 'chat',
       activeTab: 'chat',
       selectedInspectorTurnId: undefined
@@ -1204,14 +1319,17 @@ export class WorkbenchStore {
     const displayName = options?.displayName?.trim() || this.getDefaultChatTitle();
     const engineType = options?.engineType ?? defaults.engineType;
     const modelId = options?.modelId?.trim() || defaults.modelId;
-    const reasoningEffort: ReasoningEffortLevel = options?.reasoningEffort ?? 'auto';
+    const reasoningEffort: ReasoningEffortLevel =
+      normalizeReasoningEffort(options?.reasoningEffort) ?? 'default';
 
     const created = await this.createAgent({
       projectId: targetProjectId,
       displayName,
       engineType,
       modelId,
-      ...(options?.isolationMode ? { isolationMode: options.isolationMode } : {})
+      ...(options?.isolationMode ? { isolationMode: options.isolationMode } : {}),
+      ...(options?.baseBranch ? { baseBranch: options.baseBranch } : {}),
+      reasoningEffort
     });
 
     const nextEffortMap: Record<string, ReasoningEffortLevel> = {
@@ -1223,9 +1341,311 @@ export class WorkbenchStore {
     this.setState((prev) => ({
       ...prev,
       reasoningEffortByAgent: nextEffortMap,
+      newChatDraft: null,
       activeMainView: 'chat',
       activeTab: 'chat'
     }));
+  }
+
+  async inspectProjectGit(
+    projectId: string,
+    force = false
+  ): Promise<ProjectInspectGitRpcResult | undefined> {
+    const cleanProjectId = projectId.trim();
+    if (!cleanProjectId || cleanProjectId === GENERAL_PROJECT_ID) {
+      return undefined;
+    }
+    if (!force && this.state.projectGitById[cleanProjectId]) {
+      return this.state.projectGitById[cleanProjectId];
+    }
+
+    this.setState((prev) => ({
+      ...prev,
+      projectGitLoadingById: {
+        ...prev.projectGitLoadingById,
+        [cleanProjectId]: true
+      }
+    }));
+
+    let result: ProjectInspectGitRpcResult;
+    try {
+      if (this.state.connectionMode === 'live' && this.client) {
+        result = await this.client.inspectProjectGit(cleanProjectId);
+      } else {
+        const project = this.state.projects.find((p) => p.projectId === cleanProjectId);
+        const rootLower = (project?.workspaceRoot ?? '').toLowerCase();
+        if (cleanProjectId === 'proj-checkout-core') {
+          result = {
+            projectId: cleanProjectId,
+            isGitRepo: true,
+            currentBranch: 'main',
+            branches: ['main', 'feat/checkout-v3', 'fix/idempotency-ttl'],
+            hasChanges: true
+          };
+        } else if (cleanProjectId === 'proj-telemetry-sdk') {
+          result = {
+            projectId: cleanProjectId,
+            isGitRepo: true,
+            currentBranch: 'main',
+            branches: ['main', 'perf/ring-buffer'],
+            hasChanges: false
+          };
+        } else if (
+          rootLower.includes('notes') ||
+          rootLower.includes('plain') ||
+          rootLower.includes('docs-only')
+        ) {
+          result = {
+            projectId: cleanProjectId,
+            isGitRepo: false,
+            branches: []
+          };
+        } else {
+          result = {
+            projectId: cleanProjectId,
+            isGitRepo: true,
+            currentBranch: 'main',
+            branches: ['main'],
+            hasChanges: false
+          };
+        }
+      }
+    } catch {
+      result = {
+        projectId: cleanProjectId,
+        isGitRepo: false,
+        branches: []
+      };
+    }
+
+    this.setState((prev) => {
+      const nextLoading = { ...prev.projectGitLoadingById };
+      delete nextLoading[cleanProjectId];
+
+      let nextDraft = prev.newChatDraft;
+      if (nextDraft && nextDraft.projectId === cleanProjectId) {
+        if (result.isGitRepo) {
+          const validBranch =
+            nextDraft.baseBranch && result.branches.includes(nextDraft.baseBranch)
+              ? nextDraft.baseBranch
+              : (result.currentBranch ?? result.branches[0] ?? null);
+          nextDraft = {
+            ...nextDraft,
+            baseBranch: validBranch
+          };
+        } else {
+          nextDraft = {
+            ...nextDraft,
+            baseBranch: null,
+            isolationMode: 'shared_tree'
+          };
+        }
+      }
+
+      return {
+        ...prev,
+        projectGitById: {
+          ...prev.projectGitById,
+          [cleanProjectId]: result
+        },
+        projectGitLoadingById: nextLoading,
+        newChatDraft: nextDraft
+      };
+    });
+
+    return result;
+  }
+
+  startNewChatDraft(projectId?: string | null): void {
+    const defaults = this.resolveDefaultAgentSpec();
+    const targetProjectId =
+      projectId && projectId.trim().length > 0 && projectId !== GENERAL_PROJECT_ID
+        ? projectId.trim()
+        : null;
+    const cachedGit = targetProjectId ? this.state.projectGitById[targetProjectId] : undefined;
+
+    this.setState((prev) => ({
+      ...prev,
+      activeAgentId: '',
+      activeProjectId: targetProjectId ?? '',
+      activeMainView: 'chat',
+      activeTab: 'chat',
+      inspectorOpen: false,
+      newChatDraft: {
+        projectId: targetProjectId,
+        baseBranch: cachedGit?.isGitRepo
+          ? (cachedGit.currentBranch ?? cachedGit.branches[0] ?? null)
+          : null,
+        isolationMode: 'shared_tree',
+        engineType: defaults.engineType,
+        modelId: defaults.modelId,
+        reasoningEffort: 'default'
+      }
+    }));
+
+    if (targetProjectId) {
+      void this.inspectProjectGit(targetProjectId, true);
+    }
+  }
+
+  setDraftProject(projectId: string | null): void {
+    const targetProjectId =
+      projectId && projectId.trim().length > 0 && projectId !== GENERAL_PROJECT_ID
+        ? projectId.trim()
+        : null;
+    const cachedGit = targetProjectId ? this.state.projectGitById[targetProjectId] : undefined;
+
+    this.setState((prev) => {
+      if (!prev.newChatDraft) {
+        return prev;
+      }
+      return {
+        ...prev,
+        activeAgentId: '',
+        activeProjectId: targetProjectId ?? '',
+        activeMainView: 'chat',
+        activeTab: 'chat',
+        newChatDraft: {
+          ...prev.newChatDraft,
+          projectId: targetProjectId,
+          baseBranch: cachedGit?.isGitRepo
+            ? (cachedGit.currentBranch ?? cachedGit.branches[0] ?? null)
+            : null,
+          isolationMode: targetProjectId ? prev.newChatDraft.isolationMode : 'shared_tree'
+        }
+      };
+    });
+
+    if (targetProjectId) {
+      void this.inspectProjectGit(targetProjectId, true);
+    }
+  }
+
+  setDraftBranch(branch: string | null): void {
+    this.setState((prev) => {
+      if (!prev.newChatDraft) {
+        return prev;
+      }
+      return {
+        ...prev,
+        newChatDraft: {
+          ...prev.newChatDraft,
+          baseBranch: branch && branch.trim().length > 0 ? branch.trim() : null
+        }
+      };
+    });
+  }
+
+  setDraftIsolationMode(isolationMode: WorkspaceIsolationMode): void {
+    this.setState((prev) => {
+      if (!prev.newChatDraft) {
+        return prev;
+      }
+      return {
+        ...prev,
+        newChatDraft: {
+          ...prev.newChatDraft,
+          isolationMode
+        }
+      };
+    });
+  }
+
+  setDraftModel(engineType: AgentEngineType, modelId: string): void {
+    const cleanModelId = modelId.trim();
+    if (!cleanModelId) {
+      return;
+    }
+    this.setState((prev) => {
+      if (!prev.newChatDraft) {
+        return prev;
+      }
+      const cap = resolveActiveThinkingCapability(
+        engineType,
+        cleanModelId,
+        prev.models,
+        prev.configuredModels
+      );
+      const currentEffort = prev.newChatDraft.reasoningEffort;
+      const nextEffort: ReasoningEffortLevel =
+        cap.mode === 'effort_levels' &&
+        (currentEffort === 'default' || cap.efforts.includes(currentEffort))
+          ? currentEffort
+          : 'default';
+      return {
+        ...prev,
+        newChatDraft: {
+          ...prev.newChatDraft,
+          engineType,
+          modelId: cleanModelId,
+          reasoningEffort: nextEffort
+        }
+      };
+    });
+  }
+
+  setDraftReasoningEffort(effort: ReasoningEffortLevel): void {
+    const normalized = normalizeReasoningEffort(effort) ?? 'default';
+    this.setState((prev) => {
+      if (!prev.newChatDraft) {
+        return prev;
+      }
+      return {
+        ...prev,
+        newChatDraft: {
+          ...prev.newChatDraft,
+          reasoningEffort: normalized
+        }
+      };
+    });
+  }
+
+  cancelNewChatDraft(): void {
+    this.setState((prev) => ({
+      ...prev,
+      newChatDraft: null
+    }));
+  }
+
+  async submitDraftPrompt(text: string): Promise<void> {
+    const prompt = text.trim();
+    if (!prompt) {
+      return;
+    }
+    const draft = this.state.newChatDraft;
+    if (!draft) {
+      await this.sendPrompt(prompt);
+      return;
+    }
+
+    const title = deriveAgentTitleFromPrompt(prompt, 24) || this.getDefaultChatTitle();
+    const gitInfo = draft.projectId ? this.state.projectGitById[draft.projectId] : undefined;
+    const isGitRepo = Boolean(gitInfo?.isGitRepo);
+
+    if (!draft.projectId) {
+      await this.createStandaloneChat({
+        displayName: title,
+        engineType: draft.engineType,
+        modelId: draft.modelId,
+        reasoningEffort: draft.reasoningEffort
+      });
+    } else {
+      await this.createNewChat(draft.projectId, {
+        displayName: title,
+        engineType: draft.engineType,
+        modelId: draft.modelId,
+        reasoningEffort: draft.reasoningEffort,
+        isolationMode: isGitRepo ? draft.isolationMode : 'shared_tree',
+        ...(isGitRepo && draft.baseBranch ? { baseBranch: draft.baseBranch } : {})
+      });
+    }
+
+    this.setState((prev) => ({
+      ...prev,
+      newChatDraft: null
+    }));
+
+    await this.sendPrompt(prompt);
   }
 
   async renameAgent(agentId: string, displayName: string): Promise<void> {
@@ -1374,7 +1794,13 @@ export class WorkbenchStore {
             effectiveContextLimit: fetched.effectiveContextLimit,
             maxOutputTokens: fetched.maxOutputTokens,
             trustDomain,
-            ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
+            ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
+            ...(fetched.thinkingSupport !== undefined
+              ? { thinkingSupport: fetched.thinkingSupport }
+              : {}),
+            ...(fetched.supportedReasoningEfforts !== undefined
+              ? { supportedReasoningEfforts: [...fetched.supportedReasoningEfforts] }
+              : {})
           });
         }
       }
@@ -1447,6 +1873,26 @@ export class WorkbenchStore {
           ? params.baseUrl.trim() || undefined
           : existing?.baseUrl ?? profileFallback?.baseUrl;
 
+      const resolvedThinkingSupport =
+        params.thinkingSupport ??
+        existing?.thinkingSupport ??
+        fetchedFallback?.thinkingSupport ??
+        profileFallback?.capabilities.thinkingSupport;
+      const resolvedSupportedEfforts =
+        resolvedThinkingSupport === 'effort_levels'
+          ? params.supportedReasoningEfforts && params.supportedReasoningEfforts.length > 0
+            ? [...params.supportedReasoningEfforts]
+            : existing?.supportedReasoningEfforts && existing.supportedReasoningEfforts.length > 0
+              ? [...existing.supportedReasoningEfforts]
+              : fetchedFallback?.supportedReasoningEfforts &&
+                  fetchedFallback.supportedReasoningEfforts.length > 0
+                ? [...fetchedFallback.supportedReasoningEfforts]
+                : profileFallback?.capabilities.supportedReasoningEfforts &&
+                    profileFallback.capabilities.supportedReasoningEfforts.length > 0
+                  ? [...profileFallback.capabilities.supportedReasoningEfforts]
+                  : [...DEFAULT_REASONING_EFFORTS]
+          : undefined;
+
       saved = {
         modelId: params.modelId,
         displayName:
@@ -1471,7 +1917,11 @@ export class WorkbenchStore {
           existing?.trustDomain ??
           profileFallback?.trustDomain ??
           inferTrustDomainFromBaseUrl(resolvedBaseUrl),
-        ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {})
+        ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {}),
+        ...(resolvedThinkingSupport !== undefined ? { thinkingSupport: resolvedThinkingSupport } : {}),
+        ...(resolvedSupportedEfforts !== undefined
+          ? { supportedReasoningEfforts: resolvedSupportedEfforts }
+          : {})
       };
     }
 
@@ -1501,7 +1951,10 @@ export class WorkbenchStore {
         params.model?.trim() ||
         prev?.model ||
         (params.engineType === 'bridge:codex' ? 'gpt-6.3-astra' : 'gpt-4.1');
-      const reasoningEffort = params.reasoningEffort ?? prev?.reasoningEffort ?? 'auto';
+      const reasoningEffort =
+        normalizeReasoningEffort(params.reasoningEffort) ??
+        normalizeReasoningEffort(prev?.reasoningEffort) ??
+        'default';
       const fallbackModelId = params.fallbackModelId ?? prev?.fallbackModelId;
       const binaryOrEndpoint =
         params.binaryPath?.trim() ||

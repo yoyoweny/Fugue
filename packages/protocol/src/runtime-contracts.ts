@@ -6,7 +6,7 @@ import type {
   TokenUsage,
   ToolDefinition
 } from './messages.js';
-import type { ModelProfile } from './models.js';
+import type { ModelProfile, ReasoningEffortLevel } from './models.js';
 
 export type ProviderStopReason =
   | 'end_turn'
@@ -67,6 +67,8 @@ export interface InferenceRequest {
   tools: ToolDefinition[];
   temperature?: number;
   maxOutputTokens?: number;
+  /** Optional explicit reasoning effort override forwarded to supporting native providers. */
+  reasoningEffort?: ReasoningEffortLevel;
   signal?: AbortSignal;
 }
 

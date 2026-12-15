@@ -16,6 +16,7 @@ import {
 } from '@fugue/core';
 import { createKnowledgeTools, type TemporalKnowledgeEngine } from '@fugue/knowledge';
 import {
+  normalizeReasoningEffort,
   resolveAllowedClearanceTiers,
   type AccessClearanceTier,
   type AgentEngineType,
@@ -305,14 +306,6 @@ function isModelProfileLookup(
 }
 
 const ALL_BRIDGED_ENGINES: readonly BridgedAgentEngineType[] = ['bridge:codex', 'bridge:opencode'];
-
-const VALID_REASONING_EFFORTS = new Set<ReasoningEffortLevel>([
-  'auto',
-  'low',
-  'medium',
-  'high',
-  'max'
-]);
 
 const GENERIC_BRIDGE_MODEL_ALIASES = new Set<string>([
   'codex-default',
@@ -671,10 +664,11 @@ export class AgentSessionHost {
       this.agentReasoningEfforts.delete(agentId);
       return;
     }
-    if (!VALID_REASONING_EFFORTS.has(effort)) {
+    const normalized = normalizeReasoningEffort(effort);
+    if (!normalized) {
       throw new OrchestratorValidationError(`Unsupported reasoningEffort: ${String(effort)}`);
     }
-    this.agentReasoningEfforts.set(agentId, effort);
+    this.agentReasoningEfforts.set(agentId, normalized);
   }
 
   getAgentReasoningEffort(agentId: string): ReasoningEffortLevel | undefined {
@@ -1183,6 +1177,10 @@ export class AgentSessionHost {
       return session.inbox.splice(0, session.inbox.length);
     };
 
+    const effectiveReasoningEffort =
+      normalizeReasoningEffort(params.reasoningEffort) ??
+      this.agentReasoningEfforts.get(agent.agentId);
+
     const runInput: AgentRunInput = {
       projectId: project.projectId,
       agentId: agent.agentId,
@@ -1207,7 +1205,10 @@ export class AgentSessionHost {
         : {}),
       ...(params.hardConstraints !== undefined ? { hardConstraints: params.hardConstraints } : {}),
       ...(params.activeSubPath !== undefined ? { activeSubPath: params.activeSubPath } : {}),
-      ...(params.compactFocus !== undefined ? { compactFocus: params.compactFocus } : {})
+      ...(params.compactFocus !== undefined ? { compactFocus: params.compactFocus } : {}),
+      ...(effectiveReasoningEffort !== undefined
+        ? { reasoningEffort: effectiveReasoningEffort }
+        : {})
     };
 
     await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
@@ -1371,7 +1372,8 @@ export class AgentSessionHost {
         }
         session.messages.push(userMessage);
         const effectiveReasoningEffort =
-          params.reasoningEffort ?? this.agentReasoningEfforts.get(agent.agentId);
+          normalizeReasoningEffort(params.reasoningEffort) ??
+          this.agentReasoningEfforts.get(agent.agentId);
         const dispatchModel = resolveBridgeDispatchModel(engineType, agent.modelId);
         const bridgeParams: ExtendedBridgeDispatchParams = {
           ...scope,

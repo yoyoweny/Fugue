@@ -7,6 +7,8 @@ import type {
   SqliteTemporalKnowledgeEngine
 } from '@fugue/knowledge';
 import {
+  DEFAULT_REASONING_EFFORTS,
+  normalizeReasoningEffort,
   validateSweetSpotConfig,
   type AccessClearanceTier,
   type AgentDeleteRpcResult,
@@ -18,6 +20,7 @@ import {
   type BridgeStatusSummary,
   type DaemonHandshakeBeacon,
   type EventEnvelope,
+  type ExplicitReasoningEffort,
   type JsonRpcErrorFrame,
   type JsonRpcRequest,
   type JsonRpcResponse,
@@ -27,6 +30,7 @@ import {
   type ModelListProfilesRpcResult,
   type ModelProfile,
   type ModelTrustDomain,
+  type ProjectInspectGitRpcResult,
   type ProviderCredentialStatus,
   type ProviderDialect,
   type ProviderFamily,
@@ -42,11 +46,20 @@ import {
   type SessionSendRpcResult,
   type SessionSubscribeRpcResult,
   type TemporalDocStatus,
+  type ThinkingSupportMode,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
-import { fetchProviderModels, type ModelRegistry } from '@fugue/providers';
+import {
+  fetchProviderModels,
+  inferModelThinkingCapabilities,
+  type ModelRegistry
+} from '@fugue/providers';
 import { requireProvider, type LocalProviderVault } from './provider-vault.js';
 import type { RuntimeSettingsStore, StoredBridgeEngineType } from './runtime-config.js';
+import {
+  GitWorktreeManager,
+  inspectGitRepository
+} from './worktree-manager.js';
 import {
   CrossProjectIsolationError,
   GENERAL_WORKSPACE_PROJECT_ID,
@@ -100,6 +113,8 @@ export interface LocalDaemonGatewayOptions {
   configureBridge?: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
   /** Optional hidden directory backing standalone zero-friction chats (`projectId = '__general__'`). */
   generalWorkspaceRoot?: string;
+  /** Optional GitWorktreeManager used to auto-provision isolated worktrees when requested on agent.create. */
+  worktreeManager?: GitWorktreeManager;
   /** Optional override for `fetchProviderModels` used by `provider.fetchModels` RPC in offline tests. */
   fetchProviderModelsImpl?: typeof fetchProviderModels;
   /** Optional ModelRegistry enabling `model.listProfiles` and `model.updateSweetSpot` RPCs. */
@@ -152,13 +167,8 @@ const VALID_CLEARANCE_TIERS = new Set<AccessClearanceTier>([
 ]);
 const VALID_KB_SCOPES = new Set<KnowledgeScope>(['global', 'project']);
 const VALID_TEMPORAL_STATUSES = new Set<TemporalDocStatus>(['active', 'superseded', 'archived']);
-const VALID_REASONING_EFFORTS = new Set<ReasoningEffortLevel>([
-  'auto',
-  'low',
-  'medium',
-  'high',
-  'max'
-]);
+const VALID_THINKING_SUPPORT = new Set<ThinkingSupportMode>(['none', 'always_on', 'effort_levels']);
+const VALID_EXPLICIT_EFFORTS = new Set<ExplicitReasoningEffort>(['low', 'medium', 'high', 'max']);
 const VALID_AGENT_ENGINE_TYPES = new Set<AgentEngineType>([
   'native',
   'bridge:opencode',
@@ -262,12 +272,43 @@ function readRpcOptionalReasoningEffort(
   if (val === undefined) {
     return undefined;
   }
-  if (!VALID_REASONING_EFFORTS.has(val as ReasoningEffortLevel)) {
+  const normalized = normalizeReasoningEffort(val);
+  if (!normalized) {
     throw new OrchestratorValidationError(
-      `RPC parameter "${field}" must be one of auto|low|medium|high|max, got "${val}".`
+      `RPC parameter "${field}" must be one of default|low|medium|high|max, got "${val}".`
     );
   }
-  return val as ReasoningEffortLevel;
+  return normalized;
+}
+
+function readRpcOptionalSupportedEfforts(
+  params: Record<string, unknown>,
+  field = 'supportedReasoningEfforts'
+): ExplicitReasoningEffort[] | undefined {
+  const val = params[field];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (!Array.isArray(val)) {
+    throw new OrchestratorValidationError(
+      `RPC parameter "${field}" must be an array of low|medium|high|max.`
+    );
+  }
+  const out: ExplicitReasoningEffort[] = [];
+  for (const item of val) {
+    if (
+      typeof item !== 'string' ||
+      !VALID_EXPLICIT_EFFORTS.has(item as ExplicitReasoningEffort)
+    ) {
+      throw new OrchestratorValidationError(
+        `Invalid reasoning effort tier in "${field}": ${String(item)}`
+      );
+    }
+    if (!out.includes(item as ExplicitReasoningEffort)) {
+      out.push(item as ExplicitReasoningEffort);
+    }
+  }
+  return out;
 }
 
 function sha256Buffer(value: string): Buffer {
@@ -369,6 +410,7 @@ export class LocalDaemonGateway {
     params: BridgeConfigureRpcParams
   ) => Promise<BridgeStatusSummary>;
   private readonly generalWorkspaceRoot?: string;
+  private readonly worktreeManager: GitWorktreeManager;
   private readonly fetchProviderModelsImpl: typeof fetchProviderModels;
   private readonly modelRegistry?: ModelRegistry;
   private readonly knowledgeEngine?: SqliteTemporalKnowledgeEngine;
@@ -400,6 +442,7 @@ export class LocalDaemonGateway {
     this.runtimeSettings = options.runtimeSettings;
     this.configureBridgeFn = options.configureBridge;
     this.generalWorkspaceRoot = options.generalWorkspaceRoot;
+    this.worktreeManager = options.worktreeManager ?? new GitWorktreeManager();
     this.fetchProviderModelsImpl = options.fetchProviderModelsImpl ?? fetchProviderModels;
     this.modelRegistry = options.modelRegistry;
     this.knowledgeEngine = options.knowledgeEngine;
@@ -566,11 +609,66 @@ export class LocalDaemonGateway {
 
     this.registerMethod('project.list', async () => this.orchestrator.listProjects());
 
-    this.registerMethod('agent.create', async (params) => {
-      if (typeof params.worktreePath === 'string' && params.worktreePath) {
-        this.providerVault?.assertOutsideWorkspace(params.worktreePath);
+    this.registerMethod(
+      'project.inspectGit',
+      async (params): Promise<ProjectInspectGitRpcResult> => {
+        const projectId = readRpcRequiredString(params, 'projectId');
+        return this.orchestrator.inspectProjectGit(projectId);
       }
-      return this.orchestrator.createAgent(params as unknown as CreateAgentParams);
+    );
+
+    this.registerMethod('agent.create', async (params) => {
+      const createParams: CreateAgentParams = {
+        ...(params as unknown as CreateAgentParams)
+      };
+      const baseBranch = readRpcOptionalString(params, 'baseBranch')?.trim() || undefined;
+      const reasoningEffort = readRpcOptionalReasoningEffort(params);
+      if (baseBranch !== undefined) {
+        createParams.baseBranch = baseBranch;
+      }
+
+      if (
+        createParams.isolationMode === 'git_worktree' &&
+        (!createParams.worktreePath || !createParams.worktreePath.trim()) &&
+        typeof createParams.projectId === 'string' &&
+        createParams.projectId.trim().length > 0
+      ) {
+        const project = await this.orchestrator.getProject(createParams.projectId);
+        if (project) {
+          const gitInfo = await inspectGitRepository(project.workspaceRoot);
+          if (gitInfo.isGitRepo && gitInfo.branches.length > 0) {
+            const rawAlias = `${createParams.displayName ?? 'agent'}-${randomUUID().slice(0, 6)}`;
+            const safeAlias = /[a-zA-Z0-9]/.test(rawAlias)
+              ? rawAlias
+              : `agent-${randomUUID().slice(0, 8)}`;
+            try {
+              const wt = await this.worktreeManager.createWorktree({
+                projectId: project.projectId,
+                workspaceRoot: project.workspaceRoot,
+                alias: safeAlias,
+                baseRef: baseBranch ?? gitInfo.currentBranch
+              });
+              createParams.worktreePath = wt.worktreePath;
+              createParams.worktreeBranch = wt.branchName;
+              if (!createParams.baseBranch && gitInfo.currentBranch) {
+                createParams.baseBranch = gitInfo.currentBranch;
+              }
+            } catch {
+              // If the repository is unborn (no commits yet) or worktree creation cannot run,
+              // fall back cleanly to recording the requested branch metadata without crashing.
+            }
+          }
+        }
+      }
+
+      if (typeof createParams.worktreePath === 'string' && createParams.worktreePath) {
+        this.providerVault?.assertOutsideWorkspace(createParams.worktreePath);
+      }
+      const created = await this.orchestrator.createAgent(createParams);
+      if (reasoningEffort !== undefined) {
+        this.sessionHost?.setAgentReasoningEffort?.(created.agentId, reasoningEffort);
+      }
+      return created;
     });
 
     this.registerMethod('agent.list', async (params) => {
@@ -1050,6 +1148,37 @@ export class LocalDaemonGateway {
               }
             }
 
+            const rawThinkingSupport = readRpcOptionalString(params, 'thinkingSupport');
+            if (
+              rawThinkingSupport !== undefined &&
+              !VALID_THINKING_SUPPORT.has(rawThinkingSupport as ThinkingSupportMode)
+            ) {
+              throw new OrchestratorValidationError(
+                `Unsupported thinkingSupport: "${rawThinkingSupport}".`
+              );
+            }
+            const explicitEfforts = readRpcOptionalSupportedEfforts(params);
+            const inferredThinking = inferModelThinkingCapabilities(modelId, provider, dialect);
+
+            const thinkingSupport: ThinkingSupportMode =
+              (rawThinkingSupport as ThinkingSupportMode | undefined) ??
+              existingCfg?.thinkingSupport ??
+              existingProfile?.capabilities.thinkingSupport ??
+              inferredThinking.thinkingSupport;
+
+            const supportedReasoningEfforts: ExplicitReasoningEffort[] | undefined =
+              thinkingSupport === 'effort_levels'
+                ? explicitEfforts && explicitEfforts.length > 0
+                  ? explicitEfforts
+                  : existingCfg?.supportedReasoningEfforts &&
+                      existingCfg.supportedReasoningEfforts.length > 0
+                    ? [...existingCfg.supportedReasoningEfforts]
+                    : existingProfile?.capabilities.supportedReasoningEfforts &&
+                        existingProfile.capabilities.supportedReasoningEfforts.length > 0
+                      ? [...existingProfile.capabilities.supportedReasoningEfforts]
+                      : inferredThinking.supportedReasoningEfforts ?? [...DEFAULT_REASONING_EFFORTS]
+                : undefined;
+
             const nextProfile: ModelProfile = {
               id: modelId,
               displayName,
@@ -1058,14 +1187,15 @@ export class LocalDaemonGateway {
               maxContextWindow,
               effectiveContextLimit,
               maxOutputTokens,
-              capabilities: existingProfile?.capabilities ?? {
-                tools: true,
-                thinking:
-                  dialect === 'deepseek-reasoning' ||
-                  dialect === 'anthropic-messages' ||
-                  dialect === 'gemini-native',
-                vision: provider === 'anthropic' || provider === 'gemini',
-                promptCaching: true
+              capabilities: {
+                tools: existingProfile?.capabilities.tools ?? true,
+                thinking: thinkingSupport !== 'none',
+                vision:
+                  existingProfile?.capabilities.vision ??
+                  (provider === 'anthropic' || provider === 'gemini'),
+                promptCaching: existingProfile?.capabilities.promptCaching ?? true,
+                thinkingSupport,
+                ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {})
               },
               ...(existingProfile?.pricingPerMillion
                 ? { pricingPerMillion: existingProfile.pricingPerMillion }
@@ -1086,7 +1216,9 @@ export class LocalDaemonGateway {
               effectiveContextLimit,
               maxOutputTokens,
               trustDomain,
-              ...(baseUrl !== undefined ? { baseUrl } : {})
+              ...(baseUrl !== undefined ? { baseUrl } : {}),
+              thinkingSupport,
+              ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {})
             };
 
             const persisted = await runtimeSettings.upsertConfiguredModel(item);

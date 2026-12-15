@@ -18,6 +18,7 @@ import {
   type ModelProviderAdapter,
   type PostToolVerificationHook,
   type ProviderStopReason,
+  type ReasoningEffortLevel,
   type RedactedRequestSnapshot,
   type SandboxedTool,
   type SessionGoalAnchor,
@@ -112,6 +113,8 @@ export interface AgentRunInput {
   onMessagesUpdated?: (messages: readonly CanonicalMessage[]) => void | Promise<void>;
   temperature?: number;
   maxOutputTokens?: number;
+  /** Optional explicit reasoning effort override forwarded to native provider adapters. */
+  reasoningEffort?: ReasoningEffortLevel;
   signal?: AbortSignal;
 }
 
@@ -1091,6 +1094,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
             ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
             ...(input.maxOutputTokens !== undefined
               ? { maxOutputTokens: input.maxOutputTokens }
+              : {}),
+            ...(input.reasoningEffort !== undefined
+              ? { reasoningEffort: input.reasoningEffort }
               : {}),
             ...(input.signal !== undefined ? { signal: input.signal } : {})
           };

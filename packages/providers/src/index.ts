@@ -11,7 +11,11 @@ export type {
 } from '@fugue/protocol';
 export { ContextOverflowError } from '@fugue/protocol';
 
-export { BUILTIN_MODEL_PROFILES, ModelRegistry } from './model-registry.js';
+export {
+  BUILTIN_MODEL_PROFILES,
+  inferModelThinkingCapabilities,
+  ModelRegistry
+} from './model-registry.js';
 export { ApiKeyAuth, type ApiKeyAuthConfig, type ApiKeyAuthOptions } from './auth.js';
 export {
   canonicalizeJsonValue,

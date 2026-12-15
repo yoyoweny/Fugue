@@ -18,6 +18,7 @@ import {
   createDemoWorkbenchSnapshot,
   parseCitations,
   pickWorkspaceDirectory,
+  resolveActiveThinkingCapability,
   resolveDaemonConnection,
   type FetchFn,
   type FrameScheduler,
@@ -832,7 +833,7 @@ describe('DaemonGatewayClient Day-1 setup & settings RPCs', () => {
                 available: true,
                 binaryOrEndpoint: '/opt/homebrew/bin/codex',
                 model: 'gpt-6.3-astra',
-                reasoningEffort: 'auto',
+                reasoningEffort: 'default',
                 quotaExhausted: false
               }
             ]
@@ -880,7 +881,7 @@ describe('DaemonGatewayClient Day-1 setup & settings RPCs', () => {
 
     const bridges = await client.listBridgeStatus();
     expect(bridges.bridges[0]?.model).toBe('gpt-6.3-astra');
-    expect(bridges.bridges[0]?.reasoningEffort).toBe('auto');
+    expect(bridges.bridges[0]?.reasoningEffort).toBe('default');
 
     expect(calls.map((c) => c.method)).toEqual([
       'project.register',
@@ -1149,7 +1150,7 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
       enabled: true,
       binaryPath: '/opt/homebrew/bin/codex',
       model: 'gpt-6.3-astra',
-      reasoningEffort: 'auto',
+      reasoningEffort: 'default',
       fallbackModelId: 'claude-sonnet-4-5',
       probeNow: true
     });
@@ -1316,7 +1317,7 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
             available: true,
             binaryOrEndpoint: '/opt/homebrew/bin/codex',
             model: 'gpt-6.3-astra',
-            reasoningEffort: 'auto'
+            reasoningEffort: 'default'
           };
           break;
         case 'chat.createStandalone':
@@ -1368,7 +1369,7 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
       engineType: 'bridge:codex',
       enabled: true,
       model: 'gpt-6.3-astra',
-      reasoningEffort: 'auto',
+      reasoningEffort: 'default',
       probeNow: true
     });
     expect(bridge.enabled).toBe(true);
@@ -1378,7 +1379,7 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
       displayName: 'New Chat',
       engineType: 'native',
       modelId: 'gpt-4.1',
-      reasoningEffort: 'auto'
+      reasoningEffort: 'default'
     });
     expect(standalone.projectId).toBe(GENERAL_PROJECT_ID);
 
@@ -1389,5 +1390,108 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
       'bridge.configure',
       'chat.createStandalone'
     ]);
+  });
+
+  it('supports v0.2.2 new-chat draft project/branch bar, Git vs non-Git inspection, and capability-driven reasoning effort', async () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const snap0 = store.getSnapshot();
+
+    // 1. Capability resolution across none, always_on, effort_levels, and Codex bridge
+    expect(
+      resolveActiveThinkingCapability('native', 'gpt-4.1', snap0.models, snap0.configuredModels)
+    ).toEqual({ mode: 'none', efforts: [] });
+    expect(
+      resolveActiveThinkingCapability(
+        'native',
+        'deepseek-reasoner',
+        snap0.models,
+        snap0.configuredModels
+      )
+    ).toEqual({ mode: 'always_on', efforts: [] });
+    expect(
+      resolveActiveThinkingCapability('native', 'o3', snap0.models, snap0.configuredModels)
+    ).toEqual({ mode: 'effort_levels', efforts: ['low', 'medium', 'high'] });
+    expect(
+      resolveActiveThinkingCapability(
+        'native',
+        'claude-sonnet-4-5',
+        snap0.models,
+        snap0.configuredModels
+      )
+    ).toEqual({ mode: 'effort_levels', efforts: ['low', 'medium', 'high', 'max'] });
+    expect(
+      resolveActiveThinkingCapability(
+        'bridge:codex',
+        'gpt-6.3-astra',
+        snap0.models,
+        snap0.configuredModels
+      )
+    ).toEqual({ mode: 'effort_levels', efforts: ['low', 'medium', 'high', 'max'] });
+
+    // 2. Starting a new-chat draft does NOT create an empty junk conversation in sidebar yet
+    const initialAgentCount = store.getSnapshot().agents.length;
+    store.startNewChatDraft(null);
+    expect(store.getSnapshot().agents).toHaveLength(initialAgentCount);
+    expect(store.getSnapshot().activeAgentId).toBe('');
+    expect(store.getSnapshot().newChatDraft).toMatchObject({
+      projectId: null,
+      baseBranch: null,
+      isolationMode: 'shared_tree',
+      reasoningEffort: 'default'
+    });
+
+    // 3. Selecting a Git project loads branches and defaults to currentBranch
+    store.setDraftProject('proj-checkout-core');
+    await store.inspectProjectGit('proj-checkout-core', true);
+    const gitDraft = store.getSnapshot().newChatDraft;
+    expect(gitDraft?.projectId).toBe('proj-checkout-core');
+    expect(gitDraft?.baseBranch).toBe('main');
+    expect(store.getSnapshot().projectGitById['proj-checkout-core']?.branches).toContain(
+      'feat/checkout-v3'
+    );
+
+    // 4. Switching to a plain non-Git directory hides branch & resets isolationMode
+    const plainProj = await store.addProjectWorkspace('/workspaces/plain-notes', 'Plain Notes');
+    store.startNewChatDraft(plainProj!.projectId);
+    await store.inspectProjectGit(plainProj!.projectId, true);
+    expect(store.getSnapshot().projectGitById[plainProj!.projectId]?.isGitRepo).toBe(false);
+    expect(store.getSnapshot().newChatDraft?.baseBranch).toBeNull();
+    expect(store.getSnapshot().newChatDraft?.isolationMode).toBe('shared_tree');
+
+    // 5. Selecting Git project + custom branch + git_worktree + explicit effort materializes cleanly on first prompt
+    store.setDraftProject('proj-checkout-core');
+    await store.inspectProjectGit('proj-checkout-core', true);
+    store.setDraftBranch('feat/checkout-v3');
+    store.setDraftIsolationMode('git_worktree');
+    store.setDraftModel('native', 'o3');
+    store.setDraftReasoningEffort('high');
+
+    await store.submitDraftPrompt('Refactor payment webhook signature check');
+    const afterSubmit = store.getSnapshot();
+    expect(afterSubmit.newChatDraft).toBeNull();
+    expect(afterSubmit.agents).toHaveLength(initialAgentCount + 1);
+    const created = afterSubmit.agents.find((a) => a.agentId === afterSubmit.activeAgentId);
+    expect(created?.projectId).toBe('proj-checkout-core');
+    expect(created?.baseBranch).toBe('feat/checkout-v3');
+    expect(created?.isolationMode).toBe('git_worktree');
+    expect(created?.modelId).toBe('o3');
+    expect(afterSubmit.reasoningEffortByAgent[created!.agentId]).toBe('high');
+
+    // 6. User override in ModelConfigModal updates resolved capability immediately
+    await store.updateModelConfig({
+      modelId: 'gpt-4.1',
+      thinkingSupport: 'effort_levels',
+      supportedReasoningEfforts: ['low', 'high']
+    });
+    expect(
+      resolveActiveThinkingCapability(
+        'native',
+        'gpt-4.1',
+        store.getSnapshot().models,
+        store.getSnapshot().configuredModels
+      )
+    ).toEqual({ mode: 'effort_levels', efforts: ['low', 'high'] });
+
+    store.dispose();
   });
 });

@@ -116,6 +116,7 @@ function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
     throw new Error(`Invalid lifecycle_state in agents table: ${lifecycleState}`);
   }
 
+  const baseBranch = asOptionalString(row.base_branch);
   const worktreePath = asOptionalString(row.worktree_path);
   const worktreeBranch = asOptionalString(row.worktree_branch);
 
@@ -129,6 +130,9 @@ function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
     lifecycleState,
     createdAt: asNumber(row.created_at, 'created_at')
   };
+  if (baseBranch !== undefined) {
+    summary.baseBranch = baseBranch;
+  }
   if (worktreePath !== undefined) {
     summary.worktreePath = worktreePath;
   }
@@ -249,6 +253,7 @@ CREATE TABLE IF NOT EXISTS agents (
   engine_type         TEXT NOT NULL,
   model_id            TEXT NOT NULL,
   isolation_mode      TEXT NOT NULL DEFAULT 'shared_tree',
+  base_branch         TEXT,
   worktree_path       TEXT,
   worktree_branch     TEXT,
   lifecycle_state     TEXT NOT NULL,
@@ -352,6 +357,11 @@ export class OrchestratorStore {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA_SQL);
+    // Idempotent additive migration for databases created prior to v0.2.2
+    const agentColumns = this.db.prepare('PRAGMA table_info(agents)').all() as SqlRow[];
+    if (!agentColumns.some((col) => col.name === 'base_branch')) {
+      this.db.exec('ALTER TABLE agents ADD COLUMN base_branch TEXT;');
+    }
   }
 
   get path(): string {
@@ -479,8 +489,8 @@ export class OrchestratorStore {
       .prepare(
         `INSERT INTO agents (
           agent_id, project_id, display_name, engine_type, model_id,
-          isolation_mode, worktree_path, worktree_branch, lifecycle_state, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          isolation_mode, base_branch, worktree_path, worktree_branch, lifecycle_state, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         agent.agentId,
@@ -489,6 +499,7 @@ export class OrchestratorStore {
         agent.engineType,
         agent.modelId,
         agent.isolationMode,
+        agent.baseBranch ?? null,
         agent.worktreePath ?? null,
         agent.worktreeBranch ?? null,
         agent.lifecycleState,
@@ -501,7 +512,7 @@ export class OrchestratorStore {
     const row = this.db
       .prepare(
         `SELECT agent_id, project_id, display_name, engine_type, model_id,
-                isolation_mode, worktree_path, worktree_branch, lifecycle_state, created_at
+                isolation_mode, base_branch, worktree_path, worktree_branch, lifecycle_state, created_at
            FROM agents
           WHERE agent_id = ?`
       )
@@ -513,7 +524,7 @@ export class OrchestratorStore {
     const rows = this.db
       .prepare(
         `SELECT agent_id, project_id, display_name, engine_type, model_id,
-                isolation_mode, worktree_path, worktree_branch, lifecycle_state, created_at
+                isolation_mode, base_branch, worktree_path, worktree_branch, lifecycle_state, created_at
            FROM agents
           WHERE project_id = ?
           ORDER BY created_at ASC, agent_id ASC`

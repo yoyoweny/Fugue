@@ -11,11 +11,13 @@ import type {
   CollabGroup,
   CollabGroupMember,
   EventEnvelope,
+  ProjectInspectGitRpcResult,
   ProjectWorkspace,
   TaskStatus,
   WorkspaceIsolationMode
 } from '@fugue/protocol';
 import { OrchestratorStore, type OrchestratorStoreOptions } from './store.js';
+import { inspectGitRepository } from './worktree-manager.js';
 
 export const GENERAL_WORKSPACE_PROJECT_ID = '__general__';
 
@@ -65,6 +67,7 @@ export interface CreateAgentParams {
   engineType?: AgentEngineType;
   modelId: string;
   isolationMode?: WorkspaceIsolationMode;
+  baseBranch?: string;
   worktreePath?: string;
   worktreeBranch?: string;
   lifecycleState?: AgentLifecycleState;
@@ -343,6 +346,18 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     return all.filter((project) => project.projectId !== GENERAL_WORKSPACE_PROJECT_ID);
   }
 
+  async inspectProjectGit(projectId: string): Promise<ProjectInspectGitRpcResult> {
+    const project = this.store.getProject(projectId);
+    if (!project) {
+      throw new OrchestratorNotFoundError(`Project not found: ${projectId}`);
+    }
+    const inspection = await inspectGitRepository(project.workspaceRoot);
+    return {
+      projectId: project.projectId,
+      ...inspection
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // 2. Agent Lifecycle (Default Independent Solo Instances)
   // ---------------------------------------------------------------------------
@@ -372,6 +387,9 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       lifecycleState: params.lifecycleState ?? 'WAITING',
       createdAt: this.nowFn()
     };
+    if (params.baseBranch !== undefined && params.baseBranch.trim().length > 0) {
+      agent.baseBranch = params.baseBranch.trim();
+    }
     if (params.worktreePath !== undefined) {
       agent.worktreePath = params.worktreePath;
     }

@@ -591,3 +591,85 @@ export class GitWorktreeManager {
     }
   }
 }
+
+export interface GitRepositoryInspection {
+  isGitRepo: boolean;
+  currentBranch?: string;
+  branches: string[];
+  hasChanges?: boolean;
+}
+
+/**
+ * Inspects a registered local project workspace directory on demand to determine
+ * whether it is inside a Git repository, its active branch, local branches list,
+ * and whether uncommitted changes exist. Never called unsolicited on cold start.
+ */
+export async function inspectGitRepository(
+  workspaceRoot: string
+): Promise<GitRepositoryInspection> {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await realpath(workspaceRoot);
+    const info = await stat(canonicalRoot);
+    if (!info.isDirectory()) {
+      return { isGitRepo: false, branches: [] };
+    }
+  } catch {
+    return { isGitRepo: false, branches: [] };
+  }
+
+  const check = await runGit(canonicalRoot, ['rev-parse', '--is-inside-work-tree']);
+  if (check.exitCode !== 0 || check.stdout.trim() !== 'true') {
+    return { isGitRepo: false, branches: [] };
+  }
+
+  let currentBranch: string | undefined;
+  const symRef = await runGit(canonicalRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  if (symRef.exitCode === 0 && symRef.stdout.trim().length > 0) {
+    currentBranch = symRef.stdout.trim();
+  } else {
+    const revHead = await runGit(canonicalRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    if (revHead.exitCode === 0 && revHead.stdout.trim().length > 0 && revHead.stdout.trim() !== 'HEAD') {
+      currentBranch = revHead.stdout.trim();
+    } else {
+      const shortSha = await runGit(canonicalRoot, ['rev-parse', '--short', 'HEAD']);
+      if (shortSha.exitCode === 0 && shortSha.stdout.trim().length > 0) {
+        currentBranch = shortSha.stdout.trim();
+      }
+    }
+  }
+
+  const refsRes = await runGit(canonicalRoot, [
+    'for-each-ref',
+    '--format=%(refname:short)',
+    '--sort=-committerdate',
+    'refs/heads/'
+  ]);
+  const rawBranches =
+    refsRes.exitCode === 0
+      ? refsRes.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+      : [];
+
+  const branches: string[] = [];
+  if (currentBranch) {
+    branches.push(currentBranch);
+  }
+  for (const branch of rawBranches) {
+    if (!branches.includes(branch)) {
+      branches.push(branch);
+    }
+  }
+
+  const statusRes = await runGit(canonicalRoot, ['status', '--porcelain']);
+  const hasChanges = statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0;
+
+  return {
+    isGitRepo: true,
+    ...(currentBranch !== undefined ? { currentBranch } : {}),
+    branches,
+    hasChanges
+  };
+}

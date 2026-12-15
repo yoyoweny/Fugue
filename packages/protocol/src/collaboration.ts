@@ -18,6 +18,8 @@ export interface AgentInstanceSummary {
   engineType: AgentEngineType;
   modelId: string;
   isolationMode: WorkspaceIsolationMode;
+  /** Base Git branch associated with this agent when created inside a Git project. */
+  baseBranch?: string;
   worktreePath?: string;
   worktreeBranch?: string;
   lifecycleState: AgentLifecycleState;

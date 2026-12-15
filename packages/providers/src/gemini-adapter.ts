@@ -1,7 +1,10 @@
 import {
   ContextOverflowError,
+  normalizeReasoningEffort,
+  resolveModelThinkingSupport,
   type AuthStrategy,
   type CanonicalMessage,
+  type ExplicitReasoningEffort,
   type InferenceRequest,
   type ModelProviderAdapter,
   type ProviderStopReason,
@@ -38,6 +41,12 @@ export interface GeminiAdapterOptions {
 }
 
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+const GEMINI_EFFORT_BUDGET_TOKENS: Readonly<Record<ExplicitReasoningEffort, number>> = {
+  low: 2_048,
+  medium: 8_192,
+  high: 16_384,
+  max: 24_576
+};
 
 interface GeminiPartPayload {
   text?: string;
@@ -404,15 +413,27 @@ export class GeminiAdapter implements ModelProviderAdapter {
     if (request.maxOutputTokens !== undefined) {
       generationConfig.maxOutputTokens = request.maxOutputTokens;
     }
+    const thinkingSupport = resolveModelThinkingSupport(request.model.capabilities);
+    const normalizedEffort = normalizeReasoningEffort(request.reasoningEffort);
+    const effortBudget =
+      thinkingSupport.mode === 'effort_levels' &&
+      normalizedEffort !== undefined &&
+      normalizedEffort !== 'default'
+        ? GEMINI_EFFORT_BUDGET_TOKENS[normalizedEffort]
+        : undefined;
+
     if (
-      request.model.capabilities.thinking &&
-      (this.thinkingBudgetTokens !== undefined || this.includeThoughts !== undefined)
+      thinkingSupport.mode !== 'none' &&
+      (effortBudget !== undefined ||
+        this.thinkingBudgetTokens !== undefined ||
+        this.includeThoughts !== undefined)
     ) {
       const thinkingConfig: Record<string, unknown> = {
         includeThoughts: this.includeThoughts ?? true
       };
-      if (this.thinkingBudgetTokens !== undefined) {
-        thinkingConfig.thinkingBudget = this.thinkingBudgetTokens;
+      const resolvedBudget = effortBudget ?? this.thinkingBudgetTokens;
+      if (resolvedBudget !== undefined) {
+        thinkingConfig.thinkingBudget = resolvedBudget;
       }
       generationConfig.thinkingConfig = thinkingConfig;
     }

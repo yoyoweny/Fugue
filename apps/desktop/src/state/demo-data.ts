@@ -681,7 +681,14 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
       maxContextWindow: 200_000,
       effectiveContextLimit: 180_000,
       maxOutputTokens: 16_384,
-      capabilities: { tools: true, thinking: true, vision: true, promptCaching: true },
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
+      },
       pricingPerMillion: { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75, output: 15.0 },
       trustDomain: 'public_cloud'
     },
@@ -694,7 +701,13 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
       maxContextWindow: 1_047_576,
       effectiveContextLimit: 256_000,
       maxOutputTokens: 32_768,
-      capabilities: { tools: true, thinking: false, vision: true, promptCaching: true },
+      capabilities: {
+        tools: true,
+        thinking: false,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'none'
+      },
       pricingPerMillion: { input: 2.0, cacheRead: 0.5, output: 8.0 },
       trustDomain: 'public_cloud'
     },
@@ -707,7 +720,14 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
       maxContextWindow: 200_000,
       effectiveContextLimit: 160_000,
       maxOutputTokens: 100_000,
-      capabilities: { tools: true, thinking: true, vision: true, promptCaching: true },
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high']
+      },
       pricingPerMillion: { input: 2.0, cacheRead: 0.5, output: 8.0 },
       trustDomain: 'external_bridge'
     },
@@ -720,7 +740,14 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
       maxContextWindow: 1_048_576,
       effectiveContextLimit: 320_000,
       maxOutputTokens: 65_536,
-      capabilities: { tools: true, thinking: true, vision: true, promptCaching: true },
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high']
+      },
       pricingPerMillion: { input: 1.25, cacheRead: 0.31, output: 10.0 },
       trustDomain: 'public_cloud'
     },
@@ -733,7 +760,13 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
       maxContextWindow: 128_000,
       effectiveContextLimit: 104_000,
       maxOutputTokens: 16_384,
-      capabilities: { tools: true, thinking: true, vision: false, promptCaching: true },
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: false,
+        promptCaching: true,
+        thinkingSupport: 'always_on'
+      },
       pricingPerMillion: { input: 0.55, cacheRead: 0.14, output: 2.19 },
       trustDomain: 'public_cloud'
     },
@@ -746,7 +779,14 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
       maxContextWindow: 262_144,
       effectiveContextLimit: 192_000,
       maxOutputTokens: 16_384,
-      capabilities: { tools: true, thinking: true, vision: false, promptCaching: true },
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: false,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high']
+      },
       pricingPerMillion: { input: 0.4, cacheRead: 0.1, output: 1.2 },
       trustDomain: 'enterprise_lan'
     },
@@ -759,7 +799,14 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
       maxContextWindow: 131_072,
       effectiveContextLimit: 64_000,
       maxOutputTokens: 8_192,
-      capabilities: { tools: true, thinking: true, vision: false, promptCaching: false },
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: false,
+        promptCaching: false,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high']
+      },
       trustDomain: 'private_local'
     }
   ];
@@ -1226,12 +1273,22 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
     displayName: model.displayName,
     provider: model.provider,
     dialect: model.dialect,
-    enabled: model.id === 'claude-sonnet-4-5' || model.id === 'gpt-4.1',
+    enabled:
+      model.id === 'claude-sonnet-4-5' ||
+      model.id === 'gpt-4.1' ||
+      model.id === 'deepseek-reasoner' ||
+      model.id === 'o3',
     maxContextWindow: model.maxContextWindow,
     effectiveContextLimit: model.effectiveContextLimit,
     maxOutputTokens: model.maxOutputTokens,
     trustDomain: model.trustDomain ?? 'public_cloud',
-    ...(model.baseUrl ? { baseUrl: model.baseUrl } : {})
+    ...(model.baseUrl ? { baseUrl: model.baseUrl } : {}),
+    ...(model.capabilities.thinkingSupport !== undefined
+      ? { thinkingSupport: model.capabilities.thinkingSupport }
+      : {}),
+    ...(model.capabilities.supportedReasoningEfforts !== undefined
+      ? { supportedReasoningEfforts: [...model.capabilities.supportedReasoningEfforts] }
+      : {})
   }));
 
   const bridgeStatuses: BridgeStatusSummary[] = [
@@ -1240,7 +1297,7 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
       enabled: false,
       available: false,
       model: 'gpt-6.3-astra',
-      reasoningEffort: 'auto',
+      reasoningEffort: 'default',
       quotaExhausted: false,
       detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
     },

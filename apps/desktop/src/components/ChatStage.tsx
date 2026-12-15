@@ -10,17 +10,22 @@ import {
   ArrowRight,
   ArrowUp,
   CaretDown,
+  FolderSimple,
   GitBranch,
+  Sparkle,
   WarningCircle
 } from '@phosphor-icons/react';
-import type {
-  AgentEngineType,
-  AgentInstanceSummary,
-  BridgeStatusSummary,
-  ModelProfile,
-  ProviderModelConfigItem,
-  ReasoningEffortLevel,
-  WorkspaceIsolationMode
+import {
+  normalizeReasoningEffort,
+  type AgentEngineType,
+  type AgentInstanceSummary,
+  type BridgeStatusSummary,
+  type ModelProfile,
+  type ProjectInspectGitRpcResult,
+  type ProjectWorkspace,
+  type ProviderModelConfigItem,
+  type ReasoningEffortLevel,
+  type WorkspaceIsolationMode
 } from '@fugue/protocol';
 import { formatEffortLabel, formatEngineLabel, getMessages, type EffectiveLocale } from '../i18n';
 import type {
@@ -31,14 +36,21 @@ import type {
 import type { SweetSpotGaugeMetrics } from '../state/inspector-metrics';
 import {
   GENERAL_PROJECT_ID,
+  resolveActiveThinkingCapability,
+  type NewChatDraftState,
   type SendShortcutPreference,
   type UpdateAgentConfigPatch
 } from '../state/workbench-store';
 import { MarkdownContent } from './MarkdownContent';
+import { FugueMark } from './ui/FugueMark';
 
 export interface ChatStageProps {
   locale: EffectiveLocale;
-  activeAgent: AgentInstanceSummary;
+  activeAgent: AgentInstanceSummary | null;
+  newChatDraft?: NewChatDraftState | null;
+  projects?: ProjectWorkspace[];
+  draftProjectGit?: ProjectInspectGitRpcResult;
+  draftProjectGitLoading?: boolean;
   projectAgents: AgentInstanceSummary[];
   enabledModels: ProviderModelConfigItem[];
   enabledBridges: BridgeStatusSummary[];
@@ -57,9 +69,15 @@ export interface ChatStageProps {
   onOpenInspector: () => void;
   onNewStandaloneChat: () => void;
   onUpdateAgentConfig: (agentId: string, patch: UpdateAgentConfigPatch) => Promise<void>;
+  onDraftProjectChange?: (projectId: string | null) => void;
+  onDraftAddProject?: () => void;
+  onDraftBranchChange?: (branch: string | null) => void;
+  onDraftIsolationChange?: (mode: WorkspaceIsolationMode) => void;
+  onDraftModelChange?: (engineType: AgentEngineType, modelId: string) => void;
+  onDraftEffortChange?: (effort: ReasoningEffortLevel) => void;
 }
 
-const EFFORT_LEVELS: readonly ReasoningEffortLevel[] = ['auto', 'low', 'medium', 'high', 'max'];
+const ADD_PROJECT_SENTINEL = '__fugue_add_project__';
 
 function summarizeToolIntent(
   toolName: string,
@@ -117,6 +135,10 @@ function buildEngineModelKey(engineType: AgentEngineType, modelId: string): stri
 export function ChatStage({
   locale,
   activeAgent,
+  newChatDraft = null,
+  projects = [],
+  draftProjectGit,
+  draftProjectGitLoading = false,
   projectAgents,
   enabledModels,
   enabledBridges,
@@ -134,7 +156,13 @@ export function ChatStage({
   onOpenSettings,
   onOpenInspector,
   onNewStandaloneChat,
-  onUpdateAgentConfig
+  onUpdateAgentConfig,
+  onDraftProjectChange,
+  onDraftAddProject,
+  onDraftBranchChange,
+  onDraftIsolationChange,
+  onDraftModelChange,
+  onDraftEffortChange
 }: ChatStageProps) {
   const m = getMessages(locale);
   const [draft, setDraft] = useState('');
@@ -144,20 +172,49 @@ export function ChatStage({
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerId = useId();
 
+  const isDraftMode = !activeAgent && Boolean(newChatDraft);
+  const effectiveEngineType: AgentEngineType =
+    activeAgent?.engineType ?? newChatDraft?.engineType ?? 'native';
+  const effectiveModelId: string =
+    activeAgent?.modelId ??
+    newChatDraft?.modelId ??
+    enabledModels[0]?.modelId ??
+    enabledBridges[0]?.model ??
+    '';
+
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
 
   useEffect(() => {
     if (messages.length > 0) {
       scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [activeAgent.agentId, messages.length]);
+  }, [activeAgent?.agentId, messages.length]);
+
+  useEffect(() => {
+    if (isDraftMode) {
+      composerRef.current?.focus();
+    }
+  }, [isDraftMode, newChatDraft?.projectId]);
 
   const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
-  const activeModelProfile = models.find((model) => model.id === activeAgent.modelId);
-  const showEffortSelector =
-    activeAgent.engineType === 'bridge:codex' || Boolean(activeModelProfile?.capabilities.thinking);
+  const thinkingCapability = resolveActiveThinkingCapability(
+    effectiveEngineType,
+    effectiveModelId,
+    models,
+    enabledModels
+  );
+  const normalizedEffort = normalizeReasoningEffort(reasoningEffort) ?? 'default';
+  const validEffortValue: ReasoningEffortLevel =
+    thinkingCapability.mode === 'effort_levels' &&
+    (normalizedEffort === 'default' || thinkingCapability.efforts.includes(normalizedEffort))
+      ? normalizedEffort
+      : 'default';
+  const availableEffortOptions: readonly ReasoningEffortLevel[] =
+    thinkingCapability.mode === 'effort_levels'
+      ? ['default', ...thinkingCapability.efforts]
+      : [];
 
-  const isInProject = activeAgent.projectId !== GENERAL_PROJECT_ID;
+  const isInProject = Boolean(activeAgent && activeAgent.projectId !== GENERAL_PROJECT_ID);
   const showSlashMenu = draft.startsWith('/') && !draft.includes(' ') && !draft.includes('\n');
 
   const submitDraft = () => {
@@ -209,16 +266,44 @@ export function ChatStage({
     }
     const engineType = encoded.slice(0, sep) as AgentEngineType;
     const modelId = encoded.slice(sep + 2);
-    void onUpdateAgentConfig(activeAgent.agentId, { engineType, modelId });
+    if (isDraftMode) {
+      onDraftModelChange?.(engineType, modelId);
+      return;
+    }
+    if (activeAgent) {
+      const nextCap = resolveActiveThinkingCapability(engineType, modelId, models, enabledModels);
+      const nextEffort: ReasoningEffortLevel =
+        nextCap.mode === 'effort_levels' &&
+        (validEffortValue === 'default' || nextCap.efforts.includes(validEffortValue))
+          ? validEffortValue
+          : 'default';
+      void onUpdateAgentConfig(activeAgent.agentId, {
+        engineType,
+        modelId,
+        reasoningEffort: nextEffort
+      });
+    }
   };
 
-  const currentSelectorValue = buildEngineModelKey(activeAgent.engineType, activeAgent.modelId);
+  const handleEffortChange = (nextEffort: ReasoningEffortLevel) => {
+    if (isDraftMode) {
+      onDraftEffortChange?.(nextEffort);
+      return;
+    }
+    if (activeAgent) {
+      void onUpdateAgentConfig(activeAgent.agentId, {
+        reasoningEffort: nextEffort
+      });
+    }
+  };
+
+  const currentSelectorValue = buildEngineModelKey(effectiveEngineType, effectiveModelId);
 
   const currentSelectionIncluded =
-    (activeAgent.engineType === 'native' &&
-      enabledModels.some((item) => item.modelId === activeAgent.modelId)) ||
-    (activeAgent.engineType !== 'native' &&
-      enabledBridges.some((b) => b.engineType === activeAgent.engineType));
+    (effectiveEngineType === 'native' &&
+      enabledModels.some((item) => item.modelId === effectiveModelId)) ||
+    (effectiveEngineType !== 'native' &&
+      enabledBridges.some((b) => b.engineType === effectiveEngineType));
 
   const fillPct = latestGauge ? Math.min(100, Math.round(latestGauge.fillPercent)) : 0;
   const horizonColor =
@@ -228,9 +313,27 @@ export function ChatStage({
         ? 'var(--tone-amber)'
         : 'var(--accent)';
 
+  const selectedDraftProject = newChatDraft?.projectId
+    ? projects.find((p) => p.projectId === newChatDraft.projectId) ?? null
+    : null;
+  const draftBranches = draftProjectGit?.isGitRepo ? draftProjectGit.branches : [];
+
   return (
     <>
       <div className="flex-1 min-h-0 overflow-y-auto px-6 pt-4 pb-8">
+        {isDraftMode ? (
+          <div className="flex h-full min-h-[240px] flex-col items-center justify-center px-6 text-center">
+            <div className="flex max-w-[400px] flex-col items-center gap-3">
+              <FugueMark size={24} className="text-[var(--ink-muted)] opacity-55" />
+              <p className="text-[14.5px] font-medium tracking-[-0.01em] text-[var(--ink-primary)]">
+                {selectedDraftProject ? selectedDraftProject.name : m.stage.draftReadyTitle}
+              </p>
+              <p className="text-balance text-[13px] leading-relaxed text-[var(--ink-muted)]">
+                {m.stage.draftReadySubtitle}
+              </p>
+            </div>
+          </div>
+        ) : (
         <div className="mx-auto max-w-[740px]">
           {messages.length > 0 && (
             <div className="flex flex-col gap-7">
@@ -271,7 +374,7 @@ export function ChatStage({
                   <article key={msg.id} className="flex flex-col gap-2">
                     <div className="flex items-center gap-2.5 text-[12px] text-[var(--ink-muted)]">
                       <span className="font-medium text-[var(--ink-secondary)]">
-                        {activeAgent.displayName}
+                        {activeAgent?.displayName ?? ''}
                       </span>
                       <span>
                         {new Date(msg.createdAt).toLocaleTimeString([], {
@@ -332,7 +435,7 @@ export function ChatStage({
                         <span>{intent.headline}</span>
                       </div>
 
-                      {approval.agentId !== activeAgent.agentId && (
+                      {activeAgent && approval.agentId !== activeAgent.agentId && (
                         <button
                           type="button"
                           onClick={() => onSelectAgent(approval.agentId)}
@@ -439,11 +542,122 @@ export function ChatStage({
 
           <div ref={scrollEndRef} />
         </div>
+        )}
       </div>
 
       {/* Borderless Elevated Bottom Composer */}
       <div className="shrink-0 px-6 pt-2 pb-5">
         <div className="mx-auto max-w-[740px]">
+          {/* New-Chat Draft Context Bar: Project归属 + Conditional Git Branch & Worktree */}
+          {isDraftMode && newChatDraft && hasAnyActiveModel && (
+            <div
+              role="region"
+              aria-label={m.composer.projectLabel}
+              className="mb-2 flex flex-wrap items-center gap-1.5 px-1"
+            >
+              <div className="relative inline-flex items-center">
+                <FolderSimple
+                  size={13}
+                  weight="regular"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-2.5 text-[var(--ink-muted)]"
+                />
+                <select
+                  aria-label={m.composer.projectLabel}
+                  value={newChatDraft.projectId ?? ''}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === ADD_PROJECT_SENTINEL) {
+                      onDraftAddProject?.();
+                      return;
+                    }
+                    onDraftProjectChange?.(val || null);
+                  }}
+                  className="max-w-[240px] appearance-none truncate rounded-lg bg-[var(--surface-field)] py-1 pl-7 pr-6 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                >
+                  <option value="">
+                    {m.composer.projectLabel}：{m.composer.noProjectOption}
+                  </option>
+                  {projects.map((proj) => (
+                    <option key={proj.projectId} value={proj.projectId}>
+                      {proj.name}
+                    </option>
+                  ))}
+                  <option value={ADD_PROJECT_SENTINEL}>{m.composer.addProjectOption}</option>
+                </select>
+                <CaretDown
+                  size={10}
+                  weight="bold"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute right-2 text-[var(--ink-muted)]"
+                />
+              </div>
+
+              {newChatDraft.projectId && draftProjectGitLoading && (
+                <span className="px-2 py-1 text-[11.5px] text-[var(--ink-muted)]">
+                  {m.composer.checkingGit}
+                </span>
+              )}
+
+              {newChatDraft.projectId && !draftProjectGitLoading && draftProjectGit?.isGitRepo && (
+                <>
+                  {draftBranches.length > 0 && (
+                    <div className="relative inline-flex items-center">
+                      <GitBranch
+                        size={13}
+                        weight="regular"
+                        aria-hidden="true"
+                        className="pointer-events-none absolute left-2.5 text-[var(--ink-muted)]"
+                      />
+                      <select
+                        aria-label={m.composer.branchLabel}
+                        value={newChatDraft.baseBranch ?? draftBranches[0] ?? ''}
+                        onChange={(e) => onDraftBranchChange?.(e.target.value || null)}
+                        className="max-w-[200px] appearance-none truncate rounded-lg bg-[var(--surface-field)] py-1 pl-7 pr-6 font-mono text-[12px] text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                      >
+                        {draftBranches.map((branch) => (
+                          <option key={branch} value={branch}>
+                            {branch}
+                          </option>
+                        ))}
+                      </select>
+                      <CaretDown
+                        size={10}
+                        weight="bold"
+                        aria-hidden="true"
+                        className="pointer-events-none absolute right-2 text-[var(--ink-muted)]"
+                      />
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    aria-pressed={newChatDraft.isolationMode === 'git_worktree'}
+                    title={
+                      newChatDraft.isolationMode === 'git_worktree'
+                        ? m.composer.worktreeActive
+                        : m.composer.worktreeDraftTooltip
+                    }
+                    onClick={() =>
+                      onDraftIsolationChange?.(
+                        newChatDraft.isolationMode === 'git_worktree'
+                          ? 'shared_tree'
+                          : 'git_worktree'
+                      )
+                    }
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] transition-colors cursor-pointer ${
+                      newChatDraft.isolationMode === 'git_worktree'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                        : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <GitBranch size={13} weight="regular" aria-hidden="true" />
+                    <span>{m.composer.worktreeToggle}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
           {!hasAnyActiveModel ? (
             <div className="flex items-center justify-between gap-4 rounded-2xl bg-[var(--surface-elevated)] px-4 py-3.5 shadow-[var(--shadow-composer)]">
               <span className="text-[13px] text-[var(--ink-secondary)]">
@@ -526,9 +740,13 @@ export function ChatStage({
                 }}
                 onKeyDown={handleKeyDown}
                 placeholder={
-                  sendShortcut === 'enter'
-                    ? m.composer.placeholderEnter
-                    : m.composer.placeholderModEnter
+                  isDraftMode
+                    ? sendShortcut === 'enter'
+                      ? m.composer.draftPlaceholderEnter
+                      : m.composer.draftPlaceholderModEnter
+                    : sendShortcut === 'enter'
+                      ? m.composer.placeholderEnter
+                      : m.composer.placeholderModEnter
                 }
                 className="w-full max-h-[180px] min-h-[44px] resize-none bg-transparent text-[14px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
               />
@@ -542,11 +760,11 @@ export function ChatStage({
                       onChange={(e) => handleModelSelectionChange(e.target.value)}
                       className="max-w-[220px] appearance-none truncate rounded-lg bg-[var(--surface-field)] py-1 pl-2.5 pr-7 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
                     >
-                      {!currentSelectionIncluded && (
+                      {!currentSelectionIncluded && effectiveModelId && (
                         <option
-                          value={buildEngineModelKey(activeAgent.engineType, activeAgent.modelId)}
+                          value={buildEngineModelKey(effectiveEngineType, effectiveModelId)}
                         >
-                          {activeAgent.modelId}
+                          {effectiveModelId}
                         </option>
                       )}
                       {enabledBridges.map((bridge) => {
@@ -577,34 +795,43 @@ export function ChatStage({
                     />
                   </div>
 
-                  {showEffortSelector && (
-                    <div className="relative inline-flex items-center">
-                      <select
-                        aria-label={m.composer.effortPrefix}
-                        value={reasoningEffort}
-                        onChange={(e) =>
-                          void onUpdateAgentConfig(activeAgent.agentId, {
-                            reasoningEffort: e.target.value as ReasoningEffortLevel
-                          })
-                        }
-                        className="appearance-none rounded-lg px-2.5 py-1 pr-6 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer bg-transparent"
-                      >
-                        {EFFORT_LEVELS.map((level) => (
-                          <option key={level} value={level}>
-                            {m.composer.effortPrefix}: {formatEffortLabel(level, locale)}
-                          </option>
-                        ))}
-                      </select>
-                      <CaretDown
-                        size={11}
-                        weight="bold"
-                        aria-hidden="true"
-                        className="pointer-events-none absolute right-1.5 text-[var(--ink-muted)]"
-                      />
-                    </div>
+                  {thinkingCapability.mode === 'always_on' && (
+                    <span
+                      title={m.composer.alwaysThinkingTooltip}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-[var(--ink-muted)] select-none"
+                    >
+                      <Sparkle size={12} weight="fill" aria-hidden="true" />
+                      <span>{m.composer.alwaysThinkingBadge}</span>
+                    </span>
                   )}
 
-                  {isInProject && (
+                  {thinkingCapability.mode === 'effort_levels' &&
+                    availableEffortOptions.length > 0 && (
+                      <div className="relative inline-flex items-center">
+                        <select
+                          aria-label={m.composer.effortPrefix}
+                          value={validEffortValue}
+                          onChange={(e) =>
+                            handleEffortChange(e.target.value as ReasoningEffortLevel)
+                          }
+                          className="appearance-none rounded-lg px-2.5 py-1 pr-6 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer bg-transparent"
+                        >
+                          {availableEffortOptions.map((level) => (
+                            <option key={level} value={level}>
+                              {m.composer.effortPrefix}: {formatEffortLabel(level, locale)}
+                            </option>
+                          ))}
+                        </select>
+                        <CaretDown
+                          size={11}
+                          weight="bold"
+                          aria-hidden="true"
+                          className="pointer-events-none absolute right-1.5 text-[var(--ink-muted)]"
+                        />
+                      </div>
+                    )}
+
+                  {!isDraftMode && activeAgent && isInProject && messages.length === 0 && (
                     <button
                       type="button"
                       aria-pressed={activeAgent.isolationMode === 'git_worktree'}

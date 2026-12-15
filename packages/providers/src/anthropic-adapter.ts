@@ -1,7 +1,10 @@
 import {
   ContextOverflowError,
+  normalizeReasoningEffort,
+  resolveModelThinkingSupport,
   type AuthStrategy,
   type CanonicalMessage,
+  type ExplicitReasoningEffort,
   type InferenceRequest,
   type ModelProviderAdapter,
   type ProviderStopReason,
@@ -37,6 +40,12 @@ export interface AnthropicAdapterOptions {
 const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
 const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
 const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' } as const;
+const ANTHROPIC_EFFORT_BUDGET_TOKENS: Readonly<Record<ExplicitReasoningEffort, number>> = {
+  low: 2_048,
+  medium: 8_192,
+  high: 16_384,
+  max: 32_768
+};
 
 interface AnthropicUsagePayload {
   input_tokens?: number;
@@ -430,19 +439,36 @@ export class AnthropicAdapter implements ModelProviderAdapter {
       });
     }
 
-    if (request.temperature !== undefined) {
-      requestBody.temperature = request.temperature;
-    }
+    const thinkingSupport = resolveModelThinkingSupport(request.model.capabilities);
+    const normalizedEffort = normalizeReasoningEffort(request.reasoningEffort);
 
+    let effectiveThinkingBudget: number | undefined;
     if (
+      thinkingSupport.mode === 'effort_levels' &&
+      normalizedEffort !== undefined &&
+      normalizedEffort !== 'default'
+    ) {
+      effectiveThinkingBudget = ANTHROPIC_EFFORT_BUDGET_TOKENS[normalizedEffort];
+    } else if (
       this.thinkingBudgetTokens !== undefined &&
       this.thinkingBudgetTokens > 0 &&
-      request.model.capabilities.thinking
+      thinkingSupport.mode !== 'none'
     ) {
+      effectiveThinkingBudget = this.thinkingBudgetTokens;
+    }
+
+    if (effectiveThinkingBudget !== undefined && effectiveThinkingBudget > 0) {
+      // Anthropic requires `max_tokens > budget_tokens` and rejects non-default `temperature`
+      // when Extended Thinking is enabled.
+      if (maxTokens <= effectiveThinkingBudget) {
+        requestBody.max_tokens = effectiveThinkingBudget + 1_024;
+      }
       requestBody.thinking = {
         type: 'enabled',
-        budget_tokens: this.thinkingBudgetTokens
+        budget_tokens: effectiveThinkingBudget
       };
+    } else if (request.temperature !== undefined) {
+      requestBody.temperature = request.temperature;
     }
 
     const serializedBody = JSON.stringify(requestBody);

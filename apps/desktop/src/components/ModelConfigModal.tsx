@@ -1,12 +1,21 @@
 import { useEffect, useId, useState, type FormEvent } from 'react';
 import {
+  ALL_REASONING_EFFORTS,
   computeOutputReserve,
   computeTriggerThreshold,
+  DEFAULT_REASONING_EFFORTS,
+  type ExplicitReasoningEffort,
   type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
-  type ProviderModelConfigItem
+  type ProviderModelConfigItem,
+  type ThinkingSupportMode
 } from '@fugue/protocol';
-import { formatTrustDomain, getMessages, type EffectiveLocale } from '../i18n';
+import {
+  formatEffortLabel,
+  formatTrustDomain,
+  getMessages,
+  type EffectiveLocale
+} from '../i18n';
 import { DialogShell } from './ui/DialogShell';
 
 export interface ModelConfigModalProps {
@@ -34,11 +43,16 @@ export function ModelConfigModal({
   const sweetSpotId = useId();
   const maxOutId = useId();
   const trustId = useId();
+  const thinkingId = useId();
 
   const [maxContextWindow, setMaxContextWindow] = useState(128_000);
   const [effectiveContextLimit, setEffectiveContextLimit] = useState(96_000);
   const [maxOutputTokens, setMaxOutputTokens] = useState(8_192);
   const [trustDomain, setTrustDomain] = useState<ModelTrustDomain>('public_cloud');
+  const [thinkingSupport, setThinkingSupport] = useState<ThinkingSupportMode>('none');
+  const [supportedEfforts, setSupportedEfforts] = useState<ExplicitReasoningEffort[]>([
+    ...DEFAULT_REASONING_EFFORTS
+  ]);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -47,8 +61,27 @@ export function ModelConfigModal({
       setEffectiveContextLimit(model.effectiveContextLimit);
       setMaxOutputTokens(model.maxOutputTokens);
       setTrustDomain(model.trustDomain);
+      const nextMode: ThinkingSupportMode = model.thinkingSupport ?? 'none';
+      setThinkingSupport(nextMode);
+      setSupportedEfforts(
+        model.supportedReasoningEfforts && model.supportedReasoningEfforts.length > 0
+          ? [...model.supportedReasoningEfforts]
+          : [...DEFAULT_REASONING_EFFORTS]
+      );
     }
   }, [model]);
+
+  const toggleEffortTier = (tier: ExplicitReasoningEffort) => {
+    setSupportedEfforts((prev) => {
+      if (prev.includes(tier)) {
+        if (prev.length <= 1) {
+          return prev;
+        }
+        return prev.filter((item) => item !== tier);
+      }
+      return ALL_REASONING_EFFORTS.filter((item) => item === tier || prev.includes(item));
+    });
+  };
 
   const safeMaxWindow = Math.max(8_192, maxContextWindow);
   const safeOutput = Math.max(1_024, Math.min(safeMaxWindow - 4_096, maxOutputTokens));
@@ -77,6 +110,10 @@ export function ModelConfigModal({
         effectiveContextLimit: clampedSweetSpot,
         maxOutputTokens: safeOutput,
         trustDomain,
+        thinkingSupport,
+        ...(thinkingSupport === 'effort_levels'
+          ? { supportedReasoningEfforts: supportedEfforts }
+          : {}),
         ...(model.baseUrl ? { baseUrl: model.baseUrl } : {})
       });
       onClose();
@@ -172,6 +209,57 @@ export function ModelConfigModal({
                 </option>
               ))}
             </select>
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <label
+              htmlFor={thinkingId}
+              className="text-[12px] font-medium text-[var(--ink-secondary)]"
+            >
+              {m.settings.thinkingSupportLabel}
+            </label>
+            <select
+              id={thinkingId}
+              value={thinkingSupport}
+              onChange={(e) => setThinkingSupport(e.target.value as ThinkingSupportMode)}
+              className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] cursor-pointer"
+            >
+              <option value="none">{m.settings.thinkingNone}</option>
+              <option value="always_on">{m.settings.thinkingAlwaysOn}</option>
+              <option value="effort_levels">{m.settings.thinkingEffortLevels}</option>
+            </select>
+
+            {thinkingSupport === 'effort_levels' && (
+              <div className="flex flex-col gap-1.5 pt-0.5">
+                <span className="text-[11.5px] text-[var(--ink-muted)]">
+                  {m.settings.thinkingTiersLabel}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {ALL_REASONING_EFFORTS.map((tier) => {
+                    const active = supportedEfforts.includes(tier);
+                    return (
+                      <button
+                        key={tier}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleEffortTier(tier)}
+                        className={`rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'bg-[var(--surface-field)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                        }`}
+                      >
+                        {formatEffortLabel(tier, locale)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <span className="text-[11.5px] leading-relaxed text-[var(--ink-muted)]">
+              {m.settings.thinkingSupportHint}
+            </span>
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-2">

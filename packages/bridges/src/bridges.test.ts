@@ -371,7 +371,7 @@ describe('@fugue/bridges CodexBridge', () => {
     });
     expect(macBridge.getResolvedBinaryPath()).toBe(MACOS_CHATGPT_CODEX_BINARY_PATH);
     expect(macBridge.getConfiguredModel()).toBe(DEFAULT_CODEX_MODEL);
-    expect(macBridge.getConfiguredReasoningEffort()).toBe('auto');
+    expect(macBridge.getConfiguredReasoningEffort()).toBe('default');
 
     // 4. Falls back to 'codex' on non-darwin or when ChatGPT.app binary is absent
     const linuxBridge = new CodexBridge({
@@ -540,8 +540,6 @@ describe('@fugue/bridges CodexBridge', () => {
       'gpt-6.3-astra',
       '-c',
       'approval_policy="never"',
-      '-c',
-      'model_reasoning_effort="high"',
       '-s',
       'workspace-write',
       '--ephemeral',
@@ -634,7 +632,7 @@ describe('@fugue/bridges CodexBridge', () => {
     let invocationCount = 0;
     const bridge = new CodexBridge({
       binaryPath: 'codex',
-      reasoningEffort: 'auto',
+      reasoningEffort: 'default',
       spawnImpl: () => {
         invocationCount += 1;
         const handle = createMockChildProcess(88800 + invocationCount);
@@ -831,16 +829,16 @@ describe('@fugue/bridges CodexBridge', () => {
       return handle.child;
     };
 
-    // Instance defaults to reasoningEffort: 'auto' and model: 'gpt-6.3-astra'
-    const autoBridge = new CodexBridge({
+    // Instance defaults to reasoningEffort: 'default' and model: 'gpt-6.3-astra'
+    const defaultBridge = new CodexBridge({
       binaryPath: 'codex',
-      reasoningEffort: 'auto',
+      reasoningEffort: 'default',
       spawnImpl
     });
 
     // Turn 1: override reasoningEffort to 'max' and model to 'gpt-6.3-pro' on a trivial typo prompt
     const turn1Events = await collectEnvelopes(
-      autoBridge.dispatchPrompt({
+      defaultBridge.dispatchPrompt({
         projectId: 'proj_dyn',
         agentId: 'agent_dyn',
         runId: 'run_dyn_1',
@@ -861,7 +859,7 @@ describe('@fugue/bridges CodexBridge', () => {
     expect(turn1Args[turn1Args.indexOf('-m') + 1]).toBe('gpt-6.3-pro');
     expect(turn1Args).toContain('model_reasoning_effort="max"');
 
-    // Turn 2: instance configured with fixed 'low' overridden back to 'auto' dynamically picks 'high'
+    // Turn 2: instance configured with fixed 'low' overridden back to 'default' omits model_reasoning_effort
     const fixedLowBridge = new CodexBridge({
       binaryPath: 'codex',
       reasoningEffort: 'low',
@@ -874,11 +872,11 @@ describe('@fugue/bridges CodexBridge', () => {
         runId: 'run_dyn_2',
         workspaceRoot: '/workspace/demo',
         prompt: 'Implement new streaming RPC endpoint with unit tests',
-        reasoningEffort: 'auto'
+        reasoningEffort: 'default'
       })
     );
     const turn2Args = capturedArgs[1] ?? [];
-    expect(turn2Args).toContain('model_reasoning_effort="high"');
+    expect(turn2Args.some((arg) => arg.startsWith('model_reasoning_effort='))).toBe(false);
     expect(turn2Args[turn2Args.indexOf('-m') + 1]).toBe(DEFAULT_CODEX_MODEL);
   });
 });

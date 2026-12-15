@@ -12,14 +12,16 @@ import {
   SqliteTemporalKnowledgeEngine,
   type EmbeddingProvider
 } from '@fugue/knowledge';
-import type {
-  BridgeConfigureRpcParams,
-  BridgeStatusSummary,
-  ModelProfile,
-  ModelProviderAdapter
+import {
+  DEFAULT_REASONING_EFFORTS,
+  type BridgeConfigureRpcParams,
+  type BridgeStatusSummary,
+  type ModelProfile,
+  type ModelProviderAdapter
 } from '@fugue/protocol';
 import {
   createProviderAdapter,
+  inferModelThinkingCapabilities,
   type fetchProviderModels,
   ModelRegistry
 } from '@fugue/providers';
@@ -45,6 +47,7 @@ import {
   type SessionBridge
 } from './session-host.js';
 import { OrchestratorStore } from './store.js';
+import { GitWorktreeManager } from './worktree-manager.js';
 
 export type DaemonEnv = Readonly<Record<string, string | undefined>>;
 
@@ -173,6 +176,18 @@ export async function startLocalDaemonFromEnv(
   // Restore user-persisted model configurations (enablement, sweet spots, custom remote models).
   for (const item of runtimeSettings.listConfiguredModels()) {
     const existing = modelRegistry.get(item.modelId);
+    const inferred = inferModelThinkingCapabilities(item.modelId, item.provider, item.dialect);
+    const thinkingSupport =
+      item.thinkingSupport ?? existing?.capabilities.thinkingSupport ?? inferred.thinkingSupport;
+    const supportedReasoningEfforts =
+      thinkingSupport === 'effort_levels'
+        ? item.supportedReasoningEfforts && item.supportedReasoningEfforts.length > 0
+          ? [...item.supportedReasoningEfforts]
+          : existing?.capabilities.supportedReasoningEfforts &&
+              existing.capabilities.supportedReasoningEfforts.length > 0
+            ? [...existing.capabilities.supportedReasoningEfforts]
+            : inferred.supportedReasoningEfforts ?? [...DEFAULT_REASONING_EFFORTS]
+        : undefined;
     const restoredProfile: ModelProfile = {
       id: item.modelId,
       displayName: item.displayName,
@@ -181,14 +196,15 @@ export async function startLocalDaemonFromEnv(
       maxContextWindow: item.maxContextWindow,
       effectiveContextLimit: item.effectiveContextLimit,
       maxOutputTokens: item.maxOutputTokens,
-      capabilities: existing?.capabilities ?? {
-        tools: true,
-        thinking:
-          item.dialect === 'deepseek-reasoning' ||
-          item.dialect === 'anthropic-messages' ||
-          item.dialect === 'gemini-native',
-        vision: item.provider === 'anthropic' || item.provider === 'gemini',
-        promptCaching: true
+      capabilities: {
+        tools: existing?.capabilities.tools ?? true,
+        thinking: thinkingSupport !== 'none',
+        vision:
+          existing?.capabilities.vision ??
+          (item.provider === 'anthropic' || item.provider === 'gemini'),
+        promptCaching: existing?.capabilities.promptCaching ?? true,
+        thinkingSupport,
+        ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {})
       },
       ...(existing?.pricingPerMillion ? { pricingPerMillion: existing.pricingPerMillion } : {}),
       trustDomain: item.trustDomain,
@@ -230,7 +246,7 @@ export async function startLocalDaemonFromEnv(
       return new CodexBridge({
         ...(cfg.binaryPath !== undefined ? { binaryPath: cfg.binaryPath } : {}),
         model: cfg.model ?? 'gpt-6.3-astra',
-        reasoningEffort: cfg.reasoningEffort ?? 'auto'
+        reasoningEffort: cfg.reasoningEffort ?? 'default'
       });
     }
     return new OpenCodeBridge({
@@ -326,6 +342,9 @@ export async function startLocalDaemonFromEnv(
 
   const generalWorkspaceRoot = path.join(dataDir, 'general-workspace');
   await orchestrator.ensureGeneralWorkspace(generalWorkspaceRoot);
+  const worktreeManager = new GitWorktreeManager({
+    worktreeBaseDir: path.join(dataDir, 'worktrees')
+  });
 
   const gateway = new LocalDaemonGateway(orchestrator, {
     ...(daemonToken !== undefined ? { daemonToken } : {}),
@@ -337,6 +356,7 @@ export async function startLocalDaemonFromEnv(
     runtimeSettings,
     configureBridge,
     generalWorkspaceRoot,
+    worktreeManager,
     ...(overrides.fetchProviderModelsImpl !== undefined
       ? { fetchProviderModelsImpl: overrides.fetchProviderModelsImpl }
       : {}),

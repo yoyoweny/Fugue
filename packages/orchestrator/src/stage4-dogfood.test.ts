@@ -1,7 +1,11 @@
+import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 import type { BridgeDispatchParams } from '@fugue/bridges';
 import {
   createEventEnvelope,
@@ -59,7 +63,7 @@ function codex(options: {
     isQuotaExhausted: () => exhausted,
     resetQuotaStatus: reset,
     getConfiguredModel: () => 'gpt-6.3-astra',
-    getConfiguredReasoningEffort: () => 'auto',
+    getConfiguredReasoningEffort: () => 'default',
     getResolvedBinaryPath: () => 'codex',
     async *dispatchPrompt(params: BridgeDispatchParams): AsyncIterable<EventEnvelope> {
       dispatch(params.prompt);
@@ -380,7 +384,7 @@ describe('Stage 4 desktop RPCs', () => {
         bridges: [
           {
             engineType: 'bridge:codex', enabled: true, available: true, binaryOrEndpoint: 'codex',
-            model: 'gpt-6.3-astra', reasoningEffort: 'auto', quotaExhausted: true
+            model: 'gpt-6.3-astra', reasoningEffort: 'default', quotaExhausted: true
           },
           {
             engineType: 'bridge:opencode', enabled: true, available: false, binaryOrEndpoint: 'https://opencode.example',
@@ -449,7 +453,7 @@ describe('Stage 4 desktop RPCs', () => {
       isAvailable: async () => true,
       isQuotaExhausted: () => false,
       getConfiguredModel: () => 'gpt-6.3-astra',
-      getConfiguredReasoningEffort: () => 'auto',
+      getConfiguredReasoningEffort: () => 'default',
       getResolvedBinaryPath: () => 'codex',
       async *dispatchPrompt(params: BridgeDispatchParams): AsyncIterable<EventEnvelope> {
         receivedDispatches.push(
@@ -644,7 +648,7 @@ describe('Stage 4 desktop RPCs', () => {
         isQuotaExhausted: () => false,
         getResolvedBinaryPath: () => cfg.binaryPath ?? 'codex',
         getConfiguredModel: () => cfg.model ?? 'gpt-6.3-astra',
-        getConfiguredReasoningEffort: () => cfg.reasoningEffort ?? 'auto',
+        getConfiguredReasoningEffort: () => cfg.reasoningEffort ?? 'default',
         dispatchPrompt: codex().bridge.dispatchPrompt
       })
     );
@@ -884,5 +888,178 @@ describe('Stage 4 desktop RPCs', () => {
     expect(restarted.modelRegistry.get('custom-remote-coder-v1')?.trustDomain).toBe('private_local');
     // Still zero probes on restart since codex was disabled
     expect(probeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports project.inspectGit (Git repo vs plain dir), baseBranch worktree creation, and native reasoningEffort forwarding', async () => {
+    const dataDir = await tempDir();
+    const gitRepoDir = await tempDir();
+    const plainDir = await tempDir();
+
+    // Initialize a real temporary git repo with main + feat/login branches
+    const git = (args: string[]) =>
+      execFileAsync('git', args, {
+        cwd: gitRepoDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com'
+        }
+      });
+    await git(['init', '-b', 'main']);
+    await writeFile(join(gitRepoDir, 'README.md'), '# Demo Repo\n', 'utf8');
+    await git(['add', 'README.md']);
+    await git(['commit', '-m', 'init']);
+    await git(['checkout', '-b', 'feat/login']);
+    await git(['checkout', 'main']);
+
+    const capturedNativeRequests: InferenceRequest[] = [];
+    const mockNativeProvider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference(request: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+        capturedNativeRequests.push(request);
+        yield { type: 'text_delta', delta: 'native reasoning ack' };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    };
+
+    const daemon = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dataDir },
+      {
+        emitBeaconToStdout: false,
+        sseHeartbeatMs: 0,
+        provider: mockNativeProvider
+      }
+    );
+    cleanup.push(() => daemon.shutdown());
+
+    const rpc = async <T = unknown>(
+      method: string,
+      params: Record<string, unknown> = {}
+    ): Promise<JsonRpcResponse<T>> => {
+      const response = await fetch(`${daemon.started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${daemon.started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()) as JsonRpcResponse<T>;
+    };
+
+    const gitProjRes = await rpc<{ projectId: string }>('project.register', {
+      name: 'Git Repo',
+      workspaceRoot: gitRepoDir
+    });
+    const plainProjRes = await rpc<{ projectId: string }>('project.register', {
+      name: 'Plain Folder',
+      workspaceRoot: plainDir
+    });
+    expect('result' in gitProjRes && 'result' in plainProjRes).toBe(true);
+    if (!('result' in gitProjRes) || !('result' in plainProjRes)) return;
+
+    const gitInspect = await rpc<{
+      projectId: string;
+      isGitRepo: boolean;
+      currentBranch?: string;
+      branches: string[];
+      hasChanges?: boolean;
+    }>('project.inspectGit', { projectId: gitProjRes.result.projectId });
+    expect(gitInspect).toMatchObject({
+      result: {
+        projectId: gitProjRes.result.projectId,
+        isGitRepo: true,
+        currentBranch: 'main',
+        hasChanges: false
+      }
+    });
+    if ('result' in gitInspect) {
+      expect(gitInspect.result.branches).toEqual(expect.arrayContaining(['main', 'feat/login']));
+    }
+
+    const plainInspect = await rpc<{
+      projectId: string;
+      isGitRepo: boolean;
+      branches: string[];
+    }>('project.inspectGit', { projectId: plainProjRes.result.projectId });
+    expect(plainInspect).toMatchObject({
+      result: {
+        projectId: plainProjRes.result.projectId,
+        isGitRepo: false,
+        branches: []
+      }
+    });
+
+    // Create a native reasoning agent (o3) with baseBranch='feat/login', git_worktree, and reasoningEffort='high'
+    const createdAgentRes = await rpc<{
+      agentId: string;
+      baseBranch?: string;
+      worktreeBranch?: string;
+      worktreePath?: string;
+    }>('agent.create', {
+      projectId: gitProjRes.result.projectId,
+      displayName: '登录架构',
+      engineType: 'native',
+      modelId: 'o3',
+      isolationMode: 'git_worktree',
+      baseBranch: 'feat/login',
+      reasoningEffort: 'high'
+    });
+    expect(createdAgentRes).toMatchObject({
+      result: {
+        baseBranch: 'feat/login',
+        worktreeBranch: expect.stringMatching(/^ca\//),
+        worktreePath: expect.any(String)
+      }
+    });
+    if (!('result' in createdAgentRes)) return;
+
+    // Send a native prompt and verify reasoningEffort='high' reaches NativeRuntimeKernel -> Provider
+    await rpc('session.send', {
+      projectId: gitProjRes.result.projectId,
+      agentId: createdAgentRes.result.agentId,
+      prompt: 'Review auth flow'
+    });
+    await daemon.sessionHost.waitForAgentIdle(createdAgentRes.result.agentId);
+    expect(capturedNativeRequests[0]?.reasoningEffort).toBe('high');
+
+    // Legacy 'auto' normalizes cleanly to 'default' without validation error
+    await rpc('session.send', {
+      projectId: gitProjRes.result.projectId,
+      agentId: createdAgentRes.result.agentId,
+      prompt: 'Follow up with legacy auto value',
+      reasoningEffort: 'auto'
+    });
+    await daemon.sessionHost.waitForAgentIdle(createdAgentRes.result.agentId);
+    expect(capturedNativeRequests[1]?.reasoningEffort).toBe('default');
+
+    // Persisted thinkingSupport override on model.updateConfig survives restart
+    const overrideRes = await rpc<{ thinkingSupport?: string; supportedReasoningEfforts?: string[] }>(
+      'model.updateConfig',
+      {
+        modelId: 'custom-proxy-reasoner',
+        provider: 'openai-compat',
+        dialect: 'openai-standard',
+        enabled: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'high']
+      }
+    );
+    expect(overrideRes).toMatchObject({
+      result: {
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'high']
+      }
+    });
+    expect(daemon.modelRegistry.get('custom-proxy-reasoner')?.capabilities.thinkingSupport).toBe(
+      'effort_levels'
+    );
+    expect(
+      daemon.modelRegistry.get('custom-proxy-reasoner')?.capabilities.supportedReasoningEfforts
+    ).toEqual(['low', 'high']);
   });
 });

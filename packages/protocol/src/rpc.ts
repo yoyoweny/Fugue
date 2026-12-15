@@ -6,7 +6,16 @@ import type {
   ModelTrustDomain,
   TemporalDocStatus
 } from './knowledge.js';
-import type { ModelProfile, ProviderDialect, ProviderFamily } from './models.js';
+import type {
+  ExplicitReasoningEffort,
+  ModelProfile,
+  ProviderDialect,
+  ProviderFamily,
+  ReasoningEffortLevel,
+  ThinkingSupportMode
+} from './models.js';
+
+export type { ExplicitReasoningEffort, ReasoningEffortLevel, ThinkingSupportMode } from './models.js';
 
 export interface DaemonHandshakeBeacon {
   port: number;
@@ -50,7 +59,28 @@ export interface SessionSubscribeRpcResult {
   events: EventEnvelope[];
 }
 
-export type ReasoningEffortLevel = 'auto' | 'low' | 'medium' | 'high' | 'max';
+export interface ProjectInspectGitRpcParams {
+  projectId: string;
+}
+
+export interface ProjectInspectGitRpcResult {
+  projectId: string;
+  isGitRepo: boolean;
+  currentBranch?: string;
+  branches: string[];
+  hasChanges?: boolean;
+}
+
+export interface AgentCreateRpcParams {
+  projectId: string;
+  displayName: string;
+  engineType: AgentEngineType;
+  modelId: string;
+  isolationMode: WorkspaceIsolationMode;
+  baseBranch?: string;
+  worktreeBranch?: string;
+  reasoningEffort?: ReasoningEffortLevel;
+}
 
 export interface SessionSendRpcParams {
   projectId: string;
@@ -60,7 +90,7 @@ export interface SessionSendRpcParams {
   hardConstraints?: string[];
   activeSubPath?: string;
   compactFocus?: string;
-  /** Optional per-turn reasoning effort override (used by CodexBridge / reasoning models). */
+  /** Optional per-turn reasoning effort override (used by native reasoning models and external bridges). */
   reasoningEffort?: ReasoningEffortLevel;
 }
 
@@ -237,6 +267,8 @@ export interface ProviderFetchedModelItem {
   maxContextWindow: number;
   effectiveContextLimit: number;
   maxOutputTokens: number;
+  thinkingSupport?: ThinkingSupportMode;
+  supportedReasoningEfforts?: ExplicitReasoningEffort[];
 }
 
 export interface ProviderFetchModelsRpcResult {
@@ -257,6 +289,8 @@ export interface ProviderModelConfigItem {
   maxOutputTokens: number;
   trustDomain: ModelTrustDomain;
   baseUrl?: string;
+  thinkingSupport?: ThinkingSupportMode;
+  supportedReasoningEfforts?: ExplicitReasoningEffort[];
 }
 
 export interface ModelListConfiguredRpcResult {
@@ -274,6 +308,8 @@ export interface ModelUpdateConfigRpcParams {
   maxOutputTokens?: number;
   trustDomain?: ModelTrustDomain;
   baseUrl?: string;
+  thinkingSupport?: ThinkingSupportMode;
+  supportedReasoningEfforts?: ExplicitReasoningEffort[];
 }
 
 export interface AgentUpdateConfigRpcParams {

@@ -11,19 +11,20 @@ import {
   Trash,
   X
 } from '@phosphor-icons/react';
-import type {
-  BridgeConfigureRpcParams,
-  BridgeStatusSummary,
-  KnowledgeCollection,
-  KnowledgeDocumentMeta,
-  ModelUpdateConfigRpcParams,
-  ProviderCredentialStatus,
-  ProviderDialect,
-  ProviderFamily,
-  ProviderFetchedModelItem,
-  ProviderFetchModelsRpcResult,
-  ProviderModelConfigItem,
-  ReasoningEffortLevel
+import {
+  normalizeReasoningEffort,
+  type BridgeConfigureRpcParams,
+  type BridgeStatusSummary,
+  type KnowledgeCollection,
+  type KnowledgeDocumentMeta,
+  type ModelUpdateConfigRpcParams,
+  type ProviderCredentialStatus,
+  type ProviderDialect,
+  type ProviderFamily,
+  type ProviderFetchedModelItem,
+  type ProviderFetchModelsRpcResult,
+  type ProviderModelConfigItem,
+  type ReasoningEffortLevel
 } from '@fugue/protocol';
 import {
   formatEffortLabel,
@@ -125,7 +126,7 @@ const API_PRESETS: readonly ApiProviderPreset[] = [
   }
 ];
 
-const EFFORT_LEVELS: readonly ReasoningEffortLevel[] = ['auto', 'low', 'medium', 'high', 'max'];
+const EFFORT_LEVELS: readonly ReasoningEffortLevel[] = ['default', 'low', 'medium', 'high', 'max'];
 
 export function SettingsDialog({
   open,
@@ -207,7 +208,11 @@ export function SettingsDialog({
         effectiveContextLimit: item.effectiveContextLimit,
         maxOutputTokens: item.maxOutputTokens,
         trustDomain: 'public_cloud',
-        ...(activeBaseUrlValue.trim() ? { baseUrl: activeBaseUrlValue.trim() } : {})
+        ...(activeBaseUrlValue.trim() ? { baseUrl: activeBaseUrlValue.trim() } : {}),
+        ...(item.thinkingSupport !== undefined ? { thinkingSupport: item.thinkingSupport } : {}),
+        ...(item.supportedReasoningEfforts !== undefined
+          ? { supportedReasoningEfforts: [...item.supportedReasoningEfforts] }
+          : {})
       });
     }
     for (const cfg of configuredModels) {
@@ -291,6 +296,10 @@ export function SettingsDialog({
         effectiveContextLimit: item.effectiveContextLimit,
         maxOutputTokens: item.maxOutputTokens,
         trustDomain: item.trustDomain,
+        ...(item.thinkingSupport !== undefined ? { thinkingSupport: item.thinkingSupport } : {}),
+        ...(item.supportedReasoningEfforts !== undefined
+          ? { supportedReasoningEfforts: [...item.supportedReasoningEfforts] }
+          : {}),
         ...(item.baseUrl ? { baseUrl: item.baseUrl } : {})
       });
     } catch (err) {
@@ -341,7 +350,8 @@ export function SettingsDialog({
       const modelDraft = bridgeModelDrafts[engineType] ?? activeBridge?.model;
       const effortDraft =
         bridgeEffortDrafts[engineType] ??
-        ((activeBridge?.reasoningEffort as ReasoningEffortLevel | undefined) ?? 'auto');
+        normalizeReasoningEffort(activeBridge?.reasoningEffort) ??
+        'default';
       const fallbackDraft =
         bridgeFallbackDrafts[engineType] ?? activeBridge?.fallbackModelId ?? '';
 
@@ -939,8 +949,8 @@ export function SettingsDialog({
                               <select
                                 value={
                                   bridgeEffortDrafts[activeBridgeType] ??
-                                  ((activeBridge.reasoningEffort as ReasoningEffortLevel | undefined) ??
-                                    'auto')
+                                  normalizeReasoningEffort(activeBridge.reasoningEffort) ??
+                                  'default'
                                 }
                                 onChange={(e) =>
                                   setBridgeEffortDrafts((prev) => ({

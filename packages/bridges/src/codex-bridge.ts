@@ -1,6 +1,10 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import type { EventEnvelope, ReasoningEffortLevel } from '@fugue/protocol';
+import {
+  normalizeReasoningEffort,
+  type EventEnvelope,
+  type ReasoningEffortLevel
+} from '@fugue/protocol';
 import {
   addUsage,
   BridgeEventSequencer,
@@ -40,7 +44,7 @@ export interface CodexBridgeOptions {
   binaryPath?: string;
   /** Target Codex model passed via `-m <model>` (default: 'gpt-6.3-astra'). */
   model?: string;
-  /** Reasoning effort policy passed via `-c model_reasoning_effort=...` (default: 'auto'). */
+  /** Reasoning effort policy passed via `-c model_reasoning_effort=...` (default: 'default', which omits the flag to use Codex CLI's native default). */
   reasoningEffort?: CodexReasoningEffort;
   /** Sandbox permission mode passed via `-s <sandboxMode>` (default: 'workspace-write'). */
   sandboxMode?: CodexSandboxMode;
@@ -82,7 +86,7 @@ export const CODEX_NON_INTERACTIVE_ENV: Readonly<Record<string, string>> = {
 
 const DEFAULT_BINARY_FALLBACK = 'codex';
 const DEFAULT_BASE_ARGS: readonly string[] = ['exec', '--json'];
-const DEFAULT_REASONING_EFFORT: CodexReasoningEffort = 'auto';
+const DEFAULT_REASONING_EFFORT: CodexReasoningEffort = 'default';
 const DEFAULT_SANDBOX_MODE: CodexSandboxMode = 'workspace-write';
 const DEFAULT_APPROVAL_POLICY: CodexApprovalPolicy = 'never';
 const DEFAULT_TIMEOUT_MS = 600_000;
@@ -381,7 +385,8 @@ export class CodexBridge implements ExternalRuntimeBridge {
       existsSyncImpl: options.existsSyncImpl
     });
     this.model = options.model?.trim() || DEFAULT_CODEX_MODEL;
-    this.reasoningEffort = options.reasoningEffort ?? DEFAULT_REASONING_EFFORT;
+    this.reasoningEffort =
+      normalizeReasoningEffort(options.reasoningEffort) ?? DEFAULT_REASONING_EFFORT;
     this.sandboxMode = options.sandboxMode ?? DEFAULT_SANDBOX_MODE;
     this.approvalPolicy = options.approvalPolicy ?? DEFAULT_APPROVAL_POLICY;
     this.ephemeral = options.ephemeral ?? true;
@@ -527,22 +532,19 @@ export class CodexBridge implements ExternalRuntimeBridge {
       return;
     }
 
-    const effectiveEffortConfig = params.reasoningEffort ?? this.reasoningEffort;
-    const resolvedEffort =
-      effectiveEffortConfig === 'auto'
-        ? selectDynamicReasoningEffort(params.prompt)
-        : effectiveEffortConfig;
+    const effectiveEffortConfig =
+      normalizeReasoningEffort(params.reasoningEffort) ?? this.reasoningEffort;
 
     const managedArgs: string[] = [
       '-m',
       effectiveModel,
       '-c',
-      `approval_policy="${this.approvalPolicy}"`,
-      '-c',
-      `model_reasoning_effort="${resolvedEffort}"`,
-      '-s',
-      this.sandboxMode
+      `approval_policy="${this.approvalPolicy}"`
     ];
+    if (effectiveEffortConfig !== 'default') {
+      managedArgs.push('-c', `model_reasoning_effort="${effectiveEffortConfig}"`);
+    }
+    managedArgs.push('-s', this.sandboxMode);
     if (this.ephemeral) {
       managedArgs.push('--ephemeral');
     }
