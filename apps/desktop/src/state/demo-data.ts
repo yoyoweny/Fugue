@@ -41,6 +41,36 @@ export type RightPanelTabId =
   | 'inspector'
   | 'swarm';
 
+export type WorkbenchPaneTabKind =
+  | 'new-tab'
+  | 'files'
+  | 'terminal'
+  | 'diff'
+  | 'browser'
+  | 'subchat'
+  | 'swarm'
+  | 'inspector';
+
+export interface WorkbenchPaneTab {
+  id: string;
+  kind: WorkbenchPaneTabKind;
+  title: string;
+  filePath?: string;
+  url?: string;
+  ptySessionId?: string;
+  createdAt: number;
+}
+
+export interface OpenWorkbenchTabSpec {
+  kind: WorkbenchPaneTabKind;
+  title?: string;
+  filePath?: string;
+  url?: string;
+  ptySessionId?: string;
+  id?: string;
+  reuseSingleton?: boolean;
+}
+
 export interface PendingUserChoice {
   callId: string;
   projectId: string;

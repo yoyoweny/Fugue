@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clampSwarmMaxWorkers,
   computeDefaultEffectiveContextLimit,
   computeRrfScore,
   computeTriggerThreshold,
@@ -7,7 +8,10 @@ import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_GENERAL_USER_PREFERENCES,
   DEFAULT_REASONING_EFFORTS,
+  DEFAULT_SWARM_MAX_WORKERS,
   inferProviderAccountId,
+  MAX_SWARM_MAX_WORKERS,
+  MIN_SWARM_MAX_WORKERS,
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   resolveAllowedClearanceTiers,
@@ -561,5 +565,12 @@ describe('@fugue/protocol core invariants', () => {
     expect(choiceEnv.payload.type).toBe('interaction.choice_requested');
     expect(urlEnv.payload.type).toBe('ui.open_url');
     expect(swarmEnv.payload.type).toBe('swarm.updated');
+    expect(MIN_SWARM_MAX_WORKERS).toBe(3);
+    expect(DEFAULT_SWARM_MAX_WORKERS).toBe(5);
+    expect(MAX_SWARM_MAX_WORKERS).toBe(8);
+    expect(clampSwarmMaxWorkers(1)).toBe(3);
+    expect(clampSwarmMaxWorkers(6.4)).toBe(6);
+    expect(clampSwarmMaxWorkers(19)).toBe(8);
+    expect(clampSwarmMaxWorkers(undefined)).toBe(5);
   });
 });

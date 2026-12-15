@@ -28,6 +28,7 @@ import {
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   resolveAllowedClearanceTiers,
+  resolveModelThinkingSupport,
   type AccessClearanceTier,
   type AgentEngineType,
   type AgentInstanceSummary,
@@ -38,6 +39,7 @@ import {
   type ContentBlock,
   type EventEnvelope,
   type ExecutionPermissionPolicy,
+  type ExplicitReasoningEffort,
   type FileLeaseCoordinator,
   type GeneralUserPreferences,
   type InboxMessageDrainer,
@@ -74,6 +76,7 @@ import {
   type AgentWakeupEvent,
   type LocalWorkspaceOrchestrator
 } from './orchestrator.js';
+import { AdaptiveResourceGovernor } from './resource-governor.js';
 import type {
   SwarmEngine,
   SwarmRunCompletionInfo,
@@ -192,6 +195,8 @@ export interface AgentSessionHostOptions {
   generalTools?: SandboxedTool[] | ToolSetFactory;
   /** Optional Native SwarmEngine for autonomous multi-agent swarm coordination. */
   swarmEngine?: SwarmEngine;
+  /** Optional hardware-adaptive resource governor throttling heavy shell/build tools cleanly. */
+  resourceGovernor?: AdaptiveResourceGovernor;
   /** Optional post-tool verification hooks forwarded to default NativeRuntimeKernel instances. */
   verificationHooks?: PostToolVerificationHook[];
   /** Optional extra NativeRuntimeKernel options (approvalHandler is always wired by AgentSessionHost). */
@@ -482,10 +487,99 @@ function toTierOverrideMap(
   return out;
 }
 
+const REASONING_EFFORT_RANK_ORDER: readonly Exclude<ExplicitReasoningEffort, 'none'>[] = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+];
+
+/**
+ * Reconciles a requested or agent-stored reasoning effort against the target model's
+ * live thinking capabilities so switching mid-session from e.g. `xhigh` on an effort-tier
+ * model to a `none` or `always_on` model never forwards an incompatible effort parameter.
+ */
+export function reconcileReasoningEffortForModel(
+  effort: ReasoningEffortLevel | undefined,
+  model: ModelProfile
+): ReasoningEffortLevel | undefined {
+  if (effort === undefined || effort === 'default') {
+    return effort;
+  }
+  const support = resolveModelThinkingSupport(model.capabilities);
+  if (support.mode === 'none' || support.mode === 'always_on') {
+    return undefined;
+  }
+  if (support.efforts.includes(effort)) {
+    return effort;
+  }
+  if (effort === 'none') {
+    return undefined;
+  }
+  const targetRank = REASONING_EFFORT_RANK_ORDER.indexOf(effort);
+  if (targetRank < 0) {
+    return undefined;
+  }
+  let best: Exclude<ExplicitReasoningEffort, 'none'> | undefined;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < REASONING_EFFORT_RANK_ORDER.length; i += 1) {
+    const candidate = REASONING_EFFORT_RANK_ORDER[i];
+    if (!candidate || !support.efforts.includes(candidate)) {
+      continue;
+    }
+    const dist = Math.abs(i - targetRank);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function cloneCanonicalBlock(block: ContentBlock): ContentBlock {
+  switch (block.type) {
+    case 'text':
+      return { type: 'text', text: block.text };
+    case 'thinking':
+      return {
+        type: 'thinking',
+        thinking: block.thinking,
+        ...(block.originProvider !== undefined ? { originProvider: block.originProvider } : {}),
+        ...(block.originModelId !== undefined ? { originModelId: block.originModelId } : {}),
+        ...(block.providerOpaqueMeta !== undefined
+          ? { providerOpaqueMeta: { ...block.providerOpaqueMeta } }
+          : {})
+      };
+    case 'tool_call':
+      return {
+        type: 'tool_call',
+        callId: block.callId,
+        toolName: block.toolName,
+        args: { ...block.args },
+        ...(block.rawArgumentsJson !== undefined
+          ? { rawArgumentsJson: block.rawArgumentsJson }
+          : {})
+      };
+    case 'tool_result':
+      return {
+        type: 'tool_result',
+        callId: block.callId,
+        toolName: block.toolName,
+        content: block.content,
+        isError: block.isError,
+        ...(block.archivedArtifactPath !== undefined
+          ? { archivedArtifactPath: block.archivedArtifactPath }
+          : {})
+      };
+  }
+}
+
 function cloneCanonicalMessages(messages: readonly CanonicalMessage[]): CanonicalMessage[] {
   return messages.map((msg) => ({
     ...msg,
-    blocks: msg.blocks.map((block) => ({ ...block }))
+    blocks: msg.blocks.map(cloneCanonicalBlock)
   }));
 }
 
@@ -713,6 +807,7 @@ export function createRecallSessionHistoryTool(deps: {
 export class AgentSessionHost implements SwarmSessionHostBridge {
   readonly orchestrator: LocalWorkspaceOrchestrator;
   readonly fileLease: InMemoryFileLeaseCoordinator;
+  readonly resourceGovernor: AdaptiveResourceGovernor;
   readonly knowledge?: TemporalKnowledgeEngine;
   readonly anchors: Tier0AnchorStore;
   readonly trace: TraceRecorder;
@@ -767,6 +862,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     this.fileLease =
       options.fileLease ??
       new InMemoryFileLeaseCoordinator(options.now ? { now: options.now } : {});
+    this.resourceGovernor =
+      options.resourceGovernor ??
+      new AdaptiveResourceGovernor(options.now ? { now: options.now } : {});
     this.knowledge = options.knowledge;
     this.anchors = options.anchors ?? new InMemoryTier0AnchorStore();
     this.trace = options.trace ?? NOOP_TRACE_RECORDER;
@@ -1093,6 +1191,10 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
 
   setAgentModelProfile(agentId: string, profile: ModelProfile): void {
     this.agentModelOverrides.set(agentId, profile);
+  }
+
+  clearAgentModelProfile(agentId: string): void {
+    this.agentModelOverrides.delete(agentId);
   }
 
   setAgentReasoningEffort(agentId: string, effort: ReasoningEffortLevel | undefined): void {
@@ -1567,9 +1669,11 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       createdAt: now
     });
 
-    const reasoningEffort =
+    const reasoningEffort = reconcileReasoningEffortForModel(
       normalizeReasoningEffort(params.reasoningEffort) ??
-      this.resolveEffectiveReasoningEffort(agent);
+        this.resolveEffectiveReasoningEffort(agent),
+      model
+    );
 
     const textParts: string[] = [];
     const thinkingParts: string[] = [];
@@ -1798,9 +1902,11 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
 
     // Set synchronously BEFORE any async step to prevent duplicate concurrent launches.
     session.activeRun = activeState;
+    const releaseRunTrack = this.resourceGovernor.trackRunStart();
 
     const promise = this.executeRun(project, agent, session, runId, controller, params).finally(
       () => {
+        releaseRunTrack();
         if (session.activeRun === activeState) {
           session.activeRun = undefined;
         }
@@ -1996,9 +2102,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       return session.inbox.splice(0, session.inbox.length);
     };
 
-    const effectiveReasoningEffort = this.resolveEffectiveReasoningEffort(
-      agent,
-      params.reasoningEffort
+    const effectiveReasoningEffort = reconcileReasoningEffortForModel(
+      this.resolveEffectiveReasoningEffort(agent, params.reasoningEffort),
+      model
     );
     const hasPermissionPolicy =
       this.getPermissionPolicy !== undefined ||
@@ -2607,7 +2713,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
 
   private async resolveModel(agent: AgentInstanceSummary, fallbackModelId?: string): Promise<ModelProfile> {
     const explicit = this.agentModelOverrides.get(agent.agentId);
-    if (explicit) {
+    if (explicit && explicit.id === agent.modelId) {
       return explicit;
     }
     if (this.resolveModelFn) {
@@ -2617,6 +2723,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       if (!id) continue;
       const profile = this.modelRegistry.get(id) ?? this.externalModelRegistry?.get(id);
       if (profile) return profile;
+    }
+    if (explicit) {
+      return explicit;
     }
     throw new OrchestratorNotFoundError(
       `No ModelProfile resolved for agent "${agent.agentId}" (modelId="${agent.modelId}").`
@@ -2634,9 +2743,10 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
 
     const baseTools = isGeneralChat
       ? []
-      : typeof this.baseToolsOption === 'function'
-        ? await this.baseToolsOption({ project, agent, model, allowedTiers })
-        : [...(this.baseToolsOption ?? [])];
+      : (typeof this.baseToolsOption === 'function'
+          ? await this.baseToolsOption({ project, agent, model, allowedTiers })
+          : [...(this.baseToolsOption ?? [])]
+        ).map((tool) => this.wrapHeavyToolIfNeeded(tool));
 
     const generalTools =
       typeof this.generalToolsOption === 'function'
@@ -2722,6 +2832,17 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       }
     }
     return [...mergedCoreAndLayer2, ...uniqueExtras];
+  }
+
+  private wrapHeavyToolIfNeeded(tool: SandboxedTool): SandboxedTool {
+    if (tool.definition.name !== 'run_shell') {
+      return tool;
+    }
+    return {
+      definition: tool.definition,
+      execute: (args, ctx) =>
+        this.resourceGovernor.withHeavySlot(() => tool.execute(args, ctx), ctx.signal)
+    };
   }
 
   private async resolveRuntime(ctx: AgentRuntimeFactoryContext): Promise<AgentRuntime> {

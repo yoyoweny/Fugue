@@ -343,7 +343,7 @@ function ModelConfigFormBody({
       onSubmit={handleSubmit}
       className={
         isInline
-          ? 'mx-auto flex w-full max-w-[700px] flex-col gap-6'
+          ? 'mx-auto flex w-full max-w-[680px] flex-col gap-9'
           : 'flex flex-1 flex-col gap-5 overflow-y-auto px-6 pb-5'
       }
     >
@@ -374,7 +374,7 @@ function ModelConfigFormBody({
             </h2>
           </div>
 
-          <span className="shrink-0 rounded-lg bg-[var(--surface-elevated)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-secondary)] ring-1 ring-inset ring-[var(--edge-whisper)] tabular-nums">
+          <span className="shrink-0 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-secondary)] tabular-nums">
             {model.modelId} · {formatCompactTokens(safeMaxWindow)}
           </span>
         </div>
@@ -394,14 +394,14 @@ function ModelConfigFormBody({
       {/* Group 1: Context Budget */}
       <div className="flex flex-col">
         {isInline && (
-          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+          <div className="border-b border-[var(--edge-whisper)] pb-2.5 text-[12.5px] font-semibold text-[var(--ink-primary)]">
             {zh ? '上下文预算' : 'Context Budget'}
           </div>
         )}
         <div
           className={
             isInline
-              ? 'flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]'
+              ? 'flex flex-col divide-y divide-[var(--edge-whisper)]'
               : 'flex flex-col gap-4'
           }
         >
@@ -521,14 +521,14 @@ function ModelConfigFormBody({
       {/* Group 2: Reasoning & Thinking Capability */}
       <div className="flex flex-col">
         {isInline && (
-          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+          <div className="border-b border-[var(--edge-whisper)] pb-2.5 text-[12.5px] font-semibold text-[var(--ink-primary)]">
             {zh ? '思考与推理能力' : 'Reasoning & Thinking'}
           </div>
         )}
         <div
           className={
             isInline
-              ? 'flex flex-col gap-3.5 rounded-2xl bg-[var(--surface-elevated)] px-5 py-4 ring-1 ring-inset ring-[var(--edge-whisper)]'
+              ? 'flex flex-col gap-3.5 pt-4'
               : 'flex flex-col gap-2.5'
           }
         >
@@ -598,14 +598,14 @@ function ModelConfigFormBody({
       {/* Group 3: Data Privacy & Knowledge Clearance */}
       <div className="flex flex-col">
         {isInline && (
-          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+          <div className="border-b border-[var(--edge-whisper)] pb-2.5 text-[12.5px] font-semibold text-[var(--ink-primary)]">
             {zh ? '数据与权限' : 'Privacy & Clearance'}
           </div>
         )}
         <div
           className={
             isInline
-              ? 'flex flex-col gap-2.5 rounded-2xl bg-[var(--surface-elevated)] px-5 py-4 ring-1 ring-inset ring-[var(--edge-whisper)]'
+              ? 'flex flex-col gap-2.5 pt-4'
               : 'flex flex-col gap-2'
           }
         >

@@ -249,12 +249,12 @@ export function SelectMenu<T extends string>({
   const triggerSurface =
     variant === 'ghost'
       ? tone === 'amber'
-        ? `bg-[var(--tone-amber-soft)] text-[var(--tone-amber)] hover:ring-1 hover:ring-inset hover:ring-[var(--tone-amber-ring)]${
-            open ? ' ring-1 ring-inset ring-[var(--tone-amber-ring)]' : ''
-          }`
-        : `${
+        ? `${
             open ? 'bg-[var(--surface-active)]' : 'bg-transparent hover:bg-[var(--surface-hover)]'
-          } text-[var(--ink-primary)]`
+          } text-[var(--tone-amber)] font-medium`
+        : `${
+            open ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]' : 'bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+          }`
       : tone === 'amber'
         ? 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)] ring-1 ring-inset ring-[var(--tone-amber-ring)]'
         : surface === 'nested'

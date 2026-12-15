@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  AgentInstanceSummary,
-  CollabGroupMember,
-  SandboxedTool,
-  SwarmBoardEntry,
-  SwarmSessionSnapshot,
-  SwarmWorkerState,
-  SwarmWorkerStatus,
-  SwarmWorkspaceMode,
-  ToolExecutionContext,
-  ToolExecutionResult
+import {
+  clampSwarmMaxWorkers,
+  DEFAULT_SWARM_MAX_WORKERS,
+  type AgentInstanceSummary,
+  type CollabGroupMember,
+  type SandboxedTool,
+  type SwarmBoardEntry,
+  type SwarmSessionSnapshot,
+  type SwarmWorkerState,
+  type SwarmWorkerStatus,
+  type SwarmWorkspaceMode,
+  type ToolExecutionContext,
+  type ToolExecutionResult
 } from '@fugue/protocol';
 import {
   CrossProjectIsolationError,
@@ -49,8 +51,10 @@ export interface SwarmEngineOptions {
   orchestrator: LocalWorkspaceOrchestrator;
   sessionHost: SwarmSessionHostBridge;
   worktreeManager?: GitWorktreeManager;
-  /** Maximum simultaneous active workers per swarm. Default: 5. */
+  /** Maximum simultaneous active workers per swarm when getMaxWorkers is omitted. Default: 5. */
   defaultMaxWorkers?: number;
+  /** Optional dynamic provider returning the configured Swarm max workers cap (clamped 3..8, default 5). */
+  getMaxWorkers?: () => number | undefined;
   /** Zero-token stall watchdog delay in ms when all agents are idle while active workers remain. Default: 45_000 (0 disables timer). */
   stallTimeoutMs?: number;
   /** Optional clock provider for deterministic tests. */
@@ -236,6 +240,7 @@ export class SwarmEngine {
   private readonly sessionHost: SwarmSessionHostBridge;
   private readonly worktreeManager?: GitWorktreeManager;
   private readonly defaultMaxWorkers: number;
+  private readonly getMaxWorkers?: () => number | undefined;
   private readonly stallTimeoutMs: number;
   private readonly nowFn: () => number;
 
@@ -248,9 +253,21 @@ export class SwarmEngine {
     this.orchestrator = options.orchestrator;
     this.sessionHost = options.sessionHost;
     this.worktreeManager = options.worktreeManager;
-    this.defaultMaxWorkers = Math.max(1, options.defaultMaxWorkers ?? 5);
+    this.defaultMaxWorkers = Math.max(1, options.defaultMaxWorkers ?? DEFAULT_SWARM_MAX_WORKERS);
+    this.getMaxWorkers = options.getMaxWorkers;
     this.stallTimeoutMs = Math.max(0, options.stallTimeoutMs ?? 45_000);
     this.nowFn = options.now ?? Date.now;
+  }
+
+  resolveMaxWorkers(): number {
+    if (this.getMaxWorkers) {
+      const configured = this.getMaxWorkers();
+      if (configured !== undefined) {
+        return clampSwarmMaxWorkers(configured, DEFAULT_SWARM_MAX_WORKERS);
+      }
+      return clampSwarmMaxWorkers(this.defaultMaxWorkers, DEFAULT_SWARM_MAX_WORKERS);
+    }
+    return this.defaultMaxWorkers;
   }
 
   close(): void {
@@ -311,12 +328,12 @@ export class SwarmEngine {
         return undefined;
       }
       return [
-        `## Native Swarm Worker Protocol`,
-        `You are worker "@${worker.name}" in Swarm "${session.title}" (${session.swarmId}).`,
-        `Role & Ownership: ${worker.roleDirective}`,
-        `Shared Goal: ${session.goal}`,
-        `Use swarm_post_board to post concise findings or deliverables (tag @coordinator or @<peer> to wake them; prefix completed deliverables with "[done]").`,
-        `Use swarm_read_board to inspect prior posts, and swarm_wait_board({ sinceSeq }) to sleep at zero token cost when waiting on a teammate—then end your turn cleanly.`
+        `## Native Swarm Worker`,
+        `You are @${worker.name} in Swarm "${session.title}" (${session.swarmId}).`,
+        `Ownership: ${worker.roleDirective}`,
+        `Goal: ${session.goal}`,
+        `Focus cleanly on your owned scope. Post concise, actionable updates via swarm_post_board tagging @coordinator or @<peer> (prefix finished deliverables with "[done]", reference prior posts by #seq, and never dump huge files/logs onto the board).`,
+        `Use swarm_read_board for missed posts and swarm_wait_board({ sinceSeq }) to sleep at zero token cost when waiting on a peer—then end your turn cleanly.`
       ].join('\n');
     }
 
@@ -330,11 +347,13 @@ export class SwarmEngine {
       return undefined;
     }
 
+    const maxWorkers = this.resolveMaxWorkers();
     return [
-      `## Native Swarm Coordinator Protocol`,
-      `You are the Swarm Coordinator (@coordinator) with dynamic multi-agent tools: swarm_spawn_worker, swarm_post_board, swarm_read_board, swarm_wait_board, swarm_status, swarm_retire_worker.`,
-      `Decompose multi-track tasks into focused parallel workers (up to ${this.defaultMaxWorkers} concurrent). You may assign specialized models per worker via modelId and isolated Git worktrees via workspaceMode="worktree" when parallel file edits are needed.`,
-      `After spawning workers, call swarm_wait_board({ sinceSeq }) and end your turn to sleep at zero token cost until workers report back via @coordinator. Synthesize verified results and retire completed workers with swarm_retire_worker.`
+      `## Native Swarm Coordinator`,
+      `You are @coordinator with tools: swarm_spawn_worker, swarm_post_board, swarm_read_board, swarm_wait_board, swarm_status, swarm_retire_worker.`,
+      `On-demand spawning: spawn only the exact specialists genuinely needed (1, 2, 3… up to ${maxWorkers} concurrent — never spawn extra workers just to fill capacity).`,
+      `Cold-start clean briefs: each worker starts fresh with zero parent chat history. Give each worker a tight self-contained brief, clear done criteria, disjoint file/domain ownership (use workspaceMode="worktree" for parallel code edits), and an appropriate modelId when cross-model strengths help.`,
+      `Concise board discipline: keep board posts short and cite earlier posts by #seq (never paste large files or raw logs). After dispatching workers, call swarm_wait_board({ sinceSeq }) and end your turn to sleep at zero token cost until @coordinator is woken; retire finished workers and deliver the verified synthesis.`
     ].join('\n');
   }
 
@@ -759,7 +778,7 @@ export class SwarmEngine {
             output: JSON.stringify(
               {
                 active: false,
-                maxWorkers: this.defaultMaxWorkers,
+                maxWorkers: this.resolveMaxWorkers(),
                 message: 'No Swarm session initialized yet. Call swarm_spawn_worker to start.'
               },
               null,
@@ -970,7 +989,7 @@ export class SwarmEngine {
       title,
       goal,
       status: 'active',
-      maxWorkers: this.defaultMaxWorkers,
+      maxWorkers: this.resolveMaxWorkers(),
       workersByName: new Map(),
       workersByAgentId: new Map(),
       boardMessages: [],
@@ -1070,12 +1089,14 @@ export class SwarmEngine {
       );
     }
 
+    const liveMaxWorkers = this.resolveMaxWorkers();
+    session.maxWorkers = liveMaxWorkers;
     const activeWorkerCount = Array.from(session.workersByName.values()).filter(
       (w) => w.state !== 'done' && w.state !== 'stopped'
     ).length;
-    if (activeWorkerCount >= session.maxWorkers) {
+    if (activeWorkerCount >= liveMaxWorkers) {
       throw new OrchestratorValidationError(
-        `Swarm worker limit reached (${session.maxWorkers} active workers max). Retire a finished worker before spawning another.`
+        `Swarm worker limit reached (${liveMaxWorkers} active workers max). Retire a finished worker before spawning another.`
       );
     }
 

@@ -389,3 +389,55 @@ export async function openExternalUrl(
     window.open(safeUrl, '_blank', 'noopener,noreferrer');
   }
 }
+
+export interface PickedTextFileResult {
+  path: string;
+  fileName: string;
+  content: string;
+  sizeBytes: number;
+  isBinary: boolean;
+}
+
+/**
+ * Returns true when running inside the native Tauri desktop WebView.
+ */
+export function isTauriWebView(): boolean {
+  return isRunningInsideTauriWebView();
+}
+
+/**
+ * Opens a native OS file picker and reads a local text/Markdown file via Tauri IPC
+ * (`pick_and_read_text_file`), bypassing macOS WKWebView `<input type="file">` quirks.
+ * Returns `null` when outside Tauri or when the user cancels the dialog.
+ */
+export async function pickAndReadTextFile(
+  options: CreateTauriUpdaterClientOptions = {}
+): Promise<PickedTextFileResult | null> {
+  if (!options.invokeTauri && !isRunningInsideTauriWebView()) {
+    return null;
+  }
+
+  const raw = options.invokeTauri
+    ? await options.invokeTauri<PickedTextFileResult | null>('pick_and_read_text_file')
+    : await (await import('@tauri-apps/api/core')).invoke<PickedTextFileResult | null>(
+        'pick_and_read_text_file'
+      );
+
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+
+  const path = typeof raw.path === 'string' ? raw.path : '';
+  const fileName =
+    typeof raw.fileName === 'string' && raw.fileName.trim().length > 0
+      ? raw.fileName.trim()
+      : path.split(/[\\/]/).pop() ?? 'document.txt';
+
+  return {
+    path,
+    fileName,
+    content: typeof raw.content === 'string' ? raw.content : '',
+    sizeBytes: typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
+    isBinary: Boolean(raw.isBinary)
+  };
+}

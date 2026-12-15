@@ -25,9 +25,11 @@ import {
   X
 } from '@phosphor-icons/react';
 import {
+  clampSwarmMaxWorkers,
   computeDefaultEffectiveContextLimit,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_GENERAL_USER_PREFERENCES,
+  DEFAULT_SWARM_MAX_WORKERS,
   EXPLICIT_REASONING_EFFORTS,
   inferProviderAccountId,
   normalizeReasoningEffort,
@@ -1366,9 +1368,14 @@ export function SettingsDialog({
 
   const isInlineModelDetail = section === 'providers' && editingModel !== null;
   const contentMaxWidth =
-    section === 'providers' || section === 'global-kb' ? 'max-w-[780px]' : 'max-w-[700px]';
+    section === 'providers' || section === 'global-kb' ? 'max-w-[760px]' : 'max-w-[680px]';
+  const flatSectionHeadingClass =
+    'pb-2.5 border-b border-[var(--edge-whisper)] text-[12.5px] font-semibold text-[var(--ink-primary)]';
   const inputFieldClass =
     'rounded-lg bg-[var(--surface-field)] ring-1 ring-inset ring-[var(--edge-whisper)] focus:outline-none focus:ring-[var(--accent-focus-ring)] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]';
+  const swarmMaxWorkersValue = String(
+    clampSwarmMaxWorkers(effectiveGeneralPrefs.swarmMaxWorkers, DEFAULT_SWARM_MAX_WORKERS)
+  ) as '3' | '4' | '5' | '6' | '7' | '8';
 
   return (
     <div
@@ -1483,16 +1490,16 @@ export function SettingsDialog({
                 </div>
               )}
 
-              {/* General Section — 3 Grouped macOS Sequoia / Linear Hairline Cards */}
+              {/* General Section — Flat De-Boxed Sections (AGENTS.md Clean Flat UI Discipline) */}
               {section === 'general' && (
-                <div className="flex flex-col gap-6">
+                <div className="flex flex-col gap-9">
                   {/* Group 1: Appearance & Interaction */}
                   <div className="flex flex-col">
-                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                    <div className={flatSectionHeadingClass}>
                       {groupLabels.appearanceInteraction}
                     </div>
-                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
-                      <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
+                      <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
                         <div className="flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
                             {m.settings.appearanceLabel}
@@ -1513,7 +1520,7 @@ export function SettingsDialog({
                         />
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                      <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
                         <div className="flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
                             {m.settings.languageLabel}
@@ -1534,7 +1541,7 @@ export function SettingsDialog({
                         />
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                      <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
                         <div className="flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
                             {m.settings.sendKeyLabel}
@@ -1558,12 +1565,12 @@ export function SettingsDialog({
 
                   {/* Group 2: Conversation & Reasoning */}
                   <div className="flex flex-col">
-                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                    <div className={flatSectionHeadingClass}>
                       {groupLabels.conversationReasoning}
                     </div>
-                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
                       {/* Global Custom Instructions (no ugly native resize grippy) */}
-                      <div className="flex flex-col gap-2.5 py-4">
+                      <div className="flex flex-col gap-2.5 py-3.5">
                         <div className="flex items-start justify-between gap-3">
                           <div className="flex flex-col gap-0.5">
                             <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
@@ -1606,8 +1613,39 @@ export function SettingsDialog({
                         />
                       </div>
 
+                      {/* Swarm Max Workers (3-8, on-demand spawning) */}
+                      <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+                        <div className="min-w-0 flex flex-col gap-0.5">
+                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {locale === 'zh-CN' ? '蜂群并行上限' : 'Swarm Max Workers'}
+                          </span>
+                          <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                            {locale === 'zh-CN'
+                              ? '按需派生并行子 Agent 的数量上限，仅在复杂任务需要时启用'
+                              : 'Maximum parallel sub-agents spawned on demand for complex tasks.'}
+                          </span>
+                        </div>
+                        <SegmentedControl
+                          ariaLabel={locale === 'zh-CN' ? '蜂群并行上限' : 'Swarm Max Workers'}
+                          value={swarmMaxWorkersValue}
+                          options={[
+                            { value: '3' as const, label: '3' },
+                            { value: '4' as const, label: '4' },
+                            { value: '5' as const, label: '5' },
+                            { value: '6' as const, label: '6' },
+                            { value: '7' as const, label: '7' },
+                            { value: '8' as const, label: '8' }
+                          ]}
+                          onChange={(nextVal) =>
+                            void applyGeneralPreferencesPatch({
+                              swarmMaxWorkers: Number(nextVal)
+                            })
+                          }
+                        />
+                      </div>
+
                       {/* Default Expand Thinking */}
-                      <div className="flex items-center justify-between gap-4 py-4">
+                      <div className="flex items-center justify-between gap-4 py-3.5">
                         <div className="min-w-0 flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
                             {m.settings.defaultExpandThinkingLabel}
@@ -1627,7 +1665,7 @@ export function SettingsDialog({
                       </div>
 
                       {/* Desktop Notifications */}
-                      <div className="flex items-center justify-between gap-4 py-4">
+                      <div className="flex items-center justify-between gap-4 py-3.5">
                         <div className="min-w-0 flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
                             {m.settings.desktopNotificationsLabel}
@@ -1650,13 +1688,13 @@ export function SettingsDialog({
 
                   {/* Group 3: Data & Updates */}
                   <div className="flex flex-col">
-                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                    <div className={flatSectionHeadingClass}>
                       {groupLabels.dataUpdates}
                     </div>
-                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
                       {/* Data & Diagnostics */}
                       {(Boolean(dataDirPath) || Boolean(onRevealDataDir)) && (
-                        <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                        <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
                           <div className="min-w-0 flex-1 flex flex-col gap-0.5">
                             <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
                               {m.settings.dataDirLabel}
@@ -2042,16 +2080,16 @@ export function SettingsDialog({
                     </div>
                   </div>
 
-                  {/* Provider Detail — Grouped Hairline Panels */}
-                  <div className="flex min-w-0 flex-col gap-6">
+                  {/* Provider Detail — Flat De-Boxed Sections */}
+                  <div className="flex min-w-0 flex-col gap-9">
                     {activePreset && (
                       <>
                         {/* Panel 1: Connection & Credentials */}
                         <div className="flex flex-col">
-                          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                          <div className={flatSectionHeadingClass}>
                             {groupLabels.connectionCredentials}
                           </div>
-                          <section className="flex flex-col gap-4 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                          <section className="flex flex-col gap-4 pt-4">
                             <div className="flex items-center justify-between gap-3">
                               <div className="flex items-center gap-2">
                                 <Key
@@ -2124,7 +2162,7 @@ export function SettingsDialog({
                                     type="button"
                                     disabled={fetchingModels}
                                     onClick={() => void handleFetchModels()}
-                                    className="rounded-md bg-[var(--surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                                    className="rounded-md bg-[var(--surface-field)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
                                   >
                                     {m.settings.fetchModels}
                                   </button>
@@ -2241,10 +2279,10 @@ export function SettingsDialog({
 
                         {/* Panel 2: Available Models (with inline 2nd-level drill-in) */}
                         <div className="flex flex-col">
-                          <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                          <div className={flatSectionHeadingClass}>
                             {m.settings.modelsListTitle}
                           </div>
-                          <section className="flex flex-col gap-3 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                          <section className="flex flex-col gap-3 pt-3">
                             {providerModelsList.length === 0 ? (
                               <p className="text-[12.5px] text-[var(--ink-muted)]">
                                 {m.settings.noModelsYet}
@@ -2381,8 +2419,8 @@ export function SettingsDialog({
 
                     {/* Opt-In Local CLI Bridges (Strict Zero Unsolicited Probing) */}
                     {activeBridgeType && (
-                      <section className="flex flex-col gap-4 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
-                        <div className="flex items-center justify-between gap-3">
+                      <section className="flex flex-col gap-4">
+                        <div className="flex items-center justify-between gap-3 border-b border-[var(--edge-whisper)] pb-2.5">
                           <div className="flex items-center gap-2">
                             <Terminal
                               size={15}
@@ -2606,8 +2644,8 @@ export function SettingsDialog({
 
                     {/* Official OAuth Placeholder */}
                     {selectedProvider === 'oauth' && (
-                      <section className="flex flex-col gap-3 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
-                        <div className="flex items-center justify-between gap-3">
+                      <section className="flex flex-col gap-3">
+                        <div className="flex items-center justify-between gap-3 border-b border-[var(--edge-whisper)] pb-2.5">
                           <div className="flex items-center gap-2">
                             <Plug
                               size={15}
@@ -2632,15 +2670,15 @@ export function SettingsDialog({
                 </div>
               )}
 
-              {/* Permissions & Execution Safety — 3 Grouped Hairline Cards */}
+              {/* Permissions & Execution Safety — Flat De-Boxed Sections */}
               {section === 'permissions' && (
-                <div className="flex flex-col gap-6">
+                <div className="flex flex-col gap-9">
                   {/* Group 1: Execution Mode */}
                   <div className="flex flex-col">
-                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                    <div className={flatSectionHeadingClass}>
                       {groupLabels.executionMode}
                     </div>
-                    <div className="flex flex-col gap-3 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                    <div className="flex flex-col gap-3 pt-4">
                       <div
                         role="radiogroup"
                         aria-label={m.permissions.defaultModeLabel}
@@ -2701,11 +2739,11 @@ export function SettingsDialog({
 
                   {/* Group 2: Automatic Approval Rules */}
                   <div className="flex flex-col">
-                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                    <div className={flatSectionHeadingClass}>
                       {groupLabels.autoApprovalRules}
                     </div>
-                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
-                      <div className="flex items-center justify-between gap-4 py-4">
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
+                      <div className="flex items-center justify-between gap-4 py-3.5">
                         <div className="min-w-0 flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
                             {m.permissions.workspaceWriteLabel}
@@ -2769,11 +2807,11 @@ export function SettingsDialog({
 
                   {/* Group 3: Command Rules */}
                   <div className="flex flex-col">
-                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                    <div className={flatSectionHeadingClass}>
                       {groupLabels.commandRules}
                     </div>
-                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)] rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
-                      <div className="flex flex-col gap-2.5 py-4">
+                    <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
+                      <div className="flex flex-col gap-2.5 py-3.5">
                         <div className="flex flex-col gap-0.5">
                           <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
                             {m.permissions.allowedPrefixesLabel}
@@ -2921,15 +2959,15 @@ export function SettingsDialog({
                 </div>
               )}
 
-              {/* MCP Tool Extensions — 2 Grouped Hairline Cards */}
+              {/* MCP Tool Extensions — Flat De-Boxed Sections */}
               {section === 'mcp' && (
-                <div className="flex flex-col gap-6">
+                <div className="flex flex-col gap-9">
                   {/* Group 1: Configured Servers */}
                   <div className="flex flex-col">
-                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                    <div className={flatSectionHeadingClass}>
                       {groupLabels.configuredMcpServers}
                     </div>
-                    <div className="rounded-2xl bg-[var(--surface-elevated)] px-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                    <div>
                       {effectiveMcpServers.length === 0 ? (
                         <div className="flex flex-col items-center justify-center gap-1.5 py-9 text-center">
                           <Plugs
@@ -3064,10 +3102,10 @@ export function SettingsDialog({
 
                   {/* Group 2: Add Server */}
                   <div className="flex flex-col">
-                    <div className="px-1 pb-2 text-[12px] font-medium text-[var(--ink-muted)]">
+                    <div className={flatSectionHeadingClass}>
                       {m.settings.mcpAddServer}
                     </div>
-                    <div className="flex flex-col gap-3.5 rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
+                    <div className="flex flex-col gap-3.5 pt-4">
                       <div className="grid grid-cols-[minmax(0,1fr)_148px] items-end gap-2.5">
                         <label className="flex min-w-0 flex-col gap-1">
                           <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
@@ -3178,18 +3216,16 @@ export function SettingsDialog({
 
               {/* Global Knowledge Base */}
               {section === 'global-kb' && (
-                <div className="rounded-2xl bg-[var(--surface-elevated)] p-5 ring-1 ring-inset ring-[var(--edge-whisper)]">
-                  <KnowledgeManagerView
-                    locale={locale}
-                    scopeMode="global"
-                    collections={collections}
-                    documents={documents}
-                    onInspectDocument={onInspectDocument}
-                    onCreateCollection={onCreateKbCollection}
-                    onIngestDocument={onIngestKbDocument}
-                    onDeleteDocument={onDeleteKbDocument}
-                  />
-                </div>
+                <KnowledgeManagerView
+                  locale={locale}
+                  scopeMode="global"
+                  collections={collections}
+                  documents={documents}
+                  onInspectDocument={onInspectDocument}
+                  onCreateCollection={onCreateKbCollection}
+                  onIngestDocument={onIngestKbDocument}
+                  onDeleteDocument={onDeleteKbDocument}
+                />
               )}
             </div>
           )}

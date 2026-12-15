@@ -30,6 +30,7 @@ import { Sidebar } from './components/Sidebar';
 import { FugueMark } from './components/ui/FugueMark';
 import { getMessages, modKeyLabel, resolveEffectiveLocale } from './i18n';
 import { pickWorkspaceDirectory } from './services/daemon-client';
+import { browserHideAll } from './services/native-workbench-client';
 import {
   getDataDirPath,
   listenNativeMenuActions,
@@ -657,9 +658,12 @@ export function App() {
   const activeSwarmMode = activeAgent
     ? Boolean(state.swarmModeByAgent[activeAgent.agentId])
     : Boolean(state.newChatDraft?.swarmMode);
-  const activePreviewUrl = activeAgent
-    ? state.previewUrlByAgent[activeAgent.agentId]
-    : undefined;
+  const activeWorkbenchTabs = activeAgent
+    ? (state.workbenchTabsByAgent[activeAgent.agentId] ?? [])
+    : [];
+  const activeWorkbenchTabId = activeAgent
+    ? (state.activeWorkbenchTabIdByAgent[activeAgent.agentId] ?? activeWorkbenchTabs[0]?.id ?? '')
+    : '';
   const activeSwarmWorkingCount = useMemo(
     () =>
       activeSwarmSession
@@ -668,6 +672,13 @@ export function App() {
     [activeSwarmSession]
   );
   const isSwarmLive = activeSwarmSession?.status === 'active';
+
+  // Hide any native child WKWebView whenever overlays open, panel collapses, or drag resizing runs
+  useEffect(() => {
+    if (anyDialogOpen || isResizingRightPanel || !showRightWorkbench) {
+      void browserHideAll().catch(() => undefined);
+    }
+  }, [anyDialogOpen, isResizingRightPanel, showRightWorkbench]);
   const stageHeaderLeftPad = state.sidebarOpen
     ? 'pl-7'
     : macOverlay
@@ -840,7 +851,11 @@ export function App() {
         onOpenUpdateSettings={() => openSettings('general')}
       />
 
-      <main className="relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)]">
+      <main
+        className={`relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)] ${
+          state.sidebarOpen ? 'rounded-tl-[12px]' : ''
+        }`}
+      >
         {/* Seamless 40px macOS Overlay drag & context bar (exact traffic-light centerline) */}
         <header
           data-tauri-drag-region
@@ -1183,16 +1198,22 @@ export function App() {
         )}
       </main>
 
-      {showRightWorkbench && activeAgent && (
+      {showRightWorkbench && activeAgent ? (
         <RightWorkbenchDrawer
           locale={locale}
           agentId={activeAgent.agentId}
           isProjectAgent={!isStandaloneActive}
+          projectName={activeProject?.name}
           workspaceRoot={activeAgent.worktreePath ?? activeProject?.workspaceRoot}
-          activeTab={state.rightPanelTab}
-          onSelectTab={(tab) => store.openRightPanel(tab)}
+          tabs={activeWorkbenchTabs}
+          activeTabId={activeWorkbenchTabId}
+          onSelectTabId={(tabId) => store.selectWorkbenchTab(activeAgent.agentId, tabId)}
+          onOpenTab={(spec) => store.openWorkbenchTab(activeAgent.agentId, spec)}
+          onCloseTab={(tabId) => store.closeWorkbenchTab(activeAgent.agentId, tabId)}
+          onUpdateTab={(tabId, patch) => store.updateWorkbenchTab(activeAgent.agentId, tabId, patch)}
           width={state.rightPanelWidth}
           sidebarOpen={state.sidebarOpen}
+          occluded={anyDialogOpen || isResizingRightPanel}
           onWidthChange={(nextWidth) => store.setRightPanelWidth(nextWidth)}
           onResizingChange={setIsResizingRightPanel}
           onClose={() => store.toggleInspector(false)}
@@ -1225,14 +1246,14 @@ export function App() {
           onOpenCitation={(docId, startLine, endLine) =>
             store.openCitation(docId, startLine, endLine)
           }
-          externalPreviewUrl={activePreviewUrl}
-          onPreviewUrlChange={(url) => store.setPreviewUrl(activeAgent.agentId, url)}
           turns={agentInspectorTurns}
           selectedTurnId={state.selectedInspectorTurnId}
           compactions={agentCompactions}
           activeModel={activeModel}
           onSelectTurn={(turnId) => store.selectInspectorTurn(turnId)}
         />
+      ) : (
+        <div aria-hidden="true" className="min-w-0 min-h-0 overflow-hidden" />
       )}
 
       <CitationDialog

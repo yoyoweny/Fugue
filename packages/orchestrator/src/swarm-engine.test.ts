@@ -13,6 +13,8 @@ import {
 import { createCoreToolSet, createGeneralPurposeTools } from '@fugue/tools';
 import { LocalDaemonGateway } from './gateway.js';
 import { GENERAL_WORKSPACE_PROJECT_ID, LocalWorkspaceOrchestrator } from './orchestrator.js';
+import { AdaptiveResourceGovernor } from './resource-governor.js';
+import { RuntimeSettingsStore } from './runtime-config.js';
 import { AgentSessionHost } from './session-host.js';
 import { SwarmEngine } from './swarm-engine.js';
 
@@ -986,5 +988,146 @@ describe('SwarmEngine & v0.3.0 Interactive Choices / General Tools', () => {
     expect(finalText?.type === 'text' ? finalText.text : '').toContain(
       'Confirmed Markdown and opened preview.'
     );
+  });
+
+  it('persists clamped swarmMaxWorkers (3..8) via preferences.update and throttles concurrent run_shell via AdaptiveResourceGovernor', async () => {
+    const dataDir = makeTempDir('fugue-pref-gov-data-');
+    const workspaceRoot = makeTempDir('fugue-pref-gov-ws-');
+    const orchestrator = new LocalWorkspaceOrchestrator({ dbPath: ':memory:' });
+    cleanups.push(() => orchestrator.close());
+
+    const runtimeSettings = new RuntimeSettingsStore({ dataDir });
+    const resourceGovernor = new AdaptiveResourceGovernor({
+      probeHardware: () => ({
+        cpuCores: 4,
+        totalMemBytes: 8 * 1024 ** 3,
+        freeMemBytes: 4 * 1024 ** 3,
+        platform: 'darwin',
+        arch: 'arm64'
+      })
+    });
+
+    let activeShellCount = 0;
+    let peakShellCount = 0;
+    const mockShellTool: SandboxedTool = {
+      definition: {
+        name: 'run_shell',
+        description: 'Mock heavy shell tool.',
+        inputSchema: { type: 'object' },
+        defaultPermission: 'auto_allow',
+        readOnly: false
+      },
+      async execute() {
+        activeShellCount += 1;
+        peakShellCount = Math.max(peakShellCount, activeShellCount);
+        await new Promise((r) => setTimeout(r, 40));
+        activeShellCount -= 1;
+        return { ok: true, output: 'shell ok' };
+      }
+    };
+
+    const model = makeModel('claude-sonnet-4-5', 'anthropic', 'anthropic-messages');
+    let callCounter = 0;
+    const provider: ModelProviderAdapter = {
+      family: 'anthropic',
+      async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+        if (req.messages.at(-1)?.role !== 'tool') {
+          callCounter += 1;
+          yield* chunksOf([
+            { type: 'tool_call_start', index: 0, callId: `sh_${callCounter}`, toolName: 'run_shell' },
+            { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' },
+            { type: 'done', stopReason: 'tool_calls' }
+          ])();
+          return;
+        }
+        yield* chunksOf([
+          { type: 'text_delta', delta: 'Shell completed.' },
+          { type: 'done', stopReason: 'end_turn' }
+        ])();
+      }
+    };
+
+    const sessionHost = new AgentSessionHost({
+      orchestrator,
+      modelRegistry: { [model.id]: model },
+      provider,
+      resourceGovernor,
+      baseTools: () => [mockShellTool]
+    });
+    cleanups.push(() => sessionHost.close());
+
+    const swarmEngine = new SwarmEngine({
+      orchestrator,
+      sessionHost,
+      stallTimeoutMs: 0,
+      getMaxWorkers: () => runtimeSettings.getGeneralPreferences().swarmMaxWorkers
+    });
+    cleanups.push(() => swarmEngine.close());
+    sessionHost.attachSwarmEngine(swarmEngine);
+
+    const gateway = new LocalDaemonGateway(orchestrator, {
+      sessionHost,
+      swarmEngine,
+      runtimeSettings,
+      resourceGovernor,
+      sseHeartbeatMs: 0
+    });
+    const started = await gateway.start();
+    cleanups.push(() => gateway.stop());
+
+    // 1. Default Swarm max workers is 5; updating via preferences.update clamps cleanly to 3..8 and persists
+    expect(swarmEngine.resolveMaxWorkers()).toBe(5);
+
+    const lowUpdate = await rpcCall<{ preferences: { swarmMaxWorkers?: number } }>(
+      started.baseUrl,
+      started.token,
+      'preferences.update',
+      { swarmMaxWorkers: 1 }
+    );
+    expect(lowUpdate.result?.preferences.swarmMaxWorkers).toBe(3);
+    expect(swarmEngine.resolveMaxWorkers()).toBe(3);
+
+    const highUpdate = await rpcCall<{ preferences: { swarmMaxWorkers?: number } }>(
+      started.baseUrl,
+      started.token,
+      'preferences.update',
+      { swarmMaxWorkers: 14 }
+    );
+    expect(highUpdate.result?.preferences.swarmMaxWorkers).toBe(8);
+    expect(swarmEngine.resolveMaxWorkers()).toBe(8);
+
+    const reloadedStore = new RuntimeSettingsStore({ dataDir });
+    expect(reloadedStore.getGeneralPreferences().swarmMaxWorkers).toBe(8);
+
+    // 2. system.resourceStatus exposes adaptive hardware profile
+    const statusRes = await rpcCall<{
+      status: { profile: { tier: string; maxConcurrentRuns: number; maxConcurrentHeavyTools: number } };
+    }>(started.baseUrl, started.token, 'system.resourceStatus', {});
+    expect(statusRes.result?.status.profile).toMatchObject({
+      tier: 'constrained',
+      maxConcurrentRuns: 3,
+      maxConcurrentHeavyTools: 1
+    });
+
+    // 3. Two simultaneous agents calling run_shell are bounded strictly to peakShellCount === 1
+    const project = await orchestrator.registerProject('Gov Project', workspaceRoot);
+    const agentA = await orchestrator.createAgent({
+      projectId: project.projectId,
+      displayName: 'Agent A',
+      modelId: model.id
+    });
+    const agentB = await orchestrator.createAgent({
+      projectId: project.projectId,
+      displayName: 'Agent B',
+      modelId: model.id
+    });
+
+    await Promise.all([
+      sessionHost.runAgent({ projectId: project.projectId, agentId: agentA.agentId, prompt: 'runA' }),
+      sessionHost.runAgent({ projectId: project.projectId, agentId: agentB.agentId, prompt: 'runB' })
+    ]);
+    expect(peakShellCount).toBe(1);
+    expect(resourceGovernor.getStatus().activeHeavyTools).toBe(0);
+    expect(resourceGovernor.getStatus().activeRuns).toBe(0);
   });
 });

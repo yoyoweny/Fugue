@@ -290,10 +290,13 @@ export function Sidebar({
     <nav
       aria-label={m.sidebar.projectsSection}
       aria-hidden={!isOpen}
-      className={`flex min-h-0 flex-col overflow-hidden bg-[var(--surface-rail)] select-none ${
-        isOpen ? '' : 'invisible pointer-events-none'
-      }`}
+      className="min-w-0 min-h-0 overflow-hidden bg-[var(--surface-rail)] select-none"
     >
+      <div
+        className={`flex h-full w-[256px] flex-col transition-opacity duration-200 ${
+          isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        }`}
+      >
       {/* Fused 40px macOS Overlay Header aligned with traffic lights & fixed toggle */}
       <div
         data-tauri-drag-region
@@ -681,6 +684,7 @@ export function Sidebar({
             <span>{m.sidebar.noModelStatus}</span>
           </button>
         ) : null}
+      </div>
       </div>
     </nav>
   );

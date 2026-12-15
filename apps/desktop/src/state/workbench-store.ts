@@ -1,10 +1,12 @@
 import {
   ALL_REASONING_EFFORTS,
+  clampSwarmMaxWorkers,
   computeOutputReserve,
   computeTriggerThreshold,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_GENERAL_USER_PREFERENCES,
   DEFAULT_REASONING_EFFORTS,
+  DEFAULT_SWARM_MAX_WORKERS,
   inferProviderAccountId,
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
@@ -83,12 +85,15 @@ import {
   type InspectorTurnTelemetry,
   type KnowledgeDocumentExcerpt,
   type MultiAgentDiffCard,
+  type OpenWorkbenchTabSpec,
   type PendingToolApproval,
   type PendingUserChoice,
   type ResolvedUserChoice,
   type RightPanelTabId,
   type SideChatTurn,
   type WorkbenchDataset,
+  type WorkbenchPaneTab,
+  type WorkbenchPaneTabKind,
   type WorkbenchTabId
 } from './demo-data';
 import { StreamDeltaBatcher, type StreamDeltaBatchFlush } from './stream-buffer';
@@ -208,13 +213,21 @@ function cloneGeneralPreferences(
     desktopNotifications:
       typeof prefs?.desktopNotifications === 'boolean'
         ? prefs.desktopNotifications
-        : DEFAULT_GENERAL_USER_PREFERENCES.desktopNotifications
+        : DEFAULT_GENERAL_USER_PREFERENCES.desktopNotifications,
+    ...(prefs?.swarmMaxWorkers !== undefined
+      ? {
+          swarmMaxWorkers: clampSwarmMaxWorkers(
+            prefs.swarmMaxWorkers,
+            DEFAULT_SWARM_MAX_WORKERS
+          )
+        }
+      : {})
   };
 }
 
-const RIGHT_PANEL_DEFAULT_WIDTH = 440;
-const RIGHT_PANEL_MIN_WIDTH = 340;
-const RIGHT_PANEL_MAX_WIDTH = 720;
+const RIGHT_PANEL_DEFAULT_WIDTH = 520;
+const RIGHT_PANEL_MIN_WIDTH = 360;
+const RIGHT_PANEL_MAX_WIDTH = 860;
 const DEFAULT_STALE_UPDATE_CHECK_MS = 30 * 60 * 1_000;
 const LONG_RUN_NOTIFICATION_THRESHOLD_MS = 5_000;
 
@@ -223,6 +236,121 @@ const PROJECT_ONLY_RIGHT_PANEL_TABS: ReadonlySet<RightPanelTabId> = new Set<Righ
   'files',
   'terminal'
 ]);
+
+const PROJECT_ONLY_WORKBENCH_TAB_KINDS: ReadonlySet<WorkbenchPaneTabKind> =
+  new Set<WorkbenchPaneTabKind>(['diff', 'files', 'terminal']);
+
+const SINGLETON_WORKBENCH_TAB_KINDS: ReadonlySet<WorkbenchPaneTabKind> =
+  new Set<WorkbenchPaneTabKind>(['diff', 'subchat', 'swarm', 'inspector', 'new-tab']);
+
+function legacyRightPanelTabToPaneKind(tab: RightPanelTabId): WorkbenchPaneTabKind {
+  switch (tab) {
+    case 'diff':
+      return 'diff';
+    case 'files':
+      return 'files';
+    case 'terminal':
+      return 'terminal';
+    case 'side-chat':
+      return 'subchat';
+    case 'preview':
+      return 'browser';
+    case 'inspector':
+      return 'inspector';
+    case 'swarm':
+      return 'swarm';
+  }
+}
+
+function paneKindToLegacyRightPanelTab(
+  kind: WorkbenchPaneTabKind,
+  fallback: RightPanelTabId = 'files'
+): RightPanelTabId {
+  switch (kind) {
+    case 'diff':
+      return 'diff';
+    case 'files':
+      return 'files';
+    case 'terminal':
+      return 'terminal';
+    case 'subchat':
+      return 'side-chat';
+    case 'browser':
+      return 'preview';
+    case 'inspector':
+      return 'inspector';
+    case 'swarm':
+      return 'swarm';
+    case 'new-tab':
+      return fallback;
+  }
+}
+
+function deriveWorkbenchTabTitle(
+  spec: { kind: WorkbenchPaneTabKind; title?: string; filePath?: string; url?: string },
+  preferChinese: boolean
+): string {
+  const explicit = spec.title?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  if (spec.kind === 'files' && spec.filePath?.trim()) {
+    const cleanPath = spec.filePath.trim().replace(/[\\/]+$/, '');
+    const parts = cleanPath.split(/[\\/]+/).filter(Boolean);
+    const base = parts[parts.length - 1];
+    if (base) {
+      return base;
+    }
+  }
+  if (spec.kind === 'browser' && spec.url?.trim()) {
+    try {
+      const parsed = new URL(spec.url.trim());
+      if (parsed.host) {
+        return parsed.host;
+      }
+    } catch {
+      // Fall through to localized default
+    }
+  }
+  if (preferChinese) {
+    switch (spec.kind) {
+      case 'new-tab':
+        return '新标签页';
+      case 'files':
+        return '文件';
+      case 'terminal':
+        return '终端';
+      case 'diff':
+        return '变更';
+      case 'browser':
+        return '页面';
+      case 'subchat':
+        return '子对话';
+      case 'swarm':
+        return '蜂群';
+      case 'inspector':
+        return '透视';
+    }
+  }
+  switch (spec.kind) {
+    case 'new-tab':
+      return 'New Tab';
+    case 'files':
+      return 'Files';
+    case 'terminal':
+      return 'Terminal';
+    case 'diff':
+      return 'Changes';
+    case 'browser':
+      return 'Browser';
+    case 'subchat':
+      return 'Sub-Chat';
+    case 'swarm':
+      return 'Swarm';
+    case 'inspector':
+      return 'Inspector';
+  }
+}
 
 const SWARM_SLASH_PREFIX_REGEX = /^\/swarm(?:\s+|$)/i;
 
@@ -458,6 +586,8 @@ export interface WorkbenchState extends WorkbenchDataset {
   swarmSessionsByAgent: Record<string, SwarmSessionSnapshot>;
   swarmWorkerMessagesByAgent: Record<string, ChatTurnMessage[]>;
   swarmModeByAgent: Record<string, boolean>;
+  workbenchTabsByAgent: Record<string, WorkbenchPaneTab[]>;
+  activeWorkbenchTabIdByAgent: Record<string, string>;
 }
 
 type StoreListener = () => void;
@@ -1093,6 +1223,7 @@ export class WorkbenchStore {
   private readonly hydratedAgents = new Set<string>();
   private readonly promptByRunId = new Map<string, string>();
   private readonly runStartedAtByRunId = new Map<string, number>();
+  private readonly latestSeqByProject = new Map<string, number>();
   private readonly seenUiActionKeys = new Set<string>();
   private readonly openExternalUrlImpl: (url: string) => Promise<void>;
   private composerInsertNonce = 0;
@@ -1196,11 +1327,16 @@ export class WorkbenchStore {
       previewUrlByAgent: {},
       swarmSessionsByAgent: {},
       swarmWorkerMessagesByAgent: {},
-      swarmModeByAgent: {}
+      swarmModeByAgent: {},
+      workbenchTabsByAgent: {},
+      activeWorkbenchTabIdByAgent: {}
     };
 
     this.batcher = new StreamDeltaBatcher({
-      onFlush: (batches) => this.applyStreamBatches(batches)
+      onFlush: (batches) => this.applyStreamBatches(batches),
+      flushIntervalMs: 24,
+      backgroundFlushIntervalMs: 96,
+      isForegroundAgent: (agentId) => agentId === this.state.activeAgentId
     });
   }
 
@@ -1301,6 +1437,7 @@ export class WorkbenchStore {
     this.hydratedAgents.clear();
     this.promptByRunId.clear();
     this.runStartedAtByRunId.clear();
+    this.latestSeqByProject.clear();
   }
 
   private async hydrateLiveSession(
@@ -1388,6 +1525,8 @@ export class WorkbenchStore {
           previewUrlByAgent: {},
           swarmSessionsByAgent: {},
           swarmWorkerMessagesByAgent: {},
+          workbenchTabsByAgent: {},
+          activeWorkbenchTabIdByAgent: {},
           models: modelRes.models.length > 0 ? modelRes.models : prev.models,
           configuredModels: configuredModelsRes.models,
           fetchedModelsByProvider: {},
@@ -1498,6 +1637,8 @@ export class WorkbenchStore {
         previewUrlByAgent: {},
         swarmSessionsByAgent: {},
         swarmWorkerMessagesByAgent: {},
+        workbenchTabsByAgent: {},
+        activeWorkbenchTabIdByAgent: {},
         activeProjectId:
           firstAgent?.projectId === GENERAL_PROJECT_ID ? '' : activeProject.projectId,
         activeAgentId: firstAgent?.agentId ?? '',
@@ -1688,7 +1829,13 @@ export class WorkbenchStore {
     const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
 
     this.setState((prev) => {
-      let nextRightTab = prev.rightPanelTab;
+      const existingTabs = prev.workbenchTabsByAgent[agentId] ?? [];
+      const activeDynamicTabId = prev.activeWorkbenchTabIdByAgent[agentId];
+      const activeDynamicTab = existingTabs.find((t) => t.id === activeDynamicTabId) ?? existingTabs[0];
+
+      let nextRightTab = activeDynamicTab
+        ? paneKindToLegacyRightPanelTab(activeDynamicTab.kind, prev.rightPanelTab)
+        : prev.rightPanelTab;
       if (
         isStandalone &&
         !isRightPanelTabAllowedForStandalone(nextRightTab, agentId, prev.previewUrlByAgent)
@@ -2596,6 +2743,312 @@ export class WorkbenchStore {
     this.setState((prev) => ({ ...prev, sidebarOpen: !prev.sidebarOpen }));
   }
 
+  private preferChineseLocale(): boolean {
+    if (this.state.localePreference === 'zh-CN') {
+      return true;
+    }
+    if (this.state.localePreference === 'en') {
+      return false;
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.language === 'string') {
+      return navigator.language.toLowerCase().startsWith('zh');
+    }
+    return false;
+  }
+
+  private triggerLazyLoadForTabKind(agentId: string, kind: WorkbenchPaneTabKind): void {
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    if (!agent) {
+      return;
+    }
+    const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
+    if (!isStandalone) {
+      if (kind === 'diff') {
+        void this.refreshWorkspaceDiff(agentId);
+      } else if (kind === 'files' && !this.state.workspaceTreeByAgent[agentId]) {
+        void this.loadWorkspaceTree(agentId);
+      }
+    }
+    if (kind === 'swarm' && this.state.connectionMode === 'live' && this.client) {
+      void this.refreshSwarmSession(agentId).catch(() => undefined);
+    }
+  }
+
+  openWorkbenchTab(agentId: string, spec: OpenWorkbenchTabSpec): WorkbenchPaneTab {
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    const isStandalone = agent?.projectId === GENERAL_PROJECT_ID;
+    const requestedKind: WorkbenchPaneTabKind =
+      isStandalone && PROJECT_ONLY_WORKBENCH_TAB_KINDS.has(spec.kind) ? 'new-tab' : spec.kind;
+    const cleanFilePath = spec.filePath?.trim() || undefined;
+    const cleanUrl = spec.url?.trim() || undefined;
+    const preferZh = this.preferChineseLocale();
+
+    const existingTabs = this.state.workbenchTabsByAgent[agentId] ?? [];
+    let matchedTab: WorkbenchPaneTab | undefined;
+
+    if (spec.id) {
+      matchedTab = existingTabs.find((t) => t.id === spec.id);
+    } else if (SINGLETON_WORKBENCH_TAB_KINDS.has(requestedKind) && spec.reuseSingleton !== false) {
+      matchedTab = existingTabs.find((t) => t.kind === requestedKind);
+    } else if (requestedKind === 'files') {
+      if (cleanFilePath) {
+        matchedTab = existingTabs.find(
+          (t) => t.kind === 'files' && t.filePath === cleanFilePath
+        );
+      } else if (spec.reuseSingleton === true) {
+        matchedTab = existingTabs.find((t) => t.kind === 'files');
+      }
+    } else if (requestedKind === 'browser') {
+      if (cleanUrl && spec.reuseSingleton !== false) {
+        matchedTab = existingTabs.find((t) => t.kind === 'browser' && t.url === cleanUrl);
+      }
+      if (!matchedTab && spec.reuseSingleton === true) {
+        matchedTab = existingTabs.find((t) => t.kind === 'browser');
+      }
+    } else if (requestedKind === 'terminal' && spec.reuseSingleton === true) {
+      matchedTab = existingTabs.find((t) => t.kind === 'terminal');
+    }
+
+    let targetTab: WorkbenchPaneTab;
+    if (matchedTab) {
+      const updatedTitle =
+        spec.title?.trim() ||
+        (cleanUrl && cleanUrl !== matchedTab.url
+          ? deriveWorkbenchTabTitle({ kind: requestedKind, url: cleanUrl }, preferZh)
+          : cleanFilePath && cleanFilePath !== matchedTab.filePath
+            ? deriveWorkbenchTabTitle({ kind: requestedKind, filePath: cleanFilePath }, preferZh)
+            : matchedTab.title);
+      targetTab = {
+        ...matchedTab,
+        title: updatedTitle,
+        ...(cleanFilePath !== undefined ? { filePath: cleanFilePath } : {}),
+        ...(cleanUrl !== undefined ? { url: cleanUrl } : {})
+      };
+    } else {
+      const tabId = spec.id?.trim() || generateClientId(`tab-${requestedKind}`);
+      targetTab = {
+        id: tabId,
+        kind: requestedKind,
+        title: deriveWorkbenchTabTitle(
+          { kind: requestedKind, title: spec.title, filePath: cleanFilePath, url: cleanUrl },
+          preferZh
+        ),
+        ...(cleanFilePath !== undefined ? { filePath: cleanFilePath } : {}),
+        ...(cleanUrl !== undefined ? { url: cleanUrl } : {}),
+        ...(requestedKind === 'terminal'
+          ? { ptySessionId: spec.ptySessionId?.trim() || tabId }
+          : {}),
+        createdAt: Date.now()
+      };
+    }
+
+    this.setState((prev) => {
+      const prevTabs = prev.workbenchTabsByAgent[agentId] ?? [];
+      const nextTabs = matchedTab
+        ? prevTabs.map((t) => (t.id === targetTab.id ? targetTab : t))
+        : [...prevTabs, targetTab];
+
+      const isActiveAgent = prev.activeAgentId === agentId && prev.newChatDraft === null;
+      return {
+        ...prev,
+        workbenchTabsByAgent: {
+          ...prev.workbenchTabsByAgent,
+          [agentId]: nextTabs
+        },
+        activeWorkbenchTabIdByAgent: {
+          ...prev.activeWorkbenchTabIdByAgent,
+          [agentId]: targetTab.id
+        },
+        ...(cleanUrl && requestedKind === 'browser'
+          ? {
+              previewUrlByAgent: {
+                ...prev.previewUrlByAgent,
+                [agentId]: cleanUrl
+              }
+            }
+          : {}),
+        ...(isActiveAgent
+          ? {
+              inspectorOpen: true,
+              rightPanelTab: paneKindToLegacyRightPanelTab(targetTab.kind, prev.rightPanelTab)
+            }
+          : {})
+      };
+    });
+
+    this.triggerLazyLoadForTabKind(agentId, targetTab.kind);
+    return targetTab;
+  }
+
+  selectWorkbenchTab(agentId: string, tabId: string): void {
+    const existingTabs = this.state.workbenchTabsByAgent[agentId] ?? [];
+    const target = existingTabs.find((t) => t.id === tabId);
+    if (!target) {
+      return;
+    }
+
+    this.setState((prev) => {
+      const isActiveAgent = prev.activeAgentId === agentId && prev.newChatDraft === null;
+      return {
+        ...prev,
+        activeWorkbenchTabIdByAgent: {
+          ...prev.activeWorkbenchTabIdByAgent,
+          [agentId]: target.id
+        },
+        ...(isActiveAgent
+          ? {
+              inspectorOpen: true,
+              rightPanelTab: paneKindToLegacyRightPanelTab(target.kind, prev.rightPanelTab)
+            }
+          : {})
+      };
+    });
+
+    this.triggerLazyLoadForTabKind(agentId, target.kind);
+  }
+
+  closeWorkbenchTab(agentId: string, tabId: string): void {
+    const existingTabs = this.state.workbenchTabsByAgent[agentId] ?? [];
+    const closedIdx = existingTabs.findIndex((t) => t.id === tabId);
+    if (closedIdx === -1) {
+      return;
+    }
+
+    let nextActiveKind: WorkbenchPaneTabKind | undefined;
+    this.setState((prev) => {
+      const currentTabs = prev.workbenchTabsByAgent[agentId] ?? [];
+      const idx = currentTabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) {
+        return prev;
+      }
+      const remaining = currentTabs.filter((t) => t.id !== tabId);
+      const isActiveAgent = prev.activeAgentId === agentId;
+
+      if (remaining.length === 0) {
+        return {
+          ...prev,
+          workbenchTabsByAgent: omitRecordKey(prev.workbenchTabsByAgent, agentId),
+          activeWorkbenchTabIdByAgent: omitRecordKey(prev.activeWorkbenchTabIdByAgent, agentId),
+          ...(isActiveAgent ? { inspectorOpen: false } : {})
+        };
+      }
+
+      const prevActiveId = prev.activeWorkbenchTabIdByAgent[agentId];
+      const nextActiveTab =
+        prevActiveId === tabId
+          ? remaining[Math.min(idx, remaining.length - 1)]!
+          : (remaining.find((t) => t.id === prevActiveId) ?? remaining[remaining.length - 1]!);
+      nextActiveKind = nextActiveTab.kind;
+
+      return {
+        ...prev,
+        workbenchTabsByAgent: {
+          ...prev.workbenchTabsByAgent,
+          [agentId]: remaining
+        },
+        activeWorkbenchTabIdByAgent: {
+          ...prev.activeWorkbenchTabIdByAgent,
+          [agentId]: nextActiveTab.id
+        },
+        ...(isActiveAgent
+          ? {
+              rightPanelTab: paneKindToLegacyRightPanelTab(nextActiveTab.kind, prev.rightPanelTab)
+            }
+          : {})
+      };
+    });
+
+    if (nextActiveKind) {
+      this.triggerLazyLoadForTabKind(agentId, nextActiveKind);
+    }
+  }
+
+  updateWorkbenchTab(
+    agentId: string,
+    tabId: string,
+    patch: Partial<Pick<WorkbenchPaneTab, 'kind' | 'title' | 'filePath' | 'url' | 'ptySessionId'>>
+  ): void {
+    const existingTabs = this.state.workbenchTabsByAgent[agentId] ?? [];
+    const current = existingTabs.find((t) => t.id === tabId);
+    if (!current) {
+      return;
+    }
+
+    const agent = this.state.agents.find((a) => a.agentId === agentId);
+    const isStandalone = agent?.projectId === GENERAL_PROJECT_ID;
+    const nextKind: WorkbenchPaneTabKind =
+      patch.kind !== undefined
+        ? isStandalone && PROJECT_ONLY_WORKBENCH_TAB_KINDS.has(patch.kind)
+          ? 'new-tab'
+          : patch.kind
+        : current.kind;
+    const nextFilePath =
+      patch.filePath !== undefined ? patch.filePath.trim() || undefined : current.filePath;
+    const nextUrl = patch.url !== undefined ? patch.url.trim() || undefined : current.url;
+    const preferZh = this.preferChineseLocale();
+
+    const kindOrTargetChanged =
+      patch.kind !== undefined || patch.filePath !== undefined || patch.url !== undefined;
+    const nextTitle =
+      patch.title?.trim() ||
+      (kindOrTargetChanged
+        ? deriveWorkbenchTabTitle(
+            { kind: nextKind, filePath: nextFilePath, url: nextUrl },
+            preferZh
+          )
+        : current.title);
+
+    const nextPtySessionId =
+      nextKind === 'terminal'
+        ? (patch.ptySessionId?.trim() || current.ptySessionId || current.id)
+        : patch.ptySessionId !== undefined
+          ? patch.ptySessionId.trim() || undefined
+          : current.ptySessionId;
+
+    const updated: WorkbenchPaneTab = {
+      ...current,
+      kind: nextKind,
+      title: nextTitle,
+      ...(nextFilePath !== undefined ? { filePath: nextFilePath } : { filePath: undefined }),
+      ...(nextUrl !== undefined ? { url: nextUrl } : { url: undefined }),
+      ...(nextPtySessionId !== undefined
+        ? { ptySessionId: nextPtySessionId }
+        : { ptySessionId: undefined })
+    };
+
+    this.setState((prev) => {
+      const prevTabs = prev.workbenchTabsByAgent[agentId] ?? [];
+      const nextTabs = prevTabs.map((t) => (t.id === tabId ? updated : t));
+      const isActiveTab =
+        prev.activeAgentId === agentId && prev.activeWorkbenchTabIdByAgent[agentId] === tabId;
+
+      return {
+        ...prev,
+        workbenchTabsByAgent: {
+          ...prev.workbenchTabsByAgent,
+          [agentId]: nextTabs
+        },
+        ...(nextKind === 'browser' && nextUrl
+          ? {
+              previewUrlByAgent: {
+                ...prev.previewUrlByAgent,
+                [agentId]: nextUrl
+              }
+            }
+          : {}),
+        ...(isActiveTab
+          ? {
+              rightPanelTab: paneKindToLegacyRightPanelTab(updated.kind, prev.rightPanelTab)
+            }
+          : {})
+      };
+    });
+
+    if (patch.kind !== undefined && patch.kind !== current.kind) {
+      this.triggerLazyLoadForTabKind(agentId, nextKind);
+    }
+  }
+
   openRightPanel(tab: RightPanelTabId): void {
     const activeAgentId = this.state.activeAgentId;
     if (!activeAgentId || this.state.newChatDraft !== null) {
@@ -2612,22 +3065,20 @@ export class WorkbenchStore {
         ? 'side-chat'
         : tab;
 
+    const mappedKind = legacyRightPanelTabToPaneKind(resolvedTab);
+    this.openWorkbenchTab(activeAgentId, {
+      kind: mappedKind,
+      ...(mappedKind === 'browser' && this.state.previewUrlByAgent[activeAgentId]
+        ? { url: this.state.previewUrlByAgent[activeAgentId] }
+        : {}),
+      reuseSingleton: true
+    });
+
     this.setState((prev) => ({
       ...prev,
       inspectorOpen: true,
       rightPanelTab: resolvedTab
     }));
-
-    if (!isStandalone) {
-      if (resolvedTab === 'diff') {
-        void this.refreshWorkspaceDiff(activeAgentId);
-      } else if (resolvedTab === 'files' && !this.state.workspaceTreeByAgent[activeAgentId]) {
-        void this.loadWorkspaceTree(activeAgentId);
-      }
-    }
-    if (resolvedTab === 'swarm' && this.state.connectionMode === 'live' && this.client) {
-      void this.refreshSwarmSession(activeAgentId).catch(() => undefined);
-    }
   }
 
   toggleRightPanelTab(tab: RightPanelTabId): void {
@@ -2674,6 +3125,13 @@ export class WorkbenchStore {
     const agent = this.state.agents.find((a) => a.agentId === activeAgentId);
     if (!agent) {
       this.setState((prev) => ({ ...prev, inspectorOpen: false }));
+      return;
+    }
+
+    const existingTabs = this.state.workbenchTabsByAgent[activeAgentId] ?? [];
+    if (existingTabs.length > 0) {
+      const activeId = this.state.activeWorkbenchTabIdByAgent[activeAgentId] ?? existingTabs[0]!.id;
+      this.selectWorkbenchTab(activeAgentId, activeId);
       return;
     }
 
@@ -3753,6 +4211,8 @@ export class WorkbenchStore {
       const nextWorkspaceTrees = { ...prev.workspaceTreeByAgent };
       const nextSideChats = { ...prev.sideChatByAgent };
       const nextSideChatBusy = { ...prev.sideChatBusyByAgent };
+      const nextWorkbenchTabs = { ...prev.workbenchTabsByAgent };
+      const nextActiveWorkbenchTabs = { ...prev.activeWorkbenchTabIdByAgent };
       for (const agentId of removedAgentIds) {
         delete nextActivity[agentId];
         delete nextPendingChoices[agentId];
@@ -3763,6 +4223,8 @@ export class WorkbenchStore {
         delete nextWorkspaceTrees[agentId];
         delete nextSideChats[agentId];
         delete nextSideChatBusy[agentId];
+        delete nextWorkbenchTabs[agentId];
+        delete nextActiveWorkbenchTabs[agentId];
       }
 
       const nextExcerpts = { ...prev.kbExcerpts };
@@ -3804,6 +4266,8 @@ export class WorkbenchStore {
         workspaceTreeByAgent: nextWorkspaceTrees,
         sideChatByAgent: nextSideChats,
         sideChatBusyByAgent: nextSideChatBusy,
+        workbenchTabsByAgent: nextWorkbenchTabs,
+        activeWorkbenchTabIdByAgent: nextActiveWorkbenchTabs,
         newChatDraft:
           prev.newChatDraft?.projectId === cleanProjectId
             ? { ...prev.newChatDraft, projectId: null, baseBranch: null, isolationMode: 'shared_tree' }
@@ -4430,6 +4894,8 @@ export class WorkbenchStore {
         workspaceTreeByAgent: omitRecordKey(prev.workspaceTreeByAgent, agentId),
         sideChatByAgent: omitRecordKey(prev.sideChatByAgent, agentId),
         sideChatBusyByAgent: omitRecordKey(prev.sideChatBusyByAgent, agentId),
+        workbenchTabsByAgent: omitRecordKey(prev.workbenchTabsByAgent, agentId),
+        activeWorkbenchTabIdByAgent: omitRecordKey(prev.activeWorkbenchTabIdByAgent, agentId),
         reasoningEffortByAgent: nextEffortMap,
         activeProjectId: nextActiveProjectId,
         activeAgentId: nextActiveAgentId,
@@ -5033,12 +5499,51 @@ export class WorkbenchStore {
   }
 
   async ingestKbDocument(input: IngestKbDocumentInput): Promise<KnowledgeDocumentMeta> {
+    let resolvedCollectionId = input.collectionId.trim();
+    if (!resolvedCollectionId) {
+      const scope = input.scope ?? (input.projectId ? 'project' : 'global');
+      const targetProjectId = scope === 'project' ? input.projectId?.trim() || undefined : undefined;
+      const existingMatch = this.state.kbCollections.find((col) =>
+        scope === 'global'
+          ? col.scope === 'global'
+          : col.scope === 'project' && Boolean(targetProjectId) && col.projectId === targetProjectId
+      );
+      if (existingMatch) {
+        resolvedCollectionId = existingMatch.collectionId;
+      } else {
+        const project = targetProjectId
+          ? this.state.projects.find((p) => p.projectId === targetProjectId)
+          : undefined;
+        const preferZh = this.preferChineseLocale();
+        const defaultName =
+          project?.name
+            ? preferZh
+              ? `${project.name} 知识库`
+              : `${project.name} Knowledge`
+            : input.defaultCollectionName?.trim() ||
+              (scope === 'project'
+                ? preferZh
+                  ? '项目知识库'
+                  : 'Project Knowledge'
+                : preferZh
+                  ? '全局知识库'
+                  : 'Global Knowledge');
+        const createdCollection = await this.createKbCollection({
+          name: defaultName,
+          scope,
+          ...(targetProjectId ? { projectId: targetProjectId } : {}),
+          defaultTier: input.accessTier
+        });
+        resolvedCollectionId = createdCollection.collectionId;
+      }
+    }
+
     let ingested: KnowledgeDocumentMeta;
     let refreshedCollectionDocs: KnowledgeDocumentMeta[] | undefined;
 
     if (this.state.connectionMode === 'live' && this.client) {
       ingested = await this.client.ingestKbDocument({
-        collectionId: input.collectionId,
+        collectionId: resolvedCollectionId,
         lineageId: input.lineageId,
         title: input.title,
         version: input.version,
@@ -5049,12 +5554,12 @@ export class WorkbenchStore {
         ...(input.changeSummary ? { changeSummary: input.changeSummary } : {})
       });
       refreshedCollectionDocs = await this.client
-        .listKbDocuments({ collectionId: input.collectionId })
+        .listKbDocuments({ collectionId: resolvedCollectionId })
         .catch(() => undefined);
     } else {
       ingested = {
         docId: generateClientId('doc'),
-        collectionId: input.collectionId,
+        collectionId: resolvedCollectionId,
         lineageId: input.lineageId,
         title: input.title,
         version: input.version,
@@ -5078,7 +5583,7 @@ export class WorkbenchStore {
     this.setState((prev) => {
       const nextDocs = refreshedCollectionDocs
         ? [
-            ...prev.kbDocuments.filter((d) => d.collectionId !== input.collectionId),
+            ...prev.kbDocuments.filter((d) => d.collectionId !== resolvedCollectionId),
             ...refreshedCollectionDocs
           ]
         : [...prev.kbDocuments.filter((d) => d.docId !== ingested.docId), ingested];
@@ -5368,21 +5873,33 @@ export class WorkbenchStore {
   }
 
   ingestEnvelope(envelope: EventEnvelope): void {
-    const prevLastSeenSeq = this.state.lastSeenSeqByProject[envelope.projectId] ?? 0;
-    this.setState((prev) => ({
-      ...prev,
-      lastSeenSeqByProject: {
-        ...prev.lastSeenSeqByProject,
-        [envelope.projectId]: Math.max(
-          prev.lastSeenSeqByProject[envelope.projectId] ?? 0,
-          envelope.seq
-        )
-      }
-    }));
+    const prevLastSeenSeq = Math.max(
+      this.state.lastSeenSeqByProject[envelope.projectId] ?? 0,
+      this.latestSeqByProject.get(envelope.projectId) ?? 0
+    );
+    const nextProjectSeq = Math.max(prevLastSeenSeq, envelope.seq);
+    this.latestSeqByProject.set(envelope.projectId, nextProjectSeq);
 
+    // Anti-lag high-concurrency streaming: buffer `message.delta` tokens without firing a
+    // synchronous per-token React state notification; `applyStreamBatches` commits both deltas
+    // and `lastSeenSeqByProject` atomically on the coalesced flush window.
     if (this.batcher.pushEnvelope(envelope)) {
       return;
     }
+
+    this.setState((prev) => {
+      const currentSeq = prev.lastSeenSeqByProject[envelope.projectId] ?? 0;
+      if (currentSeq >= nextProjectSeq) {
+        return prev;
+      }
+      return {
+        ...prev,
+        lastSeenSeqByProject: {
+          ...prev.lastSeenSeqByProject,
+          [envelope.projectId]: nextProjectSeq
+        }
+      };
+    });
 
     const { payload } = envelope;
 
@@ -6115,6 +6632,12 @@ export class WorkbenchStore {
             }));
           });
         } else if (payload.target === 'preview_panel') {
+          this.openWorkbenchTab(envelope.agentId, {
+            kind: 'browser',
+            url: payload.url,
+            ...(payload.title ? { title: payload.title } : {}),
+            reuseSingleton: false
+          });
           this.setState((prev) => ({
             ...prev,
             previewUrlByAgent: {
@@ -6134,26 +6657,24 @@ export class WorkbenchStore {
       case 'swarm.updated': {
         const incomingSwarm = payload.swarm;
         const coordinatorId = incomingSwarm.coordinatorAgentId || envelope.agentId;
-        this.setState((prev) => {
-          const prevStatus = prev.swarmSessionsByAgent[coordinatorId]?.status;
-          const shouldAutoExposeSwarmTab =
-            incomingSwarm.status === 'active' &&
-            prevStatus !== 'active' &&
-            prev.activeAgentId === coordinatorId;
-          return {
-            ...prev,
-            swarmSessionsByAgent: {
-              ...prev.swarmSessionsByAgent,
-              [coordinatorId]: incomingSwarm
-            },
-            ...(shouldAutoExposeSwarmTab
-              ? {
-                  inspectorOpen: true,
-                  rightPanelTab: 'swarm' as RightPanelTabId
-                }
-              : {})
-          };
-        });
+        const prevStatus = this.state.swarmSessionsByAgent[coordinatorId]?.status;
+        const shouldAutoExposeSwarmTab =
+          incomingSwarm.status === 'active' &&
+          prevStatus !== 'active' &&
+          this.state.activeAgentId === coordinatorId;
+        this.setState((prev) => ({
+          ...prev,
+          swarmSessionsByAgent: {
+            ...prev.swarmSessionsByAgent,
+            [coordinatorId]: incomingSwarm
+          }
+        }));
+        if (shouldAutoExposeSwarmTab) {
+          this.openWorkbenchTab(coordinatorId, {
+            kind: 'swarm',
+            reuseSingleton: true
+          });
+        }
         break;
       }
       default:
@@ -6182,8 +6703,18 @@ export class WorkbenchStore {
     this.setState((prev) => {
       const nextMessages = [...prev.messages];
       const nextActivity = { ...prev.agentActivityById };
+      let nextSeqMap: Record<string, number> | undefined;
 
       for (const batch of batches) {
+        if (batch.lastSeq !== undefined) {
+          const currentSeq = (nextSeqMap ?? prev.lastSeenSeqByProject)[batch.projectId] ?? 0;
+          if (batch.lastSeq > currentSeq) {
+            if (!nextSeqMap) {
+              nextSeqMap = { ...prev.lastSeenSeqByProject };
+            }
+            nextSeqMap[batch.projectId] = batch.lastSeq;
+          }
+        }
         const batchTs = batch.timestamp ?? Date.now();
         nextActivity[batch.agentId] = {
           phase: batch.channel === 'thinking' ? 'thinking' : 'responding',
@@ -6267,7 +6798,12 @@ export class WorkbenchStore {
         }
       }
 
-      return { ...prev, messages: nextMessages, agentActivityById: nextActivity };
+      return {
+        ...prev,
+        ...(nextSeqMap ? { lastSeenSeqByProject: nextSeqMap } : {}),
+        messages: nextMessages,
+        agentActivityById: nextActivity
+      };
     });
   }
 
@@ -6551,7 +7087,10 @@ export class WorkbenchStore {
     this.activeSubscription?.close();
     this.activeStreamProjectId = projectId;
 
-    const lastSeenSeq = this.state.lastSeenSeqByProject[projectId] ?? 0;
+    const lastSeenSeq = Math.max(
+      this.state.lastSeenSeqByProject[projectId] ?? 0,
+      this.latestSeqByProject.get(projectId) ?? 0
+    );
     this.activeSubscription = this.client.subscribeEvents({
       projectId,
       lastSeenSeq,
@@ -6654,7 +7193,11 @@ export class WorkbenchStore {
   }
 
   private setState(updater: (prev: WorkbenchState) => WorkbenchState): void {
-    this.state = updater(this.state);
+    const next = updater(this.state);
+    if (next === this.state) {
+      return;
+    }
+    this.state = next;
     for (const listener of this.listeners) {
       listener();
     }

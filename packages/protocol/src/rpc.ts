@@ -518,10 +518,26 @@ export interface PermissionsUpdatePolicyRpcResult {
   policy: ExecutionPermissionPolicy;
 }
 
+export const MIN_SWARM_MAX_WORKERS = 3;
+export const MAX_SWARM_MAX_WORKERS = 8;
+export const DEFAULT_SWARM_MAX_WORKERS = 5;
+
+export function clampSwarmMaxWorkers(
+  value: unknown,
+  fallback = DEFAULT_SWARM_MAX_WORKERS
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(MAX_SWARM_MAX_WORKERS, Math.max(MIN_SWARM_MAX_WORKERS, Math.round(value)));
+}
+
 export interface GeneralUserPreferences {
   customInstructions: string;
   defaultExpandThinking: boolean;
   desktopNotifications: boolean;
+  /** Maximum concurrent Swarm workers (clamped 3..8, default 5; spawned strictly on demand). */
+  swarmMaxWorkers?: number;
 }
 
 export const DEFAULT_GENERAL_USER_PREFERENCES: Readonly<GeneralUserPreferences> = {

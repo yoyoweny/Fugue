@@ -556,22 +556,36 @@ export interface Messages {
     swarmToggleWorking: (count: number) => string;
     swarmToggleMembers: (count: number) => string;
     tabs: {
+      newTab: string;
       swarm: string;
       diff: string;
       files: string;
       terminal: string;
       sideChat: string;
       preview: string;
+      browser: string;
       inspector: string;
     };
     shortTabs: {
+      newTab: string;
       swarm: string;
       diff: string;
       files: string;
       terminal: string;
       sideChat: string;
       preview: string;
+      browser: string;
       inspector: string;
+    };
+    launcher: {
+      omniboxPlaceholder: string;
+      openHeading: string;
+      moreActions: string;
+      newTabButton: string;
+      closeTab: string;
+      matchingFiles: string;
+      openUrlHint: (url: string) => string;
+      noFileMatches: string;
     };
     swarm: {
       statusActive: string;
@@ -607,6 +621,9 @@ export interface Messages {
       filesChanged: (count: number) => string;
       stagedBadge: string;
       untrackedBadge: string;
+      branchLabel: string;
+      changedFilesTitle: string;
+      toggleFilesPane: string;
     };
     files: {
       filterPlaceholder: string;
@@ -623,6 +640,13 @@ export interface Messages {
       binaryFile: string;
       truncatedNotice: string;
       loading: string;
+      viewSource: string;
+      viewPreview: string;
+      toggleTree: string;
+      changedFilesSection: string;
+      allFilesSection: string;
+      emptyOpenFileTitle: string;
+      emptyOpenFileHint: string;
     };
     terminal: {
       cwdLabel: string;
@@ -631,6 +655,10 @@ export interface Messages {
       emptyHint: string;
       exitCode: (code: number | null) => string;
       timedOut: string;
+      connecting: string;
+      exited: (code: number | null) => string;
+      restart: string;
+      webFallbackNotice: string;
     };
     sideChat: {
       subtitle: string;
@@ -647,6 +675,16 @@ export interface Messages {
       emptyTitle: string;
       emptyHint: string;
       blockedHint: string;
+    };
+    browser: {
+      back: string;
+      forward: string;
+      reload: string;
+      urlPlaceholder: string;
+      openExternal: string;
+      emptyTitle: string;
+      emptyHint: string;
+      nativeHiddenResizing: string;
     };
   };
 }
@@ -1217,22 +1255,36 @@ const ZH_CN: Messages = {
     swarmToggleWorking: (count) => `蜂群 · ${count} 运行中`,
     swarmToggleMembers: (count) => `蜂群 · ${count} 成员`,
     tabs: {
+      newTab: '新标签页',
       swarm: '蜂群',
       diff: '变更',
       files: '文件',
       terminal: '终端',
-      sideChat: '侧边对话',
-      preview: '预览',
+      sideChat: '子对话',
+      preview: '页面',
+      browser: '页面',
       inspector: '透视'
     },
     shortTabs: {
+      newTab: '新标签页',
       swarm: '蜂群',
       diff: '变更',
       files: '文件',
       terminal: '终端',
-      sideChat: '侧边',
-      preview: '预览',
+      sideChat: '子对话',
+      preview: '页面',
+      browser: '页面',
       inspector: '透视'
+    },
+    launcher: {
+      omniboxPlaceholder: '搜索文件或输入 URL',
+      openHeading: '打开',
+      moreActions: '更多面板',
+      newTabButton: '新建标签页',
+      closeTab: '关闭标签页',
+      matchingFiles: '匹配的文件',
+      openUrlHint: (url) => `在页面标签中打开 ${url}`,
+      noFileMatches: '没有匹配的文件'
     },
     swarm: {
       statusActive: '运行中',
@@ -1268,10 +1320,13 @@ const ZH_CN: Messages = {
       cleanTree: '工作区干净，暂无未提交改动',
       filesChanged: (count) => `${count} 个文件改动`,
       stagedBadge: '已暂存',
-      untrackedBadge: '未跟踪'
+      untrackedBadge: '未跟踪',
+      branchLabel: '分支',
+      changedFilesTitle: '已更改的文件',
+      toggleFilesPane: '切换变更文件列表'
     },
     files: {
-      filterPlaceholder: '按文件名筛选…',
+      filterPlaceholder: '筛选文件…',
       emptyTree: '当前目录为空或无匹配文件',
       backToTree: '返回',
       copyPath: '复制路径',
@@ -1284,7 +1339,14 @@ const ZH_CN: Messages = {
       openTabsLabel: '已打开文件',
       binaryFile: '二进制文件，不支持文本预览',
       truncatedNotice: '文件较大，仅展示前段内容',
-      loading: '正在读取…'
+      loading: '正在读取…',
+      viewSource: '查看源代码',
+      viewPreview: '预览格式',
+      toggleTree: '切换文件树',
+      changedFilesSection: '已更改的文件',
+      allFilesSection: '所有文件',
+      emptyOpenFileTitle: '打开文件',
+      emptyOpenFileHint: '从右侧文件树选择任意文件以查看代码或渲染后的 Markdown 文档。'
     },
     terminal: {
       cwdLabel: '工作目录',
@@ -1292,13 +1354,17 @@ const ZH_CN: Messages = {
       run: '运行',
       emptyHint: '在此执行快捷检查、测试或脚本命令；输出仅保留在本面板中。',
       exitCode: (code) => (code === null ? '已终止' : `exit ${code}`),
-      timedOut: '命令执行超时，已自动终止'
+      timedOut: '命令执行超时，已自动终止',
+      connecting: '正在启动本地终端…',
+      exited: (code) => (code === null ? '终端会话已结束' : `终端会话已退出 (exit ${code})`),
+      restart: '重新启动',
+      webFallbackNotice: '浏览器预览模式暂不支持本地 PTY；可使用桌面端获得完整交互式终端，或在此执行单条命令。'
     },
     sideChat: {
-      subtitle: '侧边对话 · 独立上下文，不污染主线程',
-      placeholder: '快速追问、查证思路或草拟方案…',
+      subtitle: '子对话 · 独立上下文，不污染主线程',
+      placeholder: '在子对话中快速追问、查证思路或草拟方案…',
       send: '发送',
-      emptyHint: '临时探讨细节、解释报错或核对思路，不会写入主 Agent 对话历史。',
+      emptyHint: '开启一段独立子对话，快速探讨细节、解释报错或验证方案，不会干扰主对话上下文。',
       insertToMain: '回传摘要到主对话',
       thinking: '正在思考…'
     },
@@ -1306,9 +1372,19 @@ const ZH_CN: Messages = {
       urlPlaceholder: 'http://localhost:3000',
       reload: '重新加载',
       openExternal: '在浏览器中打开',
-      emptyTitle: '本地服务实时预览',
-      emptyHint: '输入本地开发服务地址（如 localhost:3000 或 5173）即可内嵌预览页面。',
-      blockedHint: '若页面因 X-Frame-Options 无法内嵌，可点击右上角在外部浏览器打开。'
+      emptyTitle: '内嵌页面浏览',
+      emptyHint: '输入任意网址或本地开发服务地址（如 localhost:3000）即可在工作台内直接浏览。',
+      blockedHint: '若外部站点限制嵌入预览，可点击右上角在外部浏览器打开。'
+    },
+    browser: {
+      back: '后退',
+      forward: '前进',
+      reload: '刷新',
+      urlPlaceholder: '输入网址或本地地址（如 localhost:3000）…',
+      openExternal: '在外部浏览器中打开',
+      emptyTitle: '内嵌浏览器',
+      emptyHint: '输入任意网址或本地开发服务地址即可在工作台内直接浏览，不中断主对话。',
+      nativeHiddenResizing: '调整布局或打开浮层时已临时隐藏原生视图'
     }
   }
 };
@@ -1899,22 +1975,36 @@ const EN: Messages = {
     swarmToggleWorking: (count) => `Swarm · ${count} active`,
     swarmToggleMembers: (count) => `Swarm · ${count} ${count === 1 ? 'worker' : 'workers'}`,
     tabs: {
+      newTab: 'New Tab',
       swarm: 'Swarm',
       diff: 'Diff',
       files: 'Files',
       terminal: 'Terminal',
-      sideChat: 'Side Chat',
-      preview: 'Preview',
+      sideChat: 'Sub-Chat',
+      preview: 'Browser',
+      browser: 'Browser',
       inspector: 'Inspector'
     },
     shortTabs: {
+      newTab: 'New Tab',
       swarm: 'Swarm',
       diff: 'Diff',
       files: 'Files',
       terminal: 'Term',
-      sideChat: 'Side',
-      preview: 'Web',
+      sideChat: 'Sub-Chat',
+      preview: 'Page',
+      browser: 'Page',
       inspector: 'Info'
+    },
+    launcher: {
+      omniboxPlaceholder: 'Search files or enter URL',
+      openHeading: 'Open',
+      moreActions: 'More panels',
+      newTabButton: 'New tab',
+      closeTab: 'Close tab',
+      matchingFiles: 'Matching files',
+      openUrlHint: (url) => `Open ${url} in Browser tab`,
+      noFileMatches: 'No matching files'
     },
     swarm: {
       statusActive: 'Active',
@@ -1951,7 +2041,10 @@ const EN: Messages = {
       cleanTree: 'Working tree clean',
       filesChanged: (count) => `${count} ${count === 1 ? 'file' : 'files'} changed`,
       stagedBadge: 'Staged',
-      untrackedBadge: 'Untracked'
+      untrackedBadge: 'Untracked',
+      branchLabel: 'Branch',
+      changedFilesTitle: 'Changed files',
+      toggleFilesPane: 'Toggle changed files'
     },
     files: {
       filterPlaceholder: 'Filter files…',
@@ -1967,7 +2060,14 @@ const EN: Messages = {
       openTabsLabel: 'Open files',
       binaryFile: 'Binary file — text preview unavailable',
       truncatedNotice: 'Large file — showing truncated preview',
-      loading: 'Loading…'
+      loading: 'Loading…',
+      viewSource: 'View source',
+      viewPreview: 'Preview',
+      toggleTree: 'Toggle file tree',
+      changedFilesSection: 'Changed files',
+      allFilesSection: 'All files',
+      emptyOpenFileTitle: 'Open a file',
+      emptyOpenFileHint: 'Choose any file from the tree to inspect syntax-highlighted code or Markdown.'
     },
     terminal: {
       cwdLabel: 'Working directory',
@@ -1975,13 +2075,17 @@ const EN: Messages = {
       run: 'Run',
       emptyHint: 'Run quick checks, tests, or scripts in this workspace; output stays in this panel.',
       exitCode: (code) => (code === null ? 'terminated' : `exit ${code}`),
-      timedOut: 'Command timed out and was terminated'
+      timedOut: 'Command timed out and was terminated',
+      connecting: 'Starting local shell…',
+      exited: (code) => (code === null ? 'Shell session ended' : `Shell exited (code ${code})`),
+      restart: 'Restart',
+      webFallbackNotice: 'Interactive PTY requires the desktop app; run single commands below in web preview.'
     },
     sideChat: {
-      subtitle: 'Side Chat · Isolated context, won’t pollute main thread',
-      placeholder: 'Ask a quick side question or explore an idea…',
+      subtitle: 'Sub-Chat · Isolated context, won’t pollute main thread',
+      placeholder: 'Ask a quick sub-chat question or explore an idea…',
       send: 'Send',
-      emptyHint: 'Explore ideas, check details, or ask quick questions without cluttering the main thread.',
+      emptyHint: 'Start an isolated sub-chat to explore ideas, check errors, or draft answers without cluttering the main thread.',
       insertToMain: 'Send to main chat',
       thinking: 'Thinking…'
     },
@@ -1989,9 +2093,19 @@ const EN: Messages = {
       urlPlaceholder: 'http://localhost:3000',
       reload: 'Reload',
       openExternal: 'Open in browser',
-      emptyTitle: 'Live Local Preview',
-      emptyHint: 'Enter a local dev server URL (e.g. localhost:3000 or 5173) to preview inline.',
-      blockedHint: 'If a page blocks embedding via X-Frame-Options, open it in your browser above.'
+      emptyTitle: 'Embedded Browser',
+      emptyHint: 'Enter any URL or local dev server address (e.g. localhost:3000) to browse inline.',
+      blockedHint: 'If a site blocks embedding, open it in your external browser above.'
+    },
+    browser: {
+      back: 'Back',
+      forward: 'Forward',
+      reload: 'Reload',
+      urlPlaceholder: 'Enter URL or local address (e.g. localhost:3000)…',
+      openExternal: 'Open in external browser',
+      emptyTitle: 'Embedded Browser',
+      emptyHint: 'Enter any URL or local dev server address to browse directly inside the workbench.',
+      nativeHiddenResizing: 'Native browser paused while resizing or viewing an overlay'
     }
   }
 };

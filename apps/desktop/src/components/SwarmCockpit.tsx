@@ -475,17 +475,14 @@ export function SwarmCockpit({
           </span>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-4 flex flex-col gap-2">
+        <div className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-4 divide-y divide-[var(--edge-whisper)]">
           {swarmSession.boardMessages.length === 0 ? (
             <p className="py-6 text-center text-[12px] text-[var(--ink-muted)]">
               {m.rightPanel.swarm.emptyBoard}
             </p>
           ) : (
             swarmSession.boardMessages.map((entry: SwarmBoardEntry) => (
-              <article
-                key={entry.seq}
-                className="rounded-xl bg-[var(--surface-elevated)] px-3 py-2.5 ring-1 ring-inset ring-[var(--edge-whisper)]"
-              >
+              <article key={entry.seq} className="py-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">

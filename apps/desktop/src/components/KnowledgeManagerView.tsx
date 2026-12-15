@@ -2,6 +2,7 @@ import { useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent } fr
 import {
   ArrowUpRight,
   Books,
+  CheckCircle,
   FilePlus,
   FolderPlus,
   MagnifyingGlass,
@@ -16,6 +17,7 @@ import type {
   TemporalDocStatus
 } from '@fugue/protocol';
 import { formatAccessTier, getMessages, type EffectiveLocale } from '../i18n';
+import { isTauriWebView, pickAndReadTextFile } from '../services/updater-client';
 import { SelectMenu } from './ui/SelectMenu';
 
 export interface CreateKbCollectionInput {
@@ -35,6 +37,12 @@ export interface IngestKbDocumentInput {
   sourceUri: string;
   content: string;
   changeSummary?: string;
+  /** Optional scope hint used to auto-create a default collection when `collectionId` is empty. */
+  scope?: KnowledgeScope;
+  /** Optional project scope ID used when auto-creating a default project collection. */
+  projectId?: string;
+  /** Optional localized fallback collection name when auto-creating a default collection. */
+  defaultCollectionName?: string;
 }
 
 export interface KnowledgeManagerViewProps {
@@ -44,7 +52,7 @@ export interface KnowledgeManagerViewProps {
   collections: KnowledgeCollection[];
   documents: KnowledgeDocumentMeta[];
   onInspectDocument: (docId: string) => void;
-  onCreateCollection?: (input: CreateKbCollectionInput) => Promise<void>;
+  onCreateCollection?: (input: CreateKbCollectionInput) => Promise<KnowledgeCollection | void>;
   onIngestDocument?: (input: IngestKbDocumentInput) => Promise<void>;
   onDeleteDocument?: (docId: string) => Promise<void>;
 }
@@ -62,6 +70,30 @@ function deriveLineageId(title: string): string {
 function stripFileExtension(fileName: string): string {
   const idx = fileName.lastIndexOf('.');
   return idx > 0 ? fileName.slice(0, idx) : fileName;
+}
+
+function hasBinaryBytes(bytes: Uint8Array): boolean {
+  const probeLen = Math.min(bytes.byteLength, 8_192);
+  for (let i = 0; i < probeLen; i += 1) {
+    if (bytes[i] === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatBinaryFileError(fileName: string, locale: EffectiveLocale): string {
+  if (locale === 'zh-CN') {
+    return `检测到二进制文件「${fileName}」：暂不支持直接解析 .pdf / .docx / 图片等二进制格式，请先导出为纯文本或 Markdown (.md / .txt) 后再导入。`;
+  }
+  return `Binary file detected ("${fileName}"): binary formats (.pdf, .docx, images) cannot be imported directly. Please export as plain text or Markdown (.md / .txt) first.`;
+}
+
+function getDefaultCollectionName(scopeMode: KnowledgeScope, locale: EffectiveLocale): string {
+  if (scopeMode === 'project') {
+    return locale === 'zh-CN' ? '项目知识库' : 'Project Knowledge';
+  }
+  return locale === 'zh-CN' ? '全局知识库' : 'Global Knowledge';
 }
 
 export function KnowledgeManagerView({
@@ -96,6 +128,10 @@ export function KnowledgeManagerView({
   const [docTier, setDocTier] = useState<AccessClearanceTier>('internal');
   const [docSourceUri, setDocSourceUri] = useState('');
   const [docContent, setDocContent] = useState('');
+  const [loadedFileMeta, setLoadedFileMeta] = useState<{ fileName: string; chars: number } | null>(
+    null
+  );
+  const [pickingFile, setPickingFile] = useState(false);
 
   // Document delete 2-step confirmation
   const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
@@ -195,22 +231,65 @@ export function KnowledgeManagerView({
     }
   };
 
+  const handleTriggerLocalFilePick = async () => {
+    if (pickingFile || formBusy) {
+      return;
+    }
+    if (isTauriWebView()) {
+      setPickingFile(true);
+      try {
+        const picked = await pickAndReadTextFile();
+        if (!picked) {
+          return;
+        }
+        if (picked.isBinary) {
+          setLoadedFileMeta(null);
+          setFormError(formatBinaryFileError(picked.fileName, locale));
+          return;
+        }
+        setDocContent(picked.content);
+        if (!docTitle.trim() || loadedFileMeta !== null) {
+          setDocTitle(stripFileExtension(picked.fileName));
+        }
+        setDocSourceUri(picked.path || picked.fileName);
+        setLoadedFileMeta({ fileName: picked.fileName, chars: picked.content.length });
+        setFormError(null);
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setPickingFile(false);
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
   const handleImportLocalFile = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
+    const inputEl = event.currentTarget;
+    const file = inputEl.files?.[0];
     if (!file) {
       return;
     }
     try {
-      const text = await file.text();
+      const buffer = await file.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      if (hasBinaryBytes(bytes)) {
+        setLoadedFileMeta(null);
+        setFormError(formatBinaryFileError(file.name, locale));
+        return;
+      }
+      const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
       setDocContent(text);
-      if (!docTitle.trim()) {
+      if (!docTitle.trim() || loadedFileMeta !== null) {
         setDocTitle(stripFileExtension(file.name));
       }
       setDocSourceUri(file.name);
+      setLoadedFileMeta({ fileName: file.name, chars: text.length });
       setFormError(null);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      inputEl.value = '';
     }
   };
 
@@ -221,27 +300,44 @@ export function KnowledgeManagerView({
     }
     const cleanTitle = docTitle.trim();
     const cleanContent = docContent.trim();
-    if (!effectiveDocCollectionId || !cleanTitle || !cleanContent) {
+    if (!cleanTitle || !cleanContent) {
       return;
     }
     setFormBusy(true);
     setFormError(null);
     try {
+      const defaultColName = getDefaultCollectionName(scopeMode, locale);
+      let targetCollectionId = effectiveDocCollectionId;
+      if (!targetCollectionId && onCreateCollection) {
+        const created = await onCreateCollection({
+          name: defaultColName,
+          scope: scopeMode,
+          ...(scopeMode === 'project' && projectId ? { projectId } : {}),
+          defaultTier: docTier
+        });
+        if (created && typeof created.collectionId === 'string' && created.collectionId.trim()) {
+          targetCollectionId = created.collectionId;
+        }
+      }
       const today = new Date().toISOString().slice(0, 10);
       await onIngestDocument({
-        collectionId: effectiveDocCollectionId,
+        collectionId: targetCollectionId,
         lineageId: deriveLineageId(cleanTitle),
         title: cleanTitle,
         version: docVersion.trim() || 'v1.0',
         effectiveFrom: today,
         accessTier: docTier,
         sourceUri: docSourceUri.trim() || `local://${cleanTitle}`,
-        content: cleanContent
+        content: cleanContent,
+        scope: scopeMode,
+        ...(scopeMode === 'project' && projectId ? { projectId } : {}),
+        defaultCollectionName: defaultColName
       });
       setDocTitle('');
       setDocVersion('v1.0');
       setDocSourceUri('');
       setDocContent('');
+      setLoadedFileMeta(null);
       setActiveForm('none');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
@@ -425,23 +521,33 @@ export function KnowledgeManagerView({
             />
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+              disabled={pickingFile || formBusy}
+              onClick={() => void handleTriggerLocalFilePick()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
             >
               <UploadSimple size={13} weight="regular" aria-hidden="true" />
               <span>{m.kb.importMarkdownFile}</span>
             </button>
           </div>
 
-          {visibleCollections.length === 0 ? (
-            <p className="text-[12.5px] text-[var(--ink-muted)]">{m.kb.needCollectionFirst}</p>
-          ) : (
-            <>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="flex flex-col gap-1">
-                  <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                    {m.kb.documentCollectionLabel}
-                  </span>
+          {loadedFileMeta && (
+            <div className="flex items-center gap-1.5 rounded-lg bg-[var(--tone-emerald-soft)] px-2.5 py-1.5 text-[12px] text-[var(--tone-emerald)]">
+              <CheckCircle size={14} weight="fill" aria-hidden="true" className="shrink-0" />
+              <span className="truncate">
+                {locale === 'zh-CN'
+                  ? `已载入 ${loadedFileMeta.fileName} · ${loadedFileMeta.chars.toLocaleString()} 字符`
+                  : `Loaded ${loadedFileMeta.fileName} · ${loadedFileMeta.chars.toLocaleString()} chars`}
+              </span>
+            </div>
+          )}
+
+          <>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="flex flex-col gap-1">
+                <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  {m.kb.documentCollectionLabel}
+                </span>
+                {visibleCollections.length > 0 ? (
                   <SelectMenu
                     ariaLabel={m.kb.documentCollectionLabel}
                     value={effectiveDocCollectionId}
@@ -457,79 +563,88 @@ export function KnowledgeManagerView({
                       }
                     }}
                   />
-                </div>
-                <div className="flex flex-col gap-1">
-                  <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                    {m.kb.collectionTierLabel}
-                  </span>
-                  <SelectMenu
-                    ariaLabel={m.kb.collectionTierLabel}
-                    value={docTier}
-                    options={tierOptions}
-                    onChange={setDocTier}
-                  />
-                </div>
+                ) : (
+                  <div className="flex h-8 items-center rounded-lg bg-[var(--surface-field)] px-3 text-[12px] text-[var(--ink-muted)]">
+                    {locale === 'zh-CN'
+                      ? `自动创建「${getDefaultCollectionName(scopeMode, locale)}」`
+                      : `Auto-creates "${getDefaultCollectionName(scopeMode, locale)}"`}
+                  </div>
+                )}
               </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_120px]">
-                <div className="flex flex-col gap-1">
-                  <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                    {m.kb.documentTitle}
-                  </label>
-                  <input
-                    type="text"
-                    value={docTitle}
-                    onChange={(e) => setDocTitle(e.target.value)}
-                    placeholder={m.kb.documentTitlePlaceholder}
-                    className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                  />
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                    {m.kb.documentVersionLabel}
-                  </label>
-                  <input
-                    type="text"
-                    value={docVersion}
-                    onChange={(e) => setDocVersion(e.target.value)}
-                    placeholder="v1.0"
-                    className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                  />
-                </div>
-              </div>
-
               <div className="flex flex-col gap-1">
-                <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                  {m.kb.documentContent}
-                </label>
-                <textarea
-                  rows={5}
-                  value={docContent}
-                  onChange={(e) => setDocContent(e.target.value)}
-                  placeholder={m.kb.documentContentPlaceholder}
-                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  {m.kb.collectionTierLabel}
+                </span>
+                <SelectMenu
+                  ariaLabel={m.kb.collectionTierLabel}
+                  value={docTier}
+                  options={tierOptions}
+                  onChange={setDocTier}
                 />
               </div>
+            </div>
 
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setActiveForm('none')}
-                  disabled={formBusy}
-                  className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
-                >
-                  {m.common.cancel}
-                </button>
-                <button
-                  type="submit"
-                  disabled={formBusy || !docTitle.trim() || !docContent.trim()}
-                  className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                >
-                  {formBusy ? m.common.saving : m.kb.ingestDocument}
-                </button>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_120px]">
+              <div className="flex flex-col gap-1">
+                <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  {m.kb.documentTitle}
+                </label>
+                <input
+                  type="text"
+                  value={docTitle}
+                  onChange={(e) => setDocTitle(e.target.value)}
+                  placeholder={m.kb.documentTitlePlaceholder}
+                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                />
               </div>
-            </>
-          )}
+              <div className="flex flex-col gap-1">
+                <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  {m.kb.documentVersionLabel}
+                </label>
+                <input
+                  type="text"
+                  value={docVersion}
+                  onChange={(e) => setDocVersion(e.target.value)}
+                  placeholder="v1.0"
+                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                {m.kb.documentContent}
+              </label>
+              <textarea
+                rows={5}
+                value={docContent}
+                onChange={(e) => setDocContent(e.target.value)}
+                placeholder={m.kb.documentContentPlaceholder}
+                className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setLoadedFileMeta(null);
+                  setActiveForm('none');
+                }}
+                disabled={formBusy}
+                className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+              >
+                {m.common.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={formBusy || !docTitle.trim() || !docContent.trim()}
+                className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                {formBusy ? m.common.saving : m.kb.ingestDocument}
+              </button>
+            </div>
+          </>
         </form>
       )}
 

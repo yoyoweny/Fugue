@@ -44,6 +44,7 @@ import {
   StallWatchdog
 } from './orchestrator.js';
 import { LocalProviderVault } from './provider-vault.js';
+import { AdaptiveResourceGovernor } from './resource-governor.js';
 import {
   RuntimeSettingsStore,
   type StoredBridgeConfig,
@@ -106,6 +107,7 @@ export interface RunningLocalDaemon {
   trace: JsonlTraceRecorder;
   sessionHost: AgentSessionHost;
   swarmEngine: SwarmEngine;
+  resourceGovernor: AdaptiveResourceGovernor;
   watchdog: StallWatchdog;
   gateway: LocalDaemonGateway;
   started: StartedDaemonGateway;
@@ -532,6 +534,8 @@ export async function startLocalDaemonFromEnv(
     }
   };
 
+  const resourceGovernor = new AdaptiveResourceGovernor();
+
   // Zero cold-start probing: ONLY register bridges that were explicitly overridden or previously opted-in (`enabled: true`).
   const sessionHost = new AgentSessionHost({
     orchestrator,
@@ -539,6 +543,7 @@ export async function startLocalDaemonFromEnv(
     anchors,
     trace,
     modelRegistry,
+    resourceGovernor,
     baseTools: () => createCoreToolSet(),
     generalTools: () => createGeneralPurposeTools(),
     getExtraTools: () => mcpManager.getTools(),
@@ -624,7 +629,8 @@ export async function startLocalDaemonFromEnv(
   const swarmEngine = new SwarmEngine({
     orchestrator,
     sessionHost,
-    worktreeManager
+    worktreeManager,
+    getMaxWorkers: () => runtimeSettings.getGeneralPreferences().swarmMaxWorkers
   });
   sessionHost.attachSwarmEngine(swarmEngine);
 
@@ -635,6 +641,7 @@ export async function startLocalDaemonFromEnv(
     watchdog,
     sessionHost,
     swarmEngine,
+    resourceGovernor,
     providerVault,
     runtimeSettings,
     configureBridge,
@@ -737,6 +744,7 @@ export async function startLocalDaemonFromEnv(
     trace,
     sessionHost,
     swarmEngine,
+    resourceGovernor,
     watchdog,
     gateway,
     started,

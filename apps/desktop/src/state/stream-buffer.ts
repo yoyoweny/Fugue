@@ -31,12 +31,18 @@ export interface FrameScheduler {
 }
 
 export interface StreamDeltaBatcherOptions {
-  /** Callback invoked once per animation frame with coalesced deltas in deterministic order. */
+  /** Callback invoked once per flush window with coalesced deltas in deterministic order. */
   onFlush: (batches: StreamDeltaBatchFlush[]) => void;
   /** Optional injectable scheduler for deterministic Node unit testing. */
   scheduler?: FrameScheduler;
   /** Maximum distinct keys retained in the ring buffer before oldest bucket is flushed immediately (default: 256). */
   maxPendingBuckets?: number;
+  /** Minimum coalescing window in ms for foreground streaming deltas (when custom scheduler is omitted). */
+  flushIntervalMs?: number;
+  /** Longer coalescing window in ms when ONLY background agents are streaming (reduces React churn across 5-8 concurrent runs). */
+  backgroundFlushIntervalMs?: number;
+  /** Optional predicate identifying whether an agent is currently foreground/visible in the UI. */
+  isForegroundAgent?: (agentId: string) => boolean;
 }
 
 function createDefaultFrameScheduler(): FrameScheduler {
@@ -88,14 +94,28 @@ function makeBucketKey(
 export class StreamDeltaBatcher {
   private readonly onFlush: (batches: StreamDeltaBatchFlush[]) => void;
   private readonly scheduler: FrameScheduler;
+  private readonly useCustomScheduler: boolean;
+  private readonly flushIntervalMs: number | undefined;
+  private readonly backgroundFlushIntervalMs: number | undefined;
+  private readonly isForegroundAgent: ((agentId: string) => boolean) | undefined;
   private readonly maxPendingBuckets: number;
   private readonly pending = new Map<string, StreamDeltaBatchFlush>();
   private scheduledHandle: number | undefined;
+  private scheduledTimer: ReturnType<typeof setTimeout> | undefined;
+  private scheduledAsBackground = false;
   private disposed = false;
 
   constructor(options: StreamDeltaBatcherOptions) {
     this.onFlush = options.onFlush;
+    this.useCustomScheduler = options.scheduler !== undefined;
     this.scheduler = options.scheduler ?? createDefaultFrameScheduler();
+    this.flushIntervalMs =
+      options.flushIntervalMs !== undefined ? Math.max(8, Math.round(options.flushIntervalMs)) : undefined;
+    this.backgroundFlushIntervalMs =
+      options.backgroundFlushIntervalMs !== undefined
+        ? Math.max(this.flushIntervalMs ?? 16, Math.round(options.backgroundFlushIntervalMs))
+        : undefined;
+    this.isForegroundAgent = options.isForegroundAgent;
     this.maxPendingBuckets = Math.max(1, options.maxPendingBuckets ?? 256);
   }
 
@@ -144,7 +164,7 @@ export class StreamDeltaBatcher {
       });
     }
 
-    this.ensureScheduled();
+    this.ensureScheduled(frame.agentId);
   }
 
   pushEnvelope(envelope: EventEnvelope): boolean {
@@ -165,10 +185,7 @@ export class StreamDeltaBatcher {
   }
 
   flushNow(): StreamDeltaBatchFlush[] {
-    if (this.scheduledHandle !== undefined) {
-      this.scheduler.cancel(this.scheduledHandle);
-      this.scheduledHandle = undefined;
-    }
+    this.cancelScheduled();
 
     if (this.pending.size === 0) {
       return [];
@@ -186,34 +203,80 @@ export class StreamDeltaBatcher {
 
   reset(): void {
     this.disposed = false;
-    if (this.scheduledHandle !== undefined) {
-      this.scheduler.cancel(this.scheduledHandle);
-      this.scheduledHandle = undefined;
-    }
+    this.cancelScheduled();
     this.pending.clear();
   }
 
   dispose(): void {
     this.disposed = true;
+    this.cancelScheduled();
+    this.pending.clear();
+  }
+
+  private cancelScheduled(): void {
     if (this.scheduledHandle !== undefined) {
       this.scheduler.cancel(this.scheduledHandle);
       this.scheduledHandle = undefined;
     }
-    this.pending.clear();
+    if (this.scheduledTimer !== undefined) {
+      clearTimeout(this.scheduledTimer);
+      this.scheduledTimer = undefined;
+    }
+    this.scheduledAsBackground = false;
   }
 
-  private ensureScheduled(): void {
-    if (this.scheduledHandle !== undefined || this.disposed) {
+  private executeFlush(): void {
+    this.scheduledHandle = undefined;
+    this.scheduledTimer = undefined;
+    this.scheduledAsBackground = false;
+    if (this.disposed || this.pending.size === 0) {
+      return;
+    }
+    const batches = Array.from(this.pending.values());
+    this.pending.clear();
+    this.onFlush(batches);
+  }
+
+  private ensureScheduled(agentId?: string): void {
+    if (this.disposed) {
+      return;
+    }
+
+    if (
+      !this.useCustomScheduler &&
+      (this.flushIntervalMs !== undefined || this.backgroundFlushIntervalMs !== undefined)
+    ) {
+      const isForeground =
+        agentId !== undefined && this.isForegroundAgent ? this.isForegroundAgent(agentId) : true;
+
+      if (this.scheduledTimer !== undefined) {
+        // If only a slower background flush was queued and a foreground delta arrives, upgrade immediately.
+        if (this.scheduledAsBackground && isForeground) {
+          clearTimeout(this.scheduledTimer);
+          this.scheduledTimer = undefined;
+          this.scheduledAsBackground = false;
+        } else {
+          return;
+        }
+      }
+
+      const delayMs = isForeground
+        ? (this.flushIntervalMs ?? 24)
+        : (this.backgroundFlushIntervalMs ?? this.flushIntervalMs ?? 96);
+      this.scheduledAsBackground = !isForeground;
+      const timer = setTimeout(() => {
+        this.executeFlush();
+      }, delayMs);
+      (timer as { unref?: () => void }).unref?.();
+      this.scheduledTimer = timer;
+      return;
+    }
+
+    if (this.scheduledHandle !== undefined) {
       return;
     }
     this.scheduledHandle = this.scheduler.schedule(() => {
-      this.scheduledHandle = undefined;
-      if (this.disposed || this.pending.size === 0) {
-        return;
-      }
-      const batches = Array.from(this.pending.values());
-      this.pending.clear();
-      this.onFlush(batches);
+      this.executeFlush();
     });
   }
 }

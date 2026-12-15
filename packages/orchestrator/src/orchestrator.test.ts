@@ -8,11 +8,17 @@ import type {
   AgentInstanceSummary,
   DaemonHandshakeBeacon,
   EventEnvelope,
+  InferenceRequest,
   JsonRpcResponse,
+  ModelProfile,
+  ModelProviderAdapter,
+  ProviderStreamChunk,
+  SandboxedTool,
   ToolExecutionContext
 } from '@fugue/protocol';
 import { persistContentAddressedArtifact } from '@fugue/core';
 import {
+  AdaptiveResourceGovernor,
   AgentSessionHost,
   CrossProjectIsolationError,
   GitWorktreeManager,
@@ -23,7 +29,9 @@ import {
   WorktreeScopeError,
   assertWithinWorkspaceSandbox,
   buildWorktreeBranchName,
+  computeHardwareResourceProfile,
   createCollaborationTools,
+  reconcileReasoningEffortForModel,
   type AgentWakeupEvent
 } from './index.js';
 import { createRecallSessionHistoryTool } from './session-host.js';
@@ -1139,5 +1147,364 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     const pruned = orch.store.pruneOldDeltaEvents(project.projectId, 2_000);
     expect(pruned).toBeGreaterThan(0);
     expect(orch.store.listAgentMessages(agent.agentId)).toHaveLength(4);
+  });
+
+  it('computes adaptive hardware profiles and enforces abort-aware FIFO heavy-tool semaphore bounds', async () => {
+    const gib = 1024 ** 3;
+    const constrained = computeHardwareResourceProfile({
+      cpuCores: 4,
+      totalMemBytes: 8 * gib,
+      freeMemBytes: 3 * gib,
+      platform: 'darwin',
+      arch: 'arm64'
+    });
+    expect(constrained).toMatchObject({
+      tier: 'constrained',
+      maxConcurrentRuns: 3,
+      maxConcurrentHeavyTools: 1
+    });
+
+    const balanced = computeHardwareResourceProfile({
+      cpuCores: 8,
+      totalMemBytes: 16 * gib,
+      freeMemBytes: 6 * gib,
+      platform: 'darwin',
+      arch: 'arm64'
+    });
+    expect(balanced).toMatchObject({
+      tier: 'balanced',
+      maxConcurrentRuns: 6,
+      maxConcurrentHeavyTools: 2
+    });
+
+    const highCapacity = computeHardwareResourceProfile({
+      cpuCores: 12,
+      totalMemBytes: 32 * gib,
+      freeMemBytes: 14 * gib,
+      platform: 'darwin',
+      arch: 'arm64'
+    });
+    expect(highCapacity).toMatchObject({
+      tier: 'high_capacity',
+      maxConcurrentRuns: 10,
+      maxConcurrentHeavyTools: 3
+    });
+
+    // Free memory pressure (< 1.5 GiB) clamps heavy tools to 1 even on 32 GiB hosts
+    const memoryPressured = computeHardwareResourceProfile({
+      cpuCores: 12,
+      totalMemBytes: 32 * gib,
+      freeMemBytes: 1 * gib,
+      platform: 'linux',
+      arch: 'x64'
+    });
+    expect(memoryPressured.maxConcurrentHeavyTools).toBe(1);
+
+    // FIFO queue ordering + aborting a queued waiter cleanly without slot leaks
+    const gov = new AdaptiveResourceGovernor({ maxConcurrentHeavyTools: 1 });
+    const lease1 = await gov.acquireHeavySlot();
+    expect(gov.getStatus().activeHeavyTools).toBe(1);
+
+    const abortedCtrl = new AbortController();
+    const order: string[] = [];
+    const waiterAborted = gov.acquireHeavySlot(abortedCtrl.signal).catch((err: Error) => {
+      order.push(`aborted:${err.message}`);
+      return undefined;
+    });
+    const waiter2 = gov.acquireHeavySlot().then((lease) => {
+      order.push('waiter2');
+      return lease;
+    });
+    expect(gov.getStatus().queuedHeavyTools).toBe(2);
+
+    abortedCtrl.abort();
+    await waiterAborted;
+    expect(gov.getStatus().queuedHeavyTools).toBe(1);
+
+    lease1.release();
+    const lease2 = await waiter2;
+    expect(order).toEqual(['aborted:Heavy tool slot acquisition aborted.', 'waiter2']);
+    expect(gov.getStatus().activeHeavyTools).toBe(1);
+    lease2.release();
+    expect(gov.getStatus().activeHeavyTools).toBe(0);
+    expect(gov.getStatus().queuedHeavyTools).toBe(0);
+  });
+
+  it('preserves tool chains, originProvider/originModelId, estimator isolation, and safe reasoning effort across DeepSeek -> Gemini -> Anthropic -> Restart -> DeepSeek switches', async () => {
+    const tempBase = await makeTempDir('ca-cross-model-switch-');
+    const dbPath = join(tempBase, 'orchestrator.sqlite');
+
+    const deepseekReasoner: ModelProfile = {
+      id: 'deepseek-reasoner',
+      displayName: 'DeepSeek Reasoner',
+      provider: 'openai-compat',
+      dialect: 'deepseek-reasoning',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 64_000,
+      maxOutputTokens: 8_192,
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: false,
+        promptCaching: true,
+        thinkingSupport: 'always_on'
+      },
+      trustDomain: 'public_cloud'
+    };
+    const gemini4: ModelProfile = {
+      id: 'gemini-4-hydrogen',
+      displayName: 'Gemini 4',
+      provider: 'gemini',
+      dialect: 'gemini-native',
+      maxContextWindow: 1_048_576,
+      effectiveContextLimit: 512_000,
+      maxOutputTokens: 65_536,
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high']
+      },
+      trustDomain: 'public_cloud'
+    };
+    const claudeOpus: ModelProfile = {
+      id: 'claude-opus-4-6',
+      displayName: 'Claude Opus 4.6',
+      provider: 'anthropic',
+      dialect: 'anthropic-messages',
+      maxContextWindow: 200_000,
+      effectiveContextLimit: 180_000,
+      maxOutputTokens: 16_384,
+      capabilities: {
+        tools: true,
+        thinking: true,
+        vision: true,
+        promptCaching: true,
+        thinkingSupport: 'effort_levels',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max']
+      },
+      trustDomain: 'public_cloud'
+    };
+    const plainMini: ModelProfile = {
+      id: 'gpt-4o-mini',
+      displayName: 'GPT-4o mini',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 64_000,
+      maxOutputTokens: 8_192,
+      capabilities: {
+        tools: true,
+        thinking: false,
+        vision: false,
+        promptCaching: true,
+        thinkingSupport: 'none'
+      },
+      trustDomain: 'public_cloud'
+    };
+
+    // Direct unit checks on reconcileReasoningEffortForModel
+    expect(reconcileReasoningEffortForModel('xhigh', claudeOpus)).toBe('xhigh');
+    expect(reconcileReasoningEffortForModel('xhigh', gemini4)).toBe('high');
+    expect(reconcileReasoningEffortForModel('xhigh', plainMini)).toBeUndefined();
+    expect(reconcileReasoningEffortForModel('xhigh', deepseekReasoner)).toBeUndefined();
+    expect(reconcileReasoningEffortForModel('default', plainMini)).toBe('default');
+
+    const modelRegistry = new Map<string, ModelProfile>([
+      [deepseekReasoner.id, deepseekReasoner],
+      [gemini4.id, gemini4],
+      [claudeOpus.id, claudeOpus],
+      [plainMini.id, plainMini]
+    ]);
+
+    const echoTool: SandboxedTool = {
+      definition: {
+        name: 'inspect_note',
+        description: 'Returns a deterministic note.',
+        inputSchema: { type: 'object', properties: { topic: { type: 'string' } } },
+        defaultPermission: 'auto_allow',
+        readOnly: true
+      },
+      async execute(args) {
+        return { ok: true, output: `note:${String(args.topic ?? 'none')}` };
+      }
+    };
+
+    const capturedRequests: InferenceRequest[] = [];
+    const buildProviderResolver =
+      () =>
+      (_agent: AgentInstanceSummary, model: ModelProfile): ModelProviderAdapter => ({
+        family: model.provider,
+        async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+          capturedRequests.push(req);
+          const hasToolResultForCurrentTurn =
+            req.messages.at(-1)?.role === 'tool';
+
+          if (model.id === 'deepseek-reasoner' && !hasToolResultForCurrentTurn && capturedRequests.length === 1) {
+            yield { type: 'thinking_delta', delta: 'DeepSeek reasoning step' };
+            yield { type: 'tool_call_start', index: 0, callId: 'call_ds_1', toolName: 'inspect_note' };
+            yield { type: 'tool_call_args_delta', index: 0, argsDelta: '{"topic":"alpha"}' };
+            yield { type: 'usage', usage: { inputTokens: 400, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50 } };
+            yield { type: 'done', stopReason: 'tool_calls' };
+            return;
+          }
+          if (model.id === 'deepseek-reasoner' && hasToolResultForCurrentTurn) {
+            yield { type: 'text_delta', delta: 'DeepSeek inspected alpha.' };
+            yield { type: 'done', stopReason: 'end_turn' };
+            return;
+          }
+          if (model.id === 'gemini-4-hydrogen' && !hasToolResultForCurrentTurn) {
+            yield {
+              type: 'thinking_delta',
+              delta: 'Gemini thought step',
+              providerOpaqueMeta: { thoughtSignature: 'gem_sig_v4_1' }
+            };
+            yield { type: 'tool_call_start', index: 0, callId: 'call_gem_1', toolName: 'inspect_note' };
+            yield { type: 'tool_call_args_delta', index: 0, argsDelta: '{"topic":"beta"}' };
+            yield { type: 'done', stopReason: 'tool_calls' };
+            return;
+          }
+          if (model.id === 'gemini-4-hydrogen' && hasToolResultForCurrentTurn) {
+            yield { type: 'text_delta', delta: 'Gemini inspected beta.' };
+            yield { type: 'done', stopReason: 'end_turn' };
+            return;
+          }
+          if (model.id === 'claude-opus-4-6') {
+            yield {
+              type: 'thinking_delta',
+              delta: 'Claude reasoning step',
+              providerOpaqueMeta: { signature: 'ant_sig_1' }
+            };
+            yield { type: 'text_delta', delta: 'Claude synthesized alpha+beta.' };
+            yield { type: 'done', stopReason: 'end_turn' };
+            return;
+          }
+          if (model.id === 'gpt-4o-mini') {
+            yield { type: 'text_delta', delta: 'Mini quick reply.' };
+            yield { type: 'done', stopReason: 'end_turn' };
+            return;
+          }
+          yield { type: 'text_delta', delta: 'DeepSeek resumed cleanly after restart.' };
+          yield { type: 'done', stopReason: 'end_turn' };
+        }
+      });
+
+    // Session 1 (before daemon restart)
+    const orch1 = new LocalWorkspaceOrchestrator({ dbPath });
+    const host1 = new AgentSessionHost({
+      orchestrator: orch1,
+      modelRegistry,
+      provider: buildProviderResolver(),
+      baseTools: () => [echoTool]
+    });
+    const project = await orch1.registerProject('CrossModel', tempBase);
+    const agent = await orch1.createAgent({
+      projectId: project.projectId,
+      displayName: 'Switcher',
+      modelId: deepseekReasoner.id,
+      reasoningEffort: 'xhigh'
+    });
+    // Also set an explicit override on agentModelOverrides to prove agent.updateConfig is never shadowed
+    host1.setAgentModelProfile(agent.agentId, deepseekReasoner);
+
+    // Hop 1: DeepSeek Reasoner (always_on -> stale xhigh stripped to undefined, tool chain completes)
+    await host1.runAgent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Step 1 inspect alpha'
+    });
+    expect(capturedRequests[0]?.model.id).toBe('deepseek-reasoner');
+    expect(capturedRequests[0]?.reasoningEffort).toBeUndefined();
+
+    // Hop 2: Switch to Gemini 4 (supports low/medium/high -> xhigh clamped to high!)
+    orch1.updateAgentConfig({ agentId: agent.agentId, modelId: gemini4.id });
+    await host1.runAgent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Step 2 inspect beta'
+    });
+    const geminiReq = capturedRequests.find((r) => r.model.id === 'gemini-4-hydrogen');
+    expect(geminiReq?.reasoningEffort).toBe('high');
+    expect(
+      geminiReq?.messages.some(
+        (m) => m.role === 'assistant' && m.originProvider === 'openai-compat' && m.originModelId === 'deepseek-reasoner'
+      )
+    ).toBe(true);
+
+    // Hop 3: Switch to Claude Opus 4.6 (supports xhigh -> keeps xhigh!)
+    orch1.updateAgentConfig({ agentId: agent.agentId, modelId: claudeOpus.id });
+    await host1.runAgent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Step 3 synthesize'
+    });
+    const claudeReq = capturedRequests.find((r) => r.model.id === 'claude-opus-4-6');
+    expect(claudeReq?.reasoningEffort).toBe('xhigh');
+    expect(
+      claudeReq?.messages.some(
+        (m) => m.role === 'assistant' && m.originProvider === 'gemini' && m.originModelId === 'gemini-4-hydrogen'
+      )
+    ).toBe(true);
+
+    // Hop 4: Switch to non-reasoning gpt-4o-mini (thinkingSupport: 'none' -> stale xhigh dropped!)
+    orch1.updateAgentConfig({ agentId: agent.agentId, modelId: plainMini.id });
+    await host1.runAgent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Step 4 quick check'
+    });
+    const miniReq = capturedRequests.find((r) => r.model.id === 'gpt-4o-mini');
+    expect(miniReq?.reasoningEffort).toBeUndefined();
+
+    // Shutdown Session 1 completely (simulate full daemon restart)
+    host1.close();
+    orch1.close();
+
+    // Session 2 (after daemon restart from SQLite!) -> switch back to DeepSeek Reasoner
+    const orch2 = new LocalWorkspaceOrchestrator({ dbPath });
+    orchestratorsToClose.push(orch2);
+    const host2 = new AgentSessionHost({
+      orchestrator: orch2,
+      modelRegistry,
+      provider: buildProviderResolver(),
+      baseTools: () => [echoTool]
+    });
+
+    orch2.updateAgentConfig({ agentId: agent.agentId, modelId: deepseekReasoner.id });
+    const reqCountBeforeRestartTurn = capturedRequests.length;
+    await host2.runAgent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Step 5 resume on DeepSeek after restart'
+    });
+    const postRestartReq = capturedRequests[reqCountBeforeRestartTurn];
+    expect(postRestartReq?.model.id).toBe('deepseek-reasoner');
+    expect(postRestartReq?.reasoningEffort).toBeUndefined();
+
+    const assistantOrigins = (postRestartReq?.messages ?? [])
+      .filter((m) => m.role === 'assistant')
+      .map((m) => `${m.originProvider}:${m.originModelId}`);
+    expect(assistantOrigins).toContain('openai-compat:deepseek-reasoner');
+    expect(assistantOrigins).toContain('gemini:gemini-4-hydrogen');
+    expect(assistantOrigins).toContain('anthropic:claude-opus-4-6');
+    expect(assistantOrigins).toContain('openai-compat:gpt-4o-mini');
+
+    // Verify opaque metadata survived SQLite restart intact on canonical blocks
+    const geminiThinkingBlock = (postRestartReq?.messages ?? [])
+      .flatMap((m) => m.blocks)
+      .find((b) => b.type === 'thinking' && b.originProvider === 'gemini');
+    expect(geminiThinkingBlock?.type === 'thinking' ? geminiThinkingBlock.providerOpaqueMeta : undefined).toEqual({
+      thoughtSignature: 'gem_sig_v4_1'
+    });
+    const claudeThinkingBlock = (postRestartReq?.messages ?? [])
+      .flatMap((m) => m.blocks)
+      .find((b) => b.type === 'thinking' && b.originProvider === 'anthropic');
+    expect(claudeThinkingBlock?.type === 'thinking' ? claudeThinkingBlock.providerOpaqueMeta : undefined).toEqual({
+      signature: 'ant_sig_1'
+    });
+
+    host2.close();
   });
 });

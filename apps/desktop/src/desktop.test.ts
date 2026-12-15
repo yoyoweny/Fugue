@@ -9,28 +9,50 @@ import {
 import { parseMarkdownBlocks } from './components/MarkdownContent';
 import {
   AUTO_CHECK_INTERVAL_MS,
+  BROWSER_URL_CHANGED_EVENT,
   DaemonGatewayClient,
   DaemonHttpError,
   DaemonRpcError,
   GENERAL_PROJECT_ID,
+  PTY_EXIT_EVENT,
+  PTY_OUTPUT_EVENT,
   StreamDeltaBatcher,
   UPDATER_PROGRESS_EVENT,
   WorkbenchStore,
+  browserHideAll,
+  browserTabAction,
+  browserTabBounds,
+  browserTabClose,
+  browserTabNavigate,
+  browserTabOpen,
   computeCacheHitMetrics,
   computeStateCardDiff,
   computeSweetSpotGauge,
   createDemoWorkbenchSnapshot,
   createTauriUpdaterClient,
+  isNativeBrowserSupported,
+  isNativePtySupported,
+  listenBrowserUrlChanged,
+  listenPtyExit,
+  listenPtyOutput,
   openExternalUrl,
   parseCitations,
+  pickAndReadTextFile,
   pickWorkspaceDirectory,
+  ptyKill,
+  ptyResize,
+  ptySpawn,
+  ptyWrite,
   resolveActiveThinkingCapability,
   resolveDaemonConnection,
   syncNativeMenuLocale,
   type AppUpdateInfo,
   type AppUpdateProgress,
+  type BrowserUrlChangedEvent,
   type FetchFn,
   type FrameScheduler,
+  type PtyExitEvent,
+  type PtyOutputEvent,
   type StreamDeltaBatchFlush,
   type UpdaterClient,
   type UpdaterProgressListener,
@@ -2562,6 +2584,256 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
     expect(store.getSnapshot().swarmModeByAgent[activeAgent.agentId]).toBe(true);
     store.toggleSwarmMode(activeAgent.agentId);
     expect(store.getSnapshot().swarmModeByAgent[activeAgent.agentId]).toBe(false);
+
+    store.dispose();
+  });
+
+  it('supports v0.3.1 native KB picker, native-workbench-client IPC wrappers, dynamic workbench tabs, SSE batching, and swarmMaxWorkers preference', async () => {
+    // 1. pickAndReadTextFile: safe null outside Tauri, typed IPC payload inside Tauri
+    await expect(pickAndReadTextFile()).resolves.toBeNull();
+    const pickedDoc = await pickAndReadTextFile({
+      invokeTauri: async <T>(command: string): Promise<T> => {
+        expect(command).toBe('pick_and_read_text_file');
+        return {
+          path: '/workspace/docs/spec.md',
+          fileName: 'spec.md',
+          content: '# Architecture\nDetails here.',
+          sizeBytes: 28,
+          isBinary: false
+        } as T;
+      }
+    });
+    expect(pickedDoc).toEqual({
+      path: '/workspace/docs/spec.md',
+      fileName: 'spec.md',
+      content: '# Architecture\nDetails here.',
+      sizeBytes: 28,
+      isBinary: false
+    });
+
+    // 2. native-workbench-client: Browser + PTY IPC wrappers & listeners
+    expect(isNativeBrowserSupported()).toBe(false);
+    expect(isNativePtySupported()).toBe(false);
+
+    const ipcCalls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const invokeTauri = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      ipcCalls.push({ cmd: command, args });
+      return undefined as T;
+    };
+    const eventHandlers = new Map<string, (event: { payload: unknown }) => void>();
+    const listenTauri = async <T>(
+      eventName: string,
+      handler: (event: { payload: T }) => void
+    ): Promise<() => void> => {
+      eventHandlers.set(eventName, handler as (event: { payload: unknown }) => void);
+      return () => {
+        eventHandlers.delete(eventName);
+      };
+    };
+
+    expect(isNativeBrowserSupported({ invokeTauri })).toBe(true);
+    expect(isNativePtySupported({ invokeTauri })).toBe(true);
+
+    await browserTabOpen(
+      { tabId: 'tab-b1', url: 'https://example.com/docs', x: 10.6, y: -4, width: 520.4, height: 700.2 },
+      { invokeTauri }
+    );
+    await browserTabBounds(
+      { tabId: 'tab-b1', x: 20, y: 40, width: 500, height: 680, visible: true },
+      { invokeTauri }
+    );
+    await browserTabNavigate({ tabId: 'tab-b1', url: 'example.org/page' }, { invokeTauri });
+    await browserTabAction({ tabId: 'tab-b1', action: 'reload' }, { invokeTauri });
+    await browserHideAll({ invokeTauri });
+    await browserTabClose('tab-b1', { invokeTauri });
+    await expect(
+      browserTabOpen({ tabId: 'tab-bad', url: 'javascript:alert(1)', x: 0, y: 0, width: 100, height: 100 }, { invokeTauri })
+    ).rejects.toThrow(/Blocked browser URL/);
+
+    await ptySpawn({ sessionId: 'pty-1', cwd: '/workspace/repo', cols: 10, rows: 999 }, { invokeTauri });
+    await ptyWrite('pty-1', 'ls -la\n', { invokeTauri });
+    await ptyResize('pty-1', 120, 36, { invokeTauri });
+    await ptyKill('pty-1', { invokeTauri });
+
+    expect(ipcCalls).toEqual([
+      {
+        cmd: 'browser_tab_open',
+        args: { tabId: 'tab-b1', url: 'https://example.com/docs', x: 11, y: 0, width: 520, height: 700 }
+      },
+      {
+        cmd: 'browser_tab_bounds',
+        args: { tabId: 'tab-b1', x: 20, y: 40, width: 500, height: 680, visible: true }
+      },
+      {
+        cmd: 'browser_tab_navigate',
+        args: { tabId: 'tab-b1', url: 'https://example.org/page' }
+      },
+      { cmd: 'browser_tab_action', args: { tabId: 'tab-b1', action: 'reload' } },
+      { cmd: 'browser_hide_all', args: undefined },
+      { cmd: 'browser_tab_close', args: { tabId: 'tab-b1' } },
+      { cmd: 'pty_spawn', args: { sessionId: 'pty-1', cwd: '/workspace/repo', cols: 20, rows: 200 } },
+      { cmd: 'pty_write', args: { sessionId: 'pty-1', data: 'ls -la\n' } },
+      { cmd: 'pty_resize', args: { sessionId: 'pty-1', cols: 120, rows: 36 } },
+      { cmd: 'pty_kill', args: { sessionId: 'pty-1' } }
+    ]);
+
+    const browserUrls: BrowserUrlChangedEvent[] = [];
+    const ptyOutputs: PtyOutputEvent[] = [];
+    const ptyExits: PtyExitEvent[] = [];
+    const unsubBrowser = await listenBrowserUrlChanged((e) => browserUrls.push(e), { listenTauri });
+    const unsubPtyOut = await listenPtyOutput((e) => ptyOutputs.push(e), { listenTauri });
+    const unsubPtyExit = await listenPtyExit((e) => ptyExits.push(e), { listenTauri });
+
+    eventHandlers.get(BROWSER_URL_CHANGED_EVENT)?.({ payload: { tabId: 'tab-b1', url: 'https://fugue.dev' } });
+    eventHandlers.get(PTY_OUTPUT_EVENT)?.({ payload: { sessionId: 'pty-1', data: 'hello\r\n' } });
+    eventHandlers.get(PTY_EXIT_EVENT)?.({ payload: { sessionId: 'pty-1', code: 0 } });
+
+    expect(browserUrls).toEqual([{ tabId: 'tab-b1', url: 'https://fugue.dev' }]);
+    expect(ptyOutputs).toEqual([{ sessionId: 'pty-1', data: 'hello\r\n' }]);
+    expect(ptyExits).toEqual([{ sessionId: 'pty-1', code: 0 }]);
+    unsubBrowser();
+    unsubPtyOut();
+    unsubPtyExit();
+    expect(eventHandlers.size).toBe(0);
+
+    // 3. Dynamic multi-tab workbench state + ui.open_url auto-browser-tab + KB zero-dead-end + swarmMaxWorkers
+    const snapshot = createDemoWorkbenchSnapshot();
+    snapshot.kbCollections = [];
+    snapshot.kbDocuments = [];
+    const projectAgent = snapshot.agents.find((a) => a.projectId !== GENERAL_PROJECT_ID)!;
+    const store = new WorkbenchStore(snapshot);
+    store.selectAgent(projectAgent.agentId);
+
+    const fileTab = store.openWorkbenchTab(projectAgent.agentId, {
+      kind: 'files',
+      filePath: 'docs/AGENTS.md'
+    });
+    const termTab1 = store.openWorkbenchTab(projectAgent.agentId, { kind: 'terminal' });
+    const termTab2 = store.openWorkbenchTab(projectAgent.agentId, { kind: 'terminal' });
+    expect(fileTab.title).toBe('AGENTS.md');
+    expect(termTab1.id).not.toBe(termTab2.id);
+    expect(termTab1.ptySessionId).toBe(termTab1.id);
+    expect(store.getSnapshot().workbenchTabsByAgent[projectAgent.agentId]).toHaveLength(3);
+    expect(store.getSnapshot().activeWorkbenchTabIdByAgent[projectAgent.agentId]).toBe(termTab2.id);
+
+    // New-tab launcher morphing in-place into a browser tab
+    const launcherTab = store.openWorkbenchTab(projectAgent.agentId, { kind: 'new-tab' });
+    store.updateWorkbenchTab(projectAgent.agentId, launcherTab.id, {
+      kind: 'browser',
+      url: 'https://fugue.dev/guide'
+    });
+    const morphed = store
+      .getSnapshot()
+      .workbenchTabsByAgent[projectAgent.agentId]?.find((t) => t.id === launcherTab.id);
+    expect(morphed?.kind).toBe('browser');
+    expect(morphed?.title).toBe('fugue.dev');
+    expect(store.getSnapshot().previewUrlByAgent[projectAgent.agentId]).toBe('https://fugue.dev/guide');
+
+    // ui.open_url preview_panel opens a new browser tab automatically
+    store.ingestEnvelope(
+      createEventEnvelope({
+        projectId: projectAgent.projectId,
+        agentId: projectAgent.agentId,
+        runId: 'run-browser-1',
+        seq: 201,
+        payload: {
+          type: 'ui.open_url',
+          url: 'http://localhost:3000/dashboard',
+          target: 'preview_panel',
+          title: 'Local App'
+        }
+      })
+    );
+    const activeAfterOpenUrl = store
+      .getSnapshot()
+      .workbenchTabsByAgent[projectAgent.agentId]?.find(
+        (t) => t.id === store.getSnapshot().activeWorkbenchTabIdByAgent[projectAgent.agentId]
+      );
+    expect(activeAfterOpenUrl).toMatchObject({
+      kind: 'browser',
+      title: 'Local App',
+      url: 'http://localhost:3000/dashboard'
+    });
+
+    // Closing all tabs closes the right workbench drawer cleanly
+    const currentTabIds = (store.getSnapshot().workbenchTabsByAgent[projectAgent.agentId] ?? []).map(
+      (t) => t.id
+    );
+    for (const id of currentTabIds) {
+      store.closeWorkbenchTab(projectAgent.agentId, id);
+    }
+    expect(store.getSnapshot().workbenchTabsByAgent[projectAgent.agentId]).toBeUndefined();
+    expect(store.getSnapshot().inspectorOpen).toBe(false);
+
+    // Zero dead-end KB ingest: empty collections automatically create a default collection
+    const ingestedDoc = await store.ingestKbDocument({
+      collectionId: '',
+      lineageId: 'lin-auto-1',
+      title: 'Onboarding Guide',
+      version: 'v1.0',
+      effectiveFrom: '2026-12-16',
+      accessTier: 'internal',
+      sourceUri: 'onboarding.md',
+      content: '# Welcome\nZero dead-end KB import.',
+      scope: 'global'
+    });
+    expect(store.getSnapshot().kbCollections).toHaveLength(1);
+    expect(ingestedDoc.collectionId).toBe(store.getSnapshot().kbCollections[0]?.collectionId);
+    expect(store.getSnapshot().kbDocuments).toHaveLength(1);
+
+    // swarmMaxWorkers preference clamping (3..8)
+    await store.updateGeneralPreferences({ swarmMaxWorkers: 7 });
+    expect(store.getSnapshot().generalPreferences.swarmMaxWorkers).toBe(7);
+    await store.updateGeneralPreferences({ swarmMaxWorkers: 99 });
+    expect(store.getSnapshot().generalPreferences.swarmMaxWorkers).toBe(8);
+    await store.updateGeneralPreferences({ swarmMaxWorkers: 1 });
+    expect(store.getSnapshot().generalPreferences.swarmMaxWorkers).toBe(3);
+
+    // 4. Anti-lag high-concurrency SSE delta batching (zero synchronous per-token setState)
+    vi.useFakeTimers();
+    try {
+      let notifications = 0;
+      const unsubStore = store.subscribe(() => {
+        notifications += 1;
+      });
+      const bgAgent = snapshot.agents.find((a) => a.agentId !== projectAgent.agentId)!;
+
+      // Burst 10 background deltas -> 0 synchronous notifications, waits for background 96ms window
+      for (let i = 1; i <= 10; i += 1) {
+        store.ingestEnvelope(
+          createEventEnvelope({
+            projectId: bgAgent.projectId,
+            agentId: bgAgent.agentId,
+            runId: 'run-bg-1',
+            seq: 300 + i,
+            payload: { type: 'message.delta', turn: 1, channel: 'text', delta: `b${i} ` }
+          })
+        );
+      }
+      expect(notifications).toBe(0);
+      await vi.advanceTimersByTimeAsync(30);
+      expect(notifications).toBe(0); // Still coalescing in background 96ms lane
+
+      // Foreground delta arrives -> upgrades timer immediately to 24ms fast lane & flushes both in 1 notification
+      store.ingestEnvelope(
+        createEventEnvelope({
+          projectId: projectAgent.projectId,
+          agentId: projectAgent.agentId,
+          runId: 'run-fg-1',
+          seq: 401,
+          payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'fg-chunk' }
+        })
+      );
+      expect(notifications).toBe(0);
+      await vi.advanceTimersByTimeAsync(25);
+      expect(notifications).toBe(1);
+      expect(store.getSnapshot().lastSeenSeqByProject[projectAgent.projectId]).toBeGreaterThanOrEqual(401);
+      expect(store.getSnapshot().lastSeenSeqByProject[bgAgent.projectId]).toBeGreaterThanOrEqual(310);
+
+      unsubStore();
+    } finally {
+      vi.useRealTimers();
+    }
 
     store.dispose();
   });

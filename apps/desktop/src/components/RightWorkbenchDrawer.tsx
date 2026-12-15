@@ -4,7 +4,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type FormEvent,
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent
 } from 'react';
@@ -12,22 +11,30 @@ import {
   ArrowBendUpLeft,
   ArrowClockwise,
   ArrowElbowDownLeft,
-  ArrowSquareOut,
   ArrowUp,
-  Browser,
   CaretDown,
   CaretRight,
   ChatCircleDots,
   Check,
   CheckCircle,
   CircleNotch,
+  Code,
   Copy,
+  DotsThree,
+  Eye,
   FileCode,
   FileText,
   FolderSimple,
+  Gauge,
   GitBranch,
+  GitDiff,
+  Globe,
   MagnifyingGlass,
+  Plus,
+  SidebarSimple,
+  Terminal,
   Trash,
+  UsersThree,
   WarningCircle,
   X
 } from '@phosphor-icons/react';
@@ -41,22 +48,27 @@ import type {
   WorkspaceTreeEntry
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../i18n';
+import { browserTabClose, ptyKill } from '../services/native-workbench-client';
 import type {
   ChatTurnMessage,
   InspectorCompactionRecord,
-  InspectorTurnTelemetry
+  InspectorTurnTelemetry,
+  OpenWorkbenchTabSpec,
+  WorkbenchPaneTab,
+  WorkbenchPaneTabKind
 } from '../state/demo-data';
 import {
   SYNTAX_TOKEN_CLASS,
   detectSyntaxLanguage,
-  formatSyntaxLanguageLabel,
   tokenizeCodeLines,
   tokenizeSingleLine,
   type SyntaxLanguage
 } from '../utils/syntax-highlight';
+import { BrowserPane, extractBrowserTabTitle, normalizeBrowserUrl } from './BrowserPane';
 import { HarnessInspectorDrawer } from './HarnessInspectorDrawer';
 import { MarkdownContent, hasRichMarkdownOrMath } from './MarkdownContent';
 import { SwarmCockpit } from './SwarmCockpit';
+import { TerminalPane } from './TerminalPane';
 
 export type RightWorkbenchTabId =
   | 'swarm'
@@ -80,16 +92,25 @@ export interface RightWorkbenchDrawerProps {
   locale: EffectiveLocale;
   agentId: string;
   isProjectAgent: boolean;
+  projectName?: string;
   workspaceRoot?: string;
-  activeTab: RightWorkbenchTabId;
-  onSelectTab: (tab: RightWorkbenchTabId) => void;
+  tabs: readonly WorkbenchPaneTab[];
+  activeTabId: string;
+  onSelectTabId: (tabId: string) => void;
+  onOpenTab: (spec: OpenWorkbenchTabSpec) => WorkbenchPaneTab;
+  onCloseTab: (tabId: string) => void;
+  onUpdateTab: (
+    tabId: string,
+    patch: Partial<Pick<WorkbenchPaneTab, 'kind' | 'title' | 'filePath' | 'url' | 'ptySessionId'>>
+  ) => void;
   width: number;
   sidebarOpen: boolean;
+  occluded?: boolean;
   onWidthChange: (nextWidth: number) => void;
   onResizingChange?: (resizing: boolean) => void;
   onClose: () => void;
 
-  // Tab 0 (contextual): Swarm Cockpit
+  // Swarm Cockpit
   swarmSession?: SwarmSessionSnapshot;
   swarmWorkerMessagesByAgent?: Record<string, ChatTurnMessage[]>;
   onRefreshSwarm?: () => void | Promise<void>;
@@ -99,19 +120,19 @@ export interface RightWorkbenchDrawerProps {
     projectId?: string
   ) => Promise<ChatTurnMessage[]>;
 
-  // Tab 1: Diff
+  // Diff
   gitDiff?: WorkspaceGitDiffRpcResult;
   onRefreshDiff: () => void | Promise<void>;
 
-  // Tab 2: Files
+  // Files
   fileTree?: WorkspaceTreeEntry[];
   onLoadFileTree: (subPath?: string) => void | Promise<void>;
   onReadFile: (path: string) => Promise<WorkspaceReadFileRpcResult>;
 
-  // Tab 3: Terminal
+  // Terminal fallback runner (for web preview outside Tauri)
   onRunCommand: (command: string) => Promise<WorkspaceRunCommandRpcResult>;
 
-  // Tab 4: Side Chat
+  // Sub-Chat
   sideChatMessages: readonly RightWorkbenchSideChatTurn[];
   sideChatBusy: boolean;
   onSendSideChat: (prompt: string) => Promise<void>;
@@ -119,11 +140,7 @@ export interface RightWorkbenchDrawerProps {
   onInsertToMain: (text: string) => void;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
 
-  // Tab 5: Preview (external URL driven by ui.open_url / store)
-  externalPreviewUrl?: string;
-  onPreviewUrlChange?: (url: string | null) => void;
-
-  // Tab 6: Inspector
+  // Inspector
   turns: InspectorTurnTelemetry[];
   selectedTurnId?: string;
   compactions: InspectorCompactionRecord[];
@@ -131,16 +148,7 @@ export interface RightWorkbenchDrawerProps {
   onSelectTurn: (turnId: string) => void;
 }
 
-interface TerminalEntry {
-  id: string;
-  command: string;
-  result?: WorkspaceRunCommandRpcResult;
-  error?: string;
-  running?: boolean;
-}
-
-interface OpenFileTabState {
-  path: string;
+interface CachedFileEntry {
   data?: WorkspaceReadFileRpcResult;
   loading?: boolean;
   error?: string;
@@ -148,24 +156,30 @@ interface OpenFileTabState {
 
 type DiffDisplayRow =
   | { kind: 'hunk'; text: string }
-  | { kind: 'add'; body: string }
-  | { kind: 'del'; body: string }
-  | { kind: 'context'; body: string };
+  | { kind: 'add'; body: string; oldLine: null; newLine: number | null }
+  | { kind: 'del'; body: string; oldLine: number | null; newLine: null }
+  | { kind: 'context'; body: string; oldLine: number | null; newLine: number | null };
 
-const DEFAULT_PANEL_WIDTH = 440;
-const MIN_PANEL_WIDTH = 340;
-const MAX_PANEL_WIDTH = 720;
+const DEFAULT_PANEL_WIDTH = 520;
+const MIN_PANEL_WIDTH = 360;
+const MAX_PANEL_WIDTH = 860;
 const MIN_CANVAS_WIDTH = 420;
 const SIDEBAR_WIDTH = 256;
-const MAX_OPEN_FILE_TABS = 8;
 
-const CODE_EXTENSIONS = new Set([
+const FILE_EXTENSIONS_NOT_TLDS = new Set([
   'ts',
   'tsx',
   'js',
   'jsx',
   'mjs',
   'cjs',
+  'md',
+  'mdx',
+  'markdown',
+  'json',
+  'yaml',
+  'yml',
+  'toml',
   'rs',
   'py',
   'go',
@@ -183,22 +197,20 @@ const CODE_EXTENSIONS = new Set([
   'sh',
   'zsh',
   'bash',
-  'json',
-  'toml',
-  'yaml',
-  'yml',
   'css',
   'scss',
+  'less',
   'html',
   'xml',
+  'svg',
   'sql',
+  'txt',
+  'env',
+  'lock',
+  'log',
   'vue',
   'svelte'
 ]);
-
-function shortenHomePath(rawPath: string): string {
-  return rawPath.replace(/^\/(?:Users|home)\/[^/]+/, '~');
-}
 
 function pathBasename(rawPath: string): string {
   const normalized = rawPath.replace(/\/+$/, '');
@@ -217,38 +229,104 @@ function splitRelativePath(relPath: string): { dir: string; base: string } {
   };
 }
 
-function isCodeFileName(name: string): boolean {
-  const dot = name.lastIndexOf('.');
-  if (dot < 0) {
+function isMarkdownFile(filePath: string | undefined): boolean {
+  if (!filePath) {
     return false;
   }
-  return CODE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+  const lower = filePath.toLowerCase();
+  return lower.endsWith('.md') || lower.endsWith('.mdx') || lower.endsWith('.markdown');
 }
 
-function formatBytes(bytes: number | undefined): string {
-  if (bytes === undefined || !Number.isFinite(bytes)) {
-    return '';
+function fileIconColorClass(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  if (lower.startsWith('.')) {
+    return 'text-[var(--tone-rose)]';
   }
-  if (bytes < 1024) {
-    return `${bytes} B`;
+  const dot = lower.lastIndexOf('.');
+  const ext = dot >= 0 ? lower.slice(dot + 1) : '';
+  switch (ext) {
+    case 'md':
+    case 'mdx':
+    case 'markdown':
+      return 'text-[var(--tone-emerald)]';
+    case 'ts':
+    case 'tsx':
+    case 'go':
+      return 'text-[var(--syn-fn)]';
+    case 'js':
+    case 'jsx':
+    case 'mjs':
+    case 'cjs':
+    case 'json':
+    case 'yaml':
+    case 'yml':
+    case 'toml':
+      return 'text-[var(--tone-amber)]';
+    case 'rs':
+    case 'swift':
+    case 'rb':
+      return 'text-[var(--syn-number)]';
+    case 'py':
+    case 'sh':
+    case 'zsh':
+    case 'bash':
+      return 'text-[var(--syn-type)]';
+    case 'css':
+    case 'scss':
+    case 'less':
+    case 'vue':
+    case 'svelte':
+      return 'text-[var(--syn-keyword)]';
+    default:
+      return 'text-[var(--ink-muted)]';
   }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatDurationMs(durationMs: number): string {
-  if (durationMs < 1000) {
-    return `${Math.max(1, Math.round(durationMs))}ms`;
+function renderFileGlyph(fileName: string, size = 13) {
+  const color = fileIconColorClass(fileName);
+  const lower = fileName.toLowerCase();
+  const isDoc =
+    lower.endsWith('.md') ||
+    lower.endsWith('.mdx') ||
+    lower.endsWith('.txt') ||
+    lower.endsWith('.log');
+  if (isDoc) {
+    return <FileText size={size} weight="regular" className={`shrink-0 ${color}`} aria-hidden="true" />;
   }
-  const sec = durationMs / 1000;
-  return sec >= 10 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`;
+  return <FileCode size={size} weight="regular" className={`shrink-0 ${color}`} aria-hidden="true" />;
+}
+
+function looksLikeUrlQuery(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    return false;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return true;
+  }
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(\/.*)?$/i.test(trimmed)) {
+    return true;
+  }
+  if (/^\d{2,5}(\/.*)?$/.test(trimmed)) {
+    return true;
+  }
+  if (/^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:[:/].*)?$/.test(trimmed)) {
+    const hostPart = trimmed.split(/[/:]/)[0] ?? '';
+    const lastSeg = hostPart.split('.').pop()?.toLowerCase() ?? '';
+    if (FILE_EXTENSIONS_NOT_TLDS.has(lastSeg)) {
+      return false;
+    }
+    return lastSeg.length >= 2;
+  }
+  return false;
 }
 
 function parseUnifiedDiffDisplay(diffText: string): DiffDisplayRow[] {
   const rows: DiffDisplayRow[] = [];
   const rawLines = diffText.split('\n');
+  let oldLine: number | null = null;
+  let newLine: number | null = null;
+
   for (const line of rawLines) {
     if (
       line.startsWith('diff --git ') ||
@@ -266,15 +344,32 @@ function parseUnifiedDiffDisplay(diffText: string): DiffDisplayRow[] {
       continue;
     }
     if (line.startsWith('@@')) {
+      const hunkMatch = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (hunkMatch) {
+        oldLine = Number.parseInt(hunkMatch[1] ?? '1', 10);
+        newLine = Number.parseInt(hunkMatch[2] ?? '1', 10);
+      }
       rows.push({ kind: 'hunk', text: line });
     } else if (line.startsWith('+')) {
-      rows.push({ kind: 'add', body: line.slice(1) });
+      rows.push({ kind: 'add', body: line.slice(1), oldLine: null, newLine });
+      if (newLine !== null) {
+        newLine += 1;
+      }
     } else if (line.startsWith('-')) {
-      rows.push({ kind: 'del', body: line.slice(1) });
+      rows.push({ kind: 'del', body: line.slice(1), oldLine, newLine: null });
+      if (oldLine !== null) {
+        oldLine += 1;
+      }
     } else if (line.startsWith(' ')) {
-      rows.push({ kind: 'context', body: line.slice(1) });
-    } else if (line.length > 0) {
-      rows.push({ kind: 'context', body: line });
+      rows.push({ kind: 'context', body: line.slice(1), oldLine, newLine });
+      if (oldLine !== null) {
+        oldLine += 1;
+      }
+      if (newLine !== null) {
+        newLine += 1;
+      }
+    } else if (line.length > 0 && !line.startsWith('\\ No newline')) {
+      rows.push({ kind: 'context', body: line, oldLine, newLine });
     }
   }
   return rows;
@@ -292,37 +387,19 @@ function renderSyntaxTokens(line: string, lang: SyntaxLanguage) {
   ));
 }
 
-function statusPillMeta(status: WorkspaceGitFileStatus): {
-  letter: string;
-  className: string;
-} {
+function statusLetterMeta(status: WorkspaceGitFileStatus): { letter: string; colorClass: string } {
   switch (status) {
     case 'modified':
-      return {
-        letter: 'M',
-        className: 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
-      };
+      return { letter: 'M', colorClass: 'text-[var(--tone-amber)]' };
     case 'added':
-      return {
-        letter: 'A',
-        className: 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
-      };
+      return { letter: 'A', colorClass: 'text-[var(--tone-emerald)]' };
     case 'deleted':
-      return {
-        letter: 'D',
-        className: 'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]'
-      };
+      return { letter: 'D', colorClass: 'text-[var(--tone-rose)]' };
     case 'renamed':
-      return {
-        letter: 'R',
-        className: 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-      };
+      return { letter: 'R', colorClass: 'text-[var(--accent-ink)]' };
     case 'untracked':
     default:
-      return {
-        letter: '?',
-        className: 'bg-[var(--surface-field)] text-[var(--ink-muted)]'
-      };
+      return { letter: 'U', colorClass: 'text-[var(--tone-emerald)]' };
   }
 }
 
@@ -355,56 +432,41 @@ function filterTreeEntries(
   return out;
 }
 
-function normalizePreviewUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return null;
-  }
-  let candidate = trimmed;
-  if (/^\d{2,5}(\/.*)?$/.test(candidate)) {
-    candidate = `http://localhost:${candidate}`;
-  } else if (/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(\/.*)?$/i.test(candidate)) {
-    candidate = `http://${candidate}`;
-  } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
-    candidate = `http://${candidate}`;
-  }
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
+function flattenWorkspaceFiles(
+  entries: readonly WorkspaceTreeEntry[],
+  out: Array<{ name: string; path: string }> = []
+): Array<{ name: string; path: string }> {
+  for (const entry of entries) {
+    if (entry.type === 'directory') {
+      if (entry.children) {
+        flattenWorkspaceFiles(entry.children, out);
+      }
+    } else {
+      out.push({ name: entry.name, path: entry.path });
     }
-    return parsed.toString();
-  } catch {
-    return null;
   }
+  return out;
 }
 
-async function openExternalSafeUrl(url: string): Promise<void> {
-  if (typeof window === 'undefined') {
-    return;
-  }
-  const inTauri = '__TAURI_INTERNALS__' in window || '__TAURI__' in window;
-  if (inTauri) {
-    try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('open_external_url', { url });
-      return;
-    } catch {
-      // Fallback to window.open if invoke fails
-    }
-  }
-  window.open(url, '_blank', 'noopener,noreferrer');
+function makePtySessionId(agentId: string): string {
+  return `pty-${agentId.slice(0, 12)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
 export function RightWorkbenchDrawer({
   locale,
   agentId,
   isProjectAgent,
+  projectName,
   workspaceRoot,
-  activeTab,
-  onSelectTab,
+  tabs,
+  activeTabId,
+  onSelectTabId,
+  onOpenTab,
+  onCloseTab,
+  onUpdateTab,
   width,
   sidebarOpen,
+  occluded = false,
   onWidthChange,
   onResizingChange,
   onClose,
@@ -425,8 +487,6 @@ export function RightWorkbenchDrawer({
   onClearSideChat,
   onInsertToMain,
   onOpenCitation,
-  externalPreviewUrl,
-  onPreviewUrlChange,
   turns,
   selectedTurnId,
   compactions,
@@ -438,48 +498,56 @@ export function RightWorkbenchDrawer({
   // Resize drag state
   const [dragging, setDragging] = useState(false);
 
-  // Diff tab state
-  const [diffLoading, setDiffLoading] = useState(false);
-  const [expandedDiffByPath, setExpandedDiffByPath] = useState<Record<string, boolean>>({});
-  const diffAutoLoadedAgentRef = useRef<string | null>(null);
+  // New Tab Launcher state
+  const [omniboxQuery, setOmniboxQuery] = useState('');
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Files tab state (open-file tabs persisted per agent, up to 8 tabs)
+  // Files tab state
   const [treeLoading, setTreeLoading] = useState(false);
   const [fileFilter, setFileFilter] = useState('');
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
-  const [openFilesByAgent, setOpenFilesByAgent] = useState<Record<string, OpenFileTabState[]>>({});
-  const [activeFilePathByAgent, setActiveFilePathByAgent] = useState<Record<string, string | null>>({});
+  const [filesTreeUserPref, setFilesTreeUserPref] = useState<boolean | null>(null);
+  const [changedSectionOpen, setChangedSectionOpen] = useState(true);
+  const [allFilesSectionOpen, setAllFilesSectionOpen] = useState(true);
+  const [fileCache, setFileCache] = useState<Record<string, CachedFileEntry>>({});
+  const [markdownSourceModeByPath, setMarkdownSourceModeByPath] = useState<Record<string, boolean>>({});
   const [softWrap, setSoftWrap] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const treeAutoLoadedAgentRef = useRef<string | null>(null);
 
-  // Terminal tab state (keyed by agentId so switching agents preserves scrollback)
-  const [terminalByAgent, setTerminalByAgent] = useState<Record<string, TerminalEntry[]>>({});
-  const [commandInput, setCommandInput] = useState('');
-  const [commandRunning, setCommandRunning] = useState(false);
-  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
-  const [cmdHistoryIndex, setCmdHistoryIndex] = useState<number>(-1);
-  const terminalEndRef = useRef<HTMLDivElement | null>(null);
-  const terminalComposingRef = useRef(false);
+  // Diff tab state
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffTreeUserPref, setDiffTreeUserPref] = useState<boolean | null>(null);
+  const [activeDiffJumpPath, setActiveDiffJumpPath] = useState<string | null>(null);
+  const diffSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const diffAutoLoadedAgentRef = useRef<string | null>(null);
 
-  // Side Chat tab state
+  // Sub-Chat state
   const [sideInput, setSideInput] = useState('');
   const [sideError, setSideError] = useState<string | null>(null);
   const [openSideThinking, setOpenSideThinking] = useState<Record<string, boolean>>({});
   const sideEndRef = useRef<HTMLDivElement | null>(null);
   const sideComposingRef = useRef(false);
+  const activeTabElRef = useRef<HTMLDivElement | null>(null);
 
-  // Preview tab state (synced with store previewUrlByAgent / ui.open_url)
-  const [previewInput, setPreviewInput] = useState(() => externalPreviewUrl ?? '');
-  const [previewUrl, setPreviewUrl] = useState<string | null>(() => externalPreviewUrl ?? null);
-  const [previewReloadKey, setPreviewReloadKey] = useState(0);
+  const activeTab: WorkbenchPaneTab | undefined =
+    tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const activeKind: WorkbenchPaneTabKind = activeTab?.kind ?? 'new-tab';
 
-  const openFiles = openFilesByAgent[agentId] ?? [];
-  const activeFilePath = activeFilePathByAgent[agentId] ?? null;
-  const activeOpenFile = activeFilePath
-    ? openFiles.find((item) => item.path === activeFilePath) ?? null
-    : null;
+  useEffect(() => {
+    activeTabElRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [activeTab?.id, tabs.length]);
+
+  const activeFilePath = activeTab?.kind === 'files' ? (activeTab.filePath ?? null) : null;
+  const activeFileCacheKey = activeFilePath ? `${agentId}::${activeFilePath}` : null;
+  const activeFileEntry = activeFileCacheKey ? fileCache[activeFileCacheKey] : undefined;
+
+  // Auto-collapse side trees when narrow unless user explicitly toggled or viewing empty "Open file"
+  const filesTreeOpen =
+    filesTreeUserPref !== null ? filesTreeUserPref : !activeFilePath || width >= 520;
+  const diffTreeOpen = diffTreeUserPref !== null ? diffTreeUserPref : width >= 520;
 
   // Clamp width smoothly respecting viewport + chat minimum width
   const clampPanelWidth = useCallback(
@@ -494,26 +562,38 @@ export function RightWorkbenchDrawer({
     [sidebarOpen]
   );
 
-  // Reset per-agent transient state when switching agent
+  // Reset per-agent transient refs when switching agents
   useEffect(() => {
-    setExpandedDiffByPath({});
     setSideError(null);
+    setOmniboxQuery('');
+    setMoreMenuOpen(false);
     diffAutoLoadedAgentRef.current = null;
     treeAutoLoadedAgentRef.current = null;
-    setPreviewInput(externalPreviewUrl ?? '');
-    setPreviewUrl(externalPreviewUrl ?? null);
   }, [agentId]);
 
-  // Sync preview URL when ui.open_url / store updates previewUrlByAgent for this agent
+  // Close `…` more menu on outside click / Escape
   useEffect(() => {
-    if (!externalPreviewUrl) {
+    if (!moreMenuOpen) {
       return;
     }
-    const normalized = normalizePreviewUrl(externalPreviewUrl) ?? externalPreviewUrl;
-    setPreviewInput(normalized);
-    setPreviewUrl(normalized);
-    setPreviewReloadKey((prev) => prev + 1);
-  }, [externalPreviewUrl]);
+    const handlePointer = (ev: MouseEvent) => {
+      if (ev.target instanceof Node && moreMenuRef.current?.contains(ev.target)) {
+        return;
+      }
+      setMoreMenuOpen(false);
+    };
+    const handleKey = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointer, true);
+    document.addEventListener('keydown', handleKey, true);
+    return () => {
+      document.removeEventListener('mousedown', handlePointer, true);
+      document.removeEventListener('keydown', handleKey, true);
+    };
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     return () => {
@@ -561,10 +641,45 @@ export function RightWorkbenchDrawer({
     }
   }, [onLoadFileTree]);
 
-  // Lazy load Diff when opening Diff tab
+  const loadFileIntoCache = useCallback(
+    async (relPath: string, forceReload = false) => {
+      const cacheKey = `${agentId}::${relPath}`;
+      const existing = fileCache[cacheKey];
+      if (!forceReload && (existing?.data || existing?.loading)) {
+        return;
+      }
+      setFileCache((prev) => ({
+        ...prev,
+        [cacheKey]: { ...prev[cacheKey], loading: true, error: undefined }
+      }));
+      try {
+        const res = await onReadFile(relPath);
+        setFileCache((prev) => ({
+          ...prev,
+          [cacheKey]: { data: res, loading: false }
+        }));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setFileCache((prev) => ({
+          ...prev,
+          [cacheKey]: { loading: false, error: message }
+        }));
+      }
+    },
+    [agentId, fileCache, onReadFile]
+  );
+
+  // Lazy load file contents whenever active 'files' tab has a filePath
+  useEffect(() => {
+    if (activeKind === 'files' && activeFilePath && isProjectAgent) {
+      void loadFileIntoCache(activeFilePath);
+    }
+  }, [activeKind, activeFilePath, isProjectAgent, loadFileIntoCache]);
+
+  // Lazy load Diff when viewing Diff or Files (for the "已更改的文件" tree section)
   useEffect(() => {
     if (
-      activeTab === 'diff' &&
+      (activeKind === 'diff' || activeKind === 'files') &&
       isProjectAgent &&
       gitDiff === undefined &&
       diffAutoLoadedAgentRef.current !== agentId
@@ -572,12 +687,12 @@ export function RightWorkbenchDrawer({
       diffAutoLoadedAgentRef.current = agentId;
       void handleRefreshDiff();
     }
-  }, [activeTab, isProjectAgent, gitDiff, agentId, handleRefreshDiff]);
+  }, [activeKind, isProjectAgent, gitDiff, agentId, handleRefreshDiff]);
 
-  // Lazy load File Tree when opening Files tab
+  // Lazy load File Tree when viewing Files or searching in New Tab omnibox
   useEffect(() => {
     if (
-      activeTab === 'files' &&
+      (activeKind === 'files' || (activeKind === 'new-tab' && omniboxQuery.trim().length > 0)) &&
       isProjectAgent &&
       fileTree === undefined &&
       treeAutoLoadedAgentRef.current !== agentId
@@ -585,35 +700,26 @@ export function RightWorkbenchDrawer({
       treeAutoLoadedAgentRef.current = agentId;
       void handleRefreshTree();
     }
-  }, [activeTab, isProjectAgent, fileTree, agentId, handleRefreshTree]);
+  }, [activeKind, omniboxQuery, isProjectAgent, fileTree, agentId, handleRefreshTree]);
 
-  // Auto-expand first diff file when <= 3 changed files
+  // Ensure every open 'terminal' tab has a stable ptySessionId
   useEffect(() => {
-    const files = gitDiff?.files ?? [];
-    if (files.length > 0 && files.length <= 3) {
-      const firstPath = files[0]?.path;
-      if (firstPath) {
-        setExpandedDiffByPath((prev) =>
-          Object.keys(prev).length === 0 ? { [firstPath]: true } : prev
-        );
+    for (const tab of tabs) {
+      if (tab.kind === 'terminal' && !tab.ptySessionId) {
+        onUpdateTab(tab.id, {
+          ptySessionId: makePtySessionId(agentId),
+          title: tab.title || projectName || m.rightPanel.tabs.terminal
+        });
       }
     }
-  }, [gitDiff]);
+  }, [tabs, agentId, projectName, m.rightPanel.tabs.terminal, onUpdateTab]);
 
-  // Auto-scroll Side Chat & Terminal on new items
-  const terminalEntries = terminalByAgent[agentId] ?? [];
-
+  // Auto-scroll Sub-Chat on new items
   useEffect(() => {
-    if (activeTab === 'terminal') {
-      terminalEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-    }
-  }, [activeTab, terminalEntries.length]);
-
-  useEffect(() => {
-    if (activeTab === 'side-chat') {
+    if (activeKind === 'subchat') {
       sideEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [activeTab, sideChatMessages.length, sideChatBusy]);
+  }, [activeKind, sideChatMessages.length, sideChatBusy]);
 
   // Drag resize pointer handlers
   const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -657,140 +763,52 @@ export function RightWorkbenchDrawer({
     }
   };
 
-  // Files tab actions (multi-tab open cache)
-  const handleOpenFile = async (relPath: string, forceReload = false) => {
-    const existing = openFiles.find((item) => item.path === relPath);
-    setActiveFilePathByAgent((prev) => ({
-      ...prev,
-      [agentId]: relPath
-    }));
+  // Tab lifecycle helpers
+  const handleCloseDynamicTab = (tab: WorkbenchPaneTab) => {
+    if (tab.kind === 'browser') {
+      void browserTabClose(tab.id).catch(() => undefined);
+    } else if (tab.kind === 'terminal' && tab.ptySessionId) {
+      void ptyKill(tab.ptySessionId).catch(() => undefined);
+    }
+    onCloseTab(tab.id);
+  };
 
-    if (existing?.data && !forceReload) {
+  const morphOrOpenTab = (
+    spec: OpenWorkbenchTabSpec
+  ) => {
+    if (activeTab && activeTab.kind === 'new-tab') {
+      onUpdateTab(activeTab.id, {
+        kind: spec.kind,
+        title: spec.title,
+        filePath: spec.filePath,
+        url: spec.url,
+        ptySessionId:
+          spec.kind === 'terminal'
+            ? (spec.ptySessionId ?? makePtySessionId(agentId))
+            : spec.ptySessionId
+      });
       return;
     }
-
-    setOpenFilesByAgent((prev) => {
-      const list = prev[agentId] ?? [];
-      const hasEntry = list.some((item) => item.path === relPath);
-      const updated: OpenFileTabState[] = hasEntry
-        ? list.map((item) =>
-            item.path === relPath ? { ...item, loading: true, error: undefined } : item
-          )
-        : [...list, { path: relPath, loading: true }].slice(-MAX_OPEN_FILE_TABS);
-      return { ...prev, [agentId]: updated };
+    onOpenTab({
+      ...spec,
+      ptySessionId:
+        spec.kind === 'terminal'
+          ? (spec.ptySessionId ?? makePtySessionId(agentId))
+          : spec.ptySessionId
     });
-
-    try {
-      const res = await onReadFile(relPath);
-      setOpenFilesByAgent((prev) => ({
-        ...prev,
-        [agentId]: (prev[agentId] ?? []).map((item) =>
-          item.path === relPath ? { path: relPath, data: res, loading: false } : item
-        )
-      }));
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setOpenFilesByAgent((prev) => ({
-        ...prev,
-        [agentId]: (prev[agentId] ?? []).map((item) =>
-          item.path === relPath ? { ...item, loading: false, error: message } : item
-        )
-      }));
-    }
   };
 
-  const handleCloseFileTab = (relPath: string) => {
-    const remaining = openFiles.filter((item) => item.path !== relPath);
-    setOpenFilesByAgent((prev) => ({
-      ...prev,
-      [agentId]: remaining
-    }));
-    if (activeFilePath === relPath) {
-      const closedIdx = openFiles.findIndex((item) => item.path === relPath);
-      const nextFallback =
-        remaining[closedIdx] ?? remaining[closedIdx - 1] ?? null;
-      setActiveFilePathByAgent((prev) => ({
-        ...prev,
-        [agentId]: nextFallback ? nextFallback.path : null
-      }));
+  const handleOpenFileFromTree = (relPath: string) => {
+    const base = pathBasename(relPath);
+    if (activeTab && activeTab.kind === 'files') {
+      onUpdateTab(activeTab.id, { filePath: relPath, title: base });
+    } else {
+      onOpenTab({ kind: 'files', filePath: relPath, title: base });
     }
+    void loadFileIntoCache(relPath);
   };
 
-  const handleBreadcrumbDirClick = (dirPath: string) => {
-    setActiveFilePathByAgent((prev) => ({
-      ...prev,
-      [agentId]: null
-    }));
-    setFileFilter(`${dirPath}/`);
-    setExpandedDirs((prev) => ({
-      ...prev,
-      [dirPath]: true
-    }));
-  };
-
-  // Terminal tab actions
-  const handleTerminalSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    const cmd = commandInput.trim();
-    if (!cmd || commandRunning) {
-      return;
-    }
-    const entryId = `term-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setCommandInput('');
-    setCmdHistory((prev) => [cmd, ...prev.filter((item) => item !== cmd)].slice(0, 50));
-    setCmdHistoryIndex(-1);
-    setCommandRunning(true);
-    setTerminalByAgent((prev) => ({
-      ...prev,
-      [agentId]: [...(prev[agentId] ?? []), { id: entryId, command: cmd, running: true }]
-    }));
-
-    try {
-      const res = await onRunCommand(cmd);
-      setTerminalByAgent((prev) => ({
-        ...prev,
-        [agentId]: (prev[agentId] ?? []).map((item) =>
-          item.id === entryId ? { ...item, running: false, result: res } : item
-        )
-      }));
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setTerminalByAgent((prev) => ({
-        ...prev,
-        [agentId]: (prev[agentId] ?? []).map((item) =>
-          item.id === entryId ? { ...item, running: false, error: message } : item
-        )
-      }));
-    } finally {
-      setCommandRunning(false);
-    }
-  };
-
-  const handleTerminalKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    const native = event.nativeEvent as unknown as { isComposing?: boolean; keyCode?: number };
-    if (terminalComposingRef.current || native.isComposing || native.keyCode === 229) {
-      return;
-    }
-    if (event.key === 'ArrowUp') {
-      if (cmdHistory.length === 0) {
-        return;
-      }
-      event.preventDefault();
-      const nextIdx = Math.min(cmdHistory.length - 1, cmdHistoryIndex + 1);
-      setCmdHistoryIndex(nextIdx);
-      setCommandInput(cmdHistory[nextIdx] ?? '');
-    } else if (event.key === 'ArrowDown') {
-      if (cmdHistoryIndex < 0) {
-        return;
-      }
-      event.preventDefault();
-      const nextIdx = cmdHistoryIndex - 1;
-      setCmdHistoryIndex(nextIdx);
-      setCommandInput(nextIdx >= 0 ? (cmdHistory[nextIdx] ?? '') : '');
-    }
-  };
-
-  // Side Chat actions
+  // Sub-Chat actions
   const submitSideChat = async () => {
     const trimmed = sideInput.trim();
     if (!trimmed || sideChatBusy) {
@@ -816,41 +834,45 @@ export function RightWorkbenchDrawer({
     }
   };
 
-  // Preview actions
-  const handlePreviewNavigate = (rawUrl: string) => {
-    const normalized = normalizePreviewUrl(rawUrl);
-    if (!normalized) {
-      setPreviewUrl(null);
-      onPreviewUrlChange?.(null);
-      return;
-    }
-    setPreviewInput(normalized);
-    setPreviewUrl(normalized);
-    setPreviewReloadKey((prev) => prev + 1);
-    onPreviewUrlChange?.(normalized);
-  };
-
-  // Filtered file tree memo
+  // Memos
   const filteredTree = useMemo(
     () => filterTreeEntries(fileTree ?? [], fileFilter.trim().toLowerCase()),
     [fileTree, fileFilter]
   );
 
-  // Active opened file syntax highlight memo
+  const flatFiles = useMemo(() => flattenWorkspaceFiles(fileTree ?? []), [fileTree]);
+
+  const omniboxTrimmed = omniboxQuery.trim();
+  const omniboxIsUrl = looksLikeUrlQuery(omniboxTrimmed);
+  const omniboxNormalizedUrl = useMemo(
+    () => (omniboxIsUrl ? normalizeBrowserUrl(omniboxTrimmed) : null),
+    [omniboxIsUrl, omniboxTrimmed]
+  );
+  const omniboxFileMatches = useMemo(() => {
+    if (!omniboxTrimmed || omniboxIsUrl || !isProjectAgent) {
+      return [];
+    }
+    const q = omniboxTrimmed.toLowerCase();
+    return flatFiles
+      .filter(
+        (entry) =>
+          entry.name.toLowerCase().includes(q) || entry.path.toLowerCase().includes(q)
+      )
+      .slice(0, 7);
+  }, [omniboxTrimmed, omniboxIsUrl, isProjectAgent, flatFiles]);
+
   const activeFileLang = useMemo<SyntaxLanguage>(
     () => detectSyntaxLanguage(activeFilePath ?? undefined),
     [activeFilePath]
   );
 
   const activeFileHighlightedLines = useMemo(() => {
-    if (!activeOpenFile?.data || activeOpenFile.data.binary) {
+    if (!activeFileEntry?.data || activeFileEntry.data.binary) {
       return [];
     }
-    return tokenizeCodeLines(activeOpenFile.data.content, activeFileLang);
-  }, [activeOpenFile?.data, activeFileLang]);
+    return tokenizeCodeLines(activeFileEntry.data.content, activeFileLang);
+  }, [activeFileEntry?.data, activeFileLang]);
 
-  // Diff totals
-  const diffCount = gitDiff?.files.length ?? 0;
   const diffTotals = useMemo(() => {
     let additions = 0;
     let deletions = 0;
@@ -861,47 +883,72 @@ export function RightWorkbenchDrawer({
     return { additions, deletions };
   }, [gitDiff]);
 
-  const hasSwarmSession = Boolean(swarmSession);
-  const hasPreviewForStandalone = Boolean(externalPreviewUrl || previewUrl);
+  const terminalTabs = useMemo(
+    () => tabs.filter((t) => t.kind === 'terminal'),
+    [tabs]
+  );
+  const browserTabs = useMemo(
+    () => tabs.filter((t) => t.kind === 'browser'),
+    [tabs]
+  );
 
-  const tabItems: Array<{
-    id: RightWorkbenchTabId;
-    label: string;
-    count?: number;
-    liveDot?: boolean;
-  }> = [];
-
-  if (hasSwarmSession) {
-    tabItems.push({
-      id: 'swarm',
-      label: isProjectAgent ? m.rightPanel.shortTabs.swarm : m.rightPanel.tabs.swarm,
-      liveDot: swarmSession?.status === 'active'
-    });
-  }
-
-  if (isProjectAgent) {
-    tabItems.push(
-      { id: 'diff', label: m.rightPanel.shortTabs.diff, count: diffCount > 0 ? diffCount : undefined },
-      { id: 'files', label: m.rightPanel.shortTabs.files },
-      { id: 'terminal', label: m.rightPanel.shortTabs.terminal },
-      { id: 'side-chat', label: m.rightPanel.shortTabs.sideChat },
-      { id: 'preview', label: m.rightPanel.shortTabs.preview },
-      { id: 'inspector', label: m.rightPanel.shortTabs.inspector }
-    );
-  } else {
-    tabItems.push({ id: 'side-chat', label: m.rightPanel.tabs.sideChat });
-    if (hasPreviewForStandalone) {
-      tabItems.push({ id: 'preview', label: m.rightPanel.tabs.preview });
+  const formatTabTitle = (tab: WorkbenchPaneTab): string => {
+    switch (tab.kind) {
+      case 'new-tab':
+        return m.rightPanel.tabs.newTab;
+      case 'files':
+        return tab.filePath ? pathBasename(tab.filePath) : m.rightPanel.tabs.files;
+      case 'terminal':
+        return tab.title || projectName || m.rightPanel.tabs.terminal;
+      case 'diff':
+        return m.rightPanel.tabs.diff;
+      case 'browser':
+        return tab.title || (tab.url ? extractBrowserTabTitle(tab.url) : m.rightPanel.tabs.browser);
+      case 'subchat':
+        return m.rightPanel.tabs.sideChat;
+      case 'swarm':
+        return m.rightPanel.tabs.swarm;
+      case 'inspector':
+        return m.rightPanel.tabs.inspector;
     }
-    tabItems.push({ id: 'inspector', label: m.rightPanel.tabs.inspector });
-  }
+  };
+
+  const renderTabIcon = (tab: WorkbenchPaneTab) => {
+    switch (tab.kind) {
+      case 'new-tab':
+        return <Plus size={12} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />;
+      case 'files':
+        return tab.filePath
+          ? renderFileGlyph(pathBasename(tab.filePath), 13)
+          : <FileText size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />;
+      case 'terminal':
+        return <Terminal size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />;
+      case 'diff':
+        return <GitDiff size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />;
+      case 'browser':
+        return <Globe size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />;
+      case 'subchat':
+        return <ChatCircleDots size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />;
+      case 'swarm':
+        return (
+          <span className="inline-flex shrink-0 items-center gap-1">
+            <UsersThree size={13} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />
+            {swarmSession?.status === 'active' && (
+              <span className="fg-dot-pulse" data-tone="emerald" aria-hidden="true" />
+            )}
+          </span>
+        );
+      case 'inspector':
+        return <Gauge size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />;
+    }
+  };
 
   const renderTreeNodes = (nodes: readonly WorkspaceTreeEntry[], depth: number) => {
     const isFiltering = fileFilter.trim().length > 0;
     return (
       <ul className="flex flex-col gap-0.5" role="list">
         {nodes.map((entry) => {
-          const padLeft = 8 + depth * 14;
+          const padLeft = 8 + depth * 12;
           if (entry.type === 'directory') {
             const isOpen = isFiltering || Boolean(expandedDirs[entry.path]);
             return (
@@ -916,14 +963,14 @@ export function RightWorkbenchDrawer({
                     }))
                   }
                   style={{ paddingLeft: `${padLeft}px` }}
-                  className="flex h-7 items-center gap-1.5 rounded-md pr-2 text-left text-[12.5px] text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                  className="flex h-7 items-center gap-1.5 rounded-md pr-2 text-left text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                 >
                   {isOpen ? (
-                    <CaretDown size={11} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                    <CaretDown size={10} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
                   ) : (
-                    <CaretRight size={11} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                    <CaretRight size={10} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
                   )}
-                  <FolderSimple size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />
+                  <FolderSimple size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
                   <span className="min-w-0 truncate">{entry.name}</span>
                 </button>
                 {isOpen && entry.children && entry.children.length > 0
@@ -933,48 +980,21 @@ export function RightWorkbenchDrawer({
             );
           }
 
-          const codeIcon = isCodeFileName(entry.name);
-          const treeCopyKey = `tree:${entry.path}`;
-          const isCopied = copiedKey === treeCopyKey;
+          const isSelected = activeFilePath === entry.path;
           return (
-            <li
-              key={entry.path}
-              className="group flex h-7 items-center rounded-md pr-1 hover:bg-[var(--surface-hover)] transition-colors"
-            >
+            <li key={entry.path}>
               <button
                 type="button"
-                onClick={() => void handleOpenFile(entry.path)}
-                style={{ paddingLeft: `${padLeft + 14}px` }}
-                className="flex h-full min-w-0 flex-1 items-center justify-between gap-2 pr-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] group-hover:text-[var(--ink-primary)] cursor-pointer"
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  {codeIcon ? (
-                    <FileCode size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
-                  ) : (
-                    <FileText size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
-                  )}
-                  <span className="min-w-0 truncate font-mono text-[12px]">{entry.name}</span>
-                </span>
-                {entry.size !== undefined && (
-                  <span className="shrink-0 font-mono text-[10.5px] text-[var(--ink-muted)] group-hover:hidden">
-                    {formatBytes(entry.size)}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                aria-label={m.rightPanel.files.copyPath}
-                title={isCopied ? m.rightPanel.files.copiedPath : m.rightPanel.files.copyPath}
-                onClick={() => copyWithFeedback(treeCopyKey, entry.path)}
-                className={`h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] cursor-pointer ${
-                  isCopied ? 'inline-flex text-[var(--tone-emerald)]' : 'hidden group-hover:inline-flex'
+                onClick={() => handleOpenFileFromTree(entry.path)}
+                style={{ paddingLeft: `${padLeft + 12}px` }}
+                className={`flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left text-[12px] transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                    : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                 }`}
               >
-                {isCopied ? (
-                  <Check size={11} weight="bold" aria-hidden="true" />
-                ) : (
-                  <Copy size={11} weight="regular" aria-hidden="true" />
-                )}
+                {renderFileGlyph(entry.name, 13)}
+                <span className="min-w-0 truncate">{entry.name}</span>
               </button>
             </li>
           );
@@ -983,12 +1003,101 @@ export function RightWorkbenchDrawer({
     );
   };
 
-  const activeSegments = activeFilePath ? activeFilePath.split('/') : [];
+  const handleOmniboxSubmit = () => {
+    if (omniboxNormalizedUrl) {
+      morphOrOpenTab({
+        kind: 'browser',
+        url: omniboxNormalizedUrl,
+        title: extractBrowserTabTitle(omniboxNormalizedUrl)
+      });
+      setOmniboxQuery('');
+      return;
+    }
+    const firstFile = omniboxFileMatches[0];
+    if (firstFile) {
+      morphOrOpenTab({
+        kind: 'files',
+        filePath: firstFile.path,
+        title: firstFile.name
+      });
+      setOmniboxQuery('');
+    }
+  };
+
+  const activeIsMarkdown = isMarkdownFile(activeFilePath ?? undefined);
+  const showMarkdownSource = activeFilePath
+    ? Boolean(markdownSourceModeByPath[activeFilePath])
+    : false;
+  const activeBreadcrumbParts = activeFilePath ? activeFilePath.split('/') : [];
+
+  const launcherTiles: Array<{
+    kind: WorkbenchPaneTabKind;
+    label: string;
+    icon: ReturnType<typeof renderFileGlyph>;
+    action: () => void;
+  }> = isProjectAgent
+    ? [
+        {
+          kind: 'files',
+          label: m.rightPanel.tabs.files,
+          icon: <FileText size={16} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />,
+          action: () => morphOrOpenTab({ kind: 'files', title: m.rightPanel.tabs.files })
+        },
+        {
+          kind: 'terminal',
+          label: m.rightPanel.tabs.terminal,
+          icon: <Terminal size={16} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />,
+          action: () =>
+            morphOrOpenTab({
+              kind: 'terminal',
+              title: projectName || m.rightPanel.tabs.terminal,
+              ptySessionId: makePtySessionId(agentId)
+            })
+        },
+        {
+          kind: 'diff',
+          label: m.rightPanel.tabs.diff,
+          icon: <GitDiff size={16} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />,
+          action: () => morphOrOpenTab({ kind: 'diff', title: m.rightPanel.tabs.diff })
+        },
+        {
+          kind: 'browser',
+          label: m.rightPanel.tabs.browser,
+          icon: <Globe size={16} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />,
+          action: () => morphOrOpenTab({ kind: 'browser', title: m.rightPanel.tabs.browser })
+        }
+      ]
+    : [
+        {
+          kind: 'subchat',
+          label: m.rightPanel.tabs.sideChat,
+          icon: <ChatCircleDots size={16} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />,
+          action: () => morphOrOpenTab({ kind: 'subchat', title: m.rightPanel.tabs.sideChat })
+        },
+        {
+          kind: 'browser',
+          label: m.rightPanel.tabs.browser,
+          icon: <Globe size={16} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />,
+          action: () => morphOrOpenTab({ kind: 'browser', title: m.rightPanel.tabs.browser })
+        },
+        {
+          kind: 'inspector',
+          label: m.rightPanel.tabs.inspector,
+          icon: <Gauge size={16} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />,
+          action: () => morphOrOpenTab({ kind: 'inspector', title: m.rightPanel.tabs.inspector })
+        },
+        {
+          kind: 'swarm',
+          label: m.rightPanel.tabs.swarm,
+          icon: <UsersThree size={16} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />,
+          action: () => morphOrOpenTab({ kind: 'swarm', title: m.rightPanel.tabs.swarm })
+        }
+      ];
 
   return (
     <aside
       aria-label={isProjectAgent ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
-      className="relative flex h-full min-h-0 w-full flex-col overflow-hidden border-l border-[var(--edge-whisper)] bg-[var(--surface-rail)]"
+      className="fg-panel-reveal relative flex h-full min-h-0 w-full flex-col overflow-hidden border-l border-[var(--edge-whisper)] bg-[var(--surface-workbench)]"
     >
       {/* Left-Edge Drag Resize Handle */}
       <div
@@ -1014,108 +1123,70 @@ export function RightWorkbenchDrawer({
         />
       </div>
 
-      {/* Unified 40px Internal Segmented Tab Bar & Controls */}
+      {/* Codex 40px Dynamic Closable Multi-Tab Bar */}
       <div
         data-tauri-drag-region
-        className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-2.5"
+        className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-1 border-b border-[var(--edge-whisper)] px-2"
       >
-        <div className="fg-no-drag min-w-0 flex-1 overflow-x-auto fg-no-scrollbar">
-          <div
-            role="tablist"
-            aria-label={isProjectAgent ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
-            className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-field)]/70 p-0.5"
-          >
-            {tabItems.map((tab) => {
-              const selected = activeTab === tab.id;
-              return (
+        <div
+          role="tablist"
+          aria-label={isProjectAgent ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
+          className="fg-no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto fg-no-scrollbar"
+        >
+          {tabs.map((tab) => {
+            const isSelected = tab.id === activeTab?.id;
+            const title = formatTabTitle(tab);
+            return (
+              <div
+                key={tab.id}
+                ref={isSelected ? activeTabElRef : undefined}
+                className={`group inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-lg pl-2.5 pr-1 text-[12.5px] transition-colors ${
+                  isSelected
+                    ? 'max-w-[172px] bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                    : 'max-w-[152px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
                 <button
-                  key={tab.id}
                   type="button"
                   role="tab"
-                  aria-selected={selected}
-                  onClick={() => onSelectTab(tab.id)}
-                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[12px] transition-colors cursor-pointer ${
-                    selected
-                      ? 'bg-[var(--surface-elevated)] font-medium text-[var(--ink-primary)] shadow-2xs'
-                      : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                  aria-selected={isSelected}
+                  title={tab.filePath ?? tab.url ?? title}
+                  onClick={() => onSelectTabId(tab.id)}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 cursor-pointer"
+                >
+                  {renderTabIcon(tab)}
+                  <span className="truncate">{title}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={m.rightPanel.launcher.closeTab}
+                  title={m.rightPanel.launcher.closeTab}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCloseDynamicTab(tab);
+                  }}
+                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-opacity cursor-pointer ${
+                    isSelected ? 'opacity-70 hover:opacity-100' : 'opacity-0 group-hover:opacity-80 hover:opacity-100'
                   }`}
                 >
-                  <span>{tab.label}</span>
-                  {tab.liveDot && (
-                    <span className="fg-dot-pulse" data-tone="emerald" aria-hidden="true" />
-                  )}
-                  {tab.count !== undefined && (
-                    <span className="rounded bg-[var(--accent-soft)] px-1 py-0 font-mono text-[10.5px] font-medium text-[var(--accent-ink)]">
-                      {tab.count}
-                    </span>
-                  )}
+                  <X size={10} weight="bold" aria-hidden="true" />
                 </button>
-              );
-            })}
-          </div>
+              </div>
+            );
+          })}
         </div>
 
-        <div className="fg-no-drag flex shrink-0 items-center gap-0.5">
-          {activeTab === 'diff' && isProjectAgent && (
-            <button
-              type="button"
-              aria-label={m.rightPanel.refresh}
-              title={m.rightPanel.refresh}
-              disabled={diffLoading}
-              onClick={() => void handleRefreshDiff()}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <ArrowClockwise
-                size={14}
-                weight="regular"
-                className={diffLoading ? 'animate-spin' : ''}
-                aria-hidden="true"
-              />
-            </button>
-          )}
-
-          {activeTab === 'files' && isProjectAgent && (
-            <button
-              type="button"
-              aria-label={m.rightPanel.refresh}
-              title={m.rightPanel.refresh}
-              disabled={treeLoading}
-              onClick={() => {
-                if (activeFilePath) {
-                  void handleOpenFile(activeFilePath, true);
-                } else {
-                  void handleRefreshTree();
-                }
-              }}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <ArrowClockwise
-                size={14}
-                weight="regular"
-                className={treeLoading ? 'animate-spin' : ''}
-                aria-hidden="true"
-              />
-            </button>
-          )}
-
-          {activeTab === 'terminal' && terminalEntries.length > 0 && (
-            <button
-              type="button"
-              aria-label={m.rightPanel.clear}
-              title={m.rightPanel.clear}
-              onClick={() =>
-                setTerminalByAgent((prev) => ({
-                  ...prev,
-                  [agentId]: []
-                }))
-              }
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-            >
-              <Trash size={14} weight="regular" aria-hidden="true" />
-            </button>
-          )}
-
-          {activeTab === 'side-chat' && sideChatMessages.length > 0 && (
+        <div className="fg-no-drag flex shrink-0 items-center gap-0.5 pl-1">
+          <button
+            type="button"
+            aria-label={m.rightPanel.launcher.newTabButton}
+            title={m.rightPanel.launcher.newTabButton}
+            onClick={() => onOpenTab({ kind: 'new-tab', title: m.rightPanel.tabs.newTab })}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+          >
+            <Plus size={14} weight="regular" aria-hidden="true" />
+          </button>
+          {activeKind === 'subchat' && sideChatMessages.length > 0 && (
             <button
               type="button"
               aria-label={m.rightPanel.clear}
@@ -1126,7 +1197,6 @@ export function RightWorkbenchDrawer({
               <Trash size={14} weight="regular" aria-hidden="true" />
             </button>
           )}
-
           <button
             type="button"
             aria-label={m.rightPanel.closePanel}
@@ -1134,27 +1204,629 @@ export function RightWorkbenchDrawer({
             onClick={onClose}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
           >
-            <X size={15} weight="regular" aria-hidden="true" />
+            <SidebarSimple size={15} weight="regular" className="-scale-x-100" aria-hidden="true" />
           </button>
         </div>
       </div>
 
-      {/* Tab 0 (Contextual): Swarm Cockpit */}
-      {activeTab === 'swarm' && (
-        <SwarmCockpit
-          locale={locale}
-          swarmSession={swarmSession}
-          workerMessagesByAgent={swarmWorkerMessagesByAgent ?? {}}
-          onRefreshSwarm={onRefreshSwarm ?? (() => undefined)}
-          onStopSwarm={onStopSwarm ?? (() => undefined)}
-          onLoadWorkerMessages={onLoadSwarmWorkerMessages ?? (async () => [])}
-          onOpenCitation={onOpenCitation}
-        />
+      {/* ===================================================================== */}
+      {/* Tab Body: New Tab Launcher (Codex Screenshots 1 & 6)                   */}
+      {/* ===================================================================== */}
+      {activeKind === 'new-tab' && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 pt-[15vh] pb-10">
+          <div className="mx-auto w-full max-w-[440px]">
+            {/* Pill Omnibox */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleOmniboxSubmit();
+              }}
+              className="flex h-[40px] items-center gap-2.5 rounded-full bg-[var(--surface-field)] px-4 focus-within:ring-1 focus-within:ring-[var(--edge-subtle)]"
+            >
+              <MagnifyingGlass
+                size={15}
+                weight="regular"
+                className="shrink-0 text-[var(--ink-muted)]"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={omniboxQuery}
+                onChange={(e) => setOmniboxQuery(e.target.value)}
+                placeholder={m.rightPanel.launcher.omniboxPlaceholder}
+                aria-label={m.rightPanel.launcher.omniboxPlaceholder}
+                className="min-w-0 flex-1 bg-transparent text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+              />
+              {omniboxQuery && (
+                <button
+                  type="button"
+                  aria-label={m.rightPanel.clear}
+                  onClick={() => setOmniboxQuery('')}
+                  className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                >
+                  <X size={12} weight="bold" aria-hidden="true" />
+                </button>
+              )}
+            </form>
+
+            {/* Instant Omnibox Matches (Borderless Flat List) */}
+            {omniboxTrimmed.length > 0 && (
+              <div className="mt-2 flex flex-col gap-0.5 border-b border-[var(--edge-whisper)] pb-3">
+                {omniboxNormalizedUrl ? (
+                  <button
+                    type="button"
+                    onClick={handleOmniboxSubmit}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[12.5px] text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                  >
+                    <Globe size={14} weight="regular" className="shrink-0 text-[var(--accent-ink)]" aria-hidden="true" />
+                    <span className="min-w-0 truncate">
+                      {m.rightPanel.launcher.openUrlHint(omniboxNormalizedUrl)}
+                    </span>
+                  </button>
+                ) : omniboxFileMatches.length > 0 ? (
+                  omniboxFileMatches.map((entry) => {
+                    const { dir, base } = splitRelativePath(entry.path);
+                    return (
+                      <button
+                        key={entry.path}
+                        type="button"
+                        onClick={() => {
+                          morphOrOpenTab({
+                            kind: 'files',
+                            filePath: entry.path,
+                            title: base
+                          });
+                          setOmniboxQuery('');
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          {renderFileGlyph(base, 13)}
+                          <span className="truncate font-medium text-[var(--ink-primary)]">{base}</span>
+                        </span>
+                        {dir && (
+                          <span className="truncate font-mono text-[11px] text-[var(--ink-muted)]">
+                            {dir}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                ) : (
+                  <p className="px-3 py-2 text-[12px] text-[var(--ink-muted)]">
+                    {m.rightPanel.launcher.noFileMatches}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Open Heading + `…` More Panels Popover */}
+            <div className="relative mt-6 flex items-center justify-between text-[12px] text-[var(--ink-muted)]">
+              <span>{m.rightPanel.launcher.openHeading}</span>
+              <div ref={moreMenuRef} className="relative">
+                <button
+                  type="button"
+                  aria-expanded={moreMenuOpen}
+                  aria-label={m.rightPanel.launcher.moreActions}
+                  title={m.rightPanel.launcher.moreActions}
+                  onClick={() => setMoreMenuOpen((prev) => !prev)}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                >
+                  <DotsThree size={16} weight="bold" aria-hidden="true" />
+                </button>
+
+                {moreMenuOpen && (
+                  <div
+                    role="menu"
+                    className="fg-popover-menu absolute right-0 top-7 z-30 flex w-[176px] flex-col gap-0.5 p-1.5"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        morphOrOpenTab({ kind: 'subchat', title: m.rightPanel.tabs.sideChat });
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                    >
+                      <ChatCircleDots size={14} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />
+                      <span>{m.rightPanel.tabs.sideChat}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        morphOrOpenTab({ kind: 'swarm', title: m.rightPanel.tabs.swarm });
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <UsersThree size={14} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />
+                        <span>{m.rightPanel.tabs.swarm}</span>
+                      </span>
+                      {swarmSession?.status === 'active' && (
+                        <span className="fg-dot-pulse" data-tone="emerald" aria-hidden="true" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        morphOrOpenTab({ kind: 'inspector', title: m.rightPanel.tabs.inspector });
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                    >
+                      <Gauge size={14} weight="regular" className="text-[var(--ink-secondary)]" aria-hidden="true" />
+                      <span>{m.rightPanel.tabs.inspector}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 4 Borderless Soft-Tonal Tiles */}
+            <div className="mt-2.5 grid grid-cols-4 gap-2.5">
+              {launcherTiles.map((tile) => (
+                <button
+                  key={tile.kind}
+                  type="button"
+                  onClick={tile.action}
+                  className="flex h-[84px] flex-col justify-between rounded-xl bg-[var(--surface-elevated)] p-3.5 text-left hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                >
+                  <span>{tile.icon}</span>
+                  <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                    {tile.label}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
 
-      {/* Tab 1: Diff (Boilerplate-Stripped, Hairline Cards, Syntax-Highlighted Lines) */}
-      {activeTab === 'diff' && (
+      {/* ===================================================================== */}
+      {/* Tab Body: Files (Codex Screenshots 2 & 3 — MD Preview + Right Tree)   */}
+      {/* ===================================================================== */}
+      {activeKind === 'files' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {/* Files Sub-Header */}
+          <div className="flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-3">
+            {/* Pill Breadcrumb */}
+            <div className="inline-flex min-w-0 max-w-[65%] items-center gap-1 overflow-hidden rounded-full bg-[var(--surface-field)] px-3 py-1 text-[12px]">
+              <span className="shrink-0 text-[var(--ink-muted)]">
+                {projectName || '/'}
+              </span>
+              {activeBreadcrumbParts.map((seg, idx) => (
+                <span key={`${seg}-${idx}`} className="flex min-w-0 items-center gap-1">
+                  <span aria-hidden="true" className="text-[var(--ink-muted)] opacity-55">
+                    /
+                  </span>
+                  <span
+                    className={
+                      idx === activeBreadcrumbParts.length - 1
+                        ? 'truncate font-medium text-[var(--ink-primary)]'
+                        : 'truncate text-[var(--ink-muted)]'
+                    }
+                  >
+                    {seg}
+                  </span>
+                </span>
+              ))}
+            </div>
+
+            {/* Right Controls */}
+            <div className="flex shrink-0 items-center gap-1">
+              {activeFilePath && activeIsMarkdown && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMarkdownSourceModeByPath((prev) => ({
+                      ...prev,
+                      [activeFilePath]: !prev[activeFilePath]
+                    }))
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                >
+                  {showMarkdownSource ? (
+                    <>
+                      <Eye size={12} weight="regular" aria-hidden="true" />
+                      <span>{m.rightPanel.files.viewPreview}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Code size={12} weight="regular" aria-hidden="true" />
+                      <span>{m.rightPanel.files.viewSource}</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {activeFilePath && (!activeIsMarkdown || showMarkdownSource) && (
+                <>
+                  <button
+                    type="button"
+                    aria-pressed={softWrap}
+                    aria-label={m.rightPanel.files.wrapLines}
+                    title={m.rightPanel.files.wrapLines}
+                    onClick={() => setSoftWrap((prev) => !prev)}
+                    className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                      softWrap
+                        ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                        : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <ArrowElbowDownLeft size={13} weight="bold" aria-hidden="true" />
+                  </button>
+
+                  {activeFileEntry?.data && !activeFileEntry.data.binary && (
+                    <button
+                      type="button"
+                      aria-label={m.rightPanel.files.copyContent}
+                      title={
+                        copiedKey === `file:${activeFilePath}`
+                          ? m.rightPanel.files.copiedContent
+                          : m.rightPanel.files.copyContent
+                      }
+                      onClick={() =>
+                        copyWithFeedback(
+                          `file:${activeFilePath}`,
+                          activeFileEntry.data?.content ?? ''
+                        )
+                      }
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                    >
+                      {copiedKey === `file:${activeFilePath}` ? (
+                        <Check size={13} weight="bold" className="text-[var(--tone-emerald)]" aria-hidden="true" />
+                      ) : (
+                        <Copy size={13} weight="regular" aria-hidden="true" />
+                      )}
+                    </button>
+                  )}
+                </>
+              )}
+
+              <button
+                type="button"
+                aria-label={m.rightPanel.refresh}
+                title={m.rightPanel.refresh}
+                disabled={treeLoading}
+                onClick={() => {
+                  if (activeFilePath) {
+                    void loadFileIntoCache(activeFilePath, true);
+                  }
+                  void handleRefreshTree();
+                }}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <ArrowClockwise
+                  size={13}
+                  weight="regular"
+                  className={treeLoading ? 'animate-spin' : ''}
+                  aria-hidden="true"
+                />
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={filesTreeOpen}
+                aria-label={m.rightPanel.files.toggleTree}
+                title={m.rightPanel.files.toggleTree}
+                onClick={() => setFilesTreeUserPref(!filesTreeOpen)}
+                className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                  filesTreeOpen
+                    ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                    : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <SidebarSimple size={14} weight="regular" className="-scale-x-100" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          {/* 2-Pane Split: Main Viewer + Right Collapsible Tree */}
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            {/* Main Viewer */}
+            <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+              {!activeFilePath ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+                  <FileText size={24} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+                  <p className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                    {m.rightPanel.files.emptyOpenFileTitle}
+                  </p>
+                  <p className="max-w-[260px] text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                    {m.rightPanel.files.emptyOpenFileHint}
+                  </p>
+                </div>
+              ) : activeFileEntry?.loading ? (
+                <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
+                  <CircleNotch size={15} weight="bold" className="animate-spin text-[var(--accent-ink)]" aria-hidden="true" />
+                  <span>{m.rightPanel.files.loading}</span>
+                </div>
+              ) : activeFileEntry?.error ? (
+                <div className="flex flex-1 items-center justify-center px-5 text-center text-[12.5px] text-[var(--tone-rose)]">
+                  {activeFileEntry.error}
+                </div>
+              ) : activeFileEntry?.data?.binary ? (
+                <div className="flex flex-1 items-center justify-center px-5 text-center text-[12.5px] text-[var(--ink-muted)]">
+                  {m.rightPanel.files.binaryFile}
+                </div>
+              ) : (
+                <>
+                  {activeFileEntry?.data?.truncated && (
+                    <div className="shrink-0 bg-[var(--tone-amber-soft)] px-3.5 py-1.5 text-[11.5px] text-[var(--tone-amber)]">
+                      {m.rightPanel.files.truncatedNotice}
+                    </div>
+                  )}
+
+                  {activeIsMarkdown && !showMarkdownSource ? (
+                    <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+                      <div className="max-w-[700px]">
+                        <MarkdownContent
+                          text={activeFileEntry?.data?.content ?? ''}
+                          onOpenCitation={onOpenCitation}
+                          copyLabel={m.common.copy}
+                          copiedLabel={m.common.copied}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="min-h-0 flex-1 overflow-auto bg-[var(--surface-code)] py-3 font-mono text-[12.5px] leading-[1.65]">
+                      <div className={softWrap ? 'w-full px-3' : 'min-w-max px-3'}>
+                        {activeFileHighlightedLines.map((tokens, idx) => (
+                          <div key={idx} className="flex items-start">
+                            <span className="min-w-[40px] shrink-0 select-none pr-4 text-right text-[11.5px] tabular-nums text-[var(--ink-muted)] opacity-60">
+                              {idx + 1}
+                            </span>
+                            <span
+                              className={
+                                softWrap
+                                  ? 'min-w-0 flex-1 whitespace-pre-wrap break-words'
+                                  : 'whitespace-pre pr-4'
+                              }
+                            >
+                              {tokens.length === 0
+                                ? ' '
+                                : tokens.map((tok, tIdx) => (
+                                    <span key={tIdx} className={SYNTAX_TOKEN_CLASS[tok.type]}>
+                                      {tok.text}
+                                    </span>
+                                  ))}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Right Collapsible 220px File Tree (Codex Screenshots 2 & 3) */}
+            {filesTreeOpen && (
+              <div className="flex w-[220px] shrink-0 flex-col overflow-hidden border-l border-[var(--edge-whisper)] bg-[var(--surface-workbench)]">
+                <div className="shrink-0 px-2.5 py-2">
+                  <div className="flex h-7 items-center gap-1.5 rounded-full bg-[var(--surface-field)] px-2.5">
+                    <MagnifyingGlass size={12} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                    <input
+                      type="text"
+                      value={fileFilter}
+                      onChange={(e) => setFileFilter(e.target.value)}
+                      placeholder={m.rightPanel.files.filterPlaceholder}
+                      aria-label={m.rightPanel.files.filterPlaceholder}
+                      className="min-w-0 flex-1 bg-transparent text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                    />
+                    {fileFilter && (
+                      <button
+                        type="button"
+                        aria-label={m.rightPanel.clear}
+                        onClick={() => setFileFilter('')}
+                        className="inline-flex h-4 w-4 items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      >
+                        <X size={10} weight="bold" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3 flex flex-col gap-3">
+                  {/* Section 1: Changed Files */}
+                  {gitDiff && gitDiff.files.length > 0 && (
+                    <div>
+                      <button
+                        type="button"
+                        aria-expanded={changedSectionOpen}
+                        onClick={() => setChangedSectionOpen((prev) => !prev)}
+                        className="flex w-full items-center gap-1 px-2 py-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      >
+                        {changedSectionOpen ? (
+                          <CaretDown size={10} weight="bold" aria-hidden="true" />
+                        ) : (
+                          <CaretRight size={10} weight="bold" aria-hidden="true" />
+                        )}
+                        <span>{m.rightPanel.files.changedFilesSection}</span>
+                        <span className="ml-auto font-mono text-[10.5px] tabular-nums">
+                          {gitDiff.files.length}
+                        </span>
+                      </button>
+
+                      {changedSectionOpen && (
+                        <ul className="mt-0.5 flex flex-col gap-0.5" role="list">
+                          {gitDiff.files.map((file) => {
+                            const status = statusLetterMeta(file.status);
+                            const isSelected = activeFilePath === file.path;
+                            return (
+                              <li key={file.path}>
+                                <button
+                                  type="button"
+                                  title={file.path}
+                                  onClick={() => handleOpenFileFromTree(file.path)}
+                                  className={`flex h-7 w-full items-center justify-between gap-1.5 rounded-md px-2 text-left text-[12px] transition-colors cursor-pointer ${
+                                    isSelected
+                                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                                      : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                                  }`}
+                                >
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    {renderFileGlyph(pathBasename(file.path), 13)}
+                                    <span className="truncate">{pathBasename(file.path)}</span>
+                                  </span>
+                                  <span className={`shrink-0 font-mono text-[10.5px] font-semibold ${status.colorClass}`}>
+                                    {status.letter}
+                                  </span>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Section 2: All Files */}
+                  <div>
+                    <button
+                      type="button"
+                      aria-expanded={allFilesSectionOpen}
+                      onClick={() => setAllFilesSectionOpen((prev) => !prev)}
+                      className="flex w-full items-center gap-1 px-2 py-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      {allFilesSectionOpen ? (
+                        <CaretDown size={10} weight="bold" aria-hidden="true" />
+                      ) : (
+                        <CaretRight size={10} weight="bold" aria-hidden="true" />
+                      )}
+                      <span>{m.rightPanel.files.allFilesSection}</span>
+                    </button>
+
+                    {allFilesSectionOpen && (
+                      <div className="mt-0.5">
+                        {treeLoading && !fileTree ? (
+                          <div className="flex items-center justify-center gap-1.5 py-6 text-[12px] text-[var(--ink-muted)]">
+                            <CircleNotch size={13} weight="bold" className="animate-spin" aria-hidden="true" />
+                            <span>{m.rightPanel.files.loading}</span>
+                          </div>
+                        ) : filteredTree.length === 0 ? (
+                          <p className="px-2 py-4 text-center text-[11.5px] text-[var(--ink-muted)]">
+                            {m.rightPanel.files.emptyTree}
+                          </p>
+                        ) : (
+                          renderTreeNodes(filteredTree, 0)
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* Tab Body: Persistent Mounted PTY Terminal Panes (Codex Screenshot 4)  */}
+      {/* ===================================================================== */}
+      {terminalTabs.map((tab) => {
+        const isCurrent = tab.id === activeTab?.id;
+        return (
+          <div
+            key={tab.id}
+            className={isCurrent ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}
+          >
+            <TerminalPane
+              locale={locale}
+              sessionId={tab.ptySessionId ?? `pty-${tab.id}`}
+              cwd={workspaceRoot ?? '.'}
+              active={isCurrent}
+              onRunFallbackCommand={onRunCommand}
+            />
+          </div>
+        );
+      })}
+
+      {/* ===================================================================== */}
+      {/* Tab Body: Persistent Mounted Native Browser Panes                     */}
+      {/* ===================================================================== */}
+      {browserTabs.map((tab) => {
+        const isCurrent = tab.id === activeTab?.id;
+        return (
+          <div
+            key={tab.id}
+            className={isCurrent ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}
+          >
+            <BrowserPane
+              locale={locale}
+              tabId={tab.id}
+              url={tab.url}
+              active={isCurrent}
+              occluded={Boolean(occluded || dragging)}
+              onUrlChange={(nextUrl, nextTitle) => {
+                onUpdateTab(tab.id, {
+                  url: nextUrl,
+                  title: nextTitle ?? extractBrowserTabTitle(nextUrl)
+                });
+              }}
+            />
+          </div>
+        );
+      })}
+
+      {/* ===================================================================== */}
+      {/* Tab Body: Diff (Codex Screenshot 5 — Flat Line-Numbered Diff + Tree)  */}
+      {/* ===================================================================== */}
+      {activeKind === 'diff' && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {/* Diff Sub-Header */}
+          <div className="flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-3">
+            <div className="inline-flex min-w-0 items-center gap-2 rounded-full bg-[var(--surface-field)] px-3 py-1 text-[12px]">
+              <span className="text-[var(--ink-muted)]">{m.rightPanel.diff.branchLabel}</span>
+              <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] tabular-nums">
+                <span className="text-[var(--tone-emerald)]">+{diffTotals.additions}</span>
+                <span className="text-[var(--tone-rose)]">-{diffTotals.deletions}</span>
+              </span>
+              {gitDiff?.branch && (
+                <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[var(--ink-primary)]">
+                  <GitBranch size={11} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
+                  <span className="max-w-[120px] truncate">{gitDiff.branch}</span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                aria-label={m.rightPanel.refresh}
+                title={m.rightPanel.refresh}
+                disabled={diffLoading}
+                onClick={() => void handleRefreshDiff()}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <ArrowClockwise
+                  size={13}
+                  weight="regular"
+                  className={diffLoading ? 'animate-spin' : ''}
+                  aria-hidden="true"
+                />
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={diffTreeOpen}
+                aria-label={m.rightPanel.diff.toggleFilesPane}
+                title={m.rightPanel.diff.toggleFilesPane}
+                onClick={() => setDiffTreeUserPref(!diffTreeOpen)}
+                className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                  diffTreeOpen
+                    ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                    : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <SidebarSimple size={14} weight="regular" className="-scale-x-100" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
           {diffLoading && !gitDiff ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
               <CircleNotch size={15} weight="bold" className="animate-spin text-[var(--accent-ink)]" aria-hidden="true" />
@@ -1179,74 +1851,37 @@ export function RightWorkbenchDrawer({
               </button>
             </div>
           ) : (
-            <>
-              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-3.5 py-2 text-[12px]">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="font-medium text-[var(--ink-secondary)]">
-                    {m.rightPanel.diff.filesChanged(gitDiff.files.length)}
-                  </span>
-                  {gitDiff.branch && (
-                    <span className="inline-flex items-center gap-1 rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-muted)]">
-                      <GitBranch size={10} weight="regular" aria-hidden="true" />
-                      <span className="max-w-[110px] truncate">{gitDiff.branch}</span>
-                    </span>
-                  )}
-                </div>
-                <span className="inline-flex shrink-0 items-center gap-2 font-mono text-[11.5px]">
-                  <span className="text-[var(--tone-emerald)]">+{diffTotals.additions}</span>
-                  <span className="text-[var(--tone-rose)]">-{diffTotals.deletions}</span>
-                </span>
-              </div>
-
-              <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-2.5">
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              {/* Flat Full-Bleed Line-Numbered Diff Stream (Zero Nested Cards!) */}
+              <div className="min-w-0 flex-1 overflow-y-auto divide-y divide-[var(--edge-whisper)]">
                 {gitDiff.files.map((file) => {
-                  const isOpen = Boolean(expandedDiffByPath[file.path]);
-                  const pill = statusPillMeta(file.status);
                   const { dir, base } = splitRelativePath(file.path);
                   const fileLang = detectSyntaxLanguage(file.path);
-                  const diffRows = isOpen ? parseUnifiedDiffDisplay(file.diff || '') : [];
+                  const diffRows = parseUnifiedDiffDisplay(file.diff || '');
+                  const status = statusLetterMeta(file.status);
 
                   return (
                     <div
                       key={file.path}
-                      className="overflow-hidden rounded-xl bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-whisper)]"
+                      ref={(el) => {
+                        diffSectionRefs.current[file.path] = el;
+                      }}
+                      className="flex flex-col"
                     >
-                      <button
-                        type="button"
-                        aria-expanded={isOpen}
-                        onClick={() =>
-                          setExpandedDiffByPath((prev) => ({
-                            ...prev,
-                            [file.path]: !prev[file.path]
-                          }))
-                        }
-                        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
-                      >
-                        <span className="flex min-w-0 flex-1 items-center gap-2">
-                          {isOpen ? (
-                            <CaretDown size={11} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
-                          ) : (
-                            <CaretRight size={11} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
-                          )}
-                          <span
-                            className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded font-mono text-[10px] font-semibold ${pill.className}`}
-                          >
-                            {pill.letter}
+                      {/* Flat File Header Strip */}
+                      <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-[var(--edge-whisper)] bg-[var(--surface-workbench)] px-3.5 py-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className={`shrink-0 font-mono text-[11px] font-semibold ${status.colorClass}`}>
+                            {status.letter}
                           </span>
-                          <span className="min-w-0 flex-1 truncate font-mono text-[12px]">
+                          <span className="min-w-0 truncate font-mono text-[12px]">
                             <span className="font-medium text-[var(--ink-primary)]">{base}</span>
                             {dir && (
                               <span className="ml-1.5 text-[11px] text-[var(--ink-muted)]">{dir}</span>
                             )}
                           </span>
-                          {file.staged && (
-                            <span className="shrink-0 rounded bg-[var(--surface-field)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
-                              {m.rightPanel.diff.stagedBadge}
-                            </span>
-                          )}
-                        </span>
-
-                        <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px]">
+                        </div>
+                        <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
                           {file.additions > 0 && (
                             <span className="text-[var(--tone-emerald)]">+{file.additions}</span>
                           )}
@@ -1254,477 +1889,118 @@ export function RightWorkbenchDrawer({
                             <span className="text-[var(--tone-rose)]">-{file.deletions}</span>
                           )}
                         </span>
-                      </button>
+                      </div>
 
-                      {isOpen && (
-                        <div className="max-h-[380px] overflow-auto border-t border-[var(--edge-whisper)] bg-[var(--surface-code)] py-1.5 font-mono text-[12px] leading-[1.6]">
-                          <div className="min-w-max">
-                            {diffRows.map((row, idx) => {
-                              if (row.kind === 'hunk') {
-                                return (
-                                  <div
-                                    key={idx}
-                                    className="my-0.5 bg-[var(--surface-field)]/70 px-3 py-1 text-[11px] text-[var(--ink-muted)]"
-                                  >
-                                    {row.text}
-                                  </div>
-                                );
-                              }
-                              const rowBg =
-                                row.kind === 'add'
-                                  ? 'bg-[var(--tone-emerald-soft)]'
-                                  : row.kind === 'del'
-                                    ? 'bg-[var(--tone-rose-soft)]'
-                                    : '';
-                              const gutterSign =
-                                row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' ';
-                              const gutterColor =
-                                row.kind === 'add'
-                                  ? 'text-[var(--tone-emerald)]'
-                                  : row.kind === 'del'
-                                    ? 'text-[var(--tone-rose)]'
-                                    : 'text-[var(--ink-muted)] opacity-50';
+                      {/* Full-Bleed Line-Numbered Syntax-Highlighted Unified Diff */}
+                      <div className="overflow-x-auto bg-[var(--surface-code)] py-1.5 font-mono text-[12px] leading-[1.6]">
+                        <div className="min-w-max">
+                          {diffRows.map((row, idx) => {
+                            if (row.kind === 'hunk') {
                               return (
-                                <div key={idx} className={`flex px-2 ${rowBg}`}>
-                                  <span
-                                    aria-hidden="true"
-                                    className={`inline-block w-4 shrink-0 select-none text-center ${gutterColor}`}
-                                  >
-                                    {gutterSign}
-                                  </span>
-                                  <span className="whitespace-pre pr-3">
-                                    {renderSyntaxTokens(row.body, fileLang)}
-                                  </span>
+                                <div
+                                  key={idx}
+                                  className="my-0.5 bg-[var(--surface-field)] px-3 py-1 text-[11px] text-[var(--ink-muted)]"
+                                >
+                                  {row.text}
                                 </div>
                               );
-                            })}
-                          </div>
+                            }
+                            const rowBg =
+                              row.kind === 'add'
+                                ? 'bg-[var(--tone-emerald-soft)]'
+                                : row.kind === 'del'
+                                  ? 'bg-[var(--tone-rose-soft)]'
+                                  : '';
+                            const gutterSign =
+                              row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' ';
+                            const gutterColor =
+                              row.kind === 'add'
+                                ? 'text-[var(--tone-emerald)]'
+                                : row.kind === 'del'
+                                  ? 'text-[var(--tone-rose)]'
+                                  : 'text-[var(--ink-muted)] opacity-45';
+                            const displayLineNo = row.newLine ?? row.oldLine;
+                            return (
+                              <div key={idx} className={`flex px-2 ${rowBg}`}>
+                                <span
+                                  aria-hidden="true"
+                                  className="inline-block w-9 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums text-[var(--ink-muted)] opacity-55"
+                                >
+                                  {displayLineNo ?? ''}
+                                </span>
+                                <span
+                                  aria-hidden="true"
+                                  className={`inline-block w-4 shrink-0 select-none text-center ${gutterColor}`}
+                                >
+                                  {gutterSign}
+                                </span>
+                                <span className="whitespace-pre pr-4">
+                                  {renderSyntaxTokens(row.body, fileLang)}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Tab 2: Files (Codex Single-Pane + Open-File Tabs + Breadcrumb + Real Syntax Highlighting) */}
-      {activeTab === 'files' && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {activeFilePath ? (
-            <>
-              {/* Row 1: Open-File Tabs Strip */}
-              <div
-                aria-label={m.rightPanel.files.openTabsLabel}
-                className="flex h-[34px] shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--edge-whisper)] bg-[var(--surface-rail)] px-2 fg-no-scrollbar"
-              >
-                <button
-                  type="button"
-                  onClick={() =>
-                    setActiveFilePathByAgent((prev) => ({
-                      ...prev,
-                      [agentId]: null
-                    }))
-                  }
-                  className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                >
-                  <FolderSimple size={13} weight="regular" aria-hidden="true" />
-                  <span>{m.rightPanel.files.backToTree}</span>
-                </button>
-
-                <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--edge-subtle)]" />
-
-                {openFiles.map((tab) => {
-                  const isCurrent = tab.path === activeFilePath;
-                  return (
-                    <div
-                      key={tab.path}
-                      className={`group flex shrink-0 items-center gap-1 transition-colors ${
-                        isCurrent
-                          ? 'mt-[6px] h-[28px] rounded-t-md bg-[var(--surface-code)] px-2.5 text-[var(--ink-primary)] font-medium ring-1 ring-inset ring-[var(--edge-whisper)]'
-                          : 'h-[26px] rounded-md px-2 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        title={tab.path}
-                        onClick={() => void handleOpenFile(tab.path)}
-                        className="max-w-[132px] truncate font-mono text-[11.5px] cursor-pointer"
-                      >
-                        {pathBasename(tab.path)}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={m.rightPanel.files.closeTab}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleCloseFileTab(tab.path);
-                        }}
-                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] cursor-pointer"
-                      >
-                        <X size={10} weight="bold" aria-hidden="true" />
-                      </button>
+                      </div>
                     </div>
                   );
                 })}
               </div>
 
-              {/* Row 2: Breadcrumb & Metadata Toolbar */}
-              <div className="flex min-h-[34px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--edge-whisper)] bg-[var(--surface-code)] px-3 py-1">
-                <div className="flex min-w-0 items-center gap-1 overflow-hidden font-mono text-[11.5px]">
-                  {activeSegments.map((seg, idx) => {
-                    const isLast = idx === activeSegments.length - 1;
-                    const dirPrefix = activeSegments.slice(0, idx + 1).join('/');
-                    return (
-                      <span key={`${dirPrefix}-${idx}`} className="flex min-w-0 items-center gap-1">
-                        {idx > 0 && (
-                          <span aria-hidden="true" className="text-[var(--ink-muted)] opacity-60">
-                            /
-                          </span>
-                        )}
-                        {isLast ? (
-                          <span
-                            title={activeFilePath}
-                            className="truncate font-medium text-[var(--ink-primary)]"
-                          >
-                            {seg}
-                          </span>
-                        ) : (
+              {/* Right Collapsible 220px Changed Files List */}
+              {diffTreeOpen && (
+                <div className="flex w-[220px] shrink-0 flex-col overflow-hidden border-l border-[var(--edge-whisper)] bg-[var(--surface-workbench)]">
+                  <div className="flex shrink-0 items-center justify-between px-3 py-2 text-[11px] font-medium text-[var(--ink-muted)]">
+                    <span>{m.rightPanel.diff.changedFilesTitle}</span>
+                    <span className="font-mono text-[10.5px] tabular-nums">{gitDiff.files.length}</span>
+                  </div>
+                  <ul className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3 flex flex-col gap-0.5" role="list">
+                    {gitDiff.files.map((file) => {
+                      const status = statusLetterMeta(file.status);
+                      const isActive = activeDiffJumpPath === file.path;
+                      return (
+                        <li key={file.path}>
                           <button
                             type="button"
-                            onClick={() => handleBreadcrumbDirClick(dirPrefix)}
-                            className="truncate text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:underline cursor-pointer"
+                            title={file.path}
+                            onClick={() => {
+                              setActiveDiffJumpPath(file.path);
+                              diffSectionRefs.current[file.path]?.scrollIntoView({
+                                behavior: 'smooth',
+                                block: 'start'
+                              });
+                            }}
+                            className={`flex h-7 w-full items-center justify-between gap-1.5 rounded-md px-2 text-left text-[12px] transition-colors cursor-pointer ${
+                              isActive
+                                ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                                : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                            }`}
                           >
-                            {seg}
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              {renderFileGlyph(pathBasename(file.path), 13)}
+                              <span className="truncate">{pathBasename(file.path)}</span>
+                            </span>
+                            <span className={`shrink-0 font-mono text-[10.5px] font-semibold ${status.colorClass}`}>
+                              {status.letter}
+                            </span>
                           </button>
-                        )}
-                      </span>
-                    );
-                  })}
-
-                  {activeOpenFile?.data && !activeOpenFile.data.binary && (
-                    <span className="ml-1.5 shrink-0 rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-sans text-[10.5px] text-[var(--ink-muted)]">
-                      {formatSyntaxLanguageLabel(activeFileLang)} ·{' '}
-                      {m.rightPanel.files.linesCount(activeOpenFile.data.lineCount)}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    aria-pressed={softWrap}
-                    title={m.rightPanel.files.wrapLines}
-                    onClick={() => setSoftWrap((prev) => !prev)}
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
-                      softWrap
-                        ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
-                        : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                    }`}
-                  >
-                    <ArrowElbowDownLeft size={11} weight="bold" aria-hidden="true" />
-                    <span>{m.rightPanel.files.wrapLines}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    title={m.rightPanel.files.copyPath}
-                    onClick={() => copyWithFeedback('file:path', activeFilePath)}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                  >
-                    {copiedKey === 'file:path' ? (
-                      <Check size={11} weight="bold" className="text-[var(--tone-emerald)]" aria-hidden="true" />
-                    ) : (
-                      <Copy size={11} weight="regular" aria-hidden="true" />
-                    )}
-                    <span>
-                      {copiedKey === 'file:path'
-                        ? m.rightPanel.files.copiedPath
-                        : m.rightPanel.files.copyPath}
-                    </span>
-                  </button>
-
-                  {activeOpenFile?.data && !activeOpenFile.data.binary && (
-                    <button
-                      type="button"
-                      title={m.rightPanel.files.copyContent}
-                      onClick={() =>
-                        copyWithFeedback('file:content', activeOpenFile.data?.content ?? '')
-                      }
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                    >
-                      {copiedKey === 'file:content' ? (
-                        <Check size={11} weight="bold" className="text-[var(--tone-emerald)]" aria-hidden="true" />
-                      ) : (
-                        <Copy size={11} weight="regular" aria-hidden="true" />
-                      )}
-                      <span>
-                        {copiedKey === 'file:content'
-                          ? m.rightPanel.files.copiedContent
-                          : m.rightPanel.files.copyContent}
-                      </span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {activeOpenFile?.data?.truncated && (
-                <div className="shrink-0 bg-[var(--tone-amber-soft)] px-3.5 py-1.5 text-[11.5px] text-[var(--tone-amber)]">
-                  {m.rightPanel.files.truncatedNotice}
+                        </li>
+                      );
+                    })}
+                  </ul>
                 </div>
               )}
-
-              {/* Row 3: Real Syntax-Highlighted Code Canvas */}
-              {activeOpenFile?.loading ? (
-                <div className="flex flex-1 items-center justify-center gap-2 bg-[var(--surface-code)] text-[12.5px] text-[var(--ink-muted)]">
-                  <CircleNotch size={15} weight="bold" className="animate-spin text-[var(--accent-ink)]" aria-hidden="true" />
-                  <span>{m.rightPanel.files.loading}</span>
-                </div>
-              ) : activeOpenFile?.error ? (
-                <div className="flex flex-1 items-center justify-center bg-[var(--surface-code)] px-5 text-center text-[12.5px] text-[var(--tone-rose)]">
-                  {activeOpenFile.error}
-                </div>
-              ) : activeOpenFile?.data?.binary ? (
-                <div className="flex flex-1 items-center justify-center bg-[var(--surface-code)] px-5 text-center text-[12.5px] text-[var(--ink-muted)]">
-                  {m.rightPanel.files.binaryFile}
-                </div>
-              ) : (
-                <div className="min-h-0 flex-1 overflow-auto bg-[var(--surface-code)] py-3 font-mono text-[12.5px] leading-[1.65]">
-                  <div className={softWrap ? 'w-full px-3' : 'min-w-max px-3'}>
-                    {activeFileHighlightedLines.map((tokens, idx) => (
-                      <div key={idx} className="flex items-start">
-                        <span className="min-w-[40px] shrink-0 select-none pr-4 text-right text-[11.5px] text-[var(--ink-muted)] opacity-60">
-                          {idx + 1}
-                        </span>
-                        <span
-                          className={
-                            softWrap
-                              ? 'min-w-0 flex-1 whitespace-pre-wrap break-words'
-                              : 'whitespace-pre pr-4'
-                          }
-                        >
-                          {tokens.length === 0
-                            ? ' '
-                            : tokens.map((tok, tIdx) => (
-                                <span key={tIdx} className={SYNTAX_TOKEN_CLASS[tok.type]}>
-                                  {tok.text}
-                                </span>
-                              ))}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              {/* Quick-return open-file tabs when browsing tree */}
-              {openFiles.length > 0 && (
-                <div
-                  aria-label={m.rightPanel.files.openTabsLabel}
-                  className="flex h-[32px] shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--edge-whisper)] bg-[var(--surface-rail)] px-2 fg-no-scrollbar"
-                >
-                  {openFiles.map((tab) => (
-                    <div
-                      key={tab.path}
-                      className="flex h-[24px] shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)]/70 px-2 text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors"
-                    >
-                      <button
-                        type="button"
-                        title={tab.path}
-                        onClick={() => void handleOpenFile(tab.path)}
-                        className="max-w-[128px] truncate font-mono text-[11px] cursor-pointer"
-                      >
-                        {pathBasename(tab.path)}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={m.rightPanel.files.closeTab}
-                        onClick={() => handleCloseFileTab(tab.path)}
-                        className="inline-flex h-3.5 w-3.5 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                      >
-                        <X size={9} weight="bold" aria-hidden="true" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="shrink-0 border-b border-[var(--edge-whisper)] px-3 py-2">
-                <div className="flex h-7 items-center gap-2 rounded-lg bg-[var(--surface-field)] px-2.5">
-                  <MagnifyingGlass size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
-                  <input
-                    type="text"
-                    value={fileFilter}
-                    onChange={(e) => setFileFilter(e.target.value)}
-                    placeholder={m.rightPanel.files.filterPlaceholder}
-                    aria-label={m.rightPanel.files.filterPlaceholder}
-                    className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-                  />
-                  {fileFilter && (
-                    <button
-                      type="button"
-                      aria-label={m.rightPanel.clear}
-                      onClick={() => setFileFilter('')}
-                      className="inline-flex h-4 w-4 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                    >
-                      <X size={11} weight="bold" aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-2">
-                {treeLoading && !fileTree ? (
-                  <div className="flex h-full items-center justify-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
-                    <CircleNotch size={15} weight="bold" className="animate-spin text-[var(--accent-ink)]" aria-hidden="true" />
-                    <span>{m.rightPanel.files.loading}</span>
-                  </div>
-                ) : filteredTree.length === 0 ? (
-                  <p className="px-3 py-6 text-center text-[12.5px] text-[var(--ink-muted)]">
-                    {m.rightPanel.files.emptyTree}
-                  </p>
-                ) : (
-                  renderTreeNodes(filteredTree, 0)
-                )}
-              </div>
-            </>
+            </div>
           )}
         </div>
       )}
 
-      {/* Tab 3: Terminal */}
-      {activeTab === 'terminal' && (
+      {/* ===================================================================== */}
+      {/* Tab Body: Sub-Chat (`子对话`, ZERO permanent top tip bar!)             */}
+      {/* ===================================================================== */}
+      {activeKind === 'subchat' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--edge-whisper)] px-3.5 py-2 text-[11.5px] text-[var(--ink-muted)]">
-            <FolderSimple size={13} weight="regular" className="shrink-0" aria-hidden="true" />
-            <span className="truncate font-mono" title={workspaceRoot}>
-              {workspaceRoot ? shortenHomePath(workspaceRoot) : '.'}
-            </span>
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--surface-code)] px-3.5 py-3 font-mono text-[12px] leading-relaxed">
-            {terminalEntries.length === 0 ? (
-              <p className="font-sans text-[12.5px] text-[var(--ink-muted)]">
-                {m.rightPanel.terminal.emptyHint}
-              </p>
-            ) : (
-              <div className="flex flex-col gap-4">
-                {terminalEntries.map((entry) => {
-                  const res = entry.result;
-                  return (
-                    <div key={entry.id} className="flex flex-col gap-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="min-w-0 flex-1 break-all font-medium text-[var(--ink-primary)]">
-                          <span className="select-none text-[var(--accent-ink)]">$ </span>
-                          {entry.command}
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1.5 text-[11px]">
-                          {entry.running ? (
-                            <CircleNotch
-                              size={12}
-                              weight="bold"
-                              className="animate-spin text-[var(--accent-ink)]"
-                              aria-hidden="true"
-                            />
-                          ) : res ? (
-                            <>
-                              <span
-                                className={`rounded px-1.5 py-0.5 ${
-                                  res.timedOut
-                                    ? 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
-                                    : res.exitCode === 0
-                                      ? 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
-                                      : 'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]'
-                                }`}
-                              >
-                                {res.exitCode === 0 ? '0' : m.rightPanel.terminal.exitCode(res.exitCode)}
-                              </span>
-                              <span className="text-[var(--ink-muted)]">
-                                {formatDurationMs(res.durationMs)}
-                              </span>
-                            </>
-                          ) : null}
-                        </span>
-                      </div>
-
-                      {res?.stdout && (
-                        <pre className="whitespace-pre-wrap break-words text-[var(--ink-primary)]">
-                          {res.stdout}
-                        </pre>
-                      )}
-                      {res?.stderr && (
-                        <pre className="whitespace-pre-wrap break-words text-[var(--tone-rose)]">
-                          {res.stderr}
-                        </pre>
-                      )}
-                      {res?.timedOut && (
-                        <span className="font-sans text-[11.5px] text-[var(--tone-amber)]">
-                          {m.rightPanel.terminal.timedOut}
-                        </span>
-                      )}
-                      {entry.error && (
-                        <pre className="whitespace-pre-wrap break-words text-[var(--tone-rose)]">
-                          {entry.error}
-                        </pre>
-                      )}
-                    </div>
-                  );
-                })}
-                <div ref={terminalEndRef} />
-              </div>
-            )}
-          </div>
-
-          <form
-            onSubmit={(e) => void handleTerminalSubmit(e)}
-            className="flex shrink-0 items-center gap-2 border-t border-[var(--edge-whisper)] bg-[var(--surface-elevated)] px-3 py-2"
-          >
-            <span className="select-none font-mono text-[12.5px] font-semibold text-[var(--accent-ink)]">
-              $
-            </span>
-            <input
-              type="text"
-              value={commandInput}
-              disabled={commandRunning}
-              onChange={(e) => setCommandInput(e.target.value)}
-              onCompositionStart={() => {
-                terminalComposingRef.current = true;
-              }}
-              onCompositionEnd={() => {
-                terminalComposingRef.current = false;
-              }}
-              onKeyDown={handleTerminalKeyDown}
-              placeholder={m.rightPanel.terminal.placeholder}
-              aria-label={m.rightPanel.terminal.placeholder}
-              className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none disabled:opacity-60"
-            />
-            <button
-              type="submit"
-              disabled={!commandInput.trim() || commandRunning}
-              className="inline-flex shrink-0 items-center justify-center rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
-            >
-              {commandRunning ? (
-                <CircleNotch size={13} weight="bold" className="animate-spin" aria-hidden="true" />
-              ) : (
-                m.rightPanel.terminal.run
-              )}
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* Tab 4: Side Chat */}
-      {activeTab === 'side-chat' && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="shrink-0 border-b border-[var(--edge-whisper)] bg-[var(--surface-field)]/60 px-3.5 py-2 text-[11.5px] text-[var(--ink-secondary)]">
-            {m.rightPanel.sideChat.subtitle}
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3">
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
             {sideChatMessages.length === 0 && !sideChatBusy ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center">
                 <ChatCircleDots size={22} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
@@ -1760,9 +2036,7 @@ export function RightWorkbenchDrawer({
                       {msg.thinking && (
                         <div
                           className={
-                            thinkingOpen
-                              ? 'rounded-lg bg-[var(--surface-field)]/70 px-2.5 py-1.5'
-                              : ''
+                            thinkingOpen ? 'rounded-lg bg-[var(--surface-field)] px-2.5 py-1.5' : ''
                           }
                         >
                           <button
@@ -1841,7 +2115,7 @@ export function RightWorkbenchDrawer({
               e.preventDefault();
               void submitSideChat();
             }}
-            className="flex shrink-0 items-end gap-2 border-t border-[var(--edge-whisper)] bg-[var(--surface-elevated)] px-3 py-2.5"
+            className="flex shrink-0 items-end gap-2 border-t border-[var(--edge-whisper)] bg-[var(--surface-elevated)] px-3.5 py-2.5"
           >
             <textarea
               rows={2}
@@ -1872,95 +2146,25 @@ export function RightWorkbenchDrawer({
         </div>
       )}
 
-      {/* Tab 5: Preview */}
-      {activeTab === 'preview' && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handlePreviewNavigate(previewInput);
-            }}
-            className="flex shrink-0 items-center gap-1.5 border-b border-[var(--edge-whisper)] px-3 py-2"
-          >
-            <input
-              type="text"
-              value={previewInput}
-              onChange={(e) => setPreviewInput(e.target.value)}
-              placeholder={m.rightPanel.preview.urlPlaceholder}
-              aria-label={m.rightPanel.preview.urlPlaceholder}
-              className="min-w-0 flex-1 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 font-mono text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-focus-ring)]"
-            />
-            <button
-              type="button"
-              disabled={!previewUrl}
-              aria-label={m.rightPanel.preview.reload}
-              title={m.rightPanel.preview.reload}
-              onClick={() => setPreviewReloadKey((prev) => prev + 1)}
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35 transition-colors cursor-pointer"
-            >
-              <ArrowClockwise size={14} weight="regular" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              disabled={!previewUrl}
-              aria-label={m.rightPanel.preview.openExternal}
-              title={m.rightPanel.preview.openExternal}
-              onClick={() => {
-                if (previewUrl) {
-                  void openExternalSafeUrl(previewUrl);
-                }
-              }}
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35 transition-colors cursor-pointer"
-            >
-              <ArrowSquareOut size={14} weight="regular" aria-hidden="true" />
-            </button>
-          </form>
-
-          {!previewUrl ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
-              <Browser size={24} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
-              <div className="flex flex-col gap-1">
-                <p className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                  {m.rightPanel.preview.emptyTitle}
-                </p>
-                <p className="max-w-[280px] text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                  {m.rightPanel.preview.emptyHint}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
-                {['http://localhost:3000', 'http://localhost:5173', 'http://localhost:8080'].map(
-                  (preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => handlePreviewNavigate(preset)}
-                      className="rounded-lg bg-[var(--surface-field)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                    >
-                      {preset.replace(/^http:\/\//, '')}
-                    </button>
-                  )
-                )}
-              </div>
-            </div>
-          ) : (
-            <>
-              <iframe
-                key={`${previewUrl}-${previewReloadKey}`}
-                src={previewUrl}
-                title={m.rightPanel.tabs.preview}
-                sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-                className="min-h-0 flex-1 w-full border-0 bg-white"
-              />
-              <div className="shrink-0 border-t border-[var(--edge-whisper)] px-3 py-1.5 text-[11px] text-[var(--ink-muted)]">
-                {m.rightPanel.preview.blockedHint}
-              </div>
-            </>
-          )}
-        </div>
+      {/* ===================================================================== */}
+      {/* Tab Body: Swarm Cockpit                                               */}
+      {/* ===================================================================== */}
+      {activeKind === 'swarm' && (
+        <SwarmCockpit
+          locale={locale}
+          swarmSession={swarmSession}
+          workerMessagesByAgent={swarmWorkerMessagesByAgent ?? {}}
+          onRefreshSwarm={onRefreshSwarm ?? (() => undefined)}
+          onStopSwarm={onStopSwarm ?? (() => undefined)}
+          onLoadWorkerMessages={onLoadSwarmWorkerMessages ?? (async () => [])}
+          onOpenCitation={onOpenCitation}
+        />
       )}
 
-      {/* Tab 6: Inspector */}
-      {activeTab === 'inspector' && (
+      {/* ===================================================================== */}
+      {/* Tab Body: Embedded Inspector                                          */}
+      {/* ===================================================================== */}
+      {activeKind === 'inspector' && (
         <HarnessInspectorDrawer
           embedded
           locale={locale}

@@ -2234,9 +2234,9 @@ export function ChatStage({
                             : 'git_worktree'
                         )
                       }
-                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] transition-colors cursor-pointer ${
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] transition-colors cursor-pointer ${
                         newChatDraft.isolationMode === 'git_worktree'
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                          ? 'bg-[var(--surface-hover)] text-[var(--accent-ink)] font-medium'
                           : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                       }`}
                     >
@@ -2290,7 +2290,7 @@ export function ChatStage({
           ) : (
             <form
               onSubmit={handleSubmit}
-              className="relative overflow-hidden rounded-2xl bg-[var(--surface-elevated)] px-4 pt-3.5 pb-2.5 ring-1 ring-inset ring-[var(--edge-whisper)] focus-within:ring-[var(--accent-focus-ring)] shadow-[var(--shadow-composer)] transition-shadow"
+              className="relative overflow-hidden rounded-2xl bg-[var(--surface-elevated)] px-4 pt-3.5 pb-2.5 ring-1 ring-inset ring-[var(--edge-whisper)] focus-within:ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)] transition-shadow"
             >
               {/* Flush 2px sweet-spot context horizon */}
               {latestGauge && (
@@ -2457,10 +2457,10 @@ export function ChatStage({
                       )}
                       title={m.composer.swarmTooltip}
                       onClick={onToggleSwarmMode}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] transition-colors cursor-pointer ${
                         swarmMode || draft.trimStart().startsWith('/swarm ')
-                          ? 'bg-[var(--surface-active)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)]'
-                          : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                          ? 'bg-[var(--surface-hover)] font-medium text-[var(--ink-primary)]'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                       }`}
                     >
                       <UsersThree
@@ -2500,9 +2500,9 @@ export function ChatStage({
                           isolationMode: nextMode
                         });
                       }}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] transition-colors cursor-pointer ${
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] transition-colors cursor-pointer ${
                         activeAgent.isolationMode === 'git_worktree'
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                          ? 'bg-[var(--surface-hover)] text-[var(--accent-ink)] font-medium'
                           : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                       }`}
                     >

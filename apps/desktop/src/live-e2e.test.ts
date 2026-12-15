@@ -2940,5 +2940,220 @@ describe(
     );
     expect(store.getSnapshot().swarmSessionsByAgent[coordinator.agentId]?.status).toBe('stopped');
   });
+
+  it('E2E-21: persists clamped swarmMaxWorkers (3..8) across restart, exposes hardware system.resourceStatus, and auto-creates default global KB collection on 0-collection import', async () => {
+    const { dataDir, daemon, store } = await setupLiveEnv();
+
+    // 1. Live hardware resource profile via authenticated system.resourceStatus RPC
+    const statusRes = await fetch(`${daemon.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.token}`
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e21-resource-status',
+        method: 'system.resourceStatus',
+        params: {}
+      })
+    });
+    expect(statusRes.ok).toBe(true);
+    const statusJson = (await statusRes.json()) as {
+      result?: {
+        status?: {
+          profile?: {
+            cpuCores: number;
+            totalMemGb: number;
+            freeMemGb: number;
+            maxConcurrentRuns: number;
+            maxConcurrentHeavyTools: number;
+            tier: string;
+          };
+          activeRuns: number;
+          activeHeavyTools: number;
+        };
+      };
+      error?: unknown;
+    };
+    expect(statusJson.error).toBeUndefined();
+    const hwStatus = statusJson.result?.status;
+    expect(hwStatus).toBeDefined();
+    expect(hwStatus!.profile!.cpuCores).toBeGreaterThanOrEqual(1);
+    expect(hwStatus!.profile!.totalMemGb).toBeGreaterThan(0);
+    expect(hwStatus!.profile!.maxConcurrentRuns).toBeGreaterThanOrEqual(1);
+    expect(hwStatus!.profile!.maxConcurrentHeavyTools).toBeGreaterThanOrEqual(1);
+    expect(['constrained', 'balanced', 'high_capacity']).toContain(hwStatus!.profile!.tier);
+
+    // 2. swarmMaxWorkers clamping (1 -> 3, 99 -> 8) and persistence (7)
+    await store.updateGeneralPreferences({ swarmMaxWorkers: 1 });
+    expect(store.getSnapshot().generalPreferences.swarmMaxWorkers).toBe(3);
+
+    await store.updateGeneralPreferences({ swarmMaxWorkers: 99 });
+    expect(store.getSnapshot().generalPreferences.swarmMaxWorkers).toBe(8);
+
+    await store.updateGeneralPreferences({ swarmMaxWorkers: 7 });
+    expect(store.getSnapshot().generalPreferences.swarmMaxWorkers).toBe(7);
+
+    // 3. Zero-dead-end KB import: with 0 collections, ingestKbDocument auto-creates default global collection!
+    expect(store.getSnapshot().kbCollections).toHaveLength(0);
+    const ingested = await store.ingestKbDocument({
+      collectionId: '',
+      scope: 'global',
+      lineageId: 'doc-v031-arch',
+      title: 'Fugue v0.3.1 Architecture Notes',
+      version: '1.0.0',
+      effectiveFrom: '2026-12-16',
+      accessTier: 'internal',
+      sourceUri: 'local://architecture-notes.md',
+      content: '# Fugue v0.3.1\n\nClean Flat UI Discipline and adaptive concurrency architecture.'
+    });
+    expect(ingested.docId).toBeTruthy();
+    expect(ingested.collectionId).toBeTruthy();
+    const snapAfterKb = store.getSnapshot();
+    expect(snapAfterKb.kbCollections).toHaveLength(1);
+    expect(snapAfterKb.kbCollections[0]?.scope).toBe('global');
+    expect(snapAfterKb.kbCollections[0]?.collectionId).toBe(ingested.collectionId);
+    expect(snapAfterKb.kbDocuments.some((d) => d.docId === ingested.docId)).toBe(true);
+
+    // 4. Restart daemon gracefully and verify swarmMaxWorkers=7 & auto-created KB persist cleanly!
+    store.dispose();
+    await daemon.stopGracefully();
+
+    const daemon2 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon2.stopGracefully();
+    });
+    const store2 = await connectLiveStore(daemon2);
+    cleanups.push(() => store2.dispose());
+
+    expect(store2.getSnapshot().generalPreferences.swarmMaxWorkers).toBe(7);
+    expect(store2.getSnapshot().kbCollections).toHaveLength(1);
+    expect(store2.getSnapshot().kbCollections[0]?.collectionId).toBe(ingested.collectionId);
+    expect(store2.getSnapshot().kbDocuments.some((d) => d.docId === ingested.docId)).toBe(true);
+  });
+
+  it('E2E-22: drives Codex dynamic multi-tab workbench (multi-terminal/browser/files, new-tab morph, ui.open_url auto-browser) and anti-lag SSE delta coalescing', async () => {
+    const { upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const workspaceDir = await makeTempDir('fugue-live-e2e22-tabs-');
+    await writeFile(path.join(workspaceDir, 'README.md'), '# Codex Tabs\n', 'utf8');
+    const project = await store.registerProject('codex-tabs-repo', workspaceDir);
+    const agent = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Multi-Tab Worker',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+
+    // 1. Open new-tab launcher & morph it in-place to a Files tab
+    const launcherTab = store.openWorkbenchTab(agent.agentId, { kind: 'new-tab' });
+    expect(launcherTab.kind).toBe('new-tab');
+    expect(store.getSnapshot().activeWorkbenchTabIdByAgent[agent.agentId]).toBe(launcherTab.id);
+
+    store.updateWorkbenchTab(agent.agentId, launcherTab.id, {
+      kind: 'files',
+      title: 'README.md',
+      filePath: 'README.md'
+    });
+    const morphed = (store.getSnapshot().workbenchTabsByAgent[agent.agentId] ?? []).find(
+      (t) => t.id === launcherTab.id
+    );
+    expect(morphed).toMatchObject({
+      id: launcherTab.id,
+      kind: 'files',
+      title: 'README.md',
+      filePath: 'README.md'
+    });
+
+    // 2. Open multiple simultaneous Terminal tabs and Browser tabs
+    const termA = store.openWorkbenchTab(agent.agentId, {
+      kind: 'terminal',
+      title: '终端 1',
+      reuseSingleton: false
+    });
+    const termB = store.openWorkbenchTab(agent.agentId, {
+      kind: 'terminal',
+      title: '终端 2',
+      reuseSingleton: false
+    });
+    const webA = store.openWorkbenchTab(agent.agentId, {
+      kind: 'browser',
+      title: 'example.com',
+      url: 'https://example.com/alpha',
+      reuseSingleton: false
+    });
+    expect(termA.id).not.toBe(termB.id);
+    expect(store.getSnapshot().workbenchTabsByAgent[agent.agentId]?.length).toBeGreaterThanOrEqual(4);
+    expect(store.getSnapshot().activeWorkbenchTabIdByAgent[agent.agentId]).toBe(webA.id);
+
+    store.selectWorkbenchTab(agent.agentId, termA.id);
+    expect(store.getSnapshot().activeWorkbenchTabIdByAgent[agent.agentId]).toBe(termA.id);
+    store.closeWorkbenchTab(agent.agentId, termB.id);
+    expect(
+      (store.getSnapshot().workbenchTabsByAgent[agent.agentId] ?? []).some((t) => t.id === termB.id)
+    ).toBe(false);
+
+    // 3. Live ui.open_url (preview_panel) auto-opens/focuses a 'browser' tab + 40 rapid streaming deltas coalesce cleanly!
+    const rapidChunks = Array.from({ length: 40 }, (_, i) => `seg-${String(i).padStart(2, '0')} `);
+    rapidChunks.push('COALESCE_END_MARKER');
+    const expectedFinalText = rapidChunks.join('');
+
+    upstream.setChatHandler((_req, idx, res) => {
+      if (idx === 0) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            toolCalls: [
+              {
+                callId: 'call_e2e22_preview',
+                name: 'open_url',
+                args: {
+                  url: 'http://127.0.0.1:5173/codex-preview',
+                  target: 'preview_panel',
+                  title: 'Codex Preview'
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      writeSseChunks(res, makeChatSsePayload({ text: rapidChunks }));
+    });
+
+    let notifyCount = 0;
+    const unsub = store.subscribe(() => {
+      notifyCount += 1;
+    });
+    cleanups.push(unsub);
+
+    await store.sendPrompt('打开预览并快速流式输出 40 段文本');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        s.messages.some(
+          (m) => m.agentId === agent.agentId && m.role === 'assistant' && m.text.includes('COALESCE_END_MARKER')
+        ),
+      'E2E-22 auto-browser + coalesced streaming complete'
+    );
+
+    const finalSnap = store.getSnapshot();
+    const assistantMsg = finalSnap.messages.find(
+      (m) => m.agentId === agent.agentId && m.role === 'assistant' && m.text.includes('COALESCE_END_MARKER')
+    );
+    expect(assistantMsg?.text).toBe(expectedFinalText);
+    // Coalescing must avoid 1:1 synchronous React re-render per token chunk
+    expect(notifyCount).toBeLessThan(35);
+
+    const tabsAfter = finalSnap.workbenchTabsByAgent[agent.agentId] ?? [];
+    const activeTabAfter = tabsAfter.find((t) => t.id === finalSnap.activeWorkbenchTabIdByAgent[agent.agentId]);
+    expect(finalSnap.inspectorOpen).toBe(true);
+    expect(activeTabAfter?.kind).toBe('browser');
+    expect(activeTabAfter?.url).toBe('http://127.0.0.1:5173/codex-preview');
+  });
   }
 );

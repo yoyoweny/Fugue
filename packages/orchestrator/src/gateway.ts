@@ -7,6 +7,7 @@ import type {
   SqliteTemporalKnowledgeEngine
 } from '@fugue/knowledge';
 import {
+  clampSwarmMaxWorkers,
   computeDefaultEffectiveContextLimit,
   computeOutputReserve,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
@@ -108,6 +109,7 @@ import {
   type RuntimeSettingsStore,
   type StoredBridgeEngineType
 } from './runtime-config.js';
+import type { AdaptiveResourceGovernor } from './resource-governor.js';
 import {
   inspectWorkspaceGitDiff,
   listWorkspaceTree,
@@ -149,6 +151,7 @@ export interface GatewaySessionController {
     modelId: string | null | undefined
   ): void;
   setAgentReasoningEffort?(agentId: string, effort: ReasoningEffortLevel | undefined): void;
+  clearAgentModelProfile?(agentId: string): void;
   cleanupAgentSession?(agentId: string): Promise<void> | void;
   sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
   resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;
@@ -195,6 +198,8 @@ export interface LocalDaemonGatewayOptions {
   sessionHost?: GatewaySessionController;
   /** Optional Native SwarmEngine enabling `swarm.getSession`, `swarm.stopAll`, and live swarm supervision. */
   swarmEngine?: GatewaySwarmController;
+  /** Optional hardware-adaptive resource governor exposed via `system.resourceStatus`. */
+  resourceGovernor?: AdaptiveResourceGovernor;
   providerVault?: LocalProviderVault;
   /** Optional persistent runtime settings store for opt-in bridges and per-model configuration. */
   runtimeSettings?: RuntimeSettingsStore;
@@ -624,6 +629,7 @@ export class LocalDaemonGateway {
   private readonly watchdog: StallWatchdog;
   private readonly sessionHost?: GatewaySessionController;
   private readonly swarmEngine?: GatewaySwarmController;
+  private readonly resourceGovernor?: AdaptiveResourceGovernor;
   private readonly providerVault?: LocalProviderVault;
   private readonly runtimeSettings?: RuntimeSettingsStore;
   private readonly configureBridgeFn?: (
@@ -660,6 +666,7 @@ export class LocalDaemonGateway {
     this.watchdog = options.watchdog ?? new StallWatchdog(orchestrator);
     this.sessionHost = options.sessionHost;
     this.swarmEngine = options.swarmEngine;
+    this.resourceGovernor = options.resourceGovernor;
     this.providerVault = options.providerVault;
     this.runtimeSettings = options.runtimeSettings;
     this.configureBridgeFn = options.configureBridge;
@@ -821,6 +828,10 @@ export class LocalDaemonGateway {
       ok: true,
       status: 'ready' as const,
       timestamp: Date.now()
+    }));
+
+    this.registerMethod('system.resourceStatus', () => ({
+      status: this.resourceGovernor ? this.resourceGovernor.getStatus() : null
     }));
 
     this.registerMethod('project.register', async (params) => {
@@ -1065,6 +1076,9 @@ export class LocalDaemonGateway {
         });
       }
 
+      if (modelId !== undefined) {
+        this.sessionHost?.clearAgentModelProfile?.(updated.agentId);
+      }
       if (reasoningEffort !== undefined) {
         this.sessionHost?.setAgentReasoningEffort?.(updated.agentId, reasoningEffort);
       }
@@ -2109,10 +2123,14 @@ export class LocalDaemonGateway {
           }
           desktopNotifications = params.desktopNotifications;
         }
+        const rawSwarmMaxWorkers = readRpcOptionalFiniteNumber(params, 'swarmMaxWorkers');
+        const swarmMaxWorkers =
+          rawSwarmMaxWorkers !== undefined ? clampSwarmMaxWorkers(rawSwarmMaxWorkers) : undefined;
         const patch: PreferencesUpdateRpcParams = {
           ...(customInstructions !== undefined ? { customInstructions } : {}),
           ...(defaultExpandThinking !== undefined ? { defaultExpandThinking } : {}),
-          ...(desktopNotifications !== undefined ? { desktopNotifications } : {})
+          ...(desktopNotifications !== undefined ? { desktopNotifications } : {}),
+          ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {})
         };
         const preferences = await this.runtimeSettings.updateGeneralPreferences(patch);
         return { preferences };

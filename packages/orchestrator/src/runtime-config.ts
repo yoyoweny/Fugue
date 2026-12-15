@@ -3,6 +3,7 @@ import { chmodSync, readFileSync, renameSync } from 'node:fs';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  clampSwarmMaxWorkers,
   computeDefaultEffectiveContextLimit,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_GENERAL_USER_PREFERENCES,
@@ -181,7 +182,10 @@ function cloneGeneralPreferences(prefs: GeneralUserPreferences): GeneralUserPref
   return {
     customInstructions: prefs.customInstructions,
     defaultExpandThinking: prefs.defaultExpandThinking,
-    desktopNotifications: prefs.desktopNotifications
+    desktopNotifications: prefs.desktopNotifications,
+    ...(prefs.swarmMaxWorkers !== undefined
+      ? { swarmMaxWorkers: clampSwarmMaxWorkers(prefs.swarmMaxWorkers) }
+      : {})
   };
 }
 
@@ -210,10 +214,15 @@ function normalizeGeneralPreferences(raw: unknown): GeneralUserPreferences {
     typeof obj.desktopNotifications === 'boolean'
       ? obj.desktopNotifications
       : DEFAULT_GENERAL_USER_PREFERENCES.desktopNotifications;
+  const swarmMaxWorkers =
+    typeof obj.swarmMaxWorkers === 'number' && Number.isFinite(obj.swarmMaxWorkers)
+      ? clampSwarmMaxWorkers(obj.swarmMaxWorkers)
+      : undefined;
   return {
     customInstructions,
     defaultExpandThinking,
-    desktopNotifications
+    desktopNotifications,
+    ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {})
   };
 }
 
@@ -779,6 +788,10 @@ export class RuntimeSettingsStore {
   ): Promise<GeneralUserPreferences> {
     await this.mutate((draft) => {
       const current = draft.generalPreferences;
+      const nextSwarmMaxWorkers =
+        typeof patch.swarmMaxWorkers === 'number' && Number.isFinite(patch.swarmMaxWorkers)
+          ? clampSwarmMaxWorkers(patch.swarmMaxWorkers)
+          : current.swarmMaxWorkers;
       draft.generalPreferences = {
         customInstructions:
           typeof patch.customInstructions === 'string'
@@ -791,7 +804,8 @@ export class RuntimeSettingsStore {
         desktopNotifications:
           typeof patch.desktopNotifications === 'boolean'
             ? patch.desktopNotifications
-            : current.desktopNotifications
+            : current.desktopNotifications,
+        ...(nextSwarmMaxWorkers !== undefined ? { swarmMaxWorkers: nextSwarmMaxWorkers } : {})
       };
     });
     return this.getGeneralPreferences();

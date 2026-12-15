@@ -1,6 +1,7 @@
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,8 @@ use tauri::menu::{
     AboutMetadataBuilder, Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
     HELP_SUBMENU_ID, WINDOW_SUBMENU_ID,
 };
-use tauri::{Emitter, Manager};
+use tauri::webview::WebviewBuilder;
+use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 #[cfg(windows)]
@@ -947,6 +949,729 @@ async fn pick_workspace_directory(app: tauri::AppHandle) -> Result<Option<String
         .map_err(|err| format!("Failed to await folder dialog: {err}"))
 }
 
+const MAX_KB_TEXT_FILE_BYTES: usize = 4 * 1024 * 1024;
+const BINARY_SNIFF_MAX_BYTES: usize = 8192;
+
+/// Native Knowledge Base file pick result returned by `pick_and_read_text_file`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedTextFileResult {
+    pub path: String,
+    pub file_name: String,
+    pub content: String,
+    pub size_bytes: usize,
+    pub is_binary: bool,
+}
+
+/// Detects likely binary files (NUL bytes, PDF/ZIP/image magic headers, or excessive control bytes).
+pub fn is_likely_binary_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"GIF8")
+        || bytes.starts_with(b"\x7fELF")
+    {
+        return true;
+    }
+    let sample_len = bytes.len().min(BINARY_SNIFF_MAX_BYTES);
+    let sample = &bytes[..sample_len];
+    let mut suspicious_ctrl = 0usize;
+    for &b in sample {
+        if b == 0 {
+            return true;
+        }
+        if b < 0x09 || (0x0e..=0x1f).contains(&b) {
+            suspicious_ctrl += 1;
+        }
+    }
+    suspicious_ctrl * 10 > sample_len
+}
+
+pub fn read_text_file_for_kb(path: &Path) -> Result<PickedTextFileResult, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("Failed to inspect file {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err("Selected path is not a regular file.".to_string());
+    }
+    if meta.len() > MAX_KB_TEXT_FILE_BYTES as u64 {
+        return Err(format!(
+            "File exceeds the 4 MB limit ({:.1} MB).",
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("Failed to read file {}: {err}", path.display()))?;
+    let size_bytes = bytes.len();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document.txt".to_string());
+    let path_str = path.to_string_lossy().into_owned();
+
+    if is_likely_binary_bytes(&bytes) {
+        return Ok(PickedTextFileResult {
+            path: path_str,
+            file_name,
+            content: String::new(),
+            size_bytes,
+            is_binary: true,
+        });
+    }
+
+    let mut content = String::from_utf8_lossy(&bytes).into_owned();
+    if content.starts_with('\u{feff}') {
+        content = content.trim_start_matches('\u{feff}').to_string();
+    }
+    Ok(PickedTextFileResult {
+        path: path_str,
+        file_name,
+        content,
+        size_bytes,
+        is_binary: false,
+    })
+}
+
+/// Non-blocking native OS text/Markdown file picker IPC command for Knowledge Base ingestion.
+#[tauri::command]
+async fn pick_and_read_text_file(
+    app: tauri::AppHandle,
+) -> Result<Option<PickedTextFileResult>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = mpsc::channel::<Option<PathBuf>>();
+    app.dialog().file().pick_file(move |file| {
+        let selected = file.and_then(|fp| fp.into_path().ok());
+        let _ = tx.send(selected);
+    });
+    let picked_path = tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+        .await
+        .map_err(|err| format!("Failed to await file dialog: {err}"))?;
+    let Some(path) = picked_path else {
+        return Ok(None);
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || read_text_file_for_kb(&path))
+        .await
+        .map_err(|err| format!("Failed to read selected file: {err}"))??;
+    Ok(Some(result))
+}
+
+// =============================================================================
+// Real Native Multi-WebView Embedded Browser (Tauri 2 Child Webviews)
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserUrlChangedEvent {
+    pub tab_id: String,
+    pub url: String,
+}
+
+#[derive(Default)]
+struct BrowserManager {
+    tabs: Mutex<HashMap<String, String>>,
+}
+
+/// Sanitizes an arbitrary tab ID into a safe, collision-free child WebView label.
+pub fn sanitize_browser_webview_label(tab_id: &str) -> Result<String, String> {
+    let cleaned: String = tab_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        return Err("Browser tab ID must contain alphanumeric characters.".to_string());
+    }
+    Ok(format!("fg-browser-{cleaned}"))
+}
+
+/// Clamps browser child-webview logical coordinates and dimensions to valid finite bounds.
+pub fn clamp_browser_bounds(x: f64, y: f64, width: f64, height: f64) -> (f64, f64, f64, f64) {
+    let sx = if x.is_finite() { x.max(0.0) } else { 0.0 };
+    let sy = if y.is_finite() { y.max(0.0) } else { 0.0 };
+    let sw = if width.is_finite() { width.max(1.0) } else { 320.0 };
+    let sh = if height.is_finite() { height.max(1.0) } else { 240.0 };
+    (sx, sy, sw, sh)
+}
+
+#[tauri::command]
+async fn browser_tab_open(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<BrowserManager>>,
+    tab_id: String,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let safe_url = validate_external_http_url(&url)?;
+    let parsed_url = Url::parse(&safe_url)
+        .map_err(|err| format!("Invalid browser URL ({safe_url}): {err}"))?;
+    let label = sanitize_browser_webview_label(&tab_id)?;
+    let (bx, by, bw, bh) = clamp_browser_bounds(x, y, width, height);
+
+    // Hide all other tracked browser child webviews before showing/creating this one.
+    let other_labels: Vec<String> = {
+        let guard = state
+            .tabs
+            .lock()
+            .map_err(|_| "Browser manager lock poisoned.".to_string())?;
+        guard
+            .values()
+            .filter(|existing| existing.as_str() != label.as_str())
+            .cloned()
+            .collect()
+    };
+    for other in other_labels {
+        if let Some(wv) = app.get_webview(&other) {
+            let _ = wv.hide();
+        }
+    }
+
+    if let Some(existing) = app.get_webview(&label) {
+        let _ = existing.set_position(LogicalPosition::new(bx, by));
+        let _ = existing.set_size(LogicalSize::new(bw, bh));
+        existing
+            .navigate(parsed_url)
+            .map_err(|err| format!("Failed to navigate browser tab: {err}"))?;
+        existing
+            .show()
+            .map_err(|err| format!("Failed to show browser tab: {err}"))?;
+    } else {
+        let window = app
+            .get_window("main")
+            .ok_or_else(|| "Main application window is unavailable.".to_string())?;
+        let nav_app = app.clone();
+        let nav_tab_id = tab_id.clone();
+        let builder = WebviewBuilder::new(label.clone(), WebviewUrl::External(parsed_url))
+            .on_navigation(move |nav_url| {
+                let scheme = nav_url.scheme();
+                if scheme == "http" || scheme == "https" {
+                    let _ = nav_app.emit(
+                        "browser://url-changed",
+                        BrowserUrlChangedEvent {
+                            tab_id: nav_tab_id.clone(),
+                            url: nav_url.as_str().to_string(),
+                        },
+                    );
+                    true
+                } else {
+                    scheme == "about"
+                }
+            });
+        window
+            .add_child(
+                builder,
+                LogicalPosition::new(bx, by),
+                LogicalSize::new(bw, bh),
+            )
+            .map_err(|err| format!("Failed to mount native browser tab: {err}"))?;
+    }
+
+    if let Ok(mut guard) = state.tabs.lock() {
+        guard.insert(tab_id, label);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn browser_tab_bounds(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<BrowserManager>>,
+    tab_id: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> Result<(), String> {
+    let label = {
+        let guard = state
+            .tabs
+            .lock()
+            .map_err(|_| "Browser manager lock poisoned.".to_string())?;
+        guard.get(&tab_id).cloned()
+    }
+    .unwrap_or_else(|| sanitize_browser_webview_label(&tab_id).unwrap_or_default());
+
+    if label.is_empty() {
+        return Ok(());
+    }
+    let Some(webview) = app.get_webview(&label) else {
+        return Ok(());
+    };
+    if visible && width >= 1.0 && height >= 1.0 {
+        let (bx, by, bw, bh) = clamp_browser_bounds(x, y, width, height);
+        let _ = webview.set_position(LogicalPosition::new(bx, by));
+        let _ = webview.set_size(LogicalSize::new(bw, bh));
+        let _ = webview.show();
+    } else {
+        let _ = webview.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn browser_tab_navigate(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<BrowserManager>>,
+    tab_id: String,
+    url: String,
+) -> Result<(), String> {
+    let safe_url = validate_external_http_url(&url)?;
+    let parsed_url = Url::parse(&safe_url)
+        .map_err(|err| format!("Invalid browser URL ({safe_url}): {err}"))?;
+    let label = {
+        let guard = state
+            .tabs
+            .lock()
+            .map_err(|_| "Browser manager lock poisoned.".to_string())?;
+        guard.get(&tab_id).cloned()
+    }
+    .ok_or_else(|| "Browser tab not found.".to_string())?;
+
+    let webview = app
+        .get_webview(&label)
+        .ok_or_else(|| "Native browser view is no longer mounted.".to_string())?;
+    webview
+        .navigate(parsed_url)
+        .map_err(|err| format!("Failed to navigate browser tab: {err}"))
+}
+
+#[tauri::command]
+async fn browser_tab_action(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<BrowserManager>>,
+    tab_id: String,
+    action: String,
+) -> Result<(), String> {
+    let script = match action.trim() {
+        "back" => "window.history.back();",
+        "forward" => "window.history.forward();",
+        "reload" => "window.location.reload();",
+        other => return Err(format!("Unsupported browser action: {other}")),
+    };
+    let label = {
+        let guard = state
+            .tabs
+            .lock()
+            .map_err(|_| "Browser manager lock poisoned.".to_string())?;
+        guard.get(&tab_id).cloned()
+    };
+    if let Some(lbl) = label {
+        if let Some(webview) = app.get_webview(&lbl) {
+            webview
+                .eval(script)
+                .map_err(|err| format!("Browser action failed: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn browser_tab_close(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<BrowserManager>>,
+    tab_id: String,
+) -> Result<(), String> {
+    let label = {
+        let mut guard = state
+            .tabs
+            .lock()
+            .map_err(|_| "Browser manager lock poisoned.".to_string())?;
+        guard.remove(&tab_id)
+    };
+    if let Some(lbl) = label {
+        if let Some(webview) = app.get_webview(&lbl) {
+            let _ = webview.hide();
+            let _ = webview.close();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn browser_hide_all(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<BrowserManager>>,
+) -> Result<(), String> {
+    let labels: Vec<String> = {
+        let guard = state
+            .tabs
+            .lock()
+            .map_err(|_| "Browser manager lock poisoned.".to_string())?;
+        guard.values().cloned().collect()
+    };
+    for lbl in labels {
+        if let Some(webview) = app.get_webview(&lbl) {
+            let _ = webview.hide();
+        }
+    }
+    Ok(())
+}
+
+// =============================================================================
+// Real Interactive PTY Terminal (`portable-pty`)
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyOutputEvent {
+    pub session_id: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyExitEvent {
+    pub session_id: String,
+    pub code: Option<i32>,
+}
+
+/// Clamps terminal grid dimensions to safe POSIX / ConPTY bounds.
+pub fn clamp_pty_dimensions(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(20, 400), rows.clamp(5, 200))
+}
+
+/// Decodes complete UTF-8 sequences from a streaming byte buffer while preserving trailing
+/// incomplete multi-byte characters (such as CJK or emoji split across read boundaries).
+pub fn drain_utf8_chunks(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    let mut offset = 0usize;
+    while offset < pending.len() {
+        match std::str::from_utf8(&pending[offset..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                offset = pending.len();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&pending[offset..offset + valid_len]) {
+                        out.push_str(prefix);
+                    }
+                    offset += valid_len;
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{fffd}');
+                        offset += bad_len;
+                    }
+                    None => {
+                        // Incomplete multi-byte UTF-8 sequence at end of chunk: retain for next read.
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if offset > 0 {
+        pending.drain(..offset);
+    }
+    out
+}
+
+fn resolve_default_shell() -> String {
+    #[cfg(unix)]
+    {
+        if let Ok(shell) = std::env::var("SHELL") {
+            let trimmed = shell.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                return trimmed.to_string();
+            }
+        }
+        for candidate in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+            if Path::new(candidate).exists() {
+                return candidate.to_string();
+            }
+        }
+        "/bin/sh".to_string()
+    }
+    #[cfg(windows)]
+    {
+        "powershell.exe".to_string()
+    }
+}
+
+fn resolve_pty_cwd(raw_cwd: &str) -> PathBuf {
+    let trimmed = raw_cwd.trim();
+    if !trimmed.is_empty() {
+        let candidate = if let Some(rest) = trimmed.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(rest))
+                .unwrap_or_else(|| PathBuf::from(trimmed))
+        } else if trimmed == "~" {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(trimmed))
+        } else {
+            PathBuf::from(trimmed)
+        };
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_path = PathBuf::from(home);
+        if home_path.is_dir() {
+            return home_path;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+struct PtySession {
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct PtyManager {
+    sessions: Mutex<HashMap<String, Arc<PtySession>>>,
+}
+
+impl PtyManager {
+    fn kill_session(&self, session_id: &str) {
+        let removed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(session_id));
+        if let Some(session) = removed {
+            if let Ok(mut killer) = session.killer.lock() {
+                let _ = killer.kill();
+            }
+        }
+    }
+
+    fn kill_all(&self) {
+        let drained: Vec<Arc<PtySession>> = self
+            .sessions
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, s)| s).collect())
+            .unwrap_or_default();
+        for session in drained {
+            if let Ok(mut killer) = session.killer.lock() {
+                let _ = killer.kill();
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn pty_spawn(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<PtyManager>>,
+    session_id: String,
+    cwd: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let trimmed_id = session_id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err("PTY session ID must not be empty.".to_string());
+    }
+    let manager = Arc::clone(state.inner());
+    let (safe_cols, safe_rows) = clamp_pty_dimensions(cols, rows);
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        // Terminate any prior session using the same ID cleanly before respawning.
+        manager.kill_session(&trimmed_id);
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: safe_rows,
+                cols: safe_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| format!("Failed to open PTY: {err}"))?;
+
+        let shell = resolve_default_shell();
+        let resolved_cwd = resolve_pty_cwd(&cwd);
+        let mut cmd = CommandBuilder::new(&shell);
+        #[cfg(unix)]
+        {
+            if shell.ends_with("zsh") || shell.ends_with("bash") {
+                cmd.arg("-l");
+            }
+        }
+        cmd.cwd(&resolved_cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|err| format!("Failed to spawn shell ({shell}): {err}"))?;
+        // Drop slave immediately so the master reader observes EOF cleanly on exit.
+        drop(pair.slave);
+
+        let killer = child.clone_killer();
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| format!("Failed to clone PTY reader: {err}"))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|err| format!("Failed to acquire PTY writer: {err}"))?;
+
+        let session = Arc::new(PtySession {
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            killer: Mutex::new(killer),
+        });
+
+        {
+            let mut map = manager
+                .sessions
+                .lock()
+                .map_err(|_| "PTY manager lock poisoned.".to_string())?;
+            map.insert(trimmed_id.clone(), Arc::clone(&session));
+        }
+
+        // Background output streaming thread
+        let out_app = app.clone();
+        let out_session_id = trimmed_id.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut pending = Vec::<u8>::new();
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        pending.extend_from_slice(&buf[..n]);
+                        let text = drain_utf8_chunks(&mut pending);
+                        if !text.is_empty() {
+                            let _ = out_app.emit(
+                                "pty://output",
+                                PtyOutputEvent {
+                                    session_id: out_session_id.clone(),
+                                    data: text,
+                                },
+                            );
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !pending.is_empty() {
+                let tail = String::from_utf8_lossy(&pending).into_owned();
+                if !tail.is_empty() {
+                    let _ = out_app.emit(
+                        "pty://output",
+                        PtyOutputEvent {
+                            session_id: out_session_id.clone(),
+                            data: tail,
+                        },
+                    );
+                }
+            }
+        });
+
+        // Background child exit waiter thread
+        let exit_app = app.clone();
+        let exit_manager = Arc::clone(&manager);
+        let exit_session_id = trimmed_id.clone();
+        let exit_session_ref = Arc::clone(&session);
+        thread::spawn(move || {
+            let code = child.wait().ok().map(|status| status.exit_code() as i32);
+            if let Ok(mut map) = exit_manager.sessions.lock() {
+                if let Some(current) = map.get(&exit_session_id) {
+                    if Arc::ptr_eq(current, &exit_session_ref) {
+                        map.remove(&exit_session_id);
+                    }
+                }
+            }
+            let _ = exit_app.emit(
+                "pty://exit",
+                PtyExitEvent {
+                    session_id: exit_session_id,
+                    code,
+                },
+            );
+        });
+
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Failed to join PTY spawn task: {err}"))?
+}
+
+#[tauri::command]
+fn pty_write(
+    state: tauri::State<'_, Arc<PtyManager>>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    let session = {
+        let map = state
+            .sessions
+            .lock()
+            .map_err(|_| "PTY manager lock poisoned.".to_string())?;
+        map.get(&session_id).cloned()
+    }
+    .ok_or_else(|| "PTY session is not active.".to_string())?;
+
+    let mut writer = session
+        .writer
+        .lock()
+        .map_err(|_| "PTY writer lock poisoned.".to_string())?;
+    writer
+        .write_all(data.as_bytes())
+        .map_err(|err| format!("Failed to write to PTY: {err}"))?;
+    let _ = writer.flush();
+    Ok(())
+}
+
+#[tauri::command]
+fn pty_resize(
+    state: tauri::State<'_, Arc<PtyManager>>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let session = {
+        let map = state
+            .sessions
+            .lock()
+            .map_err(|_| "PTY manager lock poisoned.".to_string())?;
+        map.get(&session_id).cloned()
+    };
+    let Some(session) = session else {
+        return Ok(());
+    };
+    let (safe_cols, safe_rows) = clamp_pty_dimensions(cols, rows);
+    let master = session
+        .master
+        .lock()
+        .map_err(|_| "PTY master lock poisoned.".to_string())?;
+    master
+        .resize(PtySize {
+            rows: safe_rows,
+            cols: safe_cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|err| format!("Failed to resize PTY: {err}"))
+}
+
+#[tauri::command]
+fn pty_kill(state: tauri::State<'_, Arc<PtyManager>>, session_id: String) -> Result<(), String> {
+    state.kill_session(&session_id);
+    Ok(())
+}
+
 fn open_external_url_impl(url: &str) -> Result<(), String> {
     let safe_url = validate_external_http_url(url)?;
 
@@ -1684,8 +2409,13 @@ async fn install_downloaded_update(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let daemon_manager = Arc::new(DaemonManager::new());
+    let browser_manager = Arc::new(BrowserManager::default());
+    let pty_manager = Arc::new(PtyManager::default());
     let setup_manager = Arc::clone(&daemon_manager);
+    let setup_browser = Arc::clone(&browser_manager);
+    let setup_pty = Arc::clone(&pty_manager);
     let cleanup_manager = Arc::clone(&daemon_manager);
+    let cleanup_pty = Arc::clone(&pty_manager);
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1693,6 +2423,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             app.manage(Arc::clone(&setup_manager));
+            app.manage(Arc::clone(&setup_browser));
+            app.manage(Arc::clone(&setup_pty));
             app.manage(UpdaterState::default());
 
             let initial_locale = detect_initial_os_locale();
@@ -1716,6 +2448,7 @@ pub fn run() {
             get_daemon_connection,
             restart_daemon,
             pick_workspace_directory,
+            pick_and_read_text_file,
             open_external_url,
             get_data_dir_path,
             reveal_data_dir,
@@ -1723,13 +2456,24 @@ pub fn run() {
             get_app_version,
             check_for_update,
             download_app_update,
-            install_downloaded_update
+            install_downloaded_update,
+            browser_tab_open,
+            browser_tab_bounds,
+            browser_tab_navigate,
+            browser_tab_action,
+            browser_tab_close,
+            browser_hide_all,
+            pty_spawn,
+            pty_write,
+            pty_resize,
+            pty_kill
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Fugue Tauri application");
 
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            cleanup_pty.kill_all();
             cleanup_manager.terminate();
         }
     });
@@ -1972,5 +2716,44 @@ mod tests {
         assert_eq!(en.settings, "Settings…");
         assert_eq!(en.new_chat, "New Chat");
         assert_eq!(en.toggle_right_panel, "Toggle Right Panel");
+    }
+
+    #[test]
+    fn detects_binary_vs_utf8_text_for_kb_file_picker() {
+        assert!(!is_likely_binary_bytes(b"# Fugue Architecture\n\n\xe4\xb8\xad\xe6\x96\x87\xe6\x96\x87\xe6\xa1\xa3\n"));
+        assert!(!is_likely_binary_bytes(b""));
+        assert!(is_likely_binary_bytes(b"%PDF-1.7\n..."));
+        assert!(is_likely_binary_bytes(b"PK\x03\x04docx-archive"));
+        assert!(is_likely_binary_bytes(b"\x89PNG\r\n\x1a\npng-data"));
+        assert!(is_likely_binary_bytes(b"hello\x00world"));
+    }
+
+    #[test]
+    fn sanitizes_browser_labels_and_clamps_bounds_and_pty_sizes() {
+        assert_eq!(
+            sanitize_browser_webview_label("tab-1_abc"),
+            Ok("fg-browser-tab-1_abc".to_string())
+        );
+        assert_eq!(
+            sanitize_browser_webview_label("  tab/../../bad?1  "),
+            Ok("fg-browser-tabbad1".to_string())
+        );
+        assert!(sanitize_browser_webview_label("   ///   ").is_err());
+
+        assert_eq!(
+            clamp_browser_bounds(-10.0, f64::NAN, 0.0, 500.0),
+            (0.0, 0.0, 1.0, 500.0)
+        );
+        assert_eq!(clamp_pty_dimensions(4, 2), (20, 5));
+        assert_eq!(clamp_pty_dimensions(120, 40), (120, 40));
+        assert_eq!(clamp_pty_dimensions(999, 999), (400, 200));
+
+        // Verify split multi-byte UTF-8 character across two reads decodes losslessly.
+        let mut pending = vec![b'A', 0xe4, 0xb8];
+        assert_eq!(drain_utf8_chunks(&mut pending), "A");
+        assert_eq!(pending, vec![0xe4, 0xb8]);
+        pending.extend_from_slice(&[0xad, b'!']);
+        assert_eq!(drain_utf8_chunks(&mut pending), "中!");
+        assert!(pending.is_empty());
     }
 }

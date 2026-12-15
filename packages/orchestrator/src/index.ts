@@ -42,6 +42,7 @@ export {
 export {
   AgentSessionHost,
   createRecallSessionHistoryTool,
+  reconcileReasoningEffortForModel,
   type AgentRunSummary,
   type AgentRuntimeFactory,
   type AgentRuntimeFactoryContext,
@@ -55,6 +56,17 @@ export {
   type SessionBridge,
   type ToolSetFactory
 } from './session-host.js';
+
+export {
+  AdaptiveResourceGovernor,
+  computeHardwareResourceProfile,
+  type AdaptiveResourceGovernorOptions,
+  type HardwareCapacityTier,
+  type HardwareProbeSnapshot,
+  type HardwareResourceProfile,
+  type HeavySlotLease,
+  type ResourceGovernorStatus
+} from './resource-governor.js';
 
 export {
   SwarmEngine,

@@ -832,11 +832,18 @@ export class DaemonGatewayClient {
     return this.call('kb.listDocuments', params, signal);
   }
 
-  ingestKbDocument(
+  async ingestKbDocument(
     params: KbIngestDocumentRpcParams,
     signal?: AbortSignal
   ): Promise<KnowledgeDocumentMeta> {
-    return this.call('kb.ingestDocument', params, signal);
+    const res = await this.call<
+      KnowledgeDocumentMeta | { doc: KnowledgeDocumentMeta },
+      KbIngestDocumentRpcParams
+    >('kb.ingestDocument', params, signal);
+    if (res && typeof res === 'object' && 'doc' in res && res.doc) {
+      return res.doc;
+    }
+    return res as KnowledgeDocumentMeta;
   }
 
   deleteKbDocument(

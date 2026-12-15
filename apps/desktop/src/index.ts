@@ -34,9 +34,11 @@ export {
   computeUpdateProgress,
   createTauriUpdaterClient,
   getDataDirPath,
+  isTauriWebView,
   listenNativeMenuActions,
   openExternalUrl,
   parseUpdaterError,
+  pickAndReadTextFile,
   revealDataDir,
   syncNativeMenuLocale,
   type AppUpdateInfo,
@@ -44,10 +46,42 @@ export {
   type AppUpdateState,
   type AppUpdateStatus,
   type CreateTauriUpdaterClientOptions,
+  type PickedTextFileResult,
   type UpdaterClient,
   type UpdaterProgressListener,
   type UpdaterProgressPayload
 } from './services/updater-client';
+
+export {
+  BROWSER_URL_CHANGED_EVENT,
+  PTY_EXIT_EVENT,
+  PTY_OUTPUT_EVENT,
+  browserHideAll,
+  browserTabAction,
+  browserTabBounds,
+  browserTabClose,
+  browserTabNavigate,
+  browserTabOpen,
+  isNativeBrowserSupported,
+  isNativePtySupported,
+  listenBrowserUrlChanged,
+  listenPtyExit,
+  listenPtyOutput,
+  ptyKill,
+  ptyResize,
+  ptySpawn,
+  ptyWrite,
+  type BrowserTabActionParams,
+  type BrowserTabBoundsParams,
+  type BrowserTabNavigateParams,
+  type BrowserTabOpenParams,
+  type BrowserUrlChangedEvent,
+  type NativeBrowserAction,
+  type NativeWorkbenchClientOptions,
+  type PtyExitEvent,
+  type PtyOutputEvent,
+  type PtySpawnParams
+} from './services/native-workbench-client';
 
 export {
   StreamDeltaBatcher,
@@ -87,12 +121,15 @@ export {
   type InspectorTurnTelemetry,
   type KnowledgeDocumentExcerpt,
   type MultiAgentDiffCard,
+  type OpenWorkbenchTabSpec,
   type PendingToolApproval,
   type PendingUserChoice,
   type ResolvedUserChoice,
   type RightPanelTabId,
   type SideChatTurn,
   type WorkbenchDataset,
+  type WorkbenchPaneTab,
+  type WorkbenchPaneTabKind,
   type WorkbenchTabId
 } from './state/demo-data';
 
