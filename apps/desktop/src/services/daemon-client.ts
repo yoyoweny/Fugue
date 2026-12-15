@@ -13,6 +13,7 @@ import type {
   CollabListBoardMessagesRpcParams,
   DaemonHandshakeBeacon,
   EventEnvelope,
+  ExecutionPermissionMode,
   JsonRpcRequest,
   JsonRpcResponse,
   KbCreateCollectionRpcParams,
@@ -33,6 +34,9 @@ import type {
   ModelRemoveConfigRpcResult,
   ModelUpdateConfigRpcParams,
   ModelUpdateSweetSpotRpcParams,
+  PermissionsGetPolicyRpcResult,
+  PermissionsUpdatePolicyRpcParams,
+  PermissionsUpdatePolicyRpcResult,
   ProjectDeleteRpcParams,
   ProjectDeleteRpcResult,
   ProjectInspectGitRpcResult,
@@ -162,6 +166,7 @@ export interface CreateAgentRpcParams {
   worktreePath?: string;
   worktreeBranch?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
 }
 
 export interface CreateStandaloneChatRpcParams {
@@ -169,6 +174,7 @@ export interface CreateStandaloneChatRpcParams {
   engineType?: AgentEngineType;
   modelId?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
 }
 
 export interface EventStreamSubscription {
@@ -656,6 +662,17 @@ export class DaemonGatewayClient {
     signal?: AbortSignal
   ): Promise<BridgeStatusSummary> {
     return this.call('bridge.configure', params, signal);
+  }
+
+  getPermissionPolicy(signal?: AbortSignal): Promise<PermissionsGetPolicyRpcResult> {
+    return this.call('permissions.getPolicy', undefined, signal);
+  }
+
+  updatePermissionPolicy(
+    params: PermissionsUpdatePolicyRpcParams,
+    signal?: AbortSignal
+  ): Promise<PermissionsUpdatePolicyRpcResult> {
+    return this.call('permissions.updatePolicy', params, signal);
   }
 
   listCollabGroups(

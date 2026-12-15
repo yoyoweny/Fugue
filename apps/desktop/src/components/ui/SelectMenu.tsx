@@ -6,7 +6,8 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type KeyboardEvent
+  type KeyboardEvent,
+  type ReactNode
 } from 'react';
 import { createPortal } from 'react-dom';
 import { CaretDown, Check } from '@phosphor-icons/react';
@@ -15,6 +16,14 @@ export interface SelectMenuOption<T extends string> {
   value: T;
   label: string;
   description?: string;
+  icon?: ReactNode;
+  badge?: string;
+}
+
+export interface SelectMenuFooterAction {
+  label: string;
+  icon?: ReactNode;
+  onClick: () => void;
 }
 
 export interface SelectMenuProps<T extends string> {
@@ -26,8 +35,16 @@ export interface SelectMenuProps<T extends string> {
   placeholder?: string;
   /** Use recessed nested-modal field styling when rendered inside a nested dialog. */
   surface?: 'default' | 'nested';
-  /** Compact inline sizing for toolbar filters. */
+  /** Compact inline sizing for toolbar filters and composer selectors. */
   compact?: boolean;
+  /** Optional leading icon rendered inside the trigger button. */
+  leadingIcon?: ReactNode;
+  /** Visual chrome of the trigger: standard tonal field or borderless ghost pill. */
+  variant?: 'field' | 'ghost';
+  /** Semantic emphasis tone for high-salience states (e.g. Full Auto autonomy). */
+  tone?: 'default' | 'amber';
+  /** Optional action row pinned below a quiet top divider inside the popover. */
+  footerAction?: SelectMenuFooterAction;
 }
 
 interface PortalMenuLayout {
@@ -37,6 +54,7 @@ interface PortalMenuLayout {
 const VIEWPORT_PADDING = 8;
 const TRIGGER_GAP = 6;
 const MAX_MENU_HEIGHT = 240;
+const MAX_MENU_HEIGHT_WITH_FOOTER = 284;
 
 export function SelectMenu<T extends string>({
   id,
@@ -46,7 +64,11 @@ export function SelectMenu<T extends string>({
   onChange,
   placeholder = '',
   surface = 'default',
-  compact = false
+  compact = false,
+  leadingIcon,
+  variant = 'field',
+  tone = 'default',
+  footerAction
 }: SelectMenuProps<T>) {
   const [open, setOpen] = useState(false);
   const [menuLayout, setMenuLayout] = useState<PortalMenuLayout | null>(null);
@@ -59,6 +81,7 @@ export function SelectMenu<T extends string>({
   const selectedIndex = options.findIndex((opt) => opt.value === value);
   const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : undefined;
   const hasDescriptions = options.some((opt) => Boolean(opt.description));
+  const hasFooterAction = Boolean(footerAction);
 
   const computePortalLayout = useCallback((): PortalMenuLayout | null => {
     const trigger = triggerRef.current;
@@ -74,7 +97,7 @@ export function SelectMenu<T extends string>({
       return null;
     }
 
-    const desiredWidth = compact ? Math.max(rect.width, 168) : rect.width;
+    const desiredWidth = Math.max(rect.width, hasDescriptions ? 256 : 180);
     const width = Math.max(120, Math.min(desiredWidth, vw - VIEWPORT_PADDING * 2));
 
     let left = rect.left;
@@ -84,8 +107,13 @@ export function SelectMenu<T extends string>({
       left = Math.max(VIEWPORT_PADDING, left);
     }
 
-    const rowHeight = hasDescriptions ? 52 : 36;
-    const estimatedHeight = Math.min(MAX_MENU_HEIGHT, Math.max(44, options.length * rowHeight + 12));
+    const rowHeight = hasDescriptions ? 54 : 36;
+    const footerHeight = hasFooterAction ? 41 : 0;
+    const maxMenuHeight = hasFooterAction ? MAX_MENU_HEIGHT_WITH_FOOTER : MAX_MENU_HEIGHT;
+    const estimatedHeight = Math.min(
+      maxMenuHeight,
+      Math.max(44, options.length * rowHeight + 12 + footerHeight)
+    );
     const spaceBelow = vh - rect.bottom - VIEWPORT_PADDING - TRIGGER_GAP;
     const spaceAbove = rect.top - VIEWPORT_PADDING - TRIGGER_GAP;
     const openUpward = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
@@ -97,7 +125,7 @@ export function SelectMenu<T extends string>({
           left,
           width,
           bottom: Math.max(VIEWPORT_PADDING, vh - rect.top + TRIGGER_GAP),
-          maxHeight: Math.max(100, Math.min(MAX_MENU_HEIGHT, spaceAbove)),
+          maxHeight: Math.max(112, Math.min(maxMenuHeight, spaceAbove)),
           zIndex: 80
         }
       };
@@ -109,11 +137,11 @@ export function SelectMenu<T extends string>({
         left,
         width,
         top: Math.max(VIEWPORT_PADDING, rect.bottom + TRIGGER_GAP),
-        maxHeight: Math.max(100, Math.min(MAX_MENU_HEIGHT, spaceBelow)),
+        maxHeight: Math.max(112, Math.min(maxMenuHeight, spaceBelow)),
         zIndex: 80
       }
     };
-  }, [compact, hasDescriptions, options.length]);
+  }, [hasDescriptions, hasFooterAction, options.length]);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -199,15 +227,15 @@ export function SelectMenu<T extends string>({
       event.preventDefault();
       if (!open) {
         openMenu();
-      } else {
-        setHighlightedIndex((prev) => (prev + 1) % Math.max(1, options.length));
+      } else if (options.length > 0) {
+        setHighlightedIndex((prev) => (prev + 1) % options.length);
       }
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
       if (!open) {
         openMenu();
-      } else {
-        setHighlightedIndex((prev) => (prev - 1 + options.length) % Math.max(1, options.length));
+      } else if (options.length > 0) {
+        setHighlightedIndex((prev) => (prev - 1 + options.length) % options.length);
       }
     } else if (event.key === 'Enter' || event.key === ' ') {
       const highlighted = options[highlightedIndex];
@@ -219,67 +247,116 @@ export function SelectMenu<T extends string>({
   };
 
   const triggerSurface =
-    surface === 'nested'
-      ? 'bg-[var(--surface-field-nested)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:ring-[var(--ink-muted)]'
-      : 'bg-[var(--surface-field)] ring-1 ring-inset ring-[var(--edge-whisper)] hover:bg-[var(--surface-active)]';
+    variant === 'ghost'
+      ? tone === 'amber'
+        ? `bg-[var(--tone-amber-soft)] text-[var(--tone-amber)] hover:ring-1 hover:ring-inset hover:ring-[var(--tone-amber-ring)]${
+            open ? ' ring-1 ring-inset ring-[var(--tone-amber-ring)]' : ''
+          }`
+        : `${
+            open ? 'bg-[var(--surface-active)]' : 'bg-transparent hover:bg-[var(--surface-hover)]'
+          } text-[var(--ink-primary)]`
+      : tone === 'amber'
+        ? 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)] ring-1 ring-inset ring-[var(--tone-amber-ring)]'
+        : surface === 'nested'
+          ? 'bg-[var(--surface-field-nested)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:ring-[var(--ink-muted)]'
+          : 'bg-[var(--surface-field)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] hover:bg-[var(--surface-active)]';
 
   const portalMenu =
     open && menuLayout && typeof document !== 'undefined'
       ? createPortal(
           <div
             ref={menuRef}
-            id={listboxId}
-            role="listbox"
-            aria-label={ariaLabel}
             data-fg-select-portal="true"
             style={menuLayout.style}
-            className="fg-popover-menu pointer-events-auto overflow-y-auto p-1"
+            className="fg-popover-menu pointer-events-auto flex flex-col overflow-hidden p-1"
           >
-            {options.map((opt, idx) => {
-              const isSelected = opt.value === value;
-              const isHighlighted = idx === highlightedIndex;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onMouseEnter={() => setHighlightedIndex(idx)}
-                  onClick={() => commitOption(opt.value)}
-                  className={`flex w-full items-start justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                    isHighlighted
-                      ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
-                      : 'text-[var(--ink-primary)] hover:bg-[var(--surface-hover)]'
-                  }`}
-                >
-                  <div className="min-w-0 flex-1 flex flex-col gap-0.5">
-                    <span
-                      className={`truncate text-[12.5px] leading-snug ${
-                        isSelected ? 'font-medium text-[var(--ink-primary)]' : 'font-normal'
-                      }`}
-                    >
-                      {opt.label}
+            <div
+              id={listboxId}
+              role="listbox"
+              aria-label={ariaLabel}
+              className="min-h-0 flex-1 overflow-y-auto"
+            >
+              {options.map((opt, idx) => {
+                const isSelected = opt.value === value;
+                const isHighlighted = idx === highlightedIndex;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onMouseEnter={() => setHighlightedIndex(idx)}
+                    onClick={() => commitOption(opt.value)}
+                    className={`flex w-full items-start justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                      isHighlighted
+                        ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                        : 'text-[var(--ink-primary)] hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1 flex items-start gap-2">
+                      {opt.icon && (
+                        <span className="mt-0.5 inline-flex shrink-0 items-center">
+                          {opt.icon}
+                        </span>
+                      )}
+                      <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className={`truncate text-[12.5px] leading-snug ${
+                              isSelected ? 'font-medium text-[var(--ink-primary)]' : 'font-normal'
+                            }`}
+                          >
+                            {opt.label}
+                          </span>
+                          {opt.badge && (
+                            <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none bg-[var(--accent-soft)] text-[var(--accent-ink)]">
+                              {opt.badge}
+                            </span>
+                          )}
+                        </span>
+                        {opt.description && (
+                          <span className="text-[11px] leading-snug text-[var(--ink-muted)]">
+                            {opt.description}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
+                      {isSelected && (
+                        <Check
+                          size={13}
+                          weight="bold"
+                          aria-hidden="true"
+                          className="text-[var(--accent-ink)]"
+                        />
+                      )}
                     </span>
-                    {opt.description && (
-                      <span className="text-[11px] leading-snug text-[var(--ink-muted)]">
-                        {opt.description}
-                      </span>
-                    )}
-                  </div>
-                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
-                    {isSelected && (
-                      <Check
-                        size={13}
-                        weight="bold"
-                        aria-hidden="true"
-                        className="text-[var(--accent-ink)]"
-                      />
-                    )}
-                  </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {footerAction && (
+              <div className="mt-1 shrink-0 border-t border-[var(--edge-whisper)] pt-1">
+                <button
+                  type="button"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    setOpen(false);
+                    footerAction.onClick();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                >
+                  {footerAction.icon && (
+                    <span className="inline-flex shrink-0 items-center text-[var(--ink-muted)]">
+                      {footerAction.icon}
+                    </span>
+                  )}
+                  <span className="min-w-0 truncate">{footerAction.label}</span>
                 </button>
-              );
-            })}
+              </div>
+            )}
           </div>,
           document.body
         )
@@ -298,20 +375,25 @@ export function SelectMenu<T extends string>({
         aria-controls={listboxId}
         onClick={handleToggle}
         onKeyDown={handleTriggerKeyDown}
-        className={`flex items-center justify-between gap-2 rounded-lg text-left text-[12.5px] text-[var(--ink-primary)] transition-all cursor-pointer ${
-          compact ? 'px-3 py-1.5 min-w-[120px]' : 'w-full px-3 py-2'
+        className={`flex items-center justify-between rounded-lg text-left transition-all cursor-pointer ${
+          compact ? 'min-w-0 gap-1.5 px-2.5 py-1 text-[12px]' : 'w-full gap-2 px-3 py-2 text-[12.5px]'
         } ${triggerSurface}`}
       >
-        <span className="min-w-0 truncate">
-          {selectedOption ? selectedOption.label : placeholder}
+        <span className="flex min-w-0 items-center gap-1.5">
+          {leadingIcon && (
+            <span className="inline-flex shrink-0 items-center">{leadingIcon}</span>
+          )}
+          <span className="min-w-0 truncate">
+            {selectedOption ? selectedOption.label : placeholder}
+          </span>
         </span>
         <CaretDown
           size={12}
           weight="bold"
           aria-hidden="true"
-          className={`shrink-0 text-[var(--ink-muted)] transition-transform duration-150 ${
-            open ? 'rotate-180' : ''
-          }`}
+          className={`shrink-0 transition-transform duration-150 ${
+            tone === 'amber' ? 'text-[var(--tone-amber)] opacity-80' : 'text-[var(--ink-muted)]'
+          } ${open ? 'rotate-180' : ''}`}
         />
       </button>
 

@@ -328,6 +328,7 @@ export async function startLocalDaemonFromEnv(
     ...(overrides.bridges !== undefined ? { bridges: overrides.bridges } : {}),
     enableBridgeFallbackToNative: true,
     autoStartOnWakeup: overrides.autoStartOnWakeup ?? true,
+    getPermissionPolicy: () => runtimeSettings.getPermissionPolicy(),
     onProviderAuthError: async ({ model, errorMessage }) => {
       const accountId = inferProviderAccountId({
         provider: model.provider,

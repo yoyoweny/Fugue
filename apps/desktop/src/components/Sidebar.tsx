@@ -32,6 +32,8 @@ export interface SidebarProps {
   getProjectAgents: (projectId: string) => AgentInstanceSummary[];
   activeProjectId: string;
   activeAgentId: string;
+  draftProjectId?: string | null;
+  isStandaloneDraft?: boolean;
   collabGroups: CollabGroup[];
   collabMembers: CollabGroupMember[];
   pendingApprovalAgentIds: ReadonlySet<string>;
@@ -62,6 +64,8 @@ export function Sidebar({
   getProjectAgents,
   activeProjectId,
   activeAgentId,
+  draftProjectId = null,
+  isStandaloneDraft = false,
   collabGroups,
   collabMembers,
   pendingApprovalAgentIds,
@@ -91,6 +95,15 @@ export function Sidebar({
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const confirmActionsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!draftProjectId) {
+      return;
+    }
+    setCollapsedProjects((prev) =>
+      prev[draftProjectId] === false ? prev : { ...prev, [draftProjectId]: false }
+    );
+  }, [draftProjectId]);
 
   useEffect(() => {
     if (!confirmDeleteId) {
@@ -141,7 +154,7 @@ export function Sidebar({
   };
 
   const renderThreadRow = (agent: AgentInstanceSummary, prefix?: string) => {
-    const isActive = agent.agentId === activeAgentId;
+    const isActive = !isStandaloneDraft && !draftProjectId && agent.agentId === activeAgentId;
     const isRenaming = renamingAgentId === agent.agentId;
     const isConfirmingDelete = confirmDeleteId === agent.agentId;
     const needsApproval = pendingApprovalAgentIds.has(agent.agentId);
@@ -281,8 +294,13 @@ export function Sidebar({
       <div className="px-3 pt-1.5 pb-3">
         <button
           type="button"
+          aria-current={isStandaloneDraft ? 'page' : undefined}
           onClick={onNewStandaloneChat}
-          className="flex w-full items-center justify-between rounded-lg bg-[var(--surface-hover)] px-2.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] transition-colors cursor-pointer ${
+            isStandaloneDraft
+              ? 'bg-[var(--surface-active)]'
+              : 'bg-[var(--surface-hover)] hover:bg-[var(--surface-active)]'
+          }`}
         >
           <span className="inline-flex items-center gap-2">
             <NotePencil size={15} weight="regular" aria-hidden="true" />
@@ -336,7 +354,10 @@ export function Sidebar({
           ) : (
             <div className="flex flex-col gap-1">
               {projects.map((project) => {
-                const isActiveProject = project.projectId === activeProjectId;
+                const hasProjectDraft = Boolean(draftProjectId && draftProjectId === project.projectId);
+                const isActiveProject =
+                  hasProjectDraft ||
+                  (!isStandaloneDraft && !draftProjectId && project.projectId === activeProjectId);
                 const isCollapsed = collapsedProjects[project.projectId] ?? !isActiveProject;
                 const projectAgents = getProjectAgents(project.projectId);
                 const projectGroups = collabGroups.filter((g) => g.projectId === project.projectId);
@@ -393,13 +414,23 @@ export function Sidebar({
                         <span className="truncate">{project.name}</span>
                       </button>
 
-                      <div className="hidden shrink-0 items-center gap-0.5 group-hover:inline-flex group-focus-within:inline-flex">
+                      <div className="flex shrink-0 items-center gap-0.5">
                         <button
                           type="button"
                           aria-label={m.sidebar.newProjectAgent}
                           title={m.sidebar.newProjectAgent}
-                          onClick={() => onCreateProjectAgent(project.projectId)}
-                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          onClick={() => {
+                            setCollapsedProjects((prev) => ({
+                              ...prev,
+                              [project.projectId]: false
+                            }));
+                            onCreateProjectAgent(project.projectId);
+                          }}
+                          className={`h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer ${
+                            isActiveProject
+                              ? 'inline-flex opacity-80 hover:opacity-100'
+                              : 'hidden group-hover:inline-flex group-focus-within:inline-flex'
+                          }`}
                         >
                           <Plus size={13} weight="bold" aria-hidden="true" />
                         </button>
@@ -408,7 +439,7 @@ export function Sidebar({
                           aria-label={m.sidebar.projectSettings}
                           title={m.sidebar.projectSettings}
                           onClick={() => onOpenProjectSettings(project.projectId)}
-                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          className="hidden group-hover:inline-flex group-focus-within:inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
                         >
                           <GearSix size={13} weight="regular" aria-hidden="true" />
                         </button>
@@ -417,6 +448,22 @@ export function Sidebar({
 
                     {!isCollapsed && (
                       <div className="pl-2.5 flex flex-col gap-0.5">
+                        {hasProjectDraft && (
+                          <div
+                            aria-current="page"
+                            className="flex items-center gap-2 rounded-lg bg-[var(--surface-active)] px-2.5 py-1.5 text-[13px] text-[var(--ink-primary)]"
+                          >
+                            <NotePencil
+                              size={13}
+                              weight="regular"
+                              className="shrink-0 text-[var(--accent-ink)]"
+                              aria-hidden="true"
+                            />
+                            <span className="flex-1 truncate font-medium">
+                              {m.sidebar.draftAgent}
+                            </span>
+                          </div>
+                        )}
                         {projectGroups.map((group) => {
                           const members = collabMembers.filter((mem) => mem.groupId === group.groupId);
                           const groupExpanded = expandedGroups[group.groupId] ?? false;
@@ -488,7 +535,7 @@ export function Sidebar({
                           </ul>
                         )}
 
-                        {isProjectEmpty && (
+                        {isProjectEmpty && !hasProjectDraft && (
                           <button
                             type="button"
                             onClick={() => onCreateProjectAgent(project.projectId)}

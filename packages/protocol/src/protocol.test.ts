@@ -4,13 +4,16 @@ import {
   computeRrfScore,
   computeTriggerThreshold,
   createEventEnvelope,
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
+  normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   resolveAllowedClearanceTiers,
   resolveModelThinkingSupport,
   validateSweetSpotConfig,
-  type ModelProfile
+  type ModelProfile,
+  type PersistedChatItem
 } from './index.js';
 
 const sampleModel: ModelProfile = {
@@ -221,5 +224,44 @@ describe('@fugue/protocol core invariants', () => {
     ]);
     expect(resolveAllowedClearanceTiers('public_cloud')).toEqual(['public', 'internal']);
     expect(resolveAllowedClearanceTiers('external_bridge')).toEqual(['public', 'internal']);
+  });
+
+  it('normalizes execution permission modes and exports safe defaults + PersistedToolStep contract', () => {
+    expect(DEFAULT_EXECUTION_PERMISSION_POLICY.mode).toBe('auto');
+    expect(DEFAULT_EXECUTION_PERMISSION_POLICY.workspaceWritePolicy).toBe('auto');
+    expect(DEFAULT_EXECUTION_PERMISSION_POLICY.allowSafeReadOnlyShell).toBe(true);
+    expect(DEFAULT_EXECUTION_PERMISSION_POLICY.deniedCommandPatterns).toContain('rm -rf /');
+    expect(DEFAULT_EXECUTION_PERMISSION_POLICY.deniedCommandPatterns).toContain('sudo ');
+
+    expect(normalizeExecutionPermissionMode('auto')).toBe('auto');
+    expect(normalizeExecutionPermissionMode(' ASK ')).toBe('ask');
+    expect(normalizeExecutionPermissionMode('FULL_AUTO')).toBe('full_auto');
+    expect(normalizeExecutionPermissionMode('yolo')).toBeUndefined();
+    expect(normalizeExecutionPermissionMode(null)).toBeUndefined();
+
+    const item: PersistedChatItem = {
+      id: 'msg_1',
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      runId: 'run_1',
+      role: 'assistant',
+      turn: 1,
+      text: 'Explored repository.',
+      toolSteps: [
+        {
+          callId: 'call_1',
+          toolName: 'list_dir',
+          args: { path: '.' },
+          status: 'completed',
+          ok: true,
+          outputPreview: 'README.md',
+          durationMs: 12,
+          startedAt: 1000,
+          finishedAt: 1012
+        }
+      ],
+      createdAt: 1000
+    };
+    expect(item.toolSteps?.[0]?.toolName).toBe('list_dir');
   });
 });

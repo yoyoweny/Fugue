@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   createEventEnvelope,
+  normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   type AgentEngineType,
   type AgentEventPayload,
@@ -16,10 +17,12 @@ import {
   type CollabGroupMember,
   type ContentBlock,
   type EventEnvelope,
+  type ExecutionPermissionMode,
   type MessageRole,
   type PersistedChatItem,
   type PersistedInspectorTurn,
   type PersistedPendingApproval,
+  type PersistedToolStep,
   type ProjectWorkspace,
   type ReasoningEffortLevel,
   type SessionGetHistoryRpcResult,
@@ -137,6 +140,7 @@ function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
   const worktreePath = asOptionalString(row.worktree_path);
   const worktreeBranch = asOptionalString(row.worktree_branch);
   const reasoningEffort = normalizeReasoningEffort(asOptionalString(row.reasoning_effort));
+  const permissionMode = normalizeExecutionPermissionMode(asOptionalString(row.permission_mode));
 
   const summary: AgentInstanceSummary = {
     agentId: asString(row.agent_id, 'agent_id'),
@@ -159,6 +163,9 @@ function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
   }
   if (reasoningEffort !== undefined) {
     summary.reasoningEffort = reasoningEffort;
+  }
+  if (permissionMode !== undefined) {
+    summary.permissionMode = permissionMode;
   }
   return summary;
 }
@@ -377,6 +384,7 @@ CREATE TABLE IF NOT EXISTS agents (
   worktree_path       TEXT,
   worktree_branch     TEXT,
   reasoning_effort    TEXT,
+  permission_mode     TEXT,
   lifecycle_state     TEXT NOT NULL,
   created_at          INTEGER NOT NULL
 );
@@ -509,6 +517,9 @@ export class OrchestratorStore {
     }
     if (!agentColumns.some((col) => col.name === 'reasoning_effort')) {
       this.db.exec('ALTER TABLE agents ADD COLUMN reasoning_effort TEXT;');
+    }
+    if (!agentColumns.some((col) => col.name === 'permission_mode')) {
+      this.db.exec('ALTER TABLE agents ADD COLUMN permission_mode TEXT;');
     }
   }
 
@@ -649,8 +660,8 @@ export class OrchestratorStore {
       .prepare(
         `INSERT INTO agents (
           agent_id, project_id, display_name, engine_type, model_id,
-          isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, lifecycle_state, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, lifecycle_state, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         agent.agentId,
@@ -663,6 +674,7 @@ export class OrchestratorStore {
         agent.worktreePath ?? null,
         agent.worktreeBranch ?? null,
         agent.reasoningEffort ?? null,
+        agent.permissionMode ?? null,
         agent.lifecycleState,
         agent.createdAt
       );
@@ -673,7 +685,7 @@ export class OrchestratorStore {
     const row = this.db
       .prepare(
         `SELECT agent_id, project_id, display_name, engine_type, model_id,
-                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, lifecycle_state, created_at
+                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, lifecycle_state, created_at
            FROM agents
           WHERE agent_id = ?`
       )
@@ -685,7 +697,7 @@ export class OrchestratorStore {
     const rows = this.db
       .prepare(
         `SELECT agent_id, project_id, display_name, engine_type, model_id,
-                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, lifecycle_state, created_at
+                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, lifecycle_state, created_at
            FROM agents
           WHERE project_id = ?
           ORDER BY created_at DESC, agent_id DESC`
@@ -758,6 +770,10 @@ export class OrchestratorStore {
       params.reasoningEffort !== undefined
         ? normalizeReasoningEffort(params.reasoningEffort)
         : existing.reasoningEffort;
+    const nextPermissionMode: ExecutionPermissionMode | undefined =
+      params.permissionMode !== undefined
+        ? normalizeExecutionPermissionMode(params.permissionMode)
+        : existing.permissionMode;
 
     this.db
       .prepare(
@@ -766,7 +782,8 @@ export class OrchestratorStore {
                 engine_type = ?,
                 model_id = ?,
                 isolation_mode = ?,
-                reasoning_effort = ?
+                reasoning_effort = ?,
+                permission_mode = ?
           WHERE agent_id = ?`
       )
       .run(
@@ -775,6 +792,7 @@ export class OrchestratorStore {
         nextModelId,
         nextIsolationMode,
         nextReasoningEffort ?? null,
+        nextPermissionMode ?? null,
         params.agentId
       );
 
@@ -1551,16 +1569,138 @@ export class OrchestratorStore {
       pendingApprovals = [...pendingByCallId.values()];
     }
 
+    // 2.5. Reconstruct chronological tool execution steps from tool.started / tool.finished events
+    const toolStepsByRunId = new Map<string, PersistedToolStep[]>();
+    const toolStepByCallId = new Map<string, PersistedToolStep>();
+    for (const env of agentEvents) {
+      const payload = env.payload;
+      if (payload.type === 'tool.started') {
+        const step: PersistedToolStep = {
+          callId: payload.callId,
+          toolName: payload.toolName,
+          args: { ...payload.args },
+          status: 'running',
+          startedAt: env.timestamp
+        };
+        let list = toolStepsByRunId.get(env.runId);
+        if (!list) {
+          list = [];
+          toolStepsByRunId.set(env.runId, list);
+        }
+        list.push(step);
+        toolStepByCallId.set(payload.callId, step);
+      } else if (payload.type === 'tool.finished') {
+        const existing = toolStepByCallId.get(payload.callId);
+        if (existing) {
+          existing.status = payload.ok ? 'completed' : 'failed';
+          existing.ok = payload.ok;
+          existing.outputPreview = payload.outputPreview;
+          if (payload.diffPreview !== undefined) {
+            existing.diffPreview = payload.diffPreview;
+          }
+          if (payload.filePath !== undefined) {
+            existing.filePath = payload.filePath;
+          }
+          existing.durationMs = payload.durationMs;
+          existing.finishedAt = env.timestamp;
+        } else {
+          const step: PersistedToolStep = {
+            callId: payload.callId,
+            toolName: payload.toolName,
+            args: {},
+            status: payload.ok ? 'completed' : 'failed',
+            ok: payload.ok,
+            outputPreview: payload.outputPreview,
+            ...(payload.diffPreview !== undefined ? { diffPreview: payload.diffPreview } : {}),
+            ...(payload.filePath !== undefined ? { filePath: payload.filePath } : {}),
+            durationMs: payload.durationMs,
+            startedAt: Math.max(0, env.timestamp - payload.durationMs),
+            finishedAt: env.timestamp
+          };
+          let list = toolStepsByRunId.get(env.runId);
+          if (!list) {
+            list = [];
+            toolStepsByRunId.set(env.runId, list);
+          }
+          list.push(step);
+          toolStepByCallId.set(payload.callId, step);
+        }
+      } else if (payload.type === 'run.finished') {
+        const steps = toolStepsByRunId.get(env.runId);
+        if (steps) {
+          for (const step of steps) {
+            if (step.status === 'running') {
+              step.status = 'failed';
+              step.ok = false;
+              step.finishedAt = env.timestamp;
+            }
+          }
+        }
+      }
+    }
+
     // 3. Build chronological chat transcript
     const chatItems: PersistedChatItem[] = [];
 
     if (storedMessages.length > 0) {
+      interface PendingAssistantCarry {
+        steps: PersistedToolStep[];
+        thinkingParts: string[];
+        lastMessageId: string;
+        lastTurn: number;
+        modelId?: string;
+        createdAt: number;
+      }
+      const pendingByRunId = new Map<string, PendingAssistantCarry>();
+      const attachedCallIds = new Set<string>();
+
+      const flushPendingAssistantForRun = (
+        targetRunId: string,
+        fallbackTurn: number,
+        fallbackModelId: string | undefined,
+        fallbackCreatedAt: number
+      ): void => {
+        const pending = pendingByRunId.get(targetRunId);
+        if (!pending || (pending.steps.length === 0 && pending.thinkingParts.length === 0)) {
+          return;
+        }
+        pendingByRunId.delete(targetRunId);
+        const combinedThinking = pending.thinkingParts.join('\n\n');
+        const resolvedModelId = pending.modelId ?? fallbackModelId;
+        chatItems.push({
+          id: pending.lastMessageId || `${targetRunId}_tools_${pending.lastTurn || fallbackTurn}`,
+          projectId,
+          agentId,
+          runId: targetRunId,
+          role: 'assistant',
+          kind: 'chat',
+          turn: pending.lastTurn || fallbackTurn,
+          ...(combinedThinking.length > 0 ? { thinking: combinedThinking } : {}),
+          text: '',
+          ...(pending.steps.length > 0 ? { toolSteps: pending.steps } : {}),
+          ...(resolvedModelId !== undefined ? { modelId: resolvedModelId } : {}),
+          createdAt: pending.createdAt || pending.steps[0]?.startedAt || fallbackCreatedAt
+        });
+      };
+
       for (const entry of storedMessages) {
         const msg = entry.message;
         const runId = entry.runId ?? inferRunIdFromMessageId(msg.id) ?? 'persisted';
         const modelId = entry.modelId ?? modelByRunId.get(runId);
 
         if (msg.role === 'user') {
+          // Flush any pending intermediate thinking/tool steps from a prior run before starting a new user turn.
+          for (const prevRunId of Array.from(pendingByRunId.keys())) {
+            if (prevRunId !== runId) {
+              flushPendingAssistantForRun(
+                prevRunId,
+                Math.max(1, msg.turnIndex - 1),
+                modelByRunId.get(prevRunId),
+                msg.createdAt
+              );
+            }
+          }
+
           const text = msg.blocks
             .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
             .map((b) => b.text)
@@ -1581,16 +1721,32 @@ export class OrchestratorStore {
         } else if (msg.role === 'assistant') {
           const thinkingParts: string[] = [];
           const textParts: string[] = [];
+          const matchedSteps: PersistedToolStep[] = [];
           for (const block of msg.blocks) {
             if (block.type === 'thinking' && block.thinking.length > 0) {
               thinkingParts.push(block.thinking);
             } else if (block.type === 'text' && block.text.length > 0) {
               textParts.push(block.text);
+            } else if (block.type === 'tool_call') {
+              const step = toolStepByCallId.get(block.callId);
+              if (step && !attachedCallIds.has(step.callId)) {
+                attachedCallIds.add(step.callId);
+                matchedSteps.push(step);
+              }
             }
           }
           const thinking = thinkingParts.join('');
           const text = textParts.join('');
-          if (thinking.length > 0 || text.length > 0) {
+          const pending = pendingByRunId.get(runId);
+          const carriedSteps = pending?.steps ?? [];
+          const carriedThinking = pending?.thinkingParts ?? [];
+
+          if (text.trim().length > 0) {
+            pendingByRunId.delete(runId);
+            const combinedThinkingParts =
+              thinking.length > 0 ? [...carriedThinking, thinking] : carriedThinking;
+            const combinedThinking = combinedThinkingParts.join('\n\n');
+            const combinedSteps = [...carriedSteps, ...matchedSteps];
             chatItems.push({
               id: msg.id,
               projectId,
@@ -1599,12 +1755,64 @@ export class OrchestratorStore {
               role: 'assistant',
               kind: 'chat',
               turn: msg.turnIndex,
-              ...(thinking.length > 0 ? { thinking } : {}),
+              ...(combinedThinking.length > 0 ? { thinking: combinedThinking } : {}),
               text,
+              ...(combinedSteps.length > 0 ? { toolSteps: combinedSteps } : {}),
               ...(modelId !== undefined ? { modelId } : {}),
-              createdAt: msg.createdAt
+              createdAt: pending?.createdAt ?? msg.createdAt
+            });
+          } else if (matchedSteps.length > 0 || thinking.length > 0) {
+            pendingByRunId.set(runId, {
+              steps: [...carriedSteps, ...matchedSteps],
+              thinkingParts:
+                thinking.length > 0 ? [...carriedThinking, thinking] : carriedThinking,
+              lastMessageId: msg.id,
+              lastTurn: msg.turnIndex,
+              ...(modelId !== undefined
+                ? { modelId }
+                : pending?.modelId !== undefined
+                  ? { modelId: pending.modelId }
+                  : {}),
+              createdAt: pending?.createdAt ?? msg.createdAt
             });
           }
+        }
+      }
+
+      // Flush any intermediate thinking/tool steps for runs that ended without emitting visible text.
+      for (const runId of Array.from(pendingByRunId.keys())) {
+        const lastTurn = chatItems.reduce((m, item) => Math.max(m, item.turn), 0) || 1;
+        flushPendingAssistantForRun(runId, lastTurn, modelByRunId.get(runId), Date.now());
+      }
+      for (const [runId, allRunSteps] of toolStepsByRunId.entries()) {
+        const unattached = allRunSteps.filter((step) => !attachedCallIds.has(step.callId));
+        if (unattached.length === 0) {
+          continue;
+        }
+        const existingAssistant = [...chatItems]
+          .reverse()
+          .find((item) => item.runId === runId && item.role === 'assistant');
+        if (existingAssistant) {
+          existingAssistant.toolSteps = [
+            ...(existingAssistant.toolSteps ?? []),
+            ...unattached
+          ];
+        } else {
+          const lastTurn = chatItems.reduce((m, item) => Math.max(m, item.turn), 0) || 1;
+          const runModelId = modelByRunId.get(runId);
+          chatItems.push({
+            id: `${runId}_tools_${lastTurn}`,
+            projectId,
+            agentId,
+            runId,
+            role: 'assistant',
+            kind: 'chat',
+            turn: lastTurn,
+            text: '',
+            toolSteps: unattached,
+            ...(runModelId !== undefined ? { modelId: runModelId } : {}),
+            createdAt: unattached[0]?.startedAt ?? Date.now()
+          });
         }
       }
 
@@ -1811,11 +2019,38 @@ export class OrchestratorStore {
           }
         }
 
-        for (const rawTurn of bucket.assistantTurnOrder) {
-          const acc = bucket.assistantTurns.get(rawTurn);
-          if (!acc || (acc.text.length === 0 && acc.thinking.length === 0)) {
+        const runSteps = toolStepsByRunId.get(runId);
+        const carriedThinking: string[] = [];
+        let carriedCreatedAt: number | undefined;
+        let carriedRawTurn: number | undefined;
+        let emittedTextCount = 0;
+        let lastEmittedAssistantIdx = -1;
+
+        for (let tIdx = 0; tIdx < bucket.assistantTurnOrder.length; tIdx += 1) {
+          const rawTurn = bucket.assistantTurnOrder[tIdx];
+          if (rawTurn === undefined) {
             continue;
           }
+          const acc = bucket.assistantTurns.get(rawTurn);
+          if (!acc || (acc.text.trim().length === 0 && acc.thinking.length === 0)) {
+            continue;
+          }
+          if (acc.text.trim().length === 0) {
+            if (acc.thinking.length > 0) {
+              carriedThinking.push(acc.thinking);
+              carriedCreatedAt ??= acc.createdAt;
+              carriedRawTurn = rawTurn;
+            }
+            continue;
+          }
+          const combinedThinkingParts =
+            acc.thinking.length > 0 ? [...carriedThinking, acc.thinking] : [...carriedThinking];
+          const combinedThinking = combinedThinkingParts.join('\n\n');
+          const createdAt = carriedCreatedAt ?? acc.createdAt;
+          carriedThinking.length = 0;
+          carriedCreatedAt = undefined;
+          carriedRawTurn = undefined;
+          emittedTextCount += 1;
           chatItems.push({
             id: `stream-${agentId}-${runId}-${rawTurn}`,
             projectId,
@@ -1824,11 +2059,50 @@ export class OrchestratorStore {
             role: 'assistant',
             kind: 'chat',
             turn: displayTurn,
-            ...(acc.thinking.length > 0 ? { thinking: acc.thinking } : {}),
+            ...(combinedThinking.length > 0 ? { thinking: combinedThinking } : {}),
             text: acc.text,
             ...(bucket.modelId !== undefined ? { modelId: bucket.modelId } : {}),
-            createdAt: acc.createdAt
+            createdAt
           });
+          lastEmittedAssistantIdx = chatItems.length - 1;
+        }
+
+        if (carriedThinking.length > 0) {
+          chatItems.push({
+            id: `stream-${agentId}-${runId}-${carriedRawTurn ?? 'thinking'}`,
+            projectId,
+            agentId,
+            runId,
+            role: 'assistant',
+            kind: 'chat',
+            turn: displayTurn,
+            thinking: carriedThinking.join('\n\n'),
+            text: '',
+            ...(runSteps && runSteps.length > 0 ? { toolSteps: runSteps } : {}),
+            ...(bucket.modelId !== undefined ? { modelId: bucket.modelId } : {}),
+            createdAt: carriedCreatedAt ?? runSteps?.[0]?.startedAt ?? Date.now()
+          });
+        } else if (runSteps && runSteps.length > 0) {
+          if (emittedTextCount > 0 && lastEmittedAssistantIdx >= 0) {
+            const target = chatItems[lastEmittedAssistantIdx];
+            if (target) {
+              target.toolSteps = runSteps;
+            }
+          } else {
+            chatItems.push({
+              id: `stream-${agentId}-${runId}-tools`,
+              projectId,
+              agentId,
+              runId,
+              role: 'assistant',
+              kind: 'chat',
+              turn: displayTurn,
+              text: '',
+              toolSteps: runSteps,
+              ...(bucket.modelId !== undefined ? { modelId: bucket.modelId } : {}),
+              createdAt: runSteps[0]?.startedAt ?? Date.now()
+            });
+          }
         }
 
         if (isLastRun && bucket.finishEvent && bucket.finishEvent.payload.type === 'run.finished') {

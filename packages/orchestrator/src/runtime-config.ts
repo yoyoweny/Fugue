@@ -4,16 +4,21 @@ import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   computeDefaultEffectiveContextLimit,
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
+  normalizeExecutionPermissionMode,
   normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
   type AgentEngineType,
+  type ExecutionPermissionPolicy,
   type ExplicitReasoningEffort,
   type ModelTrustDomain,
+  type PermissionsUpdatePolicyRpcParams,
   type ProviderDialect,
   type ProviderFamily,
   type ProviderModelConfigItem,
   type ReasoningEffortLevel,
-  type ThinkingSupportMode
+  type ThinkingSupportMode,
+  type WorkspaceWritePolicy
 } from '@fugue/protocol';
 import { OrchestratorValidationError } from './orchestrator.js';
 
@@ -41,6 +46,7 @@ export interface PersistedRuntimeSettings {
   version: 1;
   bridgeConfigs: Record<StoredBridgeEngineType, StoredBridgeConfig>;
   configuredModels: Record<string, ProviderModelConfigItem>;
+  permissionPolicy: ExecutionPermissionPolicy;
 }
 
 export interface RuntimeSettingsStoreOptions {
@@ -68,6 +74,93 @@ const VALID_TRUST_DOMAINS = new Set<ModelTrustDomain>([
   'external_bridge'
 ]);
 
+function clonePermissionPolicy(policy: ExecutionPermissionPolicy): ExecutionPermissionPolicy {
+  return {
+    mode: policy.mode,
+    workspaceWritePolicy: policy.workspaceWritePolicy,
+    allowSafeReadOnlyShell: policy.allowSafeReadOnlyShell,
+    allowedCommandPrefixes: [...policy.allowedCommandPrefixes],
+    deniedCommandPatterns: [...policy.deniedCommandPatterns]
+  };
+}
+
+function sanitizeAllowedCommandPrefixes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      continue;
+    }
+    const cleaned = item.replace(/[\r\n]+/g, ' ').trim();
+    if (cleaned.length === 0 || seen.has(cleaned)) {
+      continue;
+    }
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function sanitizeDeniedCommandPatterns(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      continue;
+    }
+    const noNewlines = item.replace(/[\r\n]+/g, ' ');
+    const trimmed = noNewlines.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    // Preserve a meaningful trailing space (e.g. 'sudo ') so token-prefix denylist entries match cleanly.
+    const normalized = noNewlines.endsWith(' ') && !noNewlines.startsWith(' ') ? `${trimmed} ` : trimmed;
+    if (seen.has(normalized)) {
+      continue;
+    }
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+function normalizePermissionPolicy(raw: unknown): ExecutionPermissionPolicy {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return clonePermissionPolicy(DEFAULT_EXECUTION_PERMISSION_POLICY);
+  }
+  const obj = raw as Record<string, unknown>;
+  const mode =
+    normalizeExecutionPermissionMode(obj.mode) ?? DEFAULT_EXECUTION_PERMISSION_POLICY.mode;
+  const workspaceWritePolicy: WorkspaceWritePolicy =
+    obj.workspaceWritePolicy === 'auto' || obj.workspaceWritePolicy === 'ask'
+      ? obj.workspaceWritePolicy
+      : DEFAULT_EXECUTION_PERMISSION_POLICY.workspaceWritePolicy;
+  const allowSafeReadOnlyShell =
+    typeof obj.allowSafeReadOnlyShell === 'boolean'
+      ? obj.allowSafeReadOnlyShell
+      : DEFAULT_EXECUTION_PERMISSION_POLICY.allowSafeReadOnlyShell;
+  const allowedCommandPrefixes = Array.isArray(obj.allowedCommandPrefixes)
+    ? sanitizeAllowedCommandPrefixes(obj.allowedCommandPrefixes)
+    : [...DEFAULT_EXECUTION_PERMISSION_POLICY.allowedCommandPrefixes];
+  const deniedCommandPatterns = Array.isArray(obj.deniedCommandPatterns)
+    ? sanitizeDeniedCommandPatterns(obj.deniedCommandPatterns)
+    : [...DEFAULT_EXECUTION_PERMISSION_POLICY.deniedCommandPatterns];
+
+  return {
+    mode,
+    workspaceWritePolicy,
+    allowSafeReadOnlyShell,
+    allowedCommandPrefixes,
+    deniedCommandPatterns
+  };
+}
+
 function defaultSettings(): PersistedRuntimeSettings {
   return {
     version: 1,
@@ -75,7 +168,8 @@ function defaultSettings(): PersistedRuntimeSettings {
       'bridge:codex': { enabled: false },
       'bridge:opencode': { enabled: false }
     },
-    configuredModels: {}
+    configuredModels: {},
+    permissionPolicy: clonePermissionPolicy(DEFAULT_EXECUTION_PERMISSION_POLICY)
   };
 }
 
@@ -285,6 +379,10 @@ function loadSettings(filePath: string): PersistedRuntimeSettings {
     }
   }
 
+  if (obj.permissionPolicy !== undefined) {
+    settings.permissionPolicy = normalizePermissionPolicy(obj.permissionPolicy);
+  }
+
   return settings;
 }
 
@@ -406,6 +504,47 @@ export class RuntimeSettingsStore {
     return existed;
   }
 
+  getPermissionPolicy(): ExecutionPermissionPolicy {
+    return clonePermissionPolicy(this.settings.permissionPolicy);
+  }
+
+  async updatePermissionPolicy(
+    patch: PermissionsUpdatePolicyRpcParams
+  ): Promise<ExecutionPermissionPolicy> {
+    await this.mutate((draft) => {
+      const current = draft.permissionPolicy;
+      const nextMode =
+        patch.mode !== undefined
+          ? (normalizeExecutionPermissionMode(patch.mode) ?? current.mode)
+          : current.mode;
+      const nextWorkspaceWrite: WorkspaceWritePolicy =
+        patch.workspaceWritePolicy === 'auto' || patch.workspaceWritePolicy === 'ask'
+          ? patch.workspaceWritePolicy
+          : current.workspaceWritePolicy;
+      const nextSafeReadOnly =
+        typeof patch.allowSafeReadOnlyShell === 'boolean'
+          ? patch.allowSafeReadOnlyShell
+          : current.allowSafeReadOnlyShell;
+      const nextAllowedPrefixes =
+        patch.allowedCommandPrefixes !== undefined
+          ? sanitizeAllowedCommandPrefixes(patch.allowedCommandPrefixes)
+          : [...current.allowedCommandPrefixes];
+      const nextDeniedPatterns =
+        patch.deniedCommandPatterns !== undefined
+          ? sanitizeDeniedCommandPatterns(patch.deniedCommandPatterns)
+          : [...current.deniedCommandPatterns];
+
+      draft.permissionPolicy = {
+        mode: nextMode,
+        workspaceWritePolicy: nextWorkspaceWrite,
+        allowSafeReadOnlyShell: nextSafeReadOnly,
+        allowedCommandPrefixes: nextAllowedPrefixes,
+        deniedCommandPatterns: nextDeniedPatterns
+      };
+    });
+    return this.getPermissionPolicy();
+  }
+
   getSnapshot(): PersistedRuntimeSettings {
     const configuredModels: Record<string, ProviderModelConfigItem> = {};
     for (const [id, item] of Object.entries(this.settings.configuredModels)) {
@@ -414,7 +553,8 @@ export class RuntimeSettingsStore {
     return {
       version: 1,
       bridgeConfigs: this.getBridgeConfigs(),
-      configuredModels
+      configuredModels,
+      permissionPolicy: this.getPermissionPolicy()
     };
   }
 

@@ -11,6 +11,7 @@ import {
   type CanonicalMessage,
   type ContentBlock,
   type EventEnvelope,
+  type ExecutionPermissionPolicy,
   type FileLeaseCoordinator,
   type InboxMessageDrainer,
   type InferenceRequest,
@@ -32,6 +33,11 @@ import {
   type ToolResultContentBlock,
   type TraceRecorder
 } from '@fugue/protocol';
+import {
+  buildToolPermissionRuleKey,
+  evaluateToolPermission,
+  type ToolPermissionEvaluation
+} from '@fugue/tools';
 import {
   assembleContextSegments,
   computeSegmentCacheBreakpoints,
@@ -56,7 +62,8 @@ import { DynamicTokenEstimator } from './token-estimator.js';
 
 export const DEFAULT_SYSTEM_PROMPT = [
   'You are Fugue, a transparent, zero-black-box AI engineering assistant.',
-  'Use the registered sandboxed tools carefully, inspect errors thoroughly before retrying, and adhere strictly to workspace rules and user constraints.'
+  'Use the registered sandboxed tools carefully, inspect errors thoroughly before retrying, and adhere strictly to workspace rules and user constraints.',
+  'Prefer list_dir, find_files, read_file, and search_files for read-only repository exploration before using run_shell.'
 ].join('\n');
 
 export const GENERAL_CHAT_SYSTEM_PROMPT = [
@@ -128,6 +135,10 @@ export interface AgentRunInput {
   maxOutputTokens?: number;
   /** Optional explicit reasoning effort override forwarded to native provider adapters. */
   reasoningEffort?: ReasoningEffortLevel;
+  /** Optional execution permission policy evaluated before invoking mutating or shell tools. */
+  permissionPolicy?: ExecutionPermissionPolicy;
+  /** Optional mutable session-scoped rule set updated when user approves with `rememberForSession: true`. */
+  sessionAllowRules?: Set<string>;
   signal?: AbortSignal;
 }
 
@@ -180,6 +191,8 @@ export interface ApprovalRequest {
 export interface ApprovalDecision {
   approved: boolean;
   feedback?: string;
+  /** When true, remembers the approved permission rule for the rest of this session. */
+  rememberForSession?: boolean;
 }
 
 export type ApprovalHandler = (req: ApprovalRequest) => Promise<ApprovalDecision>;
@@ -189,8 +202,12 @@ export type RunDirResolver = (
 ) => string;
 
 export interface RuntimeKernelOptions {
-  /** Optional interactive approval handler for tools with defaultPermission === 'ask_user'. */
+  /** Optional interactive approval handler for tools requiring user approval. */
   approvalHandler?: ApprovalHandler;
+  /** Optional default execution permission policy (overridable per run via `AgentRunInput.permissionPolicy`). */
+  permissionPolicy?: ExecutionPermissionPolicy;
+  /** Optional default session-scoped allow rules set (overridable per run via `AgentRunInput.sessionAllowRules`). */
+  sessionAllowRules?: Set<string>;
   /** Custom derivation strategy for per-run artifact directory. */
   resolveArtifactDir?: RunDirResolver;
   /** Custom derivation strategy for per-run copy-on-write snapshot directory. */
@@ -1607,6 +1624,58 @@ export class NativeRuntimeKernel implements AgentRuntime {
           ...(input.signal !== undefined ? { signal: input.signal } : {})
         };
 
+        const effectivePermissionPolicy =
+          input.permissionPolicy ?? this.options.permissionPolicy;
+        const effectiveSessionAllowRules =
+          input.sessionAllowRules ?? this.options.sessionAllowRules ?? new Set<string>();
+
+        const resolveCallPermission = (
+          tool: SandboxedTool,
+          callArgs: Record<string, unknown>
+        ): ToolPermissionEvaluation => {
+          if (effectivePermissionPolicy !== undefined) {
+            return evaluateToolPermission({
+              toolName: tool.definition.name,
+              defaultPermission: tool.definition.defaultPermission,
+              isReadOnly: tool.definition.readOnly,
+              args: callArgs,
+              policy: effectivePermissionPolicy,
+              sessionAllowRules: effectiveSessionAllowRules
+            });
+          }
+
+          const ruleKey = buildToolPermissionRuleKey(tool.definition.name, callArgs);
+          if (tool.definition.defaultPermission === 'deny') {
+            return {
+              decision: 'deny',
+              reason: `Tool "${tool.definition.name}" is denied by policy.`,
+              ruleKey
+            };
+          }
+          if (tool.definition.defaultPermission === 'ask_user') {
+            if (
+              effectiveSessionAllowRules.has(ruleKey) ||
+              effectiveSessionAllowRules.has(tool.definition.name)
+            ) {
+              return {
+                decision: 'allow',
+                reason: `Allowed by session rule "${ruleKey}".`,
+                ruleKey
+              };
+            }
+            return {
+              decision: 'ask',
+              reason: `Tool "${tool.definition.name}" requires user approval.`,
+              ruleKey
+            };
+          }
+          return {
+            decision: 'allow',
+            reason: 'Auto-allowed tool.',
+            ruleKey
+          };
+        };
+
         const canExecuteInParallel =
           parsedToolCalls.length > 1 &&
           parsedToolCalls.every((call) => {
@@ -1620,7 +1689,11 @@ export class NativeRuntimeKernel implements AgentRuntime {
             if (!tool.definition.readOnly) {
               return false;
             }
-            if (tool.definition.defaultPermission === 'ask_user' && this.options.approvalHandler) {
+            const perm = resolveCallPermission(tool, call.args);
+            if (perm.decision === 'deny') {
+              return false;
+            }
+            if (perm.decision === 'ask' && this.options.approvalHandler) {
               return false;
             }
             return true;
@@ -1725,110 +1798,116 @@ export class NativeRuntimeKernel implements AgentRuntime {
                   durationMs: 0,
                   doomArgs: call.args
                 };
-              } else if (tool.definition.defaultPermission === 'deny') {
-                outcome = {
-                  call,
-                  toolResult: {
-                    type: 'tool_result',
-                    callId: call.callId,
-                    toolName: call.toolName,
-                    content: `PERMISSION_DENIED: Tool "${call.toolName}" is denied by policy.`,
-                    isError: true
-                  },
-                  durationMs: 0,
-                  doomArgs: call.args
-                };
               } else {
-                let approved = true;
-                let denialFeedback: string | undefined;
-                const approvalStartMs = Date.now();
-
-                if (
-                  tool.definition.defaultPermission === 'ask_user' &&
-                  this.options.approvalHandler !== undefined
-                ) {
-                  yield await emit({
-                    type: 'tool.approval_required',
-                    callId: call.callId,
-                    toolName: call.toolName,
-                    args: { ...call.args }
-                  });
-
-                  const decision = await this.options.approvalHandler({
-                    projectId: input.projectId,
-                    agentId: input.agentId,
-                    runId: input.runId,
-                    callId: call.callId,
-                    toolName: call.toolName,
-                    args: { ...call.args }
-                  });
-
-                  if (input.signal?.aborted) {
-                    yield await emit({
-                      type: 'tool.approval_resolved',
-                      callId: call.callId,
-                      toolName: call.toolName,
-                      approved: false,
-                      feedback: 'Run aborted while awaiting approval.'
-                    });
-                    await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
-                    yield await emit({
-                      type: 'run.finished',
-                      status: 'aborted',
-                      totalUsage: { ...totalUsage }
-                    });
-                    return;
-                  }
-
-                  approved = decision.approved;
-                  denialFeedback = decision.feedback;
-                  yield await emit({
-                    type: 'tool.approval_resolved',
-                    callId: call.callId,
-                    toolName: call.toolName,
-                    approved,
-                    ...(denialFeedback !== undefined && denialFeedback.trim().length > 0
-                      ? { feedback: denialFeedback.trim() }
-                      : {})
-                  });
-                }
-
-                if (!approved) {
-                  const feedbackNote =
-                    denialFeedback !== undefined && denialFeedback.trim().length > 0
-                      ? denialFeedback.trim()
-                      : 'No feedback provided.';
+                const perm = resolveCallPermission(tool, call.args);
+                if (perm.decision === 'deny') {
                   outcome = {
                     call,
                     toolResult: {
                       type: 'tool_result',
                       callId: call.callId,
                       toolName: call.toolName,
-                      content: `USER_APPROVAL_DENIED: Execution of tool "${call.toolName}" was rejected by user. Feedback: ${feedbackNote}`,
+                      content: `PERMISSION_DENIED: Tool "${call.toolName}" is denied by policy (${perm.reason}).`,
                       isError: true
                     },
-                    durationMs: Math.max(0, Date.now() - approvalStartMs),
+                    durationMs: 0,
                     doomArgs: call.args
                   };
                 } else {
-                  yield await emit({
-                    type: 'tool.started',
-                    callId: call.callId,
-                    toolName: call.toolName,
-                    args: { ...call.args }
-                  });
+                  let approved = true;
+                  let denialFeedback: string | undefined;
+                  const approvalStartMs = Date.now();
 
-                  outcome = await this.executeSingleToolCall(call, toolMap, toolCtx);
-
-                  if (input.signal?.aborted) {
-                    toolResultBlocks.push(outcome.toolResult);
-                    await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
+                  if (
+                    perm.decision === 'ask' &&
+                    this.options.approvalHandler !== undefined
+                  ) {
                     yield await emit({
-                      type: 'run.finished',
-                      status: 'aborted',
-                      totalUsage: { ...totalUsage }
+                      type: 'tool.approval_required',
+                      callId: call.callId,
+                      toolName: call.toolName,
+                      args: { ...call.args }
                     });
-                    return;
+
+                    const decision = await this.options.approvalHandler({
+                      projectId: input.projectId,
+                      agentId: input.agentId,
+                      runId: input.runId,
+                      callId: call.callId,
+                      toolName: call.toolName,
+                      args: { ...call.args }
+                    });
+
+                    if (input.signal?.aborted) {
+                      yield await emit({
+                        type: 'tool.approval_resolved',
+                        callId: call.callId,
+                        toolName: call.toolName,
+                        approved: false,
+                        feedback: 'Run aborted while awaiting approval.'
+                      });
+                      await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
+                      yield await emit({
+                        type: 'run.finished',
+                        status: 'aborted',
+                        totalUsage: { ...totalUsage }
+                      });
+                      return;
+                    }
+
+                    approved = decision.approved;
+                    denialFeedback = decision.feedback;
+                    if (approved && decision.rememberForSession) {
+                      effectiveSessionAllowRules.add(perm.ruleKey);
+                    }
+                    yield await emit({
+                      type: 'tool.approval_resolved',
+                      callId: call.callId,
+                      toolName: call.toolName,
+                      approved,
+                      ...(denialFeedback !== undefined && denialFeedback.trim().length > 0
+                        ? { feedback: denialFeedback.trim() }
+                        : {})
+                    });
+                  }
+
+                  if (!approved) {
+                    const feedbackNote =
+                      denialFeedback !== undefined && denialFeedback.trim().length > 0
+                        ? denialFeedback.trim()
+                        : 'No feedback provided.';
+                    outcome = {
+                      call,
+                      toolResult: {
+                        type: 'tool_result',
+                        callId: call.callId,
+                        toolName: call.toolName,
+                        content: `USER_APPROVAL_DENIED: Execution of tool "${call.toolName}" was rejected by user. Feedback: ${feedbackNote}`,
+                        isError: true
+                      },
+                      durationMs: Math.max(0, Date.now() - approvalStartMs),
+                      doomArgs: call.args
+                    };
+                  } else {
+                    yield await emit({
+                      type: 'tool.started',
+                      callId: call.callId,
+                      toolName: call.toolName,
+                      args: { ...call.args }
+                    });
+
+                    outcome = await this.executeSingleToolCall(call, toolMap, toolCtx);
+
+                    if (input.signal?.aborted) {
+                      toolResultBlocks.push(outcome.toolResult);
+                      await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
+                      yield await emit({
+                        type: 'run.finished',
+                        status: 'aborted',
+                        totalUsage: { ...totalUsage }
+                      });
+                      return;
+                    }
                   }
                 }
               }

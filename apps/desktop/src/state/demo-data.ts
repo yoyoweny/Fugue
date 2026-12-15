@@ -1,21 +1,32 @@
-import type {
-  AgentEngineType,
-  AgentInstanceSummary,
-  AnchoredStateCard,
-  BlackboardTask,
-  BoardMessage,
-  BridgeStatusSummary,
-  CollabGroup,
-  CollabGroupMember,
-  KnowledgeCollection,
-  KnowledgeDocumentMeta,
-  ModelProfile,
-  ProjectWorkspace,
-  ProviderCredentialStatus,
-  ProviderModelConfigItem,
-  RedactedRequestSnapshot,
-  TokenUsage
+import {
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
+  type AgentEngineType,
+  type AgentInstanceSummary,
+  type AnchoredStateCard,
+  type BlackboardTask,
+  type BoardMessage,
+  type BridgeStatusSummary,
+  type CollabGroup,
+  type CollabGroupMember,
+  type ExecutionPermissionPolicy,
+  type KnowledgeCollection,
+  type KnowledgeDocumentMeta,
+  type ModelProfile,
+  type PersistedToolStep,
+  type ProjectWorkspace,
+  type ProviderCredentialStatus,
+  type ProviderModelConfigItem,
+  type RedactedRequestSnapshot,
+  type TokenUsage
 } from '@fugue/protocol';
+
+function cloneDefaultPermissionPolicy(): ExecutionPermissionPolicy {
+  return {
+    ...DEFAULT_EXECUTION_PERMISSION_POLICY,
+    allowedCommandPrefixes: [...DEFAULT_EXECUTION_PERMISSION_POLICY.allowedCommandPrefixes],
+    deniedCommandPatterns: [...DEFAULT_EXECUTION_PERMISSION_POLICY.deniedCommandPatterns]
+  };
+}
 
 export type WorkbenchTabId = 'chat' | 'collab' | 'knowledge' | 'models';
 
@@ -37,6 +48,7 @@ export interface ChatTurnMessage {
   turn: number;
   thinking?: string;
   text: string;
+  toolSteps?: PersistedToolStep[];
   streaming?: boolean;
   fallbackNotice?: BridgeFallbackNotice;
   errorDetail?: string;
@@ -125,6 +137,7 @@ export interface WorkbenchDataset {
   configuredModels: ProviderModelConfigItem[];
   providerCredentials: ProviderCredentialStatus[];
   bridgeStatuses: BridgeStatusSummary[];
+  permissionPolicy: ExecutionPermissionPolicy;
   kbCollections: KnowledgeCollection[];
   kbDocuments: KnowledgeDocumentMeta[];
   kbExcerpts: Record<string, KnowledgeDocumentExcerpt>;
@@ -171,6 +184,7 @@ export function createEmptyWorkbenchDataset(): WorkbenchDataset {
         detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
       }
     ],
+    permissionPolicy: cloneDefaultPermissionPolicy(),
     kbCollections: [],
     kbDocuments: [],
     kbExcerpts: {},
@@ -1377,6 +1391,7 @@ export function createDemoWorkbenchSnapshot(): WorkbenchDataset {
     configuredModels,
     providerCredentials,
     bridgeStatuses,
+    permissionPolicy: cloneDefaultPermissionPolicy(),
     kbCollections,
     kbDocuments,
     kbExcerpts,

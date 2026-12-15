@@ -2,8 +2,10 @@ import {
   ALL_REASONING_EFFORTS,
   computeOutputReserve,
   computeTriggerThreshold,
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
+  normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   resolveModelThinkingSupport,
   type AgentEngineType,
@@ -12,15 +14,19 @@ import {
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
   type EventEnvelope,
+  type ExecutionPermissionMode,
+  type ExecutionPermissionPolicy,
   type ExplicitReasoningEffort,
   type KnowledgeCollection,
   type KnowledgeDocumentMeta,
   type ModelProfile,
   type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
+  type PermissionsUpdatePolicyRpcParams,
   type PersistedChatItem,
   type PersistedInspectorTurn,
   type PersistedPendingApproval,
+  type PersistedToolStep,
   type ProjectInspectGitRpcResult,
   type ProjectWorkspace,
   type ProviderCredentialStatus,
@@ -79,6 +85,7 @@ export interface NewChatDraftState {
   engineType: AgentEngineType;
   modelId: string;
   reasoningEffort: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
 }
 
 export interface AgentRunActivity {
@@ -144,6 +151,36 @@ function clampEffortForCapability(
   return 'default';
 }
 
+function clonePermissionPolicy(
+  policy?: ExecutionPermissionPolicy
+): ExecutionPermissionPolicy {
+  const source = policy ?? DEFAULT_EXECUTION_PERMISSION_POLICY;
+  return {
+    mode: normalizeExecutionPermissionMode(source.mode) ?? DEFAULT_EXECUTION_PERMISSION_POLICY.mode,
+    workspaceWritePolicy: source.workspaceWritePolicy === 'ask' ? 'ask' : 'auto',
+    allowSafeReadOnlyShell: Boolean(source.allowSafeReadOnlyShell),
+    allowedCommandPrefixes: [...(source.allowedCommandPrefixes ?? [])],
+    deniedCommandPatterns: [...(source.deniedCommandPatterns ?? [])]
+  };
+}
+
+function sanitizeStringList(list: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of list) {
+    const trimmed = entry.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
 function persistedItemsToChatMessages(items: readonly PersistedChatItem[]): ChatTurnMessage[] {
   const result: ChatTurnMessage[] = [];
   for (let i = 0; i < items.length; i += 1) {
@@ -162,6 +199,14 @@ function persistedItemsToChatMessages(items: readonly PersistedChatItem[]): Chat
       turn: item.turn,
       ...(item.thinking !== undefined ? { thinking: item.thinking } : {}),
       text: item.text,
+      ...(item.toolSteps && item.toolSteps.length > 0
+        ? {
+            toolSteps: item.toolSteps.map((step) => ({
+              ...step,
+              args: { ...step.args }
+            }))
+          }
+        : {}),
       streaming: false,
       ...(item.fallbackNotice !== undefined ? { fallbackNotice: item.fallbackNotice } : {}),
       ...(item.errorDetail !== undefined ? { errorDetail: item.errorDetail } : {}),
@@ -803,6 +848,7 @@ export interface CreateWorkbenchAgentInput {
   isolationMode?: WorkspaceIsolationMode;
   baseBranch?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
 }
 
 export interface CreateStandaloneChatOptions {
@@ -810,6 +856,7 @@ export interface CreateStandaloneChatOptions {
   engineType?: AgentEngineType;
   modelId?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
 }
 
 export interface CreateNewChatOptions {
@@ -817,6 +864,7 @@ export interface CreateNewChatOptions {
   engineType?: AgentEngineType;
   modelId?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
   isolationMode?: WorkspaceIsolationMode;
   baseBranch?: string;
 }
@@ -826,6 +874,7 @@ export interface UpdateAgentConfigPatch {
   engineType?: AgentEngineType;
   modelId?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
   isolationMode?: WorkspaceIsolationMode;
 }
 
@@ -867,6 +916,7 @@ export class WorkbenchStore {
         dataset.bridgeStatuses.length > 0
           ? dataset.bridgeStatuses
           : defaultDisabledBridgeStatuses(),
+      permissionPolicy: clonePermissionPolicy(dataset.permissionPolicy),
       configuredModels: dataset.configuredModels ?? [],
       connectionMode: initialConnectionMode,
       connectionNote: 'Initializing Fugue Workbench...',
@@ -1023,7 +1073,8 @@ export class WorkbenchStore {
         configuredModelsRes,
         credRes,
         bridgeRes,
-        globalKbCollections
+        globalKbCollections,
+        permissionRes
       ] = await Promise.all([
         client.listProjects(),
         client.listAgents(GENERAL_PROJECT_ID).catch(() => []),
@@ -1036,12 +1087,16 @@ export class WorkbenchStore {
             accounts: defaultProviderAccounts()
           })),
         client.listBridgeStatus().catch(() => ({ bridges: defaultDisabledBridgeStatuses() })),
-        client.listKbCollections({ scope: 'global' }).catch(() => [])
+        client.listKbCollections({ scope: 'global' }).catch(() => []),
+        client
+          .getPermissionPolicy()
+          .catch(() => ({ policy: clonePermissionPolicy(this.state.permissionPolicy) }))
       ]);
 
       const projects = rawProjects.filter((p) => p.projectId !== GENERAL_PROJECT_ID);
       const bridgeStatuses =
         bridgeRes.bridges.length > 0 ? bridgeRes.bridges : defaultDisabledBridgeStatuses();
+      const permissionPolicy = clonePermissionPolicy(permissionRes.policy);
       const providerCredentials =
         credRes.credentials.length > 0 ? credRes.credentials : defaultProviderCredentials();
       const providerAccounts =
@@ -1080,6 +1135,7 @@ export class WorkbenchStore {
           providerCredentials,
           providerAccounts,
           bridgeStatuses,
+          permissionPolicy,
           kbCollections: globalKbCollections,
           kbDocuments: globalKbDocLists.flat(),
           kbExcerpts: {},
@@ -1156,6 +1212,7 @@ export class WorkbenchStore {
         providerCredentials,
         providerAccounts,
         bridgeStatuses,
+        permissionPolicy,
         kbCollections,
         kbDocuments: kbDocLists.flat(),
         kbExcerpts: {},
@@ -1288,17 +1345,22 @@ export class WorkbenchStore {
   selectProject(projectId: string): void {
     const projectAgents = this.state.agents.filter((a) => a.projectId === projectId);
     const nextAgentId = projectAgents[0]?.agentId ?? '';
-    const latestTurn = sortInspectorTurnsDesc(
-      this.state.inspectorTurns.filter((t) => t.projectId === projectId && t.agentId === nextAgentId)
-    )[0];
 
-    this.setState((prev) => ({
-      ...prev,
-      activeProjectId: projectId,
-      activeAgentId: nextAgentId,
-      newChatDraft: null,
-      selectedInspectorTurnId: latestTurn?.id
-    }));
+    if (projectAgents.length === 0 && this.hasAnyActiveModel()) {
+      this.startNewChatDraft(projectId);
+    } else {
+      const latestTurn = sortInspectorTurnsDesc(
+        this.state.inspectorTurns.filter((t) => t.projectId === projectId && t.agentId === nextAgentId)
+      )[0];
+
+      this.setState((prev) => ({
+        ...prev,
+        activeProjectId: projectId,
+        activeAgentId: nextAgentId,
+        newChatDraft: null,
+        selectedInspectorTurnId: latestTurn?.id
+      }));
+    }
 
     if (this.client && this.state.connectionMode === 'live') {
       void (async () => {
@@ -1364,6 +1426,54 @@ export class WorkbenchStore {
 
   listEnabledModels(): ProviderModelConfigItem[] {
     return this.state.configuredModels.filter((model) => model.enabled);
+  }
+
+  hasAnyActiveModel(): boolean {
+    return (
+      this.state.configuredModels.some((model) => model.enabled) ||
+      this.state.bridgeStatuses.some((bridge) => bridge.enabled && bridge.available)
+    );
+  }
+
+  async updatePermissionPolicy(patch: PermissionsUpdatePolicyRpcParams): Promise<void> {
+    const current = this.state.permissionPolicy;
+    const optimistic: ExecutionPermissionPolicy = {
+      mode:
+        patch.mode !== undefined
+          ? (normalizeExecutionPermissionMode(patch.mode) ?? current.mode)
+          : current.mode,
+      workspaceWritePolicy:
+        patch.workspaceWritePolicy !== undefined
+          ? patch.workspaceWritePolicy === 'ask'
+            ? 'ask'
+            : 'auto'
+          : current.workspaceWritePolicy,
+      allowSafeReadOnlyShell:
+        patch.allowSafeReadOnlyShell !== undefined
+          ? Boolean(patch.allowSafeReadOnlyShell)
+          : current.allowSafeReadOnlyShell,
+      allowedCommandPrefixes:
+        patch.allowedCommandPrefixes !== undefined
+          ? sanitizeStringList(patch.allowedCommandPrefixes)
+          : [...current.allowedCommandPrefixes],
+      deniedCommandPatterns:
+        patch.deniedCommandPatterns !== undefined
+          ? sanitizeStringList(patch.deniedCommandPatterns)
+          : [...current.deniedCommandPatterns]
+    };
+
+    this.setState((prev) => ({
+      ...prev,
+      permissionPolicy: optimistic
+    }));
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.updatePermissionPolicy(patch);
+      this.setState((prev) => ({
+        ...prev,
+        permissionPolicy: clonePermissionPolicy(res.policy)
+      }));
+    }
   }
 
   getStandaloneChats(): AgentInstanceSummary[] {
@@ -1525,7 +1635,10 @@ export class WorkbenchStore {
           prompt,
           runId,
           clientMessageId,
-          reasoningEffort
+          reasoningEffort,
+          ...(activeAgent?.permissionMode !== undefined
+            ? { permissionMode: activeAgent.permissionMode }
+            : {})
         });
         if (sendResult && !sendResult.accepted) {
           this.promptByRunId.delete(runId);
@@ -1654,7 +1767,21 @@ export class WorkbenchStore {
             : a
         ),
         messages: prev.messages.map((m) =>
-          m.agentId === agentId && m.streaming ? { ...m, streaming: false } : m
+          m.agentId === agentId && (m.streaming || m.toolSteps?.some((s) => s.status === 'running'))
+            ? {
+                ...m,
+                streaming: false,
+                ...(m.toolSteps
+                  ? {
+                      toolSteps: m.toolSteps.map((step) =>
+                        step.status === 'running'
+                          ? { ...step, status: 'failed' as const, ok: false, finishedAt: Date.now() }
+                          : step
+                      )
+                    }
+                  : {})
+              }
+            : m
         )
       }));
       return;
@@ -1677,7 +1804,21 @@ export class WorkbenchStore {
           : a
       ),
       messages: prev.messages.map((m) =>
-        m.agentId === agentId && m.streaming ? { ...m, streaming: false } : m
+        m.agentId === agentId && (m.streaming || m.toolSteps?.some((s) => s.status === 'running'))
+          ? {
+              ...m,
+              streaming: false,
+              ...(m.toolSteps
+                ? {
+                    toolSteps: m.toolSteps.map((step) =>
+                      step.status === 'running'
+                        ? { ...step, status: 'failed' as const, ok: false, finishedAt: Date.now() }
+                        : step
+                    )
+                  }
+                : {})
+            }
+          : m
       )
     }));
   }
@@ -1686,7 +1827,12 @@ export class WorkbenchStore {
     return this.sendPrompt(promptText);
   }
 
-  async resolveToolApproval(callId: string, approved: boolean, feedback?: string): Promise<void> {
+  async resolveToolApproval(
+    callId: string,
+    approved: boolean,
+    feedback?: string,
+    rememberForSession?: boolean
+  ): Promise<void> {
     const approval = this.state.approvals.find((a) => a.callId === callId);
     if (!approval || approval.status !== 'pending') {
       return;
@@ -1699,7 +1845,8 @@ export class WorkbenchStore {
         runId: approval.runId,
         callId: approval.callId,
         approved,
-        ...(feedback?.trim() ? { feedback: feedback.trim() } : {})
+        ...(feedback?.trim() ? { feedback: feedback.trim() } : {}),
+        ...(rememberForSession ? { rememberForSession: true } : {})
       });
     }
 
@@ -1839,6 +1986,7 @@ export class WorkbenchStore {
       };
     }
 
+    const existingProjectAgent = this.state.agents.find((a) => a.projectId === created.projectId);
     this.setState((prev) => ({
       ...prev,
       projects: [
@@ -1846,11 +1994,14 @@ export class WorkbenchStore {
         created
       ],
       activeProjectId: created.projectId,
-      activeAgentId:
-        prev.agents.find((a) => a.projectId === created.projectId)?.agentId ?? '',
+      activeAgentId: existingProjectAgent?.agentId ?? '',
       selectedInspectorTurnId: undefined,
       statusBanner: `Registered workspace "${created.name}" (${created.workspaceRoot}).`
     }));
+
+    if (!existingProjectAgent && this.hasAnyActiveModel()) {
+      this.startNewChatDraft(created.projectId);
+    }
 
     if (this.state.connectionMode === 'live' && this.client) {
       await this.refreshLiveProject(created.projectId);
@@ -1880,7 +2031,8 @@ export class WorkbenchStore {
         modelId: cleanModelId,
         ...(input.isolationMode ? { isolationMode: input.isolationMode } : {}),
         ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
-        ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {})
+        ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+        ...(input.permissionMode ? { permissionMode: input.permissionMode } : {})
       });
     } else {
       const slug = cleanName
@@ -1899,6 +2051,8 @@ export class WorkbenchStore {
         ...(input.isolationMode === 'git_worktree'
           ? { worktreeBranch: `ca/${projectId.replace(/^proj[-_]?/, '').slice(0, 10)}/${slug}` }
           : {}),
+        ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+        ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
         lifecycleState: 'WAITING',
         createdAt: Date.now()
       };
@@ -1909,6 +2063,7 @@ export class WorkbenchStore {
       agents: [...prev.agents.filter((a) => a.agentId !== created.agentId), created],
       activeProjectId: created.projectId,
       activeAgentId: created.agentId,
+      newChatDraft: null,
       activeMainView: 'chat',
       activeTab: 'chat',
       statusBanner: `Created ${created.displayName} (${created.engineType} · ${created.modelId}).`
@@ -2109,6 +2264,7 @@ export class WorkbenchStore {
     const modelId = options?.modelId?.trim() || defaults.modelId;
     const reasoningEffort: ReasoningEffortLevel =
       normalizeReasoningEffort(options?.reasoningEffort) ?? 'default';
+    const permissionMode = normalizeExecutionPermissionMode(options?.permissionMode);
 
     let created: AgentInstanceSummary;
     if (this.state.connectionMode === 'live' && this.client) {
@@ -2116,7 +2272,8 @@ export class WorkbenchStore {
         displayName,
         engineType,
         modelId,
-        reasoningEffort
+        reasoningEffort,
+        ...(permissionMode !== undefined ? { permissionMode } : {})
       });
     } else {
       created = {
@@ -2126,6 +2283,7 @@ export class WorkbenchStore {
         engineType,
         modelId,
         isolationMode: 'shared_tree',
+        ...(permissionMode !== undefined ? { permissionMode } : {}),
         lifecycleState: 'WAITING',
         createdAt: Date.now()
       };
@@ -2202,7 +2360,8 @@ export class WorkbenchStore {
         displayName: options?.displayName,
         engineType: options?.engineType,
         modelId: options?.modelId,
-        reasoningEffort: options?.reasoningEffort
+        reasoningEffort: options?.reasoningEffort,
+        permissionMode: options?.permissionMode
       });
       return;
     }
@@ -2221,7 +2380,8 @@ export class WorkbenchStore {
       modelId,
       ...(options?.isolationMode ? { isolationMode: options.isolationMode } : {}),
       ...(options?.baseBranch ? { baseBranch: options.baseBranch } : {}),
-      reasoningEffort
+      reasoningEffort,
+      ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {})
     });
 
     const nextEffortMap: Record<string, ReasoningEffortLevel> = {
@@ -2492,6 +2652,22 @@ export class WorkbenchStore {
     });
   }
 
+  setDraftPermissionMode(mode?: ExecutionPermissionMode): void {
+    const normalized = mode !== undefined ? normalizeExecutionPermissionMode(mode) : undefined;
+    this.setState((prev) => {
+      if (!prev.newChatDraft) {
+        return prev;
+      }
+      return {
+        ...prev,
+        newChatDraft: {
+          ...prev.newChatDraft,
+          ...(normalized !== undefined ? { permissionMode: normalized } : { permissionMode: undefined })
+        }
+      };
+    });
+  }
+
   cancelNewChatDraft(): void {
     this.setState((prev) => ({
       ...prev,
@@ -2526,7 +2702,10 @@ export class WorkbenchStore {
         displayName: title,
         engineType: latestDraft.engineType,
         modelId: latestDraft.modelId,
-        reasoningEffort: latestDraft.reasoningEffort
+        reasoningEffort: latestDraft.reasoningEffort,
+        ...(latestDraft.permissionMode !== undefined
+          ? { permissionMode: latestDraft.permissionMode }
+          : {})
       });
     } else {
       await this.createNewChat(latestDraft.projectId, {
@@ -2534,6 +2713,9 @@ export class WorkbenchStore {
         engineType: latestDraft.engineType,
         modelId: latestDraft.modelId,
         reasoningEffort: latestDraft.reasoningEffort,
+        ...(latestDraft.permissionMode !== undefined
+          ? { permissionMode: latestDraft.permissionMode }
+          : {}),
         isolationMode: canUseWorktree ? latestDraft.isolationMode : 'shared_tree',
         ...(isGitRepo && latestDraft.baseBranch ? { baseBranch: latestDraft.baseBranch } : {})
       });
@@ -2577,7 +2759,8 @@ export class WorkbenchStore {
       ...(cleanName ? { displayName: cleanName } : {}),
       ...(patch.engineType !== undefined ? { engineType: patch.engineType } : {}),
       ...(cleanModelId ? { modelId: cleanModelId } : {}),
-      ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {})
+      ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {}),
+      ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {})
     };
 
     this.setState((prev) => ({
@@ -2593,7 +2776,8 @@ export class WorkbenchStore {
         ...(patch.engineType !== undefined ? { engineType: patch.engineType } : {}),
         ...(cleanModelId ? { modelId: cleanModelId } : {}),
         ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {}),
-        ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {})
+        ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
+        ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {})
       };
       const updated = await this.client.updateAgentConfig(rpcParams);
       this.setState((prev) => ({
@@ -3540,11 +3724,12 @@ export class WorkbenchStore {
       return;
     }
     const client = this.client;
-    const [credRes, bridgeRes, modelRes, configuredRes] = await Promise.all([
+    const [credRes, bridgeRes, modelRes, configuredRes, permissionRes] = await Promise.all([
       client.listProviderCredentials().catch(() => undefined),
       client.listBridgeStatus().catch(() => undefined),
       client.listModelProfiles().catch(() => undefined),
-      client.listConfiguredModels().catch(() => undefined)
+      client.listConfiguredModels().catch(() => undefined),
+      client.getPermissionPolicy().catch(() => undefined)
     ]);
 
     this.setState((prev) => {
@@ -3561,7 +3746,10 @@ export class WorkbenchStore {
         bridgeStatuses:
           bridgeRes && bridgeRes.bridges.length > 0 ? bridgeRes.bridges : prev.bridgeStatuses,
         models: modelRes && modelRes.models.length > 0 ? modelRes.models : prev.models,
-        configuredModels: configuredRes?.models ?? prev.configuredModels
+        configuredModels: configuredRes?.models ?? prev.configuredModels,
+        permissionPolicy: permissionRes
+          ? clonePermissionPolicy(permissionRes.policy)
+          : prev.permissionPolicy
       };
     });
   }
@@ -3688,7 +3876,28 @@ export class WorkbenchStore {
         let shouldRefreshAuth = false;
         this.setState((prev) => {
           const updatedMessages = prev.messages.map((m) =>
-            m.agentId === envelope.agentId && m.streaming ? { ...m, streaming: false } : m
+            m.agentId === envelope.agentId &&
+            (m.streaming ||
+              (m.runId === envelope.runId && m.toolSteps?.some((s) => s.status === 'running')))
+              ? {
+                  ...m,
+                  streaming: false,
+                  ...(m.toolSteps
+                    ? {
+                        toolSteps: m.toolSteps.map((step) =>
+                          step.status === 'running'
+                            ? {
+                                ...step,
+                                status: 'failed' as const,
+                                ok: false,
+                                finishedAt: envelope.timestamp
+                              }
+                            : step
+                        )
+                      }
+                    : {})
+                }
+              : m
           );
           const agentMsgs = updatedMessages.filter(
             (m) => m.projectId === envelope.projectId && m.agentId === envelope.agentId
@@ -3893,46 +4102,138 @@ export class WorkbenchStore {
       }
       case 'tool.started': {
         this.batcher.flushNow();
-        this.setState((prev) => ({
-          ...prev,
-          approvals: prev.approvals.map((a) =>
-            a.callId === payload.callId && a.status === 'pending'
-              ? { ...a, status: 'approved' }
-              : a
-          ),
-          agents: prev.agents.map((a) =>
-            a.agentId === envelope.agentId && a.lifecycleState === 'AWAITING_APPROVAL'
-              ? { ...a, lifecycleState: 'WORKING' }
-              : a
-          ),
-          agentActivityById: {
-            ...prev.agentActivityById,
-            [envelope.agentId]: {
-              phase: 'tool',
-              toolName: payload.toolName,
-              startedAt: prev.agentActivityById[envelope.agentId]?.startedAt ?? envelope.timestamp
+        const newStep: PersistedToolStep = {
+          callId: payload.callId,
+          toolName: payload.toolName,
+          args: { ...payload.args },
+          status: 'running',
+          startedAt: envelope.timestamp
+        };
+        this.setState((prev) => {
+          const nextMessages = [...prev.messages];
+          let targetIdx = -1;
+          for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+            const candidate = nextMessages[i];
+            if (
+              candidate &&
+              candidate.role === 'assistant' &&
+              candidate.projectId === envelope.projectId &&
+              candidate.agentId === envelope.agentId &&
+              candidate.runId === envelope.runId
+            ) {
+              targetIdx = i;
+              break;
             }
           }
-        }));
+
+          if (targetIdx !== -1) {
+            const target = nextMessages[targetIdx]!;
+            const existingSteps = target.toolSteps ?? [];
+            const hasStep = existingSteps.some((s) => s.callId === newStep.callId);
+            const nextSteps = hasStep
+              ? existingSteps.map((s) => (s.callId === newStep.callId ? newStep : s))
+              : [...existingSteps, newStep];
+            nextMessages[targetIdx] = {
+              ...target,
+              toolSteps: nextSteps,
+              streaming: true
+            };
+          } else {
+            const activeAgent = prev.agents.find((a) => a.agentId === envelope.agentId);
+            const currentTurn =
+              prev.messages
+                .filter((m) => m.agentId === envelope.agentId)
+                .reduce((max, item) => Math.max(max, item.turn), 0) || 1;
+            nextMessages.push({
+              id: `stream-${envelope.agentId}-${envelope.runId}-tools`,
+              projectId: envelope.projectId,
+              agentId: envelope.agentId,
+              runId: envelope.runId,
+              ...(activeAgent?.modelId ? { modelId: activeAgent.modelId } : {}),
+              role: 'assistant',
+              kind: 'chat',
+              turn: currentTurn,
+              text: '',
+              toolSteps: [newStep],
+              streaming: true,
+              createdAt: envelope.timestamp
+            });
+          }
+
+          return {
+            ...prev,
+            messages: nextMessages,
+            approvals: prev.approvals.map((a) =>
+              a.callId === payload.callId && a.status === 'pending'
+                ? { ...a, status: 'approved' }
+                : a
+            ),
+            agents: prev.agents.map((a) =>
+              a.agentId === envelope.agentId && a.lifecycleState === 'AWAITING_APPROVAL'
+                ? { ...a, lifecycleState: 'WORKING' }
+                : a
+            ),
+            agentActivityById: {
+              ...prev.agentActivityById,
+              [envelope.agentId]: {
+                phase: 'tool',
+                toolName: payload.toolName,
+                startedAt: prev.agentActivityById[envelope.agentId]?.startedAt ?? envelope.timestamp
+              }
+            }
+          };
+        });
         break;
       }
       case 'tool.finished': {
         this.batcher.flushNow();
-        this.setState((prev) => ({
-          ...prev,
-          approvals: prev.approvals.map((a) =>
-            a.callId === payload.callId && a.status === 'pending'
-              ? { ...a, status: !payload.ok ? 'rejected' : 'approved' }
-              : a
-          ),
-          agentActivityById: {
-            ...prev.agentActivityById,
-            [envelope.agentId]: {
-              phase: 'connecting',
-              startedAt: prev.agentActivityById[envelope.agentId]?.startedAt ?? envelope.timestamp
+        this.setState((prev) => {
+          const nextMessages = prev.messages.map((m) => {
+            if (
+              m.agentId !== envelope.agentId ||
+              !m.toolSteps ||
+              !m.toolSteps.some((s) => s.callId === payload.callId)
+            ) {
+              return m;
             }
-          }
-        }));
+            return {
+              ...m,
+              toolSteps: m.toolSteps.map((s) =>
+                s.callId === payload.callId
+                  ? {
+                      ...s,
+                      status: payload.ok ? ('completed' as const) : ('failed' as const),
+                      ok: payload.ok,
+                      outputPreview: payload.outputPreview,
+                      ...(payload.diffPreview !== undefined
+                        ? { diffPreview: payload.diffPreview }
+                        : {}),
+                      ...(payload.filePath !== undefined ? { filePath: payload.filePath } : {}),
+                      durationMs: payload.durationMs,
+                      finishedAt: envelope.timestamp
+                    }
+                  : s
+              )
+            };
+          });
+
+          return {
+            ...prev,
+            messages: nextMessages,
+            approvals: prev.approvals.map((a) =>
+              a.callId === payload.callId && a.status === 'pending'
+                ? { ...a, status: !payload.ok ? 'rejected' : 'approved' }
+                : a
+            ),
+            agentActivityById: {
+              ...prev.agentActivityById,
+              [envelope.agentId]: {
+                phase: 'responding',
+                startedAt: prev.agentActivityById[envelope.agentId]?.startedAt ?? envelope.timestamp
+              }
+            }
+          };
+        });
         if (payload.diffPreview && payload.filePath) {
           const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
           const lines = payload.diffPreview.split('\n');
@@ -4073,7 +4374,7 @@ export class WorkbenchStore {
           phase: batch.channel === 'thinking' ? 'thinking' : 'responding',
           startedAt: nextActivity[batch.agentId]?.startedAt ?? batchTs
         };
-        const idx = nextMessages.findIndex(
+        let idx = nextMessages.findIndex(
           (m) =>
             m.role === 'assistant' &&
             m.projectId === batch.projectId &&
@@ -4081,6 +4382,29 @@ export class WorkbenchStore {
             m.turn === batch.turn &&
             (batch.runId === undefined ? m.runId === undefined : m.runId === batch.runId)
         );
+
+        // Within a single runId, intermediate reasoning/tool turns produce thinking and/or
+        // toolSteps with no visible response text. Merge subsequent turns of the same run
+        // into that active zero-text assistant bubble so live streaming stays unified (and
+        // matches reloaded history), while turns that already emitted visible text remain
+        // distinct bubbles.
+        if (idx === -1 && batch.runId !== undefined) {
+          for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+            const candidate = nextMessages[i];
+            if (
+              candidate &&
+              candidate.role === 'assistant' &&
+              candidate.projectId === batch.projectId &&
+              candidate.agentId === batch.agentId &&
+              candidate.runId === batch.runId &&
+              candidate.streaming &&
+              candidate.text.trim().length === 0
+            ) {
+              idx = i;
+              break;
+            }
+          }
+        }
 
         if (idx === -1) {
           const activeAgent = prev.agents.find((a) => a.agentId === batch.agentId);
@@ -4105,13 +4429,24 @@ export class WorkbenchStore {
           if (!current) {
             continue;
           }
+          const isTurnTransition = current.turn !== batch.turn;
+          const nextThinking =
+            batch.channel === 'thinking'
+              ? current.thinking && current.thinking.length > 0 && isTurnTransition
+                ? `${current.thinking}\n\n${batch.delta}`
+                : `${current.thinking ?? ''}${batch.delta}`
+              : current.thinking;
+          const nextText =
+            batch.channel === 'text'
+              ? isTurnTransition && current.text.trim().length === 0
+                ? batch.delta
+                : `${current.text}${batch.delta}`
+              : current.text;
           nextMessages[idx] = {
             ...current,
-            thinking:
-              batch.channel === 'thinking'
-                ? `${current.thinking ?? ''}${batch.delta}`
-                : current.thinking,
-            text: batch.channel === 'text' ? `${current.text}${batch.delta}` : current.text,
+            turn: batch.turn,
+            thinking: nextThinking,
+            text: nextText,
             streaming: true
           };
         }
@@ -4376,7 +4711,7 @@ export class WorkbenchStore {
           kbCollections: Array.from(mergedKbColsMap.values()),
           kbDocuments: Array.from(mergedKbDocsMap.values()),
           activeAgentId:
-            prev.activeProjectId === projectId
+            prev.activeProjectId === projectId && !prev.newChatDraft
               ? (agents.find((a) => a.agentId === prev.activeAgentId)?.agentId ??
                 agents[0]?.agentId ??
                 '')

@@ -1,5 +1,7 @@
 import type { SandboxedTool } from '@fugue/protocol';
 import { createEditFileTool } from './edit-file.js';
+import { createFindFilesTool } from './find-files.js';
+import { createListDirTool } from './list-dir.js';
 import { createReadFileTool } from './read-file.js';
 import { createRunShellTool } from './run-shell.js';
 import { createSearchFilesTool } from './search-files.js';
@@ -33,6 +35,19 @@ export {
 } from './sandbox.js';
 
 export { createReadFileTool } from './read-file.js';
+
+export { createListDirTool, DEFAULT_IGNORED_DIRECTORY_NAMES } from './list-dir.js';
+
+export { createFindFilesTool } from './find-files.js';
+
+export {
+  buildToolPermissionRuleKey,
+  classifyShellCommandSafety,
+  evaluateToolPermission,
+  type EvaluateToolPermissionInput,
+  type ShellCommandSafetyClassification,
+  type ToolPermissionEvaluation
+} from './permission-policy.js';
 
 export {
   createEditFileTool,
@@ -122,6 +137,8 @@ export { type SpawnFn } from './process-group.js';
 export function createCoreToolSet(): SandboxedTool[] {
   return [
     createReadFileTool(),
+    createListDirTool(),
+    createFindFilesTool(),
     createEditFileTool(),
     createWriteFileTool(),
     createSearchFilesTool(),

@@ -3,6 +3,7 @@ import {
   ArrowClockwise,
   ArrowRight,
   FolderPlus,
+  FolderSimple,
   GitBranch,
   NotePencil,
   SidebarSimple,
@@ -180,18 +181,6 @@ export function App() {
     },
     [hasAnyActiveModel, openSettings, m.stage.needModelBanner, store]
   );
-
-  const handleIdleNewChat = useCallback(() => {
-    if (!hasAnyActiveModel) {
-      openSettings('providers', m.stage.needModelBanner);
-      return;
-    }
-    const targetProjectId =
-      activeProject && activeProject.projectId !== GENERAL_PROJECT_ID
-        ? activeProject.projectId
-        : null;
-    store.startNewChatDraft(targetProjectId);
-  }, [hasAnyActiveModel, openSettings, m.stage.needModelBanner, activeProject, store]);
 
   // Global keyboard shortcuts (Cmd/Ctrl+B sidebar, Cmd/Ctrl+N new chat, Cmd/Ctrl+I inspector, Cmd/Ctrl+, settings)
   useEffect(() => {
@@ -475,6 +464,24 @@ export function App() {
   const draftProjectGitLoading = Boolean(
     state.newChatDraft?.projectId && state.projectGitLoadingById[state.newChatDraft.projectId]
   );
+  const isDraftMode = !activeAgent && Boolean(state.newChatDraft);
+  const draftProject = useMemo(
+    () =>
+      state.newChatDraft?.projectId
+        ? realProjects.find((p) => p.projectId === state.newChatDraft?.projectId) ?? null
+        : null,
+    [realProjects, state.newChatDraft?.projectId]
+  );
+  const draftBranchName =
+    state.newChatDraft?.baseBranch ??
+    draftProjectGit?.currentBranch ??
+    draftProjectGit?.branches[0] ??
+    null;
+  const isDraftWorktree = Boolean(
+    state.newChatDraft?.isolationMode === 'git_worktree' &&
+      draftProjectGit?.isGitRepo &&
+      draftProjectGit.worktreeSupported !== false
+  );
 
   const showInspectorDrawer = Boolean(activeAgent && state.inspectorOpen);
   const stageHeaderLeftPad = state.sidebarOpen
@@ -487,9 +494,6 @@ export function App() {
     activeAgent &&
       activeAgent.isolationMode === 'git_worktree' &&
       (activeAgent.worktreeBranch || activeAgent.worktreePath)
-  );
-  const idleProjectSelected = Boolean(
-    activeProject && activeProject.projectId !== GENERAL_PROJECT_ID
   );
 
   if (isBootingDesktop) {
@@ -596,6 +600,8 @@ export function App() {
         getProjectAgents={(projectId) => store.getProjectAgents(projectId)}
         activeProjectId={state.activeProjectId}
         activeAgentId={state.activeAgentId}
+        draftProjectId={state.newChatDraft?.projectId ?? null}
+        isStandaloneDraft={Boolean(state.newChatDraft && !state.newChatDraft.projectId)}
         collabGroups={state.collabGroups}
         collabMembers={state.collabMembers}
         pendingApprovalAgentIds={pendingApprovalAgentIds}
@@ -646,7 +652,7 @@ export function App() {
           className={`fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-3 pr-5 ${stageHeaderLeftPad}`}
         >
           <div className="pointer-events-none flex min-w-0 items-center gap-2.5">
-            {activeAgent && (
+            {activeAgent ? (
               <div className="flex min-w-0 items-baseline gap-2.5">
                 <h1 className="truncate text-[14.5px] font-semibold tracking-[-0.012em] text-[var(--ink-primary)]">
                   {activeAgent.displayName}
@@ -670,7 +676,39 @@ export function App() {
                   </span>
                 ) : null}
               </div>
-            )}
+            ) : isDraftMode && draftProject ? (
+              <div className="flex min-w-0 items-center gap-2">
+                <FolderSimple
+                  size={14}
+                  weight="regular"
+                  className="shrink-0 text-[var(--ink-secondary)]"
+                  aria-hidden="true"
+                />
+                <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+                  {draftProject.name}
+                </span>
+                <span className="shrink-0 text-[12.5px] text-[var(--ink-muted)]" aria-hidden="true">
+                  /
+                </span>
+                <span className="shrink-0 text-[12.5px] text-[var(--ink-muted)]">
+                  {m.stage.projectDraftBreadcrumb}
+                </span>
+                {draftProjectGit?.isGitRepo && draftBranchName && (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                    <GitBranch size={11} weight="regular" aria-hidden="true" />
+                    <span>
+                      {isDraftWorktree
+                        ? m.chat.isolatedBranch(draftBranchName)
+                        : m.chat.branchBadge(draftBranchName)}
+                    </span>
+                  </span>
+                )}
+              </div>
+            ) : isDraftMode ? (
+              <span className="truncate text-[13.5px] font-medium text-[var(--ink-secondary)]">
+                {m.stage.standaloneDraftBreadcrumb}
+              </span>
+            ) : null}
           </div>
 
           <div className="fg-no-drag flex shrink-0 items-center gap-2">
@@ -743,7 +781,9 @@ export function App() {
             /* State 1: Unconfigured — zero models enabled (NO chat composer) */
             <section className="flex flex-1 flex-col items-center justify-center px-8 pb-16 text-center">
               <div className="flex max-w-[440px] flex-col items-center gap-4">
-                <FugueMark size={26} className="text-[var(--ink-muted)]" />
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]">
+                  <FugueMark size={32} />
+                </div>
                 <h2 className="text-balance text-[20px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
                   {m.stage.setupTitle}
                 </h2>
@@ -762,25 +802,23 @@ export function App() {
               </div>
             </section>
           ) : (
-            /* State 2: Ready & Idle — models exist, no active chat/Agent selected (NO chat composer) */
+            /* State 2: Ready & Idle — models exist, no active chat/Agent/draft selected (NO chat composer) */
             <section className="flex flex-1 flex-col items-center justify-center px-8 pb-16 text-center">
               <div className="flex max-w-[380px] flex-col items-center gap-5">
-                <FugueMark size={24} className="text-[var(--ink-muted)] opacity-60" />
-                <p className="text-[14px] text-[var(--ink-secondary)]">
-                  {idleProjectSelected && activeProject ? activeProject.name : m.stage.idleTitle}
-                </p>
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]">
+                  <FugueMark size={32} />
+                </div>
+                <h2 className="text-balance text-[20px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+                  {m.stage.startNewWork}
+                </h2>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={handleIdleNewChat}
+                    onClick={() => store.startNewChatDraft(null)}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
                   >
                     <NotePencil size={15} weight="regular" aria-hidden="true" />
-                    <span>
-                      {idleProjectSelected
-                        ? m.projectSettings.newProjectAgent
-                        : m.stage.idleNewChat}
-                    </span>
+                    <span>{m.sidebar.newChat}</span>
                   </button>
                   <button
                     type="button"
@@ -836,6 +874,12 @@ export function App() {
                 ? (state.reasoningEffortByAgent[activeAgent.agentId] ?? 'default')
                 : (state.newChatDraft?.reasoningEffort ?? 'default')
             }
+            permissionPolicy={state.permissionPolicy}
+            permissionMode={
+              activeAgent
+                ? (activeAgent.permissionMode ?? state.permissionPolicy.mode)
+                : (state.newChatDraft?.permissionMode ?? state.permissionPolicy.mode)
+            }
             latestGauge={latestGauge}
             messages={agentMessages}
             activeActivity={activeAgent ? state.agentActivityById[activeAgent.agentId] : undefined}
@@ -851,14 +895,22 @@ export function App() {
             onOpenCitation={(docId, startLine, endLine) =>
               store.openCitation(docId, startLine, endLine)
             }
-            onResolveApproval={(callId, approved, feedback) => {
-              void store.resolveToolApproval(callId, approved, feedback);
+            onResolveApproval={(callId, approved, feedback, rememberForSession) => {
+              void store.resolveToolApproval(callId, approved, feedback, rememberForSession);
             }}
             onSelectAgent={(agentId) => store.selectAgent(agentId)}
             onOpenSettings={() => openSettings('providers', null, resolveActiveProviderTarget())}
+            onOpenPermissionSettings={() => openSettings('permissions')}
             onOpenInspector={() => store.toggleInspector(true)}
             onNewStandaloneChat={handleNewStandaloneChat}
             onUpdateAgentConfig={(agentId, patch) => store.updateAgentConfig(agentId, patch)}
+            onChangePermissionMode={(mode) => {
+              if (state.newChatDraft) {
+                store.setDraftPermissionMode(mode);
+              } else if (activeAgent) {
+                void store.updateAgentConfig(activeAgent.agentId, { permissionMode: mode });
+              }
+            }}
             onDraftProjectChange={(projectId) => store.setDraftProject(projectId)}
             onDraftAddProject={() => {
               void handleAddProjectFlow(true);
@@ -957,6 +1009,7 @@ export function App() {
         themePreference={state.themePreference}
         localePreference={state.localePreference}
         sendShortcut={state.sendShortcut}
+        permissionPolicy={state.permissionPolicy}
         credentials={state.providerCredentials}
         providerAccounts={state.providerAccounts}
         bridges={state.bridgeStatuses}
@@ -974,6 +1027,7 @@ export function App() {
         onChangeTheme={(pref) => store.setThemePreference(pref)}
         onChangeLocale={(pref) => store.setLocalePreference(pref)}
         onChangeSendShortcut={(pref) => store.setSendShortcut(pref)}
+        onUpdatePermissionPolicy={(patch) => store.updatePermissionPolicy(patch)}
         onSaveCredential={(provider, apiKey, baseUrl, providerId) =>
           store.setProviderCredential(provider, apiKey, baseUrl, providerId)
         }

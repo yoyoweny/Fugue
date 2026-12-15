@@ -3,6 +3,7 @@ import { mkdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
+  normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   type AgentEngineType,
   type AgentEventPayload,
@@ -14,6 +15,7 @@ import {
   type CollabGroup,
   type CollabGroupMember,
   type EventEnvelope,
+  type ExecutionPermissionMode,
   type PersistedPendingApproval,
   type ProjectInspectGitRpcResult,
   type ProjectWorkspace,
@@ -77,6 +79,7 @@ export interface CreateAgentParams {
   worktreePath?: string;
   worktreeBranch?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
   lifecycleState?: AgentLifecycleState;
 }
 
@@ -453,6 +456,17 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       reasoningEffort = normalized;
     }
 
+    let permissionMode: ExecutionPermissionMode | undefined;
+    if (params.permissionMode !== undefined) {
+      const normalized = normalizeExecutionPermissionMode(params.permissionMode);
+      if (!normalized) {
+        throw new OrchestratorValidationError(
+          `Unsupported permissionMode: ${String(params.permissionMode)}`
+        );
+      }
+      permissionMode = normalized;
+    }
+
     const agent: AgentInstanceSummary = {
       agentId: params.agentId?.trim() || `agent_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
       projectId: project.projectId,
@@ -474,6 +488,9 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     }
     if (reasoningEffort !== undefined) {
       agent.reasoningEffort = reasoningEffort;
+    }
+    if (permissionMode !== undefined) {
+      agent.permissionMode = permissionMode;
     }
 
     return this.store.insertAgent(agent);
@@ -575,13 +592,25 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       reasoningEffort = normalized;
     }
 
+    let permissionMode: ExecutionPermissionMode | undefined;
+    if (params.permissionMode !== undefined) {
+      const normalized = normalizeExecutionPermissionMode(params.permissionMode);
+      if (!normalized) {
+        throw new OrchestratorValidationError(
+          `Unsupported permissionMode: ${String(params.permissionMode)}`
+        );
+      }
+      permissionMode = normalized;
+    }
+
     const updated = this.store.updateAgentConfig({
       agentId,
       ...(displayName !== undefined ? { displayName } : {}),
       ...(engineType !== undefined ? { engineType } : {}),
       ...(modelId !== undefined ? { modelId } : {}),
       ...(isolationMode !== undefined ? { isolationMode } : {}),
-      ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(permissionMode !== undefined ? { permissionMode } : {})
     });
     if (!updated) {
       throw new OrchestratorNotFoundError(`Agent not found: ${agentId}`);

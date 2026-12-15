@@ -4,9 +4,12 @@ import {
   Books,
   Cpu,
   GearSix,
+  HandPalm,
   Key,
+  Lightning,
   MagnifyingGlass,
   Plug,
+  ShieldCheck,
   SlidersHorizontal,
   Terminal,
   Trash,
@@ -14,16 +17,20 @@ import {
 } from '@phosphor-icons/react';
 import {
   computeDefaultEffectiveContextLimit,
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
   EXPLICIT_REASONING_EFFORTS,
   inferProviderAccountId,
   normalizeReasoningEffort,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
+  type ExecutionPermissionMode,
+  type ExecutionPermissionPolicy,
   type KnowledgeCollection,
   type KnowledgeDocumentMeta,
   type ModelProfile,
   type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
+  type PermissionsUpdatePolicyRpcParams,
   type ProviderCredentialStatus,
   type ProviderDialect,
   type ProviderFamily,
@@ -50,7 +57,7 @@ import { SegmentedControl } from './ui/SegmentedControl';
 import { SelectMenu } from './ui/SelectMenu';
 import { Switch } from './ui/Switch';
 
-export type SettingsSection = 'general' | 'providers' | 'global-kb';
+export type SettingsSection = 'general' | 'providers' | 'permissions' | 'global-kb';
 
 export interface SettingsDialogProps {
   open: boolean;
@@ -69,6 +76,7 @@ export interface SettingsDialogProps {
   configuredModels: ProviderModelConfigItem[];
   fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;
   fetchedModelsByAccount?: Record<string, ProviderFetchedModelItem[]>;
+  permissionPolicy?: ExecutionPermissionPolicy;
   collections: KnowledgeCollection[];
   documents: KnowledgeDocumentMeta[];
   onClose: () => void;
@@ -96,6 +104,7 @@ export interface SettingsDialogProps {
   onUpdateModelConfig: (params: ModelUpdateConfigRpcParams) => Promise<void>;
   onRemoveModel?: (modelId: string) => Promise<void>;
   onConfigureBridge: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
+  onUpdatePermissionPolicy?: (patch: PermissionsUpdatePolicyRpcParams) => Promise<void>;
   onInspectDocument: (docId: string) => void;
   onCreateKbCollection?: (input: CreateKbCollectionInput) => Promise<void>;
   onIngestKbDocument?: (input: IngestKbDocumentInput) => Promise<void>;
@@ -282,6 +291,7 @@ export function SettingsDialog({
   configuredModels,
   fetchedModelsByProvider,
   fetchedModelsByAccount,
+  permissionPolicy,
   collections,
   documents,
   onClose,
@@ -295,12 +305,14 @@ export function SettingsDialog({
   onUpdateModelConfig,
   onRemoveModel,
   onConfigureBridge,
+  onUpdatePermissionPolicy,
   onInspectDocument,
   onCreateKbCollection,
   onIngestKbDocument,
   onDeleteKbDocument
 }: SettingsDialogProps) {
   const m = getMessages(locale);
+  const effectivePolicy = permissionPolicy ?? DEFAULT_EXECUTION_PERMISSION_POLICY;
 
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [selectedProvider, setSelectedProvider] = useState<ProviderSelectionId>('openai');
@@ -310,6 +322,9 @@ export function SettingsDialog({
   const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
   const [manualModelDraft, setManualModelDraft] = useState('');
   const [modelSearchQuery, setModelSearchQuery] = useState('');
+  const [allowedPrefixDraft, setAllowedPrefixDraft] = useState('');
+  const [deniedPatternDraft, setDeniedPatternDraft] = useState('');
+  const [busyPermission, setBusyPermission] = useState(false);
   const [fetchStatusNote, setFetchStatusNote] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
@@ -337,6 +352,8 @@ export function SettingsDialog({
     setFetchStatusNote(null);
     setManualModelDraft('');
     setModelSearchQuery('');
+    setAllowedPrefixDraft('');
+    setDeniedPatternDraft('');
 
     const normalizedInitial = initialProviderId?.trim().toLowerCase();
     if (isProviderSelectionId(normalizedInitial)) {
@@ -822,9 +839,83 @@ export function SettingsDialog({
     }
   };
 
+  const applyPermissionPatch = async (patch: PermissionsUpdatePolicyRpcParams) => {
+    if (!onUpdatePermissionPolicy) {
+      return;
+    }
+    setError(null);
+    setBusyPermission(true);
+    try {
+      await onUpdatePermissionPolicy(patch);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyPermission(false);
+    }
+  };
+
+  const handleAddAllowedPrefix = async () => {
+    const next = allowedPrefixDraft.replace(/[\r\n]+/g, ' ').trim();
+    if (!next) {
+      return;
+    }
+    setAllowedPrefixDraft('');
+    if (effectivePolicy.allowedCommandPrefixes.includes(next)) {
+      return;
+    }
+    await applyPermissionPatch({
+      allowedCommandPrefixes: [...effectivePolicy.allowedCommandPrefixes, next]
+    });
+  };
+
+  const handleRemoveAllowedPrefix = async (prefix: string) => {
+    await applyPermissionPatch({
+      allowedCommandPrefixes: effectivePolicy.allowedCommandPrefixes.filter((item) => item !== prefix)
+    });
+  };
+
+  const handleAddDeniedPattern = async () => {
+    const noNewlines = deniedPatternDraft.replace(/[\r\n]+/g, ' ');
+    const trimmed = noNewlines.trim();
+    if (!trimmed) {
+      return;
+    }
+    const next =
+      noNewlines.endsWith(' ') && !noNewlines.startsWith(' ') ? `${trimmed} ` : trimmed;
+    setDeniedPatternDraft('');
+    if (effectivePolicy.deniedCommandPatterns.includes(next)) {
+      return;
+    }
+    await applyPermissionPatch({
+      deniedCommandPatterns: [...effectivePolicy.deniedCommandPatterns, next]
+    });
+  };
+
+  const handleRemoveDeniedPattern = async (pattern: string) => {
+    await applyPermissionPatch({
+      deniedCommandPatterns: effectivePolicy.deniedCommandPatterns.filter((item) => item !== pattern)
+    });
+  };
+
+  const handleResetDeniedPatterns = async () => {
+    await applyPermissionPatch({
+      deniedCommandPatterns: [...DEFAULT_EXECUTION_PERMISSION_POLICY.deniedCommandPatterns]
+    });
+  };
+
+  const permissionModeOptions: ReadonlyArray<{
+    mode: ExecutionPermissionMode;
+    icon: typeof ShieldCheck;
+  }> = [
+    { mode: 'auto', icon: ShieldCheck },
+    { mode: 'ask', icon: HandPalm },
+    { mode: 'full_auto', icon: Lightning }
+  ];
+
   const navItems: { id: SettingsSection; label: string; icon: typeof SlidersHorizontal }[] = [
     { id: 'general', label: m.settings.navGeneral, icon: SlidersHorizontal },
     { id: 'providers', label: m.settings.navProviders, icon: Cpu },
+    { id: 'permissions', label: m.settings.permissionsNav, icon: ShieldCheck },
     { id: 'global-kb', label: m.settings.navGlobalKb, icon: Books }
   ];
 
@@ -880,7 +971,9 @@ export function SettingsDialog({
                   ? m.settings.navGeneral
                   : section === 'providers'
                     ? m.settings.navProviders
-                    : m.settings.navGlobalKb}
+                    : section === 'permissions'
+                      ? m.permissions.title
+                      : m.settings.navGlobalKb}
               </h2>
               <button
                 type="button"
@@ -1627,6 +1720,285 @@ export function SettingsDialog({
                         </p>
                       </section>
                     )}
+                  </div>
+                </div>
+              )}
+
+              {/* Permissions & Execution Safety (live-persisted, flat borderless tonal layout) */}
+              {section === 'permissions' && (
+                <div className="flex flex-col gap-3">
+                  <p className="text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
+                    {m.permissions.subtitle}
+                  </p>
+
+                  <div className="flex flex-col divide-y divide-[var(--edge-whisper)]">
+                    {/* 1. Default Execution Mode */}
+                    <div className="flex flex-col gap-3 py-4 first:pt-1">
+                      <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                        {m.permissions.defaultModeLabel}
+                      </span>
+                      <div
+                        role="radiogroup"
+                        aria-label={m.permissions.defaultModeLabel}
+                        className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+                      >
+                        {permissionModeOptions.map(({ mode, icon: ModeIcon }) => {
+                          const selected = effectivePolicy.mode === mode;
+                          const copy = m.permissions.modes[mode];
+                          return (
+                            <button
+                              key={mode}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected}
+                              disabled={busyPermission}
+                              onClick={() => void applyPermissionPatch({ mode })}
+                              className={`flex flex-col items-start gap-1.5 rounded-xl p-3 text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                                selected
+                                  ? 'bg-[var(--accent-soft)] ring-1 ring-inset ring-[var(--accent-selection)]'
+                                  : 'bg-[var(--surface-field)] hover:bg-[var(--surface-active)]'
+                              }`}
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <ModeIcon
+                                  size={15}
+                                  weight={selected ? 'fill' : 'regular'}
+                                  aria-hidden="true"
+                                  className={
+                                    mode === 'full_auto'
+                                      ? 'text-[var(--tone-amber)]'
+                                      : selected
+                                        ? 'text-[var(--accent-ink)]'
+                                        : 'text-[var(--ink-muted)]'
+                                  }
+                                />
+                                <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+                                  {copy.label}
+                                </span>
+                              </div>
+                              <span className="text-[11.5px] leading-relaxed text-[var(--ink-muted)]">
+                                {copy.description}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {effectivePolicy.mode === 'full_auto' && (
+                        <div
+                          role="status"
+                          className="rounded-xl bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-amber)]"
+                        >
+                          {m.permissions.fullAutoCaution}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 2. Workspace File-Edit Policy */}
+                    <div className="flex items-center justify-between gap-4 py-4">
+                      <div className="min-w-0 flex flex-col gap-0.5">
+                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                          {m.permissions.workspaceWriteLabel}
+                        </span>
+                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                          {effectivePolicy.mode === 'ask'
+                            ? m.permissions.workspaceWriteDisabledAsk
+                            : effectivePolicy.mode === 'full_auto'
+                              ? m.permissions.workspaceWriteDisabledFull
+                              : m.permissions.workspaceWriteDesc}
+                        </span>
+                      </div>
+                      <Switch
+                        checked={
+                          effectivePolicy.mode === 'ask'
+                            ? false
+                            : effectivePolicy.mode === 'full_auto'
+                              ? true
+                              : effectivePolicy.workspaceWritePolicy === 'auto'
+                        }
+                        disabled={busyPermission || effectivePolicy.mode !== 'auto'}
+                        ariaLabel={m.permissions.workspaceWriteLabel}
+                        onCheckedChange={(checked) =>
+                          void applyPermissionPatch({
+                            workspaceWritePolicy: checked ? 'auto' : 'ask'
+                          })
+                        }
+                      />
+                    </div>
+
+                    {/* 3. Safe Read-Only Shell */}
+                    <div className="flex items-center justify-between gap-4 py-4">
+                      <div className="min-w-0 flex flex-col gap-0.5">
+                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                          {m.permissions.safeShellLabel}
+                        </span>
+                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                          {effectivePolicy.mode === 'ask'
+                            ? m.permissions.safeShellDisabledAsk
+                            : effectivePolicy.mode === 'full_auto'
+                              ? m.permissions.safeShellDisabledFull
+                              : m.permissions.safeShellDesc}
+                        </span>
+                      </div>
+                      <Switch
+                        checked={
+                          effectivePolicy.mode === 'ask'
+                            ? false
+                            : effectivePolicy.mode === 'full_auto'
+                              ? true
+                              : effectivePolicy.allowSafeReadOnlyShell
+                        }
+                        disabled={busyPermission || effectivePolicy.mode !== 'auto'}
+                        ariaLabel={m.permissions.safeShellLabel}
+                        onCheckedChange={(checked) =>
+                          void applyPermissionPatch({ allowSafeReadOnlyShell: checked })
+                        }
+                      />
+                    </div>
+
+                    {/* 4. Allowed Command Prefixes */}
+                    <div className="flex flex-col gap-2.5 py-4">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                          {m.permissions.allowedPrefixesLabel}
+                        </span>
+                        <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                          {m.permissions.allowedPrefixesDesc}
+                        </span>
+                      </div>
+
+                      {effectivePolicy.allowedCommandPrefixes.length === 0 ? (
+                        <span className="text-[12px] text-[var(--ink-muted)]">
+                          {m.permissions.allowedPrefixesEmpty}
+                        </span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {effectivePolicy.allowedCommandPrefixes.map((prefix) => (
+                            <span
+                              key={prefix}
+                              className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--surface-field)] pl-2.5 pr-1.5 py-1 font-mono text-[11.5px] text-[var(--ink-primary)]"
+                            >
+                              <span className="min-w-0 truncate whitespace-nowrap">{prefix}</span>
+                              <button
+                                type="button"
+                                disabled={busyPermission}
+                                aria-label={`${m.permissions.removeRule}: ${prefix}`}
+                                title={m.permissions.removeRule}
+                                onClick={() => void handleRemoveAllowedPrefix(prefix)}
+                                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] disabled:opacity-45 transition-colors cursor-pointer"
+                              >
+                                <X size={11} weight="bold" aria-hidden="true" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <input
+                          type="text"
+                          value={allowedPrefixDraft}
+                          onChange={(e) => setAllowedPrefixDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === 'Enter' &&
+                              !e.nativeEvent.isComposing &&
+                              allowedPrefixDraft.trim()
+                            ) {
+                              e.preventDefault();
+                              void handleAddAllowedPrefix();
+                            }
+                          }}
+                          placeholder={m.permissions.allowedPrefixesPlaceholder}
+                          className="flex-1 min-w-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyPermission || !allowedPrefixDraft.trim()}
+                          onClick={() => void handleAddAllowedPrefix()}
+                          className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                        >
+                          {m.permissions.addRule}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 5. Denied Command Patterns */}
+                    <div className="flex flex-col gap-2.5 py-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex flex-col gap-0.5">
+                          <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {m.permissions.deniedPatternsLabel}
+                          </span>
+                          <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                            {m.permissions.deniedPatternsDesc}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busyPermission}
+                          onClick={() => void handleResetDeniedPatterns()}
+                          className="shrink-0 rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45 transition-colors cursor-pointer"
+                        >
+                          {m.permissions.resetDefaults}
+                        </button>
+                      </div>
+
+                      {effectivePolicy.deniedCommandPatterns.length === 0 ? (
+                        <span className="text-[12px] text-[var(--ink-muted)]">
+                          {m.permissions.deniedPatternsEmpty}
+                        </span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {effectivePolicy.deniedCommandPatterns.map((pattern) => (
+                            <span
+                              key={pattern}
+                              className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--tone-rose-soft)] pl-2.5 pr-1.5 py-1 font-mono text-[11.5px] text-[var(--tone-rose)]"
+                            >
+                              <span className="min-w-0 truncate whitespace-nowrap">{pattern}</span>
+                              <button
+                                type="button"
+                                disabled={busyPermission}
+                                aria-label={`${m.permissions.removeRule}: ${pattern}`}
+                                title={m.permissions.removeRule}
+                                onClick={() => void handleRemoveDeniedPattern(pattern)}
+                                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
+                              >
+                                <X size={11} weight="bold" aria-hidden="true" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <input
+                          type="text"
+                          value={deniedPatternDraft}
+                          onChange={(e) => setDeniedPatternDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === 'Enter' &&
+                              !e.nativeEvent.isComposing &&
+                              deniedPatternDraft.trim()
+                            ) {
+                              e.preventDefault();
+                              void handleAddDeniedPattern();
+                            }
+                          }}
+                          placeholder={m.permissions.deniedPatternsPlaceholder}
+                          className="flex-1 min-w-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyPermission || !deniedPatternDraft.trim()}
+                          onClick={() => void handleAddDeniedPattern()}
+                          className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                        >
+                          {m.permissions.addRule}
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </div>
               )}

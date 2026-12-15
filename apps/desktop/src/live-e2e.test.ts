@@ -1,7 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -1277,6 +1277,426 @@ describe(
       const walStat = await stat(walPath);
       expect(walStat.size).toBe(0);
     }
+  });
+
+  it('E2E-10: explores a project with zero approvals (list_dir, find_files, read_file, safe read-only run_shell) and persists toolSteps across daemon restart', async () => {
+    const { dataDir, upstream, daemon, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const workspaceDir = await makeTempDir('fugue-live-e2e-explore-');
+    await mkdir(path.join(workspaceDir, 'src'), { recursive: true });
+    await writeFile(
+      path.join(workspaceDir, 'README.md'),
+      '# Demo Project\nFugue E2E-10 Workspace Overview\n',
+      'utf8'
+    );
+    await writeFile(
+      path.join(workspaceDir, 'src', 'index.ts'),
+      "export const FUGUE_EXPLORE_MARKER = 'v0.2.8-ready';\n",
+      'utf8'
+    );
+
+    const project = await store.registerProject('dify', workspaceDir);
+    const agent = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Repo Explorer',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+
+    let sawApproval = false;
+    const unsubWatch = store.subscribe(() => {
+      if (store.getSnapshot().approvals.length > 0) {
+        sawApproval = true;
+      }
+    });
+    cleanups.push(unsubWatch);
+
+    const safeShellCmd = 'ls -la && echo "---" && cat README.md 2>/dev/null | head -50';
+    upstream.setChatHandler((req, idx, res) => {
+      if (idx === 0) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['先列出项目顶层目录'],
+            toolCalls: [{ callId: 'call_exp_1', name: 'list_dir', args: { path: '.' } }]
+          })
+        );
+        return;
+      }
+      if (idx === 1) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['查找 TypeScript 源文件'],
+            toolCalls: [{ callId: 'call_exp_2', name: 'find_files', args: { pattern: '*.ts' } }]
+          })
+        );
+        return;
+      }
+      if (idx === 2) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['读取 README.md'],
+            toolCalls: [{ callId: 'call_exp_3', name: 'read_file', args: { path: 'README.md' } }]
+          })
+        );
+        return;
+      }
+      if (idx === 3) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            thinking: ['执行只读 shell 检查'],
+            toolCalls: [{ callId: 'call_exp_4', name: 'run_shell', args: { command: safeShellCmd } }]
+          })
+        );
+        return;
+      }
+      const serialized = JSON.stringify(req.body?.messages ?? []);
+      expect(serialized).toContain('README.md');
+      expect(serialized).toContain('src/index.ts');
+      expect(serialized).toContain('Fugue E2E-10 Workspace Overview');
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['已完成项目快速熟悉：包含 README.md 和 src/index.ts。']
+        })
+      );
+    });
+
+    await store.sendPrompt('快速熟悉本项目');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        s.messages.some(
+          (m) =>
+            m.agentId === agent.agentId &&
+            m.role === 'assistant' &&
+            m.text.includes('已完成项目快速熟悉')
+        ),
+      'E2E-10 exploration complete'
+    );
+
+    expect(sawApproval).toBe(false);
+    expect(store.getSnapshot().approvals).toHaveLength(0);
+    expect(upstream.chatRequests).toHaveLength(5);
+
+    const liveAsst = store
+      .getSnapshot()
+      .messages.find(
+        (m) =>
+          m.agentId === agent.agentId &&
+          m.role === 'assistant' &&
+          m.text.includes('已完成项目快速熟悉')
+      );
+    expect(liveAsst?.toolSteps).toBeDefined();
+    expect(liveAsst!.toolSteps!.map((s) => s.toolName)).toEqual([
+      'list_dir',
+      'find_files',
+      'read_file',
+      'run_shell'
+    ]);
+    for (const step of liveAsst!.toolSteps!) {
+      expect(step.status).toBe('completed');
+      expect(step.ok).toBe(true);
+      expect(step.outputPreview && step.outputPreview.length > 0).toBe(true);
+    }
+
+    // Restart daemon gracefully and verify toolSteps persist via session.getHistory
+    unsubWatch();
+    store.dispose();
+    const exitCode = await daemon.stopGracefully();
+    expect(exitCode).toBe(0);
+
+    const daemon2 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon2.stopGracefully();
+    });
+    const store2 = await connectLiveStore(daemon2);
+    cleanups.push(() => store2.dispose());
+
+    store2.selectAgent(agent.agentId);
+    const hydratedSnap = await waitForState(
+      store2,
+      (s) =>
+        s.messages.some(
+          (m) =>
+            m.agentId === agent.agentId &&
+            m.role === 'assistant' &&
+            m.text.includes('已完成项目快速熟悉') &&
+            (m.toolSteps?.length ?? 0) === 4
+        ),
+      'E2E-10 hydrated toolSteps after restart'
+    );
+
+    const hydratedAsst = hydratedSnap.messages.find(
+      (m) =>
+        m.agentId === agent.agentId &&
+        m.role === 'assistant' &&
+        m.text.includes('已完成项目快速熟悉')
+    );
+    expect(hydratedAsst?.toolSteps?.map((s) => s.toolName)).toEqual([
+      'list_dir',
+      'find_files',
+      'read_file',
+      'run_shell'
+    ]);
+    for (const step of hydratedAsst!.toolSteps!) {
+      expect(step.status).toBe('completed');
+      expect(step.ok).toBe(true);
+      expect(step.outputPreview && step.outputPreview.length > 0).toBe(true);
+    }
+  });
+
+  it('E2E-11: enforces execution permission modes, persists policy across restart, remembers session rules, protects denylist under full_auto, and gates write_file under ask', async () => {
+    const { dataDir, upstream, daemon, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const workspaceDir = await makeTempDir('fugue-live-e2e-perms-');
+    const project = await store.registerProject('Perms Repo', workspaceDir);
+    const agent = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Policy Agent',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+
+    // Verify default permissionPolicy & persistence across daemon restart
+    expect(store.getSnapshot().permissionPolicy.mode).toBe('auto');
+    expect(store.getSnapshot().permissionPolicy.workspaceWritePolicy).toBe('auto');
+    expect(store.getSnapshot().permissionPolicy.allowSafeReadOnlyShell).toBe(true);
+
+    await store.updatePermissionPolicy({
+      allowedCommandPrefixes: ['git status', 'pnpm test']
+    });
+    expect(store.getSnapshot().permissionPolicy.allowedCommandPrefixes).toEqual([
+      'git status',
+      'pnpm test'
+    ]);
+
+    store.dispose();
+    const exitCode = await daemon.stopGracefully();
+    expect(exitCode).toBe(0);
+
+    const daemon2 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon2.stopGracefully();
+    });
+    const store2 = await connectLiveStore(daemon2);
+    cleanups.push(() => store2.dispose());
+
+    expect(store2.getSnapshot().permissionPolicy.mode).toBe('auto');
+    expect(store2.getSnapshot().permissionPolicy.allowedCommandPrefixes).toEqual([
+      'git status',
+      'pnpm test'
+    ]);
+    store2.selectAgent(agent.agentId);
+
+    // Phase A (auto mode): mutating run_shell triggers approval; rememberForSession allows subsequent `touch b.txt`
+    let phase = 'remember';
+    let phaseTurn = 0;
+    upstream.setChatHandler((_req, _idx, res) => {
+      if (phase === 'remember') {
+        if (phaseTurn === 0) {
+          phaseTurn += 1;
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [{ callId: 'call_touch_a', name: 'run_shell', args: { command: 'touch a.txt' } }]
+            })
+          );
+          return;
+        }
+        if (phaseTurn === 1) {
+          phaseTurn += 1;
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [{ callId: 'call_touch_b', name: 'run_shell', args: { command: 'touch b.txt' } }]
+            })
+          );
+          return;
+        }
+        writeSseChunks(
+          res,
+          makeChatSsePayload({ text: ['Both touch commands succeeded.'] })
+        );
+        return;
+      }
+
+      if (phase === 'denylist') {
+        if (phaseTurn === 0) {
+          phaseTurn += 1;
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [{ callId: 'call_sudo_ls', name: 'run_shell', args: { command: 'sudo ls' } }]
+            })
+          );
+          return;
+        }
+        writeSseChunks(
+          res,
+          makeChatSsePayload({ text: ['Sudo command was blocked by approval rejection.'] })
+        );
+        return;
+      }
+
+      if (phase === 'ask_write') {
+        if (phaseTurn === 0) {
+          phaseTurn += 1;
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_write_asked',
+                  name: 'write_file',
+                  args: { path: 'asked.txt', content: 'approved-write' }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        writeSseChunks(
+          res,
+          makeChatSsePayload({ text: ['Wrote asked.txt after approval.'] })
+        );
+      }
+    });
+
+    await store2.sendPrompt('Create a.txt then b.txt');
+    const approvalA = await waitForState(
+      store2,
+      (s) =>
+        s.approvals.some(
+          (a) => a.agentId === agent.agentId && a.callId === 'call_touch_a' && a.status === 'pending'
+        ),
+      'Approval required for touch a.txt'
+    );
+    expect(approvalA.approvals.find((a) => a.callId === 'call_touch_a')?.toolName).toBe('run_shell');
+
+    // Approve with rememberForSession = true -> touch b.txt must NOT ask again!
+    await store2.resolveToolApproval('call_touch_a', true, undefined, true);
+    await waitForState(
+      store2,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        s.messages.some(
+          (m) => m.agentId === agent.agentId && m.text.includes('Both touch commands succeeded.')
+        ),
+      'Both touch commands completed'
+    );
+    expect(store2.getSnapshot().approvals.some((a) => a.callId === 'call_touch_b')).toBe(false);
+    expect(existsSync(path.join(workspaceDir, 'a.txt'))).toBe(true);
+    expect(existsSync(path.join(workspaceDir, 'b.txt'))).toBe(true);
+
+    // Phase B (full_auto mode): denylisted `sudo ls` STILL requires approval
+    await store2.updatePermissionPolicy({ mode: 'full_auto' });
+    expect(store2.getSnapshot().permissionPolicy.mode).toBe('full_auto');
+    phase = 'denylist';
+    phaseTurn = 0;
+
+    await store2.sendPrompt('Try sudo ls');
+    await waitForState(
+      store2,
+      (s) =>
+        s.approvals.some(
+          (a) => a.agentId === agent.agentId && a.callId === 'call_sudo_ls' && a.status === 'pending'
+        ),
+      'Denylisted sudo ls still triggers approval under full_auto'
+    );
+    await store2.resolveToolApproval('call_sudo_ls', false, 'Denied by policy test', false);
+    await waitForState(
+      store2,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        s.messages.some(
+          (m) =>
+            m.agentId === agent.agentId &&
+            m.text.includes('Sudo command was blocked by approval rejection.')
+        ),
+      'Denylisted sudo run finished after rejection'
+    );
+
+    // Phase C (per-agent permissionMode: 'ask'): write_file requires explicit approval
+    await store2.updateAgentConfig(agent.agentId, { permissionMode: 'ask' });
+    expect(
+      store2.getSnapshot().agents.find((a) => a.agentId === agent.agentId)?.permissionMode
+    ).toBe('ask');
+    phase = 'ask_write';
+    phaseTurn = 0;
+
+    await store2.sendPrompt('Write asked.txt');
+    await waitForState(
+      store2,
+      (s) =>
+        s.approvals.some(
+          (a) =>
+            a.agentId === agent.agentId && a.callId === 'call_write_asked' && a.status === 'pending'
+        ),
+      'write_file triggers approval under per-agent ask mode'
+    );
+    await store2.resolveToolApproval('call_write_asked', true, undefined, false);
+    await waitForState(
+      store2,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        s.messages.some(
+          (m) => m.agentId === agent.agentId && m.text.includes('Wrote asked.txt after approval.')
+        ),
+      'write_file succeeded after approval'
+    );
+    expect(existsSync(path.join(workspaceDir, 'asked.txt'))).toBe(true);
+    expect(await readFile(path.join(workspaceDir, 'asked.txt'), 'utf8')).toBe('approved-write');
+  });
+
+  it('E2E-12: opens Project New-Agent Draft immediately on registerProject and selectProject for 0-agent projects (zero dead-end onboarding)', async () => {
+    const { upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const dirA = await makeTempDir('fugue-live-e2e-onboard-a-');
+    const dirB = await makeTempDir('fugue-live-e2e-onboard-b-');
+
+    const projA = await store.registerProject('dify', dirA);
+    expect(store.getSnapshot().activeProjectId).toBe(projA.projectId);
+    expect(store.getSnapshot().newChatDraft).not.toBeNull();
+    expect(store.getSnapshot().newChatDraft?.projectId).toBe(projA.projectId);
+
+    // Switching to standalone draft then selecting 0-agent projA re-opens projA draft immediately
+    store.startNewChatDraft(null);
+    expect(store.getSnapshot().newChatDraft?.projectId).toBeNull();
+
+    store.selectProject(projA.projectId);
+    expect(store.getSnapshot().activeProjectId).toBe(projA.projectId);
+    expect(store.getSnapshot().newChatDraft).not.toBeNull();
+    expect(store.getSnapshot().newChatDraft?.projectId).toBe(projA.projectId);
+
+    // Registering a second project immediately opens its draft too
+    const projB = await store.registerProject('second-repo', dirB);
+    expect(store.getSnapshot().newChatDraft?.projectId).toBe(projB.projectId);
+
+    // Creating an agent in projA clears draft; selecting projA activates that agent while selecting empty projB opens projB draft
+    const agentA = await store.createAgent({
+      projectId: projA.projectId,
+      displayName: 'Alpha Worker',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+    expect(store.getSnapshot().newChatDraft).toBeNull();
+    expect(store.getSnapshot().activeAgentId).toBe(agentA.agentId);
+
+    store.selectProject(projB.projectId);
+    expect(store.getSnapshot().newChatDraft?.projectId).toBe(projB.projectId);
+
+    store.selectProject(projA.projectId);
+    expect(store.getSnapshot().newChatDraft).toBeNull();
+    expect(store.getSnapshot().activeAgentId).toBe(agentA.agentId);
   });
   }
 );

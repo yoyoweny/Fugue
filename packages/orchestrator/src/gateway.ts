@@ -9,8 +9,10 @@ import type {
 import {
   computeDefaultEffectiveContextLimit,
   computeOutputReserve,
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
+  normalizeExecutionPermissionMode,
   normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
   validateSweetSpotConfig,
@@ -24,6 +26,7 @@ import {
   type BridgeStatusSummary,
   type DaemonHandshakeBeacon,
   type EventEnvelope,
+  type ExecutionPermissionMode,
   type ExplicitReasoningEffort,
   type JsonRpcErrorFrame,
   type JsonRpcRequest,
@@ -35,6 +38,9 @@ import {
   type ModelProfile,
   type ModelRemoveConfigRpcResult,
   type ModelTrustDomain,
+  type PermissionsGetPolicyRpcResult,
+  type PermissionsUpdatePolicyRpcParams,
+  type PermissionsUpdatePolicyRpcResult,
   type PersistedPendingApproval,
   type ProjectDeleteRpcResult,
   type ProjectInspectGitRpcResult,
@@ -56,7 +62,8 @@ import {
   type SessionSubscribeRpcResult,
   type TemporalDocStatus,
   type ThinkingSupportMode,
-  type WorkspaceIsolationMode
+  type WorkspaceIsolationMode,
+  type WorkspaceWritePolicy
 } from '@fugue/protocol';
 import {
   fetchProviderModels,
@@ -301,6 +308,37 @@ function normalizeModelBaseUrl(
     trimmed = trimmed.slice(0, -'/models'.length).replace(/\/+$/, '');
   }
   return trimmed;
+}
+
+function readRpcOptionalPermissionMode(
+  params: Record<string, unknown>,
+  field = 'permissionMode'
+): ExecutionPermissionMode | undefined {
+  const val = readRpcOptionalString(params, field);
+  if (val === undefined) {
+    return undefined;
+  }
+  const normalized = normalizeExecutionPermissionMode(val);
+  if (!normalized) {
+    throw new OrchestratorValidationError(
+      `RPC parameter "${field}" must be one of auto|ask|full_auto, got "${val}".`
+    );
+  }
+  return normalized;
+}
+
+function readRpcOptionalStringArray(
+  params: Record<string, unknown>,
+  field: string
+): string[] | undefined {
+  const val = params[field];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (!Array.isArray(val) || !val.every((item): item is string => typeof item === 'string')) {
+    throw new OrchestratorValidationError(`RPC parameter "${field}" must be an array of strings.`);
+  }
+  return val;
 }
 
 function readRpcOptionalReasoningEffort(
@@ -712,11 +750,15 @@ export class LocalDaemonGateway {
       };
       const baseBranch = readRpcOptionalString(params, 'baseBranch')?.trim() || undefined;
       const reasoningEffort = readRpcOptionalReasoningEffort(params);
+      const permissionMode = readRpcOptionalPermissionMode(params);
       if (baseBranch !== undefined) {
         createParams.baseBranch = baseBranch;
       }
       if (reasoningEffort !== undefined) {
         createParams.reasoningEffort = reasoningEffort;
+      }
+      if (permissionMode !== undefined) {
+        createParams.permissionMode = permissionMode;
       }
 
       if (
@@ -802,6 +844,7 @@ export class LocalDaemonGateway {
         );
       }
       const reasoningEffort = readRpcOptionalReasoningEffort(params);
+      const permissionMode = readRpcOptionalPermissionMode(params);
 
       const existing = this.orchestrator.store.getAgent(agentId);
       if (!existing) {
@@ -873,7 +916,8 @@ export class LocalDaemonGateway {
         ...(rawIsolationMode !== undefined
           ? { isolationMode: rawIsolationMode as WorkspaceIsolationMode }
           : {}),
-        ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        ...(permissionMode !== undefined ? { permissionMode } : {})
       });
 
       if (provisionedWorktree) {
@@ -1031,6 +1075,7 @@ export class LocalDaemonGateway {
         const activeSubPath = readRpcOptionalString(params, 'activeSubPath');
         const compactFocus = readRpcOptionalString(params, 'compactFocus');
         const reasoningEffort = readRpcOptionalReasoningEffort(params);
+        const permissionMode = readRpcOptionalPermissionMode(params);
 
         let hardConstraints: string[] | undefined;
         if (params.hardConstraints !== undefined && params.hardConstraints !== null) {
@@ -1054,7 +1099,8 @@ export class LocalDaemonGateway {
           ...(hardConstraints !== undefined ? { hardConstraints } : {}),
           ...(activeSubPath !== undefined ? { activeSubPath } : {}),
           ...(compactFocus !== undefined ? { compactFocus } : {}),
-          ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(permissionMode !== undefined ? { permissionMode } : {})
         };
         return sessionHost.sendPrompt(sendParams);
       });
@@ -1070,6 +1116,15 @@ export class LocalDaemonGateway {
             throw new OrchestratorValidationError('RPC parameter "approved" must be a boolean.');
           }
           const feedback = readRpcOptionalString(params, 'feedback');
+          let rememberForSession: boolean | undefined;
+          if (params.rememberForSession !== undefined && params.rememberForSession !== null) {
+            if (typeof params.rememberForSession !== 'boolean') {
+              throw new OrchestratorValidationError(
+                'RPC parameter "rememberForSession" must be a boolean.'
+              );
+            }
+            rememberForSession = params.rememberForSession;
+          }
 
           const approveParams: SessionApproveToolRpcParams = {
             projectId,
@@ -1077,7 +1132,8 @@ export class LocalDaemonGateway {
             runId,
             callId,
             approved: params.approved,
-            ...(feedback !== undefined ? { feedback } : {})
+            ...(feedback !== undefined ? { feedback } : {}),
+            ...(rememberForSession !== undefined ? { rememberForSession } : {})
           };
           return sessionHost.resolveToolApproval(approveParams);
         }
@@ -1121,13 +1177,16 @@ export class LocalDaemonGateway {
         const modelId =
           rawModelId && rawModelId.trim().length > 0 ? rawModelId.trim() : defaultModelId;
         const reasoningEffort = readRpcOptionalReasoningEffort(params);
+        const permissionMode = readRpcOptionalPermissionMode(params);
 
         const generalProject = await this.orchestrator.ensureGeneralWorkspace(generalRoot);
         const created = await this.orchestrator.createAgent({
           projectId: generalProject.projectId,
           displayName,
           engineType,
-          modelId
+          modelId,
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(permissionMode !== undefined ? { permissionMode } : {})
         });
         if (reasoningEffort !== undefined) {
           this.sessionHost?.setAgentReasoningEffort?.(created.agentId, reasoningEffort);
@@ -1594,6 +1653,67 @@ export class LocalDaemonGateway {
         return updatedProfile;
       });
     }
+
+    this.registerMethod('permissions.getPolicy', (): PermissionsGetPolicyRpcResult => ({
+      policy: this.runtimeSettings
+        ? this.runtimeSettings.getPermissionPolicy()
+        : {
+            ...DEFAULT_EXECUTION_PERMISSION_POLICY,
+            allowedCommandPrefixes: [...DEFAULT_EXECUTION_PERMISSION_POLICY.allowedCommandPrefixes],
+            deniedCommandPatterns: [...DEFAULT_EXECUTION_PERMISSION_POLICY.deniedCommandPatterns]
+          }
+    }));
+
+    this.registerMethod(
+      'permissions.updatePolicy',
+      async (params): Promise<PermissionsUpdatePolicyRpcResult> => {
+        if (!this.runtimeSettings) {
+          throw new OrchestratorValidationError(
+            'Runtime settings store is not enabled on this daemon gateway.'
+          );
+        }
+        const mode = readRpcOptionalPermissionMode(params, 'mode');
+        const rawWorkspaceWrite = readRpcOptionalString(params, 'workspaceWritePolicy');
+        if (
+          rawWorkspaceWrite !== undefined &&
+          rawWorkspaceWrite !== 'auto' &&
+          rawWorkspaceWrite !== 'ask'
+        ) {
+          throw new OrchestratorValidationError(
+            `RPC parameter "workspaceWritePolicy" must be auto|ask, got "${rawWorkspaceWrite}".`
+          );
+        }
+        let allowSafeReadOnlyShell: boolean | undefined;
+        if (
+          params.allowSafeReadOnlyShell !== undefined &&
+          params.allowSafeReadOnlyShell !== null
+        ) {
+          if (typeof params.allowSafeReadOnlyShell !== 'boolean') {
+            throw new OrchestratorValidationError(
+              'RPC parameter "allowSafeReadOnlyShell" must be a boolean.'
+            );
+          }
+          allowSafeReadOnlyShell = params.allowSafeReadOnlyShell;
+        }
+        const allowedCommandPrefixes = readRpcOptionalStringArray(
+          params,
+          'allowedCommandPrefixes'
+        );
+        const deniedCommandPatterns = readRpcOptionalStringArray(params, 'deniedCommandPatterns');
+
+        const patch: PermissionsUpdatePolicyRpcParams = {
+          ...(mode !== undefined ? { mode } : {}),
+          ...(rawWorkspaceWrite !== undefined
+            ? { workspaceWritePolicy: rawWorkspaceWrite as WorkspaceWritePolicy }
+            : {}),
+          ...(allowSafeReadOnlyShell !== undefined ? { allowSafeReadOnlyShell } : {}),
+          ...(allowedCommandPrefixes !== undefined ? { allowedCommandPrefixes } : {}),
+          ...(deniedCommandPatterns !== undefined ? { deniedCommandPatterns } : {})
+        };
+        const policy = await this.runtimeSettings.updatePermissionPolicy(patch);
+        return { policy };
+      }
+    );
 
     const runtimeSettings = this.runtimeSettings;
     if (runtimeSettings) {

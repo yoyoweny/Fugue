@@ -15,6 +15,11 @@ import type {
   ReasoningEffortLevel,
   ThinkingSupportMode
 } from './models.js';
+import type {
+  ExecutionPermissionMode,
+  ExecutionPermissionPolicy,
+  WorkspaceWritePolicy
+} from './tools.js';
 
 export type { ExplicitReasoningEffort, ReasoningEffortLevel, ThinkingSupportMode } from './models.js';
 
@@ -104,6 +109,7 @@ export interface AgentCreateRpcParams {
   baseBranch?: string;
   worktreeBranch?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
 }
 
 export interface SessionSendRpcParams {
@@ -118,6 +124,22 @@ export interface SessionSendRpcParams {
   compactFocus?: string;
   /** Optional per-turn reasoning effort override (used by native reasoning models and external bridges). */
   reasoningEffort?: ReasoningEffortLevel;
+  /** Optional per-turn execution permission mode override. */
+  permissionMode?: ExecutionPermissionMode;
+}
+
+export interface PersistedToolStep {
+  callId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  status: 'running' | 'completed' | 'failed';
+  ok?: boolean;
+  outputPreview?: string;
+  diffPreview?: string;
+  filePath?: string;
+  durationMs?: number;
+  startedAt: number;
+  finishedAt?: number;
 }
 
 export interface PersistedChatItem {
@@ -130,6 +152,7 @@ export interface PersistedChatItem {
   turn: number;
   thinking?: string;
   text: string;
+  toolSteps?: PersistedToolStep[];
   modelId?: string;
   errorDetail?: string;
   fallbackNotice?: {
@@ -200,6 +223,8 @@ export interface SessionApproveToolRpcParams {
   callId: string;
   approved: boolean;
   feedback?: string;
+  /** When true, remembers the approved rule for the rest of this agent session. */
+  rememberForSession?: boolean;
 }
 
 export interface SessionApproveToolRpcResult {
@@ -446,6 +471,7 @@ export interface AgentUpdateConfigRpcParams {
   modelId?: string;
   isolationMode?: WorkspaceIsolationMode;
   reasoningEffort?: ReasoningEffortLevel;
+  permissionMode?: ExecutionPermissionMode;
 }
 
 export interface AgentDeleteRpcParams {
@@ -455,4 +481,20 @@ export interface AgentDeleteRpcParams {
 export interface AgentDeleteRpcResult {
   ok: boolean;
   agentId: string;
+}
+
+export interface PermissionsGetPolicyRpcResult {
+  policy: ExecutionPermissionPolicy;
+}
+
+export interface PermissionsUpdatePolicyRpcParams {
+  mode?: ExecutionPermissionMode;
+  workspaceWritePolicy?: WorkspaceWritePolicy;
+  allowSafeReadOnlyShell?: boolean;
+  allowedCommandPrefixes?: string[];
+  deniedCommandPatterns?: string[];
+}
+
+export interface PermissionsUpdatePolicyRpcResult {
+  policy: ExecutionPermissionPolicy;
 }

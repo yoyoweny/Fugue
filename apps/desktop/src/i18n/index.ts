@@ -2,6 +2,7 @@ import type {
   AccessClearanceTier,
   AgentEngineType,
   AgentLifecycleState,
+  ExecutionPermissionMode,
   ExplicitReasoningEffort,
   ModelTrustDomain,
   ReasoningEffortLevel
@@ -68,6 +69,7 @@ export interface Messages {
     projectsSection: string;
     addProject: string;
     newProjectAgent: string;
+    draftAgent: string;
     emptyProjectHint: string;
     projectSettings: string;
     noProjects: string;
@@ -88,11 +90,31 @@ export interface Messages {
     setupDesc: string;
     setupCta: string;
     idleTitle: string;
+    startNewWork: string;
     idleNewChat: string;
     idleAddProject: string;
     needModelBanner: string;
     draftReadyTitle: string;
     draftReadySubtitle: string;
+    projectDraftHeading: (projectName: string) => string;
+    createsAgentOnFirstMessage: string;
+    localFolderTag: string;
+    standaloneDraftTitle: string;
+    standaloneDraftSubtitle: string;
+    projectDraftBreadcrumb: string;
+    standaloneDraftBreadcrumb: string;
+    sidebarDraftAgent: string;
+    projectStarters: {
+      exploreProject: { title: string; prompt: string };
+      reviewRecentChanges: { title: string; prompt: string };
+      diagnoseBug: { title: string; prompt: string };
+      planFeature: { title: string; prompt: string };
+    };
+    standaloneStarters: {
+      compareArchitectures: { title: string; prompt: string };
+      reviewRefactor: { title: string; prompt: string };
+      explainError: { title: string; prompt: string };
+    };
   };
   chat: {
     viewChat: string;
@@ -157,6 +179,73 @@ export interface Messages {
     approve: string;
     reject: string;
     switchToAgent: string;
+    allowOnce: string;
+    alwaysAllowSession: string;
+    decline: string;
+    addNote: string;
+    hideNote: string;
+    notePlaceholder: string;
+    argsToggle: string;
+    runCommandTitle: string;
+    editFileTitle: string;
+    writeFileTitle: string;
+    genericActionTitle: (toolName: string) => string;
+    composerBlockedPlaceholder: string;
+    blocklistHint: string;
+  };
+  tools: {
+    processingOutput: string;
+    runningStep: string;
+    stepsSummary: (count: number, summary: string, durationText?: string) => string;
+    verbs: {
+      list_dir: string;
+      find_files: string;
+      read_file: string;
+      search_files: string;
+      edit_file: string;
+      write_file: string;
+      run_shell: string;
+      generic: (toolName: string) => string;
+    };
+    matchesCount: (count: number) => string;
+    noOutput: string;
+    stepFailed: string;
+  };
+  permissions: {
+    title: string;
+    subtitle: string;
+    defaultModeLabel: string;
+    selectorAriaLabel: string;
+    modes: Record<
+      ExecutionPermissionMode,
+      {
+        label: string;
+        shortLabel: string;
+        description: string;
+      }
+    >;
+    fullAutoCaution: string;
+    defaultTag: string;
+    openPermissionSettings: string;
+    workspaceWriteLabel: string;
+    workspaceWriteDesc: string;
+    workspaceWriteDisabledAsk: string;
+    workspaceWriteDisabledFull: string;
+    safeShellLabel: string;
+    safeShellDesc: string;
+    safeShellDisabledAsk: string;
+    safeShellDisabledFull: string;
+    allowedPrefixesLabel: string;
+    allowedPrefixesDesc: string;
+    allowedPrefixesPlaceholder: string;
+    allowedPrefixesEmpty: string;
+    deniedPatternsLabel: string;
+    deniedPatternsDesc: string;
+    deniedPatternsPlaceholder: string;
+    deniedPatternsEmpty: string;
+    resetDefaults: string;
+    addRule: string;
+    removeRule: string;
   };
   inspector: {
     title: string;
@@ -261,6 +350,7 @@ export interface Messages {
     title: string;
     navGeneral: string;
     navProviders: string;
+    permissionsNav: string;
     navGlobalKb: string;
     appearanceLabel: string;
     appearanceHint: string;
@@ -409,6 +499,7 @@ const ZH_CN: Messages = {
     projectsSection: '项目',
     addProject: '添加本地项目',
     newProjectAgent: '在此项目新建 Agent',
+    draftAgent: '新 Agent（草稿）',
     emptyProjectHint: '新建 Agent',
     projectSettings: '项目设置与知识库',
     noProjects: '添加本地项目',
@@ -429,11 +520,52 @@ const ZH_CN: Messages = {
     setupDesc: '接入 API 密钥，或在设置中手动启用本地 Codex CLI / OpenCode 后即可开始对话。',
     setupCta: '配置模型提供商',
     idleTitle: '选择一个对话，或从左侧开始',
+    startNewWork: '开始新的工作',
     idleNewChat: '新建对话',
-    idleAddProject: '添加本地项目',
+    idleAddProject: '打开本地项目',
     needModelBanner: '请先启用至少一个模型，随后即可开始对话。',
     draftReadyTitle: '新对话',
-    draftReadySubtitle: '可先选择归属项目与分支，发出第一条消息即创建对话。'
+    draftReadySubtitle: '可先选择归属项目与分支，发出第一条消息即创建对话。',
+    projectDraftHeading: (projectName) => `在 ${projectName} 开始新任务`,
+    createsAgentOnFirstMessage: '发送首条消息后创建新 Agent',
+    localFolderTag: '非 Git 目录',
+    standaloneDraftTitle: '新对话',
+    standaloneDraftSubtitle: '临时问答、方案讨论或快速起草；可在下方随时关联本地项目。',
+    projectDraftBreadcrumb: '新 Agent 草稿',
+    standaloneDraftBreadcrumb: '新对话草稿',
+    sidebarDraftAgent: '新 Agent（草稿）',
+    projectStarters: {
+      exploreProject: {
+        title: '快速熟悉项目架构',
+        prompt: '请快速熟悉当前项目：梳理目录结构、核心技术栈、主要模块职责以及本地运行与测试方式。'
+      },
+      reviewRecentChanges: {
+        title: '查看近期代码改动',
+        prompt: '请检查当前仓库的 Git 状态与近期提交记录，总结最近正在进行的工作与潜在风险。'
+      },
+      diagnoseBug: {
+        title: '排查问题或定位 Bug',
+        prompt: '帮我定位并修复一个问题：'
+      },
+      planFeature: {
+        title: '规划并实现新功能',
+        prompt: '帮我规划并实现以下需求：'
+      }
+    },
+    standaloneStarters: {
+      compareArchitectures: {
+        title: '架构与方案权衡',
+        prompt: '帮我对比以下技术方案的利弊与选型建议：'
+      },
+      reviewRefactor: {
+        title: '代码评审与重构建议',
+        prompt: '请帮我评审以下代码的潜在问题并给出重构建议：'
+      },
+      explainError: {
+        title: '解释一段报错或日志',
+        prompt: '帮我分析以下报错或日志的根因与修复方向：'
+      }
+    }
   },
   chat: {
     viewChat: '对话',
@@ -499,7 +631,85 @@ const ZH_CN: Messages = {
     feedbackPlaceholder: '拒绝时可补充修改要求（可选）…',
     approve: '允许执行',
     reject: '拒绝',
-    switchToAgent: '查看该成员'
+    switchToAgent: '查看该成员',
+    allowOnce: '批准一次',
+    alwaysAllowSession: '本会话始终允许',
+    decline: '拒绝',
+    addNote: '附带说明…',
+    hideNote: '收起说明',
+    notePlaceholder: '补充修改方向或拒绝原因，Enter 拒绝并反馈…',
+    argsToggle: '参数',
+    runCommandTitle: '请求运行终端命令',
+    editFileTitle: '请求修改文件',
+    writeFileTitle: '请求写入文件',
+    genericActionTitle: (toolName) => `请求执行 ${toolName}`,
+    composerBlockedPlaceholder: '请先处理上方的操作确认…',
+    blocklistHint: '命中高危拦截规则，仅支持单次确认'
+  },
+  tools: {
+    processingOutput: '正在整理结果…',
+    runningStep: '正在执行操作…',
+    stepsSummary: (count, summary, durationText) =>
+      `已执行 ${count} 步操作${summary ? `（${summary}）` : ''}${durationText ? ` · ${durationText}` : ''}`,
+    verbs: {
+      list_dir: '列出目录',
+      find_files: '查找文件',
+      read_file: '读取文件',
+      search_files: '搜索代码',
+      edit_file: '编辑文件',
+      write_file: '写入文件',
+      run_shell: '运行命令',
+      generic: (toolName) => `调用 ${toolName}`
+    },
+    matchesCount: (count) => `${count} 个匹配`,
+    noOutput: '无输出',
+    stepFailed: '执行失败'
+  },
+  permissions: {
+    title: '权限与安全',
+    subtitle: '控制 Agent 执行终端命令与编辑工作区文件时的审批策略，修改后即时生效',
+    defaultModeLabel: '默认执行模式',
+    selectorAriaLabel: '执行权限模式',
+    modes: {
+      auto: {
+        label: '智能自动',
+        shortLabel: '智能自动',
+        description: '自动放行只读命令与工作区文件编辑，其余终端命令请求确认'
+      },
+      ask: {
+        label: '每次审批',
+        shortLabel: '每次审批',
+        description: '每次文件写入与终端命令均需确认'
+      },
+      full_auto: {
+        label: '完全自主',
+        shortLabel: '完全自主',
+        description: '自动执行工作区内全部操作（仍拦截高危指令）'
+      }
+    },
+    fullAutoCaution:
+      '「完全自主」模式将自动执行工作区内的绝大多数终端命令与文件修改；下方高危拦截规则仍保持生效。',
+    defaultTag: '默认',
+    openPermissionSettings: '权限与安全设置…',
+    workspaceWriteLabel: '工作区文件编辑',
+    workspaceWriteDesc: '在「智能自动」模式下自动放行当前项目目录内的文件创建与编辑',
+    workspaceWriteDisabledAsk: '「每次审批」模式下所有写入均需确认',
+    workspaceWriteDisabledFull: '「完全自主」模式下已默认允许',
+    safeShellLabel: '只读检查命令自动放行',
+    safeShellDesc: '自动放行无副作用的只读命令（如 ls、git status/diff/log、cat、rg、find）',
+    safeShellDisabledAsk: '「每次审批」模式下所有终端命令均需确认',
+    safeShellDisabledFull: '「完全自主」模式下已默认允许',
+    allowedPrefixesLabel: '允许的命令前缀白名单',
+    allowedPrefixesDesc: '在「智能自动」模式下自动放行匹配以下前缀的单个命令（不含高危规则或串联写操作）',
+    allowedPrefixesPlaceholder: '如：pnpm test, git fetch, pytest…',
+    allowedPrefixesEmpty: '暂无自定义白名单前缀',
+    deniedPatternsLabel: '高危拦截规则',
+    deniedPatternsDesc: '匹配以下片段的命令永不自动放行（即便开启「完全自主」或会话允许）',
+    deniedPatternsPlaceholder: '添加禁止自动放行的命令片段…',
+    deniedPatternsEmpty: '暂无拦截规则',
+    resetDefaults: '恢复默认',
+    addRule: '添加',
+    removeRule: '移除规则'
   },
   inspector: {
     title: '上下文透视',
@@ -604,6 +814,7 @@ const ZH_CN: Messages = {
     title: '设置',
     navGeneral: '通用',
     navProviders: '模型提供商',
+    permissionsNav: '权限与安全',
     navGlobalKb: '全局知识库',
     appearanceLabel: '外观主题',
     appearanceHint: '默认跟随系统的浅色 / 深色外观自动切换',
@@ -754,6 +965,7 @@ const EN: Messages = {
     projectsSection: 'Projects',
     addProject: 'Add local project',
     newProjectAgent: 'New Agent in this project',
+    draftAgent: 'New Agent (draft)',
     emptyProjectHint: 'New Agent',
     projectSettings: 'Project settings & knowledge',
     noProjects: 'Add a local project',
@@ -774,11 +986,55 @@ const EN: Messages = {
     setupDesc: 'Add an API key or opt in to local Codex CLI / OpenCode in Settings to start chatting.',
     setupCta: 'Configure Model Providers',
     idleTitle: 'Select a conversation, or start a new one',
+    startNewWork: 'Start a new session',
     idleNewChat: 'New Chat',
-    idleAddProject: 'Add Local Project',
+    idleAddProject: 'Open Local Project',
     needModelBanner: 'Enable at least one model to start chatting.',
     draftReadyTitle: 'New Chat',
-    draftReadySubtitle: 'Pick a project and branch if needed, then send your first message.'
+    draftReadySubtitle: 'Pick a project and branch if needed, then send your first message.',
+    projectDraftHeading: (projectName) => `Start a task in ${projectName}`,
+    createsAgentOnFirstMessage: 'Creates a new Agent on first message',
+    localFolderTag: 'Local folder',
+    standaloneDraftTitle: 'New Chat',
+    standaloneDraftSubtitle:
+      'Quick Q&A, design exploration, or drafting — bind a local project below anytime.',
+    projectDraftBreadcrumb: 'New Agent draft',
+    standaloneDraftBreadcrumb: 'New Chat draft',
+    sidebarDraftAgent: 'New Agent (draft)',
+    projectStarters: {
+      exploreProject: {
+        title: 'Explore project structure',
+        prompt:
+          'Explore this repository: summarize the directory layout, tech stack, core modules, and how to run and test it locally.'
+      },
+      reviewRecentChanges: {
+        title: 'Review recent changes',
+        prompt:
+          'Inspect git status and recent commits to summarize ongoing work and any immediate risks.'
+      },
+      diagnoseBug: {
+        title: 'Diagnose a bug',
+        prompt: 'Help me diagnose and fix an issue: '
+      },
+      planFeature: {
+        title: 'Plan a new feature',
+        prompt: 'Help me plan and implement: '
+      }
+    },
+    standaloneStarters: {
+      compareArchitectures: {
+        title: 'Compare architectures',
+        prompt: 'Help me compare trade-offs between these approaches: '
+      },
+      reviewRefactor: {
+        title: 'Review or refactor code',
+        prompt: 'Review this code for issues and suggest clean refactors: '
+      },
+      explainError: {
+        title: 'Explain an error or log',
+        prompt: 'Explain the root cause and fix for this error or log: '
+      }
+    }
   },
   chat: {
     viewChat: 'Chat',
@@ -844,7 +1100,89 @@ const EN: Messages = {
     feedbackPlaceholder: 'Optional note if you decline…',
     approve: 'Allow',
     reject: 'Decline',
-    switchToAgent: 'Open member'
+    switchToAgent: 'Open member',
+    allowOnce: 'Allow once',
+    alwaysAllowSession: 'Always allow in session',
+    decline: 'Decline',
+    addNote: 'Add note…',
+    hideNote: 'Hide note',
+    notePlaceholder: 'Add guidance or a reason to decline, press Enter to submit…',
+    argsToggle: 'Args',
+    runCommandTitle: 'Run terminal command',
+    editFileTitle: 'Edit file',
+    writeFileTitle: 'Write file',
+    genericActionTitle: (toolName) => `Run ${toolName}`,
+    composerBlockedPlaceholder: 'Resolve the pending approval above to continue…',
+    blocklistHint: 'Matches a protected guardrail — session-wide allow is disabled'
+  },
+  tools: {
+    processingOutput: 'Processing tool output…',
+    runningStep: 'Running step…',
+    stepsSummary: (count, summary, durationText) =>
+      `Ran ${count} ${count === 1 ? 'step' : 'steps'}${summary ? ` (${summary})` : ''}${durationText ? ` · ${durationText}` : ''}`,
+    verbs: {
+      list_dir: 'Listed dir',
+      find_files: 'Found files',
+      read_file: 'Read file',
+      search_files: 'Searched',
+      edit_file: 'Edited',
+      write_file: 'Wrote',
+      run_shell: 'Ran command',
+      generic: (toolName) => `Ran ${toolName}`
+    },
+    matchesCount: (count) => `${count} ${count === 1 ? 'match' : 'matches'}`,
+    noOutput: 'No output',
+    stepFailed: 'Failed'
+  },
+  permissions: {
+    title: 'Permissions',
+    subtitle: 'Control when Agents run shell commands and edit workspace files. Changes apply immediately.',
+    defaultModeLabel: 'Default execution mode',
+    selectorAriaLabel: 'Execution permission mode',
+    modes: {
+      auto: {
+        label: 'Smart Auto',
+        shortLabel: 'Auto',
+        description: 'Auto-runs read-only shell & workspace edits; asks for other commands'
+      },
+      ask: {
+        label: 'Ask Every Time',
+        shortLabel: 'Ask',
+        description: 'Confirms every file write and shell command before running'
+      },
+      full_auto: {
+        label: 'Full Auto',
+        shortLabel: 'Full Auto',
+        description: 'Runs all workspace actions autonomously (destructive guardrails stay on)'
+      }
+    },
+    fullAutoCaution:
+      'Full Auto runs most workspace shell commands and file edits without prompting. Destructive guardrails below remain active.',
+    defaultTag: 'Default',
+    openPermissionSettings: 'Permission settings…',
+    workspaceWriteLabel: 'Workspace file edits',
+    workspaceWriteDesc:
+      'Automatically allow file edits and writes inside the workspace when using Smart Auto',
+    workspaceWriteDisabledAsk: 'Every file write requires confirmation in Ask Every Time mode',
+    workspaceWriteDisabledFull: 'Allowed automatically in Full Auto mode',
+    safeShellLabel: 'Auto-allow safe read-only shell',
+    safeShellDesc:
+      'Auto-allow side-effect-free inspection commands (ls, git status/diff/log, cat, rg, find)',
+    safeShellDisabledAsk: 'Every shell command requires confirmation in Ask Every Time mode',
+    safeShellDisabledFull: 'Allowed automatically in Full Auto mode',
+    allowedPrefixesLabel: 'Allowed command prefixes',
+    allowedPrefixesDesc:
+      'Auto-allow single commands starting with these prefixes in Smart Auto (blocked patterns always win)',
+    allowedPrefixesPlaceholder: 'e.g. pnpm test, git fetch, pytest…',
+    allowedPrefixesEmpty: 'No custom allowed prefixes yet',
+    deniedPatternsLabel: 'Denied command patterns',
+    deniedPatternsDesc:
+      'Commands matching these fragments are never auto-allowed, even in Full Auto or session allow',
+    deniedPatternsPlaceholder: 'Add a command pattern to block from auto-run…',
+    deniedPatternsEmpty: 'No denied patterns configured',
+    resetDefaults: 'Reset defaults',
+    addRule: 'Add',
+    removeRule: 'Remove rule'
   },
   inspector: {
     title: 'Context Inspector',
@@ -950,6 +1288,7 @@ const EN: Messages = {
     title: 'Settings',
     navGeneral: 'General',
     navProviders: 'Model Providers',
+    permissionsNav: 'Permissions',
     navGlobalKb: 'Global Knowledge',
     appearanceLabel: 'Appearance',
     appearanceHint: 'Follows your OS light or dark mode by default',

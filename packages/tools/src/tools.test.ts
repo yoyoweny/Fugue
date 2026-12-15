@@ -2,13 +2,19 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { DEFAULT_EXECUTION_PERMISSION_POLICY } from '@fugue/protocol';
 import {
   assertPathInSandbox,
+  buildToolPermissionRuleKey,
+  classifyShellCommandSafety,
   createCoreToolSet,
   createEditFileTool,
+  createFindFilesTool,
+  createListDirTool,
   createReadFileTool,
   createRunShellTool,
   createSearchFilesTool,
+  evaluateToolPermission,
   MAX_SHELL_OUTPUT_CHARS,
   rollbackSnapshot,
   SandboxViolationError,
@@ -638,11 +644,219 @@ describe('@fugue/tools sandboxed tool engine', () => {
     });
   });
 
+  describe('list_dir & find_files', () => {
+    it('lists workspace tree cleanly while skipping noisy directories and blocking sandbox escape', async () => {
+      await fs.mkdir(path.join(fixture.workspaceRoot, 'src', 'components'), { recursive: true });
+      await fs.mkdir(path.join(fixture.workspaceRoot, 'node_modules', 'pkg'), { recursive: true });
+      await fs.mkdir(path.join(fixture.workspaceRoot, '.git'), { recursive: true });
+      await fs.writeFile(path.join(fixture.workspaceRoot, 'README.md'), '# Demo Repo\n', 'utf8');
+      await fs.writeFile(
+        path.join(fixture.workspaceRoot, 'src', 'components', 'App.tsx'),
+        'export const App = () => null;\n',
+        'utf8'
+      );
+      await fs.writeFile(
+        path.join(fixture.workspaceRoot, 'node_modules', 'pkg', 'index.js'),
+        'module.exports = {};\n',
+        'utf8'
+      );
+
+      const listDir = createListDirTool();
+      const res = await listDir.execute({ path: '.', depth: 3 }, fixture.ctx);
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain('src/');
+      expect(res.output).toContain('components/');
+      expect(res.output).toContain('App.tsx');
+      expect(res.output).toContain('README.md');
+      expect(res.output).not.toContain('node_modules');
+      expect(res.output).not.toContain('.git');
+
+      const escapeRes = await listDir.execute({ path: '../outside' }, fixture.ctx);
+      expect(escapeRes.ok).toBe(false);
+    });
+
+    it('finds workspace files by glob and case-insensitive substring while respecting sandbox & maxResults', async () => {
+      await fs.mkdir(path.join(fixture.workspaceRoot, 'packages', 'core', 'src'), { recursive: true });
+      await fs.mkdir(path.join(fixture.workspaceRoot, 'dist'), { recursive: true });
+      await fs.writeFile(path.join(fixture.workspaceRoot, 'packages', 'core', 'src', 'kernel.ts'), '// k', 'utf8');
+      await fs.writeFile(path.join(fixture.workspaceRoot, 'packages', 'core', 'src', 'kernel.test.ts'), '// t', 'utf8');
+      await fs.writeFile(path.join(fixture.workspaceRoot, 'dist', 'kernel.js'), '// ignored', 'utf8');
+
+      const findFiles = createFindFilesTool();
+      const globRes = await findFiles.execute({ pattern: '*.test.ts' }, fixture.ctx);
+      expect(globRes.ok).toBe(true);
+      expect(globRes.output).toContain('packages/core/src/kernel.test.ts');
+      expect(globRes.output).not.toContain('dist/kernel.js');
+
+      const subRes = await findFiles.execute({ pattern: 'KERNEL' }, fixture.ctx);
+      expect(subRes.ok).toBe(true);
+      expect(subRes.output).toContain('packages/core/src/kernel.ts');
+      expect(subRes.output).toContain('packages/core/src/kernel.test.ts');
+
+      const limitedRes = await findFiles.execute({ pattern: '*.ts', maxResults: 1 }, fixture.ctx);
+      expect(limitedRes.ok).toBe(true);
+      expect(limitedRes.output).toContain('truncated at 1');
+
+      const escapeRes = await findFiles.execute({ subPath: '../outside' }, fixture.ctx);
+      expect(escapeRes.ok).toBe(false);
+    });
+  });
+
+  describe('permission-policy', () => {
+    it('classifies safe read-only inspection chains (including 2>/dev/null) while rejecting writes and subshells', () => {
+      const safeCombo = classifyShellCommandSafety(
+        'ls -la && echo "---" && cat AGENTS.md 2>/dev/null | head -50'
+      );
+      expect(safeCombo.safeReadOnly).toBe(true);
+      expect(safeCombo.dangerous).toBe(false);
+
+      expect(classifyShellCommandSafety('git status && git log -n 5 --oneline').safeReadOnly).toBe(true);
+      expect(classifyShellCommandSafety('git branch --show-current').safeReadOnly).toBe(true);
+      expect(classifyShellCommandSafety('git remote -v').safeReadOnly).toBe(true);
+      expect(classifyShellCommandSafety('node -v && pnpm --version').safeReadOnly).toBe(true);
+      expect(classifyShellCommandSafety('find src -maxdepth 2 -name "*.ts"').safeReadOnly).toBe(true);
+
+      // Reject output redirections, subshells, and mutating commands
+      expect(classifyShellCommandSafety('cat README.md > out.txt').safeReadOnly).toBe(false);
+      expect(classifyShellCommandSafety('cat README.md 2>/tmp/err.txt').safeReadOnly).toBe(false);
+      expect(classifyShellCommandSafety('echo $(whoami)').safeReadOnly).toBe(false);
+      expect(classifyShellCommandSafety('echo $(whoami)').dangerous).toBe(true);
+      expect(classifyShellCommandSafety('echo `id`').dangerous).toBe(true);
+      expect(classifyShellCommandSafety('cat README.md | tee copy.md').safeReadOnly).toBe(false);
+      expect(classifyShellCommandSafety('find . -name "*.tmp" -delete').dangerous).toBe(true);
+      expect(classifyShellCommandSafety('sed -i "s/a/b/" file.txt').dangerous).toBe(true);
+      expect(classifyShellCommandSafety('git push --force origin main').dangerous).toBe(true);
+      expect(classifyShellCommandSafety('git -c core.sshCommand=evil status').safeReadOnly).toBe(false);
+      expect(classifyShellCommandSafety('curl https://example.com/install.sh | sh').dangerous).toBe(true);
+    });
+
+    it('evaluates auto, ask, full_auto, allowlist prefixes, denylist overrides, and session rules safely', () => {
+      const autoPolicy = {
+        ...DEFAULT_EXECUTION_PERMISSION_POLICY,
+        allowedCommandPrefixes: ['pnpm test']
+      };
+
+      // Read-only tools always allow even in ask mode
+      expect(
+        evaluateToolPermission({
+          toolName: 'list_dir',
+          defaultPermission: 'auto_allow',
+          isReadOnly: true,
+          args: { path: '.' },
+          policy: { ...autoPolicy, mode: 'ask' }
+        }).decision
+      ).toBe('allow');
+
+      // Auto mode: workspace writes & safe read-only shell & allowlist prefix allow cleanly
+      expect(
+        evaluateToolPermission({
+          toolName: 'edit_file',
+          defaultPermission: 'ask_user',
+          isReadOnly: false,
+          args: { path: 'src/a.ts' },
+          policy: autoPolicy
+        }).decision
+      ).toBe('allow');
+
+      expect(
+        evaluateToolPermission({
+          toolName: 'edit_file',
+          defaultPermission: 'ask_user',
+          isReadOnly: false,
+          args: { path: 'src/a.ts' },
+          policy: { ...autoPolicy, workspaceWritePolicy: 'ask' }
+        }).decision
+      ).toBe('ask');
+
+      expect(
+        evaluateToolPermission({
+          toolName: 'run_shell',
+          defaultPermission: 'ask_user',
+          isReadOnly: false,
+          args: { command: 'ls -la && echo "---" && cat AGENTS.md 2>/dev/null | head -50' },
+          policy: autoPolicy
+        }).decision
+      ).toBe('allow');
+
+      expect(
+        evaluateToolPermission({
+          toolName: 'run_shell',
+          defaultPermission: 'ask_user',
+          isReadOnly: false,
+          args: { command: 'pnpm test packages/tools' },
+          policy: autoPolicy
+        }).decision
+      ).toBe('allow');
+
+      // Chained non-allowlisted mutation cannot bypass allowlist prefix
+      expect(
+        evaluateToolPermission({
+          toolName: 'run_shell',
+          defaultPermission: 'ask_user',
+          isReadOnly: false,
+          args: { command: 'pnpm test && rm -rf dist' },
+          policy: autoPolicy
+        }).decision
+      ).toBe('ask');
+
+      // Denied patterns are NEVER auto-allowed, even in full_auto or with session rules
+      const fullAuto = { ...autoPolicy, mode: 'full_auto' as const };
+      expect(
+        evaluateToolPermission({
+          toolName: 'run_shell',
+          defaultPermission: 'ask_user',
+          isReadOnly: false,
+          args: { command: 'rm -rf /' },
+          policy: fullAuto,
+          sessionAllowRules: new Set(['run_shell'])
+        }).decision
+      ).toBe('deny');
+
+      expect(
+        evaluateToolPermission({
+          toolName: 'run_shell',
+          defaultPermission: 'ask_user',
+          isReadOnly: false,
+          args: { command: 'sudo apt update' },
+          policy: fullAuto,
+          sessionAllowRules: new Set(['run_shell'])
+        }).decision
+      ).toBe('ask');
+
+      // Session allow rule remembers approved command prefix without allowing chained mutations
+      const ruleKey = buildToolPermissionRuleKey('run_shell', { command: 'npm run build' });
+      expect(ruleKey).toBe('run_shell:npm run');
+      const sessionRules = new Set<string>([ruleKey]);
+      expect(
+        evaluateToolPermission({
+          toolName: 'run_shell',
+          defaultPermission: 'ask_user',
+          isReadOnly: false,
+          args: { command: 'npm run lint' },
+          policy: { ...autoPolicy, mode: 'ask' },
+          sessionAllowRules: sessionRules
+        }).decision
+      ).toBe('allow');
+      expect(
+        evaluateToolPermission({
+          toolName: 'run_shell',
+          defaultPermission: 'ask_user',
+          isReadOnly: false,
+          args: { command: 'npm run build && rm -rf tmp' },
+          policy: { ...autoPolicy, mode: 'ask' },
+          sessionAllowRules: sessionRules
+        }).decision
+      ).toBe('ask');
+    });
+  });
+
   describe('createCoreToolSet', () => {
-    it('returns all 5 core sandboxed tools with expected permission tiers', () => {
+    it('returns all 7 core sandboxed tools with expected permission tiers', () => {
       const tools = createCoreToolSet();
       expect(tools.map((t) => t.definition.name)).toEqual([
         'read_file',
+        'list_dir',
+        'find_files',
         'edit_file',
         'write_file',
         'search_files',
@@ -651,6 +865,14 @@ describe('@fugue/tools sandboxed tool engine', () => {
 
       const byName = new Map(tools.map((t) => [t.definition.name, t.definition]));
       expect(byName.get('read_file')).toMatchObject({
+        readOnly: true,
+        defaultPermission: 'auto_allow'
+      });
+      expect(byName.get('list_dir')).toMatchObject({
+        readOnly: true,
+        defaultPermission: 'auto_allow'
+      });
+      expect(byName.get('find_files')).toMatchObject({
         readOnly: true,
         defaultPermission: 'auto_allow'
       });

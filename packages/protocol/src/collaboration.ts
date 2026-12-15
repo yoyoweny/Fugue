@@ -1,4 +1,5 @@
 import type { ReasoningEffortLevel } from './models.js';
+import type { ExecutionPermissionMode } from './tools.js';
 
 export type AgentEngineType = 'native' | 'bridge:opencode' | 'bridge:codex';
 
@@ -26,6 +27,8 @@ export interface AgentInstanceSummary {
   worktreeBranch?: string;
   /** Optional persisted per-agent reasoning effort preference. */
   reasoningEffort?: ReasoningEffortLevel;
+  /** Optional persisted per-agent execution permission mode override. */
+  permissionMode?: ExecutionPermissionMode;
   lifecycleState: AgentLifecycleState;
   createdAt: number;
 }

@@ -6,33 +6,62 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type KeyboardEvent
+  type KeyboardEvent,
+  type ReactNode
 } from 'react';
 import {
   ArrowClockwise,
   ArrowRight,
   ArrowUp,
+  Bug,
   CaretDown,
   CaretRight,
+  Check,
+  CircleNotch,
+  Compass,
+  FileCode,
+  FileText,
+  FolderOpen,
   GitBranch,
+  HandPalm,
   Key,
+  Lightning,
+  ListChecks,
+  MagnifyingGlass,
+  PencilSimple,
+  ShieldCheck,
+  ShieldWarning,
+  SlidersHorizontal,
   Sparkle,
   Stop,
-  WarningCircle
+  Terminal,
+  WarningCircle,
+  Wrench,
+  XCircle
 } from '@phosphor-icons/react';
 import {
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
   normalizeReasoningEffort,
   type AgentEngineType,
   type AgentInstanceSummary,
   type BridgeStatusSummary,
+  type ExecutionPermissionMode,
+  type ExecutionPermissionPolicy,
   type ModelProfile,
+  type PersistedToolStep,
   type ProjectInspectGitRpcResult,
   type ProjectWorkspace,
   type ProviderModelConfigItem,
   type ReasoningEffortLevel,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
-import { formatEffortLabel, formatEngineLabel, getMessages, type EffectiveLocale } from '../i18n';
+import {
+  formatEffortLabel,
+  formatEngineLabel,
+  getMessages,
+  type EffectiveLocale,
+  type Messages
+} from '../i18n';
 import type {
   ChatTurnMessage,
   MultiAgentDiffCard,
@@ -64,6 +93,8 @@ export interface ChatStageProps {
   models: ModelProfile[];
   sendShortcut: SendShortcutPreference;
   reasoningEffort: ReasoningEffortLevel;
+  permissionPolicy?: ExecutionPermissionPolicy;
+  permissionMode?: ExecutionPermissionMode;
   latestGauge?: SweetSpotGaugeMetrics;
   messages: ChatTurnMessage[];
   activeActivity?: AgentRunActivity;
@@ -73,12 +104,19 @@ export interface ChatStageProps {
   onRetryFailedMessage?: (errorMsgId: string, prompt: string) => void | Promise<void>;
   onAbortRun?: (agentId: string) => void;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
-  onResolveApproval: (callId: string, approved: boolean, feedback?: string) => void;
+  onResolveApproval: (
+    callId: string,
+    approved: boolean,
+    feedback?: string,
+    rememberForSession?: boolean
+  ) => void;
   onSelectAgent: (agentId: string) => void;
   onOpenSettings: () => void;
+  onOpenPermissionSettings?: () => void;
   onOpenInspector: () => void;
   onNewStandaloneChat: () => void;
   onUpdateAgentConfig: (agentId: string, patch: UpdateAgentConfigPatch) => Promise<void>;
+  onChangePermissionMode?: (mode: ExecutionPermissionMode) => void;
   onDraftProjectChange?: (projectId: string | null) => void;
   onDraftAddProject?: () => void;
   onDraftBranchChange?: (branch: string | null) => void;
@@ -137,7 +175,13 @@ function ThinkingBlock({ thinking, hasText, streaming, summaryLabel }: ThinkingB
   }, [streaming, hasText]);
 
   return (
-    <div className="my-0.5 border-l-2 border-[var(--edge-subtle)] pl-3">
+    <div
+      className={
+        open
+          ? 'my-0.5 rounded-xl bg-[var(--surface-rail)]/70 px-3 py-2'
+          : 'my-0.5'
+      }
+    >
       <button
         type="button"
         aria-expanded={open}
@@ -163,34 +207,531 @@ function ThinkingBlock({ thinking, hasText, streaming, summaryLabel }: ThinkingB
   );
 }
 
-function summarizeToolIntent(
+function shortenHomePath(rawPath: string): string {
+  return rawPath.replace(/^\/(?:Users|home)\/[^/]+/, '~');
+}
+
+function getStringArg(args: Record<string, unknown>, key: string): string | undefined {
+  const val = args[key];
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
+}
+
+function getNumberArg(args: Record<string, unknown>, key: string): number | undefined {
+  const val = args[key];
+  return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+}
+
+function formatDurationMs(durationMs: number): string {
+  if (durationMs < 1000) {
+    return `${Math.max(1, Math.round(durationMs))}ms`;
+  }
+  const sec = durationMs / 1000;
+  return sec >= 10 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`;
+}
+
+function countDiffChanges(diffPreview: string): { additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of diffPreview.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      additions += 1;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      deletions += 1;
+    }
+  }
+  return { additions, deletions };
+}
+
+function matchesDeniedCommandPattern(
+  command: string,
+  patterns: readonly string[]
+): string | undefined {
+  const normCommand = command.replace(/\s+/g, ' ').toLowerCase();
+  for (const rawPattern of patterns) {
+    const trimmed = rawPattern.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const normPattern = trimmed.replace(/\s+/g, ' ').toLowerCase();
+    const rawLower = rawPattern.toLowerCase();
+    if (rawLower.endsWith(' ')) {
+      if (normCommand.includes(`${normPattern} `) || normCommand === normPattern) {
+        return rawPattern;
+      }
+    } else if (normCommand.includes(normPattern)) {
+      return rawPattern;
+    }
+  }
+  return undefined;
+}
+
+function describeToolStep(
+  step: PersistedToolStep,
+  m: Messages
+): {
+  icon: ReactNode;
+  verb: string;
+  target?: string;
+  metaText?: string;
+} {
+  const args = step.args;
+  const pathArg = step.filePath ?? getStringArg(args, 'path') ?? getStringArg(args, 'filePath');
+
+  switch (step.toolName) {
+    case 'list_dir':
+      return {
+        icon: <FolderOpen size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.list_dir,
+        target: pathArg ?? '.'
+      };
+    case 'find_files': {
+      const pattern =
+        getStringArg(args, 'pattern') ??
+        getStringArg(args, 'query') ??
+        getStringArg(args, 'subPath') ??
+        '.';
+      const matchCount = step.outputPreview
+        ? step.outputPreview
+            .split('\n')
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0 && !line.startsWith('[')).length
+        : 0;
+      return {
+        icon: <MagnifyingGlass size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.find_files,
+        target: pattern,
+        metaText: step.status === 'completed' && matchCount > 0 ? m.tools.matchesCount(matchCount) : undefined
+      };
+    }
+    case 'read_file': {
+      const startLine = getNumberArg(args, 'startLine') ?? getNumberArg(args, 'offset');
+      const endLine = getNumberArg(args, 'endLine');
+      const lineSuffix =
+        startLine !== undefined && endLine !== undefined
+          ? `:${startLine}-${endLine}`
+          : startLine !== undefined
+            ? `:${startLine}`
+            : '';
+      return {
+        icon: <FileText size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.read_file,
+        target: pathArg ? `${pathArg}${lineSuffix}` : undefined
+      };
+    }
+    case 'search_files': {
+      const query = getStringArg(args, 'query') ?? getStringArg(args, 'pattern');
+      return {
+        icon: <MagnifyingGlass size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.search_files,
+        target: query ? `"${query}"` : pathArg ?? '.'
+      };
+    }
+    case 'edit_file':
+      return {
+        icon: <PencilSimple size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.edit_file,
+        target: pathArg
+      };
+    case 'write_file':
+      return {
+        icon: <FileCode size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.write_file,
+        target: pathArg
+      };
+    case 'run_shell': {
+      const cmd = getStringArg(args, 'command')?.replace(/\s+/g, ' ').trim();
+      return {
+        icon: <Terminal size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.run_shell,
+        target: cmd
+      };
+    }
+    default:
+      return {
+        icon: <Wrench size={13} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />,
+        verb: m.tools.verbs.generic(step.toolName),
+        target: pathArg ?? getStringArg(args, 'command')?.replace(/\s+/g, ' ').trim()
+      };
+  }
+}
+
+function buildToolStepsSummary(
+  steps: readonly PersistedToolStep[],
+  locale: EffectiveLocale,
+  m: Messages
+): string {
+  const counts = new Map<string, number>();
+  for (const step of steps) {
+    counts.set(step.toolName, (counts.get(step.toolName) ?? 0) + 1);
+  }
+
+  const phrases: string[] = [];
+  for (const [toolName, count] of counts.entries()) {
+    if (phrases.length >= 3) {
+      break;
+    }
+    if (locale === 'zh-CN') {
+      if (count === 1) {
+        switch (toolName) {
+          case 'list_dir':
+            phrases.push(m.tools.verbs.list_dir);
+            break;
+          case 'find_files':
+            phrases.push(m.tools.verbs.find_files);
+            break;
+          case 'read_file':
+            phrases.push(m.tools.verbs.read_file);
+            break;
+          case 'search_files':
+            phrases.push(m.tools.verbs.search_files);
+            break;
+          case 'edit_file':
+            phrases.push(m.tools.verbs.edit_file);
+            break;
+          case 'write_file':
+            phrases.push(m.tools.verbs.write_file);
+            break;
+          case 'run_shell':
+            phrases.push(m.tools.verbs.run_shell);
+            break;
+          default:
+            phrases.push(m.tools.verbs.generic(toolName));
+        }
+      } else {
+        switch (toolName) {
+          case 'read_file':
+            phrases.push(`读取 ${count} 个文件`);
+            break;
+          case 'edit_file':
+            phrases.push(`编辑 ${count} 个文件`);
+            break;
+          case 'write_file':
+            phrases.push(`写入 ${count} 个文件`);
+            break;
+          case 'run_shell':
+            phrases.push(`运行 ${count} 条命令`);
+            break;
+          case 'list_dir':
+            phrases.push(`列出 ${count} 个目录`);
+            break;
+          case 'find_files':
+            phrases.push(`查找文件 ×${count}`);
+            break;
+          case 'search_files':
+            phrases.push(`搜索代码 ×${count}`);
+            break;
+          default:
+            phrases.push(`${m.tools.verbs.generic(toolName)} ×${count}`);
+        }
+      }
+    } else if (count === 1) {
+      switch (toolName) {
+        case 'list_dir':
+          phrases.push('listed dir');
+          break;
+        case 'find_files':
+          phrases.push('found files');
+          break;
+        case 'read_file':
+          phrases.push('read 1 file');
+          break;
+        case 'search_files':
+          phrases.push('searched code');
+          break;
+        case 'edit_file':
+          phrases.push('edited 1 file');
+          break;
+        case 'write_file':
+          phrases.push('wrote 1 file');
+          break;
+        case 'run_shell':
+          phrases.push('ran command');
+          break;
+        default:
+          phrases.push(`ran ${toolName}`);
+      }
+    } else {
+      switch (toolName) {
+        case 'read_file':
+          phrases.push(`read ${count} files`);
+          break;
+        case 'edit_file':
+          phrases.push(`edited ${count} files`);
+          break;
+        case 'write_file':
+          phrases.push(`wrote ${count} files`);
+          break;
+        case 'run_shell':
+          phrases.push(`ran ${count} commands`);
+          break;
+        case 'list_dir':
+          phrases.push(`listed ${count} dirs`);
+          break;
+        case 'find_files':
+          phrases.push(`found files ×${count}`);
+          break;
+        case 'search_files':
+          phrases.push(`searched ×${count}`);
+          break;
+        default:
+          phrases.push(`ran ${toolName} ×${count}`);
+      }
+    }
+  }
+
+  let totalMs = 0;
+  for (const step of steps) {
+    if (typeof step.durationMs === 'number' && step.durationMs > 0) {
+      totalMs += step.durationMs;
+    } else if (typeof step.finishedAt === 'number' && step.finishedAt > step.startedAt) {
+      totalMs += step.finishedAt - step.startedAt;
+    }
+  }
+
+  const summaryJoin = locale === 'zh-CN' ? '、' : ', ';
+  const overflowSuffix = counts.size > 3 ? (locale === 'zh-CN' ? '等' : '…') : '';
+  const durationText = totalMs > 0 ? formatDurationMs(totalMs) : undefined;
+  return m.tools.stepsSummary(
+    steps.length,
+    `${phrases.join(summaryJoin)}${overflowSuffix}`,
+    durationText
+  );
+}
+
+interface ToolTimelineBlockProps {
+  steps: readonly PersistedToolStep[];
+  locale: EffectiveLocale;
+  streaming: boolean;
+}
+
+function ToolTimelineBlock({ steps, locale, streaming }: ToolTimelineBlockProps) {
+  const m = getMessages(locale);
+  const hasRunning = steps.some((step) => step.status === 'running');
+  const hasFailure = steps.some((step) => step.status === 'failed' || step.ok === false);
+  const [open, setOpen] = useState<boolean>(() => Boolean(hasRunning || hasFailure || streaming));
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const userToggledRef = useRef(false);
+  const autoCollapsedRef = useRef(false);
+
+  useEffect(() => {
+    if (userToggledRef.current) {
+      return;
+    }
+    if (hasRunning || hasFailure) {
+      setOpen(true);
+      autoCollapsedRef.current = false;
+      return;
+    }
+    if (!streaming && !autoCollapsedRef.current) {
+      autoCollapsedRef.current = true;
+      setOpen(false);
+    }
+  }, [hasRunning, hasFailure, streaming]);
+
+  const summaryLabel = useMemo(
+    () => buildToolStepsSummary(steps, locale, m),
+    [locale, m, steps]
+  );
+
+  const toggleExpanded = () => {
+    userToggledRef.current = true;
+    setOpen((prev) => !prev);
+  };
+
+  const toggleStepDetail = (callId: string) => {
+    setExpandedSteps((prev) => ({
+      ...prev,
+      [callId]: !prev[callId]
+    }));
+  };
+
+  return (
+    <div className="my-0.5 rounded-xl bg-[var(--surface-rail)] px-3 py-2">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={toggleExpanded}
+        className="flex w-full items-center justify-between gap-2 text-left text-[12.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer select-none"
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          {open ? (
+            <CaretDown size={11} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+          ) : (
+            <CaretRight size={11} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+          )}
+          {hasRunning ? (
+            <CircleNotch
+              size={13}
+              weight="bold"
+              className="shrink-0 animate-spin text-[var(--accent-ink)]"
+              aria-hidden="true"
+            />
+          ) : hasFailure ? (
+            <XCircle
+              size={13}
+              weight="fill"
+              className="shrink-0 text-[var(--tone-rose)]"
+              aria-hidden="true"
+            />
+          ) : (
+            <Check
+              size={13}
+              weight="bold"
+              className="shrink-0 text-[var(--tone-emerald)]"
+              aria-hidden="true"
+            />
+          )}
+          <span className="truncate">{summaryLabel}</span>
+        </span>
+      </button>
+
+      {open && (
+        <ul className="mt-1.5 flex flex-col gap-0.5" role="list">
+          {steps.map((step) => {
+            const desc = describeToolStep(step, m);
+            const isFailed = step.status === 'failed' || step.ok === false;
+            const isRunning = step.status === 'running';
+            const hasDetail = Boolean(step.diffPreview || step.outputPreview);
+            const isStepOpen = Boolean(expandedSteps[step.callId]);
+            const diffStats = step.diffPreview ? countDiffChanges(step.diffPreview) : null;
+            const durationMs =
+              typeof step.durationMs === 'number'
+                ? step.durationMs
+                : typeof step.finishedAt === 'number' && step.finishedAt >= step.startedAt
+                  ? step.finishedAt - step.startedAt
+                  : undefined;
+
+            return (
+              <li key={step.callId} className="flex flex-col">
+                <button
+                  type="button"
+                  disabled={!hasDetail}
+                  aria-expanded={hasDetail ? isStepOpen : undefined}
+                  onClick={() => {
+                    if (hasDetail) {
+                      toggleStepDetail(step.callId);
+                    }
+                  }}
+                  className={`flex min-h-[28px] w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] transition-colors ${
+                    hasDetail ? 'hover:bg-[var(--surface-hover)] cursor-pointer' : 'cursor-default'
+                  }`}
+                >
+                  <span className="flex min-w-0 flex-1 items-center gap-2">
+                    {isRunning ? (
+                      <CircleNotch
+                        size={13}
+                        weight="bold"
+                        className="shrink-0 animate-spin text-[var(--accent-ink)]"
+                        aria-hidden="true"
+                      />
+                    ) : isFailed ? (
+                      <XCircle
+                        size={13}
+                        weight="fill"
+                        className="shrink-0 text-[var(--tone-rose)]"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Check
+                        size={13}
+                        weight="bold"
+                        className="shrink-0 text-[var(--tone-emerald)]"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {desc.icon}
+                    <span
+                      className={`shrink-0 ${
+                        isFailed ? 'font-medium text-[var(--tone-rose)]' : 'text-[var(--ink-secondary)]'
+                      }`}
+                    >
+                      {desc.verb}
+                    </span>
+                    {desc.target && (
+                      <span
+                        title={desc.target}
+                        className="min-w-0 truncate font-mono text-[12px] text-[var(--ink-primary)]"
+                      >
+                        {desc.target}
+                      </span>
+                    )}
+                  </span>
+
+                  <span className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-[var(--ink-muted)]">
+                    {diffStats && (diffStats.additions > 0 || diffStats.deletions > 0) && (
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-[var(--tone-emerald)]">+{diffStats.additions}</span>
+                        <span className="text-[var(--tone-rose)]">-{diffStats.deletions}</span>
+                      </span>
+                    )}
+                    {!diffStats && desc.metaText && <span>{desc.metaText}</span>}
+                    {isFailed && <span className="font-sans text-[var(--tone-rose)]">{m.tools.stepFailed}</span>}
+                    {durationMs !== undefined && !isRunning && <span>{formatDurationMs(durationMs)}</span>}
+                  </span>
+                </button>
+
+                {hasDetail && isStepOpen && (
+                  <div className="mb-1 ml-5 mt-1 max-h-[220px] overflow-auto rounded-lg bg-[var(--surface-code)] p-2.5 font-mono text-[11.5px] leading-relaxed">
+                    {step.diffPreview ? (
+                      <pre>{renderUnifiedDiff(step.diffPreview)}</pre>
+                    ) : (
+                      <pre className="whitespace-pre-wrap break-words text-[var(--ink-secondary)]">
+                        {step.outputPreview || m.tools.noOutput}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function summarizeApprovalCard(
   toolName: string,
   args: Record<string, unknown>,
-  locale: EffectiveLocale
-): { headline: string; preview?: string } {
-  const command = typeof args.command === 'string' ? args.command : undefined;
-  const path =
-    typeof args.path === 'string'
-      ? args.path
-      : typeof args.filePath === 'string'
-        ? args.filePath
-        : undefined;
+  m: Messages
+): {
+  kind: 'shell' | 'file' | 'generic';
+  title: string;
+  command?: string;
+  cwd?: string;
+  filePath?: string;
+} {
+  const command = getStringArg(args, 'command');
+  const cwd = getStringArg(args, 'cwd');
+  const filePath = getStringArg(args, 'path') ?? getStringArg(args, 'filePath');
 
-  if (locale === 'zh-CN') {
-    if (command) return { headline: '运行终端命令', preview: command };
-    if (path && (toolName.includes('edit') || toolName.includes('write'))) {
-      return { headline: `修改文件 ${path}` };
-    }
-    if (path) return { headline: `${toolName} · ${path}` };
-    return { headline: `执行操作 ${toolName}` };
+  if (toolName === 'run_shell' || command) {
+    return {
+      kind: 'shell',
+      title: m.approval.runCommandTitle,
+      command,
+      cwd
+    };
   }
-
-  if (command) return { headline: 'Run terminal command', preview: command };
-  if (path && (toolName.includes('edit') || toolName.includes('write'))) {
-    return { headline: `Modify file ${path}` };
+  if (toolName === 'edit_file' || toolName.includes('edit')) {
+    return {
+      kind: 'file',
+      title: m.approval.editFileTitle,
+      filePath
+    };
   }
-  if (path) return { headline: `${toolName} · ${path}` };
-  return { headline: `Run ${toolName}` };
+  if (toolName === 'write_file' || toolName.includes('write')) {
+    return {
+      kind: 'file',
+      title: m.approval.writeFileTitle,
+      filePath
+    };
+  }
+  return {
+    kind: 'generic',
+    title: m.approval.genericActionTitle(toolName),
+    filePath
+  };
 }
 
 function renderUnifiedDiff(diffText: string) {
@@ -229,6 +770,8 @@ export function ChatStage({
   models,
   sendShortcut,
   reasoningEffort,
+  permissionPolicy,
+  permissionMode,
   latestGauge,
   messages,
   activeActivity,
@@ -241,9 +784,11 @@ export function ChatStage({
   onResolveApproval,
   onSelectAgent,
   onOpenSettings,
+  onOpenPermissionSettings,
   onOpenInspector,
   onNewStandaloneChat,
   onUpdateAgentConfig,
+  onChangePermissionMode,
   onDraftProjectChange,
   onDraftAddProject,
   onDraftBranchChange,
@@ -256,6 +801,8 @@ export function ChatStage({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [feedbackByCallId, setFeedbackByCallId] = useState<Record<string, string>>({});
+  const [argsOpenByCallId, setArgsOpenByCallId] = useState<Record<string, boolean>>({});
+  const [noteOpenByCallId, setNoteOpenByCallId] = useState<Record<string, boolean>>({});
   const isComposingRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
@@ -299,6 +846,10 @@ export function ChatStage({
   const lastMessage = messages[messages.length - 1];
   const lastMessageTextLen = lastMessage?.text.length ?? 0;
   const lastMessageThinkingLen = lastMessage?.thinking?.length ?? 0;
+  const lastMessageToolSteps = lastMessage?.toolSteps;
+  const lastMessageToolStepsSig = lastMessageToolSteps
+    ? lastMessageToolSteps.map((s) => `${s.callId}:${s.status}`).join('|')
+    : '';
   const isStreamingLastMessage = Boolean(lastMessage?.role === 'assistant' && lastMessage.streaming);
   const hasActiveStreamingText = Boolean(
     lastMessage &&
@@ -306,9 +857,21 @@ export function ChatStage({
       lastMessage.streaming &&
       lastMessage.text.trim().length > 0
   );
+  const hasRunningToolStepInLastMessage = Boolean(
+    lastMessage?.role === 'assistant' &&
+      lastMessage.streaming &&
+      lastMessageToolSteps?.some((step) => step.status === 'running')
+  );
+  const hasCompletedToolsInLastMessage = Boolean(
+    lastMessage?.role === 'assistant' &&
+      lastMessage.streaming &&
+      (lastMessageToolSteps?.length ?? 0) > 0 &&
+      !hasRunningToolStepInLastMessage
+  );
   const isRunningTool = activeActivity?.phase === 'tool';
   const showWorkingStatusRow = Boolean(
     isWorking &&
+      !hasRunningToolStepInLastMessage &&
       (isRunningTool || !hasActiveStreamingText) &&
       activeAgentPendingApprovals.length === 0
   );
@@ -326,7 +889,7 @@ export function ChatStage({
       return m.chat.statusThinking;
     }
     if (phase === 'responding') {
-      return m.chat.statusResponding;
+      return hasCompletedToolsInLastMessage ? m.tools.processingOutput : m.chat.statusResponding;
     }
     return m.chat.statusConnecting;
   })();
@@ -368,6 +931,7 @@ export function ChatStage({
     messages.length,
     lastMessageTextLen,
     lastMessageThinkingLen,
+    lastMessageToolStepsSig,
     isStreamingLastMessage,
     showWorkingStatusRow,
     activeAgentPendingApprovals.length
@@ -414,13 +978,15 @@ export function ChatStage({
   const isInProject = Boolean(activeAgent && activeAgent.projectId !== GENERAL_PROJECT_ID);
   const showSlashMenu = draft.startsWith('/') && !draft.includes(' ') && !draft.includes('\n');
 
-  const submitDraft = async () => {
-    const trimmed = draft.trim();
+  const triggerPromptSend = async (promptText: string, clearDraft: boolean) => {
+    const trimmed = promptText.trim();
     if (!trimmed || isComposerLocked) {
       return;
     }
     if (trimmed === '/new') {
-      setDraft('');
+      if (clearDraft) {
+        setDraft('');
+      }
       setSubmitError(null);
       onNewStandaloneChat();
       return;
@@ -433,12 +999,30 @@ export function ChatStage({
     setSubmitting(true);
     try {
       await onSendPrompt(trimmed);
-      setDraft('');
+      if (clearDraft) {
+        setDraft('');
+      }
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const submitDraft = async () => {
+    await triggerPromptSend(draft, true);
+  };
+
+  const handleStarterPrefill = (promptText: string) => {
+    setDraft(promptText);
+    setSubmitError(null);
+    window.requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(promptText.length, promptText.length);
+      }
+    });
   };
 
   const handleSubmit = (event: FormEvent) => {
@@ -507,6 +1091,86 @@ export function ChatStage({
     }
   };
 
+  const resolvedPolicy = permissionPolicy ?? DEFAULT_EXECUTION_PERMISSION_POLICY;
+  const effectivePermissionMode: ExecutionPermissionMode =
+    permissionMode ??
+    (isDraftMode ? newChatDraft?.permissionMode : activeAgent?.permissionMode) ??
+    resolvedPolicy.mode;
+
+  const handlePermissionModeChange = (nextMode: ExecutionPermissionMode) => {
+    if (onChangePermissionMode) {
+      onChangePermissionMode(nextMode);
+      return;
+    }
+    if (!isDraftMode && activeAgent) {
+      void onUpdateAgentConfig(activeAgent.agentId, {
+        permissionMode: nextMode
+      });
+    }
+  };
+
+  const permissionSelectorOptions = useMemo<SelectMenuOption<ExecutionPermissionMode>[]>(
+    () => [
+      {
+        value: 'auto',
+        label: m.permissions.modes.auto.shortLabel,
+        description: m.permissions.modes.auto.description,
+        icon: (
+          <ShieldCheck
+            size={14}
+            weight="regular"
+            className="text-[var(--ink-secondary)]"
+            aria-hidden="true"
+          />
+        ),
+        badge: resolvedPolicy.mode === 'auto' ? m.permissions.defaultTag : undefined
+      },
+      {
+        value: 'ask',
+        label: m.permissions.modes.ask.shortLabel,
+        description: m.permissions.modes.ask.description,
+        icon: (
+          <HandPalm
+            size={14}
+            weight="regular"
+            className="text-[var(--tone-amber)]"
+            aria-hidden="true"
+          />
+        ),
+        badge: resolvedPolicy.mode === 'ask' ? m.permissions.defaultTag : undefined
+      },
+      {
+        value: 'full_auto',
+        label: m.permissions.modes.full_auto.shortLabel,
+        description: m.permissions.modes.full_auto.description,
+        icon: (
+          <Lightning
+            size={14}
+            weight="fill"
+            className="text-[var(--tone-amber)]"
+            aria-hidden="true"
+          />
+        ),
+        badge: resolvedPolicy.mode === 'full_auto' ? m.permissions.defaultTag : undefined
+      }
+    ],
+    [m.permissions.defaultTag, m.permissions.modes, resolvedPolicy.mode]
+  );
+
+  const permissionLeadingIcon =
+    effectivePermissionMode === 'full_auto' ? (
+      <Lightning size={13} weight="fill" aria-hidden="true" />
+    ) : effectivePermissionMode === 'ask' ? (
+      <HandPalm size={13} weight="regular" className="text-[var(--tone-amber)]" aria-hidden="true" />
+    ) : (
+      <ShieldCheck
+        size={13}
+        weight="regular"
+        className="text-[var(--ink-secondary)]"
+        aria-hidden="true"
+      />
+    );
+
   const currentSelectorValue = buildEngineModelKey(effectiveEngineType, effectiveModelId);
 
   const currentSelectionIncluded =
@@ -521,7 +1185,7 @@ export function ChatStage({
       ? 'var(--tone-rose)'
       : latestGauge?.status === 'approaching'
         ? 'var(--tone-amber)'
-        : 'var(--accent)';
+        : 'var(--accent-ink)';
 
   const selectedDraftProject = newChatDraft?.projectId
     ? projects.find((p) => p.projectId === newChatDraft.projectId) ?? null
@@ -598,16 +1262,187 @@ export function ChatStage({
         className="flex-1 min-h-0 overflow-y-auto px-6 pt-4 pb-8"
       >
         {isDraftMode ? (
-          <div className="flex h-full min-h-[240px] flex-col items-center justify-center px-6 text-center">
-            <div className="flex max-w-[400px] flex-col items-center gap-3">
-              <FugueMark size={24} className="text-[var(--ink-muted)] opacity-55" />
-              <p className="text-[14.5px] font-medium tracking-[-0.01em] text-[var(--ink-primary)]">
-                {selectedDraftProject ? selectedDraftProject.name : m.stage.draftReadyTitle}
-              </p>
-              <p className="text-balance text-[13px] leading-relaxed text-[var(--ink-muted)]">
-                {m.stage.draftReadySubtitle}
-              </p>
-            </div>
+          <div className="flex h-full min-h-[280px] flex-col items-center justify-center px-6 pb-6 text-center">
+            {selectedDraftProject ? (
+              <div className="flex w-full max-w-[600px] flex-col items-center">
+                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-ink)]">
+                  <FolderOpen size={22} weight="duotone" aria-hidden="true" />
+                </div>
+
+                <h1 className="mt-3.5 text-balance text-[22px] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
+                  {m.stage.projectDraftHeading(selectedDraftProject.name)}
+                </h1>
+
+                <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[12px] text-[var(--ink-muted)]">
+                  <span
+                    className="max-w-[320px] truncate font-mono"
+                    title={selectedDraftProject.workspaceRoot}
+                  >
+                    {shortenHomePath(selectedDraftProject.workspaceRoot)}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  {draftProjectGitLoading ? (
+                    <span>{m.composer.checkingGit}</span>
+                  ) : draftProjectGit?.isGitRepo ? (
+                    <span className="inline-flex items-center gap-1 font-mono text-[var(--ink-secondary)]">
+                      <GitBranch size={12} weight="regular" aria-hidden="true" />
+                      <span>
+                        {newChatDraft?.baseBranch ??
+                          draftProjectGit.currentBranch ??
+                          draftBranches[0] ??
+                          'main'}
+                      </span>
+                    </span>
+                  ) : (
+                    <span>{m.stage.localFolderTag}</span>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span>{m.stage.createsAgentOnFirstMessage}</span>
+                </div>
+
+                <div className="mt-6 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(
+                    [
+                      {
+                        key: 'exploreProject',
+                        title: m.stage.projectStarters.exploreProject.title,
+                        prompt: m.stage.projectStarters.exploreProject.prompt,
+                        instant: true,
+                        icon: (
+                          <Compass
+                            size={15}
+                            weight="regular"
+                            className="shrink-0 text-[var(--accent-ink)]"
+                            aria-hidden="true"
+                          />
+                        )
+                      },
+                      {
+                        key: 'reviewRecentChanges',
+                        title: m.stage.projectStarters.reviewRecentChanges.title,
+                        prompt: m.stage.projectStarters.reviewRecentChanges.prompt,
+                        instant: true,
+                        icon: (
+                          <GitBranch
+                            size={15}
+                            weight="regular"
+                            className="shrink-0 text-[var(--accent-ink)]"
+                            aria-hidden="true"
+                          />
+                        )
+                      },
+                      {
+                        key: 'diagnoseBug',
+                        title: m.stage.projectStarters.diagnoseBug.title,
+                        prompt: m.stage.projectStarters.diagnoseBug.prompt,
+                        instant: false,
+                        icon: (
+                          <Bug
+                            size={15}
+                            weight="regular"
+                            className="shrink-0 text-[var(--ink-secondary)]"
+                            aria-hidden="true"
+                          />
+                        )
+                      },
+                      {
+                        key: 'planFeature',
+                        title: m.stage.projectStarters.planFeature.title,
+                        prompt: m.stage.projectStarters.planFeature.prompt,
+                        instant: false,
+                        icon: (
+                          <ListChecks
+                            size={15}
+                            weight="regular"
+                            className="shrink-0 text-[var(--ink-secondary)]"
+                            aria-hidden="true"
+                          />
+                        )
+                      }
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      disabled={isComposerLocked}
+                      onClick={() => {
+                        if (item.instant) {
+                          void triggerPromptSend(item.prompt, false);
+                        } else {
+                          handleStarterPrefill(item.prompt);
+                        }
+                      }}
+                      className="group flex items-center justify-between gap-2.5 rounded-xl bg-[var(--surface-rail)] px-3.5 py-2.5 text-left text-[13px] text-[var(--ink-primary)] hover:bg-[var(--surface-field)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        {item.icon}
+                        <span className="truncate font-medium">{item.title}</span>
+                      </span>
+                      {item.instant ? (
+                        <ArrowRight
+                          size={13}
+                          weight="regular"
+                          className="shrink-0 text-[var(--ink-muted)] group-hover:text-[var(--ink-primary)] transition-colors"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <PencilSimple
+                          size={13}
+                          weight="regular"
+                          className="shrink-0 text-[var(--ink-muted)] group-hover:text-[var(--ink-primary)] transition-colors"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="flex w-full max-w-[560px] flex-col items-center">
+                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[var(--shadow-composer)]">
+                  <FugueMark size={24} />
+                </div>
+
+                <h1 className="mt-3.5 text-balance text-[22px] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
+                  {m.stage.standaloneDraftTitle}
+                </h1>
+
+                <p className="mt-1.5 max-w-[440px] text-balance text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                  {m.stage.standaloneDraftSubtitle}
+                </p>
+
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  {(
+                    [
+                      {
+                        key: 'compareArchitectures',
+                        title: m.stage.standaloneStarters.compareArchitectures.title,
+                        prompt: m.stage.standaloneStarters.compareArchitectures.prompt
+                      },
+                      {
+                        key: 'reviewRefactor',
+                        title: m.stage.standaloneStarters.reviewRefactor.title,
+                        prompt: m.stage.standaloneStarters.reviewRefactor.prompt
+                      },
+                      {
+                        key: 'explainError',
+                        title: m.stage.standaloneStarters.explainError.title,
+                        prompt: m.stage.standaloneStarters.explainError.prompt
+                      }
+                    ] as const
+                  ).map((chip) => (
+                    <button
+                      key={chip.key}
+                      type="button"
+                      onClick={() => handleStarterPrefill(chip.prompt)}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-rail)] px-3.5 py-1.5 text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-field)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                    >
+                      <span>{chip.title}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         ) : (
         <div className="mx-auto max-w-[740px]">
@@ -640,7 +1475,7 @@ export function ChatStage({
                     <div
                       key={msg.id}
                       role="alert"
-                      className="flex flex-col gap-2.5 rounded-xl bg-[var(--tone-rose-soft)] px-4 py-3 text-[13px] ring-1 ring-inset ring-[color-mix(in_oklab,var(--tone-rose)_28%,transparent)]"
+                      className="flex flex-col gap-2.5 rounded-xl bg-[var(--tone-rose-soft)] px-4 py-3 text-[13px]"
                     >
                       <div className="flex items-start gap-2.5">
                         <WarningCircle
@@ -755,7 +1590,7 @@ export function ChatStage({
                         })}
                       </span>
                       {msg.streaming && (
-                        <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent)]">
+                        <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent-ink)]">
                           <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
                           <span>{m.chat.streaming}</span>
                         </span>
@@ -768,6 +1603,14 @@ export function ChatStage({
                         hasText={msg.text.trim().length > 0}
                         streaming={Boolean(msg.streaming)}
                         summaryLabel={m.chat.thinkingSummary(msg.thinking.length)}
+                      />
+                    )}
+
+                    {msg.toolSteps && msg.toolSteps.length > 0 && (
+                      <ToolTimelineBlock
+                        steps={msg.toolSteps}
+                        locale={locale}
+                        streaming={Boolean(msg.streaming)}
                       />
                     )}
 
@@ -806,79 +1649,198 @@ export function ChatStage({
               {pendingApprovals.map((approval) => {
                 const feedbackId = `approval-feedback-${approval.callId}`;
                 const feedbackValue = feedbackByCallId[approval.callId] ?? '';
+                const argsOpen = Boolean(argsOpenByCallId[approval.callId]);
+                const noteOpen = Boolean(noteOpenByCallId[approval.callId]);
+                const isCrossAgent = Boolean(activeAgent && approval.agentId !== activeAgent.agentId);
                 const requester =
                   projectAgents.find((a) => a.agentId === approval.agentId)?.displayName ??
                   approval.agentId;
-                const intent = summarizeToolIntent(approval.toolName, approval.args, locale);
+                const cardInfo = summarizeApprovalCard(approval.toolName, approval.args, m);
+                const matchedBlockPattern =
+                  cardInfo.command !== undefined
+                    ? matchesDeniedCommandPattern(
+                        cardInfo.command,
+                        resolvedPolicy.deniedCommandPatterns
+                      )
+                    : undefined;
+                const isBlockedFromSessionAllow = Boolean(matchedBlockPattern);
 
                 return (
                   <article
                     key={approval.callId}
-                    className="flex flex-col gap-3 rounded-xl bg-[var(--surface-elevated)] p-4 shadow-xs"
+                    className="overflow-hidden rounded-2xl bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--tone-amber-ring)] shadow-[var(--shadow-composer)]"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--ink-primary)]">
-                        <span className="fg-dot" data-state="AWAITING_APPROVAL" aria-hidden="true" />
-                        <span>{m.approval.requestedBy(requester)}</span>
-                        <span>{intent.headline}</span>
+                    {/* Header */}
+                    <div className="flex items-center justify-between gap-3 px-4 py-3">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]">
+                          {cardInfo.kind === 'shell' ? (
+                            <Terminal size={15} weight="regular" aria-hidden="true" />
+                          ) : cardInfo.kind === 'file' ? (
+                            <FileCode size={15} weight="regular" aria-hidden="true" />
+                          ) : (
+                            <ShieldWarning size={15} weight="regular" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex flex-col">
+                          <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+                            {cardInfo.title}
+                          </span>
+                          {isCrossAgent && (
+                            <span className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-muted)]">
+                              <span className="truncate">{m.approval.requestedBy(requester)}</span>
+                              <button
+                                type="button"
+                                onClick={() => onSelectAgent(approval.agentId)}
+                                className="shrink-0 font-medium text-[var(--accent-ink)] hover:underline cursor-pointer"
+                              >
+                                {m.approval.switchToAgent}
+                              </button>
+                            </span>
+                          )}
+                        </div>
                       </div>
 
-                      {activeAgent && approval.agentId !== activeAgent.agentId && (
-                        <button
-                          type="button"
-                          onClick={() => onSelectAgent(approval.agentId)}
-                          className="rounded-md bg-[var(--surface-field)] px-2.5 py-1 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
-                        >
-                          {m.approval.switchToAgent}
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        aria-expanded={argsOpen}
+                        onClick={() =>
+                          setArgsOpenByCallId((prev) => ({
+                            ...prev,
+                            [approval.callId]: !prev[approval.callId]
+                          }))
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[12px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                      >
+                        {argsOpen ? (
+                          <CaretDown size={11} weight="bold" aria-hidden="true" />
+                        ) : (
+                          <CaretRight size={11} weight="bold" aria-hidden="true" />
+                        )}
+                        <span>{m.approval.argsToggle}</span>
+                      </button>
                     </div>
 
-                    {intent.preview && (
-                      <pre className="overflow-x-auto rounded-lg bg-[var(--surface-code)] px-3 py-2 font-mono text-[12.5px] text-[var(--ink-primary)]">
-                        {intent.preview}
-                      </pre>
+                    {/* Preview */}
+                    {(cardInfo.command || cardInfo.filePath || argsOpen) && (
+                      <div className="flex flex-col gap-2 px-4 pb-3">
+                        {cardInfo.command && (
+                          <div className="max-h-[160px] overflow-auto rounded-xl bg-[var(--surface-code)] px-3.5 py-2.5 font-mono text-[12.5px] text-[var(--ink-primary)]">
+                            <pre className="whitespace-pre-wrap break-all">
+                              <span className="select-none text-[var(--ink-muted)]">$ </span>
+                              {cardInfo.command}
+                            </pre>
+                            {cardInfo.cwd && (
+                              <div className="mt-1 text-[11px] text-[var(--ink-muted)]">
+                                cwd: {shortenHomePath(cardInfo.cwd)}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {!cardInfo.command && cardInfo.filePath && (
+                          <div className="rounded-xl bg-[var(--surface-code)] px-3.5 py-2 font-mono text-[12px] text-[var(--ink-secondary)]">
+                            {cardInfo.filePath}
+                          </div>
+                        )}
+
+                        {argsOpen && (
+                          <pre className="max-h-[200px] overflow-auto rounded-xl bg-[var(--surface-code)] p-3 font-mono text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
+                            {JSON.stringify(approval.args, null, 2)}
+                          </pre>
+                        )}
+                      </div>
                     )}
 
-                    <details className="border-l-2 border-[var(--edge-subtle)] pl-3">
-                      <summary className="cursor-pointer select-none text-[12px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]">
-                        {m.approval.viewArgs}
-                      </summary>
-                      <pre className="mt-1.5 overflow-x-auto font-mono text-[11.5px] text-[var(--ink-secondary)]">
-                        {JSON.stringify(approval.args, null, 2)}
-                      </pre>
-                    </details>
+                    {/* Action Footer */}
+                    <div className="flex flex-col gap-2 bg-[var(--surface-rail)]/65 px-4 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onResolveApproval(approval.callId, true, undefined, false)}
+                            className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+                          >
+                            {m.approval.allowOnce}
+                          </button>
 
-                    <input
-                      id={feedbackId}
-                      type="text"
-                      aria-label={m.approval.feedbackPlaceholder}
-                      placeholder={m.approval.feedbackPlaceholder}
-                      value={feedbackValue}
-                      onChange={(e) =>
-                        setFeedbackByCallId((prev) => ({
-                          ...prev,
-                          [approval.callId]: e.target.value
-                        }))
-                      }
-                      className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-2 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
-                    />
+                          {!isBlockedFromSessionAllow && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onResolveApproval(approval.callId, true, undefined, true)
+                              }
+                              className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                            >
+                              {m.approval.alwaysAllowSession}
+                            </button>
+                          )}
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onResolveApproval(approval.callId, true)}
-                        className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
-                      >
-                        {m.approval.approve}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onResolveApproval(approval.callId, false, feedbackValue)}
-                        className="rounded-lg bg-[var(--surface-field)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                      >
-                        {m.approval.reject}
-                      </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onResolveApproval(
+                                approval.callId,
+                                false,
+                                feedbackValue.trim() || undefined,
+                                false
+                              )
+                            }
+                            className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] transition-colors cursor-pointer"
+                          >
+                            {m.approval.decline}
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          aria-expanded={noteOpen}
+                          onClick={() =>
+                            setNoteOpenByCallId((prev) => ({
+                              ...prev,
+                              [approval.callId]: !prev[approval.callId]
+                            }))
+                          }
+                          className="rounded-md px-2 py-1 text-[12px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                        >
+                          {noteOpen ? m.approval.hideNote : m.approval.addNote}
+                        </button>
+                      </div>
+
+                      {isBlockedFromSessionAllow && (
+                        <p className="text-[11.5px] text-[var(--tone-amber)]">
+                          {m.approval.blocklistHint}
+                        </p>
+                      )}
+
+                      {noteOpen && (
+                        <input
+                          id={feedbackId}
+                          type="text"
+                          autoFocus
+                          aria-label={m.approval.notePlaceholder}
+                          placeholder={m.approval.notePlaceholder}
+                          value={feedbackValue}
+                          onChange={(e) =>
+                            setFeedbackByCallId((prev) => ({
+                              ...prev,
+                              [approval.callId]: e.target.value
+                            }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              onResolveApproval(
+                                approval.callId,
+                                false,
+                                feedbackValue.trim() || undefined,
+                                false
+                              );
+                            }
+                          }}
+                          className="w-full rounded-lg bg-[var(--surface-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] ring-1 ring-inset ring-[var(--edge-subtle)] focus:outline-none focus:ring-[var(--accent-focus-ring)]"
+                        />
+                      )}
                     </div>
                   </article>
                 );
@@ -946,6 +1908,7 @@ export function ChatStage({
               <div className="max-w-[240px]">
                 <SelectMenu
                   compact
+                  variant="ghost"
                   ariaLabel={m.composer.projectLabel}
                   value={newChatDraft.projectId ?? ''}
                   options={draftProjectOptions}
@@ -971,6 +1934,7 @@ export function ChatStage({
                     <div className="max-w-[200px]">
                       <SelectMenu
                         compact
+                        variant="ghost"
                         ariaLabel={m.composer.branchLabel}
                         value={newChatDraft.baseBranch ?? draftBranches[0] ?? ''}
                         options={draftBranchOptions}
@@ -997,7 +1961,7 @@ export function ChatStage({
                       }
                       className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] transition-colors cursor-pointer ${
                         newChatDraft.isolationMode === 'git_worktree'
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
                           : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                       }`}
                     >
@@ -1036,7 +2000,7 @@ export function ChatStage({
           ) : (
             <form
               onSubmit={handleSubmit}
-              className="relative overflow-hidden rounded-2xl bg-[var(--surface-elevated)] px-4 pt-3.5 pb-2.5 shadow-[var(--shadow-composer)]"
+              className="relative overflow-hidden rounded-2xl bg-[var(--surface-elevated)] px-4 pt-3.5 pb-2.5 ring-1 ring-inset ring-[var(--edge-whisper)] focus-within:ring-[var(--accent-focus-ring)] shadow-[var(--shadow-composer)] transition-shadow"
             >
               {/* Flush 2px sweet-spot context horizon */}
               {latestGauge && (
@@ -1109,22 +2073,25 @@ export function ChatStage({
                 }}
                 onKeyDown={handleKeyDown}
                 placeholder={
-                  isDraftMode
-                    ? sendShortcut === 'enter'
-                      ? m.composer.draftPlaceholderEnter
-                      : m.composer.draftPlaceholderModEnter
-                    : sendShortcut === 'enter'
-                      ? m.composer.placeholderEnter
-                      : m.composer.placeholderModEnter
+                  isAwaitingApproval || activeAgentPendingApprovals.length > 0
+                    ? m.approval.composerBlockedPlaceholder
+                    : isDraftMode
+                      ? sendShortcut === 'enter'
+                        ? m.composer.draftPlaceholderEnter
+                        : m.composer.draftPlaceholderModEnter
+                      : sendShortcut === 'enter'
+                        ? m.composer.placeholderEnter
+                        : m.composer.placeholderModEnter
                 }
                 className="w-full max-h-[180px] min-h-[44px] resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
               />
 
               <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-1 min-w-0">
                   <div className="max-w-[230px]">
                     <SelectMenu
                       compact
+                      variant="ghost"
                       ariaLabel={m.composer.modelAndEffort}
                       value={currentSelectorValue}
                       options={modelSelectorOptions}
@@ -1147,6 +2114,7 @@ export function ChatStage({
                       <div className="max-w-[190px]">
                         <SelectMenu
                           compact
+                          variant="ghost"
                           ariaLabel={m.composer.effortPrefix}
                           value={validEffortValue}
                           options={effortSelectorOptions}
@@ -1154,6 +2122,30 @@ export function ChatStage({
                         />
                       </div>
                     )}
+
+                  <div className="max-w-[160px]">
+                    <SelectMenu
+                      compact
+                      variant="ghost"
+                      tone={effectivePermissionMode === 'full_auto' ? 'amber' : 'default'}
+                      leadingIcon={permissionLeadingIcon}
+                      ariaLabel={m.permissions.selectorAriaLabel}
+                      value={effectivePermissionMode}
+                      options={permissionSelectorOptions}
+                      onChange={(next) =>
+                        handlePermissionModeChange(next as ExecutionPermissionMode)
+                      }
+                      footerAction={
+                        onOpenPermissionSettings
+                          ? {
+                              label: m.permissions.openPermissionSettings,
+                              icon: <SlidersHorizontal size={13} aria-hidden="true" />,
+                              onClick: onOpenPermissionSettings
+                            }
+                          : undefined
+                      }
+                    />
+                  </div>
 
                   {!isDraftMode && activeAgent && isInProject && messages.length === 0 && (
                     <button
@@ -1175,7 +2167,7 @@ export function ChatStage({
                       }}
                       className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] transition-colors cursor-pointer ${
                         activeAgent.isolationMode === 'git_worktree'
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
                           : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                       }`}
                     >

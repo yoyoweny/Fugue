@@ -17,6 +17,8 @@ import {
 } from '@fugue/core';
 import { createKnowledgeTools, type TemporalKnowledgeEngine } from '@fugue/knowledge';
 import {
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
+  normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   resolveAllowedClearanceTiers,
   type AccessClearanceTier,
@@ -28,6 +30,7 @@ import {
   type CanonicalMessage,
   type ContentBlock,
   type EventEnvelope,
+  type ExecutionPermissionPolicy,
   type FileLeaseCoordinator,
   type InboxMessageDrainer,
   type ModelProfile,
@@ -185,6 +188,8 @@ export interface AgentSessionHostOptions {
   ) => void;
   /** Hook notified when a native run fails due to HTTP 401/403 provider authentication rejection. */
   onProviderAuthError?: (context: ProviderAuthErrorContext) => void | Promise<void>;
+  /** Optional provider for the live global execution permission policy. */
+  getPermissionPolicy?: () => ExecutionPermissionPolicy;
   /** Optional clock provider. */
   now?: () => number;
 }
@@ -250,6 +255,7 @@ interface AgentSessionState {
   messages: CanonicalMessage[];
   readonly fileHashTracker: Map<string, string>;
   readonly inbox: CanonicalMessage[];
+  readonly sessionAllowRules: Set<string>;
   activeRun?: ActiveRunState;
 }
 
@@ -534,6 +540,7 @@ export class AgentSessionHost {
     context: { projectId: string; agentId: string; runId: string }
   ) => void;
   private readonly onProviderAuthError?: (context: ProviderAuthErrorContext) => void | Promise<void>;
+  private readonly getPermissionPolicy?: () => ExecutionPermissionPolicy;
 
   private readonly sessions = new Map<string, AgentSessionState>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
@@ -565,6 +572,7 @@ export class AgentSessionHost {
     this.autoStartOnWakeup = options.autoStartOnWakeup ?? false;
     this.onRunError = options.onRunError;
     this.onProviderAuthError = options.onProviderAuthError;
+    this.getPermissionPolicy = options.getPermissionPolicy;
 
     if (options.bridges) {
       for (const [engineType, bridge] of Object.entries(options.bridges)) {
@@ -846,6 +854,7 @@ export class AgentSessionHost {
       await activeRun.promise.catch(() => {});
     }
 
+    session?.sessionAllowRules.clear();
     this.sessions.delete(trimmed);
     this.agentModelOverrides.delete(trimmed);
     this.agentClearanceOverrides.delete(trimmed);
@@ -1101,7 +1110,8 @@ export class AgentSessionHost {
 
     const decision: ApprovalDecision = {
       approved: params.approved,
-      ...(params.feedback !== undefined ? { feedback: params.feedback } : {})
+      ...(params.feedback !== undefined ? { feedback: params.feedback } : {}),
+      ...(params.rememberForSession ? { rememberForSession: true } : {})
     };
     entry.resolve(decision);
 
@@ -1413,6 +1423,25 @@ export class AgentSessionHost {
       agent,
       params.reasoningEffort
     );
+    const hasPermissionPolicy =
+      this.getPermissionPolicy !== undefined ||
+      params.permissionMode !== undefined ||
+      agent.permissionMode !== undefined;
+    const effectivePermissionPolicy: ExecutionPermissionPolicy | undefined = hasPermissionPolicy
+      ? (() => {
+          const basePolicy = this.getPermissionPolicy?.() ?? DEFAULT_EXECUTION_PERMISSION_POLICY;
+          const resolvedMode =
+            normalizeExecutionPermissionMode(params.permissionMode) ??
+            normalizeExecutionPermissionMode(agent.permissionMode) ??
+            basePolicy.mode;
+          return {
+            ...basePolicy,
+            mode: resolvedMode,
+            allowedCommandPrefixes: [...basePolicy.allowedCommandPrefixes],
+            deniedCommandPatterns: [...basePolicy.deniedCommandPatterns]
+          };
+        })()
+      : undefined;
     const runMode =
       project.projectId === GENERAL_WORKSPACE_PROJECT_ID ? 'general_chat' : 'workspace';
 
@@ -1458,7 +1487,11 @@ export class AgentSessionHost {
       ...(params.compactFocus !== undefined ? { compactFocus: params.compactFocus } : {}),
       ...(effectiveReasoningEffort !== undefined
         ? { reasoningEffort: effectiveReasoningEffort }
-        : {})
+        : {}),
+      ...(effectivePermissionPolicy !== undefined
+        ? { permissionPolicy: effectivePermissionPolicy }
+        : {}),
+      sessionAllowRules: session.sessionAllowRules
     };
 
     await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
@@ -1895,7 +1928,8 @@ export class AgentSessionHost {
       session = {
         messages: cloneCanonicalMessages(hydratedMessages),
         fileHashTracker: new Map<string, string>(),
-        inbox: []
+        inbox: [],
+        sessionAllowRules: new Set<string>()
       };
       this.sessions.set(agentId, session);
     }
