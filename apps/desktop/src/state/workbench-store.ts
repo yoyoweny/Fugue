@@ -437,6 +437,7 @@ export class WorkbenchStore {
   private readonly runStartedAtByRunId = new Map<string, number>();
   private readonly latestSeqByProject = new Map<string, number>();
   private readonly seenUiActionKeys = new Set<string>();
+  private liveSessionBootstrappedAt = 0;
   private readonly openExternalUrlImpl: (url: string) => Promise<void>;
   private readonly cleanupNativeResourcesImpl: (
     payload: NativeResourceCleanupPayload
@@ -747,6 +748,7 @@ export class WorkbenchStore {
     source: 'desktop-ipc' | 'env'
   ): Promise<void> {
     this.client = client;
+    this.liveSessionBootstrappedAt = Date.now();
 
     try {
       await client.ping();
@@ -786,6 +788,18 @@ export class WorkbenchStore {
       ]);
 
       const projects = rawProjects.filter((p) => p.projectId !== GENERAL_PROJECT_ID);
+      const seededProjectCursors: Record<string, number> = {};
+      for (const project of rawProjects) {
+        const seq = project.lastEventSeq;
+        if (typeof seq === 'number' && Number.isFinite(seq) && seq > 0) {
+          const cleanSeq = Math.floor(seq);
+          seededProjectCursors[project.projectId] = cleanSeq;
+          const prevSeq = this.latestSeqByProject.get(project.projectId) ?? 0;
+          if (cleanSeq > prevSeq) {
+            this.latestSeqByProject.set(project.projectId, cleanSeq);
+          }
+        }
+      }
       const bridgeStatuses =
         bridgeRes.bridges.length > 0 ? bridgeRes.bridges : defaultDisabledBridgeStatuses();
       const permissionPolicy = clonePermissionPolicy(permissionRes.policy);
@@ -832,6 +846,10 @@ export class WorkbenchStore {
           connectionMode: 'live',
           daemonInfo: connection,
           connectionNote: `Connected to local daemon on 127.0.0.1:${connection.port}`,
+          lastSeenSeqByProject: {
+            ...prev.lastSeenSeqByProject,
+            ...seededProjectCursors
+          },
           projects: [],
           agents: standaloneAgents,
           collabGroups: [],
@@ -952,6 +970,10 @@ export class WorkbenchStore {
         connectionMode: 'live',
         daemonInfo: connection,
         connectionNote: `Live daemon authenticated on 127.0.0.1:${connection.port}`,
+        lastSeenSeqByProject: {
+          ...prev.lastSeenSeqByProject,
+          ...seededProjectCursors
+        },
         projects,
         agents: allAgents,
         collabGroups,
@@ -7254,11 +7276,13 @@ export class WorkbenchStore {
               ? { ...prev.pendingChoicesByAgent, [envelope.agentId]: remainingChoices }
               : omitRecordKey(prev.pendingChoicesByAgent, envelope.agentId);
 
+          const isStaleHistorical = this.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq);
           const isUnfocusedAgent =
             prev.activeAgentId !== envelope.agentId ||
             prev.newChatDraft !== null ||
             prev.activeMainView !== 'chat';
           const nextUnreadAgentIds =
+            !isStaleHistorical &&
             isUnfocusedAgent &&
             (payload.status === 'completed' || payload.status === 'failed') &&
             !prev.unreadAgentIds.includes(envelope.agentId)
@@ -7293,6 +7317,7 @@ export class WorkbenchStore {
           void this.refreshWorkspaceDiff(envelope.agentId);
         }
         if (
+          !this.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq) &&
           runDurationMs > LONG_RUN_NOTIFICATION_THRESHOLD_MS &&
           (payload.status === 'completed' || payload.status === 'failed')
         ) {
@@ -7391,6 +7416,7 @@ export class WorkbenchStore {
           requestedAt: envelope.timestamp,
           status: 'pending'
         };
+        const isStaleHistorical = this.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq);
         this.setState((prev) => {
           const isUnfocused =
             prev.activeAgentId !== envelope.agentId ||
@@ -7402,7 +7428,7 @@ export class WorkbenchStore {
               a.agentId === envelope.agentId ? { ...a, lifecycleState: 'AWAITING_APPROVAL' } : a
             ),
             unreadAgentIds:
-              isUnfocused && !prev.unreadAgentIds.includes(envelope.agentId)
+              !isStaleHistorical && isUnfocused && !prev.unreadAgentIds.includes(envelope.agentId)
                 ? [...prev.unreadAgentIds, envelope.agentId]
                 : prev.unreadAgentIds,
             approvals: [
@@ -7411,7 +7437,7 @@ export class WorkbenchStore {
             ]
           };
         });
-        {
+        if (!isStaleHistorical) {
           const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
           this.notifyInBackground(
             `${agent?.displayName ?? 'Fugue'} · Approval required`,
@@ -7749,6 +7775,7 @@ export class WorkbenchStore {
           allowCustomInput: payload.allowCustomInput !== false,
           requestedAt: envelope.timestamp
         };
+        const isStaleHistoricalChoice = this.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq);
         this.setState((prev) => {
           if (prev.resolvedChoicesByCallId[scopedKey]) {
             return prev;
@@ -7765,7 +7792,9 @@ export class WorkbenchStore {
           return {
             ...prev,
             unreadAgentIds:
-              isUnfocused && !prev.unreadAgentIds.includes(envelope.agentId)
+              !isStaleHistoricalChoice &&
+              isUnfocused &&
+              !prev.unreadAgentIds.includes(envelope.agentId)
                 ? [...prev.unreadAgentIds, envelope.agentId]
                 : prev.unreadAgentIds,
             pendingChoicesByAgent: {
@@ -7774,7 +7803,7 @@ export class WorkbenchStore {
             }
           };
         });
-        {
+        if (!isStaleHistoricalChoice) {
           const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
           this.notifyInBackground(
             `${agent?.displayName ?? 'Fugue'} · Question`,
@@ -7838,8 +7867,7 @@ export class WorkbenchStore {
           envelope.seq > 0
             ? `${envelope.projectId}:${envelope.seq}`
             : `${envelope.projectId}:${envelope.agentId}:${envelope.runId}:${envelope.timestamp}:${payload.target}:${payload.url}`;
-        const isHistoricalReplay =
-          envelope.seq > 0 && prevLastSeenSeq > 0 && envelope.seq <= prevLastSeenSeq;
+        const isHistoricalReplay = this.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq);
         if (this.seenUiActionKeys.has(eventKey) || isHistoricalReplay) {
           break;
         }
@@ -8425,6 +8453,21 @@ export class WorkbenchStore {
       engineType: 'native',
       modelId: fallbackModel?.id ?? 'gpt-4.1'
     };
+  }
+
+  private isStaleHistoricalEnvelope(envelope: EventEnvelope, prevLastSeenSeq: number): boolean {
+    if (envelope.seq > 0 && prevLastSeenSeq > 0 && envelope.seq <= prevLastSeenSeq) {
+      return true;
+    }
+    if (
+      this.state.connectionMode === 'live' &&
+      this.liveSessionBootstrappedAt > 0 &&
+      envelope.timestamp > 0 &&
+      envelope.timestamp < this.liveSessionBootstrappedAt - 5_000
+    ) {
+      return true;
+    }
+    return false;
   }
 
   private setState(updater: (prev: WorkbenchState) => WorkbenchState): void {

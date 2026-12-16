@@ -11,6 +11,8 @@ export interface ProjectWorkspace {
   projectId: string;
   name: string;
   workspaceRoot: string;
+  /** Optional latest persisted event sequence number for SSE cursor seeding on cold start. */
+  lastEventSeq?: number;
   createdAt: number;
 }
 

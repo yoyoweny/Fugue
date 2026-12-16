@@ -1065,6 +1065,161 @@ describe('Fugue v0.5.0 Orchestrator Audit Remediations', () => {
     ]);
   });
 
+  it('v0.6.2: GET /events?scope=all with partial X-Fugue-Project-Cursors replays ONLY explicitly listed projects, skips historical events (e.g. stale __general__ ui.open_url), and streams new live events for all projects', async () => {
+    const ws1 = await makeTempDir('fugue-v062-sse-p1-');
+    const ws2 = await makeTempDir('fugue-v062-sse-p2-');
+    const generalWs = await makeTempDir('fugue-v062-sse-gen-');
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: ':memory:' });
+    cleanups.push(() => orch.close());
+
+    await orch.ensureGeneralWorkspace(generalWs);
+    const p1 = await orch.registerProject('ColdStart Active Project', ws1);
+    const p2 = await orch.registerProject('ColdStart Inactive Project', ws2);
+    const generalAgent = await orch.createAgent({
+      projectId: '__general__',
+      displayName: 'Standalone Chat',
+      modelId: 'gpt-4.1'
+    });
+    const a1 = await orch.createAgent({
+      projectId: p1.projectId,
+      displayName: 'Active-A1',
+      modelId: 'gpt-4.1'
+    });
+    const a2 = await orch.createAgent({
+      projectId: p2.projectId,
+      displayName: 'Inactive-A2',
+      modelId: 'gpt-4.1'
+    });
+
+    const zeroUsage = {
+      inputTokens: 8,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 4
+    };
+
+    // Historical stale event in __general__ (the exact cold-start YouTube open_url bug!)
+    orch.store.appendEvent({
+      projectId: '__general__',
+      agentId: generalAgent.agentId,
+      runId: 'run-old-youtube',
+      timestamp: 10_000,
+      payload: {
+        type: 'ui.open_url',
+        url: 'https://www.youtube.com/',
+        target: 'external_browser'
+      }
+    });
+    // Historical event in unmentioned p2
+    orch.store.appendEvent({
+      projectId: p2.projectId,
+      agentId: a2.agentId,
+      runId: 'run-old-p2',
+      timestamp: 10_050,
+      payload: {
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: zeroUsage
+      }
+    });
+
+    // Establish p1 cursor, then emit 1 missed event on p1
+    const p1Cursor = orch.getLatestEventSeq(p1.projectId);
+    const p1Missed = orch.store.appendEvent({
+      projectId: p1.projectId,
+      agentId: a1.agentId,
+      runId: 'run-p1-missed',
+      timestamp: 11_000,
+      payload: {
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: zeroUsage
+      }
+    });
+
+    // Verify lastEventSeq is populated on store.getProject & store.listProjects
+    expect(orch.store.getProject('__general__')?.lastEventSeq).toBe(1);
+    expect(orch.store.getProject(p1.projectId)?.lastEventSeq).toBe(p1Missed.seq);
+    expect(orch.store.getProject(p2.projectId)?.lastEventSeq).toBe(1);
+    const listedByStore = orch.store.listProjects();
+    expect(listedByStore.find((p) => p.projectId === p1.projectId)?.lastEventSeq).toBe(
+      p1Missed.seq
+    );
+
+    const gateway = new LocalDaemonGateway(orch, { sseHeartbeatMs: 0 });
+    const started = await gateway.start();
+    cleanups.push(() => gateway.stop());
+
+    const abortCtrl = new AbortController();
+    cleanups.push(() => abortCtrl.abort());
+
+    // Cold-start client passes cursor ONLY for active project p1 (omitting p2 & __general__)
+    const res = await fetch(`${started.baseUrl}/events?scope=all&clientId=v062-cold-start`, {
+      headers: {
+        Authorization: `Bearer ${started.token}`,
+        Accept: 'text/event-stream',
+        'X-Fugue-Project-Cursors': JSON.stringify({
+          [p1.projectId]: p1Cursor
+        })
+      },
+      signal: abortCtrl.signal
+    });
+    expect(res.status).toBe(200);
+
+    // Emit fresh live events on p2 and __general__ AFTER connecting
+    const liveP2 = orch.recordEvent({
+      projectId: p2.projectId,
+      agentId: a2.agentId,
+      runId: 'run-live-p2',
+      timestamp: 30_001,
+      payload: {
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: zeroUsage
+      }
+    });
+    const liveGeneral = orch.recordEvent({
+      projectId: '__general__',
+      agentId: generalAgent.agentId,
+      runId: 'run-live-general',
+      timestamp: 30_002,
+      payload: {
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: zeroUsage
+      }
+    });
+
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const received: EventEnvelope[] = [];
+    let rawBuf = '';
+
+    while (received.length < 3) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      rawBuf += decoder.decode(value, { stream: true });
+      const blocks = rawBuf.split('\n\n');
+      rawBuf = blocks.pop() ?? '';
+      for (const block of blocks) {
+        const dataLine = block.split('\n').find((l) => l.startsWith('data: '));
+        if (dataLine) {
+          received.push(JSON.parse(dataLine.slice(6)) as EventEnvelope);
+        }
+      }
+    }
+    abortCtrl.abort();
+    await reader.cancel().catch(() => undefined);
+
+    // Zero historical __general__ ui.open_url or old p2 events — only p1 missed + fresh live events!
+    expect(received.some((e) => e.payload.type === 'ui.open_url')).toBe(false);
+    expect(received.map((e) => `${e.projectId}:${e.seq}:${e.payload.type}`)).toEqual([
+      `${p1.projectId}:${p1Missed.seq}:run.finished`,
+      `${p2.projectId}:${liveP2.seq}:run.finished`,
+      `__general__:${liveGeneral.seq}:run.finished`
+    ]);
+  });
+
   it('P1-08: agent.fork includes through final assistant turn of a multi-tool merged runId and provisions a sibling git_worktree from source HEAD', async () => {
     const repoDir = await initGitRepo('fugue-v050-p108-repo-');
     const wtBaseDir = await makeTempDir('fugue-v050-p108-wt-');

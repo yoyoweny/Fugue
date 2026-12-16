@@ -3074,6 +3074,17 @@ export class LocalDaemonGateway {
       for (const [projId, seq] of globalCursors.entries()) {
         highestSentSeqByProject.set(projId, seq);
       }
+      // v0.6.2: Projects omitted from X-Fugue-Project-Cursors (e.g. __general__ or non-active
+      // projects on cold start) subscribe strictly from their current tail lastEventSeq so
+      // historical seq=1..N events (such as stale ui.open_url) are NEVER dumped on app launch!
+      for (const project of this.orchestrator.store.listProjects()) {
+        if (!globalCursors.has(project.projectId)) {
+          highestSentSeqByProject.set(
+            project.projectId,
+            this.orchestrator.store.getProjectLastEventSeq(project.projectId)
+          );
+        }
+      }
     }
 
     const shouldReplayGlobal = isGlobalScope && globalCursors !== undefined;
@@ -3115,22 +3126,14 @@ export class LocalDaemonGateway {
         return;
       }
 
-      // ARCH-01 / P1-13: Gap-free per-project cursor catch-up replay across all projects while
-      // buffering concurrent live events, then draining & deduplicating strictly by (projectId, seq).
-      const replayProjectIds = new Set<string>();
-      for (const project of this.orchestrator.store.listProjects()) {
-        replayProjectIds.add(project.projectId);
-      }
-      if (this.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) {
-        replayProjectIds.add(GENERAL_WORKSPACE_PROJECT_ID);
-      }
-      for (const cursorProjectId of globalCursors!.keys()) {
-        replayProjectIds.add(cursorProjectId);
-      }
-
+      // ARCH-01 / P1-13 + v0.6.2: Gap-free per-project cursor catch-up replay strictly for
+      // project IDs explicitly present in `globalCursors` while buffering concurrent live events,
+      // then draining & deduplicating strictly by (projectId, seq).
       const queues: EventEnvelope[][] = [];
-      for (const pid of replayProjectIds) {
-        const afterSeq = globalCursors!.get(pid) ?? 0;
+      for (const [pid, afterSeq] of globalCursors!.entries()) {
+        if (!this.orchestrator.store.getProject(pid)) {
+          continue;
+        }
         const events = this.orchestrator.listEventsSince(pid, afterSeq);
         if (events.length > 0) {
           queues.push(events);

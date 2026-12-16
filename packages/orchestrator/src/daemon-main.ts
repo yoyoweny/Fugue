@@ -949,7 +949,7 @@ export async function startLocalDaemonFromEnv(
     fallbackModelId: cfg.fallbackModelId ?? null
   });
 
-  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.6.1';;
+  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.6.2';;
   const mcpManager = new McpToolManager({
     clientInfo: { name: 'fugue-daemon', version: mcpClientVersion }
   });

@@ -6864,4 +6864,248 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
 
     store.dispose();
   });
+
+  it('v0.6.2 cold-start replay guard: seeds project cursors from project.list, blocks stale historical ui.open_url and fake unread dots, while allowing fresh live ui.open_url', async () => {
+    const encoder = new TextEncoder();
+    const openedUrls: string[] = [];
+    let capturedCursorHeader: string | null = null;
+
+    const liveClient = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55262',
+      daemonToken: 'c'.repeat(64),
+      clientId: 'fugue_v062_test',
+      defaultRpcTimeoutMs: 5_000,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/events')) {
+          const headers = new Headers(init?.headers);
+          capturedCursorHeader = headers.get('x-fugue-project-cursors');
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(encoder.encode(': subscribed scope=all\n\n'));
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+          );
+        }
+
+        const req = JSON.parse(String(init?.body)) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        let result: unknown = null;
+        switch (req.method) {
+          case 'gateway.ping':
+            result = { ok: true, status: 'ready', timestamp: Date.now() };
+            break;
+          case 'project.list':
+            result = [
+              {
+                projectId: 'proj-main',
+                name: 'Main',
+                workspaceRoot: '/ws/main',
+                lastEventSeq: 68_792,
+                createdAt: 100
+              },
+              {
+                projectId: GENERAL_PROJECT_ID,
+                name: 'Standalone',
+                workspaceRoot: '/ws/general',
+                lastEventSeq: 1_931,
+                createdAt: 50
+              }
+            ];
+            break;
+          case 'agent.list': {
+            const pid = String(req.params?.projectId ?? '');
+            if (pid === 'proj-main') {
+              result = [
+                {
+                  agentId: 'ag-main',
+                  projectId: 'proj-main',
+                  displayName: 'Main Agent',
+                  engineType: 'native',
+                  modelId: 'deepseek-flash',
+                  isolationMode: 'shared_tree',
+                  lifecycleState: 'WAITING',
+                  createdAt: 101
+                }
+              ];
+            } else if (pid === GENERAL_PROJECT_ID) {
+              result = [
+                {
+                  agentId: 'ag-general',
+                  projectId: GENERAL_PROJECT_ID,
+                  displayName: 'Old YouTube Chat',
+                  engineType: 'native',
+                  modelId: 'deepseek-flash',
+                  isolationMode: 'shared_tree',
+                  lifecycleState: 'WAITING',
+                  createdAt: 51
+                }
+              ];
+            } else {
+              result = [];
+            }
+            break;
+          }
+          case 'session.getHistory':
+            result = {
+              projectId: req.params?.projectId,
+              agentId: req.params?.agentId,
+              latestSeq: 68_792,
+              messages: [],
+              inspectorTurns: [],
+              pendingApprovals: [],
+              pendingChoices: []
+            };
+            break;
+          case 'collab.listGroups':
+          case 'collab.listMembers':
+          case 'collab.listTasks':
+          case 'collab.listBoardMessages':
+          case 'kb.listCollections':
+          case 'kb.listDocuments':
+            result = [];
+            break;
+          case 'model.listProfiles':
+          case 'model.listConfigured':
+            result = { models: [] };
+            break;
+          case 'provider.listCredentials':
+            result = { credentials: [], accounts: [] };
+            break;
+          case 'bridge.listStatus':
+            result = { bridges: [] };
+            break;
+          case 'permissions.getPolicy':
+            result = { policy: DEFAULT_EXECUTION_PERMISSION_POLICY };
+            break;
+          case 'preferences.get':
+            result = {
+              preferences: {
+                customInstructions: '',
+                defaultExpandThinking: false,
+                desktopNotifications: true
+              }
+            };
+            break;
+          case 'mcp.listServers':
+            result = { servers: [], statuses: [] };
+            break;
+          case 'swarm.getSession':
+            result = { swarm: null };
+            break;
+          case 'workspace.gitDiff':
+            result = { isGitRepo: false, files: [] };
+            break;
+          default:
+            result = null;
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot(), {
+      openExternalUrl: async (url) => {
+        openedUrls.push(url);
+      }
+    });
+    await (
+      store as unknown as {
+        hydrateLiveSession: (
+          client: DaemonGatewayClient,
+          conn: { port: number; baseUrl: string; daemonToken: string },
+          source: 'env'
+        ) => Promise<void>;
+      }
+    ).hydrateLiveSession(
+      liveClient,
+      { port: 55262, baseUrl: 'http://127.0.0.1:55262', daemonToken: 'c'.repeat(64) },
+      'env'
+    );
+
+    // Wait a tick for subscribeAllEvents fetch call
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // 1. Project cursors seeded from project.list (including __general__) BEFORE SSE connect
+    expect(capturedCursorHeader).not.toBeNull();
+    const parsedCursors = JSON.parse(capturedCursorHeader!) as Record<string, number>;
+    expect(parsedCursors['proj-main']).toBe(68_792);
+    expect(parsedCursors[GENERAL_PROJECT_ID]).toBe(1_931);
+
+    const yesterdayTs = Date.now() - 24 * 60 * 60 * 1_000;
+
+    // 2. Historical ui.open_url replay (seeded project seq<=cursor AND unseeded project with stale timestamp) -> 0 opens
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 1_931,
+        projectId: GENERAL_PROJECT_ID,
+        agentId: 'ag-general',
+        runId: 'run-old-yt',
+        timestamp: yesterdayTs,
+        payload: {
+          type: 'ui.open_url',
+          url: 'https://www.youtube.com/',
+          target: 'external_browser'
+        }
+      })
+    );
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 42,
+        projectId: 'proj-unseeded-legacy',
+        agentId: 'ag-general',
+        runId: 'run-old-yt-2',
+        timestamp: yesterdayTs,
+        payload: {
+          type: 'ui.open_url',
+          url: 'https://www.youtube.com/',
+          target: 'external_browser'
+        }
+      })
+    );
+    expect(openedUrls).toEqual([]);
+
+    // 3. Historical unfocused run.finished / tool.approval_required does NOT trigger fake unread dots
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 43,
+        projectId: 'proj-unseeded-legacy',
+        agentId: 'ag-general',
+        runId: 'run-old-finish',
+        timestamp: yesterdayTs,
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 }
+        }
+      })
+    );
+    expect(store.getSnapshot().unreadAgentIds).not.toContain('ag-general');
+
+    // 4. Fresh live ui.open_url emitted after bootstrap opens external browser exactly once
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 1_932,
+        projectId: GENERAL_PROJECT_ID,
+        agentId: 'ag-general',
+        runId: 'run-live-fresh',
+        timestamp: Date.now() + 50,
+        payload: {
+          type: 'ui.open_url',
+          url: 'https://docs.fugue.dev/',
+          target: 'external_browser'
+        }
+      })
+    );
+    expect(openedUrls).toEqual(['https://docs.fugue.dev/']);
+
+    store.dispose();
+  });
 });

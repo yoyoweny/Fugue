@@ -248,10 +248,15 @@ function parseStringArray(value: unknown, field: string): string[] {
 }
 
 function toProjectWorkspace(row: SqlRow): ProjectWorkspace {
+  const lastEventSeq =
+    row.last_event_seq !== undefined && row.last_event_seq !== null
+      ? asNumber(row.last_event_seq, 'last_event_seq')
+      : 0;
   return {
     projectId: asString(row.project_id, 'project_id'),
     name: asString(row.name, 'name'),
     workspaceRoot: asString(row.workspace_root, 'workspace_root'),
+    lastEventSeq,
     createdAt: asNumber(row.created_at, 'created_at')
   };
 }
@@ -872,13 +877,25 @@ export class OrchestratorStore {
   // 1. Projects
   // ---------------------------------------------------------------------------
 
+  private hydrateProjectSeq(project: ProjectWorkspace): ProjectWorkspace {
+    const liveSeq = this.liveSeqByProject.get(project.projectId) ?? 0;
+    const lastEventSeq = Math.max(project.lastEventSeq ?? 0, liveSeq);
+    return {
+      ...project,
+      lastEventSeq
+    };
+  }
+
   insertProject(project: ProjectWorkspace): ProjectWorkspace {
     this.db
       .prepare(
         'INSERT INTO projects (project_id, name, workspace_root, created_at) VALUES (?, ?, ?, ?)'
       )
       .run(project.projectId, project.name, project.workspaceRoot, project.createdAt);
-    return { ...project };
+    return {
+      ...project,
+      lastEventSeq: project.lastEventSeq ?? 0
+    };
   }
 
   updateProjectName(projectId: string, name: string): ProjectWorkspace | undefined {
@@ -889,28 +906,28 @@ export class OrchestratorStore {
   getProject(projectId: string): ProjectWorkspace | undefined {
     const row = this.db
       .prepare(
-        'SELECT project_id, name, workspace_root, created_at FROM projects WHERE project_id = ?'
+        'SELECT project_id, name, workspace_root, COALESCE(last_event_seq, 0) AS last_event_seq, created_at FROM projects WHERE project_id = ?'
       )
       .get(projectId) as SqlRow | undefined;
-    return row ? toProjectWorkspace(row) : undefined;
+    return row ? this.hydrateProjectSeq(toProjectWorkspace(row)) : undefined;
   }
 
   getProjectByWorkspaceRoot(workspaceRoot: string): ProjectWorkspace | undefined {
     const row = this.db
       .prepare(
-        'SELECT project_id, name, workspace_root, created_at FROM projects WHERE workspace_root = ?'
+        'SELECT project_id, name, workspace_root, COALESCE(last_event_seq, 0) AS last_event_seq, created_at FROM projects WHERE workspace_root = ?'
       )
       .get(workspaceRoot) as SqlRow | undefined;
-    return row ? toProjectWorkspace(row) : undefined;
+    return row ? this.hydrateProjectSeq(toProjectWorkspace(row)) : undefined;
   }
 
   listProjects(): ProjectWorkspace[] {
     const rows = this.db
       .prepare(
-        'SELECT project_id, name, workspace_root, created_at FROM projects ORDER BY created_at ASC, project_id ASC'
+        'SELECT project_id, name, workspace_root, COALESCE(last_event_seq, 0) AS last_event_seq, created_at FROM projects ORDER BY created_at ASC, project_id ASC'
       )
       .all() as SqlRow[];
-    return rows.map(toProjectWorkspace);
+    return rows.map((row) => this.hydrateProjectSeq(toProjectWorkspace(row)));
   }
 
   deleteProject(projectId: string): boolean {
@@ -1840,6 +1857,10 @@ export class OrchestratorStore {
       this.liveSeqByProject.set(projectId, projectLastSeq);
     }
     return projectLastSeq;
+  }
+
+  getProjectLastEventSeq(projectId: string): number {
+    return this.getLatestEventSeq(projectId);
   }
 
   // ---------------------------------------------------------------------------

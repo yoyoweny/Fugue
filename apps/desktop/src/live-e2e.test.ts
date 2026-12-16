@@ -6884,5 +6884,176 @@ describe(
       store2.getSnapshot().approvals.some((a) => a.agentId === agent.agentId && a.status === 'pending')
     ).toBe(false);
   });
+
+  it('E2E-41: prevents cold-start cross-project SSE replay from re-opening historical __general__ ui.open_url (YouTube) while still delivering fresh post-boot live events', async () => {
+    const dataDir = await makeTempDir('fugue-live-e2e41-');
+    const upstream = await startMockUpstreamServer();
+    cleanups.push(() => upstream.close());
+
+    const daemon1 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon1.stopGracefully();
+    });
+
+    const openedSession1: string[] = [];
+    const store1 = await connectLiveStore(daemon1, {
+      onOpenExternalUrl: (url) => {
+        openedSession1.push(url);
+      }
+    });
+    cleanups.push(() => store1.dispose());
+    await enableDeepSeekFlash(store1, upstream);
+
+    // 1. Standalone __general__ chat emits external_browser ui.open_url("https://www.youtube.com/")
+    await store1.createStandaloneChat({ modelId: 'deepseek-flash' });
+    const standaloneAgentId = store1.getSnapshot().activeAgentId;
+    expect(standaloneAgentId).toBeTruthy();
+
+    // 2. Also register a real workspace project so cold start restores/hydrates ProjA (leaving __general__ inactive!)
+    const workspaceDir = await makeTempDir('fugue-e2e41-proja-');
+    const projA = await store1.registerProject('ProjA', workspaceDir);
+    const agentA = await store1.createAgent({
+      projectId: projA.projectId,
+      displayName: 'Builder A',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+
+    let ytTurn = 0;
+    let freshTurn = 0;
+    upstream.setChatHandler((req, _idx, res) => {
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+      const lastUserText =
+        typeof lastUser?.content === 'string'
+          ? lastUser.content
+          : JSON.stringify(lastUser?.content ?? '');
+
+      if (lastUserText.includes('打开 YouTube')) {
+        ytTurn += 1;
+        if (ytTurn === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_open_yt_historical',
+                  name: 'open_url',
+                  args: {
+                    url: 'https://www.youtube.com/',
+                    target: 'external_browser',
+                    title: 'YouTube'
+                  }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        writeSseChunks(res, makeChatSsePayload({ text: ['已在外部浏览器打开 YouTube。'] }));
+        return;
+      }
+
+      if (lastUserText.includes('Work in ProjA')) {
+        writeSseChunks(res, makeChatSsePayload({ text: ['ProjA work complete.'] }));
+        return;
+      }
+
+      if (lastUserText.includes('打开重启后的新链接')) {
+        freshTurn += 1;
+        if (freshTurn === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_open_fresh_post_boot',
+                  name: 'open_url',
+                  args: {
+                    url: 'https://example.com/fresh-after-boot',
+                    target: 'external_browser',
+                    title: 'Fresh Post Boot'
+                  }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        writeSseChunks(res, makeChatSsePayload({ text: ['已打开重启后的新链接。'] }));
+        return;
+      }
+
+      writeSseChunks(res, makeChatSsePayload({ text: ['ok'] }));
+    });
+
+    store1.selectAgent(standaloneAgentId);
+    await store1.sendPrompt('打开 YouTube');
+    await waitForState(
+      store1,
+      (s) =>
+        s.agents.find((a) => a.agentId === standaloneAgentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[standaloneAgentId] &&
+        (s.messagesByAgent[standaloneAgentId] ?? []).some((m) =>
+          m.text.includes('已在外部浏览器打开 YouTube。')
+        ),
+      'E2E-41 historical YouTube open_url completed'
+    );
+    expect(openedSession1).toEqual(['https://www.youtube.com/']);
+
+    store1.selectAgent(agentA.agentId);
+    await store1.sendPrompt('Work in ProjA');
+    await waitForState(
+      store1,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentA.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentA.agentId] &&
+        (s.messagesByAgent[agentA.agentId] ?? []).some((m) =>
+          m.text.includes('ProjA work complete.')
+        ),
+      'E2E-41 ProjA turn complete'
+    );
+
+    // 3. Full daemon restart + fresh WorkbenchStore (ProjA active, __general__ unmentioned in cursors!)
+    store1.dispose();
+    await daemon1.stopGracefully();
+
+    const daemon2 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon2.stopGracefully();
+    });
+
+    const openedOnColdStart: string[] = [];
+    const store2 = await connectLiveStore(daemon2, {
+      onOpenExternalUrl: (url) => {
+        openedOnColdStart.push(url);
+      }
+    });
+    cleanups.push(() => store2.dispose());
+
+    // Wait generously after SSE connects — historical YouTube MUST NEVER re-open and MUST NOT fake-unread!
+    await new Promise((r) => setTimeout(r, 350));
+    expect(openedOnColdStart).toEqual([]);
+    expect(store2.getSnapshot().unreadAgentIds).not.toContain(standaloneAgentId);
+
+    // 4. Fresh live ui.open_url emitted AFTER boot on __general__ STILL fires cleanly!
+    store2.selectAgent(standaloneAgentId);
+    await store2.sendPrompt('打开重启后的新链接');
+    await waitForState(
+      store2,
+      (s) =>
+        s.agents.find((a) => a.agentId === standaloneAgentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[standaloneAgentId] &&
+        (s.messagesByAgent[standaloneAgentId] ?? []).some((m) =>
+          m.text.includes('已打开重启后的新链接。')
+        ),
+      'E2E-41 fresh post-boot open_url completed'
+    );
+    expect(openedOnColdStart).toEqual(['https://example.com/fresh-after-boot']);
+  });
   }
 );
