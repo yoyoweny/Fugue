@@ -13,7 +13,7 @@ import type {
   UserChoiceRequest
 } from '@fugue/protocol';
 import {
-  buildToolPermissionRuleKey,
+  buildToolPermissionRuleKeys,
   evaluateToolPermission,
   type ToolPermissionEvaluation
 } from '@fugue/tools';
@@ -329,8 +329,9 @@ export function resolveToolCallPermission(params: {
   callArgs: Record<string, unknown>;
   policy?: ExecutionPermissionPolicy;
   sessionAllowRules: ReadonlySet<string>;
+  workspaceRoot?: string;
 }): ToolPermissionEvaluation {
-  const { tool, callArgs, policy, sessionAllowRules } = params;
+  const { tool, callArgs, policy, sessionAllowRules, workspaceRoot } = params;
   if (policy !== undefined) {
     return evaluateToolPermission({
       toolName: tool.definition.name,
@@ -338,36 +339,45 @@ export function resolveToolCallPermission(params: {
       isReadOnly: tool.definition.readOnly,
       args: callArgs,
       policy,
-      sessionAllowRules
+      sessionAllowRules,
+      ...(workspaceRoot !== undefined ? { workspaceRoot } : {})
     });
   }
 
-  const ruleKey = buildToolPermissionRuleKey(tool.definition.name, callArgs);
+  const ruleKeys = buildToolPermissionRuleKeys(tool.definition.name, callArgs);
+  const ruleKey = ruleKeys[0] ?? tool.definition.name;
   if (tool.definition.defaultPermission === 'deny') {
     return {
       decision: 'deny',
       reason: `Tool "${tool.definition.name}" is denied by policy.`,
-      ruleKey
+      ruleKey,
+      ruleKeys
     };
   }
   if (tool.definition.defaultPermission === 'ask_user') {
-    if (sessionAllowRules.has(ruleKey) || sessionAllowRules.has(tool.definition.name)) {
+    if (
+      sessionAllowRules.has(tool.definition.name) ||
+      (ruleKeys.length > 0 && ruleKeys.every((key) => sessionAllowRules.has(key)))
+    ) {
       return {
         decision: 'allow',
         reason: `Allowed by session rule "${ruleKey}".`,
-        ruleKey
+        ruleKey,
+        ruleKeys
       };
     }
     return {
       decision: 'ask',
       reason: `Tool "${tool.definition.name}" requires user approval.`,
-      ruleKey
+      ruleKey,
+      ruleKeys
     };
   }
   return {
     decision: 'allow',
     reason: 'Auto-allowed tool.',
-    ruleKey
+    ruleKey,
+    ruleKeys
   };
 }
 
@@ -688,7 +698,8 @@ export async function* scheduleToolCalls(
         tool,
         callArgs: call.args,
         policy: permissionPolicy,
-        sessionAllowRules
+        sessionAllowRules,
+        workspaceRoot: baseToolCtx.workspaceRoot
       });
       if (perm.decision === 'deny') {
         return false;
@@ -821,7 +832,8 @@ export async function* scheduleToolCalls(
           tool,
           callArgs: call.args,
           policy: permissionPolicy,
-          sessionAllowRules
+          sessionAllowRules,
+          workspaceRoot: baseToolCtx.workspaceRoot
         });
         if (perm.decision === 'deny') {
           outcome = {
@@ -872,7 +884,11 @@ export async function* scheduleToolCalls(
             approved = decision.approved;
             denialFeedback = decision.feedback;
             if (approved && decision.rememberForSession) {
-              sessionAllowRules.add(perm.ruleKey);
+              const keysToRemember =
+                perm.ruleKeys && perm.ruleKeys.length > 0 ? perm.ruleKeys : [perm.ruleKey];
+              for (const key of keysToRemember) {
+                sessionAllowRules.add(key);
+              }
             }
             yield await emit({
               type: 'tool.approval_resolved',

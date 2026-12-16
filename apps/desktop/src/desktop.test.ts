@@ -16,11 +16,17 @@ import {
   validateImageFile
 } from './components/chat/ChatComposer';
 import {
+  shouldThinkingBlockAutoOpen,
+  shouldToolTimelineAutoOpen
+} from './components/chat/ToolStepTimeline';
+import {
   buildSwarmHiveStepSnapshot,
   computeSwarmHiveHexPoints
 } from './components/SwarmHiveGraph';
 import {
   buildInteractionScopedKey,
+  coalesceAgentDiffCards,
+  mergeHydratedWithLiveMessages,
   persistedItemsToChatMessages,
   resolveInteractionScopedKey
 } from './state/store-helpers';
@@ -5360,6 +5366,436 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
       .find((m) => m.role === 'user');
     expect(lastUser?.attachments).toHaveLength(1);
     expect(lastUser?.attachments?.[0]?.fileName).toBe('shot.png');
+
+    store.dispose();
+  });
+
+  it('v0.5.1 Fix 1A: enforces strict monotonic chronological tail ordering across text -> tool -> mid-run user steering -> thinking/tool/text', () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const agent = store.getSnapshot().agents[0]!;
+    const runId = 'run-changan-45';
+    const initialCount = (store.getSnapshot().messagesByAgent[agent.agentId] ?? []).length;
+
+    // Turn 1: thinking + visible text ("收到交接")
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 501,
+        timestamp: 10_000,
+        payload: { type: 'message.delta', turn: 1, channel: 'thinking', delta: '理解交接需求' }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 502,
+        timestamp: 10_100,
+        payload: { type: 'message.delta', turn: 1, channel: 'text', delta: '收到交接，马上开始处理。' }
+      })
+    );
+
+    // Turn 2: tool.started arrives WITHOUT prior thinking — MUST NOT attach above Turn 1 text!
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 503,
+        timestamp: 10_200,
+        payload: {
+          type: 'tool.started',
+          callId: 'tc-turn2',
+          toolName: 'run_shell',
+          args: { command: 'ls -l' }
+        }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 504,
+        timestamp: 10_300,
+        payload: {
+          type: 'tool.finished',
+          callId: 'tc-turn2',
+          toolName: 'run_shell',
+          ok: true,
+          outputPreview: 'ok',
+          durationMs: 100
+        }
+      })
+    );
+
+    // Turn 3: mid-run user steering message lands at the tail
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 505,
+        timestamp: 10_400,
+        payload: {
+          type: 'message.user',
+          turn: 3,
+          messageId: 'user-steer-3',
+          text: '顺便把卷八也检查一下'
+        }
+      })
+    );
+
+    // Turn 4: assistant continues with thinking -> tool -> final text AFTER the user steering bubble
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 506,
+        timestamp: 10_500,
+        payload: { type: 'message.delta', turn: 4, channel: 'thinking', delta: '读取卷八' }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 507,
+        timestamp: 10_600,
+        payload: {
+          type: 'tool.started',
+          callId: 'tc-turn4',
+          toolName: 'read_file',
+          args: { path: 'data/source/juan08.txt' }
+        }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 508,
+        timestamp: 10_700,
+        payload: {
+          type: 'tool.finished',
+          callId: 'tc-turn4',
+          toolName: 'read_file',
+          ok: true,
+          outputPreview: 'juan08 content',
+          durationMs: 80
+        }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 509,
+        timestamp: 10_800,
+        payload: { type: 'message.delta', turn: 4, channel: 'text', delta: '卷八检查完成。' }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId,
+        seq: 510,
+        timestamp: 10_900,
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: { inputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50 }
+        }
+      })
+    );
+
+    const added = (store.getSnapshot().messagesByAgent[agent.agentId] ?? []).slice(initialCount);
+    expect(added).toHaveLength(4);
+
+    // 1. Turn 1 bubble has its own thinking + text, ZERO Turn-2 toolSteps injected above it
+    expect(added[0]?.role).toBe('assistant');
+    expect(added[0]?.text).toBe('收到交接，马上开始处理。');
+    expect(added[0]?.toolSteps).toBeUndefined();
+    expect(added[0]?.streaming).toBe(false);
+
+    // 2. Turn 2 tool bubble sits strictly AFTER Turn 1
+    expect(added[1]?.role).toBe('assistant');
+    expect(added[1]?.text).toBe('');
+    expect(added[1]?.toolSteps?.map((s) => s.callId)).toEqual(['tc-turn2']);
+
+    // 3. Turn 3 mid-run user steering sits strictly AFTER Turn 2
+    expect(added[2]?.role).toBe('user');
+    expect(added[2]?.id).toBe('user-steer-3');
+    expect(added[2]?.text).toBe('顺便把卷八也检查一下');
+
+    // 4. Turn 4 assistant bubble sits strictly AFTER Turn 3 user steering (never jumped backwards!)
+    expect(added[3]?.role).toBe('assistant');
+    expect(added[3]?.thinking).toBe('读取卷八');
+    expect(added[3]?.toolSteps?.map((s) => s.callId)).toEqual(['tc-turn4']);
+    expect(added[3]?.text).toBe('卷八检查完成。');
+
+    store.dispose();
+  });
+
+  it('v0.5.1 Fix 1B: busy hydrateAgentHistory preserves SQLite canonical order without duplicating or mis-sorting stale stream-* bubbles', () => {
+    const hydrated = persistedItemsToChatMessages([
+      {
+        id: 'run-45_msg_user_1',
+        projectId: 'proj-c',
+        agentId: 'ag-c',
+        runId: 'run-45',
+        role: 'user',
+        turn: 1,
+        text: 'Start project',
+        createdAt: 20_000
+      },
+      {
+        id: 'run-45_msg_assistant_18',
+        projectId: 'proj-c',
+        agentId: 'ag-c',
+        runId: 'run-45',
+        role: 'assistant',
+        turn: 18,
+        text: 'Completed step 18.',
+        createdAt: 20_500
+      },
+      {
+        id: 'run-45_msg_assistant_25',
+        projectId: 'proj-c',
+        agentId: 'ag-c',
+        runId: 'run-45',
+        role: 'assistant',
+        turn: 25,
+        text: 'Completed step 25.',
+        createdAt: 20_300 // Even if clock skewed slightly earlier, SQLite seq_order MUST remain intact!
+      }
+    ]);
+
+    const liveExisting = [
+      // Duplicate optimistic user message -> must be dropped
+      {
+        id: 'user-opt-1',
+        projectId: 'proj-c',
+        agentId: 'ag-c',
+        runId: 'run-45',
+        role: 'user' as const,
+        kind: 'chat' as const,
+        turn: 1,
+        text: 'Start project',
+        createdAt: 19_999
+      },
+      // Stale live streaming bubble for already-persisted turn 18 with older createdAt -> MUST NOT duplicate or jump ahead!
+      {
+        id: 'stream-ag-c-run-45-18',
+        projectId: 'proj-c',
+        agentId: 'ag-c',
+        runId: 'run-45',
+        role: 'assistant' as const,
+        kind: 'chat' as const,
+        turn: 18,
+        text: 'Completed step 18.',
+        streaming: true,
+        createdAt: 20_100
+      },
+      // Genuinely unpersisted in-flight turn 26 -> MUST append strictly at the tail!
+      {
+        id: 'stream-ag-c-run-45-26',
+        projectId: 'proj-c',
+        agentId: 'ag-c',
+        runId: 'run-45',
+        role: 'assistant' as const,
+        kind: 'chat' as const,
+        turn: 26,
+        thinking: 'Working on turn 26...',
+        text: '',
+        streaming: true,
+        createdAt: 20_050 // Older timestamp must STILL stay at the chronological tail!
+      }
+    ];
+
+    const merged = mergeHydratedWithLiveMessages(hydrated, liveExisting);
+    expect(merged.map((m) => m.id)).toEqual([
+      'run-45_msg_user_1',
+      'run-45_msg_assistant_18',
+      'run-45_msg_assistant_25',
+      'stream-ag-c-run-45-26'
+    ]);
+  });
+
+  it('v0.5.1 Fix 2: coalesces repeated per-file diff cards and auto-collapses ToolTimelineBlock & ThinkingBlock cleanly', () => {
+    // 1. Diff coalescing per (projectId, agentId, filePath)
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const agent = store.getSnapshot().agents[0]!;
+    const initialDiffCountForAgent = store
+      .getSnapshot()
+      .diffs.filter((d) => d.agentId === agent.agentId).length;
+
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId: 'run-diff-1',
+        seq: 601,
+        timestamp: 30_000,
+        payload: {
+          type: 'tool.finished',
+          callId: 'edit-1',
+          toolName: 'edit_file',
+          ok: true,
+          outputPreview: 'First edit',
+          filePath: 'py/fetch_sources.py',
+          diffPreview: '@@ -1 +1 @@\n-old\n+new1',
+          durationMs: 25
+        }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId: 'run-diff-1',
+        seq: 602,
+        timestamp: 30_500,
+        payload: {
+          type: 'tool.finished',
+          callId: 'edit-2',
+          toolName: 'edit_file',
+          ok: true,
+          outputPreview: 'Second edit to same file',
+          filePath: 'py/fetch_sources.py',
+          diffPreview: '@@ -1 +1,2 @@\n-new1\n+new2\n+new3',
+          durationMs: 30
+        }
+      })
+    );
+
+    const agentFileDiffs = store
+      .getSnapshot()
+      .diffs.filter(
+        (d) => d.agentId === agent.agentId && d.filePath === 'py/fetch_sources.py'
+      );
+    expect(agentFileDiffs).toHaveLength(1);
+    expect(agentFileDiffs[0]?.summary).toBe('Second edit to same file');
+    expect(agentFileDiffs[0]?.additions).toBe(2);
+    expect(
+      store.getSnapshot().diffs.filter((d) => d.agentId === agent.agentId).length
+    ).toBe(initialDiffCountForAgent + 1);
+
+    // Direct helper also keeps distinct agents separate
+    const coalesced = coalesceAgentDiffCards(
+      [
+        {
+          id: 'd1',
+          projectId: 'p1',
+          agentId: 'a1',
+          agentLabel: 'A1',
+          filePath: 'src/a.ts',
+          toolName: 'edit_file',
+          summary: 'v1',
+          diffPreview: '+a',
+          additions: 1,
+          deletions: 0,
+          timestamp: 1
+        },
+        {
+          id: 'd2',
+          projectId: 'p1',
+          agentId: 'a2',
+          agentLabel: 'A2',
+          filePath: 'src/a.ts',
+          toolName: 'edit_file',
+          summary: 'other agent',
+          diffPreview: '+b',
+          additions: 1,
+          deletions: 0,
+          timestamp: 2
+        }
+      ],
+      {
+        id: 'd3',
+        projectId: 'p1',
+        agentId: 'a1',
+        agentLabel: 'A1',
+        filePath: 'src/a.ts',
+        toolName: 'edit_file',
+        summary: 'v2',
+        diffPreview: '+a\n+c',
+        additions: 2,
+        deletions: 0,
+        timestamp: 3
+      }
+    );
+    expect(coalesced).toHaveLength(2);
+    expect(coalesced.find((d) => d.agentId === 'a1')?.summary).toBe('v2');
+    expect(coalesced.find((d) => d.agentId === 'a2')?.summary).toBe('other agent');
+
+    // 2. ToolTimelineBlock auto-collapses immediately when !hasRunning (even on failed exit code while streaming!)
+    expect(
+      shouldToolTimelineAutoOpen([
+        {
+          callId: 'c1',
+          toolName: 'run_shell',
+          args: { command: 'grep -c foo bar' },
+          status: 'running',
+          startedAt: 1
+        }
+      ])
+    ).toBe(true);
+    expect(
+      shouldToolTimelineAutoOpen([
+        {
+          callId: 'c1',
+          toolName: 'run_shell',
+          args: { command: 'grep -c foo bar' },
+          status: 'failed',
+          ok: false,
+          startedAt: 1,
+          finishedAt: 2
+        }
+      ])
+    ).toBe(false);
+
+    // 3. ThinkingBlock auto-collapses once toolSteps or text start, unless defaultExpanded
+    expect(
+      shouldThinkingBlockAutoOpen({
+        streaming: true,
+        hasText: false,
+        hasToolSteps: false,
+        isActivelyThinking: true
+      })
+    ).toBe(true);
+    expect(
+      shouldThinkingBlockAutoOpen({
+        streaming: true,
+        hasText: false,
+        hasToolSteps: true,
+        isActivelyThinking: false
+      })
+    ).toBe(false);
+    expect(
+      shouldThinkingBlockAutoOpen({
+        streaming: true,
+        hasText: true,
+        hasToolSteps: false,
+        isActivelyThinking: false
+      })
+    ).toBe(false);
+    expect(
+      shouldThinkingBlockAutoOpen({
+        defaultExpanded: true,
+        streaming: false,
+        hasText: true,
+        hasToolSteps: true
+      })
+    ).toBe(true);
 
     store.dispose();
   });

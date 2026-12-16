@@ -1719,7 +1719,10 @@ describe(
     ]);
     store2.selectAgent(agent.agentId);
 
-    // Phase A (auto mode): mutating run_shell triggers approval; rememberForSession allows subsequent `touch b.txt`
+    // Phase A (auto mode): non-auto, non-dangerous run_shell (`ln`) triggers approval;
+    // rememberForSession allows subsequent `ln -s b.sh b-link.sh` without prompting again
+    await writeFile(path.join(workspaceDir, 'a.sh'), '#!/bin/sh\necho a\n', 'utf8');
+    await writeFile(path.join(workspaceDir, 'b.sh'), '#!/bin/sh\necho b\n', 'utf8');
     let phase = 'remember';
     let phaseTurn = 0;
     upstream.setChatHandler((_req, _idx, res) => {
@@ -1729,7 +1732,7 @@ describe(
           writeSseChunks(
             res,
             makeChatSsePayload({
-              toolCalls: [{ callId: 'call_touch_a', name: 'run_shell', args: { command: 'touch a.txt' } }]
+              toolCalls: [{ callId: 'call_ln_a', name: 'run_shell', args: { command: 'ln -s a.sh a-link.sh' } }]
             })
           );
           return;
@@ -1739,14 +1742,14 @@ describe(
           writeSseChunks(
             res,
             makeChatSsePayload({
-              toolCalls: [{ callId: 'call_touch_b', name: 'run_shell', args: { command: 'touch b.txt' } }]
+              toolCalls: [{ callId: 'call_ln_b', name: 'run_shell', args: { command: 'ln -s b.sh b-link.sh' } }]
             })
           );
           return;
         }
         writeSseChunks(
           res,
-          makeChatSsePayload({ text: ['Both touch commands succeeded.'] })
+          makeChatSsePayload({ text: ['Both symlink commands succeeded.'] })
         );
         return;
       }
@@ -1793,31 +1796,31 @@ describe(
       }
     });
 
-    await store2.sendPrompt('Create a.txt then b.txt');
+    await store2.sendPrompt('Link a.sh then b.sh');
     const approvalA = await waitForState(
       store2,
       (s) =>
         s.approvals.some(
-          (a) => a.agentId === agent.agentId && a.callId === 'call_touch_a' && a.status === 'pending'
+          (a) => a.agentId === agent.agentId && a.callId === 'call_ln_a' && a.status === 'pending'
         ),
-      'Approval required for touch a.txt'
+      'Approval required for ln -s a.sh a-link.sh'
     );
-    expect(approvalA.approvals.find((a) => a.callId === 'call_touch_a')?.toolName).toBe('run_shell');
+    expect(approvalA.approvals.find((a) => a.callId === 'call_ln_a')?.toolName).toBe('run_shell');
 
-    // Approve with rememberForSession = true -> touch b.txt must NOT ask again!
-    await store2.resolveToolApproval('call_touch_a', true, undefined, true);
+    // Approve with rememberForSession = true -> ln -s b.sh b-link.sh must NOT ask again!
+    await store2.resolveToolApproval('call_ln_a', true, undefined, true);
     await waitForState(
       store2,
       (s) =>
         s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
         s.messages.some(
-          (m) => m.agentId === agent.agentId && m.text.includes('Both touch commands succeeded.')
+          (m) => m.agentId === agent.agentId && m.text.includes('Both symlink commands succeeded.')
         ),
-      'Both touch commands completed'
+      'Both symlink commands completed'
     );
-    expect(store2.getSnapshot().approvals.some((a) => a.callId === 'call_touch_b')).toBe(false);
-    expect(existsSync(path.join(workspaceDir, 'a.txt'))).toBe(true);
-    expect(existsSync(path.join(workspaceDir, 'b.txt'))).toBe(true);
+    expect(store2.getSnapshot().approvals.some((a) => a.callId === 'call_ln_b')).toBe(false);
+    expect(await readFile(path.join(workspaceDir, 'a-link.sh'), 'utf8')).toContain('echo a');
+    expect(await readFile(path.join(workspaceDir, 'b-link.sh'), 'utf8')).toContain('echo b');
 
     // Phase B (full_auto mode): denylisted `sudo ls` STILL requires approval
     await store2.updatePermissionPolicy({ mode: 'full_auto' });
@@ -5821,6 +5824,387 @@ describe(
       expect(assetFiles.some((f) => f.includes('vendor-icons') && f.endsWith('.js'))).toBe(true);
       expect(assetFiles.some((f) => f.includes('vendor-radix') && f.endsWith('.js'))).toBe(true);
     }
+  });
+
+  it('E2E-36: runs Chang\'an auto-mode workspace/tmp commands with 0 approvals, prompts on rm, and keeps peer approval alive undisturbed when sender detaches', async () => {
+    const { upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const workspaceDir = await makeTempDir('fugue-e2e36-changan-');
+    await mkdir(path.join(workspaceDir, 'data', 'source'), { recursive: true });
+    await mkdir(path.join(workspaceDir, 'py'), { recursive: true });
+    await writeFile(
+      path.join(workspaceDir, 'data', 'source', 'changanzhi_juan08.txt'),
+      '卷八\n长安志测试第一行\n朱雀大街\n东市\n西市\n大明宫\n',
+      'utf8'
+    );
+    await writeFile(
+      path.join(workspaceDir, 'py', 'fetch_sources.py'),
+      'from pathlib import Path\nPath("data/source/fetched.txt").write_text("ok-changan", encoding="utf-8")\nprint("FETCH_SOURCES_OK")\n',
+      'utf8'
+    );
+    await writeFile(path.join(workspaceDir, 'temp-delete-me.txt'), 'to be deleted after approval\n', 'utf8');
+
+    const project = await store.registerProject('Changan', workspaceDir);
+    const agentA = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Dispatcher A',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+    const agentB = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Worker B',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+
+    const cmd1 = `cd ${JSON.stringify(workspaceDir)} && wc -c data/source/*.txt && echo "=== JUAN08 ===" && sed -n '1,5p' data/source/changanzhi_juan08.txt`;
+    const cmd2 = `cd ${JSON.stringify(workspaceDir)} && python3 py/fetch_sources.py && ls -l data/source && head -5 data/source/changanzhi_juan08.txt`;
+    const tmpProbeDir = `/tmp/fugue-e2e36-${Date.now()}`;
+    cleanups.push(async () => {
+      await rm(tmpProbeDir, { recursive: true, force: true }).catch(() => {});
+    });
+    const cmd3 = `cd /tmp && mkdir -p ${tmpProbeDir} && curl -s -m 10 "${upstream.baseUrl}/models" | head -c 80`;
+    const cmd4 = `cd ${JSON.stringify(workspaceDir)} && python3 - <<'EOF'\nimport json\nprint(json.dumps({"heredoc": "a | b && $(safe)"}))\nEOF\nfor f in data/source/changanzhi_juan0*.txt; do echo "=== $f ==="; grep -E "朱雀|大明宫" "$f" | head -5; done`;
+    const cmd5 = `cd ${JSON.stringify(workspaceDir)} && sed -i.bak 's/朱雀大街/朱雀门大街/' data/source/changanzhi_juan08.txt`;
+
+    let sawUnexpectedApproval = false;
+    let watchAutoPhase = true;
+    const unsubWatch = store.subscribe(() => {
+      if (watchAutoPhase && store.getSnapshot().approvals.some((a) => a.status === 'pending')) {
+        sawUnexpectedApproval = true;
+      }
+    });
+    cleanups.push(unsubWatch);
+
+    let changanStep = 0;
+    let peerDispatchStep = 0;
+    let workerRmStep = 0;
+
+    upstream.setChatHandler((req, _idx, res) => {
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const serialized = JSON.stringify(msgs);
+      const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+      const lastUserText =
+        typeof lastUser?.content === 'string'
+          ? lastUser.content
+          : JSON.stringify(lastUser?.content ?? '');
+
+      // Part A: Chang'an workspace + /tmp commands under auto mode (0 approvals!)
+      if (lastUserText.includes('Run Changan pipeline')) {
+        changanStep += 1;
+        if (changanStep === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [{ callId: 'call_changan_1', name: 'run_shell', args: { command: cmd1 } }]
+            })
+          );
+          return;
+        }
+        if (changanStep === 2) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [{ callId: 'call_changan_2', name: 'run_shell', args: { command: cmd2 } }]
+            })
+          );
+          return;
+        }
+        if (changanStep === 3) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [{ callId: 'call_changan_3', name: 'run_shell', args: { command: cmd3 } }]
+            })
+          );
+          return;
+        }
+        if (changanStep === 4) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [{ callId: 'call_changan_4', name: 'run_shell', args: { command: cmd4 } }]
+            })
+          );
+          return;
+        }
+        if (changanStep === 5) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [{ callId: 'call_changan_5', name: 'run_shell', args: { command: cmd5 } }]
+            })
+          );
+          return;
+        }
+        expect(serialized).toContain('=== JUAN08 ===');
+        expect(serialized).toContain('FETCH_SOURCES_OK');
+        expect(serialized).toContain('deepseek-flash');
+        expect(serialized).toContain('a | b && $(safe)');
+        expect(serialized).toContain('大明宫');
+        writeSseChunks(res, makeChatSsePayload({ text: ['CHANGAN_AUTO_PIPELINE_OK'] }));
+        return;
+      }
+
+      // Part B: Agent A hands off rm task to Agent B via send_peer_message
+      if (lastUserText.includes('Delegate cleanup to Worker B')) {
+        peerDispatchStep += 1;
+        if (peerDispatchStep === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_peer_handoff_rm',
+                  name: 'send_peer_message',
+                  args: {
+                    targetAgentId: agentB.agentId,
+                    message: 'Please remove temp-delete-me.txt now.',
+                    waitForReply: true
+                  }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        writeSseChunks(res, makeChatSsePayload({ text: ['Dispatcher A done.'] }));
+        return;
+      }
+
+      if (lastUserText.includes('Please remove temp-delete-me.txt now.')) {
+        workerRmStep += 1;
+        if (workerRmStep === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_changan_rm',
+                  name: 'run_shell',
+                  args: { command: 'rm temp-delete-me.txt' }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        writeSseChunks(
+          res,
+          makeChatSsePayload({ text: ['Cleanup completed safely after human approval!'] })
+        );
+        return;
+      }
+
+      writeSseChunks(res, makeChatSsePayload({ text: ['ok'] }));
+    });
+
+    // Execute Part A on Worker B under auto mode -> ZERO approvals!
+    store.selectAgent(agentB.agentId);
+    await store.sendPrompt('Run Changan pipeline');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentB.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentB.agentId] &&
+        (s.messagesByAgent[agentB.agentId] ?? []).some((m) =>
+          m.text.includes('CHANGAN_AUTO_PIPELINE_OK')
+        ),
+      'E2E-36 Changan auto pipeline complete'
+    );
+    expect(sawUnexpectedApproval).toBe(false);
+    expect(existsSync(path.join(workspaceDir, 'data', 'source', 'fetched.txt'))).toBe(true);
+    expect(existsSync(tmpProbeDir)).toBe(true);
+    expect(
+      await readFile(path.join(workspaceDir, 'data', 'source', 'changanzhi_juan08.txt'), 'utf8')
+    ).toContain('朱雀门大街');
+
+    // Execute Part B: Agent A calls send_peer_message -> Agent B pauses on rm approval ->
+    // Sender Agent A detaches/aborts -> Agent B MUST stay AWAITING_APPROVAL undisturbed!
+    watchAutoPhase = false;
+    store.selectAgent(agentA.agentId);
+    await store.sendPrompt('Delegate cleanup to Worker B');
+
+    await waitForState(
+      store,
+      (s) =>
+        s.approvals.some(
+          (a) =>
+            a.agentId === agentB.agentId &&
+            a.callId === 'call_changan_rm' &&
+            a.status === 'pending'
+        ),
+      'E2E-36 Worker B paused on rm approval'
+    );
+
+    // Detach/abort Sender Agent A while human has not yet clicked Approve on Worker B!
+    await store.abortActiveRun(agentA.agentId);
+    await new Promise((r) => setTimeout(r, 300));
+
+    // Assert Worker B was NEVER aborted and its pending approval card is STILL alive!
+    const snapAfterSenderDetach = store.getSnapshot();
+    expect(
+      snapAfterSenderDetach.agents.find((a) => a.agentId === agentB.agentId)?.lifecycleState
+    ).toBe('AWAITING_APPROVAL');
+    expect(
+      snapAfterSenderDetach.approvals.some(
+        (a) =>
+          a.agentId === agentB.agentId &&
+          a.callId === 'call_changan_rm' &&
+          a.status === 'pending'
+      )
+    ).toBe(true);
+    expect(existsSync(path.join(workspaceDir, 'temp-delete-me.txt'))).toBe(true);
+
+    // Human clicks Approve -> Worker B completes cleanly and deletes temp-delete-me.txt!
+    store.selectAgent(agentB.agentId);
+    await store.resolveToolApproval('call_changan_rm', true, undefined, false);
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentB.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentB.agentId] &&
+        (s.messagesByAgent[agentB.agentId] ?? []).some((m) =>
+          m.text.includes('Cleanup completed safely after human approval!')
+        ),
+      'E2E-36 Worker B completed after approval'
+    );
+    expect(existsSync(path.join(workspaceDir, 'temp-delete-me.txt'))).toBe(false);
+  });
+
+  it('E2E-37: enforces strict monotonic chronological message ordering across text->tool->edit turns and coalesces repeated file diffs per agent', async () => {
+    const { daemon, upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const workspaceDir = await makeTempDir('fugue-e2e37-chrono-');
+    await mkdir(path.join(workspaceDir, 'py'), { recursive: true });
+    const project = await store.registerProject('ChronoProject', workspaceDir);
+    const agent = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Chrono Builder',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+
+    let step = 0;
+    upstream.setChatHandler((_req, _idx, res) => {
+      step += 1;
+      if (step === 1) {
+        // Turn 1: visible text + first file write
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            text: ['收到交接，开始构建长安场景脚本。'],
+            toolCalls: [
+              {
+                callId: 'call_scene_v1',
+                name: 'write_file',
+                args: { path: 'py/scene.py', content: 'STAGE = "v1"\n' }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      if (step === 2) {
+        // Turn 2: subsequent tool call WITHOUT prior thinking/text -> must push a NEW tail bubble
+        // below the visible Turn 1 text bubble, and coalesce diff card for py/scene.py!
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            toolCalls: [
+              {
+                callId: 'call_scene_v2',
+                name: 'write_file',
+                args: { path: 'py/scene.py', content: 'STAGE = "v2"\nREADY = True\n', overwrite: true }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['长安场景脚本已更新至 v2。']
+        })
+      );
+    });
+
+    store.selectAgent(agent.agentId);
+    await store.sendPrompt('Build and refine py/scene.py');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          m.text.includes('长安场景脚本已更新至 v2。')
+        ),
+      'E2E-37 multi-turn chronological build complete'
+    );
+
+    const snap = store.getSnapshot();
+    const agentMsgs = (snap.messagesByAgent[agent.agentId] ?? []).filter(
+      (m) => m.role === 'user' || m.role === 'assistant'
+    );
+    expect(agentMsgs[0]?.role).toBe('user');
+    expect(agentMsgs[0]?.text).toContain('Build and refine py/scene.py');
+
+    const firstTextIdx = agentMsgs.findIndex((m) => m.text.includes('收到交接，开始构建长安场景脚本。'));
+    const secondToolIdx = agentMsgs.findIndex((m) =>
+      (m.toolSteps ?? []).some((t) => t.callId === 'call_scene_v2')
+    );
+    const finalTextIdx = agentMsgs.findIndex((m) => m.text.includes('长安场景脚本已更新至 v2。'));
+
+    expect(firstTextIdx).toBeGreaterThan(0);
+    // Turn 2 tool step MUST sit strictly AFTER Turn 1 visible text bubble (never hoisted into/above it!)
+    expect(secondToolIdx).toBeGreaterThan(firstTextIdx);
+    expect(finalTextIdx).toBeGreaterThanOrEqual(secondToolIdx);
+    expect(
+      (agentMsgs[firstTextIdx]?.toolSteps ?? []).some((t) => t.callId === 'call_scene_v2')
+    ).toBe(false);
+
+    // Repeated write_file edits to py/scene.py MUST coalesce into 1 diff card for this agent
+    const sceneDiffs = snap.diffs.filter(
+      (d) =>
+        d.projectId === project.projectId &&
+        d.agentId === agent.agentId &&
+        d.filePath === 'py/scene.py'
+    );
+    expect(sceneDiffs).toHaveLength(1);
+    expect(sceneDiffs[0]?.diffPreview ?? '').toContain('READY = True');
+    expect(await readFile(path.join(workspaceDir, 'py', 'scene.py'), 'utf8')).toContain('READY = True');
+
+    // Connecting a fresh WorkbenchStore hydrates canonical SQLite history with zero duplicate stream-* bubbles
+    store.dispose();
+    const store2 = await connectLiveStore(daemon);
+    cleanups.push(() => store2.dispose());
+    store2.selectAgent(agent.agentId);
+    await waitForState(
+      store2,
+      (s) =>
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          m.text.includes('长安场景脚本已更新至 v2。')
+        ),
+      'E2E-37 fresh store hydrated canonical chronological history'
+    );
+    const hydratedMsgs = (store2.getSnapshot().messagesByAgent[agent.agentId] ?? []).filter(
+      (m) => m.role === 'user' || m.role === 'assistant'
+    );
+    expect(hydratedMsgs.some((m) => m.id.startsWith('stream-'))).toBe(false);
+    const hFirstIdx = hydratedMsgs.findIndex((m) => m.text.includes('收到交接，开始构建长安场景脚本。'));
+    const hFinalIdx = hydratedMsgs.findIndex((m) => m.text.includes('长安场景脚本已更新至 v2。'));
+    expect(hFirstIdx).toBeGreaterThan(0);
+    expect(hFinalIdx).toBeGreaterThan(hFirstIdx);
   });
   }
 );

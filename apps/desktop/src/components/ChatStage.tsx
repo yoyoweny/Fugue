@@ -12,6 +12,8 @@ import {
   ArrowRight,
   ArrowUUpLeft,
   Bug,
+  CaretDown,
+  CaretRight,
   Check,
   Compass,
   Copy,
@@ -231,6 +233,7 @@ interface ChatMessageRowProps {
   userTurnIndex?: number;
   assistantModelLabel: string;
   isLatestAssistant: boolean;
+  isActivelyThinking: boolean;
   canFork: boolean;
   canRewind: boolean;
   isActionBusy: boolean;
@@ -254,6 +257,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   userTurnIndex,
   assistantModelLabel,
   isLatestAssistant,
+  isActivelyThinking,
   canFork,
   canRewind,
   isActionBusy,
@@ -512,6 +516,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
           thinking={msg.thinking}
           hasText={msg.text.trim().length > 0}
           streaming={Boolean(msg.streaming)}
+          hasToolSteps={Boolean(msg.toolSteps && msg.toolSteps.length > 0)}
+          isActivelyThinking={isActivelyThinking}
           defaultExpanded={defaultExpandThinking}
           summaryLabel={m.chat.thinkingSummary(msg.thinking.length)}
         />
@@ -658,6 +664,7 @@ export function ChatStage({
   const [busyMsgActionId, setBusyMsgActionId] = useState<string | null>(null);
   const busyMsgActionRef = useRef(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [changesExpanded, setChangesExpanded] = useState(false);
   const [visibleWindowCount, setVisibleWindowCount] = useState<number>(
     DEFAULT_VISIBLE_MESSAGE_WINDOW
   );
@@ -864,11 +871,37 @@ export function ChatStage({
     return () => window.clearInterval(timer);
   }, [isWorking, activeActivity?.startedAt]);
 
-  // Reset message window when switching conversations
+  // Reset message window and collapsed code changes section when switching conversations
   useEffect(() => {
     setVisibleWindowCount(DEFAULT_VISIBLE_MESSAGE_WINDOW);
+    setChangesExpanded(false);
     pendingScrollAnchorRef.current = null;
   }, [activeAgent?.agentId]);
+
+  const dedupedDiffs = useMemo(() => {
+    if (diffs.length <= 1) {
+      return diffs;
+    }
+    const latestByKey = new Map<string, MultiAgentDiffCard>();
+    for (const diff of diffs) {
+      const key = `${diff.projectId}:${diff.agentId}:${diff.filePath.trim()}`;
+      const existing = latestByKey.get(key);
+      if (!existing || diff.timestamp >= existing.timestamp) {
+        latestByKey.set(key, diff);
+      }
+    }
+    return Array.from(latestByKey.values());
+  }, [diffs]);
+
+  const diffTotals = useMemo(() => {
+    let additions = 0;
+    let deletions = 0;
+    for (const diff of dedupedDiffs) {
+      additions += diff.additions;
+      deletions += diff.deletions;
+    }
+    return { additions, deletions };
+  }, [dedupedDiffs]);
 
   // Preserve reading scroll position when expanding earlier windowed messages
   useLayoutEffect(() => {
@@ -1608,6 +1641,9 @@ export function ChatStage({
                           userTurnIndex={userTurnIndexByMsgId.get(msg.id)}
                           assistantModelLabel={assistantModelLabel}
                           isLatestAssistant={msg.id === latestCompletedAssistantMsgId}
+                          isActivelyThinking={Boolean(
+                            msg.streaming && activeActivity?.phase === 'thinking'
+                          )}
                           canFork={canForkAny}
                           canRewind={canRewindAny}
                           isActionBusy={
@@ -1673,45 +1709,84 @@ export function ChatStage({
                 onResolveApproval={onResolveApproval}
               />
 
-              {diffs.length > 0 && (
-                <section className="mt-6 flex flex-col gap-2.5" aria-label={m.chat.changesTitle(diffs.length)}>
-                  <span className="text-[12px] font-medium text-[var(--ink-muted)]">
-                    {m.chat.changesTitle(diffs.length)}
-                  </span>
-                  {diffs.map((diff) => (
-                    <details
-                      key={diff.id}
-                      className="overflow-hidden rounded-xl bg-[var(--surface-code)]"
-                    >
-                      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-[var(--surface-hover)] transition-colors">
-                        <span className="flex min-w-0 items-center gap-2">
-                          <span className="truncate font-mono text-[12.5px] font-medium text-[var(--ink-primary)]">
-                            {diff.filePath}
-                          </span>
-                          <span className="shrink-0 text-[12px] text-[var(--ink-muted)]">
-                            {diff.agentLabel}
-                          </span>
-                          {diff.branchName && (
-                            <span className="shrink-0 rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-                              {diff.branchName}
+              {dedupedDiffs.length > 0 && (
+                <section
+                  data-testid="chat-code-changes"
+                  className="mt-6 flex flex-col gap-2"
+                  aria-label={m.chat.changesTitle(dedupedDiffs.length)}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={changesExpanded}
+                    onClick={() => setChangesExpanded((prev) => !prev)}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl bg-[var(--surface-rail)] px-3 py-2 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-field)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer select-none"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5 font-medium">
+                      {changesExpanded ? (
+                        <CaretDown
+                          size={11}
+                          weight="bold"
+                          className="shrink-0 text-[var(--ink-muted)]"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <CaretRight
+                          size={11}
+                          weight="bold"
+                          className="shrink-0 text-[var(--ink-muted)]"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="truncate">{m.chat.changesTitle(dedupedDiffs.length)}</span>
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11.5px]">
+                      {diffTotals.additions > 0 && (
+                        <span className="text-[var(--tone-emerald)]">+{diffTotals.additions}</span>
+                      )}
+                      {diffTotals.deletions > 0 && (
+                        <span className="text-[var(--tone-rose)]">-{diffTotals.deletions}</span>
+                      )}
+                    </span>
+                  </button>
+
+                  {changesExpanded && (
+                    <div className="flex max-h-[300px] flex-col gap-1.5 overflow-y-auto">
+                      {dedupedDiffs.map((diff) => (
+                        <details
+                          key={diff.id}
+                          className="overflow-hidden rounded-xl bg-[var(--surface-code)]"
+                        >
+                          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-[var(--surface-hover)] transition-colors">
+                            <span className="flex min-w-0 items-center gap-2">
+                              <span className="truncate font-mono text-[12.5px] font-medium text-[var(--ink-primary)]">
+                                {diff.filePath}
+                              </span>
+                              <span className="shrink-0 text-[12px] text-[var(--ink-muted)]">
+                                {diff.agentLabel}
+                              </span>
+                              {diff.branchName && (
+                                <span className="shrink-0 rounded bg-[var(--surface-field)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                                  {diff.branchName}
+                                </span>
+                              )}
                             </span>
-                          )}
-                        </span>
-                        <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[12px]">
-                          <span className="text-[var(--tone-emerald)]">+{diff.additions}</span>
-                          <span className="text-[var(--tone-rose)]">-{diff.deletions}</span>
-                        </span>
-                      </summary>
-                      <div className="overflow-x-auto px-3.5 pb-3 pt-1 font-mono text-[12px] leading-relaxed">
-                        {diff.summary && (
-                          <p className="mb-2 font-sans text-[12.5px] text-[var(--ink-secondary)]">
-                            {diff.summary}
-                          </p>
-                        )}
-                        <pre>{renderUnifiedDiff(diff.diffPreview)}</pre>
-                      </div>
-                    </details>
-                  ))}
+                            <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[12px]">
+                              <span className="text-[var(--tone-emerald)]">+{diff.additions}</span>
+                              <span className="text-[var(--tone-rose)]">-{diff.deletions}</span>
+                            </span>
+                          </summary>
+                          <div className="overflow-x-auto px-3.5 pb-3 pt-1 font-mono text-[12px] leading-relaxed">
+                            {diff.summary && (
+                              <p className="mb-2 font-sans text-[12.5px] text-[var(--ink-secondary)]">
+                                {diff.summary}
+                              </p>
+                            )}
+                            <pre>{renderUnifiedDiff(diff.diffPreview)}</pre>
+                          </div>
+                        </details>
+                      ))}
+                    </div>
+                  )}
                 </section>
               )}
 

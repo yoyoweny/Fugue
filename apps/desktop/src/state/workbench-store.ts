@@ -114,6 +114,7 @@ import {
   cloneAttachments,
   cloneGeneralPreferences,
   clonePermissionPolicy,
+  coalesceAgentDiffCards,
   createDemoFetchedModels,
   defaultDialectForProvider,
   defaultDisabledBridgeStatuses,
@@ -129,9 +130,11 @@ import {
   hasSwarmSlashPrefix,
   inferFormatFromFileName,
   inferTrustDomainFromBaseUrl,
+  isAssistantChatBubble,
   isGenericAgentTitle,
   maskApiKey,
   matchesInteractionKey,
+  mergeHydratedWithLiveMessages,
   mergeReasoningEffortsFromAgents,
   normalizeWorkspacePath,
   omitRecordKey,
@@ -948,16 +951,9 @@ export class WorkbenchStore {
         let mergedMessages: ChatTurnMessage[];
         if (isAgentBusyOrStreaming) {
           const existingForAgent = prev.messages.filter((m) => m.agentId === agentId);
-          const byId = new Map<string, ChatTurnMessage>();
-          for (const item of hydratedMessages) {
-            byId.set(item.id, item);
-          }
-          for (const item of existingForAgent) {
-            byId.set(item.id, item);
-          }
           mergedMessages = [
             ...prev.messages.filter((m) => m.agentId !== agentId),
-            ...Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt || a.turn - b.turn)
+            ...mergeHydratedWithLiveMessages(hydratedMessages, existingForAgent)
           ];
         } else {
           mergedMessages = [
@@ -6551,48 +6547,64 @@ export class WorkbenchStore {
         };
         this.setState((prev) => {
           const nextMessages = [...prev.messages];
-          let targetIdx = -1;
+          // Strict monotonic tail check: never scan backwards past an intervening user
+          // steering message or attach new tool steps above already-emitted visible text.
+          let lastAgentMsgIdx = -1;
           for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
             const candidate = nextMessages[i];
             if (
               candidate &&
-              candidate.role === 'assistant' &&
               candidate.projectId === envelope.projectId &&
-              candidate.agentId === envelope.agentId &&
-              candidate.runId === envelope.runId
+              candidate.agentId === envelope.agentId
             ) {
-              targetIdx = i;
+              lastAgentMsgIdx = i;
               break;
             }
           }
 
-          if (targetIdx !== -1) {
-            const target = nextMessages[targetIdx]!;
-            const existingSteps = target.toolSteps ?? [];
+          const tail = lastAgentMsgIdx !== -1 ? nextMessages[lastAgentMsgIdx] : undefined;
+          const canAttachToTail = Boolean(
+            tail &&
+              isAssistantChatBubble(tail) &&
+              tail.runId === envelope.runId &&
+              (tail.text.trim().length === 0 ||
+                Boolean(tail.toolSteps?.some((s) => s.callId === newStep.callId)))
+          );
+
+          if (canAttachToTail && tail) {
+            const existingSteps = tail.toolSteps ?? [];
             const hasStep = existingSteps.some((s) => s.callId === newStep.callId);
             const nextSteps = hasStep
               ? existingSteps.map((s) => (s.callId === newStep.callId ? newStep : s))
               : [...existingSteps, newStep];
-            nextMessages[targetIdx] = {
-              ...target,
+            nextMessages[lastAgentMsgIdx] = {
+              ...tail,
               toolSteps: nextSteps,
               streaming: true
             };
           } else {
+            if (tail && tail.role === 'assistant' && tail.streaming) {
+              nextMessages[lastAgentMsgIdx] = { ...tail, streaming: false };
+            }
             const activeAgent = prev.agents.find((a) => a.agentId === envelope.agentId);
-            const currentTurn =
-              prev.messages
-                .filter((m) => m.agentId === envelope.agentId)
-                .reduce((max, item) => Math.max(max, item.turn), 0) || 1;
+            const maxAgentTurn = prev.messages
+              .filter(
+                (m) => m.projectId === envelope.projectId && m.agentId === envelope.agentId
+              )
+              .reduce((max, item) => Math.max(max, item.turn), 0);
+            const nextTurn =
+              tail && tail.role === 'assistant' && tail.runId === envelope.runId && tail.text.trim().length > 0
+                ? Math.max(maxAgentTurn, tail.turn) + 1
+                : maxAgentTurn || 1;
             nextMessages.push({
-              id: `stream-${envelope.agentId}-${envelope.runId}-tools`,
+              id: `stream-${envelope.agentId}-${envelope.runId}-${nextTurn}-tools-${payload.callId}`,
               projectId: envelope.projectId,
               agentId: envelope.agentId,
               runId: envelope.runId,
               ...(activeAgent?.modelId ? { modelId: activeAgent.modelId } : {}),
               role: 'assistant',
               kind: 'chat',
-              turn: currentTurn,
+              turn: nextTurn,
               text: '',
               toolSteps: [newStep],
               streaming: true,
@@ -6708,7 +6720,7 @@ export class WorkbenchStore {
           };
           this.setState((prev) => ({
             ...prev,
-            diffs: [diffCard, ...prev.diffs.filter((d) => d.id !== diffCard.id)]
+            diffs: coalesceAgentDiffCards(prev.diffs, diffCard)
           }));
         }
         if (
@@ -7051,44 +7063,54 @@ export class WorkbenchStore {
           phase: batch.channel === 'thinking' ? 'thinking' : 'responding',
           startedAt: nextActivity[batch.agentId]?.startedAt ?? batchTs
         };
-        let idx = nextMessages.findIndex(
-          (m) =>
-            m.role === 'assistant' &&
-            m.projectId === batch.projectId &&
-            m.agentId === batch.agentId &&
-            m.turn === batch.turn &&
-            (batch.runId === undefined ? m.runId === undefined : m.runId === batch.runId)
-        );
-
-        // Within a single runId, intermediate reasoning/tool turns produce thinking and/or
-        // toolSteps with no visible response text. Merge subsequent turns of the same run
-        // into that active zero-text assistant bubble so live streaming stays unified (and
-        // matches reloaded history), while turns that already emitted visible text remain
-        // distinct bubbles.
-        if (idx === -1 && batch.runId !== undefined) {
-          for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
-            const candidate = nextMessages[i];
-            if (
-              candidate &&
-              candidate.role === 'assistant' &&
-              candidate.projectId === batch.projectId &&
-              candidate.agentId === batch.agentId &&
-              candidate.runId === batch.runId &&
-              candidate.streaming &&
-              candidate.text.trim().length === 0
-            ) {
-              idx = i;
-              break;
-            }
+        // Strict monotonic tail check: never jump backwards past an intervening user
+        // steering message or newer bubble. Only append/merge into the chronological tail
+        // when it is a same-run assistant chat bubble matching this turn OR a streaming
+        // zero-text assistant bubble (preserving P1-08 multi-turn tool-call merges).
+        let lastAgentMsgIdx = -1;
+        for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+          const candidate = nextMessages[i];
+          if (
+            candidate &&
+            candidate.projectId === batch.projectId &&
+            candidate.agentId === batch.agentId
+          ) {
+            lastAgentMsgIdx = i;
+            break;
           }
         }
 
+        const tail = lastAgentMsgIdx !== -1 ? nextMessages[lastAgentMsgIdx] : undefined;
+        const tailRunMatches =
+          tail !== undefined &&
+          (batch.runId === undefined ? tail.runId === undefined : tail.runId === batch.runId);
+        const canMergeIntoTail = Boolean(
+          tail &&
+            isAssistantChatBubble(tail) &&
+            tailRunMatches &&
+            (tail.turn === batch.turn || (tail.streaming && tail.text.trim().length === 0))
+        );
+        const idx = canMergeIntoTail ? lastAgentMsgIdx : -1;
+
         if (idx === -1) {
+          if (tail && tail.role === 'assistant' && tail.streaming) {
+            const finalizedTail: ChatTurnMessage = { ...tail, streaming: false };
+            nextMessages[lastAgentMsgIdx] = finalizedTail;
+            const bucket = ensureAgentBucket(batch.agentId);
+            const bucketIdx = bucket.lastIndexOf(tail);
+            if (bucketIdx !== -1) {
+              bucket[bucketIdx] = finalizedTail;
+            }
+          }
           const activeAgent = prev.agents.find((a) => a.agentId === batch.agentId);
+          const baseStreamId = batch.runId
+            ? `stream-${batch.agentId}-${batch.runId}-${batch.turn}`
+            : `stream-${batch.agentId}-${batch.turn}`;
+          const createdId = nextMessages.some((m) => m.id === baseStreamId)
+            ? `${baseStreamId}-${nextMessages.length}`
+            : baseStreamId;
           const createdMsg: ChatTurnMessage = {
-            id: batch.runId
-              ? `stream-${batch.agentId}-${batch.runId}-${batch.turn}`
-              : `stream-${batch.agentId}-${batch.turn}`,
+            id: createdId,
             projectId: batch.projectId,
             agentId: batch.agentId,
             ...(batch.runId !== undefined ? { runId: batch.runId } : {}),

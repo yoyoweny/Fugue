@@ -23,41 +23,56 @@ export interface ThinkingBlockProps {
   thinking: string;
   hasText: boolean;
   streaming: boolean;
+  hasToolSteps?: boolean;
+  isActivelyThinking?: boolean;
   defaultExpanded?: boolean;
   summaryLabel: string;
+}
+
+export function shouldThinkingBlockAutoOpen(params: {
+  defaultExpanded?: boolean;
+  streaming: boolean;
+  hasText: boolean;
+  hasToolSteps?: boolean;
+  isActivelyThinking?: boolean;
+}): boolean {
+  if (params.defaultExpanded) {
+    return true;
+  }
+  if (!params.streaming || params.hasText) {
+    return false;
+  }
+  if (params.hasToolSteps) {
+    return false;
+  }
+  return params.isActivelyThinking !== false;
 }
 
 export function ThinkingBlock({
   thinking,
   hasText,
   streaming,
+  hasToolSteps = false,
+  isActivelyThinking = true,
   defaultExpanded = false,
   summaryLabel
 }: ThinkingBlockProps) {
-  const [open, setOpen] = useState<boolean>(() =>
-    Boolean(defaultExpanded || (streaming && !hasText))
-  );
+  const autoOpen = shouldThinkingBlockAutoOpen({
+    defaultExpanded,
+    streaming,
+    hasText,
+    hasToolSteps,
+    isActivelyThinking
+  });
+  const [open, setOpen] = useState<boolean>(() => autoOpen);
   const userToggledRef = useRef(false);
-  const autoCollapsedRef = useRef(false);
 
   useEffect(() => {
     if (userToggledRef.current) {
       return;
     }
-    if (defaultExpanded) {
-      setOpen(true);
-      autoCollapsedRef.current = false;
-      return;
-    }
-    if (streaming && !hasText) {
-      setOpen(true);
-      return;
-    }
-    if ((hasText || !streaming) && !autoCollapsedRef.current) {
-      autoCollapsedRef.current = true;
-      setOpen(false);
-    }
-  }, [streaming, hasText, defaultExpanded]);
+    setOpen(autoOpen);
+  }, [autoOpen]);
 
   return (
     <div
@@ -535,29 +550,27 @@ export interface ToolTimelineBlockProps {
   streaming: boolean;
 }
 
-export function ToolTimelineBlock({ steps, locale, streaming }: ToolTimelineBlockProps) {
+export function shouldToolTimelineAutoOpen(steps: readonly PersistedToolStep[]): boolean {
+  return steps.some((step) => step.status === 'running');
+}
+
+export function ToolTimelineBlock({ steps, locale }: ToolTimelineBlockProps) {
   const m = getMessages(locale);
-  const hasRunning = steps.some((step) => step.status === 'running');
-  const hasFailure = steps.some((step) => step.status === 'failed' || step.ok === false);
-  const [open, setOpen] = useState<boolean>(() => Boolean(hasRunning || hasFailure || streaming));
+  const hasRunning = shouldToolTimelineAutoOpen(steps);
+  const failedCount = steps.filter(
+    (step) => step.status === 'failed' || step.ok === false
+  ).length;
+  const hasFailure = failedCount > 0;
+  const [open, setOpen] = useState<boolean>(() => hasRunning);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const userToggledRef = useRef(false);
-  const autoCollapsedRef = useRef(false);
 
   useEffect(() => {
     if (userToggledRef.current) {
       return;
     }
-    if (hasRunning || hasFailure) {
-      setOpen(true);
-      autoCollapsedRef.current = false;
-      return;
-    }
-    if (!streaming && !autoCollapsedRef.current) {
-      autoCollapsedRef.current = true;
-      setOpen(false);
-    }
-  }, [hasRunning, hasFailure, streaming]);
+    setOpen(hasRunning);
+  }, [hasRunning]);
 
   const summaryLabel = useMemo(
     () => buildToolStepsSummary(steps, locale, m),
@@ -614,10 +627,15 @@ export function ToolTimelineBlock({ steps, locale, streaming }: ToolTimelineBloc
           )}
           <span className="truncate">{summaryLabel}</span>
         </span>
+        {!open && hasFailure && (
+          <span className="shrink-0 text-[11.5px] font-medium text-[var(--tone-rose)]">
+            {locale === 'zh-CN' ? `${failedCount} 项失败` : `${failedCount} failed`}
+          </span>
+        )}
       </button>
 
       {open && (
-        <ul className="mt-1.5 flex flex-col gap-0.5" role="list">
+        <ul className="mt-1.5 flex max-h-[220px] flex-col gap-0.5 overflow-y-auto" role="list">
           {steps.map((step, idx) => {
             const stepKey = `${step.callId}-${step.startedAt}-${idx}`;
             const desc = describeToolStep(step, m);

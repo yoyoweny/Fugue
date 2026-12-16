@@ -657,7 +657,7 @@ export function App() {
         ? state.diffs.filter(
             (d) =>
               d.projectId === activeAgent.projectId &&
-              (activeAgent.projectId !== GENERAL_PROJECT_ID || d.agentId === activeAgent.agentId)
+              d.agentId === activeAgent.agentId
           )
         : [],
     [state.diffs, activeAgent]

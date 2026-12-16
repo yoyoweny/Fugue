@@ -10,7 +10,7 @@ import {
 } from './orchestrator.js';
 
 export const DEFAULT_PEER_MAX_DEPTH = 3;
-export const DEFAULT_PEER_REPLY_TIMEOUT_MS = 180_000;
+export const DEFAULT_PEER_REPLY_TIMEOUT_MS = 600_000;
 const MAX_PEER_PREVIEW_CHARS = 160;
 const MAX_PEER_TURN_CHARS = 1_200;
 
@@ -33,7 +33,8 @@ export interface PeerMessageDeliveryResult {
   runId?: string;
   queued?: boolean;
   reply?: string;
-  status?: 'completed' | 'aborted' | 'failed' | 'timeout';
+  note?: string;
+  status?: 'completed' | 'aborted' | 'failed' | 'timeout' | 'still_running';
 }
 
 export interface CrossProjectPeerAccessRequest {
@@ -153,7 +154,7 @@ export function createPeerTools(
   scope: PeerToolScope
 ): SandboxedTool[] {
   const maxDepth = Math.max(1, scope.maxDepth ?? DEFAULT_PEER_MAX_DEPTH);
-  const defaultTimeoutMs = Math.max(1_000, scope.defaultTimeoutMs ?? DEFAULT_PEER_REPLY_TIMEOUT_MS);
+  const defaultTimeoutMs = Math.max(10, scope.defaultTimeoutMs ?? DEFAULT_PEER_REPLY_TIMEOUT_MS);
 
   const listPeerAgentsTool: SandboxedTool = {
     definition: {
@@ -380,7 +381,7 @@ export function createPeerTools(
     definition: {
       name: 'send_peer_message',
       description:
-        'Send a message to another agent by targetAgentId (wakes idle peers or queues into active ones) and optionally wait for its reply.',
+        'Send a message to another agent by targetAgentId (wakes idle peers or queues into active ones). Recommend waitForReply: false for fire-and-forget long task handoffs; use waitForReply: true for quick questions or short synchronous checks.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -394,7 +395,8 @@ export function createPeerTools(
           },
           waitForReply: {
             type: 'boolean',
-            description: 'Wait for the peer agent reply before returning (default: true).'
+            description:
+              'Wait for the peer agent reply before returning (default: true). Pass false for fire-and-forget long task handoffs so the target runs asynchronously in the background.'
           }
         },
         required: ['targetAgentId', 'message'],

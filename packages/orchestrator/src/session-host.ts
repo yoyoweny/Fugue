@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import {
   classifyBridgeFailureReason,
   type BridgeDispatchParams,
@@ -1851,47 +1852,128 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     const formattedPrompt = `[来自协作 Agent「${params.senderName}」(${params.senderAgentId}) 的消息]\n\n${params.message}`;
     const peerMsgId = `peer_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const correlatedRunId = `run_peer_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const startedAt = this.nowFn();
 
-    const raceWithDeadline = async <T>(
+    const isTargetAwaitingHuman = (): boolean => {
+      if (this.interactions.hasPendingHumanInteraction([targetAgent.agentId])) {
+        return true;
+      }
+      const current = this.orchestrator.store.getAgent(targetAgent.agentId);
+      return current?.lifecycleState === 'AWAITING_APPROVAL';
+    };
+
+    /**
+     * Active-work countdown race: ticks down ONLY while `targetAgent` is actively working
+     * (pausing automatically whenever `targetAgent` is in `AWAITING_APPROVAL` or has any
+     * pending approval / `ask_user_choice` interaction), and NEVER aborts `targetAgent`.
+     */
+    const raceWithActiveWorkBudget = async <T>(
       work: () => Promise<T>,
-      remainingMs: number,
-      onCancel?: () => void
-    ): Promise<{ kind: 'done'; value: T } | { kind: 'timeout' | 'aborted' }> => {
+      initialBudgetMs: number
+    ): Promise<
+      | { kind: 'done'; value: T; remainingMs: number }
+      | { kind: 'timeout' | 'aborted'; remainingMs: number }
+    > => {
       if (params.signal?.aborted) {
-        onCancel?.();
-        return { kind: 'aborted' };
+        return { kind: 'aborted', remainingMs: Math.max(0, initialBudgetMs) };
       }
-      if (remainingMs <= 0) {
-        onCancel?.();
-        return { kind: 'timeout' };
+      if (initialBudgetMs <= 0) {
+        return { kind: 'timeout', remainingMs: 0 };
       }
+
+      let remainingMs = initialBudgetMs;
+      let lastSampleMs = performance.now();
+      let pausedOnHuman = isTargetAwaitingHuman();
+      let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
-      const deadline = new Promise<{ kind: 'timeout' | 'aborted' }>((resolve) => {
-        timer = setTimeout(() => {
-          onCancel?.();
-          resolve({ kind: 'timeout' });
-        }, remainingMs);
-        timer.unref?.();
-        if (params.signal) {
-          onAbort = () => {
-            onCancel?.();
-            resolve({ kind: 'aborted' });
-          };
-          params.signal.addEventListener('abort', onAbort, { once: true });
+      let unsubTargetEvents: (() => void) | undefined;
+
+      const clearWatchers = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
         }
-      });
+        if (unsubTargetEvents) {
+          unsubTargetEvents();
+          unsubTargetEvents = undefined;
+        }
+        if (params.signal && onAbort) {
+          params.signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
+
+      const sampleElapsed = (): void => {
+        const now = performance.now();
+        const elapsed = Math.max(0, now - lastSampleMs);
+        lastSampleMs = now;
+        if (!pausedOnHuman) {
+          remainingMs -= elapsed;
+        }
+        pausedOnHuman = isTargetAwaitingHuman();
+      };
+
+      const deadline = new Promise<{ kind: 'timeout' | 'aborted'; remainingMs: number }>(
+        (resolve) => {
+          const pollCapMs = initialBudgetMs < 1_000 ? 15 : 200;
+
+          const syncAndArm = (): void => {
+            if (settled) {
+              return;
+            }
+            if (timer !== undefined) {
+              clearTimeout(timer);
+              timer = undefined;
+            }
+            sampleElapsed();
+            if (!pausedOnHuman && remainingMs <= 0) {
+              settled = true;
+              clearWatchers();
+              resolve({ kind: 'timeout', remainingMs: 0 });
+              return;
+            }
+            const nextDelayMs = pausedOnHuman
+              ? pollCapMs
+              : Math.max(1, Math.min(Math.ceil(remainingMs), pollCapMs));
+            timer = setTimeout(syncAndArm, nextDelayMs);
+            timer.unref?.();
+          };
+
+          unsubTargetEvents = this.orchestrator.onEvent((env) => {
+            if (env.agentId === targetAgent.agentId) {
+              syncAndArm();
+            }
+          });
+
+          if (params.signal) {
+            onAbort = () => {
+              if (settled) {
+                return;
+              }
+              sampleElapsed();
+              settled = true;
+              clearWatchers();
+              resolve({ kind: 'aborted', remainingMs: Math.max(0, remainingMs) });
+            };
+            params.signal.addEventListener('abort', onAbort, { once: true });
+          }
+
+          syncAndArm();
+        }
+      );
+
       try {
         return await Promise.race([
-          work().then((value) => ({ kind: 'done' as const, value })),
+          work().then((value) => {
+            sampleElapsed();
+            settled = true;
+            return { kind: 'done' as const, value, remainingMs: Math.max(0, remainingMs) };
+          }),
           deadline
         ]);
       } finally {
-        if (timer) clearTimeout(timer);
-        if (params.signal && onAbort) {
-          params.signal.removeEventListener('abort', onAbort);
-        }
+        settled = true;
+        clearWatchers();
       }
     };
 
@@ -1959,9 +2041,15 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       };
     }
 
+    let slotReleased = false;
     let releaseTurnSlot!: () => void;
     const turnSlotDone = new Promise<void>((resolve) => {
-      releaseTurnSlot = resolve;
+      releaseTurnSlot = () => {
+        if (!slotReleased) {
+          slotReleased = true;
+          resolve();
+        }
+      };
     });
     const nextQueueTail = prevQueue.catch(() => {}).then(() => turnSlotDone);
     const trackedTail = nextQueueTail.finally(() => {
@@ -1971,9 +2059,10 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     });
     this.peerDispatchQueues.set(targetAgent.agentId, trackedTail);
 
+    let handedOffSlotToBackgroundRun = false;
     try {
       // 1. Wait for our turn on targetAgent's serialized peer queue + any in-flight active run
-      const queueWaitOutcome = await raceWithDeadline(
+      const queueWaitOutcome = await raceWithActiveWorkBudget(
         async () => {
           await prevQueue.catch(() => {});
           await this.waitForAgentIdle(targetAgent.agentId);
@@ -2013,8 +2102,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         }
       });
 
+      let activeRun: ReturnType<AgentSessionHost['launchRun']>;
       try {
-        const activeRun = this.launchRun(targetProject, latestAgent, {
+        activeRun = this.launchRun(targetProject, latestAgent, {
           projectId: targetProject.projectId,
           agentId: latestAgent.agentId,
           runId: correlatedRunId,
@@ -2022,100 +2112,120 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           clientMessageId: peerMsgId,
           userMessageSource: 'wakeup'
         });
-
-        const remainingMs = Math.max(1, params.timeoutMs - (this.nowFn() - startedAt));
-        const runOutcome = await raceWithDeadline(
-          () => activeRun.promise,
-          remainingMs,
-          () => {
-            void this.abortAgent({
-              projectId: targetProject.projectId,
-              agentId: latestAgent.agentId,
-              runId: correlatedRunId
-            }).catch(() => {});
-          }
-        );
-
-        let runMessages: CanonicalMessage[];
-        if (runOutcome.kind === 'done') {
-          runMessages = runOutcome.value.messages;
-        } else {
-          await activeRun.promise.catch(() => {});
-          runMessages = this.getAgentMessages(targetAgent.agentId);
-        }
-
-        // Extract ONLY assistant replies belonging to THIS peerMsgId turn (stopping before any subsequent user turn)
-        let startIdx = runMessages.findIndex((m) => m.id === peerMsgId);
-        if (startIdx < 0) {
-          for (let i = runMessages.length - 1; i >= 0; i -= 1) {
-            const msg = runMessages[i];
-            if (
-              msg?.role === 'user' &&
-              msg.blocks.some((b) => b.type === 'text' && b.text === formattedPrompt)
-            ) {
-              startIdx = i;
-              break;
-            }
-          }
-        }
-
-        const replyParts: string[] = [];
-        if (startIdx >= 0) {
-          for (let i = startIdx + 1; i < runMessages.length; i += 1) {
-            const msg = runMessages[i];
-            if (!msg) continue;
-            if (msg.role === 'user') {
-              break;
-            }
-            if (msg.role !== 'assistant') {
-              continue;
-            }
-            const text = msg.blocks
-              .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-              .map((b) => b.text.trim())
-              .filter((t) => t.length > 0)
-              .join('\n');
-            if (text.length > 0) {
-              replyParts.push(text);
-            }
-          }
-        }
-
-        const rawReply = replyParts.join('\n\n').trim();
-        const reply =
-          rawReply.length > 8_000
-            ? `${rawReply.slice(0, 7_999)}…`
-            : rawReply.length > 0
-              ? rawReply
-              : lastFinishError
-                ? `(Target agent error: ${lastFinishError})`
-                : '';
-
-        const status: PeerMessageDeliveryResult['status'] =
-          runOutcome.kind === 'timeout'
-            ? 'timeout'
-            : runOutcome.kind === 'aborted'
-              ? 'aborted'
-              : lastFinishStatus;
-
-        return {
-          delivered: true,
-          targetAgentId: targetAgent.agentId,
-          targetName: targetAgent.displayName,
-          runId: correlatedRunId,
-          reply,
-          status
-        };
-      } finally {
+      } catch (launchErr) {
         unsubscribe();
         if (prevDepth === undefined) {
           this.activePeerDepthByAgent.delete(targetAgent.agentId);
         } else {
           this.activePeerDepthByAgent.set(targetAgent.agentId, prevDepth);
         }
+        throw launchErr;
       }
+
+      // Keep peerDispatchQueues & recursion-depth tracking chained onto activeRun.promise in the
+      // background even if the sender detaches early on timeout or sender-abort!
+      handedOffSlotToBackgroundRun = true;
+      const settleBackgroundSlot = activeRun.promise
+        .catch((err) => {
+          this.onRunError?.(err, {
+            projectId: targetProject.projectId,
+            agentId: latestAgent.agentId,
+            runId: activeRun.runId
+          });
+        })
+        .finally(() => {
+          unsubscribe();
+          if (prevDepth === undefined) {
+            this.activePeerDepthByAgent.delete(targetAgent.agentId);
+          } else {
+            this.activePeerDepthByAgent.set(targetAgent.agentId, prevDepth);
+          }
+          releaseTurnSlot();
+        });
+
+      const runOutcome = await raceWithActiveWorkBudget(
+        () => activeRun.promise,
+        Math.max(1, queueWaitOutcome.remainingMs)
+      );
+
+      // CRITICAL (v0.5.1): NEVER call this.abortAgent on targetAgent when the caller's wait
+      // window expires or caller aborts! Target peer is an autonomous workspace agent executing
+      // real user work (and may be awaiting human approval); detach cleanly with 'still_running'.
+      if (runOutcome.kind !== 'done') {
+        return {
+          delivered: true,
+          async: true,
+          status: 'still_running',
+          targetAgentId: targetAgent.agentId,
+          targetName: targetAgent.displayName,
+          runId: correlatedRunId,
+          note:
+            'Target peer agent received the message and is actively working on it in the background (or awaiting user approval). Do NOT resend duplicate tasks; inspect later with read_peer_context if needed.'
+        };
+      }
+
+      await settleBackgroundSlot;
+      const runMessages = runOutcome.value.messages;
+
+      // Extract ONLY assistant replies belonging to THIS peerMsgId turn (stopping before any subsequent user turn)
+      let startIdx = runMessages.findIndex((m) => m.id === peerMsgId);
+      if (startIdx < 0) {
+        for (let i = runMessages.length - 1; i >= 0; i -= 1) {
+          const msg = runMessages[i];
+          if (
+            msg?.role === 'user' &&
+            msg.blocks.some((b) => b.type === 'text' && b.text === formattedPrompt)
+          ) {
+            startIdx = i;
+            break;
+          }
+        }
+      }
+
+      const replyParts: string[] = [];
+      if (startIdx >= 0) {
+        for (let i = startIdx + 1; i < runMessages.length; i += 1) {
+          const msg = runMessages[i];
+          if (!msg) continue;
+          if (msg.role === 'user') {
+            break;
+          }
+          if (msg.role !== 'assistant') {
+            continue;
+          }
+          const text = msg.blocks
+            .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+            .map((b) => b.text.trim())
+            .filter((t) => t.length > 0)
+            .join('\n');
+          if (text.length > 0) {
+            replyParts.push(text);
+          }
+        }
+      }
+
+      const rawReply = replyParts.join('\n\n').trim();
+      const reply =
+        rawReply.length > 8_000
+          ? `${rawReply.slice(0, 7_999)}…`
+          : rawReply.length > 0
+            ? rawReply
+            : lastFinishError
+              ? `(Target agent error: ${lastFinishError})`
+              : '';
+
+      return {
+        delivered: true,
+        targetAgentId: targetAgent.agentId,
+        targetName: targetAgent.displayName,
+        runId: correlatedRunId,
+        reply,
+        status: lastFinishStatus
+      };
     } finally {
-      releaseTurnSlot();
+      if (!handedOffSlotToBackgroundRun) {
+        releaseTurnSlot();
+      }
     }
   }
 

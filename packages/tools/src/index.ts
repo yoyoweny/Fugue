@@ -46,8 +46,10 @@ export { createFindFilesTool } from './find-files.js';
 
 export {
   buildToolPermissionRuleKey,
+  buildToolPermissionRuleKeys,
   classifyShellCommandSafety,
   evaluateToolPermission,
+  type ClassifyShellCommandOptions,
   type EvaluateToolPermissionInput,
   type ShellCommandSafetyClassification,
   type ToolPermissionEvaluation

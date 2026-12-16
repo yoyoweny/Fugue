@@ -39,6 +39,7 @@ import {
 import type {
   ChatTurnMessage,
   InspectorTurnTelemetry,
+  MultiAgentDiffCard,
   PendingToolApproval,
   PendingUserChoice
 } from './demo-data';
@@ -282,6 +283,131 @@ export function cloneAttachments(
     return undefined;
   }
   return attachments.map((att) => ({ ...att }));
+}
+
+export function isAssistantChatBubble(msg: ChatTurnMessage | undefined): msg is ChatTurnMessage {
+  return Boolean(
+    msg &&
+      msg.role === 'assistant' &&
+      (!msg.kind || msg.kind === 'chat') &&
+      !msg.fallbackNotice
+  );
+}
+
+/**
+ * Merges canonical persisted history (`hydratedMessages`, already in SQLite `seq_order`)
+ * with live in-flight messages for a busy/streaming agent WITHOUT duplicating persisted
+ * turns (`stream-*` vs `run-*_msg_assistant_*`) and WITHOUT re-sorting `hydratedMessages`
+ * by `createdAt` (which would misplace stale streaming bubbles into earlier turns).
+ */
+export function mergeHydratedWithLiveMessages(
+  hydratedMessages: readonly ChatTurnMessage[],
+  existingForAgent: readonly ChatTurnMessage[]
+): ChatTurnMessage[] {
+  if (existingForAgent.length === 0) {
+    return [...hydratedMessages];
+  }
+
+  const hydratedIds = new Set<string>();
+  const maxHydratedTurnByRun = new Map<string, number>();
+  const hydratedToolCallIds = new Set<string>();
+  const hydratedUserFingerprints = new Set<string>();
+  const hydratedSystemFingerprints = new Set<string>();
+
+  for (const msg of hydratedMessages) {
+    hydratedIds.add(msg.id);
+    if (msg.lastMessageId) {
+      hydratedIds.add(msg.lastMessageId);
+    }
+    if (msg.role === 'assistant' && msg.runId) {
+      const prevMax = maxHydratedTurnByRun.get(msg.runId) ?? -1;
+      if (msg.turn > prevMax) {
+        maxHydratedTurnByRun.set(msg.runId, msg.turn);
+      }
+    }
+    if (msg.toolSteps) {
+      for (const step of msg.toolSteps) {
+        hydratedToolCallIds.add(step.callId);
+      }
+    }
+    if (msg.role === 'user') {
+      hydratedUserFingerprints.add(`${msg.runId ?? ''}:${msg.text}`);
+    } else if (msg.kind && msg.kind !== 'chat') {
+      hydratedSystemFingerprints.add(`${msg.runId ?? ''}:${msg.kind}:${msg.text}`);
+    }
+  }
+
+  const unpersistedTail: ChatTurnMessage[] = [];
+  for (const item of existingForAgent) {
+    if (hydratedIds.has(item.id) || (item.lastMessageId && hydratedIds.has(item.lastMessageId))) {
+      continue;
+    }
+
+    if (item.role === 'user') {
+      if (hydratedUserFingerprints.has(`${item.runId ?? ''}:${item.text}`)) {
+        continue;
+      }
+      unpersistedTail.push(item);
+      continue;
+    }
+
+    if (item.role === 'assistant' && item.id.startsWith('stream-')) {
+      const maxHydratedTurn = item.runId ? (maxHydratedTurnByRun.get(item.runId) ?? -1) : -1;
+      const unpersistedRunningSteps = (item.toolSteps ?? []).filter(
+        (step) => step.status === 'running' && !hydratedToolCallIds.has(step.callId)
+      );
+      if (maxHydratedTurn >= 0 && item.turn <= maxHydratedTurn) {
+        if (unpersistedRunningSteps.length > 0) {
+          unpersistedTail.push({
+            ...item,
+            thinking: undefined,
+            text: '',
+            toolSteps: unpersistedRunningSteps,
+            streaming: true
+          });
+        }
+        continue;
+      }
+      unpersistedTail.push(item);
+      continue;
+    }
+
+    if (item.kind && item.kind !== 'chat') {
+      if (hydratedSystemFingerprints.has(`${item.runId ?? ''}:${item.kind}:${item.text}`)) {
+        continue;
+      }
+    }
+
+    // Any remaining unpersisted live item (e.g. non-stream tail notice) appends chronologically at tail.
+    if (item.streaming) {
+      unpersistedTail.push(item);
+    }
+  }
+
+  return unpersistedTail.length > 0
+    ? [...hydratedMessages, ...unpersistedTail]
+    : [...hydratedMessages];
+}
+
+/**
+ * Coalesces per-file diff cards for an agent (`(projectId, agentId, filePath)`) so repeated
+ * edits to the same file update one entry instead of stacking duplicate cards.
+ */
+export function coalesceAgentDiffCards(
+  existing: readonly MultiAgentDiffCard[],
+  incoming: MultiAgentDiffCard
+): MultiAgentDiffCard[] {
+  const normPath = incoming.filePath.trim();
+  const filtered = existing.filter(
+    (d) =>
+      d.id !== incoming.id &&
+      !(
+        d.projectId === incoming.projectId &&
+        d.agentId === incoming.agentId &&
+        d.filePath.trim() === normPath
+      )
+  );
+  return [...filtered, incoming];
 }
 
 export function persistedItemsToChatMessages(items: readonly PersistedChatItem[]): ChatTurnMessage[] {

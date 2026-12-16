@@ -1283,4 +1283,101 @@ describe('NativeRuntimeKernel', () => {
     // Partial unconfirmed tool call must NOT be persisted into canonical history
     expect(assistantMsg?.blocks.some((b) => b.type === 'tool_call')).toBe(false);
   });
+
+  it('forwards workspaceRoot into auto-mode shell permission evaluation and remembers all non-readonly segment keys (v0.5.1)', async () => {
+    const executedCommands: string[] = [];
+    const approvalCalls: string[] = [];
+
+    const mockShellTool: SandboxedTool = {
+      definition: {
+        name: 'run_shell',
+        description: 'Runs shell commands.',
+        inputSchema: { type: 'object' },
+        defaultPermission: 'ask_user',
+        readOnly: false
+      },
+      async execute(args): Promise<ToolExecutionResult> {
+        const cmd = String(args['command'] ?? '');
+        executedCommands.push(cmd);
+        return { ok: true, output: `ok:${cmd}` };
+      }
+    };
+
+    const sessionAllowRules = new Set<string>();
+    const { kernel } = createKernelFixture({
+      tools: [mockShellTool],
+      options: {
+        permissionPolicy: {
+          mode: 'auto',
+          workspaceWritePolicy: 'auto',
+          allowSafeReadOnlyShell: true,
+          allowedCommandPrefixes: [],
+          deniedCommandPatterns: ['rm -rf /', 'sudo ']
+        },
+        sessionAllowRules,
+        approvalHandler: async (req) => {
+          approvalCalls.push(String(req.args['command'] ?? ''));
+          return { approved: true, rememberForSession: true };
+        }
+      },
+      turns: [
+        // Turn 1: workspace-scoped python3 chain -> auto-allowed WITHOUT approval!
+        chunksOf([
+          { type: 'tool_call_start', index: 0, callId: 'c_auto', toolName: 'run_shell' },
+          {
+            type: 'tool_call_args_delta',
+            index: 0,
+            argsDelta: JSON.stringify({
+              command: 'cd /workspace/demo-repo && python3 py/fetch.py && head -5 README.md'
+            })
+          },
+          { type: 'done', stopReason: 'tool_calls' }
+        ]),
+        // Turn 2: multi-segment non-allowlisted command -> prompts ONCE and remembers BOTH non-readonly prefixes (skipping cd)
+        chunksOf([
+          { type: 'tool_call_start', index: 0, callId: 'c_multi_1', toolName: 'run_shell' },
+          {
+            type: 'tool_call_args_delta',
+            index: 0,
+            argsDelta: JSON.stringify({
+              command: 'cd /workspace/demo-repo && custom-lint check && custom-fmt verify'
+            })
+          },
+          { type: 'done', stopReason: 'tool_calls' }
+        ]),
+        // Turn 3: follow-up using both remembered prefixes in different order -> zero re-prompt!
+        chunksOf([
+          { type: 'tool_call_start', index: 0, callId: 'c_multi_2', toolName: 'run_shell' },
+          {
+            type: 'tool_call_args_delta',
+            index: 0,
+            argsDelta: JSON.stringify({
+              command: 'cd /workspace/demo-repo && custom-fmt diff && custom-lint --all'
+            })
+          },
+          { type: 'done', stopReason: 'tool_calls' }
+        ]),
+        chunksOf([
+          { type: 'text_delta', delta: 'All checks passed.' },
+          { type: 'done', stopReason: 'end_turn' }
+        ])
+      ]
+    });
+
+    const events = await collectEvents(kernel, createRunInput());
+    const terminal = events.at(-1)?.payload;
+    expect(terminal?.type).toBe('run.finished');
+    if (terminal?.type === 'run.finished') {
+      expect(terminal.status).toBe('completed');
+    }
+
+    expect(executedCommands).toHaveLength(3);
+    // Only Turn 2 prompted; Turn 1 was auto-allowed and Turn 3 reused both remembered keys!
+    expect(approvalCalls).toEqual([
+      'cd /workspace/demo-repo && custom-lint check && custom-fmt verify'
+    ]);
+    expect(sessionAllowRules.has('run_shell:custom-lint')).toBe(true);
+    expect(sessionAllowRules.has('run_shell:custom-fmt')).toBe(true);
+    expect(sessionAllowRules.has('run_shell:cd')).toBe(false);
+  });
 });

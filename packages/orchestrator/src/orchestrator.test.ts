@@ -40,6 +40,7 @@ import {
   buildWorktreeBranchName,
   computeHardwareResourceProfile,
   createCollaborationTools,
+  DEFAULT_PEER_REPLY_TIMEOUT_MS,
   GENERAL_WORKSPACE_PROJECT_ID,
   reconcileReasoningEffortForModel,
   startLocalDaemonFromEnv,
@@ -2968,6 +2969,316 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
         m.blocks.some((b) => b.type === 'text' && b.text.includes('running healthy on port 9091'))
       )
     ).toBe(true);
+
+    host.close();
+  });
+
+  it('v0.5.1 (a): pauses send_peer_message active-work countdown while target peer is AWAITING_APPROVAL and raises DEFAULT_PEER_REPLY_TIMEOUT_MS to 600_000', async () => {
+    expect(DEFAULT_PEER_REPLY_TIMEOUT_MS).toBe(600_000);
+
+    const workspaceRoot = await makeTempDir('ca-v051-peer-pause-');
+    const model: ModelProfile = {
+      id: 'gpt-4.1',
+      displayName: 'GPT-4.1',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 96_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: true },
+      trustDomain: 'private_local'
+    };
+
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: ':memory:' });
+    orchestratorsToClose.push(orch);
+    const project = await orch.registerProject('Peer Human Pause', workspaceRoot);
+
+    const sender = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Coordinator-Hello',
+      modelId: model.id
+    });
+    const worker = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'ThreeJS-Builder',
+      modelId: model.id,
+      permissionMode: 'ask'
+    });
+
+    const deploySceneTool: SandboxedTool = {
+      definition: {
+        name: 'deploy_threejs_scene',
+        description: 'Writes Three.js scene bundle after user approval',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        defaultPermission: 'ask_user',
+        readOnly: false
+      },
+      async execute() {
+        return { ok: true, output: 'SCENE_DEPLOYED_OK' };
+      }
+    };
+
+    let workerStep = 0;
+    const host = new AgentSessionHost({
+      orchestrator: orch,
+      modelRegistry: { [model.id]: model },
+      baseTools: [deploySceneTool],
+      provider: (): ModelProviderAdapter => ({
+        family: 'openai-compat',
+        async *streamInference(): AsyncIterable<ProviderStreamChunk> {
+          workerStep += 1;
+          if (workerStep === 1) {
+            yield {
+              type: 'tool_call_start',
+              index: 0,
+              callId: 'call_deploy_1',
+              toolName: 'deploy_threejs_scene'
+            };
+            yield { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' };
+            yield { type: 'done', stopReason: 'tool_calls' };
+            return;
+          }
+          yield {
+            type: 'text_delta',
+            delta: 'Three.js scene deployed cleanly after human approval.'
+          };
+          yield { type: 'done', stopReason: 'end_turn' };
+        }
+      })
+    });
+
+    // Human waits 180 ms (> 2x the 80 ms active-work timeout!) before clicking Approve
+    const unsub = orch.onEvent((env) => {
+      if (env.payload.type === 'tool.approval_required' && env.agentId === worker.agentId) {
+        const callId = env.payload.callId;
+        setTimeout(() => {
+          void host.resolveToolApproval({
+            projectId: env.projectId,
+            agentId: env.agentId,
+            runId: env.runId,
+            callId,
+            approved: true
+          });
+        }, 180);
+      }
+    });
+
+    const delivery = await host.sendPeerMessage({
+      senderAgentId: sender.agentId,
+      senderName: sender.displayName,
+      targetAgentId: worker.agentId,
+      message: 'Build and deploy the interactive Three.js canvas.',
+      waitForReply: true,
+      nextDepth: 1,
+      timeoutMs: 80
+    });
+    unsub();
+
+    expect(delivery).toMatchObject({
+      delivered: true,
+      targetAgentId: worker.agentId,
+      status: 'completed',
+      reply: 'Three.js scene deployed cleanly after human approval.'
+    });
+
+    host.close();
+  });
+
+  it('v0.5.1 (b): NEVER aborts target peer or cancels pending approvals when send_peer_message timeoutMs expires, returning still_running and chaining subsequent queued peers', async () => {
+    const workspaceRoot = await makeTempDir('ca-v051-peer-noabort-');
+    const model: ModelProfile = {
+      id: 'gpt-4.1',
+      displayName: 'GPT-4.1',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 96_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: true },
+      trustDomain: 'private_local'
+    };
+
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: ':memory:' });
+    orchestratorsToClose.push(orch);
+    const project = await orch.registerProject('Peer Non-Abort Handoff', workspaceRoot);
+
+    const sender1 = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Sender-Hello',
+      modelId: model.id
+    });
+    const sender2 = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Sender-Followup',
+      modelId: model.id
+    });
+    const target = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Target-Worker',
+      modelId: model.id,
+      permissionMode: 'ask'
+    });
+
+    const buildShaderTool: SandboxedTool = {
+      definition: {
+        name: 'compile_shader_bundle',
+        description: 'Compiles Three.js WebGL shader after user approval',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        defaultPermission: 'ask_user',
+        readOnly: false
+      },
+      async execute() {
+        return { ok: true, output: 'SHADER_BUNDLE_READY' };
+      }
+    };
+
+    let notifyApprovalRequested!: (info: { runId: string; callId: string }) => void;
+    const approvalRequestedPromise = new Promise<{ runId: string; callId: string }>((resolve) => {
+      notifyApprovalRequested = resolve;
+    });
+    let notifyFirstRunCompleted!: () => void;
+    const firstRunCompletedPromise = new Promise<void>((resolve) => {
+      notifyFirstRunCompleted = resolve;
+    });
+
+    const targetFinishedStatuses: Array<{ runId: string; status: string }> = [];
+    let targetTurn = 0;
+
+    const host = new AgentSessionHost({
+      orchestrator: orch,
+      modelRegistry: { [model.id]: model },
+      baseTools: [buildShaderTool],
+      provider: (): ModelProviderAdapter => ({
+        family: 'openai-compat',
+        async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+          const lastUser = [...req.messages].reverse().find((m) => m.role === 'user');
+          const userText =
+            lastUser?.blocks
+              .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+              .map((b) => b.text)
+              .join('\n') ?? '';
+
+          if (userText.includes('Followup ping after shader task')) {
+            yield { type: 'text_delta', delta: 'Followup reply after Run 1 completed.' };
+            yield { type: 'done', stopReason: 'end_turn' };
+            return;
+          }
+
+          targetTurn += 1;
+          if (targetTurn === 1) {
+            // Spend 95 ms actively working so Sender 1's 35 ms wait budget expires BEFORE approval pops!
+            await new Promise((r) => setTimeout(r, 95));
+            yield {
+              type: 'tool_call_start',
+              index: 0,
+              callId: 'call_shader_approve',
+              toolName: 'compile_shader_bundle'
+            };
+            yield { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' };
+            yield { type: 'done', stopReason: 'tool_calls' };
+            return;
+          }
+
+          yield {
+            type: 'text_delta',
+            delta: 'Three.js 3D shader completed undisturbed.'
+          };
+          yield { type: 'done', stopReason: 'end_turn' };
+        }
+      })
+    });
+
+    const unsub = orch.onEvent((env) => {
+      if (env.agentId !== target.agentId) return;
+      if (env.payload.type === 'tool.approval_required') {
+        notifyApprovalRequested({ runId: env.runId, callId: env.payload.callId });
+      }
+      if (env.payload.type === 'run.finished') {
+        targetFinishedStatuses.push({ runId: env.runId, status: env.payload.status });
+        if (targetFinishedStatuses.length === 1) {
+          notifyFirstRunCompleted();
+        }
+      }
+    });
+
+    // 1. Sender 1 waits only 35 ms -> detaches cleanly with status='still_running' WITHOUT aborting target!
+    const handoffRes = await host.sendPeerMessage({
+      senderAgentId: sender1.agentId,
+      senderName: sender1.displayName,
+      targetAgentId: target.agentId,
+      message: 'Build the Three.js 3D particle shader.',
+      waitForReply: true,
+      nextDepth: 1,
+      timeoutMs: 35
+    });
+
+    expect(handoffRes).toMatchObject({
+      delivered: true,
+      async: true,
+      status: 'still_running',
+      targetAgentId: target.agentId,
+      targetName: 'Target-Worker'
+    });
+    expect(handoffRes.note).toContain('Do NOT resend duplicate tasks');
+    const firstPeerRunId = handoffRes.runId!;
+
+    // 2. Target continues running undisturbed and pops its tool.approval_required card!
+    const pendingApprovalInfo = await approvalRequestedPromise;
+    expect(pendingApprovalInfo.runId).toBe(firstPeerRunId);
+    expect(pendingApprovalInfo.callId).toBe('call_shader_approve');
+    expect(host.listPendingApprovals({ agentId: target.agentId })).toHaveLength(1);
+    expect(orch.store.getAgent(target.agentId)?.lifecycleState).toBe('AWAITING_APPROVAL');
+
+    // 3. Queue a second peer message while Target is still awaiting human approval on Run 1:
+    // peerDispatchQueues MUST stay chained onto Run 1's activeRun.promise in the background!
+    const sender2Promise = host.sendPeerMessage({
+      senderAgentId: sender2.agentId,
+      senderName: sender2.displayName,
+      targetAgentId: target.agentId,
+      message: 'Followup ping after shader task',
+      waitForReply: true,
+      nextDepth: 1,
+      timeoutMs: 2_000
+    });
+
+    // Wait 60 ms while approval is still unclicked: Run 1 is still alive and un-aborted!
+    await new Promise((r) => setTimeout(r, 60));
+    expect(host.listPendingApprovals({ agentId: target.agentId })).toHaveLength(1);
+    expect(targetFinishedStatuses).toHaveLength(0);
+
+    // 4. Human clicks Approve -> Target finishes Run 1 to 'completed', and Sender 2 runs cleanly next!
+    const approved = await host.resolveToolApproval({
+      projectId: project.projectId,
+      agentId: target.agentId,
+      runId: firstPeerRunId,
+      callId: 'call_shader_approve',
+      approved: true
+    });
+    expect(approved).toEqual({ ok: true, callId: 'call_shader_approve', approved: true });
+
+    await firstRunCompletedPromise;
+    const sender2Res = await sender2Promise;
+    unsub();
+
+    expect(targetFinishedStatuses[0]).toEqual({
+      runId: firstPeerRunId,
+      status: 'completed'
+    });
+    expect(targetFinishedStatuses.some((s) => s.status === 'aborted')).toBe(false);
+    expect(
+      host
+        .getAgentMessages(target.agentId)
+        .some((m) =>
+          m.blocks.some(
+            (b) => b.type === 'text' && b.text.includes('Three.js 3D shader completed undisturbed.')
+          )
+        )
+    ).toBe(true);
+    expect(sender2Res).toMatchObject({
+      delivered: true,
+      status: 'completed',
+      reply: 'Followup reply after Run 1 completed.'
+    });
 
     host.close();
   });
