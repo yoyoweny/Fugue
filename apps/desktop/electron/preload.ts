@@ -27,6 +27,7 @@ const fugueDesktop = {
   // Native dialogs
   pickWorkspaceDirectory: () => ipcRenderer.invoke('dialog:pick-workspace-dir'),
   pickKbFile: () => ipcRenderer.invoke('dialog:pick-kb-file'),
+  pickChatAttachments: () => ipcRenderer.invoke('dialog:pick-chat-attachments'),
 
   // Native find-in-page (`Cmd/Ctrl+F`)
   findInPage: (
@@ -52,6 +53,9 @@ const fugueDesktop = {
   checkForUpdate: () => ipcRenderer.invoke('updater:check'),
   downloadUpdate: () => ipcRenderer.invoke('updater:download'),
   installAndRestart: () => ipcRenderer.invoke('updater:install-and-restart'),
+  getUpdateChannel: () => ipcRenderer.invoke('updater:get-channel'),
+  setUpdateChannel: (channel: 'stable' | 'beta') =>
+    ipcRenderer.invoke('updater:set-channel', channel),
   onUpdateProgress: (listener: (payload: { downloaded: number; total?: number | null }) => void) =>
     subscribeChannel<{ downloaded: number; total?: number | null }>('updater:progress', listener),
 
@@ -94,6 +98,22 @@ const fugueDesktop = {
     subscribeChannel<{ tabId: string; url: string }>('browser:url-changed', listener),
   onBrowserTitleChanged: (listener: (event: { tabId: string; title: string }) => void) =>
     subscribeChannel<{ tabId: string; title: string }>('browser:title-changed', listener),
+  onBrowserAgentOpened: (
+    listener: (event: {
+      tabId: string;
+      url: string;
+      title?: string;
+      agentId?: string;
+      projectId?: string;
+    }) => void
+  ) =>
+    subscribeChannel<{
+      tabId: string;
+      url: string;
+      title?: string;
+      agentId?: string;
+      projectId?: string;
+    }>('browser:agent-opened', listener),
 
   // Native persistent interactive PTY terminal (`@lydell/node-pty`)
   ptySpawn: (params: {

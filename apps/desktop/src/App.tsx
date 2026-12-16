@@ -29,7 +29,9 @@ import {
 import {
   computeTriggerThreshold,
   inferProviderAccountId,
-  type ChatImageAttachment
+  type ChatFileAttachment,
+  type ChatImageAttachment,
+  type UpdateChannel
 } from '@fugue/protocol';
 import { ChatStage } from './components/ChatStage';
 import {
@@ -38,6 +40,7 @@ import {
 } from './components/chat/ApprovalChoiceCards';
 import { CitationDialog } from './components/CitationDialog';
 import { CollabTopologyView } from './components/CollabTopologyView';
+import { CommandPalette } from './components/CommandPalette';
 import { RightWorkbenchDrawer } from './components/RightWorkbenchDrawer';
 import type { SettingsSection } from './components/SettingsDialog';
 import { RegisterProjectDialog } from './components/SetupDialogs';
@@ -50,13 +53,16 @@ import {
   browserHideAll,
   findInPage,
   isNativeFindInPageSupported,
+  listenBrowserAgentOpened,
   listenFoundInPage,
   stopFindInPage
 } from './services/native-workbench-client';
 import {
   getDataDirPath,
+  getDesktopUpdateChannel,
   listenNativeMenuActions,
   revealDataDir,
+  setDesktopUpdateChannel,
   syncNativeMenuLocale
 } from './services/updater-client';
 import { computeSweetSpotGauge } from './state/inspector-metrics';
@@ -123,6 +129,9 @@ export function App() {
     total: 0
   });
   const [topBarPopoverOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [skillsLoading, setSkillsLoading] = useState(false);
+  const [updateChannel, setUpdateChannel] = useState<UpdateChannel>('stable');
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const topLeftToolbarRef = useRef<HTMLDivElement | null>(null);
@@ -154,10 +163,45 @@ export function App() {
         }
       })
       .catch(() => undefined);
+    void getDesktopUpdateChannel()
+      .then((ch) => {
+        if (!cancelled) {
+          setUpdateChannel(ch);
+        }
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
   }, []);
+
+  // Sync daemon-persisted updateChannel preference if set
+  useEffect(() => {
+    const prefChannel = state.generalPreferences.updateChannel;
+    if (prefChannel === 'stable' || prefChannel === 'beta') {
+      setUpdateChannel(prefChannel);
+    }
+  }, [state.generalPreferences.updateChannel]);
+
+  // Listen for Electron browser_open IPC notifications from autonomous browser agent tools
+  useEffect(() => {
+    const unlisten = listenBrowserAgentOpened((ev) => {
+      const targetAgentId = ev.agentId || store.getSnapshot().activeAgentId;
+      if (!targetAgentId) {
+        return;
+      }
+      store.openWorkbenchTab(targetAgentId, {
+        kind: 'browser',
+        id: ev.tabId,
+        url: ev.url,
+        ...(ev.title ? { title: ev.title } : {}),
+        reuseSingleton: false
+      });
+    });
+    return () => {
+      unlisten();
+    };
+  }, [store]);
 
   // 30-min throttled foreground update recheck on window focus / visibility restore
   useEffect(() => {
@@ -294,6 +338,7 @@ export function App() {
   const anyDialogOpen =
     settingsDialogOpen ||
     projectDialogOpen ||
+    commandPaletteOpen ||
     Boolean(settingsProject) ||
     Boolean(state.activeCitation);
 
@@ -452,6 +497,19 @@ export function App() {
         return;
       }
       const key = event.key.toLowerCase();
+      if (key === 'k') {
+        const otherModalOpen =
+          settingsDialogOpen ||
+          projectDialogOpen ||
+          Boolean(settingsProject) ||
+          Boolean(state.activeCitation);
+        if (otherModalOpen) {
+          return;
+        }
+        event.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
       if (event.key === ',') {
         const otherModalOpen =
           projectDialogOpen || Boolean(settingsProject) || Boolean(state.activeCitation);
@@ -505,6 +563,7 @@ export function App() {
     handleNewStandaloneChat,
     anyDialogOpen,
     isDaemonError,
+    settingsDialogOpen,
     projectDialogOpen,
     settingsProject,
     state.activeCitation
@@ -677,6 +736,25 @@ export function App() {
     [sortedPendingApprovals]
   );
 
+  const unreadAgentIdSet = useMemo(
+    () => new Set(state.unreadAgentIds),
+    [state.unreadAgentIds]
+  );
+
+  const archivedAgents = useMemo(
+    () => state.agents.filter((a) => a.archivedAt !== undefined),
+    [state.agents]
+  );
+
+  const handleChangeUpdateChannel = useCallback(
+    async (channel: UpdateChannel) => {
+      const applied = await setDesktopUpdateChannel(channel);
+      setUpdateChannel(applied);
+      void store.updateGeneralPreferences({ updateChannel: applied }).catch(() => undefined);
+    },
+    [store]
+  );
+
   const activeModel = useMemo(
     () => state.models.find((model) => model.id === activeAgent?.modelId),
     [state.models, activeAgent]
@@ -798,14 +876,19 @@ export function App() {
   const teamCompletedCount = activeGroupTasks.filter((t) => t.status === 'completed').length;
 
   const handleSendFromStage = useCallback(
-    async (prompt: string, attachments?: readonly ChatImageAttachment[]) => {
+    async (
+      prompt: string,
+      attachments?: readonly ChatImageAttachment[],
+      fileAttachments?: readonly ChatFileAttachment[]
+    ) => {
       if (!hasAnyActiveModel) {
         openSettings('providers', m.stage.needModelBanner);
         return;
       }
       if (!activeAgent && state.newChatDraft) {
         await store.submitDraftPrompt(prompt, {
-          ...(attachments && attachments.length > 0 ? { attachments } : {})
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
+          ...(fileAttachments && fileAttachments.length > 0 ? { fileAttachments } : {})
         });
         return;
       }
@@ -813,7 +896,8 @@ export function App() {
         return;
       }
       await store.sendChatMessage(prompt, {
-        ...(attachments && attachments.length > 0 ? { attachments } : {})
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(fileAttachments && fileAttachments.length > 0 ? { fileAttachments } : {})
       });
     },
     [hasAnyActiveModel, openSettings, m.stage.needModelBanner, activeAgent, state.newChatDraft, store]
@@ -1046,6 +1130,17 @@ export function App() {
         onTogglePinAgent={(agentId) => {
           store.togglePinAgent(agentId);
         }}
+        pinnedProjectIds={state.pinnedProjectIds}
+        onTogglePinProject={(projectId) => {
+          store.togglePinProject(projectId);
+        }}
+        unreadAgentIds={unreadAgentIdSet}
+        onMarkAgentUnread={(agentId) => {
+          store.markAgentUnread(agentId);
+        }}
+        archivedAgents={archivedAgents}
+        onToggleArchiveAgent={(agentId, archived) => store.archiveAgent(agentId, archived)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onForkAgent={async (agentId) => {
           await store.forkAgent(agentId);
         }}
@@ -1515,12 +1610,48 @@ export function App() {
             approvals={sortedPendingApprovals}
             pendingChoices={activePendingChoices}
             resolvedChoices={activeResolvedChoices}
+            activePlan={activeAgent ? (state.activePlanByAgent[activeAgent.agentId] ?? null) : null}
+            onApprovePlan={
+              activeAgent
+                ? () => store.approveAgentPlan(activeAgent.agentId)
+                : undefined
+            }
+            onDismissPlan={
+              activeAgent
+                ? () => store.dismissAgentPlan(activeAgent.agentId)
+                : undefined
+            }
+            onCompactSession={
+              activeAgent
+                ? (focus) => {
+                    void store.compactSession(activeAgent.agentId, focus);
+                  }
+                : undefined
+            }
+            onPreviewArtifact={
+              activeAgent
+                ? (lang, code) => {
+                    store.openArtifactPreview(activeAgent.agentId, { lang, code });
+                  }
+                : undefined
+            }
+            onExtractFileAttachment={(params) => store.extractFileAttachment(params)}
+            initialScrollTop={
+              activeAgent ? state.scrollTopByAgent[activeAgent.agentId] : undefined
+            }
+            onScrollTopChange={(agentId, scrollTop) => store.setAgentScrollTop(agentId, scrollTop)}
+            persistedDraftsByKey={state.draftsByKey}
+            persistedAttachmentsByKey={state.unsentAttachmentsByKey}
+            onPersistDraft={(key, text) => store.setComposerDraft(key, text)}
+            onPersistAttachments={(key, next) => store.setComposerAttachments(key, next)}
             onSubmitChoice={(callId, answer) =>
               activeAgent ? store.submitUserChoice(activeAgent.agentId, callId, answer) : undefined
             }
             swarmMode={activeSwarmMode}
             onToggleSwarmMode={() => store.toggleSwarmMode(activeAgent?.agentId)}
-            onSendPrompt={(prompt, attachments) => handleSendFromStage(prompt, attachments)}
+            onSendPrompt={(prompt, attachments, fileAttachments) =>
+              handleSendFromStage(prompt, attachments, fileAttachments)
+            }
             onForkFromMessage={async (messageId, meta) => {
               if (activeAgent) {
                 await store.forkAgent(activeAgent.agentId, {
@@ -1530,9 +1661,14 @@ export function App() {
                 });
               }
             }}
-            onRewindToMessage={async (messageId, currentUnsentDraft) => {
+            onRewindToMessage={async (messageId, currentUnsentDraft, options) => {
               if (activeAgent) {
-                await store.rewindToMessage(activeAgent.agentId, messageId, currentUnsentDraft);
+                await store.rewindToMessage(
+                  activeAgent.agentId,
+                  messageId,
+                  currentUnsentDraft,
+                  options
+                );
               }
             }}
             onRetryFailedMessage={(errorMsgId, prompt) =>
@@ -1643,6 +1779,17 @@ export function App() {
           onRefreshDiff={async () => {
             await store.refreshWorkspaceDiff(activeAgent.agentId);
           }}
+          onDiscardGitFile={async (filePath) => {
+            await store.gitDiscardWorkspace(activeAgent.agentId, undefined, filePath);
+          }}
+          onCommitGitChanges={async (message, paths) =>
+            (await store.gitCommitWorkspace(activeAgent.agentId, message, paths)) ?? undefined
+          }
+          onGenerateCommitMessage={async (paths) =>
+            (await store.gitGenerateCommitMessage(activeAgent.agentId, paths)) ?? undefined
+          }
+          onSendDiffCommentsToAgent={(formattedPrompt) => handleSendFromStage(formattedPrompt)}
+          onRequestArtifactTweak={(formattedPrompt) => handleSendFromStage(formattedPrompt)}
           fileTree={state.workspaceTreeByAgent[activeAgent.agentId]}
           onLoadFileTree={async (subPath) => {
             await store.loadWorkspaceTree(activeAgent.agentId, subPath);
@@ -1667,6 +1814,74 @@ export function App() {
       ) : (
         <div aria-hidden="true" className="min-w-0 min-h-0 overflow-hidden" />
       )}
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        locale={locale}
+        projects={realProjects}
+        agents={state.agents}
+        activeAgent={activeAgent ?? null}
+        enabledModels={enabledModels}
+        workspaceTree={
+          activeAgent && !isStandaloneActive
+            ? state.workspaceTreeByAgent[activeAgent.agentId]
+            : undefined
+        }
+        themePreference={state.themePreference}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSearchMessages={(query) =>
+          store.searchSessionMessages({ query, includeArchived: true, limit: 10 })
+        }
+        onSelectAgent={(agentId) => {
+          setActiveCollabGroupId(null);
+          store.selectAgent(agentId);
+          store.setActiveMainView('chat');
+        }}
+        onSelectProject={(projectId) => {
+          setActiveCollabGroupId(null);
+          store.selectProject(projectId);
+          store.setActiveMainView('chat');
+        }}
+        onOpenFile={(filePath) => {
+          if (activeAgent) {
+            store.openWorkbenchTab(activeAgent.agentId, {
+              kind: 'files',
+              filePath,
+              reuseSingleton: false
+            });
+          }
+        }}
+        onSwitchModel={(modelId) => {
+          if (state.newChatDraft) {
+            store.setDraftModel('native', modelId);
+          } else if (activeAgent) {
+            void store.updateAgentConfig(activeAgent.agentId, {
+              engineType: 'native',
+              modelId
+            });
+          }
+        }}
+        onNewChat={handleNewStandaloneChat}
+        onToggleTheme={() => {
+          const next =
+            state.themePreference === 'dark'
+              ? 'light'
+              : state.themePreference === 'light'
+                ? 'system'
+                : 'dark';
+          store.setThemePreference(next);
+        }}
+        onCheckUpdates={() => {
+          void store.checkForUpdate({ silent: false, source: 'menu' });
+        }}
+        onToggleArchiveActive={() => {
+          if (activeAgent) {
+            void store.archiveAgent(activeAgent.agentId, activeAgent.archivedAt === undefined);
+          }
+        }}
+        onOpenSkills={() => openSettings('skills')}
+        onOpenSettings={() => openSettings('general')}
+      />
 
       <CitationDialog
         locale={locale}
@@ -1761,6 +1976,52 @@ export function App() {
             mcpStatuses={state.mcpStatuses}
             dataDirPath={dataDirPath}
             updateState={state.updateState}
+            updateChannel={updateChannel}
+            onChangeUpdateChannel={handleChangeUpdateChannel}
+            activeProjectId={activeProject?.projectId}
+            activeProjectName={activeProject?.name}
+            skills={state.skills}
+            globalMemory={state.globalMemory}
+            projectMemory={
+              activeProject
+                ? (state.projectMemoryByProjectId[activeProject.projectId] ?? '')
+                : undefined
+            }
+            globalMemoryPath={state.globalMemoryPath}
+            projectMemoryPath={
+              activeProject
+                ? state.projectMemoryPathByProjectId[activeProject.projectId]
+                : undefined
+            }
+            skillsLoading={skillsLoading}
+            onRefreshSkills={async (projectId) => {
+              setSkillsLoading(true);
+              try {
+                return (
+                  (await store.loadSkills(projectId ?? activeProject?.projectId)) ?? undefined
+                );
+              } finally {
+                setSkillsLoading(false);
+              }
+            }}
+            onGetSkill={(id, projectId) =>
+              store.getSkill(id, projectId ?? activeProject?.projectId)
+            }
+            onUpsertSkill={async (params) => (await store.upsertSkill(params)) ?? undefined}
+            onToggleSkill={async (params) => {
+              await store.toggleSkill(
+                params.id,
+                params.enabled,
+                params.projectId ?? activeProject?.projectId
+              );
+            }}
+            onDeleteSkill={async (params) => {
+              await store.deleteSkill(params.id, params.projectId ?? activeProject?.projectId);
+            }}
+            onImportExternalSkills={async (params) =>
+              (await store.importExternalSkills(params)) ?? undefined
+            }
+            onUpdateMemory={async (params) => (await store.updateMemory(params)) ?? undefined}
             credentials={state.providerCredentials}
             providerAccounts={state.providerAccounts}
             vaultState={state.vaultState}

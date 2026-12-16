@@ -17,6 +17,7 @@ import {
   Check,
   Compass,
   Copy,
+  FileText,
   FolderOpen,
   GitBranch,
   GitFork,
@@ -30,7 +31,9 @@ import {
   normalizeReasoningEffort,
   type AgentEngineType,
   type AgentInstanceSummary,
+  type AgentPlanSnapshot,
   type BridgeStatusSummary,
+  type ChatFileAttachment,
   type ChatImageAttachment,
   type ExecutionPermissionMode,
   type ExecutionPermissionPolicy,
@@ -39,10 +42,13 @@ import {
   type ProjectWorkspace,
   type ProviderModelConfigItem,
   type ReasoningEffortLevel,
+  type SessionExtractFileAttachmentRpcParams,
+  type SessionExtractFileAttachmentRpcResult,
   type UserChoiceAnswer,
   type WorkspaceIsolationMode,
   type WorkspaceTreeEntry
 } from '@fugue/protocol';
+import { pickChatAttachments } from '../services/desktop-bridge';
 import {
   formatEffortLabel,
   formatEngineLabel,
@@ -50,6 +56,7 @@ import {
   type EffectiveLocale
 } from '../i18n';
 import type {
+  ArtifactPreviewLanguage,
   ChatTurnMessage,
   MultiAgentDiffCard,
   PendingToolApproval,
@@ -59,6 +66,7 @@ import type {
 import type { SweetSpotGaugeMetrics } from '../state/inspector-metrics';
 import {
   buildInteractionScopedKey,
+  inferFormatFromFileName,
   resolveInteractionScopedKey
 } from '../state/store-helpers';
 import {
@@ -66,6 +74,7 @@ import {
   resolveActiveThinkingCapability,
   type AgentRunActivity,
   type NewChatDraftState,
+  type PersistedUnsentAttachments,
   type SendShortcutPreference,
   type UpdateAgentConfigPatch
 } from '../state/workbench-store';
@@ -74,7 +83,14 @@ import {
   PendingChoicesList,
   ResolvedChoicesStrip
 } from './chat/ApprovalChoiceCards';
-import { ChatComposer } from './chat/ChatComposer';
+import {
+  ChatComposer,
+  MAX_FILE_ATTACHMENTS,
+  MAX_IMAGE_ATTACHMENTS,
+  MAX_TEXT_FILE_EXTRACT_CHARS,
+  SUPPORTED_IMAGE_MIME_TYPES
+} from './chat/ChatComposer';
+import { PlanStepsBar } from './chat/PlanStepsBar';
 import {
   ThinkingBlock,
   ToolTimelineBlock,
@@ -127,12 +143,27 @@ export interface ChatStageProps {
   approvals: PendingToolApproval[];
   pendingChoices?: PendingUserChoice[];
   resolvedChoices?: ResolvedUserChoice[];
+  activePlan?: AgentPlanSnapshot | null;
+  onApprovePlan?: () => void | Promise<void>;
+  onDismissPlan?: () => void;
+  onCompactSession?: (focus?: string) => void | Promise<void>;
+  onPreviewArtifact?: (lang: ArtifactPreviewLanguage, code: string) => void;
+  onExtractFileAttachment?: (
+    params: SessionExtractFileAttachmentRpcParams
+  ) => Promise<SessionExtractFileAttachmentRpcResult | null>;
+  initialScrollTop?: number;
+  onScrollTopChange?: (agentId: string, scrollTop: number) => void;
+  persistedDraftsByKey?: Readonly<Record<string, string>>;
+  persistedAttachmentsByKey?: Readonly<Record<string, PersistedUnsentAttachments>>;
+  onPersistDraft?: (composerKey: string, text: string) => void;
+  onPersistAttachments?: (composerKey: string, next: PersistedUnsentAttachments) => void;
   onSubmitChoice?: (callIdOrScopedKey: string, answer: UserChoiceAnswer) => void | Promise<void>;
   swarmMode?: boolean;
   onToggleSwarmMode?: () => void;
   onSendPrompt: (
     prompt: string,
-    attachments?: readonly ChatImageAttachment[]
+    attachments?: readonly ChatImageAttachment[],
+    fileAttachments?: readonly ChatFileAttachment[]
   ) => void | Promise<void>;
   onRetryFailedMessage?: (errorMsgId: string, prompt: string) => void | Promise<void>;
   onAbortRun?: (agentId: string) => void;
@@ -142,7 +173,8 @@ export interface ChatStageProps {
   ) => void | Promise<void>;
   onRewindToMessage?: (
     messageId: string,
-    currentUnsentDraft?: string
+    currentUnsentDraft?: string,
+    options?: { restoreFiles?: boolean }
   ) => void | Promise<void>;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
   onResolveApproval: (
@@ -243,13 +275,14 @@ interface ChatMessageRowProps {
   retryPrompt?: string;
   resolvedChoices?: readonly ResolvedUserChoice[];
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
+  onPreviewArtifact?: (lang: ArtifactPreviewLanguage, code: string) => void;
   onOpenSettings: () => void;
   onRetryError: (errorMsgId: string, prompt: string) => void;
   onForkFromMessage: (
     messageId: string,
     meta?: { lastMessageId?: string; runId?: string }
   ) => void;
-  onRewindToMessage: (messageId: string) => void;
+  onRewindToMessage: (messageId: string, hasCheckpoint?: boolean) => void;
 }
 
 const ChatMessageRow = memo(function ChatMessageRow({
@@ -267,6 +300,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   retryPrompt,
   resolvedChoices,
   onOpenCitation,
+  onPreviewArtifact,
   onOpenSettings,
   onRetryError,
   onForkFromMessage,
@@ -400,6 +434,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   if (msg.role === 'user') {
     const richUserContent = hasRichMarkdownOrMath(msg.text);
     const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
+    const hasFileAttachments = Boolean(msg.fileAttachments && msg.fileAttachments.length > 0);
     const copyLabel = copied ? m.chat.copiedMessage : m.chat.copyMessage;
     const undoLabel = m.chat.undoToHere;
     return (
@@ -415,7 +450,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
         >
           {hasAttachments && msg.attachments && (
             <div
-              className={`flex flex-wrap gap-1.5 ${msg.text.length > 0 ? 'mb-1.5' : ''}`}
+              className={`flex flex-wrap gap-1.5 ${msg.text.length > 0 || hasFileAttachments ? 'mb-1.5' : ''}`}
             >
               {msg.attachments.map((att, idx) => (
                 <img
@@ -424,6 +459,31 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   alt={att.fileName ?? `Attachment ${idx + 1}`}
                   className="max-h-[160px] max-w-[200px] rounded-lg object-cover ring-1 ring-inset ring-[var(--edge-whisper)]"
                 />
+              ))}
+            </div>
+          )}
+          {hasFileAttachments && msg.fileAttachments && (
+            <div
+              data-testid="user-msg-file-attachments"
+              className={`flex flex-wrap gap-1.5 ${msg.text.length > 0 ? 'mb-1.5' : ''}`}
+            >
+              {msg.fileAttachments.map((fileAtt) => (
+                <span
+                  key={fileAtt.id}
+                  title={fileAtt.fileName}
+                  className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 text-[12px] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)]"
+                >
+                  <FileText
+                    size={13}
+                    weight="regular"
+                    className="shrink-0 text-[var(--ink-muted)]"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate font-medium">{fileAtt.fileName}</span>
+                  <span className="shrink-0 font-mono text-[10px] uppercase text-[var(--ink-muted)]">
+                    {fileAtt.format}
+                  </span>
+                </span>
               ))}
             </div>
           )}
@@ -476,7 +536,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 type="button"
                 disabled={isActionBusy}
                 aria-label={undoLabel}
-                onClick={() => onRewindToMessage(msg.id)}
+                onClick={() => onRewindToMessage(msg.id, Boolean(msg.hasCheckpoint))}
                 className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
               >
                 <ArrowUUpLeft size={13.5} weight="regular" aria-hidden="true" />
@@ -540,6 +600,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
         <MarkdownContent
           text={msg.text}
           onOpenCitation={onOpenCitation}
+          onPreviewArtifact={onPreviewArtifact}
+          previewArtifactLabel={locale === 'zh-CN' ? '在画布中预览 ↗' : 'Preview in Canvas ↗'}
           copyLabel={m.common.copy}
           copiedLabel={m.common.copied}
         />
@@ -633,6 +695,18 @@ export function ChatStage({
   approvals,
   pendingChoices = [],
   resolvedChoices = [],
+  activePlan = null,
+  onApprovePlan,
+  onDismissPlan,
+  onCompactSession,
+  onPreviewArtifact,
+  onExtractFileAttachment,
+  initialScrollTop,
+  onScrollTopChange,
+  persistedDraftsByKey,
+  persistedAttachmentsByKey,
+  onPersistDraft,
+  onPersistAttachments,
   onSubmitChoice,
   swarmMode = false,
   onToggleSwarmMode,
@@ -658,10 +732,36 @@ export function ChatStage({
   onDraftEffortChange
 }: ChatStageProps) {
   const m = getMessages(locale);
-  const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({});
+  const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>(() => ({
+    ...(persistedDraftsByKey ?? {})
+  }));
   const [attachmentsByKey, setAttachmentsByKey] = useState<Record<string, ChatImageAttachment[]>>(
-    {}
+    () => {
+      const seed: Record<string, ChatImageAttachment[]> = {};
+      if (persistedAttachmentsByKey) {
+        for (const [k, v] of Object.entries(persistedAttachmentsByKey)) {
+          if (v.images && v.images.length > 0) {
+            seed[k] = v.images;
+          }
+        }
+      }
+      return seed;
+    }
   );
+  const [fileAttachmentsByKey, setFileAttachmentsByKey] = useState<
+    Record<string, ChatFileAttachment[]>
+  >(() => {
+    const seed: Record<string, ChatFileAttachment[]> = {};
+    if (persistedAttachmentsByKey) {
+      for (const [k, v] of Object.entries(persistedAttachmentsByKey)) {
+        if (v.files && v.files.length > 0) {
+          seed[k] = v.files;
+        }
+      }
+    }
+    return seed;
+  });
+  const [rewindConfirmMsgId, setRewindConfirmMsgId] = useState<string | null>(null);
   const [submittingByKey, setSubmittingByKey] = useState<Record<string, boolean>>({});
   const [busyMsgActionId, setBusyMsgActionId] = useState<string | null>(null);
   const busyMsgActionRef = useRef(false);
@@ -690,14 +790,54 @@ export function ChatStage({
 
   const draft = draftsByKey[composerKey] ?? '';
   const attachments = attachmentsByKey[composerKey] ?? [];
+  const fileAttachments = fileAttachmentsByKey[composerKey] ?? [];
   const submitting = Boolean(submittingByKey[composerKey]);
+
+  // Seed newly hydrated persisted drafts/attachments (e.g. after live bootstrap restore) without overwriting user typing.
+  useEffect(() => {
+    if (!persistedDraftsByKey) {
+      return;
+    }
+    const persisted = persistedDraftsByKey[composerKey];
+    if (persisted && !(composerKey in draftsByKey)) {
+      setDraftsByKey((prev) =>
+        composerKey in prev ? prev : { ...prev, [composerKey]: persisted }
+      );
+    }
+  }, [composerKey, draftsByKey, persistedDraftsByKey]);
+
+  useEffect(() => {
+    if (!persistedAttachmentsByKey) {
+      return;
+    }
+    const persisted = persistedAttachmentsByKey[composerKey];
+    if (!persisted) {
+      return;
+    }
+    if (persisted.images && persisted.images.length > 0 && !(composerKey in attachmentsByKey)) {
+      setAttachmentsByKey((prev) =>
+        composerKey in prev ? prev : { ...prev, [composerKey]: persisted.images! }
+      );
+    }
+    if (persisted.files && persisted.files.length > 0 && !(composerKey in fileAttachmentsByKey)) {
+      setFileAttachmentsByKey((prev) =>
+        composerKey in prev ? prev : { ...prev, [composerKey]: persisted.files! }
+      );
+    }
+  }, [attachmentsByKey, composerKey, fileAttachmentsByKey, persistedAttachmentsByKey]);
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const attachmentsByKeyRef = useRef(attachmentsByKey);
+  attachmentsByKeyRef.current = attachmentsByKey;
+  const fileAttachmentsByKeyRef = useRef(fileAttachmentsByKey);
+  fileAttachmentsByKeyRef.current = fileAttachmentsByKey;
 
   // Ref-backed stable callbacks so memoized ChatMessageRow skips re-rendering settled turns
   const openCitationRef = useRef(onOpenCitation);
   openCitationRef.current = onOpenCitation;
+  const previewArtifactRef = useRef(onPreviewArtifact);
+  previewArtifactRef.current = onPreviewArtifact;
   const openSettingsRef = useRef(onOpenSettings);
   openSettingsRef.current = onOpenSettings;
   const retryFailedRef = useRef(onRetryFailedMessage);
@@ -712,6 +852,12 @@ export function ChatStage({
   const stableOnOpenCitation = useCallback(
     (docId: string, startLine: number, endLine: number) => {
       openCitationRef.current(docId, startLine, endLine);
+    },
+    []
+  );
+  const stableOnPreviewArtifact = useCallback(
+    (lang: ArtifactPreviewLanguage, code: string) => {
+      previewArtifactRef.current?.(lang, code);
     },
     []
   );
@@ -745,7 +891,8 @@ export function ChatStage({
     },
     []
   );
-  const stableOnRewindToMessage = useCallback((messageId: string) => {
+
+  const executeRewindToMessage = useCallback((messageId: string, restoreFiles?: boolean) => {
     const handler = rewindToMessageRef.current;
     if (!handler || busyMsgActionRef.current) {
       return;
@@ -754,7 +901,9 @@ export function ChatStage({
     setBusyMsgActionId(messageId);
     setSubmitError(null);
     const unsentDraft = draftRef.current;
-    void Promise.resolve(handler(messageId, unsentDraft))
+    void Promise.resolve(
+      handler(messageId, unsentDraft, restoreFiles ? { restoreFiles: true } : undefined)
+    )
       .catch((err) => {
         setSubmitError(err instanceof Error ? err.message : String(err));
       })
@@ -764,6 +913,17 @@ export function ChatStage({
       });
   }, []);
 
+  const stableOnRewindToMessage = useCallback(
+    (messageId: string, hasCheckpoint?: boolean) => {
+      if (hasCheckpoint) {
+        setRewindConfirmMsgId(messageId);
+        return;
+      }
+      executeRewindToMessage(messageId, false);
+    },
+    [executeRewindToMessage]
+  );
+
   const setDraftForKey = useCallback(
     (targetKey: string, next: string | ((prev: string) => string)) => {
       setDraftsByKey((prev) => {
@@ -772,6 +932,7 @@ export function ChatStage({
         if (resolved === current) {
           return prev;
         }
+        onPersistDraft?.(targetKey, resolved);
         if (resolved.length === 0) {
           if (!(targetKey in prev)) {
             return prev;
@@ -783,7 +944,7 @@ export function ChatStage({
         return { ...prev, [targetKey]: resolved };
       });
     },
-    []
+    [onPersistDraft]
   );
 
   const setDraft = useCallback(
@@ -803,6 +964,12 @@ export function ChatStage({
       setAttachmentsByKey((prev) => {
         const current = prev[targetKey] ?? [];
         const resolved = typeof next === 'function' ? next(current) : next;
+        onPersistAttachments?.(targetKey, {
+          ...(resolved.length > 0 ? { images: resolved } : {}),
+          ...((fileAttachmentsByKeyRef.current[targetKey]?.length ?? 0) > 0
+            ? { files: fileAttachmentsByKeyRef.current[targetKey] }
+            : {})
+        });
         if (resolved.length === 0) {
           if (!(targetKey in prev)) {
             return prev;
@@ -814,7 +981,7 @@ export function ChatStage({
         return { ...prev, [targetKey]: resolved };
       });
     },
-    []
+    [onPersistAttachments]
   );
 
   const setAttachments = useCallback(
@@ -827,6 +994,111 @@ export function ChatStage({
     },
     [composerKey, setAttachmentsForKey]
   );
+
+  const setFileAttachmentsForKey = useCallback(
+    (
+      targetKey: string,
+      next:
+        | ChatFileAttachment[]
+        | ((prev: ChatFileAttachment[]) => ChatFileAttachment[])
+    ) => {
+      setFileAttachmentsByKey((prev) => {
+        const current = prev[targetKey] ?? [];
+        const resolved = typeof next === 'function' ? next(current) : next;
+        onPersistAttachments?.(targetKey, {
+          ...((attachmentsByKeyRef.current[targetKey]?.length ?? 0) > 0
+            ? { images: attachmentsByKeyRef.current[targetKey] }
+            : {}),
+          ...(resolved.length > 0 ? { files: resolved } : {})
+        });
+        if (resolved.length === 0) {
+          if (!(targetKey in prev)) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[targetKey];
+          return copy;
+        }
+        return { ...prev, [targetKey]: resolved };
+      });
+    },
+    [onPersistAttachments]
+  );
+
+  const setFileAttachments = useCallback(
+    (
+      next:
+        | ChatFileAttachment[]
+        | ((prev: ChatFileAttachment[]) => ChatFileAttachment[])
+    ) => {
+      setFileAttachmentsForKey(composerKey, next);
+    },
+    [composerKey, setFileAttachmentsForKey]
+  );
+
+  const handlePickNativeAttachments = useCallback(async (): Promise<boolean> => {
+    const picked = await pickChatAttachments();
+    if (picked.length === 0) {
+      // Returning false falls back to browser `<input type="file">` only when running outside desktop shell.
+      return typeof window !== 'undefined' && Boolean((window as { fugueDesktop?: { pickChatAttachments?: unknown } }).fugueDesktop?.pickChatAttachments);
+    }
+
+    const acceptedImages: ChatImageAttachment[] = [];
+    const acceptedFiles: ChatFileAttachment[] = [];
+    for (const item of picked) {
+      if (
+        item.kind === 'image' &&
+        item.contentBase64 &&
+        SUPPORTED_IMAGE_MIME_TYPES.has(item.mimeType as ChatImageAttachment['mimeType'])
+      ) {
+        acceptedImages.push({
+          id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+          mimeType: item.mimeType as ChatImageAttachment['mimeType'],
+          dataBase64: item.contentBase64,
+          fileName: item.fileName
+        });
+        continue;
+      }
+
+      if (item.content !== undefined && !item.isBinary) {
+        const truncated = item.content.length > MAX_TEXT_FILE_EXTRACT_CHARS;
+        acceptedFiles.push({
+          id: `file-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+          fileName: item.fileName,
+          mimeType: item.mimeType,
+          format: inferFormatFromFileName(item.fileName),
+          textContent: truncated ? item.content.slice(0, MAX_TEXT_FILE_EXTRACT_CHARS) : item.content,
+          sizeBytes: item.sizeBytes,
+          ...(truncated ? { truncated: true } : {})
+        });
+      } else if (onExtractFileAttachment) {
+        try {
+          const extracted = await onExtractFileAttachment({
+            fileName: item.fileName,
+            mimeType: item.mimeType,
+            ...(item.path ? { filePath: item.path } : {}),
+            ...(item.contentBase64 ? { contentBase64: item.contentBase64 } : {})
+          });
+          if (extracted?.attachment) {
+            acceptedFiles.push(extracted.attachment);
+          }
+        } catch (err) {
+          setSubmitError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+
+    if (acceptedImages.length > 0) {
+      setAttachments((prev) => [...prev, ...acceptedImages].slice(0, MAX_IMAGE_ATTACHMENTS));
+    }
+    if (acceptedFiles.length > 0) {
+      setFileAttachments((prev) => [...prev, ...acceptedFiles].slice(0, MAX_FILE_ATTACHMENTS));
+    }
+    if (acceptedImages.length > 0 || acceptedFiles.length > 0) {
+      setSubmitError(null);
+    }
+    return true;
+  }, [onExtractFileAttachment, setAttachments, setFileAttachments]);
 
   const effectiveEngineType: AgentEngineType =
     activeAgent?.engineType ?? newChatDraft?.engineType ?? 'native';
@@ -1069,13 +1341,29 @@ export function ChatStage({
     const distanceFromBottom =
       container.scrollHeight - container.scrollTop - container.clientHeight;
     isNearBottomRef.current = distanceFromBottom <= 80;
-  }, []);
+    if (activeAgent?.agentId) {
+      onScrollTopChange?.(activeAgent.agentId, container.scrollTop);
+    }
+  }, [activeAgent?.agentId, onScrollTopChange]);
 
-  // Snap immediately to bottom when switching conversations.
+  const initialScrollTopRef = useRef(initialScrollTop);
+  initialScrollTopRef.current = initialScrollTop;
+
+  // Restore saved scroll position (or snap to bottom) when switching conversations.
   useEffect(() => {
-    isNearBottomRef.current = true;
     const container = scrollContainerRef.current;
-    if (container) {
+    if (!container) {
+      isNearBottomRef.current = true;
+      return;
+    }
+    const savedTop = initialScrollTopRef.current;
+    if (typeof savedTop === 'number' && savedTop > 0) {
+      container.scrollTop = savedTop;
+      const distanceFromBottom =
+        container.scrollHeight - container.scrollTop - container.clientHeight;
+      isNearBottomRef.current = distanceFromBottom <= 80;
+    } else {
+      isNearBottomRef.current = true;
       container.scrollTop = container.scrollHeight;
     }
   }, [activeAgent?.agentId]);
@@ -1205,20 +1493,33 @@ export function ChatStage({
   const triggerPromptSend = async (
     promptText: string,
     clearDraft: boolean,
-    promptAttachments?: readonly ChatImageAttachment[]
+    promptAttachments?: readonly ChatImageAttachment[],
+    promptFileAttachments?: readonly ChatFileAttachment[]
   ) => {
     const trimmed = promptText.trim();
     const attached = promptAttachments ?? [];
-    if ((!trimmed && attached.length === 0) || isSendBlocked) {
+    const fileAttached = promptFileAttachments ?? [];
+    if ((!trimmed && attached.length === 0 && fileAttached.length === 0) || isSendBlocked) {
       return;
     }
     const sendingKey = composerKey;
-    if (trimmed === '/new' && attached.length === 0) {
+    if ((trimmed === '/new' || trimmed === '/clear') && attached.length === 0 && fileAttached.length === 0) {
       if (clearDraft) {
         setDraftForKey(sendingKey, '');
       }
       setSubmitError(null);
       onNewStandaloneChat();
+      return;
+    }
+    if (/^\/compact(?:\s+|$)/i.test(trimmed) && attached.length === 0 && fileAttached.length === 0) {
+      const focus = trimmed.replace(/^\/compact/i, '').trim() || undefined;
+      if (clearDraft) {
+        setDraftForKey(sendingKey, '');
+      }
+      setSubmitError(null);
+      if (onCompactSession) {
+        await onCompactSession(focus);
+      }
       return;
     }
     if (!hasAnyActiveModel) {
@@ -1228,10 +1529,15 @@ export function ChatStage({
     setSubmitError(null);
     setSubmittingByKey((prev) => ({ ...prev, [sendingKey]: true }));
     try {
-      await onSendPrompt(trimmed, attached.length > 0 ? attached : undefined);
+      await onSendPrompt(
+        trimmed,
+        attached.length > 0 ? attached : undefined,
+        fileAttached.length > 0 ? fileAttached : undefined
+      );
       if (clearDraft) {
         setDraftForKey(sendingKey, '');
         setAttachmentsForKey(sendingKey, []);
+        setFileAttachmentsForKey(sendingKey, []);
       }
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err));
@@ -1248,7 +1554,7 @@ export function ChatStage({
   };
 
   const submitDraft = () => {
-    void triggerPromptSend(draft, true, attachments);
+    void triggerPromptSend(draft, true, attachments, fileAttachments);
   };
 
   const handleStarterPrefill = (promptText: string) => {
@@ -1658,6 +1964,7 @@ export function ChatStage({
                           retryPrompt={retryPrompt}
                           resolvedChoices={resolvedChoicesByMsgId.get(msg.id)}
                           onOpenCitation={stableOnOpenCitation}
+                          onPreviewArtifact={onPreviewArtifact ? stableOnPreviewArtifact : undefined}
                           onOpenSettings={stableOnOpenSettings}
                           onRetryError={stableOnRetryError}
                           onForkFromMessage={stableOnForkFromMessage}
@@ -1780,14 +2087,23 @@ export function ChatStage({
         </div>
       </div>
 
-      {/* Sticky Composer Action Dock: keeps pending choices & cross-workspace approvals anchored above composer */}
+      {/* Sticky Composer Action Dock: keeps active plan, pending choices & cross-workspace approvals anchored above composer */}
       {(pendingApprovals.length > 0 ||
-        (!isDraftMode && pendingChoices.length > 0 && onSubmitChoice)) && (
+        (!isDraftMode && pendingChoices.length > 0 && onSubmitChoice) ||
+        (!isDraftMode && activePlan && activePlan.steps.length > 0)) && (
         <div
           data-testid="composer-action-dock"
           className="shrink-0 px-6 pt-1 pb-1"
         >
           <div className="mx-auto flex max-w-[740px] flex-col gap-2">
+            {!isDraftMode && activePlan && activePlan.steps.length > 0 && (
+              <PlanStepsBar
+                locale={locale}
+                plan={activePlan}
+                onApprovePlan={onApprovePlan}
+                onDismiss={onDismissPlan}
+              />
+            )}
             {!isDraftMode && pendingChoices.length > 0 && onSubmitChoice && (
               <PendingChoicesList
                 locale={locale}
@@ -1810,6 +2126,68 @@ export function ChatStage({
         </div>
       )}
 
+      {/* Flat 2-Choice Checkpoint Rewind Confirm Modal */}
+      {rewindConfirmMsgId && (
+        <>
+          <div
+            aria-hidden="true"
+            onClick={() => setRewindConfirmMsgId(null)}
+            className="fixed inset-0 z-50 bg-[var(--scrim-base)] backdrop-blur-[2px]"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            data-testid="checkpoint-rewind-dialog"
+            aria-label={locale === 'zh-CN' ? '回退确认' : 'Rewind Confirmation'}
+            className="fg-radix-content fixed top-1/2 left-1/2 z-[51] w-[420px] max-w-[calc(100vw-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-[var(--surface-modal-nested)] p-5 ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-dialog-nested)]"
+          >
+            <h3 className="text-[15px] font-semibold text-[var(--ink-primary)]">
+              {locale === 'zh-CN' ? '回退到此消息' : 'Rewind to this message'}
+            </h3>
+            <p className="mt-2 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+              {locale === 'zh-CN'
+                ? '此轮对话前已保存工作区代码快照。你可以仅回退对话记录，或同时将代码文件还原到该时刻。'
+                : 'A workspace file checkpoint was captured before this turn. Choose whether to rewind only the conversation or also restore code files.'}
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setRewindConfirmMsgId(null)}
+                className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+              >
+                {m.common.cancel}
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="rewind-chat-only-btn"
+                  onClick={() => {
+                    const targetId = rewindConfirmMsgId;
+                    setRewindConfirmMsgId(null);
+                    executeRewindToMessage(targetId, false);
+                  }}
+                  className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                >
+                  {locale === 'zh-CN' ? '仅回退对话' : 'Chat only'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="rewind-restore-files-btn"
+                  onClick={() => {
+                    const targetId = rewindConfirmMsgId;
+                    setRewindConfirmMsgId(null);
+                    executeRewindToMessage(targetId, true);
+                  }}
+                  className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+                >
+                  {locale === 'zh-CN' ? '回退对话并还原代码文件' : 'Rewind & restore files'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
       <ChatComposer
         locale={locale}
         composerRef={composerRef}
@@ -1817,6 +2195,12 @@ export function ChatStage({
         onDraftChange={setDraft}
         attachments={attachments}
         onAttachmentsChange={setAttachments}
+        fileAttachments={fileAttachments}
+        onFileAttachmentsChange={setFileAttachments}
+        onExtractFileAttachment={onExtractFileAttachment}
+        onPickNativeAttachments={handlePickNativeAttachments}
+        onCompactSession={onCompactSession ? () => onCompactSession() : undefined}
+        peerAgents={allAgents ?? projectAgents}
         previousDraft={previousDraft}
         onRestorePreviousDraft={onRestorePreviousDraft}
         onDismissPreviousDraft={onDismissPreviousDraft}

@@ -29,6 +29,8 @@ export interface AgentInstanceSummary {
   reasoningEffort?: ReasoningEffortLevel;
   /** Optional persisted per-agent execution permission mode override. */
   permissionMode?: ExecutionPermissionMode;
+  /** Optional epoch ms timestamp when the agent conversation was archived (undefined when active). */
+  archivedAt?: number;
   lifecycleState: AgentLifecycleState;
   createdAt: number;
 }

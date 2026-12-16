@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -37,8 +38,24 @@ import {
   type fetchProviderModels,
   ModelRegistry
 } from '@fugue/providers';
-import { createCoreToolSet, createGeneralPurposeTools, McpToolManager } from '@fugue/tools';
+import {
+  createCoreToolSet,
+  createGeneralPurposeTools,
+  McpToolManager,
+  type BrowserActRequest,
+  type BrowserActResult,
+  type BrowserBridgeDriver,
+  type BrowserConsoleEntry,
+  type BrowserGateStatus,
+  type BrowserInspectRequest,
+  type BrowserInspectResult,
+  type BrowserOpenRequest,
+  type BrowserOpenResult,
+  type BrowserScreenshotRequest,
+  type BrowserScreenshotResult
+} from '@fugue/tools';
 import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
+import { WorkspaceCheckpointManager } from './checkpoint-manager.js';
 import {
   DEFAULT_ALLOWED_ORIGINS,
   LocalDaemonGateway,
@@ -65,6 +82,7 @@ import {
   type ProviderResolver,
   type SessionBridge
 } from './session-host.js';
+import { SkillsManager } from './skills-manager.js';
 import { OrchestratorStore } from './store.js';
 import { SwarmEngine } from './swarm-engine.js';
 import { GitWorktreeManager } from './worktree-manager.js';
@@ -105,6 +123,10 @@ export interface StartLocalDaemonOverrides {
   autoResumeOnStartup?: boolean;
   /** Delay (ms) after HTTP/SSE gateway starts before triggering auto-resume runs (default: 800). */
   autoResumeDelayMs?: number;
+  /** Optional custom BrowserBridgeDriver override for offline tests (uses Node IPC to Electron host by default when `process.send` exists). */
+  browserDriver?: BrowserBridgeDriver;
+  /** Optional home directory override for deterministic offline `skills.importExternal` tests. */
+  skillsHomeDir?: string;
   /** Optional clock provider for deterministic tests. */
   now?: () => number;
 }
@@ -119,6 +141,8 @@ export interface RunningLocalDaemon {
   knowledgeStore: SqliteKnowledgeStore;
   knowledgeEngine: SqliteTemporalKnowledgeEngine;
   knowledgeIngestion: KnowledgeIngestionPipeline;
+  checkpointManager: WorkspaceCheckpointManager;
+  skillsManager: SkillsManager;
   anchors: FileTier0AnchorStore;
   trace: JsonlTraceRecorder;
   sessionHost: AgentSessionHost;
@@ -143,6 +167,221 @@ function formatProviderAccountLabel(accountId: string): string {
 }
 
 const DEFAULT_MCP_CONNECT_TIMEOUT_MS = 10_000;
+const DEFAULT_BROWSER_IPC_TIMEOUT_MS = 25_000;
+
+interface DaemonBrowserIpcResponsePayload {
+  tabId?: string;
+  url?: string;
+  title?: string;
+  domSummary?: string;
+  textSummary?: string;
+  consoleErrors?: Array<string | BrowserConsoleEntry>;
+  mimeType?: 'image/png' | 'image/jpeg';
+  dataBase64?: string;
+  width?: number;
+  height?: number;
+  executed?: boolean;
+  ok?: boolean;
+  detail?: string;
+  gate?: BrowserGateStatus;
+  gateDetected?: BrowserGateStatus;
+}
+
+interface DaemonBrowserIpcResponse {
+  type: 'fugue:browser-rpc:response';
+  requestId: string;
+  ok: boolean;
+  result?: DaemonBrowserIpcResponsePayload;
+  error?: string;
+}
+
+/**
+ * Creates a `BrowserBridgeDriver` communicating over Node parent IPC (`process.send` /
+ * `process.on('message')`) with the Electron main process `ElectronBrowserViewManager`.
+ */
+export function createNodeIpcBrowserBridgeDriver(options?: {
+  send?: (msg: unknown) => void;
+  subscribe?: (listener: (msg: unknown) => void) => () => void;
+  timeoutMs?: number;
+}): { driver: BrowserBridgeDriver; dispose: () => void } | undefined {
+  const sendFn =
+    options?.send ??
+    (typeof process.send === 'function'
+      ? (msg: unknown) => {
+          process.send!(msg);
+        }
+      : undefined);
+  if (!sendFn) {
+    return undefined;
+  }
+
+  const timeoutMs = Math.max(1_000, options?.timeoutMs ?? DEFAULT_BROWSER_IPC_TIMEOUT_MS);
+  const pending = new Map<
+    string,
+    {
+      resolve: (payload: DaemonBrowserIpcResponsePayload) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  const onMessage = (raw: unknown): void => {
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      (raw as { type?: unknown }).type !== 'fugue:browser-rpc:response'
+    ) {
+      return;
+    }
+    const res = raw as DaemonBrowserIpcResponse;
+    const entry = pending.get(res.requestId);
+    if (!entry) {
+      return;
+    }
+    pending.delete(res.requestId);
+    clearTimeout(entry.timer);
+    if (!res.ok) {
+      entry.reject(new Error(res.error || 'Browser IPC request failed.'));
+      return;
+    }
+    entry.resolve(res.result ?? {});
+  };
+
+  const unsubscribe = options?.subscribe
+    ? options.subscribe(onMessage)
+    : (() => {
+        process.on('message', onMessage);
+        return () => {
+          process.off('message', onMessage);
+        };
+      })();
+
+  const callIpc = (
+    method: 'open' | 'inspect' | 'screenshot' | 'act',
+    params: Record<string, unknown>
+  ): Promise<DaemonBrowserIpcResponsePayload> =>
+    new Promise<DaemonBrowserIpcResponsePayload>((resolve, reject) => {
+      const requestId = `br_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const timer = setTimeout(() => {
+        pending.delete(requestId);
+        reject(new Error(`Timed out waiting for Electron browser IPC "${method}" response.`));
+      }, timeoutMs);
+      timer.unref?.();
+      pending.set(requestId, { resolve, reject, timer });
+      try {
+        sendFn({
+          type: 'fugue:browser-rpc:request',
+          requestId,
+          method,
+          params
+        });
+      } catch (err) {
+        pending.delete(requestId);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+  const normalizeConsoleErrors = (
+    raw?: Array<string | BrowserConsoleEntry>
+  ): BrowserConsoleEntry[] => {
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    return raw.map((item) =>
+      typeof item === 'string' ? { level: 'error', message: item } : item
+    );
+  };
+
+  const driver: BrowserBridgeDriver = {
+    async open(req: BrowserOpenRequest): Promise<BrowserOpenResult> {
+      const defaultTabId = req.tabId?.trim() || `agent-browser-${req.agentId || 'main'}`;
+      const res = await callIpc('open', {
+        projectId: req.projectId,
+        agentId: req.agentId,
+        tabId: defaultTabId,
+        url: req.url
+      });
+      const gate = res.gate ?? res.gateDetected;
+      return {
+        tabId: res.tabId || defaultTabId,
+        url: res.url || req.url,
+        ...(res.title !== undefined ? { title: res.title } : {}),
+        ...(gate !== undefined ? { gate } : {})
+      };
+    },
+    async inspect(req: BrowserInspectRequest): Promise<BrowserInspectResult> {
+      const defaultTabId = req.tabId?.trim() || `agent-browser-${req.agentId || 'main'}`;
+      const res = await callIpc('inspect', {
+        projectId: req.projectId,
+        agentId: req.agentId,
+        tabId: defaultTabId,
+        ...(req.selector !== undefined ? { selector: req.selector } : {})
+      });
+      const gate = res.gate ?? res.gateDetected;
+      return {
+        tabId: res.tabId || defaultTabId,
+        url: res.url || '',
+        title: res.title || '',
+        textSummary: res.textSummary ?? res.domSummary ?? '',
+        consoleErrors: normalizeConsoleErrors(res.consoleErrors),
+        ...(gate !== undefined ? { gate } : {})
+      };
+    },
+    async screenshot(req: BrowserScreenshotRequest): Promise<BrowserScreenshotResult> {
+      const defaultTabId = req.tabId?.trim() || `agent-browser-${req.agentId || 'main'}`;
+      const format = req.format === 'jpeg' ? 'jpeg' : 'png';
+      const res = await callIpc('screenshot', {
+        projectId: req.projectId,
+        agentId: req.agentId,
+        tabId: defaultTabId,
+        format
+      });
+      const gate = res.gate ?? res.gateDetected;
+      return {
+        tabId: res.tabId || defaultTabId,
+        url: res.url || '',
+        mimeType: res.mimeType ?? (format === 'jpeg' ? 'image/jpeg' : 'image/png'),
+        dataBase64: res.dataBase64 ?? '',
+        ...(res.width !== undefined ? { width: res.width } : {}),
+        ...(res.height !== undefined ? { height: res.height } : {}),
+        ...(gate !== undefined ? { gate } : {})
+      };
+    },
+    async act(req: BrowserActRequest): Promise<BrowserActResult> {
+      const defaultTabId = req.tabId?.trim() || `agent-browser-${req.agentId || 'main'}`;
+      const res = await callIpc('act', {
+        projectId: req.projectId,
+        agentId: req.agentId,
+        tabId: defaultTabId,
+        action: req.action,
+        ...(req.selector !== undefined ? { selector: req.selector } : {}),
+        ...(req.text !== undefined ? { value: req.text, text: req.text } : {}),
+        ...(req.deltaY !== undefined ? { deltaY: req.deltaY } : {})
+      });
+      const gate = res.gate ?? res.gateDetected;
+      return {
+        ok: res.ok ?? res.executed !== false,
+        tabId: res.tabId || defaultTabId,
+        url: res.url || '',
+        ...(res.title !== undefined ? { title: res.title } : {}),
+        ...(res.detail !== undefined ? { detail: res.detail } : {}),
+        ...(gate !== undefined ? { gate } : {})
+      };
+    }
+  };
+
+  const dispose = (): void => {
+    unsubscribe();
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('Daemon shutting down.'));
+    }
+    pending.clear();
+  };
+
+  return { driver, dispose };
+}
 
 function cloneMcpStatus(status: McpServerRuntimeStatus): McpServerRuntimeStatus {
   return {
@@ -710,7 +949,7 @@ export async function startLocalDaemonFromEnv(
     fallbackModelId: cfg.fallbackModelId ?? null
   });
 
-  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.5.2';
+  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.6.0';
   const mcpManager = new McpToolManager({
     clientInfo: { name: 'fugue-daemon', version: mcpClientVersion }
   });
@@ -836,11 +1075,41 @@ export async function startLocalDaemonFromEnv(
   };
 
   const resourceGovernor = new AdaptiveResourceGovernor();
+  const checkpointManager = new WorkspaceCheckpointManager({ dataDir });
+  const skillsManager = new SkillsManager({
+    dataDir,
+    ...(overrides.skillsHomeDir !== undefined ? { homeDir: overrides.skillsHomeDir } : {}),
+    resolveProjectWorkspaceRoot: (projectId) => store.getProject(projectId)?.workspaceRoot,
+    onImportMcpServer: async (candidate) => {
+      const exists = runtimeSettings
+        .listMcpServers()
+        .some((item) => item.name.trim().toLowerCase() === candidate.name.trim().toLowerCase());
+      if (exists) {
+        return { imported: false, detail: 'MCP server with same name already configured.' };
+      }
+      const saved = await runtimeSettings.upsertMcpServer(candidate);
+      mcpStatuses.set(saved.id, {
+        id: saved.id,
+        connected: false,
+        toolCount: 0,
+        toolNames: []
+      });
+      return {
+        imported: true,
+        detail: 'Imported (disabled by default; enable in MCP Settings).'
+      };
+    }
+  });
+  const ipcBrowser = overrides.browserDriver ? undefined : createNodeIpcBrowserBridgeDriver();
+  const activeBrowserDriver = overrides.browserDriver ?? ipcBrowser?.driver;
 
   // Zero cold-start probing: ONLY register bridges that were explicitly overridden or previously opted-in (`enabled: true`).
   const sessionHost = new AgentSessionHost({
     orchestrator,
     knowledge: knowledgeEngine,
+    checkpointManager,
+    skillsManager,
+    ...(activeBrowserDriver !== undefined ? { browserDriver: activeBrowserDriver } : {}),
     anchors,
     trace,
     modelRegistry,
@@ -959,6 +1228,7 @@ export async function startLocalDaemonFromEnv(
     knowledgeStore,
     knowledgeIngestion,
     kbEmbeddingController,
+    skillsManager,
     defaultEmbeddingModel: activeEmbedder.modelId,
     defaultEmbeddingDim: activeEmbedder.dimensions,
     emitBeaconToStdout: overrides.emitBeaconToStdout ?? true,
@@ -970,6 +1240,7 @@ export async function startLocalDaemonFromEnv(
   try {
     started = await gateway.start();
   } catch (err) {
+    ipcBrowser?.dispose();
     mcpShuttingDown = true;
     mcpShutdownAbort.abort();
     await mcpManager.closeAll().catch(() => undefined);
@@ -998,35 +1269,55 @@ export async function startLocalDaemonFromEnv(
     watchdog.start(overrides.watchdogIntervalMs);
   }
 
+  const canRunModelOnAutoResume = (agent: { engineType: string; modelId: string }): boolean => {
+    if (overrides.provider) {
+      return true;
+    }
+    if (agent.engineType !== 'native') {
+      return true;
+    }
+    const vaultState = providerVault.getVaultState();
+    if (vaultState === 'locked' || vaultState === 'corrupt') {
+      return false;
+    }
+    const profile = modelRegistry.get(agent.modelId);
+    if (!profile) {
+      return false;
+    }
+    return Boolean(providerVault.resolveAuthForModel(profile));
+  };
+
+  const hasActivePersistedSwarm = store
+    .listSwarmSessions()
+    .some((s) => s.status === 'active');
+
   let autoResumeTimer: ReturnType<typeof setTimeout> | undefined;
-  if ((overrides.autoResumeOnStartup ?? true) && interruptedAgentClaims.length > 0) {
+  if (
+    (overrides.autoResumeOnStartup ?? true) &&
+    (interruptedAgentClaims.length > 0 || hasActivePersistedSwarm)
+  ) {
     const delayMs = Math.max(0, overrides.autoResumeDelayMs ?? 800);
     autoResumeTimer = setTimeout(() => {
       autoResumeTimer = undefined;
       if (mcpShuttingDown) {
         return;
       }
-      void sessionHost
-        .autoResumeInterruptedAgents(interruptedAgentClaims, {
-          canRunModel: (agent) => {
-            if (overrides.provider) {
-              return true;
-            }
-            if (agent.engineType !== 'native') {
-              return true;
-            }
-            const vaultState = providerVault.getVaultState();
-            if (vaultState === 'locked' || vaultState === 'corrupt') {
-              return false;
-            }
-            const profile = modelRegistry.get(agent.modelId);
-            if (!profile) {
-              return false;
-            }
-            return Boolean(providerVault.resolveAuthForModel(profile));
-          }
-        })
-        .catch(() => undefined);
+      void (async () => {
+        if (interruptedAgentClaims.length > 0) {
+          await sessionHost
+            .autoResumeInterruptedAgents(interruptedAgentClaims, {
+              canRunModel: canRunModelOnAutoResume
+            })
+            .catch(() => undefined);
+        }
+        if (!mcpShuttingDown) {
+          await swarmEngine
+            .autoResumeInterruptedSwarms({
+              canRunModel: canRunModelOnAutoResume
+            })
+            .catch(() => undefined);
+        }
+      })();
     }, delayMs);
     autoResumeTimer.unref?.();
   }
@@ -1044,6 +1335,7 @@ export async function startLocalDaemonFromEnv(
         clearTimeout(autoResumeTimer);
         autoResumeTimer = undefined;
       }
+      ipcBrowser?.dispose();
       mcpShuttingDown = true;
       mcpShutdownAbort.abort();
       swarmEngine.close();
@@ -1081,6 +1373,8 @@ export async function startLocalDaemonFromEnv(
     knowledgeStore,
     knowledgeEngine,
     knowledgeIngestion,
+    checkpointManager,
+    skillsManager,
     anchors,
     trace,
     sessionHost,

@@ -405,6 +405,10 @@ export function formatEventLine(envelope: EventEnvelope): string {
       return `${prefix} swarm.updated swarmId=${payload.swarm.swarmId} status=${payload.swarm.status} workers=${payload.swarm.workers.length} board=${payload.swarm.boardMessages.length}`;
     case 'session.rewound':
       return `${prefix} session.rewound target=${payload.targetMessageId} removed=${payload.removedCount} remaining=${payload.remainingCount}`;
+    case 'plan.updated': {
+      const completed = payload.plan.steps.filter((s) => s.status === 'completed').length;
+      return `${prefix} plan.updated steps=${completed}/${payload.plan.steps.length}${payload.plan.awaitingApproval ? ' awaitingApproval=true' : ''}${payload.plan.title ? ` title=${JSON.stringify(payload.plan.title)}` : ''}`;
+    }
   }
 }
 

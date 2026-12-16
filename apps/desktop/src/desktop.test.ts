@@ -5,29 +5,44 @@ import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   createEventEnvelope,
   type AgentInstanceSummary,
+  type AgentPlanSnapshot,
   type AnchoredStateCard,
   type EventEnvelope,
   type ModelProfile,
   type ProjectWorkspace,
   type ProviderModelConfigItem,
+  type SessionSearchHit,
   type SwarmSessionSnapshot
 } from '@fugue/protocol';
 import { ChatStage } from './components/ChatStage';
+import {
+  CommandPalette,
+  buildCommandPaletteItems,
+  splitSnippetHighlight
+} from './components/CommandPalette';
 import {
   ApprovalCardsList,
   resolveApprovalRequesterMeta,
   resolveDockedApprovalSelection,
   sortPendingApprovalsForDock
 } from './components/chat/ApprovalChoiceCards';
-import { parseMarkdownBlocks } from './components/MarkdownContent';
+import {
+  MarkdownContent,
+  parseMarkdownBlocks,
+  resolvePreviewableArtifactLang
+} from './components/MarkdownContent';
 import {
   MAX_IMAGE_ATTACHMENT_BYTES,
   applyAtMentionSelection,
+  buildUnifiedMentionCandidates,
+  classifyAttachmentFile,
   extractAtMentionContext,
+  filterSlashCommands,
   filterWorkspaceMentionCandidates,
   flattenWorkspaceTreeEntries,
   validateImageFile
 } from './components/chat/ChatComposer';
+import { PlanStepsBar, summarizePlanProgress } from './components/chat/PlanStepsBar';
 import {
   shouldThinkingBlockAutoOpen,
   shouldToolTimelineAutoOpen
@@ -43,6 +58,13 @@ import {
   persistedItemsToChatMessages,
   resolveInteractionScopedKey
 } from './state/store-helpers';
+import {
+  readWorkspaceSnapshot,
+  resolveRestoredSessionTarget,
+  writeWorkspaceSnapshot,
+  type StorageLike,
+  type WorkspaceSnapshotV1
+} from './state/workspace-snapshot';
 import {
   AUTO_CHECK_INTERVAL_MS,
   BROWSER_URL_CHANGED_EVENT,
@@ -6212,5 +6234,470 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
     expect(store.getSnapshot().newChatDraft).toBeNull();
 
     store.dispose();
+  });
+
+  it('v0.6.0 workspace snapshot: persists 4-layer state with quota fallback, restores exact agent/draft/tabs/scroll, and manages unread & archive', async () => {
+    const backing = new Map<string, string>();
+    const memoryStorage: StorageLike = {
+      getItem: (k) => backing.get(k) ?? null,
+      setItem: (k, v) => {
+        backing.set(k, v);
+      }
+    };
+
+    const sampleSnapshot: WorkspaceSnapshotV1 = {
+      version: 1,
+      savedAt: 1_700_000_000_000,
+      activeProjectId: 'proj-beta',
+      activeAgentId: 'ag-beta',
+      activeMainView: 'chat',
+      newChatDraft: null,
+      sidebarOpen: false,
+      collapsedProjects: ['proj-alpha', 'proj-deleted'],
+      pinnedProjectIds: ['proj-beta'],
+      unreadAgentIds: ['ag-alpha', 'ag-beta', 'ag-deleted'],
+      inspectorOpen: true,
+      rightPanelTab: 'artifact',
+      workbenchTabsByAgent: {
+        'ag-beta': [
+          {
+            id: 'tab-file-1',
+            kind: 'files',
+            title: 'App.tsx',
+            filePath: 'src/App.tsx',
+            scrollLine: 42,
+            createdAt: 10
+          },
+          {
+            id: 'tab-art-1',
+            kind: 'artifact',
+            title: 'Landing Page',
+            artifactLang: 'html',
+            artifactCode: '<h1>Hello</h1>',
+            createdAt: 20
+          }
+        ],
+        'ag-deleted': [
+          { id: 'tab-dead', kind: 'diff', title: 'Diff', createdAt: 1 }
+        ]
+      },
+      activeWorkbenchTabIdByAgent: {
+        'ag-beta': 'tab-art-1',
+        'ag-deleted': 'tab-dead'
+      },
+      draftsByKey: {
+        'agent:ag-beta': 'finish snapshot tests',
+        'draft:standalone': 'standalone note',
+        'agent:ag-deleted': 'orphan draft'
+      },
+      unsentAttachmentsByKey: {
+        'agent:ag-beta': {
+          files: [
+            {
+              id: 'f-1',
+              fileName: 'spec.md',
+              format: 'markdown',
+              textContent: '# Spec'
+            }
+          ]
+        }
+      },
+      scrollTopByAgent: {
+        'ag-beta': 640,
+        'ag-deleted': 200
+      }
+    };
+
+    expect(writeWorkspaceSnapshot(sampleSnapshot, memoryStorage)).toBe(true);
+    const loaded = readWorkspaceSnapshot(memoryStorage);
+    expect(loaded).not.toBeNull();
+    expect(loaded?.activeAgentId).toBe('ag-beta');
+    expect(loaded?.workbenchTabsByAgent['ag-beta']?.[0]?.scrollLine).toBe(42);
+    expect(loaded?.workbenchTabsByAgent['ag-beta']?.[1]?.artifactLang).toBe('html');
+    expect(loaded?.scrollTopByAgent['ag-beta']).toBe(640);
+
+    // QuotaExceededError fallback strips heavy attachments instead of dropping drafts/tabs/scroll
+    let quotaThrows = 0;
+    const tightStorage: StorageLike = {
+      getItem: (k) => backing.get(k) ?? null,
+      setItem: (k, v) => {
+        if (quotaThrows === 0) {
+          quotaThrows += 1;
+          throw new Error('QuotaExceededError');
+        }
+        backing.set(k, v);
+      }
+    };
+    expect(writeWorkspaceSnapshot(sampleSnapshot, tightStorage)).toBe(true);
+    expect(readWorkspaceSnapshot(tightStorage)?.draftsByKey['agent:ag-beta']).toBe(
+      'finish snapshot tests'
+    );
+
+    // resolveRestoredSessionTarget restores exact secondary-project agent & prunes deleted IDs
+    const liveProjects: ProjectWorkspace[] = [
+      { projectId: 'proj-alpha', name: 'Alpha', workspaceRoot: '/ws/a', createdAt: 1 },
+      { projectId: 'proj-beta', name: 'Beta', workspaceRoot: '/ws/b', createdAt: 2 }
+    ];
+    const liveAgents: AgentInstanceSummary[] = [
+      {
+        agentId: 'ag-alpha',
+        projectId: 'proj-alpha',
+        displayName: 'Alpha Agent',
+        engineType: 'native',
+        modelId: 'deepseek-flash',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: 10
+      },
+      {
+        agentId: 'ag-beta',
+        projectId: 'proj-beta',
+        displayName: 'Beta Agent',
+        engineType: 'native',
+        modelId: 'deepseek-flash',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: 20
+      }
+    ];
+
+    const restored = resolveRestoredSessionTarget(
+      sampleSnapshot,
+      liveProjects,
+      liveAgents,
+      GENERAL_PROJECT_ID
+    );
+    expect(restored.activeProjectId).toBe('proj-beta');
+    expect(restored.activeAgentId).toBe('ag-beta');
+    expect(restored.inspectorOpen).toBe(true);
+    expect(restored.rightPanelTab).toBe('artifact');
+    expect(restored.sidebarOpen).toBe(false);
+    expect(restored.collapsedProjects).toEqual(['proj-alpha']);
+    expect(restored.pinnedProjectIds).toEqual(['proj-beta']);
+    expect(restored.unreadAgentIds).toEqual(['ag-alpha']); // Focused ag-beta cleared, ag-deleted pruned
+    expect(restored.workbenchTabsByAgent['ag-deleted']).toBeUndefined();
+    expect(restored.draftsByKey['agent:ag-deleted']).toBeUndefined();
+    expect(restored.draftsByKey['draft:standalone']).toBe('standalone note');
+    expect(restored.scrollTopByAgent).toEqual({ 'ag-beta': 640 });
+
+    // Store unread dot, scroll persistence, plan updates, and archive flow
+    const storeStorageMap = new Map<string, string>();
+    const storeStorage: StorageLike = {
+      getItem: (k) => storeStorageMap.get(k) ?? null,
+      setItem: (k, v) => {
+        storeStorageMap.set(k, v);
+      }
+    };
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot(), {
+      snapshotStorage: storeStorage,
+      snapshotDebounceMs: 0
+    });
+    const initialSnap = store.getSnapshot();
+    const activeId = initialSnap.activeAgentId;
+    const otherAgent = initialSnap.agents.find((a) => a.agentId !== activeId)!;
+
+    // Background run.finished marks unfocused agent unread
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 5_001,
+        projectId: otherAgent.projectId,
+        agentId: otherAgent.agentId,
+        runId: 'run-unread',
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50 }
+        }
+      })
+    );
+    expect(store.getSnapshot().unreadAgentIds).toContain(otherAgent.agentId);
+
+    // Selecting that agent clears unread badge
+    store.selectAgent(otherAgent.agentId);
+    expect(store.getSnapshot().unreadAgentIds).not.toContain(otherAgent.agentId);
+
+    // Scroll position + artifact tab persist directly to snapshot storage
+    store.setAgentScrollTop(otherAgent.agentId, 480);
+    store.openArtifactPreview(otherAgent.agentId, {
+      lang: 'svg',
+      code: '<svg viewBox="0 0 10 10"></svg>',
+      title: 'Icon'
+    });
+    const persistedAfter = readWorkspaceSnapshot(storeStorage);
+    expect(persistedAfter?.scrollTopByAgent[otherAgent.agentId]).toBe(480);
+    expect(
+      persistedAfter?.workbenchTabsByAgent[otherAgent.agentId]?.some(
+        (t) => t.kind === 'artifact' && t.artifactLang === 'svg'
+      )
+    ).toBe(true);
+
+    // plan.updated populates activePlanByAgent and approveAgentPlan clears awaitingApproval
+    const incomingPlan: AgentPlanSnapshot = {
+      agentId: otherAgent.agentId,
+      title: 'Refactor auth flow',
+      awaitingApproval: true,
+      updatedAt: 1234,
+      steps: [
+        { id: 's1', title: 'Audit tokens', status: 'completed' },
+        { id: 's2', title: 'Update refresh handler', status: 'in_progress' },
+        { id: 's3', title: 'Add regression tests', status: 'pending' }
+      ]
+    };
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 5_002,
+        projectId: otherAgent.projectId,
+        agentId: otherAgent.agentId,
+        runId: 'run-plan',
+        payload: { type: 'plan.updated', plan: incomingPlan }
+      })
+    );
+    expect(store.getSnapshot().activePlanByAgent[otherAgent.agentId]?.title).toBe(
+      'Refactor auth flow'
+    );
+
+    // Archiving active agent sets archivedAt and switches away
+    await store.archiveAgent(otherAgent.agentId, true);
+    expect(
+      store.getSnapshot().agents.find((a) => a.agentId === otherAgent.agentId)?.archivedAt
+    ).toBeTypeOf('number');
+    expect(store.getSnapshot().activeAgentId).not.toBe(otherAgent.agentId);
+
+    store.dispose();
+  });
+
+  it('v0.6.0 CommandPalette, Composer slash/unified-@/multi-file, PlanStepsBar, Artifact preview & v0.6.0 RPC methods', async () => {
+    // 1. Slash command filtering
+    expect(filterSlashCommands('/', 'zh-CN').map((c) => c.id)).toEqual([
+      'plan',
+      'swarm',
+      'compact',
+      'learn',
+      'clear'
+    ]);
+    expect(filterSlashCommands('/co', 'en').map((c) => c.command)).toEqual(['/compact']);
+    expect(filterSlashCommands('/plan build', 'en')).toEqual([]);
+
+    // 2. Unified @ mentions: peer agents (unarchived, non-self) followed by workspace files
+    const projects: ProjectWorkspace[] = [
+      { projectId: 'p1', name: 'Fugue', workspaceRoot: '/ws/fugue', createdAt: 1 }
+    ];
+    const agents: AgentInstanceSummary[] = [
+      {
+        agentId: 'a-self',
+        projectId: 'p1',
+        displayName: 'Lead',
+        engineType: 'native',
+        modelId: 'deepseek-flash',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: 1
+      },
+      {
+        agentId: 'a-rev',
+        projectId: 'p1',
+        displayName: 'CodeReviewer',
+        engineType: 'native',
+        modelId: 'deepseek-flash',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: 2
+      },
+      {
+        agentId: 'a-old',
+        projectId: 'p1',
+        displayName: 'ArchivedHelper',
+        engineType: 'native',
+        modelId: 'deepseek-flash',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        archivedAt: 999,
+        createdAt: 3
+      }
+    ];
+    const files = flattenWorkspaceTreeEntries([
+      { name: 'src', path: 'src', type: 'directory', children: [{ name: 'reviewer.ts', path: 'src/reviewer.ts', type: 'file' }] }
+    ]);
+    const unified = buildUnifiedMentionCandidates({
+      peerAgents: agents,
+      workspaceEntries: files,
+      query: 'rev',
+      activeAgentId: 'a-self',
+      projects
+    });
+    expect(unified.map((u) => `${u.kind}:${u.insertText}`)).toEqual([
+      'agent:CodeReviewer',
+      'file:src/reviewer.ts'
+    ]);
+
+    // 3. Multi-file attachment classifier
+    expect(classifyAttachmentFile({ name: 'shot.png', type: 'image/png', size: 1024 })).toEqual({
+      ok: true,
+      kind: 'image',
+      mimeType: 'image/png'
+    });
+    expect(classifyAttachmentFile({ name: 'index.ts', type: '', size: 2048 })).toEqual({
+      ok: true,
+      kind: 'text',
+      format: 'text'
+    });
+    expect(classifyAttachmentFile({ name: 'spec.pdf', type: 'application/pdf', size: 10_000 })).toEqual({
+      ok: true,
+      kind: 'binary_doc',
+      format: 'pdf'
+    });
+    expect(
+      classifyAttachmentFile({ name: 'big.png', type: 'image/png', size: MAX_IMAGE_ATTACHMENT_BYTES + 1 })
+    ).toEqual({ ok: false, reason: 'too_large' });
+    expect(classifyAttachmentFile({ name: 'run.exe', type: 'application/octet-stream', size: 100 })).toEqual({
+      ok: false,
+      reason: 'unsupported_type'
+    });
+
+    // 4. CommandPalette builder + highlight segments + SSR render
+    const sampleHits: SessionSearchHit[] = [
+      {
+        messageId: 'm-99',
+        projectId: 'p1',
+        projectName: 'Fugue',
+        agentId: 'a-rev',
+        agentName: 'CodeReviewer',
+        role: 'assistant',
+        snippet: 'Fixed checkpoint rewind restoreFiles logic',
+        createdAt: 500
+      }
+    ];
+    expect(splitSnippetHighlight('Fixed checkpoint rewind', 'Checkpoint')).toEqual([
+      { text: 'Fixed ', match: false },
+      { text: 'checkpoint', match: true },
+      { text: ' rewind', match: false }
+    ]);
+    const paletteItems = buildCommandPaletteItems({
+      query: 'review',
+      locale: 'zh-CN',
+      projects,
+      agents,
+      activeAgent: agents[0]!,
+      enabledModels: [],
+      workspaceTree: [{ name: 'reviewer.ts', path: 'src/reviewer.ts', type: 'file' }],
+      themePreference: 'dark',
+      messageHits: sampleHits
+    });
+    expect(paletteItems.some((i) => i.group === 'agents' && i.agentId === 'a-rev')).toBe(true);
+    expect(paletteItems.some((i) => i.group === 'files' && i.filePath === 'src/reviewer.ts')).toBe(true);
+    expect(paletteItems.some((i) => i.group === 'messages' && i.hit.messageId === 'm-99')).toBe(true);
+
+    const noop = () => {};
+    const paletteHtml = renderToStaticMarkup(
+      createElement(CommandPalette, {
+        open: true,
+        locale: 'zh-CN',
+        projects,
+        agents,
+        activeAgent: agents[0]!,
+        enabledModels: [],
+        themePreference: 'dark',
+        onClose: noop,
+        onSearchMessages: async () => sampleHits,
+        onSelectAgent: noop,
+        onSelectProject: noop,
+        onOpenFile: noop,
+        onSwitchModel: noop,
+        onNewChat: noop,
+        onToggleTheme: noop,
+        onCheckUpdates: noop,
+        onToggleArchiveActive: noop,
+        onOpenSkills: noop,
+        onOpenSettings: noop
+      })
+    );
+    expect(paletteHtml).toContain('data-testid="command-palette"');
+    expect(paletteHtml).toContain('CodeReviewer');
+
+    // 5. PlanStepsBar summary + SSR render & MarkdownContent artifact preview button
+    const plan: AgentPlanSnapshot = {
+      agentId: 'a-self',
+      title: 'Implement v0.6.0',
+      awaitingApproval: true,
+      updatedAt: 100,
+      steps: [
+        { id: '1', title: 'Step A', status: 'completed' },
+        { id: '2', title: 'Step B', status: 'in_progress' },
+        { id: '3', title: 'Step C', status: 'pending' }
+      ]
+    };
+    expect(summarizePlanProgress(plan)).toEqual({
+      total: 3,
+      completed: 1,
+      activeStep: plan.steps[1],
+      allDone: false
+    });
+    const planHtml = renderToStaticMarkup(
+      createElement(PlanStepsBar, {
+        locale: 'zh-CN',
+        plan,
+        onApprovePlan: noop
+      })
+    );
+    expect(planHtml).toContain('data-testid="plan-steps-bar"');
+    expect(planHtml).toContain('1/3');
+    expect(planHtml).toContain('data-testid="plan-approve-btn"');
+    expect(planHtml).toContain('同意执行方案');
+
+    expect(resolvePreviewableArtifactLang('HTML')).toBe('html');
+    expect(resolvePreviewableArtifactLang('svg')).toBe('svg');
+    expect(resolvePreviewableArtifactLang('mermaid')).toBe('mermaid');
+    expect(resolvePreviewableArtifactLang('typescript')).toBeNull();
+
+    const mdHtml = renderToStaticMarkup(
+      createElement(MarkdownContent, {
+        text: '```html\n<div>Hi</div>\n```\n\n```ts\nconst x = 1;\n```',
+        onPreviewArtifact: noop,
+        previewArtifactLabel: '在画布中预览 ↗'
+      })
+    );
+    expect(mdHtml.match(/data-testid="artifact-preview-btn"/g)).toHaveLength(1);
+    expect(mdHtml).toContain('在画布中预览 ↗');
+
+    // 6. DaemonGatewayClient v0.6.0 RPC method dispatch verification
+    const calledMethods: string[] = [];
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55999',
+      daemonToken: 't'.repeat(64),
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { id: number; method: string };
+        calledMethods.push(body.method);
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+    await client.compactSession({ projectId: 'p1', agentId: 'a1' });
+    await client.searchSessionMessages({ query: 'hello' });
+    await client.extractFileAttachment({ fileName: 'a.pdf', contentBase64: 'AA==' });
+    await client.gitDiscardWorkspace({ projectId: 'p1', filePath: 'a.ts' });
+    await client.gitCommitWorkspace({ projectId: 'p1', message: 'feat: test' });
+    await client.gitGenerateCommitMessage({ projectId: 'p1' });
+    await client.listSkills({});
+    await client.upsertSkill({ name: 'Test', scope: 'global', content: '# Test' });
+    await client.toggleSkill({ id: 'global:test', enabled: true });
+    await client.deleteSkill({ id: 'global:test' });
+    await client.importExternalSkills({});
+    await client.updateMemory({ scope: 'global', content: '# Mem' });
+    expect(calledMethods).toEqual([
+      'session.compact',
+      'session.searchMessages',
+      'session.extractFileAttachment',
+      'workspace.gitDiscard',
+      'workspace.gitCommit',
+      'workspace.gitGenerateCommitMessage',
+      'skills.list',
+      'skills.upsert',
+      'skills.toggle',
+      'skills.delete',
+      'skills.importExternal',
+      'memory.update'
+    ]);
   });
 });

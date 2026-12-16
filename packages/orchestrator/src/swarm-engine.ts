@@ -31,6 +31,16 @@ export interface SwarmRunCompletionInfo {
   turnsDelta: number;
 }
 
+export interface SwarmAutoResumeOptions {
+  maxAgeMs?: number;
+  canRunModel?: (agent: AgentInstanceSummary) => boolean;
+}
+
+export interface SwarmAutoResumeResult {
+  resumedSwarmIds: string[];
+  resumedAgentIds: string[];
+}
+
 export interface SwarmSessionHostBridge {
   isAgentRunning(agentId: string): boolean;
   deliverSwarmMessage(
@@ -251,6 +261,7 @@ export class SwarmEngine {
   private readonly sessionsBySwarmId = new Map<string, SwarmSessionInternal>();
   private readonly sessionByCoordinatorId = new Map<string, SwarmSessionInternal>();
   private readonly sessionByAgentId = new Map<string, SwarmSessionInternal>();
+  private readonly interruptedWorkerAgentsOnBoot = new Set<string>();
   private closed = false;
 
   constructor(options: SwarmEngineOptions) {
@@ -749,10 +760,15 @@ export class SwarmEngine {
           });
 
           const worker = session.workersByAgentId.get(agentId);
-          if (worker && worker.state !== 'done' && worker.state !== 'waiting') {
-            worker.state = 'waiting';
-            session.updatedAt = this.nowFn();
-            this.emitSwarmUpdated(session);
+          if (worker) {
+            worker.lastBoardSeq = Math.max(worker.lastBoardSeq ?? 0, sinceSeq);
+            if (worker.state !== 'done' && worker.state !== 'waiting') {
+              worker.state = 'waiting';
+              session.updatedAt = this.nowFn();
+              this.emitSwarmUpdated(session);
+            } else {
+              this.persistSession(session);
+            }
           }
 
           this.maybeScheduleWatchdog(session);
@@ -1654,14 +1670,17 @@ export class SwarmEngine {
       }
 
       const wasActive = snap.status === 'active';
-      const status: SwarmSessionInternal['status'] = wasActive ? 'stopped' : snap.status;
+      const status: SwarmSessionInternal['status'] = snap.status;
       const workersByName = new Map<string, SwarmWorkerInternal>();
       const workersByAgentId = new Map<string, SwarmWorkerInternal>();
       let workerStateChanged = false;
 
       for (const w of snap.workers) {
-        const reconciledState: SwarmWorkerState =
-          wasActive && w.state !== 'done' && w.state !== 'stopped' ? 'stopped' : w.state;
+        let reconciledState: SwarmWorkerState = w.state;
+        if (wasActive && w.state === 'working') {
+          this.interruptedWorkerAgentsOnBoot.add(w.agentId);
+          reconciledState = 'waiting';
+        }
         if (reconciledState !== w.state) {
           workerStateChanged = true;
         }
@@ -1706,7 +1725,7 @@ export class SwarmEngine {
         waiters: new Map(),
         watchdogLastNudgedSeq: boardMessages[boardMessages.length - 1]?.seq ?? -1,
         createdAt: snap.createdAt,
-        updatedAt: wasActive || workerStateChanged ? this.nowFn() : snap.updatedAt
+        updatedAt: snap.updatedAt
       };
 
       this.sessionsBySwarmId.set(session.swarmId, session);
@@ -1716,10 +1735,121 @@ export class SwarmEngine {
         this.sessionByAgentId.set(worker.agentId, session);
       }
 
-      if (wasActive || workerStateChanged) {
+      if (workerStateChanged) {
         this.persistSession(session);
       }
+      if (status === 'active') {
+        this.maybeScheduleWatchdog(session);
+      }
     }
+  }
+
+  /**
+   * v0.6.0: Automatically resumes interrupted active Swarm sessions after an app update or
+   * daemon restart, waking workers that were mid-task or have unread board mentions and waking
+   * the coordinator when workers are awaiting review/retirement.
+   */
+  async autoResumeInterruptedSwarms(
+    options?: SwarmAutoResumeOptions
+  ): Promise<SwarmAutoResumeResult> {
+    const resumedSwarmIds: string[] = [];
+    const resumedAgentIds: string[] = [];
+    const maxAgeMs = options?.maxAgeMs ?? 30 * 60 * 1000;
+
+    for (const session of this.sessionsBySwarmId.values()) {
+      if (this.closed) {
+        break;
+      }
+      if (session.status !== 'active') {
+        continue;
+      }
+      if (this.nowFn() - session.updatedAt > maxAgeMs) {
+        continue;
+      }
+
+      let resumedAnyInSession = false;
+      const latestSeq = session.boardMessages[session.boardMessages.length - 1]?.seq ?? 0;
+      const activeWorkers = Array.from(session.workersByName.values()).filter(
+        (w) => w.state !== 'done' && w.state !== 'stopped'
+      );
+
+      for (const worker of activeWorkers) {
+        if (this.sessionHost.isAgentRunning(worker.agentId)) {
+          resumedAnyInSession = true;
+          continue;
+        }
+        const workerAgent = this.orchestrator.store.getAgent(worker.agentId);
+        if (!workerAgent || (options?.canRunModel && !options.canRunModel(workerAgent))) {
+          continue;
+        }
+        const wasInterrupted = this.interruptedWorkerAgentsOnBoot.has(worker.agentId);
+        const hasUnreadMention = session.boardMessages.some(
+          (entry) =>
+            entry.seq > (worker.lastBoardSeq ?? 0) &&
+            entry.authorAgentId !== worker.agentId &&
+            this.entryMentionsAlias(entry, worker.name)
+        );
+        if (!wasInterrupted && worker.turnsCompleted > 0 && !hasUnreadMention) {
+          continue;
+        }
+
+        worker.state = 'working';
+        session.updatedAt = this.nowFn();
+        this.emitSwarmUpdated(session);
+
+        const recentEntries = session.boardMessages.slice(-5);
+        const resumePrompt = [
+          `[Swarm Auto-Resume After App Restart | swarm=${session.swarmId} | role=@${worker.name} | latestSeq=#${latestSeq}]`,
+          'Fugue restarted while this Swarm was active. Inspect current workspace/board state and continue your owned assignment without repeating already-completed work.',
+          ...(recentEntries.length > 0
+            ? ['Recent Swarm board messages:', formatBoardEntriesForWakeup(recentEntries)]
+            : [])
+        ].join('\n\n');
+
+        await this.sessionHost
+          .deliverSwarmMessage(session.projectId, worker.agentId, resumePrompt)
+          .then((res) => {
+            if (res.launched || res.queued) {
+              resumedAnyInSession = true;
+              resumedAgentIds.push(worker.agentId);
+            }
+          })
+          .catch(() => {});
+      }
+
+      const anyWorkerRunning = activeWorkers.some((w) => this.sessionHost.isAgentRunning(w.agentId));
+      if (!anyWorkerRunning && !this.sessionHost.isAgentRunning(session.coordinatorAgentId)) {
+        const coordAgent = this.orchestrator.store.getAgent(session.coordinatorAgentId);
+        if (coordAgent && (!options?.canRunModel || options.canRunModel(coordAgent))) {
+          const recentEntries = session.boardMessages.slice(-6);
+          const coordPrompt = [
+            `[Swarm Auto-Resume After App Restart | swarm=${session.swarmId} | role=@coordinator | latestSeq=#${latestSeq}]`,
+            'Fugue restarted while this Swarm session was active. Review worker status and recent board messages, dispatch follow-ups or retire finished workers with swarm_retire_worker, and complete the synthesis.',
+            ...(recentEntries.length > 0
+              ? ['Recent Swarm board messages:', formatBoardEntriesForWakeup(recentEntries)]
+              : [])
+          ].join('\n\n');
+
+          await this.sessionHost
+            .deliverSwarmMessage(session.projectId, session.coordinatorAgentId, coordPrompt)
+            .then((res) => {
+              if (res.launched || res.queued) {
+                resumedAnyInSession = true;
+                resumedAgentIds.push(session.coordinatorAgentId);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+
+      if (resumedAnyInSession) {
+        resumedSwarmIds.push(session.swarmId);
+      }
+      this.maybeScheduleWatchdog(session);
+    }
+
+    this.interruptedWorkerAgentsOnBoot.clear();
+    return { resumedSwarmIds, resumedAgentIds };
   }
 
   private emitSwarmUpdated(session: SwarmSessionInternal): SwarmSessionSnapshot {

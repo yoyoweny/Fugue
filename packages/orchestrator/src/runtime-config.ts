@@ -221,6 +221,9 @@ function cloneGeneralPreferences(prefs: GeneralUserPreferences): GeneralUserPref
     desktopNotifications: prefs.desktopNotifications,
     ...(prefs.swarmMaxWorkers !== undefined
       ? { swarmMaxWorkers: clampSwarmMaxWorkers(prefs.swarmMaxWorkers) }
+      : {}),
+    ...(prefs.updateChannel === 'stable' || prefs.updateChannel === 'beta'
+      ? { updateChannel: prefs.updateChannel }
       : {})
   };
 }
@@ -254,11 +257,16 @@ function normalizeGeneralPreferences(raw: unknown): GeneralUserPreferences {
     typeof obj.swarmMaxWorkers === 'number' && Number.isFinite(obj.swarmMaxWorkers)
       ? clampSwarmMaxWorkers(obj.swarmMaxWorkers)
       : undefined;
+  const updateChannel =
+    obj.updateChannel === 'stable' || obj.updateChannel === 'beta'
+      ? obj.updateChannel
+      : undefined;
   return {
     customInstructions,
     defaultExpandThinking,
     desktopNotifications,
-    ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {})
+    ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {}),
+    ...(updateChannel !== undefined ? { updateChannel } : {})
   };
 }
 
@@ -1065,6 +1073,10 @@ export class RuntimeSettingsStore {
         typeof patch.swarmMaxWorkers === 'number' && Number.isFinite(patch.swarmMaxWorkers)
           ? clampSwarmMaxWorkers(patch.swarmMaxWorkers)
           : current.swarmMaxWorkers;
+      const nextUpdateChannel =
+        patch.updateChannel === 'stable' || patch.updateChannel === 'beta'
+          ? patch.updateChannel
+          : current.updateChannel;
       draft.generalPreferences = {
         customInstructions:
           typeof patch.customInstructions === 'string'
@@ -1078,7 +1090,8 @@ export class RuntimeSettingsStore {
           typeof patch.desktopNotifications === 'boolean'
             ? patch.desktopNotifications
             : current.desktopNotifications,
-        ...(nextSwarmMaxWorkers !== undefined ? { swarmMaxWorkers: nextSwarmMaxWorkers } : {})
+        ...(nextSwarmMaxWorkers !== undefined ? { swarmMaxWorkers: nextSwarmMaxWorkers } : {}),
+        ...(nextUpdateChannel !== undefined ? { updateChannel: nextUpdateChannel } : {})
       };
     });
     return this.getGeneralPreferences();

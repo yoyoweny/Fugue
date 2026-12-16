@@ -1388,7 +1388,9 @@ describe(
       'list_peer_agents',
       'open_url',
       'read_peer_context',
+      'record_learned_rule',
       'send_peer_message',
+      'update_plan',
       'web_fetch',
       'web_search'
     ]);
@@ -6392,6 +6394,208 @@ describe(
       'E2E-38 manual follow-up after auto-resume succeeded'
     );
     expect(sawStrictPairingError).toBe(false);
+  });
+
+  it('E2E-39: exercises v0.6.0 Full Canopy end-to-end (Skills & Memory, fileAttachments, update_plan, session.searchMessages, session.compact, shadow-Git checkpoint file restore, and agent archive)', async () => {
+    const { daemon, upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const workspaceDir = await makeTempDir('fugue-e2e39-canopy-');
+    await writeFile(path.join(workspaceDir, 'app.ts'), 'export const version = "v1";\n', 'utf8');
+
+    const project = await store.registerProject('CanopyProject', workspaceDir);
+
+    // 1. Skills & Memory Center (global + project)
+    const upsertedSkill = await store.upsertSkill({
+      scope: 'project',
+      projectId: project.projectId,
+      name: 'Canopy Style Rules',
+      description: 'Keep Canopy flat and crisp.',
+      content: '---\nname: Canopy Style Rules\ndescription: Keep Canopy flat and crisp.\n---\nAlways prefer flat UI hairlines.\n',
+      enabled: true
+    });
+    expect(upsertedSkill?.name).toBe('Canopy Style Rules');
+
+    const memRes = await store.updateMemory({
+      scope: 'project',
+      projectId: project.projectId,
+      content: '- Never nest cards inside cards.\n'
+    });
+    expect(memRes?.ok).toBe(true);
+
+    const loadedSkills = await store.loadSkills(project.projectId);
+    expect(loadedSkills?.skills.some((s) => s.name === 'Canopy Style Rules' && s.enabled)).toBe(true);
+    expect(loadedSkills?.projectMemory ?? '').toContain('Never nest cards inside cards');
+
+    const agent = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Canopy Builder',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+
+    // 2. Prompt with ChatFileAttachment -> model calls update_plan + write_file (mutating app.ts)
+    let sawSkillInSystem = false;
+    let sawAttachedFile = false;
+    let step = 0;
+
+    upstream.setChatHandler((req, _idx, res) => {
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const serialized = JSON.stringify(msgs);
+      if (serialized.includes('Canopy Style Rules') && serialized.includes('Never nest cards inside cards')) {
+        sawSkillInSystem = true;
+      }
+      if (serialized.includes('canopy-spec.md') && serialized.includes('CANOPY_ATTACHED_CONTENT_99')) {
+        sawAttachedFile = true;
+      }
+      step += 1;
+      if (step === 1) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            toolCalls: [
+              {
+                callId: 'call_canopy_plan',
+                name: 'update_plan',
+                args: {
+                  title: 'Canopy Release Plan',
+                  awaitingApproval: true,
+                  steps: [
+                    { id: 's1', title: 'Update app.ts', status: 'in_progress' },
+                    { id: 's2', title: 'Verify restore', status: 'pending' }
+                  ]
+                }
+              },
+              {
+                callId: 'call_canopy_write',
+                name: 'write_file',
+                args: {
+                  path: 'app.ts',
+                  content: 'export const version = "v2-mutated";\n',
+                  overwrite: true
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      if (step === 2) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            text: ['CANOPY_UNIQUE_SEARCH_TOKEN_777 updated app.ts and published execution plan.']
+          })
+        );
+        return;
+      }
+      // Compaction summary or follow-up response
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: [
+            JSON.stringify({
+              slot1_verifiedFacts: ['app.ts updated to v2-mutated'],
+              slot2_activeObjective: 'Keep canopy architecture clean',
+              slot3_modifiedFilesLedger: ['app.ts'],
+              slot4_ruledOutHypothesesAndFixes: [],
+              slot5_nextPendingActions: ['Verify restore']
+            })
+          ]
+        })
+      );
+    });
+
+    store.selectAgent(agent.agentId);
+    await store.sendPrompt('Execute canopy spec and update app.ts', {
+      fileAttachments: [
+        {
+          id: 'file_canopy_spec',
+          fileName: 'canopy-spec.md',
+          mimeType: 'text/markdown',
+          format: 'markdown',
+          textContent: 'CANOPY_ATTACHED_CONTENT_99: keep hairlines minimal.',
+          sizeBytes: 51
+        }
+      ]
+    });
+
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          m.text.includes('CANOPY_UNIQUE_SEARCH_TOKEN_777')
+        ),
+      'E2E-39 Canopy plan + write turn complete'
+    );
+
+    expect(sawSkillInSystem).toBe(true);
+    expect(sawAttachedFile).toBe(true);
+    expect(await readFile(path.join(workspaceDir, 'app.ts'), 'utf8')).toContain('v2-mutated');
+
+    // Verify plan.updated arrived in WorkbenchStore
+    const activePlan = store.getSnapshot().activePlanByAgent[agent.agentId];
+    expect(activePlan?.title).toBe('Canopy Release Plan');
+    expect(activePlan?.awaitingApproval).toBe(true);
+    expect(activePlan?.steps).toHaveLength(2);
+
+    // 3. Full-text search across session_messages
+    const hits = await store.searchSessionMessages({ query: 'CANOPY_UNIQUE_SEARCH_TOKEN_777' });
+    expect(hits.length).toBeGreaterThanOrEqual(1);
+    expect(hits[0]?.agentId).toBe(agent.agentId);
+    expect(hits[0]?.snippet).toContain('CANOPY_UNIQUE_SEARCH_TOKEN_777');
+
+    // 4. Explicit manual session.compact
+    const compactRes = await store.compactSession(agent.agentId, 'keep canopy architecture');
+    expect(compactRes?.ok).toBe(true);
+
+    // 5. Shadow-Git checkpoint file restore on rewind (without touching any real .git)
+    // Reconnect fresh store to verify persisted hasCheckpoint + activePlan hydration too!
+    store.dispose();
+    const store2 = await connectLiveStore(daemon);
+    cleanups.push(() => store2.dispose());
+    store2.selectAgent(agent.agentId);
+    await waitForState(
+      store2,
+      (s) =>
+        (s.messagesByAgent[agent.agentId] ?? []).some(
+          (m) => m.role === 'user' && m.hasCheckpoint === true
+        ),
+      'E2E-39 fresh store hydrated persisted user message with hasCheckpoint=true'
+    );
+    expect(store2.getSnapshot().activePlanByAgent[agent.agentId]?.title).toBe('Canopy Release Plan');
+
+    const checkpointUserMsg = (store2.getSnapshot().messagesByAgent[agent.agentId] ?? []).find(
+      (m) => m.role === 'user' && m.hasCheckpoint === true
+    );
+    expect(checkpointUserMsg).toBeDefined();
+
+    const rewindRes = await store2.rewindToMessage(agent.agentId, checkpointUserMsg!.id, '', {
+      restoreFiles: true
+    });
+    expect(rewindRes?.filesRestored).toBe(true);
+    expect(await readFile(path.join(workspaceDir, 'app.ts'), 'utf8')).toBe(
+      'export const version = "v1";\n'
+    );
+
+    // 6. Agent archive persistence across reconnect
+    await store2.archiveAgent(agent.agentId, true);
+    expect(
+      store2.getSnapshot().agents.find((a) => a.agentId === agent.agentId)?.archivedAt
+    ).toBeTypeOf('number');
+
+    store2.dispose();
+    const store3 = await connectLiveStore(daemon);
+    cleanups.push(() => store3.dispose());
+    expect(
+      store3.getSnapshot().agents.find((a) => a.agentId === agent.agentId)?.archivedAt
+    ).toBeTypeOf('number');
   });
   }
 );

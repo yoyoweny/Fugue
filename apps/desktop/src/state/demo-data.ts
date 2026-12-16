@@ -6,6 +6,7 @@ import {
   type BlackboardTask,
   type BoardMessage,
   type BridgeStatusSummary,
+  type ChatFileAttachment,
   type ChatImageAttachment,
   type CollabGroup,
   type CollabGroupMember,
@@ -39,6 +40,7 @@ export type RightPanelTabId =
   | 'terminal'
   | 'side-chat'
   | 'preview'
+  | 'artifact'
   | 'inspector'
   | 'swarm';
 
@@ -48,17 +50,23 @@ export type WorkbenchPaneTabKind =
   | 'terminal'
   | 'diff'
   | 'browser'
+  | 'artifact'
   | 'subchat'
   | 'swarm'
   | 'inspector';
+
+export type ArtifactPreviewLanguage = 'html' | 'svg' | 'mermaid';
 
 export interface WorkbenchPaneTab {
   id: string;
   kind: WorkbenchPaneTabKind;
   title: string;
   filePath?: string;
+  scrollLine?: number;
   url?: string;
   ptySessionId?: string;
+  artifactLang?: ArtifactPreviewLanguage;
+  artifactCode?: string;
   createdAt: number;
 }
 
@@ -66,8 +74,11 @@ export interface OpenWorkbenchTabSpec {
   kind: WorkbenchPaneTabKind;
   title?: string;
   filePath?: string;
+  scrollLine?: number;
   url?: string;
   ptySessionId?: string;
+  artifactLang?: ArtifactPreviewLanguage;
+  artifactCode?: string;
   id?: string;
   reuseSingleton?: boolean;
 }
@@ -133,6 +144,10 @@ export interface ChatTurnMessage {
   text: string;
   /** Optional multimodal image attachments submitted with user turns. */
   attachments?: ChatImageAttachment[];
+  /** Optional extracted text/code/document attachments submitted with user turns. */
+  fileAttachments?: ChatFileAttachment[];
+  /** True when a pre-turn workspace file checkpoint exists for file restoration on rewind. */
+  hasCheckpoint?: boolean;
   toolSteps?: PersistedToolStep[];
   streaming?: boolean;
   fallbackNotice?: BridgeFallbackNotice;

@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
+  type AgentPlanSnapshot,
   type ExecutionPermissionPolicy
 } from '@fugue/protocol';
 import {
@@ -12,13 +13,16 @@ import {
   buildToolPermissionRuleKeys,
   classifyShellCommandSafety,
   createAskUserChoiceTool,
+  createBrowserTools,
   createCoreToolSet,
   createEditFileTool,
   createFindFilesTool,
   createGeneralPurposeTools,
   createListDirTool,
+  createMemoryTools,
   createNonInteractiveEnv,
   createOpenUrlTool,
+  createPlanTools,
   createReadFileTool,
   createRunShellTool,
   createSearchFilesTool,
@@ -31,7 +35,10 @@ import {
   rollbackSnapshot,
   SandboxViolationError,
   sanitizeChildProcessEnv,
+  type BrowserActRequest,
+  type BrowserBridgeDriver,
   type GeneralToolsFetchFn,
+  type RecordLearnedRuleInput,
   type ToolExecutionContext,
   type UiOpenUrlAction
 } from './index.js';
@@ -1663,6 +1670,275 @@ describe('@fugue/tools sandboxed tool engine', () => {
       expect(res.output).toMatch(/timed out/i);
       expect(streamCancelled).toBe(true);
       expect(elapsedMs).toBeLessThan(2_000);
+    });
+  });
+
+  describe('v0.6.0 plan, memory, and browser tools', () => {
+    it('update_plan validates steps, auto-generates unique IDs, and emits AgentPlanSnapshot', async () => {
+      const updates: AgentPlanSnapshot[] = [];
+      const [updatePlan] = createPlanTools(
+        (plan) => {
+          updates.push(plan);
+        },
+        { now: () => 1_700_000_123_456 }
+      );
+      expect(updatePlan?.definition.name).toBe('update_plan');
+      expect(updatePlan?.definition.readOnly).toBe(true);
+      expect(updatePlan?.definition.defaultPermission).toBe('auto_allow');
+
+      // Invalid status rejected
+      const badStatus = await updatePlan!.execute(
+        { steps: [{ title: 'Step 1', status: 'done' }] },
+        fixture.ctx
+      );
+      expect(badStatus.ok).toBe(false);
+      expect(badStatus.output).toContain('PLAN_INVALID_ARGS');
+      expect(updates).toHaveLength(0);
+
+      // Valid plan with omitted & colliding IDs + awaitingApproval
+      const okRes = await updatePlan!.execute(
+        {
+          title: 'Refactor Auth Flow',
+          awaitingApproval: true,
+          steps: [
+            { title: 'Audit token store', status: 'completed' },
+            { id: 'impl', title: 'Update PKCE handler', status: 'in_progress' },
+            { id: 'impl', title: 'Add regression tests', status: 'pending' }
+          ]
+        },
+        fixture.ctx
+      );
+      expect(okRes.ok).toBe(true);
+      expect(okRes.output).toContain('1/3 completed');
+      expect(okRes.output).toContain('awaiting user approval');
+      expect(updates).toHaveLength(1);
+      expect(updates[0]).toEqual({
+        agentId: fixture.ctx.agentId,
+        title: 'Refactor Auth Flow',
+        awaitingApproval: true,
+        updatedAt: 1_700_000_123_456,
+        steps: [
+          { id: 'step_1', title: 'Audit token store', status: 'completed' },
+          { id: 'impl', title: 'Update PKCE handler', status: 'in_progress' },
+          { id: 'impl_2', title: 'Add regression tests', status: 'pending' }
+        ]
+      });
+    });
+
+    it('record_learned_rule validates scope, normalizes rules, and blocks secret leaks', async () => {
+      const recorded: RecordLearnedRuleInput[] = [];
+      const [recordRule] = createMemoryTools((input) => {
+        recorded.push(input);
+        return { ok: true, filePath: '/workspace/MEMORY.md' };
+      });
+      expect(recordRule?.definition.name).toBe('record_learned_rule');
+      expect(recordRule?.definition.defaultPermission).toBe('auto_allow');
+
+      // Invalid scope rejected
+      const badScope = await recordRule!.execute(
+        { scope: 'session', rule: 'Use strict mode' },
+        fixture.ctx
+      );
+      expect(badScope.ok).toBe(false);
+      expect(badScope.output).toContain('MEMORY_INVALID_ARGS');
+
+      // Secret-bearing rule blocked before hitting callback
+      const syntheticApiKey = ['sk', 'proj', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ123456'].join('-');
+      const secretRes = await recordRule!.execute(
+        { scope: 'global', rule: `Use API key ${syntheticApiKey}` },
+        fixture.ctx
+      );
+      expect(secretRes.ok).toBe(false);
+      expect(secretRes.output).toContain('MEMORY_SECRET_BLOCKED');
+      expect(recorded).toHaveLength(0);
+
+      // Valid rule normalized cleanly
+      const validRes = await recordRule!.execute(
+        {
+          scope: 'project',
+          rule: '  - Never run local builds on macOS;\n  offload to remote Linux host.  ',
+          category: 'workflow'
+        },
+        fixture.ctx
+      );
+      expect(validRes.ok).toBe(true);
+      expect(validRes.output).toContain('Recorded permanent project rule');
+      expect(recorded).toEqual([
+        {
+          scope: 'project',
+          rule: 'Never run local builds on macOS; offload to remote Linux host.',
+          category: 'workflow'
+        }
+      ]);
+    });
+
+    it('browser tools support localhost preview, DOM inspection, screenshot spilling, and strictly refuse CAPTCHA/login/payment gates', async () => {
+      const actCalls: BrowserActRequest[] = [];
+      let simulateLiveGate = false;
+
+      const driver: BrowserBridgeDriver = {
+        async open(req) {
+          return {
+            tabId: req.tabId ?? 'tab_dev_1',
+            url: req.url,
+            title: 'Local Dev App'
+          };
+        },
+        async inspect(req) {
+          if (req.tabId === 'tab_captcha') {
+            return {
+              tabId: 'tab_captcha',
+              url: 'https://gated.example.test/check',
+              title: 'Just a moment...',
+              textSummary: 'Please verify you are human via Cloudflare Turnstile.',
+              consoleErrors: [],
+              gate: { blocked: true, kind: 'captcha', reason: 'Turnstile challenge detected.' }
+            };
+          }
+          return {
+            tabId: req.tabId ?? 'tab_dev_1',
+            url: 'http://localhost:5173/dashboard',
+            title: 'Fugue Dev Preview',
+            textSummary: 'Welcome to Dashboard. Sign in link in navbar. Metrics loaded.',
+            interactiveElements: [
+              { selector: '#refresh-btn', tag: 'button', text: 'Refresh' }
+            ],
+            consoleErrors: [
+              { level: 'error', message: 'Uncaught TypeError: x is undefined', source: 'app.tsx', line: 42 }
+            ]
+          };
+        },
+        async screenshot(req) {
+          const raw =
+            req.tabId === 'tab_big'
+              ? Buffer.alloc(600, 0x41).toString('base64')
+              : Buffer.from('tiny-png').toString('base64');
+          return {
+            tabId: req.tabId ?? 'tab_dev_1',
+            url: 'http://localhost:5173/dashboard',
+            mimeType: req.format === 'jpeg' ? 'image/jpeg' : 'image/png',
+            dataBase64: raw,
+            width: 1280,
+            height: 720
+          };
+        },
+        async act(req) {
+          actCalls.push(req);
+          if (simulateLiveGate) {
+            return {
+              ok: false,
+              tabId: req.tabId ?? 'tab_dev_1',
+              url: 'https://bank.example.test/checkout',
+              gate: { blocked: true, kind: 'payment', reason: 'Live checkout form detected.' }
+            };
+          }
+          return {
+            ok: true,
+            tabId: req.tabId ?? 'tab_dev_1',
+            url: 'http://localhost:5173/dashboard',
+            detail: `executed ${req.action}`
+          };
+        }
+      };
+
+      const tools = createBrowserTools(driver, { maxInlineScreenshotBase64Chars: 128 });
+      const byName = new Map(tools.map((t) => [t.definition.name, t]));
+
+      // 1. browser_open allows localhost & rejects javascript:/file:
+      const openOk = await byName.get('browser_open')!.execute(
+        { url: 'http://localhost:5173/dashboard' },
+        fixture.ctx
+      );
+      expect(openOk.ok).toBe(true);
+      expect(openOk.output).toContain('tab_dev_1');
+
+      const openJs = await byName.get('browser_open')!.execute(
+        { url: 'javascript:alert(1)' },
+        fixture.ctx
+      );
+      expect(openJs.ok).toBe(false);
+      expect(openJs.output).toContain('BROWSER_INVALID_URL');
+
+      // 2. browser_inspect reports console errors without false-positive login gate on normal page
+      const inspectNormal = await byName.get('browser_inspect')!.execute(
+        { tabId: 'tab_dev_1' },
+        fixture.ctx
+      );
+      expect(inspectNormal.ok).toBe(true);
+      expect(inspectNormal.output).toContain('Gate: none');
+      expect(inspectNormal.output).toContain('Uncaught TypeError');
+      expect(inspectNormal.output).toContain('#refresh-btn');
+
+      // 2b. browser_inspect surfaces CAPTCHA gate warning clearly
+      const inspectCaptcha = await byName.get('browser_inspect')!.execute(
+        { tabId: 'tab_captcha' },
+        fixture.ctx
+      );
+      expect(inspectCaptcha.ok).toBe(true);
+      expect(inspectCaptcha.output).toContain('Gate: BLOCKED (captcha)');
+      expect(inspectCaptcha.output).toContain('HUMAN_ACTION_REQUIRED');
+
+      // 3. browser_screenshot inline vs spilled to artifactDir
+      const smallShot = await byName.get('browser_screenshot')!.execute(
+        { tabId: 'tab_dev_1', format: 'png' },
+        fixture.ctx
+      );
+      expect(smallShot.ok).toBe(true);
+      expect(JSON.parse(smallShot.output).dataBase64).toBe(
+        Buffer.from('tiny-png').toString('base64')
+      );
+
+      const bigShot = await byName.get('browser_screenshot')!.execute(
+        { tabId: 'tab_big', format: 'jpeg', quality: 80 },
+        fixture.ctx
+      );
+      expect(bigShot.ok).toBe(true);
+      expect(bigShot.archivedArtifactPath).toBeDefined();
+      const bigParsed = JSON.parse(bigShot.output) as { truncated?: boolean; artifactPath?: string };
+      expect(bigParsed.truncated).toBe(true);
+      expect(bigParsed.artifactPath).toBe(bigShot.archivedArtifactPath);
+
+      // 4. browser_act allows safe interaction and REFUSES CAPTCHA, password, OTP, and payment targets pre-flight
+      const safeClick = await byName.get('browser_act')!.execute(
+        { action: 'click', selector: '#refresh-btn' },
+        fixture.ctx
+      );
+      expect(safeClick.ok).toBe(true);
+      expect(actCalls).toHaveLength(1);
+
+      const captchaClick = await byName.get('browser_act')!.execute(
+        { action: 'click', selector: '#cf-turnstile-checkbox' },
+        fixture.ctx
+      );
+      expect(captchaClick.ok).toBe(false);
+      expect(captchaClick.output).toContain('BROWSER_GATE_REFUSED (captcha)');
+      expect(captchaClick.output).toContain('visible Fugue browser pane');
+
+      const passwordFill = await byName.get('browser_act')!.execute(
+        { action: 'fill', selector: 'input[type="password"]', text: 'secret' },
+        fixture.ctx
+      );
+      expect(passwordFill.ok).toBe(false);
+      expect(passwordFill.output).toContain('BROWSER_GATE_REFUSED (login)');
+
+      const paymentClick = await byName.get('browser_act')!.execute(
+        { action: 'click', selector: '#pay-now-btn' },
+        fixture.ctx
+      );
+      expect(paymentClick.ok).toBe(false);
+      expect(paymentClick.output).toContain('BROWSER_GATE_REFUSED (payment)');
+      // None of the blocked static targets ever reached driver.act!
+      expect(actCalls).toHaveLength(1);
+
+      // 4b. Live DOM gate returned by driver also refuses with clear user-handoff instruction
+      simulateLiveGate = true;
+      const liveBlocked = await byName.get('browser_act')!.execute(
+        { action: 'click', selector: '#generic-submit' },
+        fixture.ctx
+      );
+      expect(liveBlocked.ok).toBe(false);
+      expect(liveBlocked.output).toContain('BROWSER_GATE_REFUSED (payment)');
+      expect(liveBlocked.output).toContain('visible Fugue browser pane');
     });
   });
 });

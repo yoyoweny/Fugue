@@ -20,7 +20,9 @@ import {
   GitBranch,
   HandPalm,
   Lightning,
+  Microphone,
   Paperclip,
+  Robot,
   ShieldCheck,
   SlidersHorizontal,
   Sparkle,
@@ -31,17 +33,22 @@ import {
 } from '@phosphor-icons/react';
 import type {
   AgentInstanceSummary,
+  ChatFileAttachment,
   ChatImageAttachment,
   ExecutionPermissionMode,
   ExecutionPermissionPolicy,
+  ExtractedDocumentFormat,
   ImageAttachmentMimeType,
   ProjectInspectGitRpcResult,
   ProjectWorkspace,
   ReasoningEffortLevel,
+  SessionExtractFileAttachmentRpcParams,
+  SessionExtractFileAttachmentRpcResult,
   WorkspaceIsolationMode,
   WorkspaceTreeEntry
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
+import { inferFormatFromFileName } from '../../state/store-helpers';
 import type { SweetSpotGaugeMetrics } from '../../state/inspector-metrics';
 import type {
   NewChatDraftState,
@@ -53,12 +60,258 @@ import { SelectMenu, type SelectMenuOption } from '../ui/SelectMenu';
 
 export const MAX_IMAGE_ATTACHMENTS = 4;
 export const MAX_IMAGE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+export const MAX_FILE_ATTACHMENTS = 6;
+export const MAX_FILE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export const MAX_TEXT_FILE_EXTRACT_CHARS = 120_000;
 export const SUPPORTED_IMAGE_MIME_TYPES: ReadonlySet<ImageAttachmentMimeType> = new Set([
   'image/png',
   'image/jpeg',
   'image/webp',
   'image/gif'
 ]);
+
+const BINARY_DOC_EXTENSIONS = new Set(['.pdf', '.docx']);
+const TEXT_CODE_EXTENSIONS = new Set([
+  '.txt',
+  '.md',
+  '.markdown',
+  '.json',
+  '.jsonl',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.ini',
+  '.cfg',
+  '.conf',
+  '.csv',
+  '.tsv',
+  '.log',
+  '.xml',
+  '.html',
+  '.htm',
+  '.svg',
+  '.css',
+  '.scss',
+  '.less',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.py',
+  '.rb',
+  '.go',
+  '.rs',
+  '.java',
+  '.kt',
+  '.swift',
+  '.c',
+  '.cc',
+  '.cpp',
+  '.h',
+  '.hpp',
+  '.cs',
+  '.php',
+  '.sql',
+  '.graphql',
+  '.gql',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.fish',
+  '.ps1',
+  '.dockerfile',
+  '.makefile',
+  '.diff',
+  '.patch'
+]);
+
+const COMPOSER_FILE_ACCEPT =
+  'image/png,image/jpeg,image/webp,image/gif,.pdf,.docx,.md,.markdown,.txt,.json,.jsonl,.yaml,.yml,.toml,.csv,.tsv,.log,.xml,.html,.htm,.svg,.css,.scss,.js,.jsx,.ts,.tsx,.py,.go,.rs,.java,.kt,.swift,.c,.cpp,.h,.sql,.sh,.diff,.patch';
+
+export type SlashCommandId = 'plan' | 'swarm' | 'compact' | 'learn' | 'clear';
+
+export interface SlashCommandItem {
+  id: SlashCommandId;
+  command: string;
+  description: string;
+}
+
+export function filterSlashCommands(
+  draft: string,
+  locale: EffectiveLocale
+): SlashCommandItem[] {
+  if (!draft.startsWith('/') || draft.includes(' ') || draft.includes('\n')) {
+    return [];
+  }
+  const isZh = locale === 'zh-CN';
+  const catalog: SlashCommandItem[] = [
+    {
+      id: 'plan',
+      command: '/plan',
+      description: isZh
+        ? '制定分步执行方案并等待你的确认'
+        : 'Create a step-by-step plan before editing'
+    },
+    {
+      id: 'swarm',
+      command: '/swarm',
+      description: isZh
+        ? '派生多 Agent 蜂群并行协作完成任务'
+        : 'Run parallel multi-agent swarm collaboration'
+    },
+    {
+      id: 'compact',
+      command: '/compact',
+      description: isZh
+        ? '立即压缩当前对话上下文释放窗口空间'
+        : 'Compact current conversation context now'
+    },
+    {
+      id: 'learn',
+      command: '/learn',
+      description: isZh
+        ? '将本次经验或约束沉淀为永久记忆规则'
+        : 'Distill a permanent rule into MEMORY.md'
+    },
+    {
+      id: 'clear',
+      command: '/clear',
+      description: isZh ? '开始一段全新对话' : 'Start a fresh conversation'
+    }
+  ];
+  const query = draft.slice(1).toLowerCase();
+  if (!query) {
+    return catalog;
+  }
+  return catalog.filter(
+    (item) => item.id.startsWith(query) || item.command.slice(1).includes(query)
+  );
+}
+
+export type UnifiedMentionCandidate =
+  | {
+      kind: 'agent';
+      id: string;
+      label: string;
+      insertText: string;
+      subtitle?: string;
+    }
+  | {
+      kind: 'file';
+      id: string;
+      entry: FlattenedWorkspaceEntry;
+      label: string;
+      insertText: string;
+      subtitle?: string;
+    };
+
+export function classifyAttachmentFile(file: {
+  name: string;
+  type: string;
+  size: number;
+}):
+  | { ok: true; kind: 'image'; mimeType: ImageAttachmentMimeType }
+  | { ok: true; kind: 'text' | 'binary_doc'; format: ExtractedDocumentFormat }
+  | { ok: false; reason: 'too_large' | 'unsupported_type' } {
+  const mime = file.type.trim().toLowerCase();
+  if (SUPPORTED_IMAGE_MIME_TYPES.has(mime as ImageAttachmentMimeType)) {
+    if (file.size > MAX_IMAGE_ATTACHMENT_BYTES) {
+      return { ok: false, reason: 'too_large' };
+    }
+    return { ok: true, kind: 'image', mimeType: mime as ImageAttachmentMimeType };
+  }
+
+  const lowerName = file.name.trim().toLowerCase();
+  const dotIdx = lowerName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? lowerName.slice(dotIdx) : '';
+
+  if (
+    BINARY_DOC_EXTENSIONS.has(ext) ||
+    mime === 'application/pdf' ||
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  ) {
+    if (file.size > MAX_FILE_ATTACHMENT_BYTES) {
+      return { ok: false, reason: 'too_large' };
+    }
+    return { ok: true, kind: 'binary_doc', format: inferFormatFromFileName(file.name) };
+  }
+
+  const isTextMime =
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'application/xml' ||
+    mime === 'application/javascript' ||
+    mime === 'application/typescript' ||
+    mime === 'application/x-yaml';
+  const isKnownTextExt = TEXT_CODE_EXTENSIONS.has(ext);
+  if (isTextMime || isKnownTextExt) {
+    if (file.size > MAX_FILE_ATTACHMENT_BYTES) {
+      return { ok: false, reason: 'too_large' };
+    }
+    return { ok: true, kind: 'text', format: inferFormatFromFileName(file.name) };
+  }
+
+  return { ok: false, reason: 'unsupported_type' };
+}
+
+function formatAttachmentBytes(sizeBytes?: number): string {
+  if (!sizeBytes || !Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    return '';
+  }
+  if (sizeBytes < 1024) {
+    return `${sizeBytes} B`;
+  }
+  if (sizeBytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(sizeBytes / 1024))} KB`;
+  }
+  return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  readonly length: number;
+  [index: number]: SpeechRecognitionAlternativeLike | undefined;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    readonly length: number;
+    [index: number]: SpeechRecognitionResultLike | undefined;
+  };
+}
+
+interface SpeechRecognitionInstanceLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionInstanceLike;
+
+function resolveSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
 
 const ADD_PROJECT_SENTINEL = '__fugue_add_project__';
 
@@ -163,6 +416,59 @@ export function filterWorkspaceMentionCandidates(
   return scored.slice(0, limit).map((item) => item.entry);
 }
 
+export function buildUnifiedMentionCandidates(params: {
+  peerAgents: readonly AgentInstanceSummary[];
+  workspaceEntries: readonly FlattenedWorkspaceEntry[];
+  query: string;
+  activeAgentId?: string | null;
+  projects?: readonly ProjectWorkspace[];
+  limitPerSection?: number;
+}): UnifiedMentionCandidate[] {
+  const limit = params.limitPerSection ?? 8;
+  const cleanQuery = params.query.trim().toLowerCase();
+  const projectMap = new Map((params.projects ?? []).map((p) => [p.projectId, p.name]));
+  const out: UnifiedMentionCandidate[] = [];
+
+  // Section 1: Peer Agents (excluding current active agent and archived agents)
+  const scoredAgents: Array<{ agent: AgentInstanceSummary; score: number }> = [];
+  for (const agent of params.peerAgents) {
+    if (agent.agentId === params.activeAgentId || agent.archivedAt !== undefined) {
+      continue;
+    }
+    const nameScore = fuzzyMatchScore(agent.displayName, cleanQuery) * 1.4;
+    const idScore = fuzzyMatchScore(agent.agentId, cleanQuery);
+    const best = cleanQuery ? Math.max(nameScore, idScore) : 10;
+    if (best > 0) {
+      scoredAgents.push({ agent, score: best });
+    }
+  }
+  scoredAgents.sort((a, b) => b.score - a.score || a.agent.displayName.localeCompare(b.agent.displayName));
+  for (const { agent } of scoredAgents.slice(0, Math.min(6, limit))) {
+    out.push({
+      kind: 'agent',
+      id: `agent:${agent.agentId}`,
+      label: agent.displayName,
+      insertText: agent.displayName,
+      subtitle: projectMap.get(agent.projectId) ?? agent.modelId
+    });
+  }
+
+  // Section 2: Workspace Files & Folders
+  const files = filterWorkspaceMentionCandidates(params.workspaceEntries, cleanQuery, limit);
+  for (const entry of files) {
+    out.push({
+      kind: 'file',
+      id: `file:${entry.path}`,
+      entry,
+      label: entry.name,
+      insertText: entry.path,
+      subtitle: entry.dir || undefined
+    });
+  }
+
+  return out;
+}
+
 export interface AtMentionContext {
   startIndex: number;
   query: string;
@@ -260,6 +566,18 @@ export interface ChatComposerProps {
       | ChatImageAttachment[]
       | ((prev: ChatImageAttachment[]) => ChatImageAttachment[])
   ) => void;
+  fileAttachments?: readonly ChatFileAttachment[];
+  onFileAttachmentsChange?: (
+    next:
+      | ChatFileAttachment[]
+      | ((prev: ChatFileAttachment[]) => ChatFileAttachment[])
+  ) => void;
+  onExtractFileAttachment?: (
+    params: SessionExtractFileAttachmentRpcParams
+  ) => Promise<SessionExtractFileAttachmentRpcResult | null>;
+  onPickNativeAttachments?: () => Promise<boolean> | boolean;
+  onCompactSession?: () => void | Promise<void>;
+  peerAgents?: readonly AgentInstanceSummary[];
   previousDraft?: string;
   onRestorePreviousDraft?: () => void;
   onDismissPreviousDraft?: () => void;
@@ -318,6 +636,12 @@ export function ChatComposer({
   onDraftChange,
   attachments,
   onAttachmentsChange,
+  fileAttachments = [],
+  onFileAttachmentsChange,
+  onExtractFileAttachment,
+  onPickNativeAttachments,
+  onCompactSession,
+  peerAgents = [],
   previousDraft,
   onRestorePreviousDraft,
   onDismissPreviousDraft,
@@ -377,34 +701,83 @@ export function ChatComposer({
   const [mentionCaret, setMentionCaret] = useState(0);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const speechRecognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
+  const draftLatestRef = useRef(draft);
+  draftLatestRef.current = draft;
+
+  const speechSupported = useMemo(() => resolveSpeechRecognitionCtor() !== null, []);
+
+  useEffect(() => {
+    return () => {
+      try {
+        speechRecognitionRef.current?.stop();
+      } catch {
+        // Ignore stop errors on unmount.
+      }
+      speechRecognitionRef.current = null;
+    };
+  }, []);
 
   const canUseFileMentions = Boolean(
     isInProject || (isDraftMode && Boolean(newChatDraft?.projectId))
   );
+  const hasPeerAgents = useMemo(
+    () =>
+      peerAgents.some(
+        (a) => a.agentId !== activeAgent?.agentId && a.archivedAt === undefined
+      ),
+    [activeAgent?.agentId, peerAgents]
+  );
+  const canUseAtMentions = canUseFileMentions || hasPeerAgents;
 
   const flattenedTree = useMemo(
-    () => flattenWorkspaceTreeEntries(workspaceTree),
-    [workspaceTree]
+    () => (canUseFileMentions ? flattenWorkspaceTreeEntries(workspaceTree) : []),
+    [canUseFileMentions, workspaceTree]
   );
 
   const mentionCandidates = useMemo(() => {
-    if (!mentionCtx || !canUseFileMentions) {
+    if (!mentionCtx || !canUseAtMentions) {
       return [];
     }
-    return filterWorkspaceMentionCandidates(flattenedTree, mentionCtx.query, 12);
-  }, [canUseFileMentions, flattenedTree, mentionCtx]);
+    return buildUnifiedMentionCandidates({
+      peerAgents,
+      workspaceEntries: flattenedTree,
+      query: mentionCtx.query,
+      activeAgentId: activeAgent?.agentId,
+      projects,
+      limitPerSection: 8
+    });
+  }, [activeAgent?.agentId, canUseAtMentions, flattenedTree, mentionCtx, peerAgents, projects]);
 
   const showMentionPopover = Boolean(
-    canUseFileMentions &&
+    canUseAtMentions &&
       mentionCtx &&
       mentionDismissedAt !== mentionCtx.startIndex
   );
 
+  const slashCommands = useMemo(
+    () => filterSlashCommands(draft, locale),
+    [draft, locale]
+  );
+  const showSlashPopover = Boolean(
+    !showMentionPopover && !slashDismissed && slashCommands.length > 0
+  );
+
   useEffect(() => {
-    if (showMentionPopover && (!workspaceTree || workspaceTree.length === 0)) {
+    if (!draft.startsWith('/')) {
+      setSlashDismissed(false);
+    }
+    setSlashActiveIdx(0);
+  }, [draft]);
+
+  useEffect(() => {
+    if (showMentionPopover && canUseFileMentions && (!workspaceTree || workspaceTree.length === 0)) {
       onRequestWorkspaceTree?.();
     }
-  }, [onRequestWorkspaceTree, showMentionPopover, workspaceTree]);
+  }, [canUseFileMentions, onRequestWorkspaceTree, showMentionPopover, workspaceTree]);
 
   useEffect(() => {
     setMentionActiveIdx(0);
@@ -412,7 +785,7 @@ export function ChatComposer({
 
   const syncMentionState = useCallback(
     (nextText: string, caret: number) => {
-      if (!canUseFileMentions) {
+      if (!canUseAtMentions) {
         setMentionCtx(null);
         return;
       }
@@ -423,11 +796,11 @@ export function ChatComposer({
         setMentionDismissedAt(null);
       }
     },
-    [canUseFileMentions, mentionDismissedAt]
+    [canUseAtMentions, mentionDismissedAt]
   );
 
   const handleSelectMention = useCallback(
-    (entry: FlattenedWorkspaceEntry) => {
+    (candidate: UnifiedMentionCandidate) => {
       if (!mentionCtx) {
         return;
       }
@@ -435,7 +808,7 @@ export function ChatComposer({
         draft,
         mentionCtx.startIndex,
         mentionCaret,
-        entry.path
+        candidate.insertText
       );
       onDraftChange(nextText);
       setMentionCtx(null);
@@ -451,67 +824,230 @@ export function ChatComposer({
     [composerRef, draft, mentionCaret, mentionCtx, onDraftChange]
   );
 
-  const addImageFiles = useCallback(
+  const handleSelectSlashCommand = useCallback(
+    (cmd: SlashCommandItem) => {
+      setSlashDismissed(true);
+      onSubmitErrorChange(null);
+      if (cmd.id === 'clear') {
+        onDraftChange('');
+        onNewStandaloneChat();
+        return;
+      }
+      if (cmd.id === 'compact') {
+        onDraftChange('');
+        void onCompactSession?.();
+        return;
+      }
+      onDraftChange(`${cmd.command} `);
+      window.requestAnimationFrame(() => {
+        composerRef.current?.focus();
+      });
+    },
+    [composerRef, onCompactSession, onDraftChange, onNewStandaloneChat, onSubmitErrorChange]
+  );
+
+  const handleToggleVoiceDictation = useCallback(() => {
+    const Ctor = resolveSpeechRecognitionCtor();
+    if (!Ctor) {
+      return;
+    }
+    if (isRecordingVoice && speechRecognitionRef.current) {
+      try {
+        speechRecognitionRef.current.stop();
+      } catch {
+        // Ignore stop errors.
+      }
+      speechRecognitionRef.current = null;
+      setIsRecordingVoice(false);
+      return;
+    }
+
+    try {
+      const recognition = new Ctor();
+      recognition.continuous = true;
+      recognition.interimResults = false;
+      recognition.lang = locale === 'zh-CN' ? 'zh-CN' : 'en-US';
+      recognition.onresult = (event) => {
+        const chunks: string[] = [];
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const result = event.results[i];
+          if (result && result.isFinal) {
+            const transcript = result[0]?.transcript?.trim();
+            if (transcript) {
+              chunks.push(transcript);
+            }
+          }
+        }
+        if (chunks.length > 0) {
+          const spoken = chunks.join(' ');
+          const prev = draftLatestRef.current;
+          const sep = prev.length > 0 && !/\s$/.test(prev) ? ' ' : '';
+          onDraftChange(`${prev}${sep}${spoken}`);
+        }
+      };
+      recognition.onerror = () => {
+        speechRecognitionRef.current = null;
+        setIsRecordingVoice(false);
+      };
+      recognition.onend = () => {
+        speechRecognitionRef.current = null;
+        setIsRecordingVoice(false);
+      };
+      speechRecognitionRef.current = recognition;
+      setIsRecordingVoice(true);
+      recognition.start();
+    } catch {
+      speechRecognitionRef.current = null;
+      setIsRecordingVoice(false);
+    }
+  }, [isRecordingVoice, locale, onDraftChange]);
+
+  const addPickedOrDroppedFiles = useCallback(
     async (files: readonly File[]) => {
       if (files.length === 0) {
         return;
       }
-      const remainingSlots = MAX_IMAGE_ATTACHMENTS - attachments.length;
-      if (remainingSlots <= 0) {
-        onSubmitErrorChange(m.composer.maxAttachmentsHint(MAX_IMAGE_ATTACHMENTS));
-        return;
-      }
 
-      const accepted: ChatImageAttachment[] = [];
+      const acceptedImages: ChatImageAttachment[] = [];
+      const acceptedFiles: ChatFileAttachment[] = [];
+      let remainingImageSlots = MAX_IMAGE_ATTACHMENTS - attachments.length;
+      let remainingFileSlots = MAX_FILE_ATTACHMENTS - fileAttachments.length;
       let errorMsg: string | null = null;
 
       for (const file of files) {
-        if (accepted.length >= remainingSlots) {
-          errorMsg = m.composer.maxAttachmentsHint(MAX_IMAGE_ATTACHMENTS);
-          break;
-        }
-        const validation = validateImageFile(file);
-        if (!validation.ok) {
+        const classified = classifyAttachmentFile(file);
+        if (!classified.ok) {
           errorMsg =
-            validation.reason === 'too_large'
+            classified.reason === 'too_large'
               ? locale === 'zh-CN'
-                ? '单张图片大小不能超过 8 MB。'
-                : 'Each image attachment must be 8 MB or smaller.'
+                ? '单个附件超出大小限制（图片 ≤ 8 MB，文档/代码 ≤ 20 MB）。'
+                : 'Attachment exceeds size limit (images ≤ 8 MB, documents/code ≤ 20 MB).'
               : locale === 'zh-CN'
-                ? '仅支持 PNG、JPEG、WebP 或 GIF 图片格式。'
-                : 'Only PNG, JPEG, WebP, and GIF images are supported.';
+                ? `暂不支持该文件格式：${file.name}`
+                : `Unsupported attachment format: ${file.name}`;
           continue;
         }
-        try {
-          const dataUrl = await readFileAsDataUrl(file);
-          const dataBase64 = decodeBase64FromDataUrl(dataUrl);
-          if (!dataBase64) {
+
+        if (classified.kind === 'image') {
+          if (remainingImageSlots <= 0) {
+            errorMsg = m.composer.maxAttachmentsHint(MAX_IMAGE_ATTACHMENTS);
             continue;
           }
-          accepted.push({
-            id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-            mimeType: validation.mimeType,
-            dataBase64,
-            ...(file.name ? { fileName: file.name } : {})
-          });
-        } catch {
+          try {
+            const dataUrl = await readFileAsDataUrl(file);
+            const dataBase64 = decodeBase64FromDataUrl(dataUrl);
+            if (!dataBase64) {
+              continue;
+            }
+            acceptedImages.push({
+              id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+              mimeType: classified.mimeType,
+              dataBase64,
+              ...(file.name ? { fileName: file.name } : {})
+            });
+            remainingImageSlots -= 1;
+          } catch {
+            errorMsg =
+              locale === 'zh-CN'
+                ? '无法读取粘贴或选择的图片文件。'
+                : 'Failed to read image attachment.';
+          }
+          continue;
+        }
+
+        if (!onFileAttachmentsChange) {
+          continue;
+        }
+        if (remainingFileSlots <= 0) {
           errorMsg =
             locale === 'zh-CN'
-              ? '无法读取粘贴或选择的图片文件。'
-              : 'Failed to read image attachment.';
+              ? `单条消息最多附加 ${MAX_FILE_ATTACHMENTS} 个文档/代码文件。`
+              : `At most ${MAX_FILE_ATTACHMENTS} file attachments per message.`;
+          continue;
+        }
+
+        if (classified.kind === 'text') {
+          try {
+            const rawText = await file.text();
+            const truncated = rawText.length > MAX_TEXT_FILE_EXTRACT_CHARS;
+            const textContent = truncated
+              ? rawText.slice(0, MAX_TEXT_FILE_EXTRACT_CHARS)
+              : rawText;
+            acceptedFiles.push({
+              id: `file-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+              fileName: file.name || 'attachment.txt',
+              ...(file.type ? { mimeType: file.type } : {}),
+              format: classified.format,
+              textContent,
+              sizeBytes: file.size,
+              ...(truncated ? { truncated: true } : {})
+            });
+            remainingFileSlots -= 1;
+          } catch {
+            errorMsg =
+              locale === 'zh-CN'
+                ? `无法读取文本文件：${file.name}`
+                : `Failed to read text file: ${file.name}`;
+          }
+        } else {
+          // Binary PDF / DOCX: send base64 to daemon extraction RPC (or fall back cleanly)
+          try {
+            const dataUrl = await readFileAsDataUrl(file);
+            const contentBase64 = decodeBase64FromDataUrl(dataUrl);
+            if (onExtractFileAttachment && contentBase64) {
+              const extracted = await onExtractFileAttachment({
+                fileName: file.name,
+                ...(file.type ? { mimeType: file.type } : {}),
+                contentBase64
+              });
+              if (extracted?.attachment) {
+                acceptedFiles.push(extracted.attachment);
+                remainingFileSlots -= 1;
+                continue;
+              }
+            }
+            acceptedFiles.push({
+              id: `file-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+              fileName: file.name,
+              ...(file.type ? { mimeType: file.type } : {}),
+              format: classified.format,
+              textContent: `[${file.name}] (${classified.format.toUpperCase()}, ${formatAttachmentBytes(file.size)})`,
+              sizeBytes: file.size
+            });
+            remainingFileSlots -= 1;
+          } catch {
+            errorMsg =
+              locale === 'zh-CN'
+                ? `提取文档内容失败：${file.name}`
+                : `Failed to extract document: ${file.name}`;
+          }
         }
       }
 
-      if (accepted.length > 0) {
-        onAttachmentsChange((prev) => [...prev, ...accepted].slice(0, MAX_IMAGE_ATTACHMENTS));
+      if (acceptedImages.length > 0) {
+        onAttachmentsChange((prev) => [...prev, ...acceptedImages].slice(0, MAX_IMAGE_ATTACHMENTS));
+      }
+      if (acceptedFiles.length > 0 && onFileAttachmentsChange) {
+        onFileAttachmentsChange((prev) =>
+          [...prev, ...acceptedFiles].slice(0, MAX_FILE_ATTACHMENTS)
+        );
       }
       if (errorMsg) {
         onSubmitErrorChange(errorMsg);
-      } else if (accepted.length > 0) {
+      } else if (acceptedImages.length > 0 || acceptedFiles.length > 0) {
         onSubmitErrorChange(null);
       }
     },
-    [attachments.length, locale, m.composer, onAttachmentsChange, onSubmitErrorChange]
+    [
+      attachments.length,
+      fileAttachments.length,
+      locale,
+      m.composer,
+      onAttachmentsChange,
+      onExtractFileAttachment,
+      onFileAttachmentsChange,
+      onSubmitErrorChange
+    ]
   );
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -519,31 +1055,29 @@ export function ChatComposer({
     if (!clipboardData) {
       return;
     }
-    const imageFiles: File[] = [];
+    const pastedFiles: File[] = [];
     if (clipboardData.items && clipboardData.items.length > 0) {
       for (const item of Array.from(clipboardData.items)) {
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
+        if (item.kind === 'file') {
           const file = item.getAsFile();
           if (file) {
-            imageFiles.push(file);
+            pastedFiles.push(file);
           }
         }
       }
     } else if (clipboardData.files && clipboardData.files.length > 0) {
       for (const file of Array.from(clipboardData.files)) {
-        if (file.type.startsWith('image/')) {
-          imageFiles.push(file);
-        }
+        pastedFiles.push(file);
       }
     }
-    if (imageFiles.length === 0) {
+    if (pastedFiles.length === 0) {
       return;
     }
     const plainText = clipboardData.getData('text/plain');
     if (!plainText) {
       event.preventDefault();
     }
-    void addImageFiles(imageFiles);
+    void addPickedOrDroppedFiles(pastedFiles);
   };
 
   const handleDragOver = (event: DragEvent<HTMLFormElement>) => {
@@ -564,14 +1098,12 @@ export function ChatComposer({
 
   const handleDrop = (event: DragEvent<HTMLFormElement>) => {
     setIsDraggingImage(false);
-    const files = Array.from(event.dataTransfer?.files ?? []).filter((f) =>
-      f.type.startsWith('image/')
-    );
+    const files = Array.from(event.dataTransfer?.files ?? []);
     if (files.length === 0) {
       return;
     }
     event.preventDefault();
-    void addImageFiles(files);
+    void addPickedOrDroppedFiles(files);
   };
 
   const handleSubmit = (event: FormEvent) => {
@@ -583,6 +1115,32 @@ export function ChatComposer({
     const native = event.nativeEvent as unknown as { isComposing?: boolean; keyCode?: number };
     if (isComposingRef.current || native.isComposing || native.keyCode === 229) {
       return;
+    }
+
+    if (showSlashPopover) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setSlashActiveIdx((prev) => (prev + 1) % slashCommands.length);
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setSlashActiveIdx((prev) => (prev - 1 + slashCommands.length) % slashCommands.length);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if ((event.key === 'Enter' || event.key === 'Tab') && slashCommands.length > 0) {
+        event.preventDefault();
+        const chosen = slashCommands[slashActiveIdx] ?? slashCommands[0];
+        if (chosen) {
+          handleSelectSlashCommand(chosen);
+        }
+        return;
+      }
     }
 
     if (showMentionPopover) {
@@ -727,9 +1285,12 @@ export function ChatComposer({
         ? 'var(--tone-amber)'
         : 'var(--accent-ink)';
 
-  const showSlashMenu = draft.startsWith('/') && !draft.includes(' ') && !draft.includes('\n');
-  const canSendPayload = draft.trim().length > 0 || attachments.length > 0;
-  const isAttachmentLimitReached = attachments.length >= MAX_IMAGE_ATTACHMENTS;
+  const canSendPayload =
+    draft.trim().length > 0 || attachments.length > 0 || fileAttachments.length > 0;
+  const hasAnyAttachment = attachments.length > 0 || fileAttachments.length > 0;
+  const isAttachmentLimitReached =
+    attachments.length >= MAX_IMAGE_ATTACHMENTS &&
+    fileAttachments.length >= MAX_FILE_ATTACHMENTS;
   const showVisionWarning =
     attachments.length > 0 && activeModelVisionSupported === false;
 
@@ -890,13 +1451,54 @@ export function ChatComposer({
           </div>
         ) : (
           <div className="relative">
-            {/* @file Workspace Fuzzy Autocomplete Popover (UX-03) */}
+            {/* / Visual Slash Command Popover */}
+            {showSlashPopover && (
+              <div
+                role="listbox"
+                data-testid="slash-command-popover"
+                aria-label={m.composer.quickCommandsLabel}
+                className="fg-popover-menu absolute bottom-[calc(100%+8px)] left-0 z-30 w-[320px] p-1.5 ring-1 ring-inset ring-[var(--edge-subtle)]"
+              >
+                {slashCommands.map((cmd, idx) => {
+                  const isActive = idx === slashActiveIdx;
+                  return (
+                    <button
+                      key={cmd.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      onMouseEnter={() => setSlashActiveIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectSlashCommand(cmd);
+                      }}
+                      className={`flex h-[34px] w-full items-center gap-2.5 rounded-[7px] px-2.5 text-left transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      <span className="shrink-0 font-mono text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                        {cmd.command}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--ink-muted)]">
+                        {cmd.description}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* @ Unified Mention Popover: Peer Agents + Workspace Files */}
             {showMentionPopover && (
               <div
                 role="listbox"
                 data-testid="at-file-popover"
-                aria-label={locale === 'zh-CN' ? '引用工作区文件' : 'Mention workspace file'}
-                className="fg-popover-menu absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[240px] w-[320px] flex-col overflow-hidden ring-1 ring-inset ring-[var(--edge-subtle)]"
+                aria-label={
+                  locale === 'zh-CN' ? '提及协作 Agent 或工作区文件' : 'Mention agent or workspace file'
+                }
+                className="fg-popover-menu absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[260px] w-[340px] flex-col overflow-hidden ring-1 ring-inset ring-[var(--edge-subtle)]"
               >
                 <div className="flex-1 overflow-y-auto p-1">
                   {mentionCandidates.length === 0 ? (
@@ -904,51 +1506,88 @@ export function ChatComposer({
                       {m.composer.fileMentionEmpty}
                     </div>
                   ) : (
-                    mentionCandidates.map((entry, idx) => {
-                      const isActive = idx === mentionActiveIdx;
-                      return (
-                        <button
-                          key={entry.path}
-                          type="button"
-                          role="option"
-                          aria-selected={isActive}
-                          onMouseEnter={() => setMentionActiveIdx(idx)}
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            handleSelectMention(entry);
-                          }}
-                          className={`flex h-[34px] w-full items-center gap-2 rounded-[7px] px-2 text-left transition-colors cursor-pointer ${
-                            isActive
-                              ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
-                              : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                          }`}
-                        >
-                          {entry.type === 'directory' ? (
-                            <FolderSimple
-                              size={14}
-                              weight="regular"
-                              className="shrink-0 text-[var(--ink-muted)]"
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <FileText
-                              size={14}
-                              weight="regular"
-                              className="shrink-0 text-[var(--ink-muted)]"
-                              aria-hidden="true"
-                            />
-                          )}
-                          <span className="shrink-0 text-[12.5px] font-medium text-[var(--ink-primary)]">
-                            {entry.name}
-                          </span>
-                          {entry.dir && (
-                            <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--ink-muted)]">
-                              {entry.dir}
+                    (() => {
+                      const agentItems = mentionCandidates.filter((c) => c.kind === 'agent');
+                      const fileItems = mentionCandidates.filter((c) => c.kind === 'file');
+                      const renderOption = (candidate: UnifiedMentionCandidate, idx: number) => {
+                        const isActive = idx === mentionActiveIdx;
+                        return (
+                          <button
+                            key={candidate.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isActive}
+                            onMouseEnter={() => setMentionActiveIdx(idx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleSelectMention(candidate);
+                            }}
+                            className={`flex h-[34px] w-full items-center gap-2 rounded-[7px] px-2 text-left transition-colors cursor-pointer ${
+                              isActive
+                                ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                                : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                            }`}
+                          >
+                            {candidate.kind === 'agent' ? (
+                              <Robot
+                                size={14}
+                                weight="regular"
+                                className="shrink-0 text-[var(--accent-ink)]"
+                                aria-hidden="true"
+                              />
+                            ) : candidate.entry.type === 'directory' ? (
+                              <FolderSimple
+                                size={14}
+                                weight="regular"
+                                className="shrink-0 text-[var(--ink-muted)]"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <FileText
+                                size={14}
+                                weight="regular"
+                                className="shrink-0 text-[var(--ink-muted)]"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="shrink-0 text-[12.5px] font-medium text-[var(--ink-primary)]">
+                              {candidate.kind === 'agent' ? `@${candidate.label}` : candidate.label}
                             </span>
+                            {candidate.subtitle && (
+                              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--ink-muted)]">
+                                {candidate.subtitle}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      };
+
+                      return (
+                        <>
+                          {agentItems.length > 0 && (
+                            <div>
+                              <div className="px-2 pt-1 pb-0.5 text-[10.5px] font-medium text-[var(--ink-muted)] select-none">
+                                {locale === 'zh-CN' ? '协作 Agent' : 'Peer Agents'}
+                              </div>
+                              {agentItems.map((item, i) => renderOption(item, i))}
+                            </div>
                           )}
-                        </button>
+                          {agentItems.length > 0 && fileItems.length > 0 && (
+                            <div className="my-1 h-px bg-[var(--edge-whisper)]" />
+                          )}
+                          {fileItems.length > 0 && (
+                            <div>
+                              <div className="px-2 pt-1 pb-0.5 text-[10.5px] font-medium text-[var(--ink-muted)] select-none">
+                                {locale === 'zh-CN' ? '工作区文件' : 'Workspace Files'}
+                              </div>
+                              {fileItems.map((item, i) =>
+                                renderOption(item, agentItems.length + i)
+                              )}
+                            </div>
+                          )}
+                        </>
                       );
-                    })
+                    })()
                   )}
                 </div>
                 <div className="border-t border-[var(--edge-whisper)] px-2.5 py-1 text-[10.5px] text-[var(--ink-muted)] select-none">
@@ -983,8 +1622,8 @@ export function ChatComposer({
                 </div>
               )}
 
-              {/* Attached Image Thumbnail Strip (UX-03, ZERO outer box) */}
-              {attachments.length > 0 && (
+              {/* Mixed Image Thumbnail & Document/Code Attachment Strip (ZERO outer box) */}
+              {hasAnyAttachment && (
                 <div
                   data-testid="composer-image-strip"
                   className="flex flex-wrap gap-2 px-3.5 pt-3 pb-1"
@@ -1018,6 +1657,46 @@ export function ChatComposer({
                       </div>
                     );
                   })}
+
+                  {fileAttachments.map((fileAtt, index) => (
+                    <div
+                      key={fileAtt.id}
+                      data-testid="composer-file-chip"
+                      title={fileAtt.fileName}
+                      className="group relative flex h-12 max-w-[200px] items-center gap-2 rounded-lg bg-[var(--surface-field)] px-2.5 pr-6 ring-1 ring-inset ring-[var(--edge-whisper)]"
+                    >
+                      <FileText
+                        size={15}
+                        weight="regular"
+                        className="shrink-0 text-[var(--ink-secondary)]"
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 flex flex-col">
+                        <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                          {fileAtt.fileName}
+                        </span>
+                        <span className="truncate font-mono text-[10.5px] uppercase text-[var(--ink-muted)]">
+                          {fileAtt.format}
+                          {fileAtt.sizeBytes ? ` · ${formatAttachmentBytes(fileAtt.sizeBytes)}` : ''}
+                        </span>
+                      </div>
+                      {onFileAttachmentsChange && (
+                        <button
+                          type="button"
+                          aria-label={m.composer.removeAttachment}
+                          title={m.composer.removeAttachment}
+                          onClick={() =>
+                            onFileAttachmentsChange((prev) =>
+                              prev.filter((_, idx) => idx !== index)
+                            )
+                          }
+                          className="absolute top-1 right-1 inline-flex h-4 w-4 items-center justify-center rounded-full bg-[var(--ink-primary)] text-[var(--surface-canvas)] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                        >
+                          <X size={10} weight="bold" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
               )}
 
@@ -1030,57 +1709,11 @@ export function ChatComposer({
                 </p>
               )}
 
-              <div className={attachments.length > 0 ? 'px-4 pt-1' : 'px-4 pt-3.5'}>
-                {showSlashMenu && (
-                  <div
-                    role="listbox"
-                    aria-label={m.composer.quickCommandsLabel}
-                    className="mb-2 flex flex-col gap-0.5 rounded-xl bg-[var(--surface-field)] p-1.5"
-                  >
-                    {isInProject && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onDraftChange(
-                            locale === 'zh-CN'
-                              ? '请拉上项目内的伙伴组成协作组，分工完成：'
-                              : 'Team up with peers in this workspace to: '
-                          );
-                          composerRef.current?.focus();
-                        }}
-                        className="rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                      >
-                        {m.composer.slashTeamHint}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onDraftChange('/swarm ');
-                        composerRef.current?.focus();
-                      }}
-                      className="rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                    >
-                      {m.composer.slashSwarmHint}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onDraftChange('');
-                        onSubmitErrorChange(null);
-                        onNewStandaloneChat();
-                      }}
-                      className="rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                    >
-                      {m.composer.slashNewHint}
-                    </button>
-                  </div>
-                )}
-
+              <div className={hasAnyAttachment ? 'px-4 pt-1' : 'px-4 pt-3.5'}>
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  accept={COMPOSER_FILE_ACCEPT}
                   multiple
                   tabIndex={-1}
                   aria-hidden="true"
@@ -1089,7 +1722,7 @@ export function ChatComposer({
                     const picked = Array.from(e.target.files ?? []);
                     e.target.value = '';
                     if (picked.length > 0) {
-                      void addImageFiles(picked);
+                      void addPickedOrDroppedFiles(picked);
                     }
                   }}
                 />
@@ -1157,17 +1790,75 @@ export function ChatComposer({
                     <button
                       type="button"
                       disabled={isAttachmentLimitReached}
-                      aria-label={m.composer.attachImages}
+                      aria-label={
+                        locale === 'zh-CN' ? '附加图片或文件' : 'Attach images or files'
+                      }
                       title={
                         isAttachmentLimitReached
                           ? m.composer.maxAttachmentsHint(MAX_IMAGE_ATTACHMENTS)
-                          : m.composer.attachImages
+                          : locale === 'zh-CN'
+                            ? '附加图片、代码、Markdown、PDF 或 DOCX'
+                            : 'Attach images, code, Markdown, PDF, or DOCX'
                       }
-                      onClick={() => fileInputRef.current?.click()}
+                      onClick={() => {
+                        if (onPickNativeAttachments) {
+                          void Promise.resolve(onPickNativeAttachments()).then((handled) => {
+                            if (!handled) {
+                              fileInputRef.current?.click();
+                            }
+                          });
+                        } else {
+                          fileInputRef.current?.click();
+                        }
+                      }}
                       className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
                     >
                       <Paperclip size={15} weight="regular" aria-hidden="true" />
                     </button>
+
+                    {speechSupported && (
+                      <button
+                        type="button"
+                        data-testid="voice-dictation-btn"
+                        aria-pressed={isRecordingVoice}
+                        aria-label={
+                          isRecordingVoice
+                            ? locale === 'zh-CN'
+                              ? '停止语音听写'
+                              : 'Stop voice dictation'
+                            : locale === 'zh-CN'
+                              ? '语音听写输入'
+                              : 'Voice dictation'
+                        }
+                        title={
+                          isRecordingVoice
+                            ? locale === 'zh-CN'
+                              ? '停止语音听写'
+                              : 'Stop voice dictation'
+                            : locale === 'zh-CN'
+                              ? '语音听写输入'
+                              : 'Voice dictation'
+                        }
+                        onClick={handleToggleVoiceDictation}
+                        className={`relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                          isRecordingVoice
+                            ? 'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]'
+                            : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                        }`}
+                      >
+                        <Microphone
+                          size={15}
+                          weight={isRecordingVoice ? 'fill' : 'regular'}
+                          aria-hidden="true"
+                        />
+                        {isRecordingVoice && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute top-1 right-1 h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--tone-rose)]"
+                          />
+                        )}
+                      </button>
+                    )}
 
                     <div className="max-w-[230px]">
                       <SelectMenu

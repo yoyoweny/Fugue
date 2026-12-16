@@ -25,6 +25,13 @@ import {
 } from '@fugue/core';
 import { createKnowledgeTools, type TemporalKnowledgeEngine } from '@fugue/knowledge';
 import {
+  buildToolPermissionRuleKeys,
+  createBrowserTools,
+  createMemoryTools,
+  createPlanTools,
+  type BrowserBridgeDriver
+} from '@fugue/tools';
+import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
@@ -35,10 +42,12 @@ import {
   type AgentForkRpcParams,
   type AgentInstanceSummary,
   type AgentLifecycleState,
+  type AgentPlanSnapshot,
   type AnchoredStateCard,
   type BridgeRuntimeCapabilities,
   type BridgeStatusSummary,
   type CanonicalMessage,
+  type ChatFileAttachment,
   type ChatImageAttachment,
   type ContentBlock,
   type EventEnvelope,
@@ -62,6 +71,8 @@ import {
   type SessionAnswerChoiceRpcResult,
   type SessionApproveToolRpcParams,
   type SessionApproveToolRpcResult,
+  type SessionCompactRpcParams,
+  type SessionCompactRpcResult,
   type SessionGoalAnchor,
   type SessionRewindToMessageRpcParams,
   type SessionRewindToMessageRpcResult,
@@ -74,6 +85,7 @@ import {
   type TraceRecorder,
   type UserChoiceRequest
 } from '@fugue/protocol';
+import type { WorkspaceCheckpointManager } from './checkpoint-manager.js';
 import { createCollaborationTools } from './collab-tools.js';
 import { InMemoryFileLeaseCoordinator } from './file-lease.js';
 import { ForkRewindService } from './fork-rewind-service.js';
@@ -93,10 +105,13 @@ import {
   type LocalWorkspaceOrchestrator
 } from './orchestrator.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
+import type { SkillsManager } from './skills-manager.js';
 import {
   AUTO_RESUME_PROMPT_PREFIX,
+  formatAttachedFileContentBlock,
   healInterruptedToolCalls,
   isInternalSystemUserPromptText,
+  splitUserBlocksAndFileAttachments,
   type InterruptedAgentClaim
 } from './store.js';
 import type {
@@ -230,6 +245,12 @@ export interface AgentSessionHostOptions {
   swarmEngine?: SwarmEngine;
   /** Optional GitWorktreeManager used when forking `git_worktree` agents (`P1-08`). */
   worktreeManager?: GitWorktreeManager;
+  /** Optional shadow-Git workspace checkpoint manager for file-restoring rewinds (`v0.6.0`). */
+  checkpointManager?: WorkspaceCheckpointManager;
+  /** Optional Skills & persistent MEMORY.md manager (`v0.6.0`). */
+  skillsManager?: SkillsManager;
+  /** Optional embedded browser IPC bridge driver powering `browser_*` agent tools (`v0.6.0`). */
+  browserDriver?: BrowserBridgeDriver;
   /** Optional hardware-adaptive resource governor throttling heavy shell/build tools cleanly. */
   resourceGovernor?: AdaptiveResourceGovernor;
   /** Optional post-tool verification hooks forwarded to default NativeRuntimeKernel instances. */
@@ -724,9 +745,23 @@ function sanitizeMessagesForModelClearance(params: {
 
 function buildUserContentBlocksForHost(
   prompt: string,
-  attachments?: readonly ChatImageAttachment[]
+  attachments?: readonly ChatImageAttachment[],
+  fileAttachments?: readonly ChatFileAttachment[]
 ): ContentBlock[] {
   const blocks: ContentBlock[] = [];
+  const hasImages = Boolean(attachments && attachments.length > 0);
+  const hasFiles = Boolean(fileAttachments && fileAttachments.length > 0);
+  if (prompt.length > 0 || (!hasImages && !hasFiles)) {
+    blocks.push({ type: 'text', text: prompt });
+  }
+  if (fileAttachments && fileAttachments.length > 0) {
+    for (const fileAtt of fileAttachments) {
+      blocks.push({
+        type: 'text',
+        text: formatAttachedFileContentBlock(fileAtt)
+      });
+    }
+  }
   if (attachments && attachments.length > 0) {
     for (const att of attachments) {
       blocks.push({
@@ -738,9 +773,6 @@ function buildUserContentBlocksForHost(
         ...(att.height !== undefined ? { height: att.height } : {})
       });
     }
-  }
-  if (prompt.length > 0 || blocks.length === 0) {
-    blocks.push({ type: 'text', text: prompt });
   }
   return blocks;
 }
@@ -1141,6 +1173,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   private readonly generalToolsOption?: SandboxedTool[] | ToolSetFactory;
   private swarmEngine?: SwarmEngine;
   private worktreeManager?: GitWorktreeManager;
+  private checkpointManager?: WorkspaceCheckpointManager;
+  private skillsManager?: SkillsManager;
+  private browserDriver?: BrowserBridgeDriver;
   private readonly verificationHooks?: PostToolVerificationHook[];
   private readonly kernelOptions?: Omit<RuntimeKernelOptions, 'approvalHandler'>;
   private readonly projectClearanceOverrides: Map<string, AccessClearanceTier[]>;
@@ -1187,6 +1222,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     this.generalToolsOption = options.generalTools;
     this.swarmEngine = options.swarmEngine;
     this.worktreeManager = options.worktreeManager;
+    this.checkpointManager = options.checkpointManager;
+    this.skillsManager = options.skillsManager;
+    this.browserDriver = options.browserDriver;
     this.verificationHooks = options.verificationHooks;
     this.kernelOptions = options.kernelOptions;
     this.projectClearanceOverrides = toTierOverrideMap(options.projectClearanceOverrides);
@@ -1209,6 +1247,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       trace: this.trace,
       now: this.nowFn,
       getWorktreeManager: () => this.worktreeManager,
+      getCheckpointManager: () => this.checkpointManager,
       getOrCreateSession: (agentId) => this.getOrCreateSession(agentId),
       abortAgent: (abortParams) => this.abortAgent(abortParams),
       waitForAgentIdle: (agentId) => this.waitForAgentIdle(agentId),
@@ -1264,6 +1303,18 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
 
   attachWorktreeManager(manager: GitWorktreeManager): void {
     this.worktreeManager = manager;
+  }
+
+  attachCheckpointManager(manager: WorkspaceCheckpointManager): void {
+    this.checkpointManager = manager;
+  }
+
+  attachSkillsManager(manager: SkillsManager): void {
+    this.skillsManager = manager;
+  }
+
+  attachBrowserDriver(driver: BrowserBridgeDriver): void {
+    this.browserDriver = driver;
   }
 
   isAgentRunning(agentId: string): boolean {
@@ -2461,7 +2512,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     const { project, agent } = this.assertAgentInProject(params.projectId, params.agentId);
     const prompt = params.prompt.trim();
     const hasAttachments = Boolean(params.attachments && params.attachments.length > 0);
-    if (!prompt && !hasAttachments) {
+    const hasFileAttachments = Boolean(params.fileAttachments && params.fileAttachments.length > 0);
+    if (!prompt && !hasAttachments && !hasFileAttachments) {
       throw new OrchestratorValidationError('Session prompt must be non-empty.');
     }
 
@@ -2480,7 +2532,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         id: userMessageId,
         role: 'user',
         turnIndex: nextTurnBase + 1,
-        blocks: buildUserContentBlocksForHost(prompt, params.attachments),
+        blocks: buildUserContentBlocksForHost(prompt, params.attachments, params.fileAttachments),
         createdAt: now
       });
       session.pendingSteeringFollowup = true;
@@ -2505,7 +2557,10 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           turn: nextTurnBase + 1,
           text: prompt,
           source: 'user',
-          ...(hasAttachments ? { attachments: params.attachments!.map((a) => ({ ...a })) } : {})
+          ...(hasAttachments ? { attachments: params.attachments!.map((a) => ({ ...a })) } : {}),
+          ...(hasFileAttachments
+            ? { fileAttachments: params.fileAttachments!.map((f) => ({ ...f })) }
+            : {})
         }
       });
       await this.trace.appendEvent(userEvent).catch(() => {});
@@ -2549,7 +2604,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     const { project, agent } = this.assertAgentInProject(params.projectId, params.agentId);
     const prompt = params.prompt.trim();
     const hasAttachments = Boolean(params.attachments && params.attachments.length > 0);
-    if (!prompt && !hasAttachments) {
+    const hasFileAttachments = Boolean(params.fileAttachments && params.fileAttachments.length > 0);
+    if (!prompt && !hasAttachments && !hasFileAttachments) {
       throw new OrchestratorValidationError('Session prompt must be non-empty.');
     }
 
@@ -2738,15 +2794,295 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   async resolveToolApproval(
     params: SessionApproveToolRpcParams
   ): Promise<SessionApproveToolRpcResult> {
-    this.assertAgentInProject(params.projectId, params.agentId);
-    return this.interactions.resolveToolApproval(params);
+    const { project, agent } = this.assertAgentInProject(params.projectId, params.agentId);
+    const liveRes = await this.interactions.resolveToolApproval(params);
+    if (liveRes.ok) {
+      return liveRes;
+    }
+
+    // v0.6.0: Handle persisted pre-restart approval in SQLite when no in-memory waiter exists.
+    const persisted =
+      this.orchestrator.store.findUnresolvedApprovalEvent(
+        params.projectId,
+        params.agentId,
+        params.callId,
+        params.runId
+      ) ??
+      this.orchestrator.store.findUnresolvedApprovalEvent(
+        params.projectId,
+        params.agentId,
+        params.callId
+      );
+    if (!persisted) {
+      return liveRes;
+    }
+
+    const resolvedEvent = this.orchestrator.recordEvent({
+      projectId: params.projectId,
+      agentId: params.agentId,
+      runId: persisted.runId,
+      ...(persisted.groupId !== undefined ? { groupId: persisted.groupId } : {}),
+      timestamp: this.nowFn(),
+      payload: {
+        type: 'tool.approval_resolved',
+        callId: persisted.callId,
+        toolName: persisted.toolName,
+        approved: params.approved,
+        ...(params.feedback !== undefined ? { feedback: params.feedback } : {})
+      }
+    });
+    await this.trace.appendEvent(resolvedEvent).catch(() => {});
+
+    const session = this.getOrCreateSession(agent.agentId);
+    if (params.approved && params.rememberForSession) {
+      for (const ruleKey of buildToolPermissionRuleKeys(persisted.toolName, persisted.args)) {
+        session.sessionAllowRules.add(ruleKey);
+      }
+    }
+
+    if (params.approved && !this.closed && !session.activeRun) {
+      const argsPreview = JSON.stringify(persisted.args).slice(0, 600);
+      const feedbackNote = params.feedback ? ` User note: "${params.feedback}".` : '';
+      const continuationPrompt = `${AUTO_RESUME_PROMPT_PREFIX} The user approved your pre-restart pending tool call "${persisted.toolName}" (args: ${argsPreview}).${feedbackNote} Re-execute "${persisted.toolName}" if still needed and continue the task seamlessly.`;
+      const run = this.launchRun(project, agent, {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: continuationPrompt,
+        userMessageSource: 'system',
+        suppressUserMessageEvent: true
+      });
+      void run.promise.catch((err) => {
+        this.onRunError?.(err, {
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          runId: run.runId
+        });
+      });
+    } else if (!params.approved && !session.activeRun) {
+      await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch(() => {});
+    }
+
+    return {
+      ok: true,
+      callId: params.callId,
+      approved: params.approved
+    };
   }
 
   async answerUserChoice(
     params: SessionAnswerChoiceRpcParams
   ): Promise<SessionAnswerChoiceRpcResult> {
-    this.assertAgentInProject(params.projectId, params.agentId);
-    return this.interactions.answerUserChoice(params);
+    const { project, agent } = this.assertAgentInProject(params.projectId, params.agentId);
+    const liveRes = await this.interactions.answerUserChoice(params);
+    if (liveRes.ok) {
+      return liveRes;
+    }
+
+    // v0.6.0: Handle persisted pre-restart user choice in SQLite when no in-memory waiter exists.
+    const persisted =
+      this.orchestrator.store.findUnresolvedChoiceEvent(
+        params.projectId,
+        params.agentId,
+        params.callId,
+        params.runId
+      ) ??
+      this.orchestrator.store.findUnresolvedChoiceEvent(
+        params.projectId,
+        params.agentId,
+        params.callId
+      );
+    if (!persisted) {
+      return liveRes;
+    }
+
+    const resolvedEvent = this.orchestrator.recordEvent({
+      projectId: params.projectId,
+      agentId: params.agentId,
+      runId: persisted.runId,
+      ...(persisted.groupId !== undefined ? { groupId: persisted.groupId } : {}),
+      timestamp: this.nowFn(),
+      payload: {
+        type: 'interaction.choice_resolved',
+        callId: persisted.callId,
+        selectedOptionIds: [...params.selectedOptionIds],
+        ...(params.customText !== undefined ? { customText: params.customText } : {}),
+        ...(params.cancelled !== undefined ? { cancelled: params.cancelled } : {})
+      }
+    });
+    await this.trace.appendEvent(resolvedEvent).catch(() => {});
+
+    const session = this.getOrCreateSession(agent.agentId);
+    if (!params.cancelled && !this.closed && !session.activeRun) {
+      const selectedLabels = params.selectedOptionIds.map(
+        (id) => persisted.options.find((opt) => opt.id === id)?.label ?? id
+      );
+      const choiceSummary = [
+        ...(selectedLabels.length > 0 ? [selectedLabels.join(', ')] : []),
+        ...(params.customText?.trim() ? [params.customText.trim()] : [])
+      ].join(' — ');
+      const continuationPrompt = `${AUTO_RESUME_PROMPT_PREFIX} The user answered your question "${persisted.question}" with: "${choiceSummary || 'Confirmed'}". Continue the task seamlessly using this decision.`;
+      const run = this.launchRun(project, agent, {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: continuationPrompt,
+        userMessageSource: 'system',
+        suppressUserMessageEvent: true
+      });
+      void run.promise.catch((err) => {
+        this.onRunError?.(err, {
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          runId: run.runId
+        });
+      });
+    } else if (!session.activeRun) {
+      await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch(() => {});
+    }
+
+    return {
+      ok: true,
+      callId: params.callId,
+      ...(params.cancelled ? { cancelled: true } : {})
+    };
+  }
+
+  /**
+   * Explicitly compacts an idle agent session into a refreshed Tier-2 `AnchoredStateCard`
+   * while keeping canonical `session_messages` intact (`session.compact`, `v0.6.0`).
+   */
+  async compactSession(params: SessionCompactRpcParams): Promise<SessionCompactRpcResult> {
+    const { project, agent } = this.assertAgentInProject(params.projectId, params.agentId);
+    const session = this.getOrCreateSession(agent.agentId);
+    if (session.activeRun) {
+      throw new OrchestratorValidationError(
+        `Cannot compact session while agent "${agent.agentId}" has an active run.`
+      );
+    }
+    if (!this.provider) {
+      throw new OrchestratorValidationError(
+        'Session compaction requires a configured native model provider.'
+      );
+    }
+
+    const model = await this.resolveModel(agent, this.fallbackModelId);
+    const provider =
+      typeof this.provider === 'function' ? await this.provider(agent, model) : this.provider;
+    const allowedTiers = this.resolveAllowedTiersForAgent(project.projectId, agent.agentId, model);
+    const effectiveWorkspaceRoot =
+      agent.isolationMode === 'git_worktree' && agent.worktreePath
+        ? agent.worktreePath
+        : project.workspaceRoot;
+
+    const kernel = new NativeRuntimeKernel(
+      {
+        provider,
+        tools: [],
+        trace: this.trace,
+        anchors: this.anchors,
+        ...(this.knowledge !== undefined ? { knowledge: this.knowledge } : {})
+      },
+      this.kernelOptions
+    );
+
+    const compactRunId = `compact_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const customInstructions = this.getGeneralPreferences?.().customInstructions?.trim();
+    const result = await kernel.compactSessionNow({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: compactRunId,
+      sessionId: agent.agentId,
+      workspaceRoot: effectiveWorkspaceRoot,
+      model,
+      messages: cloneCanonicalMessages(session.messages),
+      ...(params.focus?.trim() ? { focusInstruction: params.focus.trim() } : {}),
+      ...(customInstructions ? { customInstructions } : {}),
+      ...(this.knowledge !== undefined ? { knowledgeAllowedTiers: allowedTiers } : {}),
+      tokenEstimator: this.getTokenEstimatorForModel(model.id),
+      projectionCache: session.projectionCache,
+      seq: this.orchestrator.getLatestEventSeq(project.projectId)
+    });
+
+    if (result.compacted) {
+      const recorded = this.orchestrator.recordEvent({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        runId: compactRunId,
+        timestamp: this.nowFn(),
+        payload: result.event.payload
+      });
+      await this.trace.appendEvent(recorded).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      compacted: result.compacted,
+      beforeTokens: result.beforeTokens,
+      afterTokens: result.afterTokens
+    };
+  }
+
+  /**
+   * Generates a concise one-shot text completion (e.g. for `workspace.gitGenerateCommitMessage`)
+   * without mutating any agent session history (`v0.6.0`).
+   */
+  async generateShortTextWithModel(
+    prompt: string,
+    options: { projectId: string; agentId?: string; modelId?: string }
+  ): Promise<{ message: string; modelId: string } | null> {
+    if (!this.provider) {
+      return null;
+    }
+    let refAgent: AgentInstanceSummary | undefined;
+    if (options.agentId) {
+      refAgent = this.orchestrator.store.getAgent(options.agentId);
+    }
+    if (!refAgent) {
+      refAgent = this.orchestrator.store.listProjectAgents(options.projectId)[0];
+    }
+    const syntheticAgent: AgentInstanceSummary = refAgent ?? {
+      agentId: 'git-commit-helper',
+      projectId: options.projectId,
+      displayName: 'Git Helper',
+      engineType: 'native',
+      modelId: options.modelId?.trim() || this.fallbackModelId || 'gpt-4.1',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WAITING',
+      createdAt: this.nowFn()
+    };
+    const effectiveAgent =
+      options.modelId && options.modelId.trim().length > 0
+        ? { ...syntheticAgent, modelId: options.modelId.trim() }
+        : syntheticAgent;
+
+    const model = await this.resolveModel(effectiveAgent, this.fallbackModelId);
+    const provider =
+      typeof this.provider === 'function'
+        ? await this.provider(effectiveAgent, model)
+        : this.provider;
+
+    const textParts: string[] = [];
+    for await (const chunk of provider.streamInference({
+      model,
+      systemPrompt:
+        'You write crisp, accurate single-line Conventional Commits messages. Output only the commit message line.',
+      messages: [
+        {
+          id: 'commit_gen_1',
+          role: 'user',
+          turnIndex: 1,
+          blocks: [{ type: 'text', text: prompt }],
+          createdAt: this.nowFn()
+        }
+      ],
+      tools: [],
+      maxOutputTokens: 120
+    })) {
+      if (chunk.type === 'text_delta') {
+        textParts.push(chunk.delta);
+      }
+    }
+    const message = textParts.join('').trim();
+    return message.length > 0 ? { message, modelId: model.id } : null;
   }
 
   async abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult> {
@@ -2931,12 +3267,15 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     ) {
       const incomingText = params.prompt.trim();
       const incomingImages = params.attachments ?? [];
+      const incomingFiles = params.fileAttachments ?? [];
       while (session.messages.length > 0) {
         const tailMsg = session.messages[session.messages.length - 1];
         if (!tailMsg || tailMsg.role !== 'user') {
           break;
         }
-        const tailText = extractCanonicalMessageText(tailMsg).trim();
+        const { userText: rawTailUserText, parsedAttachments: tailFiles } =
+          splitUserBlocksAndFileAttachments(tailMsg.blocks);
+        const tailText = rawTailUserText.trim();
         if (isInternalSystemUserPromptText(tailText) || tailText !== incomingText) {
           break;
         }
@@ -2946,7 +3285,14 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         const sameImages =
           tailImages.length === incomingImages.length &&
           tailImages.every((img, idx) => img.dataBase64 === incomingImages[idx]?.dataBase64);
-        if (!sameImages) {
+        const sameFiles =
+          tailFiles.length === incomingFiles.length &&
+          tailFiles.every(
+            (f, idx) =>
+              f.fileName === incomingFiles[idx]?.fileName &&
+              f.textContent === incomingFiles[idx]?.textContent
+          );
+        if (!sameImages || !sameFiles) {
           break;
         }
         session.messages.pop();
@@ -2972,7 +3318,11 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         id: prePersistedUserMessageId,
         role: 'user',
         turnIndex: nextTurn,
-        blocks: buildUserContentBlocksForHost(params.prompt, params.attachments),
+        blocks: buildUserContentBlocksForHost(
+          params.prompt,
+          params.attachments,
+          params.fileAttachments
+        ),
         createdAt: this.nowFn()
       };
       try {
@@ -3112,6 +3462,62 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         Boolean(this.swarmEngine?.hasSwarmForAgent(agent.agentId));
 
       const effectiveSource = params.userMessageSource ?? 'user';
+
+      // v0.6.0: Capture pre-turn shadow-Git workspace checkpoint BEFORE any mutating tool runs.
+      if (
+        effectiveSource === 'user' &&
+        prePersistedUserMessageId &&
+        this.checkpointManager &&
+        project.projectId !== GENERAL_WORKSPACE_PROJECT_ID
+      ) {
+        const captured = await this.checkpointManager
+          .captureCheckpoint({
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            messageId: prePersistedUserMessageId,
+            workspaceRoot: effectiveWorkspaceRoot,
+            now: this.nowFn()
+          })
+          .catch(() => null);
+        if (captured) {
+          try {
+            this.orchestrator.store.upsertMessageCheckpoint(captured);
+          } catch {
+            // Best-effort checkpoint metadata persistence
+          }
+        }
+      }
+
+      // v0.6.0: When user responds after a plan paused with `awaitingApproval: true` (e.g. clicking
+      // `[同意执行方案]`), clear `awaitingApproval` and broadcast `plan.updated` immediately.
+      if (effectiveSource === 'user' && !/^\/plan(?:\s|$)/i.test(params.prompt)) {
+        const existingPlan = this.orchestrator.store.getAgentPlan(agent.agentId);
+        if (existingPlan?.awaitingApproval) {
+          const approvedPlan: AgentPlanSnapshot = {
+            ...existingPlan,
+            awaitingApproval: false,
+            updatedAt: this.nowFn()
+          };
+          try {
+            this.orchestrator.store.upsertAgentPlan(project.projectId, approvedPlan);
+            const planEv = this.orchestrator.recordEvent({
+              projectId: project.projectId,
+              agentId: agent.agentId,
+              runId,
+              ...(groupId !== undefined ? { groupId } : {}),
+              timestamp: approvedPlan.updatedAt,
+              payload: {
+                type: 'plan.updated',
+                plan: approvedPlan
+              }
+            });
+            await this.trace.appendEvent(planEv).catch(() => {});
+          } catch {
+            // Best-effort plan transition
+          }
+        }
+      }
+
       context = {
         project,
         agent,
@@ -3161,7 +3567,11 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
                 id: userMsgId,
                 role: 'user',
                 turnIndex: turn,
-                blocks: buildUserContentBlocksForHost(params.prompt, params.attachments),
+                blocks: buildUserContentBlocksForHost(
+                  params.prompt,
+                  params.attachments,
+                  params.fileAttachments
+                ),
                 createdAt: this.nowFn()
               };
               session.messages = [...priorCanonicalMessages, persistedMsg];
@@ -3184,6 +3594,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
                   source: recordedSource,
                   ...(params.attachments && params.attachments.length > 0
                     ? { attachments: params.attachments.map((a) => ({ ...a })) }
+                    : {}),
+                  ...(params.fileAttachments && params.fileAttachments.length > 0
+                    ? { fileAttachments: params.fileAttachments.map((f) => ({ ...f })) }
                     : {})
                 }
               });
@@ -3308,14 +3721,39 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     const runMode =
       project.projectId === GENERAL_WORKSPACE_PROJECT_ID ? 'general_chat' : 'workspace';
     const customInstructions = this.getGeneralPreferences?.().customInstructions?.trim();
+    const skillsAndMemorySection = await this.skillsManager
+      ?.buildSystemContextSection(project.projectId)
+      .catch(() => undefined);
     const swarmAddendum = this.swarmEngine?.getSwarmSystemPromptAddendum(
       project.projectId,
       agent.agentId,
       context.swarmMode
     );
-    const systemPromptOverride = swarmAddendum
-      ? `${this.kernelOptions?.baseSystemPrompt ?? (runMode === 'general_chat' ? GENERAL_CHAT_SYSTEM_PROMPT : DEFAULT_SYSTEM_PROMPT)}\n\n${swarmAddendum}`
-      : undefined;
+    const isPlanSlash = /^\/plan(?:\s|$)/i.test(params.prompt);
+    const isLearnSlash = /^\/learn(?:\s|$)/i.test(params.prompt);
+    const slashModeAddendum = isPlanSlash
+      ? [
+          '## Plan Mode (/plan)',
+          'Inspect relevant context read-only first, then call `update_plan` with concrete ordered steps (`status: "pending"`) and `awaitingApproval: true`.',
+          'Present a concise plan summary and wait for user approval before mutating files.'
+        ].join('\n')
+      : isLearnSlash
+        ? [
+            '## Rule Distillation Mode (/learn)',
+            'Distill the permanent engineering lesson, convention, or user preference from this conversation and persist it with `record_learned_rule` (`scope: "project"` for repository rules or `scope: "global"` for cross-project preferences), then confirm concisely.'
+          ].join('\n')
+        : undefined;
+
+    const extraSystemSections = [skillsAndMemorySection, swarmAddendum, slashModeAddendum].filter(
+      (section): section is string => Boolean(section && section.trim().length > 0)
+    );
+    const baseSystemPrompt =
+      this.kernelOptions?.baseSystemPrompt ??
+      (runMode === 'general_chat' ? GENERAL_CHAT_SYSTEM_PROMPT : DEFAULT_SYSTEM_PROMPT);
+    const systemPromptOverride =
+      extraSystemSections.length > 0
+        ? `${baseSystemPrompt}\n\n${extraSystemSections.join('\n\n')}`
+        : undefined;
 
     await this.refreshKnownDocClearances(project.projectId, session);
     const priorCanonical = context.priorCanonicalMessages;
@@ -3349,6 +3787,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       userPrompt: params.prompt,
       ...(params.attachments && params.attachments.length > 0
         ? { attachments: params.attachments }
+        : {}),
+      ...(params.fileAttachments && params.fileAttachments.length > 0
+        ? { fileAttachments: params.fileAttachments }
         : {}),
       userMessageSource: context.userMessageSource === 'system' ? 'wakeup' : context.userMessageSource,
       ...(systemPromptOverride !== undefined ? { systemPrompt: systemPromptOverride } : {}),
@@ -3738,7 +4179,11 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       id: userMessageId,
       role: 'user',
       turnIndex: baseTurn,
-      blocks: buildUserContentBlocksForHost(params.prompt, params.attachments),
+      blocks: buildUserContentBlocksForHost(
+        params.prompt,
+        params.attachments,
+        params.fileAttachments
+      ),
       createdAt: this.nowFn()
     };
 
@@ -3755,7 +4200,13 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         messageId: userMessage.id,
         turn: baseTurn,
         text: params.prompt,
-        source: context.userMessageSource === 'wakeup' ? 'wakeup' : 'user'
+        source: context.userMessageSource === 'wakeup' ? 'wakeup' : 'user',
+        ...(params.attachments && params.attachments.length > 0
+          ? { attachments: params.attachments.map((a) => ({ ...a })) }
+          : {}),
+        ...(params.fileAttachments && params.fileAttachments.length > 0
+          ? { fileAttachments: params.fileAttachments.map((f) => ({ ...f })) }
+          : {})
       });
     };
 
@@ -4159,13 +4610,69 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         ...(swarmContext?.initialGoal ? { initialGoal: swarmContext.initialGoal } : {})
       }) ?? [];
 
+    const planTools = createPlanTools(
+      async (plan, ctx) => {
+        const normalizedPlan: AgentPlanSnapshot = {
+          ...plan,
+          agentId: agent.agentId,
+          updatedAt: this.nowFn()
+        };
+        try {
+          this.orchestrator.store.upsertAgentPlan(project.projectId, normalizedPlan);
+          const planEv = this.orchestrator.recordEvent({
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            runId: ctx.runId,
+            timestamp: normalizedPlan.updatedAt,
+            payload: {
+              type: 'plan.updated',
+              plan: normalizedPlan
+            }
+          });
+          await this.trace.appendEvent(planEv).catch(() => {});
+        } catch {
+          // Best-effort plan persistence & broadcast
+        }
+      },
+      { now: this.nowFn }
+    );
+
+    const skillsManager = this.skillsManager;
+    const memoryTools: SandboxedTool[] = skillsManager
+      ? createMemoryTools(async (input) => {
+          const effectiveScope =
+            input.scope === 'project' && project.projectId === GENERAL_WORKSPACE_PROJECT_ID
+              ? 'global'
+              : input.scope;
+          const formattedRule = input.category
+            ? `[${input.category.trim()}] ${input.rule}`
+            : input.rule;
+          const updated = await skillsManager.updateMemory({
+            scope: effectiveScope,
+            ...(effectiveScope === 'project' ? { projectId: project.projectId } : {}),
+            appendRule: formattedRule
+          });
+          return {
+            ok: true,
+            filePath: updated.filePath
+          };
+        })
+      : [];
+
+    const browserTools: SandboxedTool[] = this.browserDriver
+      ? createBrowserTools(this.browserDriver)
+      : [];
+
     const extraTools = this.getExtraTools?.() ?? [];
     const mergedCoreAndLayer2 = mergeSandboxedTools([...baseTools, ...generalTools], [
       ...peerTools,
       ...collabTools,
       ...kbTools,
       ...recallTools,
-      ...swarmTools
+      ...swarmTools,
+      ...planTools,
+      ...memoryTools,
+      ...browserTools
     ]);
     if (extraTools.length === 0) {
       return mergedCoreAndLayer2;

@@ -43,6 +43,8 @@ import type {
   McpTestServerRpcResult,
   McpUpsertServerRpcParams,
   McpUpsertServerRpcResult,
+  MemoryUpdateRpcParams,
+  MemoryUpdateRpcResult,
   ModelListConfiguredRpcResult,
   ModelListProfilesRpcResult,
   ModelProfile,
@@ -78,24 +80,48 @@ import type {
   SessionAnswerChoiceRpcResult,
   SessionApproveToolRpcParams,
   SessionApproveToolRpcResult,
+  SessionCompactRpcParams,
+  SessionCompactRpcResult,
+  SessionExtractFileAttachmentRpcParams,
+  SessionExtractFileAttachmentRpcResult,
   SessionGetHistoryRpcParams,
   SessionGetHistoryRpcResult,
   SessionRewindToMessageRpcParams,
   SessionRewindToMessageRpcResult,
+  SessionSearchMessagesRpcParams,
+  SessionSearchMessagesRpcResult,
   SessionSendRpcParams,
   SessionSendRpcResult,
   SessionSideChatRpcParams,
   SessionSideChatRpcResult,
   SessionSubscribeRpcParams,
   SessionSubscribeRpcResult,
+  SkillsDeleteRpcParams,
+  SkillsDeleteRpcResult,
+  SkillsGetRpcParams,
+  SkillsGetRpcResult,
+  SkillsImportExternalRpcParams,
+  SkillsImportExternalRpcResult,
+  SkillsListRpcParams,
+  SkillsListRpcResult,
+  SkillsToggleRpcParams,
+  SkillsToggleRpcResult,
+  SkillsUpsertRpcParams,
+  SkillsUpsertRpcResult,
   SwarmGetSessionRpcParams,
   SwarmGetSessionRpcResult,
   SwarmGetWorkerMessagesRpcParams,
   SwarmGetWorkerMessagesRpcResult,
   SwarmStopAllRpcParams,
   SwarmStopAllRpcResult,
+  WorkspaceGitCommitRpcParams,
+  WorkspaceGitCommitRpcResult,
   WorkspaceGitDiffRpcParams,
   WorkspaceGitDiffRpcResult,
+  WorkspaceGitDiscardRpcParams,
+  WorkspaceGitDiscardRpcResult,
+  WorkspaceGitGenerateCommitMessageRpcParams,
+  WorkspaceGitGenerateCommitMessageRpcResult,
   WorkspaceIsolationMode,
   WorktreeDeleteAction,
   WorkspaceListTreeRpcParams,
@@ -1362,6 +1388,97 @@ export class DaemonGatewayClient {
     signal?: AbortSignal
   ): Promise<SwarmGetWorkerMessagesRpcResult> {
     return this.call('swarm.getWorkerMessages', params, signal);
+  }
+
+  compactSession(
+    params: SessionCompactRpcParams,
+    signal?: AbortSignal
+  ): Promise<SessionCompactRpcResult> {
+    return this.call('session.compact', params, signal, 90_000);
+  }
+
+  searchSessionMessages(
+    params: SessionSearchMessagesRpcParams,
+    signal?: AbortSignal
+  ): Promise<SessionSearchMessagesRpcResult> {
+    return this.call('session.searchMessages', params, signal);
+  }
+
+  extractFileAttachment(
+    params: SessionExtractFileAttachmentRpcParams,
+    signal?: AbortSignal
+  ): Promise<SessionExtractFileAttachmentRpcResult> {
+    return this.call('session.extractFileAttachment', params, signal, 60_000);
+  }
+
+  gitDiscardWorkspace(
+    params: WorkspaceGitDiscardRpcParams,
+    signal?: AbortSignal
+  ): Promise<WorkspaceGitDiscardRpcResult> {
+    return this.call('workspace.gitDiscard', params, signal);
+  }
+
+  gitCommitWorkspace(
+    params: WorkspaceGitCommitRpcParams,
+    signal?: AbortSignal
+  ): Promise<WorkspaceGitCommitRpcResult> {
+    return this.call('workspace.gitCommit', params, signal);
+  }
+
+  gitGenerateCommitMessage(
+    params: WorkspaceGitGenerateCommitMessageRpcParams,
+    signal?: AbortSignal
+  ): Promise<WorkspaceGitGenerateCommitMessageRpcResult> {
+    return this.call('workspace.gitGenerateCommitMessage', params, signal, 60_000);
+  }
+
+  listSkills(
+    params: SkillsListRpcParams = {},
+    signal?: AbortSignal
+  ): Promise<SkillsListRpcResult> {
+    return this.call('skills.list', params, signal);
+  }
+
+  getSkill(
+    params: SkillsGetRpcParams,
+    signal?: AbortSignal
+  ): Promise<SkillsGetRpcResult> {
+    return this.call('skills.get', params, signal);
+  }
+
+  upsertSkill(
+    params: SkillsUpsertRpcParams,
+    signal?: AbortSignal
+  ): Promise<SkillsUpsertRpcResult> {
+    return this.call('skills.upsert', params, signal);
+  }
+
+  toggleSkill(
+    params: SkillsToggleRpcParams,
+    signal?: AbortSignal
+  ): Promise<SkillsToggleRpcResult> {
+    return this.call('skills.toggle', params, signal);
+  }
+
+  deleteSkill(
+    params: SkillsDeleteRpcParams,
+    signal?: AbortSignal
+  ): Promise<SkillsDeleteRpcResult> {
+    return this.call('skills.delete', params, signal);
+  }
+
+  importExternalSkills(
+    params: SkillsImportExternalRpcParams = {},
+    signal?: AbortSignal
+  ): Promise<SkillsImportExternalRpcResult> {
+    return this.call('skills.importExternal', params, signal, 60_000);
+  }
+
+  updateMemory(
+    params: MemoryUpdateRpcParams,
+    signal?: AbortSignal
+  ): Promise<MemoryUpdateRpcResult> {
+    return this.call('memory.update', params, signal);
   }
 
   private async buildHttpError(response: Response, fallbackPrefix: string): Promise<DaemonHttpError> {

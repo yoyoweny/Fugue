@@ -21,7 +21,10 @@ import {
   type ProjectWorkspace,
   type ReasoningEffortLevel,
   type SessionGetHistoryRpcResult,
+  type SessionSearchMessagesRpcParams,
+  type SessionSearchMessagesRpcResult,
   type TaskStatus,
+  type UserChoiceRequest,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
 import {
@@ -607,15 +610,27 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       permissionMode = normalized;
     }
 
-    const updated = this.store.updateAgentConfig({
-      agentId,
-      ...(displayName !== undefined ? { displayName } : {}),
-      ...(engineType !== undefined ? { engineType } : {}),
-      ...(modelId !== undefined ? { modelId } : {}),
-      ...(isolationMode !== undefined ? { isolationMode } : {}),
-      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-      ...(permissionMode !== undefined ? { permissionMode } : {})
-    });
+    let archived: boolean | undefined;
+    if (params.archived !== undefined) {
+      if (typeof params.archived !== 'boolean') {
+        throw new OrchestratorValidationError('Agent archived flag must be a boolean.');
+      }
+      archived = params.archived;
+    }
+
+    const updated = this.store.updateAgentConfig(
+      {
+        agentId,
+        ...(displayName !== undefined ? { displayName } : {}),
+        ...(engineType !== undefined ? { engineType } : {}),
+        ...(modelId !== undefined ? { modelId } : {}),
+        ...(isolationMode !== undefined ? { isolationMode } : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        ...(permissionMode !== undefined ? { permissionMode } : {}),
+        ...(archived !== undefined ? { archived } : {})
+      },
+      this.nowFn()
+    );
     if (!updated) {
       throw new OrchestratorNotFoundError(`Agent not found: ${agentId}`);
     }
@@ -1395,6 +1410,7 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     options?: {
       limit?: number;
       livePendingApprovals?: readonly PersistedPendingApproval[];
+      livePendingChoices?: readonly UserChoiceRequest[];
     }
   ): SessionGetHistoryRpcResult {
     const project = this.store.getProject(projectId);
@@ -1411,6 +1427,16 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       );
     }
     return this.store.getAgentHistory(projectId, agentId, options);
+  }
+
+  searchMessages(params: SessionSearchMessagesRpcParams): SessionSearchMessagesRpcResult {
+    if (params.projectId !== undefined && params.projectId.trim().length > 0) {
+      const project = this.store.getProject(params.projectId.trim());
+      if (!project) {
+        throw new OrchestratorNotFoundError(`Project not found: ${params.projectId}`);
+      }
+    }
+    return this.store.searchMessages(params);
   }
 
   listEventsSince(projectId: string, lastSeenSeq: number, limit?: number): EventEnvelope[] {

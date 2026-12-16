@@ -1,7 +1,42 @@
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { app, type BrowserWindow } from 'electron';
 import { autoUpdater, type ProgressInfo, type UpdateInfo } from 'electron-updater';
+import { resolvePersistentDataDir } from './paths';
 
 export const READ_ONLY_VOLUME_PREFIX = 'READ_ONLY_VOLUME:';
+
+export type ElectronUpdateChannel = 'stable' | 'beta';
+
+const UPDATER_CHANNEL_FILE = 'updater-channel.json';
+
+function normalizeUpdateChannel(raw: unknown): ElectronUpdateChannel {
+  return raw === 'beta' ? 'beta' : 'stable';
+}
+
+function readPersistedUpdateChannel(): ElectronUpdateChannel {
+  try {
+    const filePath = path.join(resolvePersistentDataDir(), UPDATER_CHANNEL_FILE);
+    if (!existsSync(filePath)) {
+      return 'stable';
+    }
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { channel?: unknown };
+    return normalizeUpdateChannel(parsed?.channel);
+  } catch {
+    return 'stable';
+  }
+}
+
+function writePersistedUpdateChannel(channel: ElectronUpdateChannel): void {
+  try {
+    const filePath = path.join(resolvePersistentDataDir(), UPDATER_CHANNEL_FILE);
+    const tmpPath = `${filePath}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify({ channel }, null, 2) + '\n', 'utf8');
+    renameSync(tmpPath, filePath);
+  } catch {
+    // Non-fatal: keep in-memory channel active even if disk write fails.
+  }
+}
 
 export interface ElectronAppUpdateInfo {
   version: string;
@@ -41,6 +76,7 @@ export class ElectronUpdaterController {
   private mainWindow: BrowserWindow | null = null;
   private readonly beforeInstallShutdown: () => Promise<void>;
   private hasDownloadedUpdate = false;
+  private channel: ElectronUpdateChannel = 'stable';
 
   constructor(beforeInstallShutdown: () => Promise<void>) {
     this.beforeInstallShutdown = beforeInstallShutdown;
@@ -48,7 +84,8 @@ export class ElectronUpdaterController {
     // Store explicitly drives check -> download (with progress bar) -> restart
     autoUpdater.autoDownload = false;
     autoUpdater.autoInstallOnAppQuit = false;
-    autoUpdater.allowPrerelease = false;
+    autoUpdater.allowDowngrade = false;
+    this.applyChannel(readPersistedUpdateChannel());
 
     autoUpdater.on('download-progress', (progress: ProgressInfo) => {
       this.emitProgress(progress.transferred, progress.total);
@@ -57,6 +94,32 @@ export class ElectronUpdaterController {
     autoUpdater.on('update-downloaded', () => {
       this.hasDownloadedUpdate = true;
     });
+  }
+
+  private applyChannel(nextChannel: ElectronUpdateChannel): void {
+    this.channel = nextChannel;
+    autoUpdater.channel = nextChannel === 'beta' ? 'beta' : 'latest';
+    autoUpdater.allowPrerelease = nextChannel === 'beta';
+  }
+
+  syncPersistedChannel(): ElectronUpdateChannel {
+    const persisted = readPersistedUpdateChannel();
+    this.applyChannel(persisted);
+    return persisted;
+  }
+
+  getChannel(): ElectronUpdateChannel {
+    return this.channel;
+  }
+
+  setChannel(rawChannel: unknown): ElectronUpdateChannel {
+    const nextChannel = normalizeUpdateChannel(rawChannel);
+    if (nextChannel !== this.channel) {
+      this.hasDownloadedUpdate = false;
+    }
+    this.applyChannel(nextChannel);
+    writePersistedUpdateChannel(nextChannel);
+    return nextChannel;
   }
 
   attachWindow(win: BrowserWindow | null): void {

@@ -1,11 +1,14 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type {
-  EmbeddingProvider,
-  KnowledgeIngestionPipeline,
-  SqliteKnowledgeStore,
-  SqliteTemporalKnowledgeEngine
+import path from 'node:path';
+import {
+  extractDocumentTextFromBuffer,
+  type EmbeddingProvider,
+  type KnowledgeIngestionPipeline,
+  type SqliteKnowledgeStore,
+  type SqliteTemporalKnowledgeEngine
 } from '@fugue/knowledge';
 import {
   clampSwarmMaxWorkers,
@@ -21,10 +24,13 @@ import {
   type BridgeConfigureRpcParams,
   type BridgeListStatusRpcResult,
   type BridgeStatusSummary,
+  type ChatFileAttachment,
   type ChatImageAttachment,
   type DaemonHandshakeBeacon,
   type EventEnvelope,
   type ExplicitReasoningEffort,
+  type ExtractedDocumentFormat,
+  type ExternalSkillImportSource,
   type ImageAttachmentMimeType,
   type JsonRpcErrorFrame,
   type JsonRpcRequest,
@@ -41,6 +47,7 @@ import {
   type McpTestServerRpcResult,
   type McpUpsertServerRpcParams,
   type McpUpsertServerRpcResult,
+  type MemoryUpdateRpcResult,
   type ModelListConfiguredRpcResult,
   type ModelListProfilesRpcResult,
   type ModelProfile,
@@ -66,21 +73,33 @@ import {
   type SessionAnswerChoiceRpcResult,
   type SessionApproveToolRpcParams,
   type SessionApproveToolRpcResult,
+  type SessionCompactRpcParams,
+  type SessionCompactRpcResult,
+  type SessionExtractFileAttachmentRpcResult,
   type SessionGetHistoryRpcResult,
   type SessionRewindToMessageRpcParams,
   type SessionRewindToMessageRpcResult,
+  type SessionSearchMessagesRpcResult,
   type SessionSendRpcParams,
   type SessionSendRpcResult,
   type SessionSideChatRpcParams,
   type SessionSideChatRpcResult,
   type SessionSubscribeRpcResult,
   type SideChatMessageItem,
+  type SkillScope,
+  type SkillsDeleteRpcResult,
+  type SkillsGetRpcResult,
+  type SkillsImportExternalRpcResult,
+  type SkillsListRpcResult,
+  type SkillsToggleRpcResult,
+  type SkillsUpsertRpcResult,
   type SwarmGetSessionRpcResult,
   type SwarmGetWorkerMessagesRpcResult,
   type SwarmSessionSnapshot,
   type SwarmStopAllRpcResult,
   type ThinkingMetadataSource,
   type ThinkingSupportMode,
+  type UpdateChannel,
   type UserChoiceRequest,
   type WorkspaceWritePolicy
 } from '@fugue/protocol';
@@ -93,7 +112,7 @@ import {
   redactKeyFragments,
   type ModelRegistry
 } from '@fugue/providers';
-import { SandboxViolationError } from '@fugue/tools';
+import { assertPathInSandbox, SandboxViolationError } from '@fugue/tools';
 import {
   CrossProjectIsolationError,
   GENERAL_WORKSPACE_PROJECT_ID,
@@ -108,10 +127,11 @@ import {
 } from './orchestrator.js';
 import { normalizeProviderId, requireProvider, type LocalProviderVault } from './provider-vault.js';
 import type { AdaptiveResourceGovernor } from './resource-governor.js';
-import { registerKnowledgeBaseRpcMethods } from './rpc/kb-rpc.js';
+import { isBlockedSensitiveKbPath, registerKnowledgeBaseRpcMethods } from './rpc/kb-rpc.js';
 import { registerProjectAndAgentRpcMethods } from './rpc/project-rpc.js';
 import {
   isRecord,
+  readRpcOptionalBoolean,
   readRpcOptionalExplicitEffort,
   readRpcOptionalFiniteNumber,
   readRpcOptionalPermissionMode,
@@ -134,11 +154,13 @@ import {
   type RuntimeSettingsStore,
   type StoredBridgeEngineType
 } from './runtime-config.js';
+import type { SkillsManager } from './skills-manager.js';
 import { GitWorktreeManager } from './worktree-manager.js';
 
 export type RpcMethodHandler = (params: Record<string, unknown>) => unknown | Promise<unknown>;
 
 export interface GatewaySessionController {
+  isAgentRunning?(agentId: string): boolean;
   listBridgeStatuses?(): Promise<BridgeStatusSummary[]>;
   listPendingApprovals?(filter?: {
     projectId?: string;
@@ -160,8 +182,13 @@ export interface GatewaySessionController {
   answerUserChoice?(params: SessionAnswerChoiceRpcParams): Promise<SessionAnswerChoiceRpcResult>;
   abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult>;
   rewindToMessage?(params: SessionRewindToMessageRpcParams): Promise<SessionRewindToMessageRpcResult>;
+  compactSession?(params: SessionCompactRpcParams): Promise<SessionCompactRpcResult>;
   forkAgent?(params: AgentForkRpcParams): Promise<AgentInstanceSummary>;
   runSideChat?(params: SessionSideChatRpcParams): Promise<SessionSideChatRpcResult>;
+  generateShortTextWithModel?(
+    prompt: string,
+    options: { projectId: string; agentId?: string; modelId?: string }
+  ): Promise<{ message: string; modelId: string } | null>;
 }
 
 export interface GatewaySwarmController {
@@ -239,6 +266,8 @@ export interface LocalDaemonGatewayOptions {
   defaultEmbeddingModel?: string;
   /** Default embedding dimension used by `kb.createCollection` when omitted by caller. Default: `128`. */
   defaultEmbeddingDim?: number;
+  /** Optional Skills & persistent MEMORY.md manager enabling `skills.*` and `memory.update` RPCs (`v0.6.0`). */
+  skillsManager?: SkillsManager;
 }
 
 export interface StartedDaemonGateway {
@@ -280,6 +309,17 @@ const VALID_IMAGE_MIME_TYPES = new Set<ImageAttachmentMimeType>([
   'image/webp',
   'image/gif'
 ]);
+
+const VALID_EXTRACTED_DOC_FORMATS = new Set<ExtractedDocumentFormat>([
+  'markdown',
+  'text',
+  'docx',
+  'pdf',
+  'html'
+]);
+
+const MAX_ATTACHMENT_EXTRACT_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB
+const MAX_ATTACHMENT_TEXT_CHARS = 120_000;
 
 function defaultDialectForProvider(provider: ProviderFamily): ProviderDialect {
   if (provider === 'anthropic') return 'anthropic-messages';
@@ -391,6 +431,77 @@ function parseRpcImageAttachments(
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       ...(width !== undefined ? { width } : {}),
       ...(height !== undefined ? { height } : {})
+    });
+  }
+  return out;
+}
+
+function parseRpcFileAttachments(
+  params: Record<string, unknown>
+): ChatFileAttachment[] | undefined {
+  const raw = params.fileAttachments;
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new OrchestratorValidationError('RPC parameter "fileAttachments" must be an array.');
+  }
+  const out: ChatFileAttachment[] = [];
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    const entry = raw[idx];
+    if (!isRecord(entry)) {
+      throw new OrchestratorValidationError(
+        `RPC parameter "fileAttachments[${idx}]" must be an object.`
+      );
+    }
+    const id =
+      typeof entry.id === 'string' && entry.id.trim().length > 0
+        ? entry.id.trim()
+        : `file_att_${idx + 1}`;
+    const fileName =
+      typeof entry.fileName === 'string' && entry.fileName.trim().length > 0
+        ? entry.fileName.trim()
+        : '';
+    if (!fileName) {
+      throw new OrchestratorValidationError(
+        `RPC parameter "fileAttachments[${idx}].fileName" must be a non-empty string.`
+      );
+    }
+    const rawFormat = typeof entry.format === 'string' ? entry.format.trim() : 'text';
+    const format: ExtractedDocumentFormat = VALID_EXTRACTED_DOC_FORMATS.has(
+      rawFormat as ExtractedDocumentFormat
+    )
+      ? (rawFormat as ExtractedDocumentFormat)
+      : 'text';
+    if (typeof entry.textContent !== 'string') {
+      throw new OrchestratorValidationError(
+        `RPC parameter "fileAttachments[${idx}].textContent" must be a string.`
+      );
+    }
+    const wasTruncated =
+      entry.truncated === true || entry.textContent.length > MAX_ATTACHMENT_TEXT_CHARS;
+    const textContent =
+      entry.textContent.length > MAX_ATTACHMENT_TEXT_CHARS
+        ? entry.textContent.slice(0, MAX_ATTACHMENT_TEXT_CHARS)
+        : entry.textContent;
+    const mimeType =
+      typeof entry.mimeType === 'string' && entry.mimeType.trim().length > 0
+        ? entry.mimeType.trim()
+        : undefined;
+    const sizeBytes =
+      typeof entry.sizeBytes === 'number' &&
+      Number.isFinite(entry.sizeBytes) &&
+      entry.sizeBytes >= 0
+        ? Math.floor(entry.sizeBytes)
+        : undefined;
+    out.push({
+      id,
+      fileName,
+      ...(mimeType !== undefined ? { mimeType } : {}),
+      format,
+      textContent,
+      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+      ...(wasTruncated ? { truncated: true } : {})
     });
   }
   return out;
@@ -580,6 +691,7 @@ export class LocalDaemonGateway {
   private readonly knowledgeStore?: SqliteKnowledgeStore;
   private readonly knowledgeIngestion?: KnowledgeIngestionPipeline;
   private readonly kbEmbeddingController?: GatewayKnowledgeEmbeddingController;
+  private readonly skillsManager?: SkillsManager;
   private readonly defaultEmbeddingModel: string;
   private readonly defaultEmbeddingDim: number;
   private readonly daemonToken: string;
@@ -617,6 +729,7 @@ export class LocalDaemonGateway {
     this.knowledgeStore = options.knowledgeStore;
     this.knowledgeIngestion = options.knowledgeIngestion;
     this.kbEmbeddingController = options.kbEmbeddingController;
+    this.skillsManager = options.skillsManager;
     this.defaultEmbeddingModel = options.defaultEmbeddingModel ?? 'hash-embed-v1';
     this.defaultEmbeddingDim = options.defaultEmbeddingDim ?? 128;
 
@@ -802,7 +915,14 @@ export class LocalDaemonGateway {
 
     registerWorkspaceRpcMethods({
       registerMethod,
-      orchestrator: this.orchestrator
+      orchestrator: this.orchestrator,
+      ...(this.sessionHost?.generateShortTextWithModel
+        ? {
+            generateCommitMessageWithLlm: this.sessionHost.generateShortTextWithModel.bind(
+              this.sessionHost
+            )
+          }
+        : {})
     });
 
     registerKnowledgeBaseRpcMethods({
@@ -889,6 +1009,7 @@ export class LocalDaemonGateway {
       const projectId = readRpcRequiredString(params, 'projectId');
       const agentId = readRpcRequiredString(params, 'agentId');
       const limit = readRpcOptionalFiniteNumber(params, 'limit');
+      const isRunning = Boolean(this.sessionHost?.isAgentRunning?.(agentId));
       const rawPending = this.sessionHost?.listPendingApprovals?.({
         projectId,
         agentId
@@ -908,17 +1029,146 @@ export class LocalDaemonGateway {
         projectId,
         agentId
       });
-      const history = this.orchestrator.getAgentHistory(projectId, agentId, {
+      // When the agent is actively running in memory, live InteractionRegistry lists are authoritative.
+      // When idle (e.g. after daemon restart), fall back to persisted unresolved event_log approvals/choices
+      // if no live waiters exist so pre-restart cards remain actionable via session.approveTool/answerChoice.
+      const effectiveApprovals =
+        isRunning || (livePendingApprovals && livePendingApprovals.length > 0)
+          ? livePendingApprovals
+          : undefined;
+      const effectiveChoices =
+        isRunning || (livePendingChoices && livePendingChoices.length > 0)
+          ? livePendingChoices
+          : undefined;
+      return this.orchestrator.getAgentHistory(projectId, agentId, {
         ...(limit !== undefined ? { limit: Math.floor(limit) } : {}),
-        ...(livePendingApprovals !== undefined ? { livePendingApprovals } : {})
+        ...(effectiveApprovals !== undefined ? { livePendingApprovals: effectiveApprovals } : {}),
+        ...(effectiveChoices !== undefined ? { livePendingChoices: effectiveChoices } : {})
       });
-      return {
-        ...history,
-        ...(livePendingChoices && livePendingChoices.length > 0
-          ? { pendingChoices: [...livePendingChoices] }
-          : {})
-      };
     });
+
+    this.registerMethod('session.searchMessages', (params): SessionSearchMessagesRpcResult => {
+      const query = typeof params.query === 'string' ? params.query : '';
+      const projectId = readRpcOptionalString(params, 'projectId');
+      const includeArchived = readRpcOptionalBoolean(params, 'includeArchived');
+      const limit = readRpcOptionalFiniteNumber(params, 'limit');
+      return this.orchestrator.searchMessages({
+        query,
+        ...(projectId !== undefined ? { projectId } : {}),
+        ...(includeArchived !== undefined ? { includeArchived } : {}),
+        ...(limit !== undefined ? { limit } : {})
+      });
+    });
+
+    this.registerMethod(
+      'session.extractFileAttachment',
+      async (params): Promise<SessionExtractFileAttachmentRpcResult> => {
+        const fileName = readRpcRequiredString(params, 'fileName').trim();
+        const mimeType = readRpcOptionalString(params, 'mimeType')?.trim() || undefined;
+        const rawContentBase64 = readRpcOptionalString(params, 'contentBase64');
+        const rawContentText = readRpcOptionalString(params, 'contentText');
+        const rawFilePath = readRpcOptionalString(params, 'filePath');
+
+        if (isBlockedSensitiveKbPath(fileName) || (rawFilePath && isBlockedSensitiveKbPath(rawFilePath))) {
+          throw new OrchestratorValidationError(
+            `Blocked sensitive file "${fileName}" cannot be attached.`
+          );
+        }
+
+        let bytes: Uint8Array;
+        if (rawContentBase64 !== undefined && rawContentBase64.length > 0) {
+          const buf = Buffer.from(rawContentBase64, 'base64');
+          if (buf.byteLength > MAX_ATTACHMENT_EXTRACT_FILE_BYTES) {
+            throw new OrchestratorValidationError(
+              `File "${fileName}" exceeds the 20 MiB chat attachment limit.`
+            );
+          }
+          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        } else if (rawContentText !== undefined) {
+          const buf = Buffer.from(rawContentText, 'utf8');
+          if (buf.byteLength > MAX_ATTACHMENT_EXTRACT_FILE_BYTES) {
+            throw new OrchestratorValidationError(
+              `File "${fileName}" exceeds the 20 MiB chat attachment limit.`
+            );
+          }
+          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        } else if (rawFilePath && rawFilePath.trim().length > 0) {
+          const allowedRoots: string[] = [];
+          for (const proj of this.orchestrator.store.listProjects()) {
+            if (proj.workspaceRoot && proj.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
+              allowedRoots.push(proj.workspaceRoot);
+              for (const ag of this.orchestrator.store.listProjectAgents(proj.projectId)) {
+                if (ag.worktreePath) {
+                  allowedRoots.push(ag.worktreePath);
+                }
+              }
+            }
+          }
+          let resolved: string | undefined;
+          for (const root of allowedRoots) {
+            try {
+              const canonRoot = await realpath(path.resolve(root));
+              resolved = await assertPathInSandbox(canonRoot, rawFilePath.trim(), 'read');
+              break;
+            } catch {
+              // Check next registered workspace root
+            }
+          }
+          if (!resolved) {
+            throw new OrchestratorValidationError(
+              `File path "${fileName}" is outside registered workspaces; pass contentBase64 from the desktop file picker.`
+            );
+          }
+          if (isBlockedSensitiveKbPath(resolved)) {
+            throw new OrchestratorValidationError(
+              `Blocked sensitive file "${fileName}" cannot be attached.`
+            );
+          }
+          const st = await stat(resolved).catch(() => undefined);
+          if (!st || !st.isFile()) {
+            throw new OrchestratorNotFoundError(`File not found: ${fileName}`);
+          }
+          if (st.size > MAX_ATTACHMENT_EXTRACT_FILE_BYTES) {
+            throw new OrchestratorValidationError(
+              `File "${fileName}" exceeds the 20 MiB chat attachment limit.`
+            );
+          }
+          const buf = await readFile(resolved);
+          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        } else {
+          throw new OrchestratorValidationError(
+            'RPC method "session.extractFileAttachment" requires contentBase64, contentText, or a sandboxed filePath.'
+          );
+        }
+
+        let extracted: ReturnType<typeof extractDocumentTextFromBuffer>;
+        try {
+          extracted = extractDocumentTextFromBuffer(bytes, fileName);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new OrchestratorValidationError(`Failed to extract "${fileName}": ${detail}`);
+        }
+
+        const truncated = extracted.text.length > MAX_ATTACHMENT_TEXT_CHARS;
+        const textContent = truncated
+          ? extracted.text.slice(0, MAX_ATTACHMENT_TEXT_CHARS)
+          : extracted.text;
+
+        return {
+          attachment: {
+            id: `file_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            fileName,
+            ...(mimeType !== undefined ? { mimeType } : {}),
+            format: extracted.format,
+            textContent,
+            sizeBytes: bytes.byteLength,
+            ...(truncated ? { truncated: true } : {})
+          },
+          ...(extracted.pageCount !== undefined ? { pageCount: extracted.pageCount } : {}),
+          ...(extracted.warning !== undefined ? { warning: extracted.warning } : {})
+        };
+      }
+    );
 
     this.registerMethod('swarm.getSession', (params): SwarmGetSessionRpcResult => {
       const projectId = readRpcRequiredString(params, 'projectId');
@@ -959,8 +1209,12 @@ export class LocalDaemonGateway {
         const projectId = readRpcRequiredString(params, 'projectId');
         const agentId = readRpcRequiredString(params, 'agentId');
         const attachments = parseRpcImageAttachments(params);
+        const fileAttachments = parseRpcFileAttachments(params);
         let prompt: string;
-        if (attachments && attachments.length > 0) {
+        if (
+          (attachments && attachments.length > 0) ||
+          (fileAttachments && fileAttachments.length > 0)
+        ) {
           if (params.prompt === undefined || params.prompt === null) {
             prompt = '';
           } else if (typeof params.prompt === 'string') {
@@ -1011,7 +1265,10 @@ export class LocalDaemonGateway {
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
           ...(permissionMode !== undefined ? { permissionMode } : {}),
           ...(swarmMode !== undefined ? { swarmMode } : {}),
-          ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {})
+          ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
+          ...(fileAttachments !== undefined && fileAttachments.length > 0
+            ? { fileAttachments }
+            : {})
         };
         return sessionHost.sendPrompt(sendParams);
       });
@@ -1024,10 +1281,29 @@ export class LocalDaemonGateway {
             const agentId = readRpcRequiredString(params, 'agentId');
             const messageId = readRpcRequiredString(params, 'messageId');
             const projectId = readRpcOptionalString(params, 'projectId');
+            const restoreFiles = readRpcOptionalBoolean(params, 'restoreFiles');
             return rewindFn({
               agentId,
               messageId,
-              ...(projectId !== undefined ? { projectId } : {})
+              ...(projectId !== undefined ? { projectId } : {}),
+              ...(restoreFiles !== undefined ? { restoreFiles } : {})
+            });
+          }
+        );
+      }
+
+      if (sessionHost.compactSession) {
+        const compactFn = sessionHost.compactSession.bind(sessionHost);
+        this.registerMethod(
+          'session.compact',
+          async (params): Promise<SessionCompactRpcResult> => {
+            const projectId = readRpcRequiredString(params, 'projectId');
+            const agentId = readRpcRequiredString(params, 'agentId');
+            const focus = readRpcOptionalString(params, 'focus');
+            return compactFn({
+              projectId,
+              agentId,
+              ...(focus !== undefined ? { focus } : {})
             });
           }
         );
@@ -1822,16 +2098,164 @@ export class LocalDaemonGateway {
         const rawSwarmMaxWorkers = readRpcOptionalFiniteNumber(params, 'swarmMaxWorkers');
         const swarmMaxWorkers =
           rawSwarmMaxWorkers !== undefined ? clampSwarmMaxWorkers(rawSwarmMaxWorkers) : undefined;
+        const rawUpdateChannel = readRpcOptionalString(params, 'updateChannel');
+        let updateChannel: UpdateChannel | undefined;
+        if (rawUpdateChannel !== undefined) {
+          if (rawUpdateChannel !== 'stable' && rawUpdateChannel !== 'beta') {
+            throw new OrchestratorValidationError(
+              `RPC parameter "updateChannel" must be stable|beta, got "${rawUpdateChannel}".`
+            );
+          }
+          updateChannel = rawUpdateChannel;
+        }
         const patch: PreferencesUpdateRpcParams = {
           ...(customInstructions !== undefined ? { customInstructions } : {}),
           ...(defaultExpandThinking !== undefined ? { defaultExpandThinking } : {}),
           ...(desktopNotifications !== undefined ? { desktopNotifications } : {}),
-          ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {})
+          ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {}),
+          ...(updateChannel !== undefined ? { updateChannel } : {})
         };
         const preferences = await this.runtimeSettings.updateGeneralPreferences(patch);
         return { preferences };
       }
     );
+
+    const skillsManager = this.skillsManager;
+    if (skillsManager) {
+      this.registerMethod('skills.list', async (params): Promise<SkillsListRpcResult> => {
+        const projectId = readRpcOptionalString(params, 'projectId');
+        const rawScope = readRpcOptionalString(params, 'scope');
+        if (rawScope !== undefined && rawScope !== 'global' && rawScope !== 'project') {
+          throw new OrchestratorValidationError(
+            `RPC parameter "scope" must be global|project, got "${rawScope}".`
+          );
+        }
+        return skillsManager.listSkills({
+          ...(projectId !== undefined ? { projectId } : {}),
+          ...(rawScope !== undefined ? { scope: rawScope as SkillScope } : {})
+        });
+      });
+
+      this.registerMethod('skills.get', async (params): Promise<SkillsGetRpcResult> => {
+        const id = readRpcRequiredString(params, 'id');
+        const projectId = readRpcOptionalString(params, 'projectId');
+        return skillsManager.getSkill({
+          id,
+          ...(projectId !== undefined ? { projectId } : {})
+        });
+      });
+
+      this.registerMethod('skills.upsert', async (params): Promise<SkillsUpsertRpcResult> => {
+        const id = readRpcOptionalString(params, 'id');
+        const slug = readRpcOptionalString(params, 'slug');
+        const name = readRpcRequiredString(params, 'name');
+        const description = readRpcOptionalString(params, 'description');
+        const rawScope = readRpcRequiredString(params, 'scope');
+        if (rawScope !== 'global' && rawScope !== 'project') {
+          throw new OrchestratorValidationError(
+            `RPC parameter "scope" must be global|project, got "${rawScope}".`
+          );
+        }
+        const projectId = readRpcOptionalString(params, 'projectId');
+        const enabled = readRpcOptionalBoolean(params, 'enabled');
+        const content =
+          params.content === undefined || params.content === null
+            ? ''
+            : readRpcRequiredString(params, 'content');
+        return skillsManager.upsertSkill({
+          ...(id !== undefined ? { id } : {}),
+          ...(slug !== undefined ? { slug } : {}),
+          name,
+          ...(description !== undefined ? { description } : {}),
+          scope: rawScope,
+          ...(projectId !== undefined ? { projectId } : {}),
+          ...(enabled !== undefined ? { enabled } : {}),
+          content
+        });
+      });
+
+      this.registerMethod('skills.toggle', async (params): Promise<SkillsToggleRpcResult> => {
+        const id = readRpcRequiredString(params, 'id');
+        if (typeof params.enabled !== 'boolean') {
+          throw new OrchestratorValidationError('RPC parameter "enabled" must be a boolean.');
+        }
+        const projectId = readRpcOptionalString(params, 'projectId');
+        return skillsManager.toggleSkill({
+          id,
+          enabled: params.enabled,
+          ...(projectId !== undefined ? { projectId } : {})
+        });
+      });
+
+      this.registerMethod('skills.delete', async (params): Promise<SkillsDeleteRpcResult> => {
+        const id = readRpcRequiredString(params, 'id');
+        const projectId = readRpcOptionalString(params, 'projectId');
+        return skillsManager.deleteSkill({
+          id,
+          ...(projectId !== undefined ? { projectId } : {})
+        });
+      });
+
+      this.registerMethod(
+        'skills.importExternal',
+        async (params): Promise<SkillsImportExternalRpcResult> => {
+          const rawSources = readRpcOptionalStringArray(params, 'sources');
+          const sources = rawSources?.filter(
+            (s): s is ExternalSkillImportSource =>
+              s === 'antigravity' || s === 'claude' || s === 'codex' || s === 'cursor'
+          );
+          const rawTargetScope = readRpcOptionalString(params, 'targetScope');
+          if (
+            rawTargetScope !== undefined &&
+            rawTargetScope !== 'global' &&
+            rawTargetScope !== 'project'
+          ) {
+            throw new OrchestratorValidationError(
+              `RPC parameter "targetScope" must be global|project, got "${rawTargetScope}".`
+            );
+          }
+          const projectId = readRpcOptionalString(params, 'projectId');
+          const importSkills = readRpcOptionalBoolean(params, 'importSkills');
+          const importRules = readRpcOptionalBoolean(params, 'importRules');
+          const importMcp = readRpcOptionalBoolean(params, 'importMcp');
+          const overwriteExisting = readRpcOptionalBoolean(params, 'overwriteExisting');
+          return skillsManager.importExternal({
+            ...(sources !== undefined ? { sources } : {}),
+            ...(rawTargetScope !== undefined ? { targetScope: rawTargetScope } : {}),
+            ...(projectId !== undefined ? { projectId } : {}),
+            ...(importSkills !== undefined ? { importSkills } : {}),
+            ...(importRules !== undefined ? { importRules } : {}),
+            ...(importMcp !== undefined ? { importMcp } : {}),
+            ...(overwriteExisting !== undefined ? { overwriteExisting } : {})
+          });
+        }
+      );
+
+      this.registerMethod('memory.update', async (params): Promise<MemoryUpdateRpcResult> => {
+        const rawScope = readRpcRequiredString(params, 'scope');
+        if (rawScope !== 'global' && rawScope !== 'project') {
+          throw new OrchestratorValidationError(
+            `RPC parameter "scope" must be global|project, got "${rawScope}".`
+          );
+        }
+        const projectId = readRpcOptionalString(params, 'projectId');
+        const content =
+          params.content !== undefined && params.content !== null
+            ? typeof params.content === 'string'
+              ? params.content
+              : (() => {
+                  throw new OrchestratorValidationError('RPC parameter "content" must be a string.');
+                })()
+            : undefined;
+        const appendRule = readRpcOptionalString(params, 'appendRule');
+        return skillsManager.updateMemory({
+          scope: rawScope,
+          ...(projectId !== undefined ? { projectId } : {}),
+          ...(content !== undefined ? { content } : {}),
+          ...(appendRule !== undefined ? { appendRule } : {})
+        });
+      });
+    }
 
     this.registerMethod('mcp.listServers', (): McpListServersRpcResult => ({
       servers: this.runtimeSettings ? this.runtimeSettings.listMcpServers() : [],

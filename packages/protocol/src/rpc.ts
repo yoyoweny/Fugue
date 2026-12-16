@@ -11,7 +11,12 @@ import type {
   ModelTrustDomain,
   TemporalDocStatus
 } from './knowledge.js';
-import type { ChatImageAttachment, TokenUsage } from './messages.js';
+import type {
+  ChatFileAttachment,
+  ChatImageAttachment,
+  ExtractedDocumentFormat,
+  TokenUsage
+} from './messages.js';
 import type {
   ExplicitReasoningEffort,
   ModelProfile,
@@ -23,6 +28,7 @@ import type {
 } from './models.js';
 import type { SwarmSessionSnapshot } from './swarm.js';
 import type {
+  AgentPlanSnapshot,
   ExecutionPermissionMode,
   ExecutionPermissionPolicy,
   UserChoiceRequest,
@@ -174,6 +180,8 @@ export interface SessionSendRpcParams {
   swarmMode?: boolean;
   /** Optional multimodal image attachments submitted with this user turn. */
   attachments?: readonly ChatImageAttachment[];
+  /** Optional extracted text/code/document attachments submitted with this user turn. */
+  fileAttachments?: readonly ChatFileAttachment[];
 }
 
 export interface PersistedToolStep {
@@ -202,6 +210,10 @@ export interface PersistedChatItem {
   text: string;
   /** Optional multimodal image attachments persisted on user turns. */
   attachments?: ChatImageAttachment[];
+  /** Optional extracted text/code/document attachments persisted on user turns. */
+  fileAttachments?: readonly ChatFileAttachment[];
+  /** True when a pre-turn shadow Git workspace checkpoint exists for file restoration on rewind. */
+  hasCheckpoint?: boolean;
   toolSteps?: PersistedToolStep[];
   modelId?: string;
   errorDetail?: string;
@@ -261,6 +273,8 @@ export interface SessionGetHistoryRpcResult {
   inspectorTurns: PersistedInspectorTurn[];
   pendingApprovals: PersistedPendingApproval[];
   pendingChoices?: UserChoiceRequest[];
+  /** Optional latest persisted execution plan snapshot for this agent session. */
+  activePlan?: AgentPlanSnapshot;
 }
 
 export interface SessionSendRpcResult {
@@ -305,6 +319,8 @@ export interface SessionRewindToMessageRpcParams {
   messageId: string;
   /** Optional projectId for explicit cross-project validation (inferred from agentId when omitted). */
   projectId?: string;
+  /** When true and a pre-turn workspace checkpoint exists, restores tracked workspace files to that checkpoint. */
+  restoreFiles?: boolean;
 }
 
 export interface SessionRewindToMessageRpcResult {
@@ -313,6 +329,61 @@ export interface SessionRewindToMessageRpcResult {
   removedCount: number;
   rewoundText: string;
   remainingMessages: PersistedChatItem[];
+  filesRestored?: boolean;
+  restoredFileCount?: number;
+}
+
+export interface SessionCompactRpcParams {
+  projectId: string;
+  agentId: string;
+  focus?: string;
+}
+
+export interface SessionCompactRpcResult {
+  ok: boolean;
+  compacted: boolean;
+  beforeTokens: number;
+  afterTokens: number;
+  detail?: string;
+}
+
+export interface SessionSearchMessagesRpcParams {
+  query: string;
+  projectId?: string;
+  includeArchived?: boolean;
+  limit?: number;
+}
+
+export interface SessionSearchHit {
+  messageId: string;
+  projectId: string;
+  projectName: string;
+  agentId: string;
+  agentName: string;
+  role: 'user' | 'assistant' | 'system';
+  snippet: string;
+  createdAt: number;
+}
+
+export interface SessionSearchMessagesRpcResult {
+  hits: SessionSearchHit[];
+}
+
+export interface SessionExtractFileAttachmentRpcParams {
+  fileName: string;
+  mimeType?: string;
+  /** Optional local file path read directly by daemon (up to 20 MiB). */
+  filePath?: string;
+  /** Optional base64-encoded file bytes when transferring file contents over RPC. */
+  contentBase64?: string;
+  /** Optional UTF-8 text shortcut for plain-text/code/Markdown files. */
+  contentText?: string;
+}
+
+export interface SessionExtractFileAttachmentRpcResult {
+  attachment: ChatFileAttachment;
+  pageCount?: number;
+  warning?: string;
 }
 
 export interface AgentForkRpcParams {
@@ -375,8 +446,6 @@ export interface KbIngestDocumentRpcParams {
   content: string;
   changeSummary?: string;
 }
-
-export type ExtractedDocumentFormat = 'markdown' | 'text' | 'docx' | 'pdf' | 'html';
 
 export interface KbIngestFileRpcParams {
   collectionId: string;
@@ -654,6 +723,8 @@ export interface AgentUpdateConfigRpcParams {
   forceWorktreeRemoval?: boolean;
   reasoningEffort?: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
+  /** Archive (`true`) or unarchive (`false`) the conversation. */
+  archived?: boolean;
 }
 
 export interface AgentDeleteRpcParams {
@@ -697,12 +768,16 @@ export function clampSwarmMaxWorkers(
   return Math.min(MAX_SWARM_MAX_WORKERS, Math.max(MIN_SWARM_MAX_WORKERS, Math.round(value)));
 }
 
+export type UpdateChannel = 'stable' | 'beta';
+
 export interface GeneralUserPreferences {
   customInstructions: string;
   defaultExpandThinking: boolean;
   desktopNotifications: boolean;
   /** Maximum concurrent Swarm workers (clamped 3..8, default 5; spawned strictly on demand). */
   swarmMaxWorkers?: number;
+  /** Auto-update release channel (`'stable'` by default; `'beta'` opts into prerelease builds). */
+  updateChannel?: UpdateChannel;
 }
 
 export const DEFAULT_GENERAL_USER_PREFERENCES: Readonly<GeneralUserPreferences> = {
@@ -842,6 +917,52 @@ export interface WorkspaceGitDiffRpcResult {
   isGitRepo: boolean;
   branch?: string;
   files: WorkspaceGitFileChange[];
+}
+
+export interface WorkspaceGitDiscardRpcParams {
+  projectId: string;
+  agentId?: string;
+  /** Relative file paths within the workspace/worktree to discard. */
+  paths?: string[];
+  /** Optional single relative path shorthand for discarding one changed/untracked file. */
+  filePath?: string;
+}
+
+export interface WorkspaceGitDiscardRpcResult {
+  ok: boolean;
+  discardedPaths: string[];
+  detail?: string;
+}
+
+export interface WorkspaceGitCommitRpcParams {
+  projectId: string;
+  agentId?: string;
+  message: string;
+  /** Optional subset of relative paths to stage & commit; commits all current changes when omitted/empty. */
+  paths?: string[];
+}
+
+export interface WorkspaceGitCommitRpcResult {
+  ok: boolean;
+  commitHash?: string;
+  branch?: string;
+  summary?: string;
+  detail?: string;
+}
+
+export interface WorkspaceGitGenerateCommitMessageRpcParams {
+  projectId: string;
+  agentId?: string;
+  /** Optional subset of relative paths to summarize; defaults to all current diff hunks. */
+  paths?: string[];
+  /** Optional model ID override for AI commit message generation. */
+  modelId?: string;
+}
+
+export interface WorkspaceGitGenerateCommitMessageRpcResult {
+  message: string;
+  modelId?: string;
+  source: 'llm' | 'heuristic';
 }
 
 export interface WorkspaceRunCommandRpcParams {

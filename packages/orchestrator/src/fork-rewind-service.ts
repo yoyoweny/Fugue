@@ -21,7 +21,8 @@ import {
   OrchestratorValidationError,
   type LocalWorkspaceOrchestrator
 } from './orchestrator.js';
-import type { StoredSessionMessage } from './store.js';
+import type { WorkspaceCheckpointManager } from './checkpoint-manager.js';
+import { splitUserBlocksAndFileAttachments, type StoredSessionMessage } from './store.js';
 import type { GitWorktreeManager } from './worktree-manager.js';
 
 export interface RewindableSessionView {
@@ -39,6 +40,7 @@ export interface ForkRewindServiceDeps {
   readonly trace: TraceRecorder;
   readonly now: () => number;
   readonly getWorktreeManager: () => GitWorktreeManager | undefined;
+  readonly getCheckpointManager?: () => WorkspaceCheckpointManager | undefined;
   readonly getOrCreateSession: (agentId: string) => RewindableSessionView;
   readonly abortAgent: (params: SessionAbortRpcParams) => Promise<SessionAbortRpcResult>;
   readonly waitForAgentIdle: (agentId: string) => Promise<void>;
@@ -204,6 +206,31 @@ export class ForkRewindService {
     let rewoundText: string;
     let removedCount: number;
     let remainingCanonical: CanonicalMessage[];
+    let removedMessageIds: string[] = [];
+
+    // 3a. Optional workspace file restoration from shadow-Git checkpoint BEFORE deleting checkpoint metadata
+    let filesRestored: boolean | undefined;
+    let restoredFileCount: number | undefined;
+    if (params.restoreFiles === true) {
+      const checkpoint = orchestrator.store.getMessageCheckpoint(agent.agentId, targetMessageId);
+      const checkpointManager = this.deps.getCheckpointManager?.();
+      if (checkpoint && checkpointManager) {
+        const effectiveWorkspaceRoot =
+          agent.isolationMode === 'git_worktree' && agent.worktreePath
+            ? agent.worktreePath
+            : project.workspaceRoot;
+        const restoreRes = await checkpointManager.restoreCheckpoint({
+          projectId: agent.projectId,
+          workspaceRoot: effectiveWorkspaceRoot,
+          treeHash: checkpoint.treeHash
+        });
+        filesRestored = restoreRes.restored;
+        restoredFileCount = restoreRes.restoredFileCount;
+      } else {
+        filesRestored = false;
+        restoredFileCount = 0;
+      }
+    }
 
     if (targetIdx >= 0) {
       const targetEntry = stored[targetIdx]!;
@@ -212,11 +239,9 @@ export class ForkRewindService {
           `Message "${targetMessageId}" is not a user message (role="${targetEntry.message.role}"); rewind requires a user message.`
         );
       }
-      rewoundText = targetEntry.message.blocks
-        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-        .map((b) => b.text)
-        .join('\n');
+      rewoundText = splitUserBlocksAndFileAttachments(targetEntry.message.blocks).userText;
       remainingCanonical = stored.slice(0, targetIdx).map((e) => e.message);
+      removedMessageIds = stored.slice(targetIdx).map((e) => e.message.id);
       removedCount = stored.length - targetIdx;
       orchestrator.store.truncateAgentMessagesAfter({
         agentId: agent.agentId,
@@ -225,7 +250,12 @@ export class ForkRewindService {
     } else {
       rewoundText = preflightEventUserText ?? '';
       remainingCanonical = stored.map((e) => e.message);
+      removedMessageIds = [targetMessageId];
       removedCount = 1;
+    }
+
+    if (removedMessageIds.length > 0) {
+      orchestrator.store.deleteAgentCheckpointsForMessages(agent.agentId, removedMessageIds);
     }
 
     session.messages = this.deps.cloneMessages(remainingCanonical);
@@ -279,7 +309,9 @@ export class ForkRewindService {
       projectId: agent.projectId,
       removedCount,
       rewoundText,
-      remainingMessages: refreshedHistory.messages
+      remainingMessages: refreshedHistory.messages,
+      ...(filesRestored !== undefined ? { filesRestored } : {}),
+      ...(restoredFileCount !== undefined ? { restoredFileCount } : {})
     };
   }
 

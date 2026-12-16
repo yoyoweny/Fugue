@@ -72,3 +72,19 @@ export interface UiOpenUrlAction {
   target: 'external_browser' | 'preview_panel';
   title?: string;
 }
+
+export type PlanStepStatus = 'pending' | 'in_progress' | 'completed' | 'skipped';
+
+export interface AgentPlanStep {
+  id: string;
+  title: string;
+  status: PlanStepStatus;
+}
+
+export interface AgentPlanSnapshot {
+  agentId: string;
+  title?: string;
+  steps: AgentPlanStep[];
+  awaitingApproval?: boolean;
+  updatedAt: number;
+}

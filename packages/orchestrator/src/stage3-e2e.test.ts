@@ -1,6 +1,9 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   HashEmbeddingProvider,
@@ -8,9 +11,10 @@ import {
   SqliteKnowledgeStore,
   SqliteTemporalKnowledgeEngine
 } from '@fugue/knowledge';
-import type {
-  AgentInstanceSummary,
-  EventEnvelope,
+import {
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
+  type AgentInstanceSummary,
+  type EventEnvelope,
   FileLeaseAcquireParams,
   FileLeaseCoordinator,
   FileLeaseHandle,
@@ -18,11 +22,24 @@ import type {
   JsonRpcResponse,
   ModelProfile,
   ModelProviderAdapter,
+  MemoryUpdateRpcResult,
   ProviderStreamChunk,
   SessionAbortRpcResult,
   SessionApproveToolRpcResult,
+  SessionCompactRpcResult,
+  SessionExtractFileAttachmentRpcResult,
+  SessionGetHistoryRpcResult,
+  SessionRewindToMessageRpcResult,
+  SessionSearchMessagesRpcResult,
   SessionSendRpcResult,
-  ToolExecutionContext
+  SkillsImportExternalRpcResult,
+  SkillsListRpcResult,
+  SkillsToggleRpcResult,
+  SkillsUpsertRpcResult,
+  ToolExecutionContext,
+  WorkspaceGitCommitRpcResult,
+  WorkspaceGitDiscardRpcResult,
+  WorkspaceGitGenerateCommitMessageRpcResult
 } from '@fugue/protocol';
 import { createCoreToolSet } from '@fugue/tools';
 import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
@@ -33,8 +50,13 @@ import {
   InMemoryFileLeaseCoordinator,
   LocalDaemonGateway,
   LocalWorkspaceOrchestrator,
+  WorkspaceCheckpointManager,
+  createNodeIpcBrowserBridgeDriver,
+  startLocalDaemonFromEnv,
   type AgentWakeupEvent
 } from './index.js';
+
+const execFileAsync = promisify(execFile);
 
 const tempDirs: string[] = [];
 const hostsToClose: AgentSessionHost[] = [];
@@ -1053,4 +1075,554 @@ describe('Stage 3 cross-layer end-to-end closure (Layer 2 <-> Layer 3)', () => {
     await liveReader.cancel().catch(() => {});
     liveAbort.abort();
   });
+
+  it(
+    'v0.6.0 E2E: captures shadow-Git workspace checkpoints without touching real .git, restores files on rewind, and serves Interactive Git RPCs',
+    async () => {
+    const root = await makeTempDir('ca-v060-checkpoint-git-');
+    const dataDir = join(root, 'data');
+    const repoDir = join(root, 'repo');
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(join(repoDir, 'src'), { recursive: true });
+
+    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+    await execFileAsync('git', ['init'], { cwd: repoDir, env: gitEnv });
+    await execFileAsync('git', ['config', 'user.name', 'Test Engineer'], { cwd: repoDir, env: gitEnv });
+    await execFileAsync('git', ['config', 'user.email', 'engineer@fugue.local'], { cwd: repoDir, env: gitEnv });
+
+    await writeFile(join(repoDir, 'src', 'app.ts'), 'export const version = "v1";\n', 'utf8');
+    await writeFile(join(repoDir, 'src', 'legacy.ts'), 'export const legacy = true;\n', 'utf8');
+    await execFileAsync('git', ['add', '-A'], { cwd: repoDir, env: gitEnv });
+    await execFileAsync('git', ['commit', '-m', 'chore: initial commit'], { cwd: repoDir, env: gitEnv });
+    const { stdout: initialHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoDir,
+      env: gitEnv
+    });
+    const initialHead = initialHeadRaw.trim();
+
+    const model = makeModelProfile({ id: 'gpt-4.1' });
+    let turnCall = 0;
+    const { adapter } = createScriptedProvider((_req) => {
+      turnCall += 1;
+      if (turnCall === 1) {
+        return toolCallChunks([
+          {
+            callId: 'call_write_app',
+            toolName: 'write_file',
+            args: {
+              path: 'src/app.ts',
+              content: 'export const version = "v2-mutated";\n',
+              overwrite: true
+            }
+          },
+          {
+            callId: 'call_write_extra',
+            toolName: 'write_file',
+            args: { path: 'src/generated.ts', content: 'export const extra = 42;\n' }
+          }
+        ]);
+      }
+      if (turnCall === 2) {
+        return textChunks('Updated app.ts and created generated.ts.');
+      }
+      return textChunks('feat(src): finalize interactive git commit');
+    });
+
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: join(dataDir, 'orchestrator.sqlite') });
+    orchestratorsToClose.push(orch);
+    const checkpointManager = new WorkspaceCheckpointManager({ dataDir });
+    const host = new AgentSessionHost({
+      orchestrator: orch,
+      checkpointManager,
+      modelRegistry: { [model.id]: model },
+      provider: adapter,
+      baseTools: () => createCoreToolSet(),
+      getPermissionPolicy: () => DEFAULT_EXECUTION_PERMISSION_POLICY
+    });
+    hostsToClose.push(host);
+
+    const gateway = new LocalDaemonGateway(orch, {
+      sessionHost: host,
+      sseHeartbeatMs: 0
+    });
+    const started = await gateway.start();
+    gatewaysToStop.push(gateway);
+
+    const rpc = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+      const res = await fetch(`${started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${started.token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      const frame = (await res.json()) as JsonRpcResponse<T>;
+      if ('error' in frame) {
+        throw new Error(`RPC ${method} failed: ${frame.error.message}`);
+      }
+      return frame.result;
+    };
+
+    const project = await orch.registerProject('CheckpointRepo', repoDir);
+    const agent = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Checkpoint-Engineer',
+      modelId: model.id
+    });
+
+    const runSummary = await host.runAgent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      clientMessageId: 'user_msg_cp_1',
+      prompt: 'Mutate app.ts and add generated.ts'
+    });
+    expect(runSummary.finalLifecycleState).toBe('WAITING');
+    // Also simulate a deleted tracked file during the turn
+    await rm(join(repoDir, 'src', 'legacy.ts'), { force: true });
+
+    // Real user .git HEAD must remain completely untouched by shadow-Git checkpoints
+    const { stdout: headAfterTurn } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoDir,
+      env: gitEnv
+    });
+    expect(headAfterTurn.trim()).toBe(initialHead);
+    expect(await readFile(join(repoDir, 'src', 'app.ts'), 'utf8')).toContain('v2-mutated');
+
+    const historyBeforeRewind = await rpc<SessionGetHistoryRpcResult>('session.getHistory', {
+      projectId: project.projectId,
+      agentId: agent.agentId
+    });
+    const firstUserItem = historyBeforeRewind.messages.find((m) => m.id === 'user_msg_cp_1');
+    expect(firstUserItem?.hasCheckpoint).toBe(true);
+
+    // Rewind with `restoreFiles: true` -> restores app.ts ("v1"), resurrects deleted legacy.ts, removes generated.ts!
+    const rewindRes = await rpc<SessionRewindToMessageRpcResult>('session.rewindToMessage', {
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      messageId: 'user_msg_cp_1',
+      restoreFiles: true
+    });
+    expect(rewindRes.filesRestored).toBe(true);
+    expect(rewindRes.restoredFileCount).toBe(3);
+    expect(rewindRes.rewoundText).toBe('Mutate app.ts and add generated.ts');
+    expect(await readFile(join(repoDir, 'src', 'app.ts'), 'utf8')).toBe(
+      'export const version = "v1";\n'
+    );
+    expect(await readFile(join(repoDir, 'src', 'legacy.ts'), 'utf8')).toBe(
+      'export const legacy = true;\n'
+    );
+    await expect(stat(join(repoDir, 'src', 'generated.ts'))).rejects.toThrow();
+
+    // Verify Interactive Git RPCs: gitDiscard, gitGenerateCommitMessage, gitCommit
+    await writeFile(join(repoDir, 'src', 'discard-me.ts'), 'temp\n', 'utf8');
+    await writeFile(join(repoDir, 'src', 'app.ts'), 'export const version = "v3-commit";\n', 'utf8');
+
+    const discardRes = await rpc<WorkspaceGitDiscardRpcResult>('workspace.gitDiscard', {
+      projectId: project.projectId,
+      filePath: 'src/discard-me.ts'
+    });
+    expect(discardRes.ok).toBe(true);
+    expect(discardRes.discardedPaths).toEqual(['src/discard-me.ts']);
+    await expect(stat(join(repoDir, 'src', 'discard-me.ts'))).rejects.toThrow();
+
+    const genMsgRes = await rpc<WorkspaceGitGenerateCommitMessageRpcResult>(
+      'workspace.gitGenerateCommitMessage',
+      { projectId: project.projectId }
+    );
+    expect(genMsgRes.message.length).toBeGreaterThan(5);
+
+    const commitRes = await rpc<WorkspaceGitCommitRpcResult>('workspace.gitCommit', {
+      projectId: project.projectId,
+      message: genMsgRes.message
+    });
+    expect(commitRes.ok).toBe(true);
+    expect(commitRes.commitHash).toBeDefined();
+    const { stdout: cleanStatus } = await execFileAsync('git', ['status', '--porcelain'], {
+      cwd: repoDir,
+      env: gitEnv
+    });
+    expect(cleanStatus.trim()).toBe('');
+    },
+    20_000
+  );
+
+  it(
+    'v0.6.0 E2E: integrates Skills & Memory Center, external skill/rule/MCP import, update_plan, record_learned_rule, fileAttachments, session.compact, archive + searchMessages, IPC BrowserBridgeDriver, and pre-restart approval resume',
+    async () => {
+    const root = await makeTempDir('ca-v060-full-canopy-');
+    const dataDir = join(root, 'fugue-data');
+    const workspaceRoot = join(root, 'workspace');
+    const fakeHomeDir = join(root, 'fake-home');
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(workspaceRoot, { recursive: true });
+    await mkdir(join(fakeHomeDir, '.claude', 'skills', 'api-design'), { recursive: true });
+    await writeFile(
+      join(fakeHomeDir, '.claude', 'skills', 'api-design', 'SKILL.md'),
+      '---\nname: "API Design"\ndescription: "REST & RPC contract conventions"\n---\n\nAlways validate inputs strictly.\n',
+      'utf8'
+    );
+    await writeFile(
+      join(fakeHomeDir, '.claude', 'CLAUDE.md'),
+      '- Prefer flat monochrome UI components without nested cards.\n',
+      'utf8'
+    );
+    await writeFile(
+      join(fakeHomeDir, '.claude', 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          'local-docs': { command: 'node', args: ['docs-mcp.js'] }
+        }
+      }),
+      'utf8'
+    );
+
+    // Wire in-memory loopback Node IPC channel for createNodeIpcBrowserBridgeDriver
+    const ipcListeners = new Set<(msg: unknown) => void>();
+    const ipcBrowser = createNodeIpcBrowserBridgeDriver({
+      subscribe: (listener) => {
+        ipcListeners.add(listener);
+        return () => ipcListeners.delete(listener);
+      },
+      send: (rawReq) => {
+        const req = rawReq as {
+          type: string;
+          requestId: string;
+          method: string;
+          params: Record<string, unknown>;
+        };
+        if (req.type !== 'fugue:browser-rpc:request') return;
+        queueMicrotask(() => {
+          const response = {
+            type: 'fugue:browser-rpc:response',
+            requestId: req.requestId,
+            ok: true,
+            result:
+              req.method === 'open'
+                ? { tabId: 'tab-1', url: String(req.params.url), title: 'Local Dev Preview' }
+                : req.method === 'inspect'
+                  ? {
+                      tabId: 'tab-1',
+                      url: 'http://127.0.0.1:4173',
+                      title: 'Local Dev Preview',
+                      domSummary: '<main><h1>Canopy Ready</h1></main>',
+                      consoleErrors: ['Warning: hydration mismatch']
+                    }
+                  : { tabId: 'tab-1', url: 'http://127.0.0.1:4173', executed: true }
+          };
+          for (const fn of ipcListeners) {
+            fn(response);
+          }
+        });
+      }
+    });
+    expect(ipcBrowser).toBeDefined();
+
+    const seenSystemPrompts: string[] = [];
+    const seenUserBlocks: string[] = [];
+    let callNum = 0;
+    const provider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+        callNum += 1;
+        seenSystemPrompts.push(flattenSegments(req) || req.systemPrompt || '');
+        const lastMsg = req.messages[req.messages.length - 1];
+        if (lastMsg) {
+          seenUserBlocks.push(
+            lastMsg.blocks
+              .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+              .map((b) => b.text)
+              .join('\n')
+          );
+        }
+
+        // Handle `/plan` + `update_plan` + `record_learned_rule` + `browser_open` + `browser_inspect`
+        const hasTools = req.tools.length > 0;
+        const lastHasToolResult = lastMsg?.role === 'tool';
+        if (hasTools && !lastHasToolResult && lastMsg?.role === 'user') {
+          const promptText = seenUserBlocks[seenUserBlocks.length - 1] ?? '';
+          if (promptText.includes('/plan')) {
+            for (const c of toolCallChunks([
+              {
+                callId: `plan_${callNum}`,
+                toolName: 'update_plan',
+                args: {
+                  title: 'Canopy Rollout Plan',
+                  awaitingApproval: true,
+                  steps: [
+                    { id: 's1', title: 'Inspect architecture attachment', status: 'completed' },
+                    { id: 's2', title: 'Distill permanent memory rule', status: 'pending' }
+                  ]
+                }
+              }
+            ])) {
+              yield c;
+            }
+            return;
+          }
+          if (promptText.includes('/learn')) {
+            for (const c of toolCallChunks([
+              {
+                callId: `learn_${callNum}`,
+                toolName: 'record_learned_rule',
+                args: {
+                  scope: 'project',
+                  category: 'architecture',
+                  rule: 'Always isolate shadow-Git checkpoints outside the user workspace .git directory.'
+                }
+              },
+              {
+                callId: `br_open_${callNum}`,
+                toolName: 'browser_open',
+                args: { url: 'http://127.0.0.1:4173' }
+              },
+              {
+                callId: `br_insp_${callNum}`,
+                toolName: 'browser_inspect',
+                args: {}
+              }
+            ])) {
+              yield c;
+            }
+            return;
+          }
+        }
+
+        for (const c of textChunks(`Canopy response #${callNum}: UniqueSearchTokenAlpha verified.`)) {
+          yield c;
+        }
+      }
+    };
+
+    const daemon = await startLocalDaemonFromEnv(
+      {
+        FUGUE_DATA_DIR: dataDir,
+        FUGUE_DAEMON_PORT: '0',
+        FUGUE_DAEMON_TOKEN: randomBytes(24).toString('hex')
+      },
+      {
+        emitBeaconToStdout: false,
+        provider,
+        browserDriver: ipcBrowser!.driver,
+        skillsHomeDir: fakeHomeDir,
+        autoResumeOnStartup: false
+      }
+    );
+
+    const rpc = async <T>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+      const res = await fetch(`${daemon.started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${daemon.started.token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      const frame = (await res.json()) as JsonRpcResponse<T>;
+      if ('error' in frame) {
+        throw new Error(`RPC ${method} failed: ${frame.error.message}`);
+      }
+      return frame.result;
+    };
+
+    try {
+      const project = await daemon.orchestrator.registerProject('CanopyProject', workspaceRoot);
+      const agent = await daemon.orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'Canopy-Architect',
+        modelId: 'gpt-4.1'
+      });
+
+      // 1. Skills & Memory CRUD + 1-click External Import (Claude skill + CLAUDE.md rule + MCP server)
+      const upserted = await rpc<SkillsUpsertRpcResult>('skills.upsert', {
+        name: 'Strict Type Guard',
+        description: 'Enforce strict noUncheckedIndexedAccess guards',
+        scope: 'project',
+        projectId: project.projectId,
+        content: 'Check array bounds before indexing.'
+      });
+      expect(upserted.skill.scope).toBe('project');
+      expect(upserted.skill.enabled).toBe(true);
+
+      const imported = await rpc<SkillsImportExternalRpcResult>('skills.importExternal', {
+        sources: ['claude'],
+        targetScope: 'global'
+      });
+      expect(imported.importedSkills).toBe(1);
+      expect(imported.importedRules).toBe(1);
+      expect(imported.importedMcpServers).toBe(1);
+
+      const toggled = await rpc<SkillsToggleRpcResult>('skills.toggle', {
+        id: 'global:api-design',
+        enabled: false
+      });
+      expect(toggled.skill.enabled).toBe(false);
+
+      await rpc<MemoryUpdateRpcResult>('memory.update', {
+        scope: 'global',
+        appendRule: 'Never create nested cards inside cards.'
+      });
+
+      const listed = await rpc<SkillsListRpcResult>('skills.list', {
+        projectId: project.projectId
+      });
+      expect(listed.skills.map((s) => s.slug)).toEqual(['api-design', 'strict-type-guard']);
+      expect(listed.globalMemory).toContain('Never create nested cards inside cards.');
+
+      // 2. `session.extractFileAttachment` + `/plan` turn with `fileAttachments` + `plan.updated`
+      const extracted = await rpc<SessionExtractFileAttachmentRpcResult>(
+        'session.extractFileAttachment',
+        {
+          fileName: 'spec.md',
+          contentText: '# Canopy Spec\nShadow checkpoints & flat UI.\n'
+        }
+      );
+      expect(extracted.attachment.format).toBe('markdown');
+
+      const planEvents: EventEnvelope[] = [];
+      const unsub = daemon.orchestrator.onEvent((ev) => {
+        if (ev.payload.type === 'plan.updated') {
+          planEvents.push(ev);
+        }
+      });
+
+      const sendPlan = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: '/plan Review attached spec and propose steps',
+        fileAttachments: [extracted.attachment]
+      });
+      await daemon.sessionHost.waitForRun(sendPlan.runId);
+
+      // System prompt received active project skill + global MEMORY.md (while disabled skill was excluded)
+      expect(seenSystemPrompts[0]).toContain('Strict Type Guard');
+      expect(seenSystemPrompts[0]).toContain('Never create nested cards inside cards.');
+      expect(seenSystemPrompts[0]).not.toContain('REST & RPC contract conventions');
+      // Outbound LLM saw `<attached_file ...>`, while persisted chat bubble keeps clean user text + fileAttachments chip!
+      expect(seenUserBlocks[0]).toContain('<attached_file name="spec.md"');
+
+      const histAfterPlan = await rpc<SessionGetHistoryRpcResult>('session.getHistory', {
+        projectId: project.projectId,
+        agentId: agent.agentId
+      });
+      expect(histAfterPlan.activePlan?.title).toBe('Canopy Rollout Plan');
+      expect(histAfterPlan.activePlan?.awaitingApproval).toBe(true);
+      const userBubble = histAfterPlan.messages.find((m) => m.role === 'user');
+      expect(userBubble?.text).toBe('/plan Review attached spec and propose steps');
+      expect(userBubble?.text).not.toContain('<attached_file');
+      expect(userBubble?.fileAttachments?.[0]?.fileName).toBe('spec.md');
+
+      // 3. `/learn` follow-up automatically clears `awaitingApproval` on activePlan, distills rule to project MEMORY.md, and exercises IPC Browser tools!
+      const sendLearn = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: '/learn Approved — distill checkpoint isolation rule and inspect preview'
+      });
+      await daemon.sessionHost.waitForRun(sendLearn.runId);
+      unsub();
+
+      expect(planEvents.some((ev) => ev.payload.type === 'plan.updated' && !ev.payload.plan.awaitingApproval)).toBe(
+        true
+      );
+      const listedAfterLearn = await rpc<SkillsListRpcResult>('skills.list', {
+        projectId: project.projectId
+      });
+      expect(listedAfterLearn.projectMemory).toContain('shadow-Git checkpoints');
+
+      // 4. Explicit manual compaction (`session.compact`)
+      const compactRes = await rpc<SessionCompactRpcResult>('session.compact', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        focus: 'Preserve Canopy architecture decisions'
+      });
+      expect(compactRes.ok).toBe(true);
+      expect(compactRes.beforeTokens).toBeGreaterThan(0);
+
+      // 5. Full-text `session.searchMessages` + Agent Archive filtering (`agent.updateConfig({ archived: true })`)
+      const searchActive = await rpc<SessionSearchMessagesRpcResult>('session.searchMessages', {
+        query: 'UniqueSearchTokenAlpha'
+      });
+      expect(searchActive.hits.length).toBeGreaterThanOrEqual(1);
+      expect(searchActive.hits[0]?.agentId).toBe(agent.agentId);
+
+      const archivedAgent = await rpc<AgentInstanceSummary>('agent.updateConfig', {
+        agentId: agent.agentId,
+        archived: true
+      });
+      expect(typeof archivedAgent.archivedAt).toBe('number');
+
+      const searchHiddenWhenArchived = await rpc<SessionSearchMessagesRpcResult>(
+        'session.searchMessages',
+        { query: 'UniqueSearchTokenAlpha' }
+      );
+      expect(searchHiddenWhenArchived.hits).toHaveLength(0);
+
+      const searchIncludedWhenFlagged = await rpc<SessionSearchMessagesRpcResult>(
+        'session.searchMessages',
+        { query: 'UniqueSearchTokenAlpha', includeArchived: true }
+      );
+      expect(searchIncludedWhenFlagged.hits.length).toBeGreaterThanOrEqual(1);
+
+      // 6. Pre-restart persisted SQLite `tool.approval_required` (no in-memory waiter) resolves & auto-resumes!
+      daemon.orchestrator.recordEvent({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        runId: 'run_pre_restart_approval',
+        payload: {
+          type: 'tool.approval_required',
+          callId: 'call_persisted_pre_restart',
+          toolName: 'run_shell',
+          args: { command: 'echo resumed-after-restart' }
+        }
+      });
+      const histWithPending = await rpc<SessionGetHistoryRpcResult>('session.getHistory', {
+        projectId: project.projectId,
+        agentId: agent.agentId
+      });
+      expect(
+        histWithPending.pendingApprovals.some((a) => a.callId === 'call_persisted_pre_restart')
+      ).toBe(true);
+
+      let resolvePostApprovalRun!: (runId: string) => void;
+      const postApprovalRunDone = new Promise<string>((resolve) => {
+        resolvePostApprovalRun = resolve;
+      });
+      const unsubResume = daemon.orchestrator.onEvent((ev) => {
+        if (
+          ev.agentId === agent.agentId &&
+          ev.payload.type === 'run.finished' &&
+          ev.payload.status === 'completed'
+        ) {
+          resolvePostApprovalRun(ev.runId);
+        }
+      });
+
+      const approvePersisted = await rpc<SessionApproveToolRpcResult>('session.approveTool', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        runId: 'run_pre_restart_approval',
+        callId: 'call_persisted_pre_restart',
+        approved: true
+      });
+      expect(approvePersisted).toEqual({
+        ok: true,
+        callId: 'call_persisted_pre_restart',
+        approved: true
+      });
+      const resumedRunId = await postApprovalRunDone;
+      unsubResume();
+      await daemon.sessionHost.waitForRun(resumedRunId);
+
+      const histAfterApproval = await rpc<SessionGetHistoryRpcResult>('session.getHistory', {
+        projectId: project.projectId,
+        agentId: agent.agentId
+      });
+      expect(histAfterApproval.pendingApprovals).toHaveLength(0);
+    } finally {
+      ipcBrowser?.dispose();
+      await daemon.shutdown();
+    }
+    },
+    20_000
+  );
 });

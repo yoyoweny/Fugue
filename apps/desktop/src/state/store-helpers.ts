@@ -14,6 +14,7 @@ import {
   type AgentEngineType,
   type AgentInstanceSummary,
   type BridgeStatusSummary,
+  type ChatFileAttachment,
   type ChatImageAttachment,
   type ExecutionPermissionPolicy,
   type ExplicitReasoningEffort,
@@ -285,6 +286,15 @@ export function cloneAttachments(
   return attachments.map((att) => ({ ...att }));
 }
 
+export function cloneFileAttachments(
+  fileAttachments?: readonly ChatFileAttachment[]
+): ChatFileAttachment[] | undefined {
+  if (!fileAttachments || fileAttachments.length === 0) {
+    return undefined;
+  }
+  return fileAttachments.map((att) => ({ ...att }));
+}
+
 export function isAssistantChatBubble(msg: ChatTurnMessage | undefined): msg is ChatTurnMessage {
   return Boolean(
     msg &&
@@ -431,6 +441,12 @@ export function persistedItemsToChatMessages(items: readonly PersistedChatItem[]
       ...(item.attachments && item.attachments.length > 0
         ? { attachments: cloneAttachments(item.attachments) }
         : {}),
+      ...(item.fileAttachments && item.fileAttachments.length > 0
+        ? {
+            fileAttachments: item.fileAttachments.map((att) => ({ ...att }))
+          }
+        : {}),
+      ...(item.hasCheckpoint ? { hasCheckpoint: true } : {}),
       ...(item.toolSteps && item.toolSteps.length > 0
         ? {
             toolSteps: item.toolSteps.map((step) => ({

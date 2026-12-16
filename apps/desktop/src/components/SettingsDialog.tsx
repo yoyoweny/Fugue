@@ -5,7 +5,8 @@ import {
   Cpu,
   Plugs,
   ShieldCheck,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Sparkle
 } from '@phosphor-icons/react';
 import {
   inferProviderAccountId,
@@ -23,6 +24,8 @@ import {
   type McpServerConfigItem,
   type McpServerRuntimeStatus,
   type McpUpsertServerRpcParams,
+  type MemoryUpdateRpcParams,
+  type MemoryUpdateRpcResult,
   type ModelProfile,
   type ModelUpdateConfigRpcParams,
   type PermissionsUpdatePolicyRpcParams,
@@ -32,7 +35,16 @@ import {
   type ProviderFetchedModelItem,
   type ProviderFetchModelsRpcResult,
   type ProviderModelConfigItem,
-  type ProviderVaultState
+  type ProviderVaultState,
+  type SkillDetail,
+  type SkillSummary,
+  type SkillsDeleteRpcParams,
+  type SkillsImportExternalRpcParams,
+  type SkillsImportExternalRpcResult,
+  type SkillsListRpcResult,
+  type SkillsToggleRpcParams,
+  type SkillsUpsertRpcParams,
+  type UpdateChannel
 } from '@fugue/protocol';
 import {
   getMessages,
@@ -52,6 +64,7 @@ import { GeneralSettingsPanel } from './settings/GeneralSettingsPanel';
 import { McpSettingsPanel } from './settings/McpSettingsPanel';
 import { PermissionsSettingsPanel } from './settings/PermissionsSettingsPanel';
 import { ProvidersSettingsPanel } from './settings/ProvidersSettingsPanel';
+import { SkillsSettingsPanel } from './settings/SkillsSettingsPanel';
 import {
   API_PRESETS,
   isProviderSelectionId,
@@ -59,7 +72,7 @@ import {
   type ProviderSelectionId
 } from './settings/shared';
 
-export type SettingsSection = 'general' | 'providers' | 'permissions' | 'mcp' | 'global-kb';
+export type SettingsSection = 'general' | 'providers' | 'permissions' | 'mcp' | 'skills' | 'global-kb';
 
 export interface SettingsDialogProps {
   open: boolean;
@@ -89,6 +102,15 @@ export interface SettingsDialogProps {
   mcpStatuses?: McpServerRuntimeStatus[];
   dataDirPath?: string | null;
   updateState?: AppUpdateState;
+  updateChannel?: UpdateChannel;
+  activeProjectId?: string;
+  activeProjectName?: string;
+  skills?: readonly SkillSummary[];
+  globalMemory?: string;
+  projectMemory?: string;
+  globalMemoryPath?: string;
+  projectMemoryPath?: string;
+  skillsLoading?: boolean;
   collections: KnowledgeCollection[];
   documents: KnowledgeDocumentMeta[];
   kbEmbeddingConfig?: EmbeddingProviderConfig;
@@ -128,6 +150,16 @@ export interface SettingsDialogProps {
   onDownloadUpdate?: () => Promise<void>;
   onInstallUpdate?: () => Promise<void>;
   onSetAutoDownloadUpdates?: (enabled: boolean) => void;
+  onChangeUpdateChannel?: (channel: UpdateChannel) => Promise<void> | void;
+  onRefreshSkills?: (projectId?: string) => Promise<SkillsListRpcResult | void>;
+  onGetSkill?: (id: string, projectId?: string) => Promise<SkillDetail | null>;
+  onUpsertSkill?: (params: SkillsUpsertRpcParams) => Promise<SkillDetail | void>;
+  onToggleSkill?: (params: SkillsToggleRpcParams) => Promise<void>;
+  onDeleteSkill?: (params: SkillsDeleteRpcParams) => Promise<void>;
+  onImportExternalSkills?: (
+    params?: SkillsImportExternalRpcParams
+  ) => Promise<SkillsImportExternalRpcResult | void>;
+  onUpdateMemory?: (params: MemoryUpdateRpcParams) => Promise<MemoryUpdateRpcResult | void>;
   onInspectDocument: (docId: string) => void;
   onCreateKbCollection?: (input: CreateKbCollectionInput) => Promise<KnowledgeCollection | void>;
   onIngestKbDocument?: (input: IngestKbDocumentInput) => Promise<void>;
@@ -164,6 +196,15 @@ export function SettingsDialog({
   mcpStatuses,
   dataDirPath,
   updateState,
+  updateChannel,
+  activeProjectId,
+  activeProjectName,
+  skills,
+  globalMemory,
+  projectMemory,
+  globalMemoryPath,
+  projectMemoryPath,
+  skillsLoading,
   collections,
   documents,
   kbEmbeddingConfig,
@@ -189,6 +230,14 @@ export function SettingsDialog({
   onDownloadUpdate,
   onInstallUpdate,
   onSetAutoDownloadUpdates,
+  onChangeUpdateChannel,
+  onRefreshSkills,
+  onGetSkill,
+  onUpsertSkill,
+  onToggleSkill,
+  onDeleteSkill,
+  onImportExternalSkills,
+  onUpdateMemory,
   onInspectDocument,
   onCreateKbCollection,
   onIngestKbDocument,
@@ -391,6 +440,7 @@ export function SettingsDialog({
     { id: 'providers', label: m.settings.navProviders, icon: Cpu },
     { id: 'permissions', label: m.settings.permissionsNav, icon: ShieldCheck },
     { id: 'mcp', label: m.settings.mcpNav, icon: Plugs },
+    { id: 'skills', label: zh ? '技能与记忆' : 'Skills & Memory', icon: Sparkle },
     { id: 'global-kb', label: m.settings.navGlobalKb, icon: Books }
   ];
 
@@ -400,7 +450,9 @@ export function SettingsDialog({
 
   const isInlineModelDetail = section === 'providers' && editingModel !== null;
   const contentMaxWidth =
-    section === 'providers' || section === 'global-kb' ? 'max-w-[760px]' : 'max-w-[680px]';
+    section === 'providers' || section === 'global-kb' || section === 'skills'
+      ? 'max-w-[760px]'
+      : 'max-w-[680px]';
 
   return (
     <div
@@ -487,7 +539,11 @@ export function SettingsDialog({
                         ? m.permissions.title
                         : section === 'mcp'
                           ? m.settings.mcpTitle
-                          : m.settings.navGlobalKb}
+                          : section === 'skills'
+                            ? zh
+                              ? '技能与记忆'
+                              : 'Skills & Memory'
+                            : m.settings.navGlobalKb}
                 </h1>
                 {section === 'permissions' && (
                   <p className="text-[13px] leading-relaxed text-[var(--ink-muted)]">
@@ -497,6 +553,13 @@ export function SettingsDialog({
                 {section === 'mcp' && (
                   <p className="text-[13px] leading-relaxed text-[var(--ink-muted)]">
                     {m.settings.mcpSubtitle}
+                  </p>
+                )}
+                {section === 'skills' && (
+                  <p className="text-[13px] leading-relaxed text-[var(--ink-muted)]">
+                    {zh
+                      ? '管理全局与项目级 SKILL.md 工作流技能及持久 MEMORY.md 经验记忆。'
+                      : 'Manage global and project SKILL.md workflows alongside persistent MEMORY.md rules.'}
                   </p>
                 )}
               </header>
@@ -529,6 +592,7 @@ export function SettingsDialog({
                   generalPreferences={generalPreferences}
                   dataDirPath={dataDirPath}
                   updateState={updateState}
+                  updateChannel={updateChannel}
                   onChangeTheme={onChangeTheme}
                   onChangeLocale={onChangeLocale}
                   onChangeSendShortcut={onChangeSendShortcut}
@@ -538,6 +602,7 @@ export function SettingsDialog({
                   onDownloadUpdate={onDownloadUpdate}
                   onInstallUpdate={onInstallUpdate}
                   onSetAutoDownloadUpdates={onSetAutoDownloadUpdates}
+                  onChangeUpdateChannel={onChangeUpdateChannel}
                   onError={setError}
                 />
               )}
@@ -595,6 +660,29 @@ export function SettingsDialog({
                   onUpsertMcpServer={onUpsertMcpServer}
                   onRemoveMcpServer={onRemoveMcpServer}
                   onTestMcpServer={onTestMcpServer}
+                  onError={setError}
+                />
+              )}
+
+              {section === 'skills' && (
+                <SkillsSettingsPanel
+                  locale={locale}
+                  resetNonce={resetNonce}
+                  activeProjectId={activeProjectId}
+                  activeProjectName={activeProjectName}
+                  skills={skills}
+                  globalMemory={globalMemory}
+                  projectMemory={projectMemory}
+                  globalMemoryPath={globalMemoryPath}
+                  projectMemoryPath={projectMemoryPath}
+                  loading={skillsLoading}
+                  onRefreshSkills={onRefreshSkills}
+                  onGetSkill={onGetSkill}
+                  onUpsertSkill={onUpsertSkill}
+                  onToggleSkill={onToggleSkill}
+                  onDeleteSkill={onDeleteSkill}
+                  onImportExternal={onImportExternalSkills}
+                  onUpdateMemory={onUpdateMemory}
                   onError={setError}
                 />
               )}

@@ -35,6 +35,8 @@ export function legacyRightPanelTabToPaneKind(tab: RightPanelTabId): WorkbenchPa
       return 'subchat';
     case 'preview':
       return 'browser';
+    case 'artifact':
+      return 'artifact';
     case 'inspector':
       return 'inspector';
     case 'swarm':
@@ -57,6 +59,8 @@ export function paneKindToLegacyRightPanelTab(
       return 'side-chat';
     case 'browser':
       return 'preview';
+    case 'artifact':
+      return 'artifact';
     case 'inspector':
       return 'inspector';
     case 'swarm':
@@ -104,6 +108,8 @@ export function deriveWorkbenchTabTitle(
         return '变更';
       case 'browser':
         return '页面';
+      case 'artifact':
+        return '画布预览';
       case 'subchat':
         return '子对话';
       case 'swarm':
@@ -123,6 +129,8 @@ export function deriveWorkbenchTabTitle(
       return 'Changes';
     case 'browser':
       return 'Browser';
+    case 'artifact':
+      return 'Artifact';
     case 'subchat':
       return 'Sub-Chat';
     case 'swarm':

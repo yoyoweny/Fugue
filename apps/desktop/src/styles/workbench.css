@@ -355,7 +355,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .fg-shell-grid {
-    transition: grid-template-columns 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: grid-template-columns 170ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 }
 
@@ -383,7 +383,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .fg-panel-reveal {
-    animation: fg-panel-reveal-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    animation: fg-panel-reveal-in 170ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 }
 

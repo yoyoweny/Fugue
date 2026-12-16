@@ -1,8 +1,8 @@
 import type { AgentEngineType, BlackboardTask, BoardMessage } from './collaboration.js';
 import type { AnchoredStateCard } from './context.js';
-import type { ChatImageAttachment, TokenUsage } from './messages.js';
+import type { ChatFileAttachment, ChatImageAttachment, TokenUsage } from './messages.js';
 import type { SwarmSessionSnapshot } from './swarm.js';
-import type { UserChoiceOption } from './tools.js';
+import type { AgentPlanSnapshot, UserChoiceOption } from './tools.js';
 
 export interface RedactedRequestSnapshot {
   url: string;
@@ -28,6 +28,7 @@ export type AgentEventPayload =
       text: string;
       source?: 'user' | 'wakeup';
       attachments?: readonly ChatImageAttachment[];
+      fileAttachments?: readonly ChatFileAttachment[];
     }
   | {
       type: 'turn.llm_request';
@@ -126,6 +127,10 @@ export type AgentEventPayload =
       targetMessageId: string;
       removedCount: number;
       remainingCount: number;
+    }
+  | {
+      type: 'plan.updated';
+      plan: AgentPlanSnapshot;
     };
 
 export interface EventEnvelope<T extends AgentEventPayload = AgentEventPayload> {

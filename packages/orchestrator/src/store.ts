@@ -14,16 +14,20 @@ import {
   type AgentEventPayload,
   type AgentInstanceSummary,
   type AgentLifecycleState,
+  type AgentPlanSnapshot,
+  type AgentPlanStep,
   type AgentUpdateConfigRpcParams,
   type BlackboardTask,
   type BoardMessage,
   type CanonicalMessage,
+  type ChatFileAttachment,
   type ChatImageAttachment,
   type CollabGroup,
   type CollabGroupMember,
   type ContentBlock,
   type EventEnvelope,
   type ExecutionPermissionMode,
+  type ExtractedDocumentFormat,
   type ImageAttachmentMimeType,
   type MessageRole,
   type PersistedChatItem,
@@ -34,10 +38,16 @@ import {
   type ProviderFamily,
   type ReasoningEffortLevel,
   type SessionGetHistoryRpcResult,
+  type SessionSearchHit,
+  type SessionSearchMessagesRpcParams,
+  type SessionSearchMessagesRpcResult,
   type SwarmBoardEntry,
   type SwarmSessionSnapshot,
+  type SwarmWorkerState,
   type SwarmWorkerStatus,
+  type SwarmWorkspaceMode,
   type TaskStatus,
+  type UserChoiceRequest,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
 import {
@@ -85,6 +95,83 @@ export interface InterruptedAgentClaim {
 export interface InterruptedHistoryHealSummary {
   healedAgents: number;
   repairedToolCalls: number;
+}
+
+export interface StoredMessageCheckpoint {
+  projectId: string;
+  agentId: string;
+  messageId: string;
+  workspaceRoot: string;
+  treeHash: string;
+  fileCount: number;
+  createdAt: number;
+}
+
+export const ATTACHED_FILE_BLOCK_REGEX = /^<attached_file\s+([^>]+)>\n([\s\S]*)\n<\/attached_file>$/;
+
+function readXmlAttr(attrBlock: string, name: string): string | undefined {
+  const re = new RegExp(`\\b${name}="([^"]*)"`);
+  return re.exec(attrBlock)?.[1];
+}
+
+export function formatAttachedFileContentBlock(att: ChatFileAttachment): string {
+  const safeName = att.fileName.replace(/"/g, "'");
+  const attrs: string[] = [`name="${safeName}"`, `format="${att.format}"`];
+  if (att.id) {
+    attrs.push(`id="${att.id.replace(/"/g, "'")}"`);
+  }
+  if (att.mimeType !== undefined && att.mimeType.length > 0) {
+    attrs.push(`mimeType="${att.mimeType.replace(/"/g, "'")}"`);
+  }
+  if (att.truncated) {
+    attrs.push('truncated="true"');
+  }
+  return `<attached_file ${attrs.join(' ')}>\n${att.textContent}\n</attached_file>`;
+}
+
+export function splitUserBlocksAndFileAttachments(blocks: readonly ContentBlock[]): {
+  userText: string;
+  parsedAttachments: ChatFileAttachment[];
+} {
+  const textParts: string[] = [];
+  const parsedAttachments: ChatFileAttachment[] = [];
+  for (const block of blocks) {
+    if (block.type !== 'text') {
+      continue;
+    }
+    const match = ATTACHED_FILE_BLOCK_REGEX.exec(block.text);
+    if (match) {
+      const attrBlock = match[1] ?? '';
+      const fileName = readXmlAttr(attrBlock, 'name') || 'attachment.txt';
+      const rawFmt = readXmlAttr(attrBlock, 'format') || 'text';
+      const mimeType = readXmlAttr(attrBlock, 'mimeType');
+      const truncated = readXmlAttr(attrBlock, 'truncated') === 'true';
+      const format: ExtractedDocumentFormat =
+        rawFmt === 'markdown' ||
+        rawFmt === 'text' ||
+        rawFmt === 'docx' ||
+        rawFmt === 'pdf' ||
+        rawFmt === 'html'
+          ? rawFmt
+          : 'text';
+      const id = readXmlAttr(attrBlock, 'id') || `att_${parsedAttachments.length + 1}`;
+      const textContent = match[2] ?? '';
+      parsedAttachments.push({
+        id,
+        fileName,
+        format,
+        textContent,
+        ...(mimeType !== undefined ? { mimeType } : {}),
+        ...(truncated ? { truncated: true } : {})
+      });
+    } else {
+      textParts.push(block.text);
+    }
+  }
+  return {
+    userText: textParts.join('\n'),
+    parsedAttachments
+  };
 }
 
 export const AUTO_RESUME_PROMPT_PREFIX = '[System auto-resume after app restart]';
@@ -189,6 +276,10 @@ function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
   const worktreeBranch = asOptionalString(row.worktree_branch);
   const reasoningEffort = normalizeReasoningEffort(asOptionalString(row.reasoning_effort));
   const permissionMode = normalizeExecutionPermissionMode(asOptionalString(row.permission_mode));
+  const archivedAt =
+    row.archived_at !== null && row.archived_at !== undefined
+      ? asNumber(row.archived_at, 'archived_at')
+      : undefined;
 
   const summary: AgentInstanceSummary = {
     agentId: asString(row.agent_id, 'agent_id'),
@@ -214,6 +305,9 @@ function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
   }
   if (permissionMode !== undefined) {
     summary.permissionMode = permissionMode;
+  }
+  if (archivedAt !== undefined) {
+    summary.archivedAt = archivedAt;
   }
   return summary;
 }
@@ -378,6 +472,7 @@ CREATE TABLE IF NOT EXISTS agents (
   worktree_branch     TEXT,
   reasoning_effort    TEXT,
   permission_mode     TEXT,
+  archived_at         INTEGER,
   lifecycle_state     TEXT NOT NULL,
   created_at          INTEGER NOT NULL
 );
@@ -476,7 +571,44 @@ CREATE TABLE IF NOT EXISTS swarm_sessions (
   updated_at           INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS swarm_workers (
+  swarm_id             TEXT NOT NULL REFERENCES swarm_sessions(swarm_id) ON DELETE CASCADE,
+  worker_name          TEXT NOT NULL,
+  agent_id             TEXT NOT NULL,
+  role_directive       TEXT NOT NULL,
+  model_id             TEXT NOT NULL,
+  state                TEXT NOT NULL,
+  workspace_mode       TEXT NOT NULL,
+  tokens_used          INTEGER NOT NULL DEFAULT 0,
+  turns_completed      INTEGER NOT NULL DEFAULT 0,
+  last_board_seq       INTEGER,
+  sort_order           INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (swarm_id, worker_name)
+);
+
+CREATE TABLE IF NOT EXISTS message_checkpoints (
+  agent_id             TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+  message_id           TEXT NOT NULL,
+  project_id           TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+  workspace_root       TEXT NOT NULL,
+  tree_hash            TEXT NOT NULL,
+  file_count           INTEGER NOT NULL DEFAULT 0,
+  created_at           INTEGER NOT NULL,
+  PRIMARY KEY (agent_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_plans (
+  agent_id             TEXT PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
+  project_id           TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+  title                TEXT,
+  steps_json           TEXT NOT NULL,
+  awaiting_approval    INTEGER NOT NULL DEFAULT 0,
+  updated_at           INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_agents_project ON agents(project_id);
+CREATE INDEX IF NOT EXISTS idx_swarm_workers_agent ON swarm_workers(agent_id);
+CREATE INDEX IF NOT EXISTS idx_message_checkpoints_project ON message_checkpoints(project_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_collab_groups_project_status ON collab_groups(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_collab_members_agent ON collab_group_members(agent_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_group_status ON blackboard_tasks(group_id, status);
@@ -594,6 +726,10 @@ export class OrchestratorStore {
     if (!agentColumns.some((col) => col.name === 'permission_mode')) {
       this.db.exec('ALTER TABLE agents ADD COLUMN permission_mode TEXT;');
     }
+    if (!agentColumns.some((col) => col.name === 'archived_at')) {
+      this.db.exec('ALTER TABLE agents ADD COLUMN archived_at INTEGER;');
+    }
+    this.backfillSwarmWorkersFromLegacyJson();
 
     const sessionMsgColumns = this.db.prepare('PRAGMA table_info(session_messages);').all() as Array<{
       name?: string;
@@ -791,8 +927,8 @@ export class OrchestratorStore {
       .prepare(
         `INSERT INTO agents (
           agent_id, project_id, display_name, engine_type, model_id,
-          isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, lifecycle_state, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, archived_at, lifecycle_state, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         agent.agentId,
@@ -806,6 +942,7 @@ export class OrchestratorStore {
         agent.worktreeBranch ?? null,
         agent.reasoningEffort ?? null,
         agent.permissionMode ?? null,
+        agent.archivedAt ?? null,
         agent.lifecycleState,
         agent.createdAt
       );
@@ -816,7 +953,7 @@ export class OrchestratorStore {
     const row = this.db
       .prepare(
         `SELECT agent_id, project_id, display_name, engine_type, model_id,
-                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, lifecycle_state, created_at
+                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, archived_at, lifecycle_state, created_at
            FROM agents
           WHERE agent_id = ?`
       )
@@ -828,7 +965,7 @@ export class OrchestratorStore {
     const rows = this.db
       .prepare(
         `SELECT agent_id, project_id, display_name, engine_type, model_id,
-                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, lifecycle_state, created_at
+                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, archived_at, lifecycle_state, created_at
            FROM agents
           WHERE project_id = ?
           ORDER BY created_at DESC, agent_id DESC`
@@ -946,7 +1083,10 @@ export class OrchestratorStore {
     return this.getAgent(agentId);
   }
 
-  updateAgentConfig(params: AgentUpdateConfigRpcParams): AgentInstanceSummary | undefined {
+  updateAgentConfig(
+    params: AgentUpdateConfigRpcParams,
+    now = Date.now()
+  ): AgentInstanceSummary | undefined {
     const existing = this.getAgent(params.agentId);
     if (!existing) {
       return undefined;
@@ -964,6 +1104,12 @@ export class OrchestratorStore {
       params.permissionMode !== undefined
         ? normalizeExecutionPermissionMode(params.permissionMode)
         : existing.permissionMode;
+    const nextArchivedAt: number | null =
+      params.archived === true
+        ? (existing.archivedAt ?? now)
+        : params.archived === false
+          ? null
+          : (existing.archivedAt ?? null);
 
     this.db
       .prepare(
@@ -973,7 +1119,8 @@ export class OrchestratorStore {
                 model_id = ?,
                 isolation_mode = ?,
                 reasoning_effort = ?,
-                permission_mode = ?
+                permission_mode = ?,
+                archived_at = ?
           WHERE agent_id = ?`
       )
       .run(
@@ -983,6 +1130,7 @@ export class OrchestratorStore {
         nextIsolationMode,
         nextReasoningEffort ?? null,
         nextPermissionMode ?? null,
+        nextArchivedAt,
         params.agentId
       );
 
@@ -1646,37 +1794,140 @@ export class OrchestratorStore {
   // 8b. Persistent Swarm Sessions
   // ---------------------------------------------------------------------------
 
-  upsertSwarmSession(snapshot: SwarmSessionSnapshot): void {
-    this.db
+  private backfillSwarmWorkersFromLegacyJson(): void {
+    const rows = this.db
       .prepare(
-        `INSERT INTO swarm_sessions (
-          swarm_id, group_id, project_id, coordinator_agent_id, title, goal,
-          status, max_workers, workers_json, board_messages_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(swarm_id) DO UPDATE SET
-          group_id = excluded.group_id,
-          title = excluded.title,
-          goal = excluded.goal,
-          status = excluded.status,
-          max_workers = excluded.max_workers,
-          workers_json = excluded.workers_json,
-          board_messages_json = excluded.board_messages_json,
-          updated_at = excluded.updated_at`
+        `SELECT s.swarm_id, s.workers_json
+           FROM swarm_sessions s
+          WHERE s.workers_json != '[]'
+            AND NOT EXISTS (SELECT 1 FROM swarm_workers sw WHERE sw.swarm_id = s.swarm_id)`
       )
-      .run(
-        snapshot.swarmId,
-        snapshot.groupId,
-        snapshot.projectId,
-        snapshot.coordinatorAgentId,
-        snapshot.title,
-        snapshot.goal,
-        snapshot.status,
-        snapshot.maxWorkers,
-        JSON.stringify(snapshot.workers),
-        JSON.stringify(snapshot.boardMessages),
-        snapshot.createdAt,
-        snapshot.updatedAt
+      .all() as SqlRow[];
+    if (rows.length === 0) {
+      return;
+    }
+    this.withTransaction(() => {
+      const ins = this.db.prepare(
+        `INSERT OR REPLACE INTO swarm_workers (
+           swarm_id, worker_name, agent_id, role_directive, model_id,
+           state, workspace_mode, tokens_used, turns_completed, last_board_seq, sort_order
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
+      for (const row of rows) {
+        const swarmId = asString(row.swarm_id, 'swarm_id');
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(asString(row.workers_json, 'workers_json'));
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(parsed)) continue;
+        parsed.forEach((rawWorker, idx) => {
+          const w = rawWorker as Partial<SwarmWorkerStatus>;
+          if (!w || typeof w.name !== 'string' || typeof w.agentId !== 'string') return;
+          ins.run(
+            swarmId,
+            w.name,
+            w.agentId,
+            w.roleDirective ?? '',
+            w.modelId ?? 'gpt-4.1',
+            w.state ?? 'stopped',
+            w.workspaceMode ?? 'shared',
+            typeof w.tokensUsed === 'number' ? w.tokensUsed : 0,
+            typeof w.turnsCompleted === 'number' ? w.turnsCompleted : 0,
+            typeof w.lastBoardSeq === 'number' ? w.lastBoardSeq : null,
+            idx
+          );
+        });
+      }
+    });
+  }
+
+  upsertSwarmSession(snapshot: SwarmSessionSnapshot): void {
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO swarm_sessions (
+            swarm_id, group_id, project_id, coordinator_agent_id, title, goal,
+            status, max_workers, workers_json, board_messages_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(swarm_id) DO UPDATE SET
+            group_id = excluded.group_id,
+            title = excluded.title,
+            goal = excluded.goal,
+            status = excluded.status,
+            max_workers = excluded.max_workers,
+            workers_json = excluded.workers_json,
+            board_messages_json = excluded.board_messages_json,
+            updated_at = excluded.updated_at`
+        )
+        .run(
+          snapshot.swarmId,
+          snapshot.groupId,
+          snapshot.projectId,
+          snapshot.coordinatorAgentId,
+          snapshot.title,
+          snapshot.goal,
+          snapshot.status,
+          snapshot.maxWorkers,
+          JSON.stringify(snapshot.workers),
+          JSON.stringify(snapshot.boardMessages),
+          snapshot.createdAt,
+          snapshot.updatedAt
+        );
+
+      this.db.prepare('DELETE FROM swarm_workers WHERE swarm_id = ?').run(snapshot.swarmId);
+      const insertWorker = this.db.prepare(
+        `INSERT INTO swarm_workers (
+           swarm_id, worker_name, agent_id, role_directive, model_id,
+           state, workspace_mode, tokens_used, turns_completed, last_board_seq, sort_order
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      snapshot.workers.forEach((w, idx) => {
+        insertWorker.run(
+          snapshot.swarmId,
+          w.name,
+          w.agentId,
+          w.roleDirective,
+          w.modelId,
+          w.state,
+          w.workspaceMode,
+          w.tokensUsed,
+          w.turnsCompleted,
+          w.lastBoardSeq ?? null,
+          idx
+        );
+      });
+    });
+  }
+
+  listSwarmWorkers(swarmId: string): SwarmWorkerStatus[] {
+    const rows = this.db
+      .prepare(
+        `SELECT worker_name, agent_id, role_directive, model_id, state,
+                workspace_mode, tokens_used, turns_completed, last_board_seq
+           FROM swarm_workers
+          WHERE swarm_id = ?
+          ORDER BY sort_order ASC, worker_name ASC`
+      )
+      .all(swarmId) as SqlRow[];
+    return rows.map((r) => {
+      const lastBoardSeq =
+        r.last_board_seq !== null && r.last_board_seq !== undefined
+          ? asNumber(r.last_board_seq, 'last_board_seq')
+          : undefined;
+      return {
+        agentId: asString(r.agent_id, 'agent_id'),
+        name: asString(r.worker_name, 'worker_name'),
+        roleDirective: asString(r.role_directive, 'role_directive'),
+        modelId: asString(r.model_id, 'model_id'),
+        state: asString(r.state, 'state') as SwarmWorkerState,
+        workspaceMode: asString(r.workspace_mode, 'workspace_mode') as SwarmWorkspaceMode,
+        tokensUsed: asNumber(r.tokens_used, 'tokens_used'),
+        turnsCompleted: asNumber(r.turns_completed, 'turns_completed'),
+        ...(lastBoardSeq !== undefined ? { lastBoardSeq } : {})
+      };
+    });
   }
 
   listSwarmSessions(): SwarmSessionSnapshot[] {
@@ -1688,12 +1939,261 @@ export class OrchestratorStore {
           ORDER BY created_at ASC, updated_at ASC`
       )
       .all() as SqlRow[];
-    return rows.map(toSwarmSessionSnapshot);
+    return rows.map((row) => {
+      const snap = toSwarmSessionSnapshot(row);
+      const tableWorkers = this.listSwarmWorkers(snap.swarmId);
+      if (tableWorkers.length > 0) {
+        snap.workers = tableWorkers;
+      }
+      return snap;
+    });
   }
 
   deleteSwarmSession(swarmId: string): boolean {
     const res = this.db.prepare('DELETE FROM swarm_sessions WHERE swarm_id = ?').run(swarmId);
     return Number(res.changes) > 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8c. Workspace Message Checkpoints & Agent Execution Plans (v0.6.0)
+  // ---------------------------------------------------------------------------
+
+  upsertMessageCheckpoint(cp: StoredMessageCheckpoint): void {
+    this.db
+      .prepare(
+        `INSERT INTO message_checkpoints (
+           agent_id, message_id, project_id, workspace_root, tree_hash, file_count, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id, message_id) DO UPDATE SET
+           workspace_root = excluded.workspace_root,
+           tree_hash = excluded.tree_hash,
+           file_count = excluded.file_count,
+           created_at = excluded.created_at`
+      )
+      .run(
+        cp.agentId,
+        cp.messageId,
+        cp.projectId,
+        cp.workspaceRoot,
+        cp.treeHash,
+        cp.fileCount,
+        cp.createdAt
+      );
+  }
+
+  getMessageCheckpoint(agentId: string, messageId: string): StoredMessageCheckpoint | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT agent_id, message_id, project_id, workspace_root, tree_hash, file_count, created_at
+           FROM message_checkpoints
+          WHERE agent_id = ? AND message_id = ?`
+      )
+      .get(agentId, messageId) as SqlRow | undefined;
+    if (!row) {
+      return undefined;
+    }
+    return {
+      agentId: asString(row.agent_id, 'agent_id'),
+      messageId: asString(row.message_id, 'message_id'),
+      projectId: asString(row.project_id, 'project_id'),
+      workspaceRoot: asString(row.workspace_root, 'workspace_root'),
+      treeHash: asString(row.tree_hash, 'tree_hash'),
+      fileCount: asNumber(row.file_count, 'file_count'),
+      createdAt: asNumber(row.created_at, 'created_at')
+    };
+  }
+
+  listAgentCheckpointMessageIds(agentId: string): Set<string> {
+    const rows = this.db
+      .prepare('SELECT message_id FROM message_checkpoints WHERE agent_id = ?')
+      .all(agentId) as SqlRow[];
+    const ids = new Set<string>();
+    for (const r of rows) {
+      ids.add(asString(r.message_id, 'message_id'));
+    }
+    return ids;
+  }
+
+  deleteAgentCheckpointsForMessages(agentId: string, messageIds: readonly string[]): void {
+    if (messageIds.length === 0) {
+      return;
+    }
+    this.withTransaction(() => {
+      const del = this.db.prepare(
+        'DELETE FROM message_checkpoints WHERE agent_id = ? AND message_id = ?'
+      );
+      for (const msgId of messageIds) {
+        del.run(agentId, msgId);
+      }
+    });
+  }
+
+  upsertAgentPlan(projectId: string, plan: AgentPlanSnapshot): void {
+    this.db
+      .prepare(
+        `INSERT INTO agent_plans (
+           agent_id, project_id, title, steps_json, awaiting_approval, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           project_id = excluded.project_id,
+           title = excluded.title,
+           steps_json = excluded.steps_json,
+           awaiting_approval = excluded.awaiting_approval,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        plan.agentId,
+        projectId,
+        plan.title ?? null,
+        JSON.stringify(plan.steps),
+        plan.awaitingApproval ? 1 : 0,
+        plan.updatedAt
+      );
+  }
+
+  getAgentPlan(agentId: string): AgentPlanSnapshot | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT agent_id, title, steps_json, awaiting_approval, updated_at
+           FROM agent_plans
+          WHERE agent_id = ?`
+      )
+      .get(agentId) as SqlRow | undefined;
+    if (!row) {
+      return undefined;
+    }
+    let steps: AgentPlanStep[] = [];
+    try {
+      const parsed = JSON.parse(asString(row.steps_json, 'steps_json')) as unknown;
+      if (Array.isArray(parsed)) {
+        steps = parsed as AgentPlanStep[];
+      }
+    } catch {
+      steps = [];
+    }
+    const title = asOptionalString(row.title);
+    const awaitingApproval = asNumber(row.awaiting_approval, 'awaiting_approval') === 1;
+    return {
+      agentId: asString(row.agent_id, 'agent_id'),
+      ...(title !== undefined ? { title } : {}),
+      steps,
+      ...(awaitingApproval ? { awaitingApproval: true } : {}),
+      updatedAt: asNumber(row.updated_at, 'updated_at')
+    };
+  }
+
+  clearAgentPlan(agentId: string): void {
+    this.db.prepare('DELETE FROM agent_plans WHERE agent_id = ?').run(agentId);
+  }
+
+  /**
+   * Finds a persisted pre-restart `tool.approval_required` event in `event_log` that has not yet
+   * been resolved or superseded by `run.finished` / `session.rewound`.
+   */
+  findUnresolvedApprovalEvent(
+    projectId: string,
+    agentId: string,
+    callId: string,
+    runId?: string
+  ): (PersistedPendingApproval & { groupId?: string }) | undefined {
+    const events = this.listAgentEvents(projectId, agentId, { excludeDeltas: true });
+    let lastRewindSeq = 0;
+    for (const ev of events) {
+      if (ev.payload.type === 'session.rewound' && ev.seq > lastRewindSeq) {
+        lastRewindSeq = ev.seq;
+      }
+    }
+    const pending = new Map<string, PersistedPendingApproval & { groupId?: string }>();
+    for (const ev of events) {
+      if (ev.seq <= lastRewindSeq) continue;
+      const p = ev.payload;
+      if (p.type === 'tool.approval_required') {
+        pending.set(p.callId, {
+          callId: p.callId,
+          projectId: ev.projectId,
+          agentId: ev.agentId,
+          runId: ev.runId,
+          toolName: p.toolName,
+          args: { ...p.args },
+          requestedAt: ev.timestamp,
+          ...(ev.groupId !== undefined ? { groupId: ev.groupId } : {})
+        });
+      } else if (
+        p.type === 'tool.approval_resolved' ||
+        p.type === 'tool.started' ||
+        p.type === 'tool.finished'
+      ) {
+        pending.delete(p.callId);
+      } else if (p.type === 'run.finished') {
+        for (const [cid, item] of pending.entries()) {
+          if (item.runId === ev.runId) {
+            pending.delete(cid);
+          }
+        }
+      }
+    }
+    const found = pending.get(callId);
+    if (!found) {
+      return undefined;
+    }
+    if (runId && found.runId !== runId) {
+      // Allow callId match when runId matches or caller sent persisted runId
+      return undefined;
+    }
+    return found;
+  }
+
+  /**
+   * Finds a persisted pre-restart `interaction.choice_requested` event in `event_log` that has not
+   * yet been resolved or superseded by `run.finished` / `session.rewound`.
+   */
+  findUnresolvedChoiceEvent(
+    projectId: string,
+    agentId: string,
+    callId: string,
+    runId?: string
+  ): (UserChoiceRequest & { groupId?: string }) | undefined {
+    const events = this.listAgentEvents(projectId, agentId, { excludeDeltas: true });
+    let lastRewindSeq = 0;
+    for (const ev of events) {
+      if (ev.payload.type === 'session.rewound' && ev.seq > lastRewindSeq) {
+        lastRewindSeq = ev.seq;
+      }
+    }
+    const pending = new Map<string, UserChoiceRequest & { groupId?: string }>();
+    for (const ev of events) {
+      if (ev.seq <= lastRewindSeq) continue;
+      const p = ev.payload;
+      if (p.type === 'interaction.choice_requested') {
+        pending.set(p.callId, {
+          projectId: ev.projectId,
+          agentId: ev.agentId,
+          runId: ev.runId,
+          callId: p.callId,
+          question: p.question,
+          options: p.options.map((o) => ({ ...o })),
+          ...(p.allowMultiple !== undefined ? { allowMultiple: p.allowMultiple } : {}),
+          ...(p.allowCustomInput !== undefined ? { allowCustomInput: p.allowCustomInput } : {}),
+          ...(ev.groupId !== undefined ? { groupId: ev.groupId } : {})
+        });
+      } else if (p.type === 'interaction.choice_resolved') {
+        pending.delete(p.callId);
+      } else if (p.type === 'run.finished') {
+        for (const [cid, item] of pending.entries()) {
+          if (item.runId === ev.runId) {
+            pending.delete(cid);
+          }
+        }
+      }
+    }
+    const found = pending.get(callId);
+    if (!found) {
+      return undefined;
+    }
+    if (runId && found.runId !== runId) {
+      return undefined;
+    }
+    return found;
   }
 
   // ---------------------------------------------------------------------------
@@ -2172,6 +2672,172 @@ export class OrchestratorStore {
   }
 
   /**
+   * Global & project-scoped full-text search across `session_messages` and `agents.display_name`
+   * powering the `Cmd/Ctrl + K` Command Palette (`session.searchMessages`).
+   */
+  searchMessages(params: SessionSearchMessagesRpcParams): SessionSearchMessagesRpcResult {
+    const rawQuery = params.query?.trim() ?? '';
+    if (rawQuery.length === 0) {
+      return { hits: [] };
+    }
+
+    const lowerQuery = rawQuery.toLowerCase();
+    const escapedLike = lowerQuery.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+    const likePattern = `%${escapedLike}%`;
+    const safeLimit = Math.min(100, Math.max(1, Math.floor(params.limit ?? 30)));
+    const includeArchived = params.includeArchived === true;
+    const projectFilter = params.projectId?.trim() || undefined;
+
+    const buildSnippet = (fullText: string): string => {
+      const normalized = fullText.replace(/\s+/g, ' ').trim();
+      if (normalized.length <= 140) {
+        return normalized;
+      }
+      const idx = normalized.toLowerCase().indexOf(lowerQuery);
+      if (idx === -1) {
+        return `${normalized.slice(0, 137)}...`;
+      }
+      const start = Math.max(0, idx - 48);
+      const end = Math.min(normalized.length, idx + rawQuery.length + 80);
+      const prefix = start > 0 ? '...' : '';
+      const suffix = end < normalized.length ? '...' : '';
+      return `${prefix}${normalized.slice(start, end)}${suffix}`;
+    };
+
+    const whereClauses: string[] = [
+      "sm.role IN ('user', 'assistant')",
+      "(LOWER(sm.blocks_json) LIKE ? ESCAPE '\\' OR LOWER(a.display_name) LIKE ? ESCAPE '\\')"
+    ];
+    const sqlArgs: Array<string | number> = [likePattern, likePattern];
+
+    if (projectFilter) {
+      whereClauses.push('sm.project_id = ?');
+      sqlArgs.push(projectFilter);
+    }
+    if (!includeArchived) {
+      whereClauses.push('a.archived_at IS NULL');
+    }
+
+    const candidateCap = Math.min(400, safeLimit * 6);
+    const rows = this.db
+      .prepare(
+        `SELECT sm.message_id, sm.project_id, p.name AS project_name,
+                sm.agent_id, a.display_name AS agent_name,
+                sm.role, sm.blocks_json, sm.created_at
+           FROM session_messages sm
+           JOIN agents a ON a.agent_id = sm.agent_id
+           JOIN projects p ON p.project_id = sm.project_id
+          WHERE ${whereClauses.join(' AND ')}
+          ORDER BY sm.created_at DESC, sm.seq_order DESC
+          LIMIT ?`
+      )
+      .all(...sqlArgs, candidateCap) as SqlRow[];
+
+    const hits: SessionSearchHit[] = [];
+    const agentsWithHits = new Set<string>();
+
+    for (const row of rows) {
+      if (hits.length >= safeLimit) {
+        break;
+      }
+      const role = asString(row.role, 'role') as 'user' | 'assistant';
+      let blocks: ContentBlock[] = [];
+      try {
+        const parsed = JSON.parse(asString(row.blocks_json, 'blocks_json')) as unknown;
+        if (Array.isArray(parsed)) {
+          blocks = parsed as ContentBlock[];
+        }
+      } catch {
+        continue;
+      }
+
+      let visibleText = '';
+      if (role === 'user') {
+        const { userText, parsedAttachments } = splitUserBlocksAndFileAttachments(blocks);
+        if (isInternalSystemUserPromptText(userText)) {
+          continue;
+        }
+        const attNames = parsedAttachments.map((att) => att.fileName).join(' ');
+        visibleText = attNames ? `${userText} [${attNames}]`.trim() : userText;
+      } else {
+        visibleText = blocks
+          .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+          .map((b) => b.text)
+          .join('\n');
+      }
+
+      const agentName = asString(row.agent_name, 'agent_name');
+      const textMatched = visibleText.toLowerCase().includes(lowerQuery);
+      const nameMatched = agentName.toLowerCase().includes(lowerQuery);
+      if (!textMatched && !nameMatched) {
+        continue;
+      }
+      if (visibleText.trim().length === 0 && !nameMatched) {
+        continue;
+      }
+
+      const agentId = asString(row.agent_id, 'agent_id');
+      agentsWithHits.add(agentId);
+      hits.push({
+        messageId: asString(row.message_id, 'message_id'),
+        projectId: asString(row.project_id, 'project_id'),
+        projectName: asString(row.project_name, 'project_name'),
+        agentId,
+        agentName,
+        role,
+        snippet: buildSnippet(visibleText.trim() || agentName),
+        createdAt: asNumber(row.created_at, 'created_at')
+      });
+    }
+
+    // Include matching agents that have zero message hits (e.g. freshly named agents)
+    if (hits.length < safeLimit) {
+      const agentClauses: string[] = ["LOWER(a.display_name) LIKE ? ESCAPE '\\'"];
+      const agentArgs: Array<string | number> = [likePattern];
+      if (projectFilter) {
+        agentClauses.push('a.project_id = ?');
+        agentArgs.push(projectFilter);
+      }
+      if (!includeArchived) {
+        agentClauses.push('a.archived_at IS NULL');
+      }
+      const agentRows = this.db
+        .prepare(
+          `SELECT a.agent_id, a.project_id, p.name AS project_name, a.display_name, a.created_at
+             FROM agents a
+             JOIN projects p ON p.project_id = a.project_id
+            WHERE ${agentClauses.join(' AND ')}
+            ORDER BY a.created_at DESC
+            LIMIT ?`
+        )
+        .all(...agentArgs, safeLimit - hits.length) as SqlRow[];
+
+      for (const r of agentRows) {
+        const agentId = asString(r.agent_id, 'agent_id');
+        if (agentsWithHits.has(agentId)) {
+          continue;
+        }
+        const agentName = asString(r.display_name, 'display_name');
+        hits.push({
+          messageId: `agent:${agentId}`,
+          projectId: asString(r.project_id, 'project_id'),
+          projectName: asString(r.project_name, 'project_name'),
+          agentId,
+          agentName,
+          role: 'system',
+          snippet: agentName,
+          createdAt: asNumber(r.created_at, 'created_at')
+        });
+        if (hits.length >= safeLimit) {
+          break;
+        }
+      }
+    }
+
+    return { hits };
+  }
+
+  /**
    * Incremental storage hygiene: bounds raw streaming `message.delta` rows in `event_log`
    * for very long-lived projects while NEVER deleting canonical `session_messages` history
    * or structured `run.*` / `turn.*` / `tool.*` audit events.
@@ -2221,6 +2887,7 @@ export class OrchestratorStore {
     options?: {
       limit?: number;
       livePendingApprovals?: readonly PersistedPendingApproval[];
+      livePendingChoices?: readonly UserChoiceRequest[];
     }
   ): SessionGetHistoryRpcResult {
     const latestSeq = this.getLatestEventSeq(projectId);
@@ -2310,13 +2977,16 @@ export class OrchestratorStore {
       }
     }
 
-    // 2. Pending approvals (authoritative live list when available; otherwise exclude resolved/finished runs)
+    // 2. Pending approvals & choices (authoritative live list when active; otherwise exclude resolved/finished/rewound runs)
     let pendingApprovals: PersistedPendingApproval[];
     if (options?.livePendingApprovals !== undefined) {
       pendingApprovals = options.livePendingApprovals.map((a) => ({ ...a, args: { ...a.args } }));
     } else {
       const pendingByCallId = new Map<string, PersistedPendingApproval>();
       for (const env of agentEvents) {
+        if (env.seq <= lastRewindSeq) {
+          continue;
+        }
         const payload = env.payload;
         if (payload.type === 'tool.approval_required') {
           pendingByCallId.set(payload.callId, {
@@ -2344,6 +3014,58 @@ export class OrchestratorStore {
       }
       pendingApprovals = [...pendingByCallId.values()];
     }
+
+    let pendingChoices: UserChoiceRequest[];
+    if (options?.livePendingChoices !== undefined) {
+      pendingChoices = options.livePendingChoices.map((c) => ({
+        ...c,
+        options: c.options.map((o) => ({ ...o }))
+      }));
+    } else {
+      const choicesByCallId = new Map<string, UserChoiceRequest>();
+      for (const env of agentEvents) {
+        if (env.seq <= lastRewindSeq) {
+          continue;
+        }
+        const payload = env.payload;
+        if (payload.type === 'interaction.choice_requested') {
+          choicesByCallId.set(payload.callId, {
+            projectId: env.projectId,
+            agentId: env.agentId,
+            runId: env.runId,
+            callId: payload.callId,
+            question: payload.question,
+            options: payload.options.map((o) => ({ ...o })),
+            ...(payload.allowMultiple !== undefined ? { allowMultiple: payload.allowMultiple } : {}),
+            ...(payload.allowCustomInput !== undefined
+              ? { allowCustomInput: payload.allowCustomInput }
+              : {})
+          });
+        } else if (payload.type === 'interaction.choice_resolved') {
+          choicesByCallId.delete(payload.callId);
+        } else if (payload.type === 'run.finished') {
+          for (const [callId, entry] of choicesByCallId.entries()) {
+            if (entry.runId === env.runId) {
+              choicesByCallId.delete(callId);
+            }
+          }
+        }
+      }
+      pendingChoices = [...choicesByCallId.values()];
+    }
+
+    const fileAttachmentsByMessageId = new Map<string, readonly ChatFileAttachment[]>();
+    for (const env of agentEvents) {
+      if (
+        env.payload.type === 'message.user' &&
+        env.payload.fileAttachments &&
+        env.payload.fileAttachments.length > 0
+      ) {
+        fileAttachmentsByMessageId.set(env.payload.messageId, env.payload.fileAttachments);
+      }
+    }
+    const checkpointMessageIds = this.listAgentCheckpointMessageIds(agentId);
+    const activePlan = this.getAgentPlan(agentId);
 
     // 2.5. Reconstruct chronological tool execution steps from tool.started / tool.finished events
     const toolStepsByRunId = new Map<string, PersistedToolStep[]>();
@@ -2544,10 +3266,9 @@ export class OrchestratorStore {
             }
           }
 
-          const text = msg.blocks
-            .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-            .map((b) => b.text)
-            .join('\n');
+          const { userText: text, parsedAttachments } = splitUserBlocksAndFileAttachments(
+            msg.blocks
+          );
           const imageAttachments: ChatImageAttachment[] = msg.blocks
             .filter((b): b is Extract<ContentBlock, { type: 'image' }> => b.type === 'image')
             .map((b) => ({
@@ -2557,8 +3278,13 @@ export class OrchestratorStore {
               ...(b.width !== undefined ? { width: b.width } : {}),
               ...(b.height !== undefined ? { height: b.height } : {})
             }));
+          const fileAttachments =
+            fileAttachmentsByMessageId.get(msg.id) ??
+            (parsedAttachments.length > 0 ? parsedAttachments : undefined);
           if (
-            (text.trim().length > 0 || imageAttachments.length > 0) &&
+            (text.trim().length > 0 ||
+              imageAttachments.length > 0 ||
+              (fileAttachments !== undefined && fileAttachments.length > 0)) &&
             !isInternalSystemUserPromptText(text)
           ) {
             chatItems.push({
@@ -2571,6 +3297,10 @@ export class OrchestratorStore {
               turn: msg.turnIndex,
               text,
               ...(imageAttachments.length > 0 ? { attachments: imageAttachments } : {}),
+              ...(fileAttachments && fileAttachments.length > 0
+                ? { fileAttachments: [...fileAttachments] }
+                : {}),
+              ...(checkpointMessageIds.has(msg.id) ? { hasCheckpoint: true } : {}),
               createdAt: msg.createdAt
             });
           }
@@ -2827,7 +3557,9 @@ export class OrchestratorStore {
       latestSeq,
       messages: boundedMessages,
       inspectorTurns,
-      pendingApprovals
+      pendingApprovals,
+      ...(pendingChoices.length > 0 ? { pendingChoices } : {}),
+      ...(activePlan !== undefined ? { activePlan } : {})
     };
   }
 }

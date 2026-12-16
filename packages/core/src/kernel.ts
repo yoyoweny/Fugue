@@ -9,6 +9,7 @@ import {
   type AgentEventPayload,
   type AnchoredStateCard,
   type CanonicalMessage,
+  type ChatFileAttachment,
   type ChatImageAttachment,
   type ContentBlock,
   type ContextProjectionTelemetry,
@@ -146,6 +147,8 @@ export interface AgentRunInput {
   userPrompt: string;
   /** Optional multimodal image attachments included on this user turn. */
   attachments?: readonly ChatImageAttachment[];
+  /** Optional extracted text/code/document attachments included on this user turn. */
+  fileAttachments?: readonly ChatFileAttachment[];
   groupId?: string;
   sessionId?: string;
   /** Optional explicit runtime mode: `'general_chat'` avoids workspace/engineering prompt noise and greeting goal-anchor pinning. */
@@ -204,6 +207,8 @@ export interface CompactSessionInput {
   groupId?: string;
   /** Optional user focus directive from `/compact [focus]`. */
   focusInstruction?: string;
+  /** Alias for `focusInstruction` matching `AgentRunInput.compactFocus`. */
+  compactFocus?: string;
   activeSubPath?: string;
   systemPrompt?: string;
   /** Optional user-defined global instructions appended deterministically to Segment 1. */
@@ -212,11 +217,15 @@ export interface CompactSessionInput {
   knowledgeAllowedTiers?: AccessClearanceTier[];
   previousCard?: AnchoredStateCard;
   tokenEstimator?: DynamicTokenEstimator;
+  /** Optional per-session projection cache updated when manual compaction succeeds. */
+  projectionCache?: SessionProjectionCache;
   seq?: number;
   signal?: AbortSignal;
 }
 
 export interface CompactSessionResult {
+  /** True when at least one message group was compacted into a refreshed AnchoredStateCard. */
+  compacted: boolean;
   stateCard: AnchoredStateCard;
   retainedMessages: CanonicalMessage[];
   deltaMessages: CanonicalMessage[];
@@ -383,6 +392,51 @@ export class NativeRuntimeKernel implements AgentRuntime {
       sortedToolDefinitions
     );
 
+    const focusInstruction =
+      input.focusInstruction?.trim() || input.compactFocus?.trim() || undefined;
+    const projectionCache = input.projectionCache ?? this.options.projectionCache;
+
+    if (repairedInputMessages.length === 0) {
+      const unchangedCard: AnchoredStateCard = priorCardSnapshot ?? {
+        compactionGeneration: 0,
+        slot1_goalAndHardConstraintsRef: goalAnchor
+          ? [goalAnchor.initialObjectiveVerbatim, ...goalAnchor.hardConstraintsVerbatim]
+          : [],
+        slot2_architecturalConsensus: [],
+        slot3_modifiedFilesLedger: [],
+        slot4_ruledOutHypothesesAndFixes: [],
+        slot5_keyUserDirectivesVerbatim: [],
+        slot6_currentActiveFocus: focusInstruction ?? '',
+        slot7_pendingNextSteps: []
+      };
+      const event = createEventEnvelope({
+        projectId: input.projectId,
+        agentId: input.agentId,
+        groupId: input.groupId,
+        runId: input.runId,
+        seq: input.seq ?? 1,
+        payload: {
+          type: 'context.compacted',
+          beforeTokens,
+          afterTokens: beforeTokens,
+          stateCard: cloneAnchoredStateCard(unchangedCard),
+          ...(priorCardSnapshot !== undefined ? { previousStateCard: priorCardSnapshot } : {})
+        }
+      });
+      return {
+        compacted: false,
+        stateCard: unchangedCard,
+        retainedMessages: [],
+        deltaMessages: [],
+        systemSegments: beforeSegments,
+        rehydratedFiles: [],
+        beforeTokens,
+        afterTokens: beforeTokens,
+        usedFallback: false,
+        event
+      };
+    }
+
     const split = findSafeCompactionSplit(repairedInputMessages, {
       model: input.model,
       tokenEstimator,
@@ -397,19 +451,49 @@ export class NativeRuntimeKernel implements AgentRuntime {
       deltaMessages: split.deltaMessages,
       retainedMessages: split.retainedMessages,
       workspaceRoot: input.workspaceRoot,
-      focusInstruction: input.focusInstruction,
+      focusInstruction,
       readFileHeader,
       signal: input.signal
     });
 
-    await this.deps.anchors.saveStateCard?.(input.projectId, sessionId, mergeResult.stateCard);
+    const maxDeltaTurn = split.deltaMessages.reduce(
+      (maxTurn, msg) => (msg.turnIndex > maxTurn ? msg.turnIndex : maxTurn),
+      previousCard?.coveredThroughTurn ?? 0
+    );
+    const nextStateCard: AnchoredStateCard =
+      split.deltaMessages.length > 0
+        ? {
+            ...mergeResult.stateCard,
+            coveredThroughTurn: Math.max(
+              mergeResult.stateCard.coveredThroughTurn ?? 0,
+              maxDeltaTurn
+            )
+          }
+        : mergeResult.stateCard;
+
+    await this.deps.anchors.saveStateCard?.(input.projectId, sessionId, nextStateCard);
+
+    if (projectionCache !== undefined && split.deltaMessages.length > 0) {
+      const lastCoveredMsg = split.deltaMessages[split.deltaMessages.length - 1];
+      if (lastCoveredMsg !== undefined) {
+        projectionCache.set({
+          sessionId,
+          effectiveContextLimit: input.model.effectiveContextLimit,
+          coveredPrefixLen: split.deltaMessages.length,
+          lastCoveredMessageId: lastCoveredMsg.id,
+          coveredThroughTurn: nextStateCard.coveredThroughTurn ?? maxDeltaTurn,
+          stateCard: cloneAnchoredStateCard(nextStateCard),
+          rehydratedFiles: mergeResult.rehydratedFiles
+        });
+      }
+    }
 
     const rehydratedSection = formatRehydratedFilesSection(mergeResult.rehydratedFiles);
     const retainedMessages = repairOrphanToolCalls(
       ensureLeadingUserAfterCompaction(
         split.retainedMessages,
         input.runId,
-        mergeResult.stateCard.compactionGeneration,
+        nextStateCard.compactionGeneration,
         repairedInputMessages[repairedInputMessages.length - 1]?.turnIndex ?? 0
       )
     ).messages;
@@ -420,7 +504,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
       goalAnchor,
       knowledgeCatalogSummary,
       collabGroupSnapshot,
-      stateCard: mergeResult.stateCard,
+      stateCard: nextStateCard,
       dynamicTailSections: rehydratedSection !== undefined ? [rehydratedSection] : []
     });
 
@@ -440,14 +524,15 @@ export class NativeRuntimeKernel implements AgentRuntime {
         type: 'context.compacted',
         beforeTokens,
         afterTokens,
-        stateCard: cloneAnchoredStateCard(mergeResult.stateCard),
+        stateCard: cloneAnchoredStateCard(nextStateCard),
         ...(priorCardSnapshot !== undefined ? { previousStateCard: priorCardSnapshot } : {})
       }
     });
     await this.deps.trace.appendEvent(event);
 
     return {
-      stateCard: mergeResult.stateCard,
+      compacted: split.deltaMessages.length > 0,
+      stateCard: nextStateCard,
       retainedMessages,
       deltaMessages: split.deltaMessages,
       systemSegments,
@@ -457,6 +542,14 @@ export class NativeRuntimeKernel implements AgentRuntime {
       usedFallback: mergeResult.usedFallback,
       event
     };
+  }
+
+  /**
+   * Explicit manual on-demand compaction helper (`session.compact` / `/compact [focus]`).
+   * Summarizes and refreshes the session's `AnchoredStateCard` without mutating canonical history.
+   */
+  async compactSessionNow(input: CompactSessionInput): Promise<CompactSessionResult> {
+    return this.compactSession(input);
   }
 
   async *runTurnLoop(input: AgentRunInput): AsyncIterable<EventEnvelope> {
@@ -675,7 +768,11 @@ export class NativeRuntimeKernel implements AgentRuntime {
         id: userMessageId,
         role: 'user',
         turnIndex: userTurnIndex,
-        blocks: buildUserContentBlocks(input.userPrompt, input.attachments),
+        blocks: buildUserContentBlocks(
+          input.userPrompt,
+          input.attachments,
+          input.fileAttachments
+        ),
         createdAt: Date.now()
       };
       messages.push(userMessage);
@@ -689,6 +786,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
         source: input.userMessageSource ?? 'user',
         ...(input.attachments && input.attachments.length > 0
           ? { attachments: input.attachments.map((att) => ({ ...att })) }
+          : {}),
+        ...(input.fileAttachments && input.fileAttachments.length > 0
+          ? { fileAttachments: input.fileAttachments.map((file) => ({ ...file })) }
           : {})
       });
 
@@ -937,14 +1037,14 @@ export class NativeRuntimeKernel implements AgentRuntime {
           sortedToolDefinitions
         );
 
-        if (shouldTriggerTier2Compaction(fullCanonicalTokens, input.model)) {
-          const cached = projectionCache.get(sessionId, input.model.effectiveContextLimit);
-          const cacheValid =
-            cached !== undefined &&
-            cached.coveredPrefixLen > 0 &&
-            cached.coveredPrefixLen <= messages.length &&
-            messages[cached.coveredPrefixLen - 1]?.id === cached.lastCoveredMessageId;
+        const cached = projectionCache.get(sessionId, input.model.effectiveContextLimit);
+        const cacheValid =
+          cached !== undefined &&
+          cached.coveredPrefixLen > 0 &&
+          cached.coveredPrefixLen <= messages.length &&
+          messages[cached.coveredPrefixLen - 1]?.id === cached.lastCoveredMessageId;
 
+        if (cacheValid || shouldTriggerTier2Compaction(fullCanonicalTokens, input.model)) {
           if (cacheValid) {
             const tailSlice = messages.slice(cached.coveredPrefixLen);
             const cachedRehydrated = formatRehydratedFilesSection(cached.rehydratedFiles);

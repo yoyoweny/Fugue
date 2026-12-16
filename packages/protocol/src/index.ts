@@ -7,5 +7,6 @@ export * from './mcp.js';
 export * from './events.js';
 export * from './rpc.js';
 export * from './runtime-contracts.js';
+export * from './skills.js';
 export * from './swarm.js';
 export * from './tools.js';

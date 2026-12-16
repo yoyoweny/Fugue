@@ -28,6 +28,14 @@ on:
         required: false
         default: false
         type: boolean
+      update_channel:
+        description: 'Release channel: stable (publishes latest-mac.yml + beta-mac.yml) or beta (publishes prerelease beta-mac.yml / beta.yml)'
+        required: false
+        default: stable
+        type: choice
+        options:
+          - stable
+          - beta
 
 permissions:
   contents: write
@@ -270,6 +278,13 @@ jobs:
             echo "Re-zipping stapled Fugue.app -> $ZIP_PATH..."
             rm -f "$ZIP_PATH" "${ZIP_PATH}.blockmap"
             ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
+
+            echo "Generating differential update blockmap -> ${ZIP_PATH}.blockmap..."
+            APP_BUILDER_BIN="$(node -p "require('app-builder-bin').appBuilderPath")"
+            test -x "$APP_BUILDER_BIN"
+            "$APP_BUILDER_BIN" blockmap --input="$ZIP_PATH" --output="${ZIP_PATH}.blockmap" --compression=gzip
+            test -s "${ZIP_PATH}.blockmap"
+            ls -lh "$ZIP_PATH" "${ZIP_PATH}.blockmap"
           fi
 
           echo "Notarizing & stapling outer DMG: $DMG_PATH..."
@@ -283,7 +298,8 @@ jobs:
           xcrun stapler validate "$DMG_PATH"
 
           # Synthesize per-arch latest-mac-${TARGET_ARCH}.yml directly from the notarized & stapled .zip + .dmg
-          # so the downstream publish-release job can merge arm64 + x64 into ONE unified multi-arch latest-mac.yml.
+          # (including differential blockMapSize when .zip.blockmap exists) so the downstream publish-release job
+          # can merge arm64 + x64 into unified multi-arch latest-mac.yml / beta-mac.yml manifests.
           node -e '
             const crypto = require("node:crypto");
             const fs = require("node:fs");
@@ -296,11 +312,15 @@ jobs:
             const dmgFile = path.basename(process.argv[2]);
 
             const hashFile = (fileName) => {
-              const buf = fs.readFileSync(path.join(releaseDir, fileName));
+              const fullPath = path.join(releaseDir, fileName);
+              const buf = fs.readFileSync(fullPath);
+              const blockmapPath = `${fullPath}.blockmap`;
+              const blockMapSize = fs.existsSync(blockmapPath) ? fs.statSync(blockmapPath).size : undefined;
               return {
                 url: fileName,
                 sha512: crypto.createHash("sha512").update(buf).digest("base64"),
-                size: buf.length
+                size: buf.length,
+                ...(typeof blockMapSize === "number" && blockMapSize > 0 ? { blockMapSize } : {})
               };
             };
 
@@ -322,7 +342,8 @@ jobs:
               ...entries.flatMap((e) => [
                 `  - url: ${e.url}`,
                 `    sha512: ${e.sha512}`,
-                `    size: ${e.size}`
+                `    size: ${e.size}`,
+                ...(typeof e.blockMapSize === "number" ? [`    blockMapSize: ${e.blockMapSize}`] : [])
               ]),
               `path: ${primary.url}`,
               `sha512: ${primary.sha512}`,
@@ -357,11 +378,15 @@ jobs:
               throw new Error("No Windows .exe installer found in apps/desktop/release");
             }
             const entries = exes.map((fileName) => {
-              const buf = fs.readFileSync(path.join(releaseDir, fileName));
+              const fullPath = path.join(releaseDir, fileName);
+              const buf = fs.readFileSync(fullPath);
+              const blockmapPath = `${fullPath}.blockmap`;
+              const blockMapSize = fs.existsSync(blockmapPath) ? fs.statSync(blockmapPath).size : undefined;
               return {
                 url: fileName,
                 sha512: crypto.createHash("sha512").update(buf).digest("base64"),
-                size: buf.length
+                size: buf.length,
+                ...(typeof blockMapSize === "number" && blockMapSize > 0 ? { blockMapSize } : {})
               };
             });
             const primary = entries[0];
@@ -371,7 +396,8 @@ jobs:
               ...entries.flatMap((e) => [
                 `  - url: ${e.url}`,
                 `    sha512: ${e.sha512}`,
-                `    size: ${e.size}`
+                `    size: ${e.size}`,
+                ...(typeof e.blockMapSize === "number" ? [`    blockMapSize: ${e.blockMapSize}`] : [])
               ]),
               `path: ${primary.url}`,
               `sha512: ${primary.sha512}`,
@@ -440,6 +466,7 @@ jobs:
           path: |
             apps/desktop/release/*.dmg
             apps/desktop/release/*-mac.zip
+            apps/desktop/release/*.blockmap
             apps/desktop/release/*.exe
             apps/desktop/release/latest-mac-*.yml
             apps/desktop/release/latest.yml
@@ -478,12 +505,19 @@ jobs:
           PKG_VERSION="$(node -p "require('./apps/desktop/package.json').version")"
           if [[ "${{ github.event_name }}" == "push" ]]; then
             RELEASE_TAG="${{ github.ref_name }}"
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              UPDATE_CHANNEL="beta"
+            else
+              UPDATE_CHANNEL="stable"
+            fi
           else
             RELEASE_TAG="v${PKG_VERSION}"
+            UPDATE_CHANNEL="${{ inputs.update_channel || 'stable' }}"
           fi
           echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Publishing unified release ${RELEASE_TAG} (version ${PKG_VERSION})"
+          echo "channel=${UPDATE_CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "Publishing unified release ${RELEASE_TAG} (version ${PKG_VERSION}, channel ${UPDATE_CHANNEL})"
 
       - name: Download all per-target release artifacts
         uses: actions/download-artifact@v4
@@ -491,9 +525,10 @@ jobs:
           pattern: release-assets-*
           path: release-stage
 
-      - name: Merge multi-arch latest-mac.yml, verify hashes & assemble release payload
+      - name: Merge multi-arch manifests, verify hashes/blockmaps & assemble release payload
         env:
           PKG_VERSION: ${{ steps.release_meta.outputs.version }}
+          UPDATE_CHANNEL: ${{ steps.release_meta.outputs.channel }}
         shell: bash
         run: |
           set -euo pipefail
@@ -503,6 +538,7 @@ jobs:
             const path = require("node:path");
 
             const version = process.env.PKG_VERSION;
+            const channel = (process.env.UPDATE_CHANNEL || "stable").trim().toLowerCase() === "beta" ? "beta" : "stable";
             const stageRoot = path.resolve("release-stage");
             const outDir = path.resolve("publish-out");
             fs.rmSync(outDir, { recursive: true, force: true });
@@ -553,6 +589,11 @@ jobs:
                 const sizeMatch = rawLine.match(/^\s+size:\s*(\d+)\s*$/);
                 if (sizeMatch) {
                   current.size = Number.parseInt(sizeMatch[1], 10);
+                  continue;
+                }
+                const bmMatch = rawLine.match(/^\s+blockMapSize:\s*(\d+)\s*$/);
+                if (bmMatch) {
+                  current.blockMapSize = Number.parseInt(bmMatch[1], 10);
                 }
               }
               if (current) entries.push(current);
@@ -588,6 +629,7 @@ jobs:
               if (
                 base.endsWith(".dmg") ||
                 base.endsWith("-mac.zip") ||
+                base.endsWith(".blockmap") ||
                 base.toLowerCase().endsWith(".exe") ||
                 base === "Fugue_aarch64.app.tar.gz" ||
                 base === "Fugue_aarch64.app.tar.gz.sig" ||
@@ -597,7 +639,38 @@ jobs:
               }
             }
 
-            // Build unified multi-arch latest-mac.yml and cross-check sha512 & size against actual artifacts.
+            const resolveBlockMapSize = (fileName, expectedSize) => {
+              const bmPath = path.join(outDir, `${fileName}.blockmap`);
+              if (!fs.existsSync(bmPath)) {
+                if (typeof expectedSize === "number" && expectedSize > 0) {
+                  throw new Error(`Manifest references blockMapSize=${expectedSize} for ${fileName}, but ${fileName}.blockmap is missing.`);
+                }
+                return undefined;
+              }
+              const actualBmSize = fs.statSync(bmPath).size;
+              if (typeof expectedSize === "number" && expectedSize !== actualBmSize) {
+                throw new Error(`blockMapSize mismatch for ${fileName}: expected ${expectedSize}, got ${actualBmSize}`);
+              }
+              return actualBmSize;
+            };
+
+            const renderManifest = (entries, primary, nowIso) =>
+              [
+                `version: ${version}`,
+                "files:",
+                ...entries.flatMap((e) => [
+                  `  - url: ${e.url}`,
+                  `    sha512: ${e.sha512}`,
+                  `    size: ${e.size}`,
+                  ...(typeof e.blockMapSize === "number" ? [`    blockMapSize: ${e.blockMapSize}`] : [])
+                ]),
+                `path: ${primary.url}`,
+                `sha512: ${primary.sha512}`,
+                `releaseDate: \x27${nowIso}\x27`,
+                ""
+              ].join("\n");
+
+            // Build unified multi-arch macOS manifest and cross-check sha512, size & blockMapSize against actual artifacts.
             const macEntryMap = new Map();
             for (const fragPath of macFragments) {
               const parsed = parseManifestFiles(fs.readFileSync(fragPath, "utf8"));
@@ -614,7 +687,13 @@ jobs:
                 if (typeof item.size === "number" && item.size !== actualSize) {
                   throw new Error(`Size mismatch for ${item.url}: expected ${item.size}, got ${actualSize}`);
                 }
-                macEntryMap.set(item.url, { url: item.url, sha512: actualSha, size: actualSize });
+                const blockMapSize = resolveBlockMapSize(item.url, item.blockMapSize);
+                macEntryMap.set(item.url, {
+                  url: item.url,
+                  sha512: actualSha,
+                  size: actualSize,
+                  ...(typeof blockMapSize === "number" ? { blockMapSize } : {})
+                });
               }
             }
 
@@ -622,10 +701,12 @@ jobs:
             for (const base of fs.readdirSync(outDir)) {
               if ((base.endsWith("-mac.zip") || base.endsWith(".dmg")) && !macEntryMap.has(base)) {
                 const assetPath = path.join(outDir, base);
+                const blockMapSize = resolveBlockMapSize(base, undefined);
                 macEntryMap.set(base, {
                   url: base,
                   sha512: sha512Base64(assetPath),
-                  size: fs.statSync(assetPath).size
+                  size: fs.statSync(assetPath).size,
+                  ...(typeof blockMapSize === "number" ? { blockMapSize } : {})
                 });
               }
             }
@@ -646,24 +727,20 @@ jobs:
                 macEntries.find((e) => e.url.endsWith(".zip") && e.url.includes("arm64")) ||
                 macEntries.find((e) => e.url.endsWith(".zip")) ||
                 macEntries[0];
-              const yml = [
-                `version: ${version}`,
-                "files:",
-                ...macEntries.flatMap((e) => [
-                  `  - url: ${e.url}`,
-                  `    sha512: ${e.sha512}`,
-                  `    size: ${e.size}`
-                ]),
-                `path: ${primary.url}`,
-                `sha512: ${primary.sha512}`,
-                `releaseDate: \x27${nowIso}\x27`,
-                ""
-              ].join("\n");
-              fs.writeFileSync(path.join(outDir, "latest-mac.yml"), yml, "utf8");
-              console.log("Unified multi-arch latest-mac.yml:\n" + yml);
+              const yml = renderManifest(macEntries, primary, nowIso);
+              if (channel === "beta") {
+                fs.writeFileSync(path.join(outDir, "beta-mac.yml"), yml, "utf8");
+                console.log("Unified multi-arch beta-mac.yml:\n" + yml);
+              } else {
+                // Stable releases publish BOTH latest-mac.yml and beta-mac.yml so beta-channel users
+                // also smoothly receive newer stable releases.
+                fs.writeFileSync(path.join(outDir, "latest-mac.yml"), yml, "utf8");
+                fs.writeFileSync(path.join(outDir, "beta-mac.yml"), yml, "utf8");
+                console.log("Unified multi-arch latest-mac.yml & beta-mac.yml:\n" + yml);
+              }
             }
 
-            // Verify and assemble Windows latest.yml when Windows .exe installers are present.
+            // Verify and assemble Windows manifest when Windows .exe installers are present.
             const winEntryMap = new Map();
             for (const fragPath of winFragments) {
               const parsed = parseManifestFiles(fs.readFileSync(fragPath, "utf8"));
@@ -680,16 +757,24 @@ jobs:
                 if (typeof item.size === "number" && item.size !== actualSize) {
                   throw new Error(`Size mismatch for Windows asset ${item.url}`);
                 }
-                winEntryMap.set(item.url, { url: item.url, sha512: actualSha, size: actualSize });
+                const blockMapSize = resolveBlockMapSize(item.url, item.blockMapSize);
+                winEntryMap.set(item.url, {
+                  url: item.url,
+                  sha512: actualSha,
+                  size: actualSize,
+                  ...(typeof blockMapSize === "number" ? { blockMapSize } : {})
+                });
               }
             }
             for (const base of fs.readdirSync(outDir)) {
               if (base.toLowerCase().endsWith(".exe") && !winEntryMap.has(base)) {
                 const assetPath = path.join(outDir, base);
+                const blockMapSize = resolveBlockMapSize(base, undefined);
                 winEntryMap.set(base, {
                   url: base,
                   sha512: sha512Base64(assetPath),
-                  size: fs.statSync(assetPath).size
+                  size: fs.statSync(assetPath).size,
+                  ...(typeof blockMapSize === "number" ? { blockMapSize } : {})
                 });
               }
             }
@@ -698,28 +783,22 @@ jobs:
             );
             if (winEntries.length > 0) {
               const primaryWin = winEntries[0];
-              const winYml = [
-                `version: ${version}`,
-                "files:",
-                ...winEntries.flatMap((e) => [
-                  `  - url: ${e.url}`,
-                  `    sha512: ${e.sha512}`,
-                  `    size: ${e.size}`
-                ]),
-                `path: ${primaryWin.url}`,
-                `sha512: ${primaryWin.sha512}`,
-                `releaseDate: \x27${nowIso}\x27`,
-                ""
-              ].join("\n");
-              fs.writeFileSync(path.join(outDir, "latest.yml"), winYml, "utf8");
-              console.log("Verified Windows latest.yml:\n" + winYml);
+              const winYml = renderManifest(winEntries, primaryWin, nowIso);
+              if (channel === "beta") {
+                fs.writeFileSync(path.join(outDir, "beta.yml"), winYml, "utf8");
+                console.log("Verified Windows beta.yml:\n" + winYml);
+              } else {
+                fs.writeFileSync(path.join(outDir, "latest.yml"), winYml, "utf8");
+                fs.writeFileSync(path.join(outDir, "beta.yml"), winYml, "utf8");
+                console.log("Verified Windows latest.yml & beta.yml:\n" + winYml);
+              }
             }
 
             const finalAssets = fs.readdirSync(outDir).sort();
             if (finalAssets.length === 0) {
               throw new Error("No release assets assembled in publish-out/");
             }
-            console.log(`Assembled ${finalAssets.length} verified release assets:`);
+            console.log(`Assembled ${finalAssets.length} verified release assets (${channel} channel):`);
             for (const name of finalAssets) {
               console.log(`  - ${name} (${fs.statSync(path.join(outDir, name)).size} bytes)`);
             }
@@ -729,19 +808,23 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+          UPDATE_CHANNEL: ${{ steps.release_meta.outputs.channel }}
           IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
         shell: bash
         run: |
           set -euo pipefail
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            DRAFT_FLAG=""
+            EXTRA_FLAGS=()
             if [[ "$IS_DRAFT" == "true" ]]; then
-              DRAFT_FLAG="--draft"
+              EXTRA_FLAGS+=("--draft")
+            fi
+            if [[ "$UPDATE_CHANNEL" == "beta" ]]; then
+              EXTRA_FLAGS+=("--prerelease")
             fi
             gh release create "$RELEASE_TAG" \
               --title "Fugue ${RELEASE_TAG}" \
-              --notes "Cross-platform Fugue desktop release built on Electron 45 (built-in Node 24 + Chromium 156, persistent node-pty terminal, hardened WebContentsView browser, fail-closed OS Keychain vault, unified multi-arch auto-updates), Apple signed and notarized via GitHub Actions." \
-              $DRAFT_FLAG
+              --notes "Cross-platform Fugue desktop release built on Electron 45 (built-in Node 24 + Chromium 156, differential .blockmap updates, Stable/Beta channels, persistent node-pty terminal, hardened WebContentsView browser, fail-closed OS Keychain vault), Apple signed and notarized via GitHub Actions." \
+              "${EXTRA_FLAGS[@]}"
           fi
 
           shopt -s nullglob

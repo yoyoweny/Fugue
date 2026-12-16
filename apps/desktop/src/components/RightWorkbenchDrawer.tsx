@@ -32,6 +32,7 @@ import {
   MagnifyingGlass,
   Plus,
   SidebarSimple,
+  Sparkle,
   Terminal,
   Trash,
   UsersThree,
@@ -41,8 +42,10 @@ import {
 import type {
   ModelProfile,
   SwarmSessionSnapshot,
+  WorkspaceGitCommitRpcResult,
   WorkspaceGitDiffRpcResult,
   WorkspaceGitFileStatus,
+  WorkspaceGitGenerateCommitMessageRpcResult,
   WorkspaceReadFileRpcResult,
   WorkspaceRunCommandRpcResult,
   WorkspaceTreeEntry
@@ -64,6 +67,7 @@ import {
   tokenizeSingleLine,
   type SyntaxLanguage
 } from '../utils/syntax-highlight';
+import { ArtifactPreviewPane } from './ArtifactPreviewPane';
 import { BrowserPane, extractBrowserTabTitle, normalizeBrowserUrl } from './BrowserPane';
 import { HarnessInspectorDrawer } from './HarnessInspectorDrawer';
 import { MarkdownContent, hasRichMarkdownOrMath } from './MarkdownContent';
@@ -77,6 +81,7 @@ export type RightWorkbenchTabId =
   | 'terminal'
   | 'side-chat'
   | 'preview'
+  | 'artifact'
   | 'inspector';
 
 export interface RightWorkbenchSideChatTurn {
@@ -101,7 +106,12 @@ export interface RightWorkbenchDrawerProps {
   onCloseTab: (tabId: string) => void;
   onUpdateTab: (
     tabId: string,
-    patch: Partial<Pick<WorkbenchPaneTab, 'kind' | 'title' | 'filePath' | 'url' | 'ptySessionId'>>
+    patch: Partial<
+      Pick<
+        WorkbenchPaneTab,
+        'kind' | 'title' | 'filePath' | 'scrollLine' | 'url' | 'ptySessionId' | 'artifactLang' | 'artifactCode'
+      >
+    >
   ) => void;
   width: number;
   sidebarOpen: boolean;
@@ -121,9 +131,19 @@ export interface RightWorkbenchDrawerProps {
     projectId?: string
   ) => Promise<ChatTurnMessage[]>;
 
-  // Diff
+  // Diff & Interactive Git
   gitDiff?: WorkspaceGitDiffRpcResult;
   onRefreshDiff: () => void | Promise<void>;
+  onDiscardGitFile?: (filePath: string) => Promise<void>;
+  onCommitGitChanges?: (
+    message: string,
+    paths?: string[]
+  ) => Promise<WorkspaceGitCommitRpcResult | void>;
+  onGenerateCommitMessage?: (
+    paths?: string[]
+  ) => Promise<WorkspaceGitGenerateCommitMessageRpcResult | string | void>;
+  onSendDiffCommentsToAgent?: (formattedPrompt: string) => void | Promise<void>;
+  onRequestArtifactTweak?: (formattedPrompt: string) => void | Promise<void>;
 
   // Files
   fileTree?: WorkspaceTreeEntry[];
@@ -160,6 +180,15 @@ type DiffDisplayRow =
   | { kind: 'add'; body: string; oldLine: null; newLine: number | null }
   | { kind: 'del'; body: string; oldLine: number | null; newLine: null }
   | { kind: 'context'; body: string; oldLine: number | null; newLine: number | null };
+
+interface DiffInlineReviewComment {
+  id: string;
+  filePath: string;
+  lineNumber: number | null;
+  lineKind: 'add' | 'del' | 'context';
+  lineText: string;
+  comment: string;
+}
 
 const DEFAULT_PANEL_WIDTH = 520;
 const MIN_PANEL_WIDTH = 360;
@@ -479,6 +508,11 @@ export function RightWorkbenchDrawer({
   onLoadSwarmWorkerMessages,
   gitDiff,
   onRefreshDiff,
+  onDiscardGitFile,
+  onCommitGitChanges,
+  onGenerateCommitMessage,
+  onSendDiffCommentsToAgent,
+  onRequestArtifactTweak,
   fileTree,
   onLoadFileTree,
   onReadFile,
@@ -496,9 +530,15 @@ export function RightWorkbenchDrawer({
   onSelectTurn
 }: RightWorkbenchDrawerProps) {
   const m = getMessages(locale);
+  const zh = locale === 'zh-CN';
 
-  // Resize drag state
+  // Resize drag state & 170ms drawer slide browser-snapshot hold
   const [dragging, setDragging] = useState(false);
+  const [drawerAnimating, setDrawerAnimating] = useState(true);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDrawerAnimating(false), 185);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   // New Tab Launcher state
   const [omniboxQuery, setOmniboxQuery] = useState('');
@@ -519,13 +559,31 @@ export function RightWorkbenchDrawer({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const treeAutoLoadedAgentRef = useRef<string | null>(null);
 
-  // Diff tab state
+  // Diff tab & Interactive Git state
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffTreeUserPref, setDiffTreeUserPref] = useState<boolean | null>(null);
   const [activeDiffJumpPath, setActiveDiffJumpPath] = useState<string | null>(null);
   const [expandedLargeDiffs, setExpandedLargeDiffs] = useState<Record<string, boolean>>({});
+  const [commitMessage, setCommitMessage] = useState('');
+  const [generatingCommitMsg, setGeneratingCommitMsg] = useState(false);
+  const [committingGit, setCommittingGit] = useState(false);
+  const [gitFeedback, setGitFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
+  const [discardingPath, setDiscardingPath] = useState<string | null>(null);
+  const [reviewComments, setReviewComments] = useState<DiffInlineReviewComment[]>([]);
+  const [commentTarget, setCommentTarget] = useState<{
+    key: string;
+    filePath: string;
+    lineNumber: number | null;
+    lineKind: 'add' | 'del' | 'context';
+    lineText: string;
+  } | null>(null);
+  const [commentDraft, setCommentDraft] = useState('');
   const diffSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const diffAutoLoadedAgentRef = useRef<string | null>(null);
+  const fileCodeScrollRef = useRef<HTMLDivElement | null>(null);
+  const fileScrollTimerRef = useRef<number | null>(null);
+  const restoredScrollTabKeyRef = useRef<string | null>(null);
 
   // Sub-Chat state
   const [sideInput, setSideInput] = useState('');
@@ -570,9 +628,166 @@ export function RightWorkbenchDrawer({
     setSideError(null);
     setOmniboxQuery('');
     setMoreMenuOpen(false);
+    setCommitMessage('');
+    setGitFeedback(null);
+    setConfirmDiscardPath(null);
+    setCommentTarget(null);
+    setCommentDraft('');
+    setReviewComments([]);
     diffAutoLoadedAgentRef.current = null;
     treeAutoLoadedAgentRef.current = null;
   }, [agentId]);
+
+  // Restore saved file scroll line once file content finishes loading
+  useEffect(() => {
+    if (
+      activeTab?.kind !== 'files' ||
+      !activeFilePath ||
+      !activeFileEntry?.data ||
+      activeFileEntry.loading ||
+      !activeTab.scrollLine ||
+      activeTab.scrollLine <= 1
+    ) {
+      return;
+    }
+    const key = `${activeTab.id}::${activeFilePath}::${activeTab.scrollLine}`;
+    if (restoredScrollTabKeyRef.current === key) {
+      return;
+    }
+    restoredScrollTabKeyRef.current = key;
+    const scroller = fileCodeScrollRef.current;
+    if (scroller) {
+      scroller.scrollTop = Math.max(0, Math.round((activeTab.scrollLine - 1) * 20.6));
+    }
+  }, [activeTab?.id, activeTab?.kind, activeTab?.scrollLine, activeFilePath, activeFileEntry?.data, activeFileEntry?.loading]);
+
+  useEffect(() => {
+    return () => {
+      if (fileScrollTimerRef.current !== null) {
+        window.clearTimeout(fileScrollTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleGenerateCommitMessageClick = async () => {
+    if (!onGenerateCommitMessage || generatingCommitMsg) {
+      return;
+    }
+    setGeneratingCommitMsg(true);
+    setGitFeedback(null);
+    try {
+      const res = await onGenerateCommitMessage();
+      const text =
+        typeof res === 'string'
+          ? res.trim()
+          : res && typeof res.message === 'string'
+            ? res.message.trim()
+            : '';
+      if (text) {
+        setCommitMessage(text);
+      }
+    } catch (err) {
+      setGitFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      setGeneratingCommitMsg(false);
+    }
+  };
+
+  const handleCommitGitClick = async () => {
+    const trimmed = commitMessage.trim();
+    if (!onCommitGitChanges || !trimmed || committingGit) {
+      return;
+    }
+    setCommittingGit(true);
+    setGitFeedback(null);
+    try {
+      const res = await onCommitGitChanges(trimmed);
+      setCommitMessage('');
+      const hashNote = res?.commitHash ? ` (${res.commitHash.slice(0, 7)})` : '';
+      setGitFeedback({
+        tone: 'ok',
+        text: zh ? `已提交更改${hashNote}` : `Committed changes${hashNote}`
+      });
+      await Promise.resolve(onRefreshDiff());
+    } catch (err) {
+      setGitFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      setCommittingGit(false);
+    }
+  };
+
+  const handleDiscardFileConfirm = async (filePath: string) => {
+    if (!onDiscardGitFile || discardingPath) {
+      return;
+    }
+    setDiscardingPath(filePath);
+    setGitFeedback(null);
+    try {
+      await onDiscardGitFile(filePath);
+      setConfirmDiscardPath(null);
+      setReviewComments((prev) => prev.filter((item) => item.filePath !== filePath));
+      await Promise.resolve(onRefreshDiff());
+    } catch (err) {
+      setGitFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      setDiscardingPath(null);
+    }
+  };
+
+  const handleSaveInlineComment = () => {
+    if (!commentTarget) {
+      return;
+    }
+    const text = commentDraft.trim();
+    if (!text) {
+      return;
+    }
+    const item: DiffInlineReviewComment = {
+      id: `rc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      filePath: commentTarget.filePath,
+      lineNumber: commentTarget.lineNumber,
+      lineKind: commentTarget.lineKind,
+      lineText: commentTarget.lineText,
+      comment: text
+    };
+    setReviewComments((prev) => [...prev, item]);
+    setCommentTarget(null);
+    setCommentDraft('');
+  };
+
+  const handleSendAllCommentsToAgent = () => {
+    if (reviewComments.length === 0) {
+      return;
+    }
+    const header = zh
+      ? `请根据以下 ${reviewComments.length} 条 Diff 代码审阅批注进行修改：\n`
+      : `Please address the following ${reviewComments.length} inline Diff review comment(s):\n`;
+    const body = reviewComments
+      .map((item, idx) => {
+        const loc = item.lineNumber !== null ? `${item.filePath}:${item.lineNumber}` : item.filePath;
+        const snippet = item.lineText.trim() ? `\n  \`${item.lineText.trim().slice(0, 140)}\`` : '';
+        return `${idx + 1}. **${loc}** — ${item.comment}${snippet}`;
+      })
+      .join('\n');
+    const prompt = `${header}\n${body}`;
+    if (onSendDiffCommentsToAgent) {
+      void Promise.resolve(onSendDiffCommentsToAgent(prompt)).catch(() => undefined);
+    } else {
+      onInsertToMain(prompt);
+    }
+    setReviewComments([]);
+    setCommentTarget(null);
+    setCommentDraft('');
+  };
 
   // Close `…` more menu on outside click / Escape
   useEffect(() => {
@@ -968,6 +1183,8 @@ export function RightWorkbenchDrawer({
         return m.rightPanel.tabs.diff;
       case 'browser':
         return tab.title || (tab.url ? extractBrowserTabTitle(tab.url) : m.rightPanel.tabs.browser);
+      case 'artifact':
+        return tab.title || (zh ? '预览画布' : 'Artifact');
       case 'subchat':
         return m.rightPanel.tabs.sideChat;
       case 'swarm':
@@ -991,6 +1208,8 @@ export function RightWorkbenchDrawer({
         return <GitDiff size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />;
       case 'browser':
         return <Globe size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />;
+      case 'artifact':
+        return <Sparkle size={13} weight="regular" className="shrink-0 text-[var(--accent-ink)]" aria-hidden="true" />;
       case 'subchat':
         return <ChatCircleDots size={13} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />;
       case 'swarm':
@@ -1642,7 +1861,23 @@ export function RightWorkbenchDrawer({
                       </div>
                     </div>
                   ) : (
-                    <div className="fg-scroll-contain min-h-0 flex-1 overflow-auto bg-[var(--surface-code)] py-3 font-mono text-[12.5px] leading-[1.65]">
+                    <div
+                      ref={fileCodeScrollRef}
+                      onScroll={(e) => {
+                        const target = e.currentTarget;
+                        if (!activeTab || activeTab.kind !== 'files') return;
+                        if (fileScrollTimerRef.current !== null) {
+                          window.clearTimeout(fileScrollTimerRef.current);
+                        }
+                        const approxLine = Math.max(1, Math.floor(target.scrollTop / 20.6) + 1);
+                        const tabIdForSave = activeTab.id;
+                        fileScrollTimerRef.current = window.setTimeout(() => {
+                          fileScrollTimerRef.current = null;
+                          onUpdateTab(tabIdForSave, { scrollLine: approxLine });
+                        }, 400);
+                      }}
+                      className="fg-scroll-contain min-h-0 flex-1 overflow-auto bg-[var(--surface-code)] py-3 font-mono text-[12.5px] leading-[1.65]"
+                    >
                       <div className={softWrap ? 'w-full px-3' : 'min-w-max px-3'}>
                         {activeFileHighlightedLines.map((tokens, idx) => (
                           <div key={idx} className="flex items-start">
@@ -1831,7 +2066,7 @@ export function RightWorkbenchDrawer({
               tabId={tab.id}
               url={tab.url}
               active={isCurrent}
-              occluded={Boolean(occluded || moreMenuOpen)}
+              occluded={Boolean(occluded || moreMenuOpen || drawerAnimating)}
               resizing={dragging}
               onUrlChange={(nextUrl, nextTitle) => {
                 onUpdateTab(tab.id, {
@@ -1843,6 +2078,29 @@ export function RightWorkbenchDrawer({
           </div>
         );
       })}
+
+      {/* ===================================================================== */}
+      {/* Tab Body: Live Sandboxed Artifact Preview (HTML / SVG / Mermaid)      */}
+      {/* ===================================================================== */}
+      {activeKind === 'artifact' && activeTab && (
+        <ArtifactPreviewPane
+          locale={locale}
+          title={activeTab.title || (zh ? '预览画布' : 'Artifact')}
+          lang={activeTab.artifactLang ?? 'html'}
+          code={activeTab.artifactCode ?? ''}
+          onRequestTweak={(instruction) => {
+            const langLabel = activeTab.artifactLang ?? 'html';
+            const formatted = zh
+              ? `请基于当前预览画布「${activeTab.title || langLabel}」（${langLabel.toUpperCase()}）进行修改：${instruction}`
+              : `Please revise the current "${activeTab.title || langLabel}" (${langLabel.toUpperCase()}) artifact: ${instruction}`;
+            if (onRequestArtifactTweak) {
+              void Promise.resolve(onRequestArtifactTweak(formatted)).catch(() => undefined);
+            } else {
+              onInsertToMain(formatted);
+            }
+          }}
+        />
+      )}
 
       {/* ===================================================================== */}
       {/* Tab Body: Diff (Codex Screenshot 5 — Flat Line-Numbered Diff + Tree)  */}
@@ -1898,6 +2156,88 @@ export function RightWorkbenchDrawer({
               </button>
             </div>
           </div>
+
+          {/* Flat Interactive Git Commit Bar (Zero Nested Cards) */}
+          {gitDiff?.isGitRepo &&
+            gitDiff.files.length > 0 &&
+            (onCommitGitChanges || onGenerateCommitMessage) && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleCommitGitClick();
+                }}
+                data-testid="diff-git-commit-bar"
+                className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--edge-whisper)] bg-[var(--surface-rail)] px-3 py-2"
+              >
+                <input
+                  type="text"
+                  value={commitMessage}
+                  disabled={committingGit}
+                  onChange={(e) => setCommitMessage(e.target.value)}
+                  placeholder={zh ? '输入 Git 提交说明…' : 'Commit message…'}
+                  aria-label={zh ? 'Git 提交说明' : 'Git commit message'}
+                  className="h-7 min-w-[140px] flex-1 rounded-lg bg-[var(--surface-field)] px-2.5 text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-focus-ring)] disabled:opacity-50"
+                />
+                {onGenerateCommitMessage && (
+                  <button
+                    type="button"
+                    disabled={generatingCommitMsg || committingGit}
+                    onClick={() => void handleGenerateCommitMessageClick()}
+                    data-testid="diff-generate-commit-msg-btn"
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45 transition-colors cursor-pointer"
+                  >
+                    <Sparkle
+                      size={12.5}
+                      weight="regular"
+                      className={generatingCommitMsg ? 'animate-pulse text-[var(--accent-ink)]' : ''}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {generatingCommitMsg
+                        ? zh
+                          ? '生成中…'
+                          : 'Generating…'
+                        : zh
+                          ? 'AI 生成说明'
+                          : 'AI Message'}
+                    </span>
+                  </button>
+                )}
+                {onCommitGitChanges && (
+                  <button
+                    type="submit"
+                    disabled={!commitMessage.trim() || committingGit}
+                    data-testid="diff-commit-btn"
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-[11.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <span>
+                      {committingGit ? (zh ? '提交中…' : 'Committing…') : zh ? '提交' : 'Commit'}
+                    </span>
+                  </button>
+                )}
+              </form>
+            )}
+
+          {gitFeedback && (
+            <div
+              role={gitFeedback.tone === 'err' ? 'alert' : 'status'}
+              className={`flex shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-3 py-1.5 text-[11.5px] ${
+                gitFeedback.tone === 'err'
+                  ? 'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]'
+                  : 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]'
+              }`}
+            >
+              <span className="truncate">{gitFeedback.text}</span>
+              <button
+                type="button"
+                aria-label={m.common.close}
+                onClick={() => setGitFeedback(null)}
+                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-75 hover:opacity-100 cursor-pointer"
+              >
+                <X size={10} weight="bold" aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
           {diffLoading && !gitDiff ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
@@ -1967,6 +2307,36 @@ export function RightWorkbenchDrawer({
                               {m.rightPanel.diff.collapsePatch}
                             </button>
                           )}
+                          {onDiscardGitFile &&
+                            (confirmDiscardPath === file.path ? (
+                              <span className="inline-flex items-center gap-1 font-sans">
+                                <button
+                                  type="button"
+                                  disabled={discardingPath === file.path}
+                                  onClick={() => void handleDiscardFileConfirm(file.path)}
+                                  className="rounded bg-[var(--tone-rose-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--tone-rose)] hover:brightness-105 disabled:opacity-45 cursor-pointer"
+                                >
+                                  {zh ? '确认撤销?' : 'Discard?'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={discardingPath === file.path}
+                                  aria-label={m.common.cancel}
+                                  onClick={() => setConfirmDiscardPath(null)}
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                >
+                                  <X size={10} weight="bold" aria-hidden="true" />
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDiscardPath(file.path)}
+                                className="rounded px-1.5 py-0.5 font-sans text-[11px] text-[var(--ink-muted)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] transition-colors cursor-pointer"
+                              >
+                                {zh ? '撤销更改' : 'Discard'}
+                              </button>
+                            ))}
                           <span className="inline-flex items-center gap-1.5">
                             {file.additions > 0 && (
                               <span className="text-[var(--tone-emerald)]">+{file.additions}</span>
@@ -2023,23 +2393,131 @@ export function RightWorkbenchDrawer({
                                     ? 'text-[var(--tone-rose)]'
                                     : 'text-[var(--ink-muted)] opacity-45';
                               const displayLineNo = row.newLine ?? row.oldLine;
+                              const rowKey = `${file.path}::${idx}`;
+                              const isCommentingRow = commentTarget?.key === rowKey;
+                              const rowComments = reviewComments.filter(
+                                (item) =>
+                                  item.filePath === file.path &&
+                                  item.lineNumber === displayLineNo &&
+                                  item.lineKind === row.kind
+                              );
                               return (
-                                <div key={idx} className={`flex px-2 ${rowBg}`}>
-                                  <span
-                                    aria-hidden="true"
-                                    className="inline-block w-9 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums text-[var(--ink-muted)] opacity-55"
-                                  >
-                                    {displayLineNo ?? ''}
-                                  </span>
-                                  <span
-                                    aria-hidden="true"
-                                    className={`inline-block w-4 shrink-0 select-none text-center ${gutterColor}`}
-                                  >
-                                    {gutterSign}
-                                  </span>
-                                  <span className="whitespace-pre pr-4">
-                                    {renderSyntaxTokens(row.body, fileLang)}
-                                  </span>
+                                <div key={idx} className="flex flex-col">
+                                  <div className={`group/diffline flex items-center px-2 ${rowBg}`}>
+                                    <button
+                                      type="button"
+                                      aria-label={zh ? '添加行内批注' : 'Add inline review comment'}
+                                      title={zh ? '添加行内批注' : 'Add inline review comment'}
+                                      onClick={() => {
+                                        if (isCommentingRow) {
+                                          setCommentTarget(null);
+                                          setCommentDraft('');
+                                        } else {
+                                          setCommentTarget({
+                                            key: rowKey,
+                                            filePath: file.path,
+                                            lineNumber: displayLineNo,
+                                            lineKind: row.kind,
+                                            lineText: row.body
+                                          });
+                                          setCommentDraft('');
+                                        }
+                                      }}
+                                      className={`mr-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[var(--accent)] text-[var(--accent-contrast)] transition-opacity cursor-pointer ${
+                                        isCommentingRow
+                                          ? 'opacity-100'
+                                          : 'opacity-0 group-hover/diffline:opacity-100 focus-visible:opacity-100'
+                                      }`}
+                                    >
+                                      <Plus size={10} weight="bold" aria-hidden="true" />
+                                    </button>
+                                    <span
+                                      aria-hidden="true"
+                                      className="inline-block w-8 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums text-[var(--ink-muted)] opacity-55"
+                                    >
+                                      {displayLineNo ?? ''}
+                                    </span>
+                                    <span
+                                      aria-hidden="true"
+                                      className={`inline-block w-4 shrink-0 select-none text-center ${gutterColor}`}
+                                    >
+                                      {gutterSign}
+                                    </span>
+                                    <span className="whitespace-pre pr-4">
+                                      {renderSyntaxTokens(row.body, fileLang)}
+                                    </span>
+                                  </div>
+
+                                  {rowComments.map((rc) => (
+                                    <div
+                                      key={rc.id}
+                                      className="flex items-center justify-between gap-2 bg-[var(--accent-soft)] px-3 py-1.5 font-sans text-[12px] text-[var(--ink-primary)]"
+                                    >
+                                      <span className="min-w-0 flex-1 truncate">
+                                        <span className="mr-1.5 font-mono text-[11px] text-[var(--accent-ink)]">
+                                          L{rc.lineNumber ?? '?'}
+                                        </span>
+                                        {rc.comment}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        aria-label={m.common.delete}
+                                        onClick={() =>
+                                          setReviewComments((prev) =>
+                                            prev.filter((item) => item.id !== rc.id)
+                                          )
+                                        }
+                                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                      >
+                                        <X size={10} weight="bold" aria-hidden="true" />
+                                      </button>
+                                    </div>
+                                  ))}
+
+                                  {isCommentingRow && (
+                                    <div className="flex items-center gap-2 border-y border-[var(--edge-whisper)] bg-[var(--surface-rail)] px-3 py-2 font-sans">
+                                      <input
+                                        type="text"
+                                        autoFocus
+                                        value={commentDraft}
+                                        onChange={(e) => setCommentDraft(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                            e.preventDefault();
+                                            handleSaveInlineComment();
+                                          } else if (e.key === 'Escape') {
+                                            e.preventDefault();
+                                            setCommentTarget(null);
+                                            setCommentDraft('');
+                                          }
+                                        }}
+                                        placeholder={
+                                          zh
+                                            ? `对第 ${displayLineNo ?? '?'} 行添加批注…`
+                                            : `Comment on line ${displayLineNo ?? '?'}…`
+                                        }
+                                        className="h-7 min-w-0 flex-1 rounded-lg bg-[var(--surface-field)] px-2.5 text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-focus-ring)]"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setCommentTarget(null);
+                                          setCommentDraft('');
+                                        }}
+                                        className="rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                      >
+                                        {m.common.cancel}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={!commentDraft.trim()}
+                                        onClick={handleSaveInlineComment}
+                                        className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-35 cursor-pointer"
+                                      >
+                                        {zh ? '添加' : 'Add'}
+                                      </button>
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })}
@@ -2094,6 +2572,41 @@ export function RightWorkbenchDrawer({
                   </ul>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Sticky Bottom Batch Review Comments Bar */}
+          {reviewComments.length > 0 && (
+            <div
+              data-testid="diff-review-batch-bar"
+              className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--edge-whisper)] bg-[var(--surface-rail)] px-3.5 py-2"
+            >
+              <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                {zh
+                  ? `已收集 ${reviewComments.length} 条行内审阅批注`
+                  : `${reviewComments.length} inline review comment${reviewComments.length === 1 ? '' : 's'} ready`}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReviewComments([])}
+                  className="rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                >
+                  {zh ? '清空' : 'Clear'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSendAllCommentsToAgent}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+                >
+                  <ArrowBendUpLeft size={13} weight="regular" aria-hidden="true" />
+                  <span>
+                    {zh
+                      ? `发送 ${reviewComments.length} 条批注给 Agent`
+                      : `Send ${reviewComments.length} Comment${reviewComments.length === 1 ? '' : 's'} to Agent`}
+                  </span>
+                </button>
+              </div>
             </div>
           )}
         </div>

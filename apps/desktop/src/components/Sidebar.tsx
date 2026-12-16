@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Archive,
   ArrowCircleUp,
   CaretDown,
   CaretRight,
@@ -16,6 +17,7 @@ import {
   CircleNotch,
   Copy,
   DotsThree,
+  EnvelopeSimple,
   FolderSimple,
   GearSix,
   GitFork,
@@ -74,6 +76,13 @@ export interface SidebarProps {
   ) => Promise<AgentInspectDeleteSafetyRpcResult | null>;
   pinnedAgentIds?: readonly string[];
   onTogglePinAgent?: (agentId: string) => void;
+  pinnedProjectIds?: readonly string[];
+  onTogglePinProject?: (projectId: string) => void;
+  unreadAgentIds?: ReadonlySet<string>;
+  onMarkAgentUnread?: (agentId: string) => void;
+  archivedAgents?: readonly AgentInstanceSummary[];
+  onToggleArchiveAgent?: (agentId: string, archived: boolean) => Promise<void> | void;
+  onOpenCommandPalette?: () => void;
   onForkAgent?: (agentId: string) => Promise<void> | void;
   onOpenCollab: (agentId?: string, groupId?: string) => void;
   onOpenSettings: () => void;
@@ -158,6 +167,13 @@ export function Sidebar({
   onInspectDeleteAgentSafety,
   pinnedAgentIds,
   onTogglePinAgent,
+  pinnedProjectIds,
+  onTogglePinProject,
+  unreadAgentIds,
+  onMarkAgentUnread,
+  archivedAgents,
+  onToggleArchiveAgent,
+  onOpenCommandPalette,
   onForkAgent,
   onOpenCollab,
   onOpenSettings,
@@ -170,10 +186,12 @@ export function Sidebar({
   onOpenUpdateSettings
 }: SidebarProps) {
   const m = getMessages(locale);
+  const zh = locale === 'zh-CN';
   const mod = modKeyLabel();
 
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [archivedSectionOpen, setArchivedSectionOpen] = useState(false);
   const [filterQuery, setFilterQuery] = useState('');
   const [renamingAgentId, setRenamingAgentId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -191,13 +209,63 @@ export function Sidebar({
   const copyToastTimerRef = useRef<number | null>(null);
 
   const pinnedSet = useMemo(() => new Set(pinnedAgentIds ?? []), [pinnedAgentIds]);
+  const pinnedProjectSet = useMemo(() => new Set(pinnedProjectIds ?? []), [pinnedProjectIds]);
+
+  // Partition active vs archived agents cleanly whether parent passes `archivedAgents` explicitly
+  // or keeps archived agents (`archivedAt != null`) inside `standaloneChats` / `getProjectAgents`.
+  const activeStandaloneChats = useMemo(
+    () => standaloneChats.filter((agent) => !agent.archivedAt),
+    [standaloneChats]
+  );
+
+  const allArchivedAgents = useMemo(() => {
+    const byId = new Map<string, AgentInstanceSummary>();
+    for (const agent of archivedAgents ?? []) {
+      byId.set(agent.agentId, agent);
+    }
+    for (const agent of standaloneChats) {
+      if (agent.archivedAt) {
+        byId.set(agent.agentId, agent);
+      }
+    }
+    for (const project of projects) {
+      for (const agent of getProjectAgents(project.projectId)) {
+        if (agent.archivedAt) {
+          byId.set(agent.agentId, agent);
+        }
+      }
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0)
+    );
+  }, [archivedAgents, standaloneChats, projects, getProjectAgents]);
+
+  const sortedProjects = useMemo(() => {
+    if (pinnedProjectSet.size === 0) {
+      return projects;
+    }
+    const pinned: ProjectWorkspace[] = [];
+    const regular: ProjectWorkspace[] = [];
+    for (const project of projects) {
+      if (pinnedProjectSet.has(project.projectId)) {
+        pinned.push(project);
+      } else {
+        regular.push(project);
+      }
+    }
+    return [...pinned, ...regular];
+  }, [projects, pinnedProjectSet]);
 
   const normalizedFilter = filterQuery.trim().toLowerCase();
   const totalChatCount = useMemo(
     () =>
-      standaloneChats.length +
-      projects.reduce((sum, project) => sum + getProjectAgents(project.projectId).length, 0),
-    [standaloneChats, projects, getProjectAgents]
+      activeStandaloneChats.length +
+      projects.reduce(
+        (sum, project) =>
+          sum + getProjectAgents(project.projectId).filter((a) => !a.archivedAt).length,
+        0
+      ),
+    [activeStandaloneChats, projects, getProjectAgents]
   );
   const showFilterInput = totalChatCount > 4 || filterQuery.length > 0;
 
@@ -212,8 +280,13 @@ export function Sidebar({
   };
 
   const filteredStandaloneChats = useMemo(
-    () => (normalizedFilter ? standaloneChats.filter(matchesAgentFilter) : standaloneChats),
-    [standaloneChats, normalizedFilter]
+    () => (normalizedFilter ? activeStandaloneChats.filter(matchesAgentFilter) : activeStandaloneChats),
+    [activeStandaloneChats, normalizedFilter]
+  );
+
+  const filteredArchivedAgents = useMemo(
+    () => (normalizedFilter ? allArchivedAgents.filter(matchesAgentFilter) : allArchivedAgents),
+    [allArchivedAgents, normalizedFilter]
   );
 
   const handleRequestDeleteAgent = async (agent: AgentInstanceSummary) => {
@@ -401,6 +474,7 @@ export function Sidebar({
     const isConfirmingDelete = confirmDeleteId === agent.agentId;
     const isMenuOpen = contextMenu?.agent.agentId === agent.agentId;
     const isPinned = pinnedSet.has(agent.agentId);
+    const isUnread = Boolean(unreadAgentIds?.has(agent.agentId) && !isActive);
     const needsApproval = pendingApprovalAgentIds.has(agent.agentId);
     const visualState = needsApproval ? 'AWAITING_APPROVAL' : agent.lifecycleState;
 
@@ -460,9 +534,18 @@ export function Sidebar({
               className="flex flex-1 min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-[13px] cursor-pointer"
             >
               <span className="fg-dot" data-state={visualState} aria-hidden="true" />
-              <span className={`flex-1 truncate ${isActive ? 'font-medium' : 'font-normal'}`}>
+              <span
+                className={`flex-1 truncate ${isActive || isUnread ? 'font-medium text-[var(--ink-primary)]' : 'font-normal'}`}
+              >
                 {agent.displayName}
               </span>
+              {isUnread && (
+                <span
+                  data-unread-dot="true"
+                  aria-label={zh ? '未读' : 'Unread'}
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-ink)]"
+                />
+              )}
               {isPinned && (
                 <PushPinSimple
                   size={11.5}
@@ -570,24 +653,40 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Primary Action: Borderless Ghost New Chat + Quiet Filter */}
+      {/* Primary Action: Borderless Ghost New Chat + Compact Cmd+K Trigger + Quiet Filter */}
       <div className="flex flex-col gap-2 px-3 pt-1.5 pb-3">
-        <button
-          type="button"
-          aria-current={isStandaloneDraft ? 'page' : undefined}
-          onClick={onNewStandaloneChat}
-          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium text-[var(--ink-primary)] transition-colors cursor-pointer ${
-            isStandaloneDraft
-              ? 'bg-[var(--surface-active)]'
-              : 'bg-[var(--surface-hover)] hover:bg-[var(--surface-active)]'
-          }`}
-        >
-          <span className="inline-flex items-center gap-2">
-            <NotePencil size={15} weight="regular" aria-hidden="true" />
-            <span>{m.sidebar.newChat}</span>
-          </span>
-          <span className="font-mono text-[11px] text-[var(--ink-muted)]">{mod}N</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-current={isStandaloneDraft ? 'page' : undefined}
+            onClick={onNewStandaloneChat}
+            className={`flex h-[34px] min-w-0 flex-1 items-center justify-between rounded-lg px-2.5 text-[13px] font-medium text-[var(--ink-primary)] transition-colors cursor-pointer ${
+              isStandaloneDraft
+                ? 'bg-[var(--surface-active)]'
+                : 'bg-[var(--surface-hover)] hover:bg-[var(--surface-active)]'
+            }`}
+          >
+            <span className="inline-flex min-w-0 items-center gap-2">
+              <NotePencil size={15} weight="regular" className="shrink-0" aria-hidden="true" />
+              <span className="truncate">{m.sidebar.newChat}</span>
+            </span>
+            <span className="shrink-0 font-mono text-[11px] text-[var(--ink-muted)]">{mod}N</span>
+          </button>
+
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              aria-label={zh ? `全局搜索与命令 (${mod}K)` : `Search & Commands (${mod}K)`}
+              title={zh ? `全局搜索与命令 (${mod}K)` : `Search & Commands (${mod}K)`}
+              data-testid="sidebar-cmdk-trigger"
+              className="inline-flex h-[34px] shrink-0 items-center gap-1 rounded-lg bg-[var(--surface-hover)] px-2.5 text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+            >
+              <MagnifyingGlass size={14} weight="regular" aria-hidden="true" />
+              <span className="font-mono text-[11px] text-[var(--ink-muted)]">{mod}K</span>
+            </button>
+          )}
+        </div>
 
         {showFilterInput && (
           <div className="relative flex items-center">
@@ -631,17 +730,24 @@ export function Sidebar({
       {/* Scrollable Navigation Tree */}
       <div className="fg-scroll-contain flex-1 min-h-0 overflow-y-auto px-3 pb-4 flex flex-col gap-5">
         {(() => {
-          const matchingProjects = projects.filter((project) => {
+          const matchingProjects = sortedProjects.filter((project) => {
             if (!normalizedFilter) {
               return true;
             }
             if (project.name.toLowerCase().includes(normalizedFilter)) {
               return true;
             }
-            return getProjectAgents(project.projectId).some(matchesAgentFilter);
+            return getProjectAgents(project.projectId)
+              .filter((a) => !a.archivedAt)
+              .some(matchesAgentFilter);
           });
 
-          if (normalizedFilter && filteredStandaloneChats.length === 0 && matchingProjects.length === 0) {
+          if (
+            normalizedFilter &&
+            filteredStandaloneChats.length === 0 &&
+            matchingProjects.length === 0 &&
+            filteredArchivedAgents.length === 0
+          ) {
             return (
               <p className="px-2.5 py-2 text-[12px] text-[var(--ink-muted)]">
                 {m.sidebar.noFilteredChats}
@@ -703,7 +809,10 @@ export function Sidebar({
                 const isCollapsed = normalizedFilter
                   ? false
                   : (collapsedProjects[project.projectId] ?? !isActiveProject);
-                const rawProjectAgents = getProjectAgents(project.projectId);
+                const isProjectPinned = pinnedProjectSet.has(project.projectId);
+                const rawProjectAgents = getProjectAgents(project.projectId).filter(
+                  (a) => !a.archivedAt
+                );
                 const projectNameMatches = Boolean(
                   normalizedFilter && project.name.toLowerCase().includes(normalizedFilter)
                 );
@@ -772,9 +881,48 @@ export function Sidebar({
                           aria-hidden="true"
                         />
                         <span className="truncate">{project.name}</span>
+                        {isProjectPinned && (
+                          <PushPinSimple
+                            size={11}
+                            weight="fill"
+                            className="ml-auto shrink-0 text-[var(--ink-muted)] opacity-75"
+                            aria-hidden="true"
+                          />
+                        )}
                       </button>
 
                       <div className="flex shrink-0 items-center gap-0.5">
+                        {onTogglePinProject && (
+                          <button
+                            type="button"
+                            aria-label={
+                              isProjectPinned
+                                ? zh
+                                  ? '取消置顶项目'
+                                  : 'Unpin project'
+                                : zh
+                                  ? '置顶项目'
+                                  : 'Pin project'
+                            }
+                            title={
+                              isProjectPinned
+                                ? zh
+                                  ? '取消置顶项目'
+                                  : 'Unpin project'
+                                : zh
+                                  ? '置顶项目'
+                                  : 'Pin project'
+                            }
+                            onClick={() => onTogglePinProject(project.projectId)}
+                            className="hidden group-hover:inline-flex group-focus-within:inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            <PushPinSimple
+                              size={12.5}
+                              weight={isProjectPinned ? 'fill' : 'regular'}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        )}
                         <button
                           type="button"
                           aria-label={m.sidebar.newProjectAgent}
@@ -915,6 +1063,39 @@ export function Sidebar({
             </div>
           )}
         </section>
+        )}
+
+        {/* Collapsible Archived Chats Section (Hairline-separated, collapsed by default) */}
+        {filteredArchivedAgents.length > 0 && (
+          <section className="flex flex-col gap-1 border-t border-[var(--edge-whisper)] pt-3">
+            <button
+              type="button"
+              aria-expanded={normalizedFilter ? true : archivedSectionOpen}
+              data-testid="sidebar-archived-toggle"
+              onClick={() => setArchivedSectionOpen((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1 text-[11px] font-medium tracking-[0.02em] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-secondary)] transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {normalizedFilter || archivedSectionOpen ? (
+                  <CaretDown size={10} weight="bold" aria-hidden="true" />
+                ) : (
+                  <CaretRight size={10} weight="bold" aria-hidden="true" />
+                )}
+                <Archive size={12} weight="regular" aria-hidden="true" />
+                <span>
+                  {zh
+                    ? `已归档 (${filteredArchivedAgents.length})`
+                    : `Archived (${filteredArchivedAgents.length})`}
+                </span>
+              </span>
+            </button>
+
+            {(normalizedFilter || archivedSectionOpen) && (
+              <ul className="flex flex-col gap-0.5 opacity-80" role="list">
+                {filteredArchivedAgents.map((agent) => renderThreadRow(agent))}
+              </ul>
+            )}
+          </section>
         )}
             </>
           );
@@ -1097,6 +1278,59 @@ export function Sidebar({
                     />
                     <span className="flex-1 truncate">
                       {isPinned ? m.sidebar.unpinChat : m.sidebar.pinChat}
+                    </span>
+                  </button>
+                )}
+
+                {onMarkAgentUnread && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null);
+                      onMarkAgentUnread(targetAgent.agentId);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                  >
+                    <EnvelopeSimple
+                      size={14}
+                      weight="regular"
+                      className="shrink-0 text-[var(--ink-muted)]"
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1 truncate">
+                      {zh ? '标为未读' : 'Mark as unread'}
+                    </span>
+                  </button>
+                )}
+
+                {onToggleArchiveAgent && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null);
+                      const nextArchived = !Boolean(targetAgent.archivedAt);
+                      void Promise.resolve(
+                        onToggleArchiveAgent(targetAgent.agentId, nextArchived)
+                      ).catch(() => undefined);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                  >
+                    <Archive
+                      size={14}
+                      weight="regular"
+                      className="shrink-0 text-[var(--ink-muted)]"
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1 truncate">
+                      {targetAgent.archivedAt
+                        ? zh
+                          ? '取消归档'
+                          : 'Unarchive'
+                        : zh
+                          ? '归档对话'
+                          : 'Archive'}
                     </span>
                   </button>
                 )}

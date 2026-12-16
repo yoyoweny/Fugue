@@ -2,6 +2,7 @@ import {
   computeTriggerThreshold,
   type AnchoredStateCard,
   type CanonicalMessage,
+  type ChatFileAttachment,
   type ChatImageAttachment,
   type ContentBlock,
   type ImageContentBlock,
@@ -290,15 +291,34 @@ export function cloneAnchoredStateCard(card: AnchoredStateCard): AnchoredStateCa
 }
 
 /**
- * Builds canonical user message blocks from prompt text and optional multimodal image attachments.
+ * Builds canonical user message blocks from prompt text, optional multimodal image attachments,
+ * and optional extracted text/code/document file attachments.
  */
 export function buildUserContentBlocks(
   userPrompt: string,
-  attachments?: readonly ChatImageAttachment[]
+  attachments?: readonly ChatImageAttachment[],
+  fileAttachments?: readonly ChatFileAttachment[]
 ): ContentBlock[] {
   const blocks: ContentBlock[] = [];
-  if (userPrompt.length > 0 || !attachments || attachments.length === 0) {
+  const hasImages = attachments !== undefined && attachments.length > 0;
+  const hasFiles = fileAttachments !== undefined && fileAttachments.length > 0;
+  if (userPrompt.length > 0 || (!hasImages && !hasFiles)) {
     blocks.push({ type: 'text', text: userPrompt });
+  }
+  if (fileAttachments) {
+    for (const file of fileAttachments) {
+      const attrs: string[] = [`name="${file.fileName}"`, `format="${file.format}"`];
+      if (file.mimeType !== undefined && file.mimeType.length > 0) {
+        attrs.push(`mimeType="${file.mimeType}"`);
+      }
+      if (file.truncated) {
+        attrs.push('truncated="true"');
+      }
+      blocks.push({
+        type: 'text',
+        text: `<attached_file ${attrs.join(' ')}>\n${file.textContent}\n</attached_file>`
+      });
+    }
   }
   if (attachments) {
     for (const attachment of attachments) {

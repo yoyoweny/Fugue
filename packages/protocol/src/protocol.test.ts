@@ -17,10 +17,17 @@ import {
   resolveAllowedClearanceTiers,
   resolveModelThinkingSupport,
   validateSweetSpotConfig,
+  type AgentInstanceSummary,
+  type AgentPlanSnapshot,
+  type AgentUpdateConfigRpcParams,
   type AnchoredStateCard,
   type CanonicalMessage,
+  type ChatFileAttachment,
   type ContextProjectionTelemetry,
+  type GeneralUserPreferences,
   type McpListServersRpcResult,
+  type MemoryUpdateRpcParams,
+  type MemoryUpdateRpcResult,
   type ModelProfile,
   type ModelUpdateConfigRpcParams,
   type PersistedChatItem,
@@ -28,14 +35,33 @@ import {
   type ProviderModelConfigItem,
   type ProviderType,
   type SessionAnswerChoiceRpcParams,
+  type SessionCompactRpcParams,
+  type SessionCompactRpcResult,
+  type SessionGetHistoryRpcResult,
+  type SessionRewindToMessageRpcParams,
+  type SessionRewindToMessageRpcResult,
+  type SessionSearchMessagesRpcParams,
+  type SessionSearchMessagesRpcResult,
+  type SessionSendRpcParams,
   type SessionSideChatRpcParams,
   type SessionSideChatRpcResult,
+  type SkillsImportExternalRpcParams,
+  type SkillsImportExternalRpcResult,
+  type SkillsListRpcResult,
+  type SkillsUpsertRpcParams,
   type SwarmSessionSnapshot,
   type ThinkingMetadataSource,
   type UiOpenUrlAction,
+  type UpdateChannel,
   type UserChoiceAnswer,
   type UserChoiceRequest,
+  type WorkspaceGitCommitRpcParams,
+  type WorkspaceGitCommitRpcResult,
   type WorkspaceGitDiffRpcResult,
+  type WorkspaceGitDiscardRpcParams,
+  type WorkspaceGitDiscardRpcResult,
+  type WorkspaceGitGenerateCommitMessageRpcParams,
+  type WorkspaceGitGenerateCommitMessageRpcResult,
   type WorkspaceListTreeRpcResult,
   type WorkspaceReadFileRpcResult,
   type WorkspaceRunCommandRpcResult
@@ -572,5 +598,234 @@ describe('@fugue/protocol core invariants', () => {
     expect(clampSwarmMaxWorkers(6.4)).toBe(6);
     expect(clampSwarmMaxWorkers(19)).toBe(8);
     expect(clampSwarmMaxWorkers(undefined)).toBe(5);
+  });
+
+  it('supports v0.6.0 Full Canopy protocol contracts (updateChannel, archive, fileAttachments, checkpoints, plans, search, compact, git, skills/memory)', () => {
+    const channel: UpdateChannel = 'beta';
+    const prefs: GeneralUserPreferences = {
+      ...DEFAULT_GENERAL_USER_PREFERENCES,
+      updateChannel: channel
+    };
+    const archivedAgent: AgentInstanceSummary = {
+      agentId: 'agent_arch',
+      projectId: 'proj_1',
+      displayName: 'Old Thread',
+      engineType: 'native',
+      modelId: 'deepseek-reasoner',
+      isolationMode: 'shared_tree',
+      archivedAt: 1_700_000_000_000,
+      lifecycleState: 'WAITING',
+      createdAt: 1_699_000_000_000
+    };
+    const updateCfg: AgentUpdateConfigRpcParams = {
+      agentId: archivedAgent.agentId,
+      archived: true
+    };
+    const fileAttachment: ChatFileAttachment = {
+      id: 'att_1',
+      fileName: 'spec.pdf',
+      mimeType: 'application/pdf',
+      format: 'pdf',
+      textContent: 'Architecture Spec Section 1',
+      sizeBytes: 4096,
+      truncated: false
+    };
+    const sendParams: SessionSendRpcParams = {
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      prompt: 'Review this spec',
+      fileAttachments: [fileAttachment]
+    };
+    const persistedItem: PersistedChatItem = {
+      id: 'u1',
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      runId: 'run_1',
+      role: 'user',
+      turn: 1,
+      text: 'Review this spec',
+      fileAttachments: [fileAttachment],
+      hasCheckpoint: true,
+      createdAt: 1_700_000_000_100
+    };
+    const plan: AgentPlanSnapshot = {
+      agentId: 'agent_1',
+      title: 'v0.6.0 Rollout',
+      steps: [
+        { id: 's1', title: 'Extend protocol', status: 'completed' },
+        { id: 's2', title: 'Implement tools', status: 'in_progress' }
+      ],
+      awaitingApproval: true,
+      updatedAt: 1_700_000_000_200
+    };
+    const planEvent = createEventEnvelope({
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      runId: 'run_1',
+      seq: 20,
+      payload: { type: 'plan.updated', plan }
+    });
+    const userMsgEvent = createEventEnvelope({
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      runId: 'run_1',
+      seq: 21,
+      payload: {
+        type: 'message.user',
+        turn: 1,
+        messageId: 'u1',
+        text: 'Review this spec',
+        fileAttachments: [fileAttachment]
+      }
+    });
+    const history: SessionGetHistoryRpcResult = {
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      latestSeq: 21,
+      messages: [persistedItem],
+      inspectorTurns: [],
+      pendingApprovals: [],
+      activePlan: plan
+    };
+    const rewindParams: SessionRewindToMessageRpcParams = {
+      agentId: 'agent_1',
+      messageId: 'u1',
+      restoreFiles: true
+    };
+    const rewindResult: SessionRewindToMessageRpcResult = {
+      agentId: 'agent_1',
+      projectId: 'proj_1',
+      removedCount: 2,
+      rewoundText: 'Review this spec',
+      remainingMessages: [],
+      filesRestored: true,
+      restoredFileCount: 3
+    };
+    const compactParams: SessionCompactRpcParams = {
+      projectId: 'proj_1',
+      agentId: 'agent_1',
+      focus: 'Keep API contracts'
+    };
+    const compactResult: SessionCompactRpcResult = {
+      ok: true,
+      compacted: true,
+      beforeTokens: 12000,
+      afterTokens: 3200
+    };
+    const searchParams: SessionSearchMessagesRpcParams = {
+      query: 'Architecture Spec',
+      includeArchived: true,
+      limit: 20
+    };
+    const searchResult: SessionSearchMessagesRpcResult = {
+      hits: [
+        {
+          messageId: 'u1',
+          projectId: 'proj_1',
+          projectName: 'Fugue',
+          agentId: 'agent_1',
+          agentName: 'Lead',
+          role: 'user',
+          snippet: 'Architecture Spec Section 1',
+          createdAt: 1_700_000_000_100
+        }
+      ]
+    };
+    const gitDiscardParams: WorkspaceGitDiscardRpcParams = {
+      projectId: 'proj_1',
+      filePath: 'src/app.ts'
+    };
+    const gitDiscardResult: WorkspaceGitDiscardRpcResult = {
+      ok: true,
+      discardedPaths: ['src/app.ts']
+    };
+    const gitCommitParams: WorkspaceGitCommitRpcParams = {
+      projectId: 'proj_1',
+      message: 'feat: v0.6.0'
+    };
+    const gitCommitResult: WorkspaceGitCommitRpcResult = {
+      ok: true,
+      commitHash: 'abc1234',
+      branch: 'main'
+    };
+    const gitGenParams: WorkspaceGitGenerateCommitMessageRpcParams = {
+      projectId: 'proj_1'
+    };
+    const gitGenResult: WorkspaceGitGenerateCommitMessageRpcResult = {
+      message: 'feat: add interactive git commit bar',
+      source: 'llm'
+    };
+    const skillsList: SkillsListRpcResult = {
+      skills: [
+        {
+          id: 'global:flat-ui',
+          slug: 'flat-ui',
+          name: 'Flat UI',
+          description: 'Avoid nested cards',
+          scope: 'global',
+          enabled: true,
+          source: 'native',
+          filePath: '/home/user/.fugue/skills/flat-ui/SKILL.md',
+          updatedAt: 1_700_000_000_300
+        }
+      ],
+      globalMemory: '- Keep UI flat.'
+    };
+    const skillUpsert: SkillsUpsertRpcParams = {
+      name: 'Flat UI',
+      scope: 'global',
+      content: '# Flat UI\nKeep UI flat.'
+    };
+    const importParams: SkillsImportExternalRpcParams = {
+      sources: ['antigravity', 'claude', 'codex', 'cursor'],
+      importSkills: true,
+      importRules: true,
+      importMcp: true
+    };
+    const importResult: SkillsImportExternalRpcResult = {
+      ok: true,
+      importedSkills: 2,
+      importedRules: 1,
+      importedMcpServers: 1,
+      skippedCount: 0,
+      items: [{ source: 'claude', kind: 'skill', name: 'tdd', status: 'imported' }]
+    };
+    const memParams: MemoryUpdateRpcParams = {
+      scope: 'project',
+      projectId: 'proj_1',
+      appendRule: 'Never run local builds on macOS.'
+    };
+    const memResult: MemoryUpdateRpcResult = {
+      ok: true,
+      scope: 'project',
+      projectId: 'proj_1',
+      content: '- Never run local builds on macOS.\n',
+      filePath: '/workspace/MEMORY.md'
+    };
+
+    expect(prefs.updateChannel).toBe('beta');
+    expect(updateCfg.archived).toBe(true);
+    expect(sendParams.fileAttachments?.[0]?.format).toBe('pdf');
+    expect(planEvent.payload.type).toBe('plan.updated');
+    expect(userMsgEvent.payload.type).toBe('message.user');
+    expect(history.activePlan?.steps).toHaveLength(2);
+    expect(rewindParams.restoreFiles).toBe(true);
+    expect(rewindResult.restoredFileCount).toBe(3);
+    expect(compactParams.focus).toBe('Keep API contracts');
+    expect(compactResult.compacted).toBe(true);
+    expect(searchParams.includeArchived).toBe(true);
+    expect(searchResult.hits).toHaveLength(1);
+    expect(gitDiscardParams.filePath).toBe('src/app.ts');
+    expect(gitDiscardResult.discardedPaths).toEqual(['src/app.ts']);
+    expect(gitCommitParams.message).toBe('feat: v0.6.0');
+    expect(gitCommitResult.commitHash).toBe('abc1234');
+    expect(gitGenParams.projectId).toBe('proj_1');
+    expect(gitGenResult.source).toBe('llm');
+    expect(skillsList.skills[0]?.scope).toBe('global');
+    expect(skillUpsert.scope).toBe('global');
+    expect(importParams.sources).toHaveLength(4);
+    expect(importResult.importedSkills).toBe(2);
+    expect(memParams.scope).toBe('project');
+    expect(memResult.ok).toBe(true);
   });
 });

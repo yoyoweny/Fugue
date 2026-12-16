@@ -4,7 +4,9 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   ContextOverflowError,
+  type AnchoredStateCard,
   type CanonicalMessage,
+  type ChatFileAttachment,
   type EventEnvelope,
   type InferenceRequest,
   type ModelProfile,
@@ -31,6 +33,7 @@ import {
   projectMultimodalMessagesForModel,
   readArtifactById,
   repairOrphanToolCalls,
+  SessionProjectionCache,
   TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
   type AgentRunInput,
   type RuntimeKernelDependencies,
@@ -68,6 +71,7 @@ class InMemoryTraceRecorder implements TraceRecorder {
 
 class InMemoryAnchorStore implements Tier0AnchorStore {
   readonly goals = new Map<string, SessionGoalAnchor>();
+  readonly stateCards = new Map<string, AnchoredStateCard>();
   projectRules?: string;
 
   constructor(projectRules?: string) {
@@ -84,6 +88,14 @@ class InMemoryAnchorStore implements Tier0AnchorStore {
 
   async loadProjectRules(_workspaceRoot: string): Promise<string | undefined> {
     return this.projectRules;
+  }
+
+  async loadStateCard(projectId: string, sessionId: string): Promise<AnchoredStateCard | undefined> {
+    return this.stateCards.get(`${projectId}:${sessionId}`);
+  }
+
+  async saveStateCard(projectId: string, sessionId: string, card: AnchoredStateCard): Promise<void> {
+    this.stateCards.set(`${projectId}:${sessionId}`, card);
   }
 }
 
@@ -1605,5 +1617,163 @@ describe('NativeRuntimeKernel', () => {
       'assistant'
     ]);
     expect(getToolResultBlocks(finalPersisted?.[2])[0]?.callId).toBe('call_interrupted_246');
+  });
+
+  it('compactSessionNow refreshes AnchoredStateCard on demand without losing canonical history and primes same-bucket projectionCache', async () => {
+    const projectionCache = new SessionProjectionCache();
+    const { kernel, provider, anchors } = createKernelFixture({
+      turns: [
+        // Turn 1: merger LLM call for manual compactSessionNow
+        chunksOf([
+          {
+            type: 'text_delta',
+            delta: JSON.stringify({
+              slot1_goalAndHardConstraintsRef: ['Ship v0.6.0 safely'],
+              slot2_architecturalConsensus: ['Keep protocol backward-compatible'],
+              slot3_modifiedFilesLedger: [],
+              slot4_ruledOutHypothesesAndFixes: [],
+              slot5_keyUserDirectivesVerbatim: ['Focus on checkpoint safety'],
+              slot6_currentActiveFocus: 'Focus on checkpoint safety',
+              slot7_pendingNextSteps: ['Run full remote suite']
+            })
+          },
+          { type: 'done', stopReason: 'end_turn' }
+        ]),
+        // Turn 2: next runTurnLoop turn on SAME model uses compacted projection
+        chunksOf([
+          { type: 'text_delta', delta: 'Continuing from compacted state.' },
+          { type: 'done', stopReason: 'end_turn' }
+        ])
+      ],
+      options: { projectionCache }
+    });
+
+    // Empty session skips LLM call cleanly
+    const emptyRes = await kernel.compactSessionNow({
+      projectId: 'proj_core_test',
+      agentId: 'agent_compact',
+      runId: 'run_empty',
+      sessionId: 'sess_compact',
+      workspaceRoot: '/workspace/demo-repo',
+      model: testModel,
+      messages: []
+    });
+    expect(emptyRes.compacted).toBe(false);
+    expect(provider.requests).toHaveLength(0);
+
+    const canonicalHistory: CanonicalMessage[] = [
+      {
+        id: 'c_u1',
+        role: 'user',
+        turnIndex: 1,
+        createdAt: 100,
+        blocks: [{ type: 'text', text: 'Design shadow git checkpoints for rewind.' }]
+      },
+      {
+        id: 'c_a1',
+        role: 'assistant',
+        turnIndex: 1,
+        createdAt: 200,
+        blocks: [{ type: 'text', text: 'Proposed isolated GIT_DIR under dataDir/checkpoints.' }]
+      },
+      {
+        id: 'c_u2',
+        role: 'user',
+        turnIndex: 2,
+        createdAt: 300,
+        blocks: [{ type: 'text', text: 'Now review protocol types.' }]
+      },
+      {
+        id: 'c_a2',
+        role: 'assistant',
+        turnIndex: 2,
+        createdAt: 400,
+        blocks: [{ type: 'text', text: 'All protocol types aligned.' }]
+      }
+    ];
+
+    const compactRes = await kernel.compactSessionNow({
+      projectId: 'proj_core_test',
+      agentId: 'agent_compact',
+      runId: 'run_compact_1',
+      sessionId: 'sess_compact',
+      workspaceRoot: '/workspace/demo-repo',
+      model: testModel,
+      messages: canonicalHistory,
+      compactFocus: 'Focus on checkpoint safety'
+    });
+
+    expect(compactRes.compacted).toBe(true);
+    expect(compactRes.stateCard.compactionGeneration).toBe(1);
+    expect(compactRes.stateCard.slot6_currentActiveFocus).toBe('Focus on checkpoint safety');
+    // Original canonicalHistory array is untouched
+    expect(canonicalHistory).toHaveLength(4);
+    expect(canonicalHistory[0]?.id).toBe('c_u1');
+    const persistedCard = await anchors.loadStateCard('proj_core_test', 'sess_compact');
+    expect(persistedCard?.compactionGeneration).toBe(1);
+
+    // Next turn on SAME model immediately leverages compacted projection without dropping canonical ledger
+    let latestPersisted: CanonicalMessage[] = [];
+    const events = await collectEvents(
+      kernel,
+      createRunInput({
+        agentId: 'agent_compact',
+        sessionId: 'sess_compact',
+        runId: 'run_after_compact',
+        userPrompt: 'Proceed to step 2',
+        initialMessages: canonicalHistory,
+        onMessagesUpdated: (msgs) => {
+          latestPersisted = [...msgs];
+        }
+      })
+    );
+    const llmReq = events.find((e) => e.payload.type === 'turn.llm_request');
+    expect(
+      llmReq?.payload.type === 'turn.llm_request' && llmReq.payload.projection?.isCompactedProjection
+    ).toBe(true);
+    // Canonical ledger still contains the earliest message verbatim
+    expect(latestPersisted.some((m) => m.id === 'c_u1')).toBe(true);
+  });
+
+  it('forwards fileAttachments into canonical user blocks and message.user events', async () => {
+    const { kernel, provider } = createKernelFixture({
+      turns: [
+        chunksOf([
+          { type: 'text_delta', delta: 'Reviewed attached specification.' },
+          { type: 'done', stopReason: 'end_turn' }
+        ])
+      ]
+    });
+
+    const attachment: ChatFileAttachment = {
+      id: 'file_1',
+      fileName: 'design.md',
+      mimeType: 'text/markdown',
+      format: 'markdown',
+      textContent: '# Canopy Design\nKeep UI flat.'
+    };
+
+    const events = await collectEvents(
+      kernel,
+      createRunInput({
+        userPrompt: 'Summarize the attached file.',
+        fileAttachments: [attachment]
+      })
+    );
+
+    const userEvent = events.find((e) => e.payload.type === 'message.user');
+    expect(userEvent?.payload.type).toBe('message.user');
+    if (userEvent?.payload.type === 'message.user') {
+      expect(userEvent.payload.fileAttachments).toEqual([attachment]);
+    }
+
+    const sentUserBlocks = provider.requests[0]?.messages[0]?.blocks ?? [];
+    const blockTexts = sentUserBlocks
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(blockTexts).toContain('Summarize the attached file.');
+    expect(blockTexts).toContain('<attached_file name="design.md" format="markdown"');
+    expect(blockTexts).toContain('# Canopy Design');
   });
 });

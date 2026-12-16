@@ -4,8 +4,11 @@ import {
   invokeLegacyTestIpc,
   isDesktopShell,
   pickKbFile,
-  type DesktopBridgeTestOptions
+  type DesktopBridgeTestOptions,
+  type DesktopUpdateChannel
 } from './desktop-bridge';
+
+export type AppUpdateChannel = DesktopUpdateChannel;
 
 export const UPDATER_PROGRESS_EVENT = 'updater://progress';
 export const NATIVE_MENU_ACTION_EVENT = 'menu://action';
@@ -39,6 +42,7 @@ export interface AppUpdateState {
   supported: boolean;
   currentVersion: string;
   status: AppUpdateStatus;
+  channel?: AppUpdateChannel;
   checkSource?: AppUpdateCheckSource;
   latestVersion?: string;
   releaseNotes?: string;
@@ -60,6 +64,8 @@ export type UpdaterProgressListener = (progress: AppUpdateProgress) => void;
 export interface UpdaterClient {
   readonly supported: boolean;
   getAppVersion(): Promise<string>;
+  getUpdateChannel?(): Promise<AppUpdateChannel>;
+  setUpdateChannel?(channel: AppUpdateChannel): Promise<AppUpdateChannel>;
   checkForUpdate(): Promise<AppUpdateInfo | null>;
   downloadUpdate(onProgress?: UpdaterProgressListener): Promise<void>;
   installAndRestart(): Promise<void>;
@@ -164,6 +170,25 @@ export function createDesktopUpdaterClient(
           return '';
         }
       },
+      async getUpdateChannel(): Promise<AppUpdateChannel> {
+        try {
+          if (typeof bridge.getUpdateChannel === 'function') {
+            const ch = await bridge.getUpdateChannel();
+            return ch === 'beta' ? 'beta' : 'stable';
+          }
+        } catch {
+          // Fall back to stable.
+        }
+        return 'stable';
+      },
+      async setUpdateChannel(channel: AppUpdateChannel): Promise<AppUpdateChannel> {
+        const normalized: AppUpdateChannel = channel === 'beta' ? 'beta' : 'stable';
+        if (typeof bridge.setUpdateChannel === 'function') {
+          const applied = await bridge.setUpdateChannel(normalized);
+          return applied === 'beta' ? 'beta' : 'stable';
+        }
+        return normalized;
+      },
       async checkForUpdate(): Promise<AppUpdateInfo | null> {
         const info = await bridge.checkForUpdate();
         return normalizeAppUpdateInfo(info);
@@ -254,6 +279,12 @@ export function createDesktopUpdaterClient(
     async getAppVersion(): Promise<string> {
       return '';
     },
+    async getUpdateChannel(): Promise<AppUpdateChannel> {
+      return 'stable';
+    },
+    async setUpdateChannel(channel: AppUpdateChannel): Promise<AppUpdateChannel> {
+      return channel === 'beta' ? 'beta' : 'stable';
+    },
     async checkForUpdate(): Promise<AppUpdateInfo | null> {
       return null;
     },
@@ -268,6 +299,34 @@ export function createDesktopUpdaterClient(
 
 /** Backward-compatible alias for `createDesktopUpdaterClient`. */
 export const createTauriUpdaterClient = createDesktopUpdaterClient;
+
+export async function getDesktopUpdateChannel(
+  options: CreateDesktopUpdaterClientOptions = {}
+): Promise<AppUpdateChannel> {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.getUpdateChannel === 'function') {
+    try {
+      const ch = await bridge.getUpdateChannel();
+      return ch === 'beta' ? 'beta' : 'stable';
+    } catch {
+      return 'stable';
+    }
+  }
+  return 'stable';
+}
+
+export async function setDesktopUpdateChannel(
+  channel: AppUpdateChannel,
+  options: CreateDesktopUpdaterClientOptions = {}
+): Promise<AppUpdateChannel> {
+  const normalized: AppUpdateChannel = channel === 'beta' ? 'beta' : 'stable';
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.setUpdateChannel === 'function') {
+    const applied = await bridge.setUpdateChannel(normalized);
+    return applied === 'beta' ? 'beta' : 'stable';
+  }
+  return normalized;
+}
 
 /**
  * Returns the resolved Fugue application data directory path from Electron IPC,

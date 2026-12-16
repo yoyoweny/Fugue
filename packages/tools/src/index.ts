@@ -8,6 +8,8 @@ import { createSearchFilesTool } from './search-files.js';
 import { createWriteFileTool } from './write-file.js';
 
 export type {
+  AgentPlanSnapshot,
+  AgentPlanStep,
   FileLeaseAcquireParams,
   FileLeaseCoordinator,
   FileLeaseHandle,
@@ -20,8 +22,10 @@ export type {
   McpToolCallResult,
   McpToolDescriptor,
   McpTransportConfig,
+  PlanStepStatus,
   PostToolVerificationHook,
   SandboxedTool,
+  SkillScope,
   ToolExecutionContext,
   ToolExecutionResult,
   UiOpenUrlAction,
@@ -176,6 +180,54 @@ export {
   sanitizeChildProcessEnv,
   type SpawnFn
 } from './process-group.js';
+
+export {
+  createPlanTools,
+  createUpdatePlanTool,
+  MAX_PLAN_STEPS,
+  VALID_PLAN_STEP_STATUSES,
+  type OnPlanUpdatedFn,
+  type PlanToolsOptions
+} from './plan-tools.js';
+
+export {
+  containsSensitiveRuleSecret,
+  createMemoryTools,
+  createRecordLearnedRuleTool,
+  MAX_LEARNED_RULE_CHARS,
+  type OnRecordRuleFn,
+  type RecordLearnedRuleInput,
+  type RecordLearnedRuleResult
+} from './memory-tools.js';
+
+export {
+  createBrowserActTool,
+  createBrowserInspectTool,
+  createBrowserOpenTool,
+  createBrowserScreenshotTool,
+  createBrowserTools,
+  DEFAULT_BROWSER_INSPECT_MAX_CHARS,
+  detectBrowserGateFromSignals,
+  detectSensitiveActTarget,
+  MAX_BROWSER_INSPECT_MAX_CHARS,
+  MAX_INLINE_SCREENSHOT_BASE64_CHARS,
+  validateBrowserUrl,
+  type BrowserActAction,
+  type BrowserActRequest,
+  type BrowserActResult,
+  type BrowserBridgeDriver,
+  type BrowserConsoleEntry,
+  type BrowserGateKind,
+  type BrowserGateStatus,
+  type BrowserInspectRequest,
+  type BrowserInspectResult,
+  type BrowserInteractiveElementSummary,
+  type BrowserOpenRequest,
+  type BrowserOpenResult,
+  type BrowserScreenshotRequest,
+  type BrowserScreenshotResult,
+  type BrowserToolsOptions
+} from './browser-tools.js';
 
 export function createCoreToolSet(): SandboxedTool[] {
   return [

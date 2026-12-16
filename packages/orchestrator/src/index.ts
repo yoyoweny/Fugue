@@ -1,13 +1,17 @@
 export {
   AUTO_RESUME_PROMPT_PREFIX,
+  ATTACHED_FILE_BLOCK_REGEX,
   INTERRUPTED_TOOL_RESULT_CONTENT,
   OrchestratorStore,
+  formatAttachedFileContentBlock,
   healInterruptedToolCalls,
   isInternalSystemUserPromptText,
+  splitUserBlocksAndFileAttachments,
   type AgentActiveGroupMembership,
   type InterruptedAgentClaim,
   type InterruptedHistoryHealSummary,
   type OrchestratorStoreOptions,
+  type StoredMessageCheckpoint,
   type StoredSessionMessage,
   type TaskUpdatePatch
 } from './store.js';
@@ -89,10 +93,28 @@ export {
 
 export {
   SwarmEngine,
+  type SwarmAutoResumeOptions,
+  type SwarmAutoResumeResult,
   type SwarmEngineOptions,
   type SwarmRunCompletionInfo,
   type SwarmSessionHostBridge
 } from './swarm-engine.js';
+
+export {
+  MAX_CHECKPOINT_FILES,
+  MAX_CHECKPOINT_FILE_BYTES,
+  WorkspaceCheckpointManager,
+  type CapturedWorkspaceCheckpoint,
+  type RestoreWorkspaceCheckpointResult,
+  type WorkspaceCheckpointManagerOptions
+} from './checkpoint-manager.js';
+
+export {
+  SkillsManager,
+  parseSkillMarkdown,
+  sanitizeSkillSlug,
+  type SkillsManagerOptions
+} from './skills-manager.js';
 
 export {
   GitWorktreeManager,
@@ -143,6 +165,10 @@ export {
 } from './gateway.js';
 
 export {
+  buildHeuristicCommitMessage,
+  commitWorkspaceGitChanges,
+  discardWorkspaceGitChanges,
+  generateWorkspaceGitCommitMessage,
   inspectWorkspaceGitDiff,
   listWorkspaceTree,
   readWorkspaceFile,
@@ -193,6 +219,7 @@ export {
 } from './rpc/workspace-rpc.js';
 
 export {
+  createNodeIpcBrowserBridgeDriver,
   resolveConfiguredEmbeddingProvider,
   startLocalDaemonFromEnv,
   type DaemonBridgeFactory,

@@ -13,6 +13,21 @@ export type ImageAttachmentMimeType =
   | 'image/webp'
   | 'image/gif';
 
+export type ExtractedDocumentFormat = 'markdown' | 'text' | 'docx' | 'pdf' | 'html';
+
+/**
+ * Extracted text/code/document file attachment passed via RPC (`session.send`) and stored on persisted chat items.
+ */
+export interface ChatFileAttachment {
+  id: string;
+  fileName: string;
+  mimeType?: string;
+  format: ExtractedDocumentFormat;
+  textContent: string;
+  sizeBytes?: number;
+  truncated?: boolean;
+}
+
 /**
  * Multimodal image attachment passed via RPC (`session.send`) and stored on persisted chat items.
  */

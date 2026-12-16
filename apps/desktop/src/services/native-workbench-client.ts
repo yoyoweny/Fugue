@@ -4,6 +4,7 @@ import {
   invokeLegacyTestIpc,
   type DesktopBridgeTestOptions,
   type DesktopBrowserAction,
+  type DesktopBrowserAgentOpenedEvent,
   type DesktopBrowserTitleChangedEvent,
   type DesktopFindInPageOptions,
   type DesktopFoundInPageEvent,
@@ -12,12 +13,14 @@ import {
 
 export const BROWSER_URL_CHANGED_EVENT = 'browser://url-changed';
 export const BROWSER_TITLE_CHANGED_EVENT = 'browser://title-changed';
+export const BROWSER_AGENT_OPENED_EVENT = 'browser://agent-opened';
 export const PTY_OUTPUT_EVENT = 'pty://output';
 export const PTY_EXIT_EVENT = 'pty://exit';
 
 export type NativeWorkbenchClientOptions = DesktopBridgeTestOptions;
 export type NativeBrowserAction = DesktopBrowserAction;
 export type BrowserTitleChangedEvent = DesktopBrowserTitleChangedEvent;
+export type BrowserAgentOpenedEvent = DesktopBrowserAgentOpenedEvent;
 
 export interface BrowserTabOpenParams {
   tabId: string;
@@ -459,6 +462,43 @@ export async function listenBrowserTitleChanged(
     }
   }
 
+  return () => {};
+}
+
+export function listenBrowserAgentOpened(
+  listener: (event: BrowserAgentOpenedEvent) => void,
+  options: NativeWorkbenchClientOptions = {}
+): () => void {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.onBrowserAgentOpened === 'function') {
+    try {
+      return bridge.onBrowserAgentOpened((payload) => {
+        if (
+          payload &&
+          typeof payload.tabId === 'string' &&
+          typeof payload.url === 'string' &&
+          payload.tabId.trim().length > 0 &&
+          payload.url.trim().length > 0
+        ) {
+          listener({
+            tabId: payload.tabId.trim(),
+            url: payload.url.trim(),
+            ...(typeof payload.title === 'string' && payload.title.trim()
+              ? { title: payload.title.trim() }
+              : {}),
+            ...(typeof payload.agentId === 'string' && payload.agentId.trim()
+              ? { agentId: payload.agentId.trim() }
+              : {}),
+            ...(typeof payload.projectId === 'string' && payload.projectId.trim()
+              ? { projectId: payload.projectId.trim() }
+              : {})
+          });
+        }
+      });
+    } catch {
+      return () => {};
+    }
+  }
   return () => {};
 }
 

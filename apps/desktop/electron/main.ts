@@ -29,10 +29,47 @@ import {
 } from './paths';
 import { ElectronPtyHost, type ElectronPtySpawnParams } from './pty-host';
 import { ElectronUpdaterController } from './updater';
+import { loadValidatedWindowState, trackWindowState } from './window-state';
 
 const MAX_KB_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB
 const MAX_INLINE_TEXT_BYTES = 2 * 1024 * 1024; // 2 MiB inline preview text
 const BINARY_DOC_EXTENSIONS = new Set(['.pdf', '.docx']);
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif'
+};
+
+function guessAttachmentMimeType(ext: string): string {
+  if (IMAGE_MIME_BY_EXT[ext]) {
+    return IMAGE_MIME_BY_EXT[ext];
+  }
+  switch (ext) {
+    case '.pdf':
+      return 'application/pdf';
+    case '.docx':
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    case '.json':
+      return 'application/json';
+    case '.md':
+    case '.markdown':
+      return 'text/markdown';
+    case '.html':
+    case '.htm':
+      return 'text/html';
+    case '.csv':
+      return 'text/csv';
+    case '.yaml':
+    case '.yml':
+      return 'text/yaml';
+    case '.xml':
+      return 'application/xml';
+    default:
+      return 'text/plain';
+  }
+}
 
 // Must be called synchronously before `app.whenReady()` so `fugue://app` is a standard secure origin
 protocol.registerSchemesAsPrivileged([
@@ -102,9 +139,13 @@ function registerAppProtocol(): void {
 
 function createMainWindow(): BrowserWindow {
   const isMac = process.platform === 'darwin';
+  const savedWindowState = loadValidatedWindowState();
   const win = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    ...(savedWindowState.x !== undefined && savedWindowState.y !== undefined
+      ? { x: savedWindowState.x, y: savedWindowState.y }
+      : {}),
+    width: savedWindowState.width,
+    height: savedWindowState.height,
     minWidth: 1024,
     minHeight: 680,
     show: false,
@@ -129,8 +170,14 @@ function createMainWindow(): BrowserWindow {
   browserViews.attachWindow(win);
   ptyHost.attachWindow(win);
   updaterController.attachWindow(win);
+  const stopTrackingWindowState = trackWindowState(win, savedWindowState);
 
   win.once('ready-to-show', () => {
+    if (savedWindowState.isFullScreen) {
+      win.setFullScreen(true);
+    } else if (savedWindowState.isMaximized) {
+      win.maximize();
+    }
     win.show();
   });
 
@@ -171,6 +218,7 @@ function createMainWindow(): BrowserWindow {
   });
 
   win.on('closed', () => {
+    stopTrackingWindowState();
     browserViews.destroyAll();
     if (mainWindow === win) {
       mainWindow = null;
@@ -292,6 +340,107 @@ function registerIpcHandlers(): void {
     };
   });
 
+  ipcMain.handle('dialog:pick-chat-attachments', async () => {
+    const options: Electron.OpenDialogOptions = {
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        {
+          name: 'Images, Documents & Code',
+          extensions: [
+            'png', 'jpg', 'jpeg', 'webp', 'gif',
+            'pdf', 'docx', 'md', 'markdown', 'txt', 'html', 'htm', 'json', 'csv', 'yaml', 'yml', 'xml', 'log',
+            'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rs', 'go', 'java', 'kt', 'swift',
+            'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'rb', 'php', 'sh', 'zsh', 'bash', 'css', 'scss', 'sql', 'toml', 'vue', 'svelte'
+          ]
+        },
+        { name: 'All Files', extensions: ['*'] }
+      ]
+    };
+    const res = mainWindow
+      ? await dialog.showOpenDialog(mainWindow, options)
+      : await dialog.showOpenDialog(options);
+    if (res.canceled || res.filePaths.length === 0) {
+      return [];
+    }
+
+    const picked: Array<{
+      path: string;
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+      kind: 'image' | 'file';
+      content?: string;
+      contentBase64?: string;
+      isBinary: boolean;
+    }> = [];
+
+    for (const filePath of res.filePaths.slice(0, 12)) {
+      if (!filePath) continue;
+      const info = await stat(filePath);
+      if (!info.isFile()) continue;
+      if (info.size > MAX_KB_FILE_BYTES) {
+        throw new Error(
+          `File "${path.basename(filePath)}" exceeds maximum size of 20 MiB (${Math.round(info.size / (1024 * 1024))} MiB).`
+        );
+      }
+
+      const fileName = path.basename(filePath);
+      const ext = path.extname(fileName).toLowerCase();
+      const imageMime = IMAGE_MIME_BY_EXT[ext];
+      const buf = await readFile(filePath);
+
+      if (imageMime) {
+        picked.push({
+          path: filePath,
+          fileName,
+          mimeType: imageMime,
+          sizeBytes: info.size,
+          kind: 'image',
+          contentBase64: buf.toString('base64'),
+          isBinary: true
+        });
+        continue;
+      }
+
+      const isDeclaredBinary = BINARY_DOC_EXTENSIONS.has(ext);
+      let hasNul = isDeclaredBinary;
+      if (!hasNul) {
+        const sniffLen = Math.min(buf.length, 4096);
+        for (let i = 0; i < sniffLen; i += 1) {
+          if (buf[i] === 0) {
+            hasNul = true;
+            break;
+          }
+        }
+      }
+
+      const mimeType = guessAttachmentMimeType(ext);
+      if (hasNul || info.size > MAX_INLINE_TEXT_BYTES) {
+        picked.push({
+          path: filePath,
+          fileName,
+          mimeType,
+          sizeBytes: info.size,
+          kind: 'file',
+          contentBase64: buf.toString('base64'),
+          isBinary: hasNul
+        });
+      } else {
+        picked.push({
+          path: filePath,
+          fileName,
+          mimeType,
+          sizeBytes: info.size,
+          kind: 'file',
+          content: buf.toString('utf8'),
+          isBinary: false
+        });
+      }
+    }
+
+    return picked;
+  });
+
   // Native find-in-page (`Cmd/Ctrl+F`)
   ipcMain.handle(
     'window:find-in-page',
@@ -338,6 +487,10 @@ function registerIpcHandlers(): void {
   ipcMain.handle('updater:check', () => updaterController.checkForUpdate());
   ipcMain.handle('updater:download', () => updaterController.downloadUpdate());
   ipcMain.handle('updater:install-and-restart', () => updaterController.installAndRestart());
+  ipcMain.handle('updater:get-channel', () => updaterController.getChannel());
+  ipcMain.handle('updater:set-channel', (_event, channel: string) =>
+    updaterController.setChannel(channel)
+  );
 
   // Native Chromium WebContentsView browser
   ipcMain.handle('browser:open', (_event, params: ElectronBrowserOpenParams) =>
@@ -413,6 +566,8 @@ if (!gotSingleInstanceLock) {
   void app.whenReady().then(() => {
     registerAppProtocol();
     browserViews.configureBrowserSession();
+    updaterController.syncPersistedChannel();
+    daemonHost.setBrowserRpcHandler((req) => browserViews.handleAgentBrowserRpc(req));
     registerIpcHandlers();
     menuController.install();
 

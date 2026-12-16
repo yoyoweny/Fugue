@@ -1131,7 +1131,7 @@ describe('SwarmEngine & v0.3.0 Interactive Choices / General Tools', () => {
     expect(resourceGovernor.getStatus().activeRuns).toBe(0);
   });
 
-  it('persists Swarm session metadata and board messages in SQLite across daemon restarts and reconciles interrupted active sessions to stopped', async () => {
+  it('persists Swarm sessions + swarm_workers in SQLite across daemon restarts and auto-resumes interrupted active sessions', async () => {
     const tempRoot = makeTempDir('fugue-swarm-restart-');
     const workspaceRoot = makeTempDir('fugue-swarm-restart-ws-');
     const dbPath = path.join(tempRoot, 'orchestrator.sqlite');
@@ -1165,6 +1165,21 @@ describe('SwarmEngine & v0.3.0 Interactive Choices / General Tools', () => {
               {
                 type: 'usage',
                 usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 30 }
+              },
+              { type: 'done', stopReason: 'tool_calls' }
+            ])();
+            return;
+          }
+          if (coordTurn === 3) {
+            yield* chunksOf([
+              { type: 'tool_call_start', index: 0, callId: 'ret_auditor', toolName: 'swarm_retire_worker' },
+              {
+                type: 'tool_call_args_delta',
+                index: 0,
+                argsDelta: JSON.stringify({
+                  name: 'auditor',
+                  summary: 'Verified SQLite swarm_workers survival and completed post-restart review.'
+                })
               },
               { type: 'done', stopReason: 'tool_calls' }
             ])();
@@ -1289,21 +1304,36 @@ describe('SwarmEngine & v0.3.0 Interactive Choices / General Tools', () => {
     expect(afterRestart?.groupId).toBe(beforeRestart?.groupId);
     expect(afterRestart?.title).toBe('Restart Survival Audit');
     expect(afterRestart?.goal).toBe('Verify swarm state persists cleanly across daemon restart');
-    expect(afterRestart?.status).toBe('stopped');
+    expect(afterRestart?.status).toBe('active');
     expect(afterRestart?.workers).toHaveLength(1);
     expect(afterRestart?.workers[0]).toMatchObject({
       agentId: workerBefore.agentId,
       name: 'auditor',
-      state: 'stopped',
+      state: 'waiting',
       tokensUsed: workerBefore.tokensUsed,
       turnsCompleted: workerBefore.turnsCompleted
     });
     expect(afterRestart?.boardMessages).toEqual(beforeRestart?.boardMessages);
+    expect(orch2.store.listSwarmWorkers(beforeRestart!.swarmId)).toHaveLength(1);
 
-    // Worker lookup also resolves the persisted snapshot, while stopped swarm does not force active swarmMode
+    // Worker lookup also resolves the persisted active snapshot
     const viaWorker = swarm2.getSessionForAgent(project.projectId, workerBefore.agentId);
     expect(viaWorker?.swarmId).toBe(beforeRestart?.swarmId);
-    expect(swarm2.hasSwarmForAgent(coordinator.agentId)).toBe(false);
-    expect(swarm2.getActiveSwarmRoleForAgent(coordinator.agentId)).toBeUndefined();
+    expect(swarm2.hasSwarmForAgent(coordinator.agentId)).toBe(true);
+    expect(swarm2.getActiveSwarmRoleForAgent(coordinator.agentId)).toBe('coordinator');
+    expect(swarm2.getActiveSwarmRoleForAgent(workerBefore.agentId)).toBe('worker');
+
+    // Auto-resume wakes @coordinator on the rehydrated active swarm and drives it to 'completed'!
+    const resumed = await swarm2.autoResumeInterruptedSwarms();
+    expect(resumed.resumedSwarmIds).toContain(beforeRestart!.swarmId);
+
+    await waitForCondition(() => {
+      const snap = swarm2.getSessionForAgent(project.projectId, coordinator.agentId);
+      return snap?.status === 'completed' && !host2.isAgentRunning(coordinator.agentId);
+    });
+
+    const completedAfterResume = swarm2.getSessionForAgent(project.projectId, coordinator.agentId);
+    expect(completedAfterResume?.status).toBe('completed');
+    expect(completedAfterResume?.workers[0]?.state).toBe('done');
   });
 });

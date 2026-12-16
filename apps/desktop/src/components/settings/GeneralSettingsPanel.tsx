@@ -14,10 +14,14 @@ import {
   DEFAULT_GENERAL_USER_PREFERENCES,
   DEFAULT_SWARM_MAX_WORKERS,
   type GeneralUserPreferences,
-  type PreferencesUpdateRpcParams
+  type PreferencesUpdateRpcParams,
+  type UpdateChannel
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale, type LocalePreference } from '../../i18n';
-import type { AppUpdateState } from '../../services/updater-client';
+import {
+  setDesktopUpdateChannel,
+  type AppUpdateState
+} from '../../services/updater-client';
 import type { SendShortcutPreference, ThemePreference } from '../../state/workbench-store';
 import { SegmentedControl } from '../ui/SegmentedControl';
 import { Switch } from '../ui/Switch';
@@ -32,6 +36,7 @@ export interface GeneralSettingsPanelProps {
   generalPreferences?: GeneralUserPreferences;
   dataDirPath?: string | null;
   updateState?: AppUpdateState;
+  updateChannel?: UpdateChannel;
   onChangeTheme: (pref: ThemePreference) => void;
   onChangeLocale: (pref: LocalePreference) => void;
   onChangeSendShortcut: (pref: SendShortcutPreference) => void;
@@ -41,6 +46,7 @@ export interface GeneralSettingsPanelProps {
   onDownloadUpdate?: () => Promise<void>;
   onInstallUpdate?: () => Promise<void>;
   onSetAutoDownloadUpdates?: (enabled: boolean) => void;
+  onChangeUpdateChannel?: (channel: UpdateChannel) => Promise<void> | void;
   onError: (message: string | null) => void;
 }
 
@@ -53,6 +59,7 @@ export function GeneralSettingsPanel({
   generalPreferences,
   dataDirPath,
   updateState,
+  updateChannel,
   onChangeTheme,
   onChangeLocale,
   onChangeSendShortcut,
@@ -62,6 +69,7 @@ export function GeneralSettingsPanel({
   onDownloadUpdate,
   onInstallUpdate,
   onSetAutoDownloadUpdates,
+  onChangeUpdateChannel,
   onError
 }: GeneralSettingsPanelProps) {
   const m = getMessages(locale);
@@ -83,7 +91,40 @@ export function GeneralSettingsPanel({
   const [busyRevealDataDir, setBusyRevealDataDir] = useState(false);
   const [startingDownload, setStartingDownload] = useState(false);
   const [restartingUpdate, setRestartingUpdate] = useState(false);
+  const [switchingChannel, setSwitchingChannel] = useState(false);
+  const [localChannelOverride, setLocalChannelOverride] = useState<UpdateChannel | null>(null);
   const [showReleaseNotes, setShowReleaseNotes] = useState(false);
+
+  const effectiveUpdateChannel: UpdateChannel =
+    localChannelOverride ??
+    updateChannel ??
+    effectiveUpdateState.channel ??
+    effectiveGeneralPrefs.updateChannel ??
+    'stable';
+
+  const handleChangeUpdateChannel = async (nextChannel: UpdateChannel) => {
+    if (switchingChannel || nextChannel === effectiveUpdateChannel) {
+      return;
+    }
+    setSwitchingChannel(true);
+    setLocalChannelOverride(nextChannel);
+    onError(null);
+    try {
+      if (onChangeUpdateChannel) {
+        await Promise.resolve(onChangeUpdateChannel(nextChannel));
+      } else {
+        await setDesktopUpdateChannel(nextChannel).catch(() => undefined);
+        if (onUpdateGeneralPreferences) {
+          await onUpdateGeneralPreferences({ updateChannel: nextChannel });
+        }
+      }
+    } catch (err) {
+      setLocalChannelOverride(null);
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingChannel(false);
+    }
+  };
   const customInstructionsFocusedRef = useRef(false);
   const savedIndicatorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -92,6 +133,7 @@ export function GeneralSettingsPanel({
     setCustomInstructionsSaved(false);
     setStartingDownload(false);
     setRestartingUpdate(false);
+    setLocalChannelOverride(null);
     setShowReleaseNotes(false);
   }, [resetNonce]);
 
@@ -657,6 +699,30 @@ export function GeneralSettingsPanel({
               </div>
             )}
           </section>
+
+          {effectiveUpdateState.supported && (
+            <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+              <div className="min-w-0 flex flex-col gap-0.5">
+                <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                  {zh ? '更新通道' : 'Update Channel'}
+                </span>
+                <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                  {zh
+                    ? '稳定版仅推送正式版本；尝鲜版可提前体验 Beta 预发布功能（支持差量更新）'
+                    : 'Stable delivers signed releases; Beta opts into prerelease builds with differential updates.'}
+                </span>
+              </div>
+              <SegmentedControl
+                ariaLabel={zh ? '更新通道' : 'Update Channel'}
+                value={effectiveUpdateChannel}
+                options={[
+                  { value: 'stable' as const, label: zh ? '稳定版 (Release)' : 'Stable (Release)' },
+                  { value: 'beta' as const, label: zh ? '尝鲜版 (Beta)' : 'Beta (Preview)' }
+                ]}
+                onChange={(nextCh) => void handleChangeUpdateChannel(nextCh)}
+              />
+            </div>
+          )}
 
           {effectiveUpdateState.supported && (
             <div className="flex items-center justify-between gap-4 py-4">

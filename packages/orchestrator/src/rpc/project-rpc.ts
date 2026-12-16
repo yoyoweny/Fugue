@@ -384,6 +384,7 @@ export function registerProjectAndAgentRpcMethods(ctx: ProjectRpcRegistrationCon
     }
     const reasoningEffort = readRpcOptionalReasoningEffort(params);
     const permissionMode = readRpcOptionalPermissionMode(params);
+    const archived = readRpcOptionalBoolean(params, 'archived');
     const forceWorktreeRemoval = readRpcOptionalBoolean(params, 'forceWorktreeRemoval') ?? false;
 
     const existing = ctx.orchestrator.store.getAgent(agentId);
@@ -497,7 +498,8 @@ export function registerProjectAndAgentRpcMethods(ctx: ProjectRpcRegistrationCon
         ? { isolationMode: rawIsolationMode as WorkspaceIsolationMode }
         : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-      ...(permissionMode !== undefined ? { permissionMode } : {})
+      ...(permissionMode !== undefined ? { permissionMode } : {}),
+      ...(archived !== undefined ? { archived } : {})
     });
 
     if (provisionedWorktree) {

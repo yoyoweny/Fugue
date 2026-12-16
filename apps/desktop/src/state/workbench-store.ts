@@ -9,9 +9,11 @@ import {
   type AgentForkRpcParams,
   type AgentInspectDeleteSafetyRpcResult,
   type AgentInstanceSummary,
+  type AgentPlanSnapshot,
   type AgentUpdateConfigRpcParams,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
+  type ChatFileAttachment,
   type ChatImageAttachment,
   type EmbeddingProviderConfig,
   type EventEnvelope,
@@ -30,6 +32,8 @@ import {
   type McpTestServerRpcParams,
   type McpTestServerRpcResult,
   type McpUpsertServerRpcParams,
+  type MemoryUpdateRpcParams,
+  type MemoryUpdateRpcResult,
   type ModelProfile,
   type ModelUpdateConfigRpcParams,
   type PermissionsUpdatePolicyRpcParams,
@@ -45,11 +49,26 @@ import {
   type ProviderModelConfigItem,
   type ProviderVaultState,
   type ReasoningEffortLevel,
+  type SessionCompactRpcResult,
+  type SessionExtractFileAttachmentRpcParams,
+  type SessionExtractFileAttachmentRpcResult,
   type SessionRewindToMessageRpcResult,
+  type SessionSearchHit,
+  type SessionSearchMessagesRpcParams,
   type SideChatMessageItem,
+  type SkillDetail,
+  type SkillsDeleteRpcResult,
+  type SkillsImportExternalRpcParams,
+  type SkillsImportExternalRpcResult,
+  type SkillsListRpcResult,
+  type SkillsUpsertRpcParams,
+  type SkillSummary,
   type SwarmSessionSnapshot,
   type UserChoiceAnswer,
+  type WorkspaceGitCommitRpcResult,
   type WorkspaceGitDiffRpcResult,
+  type WorkspaceGitDiscardRpcResult,
+  type WorkspaceGitGenerateCommitMessageRpcResult,
   type WorkspaceIsolationMode,
   type WorkspaceReadFileRpcResult,
   type WorkspaceRunCommandRpcResult,
@@ -86,6 +105,7 @@ import {
 import {
   createDemoWorkbenchSnapshot,
   createEmptyWorkbenchDataset,
+  type ArtifactPreviewLanguage,
   type ChatTurnMessage,
   type InspectorCompactionRecord,
   type InspectorTurnTelemetry,
@@ -112,6 +132,7 @@ import {
   clampSweetSpot,
   classifyRunError,
   cloneAttachments,
+  cloneFileAttachments,
   cloneGeneralPreferences,
   clonePermissionPolicy,
   coalesceAgentDiffCards,
@@ -176,13 +197,23 @@ import {
   PROJECT_ONLY_WORKBENCH_TAB_KINDS,
   SINGLETON_WORKBENCH_TAB_KINDS
 } from './workbench-tabs-state';
+import {
+  readWorkspaceSnapshot,
+  resolveRestoredSessionTarget,
+  writeWorkspaceSnapshot,
+  type PersistedUnsentAttachments,
+  type StorageLike,
+  type WorkspaceSnapshotV1
+} from './workspace-snapshot';
 
 export {
   resolveActiveThinkingCapability,
   type LocalePreference,
+  type PersistedUnsentAttachments,
   type ResolvedThinkingCapability,
   type SendShortcutPreference,
-  type ThemePreference
+  type ThemePreference,
+  type WorkspaceSnapshotV1
 };
 
 export const GENERAL_PROJECT_ID = '__general__';
@@ -275,10 +306,22 @@ export interface WorkbenchState extends WorkbenchDataset {
     mode?: 'append' | 'replace';
   } | null;
   draftsByKey: Record<string, string>;
+  /** Unsent image & file attachments per composer key (`agent:<id>` / `draft:*`), persisted across restarts. */
+  unsentAttachmentsByKey: Record<string, PersistedUnsentAttachments>;
   /** Unsent composer drafts preserved when rewinding a conversation (`P1-09`), keyed by agentId. */
   previousDraftByAgent: Record<string, string>;
   composerFocusNonce: number;
   pinnedAgentIds: string[];
+  pinnedProjectIds: string[];
+  collapsedProjectIds: string[];
+  unreadAgentIds: string[];
+  scrollTopByAgent: Record<string, number>;
+  activePlanByAgent: Record<string, AgentPlanSnapshot>;
+  skills: SkillSummary[];
+  globalMemory: string;
+  globalMemoryPath?: string;
+  projectMemoryByProjectId: Record<string, string>;
+  projectMemoryPathByProjectId: Record<string, string>;
   pendingChoicesByAgent: Record<string, PendingUserChoice[]>;
   resolvedChoicesByCallId: Record<string, ResolvedUserChoice>;
   previewUrlByAgent: Record<string, string>;
@@ -348,6 +391,7 @@ export interface UpdateAgentConfigPatch {
   reasoningEffort?: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
   isolationMode?: WorkspaceIsolationMode;
+  archived?: boolean;
 }
 
 export interface NativeResourceCleanupPayload {
@@ -369,6 +413,10 @@ export interface WorkbenchStoreOptions {
   periodicUpdateCheckIntervalMs?: number;
   /** Optional trailing debounce delay in ms for workspace.gitDiff refreshes (defaults to 350). */
   workspaceDiffDebounceMs?: number;
+  /** Optional injectable storage backend for 4-layer workspace snapshot persistence in tests. */
+  snapshotStorage?: StorageLike;
+  /** Optional debounce delay in ms for workspace snapshot persistence (defaults to 250). */
+  snapshotDebounceMs?: number;
 }
 
 /**
@@ -401,6 +449,12 @@ export class WorkbenchStore {
   private initialUpdateCheckTimer: ReturnType<typeof setTimeout> | undefined;
   private periodicUpdateCheckTimer: ReturnType<typeof setInterval> | undefined;
   private readonly workspaceDiffDebounceMs: number;
+  private readonly snapshotStorage: StorageLike | undefined;
+  private readonly snapshotDebounceMs: number;
+  private snapshotSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly handleBeforeUnload = (): void => {
+    this.flushWorkspaceSnapshot();
+  };
   private readonly pendingDiffRefreshByAgent = new Map<
     string,
     {
@@ -439,6 +493,9 @@ export class WorkbenchStore {
       0,
       options?.workspaceDiffDebounceMs ?? WORKSPACE_DIFF_DEBOUNCE_MS
     );
+    this.snapshotStorage = options?.snapshotStorage;
+    this.snapshotDebounceMs = Math.max(0, options?.snapshotDebounceMs ?? 250);
+    const initialSnapshot = readWorkspaceSnapshot(this.snapshotStorage);
     const dataset =
       initialDataset ?? (inDesktop ? createEmptyWorkbenchDataset() : createDemoWorkbenchSnapshot());
     const initialConnectionMode: WorkbenchState['connectionMode'] =
@@ -475,7 +532,7 @@ export class WorkbenchStore {
       projectGitLoadingById: {},
       activeMainView: 'chat',
       activeTab: 'chat',
-      sidebarOpen: true,
+      sidebarOpen: initialSnapshot?.sidebarOpen ?? true,
       inspectorOpen: false,
       rightPanelTab: firstAgent?.projectId === GENERAL_PROJECT_ID ? 'inspector' : 'diff',
       rightPanelWidth: readStoredRightPanelWidth(),
@@ -523,18 +580,28 @@ export class WorkbenchStore {
       sideChatByAgent: {},
       sideChatBusyByAgent: {},
       pendingComposerInsert: null,
-      draftsByKey: {},
+      draftsByKey: initialSnapshot?.draftsByKey ?? {},
+      unsentAttachmentsByKey: initialSnapshot?.unsentAttachmentsByKey ?? {},
       previousDraftByAgent: {},
       composerFocusNonce: 0,
       pinnedAgentIds: readStoredPinnedAgentIds(),
+      pinnedProjectIds: initialSnapshot?.pinnedProjectIds ?? [],
+      collapsedProjectIds: initialSnapshot?.collapsedProjects ?? [],
+      unreadAgentIds: initialSnapshot?.unreadAgentIds ?? [],
+      scrollTopByAgent: initialSnapshot?.scrollTopByAgent ?? {},
+      activePlanByAgent: {},
+      skills: [],
+      globalMemory: '',
+      projectMemoryByProjectId: {},
+      projectMemoryPathByProjectId: {},
       pendingChoicesByAgent: {},
       resolvedChoicesByCallId: {},
       previewUrlByAgent: {},
       swarmSessionsByAgent: {},
       swarmWorkerMessagesByAgent: {},
       swarmModeByAgent: {},
-      workbenchTabsByAgent: {},
-      activeWorkbenchTabIdByAgent: {},
+      workbenchTabsByAgent: initialSnapshot?.workbenchTabsByAgent ?? {},
+      activeWorkbenchTabIdByAgent: initialSnapshot?.activeWorkbenchTabIdByAgent ?? {},
       messagesByAgent: groupMessagesByAgent(dataset.messages)
     };
 
@@ -544,6 +611,10 @@ export class WorkbenchStore {
       backgroundFlushIntervalMs: 96,
       isForegroundAgent: (agentId) => agentId === this.state.activeAgentId
     });
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('beforeunload', this.handleBeforeUnload);
+    }
   }
 
   subscribe = (listener: StoreListener): (() => void) => {
@@ -747,7 +818,15 @@ export class WorkbenchStore {
             client.listKbDocuments({ collectionId: c.collectionId }).catch(() => [])
           )
         );
-        const firstStandalone = standaloneAgents[0];
+        const restored = resolveRestoredSessionTarget(
+          readWorkspaceSnapshot(this.snapshotStorage),
+          [],
+          standaloneAgents,
+          GENERAL_PROJECT_ID
+        );
+        const restoredAgent = restored.activeAgentId
+          ? standaloneAgents.find((a) => a.agentId === restored.activeAgentId)
+          : undefined;
         this.setState((prev) => ({
           ...prev,
           connectionMode: 'live',
@@ -770,8 +849,16 @@ export class WorkbenchStore {
           previewUrlByAgent: {},
           swarmSessionsByAgent: {},
           swarmWorkerMessagesByAgent: {},
-          workbenchTabsByAgent: {},
-          activeWorkbenchTabIdByAgent: {},
+          activePlanByAgent: {},
+          workbenchTabsByAgent: restored.workbenchTabsByAgent,
+          activeWorkbenchTabIdByAgent: restored.activeWorkbenchTabIdByAgent,
+          draftsByKey: restored.draftsByKey,
+          unsentAttachmentsByKey: restored.unsentAttachmentsByKey,
+          scrollTopByAgent: restored.scrollTopByAgent,
+          sidebarOpen: restored.sidebarOpen,
+          collapsedProjectIds: restored.collapsedProjects,
+          pinnedProjectIds: restored.pinnedProjectIds,
+          unreadAgentIds: restored.unreadAgentIds,
           models: modelRes.models.length > 0 ? modelRes.models : prev.models,
           configuredModels: configuredModelsRes.models,
           fetchedModelsByProvider: {},
@@ -794,29 +881,46 @@ export class WorkbenchStore {
             prev.reasoningEffortByAgent,
             standaloneAgents
           ),
-          activeProjectId: '',
-          activeAgentId: firstStandalone?.agentId ?? '',
-          inspectorOpen: false,
+          activeProjectId: restored.activeProjectId,
+          activeAgentId: restored.activeAgentId,
+          activeMainView: restored.activeMainView,
+          activeTab: restored.activeMainView,
+          newChatDraft: restored.newChatDraft,
+          inspectorOpen: restored.inspectorOpen,
+          rightPanelTab: restored.rightPanelTab,
           projectSettingsProjectId: null,
           selectedInspectorTurnId: undefined
         }));
-        if (firstStandalone) {
-          await this.hydrateAgentHistory(GENERAL_PROJECT_ID, firstStandalone.agentId);
-          void this.refreshSwarmSession(firstStandalone.agentId).catch(() => undefined);
+        if (restoredAgent) {
+          await this.hydrateAgentHistory(GENERAL_PROJECT_ID, restoredAgent.agentId);
+          void this.refreshSwarmSession(restoredAgent.agentId).catch(() => undefined);
         }
         this.connectProjectStream(GENERAL_PROJECT_ID);
         return;
       }
 
-      const activeProject = projects[0];
-      if (!activeProject) {
+      const projectAgentsLists = await Promise.all(
+        projects.map((p) => client.listAgents(p.projectId).catch(() => []))
+      );
+      const allAgents = [...standaloneAgents, ...projectAgentsLists.flat()];
+      const restored = resolveRestoredSessionTarget(
+        readWorkspaceSnapshot(this.snapshotStorage),
+        projects,
+        allAgents,
+        GENERAL_PROJECT_ID
+      );
+      const restoredAgent = restored.activeAgentId
+        ? allAgents.find((a) => a.agentId === restored.activeAgentId)
+        : undefined;
+      const targetProjectForAux =
+        projects.find((p) => p.projectId === restored.activeProjectId) ?? projects[0];
+      if (!targetProjectForAux) {
         return;
       }
 
-      const [projectAgentsLists, collabGroups, projectKbCollections] = await Promise.all([
-        Promise.all(projects.map((p) => client.listAgents(p.projectId).catch(() => []))),
-        client.listCollabGroups(activeProject.projectId),
-        client.listKbCollections({ projectId: activeProject.projectId }).catch(() => [])
+      const [collabGroups, projectKbCollections] = await Promise.all([
+        client.listCollabGroups(targetProjectForAux.projectId).catch(() => []),
+        client.listKbCollections({ projectId: targetProjectForAux.projectId }).catch(() => [])
       ]);
 
       const mergedKbCollectionsMap = new Map<string, KnowledgeCollection>();
@@ -840,11 +944,8 @@ export class WorkbenchStore {
         )
       ]);
 
-      const allAgents = [...standaloneAgents, ...projectAgentsLists.flat()];
-      const activeProjectAgents = projectAgentsLists[0] ?? [];
-      const firstAgent = activeProjectAgents[0] ?? standaloneAgents[0];
       const initialStreamProjectId =
-        firstAgent?.projectId ?? activeProject.projectId ?? GENERAL_PROJECT_ID;
+        restoredAgent?.projectId ?? targetProjectForAux.projectId ?? GENERAL_PROJECT_ID;
 
       this.setState((prev) => ({
         ...prev,
@@ -890,21 +991,32 @@ export class WorkbenchStore {
         previewUrlByAgent: {},
         swarmSessionsByAgent: {},
         swarmWorkerMessagesByAgent: {},
-        workbenchTabsByAgent: {},
-        activeWorkbenchTabIdByAgent: {},
-        activeProjectId:
-          firstAgent?.projectId === GENERAL_PROJECT_ID ? '' : activeProject.projectId,
-        activeAgentId: firstAgent?.agentId ?? '',
-        inspectorOpen: false,
+        activePlanByAgent: {},
+        workbenchTabsByAgent: restored.workbenchTabsByAgent,
+        activeWorkbenchTabIdByAgent: restored.activeWorkbenchTabIdByAgent,
+        draftsByKey: restored.draftsByKey,
+        unsentAttachmentsByKey: restored.unsentAttachmentsByKey,
+        scrollTopByAgent: restored.scrollTopByAgent,
+        sidebarOpen: restored.sidebarOpen,
+        collapsedProjectIds: restored.collapsedProjects,
+        pinnedProjectIds: restored.pinnedProjectIds,
+        unreadAgentIds: restored.unreadAgentIds,
+        activeProjectId: restored.activeProjectId,
+        activeAgentId: restored.activeAgentId,
+        activeMainView: restored.activeMainView,
+        activeTab: restored.activeMainView,
+        newChatDraft: restored.newChatDraft,
+        inspectorOpen: restored.inspectorOpen,
+        rightPanelTab: restored.rightPanelTab,
         projectSettingsProjectId: null,
         selectedInspectorTurnId: undefined
       }));
 
-      if (firstAgent) {
-        await this.hydrateAgentHistory(firstAgent.projectId, firstAgent.agentId);
-        void this.refreshSwarmSession(firstAgent.agentId).catch(() => undefined);
-        if (firstAgent.projectId !== GENERAL_PROJECT_ID) {
-          void this.refreshWorkspaceDiff(firstAgent.agentId);
+      if (restoredAgent) {
+        await this.hydrateAgentHistory(restoredAgent.projectId, restoredAgent.agentId);
+        void this.refreshSwarmSession(restoredAgent.agentId).catch(() => undefined);
+        if (restoredAgent.projectId !== GENERAL_PROJECT_ID) {
+          void this.refreshWorkspaceDiff(restoredAgent.agentId);
         }
       }
       this.connectProjectStream(initialStreamProjectId);
@@ -1012,6 +1124,14 @@ export class WorkbenchStore {
           inspectorTurns: mergedTurns,
           approvals: mergedApprovals,
           pendingChoicesByAgent: nextPendingChoicesByAgent,
+          ...(history.activePlan
+            ? {
+                activePlanByAgent: {
+                  ...prev.activePlanByAgent,
+                  [agentId]: history.activePlan
+                }
+              }
+            : {}),
           selectedInspectorTurnId: nextSelectedTurnId
         };
       });
@@ -1096,6 +1216,7 @@ export class WorkbenchStore {
         activeProjectId: nextProjectId,
         activeAgentId: agentId,
         newChatDraft: null,
+        unreadAgentIds: prev.unreadAgentIds.filter((id) => id !== agentId),
         rightPanelTab: nextRightTab,
         selectedInspectorTurnId: latestTurn?.id
       };
@@ -2184,6 +2305,167 @@ export class WorkbenchStore {
     this.setState((prev) => ({ ...prev, sidebarOpen: !prev.sidebarOpen }));
   }
 
+  toggleProjectCollapsed(projectId: string): void {
+    const cleanId = projectId.trim();
+    if (!cleanId) {
+      return;
+    }
+    this.setState((prev) => {
+      const exists = prev.collapsedProjectIds.includes(cleanId);
+      return {
+        ...prev,
+        collapsedProjectIds: exists
+          ? prev.collapsedProjectIds.filter((id) => id !== cleanId)
+          : [...prev.collapsedProjectIds, cleanId]
+      };
+    });
+  }
+
+  togglePinProject(projectId: string): boolean {
+    const cleanId = projectId.trim();
+    if (!cleanId) {
+      return false;
+    }
+    const currentlyPinned = this.state.pinnedProjectIds.includes(cleanId);
+    this.setState((prev) => ({
+      ...prev,
+      pinnedProjectIds: currentlyPinned
+        ? prev.pinnedProjectIds.filter((id) => id !== cleanId)
+        : [cleanId, ...prev.pinnedProjectIds]
+    }));
+    return !currentlyPinned;
+  }
+
+  markAgentUnread(agentId: string): void {
+    const cleanId = agentId.trim();
+    if (!cleanId || this.state.unreadAgentIds.includes(cleanId)) {
+      return;
+    }
+    this.setState((prev) => ({
+      ...prev,
+      unreadAgentIds: prev.unreadAgentIds.includes(cleanId)
+        ? prev.unreadAgentIds
+        : [...prev.unreadAgentIds, cleanId]
+    }));
+  }
+
+  markAgentRead(agentId: string): void {
+    const cleanId = agentId.trim();
+    if (!cleanId || !this.state.unreadAgentIds.includes(cleanId)) {
+      return;
+    }
+    this.setState((prev) => ({
+      ...prev,
+      unreadAgentIds: prev.unreadAgentIds.filter((id) => id !== cleanId)
+    }));
+  }
+
+  toggleAgentUnread(agentId: string): boolean {
+    const cleanId = agentId.trim();
+    if (!cleanId) {
+      return false;
+    }
+    const isUnread = this.state.unreadAgentIds.includes(cleanId);
+    if (isUnread) {
+      this.markAgentRead(cleanId);
+      return false;
+    }
+    this.markAgentUnread(cleanId);
+    return true;
+  }
+
+  setComposerAttachments(composerKey: string, next: PersistedUnsentAttachments): void {
+    const key = composerKey.trim();
+    if (!key) {
+      return;
+    }
+    const hasImages = Boolean(next.images && next.images.length > 0);
+    const hasFiles = Boolean(next.files && next.files.length > 0);
+    this.setState((prev) => ({
+      ...prev,
+      unsentAttachmentsByKey:
+        !hasImages && !hasFiles
+          ? omitRecordKey(prev.unsentAttachmentsByKey, key)
+          : {
+              ...prev.unsentAttachmentsByKey,
+              [key]: {
+                ...(hasImages ? { images: next.images } : {}),
+                ...(hasFiles ? { files: next.files } : {})
+              }
+            }
+    }));
+  }
+
+  /**
+   * Records per-agent chat scroll offset silently (zero React re-renders during continuous scroll)
+   * while scheduling debounced workspace snapshot persistence.
+   */
+  setAgentScrollTop(agentId: string, scrollTop: number): void {
+    const cleanId = agentId.trim();
+    if (!cleanId || !Number.isFinite(scrollTop)) {
+      return;
+    }
+    const clamped = Math.max(0, Math.round(scrollTop));
+    if (this.state.scrollTopByAgent[cleanId] === clamped) {
+      return;
+    }
+    this.state = {
+      ...this.state,
+      scrollTopByAgent: {
+        ...this.state.scrollTopByAgent,
+        [cleanId]: clamped
+      }
+    };
+    this.scheduleWorkspaceSnapshotPersist();
+  }
+
+  flushWorkspaceSnapshot(): boolean {
+    if (this.snapshotSaveTimer !== undefined) {
+      clearTimeout(this.snapshotSaveTimer);
+      this.snapshotSaveTimer = undefined;
+    }
+    const s = this.state;
+    const snapshot: WorkspaceSnapshotV1 = {
+      version: 1,
+      savedAt: Date.now(),
+      activeProjectId: s.activeProjectId,
+      activeAgentId: s.activeAgentId,
+      activeMainView: s.activeMainView,
+      newChatDraft: s.newChatDraft,
+      sidebarOpen: s.sidebarOpen,
+      collapsedProjects: s.collapsedProjectIds,
+      pinnedProjectIds: s.pinnedProjectIds,
+      unreadAgentIds: s.unreadAgentIds,
+      inspectorOpen: s.inspectorOpen,
+      rightPanelTab: s.rightPanelTab,
+      workbenchTabsByAgent: s.workbenchTabsByAgent,
+      activeWorkbenchTabIdByAgent: s.activeWorkbenchTabIdByAgent,
+      draftsByKey: s.draftsByKey,
+      unsentAttachmentsByKey: s.unsentAttachmentsByKey,
+      scrollTopByAgent: s.scrollTopByAgent
+    };
+    return writeWorkspaceSnapshot(snapshot, this.snapshotStorage);
+  }
+
+  private scheduleWorkspaceSnapshotPersist(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.snapshotDebounceMs === 0) {
+      this.flushWorkspaceSnapshot();
+      return;
+    }
+    if (this.snapshotSaveTimer !== undefined) {
+      clearTimeout(this.snapshotSaveTimer);
+    }
+    this.snapshotSaveTimer = setTimeout(() => {
+      this.snapshotSaveTimer = undefined;
+      if (!this.disposed) {
+        this.flushWorkspaceSnapshot();
+      }
+    }, this.snapshotDebounceMs);
+  }
+
   private preferChineseLocale(): boolean {
     if (this.state.localePreference === 'zh-CN') {
       return true;
@@ -2263,7 +2545,10 @@ export class WorkbenchStore {
         ...matchedTab,
         title: updatedTitle,
         ...(cleanFilePath !== undefined ? { filePath: cleanFilePath } : {}),
-        ...(cleanUrl !== undefined ? { url: cleanUrl } : {})
+        ...(spec.scrollLine !== undefined ? { scrollLine: spec.scrollLine } : {}),
+        ...(cleanUrl !== undefined ? { url: cleanUrl } : {}),
+        ...(spec.artifactLang !== undefined ? { artifactLang: spec.artifactLang } : {}),
+        ...(spec.artifactCode !== undefined ? { artifactCode: spec.artifactCode } : {})
       };
     } else {
       const tabId = spec.id?.trim() || generateClientId(`tab-${requestedKind}`);
@@ -2275,7 +2560,10 @@ export class WorkbenchStore {
           preferZh
         ),
         ...(cleanFilePath !== undefined ? { filePath: cleanFilePath } : {}),
+        ...(spec.scrollLine !== undefined ? { scrollLine: spec.scrollLine } : {}),
         ...(cleanUrl !== undefined ? { url: cleanUrl } : {}),
+        ...(spec.artifactLang !== undefined ? { artifactLang: spec.artifactLang } : {}),
+        ...(spec.artifactCode !== undefined ? { artifactCode: spec.artifactCode } : {}),
         ...(requestedKind === 'terminal'
           ? { ptySessionId: spec.ptySessionId?.trim() || tabId }
           : {}),
@@ -2407,7 +2695,12 @@ export class WorkbenchStore {
   updateWorkbenchTab(
     agentId: string,
     tabId: string,
-    patch: Partial<Pick<WorkbenchPaneTab, 'kind' | 'title' | 'filePath' | 'url' | 'ptySessionId'>>
+    patch: Partial<
+      Pick<
+        WorkbenchPaneTab,
+        'kind' | 'title' | 'filePath' | 'scrollLine' | 'url' | 'ptySessionId' | 'artifactLang' | 'artifactCode'
+      >
+    >
   ): void {
     const existingTabs = this.state.workbenchTabsByAgent[agentId] ?? [];
     const current = existingTabs.find((t) => t.id === tabId);
@@ -2425,7 +2718,17 @@ export class WorkbenchStore {
         : current.kind;
     const nextFilePath =
       patch.filePath !== undefined ? patch.filePath.trim() || undefined : current.filePath;
+    const nextScrollLine =
+      patch.scrollLine !== undefined
+        ? Number.isFinite(patch.scrollLine) && patch.scrollLine >= 1
+          ? Math.trunc(patch.scrollLine)
+          : undefined
+        : current.scrollLine;
     const nextUrl = patch.url !== undefined ? patch.url.trim() || undefined : current.url;
+    const nextArtifactLang =
+      patch.artifactLang !== undefined ? patch.artifactLang : current.artifactLang;
+    const nextArtifactCode =
+      patch.artifactCode !== undefined ? patch.artifactCode : current.artifactCode;
     const preferZh = this.preferChineseLocale();
 
     const kindOrTargetChanged =
@@ -2451,7 +2754,10 @@ export class WorkbenchStore {
       kind: nextKind,
       title: nextTitle,
       ...(nextFilePath !== undefined ? { filePath: nextFilePath } : { filePath: undefined }),
+      ...(nextScrollLine !== undefined ? { scrollLine: nextScrollLine } : { scrollLine: undefined }),
       ...(nextUrl !== undefined ? { url: nextUrl } : { url: undefined }),
+      ...(nextArtifactLang !== undefined ? { artifactLang: nextArtifactLang } : {}),
+      ...(nextArtifactCode !== undefined ? { artifactCode: nextArtifactCode } : {}),
       ...(nextPtySessionId !== undefined
         ? { ptySessionId: nextPtySessionId }
         : { ptySessionId: undefined })
@@ -2488,6 +2794,26 @@ export class WorkbenchStore {
     if (patch.kind !== undefined && patch.kind !== current.kind) {
       this.triggerLazyLoadForTabKind(agentId, nextKind);
     }
+  }
+
+  openArtifactPreview(
+    agentId: string,
+    spec: { lang: ArtifactPreviewLanguage; code: string; title?: string }
+  ): WorkbenchPaneTab {
+    const fallbackTitle =
+      spec.title?.trim() ||
+      (spec.lang === 'svg'
+        ? 'SVG Preview'
+        : spec.lang === 'mermaid'
+          ? 'Mermaid Diagram'
+          : 'HTML Preview');
+    return this.openWorkbenchTab(agentId, {
+      kind: 'artifact',
+      title: fallbackTitle,
+      artifactLang: spec.lang,
+      artifactCode: spec.code,
+      reuseSingleton: false
+    });
   }
 
   openRightPanel(tab: RightPanelTabId): void {
@@ -2680,13 +3006,19 @@ export class WorkbenchStore {
     options?: {
       swarmMode?: boolean;
       attachments?: readonly ChatImageAttachment[];
+      fileAttachments?: readonly ChatFileAttachment[];
       agentId?: string;
       projectId?: string;
     }
   ): Promise<void> {
     const prompt = text.trim();
     const clonedAttachments = cloneAttachments(options?.attachments);
-    if (!prompt && (!clonedAttachments || clonedAttachments.length === 0)) {
+    const clonedFileAttachments = cloneFileAttachments(options?.fileAttachments);
+    if (
+      !prompt &&
+      (!clonedAttachments || clonedAttachments.length === 0) &&
+      (!clonedFileAttachments || clonedFileAttachments.length === 0)
+    ) {
       return;
     }
 
@@ -2719,7 +3051,12 @@ export class WorkbenchStore {
 
     if (activeAgent && isGenericAgentTitle(activeAgent.displayName)) {
       const autoTitle = deriveAgentTitleFromPrompt(
-        prompt || (clonedAttachments?.length ? clonedAttachments[0]?.fileName ?? 'Image' : ''),
+        prompt ||
+          (clonedAttachments?.length
+            ? clonedAttachments[0]?.fileName ?? 'Image'
+            : clonedFileAttachments?.length
+              ? clonedFileAttachments[0]?.fileName ?? 'File'
+              : ''),
         24
       );
       if (autoTitle.length > 0) {
@@ -2764,6 +3101,9 @@ export class WorkbenchStore {
       ...(clonedAttachments && clonedAttachments.length > 0
         ? { attachments: clonedAttachments }
         : {}),
+      ...(clonedFileAttachments && clonedFileAttachments.length > 0
+        ? { fileAttachments: clonedFileAttachments }
+        : {}),
       createdAt: startedAt
     };
 
@@ -2771,6 +3111,7 @@ export class WorkbenchStore {
       ...prev,
       messages: [...prev.messages, userMsg],
       draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${targetAgentId}`),
+      unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, `agent:${targetAgentId}`),
       previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, targetAgentId),
       agents: prev.agents.map((a) =>
         a.agentId === targetAgentId ? { ...a, lifecycleState: 'WORKING' } : a
@@ -2805,6 +3146,9 @@ export class WorkbenchStore {
           ...(swarmMode ? { swarmMode: true } : {}),
           ...(clonedAttachments && clonedAttachments.length > 0
             ? { attachments: clonedAttachments }
+            : {}),
+          ...(clonedFileAttachments && clonedFileAttachments.length > 0
+            ? { fileAttachments: clonedFileAttachments }
             : {})
         });
         if (sendResult && !sendResult.accepted) {
@@ -3011,7 +3355,11 @@ export class WorkbenchStore {
 
   async sendChatMessage(
     promptText: string,
-    options?: { swarmMode?: boolean; attachments?: readonly ChatImageAttachment[] }
+    options?: {
+      swarmMode?: boolean;
+      attachments?: readonly ChatImageAttachment[];
+      fileAttachments?: readonly ChatFileAttachment[];
+    }
   ): Promise<void> {
     return this.sendPrompt(promptText, options);
   }
@@ -4231,17 +4579,26 @@ export class WorkbenchStore {
 
   async submitDraftPrompt(
     text: string,
-    options?: { attachments?: readonly ChatImageAttachment[] }
+    options?: {
+      attachments?: readonly ChatImageAttachment[];
+      fileAttachments?: readonly ChatFileAttachment[];
+    }
   ): Promise<void> {
     const prompt = text.trim();
     const clonedAttachments = cloneAttachments(options?.attachments);
-    if (!prompt && (!clonedAttachments || clonedAttachments.length === 0)) {
+    const clonedFileAttachments = cloneFileAttachments(options?.fileAttachments);
+    if (
+      !prompt &&
+      (!clonedAttachments || clonedAttachments.length === 0) &&
+      (!clonedFileAttachments || clonedFileAttachments.length === 0)
+    ) {
       return;
     }
     const draft = this.state.newChatDraft;
     if (!draft) {
       await this.sendPrompt(prompt, {
-        ...(clonedAttachments ? { attachments: clonedAttachments } : {})
+        ...(clonedAttachments ? { attachments: clonedAttachments } : {}),
+        ...(clonedFileAttachments ? { fileAttachments: clonedFileAttachments } : {})
       });
       return;
     }
@@ -4270,7 +4627,12 @@ export class WorkbenchStore {
 
     const title =
       deriveAgentTitleFromPrompt(
-        prompt || (clonedAttachments?.length ? clonedAttachments[0]?.fileName ?? 'Image' : ''),
+        prompt ||
+          (clonedAttachments?.length
+            ? clonedAttachments[0]?.fileName ?? 'Image'
+            : clonedFileAttachments?.length
+              ? clonedFileAttachments[0]?.fileName ?? 'File'
+              : ''),
         24
       ) || this.getDefaultChatTitle();
     const isGitRepo = Boolean(gitInfo?.isGitRepo);
@@ -4407,11 +4769,21 @@ export class WorkbenchStore {
       this.connectProjectStream(created.projectId);
     }
 
+    const draftComposerKey = draftSnapshot.projectId
+      ? `draft:project:${draftSnapshot.projectId}`
+      : 'draft:standalone';
+    this.setState((prev) => ({
+      ...prev,
+      draftsByKey: omitRecordKey(prev.draftsByKey, draftComposerKey),
+      unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, draftComposerKey)
+    }));
+
     await this.sendPrompt(prompt, {
       agentId: created.agentId,
       projectId: created.projectId,
       swarmMode: draftSnapshot.swarmMode,
-      ...(clonedAttachments ? { attachments: clonedAttachments } : {})
+      ...(clonedAttachments ? { attachments: clonedAttachments } : {}),
+      ...(clonedFileAttachments ? { fileAttachments: clonedFileAttachments } : {})
     });
   }
 
@@ -4446,7 +4818,10 @@ export class WorkbenchStore {
       ...(patch.engineType !== undefined ? { engineType: patch.engineType } : {}),
       ...(cleanModelId ? { modelId: cleanModelId } : {}),
       ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {}),
-      ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {})
+      ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
+      ...(patch.archived !== undefined
+        ? { archivedAt: patch.archived ? (existing.archivedAt ?? Date.now()) : undefined }
+        : {})
     };
 
     this.setState((prev) => ({
@@ -4463,13 +4838,45 @@ export class WorkbenchStore {
         ...(cleanModelId ? { modelId: cleanModelId } : {}),
         ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {}),
         ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
-        ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {})
+        ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
+        ...(patch.archived !== undefined ? { archived: patch.archived } : {})
       };
       const updated = await this.client.updateAgentConfig(rpcParams);
       this.setState((prev) => ({
         ...prev,
         agents: prev.agents.map((agent) => (agent.agentId === agentId ? updated : agent))
       }));
+    }
+  }
+
+  async archiveAgent(agentId: string, archived: boolean): Promise<void> {
+    const cleanId = agentId.trim();
+    if (!cleanId) {
+      return;
+    }
+    await this.updateAgentConfig(cleanId, { archived });
+    if (archived) {
+      this.setState((prev) => {
+        const nextUnread = prev.unreadAgentIds.filter((id) => id !== cleanId);
+        if (prev.activeAgentId !== cleanId) {
+          return nextUnread.length === prev.unreadAgentIds.length
+            ? prev
+            : { ...prev, unreadAgentIds: nextUnread };
+        }
+        const replacement = prev.agents.find(
+          (a) => a.agentId !== cleanId && a.archivedAt === undefined
+        );
+        return {
+          ...prev,
+          unreadAgentIds: nextUnread,
+          activeAgentId: replacement?.agentId ?? '',
+          activeProjectId:
+            replacement && replacement.projectId !== GENERAL_PROJECT_ID
+              ? replacement.projectId
+              : '',
+          inspectorOpen: false
+        };
+      });
     }
   }
 
@@ -4661,7 +5068,8 @@ export class WorkbenchStore {
   async rewindToMessage(
     agentId: string,
     messageId: string,
-    currentUnsentDraft?: string
+    currentUnsentDraft?: string,
+    options?: { restoreFiles?: boolean }
   ): Promise<SessionRewindToMessageRpcResult | null> {
     const cleanAgentId = agentId.trim();
     const cleanMessageId = messageId.trim();
@@ -4687,7 +5095,8 @@ export class WorkbenchStore {
       result = await this.client.rewindToMessage({
         agentId: cleanAgentId,
         messageId: cleanMessageId,
-        projectId: agent.projectId
+        projectId: agent.projectId,
+        ...(options?.restoreFiles ? { restoreFiles: true } : {})
       });
       rewoundMessages = persistedItemsToChatMessages(result.remainingMessages);
     } else {
@@ -4707,6 +5116,9 @@ export class WorkbenchStore {
         projectId: agent.projectId,
         removedCount: currentAgentMessages.length - targetIdx,
         rewoundText: targetMsg.text,
+        ...(options?.restoreFiles && targetMsg.hasCheckpoint
+          ? { filesRestored: true, restoredFileCount: 1 }
+          : {}),
         remainingMessages: rewoundMessages.map((msg) => ({
           id: msg.id,
           projectId: msg.projectId,
@@ -4719,10 +5131,16 @@ export class WorkbenchStore {
           ...(msg.thinking ? { thinking: msg.thinking } : {}),
           text: msg.text,
           ...(msg.attachments ? { attachments: msg.attachments } : {}),
+          ...(msg.fileAttachments ? { fileAttachments: msg.fileAttachments } : {}),
+          ...(msg.hasCheckpoint ? { hasCheckpoint: true } : {}),
           ...(msg.toolSteps ? { toolSteps: msg.toolSteps } : {}),
           createdAt: msg.createdAt
         }))
       };
+    }
+
+    if (result.filesRestored && agent.projectId !== GENERAL_PROJECT_ID) {
+      void this.refreshWorkspaceDiff(cleanAgentId);
     }
 
     this.composerInsertNonce += 1;
@@ -4774,6 +5192,459 @@ export class WorkbenchStore {
     });
 
     return result;
+  }
+
+  async compactSession(
+    agentId: string,
+    focus?: string
+  ): Promise<SessionCompactRpcResult | null> {
+    const cleanAgentId = agentId.trim();
+    const agent = this.state.agents.find((a) => a.agentId === cleanAgentId);
+    if (!agent) {
+      return null;
+    }
+    const cleanFocus = focus?.trim() || undefined;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.compactSession({
+        projectId: agent.projectId,
+        agentId: cleanAgentId,
+        ...(cleanFocus ? { focus: cleanFocus } : {})
+      });
+      this.setState((prev) => ({
+        ...prev,
+        statusBanner: res.compacted
+          ? this.preferChineseLocale()
+            ? `上下文已压缩（${res.beforeTokens} → ${res.afterTokens} tokens）`
+            : `Context compacted (${res.beforeTokens} → ${res.afterTokens} tokens)`
+          : res.detail ||
+            (this.preferChineseLocale() ? '当前上下文足够精简，无需压缩。' : 'Context is already compact.')
+      }));
+      return res;
+    }
+    return {
+      ok: true,
+      compacted: true,
+      beforeTokens: 24_000,
+      afterTokens: 6_400
+    };
+  }
+
+  async searchSessionMessages(
+    params: SessionSearchMessagesRpcParams
+  ): Promise<SessionSearchHit[]> {
+    const cleanQuery = params.query.trim();
+    if (!cleanQuery) {
+      return [];
+    }
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.searchSessionMessages({
+        ...params,
+        query: cleanQuery
+      });
+      return res.hits ?? [];
+    }
+    // In-memory fallback for Demo Mode / offline unit tests
+    const lower = cleanQuery.toLowerCase();
+    const projectMap = new Map(this.state.projects.map((p) => [p.projectId, p.name]));
+    const agentMap = new Map(this.state.agents.map((a) => [a.agentId, a]));
+    const hits: SessionSearchHit[] = [];
+    const limit = params.limit ?? 20;
+    for (let i = this.state.messages.length - 1; i >= 0 && hits.length < limit; i -= 1) {
+      const msg = this.state.messages[i];
+      if (!msg || !msg.text) {
+        continue;
+      }
+      if (params.projectId && msg.projectId !== params.projectId) {
+        continue;
+      }
+      const agent = agentMap.get(msg.agentId);
+      if (!params.includeArchived && agent?.archivedAt !== undefined) {
+        continue;
+      }
+      const idx = msg.text.toLowerCase().indexOf(lower);
+      if (idx === -1) {
+        continue;
+      }
+      const start = Math.max(0, idx - 48);
+      const end = Math.min(msg.text.length, idx + cleanQuery.length + 72);
+      const snippet = `${start > 0 ? '…' : ''}${msg.text.slice(start, end).replace(/\s+/g, ' ').trim()}${end < msg.text.length ? '…' : ''}`;
+      hits.push({
+        messageId: msg.id,
+        projectId: msg.projectId,
+        projectName:
+          msg.projectId === GENERAL_PROJECT_ID
+            ? this.preferChineseLocale()
+              ? '独立对话'
+              : 'Standalone'
+            : (projectMap.get(msg.projectId) ?? msg.projectId),
+        agentId: msg.agentId,
+        agentName: agent?.displayName ?? msg.agentId,
+        role: msg.role,
+        snippet,
+        createdAt: msg.createdAt
+      });
+    }
+    return hits;
+  }
+
+  async extractFileAttachment(
+    params: SessionExtractFileAttachmentRpcParams
+  ): Promise<SessionExtractFileAttachmentRpcResult | null> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      return this.client.extractFileAttachment(params);
+    }
+    const format = inferFormatFromFileName(params.fileName);
+    const textContent =
+      params.contentText ??
+      `[${params.fileName}] (${format.toUpperCase()} preview unavailable in Demo Mode)`;
+    return {
+      attachment: {
+        id: generateClientId('file'),
+        fileName: params.fileName,
+        ...(params.mimeType ? { mimeType: params.mimeType } : {}),
+        format,
+        textContent
+      }
+    };
+  }
+
+  async gitDiscardWorkspace(
+    agentId: string,
+    paths?: string[],
+    filePath?: string
+  ): Promise<WorkspaceGitDiscardRpcResult | null> {
+    const cleanAgentId = agentId.trim();
+    const agent = this.state.agents.find((a) => a.agentId === cleanAgentId);
+    if (!agent || agent.projectId === GENERAL_PROJECT_ID) {
+      return null;
+    }
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.gitDiscardWorkspace({
+        projectId: agent.projectId,
+        agentId: cleanAgentId,
+        ...(paths && paths.length > 0 ? { paths } : {}),
+        ...(filePath ? { filePath } : {})
+      });
+      await this.refreshWorkspaceDiff(cleanAgentId, { immediate: true });
+      return res;
+    }
+    const discarded = filePath ? [filePath] : (paths ?? []);
+    return { ok: true, discardedPaths: discarded };
+  }
+
+  async gitCommitWorkspace(
+    agentId: string,
+    message: string,
+    paths?: string[]
+  ): Promise<WorkspaceGitCommitRpcResult | null> {
+    const cleanAgentId = agentId.trim();
+    const cleanMessage = message.trim();
+    const agent = this.state.agents.find((a) => a.agentId === cleanAgentId);
+    if (!agent || agent.projectId === GENERAL_PROJECT_ID || !cleanMessage) {
+      return null;
+    }
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.gitCommitWorkspace({
+        projectId: agent.projectId,
+        agentId: cleanAgentId,
+        message: cleanMessage,
+        ...(paths && paths.length > 0 ? { paths } : {})
+      });
+      await this.refreshWorkspaceDiff(cleanAgentId, { immediate: true });
+      return res;
+    }
+    return { ok: true, commitHash: 'demo000', summary: cleanMessage };
+  }
+
+  async gitGenerateCommitMessage(
+    agentId: string,
+    paths?: string[]
+  ): Promise<WorkspaceGitGenerateCommitMessageRpcResult | null> {
+    const cleanAgentId = agentId.trim();
+    const agent = this.state.agents.find((a) => a.agentId === cleanAgentId);
+    if (!agent || agent.projectId === GENERAL_PROJECT_ID) {
+      return null;
+    }
+    if (this.state.connectionMode === 'live' && this.client) {
+      return this.client.gitGenerateCommitMessage({
+        projectId: agent.projectId,
+        agentId: cleanAgentId,
+        ...(paths && paths.length > 0 ? { paths } : {})
+      });
+    }
+    return {
+      message: 'chore: update workspace changes',
+      source: 'heuristic'
+    };
+  }
+
+  async loadSkills(projectId?: string): Promise<SkillsListRpcResult | null> {
+    const cleanProjectId =
+      projectId && projectId !== GENERAL_PROJECT_ID ? projectId.trim() : undefined;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.listSkills(
+        cleanProjectId ? { projectId: cleanProjectId } : {}
+      );
+      this.setState((prev) => ({
+        ...prev,
+        skills: res.skills,
+        globalMemory: res.globalMemory,
+        ...(res.globalMemoryPath ? { globalMemoryPath: res.globalMemoryPath } : {}),
+        ...(cleanProjectId && res.projectMemory !== undefined
+          ? {
+              projectMemoryByProjectId: {
+                ...prev.projectMemoryByProjectId,
+                [cleanProjectId]: res.projectMemory
+              }
+            }
+          : {}),
+        ...(cleanProjectId && res.projectMemoryPath
+          ? {
+              projectMemoryPathByProjectId: {
+                ...prev.projectMemoryPathByProjectId,
+                [cleanProjectId]: res.projectMemoryPath
+              }
+            }
+          : {})
+      }));
+      return res;
+    }
+    return {
+      skills: this.state.skills,
+      globalMemory: this.state.globalMemory,
+      ...(cleanProjectId
+        ? { projectMemory: this.state.projectMemoryByProjectId[cleanProjectId] ?? '' }
+        : {})
+    };
+  }
+
+  async getSkill(id: string, projectId?: string): Promise<SkillDetail | null> {
+    const cleanProjectId =
+      projectId && projectId !== GENERAL_PROJECT_ID ? projectId.trim() : undefined;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.getSkill({
+        id,
+        ...(cleanProjectId ? { projectId: cleanProjectId } : {})
+      });
+      return res.skill;
+    }
+    const found = this.state.skills.find((s) => s.id === id);
+    return found ? { ...found, content: `# ${found.name}\n\n${found.description}` } : null;
+  }
+
+  async upsertSkill(params: SkillsUpsertRpcParams): Promise<SkillDetail | null> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.upsertSkill(params);
+      const summary: SkillSummary = {
+        id: res.skill.id,
+        slug: res.skill.slug,
+        name: res.skill.name,
+        description: res.skill.description,
+        scope: res.skill.scope,
+        ...(res.skill.projectId ? { projectId: res.skill.projectId } : {}),
+        enabled: res.skill.enabled,
+        ...(res.skill.source ? { source: res.skill.source } : {}),
+        filePath: res.skill.filePath,
+        updatedAt: res.skill.updatedAt
+      };
+      this.setState((prev) => ({
+        ...prev,
+        skills: [summary, ...prev.skills.filter((s) => s.id !== summary.id)]
+      }));
+      return res.skill;
+    }
+    const slug =
+      params.slug?.trim() ||
+      params.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') ||
+      'skill';
+    const id =
+      params.id ??
+      (params.scope === 'project' && params.projectId
+        ? `project:${params.projectId}:${slug}`
+        : `global:${slug}`);
+    const detail: SkillDetail = {
+      id,
+      slug,
+      name: params.name,
+      description: params.description ?? '',
+      scope: params.scope,
+      ...(params.projectId ? { projectId: params.projectId } : {}),
+      enabled: params.enabled !== false,
+      source: 'native',
+      filePath: `${slug}/SKILL.md`,
+      updatedAt: Date.now(),
+      content: params.content
+    };
+    this.setState((prev) => ({
+      ...prev,
+      skills: [detail, ...prev.skills.filter((s) => s.id !== detail.id)]
+    }));
+    return detail;
+  }
+
+  async toggleSkill(id: string, enabled: boolean, projectId?: string): Promise<SkillSummary | null> {
+    const cleanProjectId =
+      projectId && projectId !== GENERAL_PROJECT_ID ? projectId.trim() : undefined;
+    this.setState((prev) => ({
+      ...prev,
+      skills: prev.skills.map((s) => (s.id === id ? { ...s, enabled } : s))
+    }));
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.toggleSkill({
+        id,
+        enabled,
+        ...(cleanProjectId ? { projectId: cleanProjectId } : {})
+      });
+      this.setState((prev) => ({
+        ...prev,
+        skills: prev.skills.map((s) => (s.id === id ? res.skill : s))
+      }));
+      return res.skill;
+    }
+    return this.state.skills.find((s) => s.id === id) ?? null;
+  }
+
+  async deleteSkill(id: string, projectId?: string): Promise<SkillsDeleteRpcResult> {
+    const cleanProjectId =
+      projectId && projectId !== GENERAL_PROJECT_ID ? projectId.trim() : undefined;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.deleteSkill({
+        id,
+        ...(cleanProjectId ? { projectId: cleanProjectId } : {})
+      });
+      if (res.ok) {
+        this.setState((prev) => ({
+          ...prev,
+          skills: prev.skills.filter((s) => s.id !== id)
+        }));
+      }
+      return res;
+    }
+    this.setState((prev) => ({
+      ...prev,
+      skills: prev.skills.filter((s) => s.id !== id)
+    }));
+    return { ok: true, id };
+  }
+
+  async importExternalSkills(
+    params: SkillsImportExternalRpcParams = {}
+  ): Promise<SkillsImportExternalRpcResult | null> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.importExternalSkills(params);
+      await this.loadSkills(params.projectId);
+      if (res.importedMcpServers > 0) {
+        const mcpRes = await this.client.listMcpServers().catch(() => null);
+        if (mcpRes) {
+          this.setState((prev) => ({
+            ...prev,
+            mcpServers: mcpRes.servers,
+            mcpStatuses: mcpRes.statuses
+          }));
+        }
+      }
+      return res;
+    }
+    return {
+      ok: true,
+      importedSkills: 0,
+      importedRules: 0,
+      importedMcpServers: 0,
+      skippedCount: 0,
+      items: []
+    };
+  }
+
+  async updateMemory(params: MemoryUpdateRpcParams): Promise<MemoryUpdateRpcResult | null> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.updateMemory(params);
+      this.setState((prev) =>
+        res.scope === 'global'
+          ? {
+              ...prev,
+              globalMemory: res.content,
+              globalMemoryPath: res.filePath
+            }
+          : params.projectId
+            ? {
+                ...prev,
+                projectMemoryByProjectId: {
+                  ...prev.projectMemoryByProjectId,
+                  [params.projectId]: res.content
+                },
+                projectMemoryPathByProjectId: {
+                  ...prev.projectMemoryPathByProjectId,
+                  [params.projectId]: res.filePath
+                }
+              }
+            : prev
+      );
+      return res;
+    }
+    const nextContent =
+      params.content !== undefined
+        ? params.content
+        : params.appendRule
+          ? `${(params.scope === 'global' ? this.state.globalMemory : (this.state.projectMemoryByProjectId[params.projectId ?? ''] ?? '')).trim()}\n- ${params.appendRule.trim()}`.trim()
+          : '';
+    this.setState((prev) =>
+      params.scope === 'global'
+        ? { ...prev, globalMemory: nextContent }
+        : params.projectId
+          ? {
+              ...prev,
+              projectMemoryByProjectId: {
+                ...prev.projectMemoryByProjectId,
+                [params.projectId]: nextContent
+              }
+            }
+          : prev
+    );
+    return {
+      ok: true,
+      scope: params.scope,
+      ...(params.projectId ? { projectId: params.projectId } : {}),
+      content: nextContent,
+      filePath: 'MEMORY.md'
+    };
+  }
+
+  async approveAgentPlan(agentId: string): Promise<void> {
+    const cleanId = agentId.trim();
+    if (!cleanId) {
+      return;
+    }
+    this.setState((prev) => {
+      const plan = prev.activePlanByAgent[cleanId];
+      if (!plan) {
+        return prev;
+      }
+      return {
+        ...prev,
+        activePlanByAgent: {
+          ...prev.activePlanByAgent,
+          [cleanId]: { ...plan, awaitingApproval: false }
+        }
+      };
+    });
+    const approvalPrompt = this.preferChineseLocale()
+      ? '同意上述执行方案，请按计划开始逐步实施。'
+      : 'Approved the plan. Please proceed with executing the steps.';
+    await this.sendPrompt(approvalPrompt, { agentId: cleanId });
+  }
+
+  dismissAgentPlan(agentId: string): void {
+    const cleanId = agentId.trim();
+    if (!cleanId) {
+      return;
+    }
+    this.setState((prev) => ({
+      ...prev,
+      activePlanByAgent: omitRecordKey(prev.activePlanByAgent, cleanId)
+    }));
   }
 
   async forkAgent(
@@ -6157,6 +7028,7 @@ export class WorkbenchStore {
       case 'message.user': {
         this.promptByRunId.set(envelope.runId, payload.text);
         const incomingAttachments = cloneAttachments(payload.attachments);
+        const incomingFileAttachments = cloneFileAttachments(payload.fileAttachments);
         this.setState((prev) => {
           const byIdIdx = prev.messages.findIndex((m) => m.id === payload.messageId);
           if (byIdIdx !== -1) {
@@ -6169,7 +7041,8 @@ export class WorkbenchStore {
               ...existing,
               runId: envelope.runId,
               turn: payload.turn,
-              ...(incomingAttachments ? { attachments: incomingAttachments } : {})
+              ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
+              ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {})
             };
             return { ...prev, messages: nextMessages };
           }
@@ -6192,7 +7065,8 @@ export class WorkbenchStore {
               ...existing,
               id: payload.messageId,
               turn: payload.turn,
-              ...(incomingAttachments ? { attachments: incomingAttachments } : {})
+              ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
+              ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {})
             };
             return { ...prev, messages: nextMessages };
           }
@@ -6207,6 +7081,7 @@ export class WorkbenchStore {
             turn: payload.turn,
             text: payload.text,
             ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
+            ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {}),
             createdAt: envelope.timestamp
           };
           return {
@@ -6366,11 +7241,23 @@ export class WorkbenchStore {
               ? { ...prev.pendingChoicesByAgent, [envelope.agentId]: remainingChoices }
               : omitRecordKey(prev.pendingChoicesByAgent, envelope.agentId);
 
+          const isUnfocusedAgent =
+            prev.activeAgentId !== envelope.agentId ||
+            prev.newChatDraft !== null ||
+            prev.activeMainView !== 'chat';
+          const nextUnreadAgentIds =
+            isUnfocusedAgent &&
+            (payload.status === 'completed' || payload.status === 'failed') &&
+            !prev.unreadAgentIds.includes(envelope.agentId)
+              ? [...prev.unreadAgentIds, envelope.agentId]
+              : prev.unreadAgentIds;
+
           return {
             ...prev,
             agents: prev.agents.map((a) =>
               a.agentId === envelope.agentId ? { ...a, lifecycleState: 'WAITING' } : a
             ),
+            unreadAgentIds: nextUnreadAgentIds,
             approvals: prev.approvals.map((a) =>
               a.agentId === envelope.agentId &&
               a.runId === envelope.runId &&
@@ -6491,16 +7378,26 @@ export class WorkbenchStore {
           requestedAt: envelope.timestamp,
           status: 'pending'
         };
-        this.setState((prev) => ({
-          ...prev,
-          agents: prev.agents.map((a) =>
-            a.agentId === envelope.agentId ? { ...a, lifecycleState: 'AWAITING_APPROVAL' } : a
-          ),
-          approvals: [
-            ...prev.approvals.filter((a) => resolveInteractionScopedKey(a) !== scopedKey),
-            approval
-          ]
-        }));
+        this.setState((prev) => {
+          const isUnfocused =
+            prev.activeAgentId !== envelope.agentId ||
+            prev.newChatDraft !== null ||
+            prev.activeMainView !== 'chat';
+          return {
+            ...prev,
+            agents: prev.agents.map((a) =>
+              a.agentId === envelope.agentId ? { ...a, lifecycleState: 'AWAITING_APPROVAL' } : a
+            ),
+            unreadAgentIds:
+              isUnfocused && !prev.unreadAgentIds.includes(envelope.agentId)
+                ? [...prev.unreadAgentIds, envelope.agentId]
+                : prev.unreadAgentIds,
+            approvals: [
+              ...prev.approvals.filter((a) => resolveInteractionScopedKey(a) !== scopedKey),
+              approval
+            ]
+          };
+        });
         {
           const agent = this.state.agents.find((a) => a.agentId === envelope.agentId);
           this.notifyInBackground(
@@ -6848,8 +7745,16 @@ export class WorkbenchStore {
             ...existing.filter((item) => resolveInteractionScopedKey(item) !== scopedKey),
             choice
           ];
+          const isUnfocused =
+            prev.activeAgentId !== envelope.agentId ||
+            prev.newChatDraft !== null ||
+            prev.activeMainView !== 'chat';
           return {
             ...prev,
+            unreadAgentIds:
+              isUnfocused && !prev.unreadAgentIds.includes(envelope.agentId)
+                ? [...prev.unreadAgentIds, envelope.agentId]
+                : prev.unreadAgentIds,
             pendingChoicesByAgent: {
               ...prev.pendingChoicesByAgent,
               [envelope.agentId]: nextList
@@ -7010,13 +7915,33 @@ export class WorkbenchStore {
         }
         break;
       }
+      case 'plan.updated': {
+        this.setState((prev) => ({
+          ...prev,
+          activePlanByAgent: {
+            ...prev.activePlanByAgent,
+            [envelope.agentId]: payload.plan
+          }
+        }));
+        break;
+      }
       default:
         break;
     }
   }
 
   dispose(): void {
+    if (this.snapshotSaveTimer !== undefined) {
+      this.flushWorkspaceSnapshot();
+    }
     this.disposed = true;
+    if (this.snapshotSaveTimer !== undefined) {
+      clearTimeout(this.snapshotSaveTimer);
+      this.snapshotSaveTimer = undefined;
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('beforeunload', this.handleBeforeUnload);
+    }
     this.clearUpdateCheckTimers();
     this.clearPendingDiffRefresh();
     this.activeSubscription?.close();
@@ -7505,6 +8430,25 @@ export class WorkbenchStore {
       }
     }
     this.state = next;
+    const snapshotRelevantChanged =
+      next.activeProjectId !== prev.activeProjectId ||
+      next.activeAgentId !== prev.activeAgentId ||
+      next.activeMainView !== prev.activeMainView ||
+      next.newChatDraft !== prev.newChatDraft ||
+      next.sidebarOpen !== prev.sidebarOpen ||
+      next.collapsedProjectIds !== prev.collapsedProjectIds ||
+      next.pinnedProjectIds !== prev.pinnedProjectIds ||
+      next.unreadAgentIds !== prev.unreadAgentIds ||
+      next.inspectorOpen !== prev.inspectorOpen ||
+      next.rightPanelTab !== prev.rightPanelTab ||
+      next.workbenchTabsByAgent !== prev.workbenchTabsByAgent ||
+      next.activeWorkbenchTabIdByAgent !== prev.activeWorkbenchTabIdByAgent ||
+      next.draftsByKey !== prev.draftsByKey ||
+      next.unsentAttachmentsByKey !== prev.unsentAttachmentsByKey ||
+      next.scrollTopByAgent !== prev.scrollTopByAgent;
+    if (snapshotRelevantChanged) {
+      this.scheduleWorkspaceSnapshotPersist();
+    }
     for (const listener of this.listeners) {
       listener();
     }

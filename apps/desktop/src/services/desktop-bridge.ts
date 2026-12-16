@@ -4,6 +4,8 @@ export interface DesktopDaemonConnectionInfo {
   baseUrl: string;
 }
 
+export type DesktopUpdateChannel = 'stable' | 'beta';
+
 export interface DesktopUpdateInfo {
   version: string;
   currentVersion: string;
@@ -56,6 +58,14 @@ export interface DesktopBrowserTitleChangedEvent {
   title: string;
 }
 
+export interface DesktopBrowserAgentOpenedEvent {
+  tabId: string;
+  url: string;
+  title?: string;
+  agentId?: string;
+  projectId?: string;
+}
+
 export interface DesktopPtySpawnParams {
   sessionId: string;
   cwd: string;
@@ -105,6 +115,17 @@ export interface PickedKbFileResult {
   isBinary: boolean;
 }
 
+export interface PickedChatAttachmentFile {
+  path: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'file';
+  content?: string;
+  contentBase64?: string;
+  isBinary: boolean;
+}
+
 export interface FugueDesktopApi {
   readonly runtime: 'electron';
   readonly platform: string;
@@ -122,6 +143,7 @@ export interface FugueDesktopApi {
   // Native OS file/folder dialogs
   pickWorkspaceDirectory(): Promise<string | null>;
   pickKbFile(): Promise<PickedKbFileResult | null>;
+  pickChatAttachments?(): Promise<PickedChatAttachmentFile[]>;
 
   // Native find-in-page (`Cmd/Ctrl+F`)
   findInPage?(text: string, options?: DesktopFindInPageOptions): Promise<number>;
@@ -136,6 +158,8 @@ export interface FugueDesktopApi {
   checkForUpdate(): Promise<DesktopUpdateInfo | null>;
   downloadUpdate(): Promise<void>;
   installAndRestart(): Promise<void>;
+  getUpdateChannel?(): Promise<DesktopUpdateChannel>;
+  setUpdateChannel?(channel: DesktopUpdateChannel): Promise<DesktopUpdateChannel>;
   onUpdateProgress(listener: (payload: DesktopUpdateProgressPayload) => void): () => void;
 
   // Native Chromium `WebContentsView` multi-tab browser
@@ -150,6 +174,7 @@ export interface FugueDesktopApi {
   browserHideAll(): Promise<void>;
   onBrowserUrlChanged(listener: (event: DesktopBrowserUrlChangedEvent) => void): () => void;
   onBrowserTitleChanged(listener: (event: DesktopBrowserTitleChangedEvent) => void): () => void;
+  onBrowserAgentOpened?(listener: (event: DesktopBrowserAgentOpenedEvent) => void): () => void;
 
   // Native persistent interactive PTY terminal (`@lydell/node-pty`)
   ptySpawn(params: DesktopPtySpawnParams): Promise<DesktopPtyAttachResult | void>;
@@ -304,4 +329,55 @@ export async function pickKbFile(
   }
 
   return null;
+}
+
+function normalizePickedChatAttachment(raw: unknown): PickedChatAttachmentFile | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const filePath = typeof rec.path === 'string' ? rec.path.trim() : '';
+  const rawName = typeof rec.fileName === 'string' ? rec.fileName.trim() : '';
+  const fileName = rawName || filePath.split(/[\\/]/).pop() || 'attachment';
+  const mimeType = typeof rec.mimeType === 'string' && rec.mimeType.trim() ? rec.mimeType.trim() : 'text/plain';
+  const sizeBytes =
+    typeof rec.sizeBytes === 'number' && Number.isFinite(rec.sizeBytes) && rec.sizeBytes >= 0
+      ? Math.floor(rec.sizeBytes)
+      : 0;
+  const kind = rec.kind === 'image' ? 'image' : 'file';
+  const content = typeof rec.content === 'string' ? rec.content : undefined;
+  const contentBase64 =
+    typeof rec.contentBase64 === 'string' && rec.contentBase64.length > 0
+      ? rec.contentBase64
+      : undefined;
+  return {
+    path: filePath,
+    fileName,
+    mimeType,
+    sizeBytes,
+    kind,
+    ...(content !== undefined ? { content } : {}),
+    ...(contentBase64 !== undefined ? { contentBase64 } : {}),
+    isBinary: Boolean(rec.isBinary)
+  };
+}
+
+/**
+ * Opens the native multi-select chat attachment picker accepting images, code/text files,
+ * `.pdf`, and `.docx` (up to 20 MiB per file) inside the trusted Electron main process.
+ */
+export async function pickChatAttachments(
+  options: DesktopBridgeTestOptions = {}
+): Promise<PickedChatAttachmentFile[]> {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.pickChatAttachments === 'function') {
+    const raw = await bridge.pickChatAttachments();
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    return raw
+      .map((item) => normalizePickedChatAttachment(item))
+      .filter((item): item is PickedChatAttachmentFile => item !== null);
+  }
+  return [];
 }

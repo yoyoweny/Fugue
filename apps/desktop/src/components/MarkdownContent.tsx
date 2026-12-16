@@ -10,10 +10,30 @@ import {
   tokenizeCodeLines
 } from '../utils/syntax-highlight';
 
+export type PreviewableArtifactLanguage = 'html' | 'svg' | 'mermaid';
+
+export function resolvePreviewableArtifactLang(
+  rawLang: string
+): PreviewableArtifactLanguage | null {
+  const normalized = rawLang.trim().toLowerCase();
+  if (normalized === 'html' || normalized === 'htm') {
+    return 'html';
+  }
+  if (normalized === 'svg') {
+    return 'svg';
+  }
+  if (normalized === 'mermaid') {
+    return 'mermaid';
+  }
+  return null;
+}
+
 export interface MarkdownContentProps {
   text: string;
   compact?: boolean;
   onOpenCitation?: (docId: string, startLine: number, endLine: number) => void;
+  onPreviewArtifact?: (lang: PreviewableArtifactLanguage, code: string) => void;
+  previewArtifactLabel?: string;
   copyLabel?: string;
   copiedLabel?: string;
 }
@@ -1056,16 +1076,21 @@ const CodeBlock = memo(function CodeBlock({
   lang,
   code,
   copyLabel,
-  copiedLabel
+  copiedLabel,
+  onPreviewArtifact,
+  previewArtifactLabel
 }: {
   lang: string;
   code: string;
   copyLabel: string;
   copiedLabel: string;
+  onPreviewArtifact?: (lang: PreviewableArtifactLanguage, code: string) => void;
+  previewArtifactLabel?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const previewLang = useMemo(() => resolvePreviewableArtifactLang(lang), [lang]);
   const syntaxLang = useMemo(() => detectSyntaxLanguage(lang), [lang]);
   const tokenizedLines = useMemo(
     () => (syntaxLang === 'plain' ? null : tokenizeCodeLines(code, syntaxLang)),
@@ -1105,18 +1130,30 @@ const CodeBlock = memo(function CodeBlock({
     <div className="md-code-block">
       <div className="md-code-header">
         <span className="md-code-lang font-mono">{lang || 'text'}</span>
-        <button
-          type="button"
-          className="md-copy-btn inline-flex items-center gap-1"
-          onClick={handleCopy}
-        >
-          {copied ? (
-            <Check size={12} weight="bold" aria-hidden="true" />
-          ) : (
-            <Copy size={12} weight="regular" aria-hidden="true" />
+        <div className="flex items-center gap-1.5">
+          {previewLang && onPreviewArtifact && (
+            <button
+              type="button"
+              data-testid="artifact-preview-btn"
+              onClick={() => onPreviewArtifact(previewLang, code)}
+              className="inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+            >
+              <span>{previewArtifactLabel ?? 'Preview in Canvas ↗'}</span>
+            </button>
           )}
-          <span>{copied ? copiedLabel : copyLabel}</span>
-        </button>
+          <button
+            type="button"
+            className="md-copy-btn inline-flex items-center gap-1"
+            onClick={handleCopy}
+          >
+            {copied ? (
+              <Check size={12} weight="bold" aria-hidden="true" />
+            ) : (
+              <Copy size={12} weight="regular" aria-hidden="true" />
+            )}
+            <span>{copied ? copiedLabel : copyLabel}</span>
+          </button>
+        </div>
       </div>
       <pre className="md-code-pre font-mono" data-syntax-lang={syntaxLang}>
         <code>
@@ -1149,6 +1186,8 @@ export const MarkdownContent = memo(function MarkdownContent({
   text,
   compact = false,
   onOpenCitation,
+  onPreviewArtifact,
+  previewArtifactLabel,
   copyLabel = 'Copy',
   copiedLabel = 'Copied'
 }: MarkdownContentProps) {
@@ -1167,6 +1206,8 @@ export const MarkdownContent = memo(function MarkdownContent({
                 code={block.code}
                 copyLabel={copyLabel}
                 copiedLabel={copiedLabel}
+                onPreviewArtifact={onPreviewArtifact}
+                previewArtifactLabel={previewArtifactLabel}
               />
             );
           case 'math': {

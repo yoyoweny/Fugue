@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { app } from 'electron';
+import type { AgentBrowserRpcRequest, AgentBrowserRpcResponse } from './browser-views';
 import { resolveOrCreateVaultKey } from './keychain';
 import {
   buildEnrichedUnixPath,
@@ -148,6 +149,15 @@ export class ElectronDaemonHost {
   private inflightStart: Promise<ElectronDaemonConnectionInfo> | null = null;
   private lastError: string | null = null;
   private exiting = false;
+  private browserRpcHandler:
+    | ((req: AgentBrowserRpcRequest) => Promise<AgentBrowserRpcResponse>)
+    | null = null;
+
+  setBrowserRpcHandler(
+    handler: ((req: AgentBrowserRpcRequest) => Promise<AgentBrowserRpcResponse>) | null
+  ): void {
+    this.browserRpcHandler = handler;
+  }
 
   async ensureStarted(): Promise<ElectronDaemonConnectionInfo> {
     if (this.exiting) {
@@ -260,7 +270,7 @@ export class ElectronDaemonHost {
       FUGUE_DAEMON_PORT: '0',
       FUGUE_DATA_DIR: dataDir,
       FUGUE_ALLOWED_ORIGINS: buildAllowedOrigins(),
-      FUGUE_APP_VERSION: app.getVersion() || '0.5.2'
+      FUGUE_APP_VERSION: app.getVersion() || '0.6.0'
     };
 
     if (vaultKey) {
@@ -273,8 +283,48 @@ export class ElectronDaemonHost {
     const child = spawn(process.execPath, [scriptPath], {
       cwd: path.dirname(scriptPath),
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       windowsHide: true
+    });
+
+    child.on('message', (raw: unknown) => {
+      if (
+        !raw ||
+        typeof raw !== 'object' ||
+        (raw as { type?: unknown }).type !== 'fugue:browser-rpc:request'
+      ) {
+        return;
+      }
+      const req = raw as AgentBrowserRpcRequest;
+      const requestId = typeof req.requestId === 'string' ? req.requestId : '';
+      const reply = (res: AgentBrowserRpcResponse) => {
+        if (child.connected && typeof child.send === 'function') {
+          try {
+            child.send(res);
+          } catch {
+            // Ignore closed IPC channel during shutdown.
+          }
+        }
+      };
+      if (!this.browserRpcHandler) {
+        reply({
+          type: 'fugue:browser-rpc:response',
+          requestId,
+          ok: false,
+          error: 'Browser bridge handler is not registered in the Electron host.'
+        });
+        return;
+      }
+      void this.browserRpcHandler(req)
+        .then((response) => reply(response))
+        .catch((err) => {
+          reply({
+            type: 'fugue:browser-rpc:response',
+            requestId,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        });
     });
 
     const record: RunningDaemon = {
