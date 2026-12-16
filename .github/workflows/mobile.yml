@@ -98,8 +98,22 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure pre-installed Android SDK & accept licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$SDK_ROOT" ]]; then
+            echo "Android SDK not found at $SDK_ROOT" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          if [[ -d "$SDK_ROOT/cmdline-tools/latest/bin" ]]; then
+            echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          if [[ -d "$SDK_ROOT/platform-tools" ]]; then
+            echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          fi
 
       - name: Install mobile dependencies
         working-directory: mobile
@@ -111,16 +125,26 @@ jobs:
 
       - name: Assemble Android Release APK via Gradle
         working-directory: mobile/android
-        env:
-          GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m"'
         run: |
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          if [[ -f gradle.properties ]]; then
+            grep -v '^org\.gradle\.jvmargs=' gradle.properties > gradle.properties.tmp || true
+            mv gradle.properties.tmp gradle.properties
+          fi
+          printf '\norg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8\n' >> gradle.properties
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
 
       - name: Collect APK artifact
         run: |
           mkdir -p /tmp/fugue-go-apk
-          cp mobile/android/app/build/outputs/apk/release/*.apk /tmp/fugue-go-apk/Fugue-Go-android.apk
+          shopt -s nullglob
+          APKS=(mobile/android/app/build/outputs/apk/release/*.apk)
+          if [[ "${#APKS[@]}" -eq 0 ]]; then
+            echo "No release APK found under mobile/android/app/build/outputs/apk/release/" >&2
+            exit 1
+          fi
+          cp "${APKS[0]}" /tmp/fugue-go-apk/Fugue-Go-v0.7.0-android.apk
           ls -lh /tmp/fugue-go-apk/
 
       - name: Upload Android APK artifact
