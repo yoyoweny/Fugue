@@ -3056,6 +3056,23 @@ export class WorkbenchStore {
     }
 
     const activeAgent = this.state.agents.find((a) => a.agentId === targetAgentId);
+    const activeChoices = this.state.pendingChoicesByAgent[targetAgentId] ?? [];
+    const hasAnyAttachments =
+      (clonedAttachments && clonedAttachments.length > 0) ||
+      (clonedFileAttachments && clonedFileAttachments.length > 0);
+    if (activeChoices.length > 0 && prompt.length > 0 && !hasAnyAttachments) {
+      await this.submitUserChoice(targetAgentId, resolveInteractionScopedKey(activeChoices[0]!), {
+        selectedOptionIds: [],
+        customText: prompt
+      });
+      this.setState((prev) => ({
+        ...prev,
+        draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${targetAgentId}`),
+        previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, targetAgentId)
+      }));
+      return;
+    }
+
     const isAwaitingApprovalSteer =
       activeAgent?.lifecycleState === 'AWAITING_APPROVAL' ||
       this.state.approvals.some((a) => a.agentId === targetAgentId && a.status === 'pending');

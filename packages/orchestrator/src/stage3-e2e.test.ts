@@ -41,7 +41,7 @@ import {
   WorkspaceGitDiscardRpcResult,
   WorkspaceGitGenerateCommitMessageRpcResult
 } from '@fugue/protocol';
-import { createCoreToolSet } from '@fugue/tools';
+import { createCoreToolSet, createGeneralPurposeTools } from '@fugue/tools';
 import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 import {
   AgentSessionHost,
@@ -1872,6 +1872,194 @@ describe('Stage 3 cross-layer end-to-end closure (Layer 2 <-> Layer 3)', () => {
         true
       );
       expect(allTurnTexts).toContain(steerPrompt);
+    },
+    20_000
+  );
+
+  it(
+    'v0.6.3 E2E: calling session.send while ask_user_choice is pending resolves the live (and pre-restart) choice with customText immediately without deadlock',
+    async () => {
+      const root = await makeTempDir('ca-v063-choice-steer-');
+      const dataDir = join(root, 'data');
+      const workspaceRoot = join(root, 'workspace');
+      await mkdir(dataDir, { recursive: true });
+      await mkdir(workspaceRoot, { recursive: true });
+
+      const model = makeModelProfile({ id: 'gpt-4.1' });
+      const seenRequests: InferenceRequest[] = [];
+      let turnIndex = 0;
+
+      const { adapter } = createScriptedProvider((req) => {
+        seenRequests.push(req);
+        turnIndex += 1;
+        if (turnIndex === 1) {
+          return toolCallChunks([
+            {
+              callId: 'call_choice_lighting',
+              toolName: 'ask_user_choice',
+              args: {
+                question: 'Which lighting mood should we render?',
+                options: [
+                  { id: 'dawn', label: 'Dawn' },
+                  { id: 'dusk', label: 'Dusk' }
+                ],
+                allowCustomInput: true
+              }
+            }
+          ]);
+        }
+        return textChunks(`Applied user choice on turn ${turnIndex}.`);
+      });
+
+      const orch = new LocalWorkspaceOrchestrator({ dbPath: join(dataDir, 'orchestrator.sqlite') });
+      orchestratorsToClose.push(orch);
+      const host = new AgentSessionHost({
+        orchestrator: orch,
+        modelRegistry: { [model.id]: model },
+        provider: adapter,
+        baseTools: () => createCoreToolSet(),
+        generalTools: () => createGeneralPurposeTools(),
+        getPermissionPolicy: () => DEFAULT_EXECUTION_PERMISSION_POLICY
+      });
+      hostsToClose.push(host);
+      const gateway = new LocalDaemonGateway(orch, {
+        sessionHost: host,
+        sseHeartbeatMs: 0
+      });
+      const started = await gateway.start();
+      gatewaysToStop.push(gateway);
+
+      const rpc = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+        const res = await fetch(`${started.baseUrl}/rpc`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${started.token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+        });
+        const frame = (await res.json()) as JsonRpcResponse<T>;
+        if ('error' in frame) {
+          throw new Error(`RPC ${method} failed: ${frame.error.message}`);
+        }
+        return frame.result;
+      };
+
+      const waitUntil = async (predicate: () => boolean, timeoutMs = 4_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate()) {
+          if (Date.now() > deadline) {
+            throw new Error('Timed out waiting for choice test condition.');
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      const project = await orch.registerProject('ChoiceSteerRepo', workspaceRoot);
+      const agent = await orch.createAgent({
+        projectId: project.projectId,
+        displayName: 'Choice-Director',
+        modelId: model.id
+      });
+
+      const resolvedChoiceEvents: EventEnvelope[] = [];
+      const unsub = orch.onEvent((ev) => {
+        if (ev.agentId === agent.agentId && ev.payload.type === 'interaction.choice_resolved') {
+          resolvedChoiceEvents.push(ev);
+        }
+      });
+
+      // 1. Live active run waiting on `ask_user_choice`
+      const run1 = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: 'Ask me about lighting mood'
+      });
+      const run1Done = host.waitForRun(run1.runId);
+
+      await waitUntil(
+        () =>
+          host.listPendingChoices({ agentId: agent.agentId }).length === 1 &&
+          orch.store.getAgent(agent.agentId)?.lifecycleState === 'AWAITING_APPROVAL'
+      );
+
+      // Direct `session.send` resolves the waiting choice with `{ selectedOptionIds: [], customText }`!
+      const directReply = 'Use Dusk with warm golden rim lighting';
+      const steerRes = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: directReply
+      });
+      expect(steerRes.accepted).toBe(true);
+      expect(steerRes.queued).toBe(true);
+      expect(host.listPendingChoices({ agentId: agent.agentId })).toHaveLength(0);
+
+      const run1Summary = await run1Done;
+      expect(run1Summary?.finalLifecycleState).toBe('WAITING');
+
+      const liveResolved = resolvedChoiceEvents.find(
+        (ev) =>
+          ev.payload.type === 'interaction.choice_resolved' &&
+          ev.payload.callId === 'call_choice_lighting'
+      );
+      expect(
+        liveResolved?.payload.type === 'interaction.choice_resolved'
+          ? liveResolved.payload
+          : undefined
+      ).toMatchObject({
+        type: 'interaction.choice_resolved',
+        callId: 'call_choice_lighting',
+        selectedOptionIds: [],
+        customText: directReply
+      });
+
+      const secondTurnReq = seenRequests[1]!;
+      const toolResultTexts = secondTurnReq.messages.flatMap((m) =>
+        m.blocks.map((b) => (b.type === 'tool_result' ? b.content : ''))
+      );
+      expect(toolResultTexts.some((t) => t.includes(directReply))).toBe(true);
+
+      // 2. Pre-restart persisted `interaction.choice_requested` in SQLite (no active run) also clears on `session.send`
+      orch.recordEvent({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        runId: 'run_pre_restart_choice',
+        payload: {
+          type: 'interaction.choice_requested',
+          callId: 'call_persisted_choice_1',
+          question: 'Pick export format',
+          options: [{ id: 'png', label: 'PNG' }]
+        }
+      });
+      const histBefore = await rpc<SessionGetHistoryRpcResult>('session.getHistory', {
+        projectId: project.projectId,
+        agentId: agent.agentId
+      });
+      expect(histBefore.pendingChoices?.some((c) => c.callId === 'call_persisted_choice_1')).toBe(
+        true
+      );
+
+      let run2Finished = false;
+      const unsubRun2 = orch.onEvent((ev) => {
+        if (ev.agentId === agent.agentId && ev.payload.type === 'run.finished') {
+          run2Finished = true;
+        }
+      });
+      const run2 = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: 'Export lossless WebP instead'
+      });
+      await host.waitForRun(run2.runId);
+      await waitUntil(() => run2Finished && !host.isAgentRunning(agent.agentId));
+      unsubRun2();
+      unsub();
+
+      const histAfter = await rpc<SessionGetHistoryRpcResult>('session.getHistory', {
+        projectId: project.projectId,
+        agentId: agent.agentId
+      });
+      expect(histAfter.pendingChoices ?? []).toHaveLength(0);
     },
     20_000
   );

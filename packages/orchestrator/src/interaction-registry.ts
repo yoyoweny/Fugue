@@ -466,6 +466,40 @@ export class InteractionRegistry {
     };
   }
 
+  /**
+   * v0.6.3: Resolves and removes all unsettled in-memory pending user choices for
+   * `(projectId, agentId)` with `{ selectedOptionIds: [], customText }` when the user
+   * submits a direct prompt in the main composer (`session.send`), allowing the waiting
+   * `ask_user_choice` call to continue immediately without deadlock.
+   */
+  async supersedePendingChoicesForAgent(
+    projectId: string,
+    agentId: string,
+    customText: string
+  ): Promise<UserChoiceRequest[]> {
+    const superseded: UserChoiceRequest[] = [];
+    for (const [key, entry] of this.pendingChoices.entries()) {
+      if (entry.request.projectId !== projectId || entry.request.agentId !== agentId) {
+        continue;
+      }
+      this.pendingChoices.delete(key);
+      if (entry.settled) {
+        continue;
+      }
+      entry.settled = true;
+      entry.cleanupAbort?.();
+      superseded.push(entry.request);
+      entry.resolve({
+        selectedOptionIds: [],
+        ...(customText.length > 0 ? { customText } : {})
+      });
+    }
+    if (superseded.length > 0) {
+      await this.orchestrator.updateAgentLifecycleState(agentId, 'WORKING').catch(() => {});
+    }
+    return superseded;
+  }
+
   async cleanupPendingChoicesForRun(
     projectId: string,
     agentId: string,

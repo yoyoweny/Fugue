@@ -2230,15 +2230,13 @@ export class OrchestratorStore {
   }
 
   /**
-   * Finds a persisted pre-restart `interaction.choice_requested` event in `event_log` that has not
-   * yet been resolved or superseded by `run.finished` / `session.rewound`.
+   * Lists all persisted `interaction.choice_requested` events in `event_log` for
+   * `(projectId, agentId)` that have not yet been resolved or superseded by `run.finished` / `session.rewound`.
    */
-  findUnresolvedChoiceEvent(
+  listUnresolvedChoiceEvents(
     projectId: string,
-    agentId: string,
-    callId: string,
-    runId?: string
-  ): (UserChoiceRequest & { groupId?: string }) | undefined {
+    agentId: string
+  ): Array<UserChoiceRequest & { groupId?: string }> {
     const events = this.listAgentEvents(projectId, agentId, { excludeDeltas: true });
     let lastRewindSeq = 0;
     for (const ev of events) {
@@ -2272,7 +2270,22 @@ export class OrchestratorStore {
         }
       }
     }
-    const found = pending.get(callId);
+    return [...pending.values()];
+  }
+
+  /**
+   * Finds a persisted pre-restart `interaction.choice_requested` event in `event_log` that has not
+   * yet been resolved or superseded by `run.finished` / `session.rewound`.
+   */
+  findUnresolvedChoiceEvent(
+    projectId: string,
+    agentId: string,
+    callId: string,
+    runId?: string
+  ): (UserChoiceRequest & { groupId?: string }) | undefined {
+    const found = this.listUnresolvedChoiceEvents(projectId, agentId).find(
+      (item) => item.callId === callId
+    );
     if (!found) {
       return undefined;
     }

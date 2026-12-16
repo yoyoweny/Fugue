@@ -7055,5 +7055,86 @@ describe(
     );
     expect(openedOnColdStart).toEqual(['https://example.com/fresh-after-boot']);
   });
+
+  it('E2E-42: resolves a live pending ask_user_choice directly via main composer sendPrompt inside the same active run without deadlock', async () => {
+    const { upstream, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    await store.createStandaloneChat({ modelId: 'deepseek-flash' });
+    const agentId = store.getSnapshot().activeAgentId;
+    expect(agentId).toBeTruthy();
+
+    let sawCustomTextInToolResult = false;
+    let step = 0;
+    upstream.setChatHandler((req, _idx, res) => {
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const serialized = JSON.stringify(msgs);
+      step += 1;
+      if (step === 1) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            toolCalls: [
+              {
+                callId: 'call_choice_lighting',
+                name: 'ask_user_choice',
+                args: {
+                  question: '请选择长安夜景风格方案',
+                  options: [
+                    { id: 'opt1', label: '方案一：盛唐灯会' },
+                    { id: 'opt2', label: '方案二：素月清辉' },
+                    { id: 'opt3', label: '方案三：写实古风' },
+                    { id: 'opt4', label: '方案四：水墨长卷' }
+                  ],
+                  allowMultiple: false,
+                  allowCustomInput: true
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      if (serialized.includes('选第3个，另外加一下黄昏光影')) {
+        sawCustomTextInToolResult = true;
+      }
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['已按方案三并加入黄昏光影继续渲染！']
+        })
+      );
+    });
+
+    await store.sendPrompt('帮我渲染长安全景');
+    await waitForState(
+      store,
+      (s) =>
+        (s.pendingChoicesByAgent[agentId]?.length ?? 0) === 1 &&
+        s.pendingChoicesByAgent[agentId]?.[0]?.callId === 'call_choice_lighting',
+      'E2E-42 pending ask_user_choice received live'
+    );
+
+    // User types directly into the unlocked main composer WITHOUT clicking Confirm on ChoiceCard!
+    await store.sendPrompt('选第3个，另外加一下黄昏光影');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentId] &&
+        (s.pendingChoicesByAgent[agentId]?.length ?? 0) === 0 &&
+        (s.messagesByAgent[agentId] ?? []).some((m) =>
+          m.text.includes('已按方案三并加入黄昏光影继续渲染！')
+        ),
+      'E2E-42 choice resolved via main composer sendPrompt and active run completed'
+    );
+
+    expect(sawCustomTextInToolResult).toBe(true);
+    expect(step).toBe(2);
+    expect(store.getSnapshot().pendingChoicesByAgent[agentId]).toBeUndefined();
+  });
   }
 );

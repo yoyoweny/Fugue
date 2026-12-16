@@ -974,7 +974,7 @@ const ZH_CN: Messages = {
     projectionHint: '超出所选模型阈值，发送时将无损投影压缩视图，原历史完整保留。',
     swarmToggle: '蜂群',
     swarmTooltip: '蜂群协作模式：允许主控派生多个并行子 Agent 协同完成复杂任务（多模型并行会增加 Token 消耗）',
-    choiceBlockedPlaceholder: '请在上方选择或补充说明…'
+    choiceBlockedPlaceholder: '直接在下方输入你的回答或新指令，或在上方点选…'
   },
   choice: {
     regionLabel: '互动选择',
@@ -1755,7 +1755,7 @@ const EN: Messages = {
     swarmToggle: 'Swarm',
     swarmTooltip:
       'Swarm mode: Coordinator can spawn parallel workers for complex tasks (increases token usage)',
-    choiceBlockedPlaceholder: 'Select an option above to continue…'
+    choiceBlockedPlaceholder: 'Type your answer or instruction directly here, or pick an option above…'
   },
   choice: {
     regionLabel: 'Interactive choice',

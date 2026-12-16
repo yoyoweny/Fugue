@@ -79,13 +79,51 @@ export function ChoiceCard({ locale, choice, onSubmit }: ChoiceCardProps) {
     }
   };
 
+  const handleCardKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const native = event.nativeEvent as unknown as { isComposing?: boolean; keyCode?: number };
+    if (
+      submitting ||
+      isComposingRef.current ||
+      native.isComposing ||
+      native.keyCode === 229 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    const target = event.target;
+    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+      return;
+    }
+    if (event.key >= '1' && event.key <= '9') {
+      const idx = Number.parseInt(event.key, 10) - 1;
+      const opt = choice.options[idx];
+      if (opt) {
+        event.preventDefault();
+        handleToggleOption(opt.id);
+      }
+      return;
+    }
+    if (event.key === 'Enter' && !event.shiftKey && canSubmit) {
+      const targetRole =
+        target instanceof HTMLElement ? target.getAttribute('role') : null;
+      if (targetRole === 'radio' || targetRole === 'checkbox') {
+        event.preventDefault();
+        void handleConfirm();
+      }
+    }
+  };
+
   return (
     <article
+      data-testid="choice-card"
       aria-label={m.choice.regionLabel}
-      className="overflow-hidden rounded-2xl bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]"
+      onKeyDown={handleCardKeyDown}
+      className="flex max-h-[min(480px,56vh)] shrink-0 flex-col overflow-hidden rounded-2xl bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]"
     >
       {/* Header */}
-      <div className="flex items-start justify-between gap-3 px-4 pt-3.5 pb-2.5">
+      <div className="flex shrink-0 items-start justify-between gap-3 px-4 pt-3.5 pb-2.5">
         <div className="flex min-w-0 items-start gap-2.5">
           <span
             aria-hidden="true"
@@ -103,11 +141,12 @@ export function ChoiceCard({ locale, choice, onSubmit }: ChoiceCardProps) {
         </span>
       </div>
 
-      {/* Options */}
+      {/* Options (scrolls internally only when tall; footer stays permanently pinned) */}
       <div
         role={choice.allowMultiple ? 'group' : 'radiogroup'}
+        data-testid="choice-card-options"
         aria-label={choice.question}
-        className="flex flex-col gap-1 px-3 pb-3"
+        className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-3 pb-3"
       >
         {choice.options.map((opt, idx) => {
           const selected = selectedIds.includes(opt.id);
@@ -119,7 +158,7 @@ export function ChoiceCard({ locale, choice, onSubmit }: ChoiceCardProps) {
               aria-checked={selected}
               disabled={submitting}
               onClick={() => handleToggleOption(opt.id)}
-              className={`flex w-full items-start gap-3 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer disabled:opacity-60 ${
+              className={`flex w-full shrink-0 items-start gap-3 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer disabled:opacity-60 ${
                 selected
                   ? 'bg-[var(--surface-field)] ring-1 ring-inset ring-[var(--edge-subtle)]'
                   : 'bg-transparent ring-1 ring-inset ring-transparent hover:bg-[var(--surface-hover)]'
@@ -167,53 +206,56 @@ export function ChoiceCard({ locale, choice, onSubmit }: ChoiceCardProps) {
         })}
       </div>
 
-      {/* Optional Custom Input */}
-      {choice.allowCustomInput && (
-        <div className="px-3 pb-3">
-          <input
-            type="text"
-            value={customText}
+      {/* Pinned Custom Input + Action Footer (never clipped at any window height) */}
+      <div data-testid="choice-card-footer" className="shrink-0">
+        {choice.allowCustomInput && (
+          <div className="px-3 pb-3">
+            <input
+              type="text"
+              value={customText}
+              disabled={submitting}
+              onChange={(e) => {
+                const next = e.target.value;
+                setCustomText(next);
+                if (!choice.allowMultiple && next.trim().length > 0 && selectedIds.length > 0) {
+                  setSelectedIds([]);
+                }
+              }}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+              }}
+              onKeyDown={handleCustomKeyDown}
+              placeholder={m.choice.customInputPlaceholder}
+              aria-label={m.choice.customInputPlaceholder}
+              className="w-full rounded-xl bg-[var(--surface-field)] px-3 py-2 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] ring-1 ring-inset ring-[var(--edge-whisper)] focus:outline-none focus:ring-[var(--accent-focus-ring)] disabled:opacity-60"
+            />
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--edge-whisper)] bg-[var(--surface-rail)] px-4 py-2.5">
+          <button
+            type="button"
+            data-testid="choice-skip-btn"
             disabled={submitting}
-            onChange={(e) => {
-              const next = e.target.value;
-              setCustomText(next);
-              if (!choice.allowMultiple && next.trim().length > 0 && selectedIds.length > 0) {
-                setSelectedIds([]);
-              }
-            }}
-            onCompositionStart={() => {
-              isComposingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              isComposingRef.current = false;
-            }}
-            onKeyDown={handleCustomKeyDown}
-            placeholder={m.choice.customInputPlaceholder}
-            aria-label={m.choice.customInputPlaceholder}
-            className="w-full rounded-xl bg-[var(--surface-field)] px-3 py-2 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] ring-1 ring-inset ring-[var(--edge-whisper)] focus:outline-none focus:ring-[var(--accent-focus-ring)] disabled:opacity-60"
-          />
+            onClick={() => void handleSkip()}
+            className="rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40 transition-colors cursor-pointer"
+          >
+            {m.choice.skip}
+          </button>
+
+          <button
+            type="button"
+            data-testid="choice-confirm-btn"
+            disabled={!canSubmit}
+            onClick={() => void handleConfirm()}
+            className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          >
+            {submitting ? m.choice.submitting : m.choice.confirm}
+          </button>
         </div>
-      )}
-
-      {/* Footer */}
-      <div className="flex items-center justify-between gap-2 border-t border-[var(--edge-whisper)] bg-[var(--surface-rail)] px-4 py-2.5">
-        <button
-          type="button"
-          disabled={submitting}
-          onClick={() => void handleSkip()}
-          className="rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40 transition-colors cursor-pointer"
-        >
-          {m.choice.skip}
-        </button>
-
-        <button
-          type="button"
-          disabled={!canSubmit}
-          onClick={() => void handleConfirm()}
-          className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
-        >
-          {submitting ? m.choice.submitting : m.choice.confirm}
-        </button>
       </div>
     </article>
   );

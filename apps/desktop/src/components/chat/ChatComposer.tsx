@@ -2008,8 +2008,13 @@ export function ChatComposer({
                         {canSendPayload && !isSendBlocked && (
                           <button
                             type="submit"
-                            aria-label={m.composer.steer}
-                            title={m.composer.steer}
+                            data-testid="composer-submit-btn"
+                            aria-label={
+                              pendingChoicesCount > 0 ? m.composer.send : m.composer.steer
+                            }
+                            title={
+                              pendingChoicesCount > 0 ? m.composer.send : m.composer.steer
+                            }
                             className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
                           >
                             <ArrowUp size={15} weight="bold" aria-hidden="true" />

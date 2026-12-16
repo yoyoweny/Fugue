@@ -2581,8 +2581,15 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       });
       await this.trace.appendEvent(userEvent).catch(() => {});
 
-      // v0.6.1: Live steering auto-cancels any pending tool approval so the agent pivots immediately!
+      // v0.6.1 / v0.6.3: Live steering auto-cancels pending tool approvals and resolves waiting
+      // user choices directly so the active run continues immediately without deadlock!
       await this.supersedePendingApprovalsForSteering({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt,
+        activeRunId
+      });
+      await this.supersedePendingChoicesForSteering({
         projectId: project.projectId,
         agentId: agent.agentId,
         prompt,
@@ -2598,9 +2605,14 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       };
     }
 
-    // v0.6.1: If the agent had an unresolved pre-restart approval in SQLite (with no active run),
-    // decline and emit `tool.approval_resolved` cleanly before launching the new steered run.
+    // v0.6.1 / v0.6.3: If the agent had an unresolved pre-restart approval or choice in SQLite
+    // (with no active run), emit the corresponding resolved event cleanly before launching.
     await this.supersedePendingApprovalsForSteering({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt
+    });
+    await this.supersedePendingChoicesForSteering({
       projectId: project.projectId,
       agentId: agent.agentId,
       prompt
@@ -2649,6 +2661,11 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     }
 
     await this.supersedePendingApprovalsForSteering({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt
+    });
+    await this.supersedePendingChoicesForSteering({
       projectId: project.projectId,
       agentId: agent.agentId,
       prompt
@@ -2921,6 +2938,102 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           toolName: item.toolName,
           approved: false,
           feedback
+        }
+      });
+      await this.trace.appendEvent(resolvedEvent).catch(() => {});
+    }
+  }
+
+  private async supersedePendingChoicesForSteering(params: {
+    projectId: string;
+    agentId: string;
+    prompt: string;
+    activeRunId?: string;
+  }): Promise<void> {
+    const customText = params.prompt.length > 0 ? params.prompt : '[See attached user message]';
+
+    const livePending = this.interactions.listPendingChoices({
+      projectId: params.projectId,
+      agentId: params.agentId
+    });
+    let liveSupersededCallIds = new Set<string>();
+    if (livePending.length > 0) {
+      const pendingIds = new Set(livePending.map((req) => req.callId));
+      let checkDone!: () => void;
+      const allRecordedPromise = new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          unsub();
+          clearTimeout(timer);
+          resolve();
+        };
+        const unsub = this.orchestrator.onEvent((ev) => {
+          if (
+            ev.projectId === params.projectId &&
+            ev.agentId === params.agentId &&
+            ev.payload.type === 'interaction.choice_resolved' &&
+            pendingIds.has(ev.payload.callId)
+          ) {
+            pendingIds.delete(ev.payload.callId);
+            if (pendingIds.size === 0) {
+              finish();
+            }
+          }
+        });
+        const timer = setTimeout(finish, 100);
+        timer.unref?.();
+        checkDone = () => {
+          if (pendingIds.size === 0) {
+            finish();
+          }
+        };
+      });
+
+      const superseded = await this.interactions.supersedePendingChoicesForAgent(
+        params.projectId,
+        params.agentId,
+        customText
+      );
+      liveSupersededCallIds = new Set(superseded.map((req) => req.callId));
+      if (superseded.length === 0) {
+        checkDone();
+      }
+      await allRecordedPromise;
+    }
+
+    const unresolvedPersisted = this.orchestrator.store.listUnresolvedChoiceEvents(
+      params.projectId,
+      params.agentId
+    );
+    for (const item of unresolvedPersisted) {
+      if (
+        params.activeRunId !== undefined &&
+        item.runId === params.activeRunId &&
+        liveSupersededCallIds.has(item.callId)
+      ) {
+        const stillUnresolved = this.orchestrator.store.findUnresolvedChoiceEvent(
+          params.projectId,
+          params.agentId,
+          item.callId,
+          item.runId
+        );
+        if (!stillUnresolved) {
+          continue;
+        }
+      }
+      const resolvedEvent = this.orchestrator.recordEvent({
+        projectId: params.projectId,
+        agentId: params.agentId,
+        runId: item.runId,
+        ...(item.groupId !== undefined ? { groupId: item.groupId } : {}),
+        timestamp: this.nowFn(),
+        payload: {
+          type: 'interaction.choice_resolved',
+          callId: item.callId,
+          selectedOptionIds: [],
+          customText
         }
       });
       await this.trace.appendEvent(resolvedEvent).catch(() => {});

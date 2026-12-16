@@ -1122,8 +1122,9 @@ export function ChatStage({
     : [];
   const isWorking = activeAgent?.lifecycleState === 'WORKING';
   const isAwaitingApproval = activeAgent?.lifecycleState === 'AWAITING_APPROVAL';
-  // Never lock out the composer while a tool approval is pending — users can type directly to steer & supersede.
-  const isSendBlocked = Boolean(pendingChoices.length > 0 || submitting);
+  // Never lock out the composer while a tool approval or user choice is pending —
+  // users can type directly to answer the choice or steer/supersede the approval.
+  const isSendBlocked = Boolean(submitting);
   const isComposerLocked = Boolean(isWorking || isSendBlocked);
   const [elapsedSec, setElapsedSec] = useState(0);
 

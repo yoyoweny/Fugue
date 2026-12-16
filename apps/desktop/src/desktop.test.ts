@@ -22,6 +22,7 @@ import {
 } from './components/CommandPalette';
 import {
   ApprovalCardsList,
+  PendingChoicesList,
   resolveApprovalRequesterMeta,
   resolveDockedApprovalSelection,
   sortPendingApprovalsForDock
@@ -7105,6 +7106,212 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
       })
     );
     expect(openedUrls).toEqual(['https://docs.fugue.dev/']);
+
+    store.dispose();
+  });
+
+  it('v0.6.3 unclipped ChoiceCard & direct composer reply: keeps footer pinned with scrollable options, unlocks composer during pendingChoices, and routes sendPrompt to submitUserChoice', async () => {
+    const sampleChoice = {
+      projectId: 'proj-choice',
+      agentId: 'ag-choice',
+      runId: 'run-choice-v063',
+      callId: 'call-choice-1',
+      question: '请选择视频光影风格',
+      options: [
+        { id: 'opt-1', label: '清晨柔和光', description: '低对比度自然日光' },
+        { id: 'opt-2', label: '正午高反差', description: '明亮锐利阴影' },
+        { id: 'opt-3', label: '黄金黄昏光', description: '温暖金色逆光氛围' },
+        { id: 'opt-4', label: '赛博霓虹夜', description: '冷暖双色霓虹高光' }
+      ],
+      allowMultiple: false,
+      allowCustomInput: true,
+      requestedAt: 1_000
+    };
+
+    const noop = () => {};
+
+    // 1. PendingChoicesList + ChoiceCard: zero max-h-[300px] shrink trap; options scroll internally; custom input + Skip/Confirm footer pinned with shrink-0
+    const singleChoiceHtml = renderToStaticMarkup(
+      createElement(PendingChoicesList, {
+        locale: 'zh-CN',
+        choices: [sampleChoice],
+        onSubmitChoice: noop
+      })
+    );
+    expect(singleChoiceHtml).toContain('data-testid="choice-dock"');
+    expect(singleChoiceHtml).not.toContain('max-h-[300px]');
+    expect(singleChoiceHtml).toContain('data-testid="choice-card"');
+    expect(singleChoiceHtml).toContain('max-h-[min(480px,56vh)]');
+    expect(singleChoiceHtml).toContain('shrink-0');
+    expect(singleChoiceHtml).toContain('data-testid="choice-card-options"');
+    expect(singleChoiceHtml).toContain('min-h-0 flex-1 flex-col gap-1 overflow-y-auto');
+    expect(singleChoiceHtml).toContain('data-testid="choice-card-footer"');
+    expect(singleChoiceHtml).toContain('data-testid="choice-skip-btn"');
+    expect(singleChoiceHtml).toContain('data-testid="choice-confirm-btn"');
+
+    // Multiple queued choices paginate 1-at-a-time cleanly instead of stacking
+    const multiChoiceHtml = renderToStaticMarkup(
+      createElement(PendingChoicesList, {
+        locale: 'zh-CN',
+        choices: [
+          sampleChoice,
+          { ...sampleChoice, callId: 'call-choice-2', question: '第二个问题' }
+        ],
+        onSubmitChoice: noop
+      })
+    );
+    expect(multiChoiceHtml.match(/data-testid="choice-card"/g)).toHaveLength(1);
+    expect(multiChoiceHtml).toContain('data-testid="choice-queue-pager"');
+    expect(multiChoiceHtml).toContain('1 / 2');
+
+    // 2. ChatStage + ChatComposer stays unlocked & submittable while pendingChoices is active
+    const project: ProjectWorkspace = {
+      projectId: 'proj-choice',
+      name: 'Studio',
+      workspaceRoot: '/ws/studio',
+      createdAt: 100
+    };
+    const workingAgent: AgentInstanceSummary = {
+      agentId: 'ag-choice',
+      projectId: 'proj-choice',
+      displayName: 'Director',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WORKING',
+      createdAt: 101
+    };
+    const enabledModels: ProviderModelConfigItem[] = [
+      {
+        modelId: 'deepseek-flash',
+        displayName: 'DeepSeek Flash',
+        provider: 'openai-compat',
+        providerId: 'deepseek',
+        dialect: 'deepseek-reasoning',
+        enabled: true,
+        maxContextWindow: 1_048_576,
+        effectiveContextLimit: 512_000,
+        maxOutputTokens: 65_536,
+        trustDomain: 'public_cloud'
+      }
+    ];
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const zhHtml = renderToStaticMarkup(
+        createElement(ChatStage, {
+          locale: 'zh-CN',
+          activeAgent: workingAgent,
+          projects: [project],
+          allAgents: [workingAgent],
+          projectAgents: [workingAgent],
+          enabledModels,
+          enabledBridges: [],
+          models: [],
+          sendShortcut: 'enter',
+          reasoningEffort: 'default',
+          permissionPolicy: DEFAULT_EXECUTION_PERMISSION_POLICY,
+          messages: [],
+          diffs: [],
+          approvals: [],
+          pendingChoices: [sampleChoice],
+          persistedDraftsByKey: { 'agent:ag-choice': '选第3个，另外加一下黄昏光影' },
+          onSubmitChoice: noop,
+          onSendPrompt: noop,
+          onOpenCitation: noop,
+          onResolveApproval: noop,
+          onSelectAgent: noop,
+          onOpenSettings: noop,
+          onOpenInspector: noop,
+          onNewStandaloneChat: noop,
+          onUpdateAgentConfig: async () => {}
+        })
+      );
+      expect(zhHtml).toContain('直接在下方输入你的回答或新指令，或在上方点选…');
+      const zhSubmit = zhHtml.match(/<button[^>]*data-testid="composer-submit-btn"[^>]*>/);
+      expect(zhSubmit).not.toBeNull();
+      expect(zhSubmit?.[0]).not.toMatch(/\sdisabled(?:=|\s|>)/);
+
+      const enHtml = renderToStaticMarkup(
+        createElement(ChatStage, {
+          locale: 'en',
+          activeAgent: workingAgent,
+          projects: [project],
+          allAgents: [workingAgent],
+          projectAgents: [workingAgent],
+          enabledModels,
+          enabledBridges: [],
+          models: [],
+          sendShortcut: 'enter',
+          reasoningEffort: 'default',
+          permissionPolicy: DEFAULT_EXECUTION_PERMISSION_POLICY,
+          messages: [],
+          diffs: [],
+          approvals: [],
+          pendingChoices: [sampleChoice],
+          persistedDraftsByKey: { 'agent:ag-choice': 'Pick option 3 with warm sunset lighting' },
+          onSubmitChoice: noop,
+          onSendPrompt: noop,
+          onOpenCitation: noop,
+          onResolveApproval: noop,
+          onSelectAgent: noop,
+          onOpenSettings: noop,
+          onOpenInspector: noop,
+          onNewStandaloneChat: noop,
+          onUpdateAgentConfig: async () => {}
+        })
+      );
+      expect(enHtml).toContain(
+        'Type your answer or instruction directly here, or pick an option above…'
+      );
+      const enSubmit = enHtml.match(/<button[^>]*data-testid="composer-submit-btn"[^>]*>/);
+      expect(enSubmit).not.toBeNull();
+      expect(enSubmit?.[0]).not.toMatch(/\sdisabled(?:=|\s|>)/);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+
+    // 3. WorkbenchStore.sendPrompt routes plain-text composer submission directly to submitUserChoice
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const targetAgent = store.getSnapshot().agents[0]!;
+    store.selectAgent(targetAgent.agentId);
+    const msgCountBefore = store
+      .getSnapshot()
+      .messages.filter((m) => m.agentId === targetAgent.agentId).length;
+
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 9_950,
+        projectId: targetAgent.projectId,
+        agentId: targetAgent.agentId,
+        runId: 'run-direct-choice',
+        payload: {
+          type: 'interaction.choice_requested',
+          callId: 'call-direct-c1',
+          question: '选择构图方式',
+          options: [
+            { id: 'o1', label: '居中构图' },
+            { id: 'o2', label: '三分法构图' }
+          ],
+          allowMultiple: false,
+          allowCustomInput: true
+        }
+      })
+    );
+    expect(store.getSnapshot().pendingChoicesByAgent[targetAgent.agentId]).toHaveLength(1);
+
+    await store.sendPrompt('选第2个，另外加一下黄昏光影', { agentId: targetAgent.agentId });
+    const afterReply = store.getSnapshot();
+    expect(afterReply.pendingChoicesByAgent[targetAgent.agentId]).toBeUndefined();
+    const resolvedEntry = Object.values(afterReply.resolvedChoicesByCallId).find(
+      (item) => item.callId === 'call-direct-c1'
+    );
+    expect(resolvedEntry).toBeDefined();
+    expect(resolvedEntry?.selectedOptionIds).toEqual([]);
+    expect(resolvedEntry?.customText).toBe('选第2个，另外加一下黄昏光影');
+    // Answered the active tool call directly without spawning a duplicate user turn bubble
+    expect(
+      afterReply.messages.filter((m) => m.agentId === targetAgent.agentId).length
+    ).toBe(msgCountBefore);
 
     store.dispose();
   });
