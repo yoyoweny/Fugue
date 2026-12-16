@@ -234,8 +234,18 @@ jobs:
         run: |
           set -euo pipefail
           APP_PATH="${APP_DIR}/Fugue.app"
-          DMG_PATH="$(ls apps/desktop/release/Fugue-${PKG_VERSION}-${TARGET_ARCH}.dmg | head -n 1)"
-          ZIP_PATH="$(ls apps/desktop/release/Fugue-${PKG_VERSION}-${TARGET_ARCH}-mac.zip apps/desktop/release/Fugue-${PKG_VERSION}-mac.zip 2>/dev/null | head -n 1)"
+          DMG_PATH="apps/desktop/release/Fugue-${PKG_VERSION}-${TARGET_ARCH}.dmg"
+          test -f "$DMG_PATH"
+          ZIP_PATH=""
+          for candidate in \
+            "apps/desktop/release/Fugue-${PKG_VERSION}-${TARGET_ARCH}-mac.zip" \
+            "apps/desktop/release/Fugue-${PKG_VERSION}-mac.zip"; do
+            if [[ -f "$candidate" ]]; then
+              ZIP_PATH="$candidate"
+              break
+            fi
+          done
+          test -n "$ZIP_PATH"
 
           echo "Verifying code signature on $APP_PATH..."
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
