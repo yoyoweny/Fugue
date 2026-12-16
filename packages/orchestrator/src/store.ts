@@ -473,6 +473,7 @@ CREATE TABLE IF NOT EXISTS agents (
   reasoning_effort    TEXT,
   permission_mode     TEXT,
   archived_at         INTEGER,
+  session_allow_rules_json TEXT NOT NULL DEFAULT '[]',
   lifecycle_state     TEXT NOT NULL,
   created_at          INTEGER NOT NULL
 );
@@ -728,6 +729,11 @@ export class OrchestratorStore {
     }
     if (!agentColumns.some((col) => col.name === 'archived_at')) {
       this.db.exec('ALTER TABLE agents ADD COLUMN archived_at INTEGER;');
+    }
+    if (!agentColumns.some((col) => col.name === 'session_allow_rules_json')) {
+      this.db.exec(
+        "ALTER TABLE agents ADD COLUMN session_allow_rules_json TEXT NOT NULL DEFAULT '[]';"
+      );
     }
     this.backfillSwarmWorkersFromLegacyJson();
 
@@ -1161,6 +1167,52 @@ export class OrchestratorStore {
       this.persistedMessagesByAgent.delete(agentId);
       return Number(res.changes) > 0;
     });
+  }
+
+  getAgentSessionAllowRules(agentId: string): string[] {
+    const row = this.db
+      .prepare('SELECT session_allow_rules_json FROM agents WHERE agent_id = ?')
+      .get(agentId) as SqlRow | undefined;
+    if (!row) {
+      return [];
+    }
+    const raw = asOptionalString(row.session_allow_rules_json);
+    if (!raw) {
+      return [];
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      const unique = new Set<string>();
+      for (const item of parsed) {
+        if (typeof item === 'string') {
+          const trimmed = item.trim();
+          if (trimmed.length > 0) {
+            unique.add(trimmed);
+          }
+        }
+      }
+      return [...unique];
+    } catch {
+      return [];
+    }
+  }
+
+  saveAgentSessionAllowRules(agentId: string, rules: Iterable<string>): void {
+    const unique = new Set<string>();
+    for (const item of rules) {
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (trimmed.length > 0) {
+          unique.add(trimmed);
+        }
+      }
+    }
+    this.db
+      .prepare('UPDATE agents SET session_allow_rules_json = ? WHERE agent_id = ?')
+      .run(JSON.stringify([...unique]), agentId);
   }
 
   // ---------------------------------------------------------------------------
@@ -2087,15 +2139,13 @@ export class OrchestratorStore {
   }
 
   /**
-   * Finds a persisted pre-restart `tool.approval_required` event in `event_log` that has not yet
-   * been resolved or superseded by `run.finished` / `session.rewound`.
+   * Lists all persisted `tool.approval_required` events in `event_log` for `(projectId, agentId)`
+   * that have not yet been resolved or superseded by `run.finished` / `session.rewound`.
    */
-  findUnresolvedApprovalEvent(
+  listUnresolvedApprovalEvents(
     projectId: string,
-    agentId: string,
-    callId: string,
-    runId?: string
-  ): (PersistedPendingApproval & { groupId?: string }) | undefined {
+    agentId: string
+  ): Array<PersistedPendingApproval & { groupId?: string }> {
     const events = this.listAgentEvents(projectId, agentId, { excludeDeltas: true });
     let lastRewindSeq = 0;
     for (const ev of events) {
@@ -2132,7 +2182,22 @@ export class OrchestratorStore {
         }
       }
     }
-    const found = pending.get(callId);
+    return [...pending.values()];
+  }
+
+  /**
+   * Finds a persisted pre-restart `tool.approval_required` event in `event_log` that has not yet
+   * been resolved or superseded by `run.finished` / `session.rewound`.
+   */
+  findUnresolvedApprovalEvent(
+    projectId: string,
+    agentId: string,
+    callId: string,
+    runId?: string
+  ): (PersistedPendingApproval & { groupId?: string }) | undefined {
+    const found = this.listUnresolvedApprovalEvents(projectId, agentId).find(
+      (item) => item.callId === callId
+    );
     if (!found) {
       return undefined;
     }

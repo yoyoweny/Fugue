@@ -189,6 +189,8 @@ export interface AgentRunInput {
   permissionPolicy?: ExecutionPermissionPolicy;
   /** Optional mutable session-scoped rule set updated when user approves with `rememberForSession: true`. */
   sessionAllowRules?: Set<string>;
+  /** Optional persistence callback invoked whenever `rememberForSession: true` adds new session allow rules. */
+  onSessionAllowRulesChanged?: (rules: readonly string[]) => void | Promise<void>;
   /** Optional per-model calibrated token estimator (prevents cross-tokenizer alpha pollution). */
   tokenEstimator?: DynamicTokenEstimator;
   /** Optional per-session window-scoped projection cache for lossless multi-model switching. */
@@ -254,6 +256,8 @@ export interface RuntimeKernelOptions {
   permissionPolicy?: ExecutionPermissionPolicy;
   /** Optional default session-scoped allow rules set (overridable per run via `AgentRunInput.sessionAllowRules`). */
   sessionAllowRules?: Set<string>;
+  /** Optional default callback invoked when `rememberForSession: true` mutates session allow rules. */
+  onSessionAllowRulesChanged?: (rules: readonly string[]) => void | Promise<void>;
   /** Custom derivation strategy for per-run artifact directory. */
   resolveArtifactDir?: RunDirResolver;
   /** Custom derivation strategy for per-run copy-on-write snapshot directory. */
@@ -1633,6 +1637,8 @@ export class NativeRuntimeKernel implements AgentRuntime {
           input.permissionPolicy ?? this.options.permissionPolicy;
         const effectiveSessionAllowRules =
           input.sessionAllowRules ?? this.options.sessionAllowRules ?? new Set<string>();
+        const effectiveOnSessionAllowRulesChanged =
+          input.onSessionAllowRulesChanged ?? this.options.onSessionAllowRulesChanged;
 
         const scheduleResult = yield* scheduleToolCalls({
           projectId: input.projectId,
@@ -1645,6 +1651,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
           verificationHooks: this.deps.verificationHooks,
           permissionPolicy: effectivePermissionPolicy,
           sessionAllowRules: effectiveSessionAllowRules,
+          ...(effectiveOnSessionAllowRulesChanged !== undefined
+            ? { onSessionAllowRulesChanged: effectiveOnSessionAllowRulesChanged }
+            : {}),
           approvalHandler: this.options.approvalHandler,
           userChoiceHandler: this.options.userChoiceHandler,
           doomLoop,

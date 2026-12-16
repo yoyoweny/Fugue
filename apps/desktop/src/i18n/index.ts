@@ -1006,7 +1006,7 @@ const ZH_CN: Messages = {
     editFileTitle: '请求修改文件',
     writeFileTitle: '请求写入文件',
     genericActionTitle: (toolName) => `请求执行 ${toolName}`,
-    composerBlockedPlaceholder: '请先处理上方的操作确认…',
+    composerBlockedPlaceholder: '直接输入新指令可插话改向，或处理上方确认…',
     blocklistHint: '命中高危拦截规则，仅支持单次确认'
   },
   tools: {
@@ -1787,7 +1787,7 @@ const EN: Messages = {
     editFileTitle: 'Edit file',
     writeFileTitle: 'Write file',
     genericActionTitle: (toolName) => `Run ${toolName}`,
-    composerBlockedPlaceholder: 'Resolve the pending approval above to continue…',
+    composerBlockedPlaceholder: 'Type a new instruction to steer directly, or resolve the confirmation above…',
     blocklistHint: 'Matches a protected guardrail — session-wide allow is disabled'
   },
   tools: {

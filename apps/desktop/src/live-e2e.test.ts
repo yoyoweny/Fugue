@@ -1721,10 +1721,11 @@ describe(
     ]);
     store2.selectAgent(agent.agentId);
 
-    // Phase A (auto mode): non-auto, non-dangerous run_shell (`ln`) triggers approval;
-    // rememberForSession allows subsequent `ln -s b.sh b-link.sh` without prompting again
-    await writeFile(path.join(workspaceDir, 'a.sh'), '#!/bin/sh\necho a\n', 'utf8');
-    await writeFile(path.join(workspaceDir, 'b.sh'), '#!/bin/sh\necho b\n', 'utf8');
+    // Phase A (auto mode): redline #4 (`git clean`) triggers approval;
+    // rememberForSession allows subsequent `git clean -f b.tmp` without prompting again
+    execFileSync('git', ['init'], { cwd: workspaceDir, stdio: 'ignore' });
+    await writeFile(path.join(workspaceDir, 'a.tmp'), 'tmp-a\n', 'utf8');
+    await writeFile(path.join(workspaceDir, 'b.tmp'), 'tmp-b\n', 'utf8');
     let phase = 'remember';
     let phaseTurn = 0;
     upstream.setChatHandler((_req, _idx, res) => {
@@ -1734,7 +1735,7 @@ describe(
           writeSseChunks(
             res,
             makeChatSsePayload({
-              toolCalls: [{ callId: 'call_ln_a', name: 'run_shell', args: { command: 'ln -s a.sh a-link.sh' } }]
+              toolCalls: [{ callId: 'call_clean_a', name: 'run_shell', args: { command: 'git clean -f a.tmp' } }]
             })
           );
           return;
@@ -1744,14 +1745,14 @@ describe(
           writeSseChunks(
             res,
             makeChatSsePayload({
-              toolCalls: [{ callId: 'call_ln_b', name: 'run_shell', args: { command: 'ln -s b.sh b-link.sh' } }]
+              toolCalls: [{ callId: 'call_clean_b', name: 'run_shell', args: { command: 'git clean -f b.tmp' } }]
             })
           );
           return;
         }
         writeSseChunks(
           res,
-          makeChatSsePayload({ text: ['Both symlink commands succeeded.'] })
+          makeChatSsePayload({ text: ['Both git clean commands succeeded.'] })
         );
         return;
       }
@@ -1798,31 +1799,31 @@ describe(
       }
     });
 
-    await store2.sendPrompt('Link a.sh then b.sh');
+    await store2.sendPrompt('Clean a.tmp then b.tmp');
     const approvalA = await waitForState(
       store2,
       (s) =>
         s.approvals.some(
-          (a) => a.agentId === agent.agentId && a.callId === 'call_ln_a' && a.status === 'pending'
+          (a) => a.agentId === agent.agentId && a.callId === 'call_clean_a' && a.status === 'pending'
         ),
-      'Approval required for ln -s a.sh a-link.sh'
+      'Approval required for git clean -f a.tmp'
     );
-    expect(approvalA.approvals.find((a) => a.callId === 'call_ln_a')?.toolName).toBe('run_shell');
+    expect(approvalA.approvals.find((a) => a.callId === 'call_clean_a')?.toolName).toBe('run_shell');
 
-    // Approve with rememberForSession = true -> ln -s b.sh b-link.sh must NOT ask again!
-    await store2.resolveToolApproval('call_ln_a', true, undefined, true);
+    // Approve with rememberForSession = true -> git clean -f b.tmp must NOT ask again!
+    await store2.resolveToolApproval('call_clean_a', true, undefined, true);
     await waitForState(
       store2,
       (s) =>
         s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
         s.messages.some(
-          (m) => m.agentId === agent.agentId && m.text.includes('Both symlink commands succeeded.')
+          (m) => m.agentId === agent.agentId && m.text.includes('Both git clean commands succeeded.')
         ),
-      'Both symlink commands completed'
+      'Both git clean commands completed'
     );
-    expect(store2.getSnapshot().approvals.some((a) => a.callId === 'call_ln_b')).toBe(false);
-    expect(await readFile(path.join(workspaceDir, 'a-link.sh'), 'utf8')).toContain('echo a');
-    expect(await readFile(path.join(workspaceDir, 'b-link.sh'), 'utf8')).toContain('echo b');
+    expect(store2.getSnapshot().approvals.some((a) => a.callId === 'call_clean_b')).toBe(false);
+    expect(existsSync(path.join(workspaceDir, 'a.tmp'))).toBe(false);
+    expect(existsSync(path.join(workspaceDir, 'b.tmp'))).toBe(false);
 
     // Phase B (full_auto mode): denylisted `sudo ls` STILL requires approval
     await store2.updatePermissionPolicy({ mode: 'full_auto' });
@@ -5846,6 +5847,7 @@ describe(
       'utf8'
     );
     await writeFile(path.join(workspaceDir, 'temp-delete-me.txt'), 'to be deleted after approval\n', 'utf8');
+    execFileSync('git', ['init'], { cwd: workspaceDir, stdio: 'ignore' });
 
     const project = await store.registerProject('Changan', workspaceDir);
     const agentA = await store.createAgent({
@@ -5991,7 +5993,7 @@ describe(
                 {
                   callId: 'call_changan_rm',
                   name: 'run_shell',
-                  args: { command: 'rm temp-delete-me.txt' }
+                  args: { command: 'git clean -f temp-delete-me.txt' }
                 }
               ]
             })
@@ -6596,6 +6598,291 @@ describe(
     expect(
       store3.getSnapshot().agents.find((a) => a.agentId === agent.agentId)?.archivedAt
     ).toBeTypeOf('number');
+  });
+
+  it('E2E-40: enforces v0.6.1 Zero-Nag Risk-Based Smart-Auto, persists rememberForSession in SQLite across daemon restart, and auto-cancels pending approval on live steering', async () => {
+    const { dataDir, daemon: daemon1, upstream, store: store1 } = await setupLiveEnv();
+    await enableDeepSeekFlash(store1, upstream);
+
+    const workspaceDir = await makeTempDir('fugue-e2e40-smart-auto-');
+    await mkdir(path.join(workspaceDir, 'py', '__pycache__'), { recursive: true });
+    await writeFile(path.join(workspaceDir, 'py', '__pycache__', 'stale.pyc'), 'cached', 'utf8');
+    await writeFile(path.join(workspaceDir, 'run.sh'), '#!/bin/sh\necho smart-auto\n', 'utf8');
+    await writeFile(path.join(workspaceDir, 'README.md'), '# Smart Auto Repo\n', 'utf8');
+    execFileSync('git', ['init'], { cwd: workspaceDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Fugue Test'], { cwd: workspaceDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@fugue.local'], { cwd: workspaceDir, stdio: 'ignore' });
+    execFileSync('git', ['add', 'README.md'], { cwd: workspaceDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: workspaceDir, stdio: 'ignore' });
+    await writeFile(path.join(workspaceDir, 'untracked-a.tmp'), 'a\n', 'utf8');
+    await writeFile(path.join(workspaceDir, 'untracked-b.tmp'), 'b\n', 'utf8');
+
+    const project = await store1.registerProject('SmartAutoProject', workspaceDir);
+    const agent = await store1.createAgent({
+      projectId: project.projectId,
+      displayName: 'Autonomous Dev',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+
+    // Part A: Zero-Nag Smart-Auto executes tar, sleep+$(...), workspace rm -rf + chmod +x, and local git commit with 0 approvals!
+    let watchZeroApproval = true;
+    let sawUnexpectedApproval = false;
+    const unsub1 = store1.subscribe(() => {
+      if (watchZeroApproval && store1.getSnapshot().approvals.some((a) => a.status === 'pending')) {
+        sawUnexpectedApproval = true;
+      }
+    });
+    cleanups.push(unsub1);
+
+    let autoStep = 0;
+    let cleanStepA = 0;
+    let cleanStepB = 0;
+    let steerStep = 0;
+
+    upstream.setChatHandler((req, _idx, res) => {
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const serialized = JSON.stringify(msgs);
+      const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+      const lastUserText =
+        typeof lastUser?.content === 'string'
+          ? lastUser.content
+          : JSON.stringify(lastUser?.content ?? '');
+
+      if (lastUserText.includes('Run autonomous workspace workflow')) {
+        autoStep += 1;
+        if (autoStep === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_sa_tar_subshell',
+                  name: 'run_shell',
+                  args: {
+                    command: `cd ${JSON.stringify(workspaceDir)} && tar czf - README.md | wc -c && sleep 0.05 && echo $(echo SMART_AUTO_SUBSHELL_OK)`
+                  }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        if (autoStep === 2) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_sa_rm_chmod_commit',
+                  name: 'run_shell',
+                  args: {
+                    command: `cd ${JSON.stringify(workspaceDir)} && rm -rf py/__pycache__ && chmod +x run.sh && git add run.sh && git commit -m "feat: add executable run.sh"`
+                  }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        expect(serialized).toContain('SMART_AUTO_SUBSHELL_OK');
+        writeSseChunks(res, makeChatSsePayload({ text: ['ZERO_NAG_SMART_AUTO_OK'] }));
+        return;
+      }
+
+      if (lastUserText.includes('Clean untracked-a')) {
+        cleanStepA += 1;
+        if (cleanStepA === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_persist_clean_a',
+                  name: 'run_shell',
+                  args: { command: 'git clean -f untracked-a.tmp' }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        writeSseChunks(res, makeChatSsePayload({ text: ['CLEAN_A_DONE'] }));
+        return;
+      }
+
+      if (lastUserText.includes('Clean untracked-b after restart')) {
+        cleanStepB += 1;
+        if (cleanStepB === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_persist_clean_b',
+                  name: 'run_shell',
+                  args: { command: 'git clean -f untracked-b.tmp' }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        writeSseChunks(res, makeChatSsePayload({ text: ['CLEAN_B_PERSISTED_RULE_OK'] }));
+        return;
+      }
+
+      if (lastUserText.includes('Run destructive reset')) {
+        steerStep += 1;
+        if (steerStep === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_superseded_reset',
+                  name: 'run_shell',
+                  args: { command: 'git reset --hard HEAD' }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        expect(serialized).toContain('不要 reset，改用安全方案继续');
+        writeSseChunks(
+          res,
+          makeChatSsePayload({ text: ['已收到改向指令，安全方案完成！'] })
+        );
+        return;
+      }
+
+      if (lastUserText.includes('不要 reset，改用安全方案继续')) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({ text: ['已收到改向指令，安全方案完成！'] })
+        );
+        return;
+      }
+
+      writeSseChunks(res, makeChatSsePayload({ text: ['ok'] }));
+    });
+
+    store1.selectAgent(agent.agentId);
+    await store1.sendPrompt('Run autonomous workspace workflow');
+    await waitForState(
+      store1,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          m.text.includes('ZERO_NAG_SMART_AUTO_OK')
+        ),
+      'E2E-40 Zero-Nag Smart-Auto workflow complete'
+    );
+    expect(sawUnexpectedApproval).toBe(false);
+    expect(existsSync(path.join(workspaceDir, 'py', '__pycache__'))).toBe(false);
+    expect(((await stat(path.join(workspaceDir, 'run.sh'))).mode & 0o111) !== 0).toBe(true);
+
+    // Part B: Redline `git clean` prompts -> rememberForSession=true -> survives FULL daemon restart!
+    watchZeroApproval = false;
+    await store1.sendPrompt('Clean untracked-a');
+    await waitForState(
+      store1,
+      (s) =>
+        s.approvals.some(
+          (a) =>
+            a.agentId === agent.agentId &&
+            a.callId === 'call_persist_clean_a' &&
+            a.status === 'pending'
+        ),
+      'E2E-40 git clean prompts before rememberForSession'
+    );
+    await store1.resolveToolApproval('call_persist_clean_a', true, undefined, true);
+    await waitForState(
+      store1,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) => m.text.includes('CLEAN_A_DONE')),
+      'E2E-40 git clean A completed'
+    );
+    expect(existsSync(path.join(workspaceDir, 'untracked-a.tmp'))).toBe(false);
+
+    // Restart daemon completely on the EXACT same dataDir
+    store1.dispose();
+    await daemon1.stopGracefully();
+
+    const daemon2 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon2.stopGracefully();
+    });
+    const store2 = await connectLiveStore(daemon2);
+    cleanups.push(() => store2.dispose());
+    store2.selectAgent(agent.agentId);
+
+    let sawPostRestartCleanPrompt = false;
+    let watchingPostRestartClean = true;
+    const unsub2 = store2.subscribe(() => {
+      if (
+        watchingPostRestartClean &&
+        store2.getSnapshot().approvals.some((a) => a.callId === 'call_persist_clean_b')
+      ) {
+        sawPostRestartCleanPrompt = true;
+      }
+    });
+    cleanups.push(unsub2);
+
+    await store2.sendPrompt('Clean untracked-b after restart');
+    await waitForState(
+      store2,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          m.text.includes('CLEAN_B_PERSISTED_RULE_OK')
+        ),
+      'E2E-40 git clean B ran with 0 approvals after full daemon restart'
+    );
+    expect(sawPostRestartCleanPrompt).toBe(false);
+    expect(existsSync(path.join(workspaceDir, 'untracked-b.tmp'))).toBe(false);
+
+    // Part C: Live Steering while AWAITING_APPROVAL auto-cancels pending approval & pivots cleanly!
+    watchingPostRestartClean = false;
+    await store2.sendPrompt('Run destructive reset');
+    await waitForState(
+      store2,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'AWAITING_APPROVAL' &&
+        s.approvals.some(
+          (a) =>
+            a.agentId === agent.agentId &&
+            a.callId === 'call_superseded_reset' &&
+            a.status === 'pending'
+        ),
+      'E2E-40 agent paused in AWAITING_APPROVAL on git reset --hard'
+    );
+
+    // User types steering prompt directly WITHOUT clicking Approve/Decline!
+    await store2.sendPrompt('不要 reset，改用安全方案继续');
+    await waitForState(
+      store2,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        !s.approvals.some((a) => a.callId === 'call_superseded_reset' && a.status === 'pending') &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          m.text.includes('已收到改向指令，安全方案完成！')
+        ),
+      'E2E-40 live steering auto-cancelled pending approval and pivoted cleanly'
+    );
+    expect(
+      store2.getSnapshot().approvals.some((a) => a.agentId === agent.agentId && a.status === 'pending')
+    ).toBe(false);
   });
   }
 );

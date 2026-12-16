@@ -1715,6 +1715,22 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     return session ? cloneCanonicalMessages(session.inbox) : [];
   }
 
+  getAgentSessionAllowRules(agentId: string): string[] {
+    const session = this.sessions.get(agentId);
+    if (session) {
+      return [...session.sessionAllowRules];
+    }
+    return this.orchestrator.store.getAgentSessionAllowRules(agentId);
+  }
+
+  private persistSessionAllowRules(agentId: string, session: AgentSessionState): void {
+    try {
+      this.orchestrator.store.saveAgentSessionAllowRules(agentId, session.sessionAllowRules);
+    } catch {
+      // Best-effort persistence if agent was concurrently deleted.
+    }
+  }
+
   listPendingApprovals(filter?: { projectId?: string; agentId?: string }): ApprovalRequest[] {
     return this.interactions.listPendingApprovals(filter);
   }
@@ -2565,6 +2581,14 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       });
       await this.trace.appendEvent(userEvent).catch(() => {});
 
+      // v0.6.1: Live steering auto-cancels any pending tool approval so the agent pivots immediately!
+      await this.supersedePendingApprovalsForSteering({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt,
+        activeRunId
+      });
+
       return {
         projectId: project.projectId,
         agentId: agent.agentId,
@@ -2573,6 +2597,14 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         queued: true
       };
     }
+
+    // v0.6.1: If the agent had an unresolved pre-restart approval in SQLite (with no active run),
+    // decline and emit `tool.approval_resolved` cleanly before launching the new steered run.
+    await this.supersedePendingApprovalsForSteering({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt
+    });
 
     const run = this.launchRun(project, agent, {
       ...params,
@@ -2615,6 +2647,12 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         `Agent "${agent.agentId}" already has an active run (${session.activeRun.runId}).`
       );
     }
+
+    await this.supersedePendingApprovalsForSteering({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt
+    });
 
     const run = this.launchRun(project, agent, {
       ...params,
@@ -2791,12 +2829,120 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     };
   }
 
+  private async supersedePendingApprovalsForSteering(params: {
+    projectId: string;
+    agentId: string;
+    prompt: string;
+    activeRunId?: string;
+  }): Promise<void> {
+    const summaryPrompt = params.prompt.length > 0 ? params.prompt : '[attachment]';
+    const feedback = `Superseded by new user instruction: ${summaryPrompt}`;
+
+    const livePending = this.interactions.listPendingApprovals({
+      projectId: params.projectId,
+      agentId: params.agentId
+    });
+    let liveSupersededCallIds = new Set<string>();
+    if (livePending.length > 0) {
+      const pendingIds = new Set(livePending.map((req) => req.callId));
+      let checkDone!: () => void;
+      const allRecordedPromise = new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          unsub();
+          clearTimeout(timer);
+          resolve();
+        };
+        const unsub = this.orchestrator.onEvent((ev) => {
+          if (
+            ev.projectId === params.projectId &&
+            ev.agentId === params.agentId &&
+            ev.payload.type === 'tool.approval_resolved' &&
+            pendingIds.has(ev.payload.callId)
+          ) {
+            pendingIds.delete(ev.payload.callId);
+            if (pendingIds.size === 0) {
+              finish();
+            }
+          }
+        });
+        const timer = setTimeout(finish, 100);
+        timer.unref?.();
+        checkDone = () => {
+          if (pendingIds.size === 0) {
+            finish();
+          }
+        };
+      });
+
+      const superseded = await this.interactions.supersedePendingApprovalsForAgent(
+        params.projectId,
+        params.agentId,
+        feedback
+      );
+      liveSupersededCallIds = new Set(superseded.map((req) => req.callId));
+      if (superseded.length === 0) {
+        checkDone();
+      }
+      await allRecordedPromise;
+    }
+
+    const unresolvedPersisted = this.orchestrator.store.listUnresolvedApprovalEvents(
+      params.projectId,
+      params.agentId
+    );
+    for (const item of unresolvedPersisted) {
+      if (
+        params.activeRunId !== undefined &&
+        item.runId === params.activeRunId &&
+        liveSupersededCallIds.has(item.callId)
+      ) {
+        const stillUnresolved = this.orchestrator.store.findUnresolvedApprovalEvent(
+          params.projectId,
+          params.agentId,
+          item.callId,
+          item.runId
+        );
+        if (!stillUnresolved) {
+          continue;
+        }
+      }
+      const resolvedEvent = this.orchestrator.recordEvent({
+        projectId: params.projectId,
+        agentId: params.agentId,
+        runId: item.runId,
+        ...(item.groupId !== undefined ? { groupId: item.groupId } : {}),
+        timestamp: this.nowFn(),
+        payload: {
+          type: 'tool.approval_resolved',
+          callId: item.callId,
+          toolName: item.toolName,
+          approved: false,
+          feedback
+        }
+      });
+      await this.trace.appendEvent(resolvedEvent).catch(() => {});
+    }
+  }
+
   async resolveToolApproval(
     params: SessionApproveToolRpcParams
   ): Promise<SessionApproveToolRpcResult> {
     const { project, agent } = this.assertAgentInProject(params.projectId, params.agentId);
+    const pendingLive = this.interactions
+      .listPendingApprovals({ projectId: params.projectId, agentId: params.agentId })
+      .find((item) => item.callId === params.callId && item.runId === params.runId);
     const liveRes = await this.interactions.resolveToolApproval(params);
     if (liveRes.ok) {
+      if (params.approved && params.rememberForSession && pendingLive) {
+        const session = this.getOrCreateSession(agent.agentId);
+        for (const ruleKey of buildToolPermissionRuleKeys(pendingLive.toolName, pendingLive.args)) {
+          session.sessionAllowRules.add(ruleKey);
+        }
+        this.persistSessionAllowRules(agent.agentId, session);
+      }
       return liveRes;
     }
 
@@ -2838,6 +2984,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       for (const ruleKey of buildToolPermissionRuleKeys(persisted.toolName, persisted.args)) {
         session.sessionAllowRules.add(ruleKey);
       }
+      this.persistSessionAllowRules(agent.agentId, session);
     }
 
     if (params.approved && !this.closed && !session.activeRun) {
@@ -3374,6 +3521,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       priorCanonicalMessages,
       prePersistedUserMessageId
     ).finally(() => {
+        this.persistSessionAllowRules(agent.agentId, session);
         releaseRunTrack();
         if (session.activeRun === activeState) {
           session.activeRun = undefined;
@@ -3660,7 +3808,18 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       swarmMode,
       initialGoal: params.prompt.replace(/^\/swarm\s*/i, '').trim()
     });
-    const approvalHandler = this.interactions.createApprovalHandler(controller.signal);
+    const rawApprovalHandler = this.interactions.createApprovalHandler(controller.signal);
+    const approvalHandler: ApprovalHandler = async (req) => {
+      const decision = await rawApprovalHandler(req);
+      if (decision.approved && decision.rememberForSession) {
+        const activeSession = this.getOrCreateSession(req.agentId);
+        for (const ruleKey of buildToolPermissionRuleKeys(req.toolName, req.args)) {
+          activeSession.sessionAllowRules.add(ruleKey);
+        }
+        this.persistSessionAllowRules(req.agentId, activeSession);
+      }
+      return decision;
+    };
     const userChoiceHandler = this.interactions.createUserChoiceHandler(controller.signal);
     const runtime = await this.resolveRuntime({
       project,
@@ -3926,6 +4085,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
         } else if (env.payload.type === 'tool.approval_resolved') {
           emittedApprovalResolutions.add(env.payload.callId);
+          await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
         } else if (env.payload.type === 'interaction.choice_requested') {
           this.interactions.ensurePendingChoiceEntry(
             {
@@ -4448,11 +4608,12 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           }
         }
       }
+      const savedAllowRules = this.orchestrator.store.getAgentSessionAllowRules(agentId);
       session = {
         messages: cloneCanonicalMessages(hydratedMessages),
         fileHashTracker: new Map<string, string>(),
         inbox: [],
-        sessionAllowRules: new Set<string>(),
+        sessionAllowRules: new Set<string>(savedAllowRules),
         peerAccessGrants: new Set<string>(),
         observedDocClearance: new Map<string, AccessClearanceTier>(),
         observedLineageClearance: new Map<string, AccessClearanceTier>(),

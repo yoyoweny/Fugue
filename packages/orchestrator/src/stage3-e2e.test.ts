@@ -1625,4 +1625,254 @@ describe('Stage 3 cross-layer end-to-end closure (Layer 2 <-> Layer 3)', () => {
     },
     20_000
   );
+
+  it(
+    'v0.6.1 E2E: persists rememberForSession allow rules in SQLite across daemon restarts and auto-cancels pending approvals on live user steering without deadlock',
+    async () => {
+      const root = await makeTempDir('ca-v061-allow-rules-steer-');
+      const dataDir = join(root, 'data');
+      const workspaceRoot = join(root, 'workspace');
+      const dbPath = join(dataDir, 'orchestrator.sqlite');
+      await mkdir(dataDir, { recursive: true });
+      await mkdir(workspaceRoot, { recursive: true });
+
+      const model = makeModelProfile({ id: 'gpt-4.1' });
+      const seenRequests: InferenceRequest[] = [];
+      let turnIndex = 0;
+
+      const { adapter } = createScriptedProvider((req) => {
+        seenRequests.push(req);
+        turnIndex += 1;
+        // Run 1 (before restart): requests `run_shell` (`mkdir -p cache-a`), pauses for approval in `ask` mode
+        if (turnIndex === 1) {
+          return toolCallChunks([
+            {
+              callId: 'call_mkdir_1',
+              toolName: 'run_shell',
+              args: { command: 'mkdir -p cache-a' }
+            }
+          ]);
+        }
+        if (turnIndex === 2) {
+          return textChunks('Created cache-a after session-remembered approval.');
+        }
+        // Run 2 (after daemon restart): requests `run_shell` (`mkdir -p cache-b`), must auto-run via persisted SQLite rule!
+        if (turnIndex === 3) {
+          return toolCallChunks([
+            {
+              callId: 'call_mkdir_2',
+              toolName: 'run_shell',
+              args: { command: 'mkdir -p cache-b' }
+            }
+          ]);
+        }
+        if (turnIndex === 4) {
+          return textChunks('Created cache-b with zero approval prompt after restart.');
+        }
+        // Run 3: requests `write_file` (`draft.txt`), pauses in `AWAITING_APPROVAL`, then user steers directly!
+        if (turnIndex === 5) {
+          return toolCallChunks([
+            {
+              callId: 'call_write_draft',
+              toolName: 'write_file',
+              args: { path: 'draft.txt', content: 'do not write this\n' }
+            }
+          ]);
+        }
+        return textChunks('Pivoted cleanly to steered user instruction without writing draft.txt.');
+      });
+
+      const makeRpcCaller =
+        (baseUrl: string, token: string) =>
+        async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+          const res = await fetch(`${baseUrl}/rpc`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+          });
+          const frame = (await res.json()) as JsonRpcResponse<T>;
+          if ('error' in frame) {
+            throw new Error(`RPC ${method} failed: ${frame.error.message}`);
+          }
+          return frame.result;
+        };
+
+      const waitUntil = async (predicate: () => boolean, timeoutMs = 4_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate()) {
+          if (Date.now() > deadline) {
+            throw new Error('Timed out waiting for test condition.');
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      // --- Instance 1 (Before Daemon Restart) ---
+      const orch1 = new LocalWorkspaceOrchestrator({ dbPath });
+      const host1 = new AgentSessionHost({
+        orchestrator: orch1,
+        modelRegistry: { [model.id]: model },
+        provider: adapter,
+        baseTools: () => createCoreToolSet(),
+        getPermissionPolicy: () => ({ ...DEFAULT_EXECUTION_PERMISSION_POLICY, mode: 'ask' })
+      });
+      const gateway1 = new LocalDaemonGateway(orch1, {
+        sessionHost: host1,
+        sseHeartbeatMs: 0
+      });
+      const started1 = await gateway1.start();
+      const rpc1 = makeRpcCaller(started1.baseUrl, started1.token);
+
+      const project = await orch1.registerProject('AllowRuleSteerRepo', workspaceRoot);
+      const agent = await orch1.createAgent({
+        projectId: project.projectId,
+        displayName: 'Steerable-Engineer',
+        modelId: model.id,
+        permissionMode: 'ask'
+      });
+
+      const run1 = await rpc1<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: 'Create cache-a directory'
+      });
+      const run1Done = host1.waitForRun(run1.runId);
+
+      await waitUntil(
+        () => host1.listPendingApprovals({ agentId: agent.agentId }).length === 1
+      );
+
+      const approved1 = await rpc1<SessionApproveToolRpcResult>('session.approveTool', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        runId: run1.runId,
+        callId: 'call_mkdir_1',
+        approved: true,
+        rememberForSession: true
+      });
+      expect(approved1.ok).toBe(true);
+      expect(orch1.store.getAgentSessionAllowRules(agent.agentId)).toContain('run_shell:mkdir');
+
+      await run1Done;
+      expect((await stat(join(workspaceRoot, 'cache-a'))).isDirectory()).toBe(true);
+
+      await gateway1.stop();
+      host1.close();
+      orch1.close();
+
+      // --- Instance 2 (After Full SQLite Daemon Restart) ---
+      const orch2 = new LocalWorkspaceOrchestrator({ dbPath });
+      orchestratorsToClose.push(orch2);
+      const host2 = new AgentSessionHost({
+        orchestrator: orch2,
+        modelRegistry: { [model.id]: model },
+        provider: adapter,
+        baseTools: () => createCoreToolSet(),
+        getPermissionPolicy: () => ({ ...DEFAULT_EXECUTION_PERMISSION_POLICY, mode: 'ask' })
+      });
+      hostsToClose.push(host2);
+      const gateway2 = new LocalDaemonGateway(orch2, {
+        sessionHost: host2,
+        sseHeartbeatMs: 0
+      });
+      const started2 = await gateway2.start();
+      gatewaysToStop.push(gateway2);
+      const rpc2 = makeRpcCaller(started2.baseUrl, started2.token);
+
+      // Saved `run_shell:mkdir` rule is preloaded from SQLite and allows Run 2 without pausing!
+      expect(host2.getAgentSessionAllowRules(agent.agentId)).toContain('run_shell:mkdir');
+      const run2ApprovalEvents: EventEnvelope[] = [];
+      let run2Finished = false;
+      const unsubRun2 = orch2.onEvent((ev) => {
+        if (ev.agentId === agent.agentId && ev.payload.type === 'tool.approval_required') {
+          run2ApprovalEvents.push(ev);
+        }
+        if (ev.agentId === agent.agentId && ev.payload.type === 'run.finished') {
+          run2Finished = true;
+        }
+      });
+
+      const run2 = await rpc2<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: 'Create cache-b directory'
+      });
+      await host2.waitForRun(run2.runId);
+      await waitUntil(() => run2Finished && !host2.isAgentRunning(agent.agentId));
+      unsubRun2();
+      expect(run2ApprovalEvents).toHaveLength(0);
+      expect(orch2.store.getAgent(agent.agentId)?.lifecycleState).toBe('WAITING');
+      expect((await stat(join(workspaceRoot, 'cache-b'))).isDirectory()).toBe(true);
+
+      // --- Run 3: Live Steering Auto-Cancels Pending Approval ---
+      const resolvedApprovalEvents: EventEnvelope[] = [];
+      const unsubSteer = orch2.onEvent((ev) => {
+        if (ev.agentId === agent.agentId && ev.payload.type === 'tool.approval_resolved') {
+          resolvedApprovalEvents.push(ev);
+        }
+      });
+
+      const run3 = await rpc2<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: 'Write draft.txt'
+      });
+      const run3Done = host2.waitForRun(run3.runId);
+
+      await waitUntil(
+        () =>
+          host2.listPendingApprovals({ agentId: agent.agentId }).length === 1 &&
+          orch2.store.getAgent(agent.agentId)?.lifecycleState === 'AWAITING_APPROVAL'
+      );
+
+      // User submits a steering prompt directly in the composer without clicking Approve/Reject!
+      const steerPrompt = 'Skip writing draft.txt and summarize cache folders instead';
+      const steerRes = await rpc2<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: steerPrompt
+      });
+      expect(steerRes.accepted).toBe(true);
+      expect(steerRes.queued).toBe(true);
+
+      // Pending approval dock clears immediately and `tool.approval_resolved` is recorded!
+      expect(host2.listPendingApprovals({ agentId: agent.agentId })).toHaveLength(0);
+      const histMidSteer = await rpc2<SessionGetHistoryRpcResult>('session.getHistory', {
+        projectId: project.projectId,
+        agentId: agent.agentId
+      });
+      expect(histMidSteer.pendingApprovals).toHaveLength(0);
+
+      const run3Summary = await run3Done;
+      unsubSteer();
+      expect(run3Summary?.finalLifecycleState).toBe('WAITING');
+      await expect(stat(join(workspaceRoot, 'draft.txt'))).rejects.toThrow();
+
+      const supersededEv = resolvedApprovalEvents.find(
+        (ev) => ev.payload.type === 'tool.approval_resolved' && ev.payload.callId === 'call_write_draft'
+      );
+      expect(supersededEv?.payload.type === 'tool.approval_resolved' && supersededEv.payload.approved).toBe(
+        false
+      );
+      expect(
+        supersededEv?.payload.type === 'tool.approval_resolved' ? supersededEv.payload.feedback : ''
+      ).toContain(`Superseded by new user instruction: ${steerPrompt}`);
+
+      // Verify the final LLM turn received BOTH the denied tool_result and the steered user message!
+      const finalReq = seenRequests[seenRequests.length - 1]!;
+      const allTurnTexts = finalReq.messages.flatMap((m) =>
+        m.blocks.map((b) =>
+          b.type === 'text' ? b.text : b.type === 'tool_result' ? b.content : ''
+        )
+      );
+      expect(allTurnTexts.some((t) => t.includes(`Superseded by new user instruction: ${steerPrompt}`))).toBe(
+        true
+      );
+      expect(allTurnTexts).toContain(steerPrompt);
+    },
+    20_000
+  );
 });

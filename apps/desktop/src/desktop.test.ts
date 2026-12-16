@@ -6169,7 +6169,7 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
         draftHtml.indexOf('<textarea')
       );
       expect(draftHtml).toContain('Beta Service · Beta Runner');
-      expect(draftHtml).not.toContain('请先处理上方的操作确认…');
+      expect(draftHtml).not.toContain('直接输入新指令可插话改向');
     } finally {
       consoleErrorSpy.mockRestore();
     }
@@ -6699,5 +6699,169 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
       'skills.importExternal',
       'memory.update'
     ]);
+  });
+
+  it('v0.6.1 approval-steering composer: keeps composer enabled & submittable while approval card is docked, shows steering hint, and supersedes pending approval on sendPrompt', async () => {
+    const project: ProjectWorkspace = {
+      projectId: 'proj-steer',
+      name: 'SteerApp',
+      workspaceRoot: '/ws/steer',
+      createdAt: 100
+    };
+    const awaitingAgent: AgentInstanceSummary = {
+      agentId: 'ag-steer',
+      projectId: 'proj-steer',
+      displayName: 'Deployer',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'AWAITING_APPROVAL',
+      createdAt: 101
+    };
+    const enabledModels: ProviderModelConfigItem[] = [
+      {
+        modelId: 'deepseek-flash',
+        displayName: 'DeepSeek Flash',
+        provider: 'openai-compat',
+        providerId: 'deepseek',
+        dialect: 'deepseek-reasoning',
+        enabled: true,
+        maxContextWindow: 1_048_576,
+        effectiveContextLimit: 512_000,
+        maxOutputTokens: 65_536,
+        trustDomain: 'public_cloud'
+      }
+    ];
+    const pendingApproval = {
+      projectId: 'proj-steer',
+      agentId: 'ag-steer',
+      runId: 'run-steer-1',
+      callId: 'call-steer-1',
+      toolName: 'run_shell',
+      args: { command: 'sudo systemctl restart nginx' },
+      status: 'pending' as const,
+      requestedAt: 1_000
+    };
+
+    const noop = () => {};
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      // zh-CN: steering placeholder + enabled submit button while pending approval is docked
+      const zhHtml = renderToStaticMarkup(
+        createElement(ChatStage, {
+          locale: 'zh-CN',
+          activeAgent: awaitingAgent,
+          projects: [project],
+          allAgents: [awaitingAgent],
+          projectAgents: [awaitingAgent],
+          enabledModels,
+          enabledBridges: [],
+          models: [],
+          sendShortcut: 'enter',
+          reasoningEffort: 'default',
+          permissionPolicy: DEFAULT_EXECUTION_PERMISSION_POLICY,
+          messages: [],
+          diffs: [],
+          approvals: [pendingApproval],
+          persistedDraftsByKey: { 'agent:ag-steer': '别重启服务了，直接检查日志' },
+          onSendPrompt: noop,
+          onOpenCitation: noop,
+          onResolveApproval: noop,
+          onSelectAgent: noop,
+          onOpenSettings: noop,
+          onOpenInspector: noop,
+          onNewStandaloneChat: noop,
+          onUpdateAgentConfig: async () => {}
+        })
+      );
+      expect(zhHtml).toContain('data-testid="approval-dock-card"');
+      expect(zhHtml).toContain('直接输入新指令可插话改向，或处理上方确认…');
+      const submitBtnMatch = zhHtml.match(
+        /<button[^>]*data-testid="composer-submit-btn"[^>]*>/
+      );
+      expect(submitBtnMatch).not.toBeNull();
+      expect(submitBtnMatch?.[0]).not.toMatch(/\sdisabled(?:=|\s|>)/);
+
+      // en: inviting English steering placeholder
+      const enHtml = renderToStaticMarkup(
+        createElement(ChatStage, {
+          locale: 'en',
+          activeAgent: awaitingAgent,
+          projects: [project],
+          allAgents: [awaitingAgent],
+          projectAgents: [awaitingAgent],
+          enabledModels,
+          enabledBridges: [],
+          models: [],
+          sendShortcut: 'enter',
+          reasoningEffort: 'default',
+          permissionPolicy: DEFAULT_EXECUTION_PERMISSION_POLICY,
+          messages: [],
+          diffs: [],
+          approvals: [pendingApproval],
+          persistedDraftsByKey: { 'agent:ag-steer': 'Skip restart, check logs instead' },
+          onSendPrompt: noop,
+          onOpenCitation: noop,
+          onResolveApproval: noop,
+          onSelectAgent: noop,
+          onOpenSettings: noop,
+          onOpenInspector: noop,
+          onNewStandaloneChat: noop,
+          onUpdateAgentConfig: async () => {}
+        })
+      );
+      expect(enHtml).toContain(
+        'Type a new instruction to steer directly, or resolve the confirmation above…'
+      );
+      const enSubmitBtn = enHtml.match(
+        /<button[^>]*data-testid="composer-submit-btn"[^>]*>/
+      );
+      expect(enSubmitBtn?.[0]).not.toMatch(/\sdisabled(?:=|\s|>)/);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+
+    // WorkbenchStore.sendPrompt during AWAITING_APPROVAL delivers steering prompt & supersedes pending approval
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const targetAgent = store.getSnapshot().agents[0]!;
+    store.selectAgent(targetAgent.agentId);
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 8_801,
+        projectId: targetAgent.projectId,
+        agentId: targetAgent.agentId,
+        runId: 'run-await-steer',
+        payload: {
+          type: 'tool.approval_required',
+          callId: 'call-await-1',
+          toolName: 'run_shell',
+          args: { command: 'sudo reboot' }
+        }
+      })
+    );
+    expect(
+      store.getSnapshot().agents.find((a) => a.agentId === targetAgent.agentId)?.lifecycleState
+    ).toBe('AWAITING_APPROVAL');
+    expect(
+      store.getSnapshot().approvals.some(
+        (a) => a.agentId === targetAgent.agentId && a.callId === 'call-await-1' && a.status === 'pending'
+      )
+    ).toBe(true);
+
+    await store.sendPrompt('不要重启，直接看日志就好', { agentId: targetAgent.agentId });
+    const afterSteer = store.getSnapshot();
+    expect(
+      afterSteer.agents.find((a) => a.agentId === targetAgent.agentId)?.lifecycleState
+    ).toBe('WORKING');
+    expect(
+      afterSteer.approvals.find((a) => a.callId === 'call-await-1')?.status
+    ).toBe('rejected');
+    expect(
+      afterSteer.messages.some(
+        (m) => m.agentId === targetAgent.agentId && m.role === 'user' && m.text === '不要重启，直接看日志就好'
+      )
+    ).toBe(true);
+
+    store.dispose();
   });
 });

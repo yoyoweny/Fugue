@@ -1318,6 +1318,7 @@ describe('NativeRuntimeKernel', () => {
     };
 
     const sessionAllowRules = new Set<string>();
+    const persistedRuleSnapshots: string[][] = [];
     const { kernel } = createKernelFixture({
       tools: [mockShellTool],
       options: {
@@ -1329,6 +1330,9 @@ describe('NativeRuntimeKernel', () => {
           deniedCommandPatterns: ['rm -rf /', 'sudo ']
         },
         sessionAllowRules,
+        onSessionAllowRulesChanged: (rules) => {
+          persistedRuleSnapshots.push([...rules]);
+        },
         approvalHandler: async (req) => {
           approvalCalls.push(String(req.args['command'] ?? ''));
           return { approved: true, rememberForSession: true };
@@ -1347,26 +1351,26 @@ describe('NativeRuntimeKernel', () => {
           },
           { type: 'done', stopReason: 'tool_calls' }
         ]),
-        // Turn 2: multi-segment non-allowlisted command -> prompts ONCE and remembers BOTH non-readonly prefixes (skipping cd)
+        // Turn 2: multi-segment ask-gated command -> prompts ONCE and remembers BOTH non-readonly prefixes (skipping cd)
         chunksOf([
           { type: 'tool_call_start', index: 0, callId: 'c_multi_1', toolName: 'run_shell' },
           {
             type: 'tool_call_args_delta',
             index: 0,
             argsDelta: JSON.stringify({
-              command: 'cd /workspace/demo-repo && custom-lint check && custom-fmt verify'
+              command: 'cd /workspace/demo-repo && git push origin feat && brew upgrade jq'
             })
           },
           { type: 'done', stopReason: 'tool_calls' }
         ]),
-        // Turn 3: follow-up using both remembered prefixes in different order -> zero re-prompt!
+        // Turn 3: follow-up reusing remembered prefixes alongside auto-allowed sleep -> zero re-prompt!
         chunksOf([
           { type: 'tool_call_start', index: 0, callId: 'c_multi_2', toolName: 'run_shell' },
           {
             type: 'tool_call_args_delta',
             index: 0,
             argsDelta: JSON.stringify({
-              command: 'cd /workspace/demo-repo && custom-fmt diff && custom-lint --all'
+              command: 'cd /workspace/demo-repo && sleep 1 && brew upgrade foo && git push origin feat'
             })
           },
           { type: 'done', stopReason: 'tool_calls' }
@@ -1388,11 +1392,14 @@ describe('NativeRuntimeKernel', () => {
     expect(executedCommands).toHaveLength(3);
     // Only Turn 2 prompted; Turn 1 was auto-allowed and Turn 3 reused both remembered keys!
     expect(approvalCalls).toEqual([
-      'cd /workspace/demo-repo && custom-lint check && custom-fmt verify'
+      'cd /workspace/demo-repo && git push origin feat && brew upgrade jq'
     ]);
-    expect(sessionAllowRules.has('run_shell:custom-lint')).toBe(true);
-    expect(sessionAllowRules.has('run_shell:custom-fmt')).toBe(true);
+    expect(sessionAllowRules.has('run_shell:git push')).toBe(true);
+    expect(sessionAllowRules.has('run_shell:brew upgrade')).toBe(true);
     expect(sessionAllowRules.has('run_shell:cd')).toBe(false);
+    expect(persistedRuleSnapshots).toHaveLength(1);
+    expect(persistedRuleSnapshots[0]).toContain('run_shell:git push');
+    expect(persistedRuleSnapshots[0]).toContain('run_shell:brew upgrade');
   });
 
   it('repairOrphanToolCalls heals mid-history, tail, and partial orphan tool_calls non-destructively and idempotently', () => {

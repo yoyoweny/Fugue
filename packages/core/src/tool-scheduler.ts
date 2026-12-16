@@ -636,6 +636,8 @@ export interface ScheduleToolCallsParams {
   verificationHooks?: readonly PostToolVerificationHook[];
   permissionPolicy?: ExecutionPermissionPolicy;
   sessionAllowRules: Set<string>;
+  /** Optional persistence hook invoked whenever `rememberForSession: true` adds new rules. */
+  onSessionAllowRulesChanged?: (rules: readonly string[]) => void | Promise<void>;
   approvalHandler?: ApprovalHandler;
   userChoiceHandler?: UserChoiceHandler;
   doomLoop: DoomLoopDetector;
@@ -669,6 +671,7 @@ export async function* scheduleToolCalls(
     verificationHooks,
     permissionPolicy,
     sessionAllowRules,
+    onSessionAllowRulesChanged,
     approvalHandler,
     userChoiceHandler,
     doomLoop,
@@ -886,8 +889,15 @@ export async function* scheduleToolCalls(
             if (approved && decision.rememberForSession) {
               const keysToRemember =
                 perm.ruleKeys && perm.ruleKeys.length > 0 ? perm.ruleKeys : [perm.ruleKey];
+              let added = false;
               for (const key of keysToRemember) {
-                sessionAllowRules.add(key);
+                if (!sessionAllowRules.has(key)) {
+                  sessionAllowRules.add(key);
+                  added = true;
+                }
+              }
+              if (added && onSessionAllowRulesChanged !== undefined) {
+                await onSessionAllowRulesChanged(Array.from(sessionAllowRules));
               }
             }
             yield await emit({

@@ -3034,10 +3034,10 @@ export class WorkbenchStore {
     }
 
     const activeAgent = this.state.agents.find((a) => a.agentId === targetAgentId);
-    if (activeAgent && activeAgent.lifecycleState === 'AWAITING_APPROVAL') {
-      return;
-    }
-    const isMidRunSteer = activeAgent?.lifecycleState === 'WORKING';
+    const isAwaitingApprovalSteer =
+      activeAgent?.lifecycleState === 'AWAITING_APPROVAL' ||
+      this.state.approvals.some((a) => a.agentId === targetAgentId && a.status === 'pending');
+    const isMidRunSteer = activeAgent?.lifecycleState === 'WORKING' || isAwaitingApprovalSteer;
 
     const targetProjectId =
       options?.projectId?.trim() ||
@@ -3116,6 +3116,19 @@ export class WorkbenchStore {
       agents: prev.agents.map((a) =>
         a.agentId === targetAgentId ? { ...a, lifecycleState: 'WORKING' } : a
       ),
+      ...(isAwaitingApprovalSteer
+        ? {
+            approvals: prev.approvals.map((a) =>
+              a.agentId === targetAgentId && a.status === 'pending'
+                ? {
+                    ...a,
+                    status: 'rejected',
+                    feedback: `Superseded by new user instruction: ${prompt}`
+                  }
+                : a
+            )
+          }
+        : {}),
       agentActivityById: isMidRunSteer
         ? {
             ...prev.agentActivityById,

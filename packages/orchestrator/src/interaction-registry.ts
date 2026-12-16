@@ -307,6 +307,35 @@ export class InteractionRegistry {
     };
   }
 
+  /**
+   * v0.6.1: Declines and removes all unsettled in-memory pending tool approvals for
+   * `(projectId, agentId)` when the user submits a new live steering prompt in the composer.
+   */
+  async supersedePendingApprovalsForAgent(
+    projectId: string,
+    agentId: string,
+    feedback: string
+  ): Promise<ApprovalRequest[]> {
+    const superseded: ApprovalRequest[] = [];
+    for (const [key, entry] of this.pendingApprovals.entries()) {
+      if (entry.request.projectId !== projectId || entry.request.agentId !== agentId) {
+        continue;
+      }
+      this.pendingApprovals.delete(key);
+      if (entry.settled) {
+        continue;
+      }
+      entry.settled = true;
+      entry.cleanupAbort?.();
+      superseded.push(entry.request);
+      entry.resolve({ approved: false, feedback });
+    }
+    if (superseded.length > 0) {
+      await this.orchestrator.updateAgentLifecycleState(agentId, 'WORKING').catch(() => {});
+    }
+    return superseded;
+  }
+
   async cleanupPendingApprovalsForRun(
     projectId: string,
     agentId: string,

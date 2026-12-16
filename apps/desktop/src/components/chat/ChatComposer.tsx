@@ -2028,9 +2028,18 @@ export function ChatComposer({
                     ) : (
                       <button
                         type="submit"
+                        data-testid="composer-submit-btn"
                         disabled={!canSendPayload || isSendBlocked}
-                        aria-label={m.composer.send}
-                        title={m.composer.send}
+                        aria-label={
+                          isAwaitingApproval || activeAgentPendingApprovalsCount > 0
+                            ? m.composer.steer
+                            : m.composer.send
+                        }
+                        title={
+                          isAwaitingApproval || activeAgentPendingApprovalsCount > 0
+                            ? m.composer.steer
+                            : m.composer.send
+                        }
                         className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
                       >
                         <ArrowUp size={15} weight="bold" aria-hidden="true" />
