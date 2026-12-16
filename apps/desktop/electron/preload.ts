@@ -29,6 +29,14 @@ const fugueDesktop = {
   pickKbFile: () => ipcRenderer.invoke('dialog:pick-kb-file'),
   pickChatAttachments: () => ipcRenderer.invoke('dialog:pick-chat-attachments'),
 
+  // Native window controls (Windows frameless titlebar)
+  windowMinimize: () => ipcRenderer.invoke('window:minimize'),
+  windowToggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
+  windowClose: () => ipcRenderer.invoke('window:close'),
+  windowIsMaximized: () => ipcRenderer.invoke('window:is-maximized'),
+  onWindowMaximizedChanged: (listener: (maximized: boolean) => void) =>
+    subscribeChannel<boolean>('window:maximized-changed', listener),
+
   // Native find-in-page (`Cmd/Ctrl+F`)
   findInPage: (
     text: string,

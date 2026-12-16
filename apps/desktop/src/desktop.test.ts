@@ -4,9 +4,11 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   createEventEnvelope,
+  type AcpAgentDescriptor,
   type AgentInstanceSummary,
   type AgentPlanSnapshot,
   type AnchoredStateCard,
+  type CloudConnectionStatus,
   type EventEnvelope,
   type ModelProfile,
   type ProjectWorkspace,
@@ -14,7 +16,14 @@ import {
   type SessionSearchHit,
   type SwarmSessionSnapshot
 } from '@fugue/protocol';
-import { ChatStage } from './components/ChatStage';
+import {
+  ChatStage,
+  buildEngineModelKey,
+  buildGroupedModelSelectorOptions,
+  buildRemoteEngineKey,
+  parseRemoteEngineKey
+} from './components/ChatStage';
+import { formatEngineLabel } from './i18n';
 import {
   CommandPalette,
   buildCommandPaletteItems,
@@ -7314,5 +7323,420 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
     ).toBe(msgCountBefore);
 
     store.dispose();
+  });
+
+  it('v0.7.0 dispatches all 13 acp.* and cloud.* JSON-RPC methods from DaemonGatewayClient', async () => {
+    const calls: Array<{ method: string; params: unknown }> = [];
+    const fetchMock: FetchFn = async (_input, init) => {
+      const req = JSON.parse(String(init?.body ?? '{}')) as {
+        id: number;
+        method: string;
+        params?: unknown;
+      };
+      calls.push({ method: req.method, params: req.params });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: { ok: true, method: req.method }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55300',
+      daemonToken: 't'.repeat(64),
+      fetchImpl: fetchMock
+    });
+
+    await client.listAcpAgents();
+    await client.configureAcpAgent({ id: 'claude-code', enabled: true, probeNow: true });
+    await client.removeCustomAcpAgent({ id: 'my-agent' });
+    await client.getCloudStatus();
+    await client.requestCloudEmailCode({ email: 'dev@example.invalid' });
+    await client.verifyCloudEmail({ email: 'dev@example.invalid', code: '123456' });
+    await client.startCloudOAuth({ provider: 'github' });
+    await client.completeCloudOAuth({ provider: 'github', code: 'oauth-code', state: 'st-1' });
+    await client.logoutCloud();
+    await client.unlockCloudSync({ passphrase: 'demo-passphrase-value' });
+    await client.syncCloudNow();
+    await client.setCloudHostRelay({ enabled: true, deviceName: 'Studio Mac' });
+    await client.proxyRemoteRpc({
+      targetDeviceId: 'dev-home-mac',
+      method: 'session.send',
+      params: { prompt: 'hello' }
+    });
+
+    expect(calls.map((c) => c.method)).toEqual([
+      'acp.listAgents',
+      'acp.configureAgent',
+      'acp.removeCustomAgent',
+      'cloud.getStatus',
+      'cloud.requestEmailCode',
+      'cloud.verifyEmail',
+      'cloud.startOAuth',
+      'cloud.completeOAuth',
+      'cloud.logout',
+      'cloud.unlockSync',
+      'cloud.syncNow',
+      'cloud.setHostRelay',
+      'cloud.proxyRemoteRpc'
+    ]);
+    expect(calls[1]?.params).toEqual({ id: 'claude-code', enabled: true, probeNow: true });
+    expect(calls[12]?.params).toEqual({
+      targetDeviceId: 'dev-home-mac',
+      method: 'session.send',
+      params: { prompt: 'hello' }
+    });
+  });
+
+  it('v0.7.0 wires ACP agents, Cloud E2EE sync state, remote host proxy routing, and ACP snapshot persistence in WorkbenchStore', async () => {
+    const emptyDataset = {
+      ...createDemoWorkbenchSnapshot(),
+      configuredModels: [],
+      bridgeStatuses: []
+    };
+    const store = new WorkbenchStore(emptyDataset);
+    expect(store.hasAnyActiveModel()).toBe(false);
+
+    // 1. Enabling an ACP agent unlocks active models & supports custom ACP removal
+    const configured = await store.configureAcpAgent({
+      id: 'claude-code',
+      presetId: 'claude-code',
+      enabled: true,
+      probeNow: true
+    });
+    expect(configured.engineType).toBe('acp:claude-code');
+    expect(configured.enabled).toBe(true);
+    expect(configured.available).toBe(true);
+    expect(store.hasAnyActiveModel()).toBe(true);
+
+    const custom = await store.configureAcpAgent({
+      id: 'my-cli',
+      presetId: 'custom',
+      displayName: 'My CLI',
+      command: 'my-cli',
+      args: ['--acp'],
+      enabled: true,
+      probeNow: true
+    });
+    expect(custom.engineType).toBe('acp:custom:my-cli');
+    expect(store.getSnapshot().acpAgents.some((a) => a.id === 'my-cli')).toBe(true);
+    expect(await store.removeCustomAcpAgent('my-cli')).toBe(true);
+    expect(store.getSnapshot().acpAgents.some((a) => a.id === 'my-cli')).toBe(false);
+
+    // 2. Fallback event flips quotaExhausted on matching ACP agent
+    const agent = store.getSnapshot().agents[0]!;
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 8_801,
+        projectId: agent.projectId,
+        agentId: agent.agentId,
+        runId: 'run-acp-quota',
+        payload: {
+          type: 'bridge.fallback',
+          fromEngine: 'acp:claude-code',
+          toModelId: 'deepseek-flash',
+          reason: 'quota_exhausted',
+          detail: 'Claude Pro quota reached'
+        }
+      })
+    );
+    expect(
+      store.getSnapshot().acpAgents.find((a) => a.engineType === 'acp:claude-code')?.quotaExhausted
+    ).toBe(true);
+
+    // 3. Cloud auth -> E2EE unlock -> host relay toggle -> logout lifecycle
+    const loggedIn = await store.verifyCloudEmail({
+      email: 'alice@example.invalid',
+      code: '123456',
+      displayName: 'Alice'
+    });
+    expect(loggedIn.loggedIn).toBe(true);
+    expect(loggedIn.user?.displayName).toBe('Alice');
+
+    const unlocked = await store.unlockCloudSync('correct-horse-battery');
+    expect(unlocked.status.e2eeUnlocked).toBe(true);
+    expect(unlocked.syncedDomains).toContain('providers_and_models');
+
+    const relayOn = await store.setCloudHostRelay({ enabled: true, deviceName: 'Office Studio' });
+    expect(relayOn.hostRelayEnabled).toBe(true);
+    expect(relayOn.deviceName).toBe('Office Studio');
+
+    const loggedOut = await store.logoutCloud();
+    expect(loggedOut.loggedIn).toBe(false);
+    expect(loggedOut.e2eeUnlocked).toBe(false);
+
+    // 4. Workspace snapshot preserves acp:* draft engine types across restarts
+    const memMap = new Map<string, string>();
+    const storage: StorageLike = {
+      getItem: (k) => memMap.get(k) ?? null,
+      setItem: (k, v) => {
+        memMap.set(k, v);
+      }
+    };
+    const acpSnapshot: WorkspaceSnapshotV1 = {
+      version: 1,
+      savedAt: Date.now(),
+      activeProjectId: '',
+      activeAgentId: '',
+      activeMainView: 'chat',
+      newChatDraft: {
+        projectId: null,
+        baseBranch: null,
+        isolationMode: 'shared_tree',
+        engineType: 'acp:claude-code',
+        modelId: 'claude-sonnet-4-5',
+        reasoningEffort: 'default'
+      },
+      sidebarOpen: true,
+      collapsedProjects: [],
+      pinnedProjectIds: [],
+      unreadAgentIds: [],
+      inspectorOpen: false,
+      rightPanelTab: 'inspector',
+      workbenchTabsByAgent: {},
+      activeWorkbenchTabIdByAgent: {},
+      draftsByKey: {},
+      unsentAttachmentsByKey: {},
+      scrollTopByAgent: {}
+    };
+    expect(writeWorkspaceSnapshot(acpSnapshot, storage)).toBe(true);
+    const restoredSnapshot = readWorkspaceSnapshot(storage);
+    expect(restoredSnapshot?.newChatDraft?.engineType).toBe('acp:claude-code');
+
+    // 5. Remote Host-Node target routes sendPrompt over cloud.proxyRemoteRpc cleanly
+    const proxiedCalls: Array<{ targetDeviceId: string; method: string; params?: unknown }> = [];
+    const proxyClient = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55301',
+      daemonToken: 'p'.repeat(64),
+      fetchImpl: async (_input, init) => {
+        const req = JSON.parse(String(init?.body ?? '{}')) as {
+          id: number;
+          method: string;
+          params?: { targetDeviceId: string; method: string; params?: unknown };
+        };
+        if (req.method === 'cloud.proxyRemoteRpc' && req.params) {
+          proxiedCalls.push(req.params);
+          const result =
+            req.params.method === 'agent.createStandaloneChat'
+              ? { result: { agentId: 'remote-ag-42' } }
+              : { result: { accepted: true, runId: 'remote-run-1' } };
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    });
+    const internalStore = store as unknown as {
+      client?: DaemonGatewayClient;
+      setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+    };
+    internalStore.client = proxyClient;
+    internalStore.setState((prev) => ({ ...prev, connectionMode: 'live' }));
+    store.setRemoteExecutionTarget(`agent:${agent.agentId}`, {
+      deviceId: 'dev-home-mac',
+      deviceName: 'Home Mac Studio',
+      engineType: 'acp:claude-code',
+      modelId: 'claude-sonnet-4-5',
+      displayName: 'Claude Code'
+    });
+    await store.sendPrompt('Run full repo tests remotely', { agentId: agent.agentId });
+    expect(proxiedCalls.map((c) => `${c.targetDeviceId}:${c.method}`)).toEqual([
+      'dev-home-mac:agent.createStandaloneChat',
+      'dev-home-mac:session.send'
+    ]);
+    expect(proxiedCalls[1]?.params).toEqual({
+      projectId: GENERAL_PROJECT_ID,
+      agentId: 'remote-ag-42',
+      prompt: 'Run full repo tests remotely'
+    });
+    const lastLocalMsg = store
+      .getSnapshot()
+      .messages.filter((m) => m.agentId === agent.agentId)
+      .at(-1);
+    expect(lastLocalMsg?.text).toContain('Home Mac Studio · Claude Code');
+
+    store.dispose();
+  });
+
+  it('v0.7.0 builds 3-bucket human-centric grouped model selector options and formats all acp:* engine labels', () => {
+    const defaultCaps = {
+      supportsInteractiveApproval: true,
+      supportsSessionHistory: true,
+      supportsMidRunModelSwitch: true,
+      supportsTokenUsage: true
+    };
+    const acpAgents: AcpAgentDescriptor[] = [
+      {
+        engineType: 'acp:claude-code',
+        presetId: 'claude-code',
+        id: 'claude-code',
+        displayName: 'Claude Code',
+        enabled: true,
+        available: true,
+        command: 'npx',
+        args: ['-y', '@zed-industries/claude-code-acp'],
+        defaultModel: 'claude-sonnet-4-5',
+        capabilities: defaultCaps
+      },
+      {
+        engineType: 'acp:codex',
+        presetId: 'codex',
+        id: 'codex',
+        displayName: 'Codex',
+        enabled: true,
+        available: true,
+        quotaExhausted: true,
+        command: 'npx',
+        args: ['-y', '@zed-industries/codex-acp'],
+        defaultModel: 'gpt-5.3-codex',
+        capabilities: defaultCaps
+      },
+      {
+        engineType: 'acp:gemini',
+        presetId: 'gemini',
+        id: 'gemini',
+        displayName: 'Gemini CLI',
+        enabled: false,
+        available: false,
+        command: 'gemini',
+        args: ['--experimental-acp'],
+        capabilities: defaultCaps
+      }
+    ];
+    const cloudStatus: CloudConnectionStatus = {
+      loggedIn: true,
+      serverUrl: 'https://cloud.fugue.dev',
+      deviceId: 'dev-laptop',
+      deviceName: 'Travel Laptop',
+      hostRelayEnabled: false,
+      relayConnected: true,
+      e2eeUnlocked: true,
+      availableOAuthProviders: ['github', 'google', 'apple'],
+      devices: [
+        {
+          deviceId: 'dev-laptop',
+          name: 'Travel Laptop',
+          platform: 'macos',
+          isHostNode: true,
+          online: true,
+          lastSeenAt: Date.now(),
+          activeRunCount: 0,
+          engines: [
+            { engineType: 'acp:claude-code', displayName: 'Claude Code', available: true }
+          ]
+        },
+        {
+          deviceId: 'dev-home-mac',
+          name: 'Home Mac Studio',
+          platform: 'macos',
+          isHostNode: true,
+          online: true,
+          lastSeenAt: Date.now(),
+          activeRunCount: 1,
+          engines: [
+            {
+              engineType: 'acp:claude-code',
+              displayName: 'Claude Code',
+              modelId: 'claude-sonnet-4-5',
+              available: true
+            }
+          ]
+        },
+        {
+          deviceId: 'dev-offline-win',
+          name: 'Offline Windows',
+          platform: 'windows',
+          isHostNode: true,
+          online: false,
+          lastSeenAt: Date.now() - 60_000,
+          activeRunCount: 0,
+          engines: [
+            { engineType: 'acp:codex', displayName: 'Codex', available: true }
+          ]
+        }
+      ]
+    };
+    const enabledModels: ProviderModelConfigItem[] = [
+      {
+        modelId: 'deepseek-flash',
+        displayName: 'DeepSeek Flash',
+        provider: 'openai-compat',
+        providerId: 'deepseek',
+        dialect: 'deepseek-reasoning',
+        enabled: true,
+        maxContextWindow: 1_048_576,
+        effectiveContextLimit: 512_000,
+        maxOutputTokens: 65_536,
+        trustDomain: 'public_cloud'
+      }
+    ];
+
+    const opts = buildGroupedModelSelectorOptions({
+      locale: 'zh-CN',
+      acpAgents,
+      // Legacy bridge:codex must be deduped because acp:codex is already enabled
+      enabledBridges: [
+        {
+          engineType: 'bridge:codex',
+          enabled: true,
+          available: true,
+          model: 'gpt-6.3-astra',
+          quotaExhausted: false
+        }
+      ],
+      enabledModels,
+      models: [],
+      cloudStatus,
+      effectiveEngineType: 'native',
+      effectiveModelId: 'deepseek-flash'
+    });
+
+    // Exact 3-bucket ordering with legacy codex deduplicated, self/offline devices excluded
+    expect(opts.map((o) => o.group)).toEqual([
+      '原厂智能体 · 本机订阅',
+      '原厂智能体 · 本机订阅',
+      '我的其他在线设备',
+      'API 直连模型'
+    ]);
+    expect(opts[0]?.value).toBe(buildEngineModelKey('acp:claude-code', 'claude-sonnet-4-5'));
+    expect(opts[0]?.badge).toBe('订阅');
+    expect(opts[1]?.value).toBe(buildEngineModelKey('acp:codex', 'gpt-5.3-codex'));
+    expect(opts[1]?.badge).toBe('配额已满 · 已回退');
+    expect(opts[1]?.badgeTone).toBe('amber');
+    expect(opts[2]?.value).toBe(
+      buildRemoteEngineKey('dev-home-mac', 'acp:claude-code', 'claude-sonnet-4-5')
+    );
+    expect(opts[2]?.label).toBe('Home Mac Studio · Claude Code');
+    expect(opts[3]?.value).toBe(buildEngineModelKey('native', 'deepseek-flash'));
+
+    // Remote key round-trip parser
+    expect(parseRemoteEngineKey(opts[2]!.value)).toEqual({
+      deviceId: 'dev-home-mac',
+      engineType: 'acp:claude-code',
+      modelId: 'claude-sonnet-4-5'
+    });
+    expect(parseRemoteEngineKey('native::deepseek-flash')).toBeNull();
+
+    // Thinking capability & engine label formatting for all ACP variants
+    expect(resolveActiveThinkingCapability('acp:codex', 'gpt-5.3-codex', [], []).mode).toBe(
+      'effort_levels'
+    );
+    expect(
+      resolveActiveThinkingCapability('acp:claude-code', 'claude-sonnet-4-5', [], []).mode
+    ).toBe('none');
+    expect(formatEngineLabel('acp:claude-code', 'zh-CN')).toBe('Claude Code');
+    expect(formatEngineLabel('acp:codex', 'en')).toBe('Codex');
+    expect(formatEngineLabel('acp:gemini', 'zh-CN')).toBe('Gemini CLI');
+    expect(formatEngineLabel('acp:dsh', 'en')).toBe('DeepSeek Harness');
+    expect(formatEngineLabel('acp:opencode', 'zh-CN')).toBe('OpenCode');
+    expect(formatEngineLabel('acp:custom:my-agent', 'en')).toBe('my-agent');
   });
 });

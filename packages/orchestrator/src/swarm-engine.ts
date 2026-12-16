@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto';
 import {
   clampSwarmMaxWorkers,
   DEFAULT_SWARM_MAX_WORKERS,
+  isExternalEngineType,
+  isValidAgentEngineType,
+  type AgentEngineType,
   type AgentInstanceSummary,
   type CollabGroupMember,
   type SandboxedTool,
@@ -861,6 +864,11 @@ export class SwarmEngine {
               type: 'string',
               description: 'Optional explicit modelId (may use a different provider/model than the coordinator).'
             },
+            engineType: {
+              type: 'string',
+              description:
+                'Optional worker runtime engine (e.g. "native", "acp:claude-code", "acp:codex", "acp:gemini", "acp:dsh", "acp:opencode", or "acp:custom:<id>") enabling cross-vendor Swarm teams.'
+            },
             workspaceMode: {
               type: 'string',
               enum: ['inherit', 'worktree'],
@@ -889,6 +897,16 @@ export class SwarmEngine {
           const roleDirective = readRequiredString(args, 'roleDirective');
           const brief = readRequiredString(args, 'brief');
           const requestedModelId = readOptionalString(args, 'modelId')?.trim();
+          const rawEngineType = readOptionalString(args, 'engineType')?.trim();
+          if (rawEngineType !== undefined && rawEngineType.length > 0 && !isValidAgentEngineType(rawEngineType)) {
+            throw new TypeError(
+              `Argument "engineType" must be a valid AgentEngineType (native, acp:claude-code, acp:codex, acp:gemini, acp:dsh, acp:opencode, acp:custom:<id>), got "${rawEngineType}".`
+            );
+          }
+          const requestedEngineType =
+            rawEngineType && rawEngineType.length > 0
+              ? (rawEngineType as AgentEngineType)
+              : undefined;
           const rawWorkspaceMode = readOptionalString(args, 'workspaceMode');
           if (
             rawWorkspaceMode !== undefined &&
@@ -908,6 +926,7 @@ export class SwarmEngine {
             roleDirective,
             brief,
             ...(requestedModelId && requestedModelId.length > 0 ? { modelId: requestedModelId } : {}),
+            ...(requestedEngineType !== undefined ? { engineType: requestedEngineType } : {}),
             workspaceMode,
             ...(title && title.length > 0 ? { title } : {}),
             ...(goal && goal.length > 0 ? { goal } : {}),
@@ -1119,6 +1138,7 @@ export class SwarmEngine {
     roleDirective: string;
     brief: string;
     modelId?: string;
+    engineType?: AgentEngineType;
     workspaceMode: SwarmWorkspaceMode;
     title?: string;
     goal?: string;
@@ -1177,7 +1197,24 @@ export class SwarmEngine {
       );
     }
 
-    const resolvedModelId = params.modelId?.trim() || coordinator.modelId;
+    const trimmedRequestedModel = params.modelId?.trim();
+    const resolvedEngineType: AgentEngineType =
+      params.engineType ??
+      (trimmedRequestedModel && isExternalEngineType(trimmedRequestedModel)
+        ? trimmedRequestedModel
+        : !trimmedRequestedModel
+          ? coordinator.engineType
+          : 'native');
+    if (!isValidAgentEngineType(resolvedEngineType)) {
+      throw new OrchestratorValidationError(
+        `Unsupported Swarm worker engineType: "${String(resolvedEngineType)}".`
+      );
+    }
+    const resolvedModelId =
+      trimmedRequestedModel ||
+      (resolvedEngineType !== 'native' && coordinator.engineType !== resolvedEngineType
+        ? resolvedEngineType
+        : coordinator.modelId);
     let effectiveWorkspaceMode: SwarmWorkspaceMode = 'inherit';
     let worktreePath: string | undefined;
     let worktreeBranch: string | undefined;
@@ -1238,7 +1275,7 @@ export class SwarmEngine {
       workerAgent = await this.orchestrator.createAgent({
         projectId: params.projectId,
         displayName: `Swarm · @${params.name}`,
-        engineType: 'native',
+        engineType: resolvedEngineType,
         modelId: resolvedModelId,
         isolationMode: effectiveWorkspaceMode === 'worktree' ? 'git_worktree' : 'shared_tree',
         ...(worktreePath !== undefined ? { worktreePath } : {}),

@@ -139,6 +139,7 @@ function registerAppProtocol(): void {
 
 function createMainWindow(): BrowserWindow {
   const isMac = process.platform === 'darwin';
+  const isWin = process.platform === 'win32';
   const savedWindowState = loadValidatedWindowState();
   const win = new BrowserWindow({
     ...(savedWindowState.x !== undefined && savedWindowState.y !== undefined
@@ -156,7 +157,12 @@ function createMainWindow(): BrowserWindow {
           titleBarStyle: 'hiddenInset' as const,
           trafficLightPosition: { x: 14, y: 14 }
         }
-      : {}),
+      : isWin
+        ? {
+            titleBarStyle: 'hidden' as const,
+            autoHideMenuBar: true
+          }
+        : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -190,6 +196,14 @@ function createMainWindow(): BrowserWindow {
       });
     }
   });
+
+  const emitMaximizedState = () => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('window:maximized-changed', win.isMaximized());
+    }
+  };
+  win.on('maximize', emitMaximizedState);
+  win.on('unmaximize', emitMaximizedState);
 
   // Never allow the main renderer window to navigate away to external sites
   win.webContents.on('will-navigate', (event, navUrl) => {
@@ -440,6 +454,32 @@ function registerIpcHandlers(): void {
 
     return picked;
   });
+
+  // Window controls (used by custom frameless Monochrome Studio titlebar on Windows)
+  ipcMain.handle('window:minimize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.minimize();
+    }
+  });
+  ipcMain.handle('window:toggle-maximize', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return false;
+    }
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    } else {
+      mainWindow.maximize();
+    }
+    return mainWindow.isMaximized();
+  });
+  ipcMain.handle('window:close', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.close();
+    }
+  });
+  ipcMain.handle('window:is-maximized', () =>
+    Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized())
+  );
 
   // Native find-in-page (`Cmd/Ctrl+F`)
   ipcMain.handle(

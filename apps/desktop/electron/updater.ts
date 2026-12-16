@@ -82,9 +82,11 @@ export class ElectronUpdaterController {
     this.beforeInstallShutdown = beforeInstallShutdown;
 
     // Store explicitly drives check -> download (with progress bar) -> restart
+    // Keep differential `.zip.blockmap` (macOS) & `.exe.blockmap` (Windows NSIS) enabled.
     autoUpdater.autoDownload = false;
     autoUpdater.autoInstallOnAppQuit = false;
     autoUpdater.allowDowngrade = false;
+    autoUpdater.disableDifferentialDownload = false;
     this.applyChannel(readPersistedUpdateChannel());
 
     autoUpdater.on('download-progress', (progress: ProgressInfo) => {

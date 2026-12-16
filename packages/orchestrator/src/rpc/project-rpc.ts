@@ -32,7 +32,7 @@ import {
   readRpcOptionalString,
   readRpcOptionalWorktreeDeleteAction,
   readRpcRequiredString,
-  VALID_AGENT_ENGINE_TYPES,
+  isSupportedRpcAgentEngineType,
   VALID_ISOLATION_MODES
 } from './rpc-utils.js';
 
@@ -364,12 +364,9 @@ export function registerProjectAndAgentRpcMethods(ctx: ProjectRpcRegistrationCon
     const agentId = readRpcRequiredString(params, 'agentId');
     const displayName = readRpcOptionalString(params, 'displayName');
     const rawEngineType = readRpcOptionalString(params, 'engineType');
-    if (
-      rawEngineType !== undefined &&
-      !VALID_AGENT_ENGINE_TYPES.has(rawEngineType as AgentEngineType)
-    ) {
+    if (rawEngineType !== undefined && !isSupportedRpcAgentEngineType(rawEngineType)) {
       throw new OrchestratorValidationError(
-        `RPC parameter "engineType" must be native|bridge:opencode|bridge:codex, got "${rawEngineType}".`
+        `RPC parameter "engineType" must be native|bridge:opencode|bridge:codex|acp:<preset>|acp:custom:<id>, got "${rawEngineType}".`
       );
     }
     const modelId = readRpcOptionalString(params, 'modelId');
@@ -663,12 +660,9 @@ export function registerProjectAndAgentRpcMethods(ctx: ProjectRpcRegistrationCon
       const displayName =
         rawDisplayName && rawDisplayName.trim().length > 0 ? rawDisplayName.trim() : 'New Chat';
       const rawEngineType = readRpcOptionalString(params, 'engineType');
-      if (
-        rawEngineType !== undefined &&
-        !VALID_AGENT_ENGINE_TYPES.has(rawEngineType as AgentEngineType)
-      ) {
+      if (rawEngineType !== undefined && !isSupportedRpcAgentEngineType(rawEngineType)) {
         throw new OrchestratorValidationError(
-          `RPC parameter "engineType" must be native|bridge:opencode|bridge:codex, got "${rawEngineType}".`
+          `RPC parameter "engineType" must be native|bridge:opencode|bridge:codex|acp:<preset>|acp:custom:<id>, got "${rawEngineType}".`
         );
       }
       const engineType = (rawEngineType as AgentEngineType | undefined) ?? 'native';

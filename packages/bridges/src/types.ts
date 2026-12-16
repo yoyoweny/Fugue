@@ -1,6 +1,7 @@
 import type {
   AgentEngineType,
   BridgeRuntimeCapabilities,
+  CrossEngineContextHandoff,
   EventEnvelope,
   ExecutionPermissionMode,
   ReasoningEffortLevel
@@ -22,6 +23,21 @@ export type BridgeFetchLike = (
   init?: BridgeFetchRequestInit
 ) => Promise<Response>;
 
+export interface BridgePermissionDecision {
+  approved: boolean;
+  rememberForSession?: boolean;
+  feedback?: string;
+}
+
+export type BridgeApprovalHandler = (req: {
+  projectId: string;
+  agentId: string;
+  runId: string;
+  callId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}) => Promise<BridgePermissionDecision>;
+
 export interface BridgeDispatchParams {
   projectId: string;
   agentId: string;
@@ -38,6 +54,10 @@ export interface BridgeDispatchParams {
   reasoningEffort?: ReasoningEffortLevel;
   /** Optional per-turn execution permission mode mapped honestly to bridge sandbox/approval flags (`P1-17`). */
   permissionMode?: ExecutionPermissionMode;
+  /** Optional interactive permission callback for ACP `session/request_permission` requests. */
+  approvalHandler?: BridgeApprovalHandler;
+  /** Optional cross-engine context handoff prepended when switching engines mid-conversation. */
+  contextHandoff?: CrossEngineContextHandoff;
   signal?: AbortSignal;
 }
 

@@ -10,6 +10,9 @@ import {
   DEFAULT_REASONING_EFFORTS,
   DEFAULT_SWARM_MAX_WORKERS,
   inferProviderAccountId,
+  isAcpEngineType,
+  isExternalEngineType,
+  isValidAgentEngineType,
   MAX_SWARM_MAX_WORKERS,
   MIN_SWARM_MAX_WORKERS,
   normalizeExecutionPermissionMode,
@@ -17,13 +20,20 @@ import {
   resolveAllowedClearanceTiers,
   resolveModelThinkingSupport,
   validateSweetSpotConfig,
+  ALL_CLOUD_SYNC_DOMAINS,
+  type AcpAgentDescriptor,
+  type AgentEngineType,
   type AgentInstanceSummary,
   type AgentPlanSnapshot,
   type AgentUpdateConfigRpcParams,
   type AnchoredStateCard,
   type CanonicalMessage,
   type ChatFileAttachment,
+  type CloudConnectionStatus,
+  type CloudRelayFrame,
   type ContextProjectionTelemetry,
+  type CrossEngineContextHandoff,
+  type E2eeEncryptedEnvelope,
   type GeneralUserPreferences,
   type McpListServersRpcResult,
   type MemoryUpdateRpcParams,
@@ -827,5 +837,87 @@ describe('@fugue/protocol core invariants', () => {
     expect(importResult.importedSkills).toBe(2);
     expect(memParams.scope).toBe('project');
     expect(memResult.ok).toBe(true);
+  });
+
+  it('supports v0.7.0 Universal ACP engine types, descriptors, E2EE envelopes, and Cloud Relay frames', () => {
+    const engines: AgentEngineType[] = [
+      'native',
+      'bridge:opencode',
+      'bridge:codex',
+      'acp:claude-code',
+      'acp:codex',
+      'acp:gemini',
+      'acp:dsh',
+      'acp:opencode',
+      'acp:custom:my-agent'
+    ];
+    expect(engines.every((e) => isValidAgentEngineType(e))).toBe(true);
+    expect(isAcpEngineType('acp:claude-code')).toBe(true);
+    expect(isAcpEngineType('acp:custom:my-agent')).toBe(true);
+    expect(isAcpEngineType('acp:custom:')).toBe(false);
+    expect(isAcpEngineType('bridge:codex')).toBe(false);
+    expect(isExternalEngineType('native')).toBe(false);
+    expect(isExternalEngineType('acp:gemini')).toBe(true);
+    expect(isExternalEngineType('bridge:opencode')).toBe(true);
+    expect(isValidAgentEngineType('unknown:foo')).toBe(false);
+
+    const descriptor: AcpAgentDescriptor = {
+      engineType: 'acp:claude-code',
+      presetId: 'claude-code',
+      id: 'claude-code',
+      displayName: 'Claude Code',
+      enabled: true,
+      available: true,
+      command: 'claude',
+      args: ['--acp'],
+      capabilities: {
+        supportsInteractiveApproval: true,
+        supportsSessionHistory: false,
+        supportsMidRunModelSwitch: false,
+        supportsTokenUsage: true
+      }
+    };
+    const handoff: CrossEngineContextHandoff = {
+      fromEngine: 'acp:claude-code',
+      toEngine: 'acp:codex',
+      summaryMarkdown: 'Summary',
+      recentTurnCount: 3
+    };
+    const envelope: E2eeEncryptedEnvelope = {
+      version: 1,
+      kdfSaltBase64: 'AAAA',
+      ivBase64: 'BBBB',
+      ciphertextBase64: 'CCCC',
+      authTagBase64: 'DDDD',
+      keyFingerprint: 'fp_123',
+      revision: 1,
+      updatedAt: 1_700_000_000_000,
+      updatedByDeviceId: 'dev_mac_1'
+    };
+    const relayFrame: CloudRelayFrame = {
+      type: 'relay.rpc_request',
+      requestId: 'req_1',
+      sourceDeviceId: 'dev_ios_1',
+      targetDeviceId: 'dev_mac_1',
+      method: 'session.send',
+      encryptedPayload: envelope
+    };
+    const cloudStatus: CloudConnectionStatus = {
+      loggedIn: true,
+      serverUrl: 'https://cloud.example.test',
+      deviceId: 'dev_mac_1',
+      deviceName: 'MacBook Pro',
+      hostRelayEnabled: true,
+      relayConnected: true,
+      e2eeUnlocked: true,
+      availableOAuthProviders: ['github', 'google', 'apple'],
+      devices: []
+    };
+
+    expect(ALL_CLOUD_SYNC_DOMAINS).toHaveLength(4);
+    expect(descriptor.presetId).toBe('claude-code');
+    expect(handoff.toEngine).toBe('acp:codex');
+    expect(relayFrame.type).toBe('relay.rpc_request');
+    expect(cloudStatus.hostRelayEnabled).toBe(true);
   });
 });

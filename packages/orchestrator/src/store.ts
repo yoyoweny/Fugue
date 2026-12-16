@@ -8,6 +8,7 @@ import {
 } from '@fugue/core';
 import {
   createEventEnvelope,
+  isValidAgentEngineType,
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   type AgentEngineType,
@@ -197,7 +198,6 @@ export function healInterruptedToolCalls(
 
 type SqlRow = Record<string, unknown>;
 
-const VALID_ENGINE_TYPES = new Set<AgentEngineType>(['native', 'bridge:opencode', 'bridge:codex']);
 const VALID_ISOLATION_MODES = new Set<WorkspaceIsolationMode>(['shared_tree', 'git_worktree']);
 const VALID_LIFECYCLE_STATES = new Set<AgentLifecycleState>([
   'WAITING',
@@ -266,7 +266,7 @@ function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
   const isolationMode = asString(row.isolation_mode, 'isolation_mode') as WorkspaceIsolationMode;
   const lifecycleState = asString(row.lifecycle_state, 'lifecycle_state') as AgentLifecycleState;
 
-  if (!VALID_ENGINE_TYPES.has(engineType)) {
+  if (!isValidAgentEngineType(engineType)) {
     throw new Error(`Invalid engine_type in agents table: ${engineType}`);
   }
   if (!VALID_ISOLATION_MODES.has(isolationMode)) {

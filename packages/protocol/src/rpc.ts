@@ -41,6 +41,33 @@ export type {
   ThinkingMetadataSource,
   ThinkingSupportMode
 } from './models.js';
+export type {
+  AcpConfigureAgentRpcParams,
+  AcpConfigureAgentRpcResult,
+  AcpListAgentsRpcResult,
+  AcpRemoveCustomAgentRpcParams,
+  AcpRemoveCustomAgentRpcResult
+} from './acp.js';
+export type {
+  CloudCompleteOAuthRpcParams,
+  CloudCompleteOAuthRpcResult,
+  CloudConnectionStatus,
+  CloudGetStatusRpcResult,
+  CloudLogoutRpcResult,
+  CloudProxyRemoteRpcParams,
+  CloudProxyRemoteRpcResult,
+  CloudRequestEmailCodeRpcParams,
+  CloudRequestEmailCodeRpcResult,
+  CloudSetHostRelayRpcParams,
+  CloudSetHostRelayRpcResult,
+  CloudStartOAuthRpcParams,
+  CloudStartOAuthRpcResult,
+  CloudSyncNowRpcResult,
+  CloudUnlockSyncRpcParams,
+  CloudUnlockSyncRpcResult,
+  CloudVerifyEmailRpcParams,
+  CloudVerifyEmailRpcResult
+} from './cloud.js';
 
 export interface DaemonHandshakeBeacon {
   port: number;

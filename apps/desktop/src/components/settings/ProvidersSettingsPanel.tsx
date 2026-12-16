@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   ArrowClockwise,
   CaretRight,
@@ -6,6 +6,7 @@ import {
   LockKey,
   MagnifyingGlass,
   Plug,
+  Plus,
   SlidersHorizontal,
   Terminal,
   Trash,
@@ -15,6 +16,10 @@ import {
   computeDefaultEffectiveContextLimit,
   inferProviderAccountId,
   normalizeReasoningEffort,
+  type AcpAgentDescriptor,
+  type AcpConfigureAgentRpcParams,
+  type AcpConfigureAgentRpcResult,
+  type AcpPresetId,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
   type ModelProfile,
@@ -33,13 +38,16 @@ import { SelectMenu } from '../ui/SelectMenu';
 import { Switch } from '../ui/Switch';
 import {
   API_PRESETS,
+  BUILT_IN_ACP_PRESETS,
   EFFORT_LEVELS,
   FLAT_SECTION_HEADING_CLASS,
   INPUT_FIELD_CLASS,
   inferManualDialect,
   inferTrustDomainFromBaseUrl,
+  isAcpSelectionId,
   resolveCredentialForPreset,
   resolveCredentialVisualState,
+  splitCommandArgs,
   type ProviderSelectionId
 } from './shared';
 
@@ -54,6 +62,7 @@ export interface ProvidersSettingsPanelProps {
   vaultError?: string | null;
   onRestartDaemon?: () => Promise<void> | void;
   bridges: BridgeStatusSummary[];
+  acpAgents?: readonly AcpAgentDescriptor[];
   models?: ModelProfile[];
   configuredModels: ProviderModelConfigItem[];
   fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;
@@ -79,6 +88,10 @@ export interface ProvidersSettingsPanelProps {
   onUpdateModelConfig: (params: ModelUpdateConfigRpcParams) => Promise<void>;
   onRemoveModel?: (modelId: string) => Promise<void>;
   onConfigureBridge: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
+  onConfigureAcpAgent?: (
+    params: AcpConfigureAgentRpcParams
+  ) => Promise<AcpAgentDescriptor | AcpConfigureAgentRpcResult | void>;
+  onRemoveCustomAcpAgent?: (id: string) => Promise<boolean | void>;
   onEditModel: (model: ProviderModelConfigItem) => void;
   onModelRemoved: (modelId: string) => void;
   onError: (message: string | null) => void;
@@ -95,6 +108,7 @@ export function ProvidersSettingsPanel({
   vaultError,
   onRestartDaemon,
   bridges,
+  acpAgents,
   models,
   configuredModels,
   fetchedModelsByProvider,
@@ -106,6 +120,8 @@ export function ProvidersSettingsPanel({
   onUpdateModelConfig,
   onRemoveModel,
   onConfigureBridge,
+  onConfigureAcpAgent,
+  onRemoveCustomAcpAgent,
   onEditModel,
   onModelRemoved,
   onError
@@ -159,10 +175,30 @@ export function ProvidersSettingsPanel({
   >({});
   const [bridgeFallbackDrafts, setBridgeFallbackDrafts] = useState<Record<string, string>>({});
 
+  // Universal Native Agents (ACP) drafts
+  const [acpNameDrafts, setAcpNameDrafts] = useState<Record<string, string>>({});
+  const [acpCommandDrafts, setAcpCommandDrafts] = useState<Record<string, string>>({});
+  const [acpArgsDrafts, setAcpArgsDrafts] = useState<Record<string, string>>({});
+  const [acpModelDrafts, setAcpModelDrafts] = useState<Record<string, string>>({});
+  const [acpFallbackDrafts, setAcpFallbackDrafts] = useState<Record<string, string>>({});
+  const [acpAdvancedOpen, setAcpAdvancedOpen] = useState<Record<string, boolean>>({});
+  const [busyAcpId, setBusyAcpId] = useState<string | null>(null);
+  const [removingAcpId, setRemovingAcpId] = useState<string | null>(null);
+  const [newAcpName, setNewAcpName] = useState('');
+  const [newAcpCommand, setNewAcpCommand] = useState('');
+  const [newAcpArgs, setNewAcpArgs] = useState('--acp');
+  const [newAcpModel, setNewAcpModel] = useState('');
+  const [newAcpFallback, setNewAcpFallback] = useState('');
+
   useEffect(() => {
     setFetchStatusNote(null);
     setManualModelDraft('');
     setModelSearchQuery('');
+    setNewAcpName('');
+    setNewAcpCommand('');
+    setNewAcpArgs('--acp');
+    setNewAcpModel('');
+    setNewAcpFallback('');
   }, [resetNonce]);
 
   const activePreset = API_PRESETS.find((p) => p.id === selectedProvider);
@@ -564,6 +600,195 @@ export function ProvidersSettingsPanel({
     ? bridges.find((b) => b.engineType === activeBridgeType)
     : undefined;
 
+  const useNativeAgentsUi = Boolean(
+    onConfigureAcpAgent || (acpAgents && acpAgents.length > 0) || isAcpSelectionId(selectedProvider)
+  );
+
+  const acpAgentByEngine = useMemo(() => {
+    const map = new Map<string, AcpAgentDescriptor>();
+    for (const agent of acpAgents ?? []) {
+      map.set(agent.engineType, agent);
+    }
+    return map;
+  }, [acpAgents]);
+
+  const customAcpAgents = useMemo(
+    () =>
+      (acpAgents ?? []).filter(
+        (agent) => agent.presetId === 'custom' || agent.engineType.startsWith('acp:custom:')
+      ),
+    [acpAgents]
+  );
+
+  const activeAcpPreset = useMemo(
+    () => BUILT_IN_ACP_PRESETS.find((preset) => preset.engineType === selectedProvider),
+    [selectedProvider]
+  );
+
+  const activeAcpDescriptor = useMemo(() => {
+    if (!isAcpSelectionId(selectedProvider) || selectedProvider === 'acp:new') {
+      return undefined;
+    }
+    return acpAgentByEngine.get(selectedProvider);
+  }, [selectedProvider, acpAgentByEngine]);
+
+  const isCreatingCustomAcp = selectedProvider === 'acp:new';
+  const isSelectedCustomAcp = Boolean(
+    !activeAcpPreset &&
+      selectedProvider.startsWith('acp:custom:') &&
+      activeAcpDescriptor
+  );
+  const showAcpAgentDetail = Boolean(activeAcpPreset || isSelectedCustomAcp);
+
+  const handleConfigureAcpAction = async (options: {
+    engineKey: string;
+    id: string;
+    presetId: AcpPresetId | 'custom';
+    fallbackDisplayName: string;
+    defaultCommand: string;
+    defaultArgs: readonly string[];
+    descriptor?: AcpAgentDescriptor;
+    enabled: boolean;
+    probeNow: boolean;
+    fallbackModelOverride?: string;
+    resetCommandDefaults?: boolean;
+  }) => {
+    if (!onConfigureAcpAgent) {
+      return;
+    }
+    onError(null);
+    setBusyAcpId(options.engineKey);
+    try {
+      const commandVal = options.resetCommandDefaults
+        ? options.defaultCommand
+        : (
+            acpCommandDrafts[options.engineKey] ??
+            options.descriptor?.command ??
+            options.defaultCommand
+          ).trim();
+      const rawArgsDraft = acpArgsDrafts[options.engineKey];
+      const argsVal = options.resetCommandDefaults
+        ? [...options.defaultArgs]
+        : rawArgsDraft !== undefined
+          ? splitCommandArgs(rawArgsDraft)
+          : [...(options.descriptor?.args ?? options.defaultArgs)];
+      const nameVal = (
+        acpNameDrafts[options.engineKey] ??
+        options.descriptor?.displayName ??
+        options.fallbackDisplayName
+      ).trim();
+      const rawModelDraft = acpModelDrafts[options.engineKey];
+      const hasModelDraft = rawModelDraft !== undefined;
+      const modelVal = hasModelDraft ? rawModelDraft : options.descriptor?.defaultModel;
+      const fallbackVal =
+        options.fallbackModelOverride !== undefined
+          ? options.fallbackModelOverride
+          : (acpFallbackDrafts[options.engineKey] ?? options.descriptor?.fallbackModelId ?? '');
+
+      await onConfigureAcpAgent({
+        id: options.id,
+        presetId: options.presetId,
+        ...(nameVal ? { displayName: nameVal } : {}),
+        enabled: options.enabled,
+        ...(commandVal ? { command: commandVal } : {}),
+        args: argsVal,
+        ...(modelVal?.trim()
+          ? { defaultModel: modelVal.trim() }
+          : hasModelDraft
+            ? { defaultModel: null }
+            : {}),
+        fallbackModelId: fallbackVal.trim() ? fallbackVal.trim() : null,
+        probeNow: options.probeNow
+      });
+
+      if (options.resetCommandDefaults) {
+        setAcpCommandDrafts((prev) => {
+          const next = { ...prev };
+          delete next[options.engineKey];
+          return next;
+        });
+        setAcpArgsDrafts((prev) => {
+          const next = { ...prev };
+          delete next[options.engineKey];
+          return next;
+        });
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAcpId(null);
+    }
+  };
+
+  const handleCreateCustomAcpSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!onConfigureAcpAgent) {
+      return;
+    }
+    const cleanName = newAcpName.trim();
+    const cleanCommand = newAcpCommand.trim();
+    if (!cleanName || !cleanCommand) {
+      return;
+    }
+    onError(null);
+    setBusyAcpId('acp:new');
+    try {
+      const existingIds = new Set((acpAgents ?? []).map((a) => a.id));
+      const baseSlug = cleanName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      let candidateId = baseSlug || `agent-${Date.now().toString(36)}`;
+      if (existingIds.has(candidateId) || BUILT_IN_ACP_PRESETS.some((p) => p.id === candidateId)) {
+        candidateId = `${candidateId}-${Date.now().toString(36).slice(-4)}`;
+      }
+      const parsedArgs = splitCommandArgs(newAcpArgs);
+      const result = await onConfigureAcpAgent({
+        id: candidateId,
+        presetId: 'custom',
+        displayName: cleanName,
+        enabled: true,
+        command: cleanCommand,
+        args: parsedArgs,
+        ...(newAcpModel.trim() ? { defaultModel: newAcpModel.trim() } : {}),
+        fallbackModelId: newAcpFallback.trim() ? newAcpFallback.trim() : null,
+        probeNow: true
+      });
+      const resolvedEngineType =
+        result && typeof result === 'object' && 'agent' in result && result.agent?.engineType
+          ? result.agent.engineType
+          : result && typeof result === 'object' && 'engineType' in result && result.engineType
+            ? result.engineType
+            : (`acp:custom:${candidateId}` as const);
+      setNewAcpName('');
+      setNewAcpCommand('');
+      setNewAcpArgs('--acp');
+      setNewAcpModel('');
+      setNewAcpFallback('');
+      selectProviderTab(resolvedEngineType);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAcpId(null);
+    }
+  };
+
+  const handleRemoveCustomAcp = async (agent: AcpAgentDescriptor) => {
+    if (!onRemoveCustomAcpAgent || removingAcpId) {
+      return;
+    }
+    onError(null);
+    setRemovingAcpId(agent.id);
+    try {
+      await onRemoveCustomAcpAgent(agent.id);
+      selectProviderTab('acp:claude-code');
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRemovingAcpId(null);
+    }
+  };
+
   const handleConfigureBridgeAction = async (
     engineType: 'bridge:codex' | 'bridge:opencode',
     enabled: boolean,
@@ -714,41 +939,129 @@ export function ProvidersSettingsPanel({
 
         <div className="flex flex-col gap-0.5">
           <div className="px-2 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
-            {m.settings.providersGroupCli}
+            {useNativeAgentsUi
+              ? zh
+                ? '原厂智能体'
+                : 'Native Agents'
+              : m.settings.providersGroupCli}
           </div>
-          {(['bridge:codex', 'bridge:opencode'] as const).map((engineType) => {
-            const bridge = bridges.find((b) => b.engineType === engineType);
-            const label = engineType === 'bridge:codex' ? 'Codex CLI' : 'OpenCode';
-            const selected = selectedProvider === engineType;
-            return (
-              <button
-                key={engineType}
-                type="button"
-                aria-selected={selected}
-                onClick={() => selectProviderTab(engineType)}
-                className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
-                  selected
-                    ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                <span className="truncate">{label}</span>
-                {bridge?.enabled && (
-                  <span
-                    className="fg-dot"
-                    data-state={
-                      bridge.quotaExhausted
-                        ? 'AWAITING_APPROVAL'
-                        : bridge.available
-                          ? 'WORKING'
-                          : 'PAUSED'
-                    }
-                    aria-hidden="true"
-                  />
-                )}
-              </button>
-            );
-          })}
+          {useNativeAgentsUi ? (
+            <>
+              {BUILT_IN_ACP_PRESETS.map((preset) => {
+                const descriptor = acpAgentByEngine.get(preset.engineType);
+                const selected = selectedProvider === preset.engineType;
+                return (
+                  <button
+                    key={preset.engineType}
+                    type="button"
+                    aria-selected={selected}
+                    onClick={() => selectProviderTab(preset.engineType)}
+                    className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                      selected
+                        ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                        : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <span className="truncate">{descriptor?.displayName || preset.displayName}</span>
+                    {descriptor?.enabled && (
+                      <span
+                        className="fg-dot"
+                        data-state={
+                          descriptor.quotaExhausted || !descriptor.available
+                            ? 'AWAITING_APPROVAL'
+                            : 'WORKING'
+                        }
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+
+              {customAcpAgents.map((agent) => {
+                const selected = selectedProvider === agent.engineType;
+                return (
+                  <button
+                    key={agent.engineType}
+                    type="button"
+                    aria-selected={selected}
+                    onClick={() => selectProviderTab(agent.engineType)}
+                    className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                      selected
+                        ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                        : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <span className="truncate">{agent.displayName}</span>
+                    {agent.enabled && (
+                      <span
+                        className="fg-dot"
+                        data-state={
+                          agent.quotaExhausted || !agent.available
+                            ? 'AWAITING_APPROVAL'
+                            : 'WORKING'
+                        }
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+
+              {onConfigureAcpAgent && (
+                <button
+                  type="button"
+                  aria-selected={isCreatingCustomAcp}
+                  data-testid="add-custom-native-agent-btn"
+                  onClick={() => selectProviderTab('acp:new')}
+                  className={`mt-0.5 flex h-8 w-full items-center gap-1.5 rounded-lg px-2.5 text-left text-[12px] transition-colors cursor-pointer ${
+                    isCreatingCustomAcp
+                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  <Plus size={12} weight="bold" className="shrink-0" aria-hidden="true" />
+                  <span className="truncate">
+                    {zh ? '添加自定义智能体' : 'Add custom agent'}
+                  </span>
+                </button>
+              )}
+            </>
+          ) : (
+            (['bridge:codex', 'bridge:opencode'] as const).map((engineType) => {
+              const bridge = bridges.find((b) => b.engineType === engineType);
+              const label = engineType === 'bridge:codex' ? 'Codex CLI' : 'OpenCode';
+              const selected = selectedProvider === engineType;
+              return (
+                <button
+                  key={engineType}
+                  type="button"
+                  aria-selected={selected}
+                  onClick={() => selectProviderTab(engineType)}
+                  className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  <span className="truncate">{label}</span>
+                  {bridge?.enabled && (
+                    <span
+                      className="fg-dot"
+                      data-state={
+                        bridge.quotaExhausted
+                          ? 'AWAITING_APPROVAL'
+                          : bridge.available
+                            ? 'WORKING'
+                            : 'PAUSED'
+                      }
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+              );
+            })
+          )}
         </div>
 
         <div className="flex flex-col gap-0.5">
@@ -1084,7 +1397,493 @@ export function ProvidersSettingsPanel({
           </>
         )}
 
-        {/* Opt-In Local CLI Bridges (Strict Zero Unsolicited Probing) */}
+        {/* Universal Native Agents (1-Click Opt-In, Zero Cold Probing, Zero Protocol Jargon) */}
+        {showAcpAgentDetail && (() => {
+          const engineKey = selectedProvider;
+          const isCustom = !activeAcpPreset;
+          const agentId = activeAcpDescriptor?.id ?? activeAcpPreset?.id ?? '';
+          const presetId: AcpPresetId | 'custom' = activeAcpPreset?.id ?? 'custom';
+          const fallbackDisplayName =
+            activeAcpDescriptor?.displayName ?? activeAcpPreset?.displayName ?? agentId;
+          const description = activeAcpPreset
+            ? zh
+              ? activeAcpPreset.descriptionZh
+              : activeAcpPreset.descriptionEn
+            : activeAcpDescriptor?.description ||
+              (zh
+                ? '本机自定义命令行智能体，可在对话与多智能体协作中统一调度。'
+                : 'Custom local CLI agent available across chat and multi-agent workflows.');
+          const defaultCommand = activeAcpPreset?.defaultCommand ?? activeAcpDescriptor?.command ?? '';
+          const defaultArgs = activeAcpPreset?.defaultArgs ?? activeAcpDescriptor?.args ?? [];
+          const enabled = Boolean(activeAcpDescriptor?.enabled);
+          const available = Boolean(activeAcpDescriptor?.available);
+          const quotaExhausted = Boolean(activeAcpDescriptor?.quotaExhausted);
+          const busy = busyAcpId === engineKey;
+
+          const commandValue =
+            acpCommandDrafts[engineKey] ?? activeAcpDescriptor?.command ?? defaultCommand;
+          const argsValue =
+            acpArgsDrafts[engineKey] ?? (activeAcpDescriptor?.args ?? defaultArgs).join(' ');
+          const modelValue =
+            acpModelDrafts[engineKey] ?? activeAcpDescriptor?.defaultModel ?? '';
+          const nameValue = acpNameDrafts[engineKey] ?? fallbackDisplayName;
+          const fallbackValue =
+            acpFallbackDrafts[engineKey] ?? activeAcpDescriptor?.fallbackModelId ?? '';
+
+          const runConfigure = (
+            nextEnabled: boolean,
+            probeNow: boolean,
+            extra?: { fallbackModelOverride?: string; resetCommandDefaults?: boolean }
+          ) =>
+            handleConfigureAcpAction({
+              engineKey,
+              id: agentId,
+              presetId,
+              fallbackDisplayName,
+              defaultCommand,
+              defaultArgs,
+              ...(activeAcpDescriptor ? { descriptor: activeAcpDescriptor } : {}),
+              enabled: nextEnabled,
+              probeNow,
+              ...extra
+            });
+
+          return (
+            <section
+              key={engineKey}
+              data-testid={`native-agent-panel-${agentId}`}
+              className="flex flex-col gap-5"
+            >
+              {/* Header */}
+              <div className="flex items-start justify-between gap-4 border-b border-[var(--edge-whisper)] pb-3">
+                <div className="min-w-0 flex flex-col gap-1">
+                  <div className="flex items-center gap-2">
+                    <Terminal
+                      size={15}
+                      weight="regular"
+                      className="shrink-0 text-[var(--ink-muted)]"
+                      aria-hidden="true"
+                    />
+                    <h3 className="truncate text-[14px] font-semibold text-[var(--ink-primary)]">
+                      {fallbackDisplayName}
+                    </h3>
+                  </div>
+                  <p className="text-[12.5px] leading-relaxed text-[var(--ink-muted)]">
+                    {description}
+                  </p>
+                </div>
+
+                {!enabled ? (
+                  <span className="shrink-0 text-[12px] text-[var(--ink-muted)]">
+                    {zh ? '未启用' : 'Not enabled'}
+                  </span>
+                ) : quotaExhausted ? (
+                  <span className="shrink-0 text-[12px] font-medium text-[var(--tone-amber)]">
+                    {zh ? '配额已满' : 'Quota reached'}
+                  </span>
+                ) : available ? (
+                  <span className="shrink-0 text-[12px] font-medium text-[var(--tone-emerald)]">
+                    {zh ? '已启用 · 就绪' : 'Enabled · Ready'}
+                  </span>
+                ) : (
+                  <span className="shrink-0 text-[12px] font-medium text-[var(--tone-amber)]">
+                    {zh ? '未检测到命令' : 'Command not found'}
+                  </span>
+                )}
+              </div>
+
+              {/* 1-Click Opt-In or Enabled Control Strip */}
+              {!enabled ? (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-[12.5px] text-[var(--ink-secondary)]">
+                    {zh
+                      ? '默认静默，不会在启动时扫描本机环境。点击下方按钮立即检测并启用。'
+                      : 'Opt-in only — Fugue never probes your environment on startup. Click to detect and enable.'}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={busy || !onConfigureAcpAgent}
+                    onClick={() => void runConfigure(true, true)}
+                    className="shrink-0 rounded-lg bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors cursor-pointer"
+                  >
+                    {busy ? m.settings.detecting : m.settings.detectAndEnable}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Switch
+                      checked={enabled}
+                      disabled={busy || !onConfigureAcpAgent}
+                      onCheckedChange={(checked) => void runConfigure(checked, false)}
+                      ariaLabel={`${fallbackDisplayName} ${enabled ? m.common.enabled : m.common.disabled}`}
+                    />
+                    <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+                      {zh ? '已在对话与协作中启用' : 'Enabled for chat & swarms'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || !onConfigureAcpAgent}
+                      onClick={() => void runConfigure(true, true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                    >
+                      <ArrowClockwise
+                        size={13}
+                        weight="regular"
+                        className={busy ? 'animate-spin' : ''}
+                        aria-hidden="true"
+                      />
+                      <span>{busy ? m.settings.detecting : m.settings.recheckBridge}</span>
+                    </button>
+
+                    {isCustom && activeAcpDescriptor && onRemoveCustomAcpAgent && (
+                      <button
+                        type="button"
+                        disabled={removingAcpId === activeAcpDescriptor.id}
+                        onClick={() => void handleRemoveCustomAcp(activeAcpDescriptor)}
+                        className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
+                      >
+                        <Trash size={13} weight="regular" aria-hidden="true" />
+                        <span>{zh ? '移除' : 'Remove'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Optional Diagnostic / Resolution Line */}
+              {activeAcpDescriptor?.detail && (
+                <p
+                  className={`font-mono text-[11.5px] leading-relaxed ${
+                    enabled && !available
+                      ? 'text-[var(--tone-amber)]'
+                      : 'text-[var(--ink-muted)]'
+                  }`}
+                >
+                  {activeAcpDescriptor.detail}
+                </p>
+              )}
+
+              {/* Quota Fallback Model (Hairline-Separated Flat Section) */}
+              <div className="flex flex-col gap-3 border-t border-[var(--edge-whisper)] pt-4">
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                    {zh ? '配额耗尽自动回退模型' : 'Auto-fallback model when quota is reached'}
+                  </label>
+                  <SelectMenu
+                    ariaLabel={
+                      zh ? '配额耗尽自动回退模型' : 'Auto-fallback model when quota is reached'
+                    }
+                    value={fallbackValue}
+                    options={[
+                      { value: '', label: m.settings.clearFallback },
+                      ...enabledNativeModels.map((item) => ({
+                        value: item.modelId,
+                        label: item.displayName,
+                        description: item.modelId
+                      }))
+                    ]}
+                    onChange={(nextFallback) => {
+                      setAcpFallbackDrafts((prev) => ({
+                        ...prev,
+                        [engineKey]: nextFallback
+                      }));
+                      if (enabled && onConfigureAcpAgent) {
+                        void runConfigure(true, false, { fallbackModelOverride: nextFallback });
+                      }
+                    }}
+                  />
+                  <p className="text-[11.5px] text-[var(--ink-muted)]">
+                    {zh
+                      ? '当原厂订阅额度达到上限或限流时，自动接力上下文切换至所选 API 模型继续执行。'
+                      : 'When your subscription hits rate or quota limits, Fugue seamlessly hands off context to this API model.'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Collapsed-by-Default Advanced Command Settings (Auto-Expanded for Custom Agents) */}
+              <details
+                open={acpAdvancedOpen[engineKey] ?? isCustom}
+                onToggle={(e) => {
+                  const nextOpen = e.currentTarget.open;
+                  setAcpAdvancedOpen((prev) =>
+                    prev[engineKey] === nextOpen ? prev : { ...prev, [engineKey]: nextOpen }
+                  );
+                }}
+                className="group border-t border-[var(--edge-whisper)] pt-4"
+              >
+                <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[12px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors select-none">
+                  <CaretRight
+                    size={12}
+                    weight="bold"
+                    className="transition-transform group-open:rotate-90"
+                    aria-hidden="true"
+                  />
+                  <span>{zh ? '高级命令配置' : 'Advanced command settings'}</span>
+                </summary>
+
+                <div className="mt-4 flex flex-col gap-3.5">
+                  {isCustom && (
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                        {zh ? '显示名称' : 'Display name'}
+                      </label>
+                      <input
+                        type="text"
+                        value={nameValue}
+                        onChange={(e) =>
+                          setAcpNameDrafts((prev) => ({
+                            ...prev,
+                            [engineKey]: e.target.value
+                          }))
+                        }
+                        className={`w-full px-3 py-2 text-[12.5px] ${INPUT_FIELD_CLASS}`}
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                      {zh ? '启动命令' : 'Command'}
+                    </label>
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={commandValue}
+                      onChange={(e) =>
+                        setAcpCommandDrafts((prev) => ({
+                          ...prev,
+                          [engineKey]: e.target.value
+                        }))
+                      }
+                      placeholder={defaultCommand || 'my-agent'}
+                      className={`w-full px-3 py-2 font-mono text-[12.5px] ${INPUT_FIELD_CLASS}`}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                      {zh ? '启动参数' : 'Arguments'}
+                    </label>
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={argsValue}
+                      onChange={(e) =>
+                        setAcpArgsDrafts((prev) => ({
+                          ...prev,
+                          [engineKey]: e.target.value
+                        }))
+                      }
+                      placeholder={defaultArgs.join(' ') || '--acp'}
+                      className={`w-full px-3 py-2 font-mono text-[12.5px] ${INPUT_FIELD_CLASS}`}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                      {zh ? '默认模型（可选）' : 'Default model (optional)'}
+                    </label>
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={modelValue}
+                      onChange={(e) =>
+                        setAcpModelDrafts((prev) => ({
+                          ...prev,
+                          [engineKey]: e.target.value
+                        }))
+                      }
+                      placeholder={zh ? '留空使用原厂默认模型' : 'Leave blank for native default'}
+                      className={`w-full px-3 py-2 font-mono text-[12.5px] ${INPUT_FIELD_CLASS}`}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    {!isCustom ? (
+                      <button
+                        type="button"
+                        disabled={busy || !onConfigureAcpAgent}
+                        onClick={() =>
+                          void runConfigure(enabled, enabled, { resetCommandDefaults: true })
+                        }
+                        className="rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45 transition-colors cursor-pointer"
+                      >
+                        {zh ? '恢复默认命令' : 'Reset defaults'}
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      {enabled && (
+                        <button
+                          type="button"
+                          disabled={busy || !onConfigureAcpAgent}
+                          onClick={() => void runConfigure(true, false)}
+                          className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                        >
+                          {m.settings.bridgeSaveConfig}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy || !onConfigureAcpAgent}
+                        onClick={() => void runConfigure(true, true)}
+                        className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors cursor-pointer"
+                      >
+                        {busy
+                          ? m.settings.detecting
+                          : enabled
+                            ? zh
+                              ? '保存并重新检测'
+                              : 'Save & verify'
+                            : zh
+                              ? '保存并启用'
+                              : 'Save & enable'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </section>
+          );
+        })()}
+
+        {/* Add Custom Native Agent Form */}
+        {isCreatingCustomAcp && (
+          <form
+            onSubmit={(e) => void handleCreateCustomAcpSubmit(e)}
+            data-testid="add-custom-native-agent-form"
+            className="flex flex-col gap-4"
+          >
+            <div className="flex flex-col gap-1 border-b border-[var(--edge-whisper)] pb-3">
+              <div className="flex items-center gap-2">
+                <Plus
+                  size={15}
+                  weight="bold"
+                  className="shrink-0 text-[var(--ink-muted)]"
+                  aria-hidden="true"
+                />
+                <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                  {zh ? '添加自定义智能体' : 'Add Custom Native Agent'}
+                </h3>
+              </div>
+              <p className="text-[12.5px] leading-relaxed text-[var(--ink-muted)]">
+                {zh
+                  ? '接入任意支持本地标准智能体通信的命令行工具，立即可在对话与协作中统一调度。'
+                  : 'Connect any local CLI agent supporting standard agent stdio communication for unified chat and swarm orchestration.'}
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                {zh ? '名称' : 'Display name'}
+              </label>
+              <input
+                type="text"
+                required
+                value={newAcpName}
+                onChange={(e) => setNewAcpName(e.target.value)}
+                placeholder={zh ? '例如：我的本地代码智能体' : 'e.g. My Local Agent'}
+                className={`w-full px-3 py-2 text-[12.5px] ${INPUT_FIELD_CLASS}`}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                {zh ? '启动命令' : 'Command'}
+              </label>
+              <input
+                type="text"
+                required
+                autoComplete="off"
+                value={newAcpCommand}
+                onChange={(e) => setNewAcpCommand(e.target.value)}
+                placeholder="my-agent"
+                className={`w-full px-3 py-2 font-mono text-[12.5px] ${INPUT_FIELD_CLASS}`}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                {zh ? '启动参数（可选）' : 'Arguments (optional)'}
+              </label>
+              <input
+                type="text"
+                autoComplete="off"
+                value={newAcpArgs}
+                onChange={(e) => setNewAcpArgs(e.target.value)}
+                placeholder="--acp"
+                className={`w-full px-3 py-2 font-mono text-[12.5px] ${INPUT_FIELD_CLASS}`}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                {zh ? '默认模型（可选）' : 'Default model (optional)'}
+              </label>
+              <input
+                type="text"
+                autoComplete="off"
+                value={newAcpModel}
+                onChange={(e) => setNewAcpModel(e.target.value)}
+                placeholder={zh ? '留空使用默认模型' : 'Leave blank for default'}
+                className={`w-full px-3 py-2 font-mono text-[12.5px] ${INPUT_FIELD_CLASS}`}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                {zh ? '配额耗尽自动回退模型' : 'Auto-fallback model'}
+              </label>
+              <SelectMenu
+                ariaLabel={zh ? '配额耗尽自动回退模型' : 'Auto-fallback model'}
+                value={newAcpFallback}
+                options={[
+                  { value: '', label: m.settings.clearFallback },
+                  ...enabledNativeModels.map((item) => ({
+                    value: item.modelId,
+                    label: item.displayName,
+                    description: item.modelId
+                  }))
+                ]}
+                onChange={setNewAcpFallback}
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => selectProviderTab('acp:claude-code')}
+                className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+              >
+                {m.common.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  busyAcpId === 'acp:new' ||
+                  !onConfigureAcpAgent ||
+                  !newAcpName.trim() ||
+                  !newAcpCommand.trim()
+                }
+                className="rounded-lg bg-[var(--accent)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                {busyAcpId === 'acp:new'
+                  ? m.settings.detecting
+                  : zh
+                    ? '检测并添加'
+                    : 'Detect & add'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Opt-In Local CLI Bridges (Legacy Fallback when ACP props are not provided) */}
         {activeBridgeType && (
           <section className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-3 border-b border-[var(--edge-whisper)] pb-2.5">

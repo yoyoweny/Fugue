@@ -1,12 +1,30 @@
 export type { BridgeRuntimeCapabilities, ReasoningEffortLevel } from '@fugue/protocol';
 export type {
+  BridgeApprovalHandler,
   BridgeDispatchParams,
   BridgeFailureReason,
   BridgeFetchLike,
   BridgeFetchRequestInit,
+  BridgePermissionDecision,
   ExternalBridgeEngineType,
   ExternalRuntimeBridge
 } from './types.js';
+
+export {
+  ACP_BRIDGE_CAPABILITIES,
+  ACP_PRESETS,
+  ACP_PROTOCOL_VERSION,
+  AcpBridge,
+  applyCrossEngineHandoffToPrompt,
+  buildCrossEngineHandoffPrompt,
+  getAcpPresetSpec,
+  listAcpPresetSpecs,
+  resolveSandboxedAcpPath,
+  type AcpBridgeOptions,
+  type AcpLauncherCommand,
+  type AcpPresetSpec,
+  type BuildCrossEngineHandoffOptions
+} from './acp-bridge.js';
 
 export {
   classifyBridgeFailureReason,

@@ -16,13 +16,15 @@ on:
           - preview
           - release
       platforms:
-        description: 'Target platforms to build (macos-arm64 is fastest for Apple Silicon dogfooding)'
+        description: 'Target platforms to build (default: macos-and-windows builds macOS Apple Silicon + Windows x64 in parallel)'
         required: false
-        default: macos-arm64
+        default: macos-and-windows
         type: choice
         options:
-          - macos-arm64
+          - macos-and-windows
           - all
+          - macos-arm64
+          - windows-x64
       draft:
         description: 'Publish as a draft GitHub Release (release mode only; keep false for auto-updater)'
         required: false
@@ -57,6 +59,14 @@ jobs:
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.platforms }}" == "macos-arm64" ]]; then
             cat <<'EOF' >> "$GITHUB_OUTPUT"
           matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15-intel","arch":"arm64","builder_args":"--mac --arm64 --publish never","app_dir":"apps/desktop/release/mac-arm64","artifact_glob":"apps/desktop/release/*.dmg"}]}
+          EOF
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.platforms }}" == "windows-x64" ]]; then
+            cat <<'EOF' >> "$GITHUB_OUTPUT"
+          matrix={"include":[{"id":"windows-x64","label":"Windows x64 (.exe)","artifact_name":"fugue-windows-x64","os":"windows-latest","arch":"x64","builder_args":"--win --x64 --publish never","app_dir":"apps/desktop/release/win-unpacked","artifact_glob":"apps/desktop/release/*.exe"}]}
+          EOF
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.platforms }}" == "macos-and-windows" ]]; then
+            cat <<'EOF' >> "$GITHUB_OUTPUT"
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15-intel","arch":"arm64","builder_args":"--mac --arm64 --publish never","app_dir":"apps/desktop/release/mac-arm64","artifact_glob":"apps/desktop/release/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.exe)","artifact_name":"fugue-windows-x64","os":"windows-latest","arch":"x64","builder_args":"--win --x64 --publish never","app_dir":"apps/desktop/release/win-unpacked","artifact_glob":"apps/desktop/release/*.exe"}]}
           EOF
           else
             cat <<'EOF' >> "$GITHUB_OUTPUT"
@@ -163,7 +173,19 @@ jobs:
 
           rm -rf "$STAGE_DIR/node_modules/.bin" apps/desktop/node_modules
           mkdir -p apps/desktop/node_modules
-          cp -RLp "$STAGE_DIR/node_modules/." apps/desktop/node_modules/
+          if [[ "$MATRIX_OS" == windows-* ]]; then
+            node -e '
+              const fs = require("node:fs");
+              const path = require("node:path");
+              fs.cpSync(path.join(process.argv[1], "node_modules"), path.resolve("apps/desktop/node_modules"), {
+                recursive: true,
+                dereference: true,
+                force: true
+              });
+            ' "$STAGE_DIR"
+          else
+            cp -RLp "$STAGE_DIR/node_modules/." apps/desktop/node_modules/
+          fi
           rm -rf "$STAGE_DIR"
 
           # Ensure exact target-arch @lydell/node-pty prebuild is materialized (supports cross-arch packaging,
@@ -225,6 +247,11 @@ jobs:
               if (!fs.existsSync(path.join(archPkgDir, "package.json"))) {
                 throw new Error(`Missing target macOS node-pty prebuild package: ${archPkgDir}`);
               }
+            } else if (process.platform === "win32") {
+              const archPkgDir = path.join(base, "@lydell", `node-pty-win32-${targetArch}`);
+              if (!fs.existsSync(path.join(archPkgDir, "package.json"))) {
+                throw new Error(`Missing target Windows node-pty prebuild package: ${archPkgDir}`);
+              }
             }
 
             if (process.arch === targetArch) {
@@ -244,13 +271,23 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: ../../node_modules/.bin/electron-builder ${{ matrix.builder_args }} -c.electronVersion="${{ steps.electron_meta.outputs.electron_version }}"
 
-      - name: Package & sign Electron installer
-        if: github.event_name != 'workflow_dispatch' || inputs.release_mode != 'preview'
+      - name: Package & sign macOS Electron installer
+        if: startsWith(matrix.os, 'macos-') && (github.event_name != 'workflow_dispatch' || inputs.release_mode != 'preview')
         working-directory: apps/desktop
         shell: bash
         env:
           CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
           CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: ../../node_modules/.bin/electron-builder ${{ matrix.builder_args }} -c.electronVersion="${{ steps.electron_meta.outputs.electron_version }}"
+
+      - name: Package Windows Electron installer
+        if: startsWith(matrix.os, 'windows-') && (github.event_name != 'workflow_dispatch' || inputs.release_mode != 'preview')
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: ../../node_modules/.bin/electron-builder ${{ matrix.builder_args }} -c.electronVersion="${{ steps.electron_meta.outputs.electron_version }}"
 
       - name: Verify packaged macOS Electron bundle, Mach-O arch & runtime deps
@@ -479,7 +516,55 @@ jobs:
           ' "${ZIP_PATH:-}" "$DMG_PATH"
           test -s "apps/desktop/release/latest-mac-${TARGET_ARCH}.yml"
 
-      - name: Synthesize Windows latest.yml manifest
+      - name: Verify packaged Windows Electron bundle & built-in Node runtime
+        if: startsWith(matrix.os, 'windows-')
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          WIN_DIR="$(pwd)/${{ matrix.app_dir }}"
+          test -f "$WIN_DIR/Fugue.exe"
+          test -s "$WIN_DIR/resources/daemon.mjs"
+          test -f "$WIN_DIR/resources/app.asar"
+          UNPACKED_PTY="$(find "$WIN_DIR/resources/app.asar.unpacked" -name "*.node" -print)"
+          echo "$UNPACKED_PTY"
+          test -n "$UNPACKED_PTY"
+
+          echo "Verifying Windows ASAR index & built-in Electron Node >= 22 + node:sqlite..."
+          node -e '
+            const fs = require("node:fs");
+            const asarPath = process.argv[1];
+            const targetArch = process.env.TARGET_ARCH;
+            const fd = fs.openSync(asarPath, "r");
+            try {
+              const hdr = Buffer.alloc(16);
+              fs.readSync(fd, hdr, 0, 16, 0);
+              const jsonLen = hdr.readUInt32LE(12);
+              const jsonBuf = Buffer.alloc(jsonLen);
+              fs.readSync(fd, jsonBuf, 0, jsonLen, 16);
+              const index = JSON.parse(jsonBuf.toString("utf8"));
+              const nm = index?.files?.node_modules?.files;
+              if (!nm) throw new Error("Missing node_modules inside app.asar");
+              const required = [
+                Boolean(nm["electron-updater"]?.files?.["package.json"]),
+                Boolean(nm["builder-util-runtime"]?.files?.["package.json"]),
+                Boolean(nm["@lydell"]?.files?.["node-pty"]?.files?.["package.json"]),
+                Boolean(nm["@lydell"]?.files?.[`node-pty-win32-${targetArch}`]?.files?.["package.json"])
+              ];
+              if (required.some((ok) => !ok)) {
+                throw new Error("Missing required Windows module in app.asar: " + JSON.stringify(required));
+              }
+              console.log(`WIN_ASAR_INDEX_OK target=${targetArch} pty=node-pty-win32-${targetArch} updater=true`);
+            } finally {
+              fs.closeSync(fd);
+            }
+          ' "$WIN_DIR/resources/app.asar"
+
+          ELECTRON_RUN_AS_NODE=1 "$WIN_DIR/Fugue.exe" -e \
+            "const major = Number(process.versions.node.split('.')[0]); if (!Number.isFinite(major) || major < 22) throw new Error('Expected Node >= 22, got ' + process.versions.node); const s = require('node:sqlite'); const path = require('node:path'); const asar = path.join(process.argv[1], 'resources', 'app.asar'); const p = require(path.join(asar, 'node_modules', '@lydell', 'node-pty')); console.log('WIN_ELECTRON_NODE=' + process.versions.node + ' SQLITE=' + typeof s.DatabaseSync + ' PTY=' + typeof p.spawn);" "$WIN_DIR"
+
+      - name: Synthesize Windows .exe.blockmap & latest.yml manifest
         if: >-
           startsWith(matrix.os, 'windows-') &&
           (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release'))
@@ -492,6 +577,7 @@ jobs:
             const crypto = require("node:crypto");
             const fs = require("node:fs");
             const path = require("node:path");
+            const { createRequire } = require("node:module");
             const version = process.env.PKG_VERSION;
             const releaseDir = "apps/desktop/release";
             const exes = fs
@@ -501,36 +587,57 @@ jobs:
             if (exes.length === 0) {
               throw new Error("No Windows .exe installer found in apps/desktop/release");
             }
-            const entries = exes.map((fileName) => {
-              const fullPath = path.join(releaseDir, fileName);
-              const buf = fs.readFileSync(fullPath);
-              const blockmapPath = `${fullPath}.blockmap`;
-              const blockMapSize = fs.existsSync(blockmapPath) ? fs.statSync(blockmapPath).size : undefined;
-              return {
-                url: fileName,
-                sha512: crypto.createHash("sha512").update(buf).digest("base64"),
-                size: buf.length,
-                ...(typeof blockMapSize === "number" && blockMapSize > 0 ? { blockMapSize } : {})
-              };
+            const ebPkg = require.resolve("electron-builder/package.json", {
+              paths: [process.cwd(), "apps/desktop"]
             });
-            const primary = entries[0];
-            const lines = [
-              `version: ${version}`,
-              "files:",
-              ...entries.flatMap((e) => [
-                `  - url: ${e.url}`,
-                `    sha512: ${e.sha512}`,
-                `    size: ${e.size}`,
-                ...(typeof e.blockMapSize === "number" ? [`    blockMapSize: ${e.blockMapSize}`] : [])
-              ]),
-              `path: ${primary.url}`,
-              `sha512: ${primary.sha512}`,
-              `releaseDate: \x27${new Date().toISOString()}\x27`,
-              ""
-            ];
-            const ymlPath = path.join(releaseDir, "latest.yml");
-            fs.writeFileSync(ymlPath, lines.join("\n"), "utf8");
-            console.log("Synthesized Windows latest.yml:\n" + fs.readFileSync(ymlPath, "utf8"));
+            const { buildBlockMap } = createRequire(ebPkg)(
+              "app-builder-lib/out/targets/blockmap/blockmap"
+            );
+
+            (async () => {
+              const entries = [];
+              for (const fileName of exes) {
+                const fullPath = path.join(releaseDir, fileName);
+                const blockmapPath = `${fullPath}.blockmap`;
+                if (!fs.existsSync(blockmapPath) || fs.statSync(blockmapPath).size === 0) {
+                  const bmInfo = await buildBlockMap(fullPath, "gzip", blockmapPath);
+                  console.log(`Generated Windows blockmap for ${fileName}:`, JSON.stringify(bmInfo));
+                }
+                const buf = fs.readFileSync(fullPath);
+                const blockMapSize = fs.existsSync(blockmapPath) ? fs.statSync(blockmapPath).size : undefined;
+                if (!blockMapSize) {
+                  throw new Error(`Missing or empty blockmap for ${fileName}`);
+                }
+                entries.push({
+                  url: fileName,
+                  sha512: crypto.createHash("sha512").update(buf).digest("base64"),
+                  size: buf.length,
+                  blockMapSize
+                });
+              }
+
+              const primary = entries[0];
+              const lines = [
+                `version: ${version}`,
+                "files:",
+                ...entries.flatMap((e) => [
+                  `  - url: ${e.url}`,
+                  `    sha512: ${e.sha512}`,
+                  `    size: ${e.size}`,
+                  `    blockMapSize: ${e.blockMapSize}`
+                ]),
+                `path: ${primary.url}`,
+                `sha512: ${primary.sha512}`,
+                `releaseDate: \x27${new Date().toISOString()}\x27`,
+                ""
+              ];
+              const ymlPath = path.join(releaseDir, "latest.yml");
+              fs.writeFileSync(ymlPath, lines.join("\n"), "utf8");
+              console.log("Synthesized Windows latest.yml:\n" + fs.readFileSync(ymlPath, "utf8"));
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
           '
           test -s apps/desktop/release/latest.yml
 

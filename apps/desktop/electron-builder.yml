@@ -38,6 +38,7 @@ dmg:
   artifactName: Fugue-${version}-${arch}.dmg
 win:
   icon: build/icon.ico
+  artifactName: Fugue-${version}-${arch}-setup.${ext}
   target:
     - target: nsis
       arch:

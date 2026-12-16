@@ -1,0 +1,175 @@
+name: Mobile CI & Native Builds (Fugue Go)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - 'packages/protocol/**'
+      - '.github/workflows/mobile.yml'
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - 'packages/protocol/**'
+      - '.github/workflows/mobile.yml'
+  workflow_dispatch:
+    inputs:
+      build_android_apk:
+        description: 'Build downloadable Android .apk artifact directly on ubuntu-latest'
+        required: false
+        default: true
+        type: boolean
+      trigger_eas_cloud:
+        description: 'Trigger EAS Cloud build (iOS TestFlight / Android APK) when EXPO_TOKEN is configured'
+        required: false
+        default: false
+        type: boolean
+      eas_profile:
+        description: 'EAS build profile (testflight for iOS TestFlight, apk for Android direct APK)'
+        required: false
+        default: testflight
+        type: choice
+        options:
+          - testflight
+          - apk
+          - preview
+          - production
+
+permissions:
+  contents: read
+
+env:
+  CI: '1'
+
+jobs:
+  verify-mobile:
+    name: Hygiene, Typecheck, Core Vitest & Bundle Preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Open-source secret & privacy hygiene check
+        run: bash scripts/check-hygiene.sh
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: TypeScript strict typecheck (mobile)
+        working-directory: mobile
+        run: npm run typecheck
+
+      - name: Run mobile core unit tests (E2EE, Relay, Direct SSE & Store)
+        working-directory: mobile
+        run: npm test
+
+      - name: Verify iOS & Android Metro JS bundle export
+        working-directory: mobile
+        run: npm run export:check
+
+  build-android-apk:
+    name: Build Installable Android APK
+    needs: verify-mobile
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_android_apk != false)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Expo native Android prebuild
+        working-directory: mobile
+        run: npx expo prebuild --platform android --non-interactive
+
+      - name: Assemble Android Release APK via Gradle
+        working-directory: mobile/android
+        env:
+          GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m"'
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Collect APK artifact
+        run: |
+          mkdir -p /tmp/fugue-go-apk
+          cp mobile/android/app/build/outputs/apk/release/*.apk /tmp/fugue-go-apk/Fugue-Go-android.apk
+          ls -lh /tmp/fugue-go-apk/
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fugue-go-android-apk
+          path: /tmp/fugue-go-apk/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  ios-preflight-and-testflight:
+    name: iOS Prebuild Preflight & Optional EAS TestFlight
+    needs: verify-mobile
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Validate iOS Xcode project generation & Apple Sign-In entitlements
+        working-directory: mobile
+        run: |
+          npx expo prebuild --platform ios --no-install --non-interactive
+          test -d ios
+          grep -rn "dev.fugue.go" ios/ | head -n 5
+
+      - name: Trigger EAS Cloud Build (when EXPO_TOKEN is configured)
+        working-directory: mobile
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [[ -z "${EXPO_TOKEN:-}" ]]; then
+            echo "[eas] EXPO_TOKEN is not configured in GitHub Secrets; iOS native prebuild preflight passed."
+            exit 0
+          fi
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.trigger_eas_cloud }}" != "true" ]]; then
+            echo "[eas] trigger_eas_cloud=false; skipping remote EAS submission."
+            exit 0
+          fi
+          PROFILE="${{ inputs.eas_profile || 'testflight' }}"
+          npx --yes eas-cli@latest build --platform ios --profile "$PROFILE" --non-interactive --no-wait

@@ -131,3 +131,87 @@ export function buildEnrichedUnixPath(extraDirs: readonly string[] = []): string
 
   return dirs.join(':');
 }
+
+/**
+ * Enriches PATH on Windows so desktop daemon tools, ACP CLIs (`claude`, `codex`, `gemini`, `dsh`,
+ * `opencode`), Git, Node.js, Scoop, Winget, Cargo, Volta, and npm/pnpm global shims resolve reliably.
+ */
+export function buildEnrichedWindowsPath(extraDirs: readonly string[] = []): string {
+  if (process.platform !== 'win32') {
+    return process.env.PATH ?? '';
+  }
+
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (dir: string) => {
+    const clean = dir.trim().replace(/[\\/]+$/, '');
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      dirs.push(clean);
+    }
+  };
+
+  for (const dir of extraDirs) {
+    if (isExistingDir(dir)) {
+      pushUnique(dir);
+    }
+  }
+
+  const programFiles = process.env.ProgramFiles?.trim() || 'C:\\Program Files';
+  const programFilesX86 = process.env['ProgramFiles(x86)']?.trim() || 'C:\\Program Files (x86)';
+  const localAppData = process.env.LOCALAPPDATA?.trim() || '';
+  const appData = process.env.APPDATA?.trim() || '';
+  const userProfile = process.env.USERPROFILE?.trim() || homedir() || '';
+
+  const candidates: string[] = [
+    path.join(programFiles, 'nodejs'),
+    path.join(programFilesX86, 'nodejs'),
+    path.join(programFiles, 'Git', 'cmd'),
+    path.join(programFiles, 'Git', 'usr', 'bin')
+  ];
+
+  if (appData) {
+    candidates.push(path.join(appData, 'npm'));
+  }
+  if (localAppData) {
+    candidates.push(
+      path.join(localAppData, 'pnpm'),
+      path.join(localAppData, 'Programs'),
+      path.join(localAppData, 'Programs', 'Git', 'cmd'),
+      path.join(localAppData, 'Programs', 'Microsoft VS Code', 'bin'),
+      path.join(localAppData, 'Microsoft', 'WinGet', 'Links'),
+      path.join(localAppData, 'Volta', 'bin'),
+      path.join(localAppData, 'fnm_multishells')
+    );
+  }
+  if (userProfile) {
+    candidates.push(
+      path.join(userProfile, 'scoop', 'shims'),
+      path.join(userProfile, '.cargo', 'bin'),
+      path.join(userProfile, '.local', 'bin'),
+      path.join(userProfile, '.claude', 'local'),
+      path.join(userProfile, '.codex', 'bin'),
+      path.join(userProfile, '.npm-global')
+    );
+  }
+
+  for (const dir of candidates) {
+    if (isExistingDir(dir)) {
+      pushUnique(dir);
+    }
+  }
+
+  for (const seg of (process.env.PATH ?? process.env.Path ?? '').split(';')) {
+    pushUnique(seg);
+  }
+
+  return dirs.join(';');
+}
+
+export function buildEnrichedHostPath(extraDirs: readonly string[] = []): string {
+  return process.platform === 'win32'
+    ? buildEnrichedWindowsPath(extraDirs)
+    : buildEnrichedUnixPath(extraDirs);
+}

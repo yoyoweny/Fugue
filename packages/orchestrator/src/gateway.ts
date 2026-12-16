@@ -19,6 +19,12 @@ import {
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
   validateSweetSpotConfig,
+  type AcpAgentDescriptor,
+  type AcpConfigureAgentRpcParams,
+  type AcpConfigureAgentRpcResult,
+  type AcpListAgentsRpcResult,
+  type AcpPresetId,
+  type AcpRemoveCustomAgentRpcResult,
   type AgentForkRpcParams,
   type AgentInstanceSummary,
   type BridgeConfigureRpcParams,
@@ -26,6 +32,17 @@ import {
   type BridgeStatusSummary,
   type ChatFileAttachment,
   type ChatImageAttachment,
+  type CloudAuthProvider,
+  type CloudCompleteOAuthRpcResult,
+  type CloudGetStatusRpcResult,
+  type CloudLogoutRpcResult,
+  type CloudProxyRemoteRpcResult,
+  type CloudRequestEmailCodeRpcResult,
+  type CloudSetHostRelayRpcResult,
+  type CloudStartOAuthRpcResult,
+  type CloudSyncNowRpcResult,
+  type CloudUnlockSyncRpcResult,
+  type CloudVerifyEmailRpcResult,
   type DaemonHandshakeBeacon,
   type EventEnvelope,
   type ExplicitReasoningEffort,
@@ -113,6 +130,7 @@ import {
   type ModelRegistry
 } from '@fugue/providers';
 import { assertPathInSandbox, SandboxViolationError } from '@fugue/tools';
+import type { CloudConnector } from './cloud-connector.js';
 import {
   CrossProjectIsolationError,
   GENERAL_WORKSPACE_PROJECT_ID,
@@ -214,6 +232,12 @@ export interface GatewayKnowledgeEmbeddingController {
   getActiveEmbedder(): EmbeddingProvider;
 }
 
+export interface GatewayAcpController {
+  listAgents(): Promise<AcpAgentDescriptor[]>;
+  configureAgent(params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor>;
+  removeCustomAgent(id: string): Promise<AcpRemoveCustomAgentRpcResult>;
+}
+
 export interface LocalDaemonGatewayOptions {
   /** Pre-generated 256-bit (or >= 32-char) token; randomly generated if omitted. */
   daemonToken?: string;
@@ -268,6 +292,10 @@ export interface LocalDaemonGatewayOptions {
   defaultEmbeddingDim?: number;
   /** Optional Skills & persistent MEMORY.md manager enabling `skills.*` and `memory.update` RPCs (`v0.6.0`). */
   skillsManager?: SkillsManager;
+  /** Optional Universal ACP lifecycle controller enabling `acp.listAgents`, `acp.configureAgent`, and `acp.removeCustomAgent` RPCs (`v0.7.0`). */
+  acpController?: GatewayAcpController;
+  /** Optional Cloud E2EE Sync & Host-Node Relay connector enabling `cloud.*` RPCs (`v0.7.0`). */
+  cloudConnector?: CloudConnector;
 }
 
 export interface StartedDaemonGateway {
@@ -692,6 +720,8 @@ export class LocalDaemonGateway {
   private readonly knowledgeIngestion?: KnowledgeIngestionPipeline;
   private readonly kbEmbeddingController?: GatewayKnowledgeEmbeddingController;
   private readonly skillsManager?: SkillsManager;
+  private readonly acpController?: GatewayAcpController;
+  private readonly cloudConnector?: CloudConnector;
   private readonly defaultEmbeddingModel: string;
   private readonly defaultEmbeddingDim: number;
   private readonly daemonToken: string;
@@ -730,6 +760,8 @@ export class LocalDaemonGateway {
     this.knowledgeIngestion = options.knowledgeIngestion;
     this.kbEmbeddingController = options.kbEmbeddingController;
     this.skillsManager = options.skillsManager;
+    this.acpController = options.acpController;
+    this.cloudConnector = options.cloudConnector;
     this.defaultEmbeddingModel = options.defaultEmbeddingModel ?? 'hash-embed-v1';
     this.defaultEmbeddingDim = options.defaultEmbeddingDim ?? 128;
 
@@ -770,6 +802,21 @@ export class LocalDaemonGateway {
 
   registerMethod(method: string, handler: RpcMethodHandler): void {
     this.methods.set(method, handler);
+  }
+
+  /**
+   * Dispatches a registered JSON-RPC method handler directly in-process (used by
+   * `CloudConnector` Host-Node WebSocket relay so remote RPCs avoid HTTP loopback overhead).
+   */
+  async invokeRpcMethod(
+    method: string,
+    params: Record<string, unknown> = {}
+  ): Promise<unknown> {
+    const handler = this.methods.get(method);
+    if (!handler) {
+      throw new OrchestratorValidationError(`Method not found: ${method}`);
+    }
+    return await handler(params);
   }
 
   async start(): Promise<StartedDaemonGateway> {
@@ -1510,6 +1557,228 @@ export class LocalDaemonGateway {
         };
         return configureBridge(configParams);
       });
+    }
+
+    if (this.acpController) {
+      const acpController = this.acpController;
+      const validPresets = new Set<AcpPresetId | 'custom'>([
+        'claude-code',
+        'codex',
+        'gemini',
+        'dsh',
+        'opencode',
+        'custom'
+      ]);
+
+      this.registerMethod('acp.listAgents', async (): Promise<AcpListAgentsRpcResult> => ({
+        agents: await acpController.listAgents()
+      }));
+
+      this.registerMethod(
+        'acp.configureAgent',
+        async (params): Promise<AcpConfigureAgentRpcResult> => {
+          const id = readRpcRequiredString(params, 'id');
+          const rawPresetId = readRpcOptionalString(params, 'presetId');
+          if (
+            rawPresetId !== undefined &&
+            !validPresets.has(rawPresetId as AcpPresetId | 'custom')
+          ) {
+            throw new OrchestratorValidationError(
+              `RPC parameter "presetId" must be claude-code|codex|gemini|dsh|opencode|custom, got "${rawPresetId}".`
+            );
+          }
+          if (typeof params.enabled !== 'boolean') {
+            throw new OrchestratorValidationError('RPC parameter "enabled" must be a boolean.');
+          }
+          const displayName = readRpcOptionalString(params, 'displayName');
+          const description = readRpcOptionalString(params, 'description');
+          const command = readRpcOptionalString(params, 'command');
+          const args = readRpcOptionalStringArray(params, 'args');
+          const env = readRpcOptionalStringRecord(params, 'env');
+          const probeNow = readRpcOptionalBoolean(params, 'probeNow');
+
+          let defaultModel: string | null | undefined;
+          if (params.defaultModel !== undefined) {
+            if (params.defaultModel === null) {
+              defaultModel = null;
+            } else if (typeof params.defaultModel === 'string') {
+              const trimmed = params.defaultModel.trim();
+              defaultModel = trimmed.length > 0 ? trimmed : null;
+            } else {
+              throw new OrchestratorValidationError(
+                'RPC parameter "defaultModel" must be a string or null.'
+              );
+            }
+          }
+
+          let fallbackModelId: string | null | undefined;
+          if (params.fallbackModelId !== undefined) {
+            if (params.fallbackModelId === null) {
+              fallbackModelId = null;
+            } else if (typeof params.fallbackModelId === 'string') {
+              const trimmed = params.fallbackModelId.trim();
+              fallbackModelId = trimmed.length > 0 ? trimmed : null;
+            } else {
+              throw new OrchestratorValidationError(
+                'RPC parameter "fallbackModelId" must be a string or null.'
+              );
+            }
+          }
+
+          const configParams: AcpConfigureAgentRpcParams = {
+            id,
+            enabled: params.enabled,
+            ...(rawPresetId !== undefined
+              ? { presetId: rawPresetId as AcpPresetId | 'custom' }
+              : {}),
+            ...(displayName !== undefined ? { displayName } : {}),
+            ...(description !== undefined ? { description } : {}),
+            ...(command !== undefined ? { command } : {}),
+            ...(args !== undefined ? { args } : {}),
+            ...(env !== undefined ? { env } : {}),
+            ...(defaultModel !== undefined ? { defaultModel } : {}),
+            ...(fallbackModelId !== undefined ? { fallbackModelId } : {}),
+            ...(probeNow !== undefined ? { probeNow } : {})
+          };
+          return {
+            agent: await acpController.configureAgent(configParams)
+          };
+        }
+      );
+
+      this.registerMethod(
+        'acp.removeCustomAgent',
+        async (params): Promise<AcpRemoveCustomAgentRpcResult> => {
+          const id = readRpcRequiredString(params, 'id');
+          return acpController.removeCustomAgent(id);
+        }
+      );
+    }
+
+    if (this.cloudConnector) {
+      const cloud = this.cloudConnector;
+      const validOAuthProviders = new Set<Exclude<CloudAuthProvider, 'email'>>([
+        'github',
+        'google',
+        'apple'
+      ]);
+
+      this.registerMethod('cloud.getStatus', async (): Promise<CloudGetStatusRpcResult> =>
+        cloud.getStatus()
+      );
+
+      this.registerMethod(
+        'cloud.requestEmailCode',
+        async (params): Promise<CloudRequestEmailCodeRpcResult> => {
+          const email = readRpcRequiredString(params, 'email');
+          const serverUrl = readRpcOptionalString(params, 'serverUrl');
+          return cloud.requestEmailCode({
+            email,
+            ...(serverUrl !== undefined ? { serverUrl } : {})
+          });
+        }
+      );
+
+      this.registerMethod(
+        'cloud.verifyEmail',
+        async (params): Promise<CloudVerifyEmailRpcResult> => {
+          const email = readRpcRequiredString(params, 'email');
+          const serverUrl = readRpcOptionalString(params, 'serverUrl');
+          const code = readRpcOptionalString(params, 'code');
+          const password = readRpcOptionalString(params, 'password');
+          const displayName = readRpcOptionalString(params, 'displayName');
+          return cloud.verifyEmail({
+            email,
+            ...(serverUrl !== undefined ? { serverUrl } : {}),
+            ...(code !== undefined ? { code } : {}),
+            ...(password !== undefined ? { password } : {}),
+            ...(displayName !== undefined ? { displayName } : {})
+          });
+        }
+      );
+
+      this.registerMethod(
+        'cloud.startOAuth',
+        async (params): Promise<CloudStartOAuthRpcResult> => {
+          const rawProvider = readRpcRequiredString(params, 'provider');
+          if (!validOAuthProviders.has(rawProvider as Exclude<CloudAuthProvider, 'email'>)) {
+            throw new OrchestratorValidationError(
+              `RPC parameter "provider" must be github|google|apple, got "${rawProvider}".`
+            );
+          }
+          const serverUrl = readRpcOptionalString(params, 'serverUrl');
+          return cloud.startOAuth({
+            provider: rawProvider as Exclude<CloudAuthProvider, 'email'>,
+            ...(serverUrl !== undefined ? { serverUrl } : {})
+          });
+        }
+      );
+
+      this.registerMethod(
+        'cloud.completeOAuth',
+        async (params): Promise<CloudCompleteOAuthRpcResult> => {
+          const rawProvider = readRpcRequiredString(params, 'provider');
+          if (!validOAuthProviders.has(rawProvider as Exclude<CloudAuthProvider, 'email'>)) {
+            throw new OrchestratorValidationError(
+              `RPC parameter "provider" must be github|google|apple, got "${rawProvider}".`
+            );
+          }
+          const code = readRpcOptionalString(params, 'code') ?? '';
+          const state = readRpcOptionalString(params, 'state');
+          const idToken = readRpcOptionalString(params, 'idToken');
+          const serverUrl = readRpcOptionalString(params, 'serverUrl');
+          return cloud.completeOAuth({
+            provider: rawProvider as Exclude<CloudAuthProvider, 'email'>,
+            code,
+            ...(state !== undefined ? { state } : {}),
+            ...(idToken !== undefined ? { idToken } : {}),
+            ...(serverUrl !== undefined ? { serverUrl } : {})
+          });
+        }
+      );
+
+      this.registerMethod('cloud.logout', async (): Promise<CloudLogoutRpcResult> =>
+        cloud.logout()
+      );
+
+      this.registerMethod(
+        'cloud.unlockSync',
+        async (params): Promise<CloudUnlockSyncRpcResult> => {
+          const passphrase = readRpcRequiredString(params, 'passphrase');
+          return cloud.unlockSync({ passphrase });
+        }
+      );
+
+      this.registerMethod('cloud.syncNow', async (): Promise<CloudSyncNowRpcResult> =>
+        cloud.syncNow()
+      );
+
+      this.registerMethod(
+        'cloud.setHostRelay',
+        async (params): Promise<CloudSetHostRelayRpcResult> => {
+          if (typeof params.enabled !== 'boolean') {
+            throw new OrchestratorValidationError('RPC parameter "enabled" must be a boolean.');
+          }
+          const deviceName = readRpcOptionalString(params, 'deviceName');
+          return cloud.setHostRelay({
+            enabled: params.enabled,
+            ...(deviceName !== undefined ? { deviceName } : {})
+          });
+        }
+      );
+
+      this.registerMethod(
+        'cloud.proxyRemoteRpc',
+        async (params): Promise<CloudProxyRemoteRpcResult> => {
+          const targetDeviceId = readRpcRequiredString(params, 'targetDeviceId');
+          const method = readRpcRequiredString(params, 'method');
+          return cloud.proxyRemoteRpc({
+            targetDeviceId,
+            method,
+            ...(params.params !== undefined ? { params: params.params } : {})
+          });
+        }
+      );
     }
 
     this.registerMethod(
@@ -3209,6 +3478,27 @@ export class LocalDaemonGateway {
         continue;
       }
       this.writeSseEnvelope(client, envelope);
+    }
+  }
+
+  /**
+   * Forwards a live `EventEnvelope` received from a remote Host Node over `/v1/relay`
+   * to connected SSE subscribers without mutating local SQLite `highestSentSeqByProject` cursors.
+   */
+  broadcastExternalRelayEvent(envelope: EventEnvelope): void {
+    for (const client of this.sseClients) {
+      if (client.scope === 'project' && client.projectId !== envelope.projectId) {
+        continue;
+      }
+      if (client.closed || client.res.writableEnded || client.res.destroyed) {
+        this.removeSseClient(client);
+        continue;
+      }
+      try {
+        client.res.write(formatSseFrame(envelope));
+      } catch {
+        this.removeSseClient(client, true);
+      }
     }
   }
 }

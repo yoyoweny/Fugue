@@ -29,6 +29,7 @@ import {
 import {
   computeTriggerThreshold,
   inferProviderAccountId,
+  isAcpEngineType,
   type ChatFileAttachment,
   type ChatImageAttachment,
   type UpdateChannel
@@ -46,9 +47,10 @@ import type { SettingsSection } from './components/SettingsDialog';
 import { RegisterProjectDialog } from './components/SetupDialogs';
 import { Sidebar } from './components/Sidebar';
 import { FugueMark } from './components/ui/FugueMark';
+import { WindowTitlebarControls } from './components/WindowTitlebarControls';
 import { getMessages, modKeyLabel, resolveEffectiveLocale } from './i18n';
 import { pickWorkspaceDirectory } from './services/daemon-client';
-import { isDesktopShell, isMacDesktopShell } from './services/desktop-bridge';
+import { isDesktopShell, isMacDesktopShell, isWindowsDesktopShell } from './services/desktop-bridge';
 import {
   browserHideAll,
   findInPage,
@@ -74,6 +76,11 @@ const SettingsDialog = lazy(() =>
 const ProjectSettingsDialog = lazy(() =>
   import('./components/ProjectSettingsDialog').then((mod) => ({
     default: mod.ProjectSettingsDialog
+  }))
+);
+const AccountSyncDialog = lazy(() =>
+  import('./components/AccountSyncDialog').then((mod) => ({
+    default: mod.AccountSyncDialog
   }))
 );
 
@@ -130,6 +137,7 @@ export function App() {
   });
   const [topBarPopoverOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [accountSyncDialogOpen, setAccountSyncDialogOpen] = useState(false);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [updateChannel, setUpdateChannel] = useState<UpdateChannel>('stable');
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -138,6 +146,7 @@ export function App() {
   const domMatchIndexRef = useRef(0);
 
   const macOverlay = useMemo(() => isMacDesktopShell(), []);
+  const windowsOverlay = useMemo(() => isWindowsDesktopShell(), []);
   const mod = useMemo(() => modKeyLabel(), []);
 
   const locale = useMemo(
@@ -325,7 +334,28 @@ export function App() {
     () => state.bridgeStatuses.filter((b) => b.enabled && b.available),
     [state.bridgeStatuses]
   );
-  const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
+  const enabledAcpAgents = useMemo(
+    () => state.acpAgents.filter((a) => a.enabled && a.available),
+    [state.acpAgents]
+  );
+  const hasOnlineRemoteHost = useMemo(
+    () =>
+      Boolean(
+        state.cloudStatus.loggedIn &&
+          state.cloudStatus.devices.some(
+            (d) =>
+              d.online &&
+              d.isHostNode &&
+              d.deviceId !== state.cloudStatus.deviceId
+          )
+      ),
+    [state.cloudStatus]
+  );
+  const hasAnyActiveModel =
+    enabledModels.length > 0 ||
+    enabledAcpAgents.length > 0 ||
+    enabledBridges.length > 0 ||
+    hasOnlineRemoteHost;
 
   const settingsProject = useMemo(
     () =>
@@ -339,6 +369,7 @@ export function App() {
     settingsDialogOpen ||
     projectDialogOpen ||
     commandPaletteOpen ||
+    accountSyncDialogOpen ||
     Boolean(settingsProject) ||
     Boolean(state.activeCitation);
 
@@ -767,7 +798,11 @@ export function App() {
 
   const resolveActiveProviderTarget = useCallback((): string | null => {
     const engineType = activeAgent?.engineType ?? state.newChatDraft?.engineType;
-    if (engineType === 'bridge:codex' || engineType === 'bridge:opencode') {
+    if (
+      engineType === 'bridge:codex' ||
+      engineType === 'bridge:opencode' ||
+      (engineType && isAcpEngineType(engineType))
+    ) {
       return engineType;
     }
     const modelId = activeAgent?.modelId ?? state.newChatDraft?.modelId;
@@ -910,6 +945,14 @@ export function App() {
     state.newChatDraft?.projectId && state.projectGitLoadingById[state.newChatDraft.projectId]
   );
   const isDraftMode = !activeAgent && Boolean(state.newChatDraft);
+  const activeComposerKey = isDraftMode
+    ? state.newChatDraft?.projectId
+      ? `draft:project:${state.newChatDraft.projectId}`
+      : 'draft:standalone'
+    : activeAgent
+      ? `agent:${activeAgent.agentId}`
+      : 'idle';
+  const activeRemoteTarget = state.remoteTargetByKey[activeComposerKey] ?? null;
   const draftProject = useMemo(
     () =>
       state.newChatDraft?.projectId
@@ -1009,6 +1052,7 @@ export function App() {
   if (isDaemonError) {
     return (
       <div className="flex h-[100dvh] w-full flex-col bg-[var(--surface-canvas)]">
+        <WindowTitlebarControls locale={locale} />
         <div className="fg-drag-region h-[40px] w-full shrink-0" />
         <main className="flex flex-1 flex-col items-center justify-center px-8 pb-16 text-center">
           <div className="flex max-w-[520px] flex-col items-center gap-4">
@@ -1060,6 +1104,7 @@ export function App() {
       data-right-panel-open={showRightWorkbench ? 'true' : 'false'}
     >
       {/* Fixed macOS Overlay Top-Left Toolbar (never teleports when sidebar collapses) */}
+      <WindowTitlebarControls locale={locale} />
       <div
         ref={topLeftToolbarRef}
         className={`fg-no-drag fixed top-[6px] z-30 flex items-center gap-1 ${
@@ -1169,6 +1214,11 @@ export function App() {
           void store.installAndRestartUpdate();
         }}
         onOpenUpdateSettings={() => openSettings('general')}
+        cloudStatus={state.cloudStatus}
+        onOpenAccountSync={() => {
+          setAccountSyncDialogOpen(true);
+          void store.refreshCloudStatus().catch(() => undefined);
+        }}
       />
 
       <main
@@ -1177,9 +1227,11 @@ export function App() {
           state.sidebarOpen ? 'fg-canvas-framed' : ''
         }`}
       >
-        {/* Seamless 40px macOS Overlay drag & context bar (exact traffic-light centerline) */}
+        {/* Seamless 40px macOS Overlay / Windows Frameless drag & context bar */}
         <header
-          className={`fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-3 pr-5 ${stageHeaderLeftPad}`}
+          className={`fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-3 ${
+            windowsOverlay && !showRightWorkbench ? 'pr-[120px]' : 'pr-5'
+          } ${stageHeaderLeftPad}`}
         >
           <div className="pointer-events-none flex min-w-0 items-center gap-2.5">
             {activeAgent ? (
@@ -1568,6 +1620,10 @@ export function App() {
             projectAgents={projectAgents}
             enabledModels={enabledModels}
             enabledBridges={enabledBridges}
+            acpAgents={state.acpAgents}
+            cloudStatus={state.cloudStatus}
+            activeRemoteTarget={activeRemoteTarget}
+            onRemoteTargetChange={(key, target) => store.setRemoteExecutionTarget(key, target)}
             models={state.models}
             sendShortcut={state.sendShortcut}
             reasoningEffort={
@@ -1958,6 +2014,25 @@ export function App() {
         </Suspense>
       )}
 
+      {accountSyncDialogOpen && (
+        <Suspense fallback={null}>
+          <AccountSyncDialog
+            open={accountSyncDialogOpen}
+            onClose={() => setAccountSyncDialogOpen(false)}
+            locale={locale}
+            status={state.cloudStatus}
+            onRequestEmailCode={(params) => store.requestCloudEmailCode(params)}
+            onVerifyEmail={(params) => store.verifyCloudEmail(params)}
+            onStartOAuth={(params) => store.startCloudOAuth(params)}
+            onCompleteOAuth={(params) => store.completeCloudOAuth(params)}
+            onLogout={() => store.logoutCloud()}
+            onUnlockSync={({ passphrase }) => store.unlockCloudSync(passphrase)}
+            onSyncNow={() => store.syncCloudNow()}
+            onSetHostRelay={(params) => store.setCloudHostRelay(params)}
+          />
+        </Suspense>
+      )}
+
       {settingsDialogOpen && (
         <Suspense fallback={null}>
           <SettingsDialog
@@ -2028,6 +2103,7 @@ export function App() {
             vaultError={state.vaultError}
             onRestartDaemon={() => handleRestartDaemon()}
             bridges={state.bridgeStatuses}
+            acpAgents={state.acpAgents}
             models={state.models}
             configuredModels={state.configuredModels}
             fetchedModelsByProvider={state.fetchedModelsByProvider}
@@ -2073,6 +2149,8 @@ export function App() {
             onUpdateModelConfig={(params) => store.updateModelConfig(params)}
             onRemoveModel={(modelId) => store.removeModelConfig(modelId)}
             onConfigureBridge={(params) => store.configureBridge(params)}
+            onConfigureAcpAgent={(params) => store.configureAcpAgent(params)}
+            onRemoveCustomAcpAgent={(id) => store.removeCustomAcpAgent(id)}
             onInspectDocument={(docId) => {
               const excerpt = state.kbExcerpts[docId];
               const firstLine = excerpt?.lines[0]?.lineNumber ?? 1;

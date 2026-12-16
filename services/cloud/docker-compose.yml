@@ -1,0 +1,27 @@
+services:
+  fugue-cloud:
+    build:
+      context: ../..
+      dockerfile: services/cloud/Dockerfile
+    container_name: fugue-cloud
+    restart: unless-stopped
+    ports:
+      - "${CLOUD_PORT:-8787}:8787"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      CLOUD_HOST: 0.0.0.0
+      CLOUD_PORT: 8787
+      CLOUD_DB_PATH: /data/fugue-cloud.sqlite
+    volumes:
+      - fugue_cloud_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  fugue_cloud_data:

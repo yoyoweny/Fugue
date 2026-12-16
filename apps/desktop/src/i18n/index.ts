@@ -219,6 +219,13 @@ export interface Messages {
     swarmToggle: string;
     swarmTooltip: string;
     choiceBlockedPlaceholder: string;
+    engineGroupLocalAcp: string;
+    engineGroupRemoteDevices: string;
+    engineGroupDirectApi: string;
+    subscriptionBadge: string;
+    quotaFallbackBadge: string;
+    engineHandoffStatus: (engineLabel: string) => string;
+    remoteDeviceStatus: (deviceLabel: string) => string;
   };
   choice: {
     regionLabel: string;
@@ -974,7 +981,14 @@ const ZH_CN: Messages = {
     projectionHint: '超出所选模型阈值，发送时将无损投影压缩视图，原历史完整保留。',
     swarmToggle: '蜂群',
     swarmTooltip: '蜂群协作模式：允许主控派生多个并行子 Agent 协同完成复杂任务（多模型并行会增加 Token 消耗）',
-    choiceBlockedPlaceholder: '直接在下方输入你的回答或新指令，或在上方点选…'
+    choiceBlockedPlaceholder: '直接在下方输入你的回答或新指令，或在上方点选…',
+    engineGroupLocalAcp: '原厂智能体 · 本机订阅',
+    engineGroupRemoteDevices: '我的其他在线设备',
+    engineGroupDirectApi: 'API 直连模型',
+    subscriptionBadge: '订阅',
+    quotaFallbackBadge: '配额已满 · 已回退',
+    engineHandoffStatus: (engineLabel: string) => `已无缝接力上下文至 ${engineLabel}`,
+    remoteDeviceStatus: (deviceLabel: string) => `已切换至远程设备：${deviceLabel}`
   },
   choice: {
     regionLabel: '互动选择',
@@ -1755,7 +1769,14 @@ const EN: Messages = {
     swarmToggle: 'Swarm',
     swarmTooltip:
       'Swarm mode: Coordinator can spawn parallel workers for complex tasks (increases token usage)',
-    choiceBlockedPlaceholder: 'Type your answer or instruction directly here, or pick an option above…'
+    choiceBlockedPlaceholder: 'Type your answer or instruction directly here, or pick an option above…',
+    engineGroupLocalAcp: 'Native Agents · Subscription',
+    engineGroupRemoteDevices: 'Other Online Devices',
+    engineGroupDirectApi: 'API Models',
+    subscriptionBadge: 'Plan',
+    quotaFallbackBadge: 'Quota full · Fallback',
+    engineHandoffStatus: (engineLabel: string) => `Seamlessly handed off context to ${engineLabel}`,
+    remoteDeviceStatus: (deviceLabel: string) => `Switched to remote device: ${deviceLabel}`
   },
   choice: {
     regionLabel: 'Interactive choice',
@@ -2360,6 +2381,15 @@ export function formatLifecycleState(state: AgentLifecycleState, locale: Effecti
 }
 
 export function formatEngineLabel(engine: AgentEngineType, locale: EffectiveLocale): string {
+  if (engine === 'acp:claude-code') return 'Claude Code';
+  if (engine === 'acp:codex') return 'Codex';
+  if (engine === 'acp:gemini') return 'Gemini CLI';
+  if (engine === 'acp:dsh') return 'DeepSeek Harness';
+  if (engine === 'acp:opencode') return 'OpenCode';
+  if (engine.startsWith('acp:custom:')) {
+    const customId = engine.slice('acp:custom:'.length).trim();
+    return customId || (locale === 'zh-CN' ? '自定义智能体' : 'Custom Agent');
+  }
   if (engine === 'bridge:codex') return 'Codex CLI';
   if (engine === 'bridge:opencode') return 'OpenCode';
   return locale === 'zh-CN' ? 'API 直连' : 'Direct API';

@@ -1,7 +1,48 @@
 import type { ReasoningEffortLevel } from './models.js';
 import type { ExecutionPermissionMode } from './tools.js';
 
-export type AgentEngineType = 'native' | 'bridge:opencode' | 'bridge:codex';
+export type AcpPresetId = 'claude-code' | 'codex' | 'gemini' | 'dsh' | 'opencode';
+
+export type AgentEngineType =
+  | 'native'
+  | 'bridge:opencode'
+  | 'bridge:codex'
+  | 'acp:claude-code'
+  | 'acp:codex'
+  | 'acp:gemini'
+  | 'acp:dsh'
+  | 'acp:opencode'
+  | `acp:custom:${string}`;
+
+const BUILTIN_ACP_ENGINE_TYPES: ReadonlySet<string> = new Set([
+  'acp:claude-code',
+  'acp:codex',
+  'acp:gemini',
+  'acp:dsh',
+  'acp:opencode'
+]);
+
+const LEGACY_BRIDGE_ENGINE_TYPES: ReadonlySet<string> = new Set([
+  'bridge:opencode',
+  'bridge:codex'
+]);
+
+export function isAcpEngineType(engineType: string): boolean {
+  if (BUILTIN_ACP_ENGINE_TYPES.has(engineType)) {
+    return true;
+  }
+  return engineType.startsWith('acp:custom:') && engineType.length > 'acp:custom:'.length;
+}
+
+export function isExternalEngineType(
+  engineType: string
+): engineType is Exclude<AgentEngineType, 'native'> {
+  return LEGACY_BRIDGE_ENGINE_TYPES.has(engineType) || isAcpEngineType(engineType);
+}
+
+export function isValidAgentEngineType(engineType: string): engineType is AgentEngineType {
+  return engineType === 'native' || isExternalEngineType(engineType);
+}
 
 export type WorkspaceIsolationMode = 'shared_tree' | 'git_worktree';
 

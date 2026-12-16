@@ -28,6 +28,7 @@ import {
   PushPinSimple,
   TextT,
   Trash,
+  UserCircle,
   UsersThree,
   WarningCircle,
   X
@@ -35,6 +36,7 @@ import {
 import type {
   AgentInspectDeleteSafetyRpcResult,
   AgentInstanceSummary,
+  CloudConnectionStatus,
   CollabGroup,
   CollabGroupMember,
   ProjectWorkspace,
@@ -93,6 +95,8 @@ export interface SidebarProps {
   onDownloadUpdate?: () => void;
   onInstallUpdate?: () => void;
   onOpenUpdateSettings?: () => void;
+  cloudStatus?: CloudConnectionStatus | null;
+  onOpenAccountSync?: () => void;
 }
 
 interface AgentContextMenuState {
@@ -183,7 +187,9 @@ export function Sidebar({
   updateState,
   onDownloadUpdate,
   onInstallUpdate,
-  onOpenUpdateSettings
+  onOpenUpdateSettings,
+  cloudStatus,
+  onOpenAccountSync
 }: SidebarProps) {
   const m = getMessages(locale);
   const zh = locale === 'zh-CN';
@@ -1179,8 +1185,91 @@ export function Sidebar({
         </div>
       )}
 
+      {/* Calm Flat Account & E2EE Sync Row (Optional — directly above Settings) */}
+      {onOpenAccountSync && (() => {
+        const signedInUser = cloudStatus?.loggedIn ? cloudStatus.user : undefined;
+        if (cloudStatus && signedInUser) {
+          const onlineDeviceCount =
+            cloudStatus.devices.filter((d) => d.online).length ||
+            (cloudStatus.relayConnected ? 1 : 0);
+          const initial = (signedInUser.displayName || signedInUser.email || '?')
+            .trim()
+            .charAt(0)
+            .toUpperCase();
+          const safeAvatar =
+            signedInUser.avatarUrl && /^https?:\/\//i.test(signedInUser.avatarUrl)
+              ? signedInUser.avatarUrl
+              : null;
+          return (
+            <div className="shrink-0 px-3 pt-1.5">
+              <button
+                type="button"
+                data-testid="sidebar-account-sync-btn"
+                onClick={onOpenAccountSync}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+              >
+                {safeAvatar ? (
+                  <img
+                    src={safeAvatar}
+                    alt=""
+                    className="h-5 w-5 shrink-0 rounded-full object-cover bg-[var(--surface-active)]"
+                  />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--surface-active)] text-[10.5px] font-semibold text-[var(--ink-primary)]"
+                  >
+                    {initial}
+                  </span>
+                )}
+                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                  {signedInUser.displayName || signedInUser.email}
+                </span>
+                {!cloudStatus.e2eeUnlocked ? (
+                  <span className="shrink-0 text-[11px] font-medium text-[var(--tone-amber)]">
+                    {zh ? '需解锁同步' : 'Unlock sync'}
+                  </span>
+                ) : (
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-[var(--ink-muted)] tabular-nums">
+                    <span
+                      className="h-1.5 w-1.5 rounded-full bg-[var(--tone-emerald)]"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {onlineDeviceCount > 0
+                        ? zh
+                          ? `${onlineDeviceCount} 台在线`
+                          : `${onlineDeviceCount} online`
+                        : zh
+                          ? '已同步'
+                          : 'Synced'}
+                    </span>
+                  </span>
+                )}
+              </button>
+            </div>
+          );
+        }
+
+        return (
+          <div className="shrink-0 px-3 pt-1.5">
+            <button
+              type="button"
+              data-testid="sidebar-account-sync-btn"
+              onClick={onOpenAccountSync}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+            >
+              <UserCircle size={15} weight="regular" className="shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">
+                {zh ? '登录开启多端同步' : 'Sign in to sync'}
+              </span>
+            </button>
+          </div>
+        );
+      })()}
+
       {/* Silent-When-Healthy Sidebar Footer */}
-      <div className="shrink-0 px-3 py-3 flex items-center justify-between gap-2">
+      <div className="shrink-0 px-3 py-2.5 flex items-center justify-between gap-2">
         <button
           type="button"
           title={`${m.sidebar.settings} (${mod},)`}

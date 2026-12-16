@@ -147,14 +147,30 @@ export {
   sanitizeMcpServerConfigInput,
   type PersistedRuntimeSettings,
   type RuntimeSettingsStoreOptions,
+  type StoredAcpAgentConfig,
   type StoredBridgeConfig,
   type StoredBridgeConfigInput,
   type StoredBridgeEngineType
 } from './runtime-config.js';
 
 export {
+  CloudConnector,
+  DEFAULT_CLOUD_SERVER_URL,
+  E2EE_KEY_BYTES,
+  E2EE_PBKDF2_ITERATIONS,
+  decryptE2eeEnvelope,
+  deriveE2eeKey,
+  encryptE2eeEnvelope,
+  type CloudConnectorOptions,
+  type CloudFetchLike,
+  type RelayWebSocketFactory,
+  type RelayWebSocketLike
+} from './cloud-connector.js';
+
+export {
   DEFAULT_ALLOWED_ORIGINS,
   LocalDaemonGateway,
+  type GatewayAcpController,
   type GatewayKnowledgeEmbeddingController,
   type GatewayMcpController,
   type GatewaySessionController,
@@ -222,6 +238,7 @@ export {
   createNodeIpcBrowserBridgeDriver,
   resolveConfiguredEmbeddingProvider,
   startLocalDaemonFromEnv,
+  type DaemonAcpBridgeFactory,
   type DaemonBridgeFactory,
   type DaemonEnv,
   type ResolvedEmbeddingRuntime,

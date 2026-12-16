@@ -1,4 +1,9 @@
 import type {
+  AcpConfigureAgentRpcParams,
+  AcpConfigureAgentRpcResult,
+  AcpListAgentsRpcResult,
+  AcpRemoveCustomAgentRpcParams,
+  AcpRemoveCustomAgentRpcResult,
   AgentDeleteRpcParams,
   AgentDeleteRpcResult,
   AgentEngineType,
@@ -12,6 +17,23 @@ import type {
   BridgeConfigureRpcParams,
   BridgeListStatusRpcResult,
   BridgeStatusSummary,
+  CloudCompleteOAuthRpcParams,
+  CloudCompleteOAuthRpcResult,
+  CloudGetStatusRpcResult,
+  CloudLogoutRpcResult,
+  CloudProxyRemoteRpcParams,
+  CloudProxyRemoteRpcResult,
+  CloudRequestEmailCodeRpcParams,
+  CloudRequestEmailCodeRpcResult,
+  CloudSetHostRelayRpcParams,
+  CloudSetHostRelayRpcResult,
+  CloudStartOAuthRpcParams,
+  CloudStartOAuthRpcResult,
+  CloudSyncNowRpcResult,
+  CloudUnlockSyncRpcParams,
+  CloudUnlockSyncRpcResult,
+  CloudVerifyEmailRpcParams,
+  CloudVerifyEmailRpcResult,
   CollabGroup,
   CollabGroupMember,
   CollabListBoardMessagesRpcParams,
@@ -1479,6 +1501,85 @@ export class DaemonGatewayClient {
     signal?: AbortSignal
   ): Promise<MemoryUpdateRpcResult> {
     return this.call('memory.update', params, signal);
+  }
+
+  listAcpAgents(signal?: AbortSignal): Promise<AcpListAgentsRpcResult> {
+    return this.call('acp.listAgents', undefined, signal);
+  }
+
+  configureAcpAgent(
+    params: AcpConfigureAgentRpcParams,
+    signal?: AbortSignal
+  ): Promise<AcpConfigureAgentRpcResult> {
+    return this.call('acp.configureAgent', params, signal, 45_000);
+  }
+
+  removeCustomAcpAgent(
+    params: AcpRemoveCustomAgentRpcParams,
+    signal?: AbortSignal
+  ): Promise<AcpRemoveCustomAgentRpcResult> {
+    return this.call('acp.removeCustomAgent', params, signal);
+  }
+
+  getCloudStatus(signal?: AbortSignal): Promise<CloudGetStatusRpcResult> {
+    return this.call('cloud.getStatus', undefined, signal);
+  }
+
+  requestCloudEmailCode(
+    params: CloudRequestEmailCodeRpcParams,
+    signal?: AbortSignal
+  ): Promise<CloudRequestEmailCodeRpcResult> {
+    return this.call('cloud.requestEmailCode', params, signal);
+  }
+
+  verifyCloudEmail(
+    params: CloudVerifyEmailRpcParams,
+    signal?: AbortSignal
+  ): Promise<CloudVerifyEmailRpcResult> {
+    return this.call('cloud.verifyEmail', params, signal);
+  }
+
+  startCloudOAuth(
+    params: CloudStartOAuthRpcParams,
+    signal?: AbortSignal
+  ): Promise<CloudStartOAuthRpcResult> {
+    return this.call('cloud.startOAuth', params, signal);
+  }
+
+  completeCloudOAuth(
+    params: CloudCompleteOAuthRpcParams,
+    signal?: AbortSignal
+  ): Promise<CloudCompleteOAuthRpcResult> {
+    return this.call('cloud.completeOAuth', params, signal);
+  }
+
+  logoutCloud(signal?: AbortSignal): Promise<CloudLogoutRpcResult> {
+    return this.call('cloud.logout', undefined, signal);
+  }
+
+  unlockCloudSync(
+    params: CloudUnlockSyncRpcParams,
+    signal?: AbortSignal
+  ): Promise<CloudUnlockSyncRpcResult> {
+    return this.call('cloud.unlockSync', params, signal, 45_000);
+  }
+
+  syncCloudNow(signal?: AbortSignal): Promise<CloudSyncNowRpcResult> {
+    return this.call('cloud.syncNow', undefined, signal, 45_000);
+  }
+
+  setCloudHostRelay(
+    params: CloudSetHostRelayRpcParams,
+    signal?: AbortSignal
+  ): Promise<CloudSetHostRelayRpcResult> {
+    return this.call('cloud.setHostRelay', params, signal);
+  }
+
+  proxyRemoteRpc(
+    params: CloudProxyRemoteRpcParams,
+    signal?: AbortSignal
+  ): Promise<CloudProxyRemoteRpcResult> {
+    return this.call('cloud.proxyRemoteRpc', params, signal, 60_000);
   }
 
   private async buildHttpError(response: Response, fallbackPrefix: string): Promise<DaemonHttpError> {

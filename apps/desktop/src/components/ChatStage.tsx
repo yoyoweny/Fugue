@@ -22,19 +22,23 @@ import {
   GitBranch,
   GitFork,
   Key,
+  Laptop,
   ListChecks,
   PencilSimple,
   WarningCircle
 } from '@phosphor-icons/react';
 import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
+  isValidAgentEngineType,
   normalizeReasoningEffort,
+  type AcpAgentDescriptor,
   type AgentEngineType,
   type AgentInstanceSummary,
   type AgentPlanSnapshot,
   type BridgeStatusSummary,
   type ChatFileAttachment,
   type ChatImageAttachment,
+  type CloudConnectionStatus,
   type ExecutionPermissionMode,
   type ExecutionPermissionPolicy,
   type ModelProfile,
@@ -75,6 +79,7 @@ import {
   type AgentRunActivity,
   type NewChatDraftState,
   type PersistedUnsentAttachments,
+  type RemoteExecutionTarget,
   type SendShortcutPreference,
   type UpdateAgentConfigPatch
 } from '../state/workbench-store';
@@ -118,6 +123,10 @@ export interface ChatStageProps {
   projectAgents: AgentInstanceSummary[];
   enabledModels: ProviderModelConfigItem[];
   enabledBridges: BridgeStatusSummary[];
+  acpAgents?: readonly AcpAgentDescriptor[];
+  cloudStatus?: CloudConnectionStatus;
+  activeRemoteTarget?: RemoteExecutionTarget | null;
+  onRemoteTargetChange?: (composerKey: string, target: RemoteExecutionTarget | null) => void;
   models: ModelProfile[];
   sendShortcut: SendShortcutPreference;
   reasoningEffort: ReasoningEffortLevel;
@@ -202,7 +211,8 @@ function resolveAssistantDisplayName(
   msgModelId: string | undefined,
   agentModelId: string | undefined,
   enabledModels: readonly ProviderModelConfigItem[],
-  models: readonly ModelProfile[]
+  models: readonly ModelProfile[],
+  acpAgents?: readonly AcpAgentDescriptor[]
 ): string {
   const targetModelId = (msgModelId ?? agentModelId ?? '').trim();
   if (!targetModelId) {
@@ -216,11 +226,220 @@ function resolveAssistantDisplayName(
   if (profile?.displayName) {
     return profile.displayName;
   }
+  const acpMatch = acpAgents?.find(
+    (item) =>
+      item.id === targetModelId ||
+      item.defaultModel === targetModelId ||
+      item.engineType === targetModelId
+  );
+  if (acpMatch?.displayName) {
+    return acpMatch.displayName;
+  }
   return targetModelId;
 }
 
-function buildEngineModelKey(engineType: AgentEngineType, modelId: string): string {
+export function buildEngineModelKey(engineType: AgentEngineType, modelId: string): string {
   return `${engineType}::${modelId}`;
+}
+
+export function buildRemoteEngineKey(
+  deviceId: string,
+  engineType: AgentEngineType,
+  modelId: string
+): string {
+  return `remote::${deviceId}::${engineType}::${modelId}`;
+}
+
+export function parseRemoteEngineKey(
+  encoded: string
+): { deviceId: string; engineType: AgentEngineType; modelId: string } | null {
+  if (!encoded.startsWith('remote::')) {
+    return null;
+  }
+  const parts = encoded.split('::');
+  if (parts.length < 4) {
+    return null;
+  }
+  const deviceId = (parts[1] ?? '').trim();
+  const engineTypeRaw = (parts[2] ?? '').trim();
+  const modelId = parts.slice(3).join('::').trim();
+  if (!deviceId || !isValidAgentEngineType(engineTypeRaw) || !modelId) {
+    return null;
+  }
+  return {
+    deviceId,
+    engineType: engineTypeRaw,
+    modelId
+  };
+}
+
+export interface BuildGroupedModelSelectorOptionsInput {
+  locale: EffectiveLocale;
+  acpAgents?: readonly AcpAgentDescriptor[];
+  enabledBridges: readonly BridgeStatusSummary[];
+  enabledModels: readonly ProviderModelConfigItem[];
+  models: readonly ModelProfile[];
+  cloudStatus?: CloudConnectionStatus;
+  effectiveEngineType: AgentEngineType;
+  effectiveModelId: string;
+  activeRemoteTarget?: RemoteExecutionTarget | null;
+}
+
+/**
+ * Builds the 3-bucket human-centric composer engine/model selector options:
+ * 1. Native Agents · Local Subscription (enabled ACP agents + non-duplicate legacy bridges)
+ * 2. Other Online Devices (online Host-Node peers over E2EE Cloud Relay)
+ * 3. Direct API Models (enabled native API models)
+ * Empty buckets are omitted automatically; the active selection is always preserved.
+ */
+export function buildGroupedModelSelectorOptions({
+  locale,
+  acpAgents = [],
+  enabledBridges,
+  enabledModels,
+  models,
+  cloudStatus,
+  effectiveEngineType,
+  effectiveModelId,
+  activeRemoteTarget
+}: BuildGroupedModelSelectorOptionsInput): SelectMenuOption<string>[] {
+  const m = getMessages(locale);
+  const opts: SelectMenuOption<string>[] = [];
+  const seenValues = new Set<string>();
+
+  const pushUnique = (opt: SelectMenuOption<string>): void => {
+    if (seenValues.has(opt.value)) {
+      return;
+    }
+    seenValues.add(opt.value);
+    opts.push(opt);
+  };
+
+  // Bucket 1: Native Agents · Local Subscription (ACP + deduped legacy bridges)
+  const activeAcpAgents = acpAgents.filter((agent) => agent.enabled && agent.available);
+  const coveredLegacyEngines = new Set<string>();
+  for (const agent of activeAcpAgents) {
+    if (agent.engineType === 'acp:codex' || agent.presetId === 'codex') {
+      coveredLegacyEngines.add('bridge:codex');
+    }
+    if (agent.engineType === 'acp:opencode' || agent.presetId === 'opencode') {
+      coveredLegacyEngines.add('bridge:opencode');
+    }
+    const modelId = agent.defaultModel?.trim() || agent.id;
+    pushUnique({
+      value: buildEngineModelKey(agent.engineType, modelId),
+      label: agent.displayName || formatEngineLabel(agent.engineType, locale),
+      group: m.composer.engineGroupLocalAcp,
+      badge: agent.quotaExhausted ? m.composer.quotaFallbackBadge : m.composer.subscriptionBadge,
+      badgeTone: agent.quotaExhausted ? 'amber' : 'muted'
+    });
+  }
+
+  for (const bridge of enabledBridges) {
+    if (coveredLegacyEngines.has(bridge.engineType)) {
+      continue;
+    }
+    const bridgeModel = bridge.model ?? enabledModels[0]?.modelId ?? 'gpt-4.1';
+    pushUnique({
+      value: buildEngineModelKey(bridge.engineType, bridgeModel),
+      label: formatEngineLabel(bridge.engineType, locale),
+      group: m.composer.engineGroupLocalAcp,
+      badge: bridge.quotaExhausted ? m.composer.quotaFallbackBadge : m.composer.subscriptionBadge,
+      badgeTone: bridge.quotaExhausted ? 'amber' : 'muted'
+    });
+  }
+
+  // Bucket 2: My Other Online Devices (Host-Node peers over E2EE Relay)
+  const remoteHostDevices =
+    cloudStatus?.loggedIn && Array.isArray(cloudStatus.devices)
+      ? cloudStatus.devices.filter(
+          (device) =>
+            device.online &&
+            device.isHostNode &&
+            device.deviceId !== cloudStatus.deviceId
+        )
+      : [];
+
+  for (const device of remoteHostDevices) {
+    const availableEngines = device.engines.filter((eng) => eng.available);
+    const remoteIcon = (
+      <span className="inline-flex items-center gap-1">
+        <Laptop
+          size={13}
+          weight="regular"
+          className="text-[var(--ink-secondary)]"
+          aria-hidden="true"
+        />
+        <span
+          aria-hidden="true"
+          className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--tone-emerald)]"
+        />
+      </span>
+    );
+    if (availableEngines.length > 0) {
+      for (const eng of availableEngines) {
+        const modelId = eng.modelId?.trim() || eng.engineType;
+        pushUnique({
+          value: buildRemoteEngineKey(device.deviceId, eng.engineType, modelId),
+          label: `${device.name} · ${eng.displayName || formatEngineLabel(eng.engineType, locale)}`,
+          group: m.composer.engineGroupRemoteDevices,
+          icon: remoteIcon
+        });
+      }
+    } else {
+      pushUnique({
+        value: buildRemoteEngineKey(device.deviceId, 'native', 'default'),
+        label: device.name,
+        group: m.composer.engineGroupRemoteDevices,
+        icon: remoteIcon
+      });
+    }
+  }
+
+  // Bucket 3: Direct API Models
+  for (const model of enabledModels) {
+    pushUnique({
+      value: buildEngineModelKey('native', model.modelId),
+      label: model.displayName,
+      group: m.composer.engineGroupDirectApi
+    });
+  }
+
+  // Preserve the currently selected option if it isn't in the active pools (e.g. archived/disabled model)
+  if (activeRemoteTarget) {
+    const activeRemoteVal = buildRemoteEngineKey(
+      activeRemoteTarget.deviceId,
+      activeRemoteTarget.engineType,
+      activeRemoteTarget.modelId
+    );
+    if (!seenValues.has(activeRemoteVal)) {
+      opts.unshift({
+        value: activeRemoteVal,
+        label: `${activeRemoteTarget.deviceName} · ${activeRemoteTarget.displayName}`,
+        group: m.composer.engineGroupRemoteDevices
+      });
+      seenValues.add(activeRemoteVal);
+    }
+  } else if (effectiveModelId) {
+    const currentLocalVal = buildEngineModelKey(effectiveEngineType, effectiveModelId);
+    const isCurrentMatched =
+      seenValues.has(currentLocalVal) ||
+      (effectiveEngineType !== 'native' &&
+        (activeAcpAgents.some((a) => a.engineType === effectiveEngineType) ||
+          enabledBridges.some((b) => b.engineType === effectiveEngineType)));
+    if (!isCurrentMatched) {
+      opts.unshift({
+        value: currentLocalVal,
+        label:
+          effectiveEngineType !== 'native'
+            ? formatEngineLabel(effectiveEngineType, locale)
+            : resolveAssistantDisplayName(effectiveModelId, undefined, enabledModels, models, acpAgents)
+      });
+      seenValues.add(currentLocalVal);
+    }
+  }
+
+  return opts;
 }
 
 function formatMessageClockTime(timestamp: number): string {
@@ -675,6 +894,10 @@ export function ChatStage({
   projectAgents,
   enabledModels,
   enabledBridges,
+  acpAgents = [],
+  cloudStatus,
+  activeRemoteTarget = null,
+  onRemoteTargetChange,
   models,
   sendShortcut,
   reasoningEffort,
@@ -766,6 +989,8 @@ export function ChatStage({
   const [busyMsgActionId, setBusyMsgActionId] = useState<string | null>(null);
   const busyMsgActionRef = useRef(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [engineSwitchNotice, setEngineSwitchNotice] = useState<string | null>(null);
+  const engineSwitchTimerRef = useRef<number | null>(null);
   const [changesExpanded, setChangesExpanded] = useState(false);
   const [visibleWindowCount, setVisibleWindowCount] = useState<number>(
     DEFAULT_VISIBLE_MESSAGE_WINDOW
@@ -1100,11 +1325,26 @@ export function ChatStage({
     return true;
   }, [onExtractFileAttachment, setAttachments, setFileAttachments]);
 
+  const enabledAcpAgents = useMemo(
+    () => acpAgents.filter((agent) => agent.enabled && agent.available),
+    [acpAgents]
+  );
+  const hasOnlineRemoteHost = Boolean(
+    cloudStatus?.loggedIn &&
+      cloudStatus.devices.some(
+        (device) =>
+          device.online &&
+          device.isHostNode &&
+          device.deviceId !== cloudStatus.deviceId
+      )
+  );
   const effectiveEngineType: AgentEngineType =
     activeAgent?.engineType ?? newChatDraft?.engineType ?? 'native';
   const effectiveModelId: string =
     activeAgent?.modelId ??
     newChatDraft?.modelId ??
+    enabledAcpAgents[0]?.defaultModel ??
+    enabledAcpAgents[0]?.id ??
     enabledModels[0]?.modelId ??
     enabledBridges[0]?.model ??
     '';
@@ -1413,7 +1653,29 @@ export function ChatStage({
 
   useEffect(() => {
     setSubmitError(null);
+    setEngineSwitchNotice(null);
   }, [composerKey]);
+
+  useEffect(() => {
+    return () => {
+      if (engineSwitchTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(engineSwitchTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashEngineSwitchNotice = useCallback((text: string) => {
+    setEngineSwitchNotice(text);
+    if (typeof window !== 'undefined') {
+      if (engineSwitchTimerRef.current !== null) {
+        window.clearTimeout(engineSwitchTimerRef.current);
+      }
+      engineSwitchTimerRef.current = window.setTimeout(() => {
+        engineSwitchTimerRef.current = null;
+        setEngineSwitchNotice(null);
+      }, 3_500);
+    }
+  }, []);
 
   const consumedInsertNonceRef = useRef<number | null>(null);
   useEffect(() => {
@@ -1467,7 +1729,11 @@ export function ChatStage({
     });
   }, [composerFocusNonce]);
 
-  const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
+  const hasAnyActiveModel =
+    enabledModels.length > 0 ||
+    enabledAcpAgents.length > 0 ||
+    enabledBridges.length > 0 ||
+    hasOnlineRemoteHost;
   const thinkingCapability = resolveActiveThinkingCapability(
     effectiveEngineType,
     effectiveModelId,
@@ -1567,6 +1833,33 @@ export function ChatStage({
   };
 
   const handleModelSelectionChange = (encoded: string) => {
+    const parsedRemote = parseRemoteEngineKey(encoded);
+    if (parsedRemote) {
+      const device = cloudStatus?.devices.find((d) => d.deviceId === parsedRemote.deviceId);
+      const engineInfo = device?.engines.find(
+        (e) =>
+          e.engineType === parsedRemote.engineType &&
+          (e.modelId ?? e.engineType) === parsedRemote.modelId
+      );
+      const deviceName = device?.name ?? parsedRemote.deviceId;
+      const engineDisplay =
+        engineInfo?.displayName ?? formatEngineLabel(parsedRemote.engineType, locale);
+      onRemoteTargetChange?.(composerKey, {
+        deviceId: parsedRemote.deviceId,
+        deviceName,
+        engineType: parsedRemote.engineType,
+        modelId: parsedRemote.modelId,
+        displayName: engineDisplay
+      });
+      flashEngineSwitchNotice(m.composer.remoteDeviceStatus(`${deviceName} · ${engineDisplay}`));
+      return;
+    }
+
+    const wasRemote = Boolean(activeRemoteTarget);
+    if (wasRemote) {
+      onRemoteTargetChange?.(composerKey, null);
+    }
+
     const sep = encoded.indexOf('::');
     if (sep < 0) {
       return;
@@ -1584,11 +1877,21 @@ export function ChatStage({
         (validEffortValue === 'default' || nextCap.efforts.includes(validEffortValue))
           ? validEffortValue
           : 'default';
+      const didSwitchEngine =
+        wasRemote || engineType !== activeAgent.engineType || modelId !== activeAgent.modelId;
       void onUpdateAgentConfig(activeAgent.agentId, {
         engineType,
         modelId,
         reasoningEffort: nextEffort
       });
+      if (messages.length > 0 && didSwitchEngine) {
+        const acpMatch = acpAgents.find((a) => a.engineType === engineType);
+        const targetLabel =
+          engineType !== 'native'
+            ? (acpMatch?.displayName ?? formatEngineLabel(engineType, locale))
+            : resolveAssistantDisplayName(modelId, undefined, enabledModels, models, acpAgents);
+        flashEngineSwitchNotice(m.composer.engineHandoffStatus(targetLabel));
+      }
     }
   };
 
@@ -1622,50 +1925,70 @@ export function ChatStage({
     }
   };
 
-  const currentSelectorValue = buildEngineModelKey(effectiveEngineType, effectiveModelId);
-
-  const currentSelectionIncluded =
-    (effectiveEngineType === 'native' &&
-      enabledModels.some((item) => item.modelId === effectiveModelId)) ||
-    (effectiveEngineType !== 'native' &&
-      enabledBridges.some((b) => b.engineType === effectiveEngineType));
+  const currentSelectorValue = useMemo(() => {
+    if (activeRemoteTarget) {
+      return buildRemoteEngineKey(
+        activeRemoteTarget.deviceId,
+        activeRemoteTarget.engineType,
+        activeRemoteTarget.modelId
+      );
+    }
+    if (effectiveEngineType !== 'native') {
+      const matchingAcp = enabledAcpAgents.find((a) => a.engineType === effectiveEngineType);
+      if (matchingAcp) {
+        return buildEngineModelKey(
+          matchingAcp.engineType,
+          matchingAcp.defaultModel?.trim() || matchingAcp.id
+        );
+      }
+      const matchingBridge = enabledBridges.find((b) => b.engineType === effectiveEngineType);
+      if (matchingBridge) {
+        return buildEngineModelKey(
+          matchingBridge.engineType,
+          matchingBridge.model ?? enabledModels[0]?.modelId ?? 'gpt-4.1'
+        );
+      }
+    }
+    return buildEngineModelKey(effectiveEngineType, effectiveModelId);
+  }, [
+    activeRemoteTarget,
+    effectiveEngineType,
+    effectiveModelId,
+    enabledAcpAgents,
+    enabledBridges,
+    enabledModels
+  ]);
 
   const selectedDraftProject = newChatDraft?.projectId
     ? projects.find((p) => p.projectId === newChatDraft.projectId) ?? null
     : null;
   const draftBranches = draftProjectGit?.isGitRepo ? draftProjectGit.branches : [];
 
-  const modelSelectorOptions = useMemo<SelectMenuOption<string>[]>(() => {
-    const opts: SelectMenuOption<string>[] = [];
-    if (!currentSelectionIncluded && effectiveModelId) {
-      opts.push({
-        value: buildEngineModelKey(effectiveEngineType, effectiveModelId),
-        label: resolveAssistantDisplayName(effectiveModelId, undefined, enabledModels, models)
-      });
-    }
-    for (const bridge of enabledBridges) {
-      const bridgeModel = bridge.model ?? enabledModels[0]?.modelId ?? 'gpt-4.1';
-      opts.push({
-        value: buildEngineModelKey(bridge.engineType, bridgeModel),
-        label: `${formatEngineLabel(bridge.engineType, locale)} · ${bridgeModel}`
-      });
-    }
-    for (const model of enabledModels) {
-      opts.push({
-        value: buildEngineModelKey('native', model.modelId),
-        label: model.displayName
-      });
-    }
-    return opts;
-  }, [
-    currentSelectionIncluded,
-    effectiveEngineType,
-    effectiveModelId,
-    enabledBridges,
-    enabledModels,
-    locale,
-    models
-  ]);
+  const modelSelectorOptions = useMemo<SelectMenuOption<string>[]>(
+    () =>
+      buildGroupedModelSelectorOptions({
+        locale,
+        acpAgents,
+        enabledBridges,
+        enabledModels,
+        models,
+        cloudStatus,
+        effectiveEngineType,
+        effectiveModelId,
+        activeRemoteTarget
+      }),
+    [
+      acpAgents,
+      activeRemoteTarget,
+      cloudStatus,
+      effectiveEngineType,
+      effectiveModelId,
+      enabledBridges,
+      enabledModels,
+      locale,
+      models
+    ]
+  );
 
   const effortSelectorOptions = useMemo<SelectMenuOption<ReasoningEffortLevel>[]>(
     () =>
@@ -1934,7 +2257,8 @@ export function ChatStage({
                               msg.modelId,
                               activeAgent?.modelId,
                               enabledModels,
-                              models
+                              models,
+                              acpAgents
                             )
                           : '';
 
@@ -2220,6 +2544,7 @@ export function ChatStage({
         pendingChoicesCount={pendingChoices.length}
         isSendBlocked={isSendBlocked}
         showProjectionHint={showProjectionHint}
+        engineSwitchNotice={engineSwitchNotice}
         submitError={submitError}
         onSubmitErrorChange={setSubmitError}
         latestGauge={latestGauge}

@@ -2,6 +2,8 @@ export * from './models.js';
 export * from './messages.js';
 export * from './context.js';
 export * from './collaboration.js';
+export * from './acp.js';
+export * from './cloud.js';
 export * from './knowledge.js';
 export * from './mcp.js';
 export * from './events.js';

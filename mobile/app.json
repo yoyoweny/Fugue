@@ -1,0 +1,77 @@
+{
+  "expo": {
+    "name": "Fugue Go",
+    "slug": "fugue-go",
+    "version": "0.7.0",
+    "orientation": "default",
+    "userInterfaceStyle": "automatic",
+    "scheme": "fugue",
+    "newArchEnabled": true,
+    "backgroundColor": "#121212",
+    "ios": {
+      "bundleIdentifier": "dev.fugue.go",
+      "buildNumber": "7",
+      "supportsTablet": true,
+      "usesAppleSignIn": true,
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSMicrophoneUsageDescription": "Fugue Go uses the microphone only while you hold the voice button to dictate prompts.",
+        "NSPhotoLibraryUsageDescription": "Fugue Go lets you attach screenshots or reference images from your photo library to a conversation.",
+        "NSCameraUsageDescription": "Fugue Go uses the camera to capture reference photos or scan a desktop pairing QR code.",
+        "UIBackgroundModes": [
+          "remote-notification"
+        ]
+      }
+    },
+    "android": {
+      "package": "dev.fugue.go",
+      "versionCode": 7,
+      "softwareKeyboardLayoutMode": "resize",
+      "adaptiveIcon": {
+        "backgroundColor": "#121212"
+      },
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.CAMERA",
+        "android.permission.VIBRATE",
+        "android.permission.POST_NOTIFICATIONS"
+      ]
+    },
+    "plugins": [
+      "expo-apple-authentication",
+      "expo-secure-store",
+      [
+        "expo-notifications",
+        {
+          "color": "#141414"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Fugue Go to attach photos and UI screenshots to agent conversations.",
+          "cameraPermission": "Allow Fugue Go to capture photos for agent conversations."
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Fugue Go to scan your desktop pairing QR code."
+        }
+      ],
+      [
+        "expo-av",
+        {
+          "microphonePermission": "Allow Fugue Go to record hold-to-talk voice prompts."
+        }
+      ]
+    ],
+    "extra": {
+      "defaultCloudUrl": "https://cloud.fugue.app",
+      "eas": {
+        "projectId": "00000000-0000-4000-8000-000000000700"
+      }
+    }
+  }
+}

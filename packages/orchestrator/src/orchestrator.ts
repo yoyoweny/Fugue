@@ -3,6 +3,7 @@ import { mkdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
+  isValidAgentEngineType,
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   type AgentEngineType,
@@ -180,11 +181,6 @@ export interface LocalWorkspaceOrchestratorOptions {
 }
 
 const INLINE_MENTION_REGEX = /(?:^|[\s(（【,，;；:：])@([A-Za-z0-9_.-]+)/g;
-const VALID_AGENT_ENGINE_TYPES = new Set<AgentEngineType>([
-  'native',
-  'bridge:opencode',
-  'bridge:codex'
-]);
 const VALID_ISOLATION_MODES = new Set<WorkspaceIsolationMode>(['shared_tree', 'git_worktree']);
 
 function normalizeMentionToken(raw: string): string {
@@ -474,11 +470,18 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       permissionMode = normalized;
     }
 
+    const resolvedEngineType: AgentEngineType = params.engineType ?? 'native';
+    if (!isValidAgentEngineType(resolvedEngineType)) {
+      throw new OrchestratorValidationError(
+        `Unsupported agent engineType: ${String(params.engineType)}`
+      );
+    }
+
     const agent: AgentInstanceSummary = {
       agentId: params.agentId?.trim() || `agent_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
       projectId: project.projectId,
       displayName,
-      engineType: params.engineType ?? 'native',
+      engineType: resolvedEngineType,
       modelId,
       isolationMode: params.isolationMode ?? 'shared_tree',
       lifecycleState: params.lifecycleState ?? 'WAITING',
@@ -563,7 +566,7 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
 
     let engineType: AgentEngineType | undefined;
     if (params.engineType !== undefined) {
-      if (!VALID_AGENT_ENGINE_TYPES.has(params.engineType)) {
+      if (!isValidAgentEngineType(params.engineType)) {
         throw new OrchestratorValidationError(`Unsupported agent engineType: ${String(params.engineType)}`);
       }
       engineType = params.engineType;

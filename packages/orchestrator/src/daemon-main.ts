@@ -4,7 +4,13 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { CodexBridge, OpenCodeBridge } from '@fugue/bridges';
+import {
+  ACP_BRIDGE_CAPABILITIES,
+  AcpBridge,
+  CodexBridge,
+  getAcpPresetSpec,
+  OpenCodeBridge
+} from '@fugue/bridges';
 import {
   GeminiEmbeddingProvider,
   HashEmbeddingProvider,
@@ -18,9 +24,14 @@ import {
 import {
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
+  type AcpAgentDescriptor,
+  type AcpConfigureAgentRpcParams,
+  type AcpRemoveCustomAgentRpcResult,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
+  type CloudDeviceEngineCapability,
   type EmbeddingProviderConfig,
+  type EventEnvelope,
   type KbEmbeddingActiveStatus,
   type KbGetEmbeddingConfigRpcResult,
   type KbUpdateEmbeddingConfigRpcParams,
@@ -57,8 +68,14 @@ import {
 import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 import { WorkspaceCheckpointManager } from './checkpoint-manager.js';
 import {
+  CloudConnector,
+  type CloudFetchLike,
+  type RelayWebSocketFactory
+} from './cloud-connector.js';
+import {
   DEFAULT_ALLOWED_ORIGINS,
   LocalDaemonGateway,
+  type GatewayAcpController,
   type GatewayKnowledgeEmbeddingController,
   type GatewayMcpController,
   type StartedDaemonGateway
@@ -72,8 +89,10 @@ import { LocalProviderVault } from './provider-vault.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
 import {
   RuntimeSettingsStore,
+  type StoredAcpAgentConfig,
   type StoredBridgeConfig,
-  type StoredBridgeConfigInput
+  type StoredBridgeConfigInput,
+  type StoredBridgeEngineType
 } from './runtime-config.js';
 import {
   AgentSessionHost,
@@ -94,6 +113,8 @@ export type DaemonBridgeFactory = (
   config: StoredBridgeConfig
 ) => SessionBridge;
 
+export type DaemonAcpBridgeFactory = (config: StoredAcpAgentConfig) => SessionBridge;
+
 export interface StartLocalDaemonOverrides {
   /** Override whether the single-line JSON DaemonHandshakeBeacon is written to stdout (default: true). */
   emitBeaconToStdout?: boolean;
@@ -101,10 +122,20 @@ export interface StartLocalDaemonOverrides {
   beaconWriter?: (jsonLine: string) => void;
   /** Optional custom provider or per-agent resolver for native inference turns. */
   provider?: ModelProviderAdapter | ProviderResolver;
-  /** Optional pre-configured external bridges (`bridge:opencode`, `bridge:codex`). */
+  /** Optional pre-configured external bridges (`bridge:opencode`, `bridge:codex`, `acp:*`). */
   bridges?: Partial<Record<BridgedAgentEngineType, SessionBridge>>;
-  /** Optional factory invoked when a bridge is enabled via persisted settings or `bridge.configure`. */
+  /** Optional factory invoked when a legacy bridge is enabled via persisted settings or `bridge.configure`. */
   bridgeFactory?: DaemonBridgeFactory;
+  /** Optional factory invoked when a Universal ACP agent is enabled via persisted settings or `acp.configureAgent`. */
+  acpBridgeFactory?: DaemonAcpBridgeFactory;
+  /** Optional default Fugue Cloud base URL override for `CloudConnector` (`v0.7.0`). */
+  cloudServerUrl?: string;
+  /** Optional HTTP fetch implementation override for offline `cloud.*` unit/E2E tests. */
+  cloudFetchImpl?: CloudFetchLike;
+  /** Optional WebSocket factory override for offline `/v1/relay` Host-Node unit/E2E tests. */
+  cloudWebSocketFactory?: RelayWebSocketFactory;
+  /** Optional callback receiving live `EventEnvelope`s forwarded from a remote Host Node over `/v1/relay`. */
+  onRemoteRelayEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
   /** Optional override for `provider.fetchModels` in offline tests. */
   fetchProviderModelsImpl?: typeof fetchProviderModels;
   /** Optional custom EmbeddingProvider for the temporal knowledge engine. */
@@ -149,6 +180,7 @@ export interface RunningLocalDaemon {
   swarmEngine: SwarmEngine;
   resourceGovernor: AdaptiveResourceGovernor;
   watchdog: StallWatchdog;
+  cloudConnector: CloudConnector;
   gateway: LocalDaemonGateway;
   started: StartedDaemonGateway;
   shutdown(): Promise<void>;
@@ -949,7 +981,34 @@ export async function startLocalDaemonFromEnv(
     fallbackModelId: cfg.fallbackModelId ?? null
   });
 
-  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.6.3';;
+  const defaultAcpBridgeFactory: DaemonAcpBridgeFactory = (cfg) => {
+    const preset = cfg.presetId !== 'custom' ? getAcpPresetSpec(cfg.presetId) : undefined;
+    const isDefaultCommand = preset !== undefined && cfg.command === preset.command;
+    return new AcpBridge({
+      engineType: cfg.engineType,
+      presetId: cfg.presetId,
+      command: cfg.command,
+      args: cfg.args,
+      ...(isDefaultCommand && preset?.fallbackLaunchers
+        ? { fallbackLaunchers: preset.fallbackLaunchers }
+        : {}),
+      ...(isDefaultCommand && preset?.fallbackToCodexExec !== undefined
+        ? { fallbackToCodexExec: preset.fallbackToCodexExec }
+        : {}),
+      ...(cfg.env !== undefined ? { env: cfg.env } : {}),
+      ...(cfg.defaultModel !== undefined ? { model: cfg.defaultModel } : {})
+    });
+  };
+  const acpBridgeFactory = overrides.acpBridgeFactory ?? defaultAcpBridgeFactory;
+
+  const toAcpBridgeMetadata = (cfg: StoredAcpAgentConfig): BridgeRegistrationMetadata => ({
+    binaryOrEndpoint: cfg.command,
+    ...(cfg.defaultModel !== undefined ? { model: cfg.defaultModel } : {}),
+    fallbackModelId: cfg.fallbackModelId ?? null,
+    capabilities: { ...ACP_BRIDGE_CAPABILITIES }
+  });
+
+  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.7.0';
   const mcpManager = new McpToolManager({
     clientInfo: { name: 'fugue-daemon', version: mcpClientVersion }
   });
@@ -1152,20 +1211,34 @@ export async function startLocalDaemonFromEnv(
         sessionHost.setBridgeFallbackModelId(engineType, cfg.fallbackModelId ?? null);
       }
     }
+    // Zero cold-start probing: ONLY instantiate & register Universal ACP agents explicitly opted-in (`enabled: true`).
+    for (const acpCfg of runtimeSettings.listStoredAcpAgents()) {
+      if (acpCfg.enabled) {
+        const acpInstance = acpBridgeFactory(acpCfg);
+        sessionHost.registerBridge(acpInstance, toAcpBridgeMetadata(acpCfg));
+        sessionHost.setBridgeFallbackModelId(acpCfg.engineType, acpCfg.fallbackModelId ?? null);
+      }
+    }
   }
 
   const configureBridge = async (
     params: BridgeConfigureRpcParams
   ): Promise<BridgeStatusSummary> => {
-    const existing = runtimeSettings.getBridgeConfig(params.engineType);
+    if (params.engineType !== 'bridge:codex' && params.engineType !== 'bridge:opencode') {
+      throw new OrchestratorValidationError(
+        `bridge.configure only supports bridge:codex|bridge:opencode, got "${params.engineType}". Use acp.configureAgent for ACP agents.`
+      );
+    }
+    const legacyEngine: StoredBridgeEngineType = params.engineType;
+    const existing = runtimeSettings.getBridgeConfig(legacyEngine);
     if (!params.enabled) {
-      await runtimeSettings.setBridgeConfig(params.engineType, {
+      await runtimeSettings.setBridgeConfig(legacyEngine, {
         ...existing,
         enabled: false
       });
-      sessionHost.unregisterBridge(params.engineType);
+      sessionHost.unregisterBridge(legacyEngine);
       return {
-        engineType: params.engineType,
+        engineType: legacyEngine,
         enabled: false,
         available: false
       };
@@ -1180,11 +1253,83 @@ export async function startLocalDaemonFromEnv(
       ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
       ...(params.fallbackModelId !== undefined ? { fallbackModelId: params.fallbackModelId } : {})
     };
-    const saved = await runtimeSettings.setBridgeConfig(params.engineType, nextConfig);
-    const bridgeInstance = bridgeFactory(params.engineType, saved);
-    sessionHost.registerBridge(bridgeInstance, toBridgeMetadata(params.engineType, saved));
-    sessionHost.setBridgeFallbackModelId(params.engineType, saved.fallbackModelId ?? null);
-    return sessionHost.probeBridgeStatus(params.engineType, params.probeNow !== false);
+    const saved = await runtimeSettings.setBridgeConfig(legacyEngine, nextConfig);
+    const bridgeInstance = bridgeFactory(legacyEngine, saved);
+    sessionHost.registerBridge(bridgeInstance, toBridgeMetadata(legacyEngine, saved));
+    sessionHost.setBridgeFallbackModelId(legacyEngine, saved.fallbackModelId ?? null);
+    const status = await sessionHost.probeBridgeStatus(
+      legacyEngine,
+      params.probeNow !== false
+    );
+    void cloudConnectorRef?.notifyCapabilitiesChanged();
+    return status;
+  };
+
+  let cloudConnectorRef: CloudConnector | undefined;
+  let gatewayRef: LocalDaemonGateway | undefined;
+
+  const toAcpAgentDescriptor = async (
+    cfg: StoredAcpAgentConfig,
+    probeNow: boolean
+  ): Promise<AcpAgentDescriptor> => {
+    const status = await sessionHost.probeBridgeStatus(cfg.engineType, probeNow);
+    const effectiveEnabled = cfg.enabled || status.enabled;
+    const fallbackModelId = status.fallbackModelId ?? cfg.fallbackModelId;
+    return {
+      engineType: cfg.engineType,
+      presetId: cfg.presetId,
+      id: cfg.id,
+      displayName: cfg.displayName,
+      ...(cfg.description !== undefined ? { description: cfg.description } : {}),
+      enabled: effectiveEnabled,
+      available: effectiveEnabled ? status.available : false,
+      command: cfg.command,
+      args: [...cfg.args],
+      ...(cfg.env !== undefined ? { env: { ...cfg.env } } : {}),
+      ...(cfg.defaultModel !== undefined ? { defaultModel: cfg.defaultModel } : {}),
+      ...(fallbackModelId !== undefined ? { fallbackModelId } : {}),
+      ...(status.quotaExhausted !== undefined ? { quotaExhausted: status.quotaExhausted } : {}),
+      ...(status.detail !== undefined ? { detail: status.detail } : {}),
+      capabilities: status.capabilities
+        ? { ...status.capabilities }
+        : { ...ACP_BRIDGE_CAPABILITIES }
+    };
+  };
+
+  const acpController: GatewayAcpController = {
+    listAgents: async (): Promise<AcpAgentDescriptor[]> => {
+      const stored = runtimeSettings.listStoredAcpAgents();
+      return Promise.all(stored.map((cfg) => toAcpAgentDescriptor(cfg, true)));
+    },
+    configureAgent: async (params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> => {
+      const saved = await runtimeSettings.upsertStoredAcpAgent(params);
+      if (!saved.enabled) {
+        sessionHost.unregisterBridge(saved.engineType);
+        sessionHost.setBridgeFallbackModelId(saved.engineType, null);
+        const descriptor = await toAcpAgentDescriptor(saved, false);
+        void cloudConnectorRef?.notifyCapabilitiesChanged();
+        return descriptor;
+      }
+
+      const bridgeInstance = acpBridgeFactory(saved);
+      sessionHost.registerBridge(bridgeInstance, toAcpBridgeMetadata(saved));
+      sessionHost.setBridgeFallbackModelId(saved.engineType, saved.fallbackModelId ?? null);
+      const descriptor = await toAcpAgentDescriptor(saved, params.probeNow !== false);
+      void cloudConnectorRef?.notifyCapabilitiesChanged();
+      return descriptor;
+    },
+    removeCustomAgent: async (id: string): Promise<AcpRemoveCustomAgentRpcResult> => {
+      const removed = await runtimeSettings.removeCustomAcpAgent(id);
+      if (removed.engineType) {
+        sessionHost.unregisterBridge(removed.engineType);
+        sessionHost.setBridgeFallbackModelId(removed.engineType, null);
+      }
+      void cloudConnectorRef?.notifyCapabilitiesChanged();
+      return {
+        ok: removed.removed,
+        id: removed.id
+      };
+    }
   };
 
   const watchdog = new StallWatchdog(orchestrator, {
@@ -1206,6 +1351,71 @@ export async function startLocalDaemonFromEnv(
   });
   sessionHost.attachSwarmEngine(swarmEngine);
 
+  const defaultCloudUrl = overrides.cloudServerUrl?.trim() || safeDaemonEnv.FUGUE_CLOUD_URL?.trim();
+  const cloudConnector = new CloudConnector({
+    dataDir,
+    orchestrator,
+    providerVault,
+    runtimeSettings,
+    skillsManager,
+    appVersion: mcpClientVersion,
+    ...(defaultCloudUrl ? { defaultServerUrl: defaultCloudUrl } : {}),
+    getActiveRunCount: () => resourceGovernor.getStatus().activeRuns,
+    getDeviceEngines: async (): Promise<CloudDeviceEngineCapability[]> => {
+      const capabilities: CloudDeviceEngineCapability[] = [];
+      const acpAgents = await acpController.listAgents();
+      for (const acp of acpAgents) {
+        if (acp.enabled) {
+          capabilities.push({
+            engineType: acp.engineType,
+            displayName: acp.displayName,
+            ...(acp.defaultModel !== undefined ? { modelId: acp.defaultModel } : {}),
+            available: acp.available && !acp.quotaExhausted
+          });
+        }
+      }
+      const configuredModels = runtimeSettings
+        .listConfiguredModels()
+        .filter((m) => m.enabled);
+      for (const item of configuredModels) {
+        const profile = modelRegistry.getScoped({
+          modelId: item.modelId,
+          providerId: item.providerId,
+          provider: item.provider,
+          dialect: item.dialect,
+          baseUrl: item.baseUrl
+        });
+        const hasAuth =
+          Boolean(overrides.provider) ||
+          (profile ? Boolean(providerVault.resolveAuthForModel(profile)) : false);
+        capabilities.push({
+          engineType: 'native',
+          displayName: item.displayName,
+          modelId: item.modelId,
+          available: hasAuth
+        });
+      }
+      if (configuredModels.length === 0 && overrides.provider) {
+        capabilities.push({
+          engineType: 'native',
+          displayName: 'Fugue Native',
+          available: true
+        });
+      }
+      return capabilities;
+    },
+    onRemoteRelayEvent: (sourceDeviceId, envelope) => {
+      overrides.onRemoteRelayEvent?.(sourceDeviceId, envelope);
+      gatewayRef?.broadcastExternalRelayEvent(envelope);
+    },
+    ...(overrides.cloudFetchImpl !== undefined ? { fetchImpl: overrides.cloudFetchImpl } : {}),
+    ...(overrides.cloudWebSocketFactory !== undefined
+      ? { webSocketFactory: overrides.cloudWebSocketFactory }
+      : {}),
+    ...(overrides.now !== undefined ? { now: overrides.now } : {})
+  });
+  cloudConnectorRef = cloudConnector;
+
   const gateway = new LocalDaemonGateway(orchestrator, {
     ...(daemonToken !== undefined ? { daemonToken } : {}),
     port,
@@ -1217,6 +1427,8 @@ export async function startLocalDaemonFromEnv(
     providerVault,
     runtimeSettings,
     configureBridge,
+    acpController,
+    cloudConnector,
     mcpController,
     generalWorkspaceRoot,
     worktreeManager,
@@ -1236,10 +1448,16 @@ export async function startLocalDaemonFromEnv(
     ...(overrides.sseHeartbeatMs !== undefined ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {})
   });
 
+  gatewayRef = gateway;
+  cloudConnector.setLocalRpcDispatcher((method, params) =>
+    gateway.invokeRpcMethod(method, params)
+  );
+
   let started: StartedDaemonGateway;
   try {
     started = await gateway.start();
   } catch (err) {
+    cloudConnector.close();
     ipcBrowser?.dispose();
     mcpShuttingDown = true;
     mcpShutdownAbort.abort();
@@ -1336,6 +1554,7 @@ export async function startLocalDaemonFromEnv(
         autoResumeTimer = undefined;
       }
       ipcBrowser?.dispose();
+      cloudConnector.close();
       mcpShuttingDown = true;
       mcpShutdownAbort.abort();
       swarmEngine.close();
@@ -1381,6 +1600,7 @@ export async function startLocalDaemonFromEnv(
     swarmEngine,
     resourceGovernor,
     watchdog,
+    cloudConnector,
     gateway,
     started,
     shutdown

@@ -13,7 +13,20 @@ import {
 } from '@fugue/knowledge';
 import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
+  type AcpConfigureAgentRpcResult,
+  type AcpListAgentsRpcResult,
+  type AcpRemoveCustomAgentRpcResult,
   type AgentInstanceSummary,
+  type CloudCompleteOAuthRpcResult,
+  type CloudGetStatusRpcResult,
+  type CloudProxyRemoteRpcResult,
+  type CloudRelayFrame,
+  type CloudRequestEmailCodeRpcResult,
+  type CloudSetHostRelayRpcResult,
+  type CloudSyncDomain,
+  type CloudUnlockSyncRpcResult,
+  type CloudVerifyEmailRpcResult,
+  type E2eeEncryptedEnvelope,
   type EventEnvelope,
   FileLeaseAcquireParams,
   FileLeaseCoordinator,
@@ -53,12 +66,16 @@ import {
   WorkspaceCheckpointManager,
   createNodeIpcBrowserBridgeDriver,
   startLocalDaemonFromEnv,
-  type AgentWakeupEvent
+  type AgentWakeupEvent,
+  type RelayWebSocketLike,
+  type RunningLocalDaemon,
+  type SessionBridge
 } from './index.js';
 
 const execFileAsync = promisify(execFile);
 
 const tempDirs: string[] = [];
+const daemonsToShutdown: RunningLocalDaemon[] = [];
 const hostsToClose: AgentSessionHost[] = [];
 const gatewaysToStop: LocalDaemonGateway[] = [];
 const orchestratorsToClose: LocalWorkspaceOrchestrator[] = [];
@@ -205,6 +222,12 @@ function parseSseFrames(buffer: string): { events: ParsedSseEvent[]; rest: strin
 }
 
 afterEach(async () => {
+  while (daemonsToShutdown.length > 0) {
+    const daemon = daemonsToShutdown.pop();
+    if (daemon) {
+      await daemon.shutdown().catch(() => undefined);
+    }
+  }
   while (gatewaysToStop.length > 0) {
     const gw = gatewaysToStop.pop();
     if (gw) {
@@ -2062,5 +2085,934 @@ describe('Stage 3 cross-layer end-to-end closure (Layer 2 <-> Layer 3)', () => {
       expect(histAfter.pendingChoices ?? []).toHaveLength(0);
     },
     20_000
+  );
+
+  it(
+    'v0.7.0 Universal ACP orchestration: zero-cold-probe opt-in, lossless native -> acp:claude-code -> acp:codex -> native context handoff, and Cross-Vendor Swarm',
+    async () => {
+      const dataDir = await makeTempDir('fugue-v070-acp-data-');
+      const workspaceRoot = await makeTempDir('fugue-v070-acp-ws-');
+
+      await execFileAsync('git', ['init'], { cwd: workspaceRoot });
+      await execFileAsync('git', ['config', 'user.email', 'test@example.test'], {
+        cwd: workspaceRoot
+      });
+      await execFileAsync('git', ['config', 'user.name', 'Fugue Test'], { cwd: workspaceRoot });
+      await writeFile(join(workspaceRoot, 'README.md'), '# v0.7.0 Cross-Vendor Repo\n', 'utf8');
+      await execFileAsync('git', ['add', '.'], { cwd: workspaceRoot });
+      await execFileAsync('git', ['commit', '-m', 'init'], { cwd: workspaceRoot });
+
+      let availabilityProbes = 0;
+      const dispatchedByEngine = new Map<
+        string,
+        Array<{
+          prompt: string;
+          workspaceRoot: string;
+          fromEngine?: string;
+          toEngine?: string;
+          summaryMarkdown?: string;
+        }>
+      >();
+
+      const makeMockAcpBridge = (engineType: string): SessionBridge => ({
+        engineType: engineType as SessionBridge['engineType'],
+        capabilities: {
+          supportsInteractiveApproval: true,
+          supportsSessionHistory: false,
+          supportsMidRunModelSwitch: false,
+          supportsTokenUsage: true
+        },
+        async isAvailable(): Promise<boolean> {
+          availabilityProbes += 1;
+          return true;
+        },
+        async *dispatchPrompt(params): AsyncIterable<EventEnvelope> {
+          const list = dispatchedByEngine.get(engineType) ?? [];
+          list.push({
+            prompt: params.prompt,
+            workspaceRoot: params.workspaceRoot,
+            ...(params.contextHandoff
+              ? {
+                  fromEngine: params.contextHandoff.fromEngine,
+                  toEngine: params.contextHandoff.toEngine,
+                  summaryMarkdown: params.contextHandoff.summaryMarkdown
+                }
+              : {})
+          });
+          dispatchedByEngine.set(engineType, list);
+
+          const ts = Date.now();
+          let seq = 1;
+          yield {
+            seq: seq++,
+            timestamp: ts,
+            projectId: params.projectId,
+            agentId: params.agentId,
+            runId: params.runId,
+            payload: {
+              type: 'run.started',
+              modelId: params.model ?? engineType,
+              workspaceRoot: params.workspaceRoot
+            }
+          };
+
+          if (engineType === 'acp:claude-code') {
+            yield {
+              seq: seq++,
+              timestamp: ts,
+              projectId: params.projectId,
+              agentId: params.agentId,
+              runId: params.runId,
+              payload: {
+                type: 'plan.updated',
+                plan: {
+                  agentId: params.agentId,
+                  title: 'Claude Code ACP plan',
+                  updatedAt: ts,
+                  steps: [{ id: 's1', title: 'Add jti replay filter', status: 'completed' }]
+                }
+              }
+            };
+          }
+
+          const replyText =
+            engineType === 'acp:claude-code'
+              ? 'Added jti replay bloom filter in Claude Code.'
+              : engineType === 'acp:codex'
+                ? 'Implemented 6 concurrent refresh tests in Codex.'
+                : `Handled by ${engineType}.`;
+
+          yield {
+            seq: seq++,
+            timestamp: ts,
+            projectId: params.projectId,
+            agentId: params.agentId,
+            runId: params.runId,
+            payload: {
+              type: 'message.delta',
+              turn: 0,
+              channel: 'text',
+              delta: replyText
+            }
+          };
+          yield {
+            seq: seq++,
+            timestamp: ts,
+            projectId: params.projectId,
+            agentId: params.agentId,
+            runId: params.runId,
+            payload: {
+              type: 'run.finished',
+              status: 'completed',
+              totalUsage: {
+                inputTokens: 90,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                outputTokens: 28
+              }
+            }
+          };
+        }
+      });
+
+      const nativeRequests: InferenceRequest[] = [];
+      let swarmCoordinatorSpawned = false;
+      const { adapter: nativeProvider } = createScriptedProvider((req) => {
+        nativeRequests.push(req);
+        const lastMsg = req.messages[req.messages.length - 1];
+        const lastText =
+          lastMsg?.blocks
+            .map((b) => (b.type === 'text' ? b.text : b.type === 'tool_result' ? b.content : ''))
+            .join('\n') ?? '';
+
+        const hasSpawnTool = (req.tools ?? []).some((t) => t.name === 'swarm_spawn_worker');
+        if (hasSpawnTool && !swarmCoordinatorSpawned && lastText.includes('Coordinate cross-vendor')) {
+          swarmCoordinatorSpawned = true;
+          return toolCallChunks([
+            {
+              callId: 'call_spawn_claude_acp',
+              toolName: 'swarm_spawn_worker',
+              args: {
+                name: 'claude-reviewer',
+                roleDirective: 'Security reviewer via Claude Code ACP',
+                brief: 'Review token rotation grace window in isolated worktree.',
+                engineType: 'acp:claude-code',
+                workspaceMode: 'worktree'
+              }
+            },
+            {
+              callId: 'call_spawn_native_coder',
+              toolName: 'swarm_spawn_worker',
+              args: {
+                name: 'native-coder',
+                roleDirective: 'Native TypeScript implementer',
+                brief: 'Implement token rotation types in isolated worktree.',
+                engineType: 'native',
+                workspaceMode: 'worktree'
+              }
+            }
+          ]);
+        }
+
+        if (lastText.includes('Implement token rotation types')) {
+          return textChunks('Native worker implemented token rotation types.');
+        }
+
+        if (lastText.includes('Design an auth token rotation')) {
+          return textChunks('Drafted token rotation state machine v1.');
+        }
+
+        return textChunks('Synthesized final summary across Native, Claude Code, and Codex.');
+      });
+
+      const daemon = await startLocalDaemonFromEnv(
+        {
+          FUGUE_DATA_DIR: dataDir,
+          FUGUE_VAULT_KEY: randomBytes(32).toString('hex')
+        },
+        {
+          emitBeaconToStdout: false,
+          sseHeartbeatMs: 0,
+          autoResumeOnStartup: false,
+          provider: nativeProvider,
+          acpBridgeFactory: (cfg) => makeMockAcpBridge(cfg.engineType)
+        }
+      );
+      daemonsToShutdown.push(daemon);
+
+      const rpc = async <T>(method: string, params?: Record<string, unknown>): Promise<T> => {
+        const res = await fetch(`${daemon.started.baseUrl}/rpc`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${daemon.started.token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, ...(params ? { params } : {}) })
+        });
+        const frame = (await res.json()) as JsonRpcResponse<T>;
+        if ('error' in frame) {
+          throw new Error(`RPC ${method} failed: ${frame.error.message}`);
+        }
+        return frame.result;
+      };
+
+      // 1. Zero cold-start probing on fresh daemon boot
+      expect(availabilityProbes).toBe(0);
+      const initialAcp = await rpc<AcpListAgentsRpcResult>('acp.listAgents');
+      expect(initialAcp.agents.map((a) => a.id)).toEqual([
+        'claude-code',
+        'codex',
+        'gemini',
+        'dsh',
+        'opencode'
+      ]);
+      expect(initialAcp.agents.every((a) => !a.enabled && !a.available)).toBe(true);
+      expect(availabilityProbes).toBe(0);
+
+      // 2. Opt-in built-in ACP presets + custom ACP agent + removal
+      const claudeCfg = await rpc<AcpConfigureAgentRpcResult>('acp.configureAgent', {
+        id: 'claude-code',
+        enabled: true,
+        fallbackModelId: 'gpt-4.1'
+      });
+      expect(claudeCfg.agent.enabled).toBe(true);
+      expect(claudeCfg.agent.available).toBe(true);
+      expect(claudeCfg.agent.engineType).toBe('acp:claude-code');
+      expect(claudeCfg.agent.fallbackModelId).toBe('gpt-4.1');
+
+      const codexCfg = await rpc<AcpConfigureAgentRpcResult>('acp.configureAgent', {
+        id: 'codex',
+        enabled: true
+      });
+      expect(codexCfg.agent.enabled).toBe(true);
+      expect(codexCfg.agent.available).toBe(true);
+      expect(codexCfg.agent.engineType).toBe('acp:codex');
+
+      const customCfg = await rpc<AcpConfigureAgentRpcResult>('acp.configureAgent', {
+        id: 'my-local-harness',
+        presetId: 'custom',
+        displayName: 'My Local ACP Harness',
+        command: 'my-acp-bin',
+        args: ['--acp'],
+        enabled: true
+      });
+      expect(customCfg.agent.engineType).toBe('acp:custom:my-local-harness');
+      expect(customCfg.agent.available).toBe(true);
+
+      const removedCustom = await rpc<AcpRemoveCustomAgentRpcResult>('acp.removeCustomAgent', {
+        id: 'my-local-harness'
+      });
+      expect(removedCustom).toEqual({ ok: true, id: 'my-local-harness' });
+
+      // 3. Lossless Cross-Vendor Mid-Chat Engine Switch: native -> acp:claude-code -> acp:codex -> native
+      const project = await daemon.orchestrator.registerProject('CrossVendorRepo', workspaceRoot);
+      const chatAgent = await rpc<AgentInstanceSummary>('agent.create', {
+        projectId: project.projectId,
+        displayName: 'Polyglot-Architect',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+
+      const turn1 = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: chatAgent.agentId,
+        prompt: 'Design an auth token rotation state machine with 15-minute grace window.'
+      });
+      await daemon.sessionHost.waitForRun(turn1.runId);
+
+      // Switch mid-chat to Claude Code ACP
+      const updatedClaude = await rpc<AgentInstanceSummary>('agent.updateConfig', {
+        agentId: chatAgent.agentId,
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code'
+      });
+      expect(updatedClaude.engineType).toBe('acp:claude-code');
+
+      const turn2 = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: chatAgent.agentId,
+        prompt: 'Add replay-attack detection to the grace window.'
+      });
+      await daemon.sessionHost.waitForRun(turn2.runId);
+
+      const claudeDispatches = dispatchedByEngine.get('acp:claude-code') ?? [];
+      expect(claudeDispatches).toHaveLength(1);
+      expect(claudeDispatches[0]?.fromEngine).toBe('native');
+      expect(claudeDispatches[0]?.toEngine).toBe('acp:claude-code');
+      expect(claudeDispatches[0]?.summaryMarkdown).toContain('auth token rotation state machine');
+      expect(claudeDispatches[0]?.summaryMarkdown).toContain(
+        'Drafted token rotation state machine v1.'
+      );
+
+      // Switch mid-chat to Codex ACP
+      await rpc<AgentInstanceSummary>('agent.updateConfig', {
+        agentId: chatAgent.agentId,
+        engineType: 'acp:codex',
+        modelId: 'acp:codex'
+      });
+
+      const turn3 = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: chatAgent.agentId,
+        prompt: 'Write unit test cases for concurrent refresh.'
+      });
+      await daemon.sessionHost.waitForRun(turn3.runId);
+
+      const codexDispatches = dispatchedByEngine.get('acp:codex') ?? [];
+      expect(codexDispatches).toHaveLength(1);
+      expect(codexDispatches[0]?.fromEngine).toBe('acp:claude-code');
+      expect(codexDispatches[0]?.toEngine).toBe('acp:codex');
+      expect(codexDispatches[0]?.summaryMarkdown).toContain(
+        'Added jti replay bloom filter in Claude Code.'
+      );
+
+      // Switch back to Native API and verify full 3-vendor canonical history + ACP plan persistence
+      await rpc<AgentInstanceSummary>('agent.updateConfig', {
+        agentId: chatAgent.agentId,
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      const reqCountBeforeTurn4 = nativeRequests.length;
+      const turn4 = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: chatAgent.agentId,
+        prompt: 'Summarize all three stages.'
+      });
+      await daemon.sessionHost.waitForRun(turn4.runId);
+
+      const turn4Req = nativeRequests[reqCountBeforeTurn4]!;
+      const allTurn4Texts = turn4Req.messages
+        .flatMap((m) => m.blocks.map((b) => (b.type === 'text' ? b.text : '')))
+        .join('\n');
+      expect(allTurn4Texts).toContain('Drafted token rotation state machine v1.');
+      expect(allTurn4Texts).toContain('Added jti replay bloom filter in Claude Code.');
+      expect(allTurn4Texts).toContain('Implemented 6 concurrent refresh tests in Codex.');
+
+      const historyAfterHandoff = await rpc<SessionGetHistoryRpcResult>('session.getHistory', {
+        projectId: project.projectId,
+        agentId: chatAgent.agentId
+      });
+      expect(historyAfterHandoff.activePlan?.title).toBe('Claude Code ACP plan');
+
+      // 4. Cross-Vendor Swarm: coordinator spawns ACP + Native workers in isolated git worktrees
+      const coordinator = await rpc<AgentInstanceSummary>('agent.create', {
+        projectId: project.projectId,
+        displayName: 'Swarm-Lead',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      const swarmRun = await rpc<SessionSendRpcResult>('session.send', {
+        projectId: project.projectId,
+        agentId: coordinator.agentId,
+        prompt: 'Coordinate cross-vendor review and implementation.',
+        swarmMode: true
+      });
+      await daemon.sessionHost.waitForRun(swarmRun.runId);
+
+      const waitUntil = async (predicate: () => boolean, timeoutMs = 8_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate()) {
+          if (Date.now() > deadline) {
+            throw new Error('Timed out waiting for Cross-Vendor Swarm workers to finish.');
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      };
+
+      await waitUntil(() => {
+        const snap = daemon.swarmEngine.getSessionForAgent(
+          project.projectId,
+          coordinator.agentId
+        );
+        if (!snap || snap.workers.length < 2) {
+          return false;
+        }
+        return (
+          (dispatchedByEngine.get('acp:claude-code')?.length ?? 0) >= 2 &&
+          snap.workers.every((w) => w.state === 'waiting' || w.state === 'done')
+        );
+      });
+
+      const swarmSnap = daemon.swarmEngine.getSessionForAgent(
+        project.projectId,
+        coordinator.agentId
+      )!;
+      expect(swarmSnap.workers).toHaveLength(2);
+      const claudeWorker = swarmSnap.workers.find((w) => w.name === 'claude-reviewer')!;
+      const nativeWorker = swarmSnap.workers.find((w) => w.name === 'native-coder')!;
+      expect(
+        daemon.orchestrator.store.getAgent(claudeWorker.agentId)?.engineType
+      ).toBe('acp:claude-code');
+      expect(daemon.orchestrator.store.getAgent(nativeWorker.agentId)?.engineType).toBe('native');
+
+      const claudeSwarmDispatch = dispatchedByEngine.get('acp:claude-code')?.[1];
+      expect(claudeSwarmDispatch?.workspaceRoot).toBeTruthy();
+      expect(claudeSwarmDispatch?.workspaceRoot).not.toBe(workspaceRoot);
+    },
+    25_000
+  );
+
+  it(
+    'v0.7.0 CloudConnector: vault-encrypted auth session, 4-domain Zero-Knowledge E2EE sync, and Host-Node WebSocket remote RPC + live event relay',
+    async () => {
+      const dataDirA = await makeTempDir('fugue-v070-cloud-a-');
+      const dataDirB = await makeTempDir('fugue-v070-cloud-b-');
+      const wsRootA = await makeTempDir('fugue-v070-host-ws-');
+
+      // In-memory mock Fugue Cloud HTTP + /v1/relay WebSocket hub
+      const cloudSyncEnvelopes = new Map<CloudSyncDomain, E2eeEncryptedEnvelope>();
+      const connectedRelayPeers = new Map<
+        string,
+        {
+          deviceId: string;
+          name: string;
+          platform: 'macos' | 'windows' | 'linux';
+          isHostNode: boolean;
+          activeRunCount: number;
+          engines: Array<{
+            engineType: string;
+            displayName: string;
+            modelId?: string;
+            available: boolean;
+          }>;
+          deliverToClient: (rawJson: string) => void;
+        }
+      >();
+      const rawRelayFramesOnWire: string[] = [];
+
+      const broadcastPresence = (): void => {
+        const devices = Array.from(connectedRelayPeers.values()).map((p) => ({
+          deviceId: p.deviceId,
+          name: p.name,
+          platform: p.platform,
+          isHostNode: p.isHostNode,
+          online: true,
+          lastSeenAt: Date.now(),
+          activeRunCount: p.activeRunCount,
+          engines: p.engines
+        }));
+        const presenceFrame = JSON.stringify({
+          type: 'relay.presence',
+          devices
+        });
+        for (const peer of connectedRelayPeers.values()) {
+          peer.deliverToClient(presenceFrame);
+        }
+      };
+
+      const mockCloudFetch = async (
+        input: string | URL,
+        init?: RequestInit
+      ): Promise<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+        text: () => Promise<string>;
+      }> => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        const body =
+          typeof init?.body === 'string' && init.body.length > 0
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {};
+
+        const reply = (status: number, payload: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          json: async () => payload,
+          text: async () => JSON.stringify(payload)
+        });
+
+        if (url.pathname === '/v1/auth/email/request-code' && init?.method === 'POST') {
+          return reply(200, { ok: true, expiresInSec: 600, devCodeHint: '424242' });
+        }
+
+        if (
+          (url.pathname === '/v1/auth/email/verify' ||
+            url.pathname === '/v1/auth/oauth/complete') &&
+          init?.method === 'POST'
+        ) {
+          return reply(200, {
+            accessToken: `cloud-access-token-${String(body.deviceId ?? 'dev')}`,
+            refreshToken: `cloud-refresh-token-${String(body.deviceId ?? 'dev')}`,
+            expiresAt: Date.now() + 3600_000,
+            user: {
+              userId: 'usr_v070_architect',
+              email: 'architect@example.test',
+              displayName: 'Studio Architect',
+              providers: ['email', 'github'],
+              createdAt: Date.now()
+            }
+          });
+        }
+
+        if (url.pathname === '/v1/auth/logout' && init?.method === 'POST') {
+          return reply(200, { ok: true });
+        }
+
+        if (url.pathname === '/v1/devices' && init?.method === 'GET') {
+          const devices = Array.from(connectedRelayPeers.values()).map((p) => ({
+            deviceId: p.deviceId,
+            name: p.name,
+            platform: p.platform,
+            isHostNode: p.isHostNode,
+            online: true,
+            lastSeenAt: Date.now(),
+            activeRunCount: p.activeRunCount,
+            engines: p.engines
+          }));
+          return reply(200, { devices });
+        }
+
+        if (url.pathname === '/v1/sync' && init?.method === 'GET') {
+          const items: Partial<Record<CloudSyncDomain, E2eeEncryptedEnvelope>> = {};
+          for (const [domain, env] of cloudSyncEnvelopes.entries()) {
+            items[domain] = env;
+          }
+          return reply(200, { items });
+        }
+
+        if (url.pathname === '/v1/sync' && init?.method === 'POST') {
+          const domain = body.domain as CloudSyncDomain;
+          const envelope = body.envelope as E2eeEncryptedEnvelope;
+          const existing = cloudSyncEnvelopes.get(domain);
+          const expectedRevision =
+            typeof body.expectedRevision === 'number' ? body.expectedRevision : 0;
+          if (existing && existing.revision !== expectedRevision) {
+            return reply(200, {
+              ok: false,
+              domain,
+              revision: existing.revision,
+              conflictEnvelope: existing
+            });
+          }
+          cloudSyncEnvelopes.set(domain, envelope);
+          return reply(200, {
+            ok: true,
+            domain,
+            revision: envelope.revision
+          });
+        }
+
+        return reply(404, { error: `Unhandled mock Cloud route: ${url.pathname}` });
+      };
+
+      const mockWebSocketFactory = (wsUrl: string): RelayWebSocketLike => {
+        const parsed = new URL(wsUrl);
+        const initialDeviceId = parsed.searchParams.get('deviceId') ?? 'unknown';
+        const listeners = {
+          open: [] as Array<(ev: { data?: unknown }) => void>,
+          message: [] as Array<(ev: { data?: unknown }) => void>,
+          close: [] as Array<(ev: { data?: unknown }) => void>,
+          error: [] as Array<(ev: { data?: unknown }) => void>
+        };
+        let state = 0;
+
+        const deliverToClient = (rawJson: string): void => {
+          if (state !== 1) return;
+          for (const fn of listeners.message) {
+            fn({ data: rawJson });
+          }
+          socket.onmessage?.({ data: rawJson });
+        };
+
+        const socket: RelayWebSocketLike = {
+          get readyState() {
+            return state;
+          },
+          addEventListener(type, listener) {
+            listeners[type].push(listener);
+          },
+          send(rawJson: string) {
+            rawRelayFramesOnWire.push(rawJson);
+            const frame = JSON.parse(rawJson) as CloudRelayFrame;
+            if (frame.type === 'relay.hello') {
+              connectedRelayPeers.set(frame.deviceId, {
+                deviceId: frame.deviceId,
+                name: frame.name,
+                platform:
+                  frame.platform === 'windows' || frame.platform === 'linux'
+                    ? frame.platform
+                    : 'macos',
+                isHostNode: frame.isHostNode,
+                activeRunCount: frame.activeRunCount,
+                engines: frame.engines,
+                deliverToClient
+              });
+              broadcastPresence();
+              return;
+            }
+            if (frame.type === 'relay.rpc_request' || frame.type === 'relay.rpc_response') {
+              const target = connectedRelayPeers.get(frame.targetDeviceId);
+              target?.deliverToClient(rawJson);
+              return;
+            }
+            if (frame.type === 'relay.event') {
+              for (const [peerId, peer] of connectedRelayPeers.entries()) {
+                if (peerId !== frame.sourceDeviceId) {
+                  peer.deliverToClient(rawJson);
+                }
+              }
+            }
+          },
+          close() {
+            if (state === 3) return;
+            state = 3;
+            connectedRelayPeers.delete(initialDeviceId);
+            broadcastPresence();
+            for (const fn of listeners.close) {
+              fn({});
+            }
+            socket.onclose?.({});
+          }
+        };
+
+        queueMicrotask(() => {
+          if (state === 0) {
+            state = 1;
+            for (const fn of listeners.open) {
+              fn({});
+            }
+            socket.onopen?.({});
+          }
+        });
+
+        return socket;
+      };
+
+      const { adapter: providerA } = createScriptedProvider((req) => {
+        const last = req.messages[req.messages.length - 1];
+        const promptText =
+          last?.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('') ?? '';
+        return textChunks(`HostNode-A executed: ${promptText}`);
+      });
+      const { adapter: providerB } = createScriptedProvider(() =>
+        textChunks('Secondary-B local response')
+      );
+
+      const receivedRemoteEventsOnB: Array<{ sourceDeviceId: string; envelope: EventEnvelope }> =
+        [];
+
+      const daemonA = await startLocalDaemonFromEnv(
+        {
+          FUGUE_DATA_DIR: dataDirA,
+          FUGUE_VAULT_KEY: randomBytes(32).toString('hex')
+        },
+        {
+          emitBeaconToStdout: false,
+          sseHeartbeatMs: 0,
+          autoResumeOnStartup: false,
+          provider: providerA,
+          cloudServerUrl: 'https://cloud.example.test',
+          cloudFetchImpl: mockCloudFetch,
+          cloudWebSocketFactory: mockWebSocketFactory,
+          acpBridgeFactory: (cfg) => ({
+            engineType: cfg.engineType,
+            async isAvailable() {
+              return true;
+            },
+            async *dispatchPrompt() {
+              // Unused in relay test
+            }
+          })
+        }
+      );
+      daemonsToShutdown.push(daemonA);
+
+      const daemonB = await startLocalDaemonFromEnv(
+        {
+          FUGUE_DATA_DIR: dataDirB,
+          FUGUE_VAULT_KEY: randomBytes(32).toString('hex')
+        },
+        {
+          emitBeaconToStdout: false,
+          sseHeartbeatMs: 0,
+          autoResumeOnStartup: false,
+          provider: providerB,
+          cloudServerUrl: 'https://cloud.example.test',
+          cloudFetchImpl: mockCloudFetch,
+          cloudWebSocketFactory: mockWebSocketFactory,
+          onRemoteRelayEvent: (sourceDeviceId, envelope) => {
+            receivedRemoteEventsOnB.push({ sourceDeviceId, envelope });
+          }
+        }
+      );
+      daemonsToShutdown.push(daemonB);
+
+      const makeRpcCaller =
+        (d: RunningLocalDaemon) =>
+        async <T>(method: string, params?: Record<string, unknown>): Promise<T> => {
+          const res = await fetch(`${d.started.baseUrl}/rpc`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${d.started.token}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, ...(params ? { params } : {}) })
+          });
+          const frame = (await res.json()) as JsonRpcResponse<T>;
+          if ('error' in frame) {
+            throw new Error(`RPC ${method} failed: ${frame.error.message}`);
+          }
+          return frame.result;
+        };
+
+      const rpcA = makeRpcCaller(daemonA);
+      const rpcB = makeRpcCaller(daemonB);
+
+      // 1. Device A signs in via email code; auth tokens are AES-256-GCM encrypted in LocalProviderVault
+      const codeRes = await rpcA<CloudRequestEmailCodeRpcResult>('cloud.requestEmailCode', {
+        email: 'architect@example.test',
+        serverUrl: 'https://cloud.example.test'
+      });
+      expect(codeRes.ok).toBe(true);
+      expect(codeRes.devCodeHint).toBe('424242');
+
+      const verifyRes = await rpcA<CloudVerifyEmailRpcResult>('cloud.verifyEmail', {
+        email: 'architect@example.test',
+        code: '424242',
+        serverUrl: 'https://cloud.example.test'
+      });
+      expect(verifyRes.status.loggedIn).toBe(true);
+      expect(verifyRes.status.user?.email).toBe('architect@example.test');
+      const deviceAId = verifyRes.status.deviceId;
+
+      const vaultFileBytesA = await readFile(join(dataDirA, 'provider-credentials.json'), 'utf8');
+      expect(JSON.parse(vaultFileBytesA)).toMatchObject({ version: 2 });
+      expect(vaultFileBytesA).not.toContain('cloud-access-token-');
+      expect(daemonA.providerVault.getCloudSession()?.user.userId).toBe('usr_v070_architect');
+
+      // 2. Populate all 4 sync domains on Device A and push E2EE envelopes
+      await daemonA.providerVault.setCredential({
+        provider: 'openai-compat',
+        providerId: 'openai',
+        apiKey: 'test-provider-credential-alpha'
+      });
+      await rpcA('model.updateConfig', {
+        modelId: 'gpt-5.4',
+        displayName: 'GPT-5.4 Flagship',
+        provider: 'openai-compat',
+        providerId: 'openai',
+        dialect: 'openai-standard',
+        enabled: true,
+        maxContextWindow: 272_000,
+        effectiveContextLimit: 180_000,
+        maxOutputTokens: 16_384,
+        trustDomain: 'public_cloud'
+      });
+      await rpcA<SkillsUpsertRpcResult>('skills.upsert', {
+        name: 'Release Audit Checklist',
+        description: 'v0.7.0 E2EE verification skill',
+        scope: 'global',
+        enabled: true,
+        content: 'Always verify PBKDF2-SHA256 210k + AES-256-GCM auth tags.'
+      });
+      await rpcA<MemoryUpdateRpcResult>('memory.update', {
+        scope: 'global',
+        content: 'Prefer zero-box flat Monochrome Studio UI.'
+      });
+      await rpcA('preferences.update', {
+        customInstructions: 'Keep engineering answers concise and evidence-backed.',
+        swarmMaxWorkers: 6
+      });
+
+      const standaloneAgent = await rpcA<AgentInstanceSummary>('chat.createStandalone', {
+        displayName: 'Synced Standalone Thread',
+        modelId: 'gpt-5.4'
+      });
+      const standaloneRun = await rpcA<SessionSendRpcResult>('session.send', {
+        projectId: standaloneAgent.projectId,
+        agentId: standaloneAgent.agentId,
+        prompt: 'Draft the v0.7.0 mobile sync checklist'
+      });
+      await daemonA.sessionHost.waitForRun(standaloneRun.runId);
+
+      const unlockA = await rpcA<CloudUnlockSyncRpcResult>('cloud.unlockSync', {
+        passphrase: 'correct-horse-sync-pass'
+      });
+      expect(unlockA.status.e2eeUnlocked).toBe(true);
+      expect(unlockA.syncedDomains).toEqual([
+        'providers_and_models',
+        'skills_and_memory',
+        'preferences',
+        'standalone_sessions'
+      ]);
+
+      // Verify Zero-Knowledge server opacity: server holds only AES-256-GCM ciphertext
+      expect(cloudSyncEnvelopes.size).toBe(4);
+      const serializedServerStore = JSON.stringify(Array.from(cloudSyncEnvelopes.entries()));
+      expect(serializedServerStore).not.toContain('test-provider-credential-alpha');
+      expect(serializedServerStore).not.toContain('Release Audit Checklist');
+      expect(serializedServerStore).not.toContain('Monochrome Studio');
+      expect(serializedServerStore).not.toContain('mobile sync checklist');
+
+      // 3. Device B signs in, rejects wrong passphrase, then unlocks & pulls all 4 domains
+      const oauthB = await rpcB<CloudCompleteOAuthRpcResult>('cloud.completeOAuth', {
+        provider: 'github',
+        code: 'oauth_test_code_1',
+        serverUrl: 'https://cloud.example.test'
+      });
+      expect(oauthB.status.loggedIn).toBe(true);
+
+      await expect(
+        rpcB<CloudUnlockSyncRpcResult>('cloud.unlockSync', {
+          passphrase: 'wrong-passphrase-attempt'
+        })
+      ).rejects.toThrow(/E2EE_PASSPHRASE_MISMATCH/);
+      const statusBAfterFail = await rpcB<CloudGetStatusRpcResult>('cloud.getStatus');
+      expect(statusBAfterFail.status.e2eeUnlocked).toBe(false);
+
+      const unlockB = await rpcB<CloudUnlockSyncRpcResult>('cloud.unlockSync', {
+        passphrase: 'correct-horse-sync-pass'
+      });
+      expect(unlockB.status.e2eeUnlocked).toBe(true);
+      expect(unlockB.status.keyFingerprint).toBe(unlockA.status.keyFingerprint);
+
+      // Verify all 4 domains materialized cleanly on Device B
+      expect(
+        daemonB.providerVault.resolveRawCredential('openai-compat', 'openai')?.apiKey
+      ).toBe('test-provider-credential-alpha');
+
+      const skillsOnB = await rpcB<SkillsListRpcResult>('skills.list', { scope: 'global' });
+      expect(skillsOnB.skills.some((s) => s.name === 'Release Audit Checklist')).toBe(true);
+      expect(skillsOnB.globalMemory).toContain('Monochrome Studio');
+
+      expect(daemonB.runtimeSettings.getGeneralPreferences().customInstructions).toBe(
+        'Keep engineering answers concise and evidence-backed.'
+      );
+      expect(daemonB.runtimeSettings.getGeneralPreferences().swarmMaxWorkers).toBe(6);
+
+      const syncedMessagesOnB = daemonB.orchestrator.store.listAgentMessages(
+        standaloneAgent.agentId
+      );
+      expect(syncedMessagesOnB.length).toBeGreaterThanOrEqual(2);
+      const syncedTranscriptOnB = syncedMessagesOnB
+        .flatMap((m) => m.blocks.map((b) => (b.type === 'text' ? b.text : '')))
+        .join('\n');
+      expect(syncedTranscriptOnB).toContain('Draft the v0.7.0 mobile sync checklist');
+      expect(syncedTranscriptOnB).toContain('HostNode-A executed:');
+
+      // 4. Enable Host-Node relay on Device A & drive Device A remotely from Device B over E2EE WebSocket relay
+      await rpcA<AcpConfigureAgentRpcResult>('acp.configureAgent', {
+        id: 'claude-code',
+        enabled: true
+      });
+      const relayA = await rpcA<CloudSetHostRelayRpcResult>('cloud.setHostRelay', {
+        enabled: true,
+        deviceName: 'Studio Mac Mini'
+      });
+      expect(relayA.status.hostRelayEnabled).toBe(true);
+      expect(relayA.status.relayConnected).toBe(true);
+
+      const statusBWithPresence = await rpcB<CloudGetStatusRpcResult>('cloud.getStatus');
+      const seenHostOnB = statusBWithPresence.status.devices.find((d) => d.deviceId === deviceAId);
+      expect(seenHostOnB?.name).toBe('Studio Mac Mini');
+      expect(seenHostOnB?.isHostNode).toBe(true);
+      expect(seenHostOnB?.engines.some((e) => e.engineType === 'acp:claude-code')).toBe(true);
+
+      // Blocked cloud.* loop guard over remote relay
+      await expect(
+        rpcB<CloudProxyRemoteRpcResult>('cloud.proxyRemoteRpc', {
+          targetDeviceId: deviceAId,
+          method: 'cloud.logout'
+        })
+      ).rejects.toThrow(/restricted from remote relay execution/);
+
+      // Remote project agent execution + live encrypted EventEnvelope streaming
+      const hostProject = await daemonA.orchestrator.registerProject('HostOnlyRepo', wsRootA);
+      const hostAgent = await rpcA<AgentInstanceSummary>('agent.create', {
+        projectId: hostProject.projectId,
+        displayName: 'Desktop-Host-Agent',
+        engineType: 'native',
+        modelId: 'gpt-5.4'
+      });
+
+      rawRelayFramesOnWire.length = 0;
+      const remoteSendRes = await rpcB<CloudProxyRemoteRpcResult>('cloud.proxyRemoteRpc', {
+        targetDeviceId: deviceAId,
+        method: 'session.send',
+        params: {
+          projectId: hostProject.projectId,
+          agentId: hostAgent.agentId,
+          prompt: 'Execute remote integration check from secondary laptop'
+        }
+      });
+      const remoteRun = remoteSendRes.result as SessionSendRpcResult;
+      expect(remoteRun.accepted).toBe(true);
+      await daemonA.sessionHost.waitForRun(remoteRun.runId);
+
+      const waitUntil = async (predicate: () => boolean, timeoutMs = 4_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate()) {
+          if (Date.now() > deadline) {
+            throw new Error('Timed out waiting for live E2EE relay events on Device B.');
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      await waitUntil(() =>
+        receivedRemoteEventsOnB.some(
+          (item) =>
+            item.sourceDeviceId === deviceAId &&
+            item.envelope.agentId === hostAgent.agentId &&
+            item.envelope.payload.type === 'run.finished'
+        )
+      );
+
+      const deltaEventsOnB = receivedRemoteEventsOnB
+        .filter((item) => item.envelope.agentId === hostAgent.agentId)
+        .map((item) =>
+          item.envelope.payload.type === 'message.delta' ? item.envelope.payload.delta : ''
+        )
+        .join('');
+      expect(deltaEventsOnB).toContain(
+        'HostNode-A executed: Execute remote integration check from secondary laptop'
+      );
+
+      // Relay wire frames carry only E2EE ciphertext — zero plaintext prompt or assistant output!
+      const allWireText = rawRelayFramesOnWire.join('\n');
+      expect(allWireText).not.toContain('Execute remote integration check from secondary laptop');
+    },
+    30_000
   );
 });

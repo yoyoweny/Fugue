@@ -7,7 +7,7 @@ import { app } from 'electron';
 import type { AgentBrowserRpcRequest, AgentBrowserRpcResponse } from './browser-views';
 import { resolveOrCreateVaultKey } from './keychain';
 import {
-  buildEnrichedUnixPath,
+  buildEnrichedHostPath,
   FUGUE_APP_ORIGIN,
   resolvePersistentDataDir
 } from './paths';
@@ -270,15 +270,13 @@ export class ElectronDaemonHost {
       FUGUE_DAEMON_PORT: '0',
       FUGUE_DATA_DIR: dataDir,
       FUGUE_ALLOWED_ORIGINS: buildAllowedOrigins(),
-      FUGUE_APP_VERSION: app.getVersion() || '0.6.3'
+      FUGUE_APP_VERSION: app.getVersion() || '0.7.0'
     };
 
     if (vaultKey) {
       env.FUGUE_VAULT_KEY = vaultKey;
     }
-    if (process.platform !== 'win32') {
-      env.PATH = buildEnrichedUnixPath();
-    }
+    env.PATH = buildEnrichedHostPath();
 
     const child = spawn(process.execPath, [scriptPath], {
       cwd: path.dirname(scriptPath),

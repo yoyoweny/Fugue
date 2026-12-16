@@ -8,14 +8,17 @@ import {
   DEFAULT_REASONING_EFFORTS,
   DEFAULT_SWARM_MAX_WORKERS,
   inferProviderAccountId,
+  isAcpEngineType,
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
   resolveModelThinkingSupport,
+  type AcpAgentDescriptor,
   type AgentEngineType,
   type AgentInstanceSummary,
   type BridgeStatusSummary,
   type ChatFileAttachment,
   type ChatImageAttachment,
+  type CloudConnectionStatus,
   type ExecutionPermissionPolicy,
   type ExplicitReasoningEffort,
   type ExtractedDocumentFormat,
@@ -938,6 +941,96 @@ export function defaultDisabledBridgeStatuses(): BridgeStatusSummary[] {
   ];
 }
 
+export function defaultAcpAgentDescriptors(): AcpAgentDescriptor[] {
+  const defaultCaps = {
+    supportsInteractiveApproval: true,
+    supportsSessionHistory: true,
+    supportsMidRunModelSwitch: true,
+    supportsTokenUsage: true
+  };
+  return [
+    {
+      engineType: 'acp:claude-code',
+      presetId: 'claude-code',
+      id: 'claude-code',
+      displayName: 'Claude Code',
+      description: 'Reuse your local Anthropic Claude Code subscription and native tools.',
+      enabled: false,
+      available: false,
+      command: 'claude',
+      args: ['--acp'],
+      defaultModel: 'claude-sonnet-4-5',
+      capabilities: { ...defaultCaps }
+    },
+    {
+      engineType: 'acp:codex',
+      presetId: 'codex',
+      id: 'codex',
+      displayName: 'Codex',
+      description: 'Reuse your local OpenAI ChatGPT / Codex subscription and workspace tools.',
+      enabled: false,
+      available: false,
+      command: 'codex',
+      args: ['--acp'],
+      defaultModel: 'gpt-5.3-codex',
+      capabilities: { ...defaultCaps }
+    },
+    {
+      engineType: 'acp:gemini',
+      presetId: 'gemini',
+      id: 'gemini',
+      displayName: 'Gemini CLI',
+      description: 'Reuse your local Google Gemini CLI subscription and file tools.',
+      enabled: false,
+      available: false,
+      command: 'gemini',
+      args: ['--experimental-acp'],
+      defaultModel: 'gemini-2.5-pro',
+      capabilities: { ...defaultCaps }
+    },
+    {
+      engineType: 'acp:dsh',
+      presetId: 'dsh',
+      id: 'dsh',
+      displayName: 'DeepSeek Harness',
+      description: 'Connect your local DeepSeek CLI harness over ACP.',
+      enabled: false,
+      available: false,
+      command: 'dsh',
+      args: ['--profile', 'acp'],
+      defaultModel: 'deepseek-reasoner',
+      capabilities: { ...defaultCaps }
+    },
+    {
+      engineType: 'acp:opencode',
+      presetId: 'opencode',
+      id: 'opencode',
+      displayName: 'OpenCode',
+      description: 'Connect your local OpenCode agent directly over ACP.',
+      enabled: false,
+      available: false,
+      command: 'opencode',
+      args: ['acp'],
+      defaultModel: 'gpt-4.1',
+      capabilities: { ...defaultCaps }
+    }
+  ];
+}
+
+export function defaultCloudConnectionStatus(): CloudConnectionStatus {
+  return {
+    loggedIn: false,
+    serverUrl: 'https://cloud.fugue.dev',
+    deviceId: 'local-device',
+    deviceName: 'This Device',
+    hostRelayEnabled: false,
+    relayConnected: false,
+    e2eeUnlocked: false,
+    availableOAuthProviders: ['github', 'google', 'apple'],
+    devices: []
+  };
+}
+
 export function inferTrustDomainFromBaseUrl(baseUrl?: string): ModelTrustDomain {
   if (!baseUrl) {
     return 'public_cloud';
@@ -1198,13 +1291,13 @@ export function resolveActiveThinkingCapability(
   models: readonly ModelProfile[],
   configuredModels: readonly ProviderModelConfigItem[]
 ): ResolvedThinkingCapability {
-  if (engineType === 'bridge:codex') {
+  if (engineType === 'bridge:codex' || engineType === 'acp:codex') {
     return {
       mode: 'effort_levels',
       efforts: ALL_REASONING_EFFORTS
     };
   }
-  if (engineType === 'bridge:opencode') {
+  if (engineType === 'bridge:opencode' || isAcpEngineType(engineType)) {
     return { mode: 'none', efforts: [] };
   }
 

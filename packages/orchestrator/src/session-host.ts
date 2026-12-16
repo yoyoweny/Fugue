@@ -3,6 +3,7 @@ import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
+  buildCrossEngineHandoffPrompt,
   classifyBridgeFailureReason,
   type BridgeDispatchParams,
   type BridgeFailureReason,
@@ -50,6 +51,7 @@ import {
   type ChatFileAttachment,
   type ChatImageAttachment,
   type ContentBlock,
+  type CrossEngineContextHandoff,
   type EventEnvelope,
   type ExecutionPermissionMode,
   type ExecutionPermissionPolicy,
@@ -385,6 +387,8 @@ interface AgentSessionState {
   readonly observedLineageClearance: Map<string, AccessClearanceTier>;
   /** Tracks whether a pending pre-persisted user message came from an unanswered failed init (`P1-09`). */
   danglingFailedUserMessageId?: string;
+  /** Tracks the engineType that executed the most recent turn in this session for lossless cross-vendor handoffs (`v0.7.0`). */
+  lastEngineType?: AgentEngineType;
   readonly projectionCache: SessionProjectionCache;
   pendingSwarmWakeup?: boolean;
   pendingSteeringFollowup?: boolean;
@@ -469,7 +473,13 @@ const GENERIC_BRIDGE_MODEL_ALIASES = new Set<string>([
   'codex-default',
   'codex-cli',
   'opencode-default',
-  'opencode/default'
+  'opencode/default',
+  'claude-code',
+  'acp:claude-code',
+  'acp:codex',
+  'acp:gemini',
+  'acp:dsh',
+  'acp:opencode'
 ]);
 
 type ExtendedBridgeDispatchParams = BridgeDispatchParams & {
@@ -483,11 +493,19 @@ function resolveBridgeDispatchModel(
   configuredModel?: string
 ): string | undefined {
   const trimmed = modelId.trim();
-  if (trimmed && !GENERIC_BRIDGE_MODEL_ALIASES.has(trimmed.toLowerCase())) {
+  if (
+    trimmed &&
+    !GENERIC_BRIDGE_MODEL_ALIASES.has(trimmed.toLowerCase()) &&
+    !trimmed.toLowerCase().startsWith('acp:custom:')
+  ) {
     return trimmed;
   }
   const fallback = configuredModel?.trim();
-  if (fallback && !GENERIC_BRIDGE_MODEL_ALIASES.has(fallback.toLowerCase())) {
+  if (
+    fallback &&
+    !GENERIC_BRIDGE_MODEL_ALIASES.has(fallback.toLowerCase()) &&
+    !fallback.toLowerCase().startsWith('acp:custom:')
+  ) {
     return fallback;
   }
   return undefined;
@@ -4357,6 +4375,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           turnsDelta: runTurnsDelta
         };
       }
+      if (runFinalStatus === 'completed') {
+        session.lastEngineType = 'native';
+      }
     }
 
     return {
@@ -4439,9 +4460,12 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     let endedPaused = false;
     let nativeCompleted = false;
     let finished = false;
+    let bridgeFinalStatus: 'completed' | 'aborted' | 'failed' = 'completed';
+    let bridgeTokensDelta = 0;
     let assistantThinking = '';
     let assistantText = '';
     let retry: { native: NativeRun; failure: BridgeFailure } | undefined;
+    const emittedBridgeApprovalResolutions = new Set<string>();
     const baseTurn =
       context.priorCanonicalMessages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
     const userMessageId =
@@ -4511,6 +4535,45 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           agent.modelId,
           configuredBridgeModel
         );
+        const resolvedBridgePermMode =
+          normalizeExecutionPermissionMode(params.permissionMode) ??
+          normalizeExecutionPermissionMode(agent.permissionMode) ??
+          this.getPermissionPolicy?.().mode;
+
+        const rawBridgeApprovalHandler = this.interactions.createApprovalHandler(controller.signal);
+        const bridgeApprovalHandler: BridgeDispatchParams['approvalHandler'] = async (req) => {
+          const decision = await rawBridgeApprovalHandler(req);
+          if (decision.approved && decision.rememberForSession) {
+            const activeSession = this.getOrCreateSession(req.agentId);
+            for (const ruleKey of buildToolPermissionRuleKeys(req.toolName, req.args)) {
+              activeSession.sessionAllowRules.add(ruleKey);
+            }
+            this.persistSessionAllowRules(req.agentId, activeSession);
+          }
+          return decision;
+        };
+
+        // v0.7.0: Synthesize CrossEngineContextHandoff whenever prior turns exist and either the
+        // session switched engines mid-chat (`Claude Code -> Codex -> DeepSeek`) or the external
+        // bridge spawns stateless per-turn sessions (`supportsSessionHistory !== true`).
+        let contextHandoff: CrossEngineContextHandoff | undefined;
+        if (
+          context.priorCanonicalMessages.length > 0 &&
+          (session.lastEngineType !== engineType ||
+            bridge.capabilities?.supportsSessionHistory !== true)
+        ) {
+          const stateCard = await this.anchors
+            .loadStateCard?.(project.projectId, agent.agentId)
+            .catch(() => undefined);
+          const built = buildCrossEngineHandoffPrompt(context.priorCanonicalMessages, engineType, {
+            ...(session.lastEngineType !== undefined ? { fromEngine: session.lastEngineType } : {}),
+            ...(stateCard !== undefined ? { stateCard } : {})
+          });
+          if (built.summaryMarkdown.length > 0) {
+            contextHandoff = built;
+          }
+        }
+
         const bridgeParams: ExtendedBridgeDispatchParams = {
           ...scope,
           initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
@@ -4520,7 +4583,12 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           ...(dispatchModel !== undefined ? { model: dispatchModel } : {}),
           ...(effectiveReasoningEffort !== undefined
             ? { reasoningEffort: effectiveReasoningEffort }
-            : {})
+            : {}),
+          ...(resolvedBridgePermMode !== undefined
+            ? { permissionMode: resolvedBridgePermMode }
+            : {}),
+          approvalHandler: bridgeApprovalHandler,
+          ...(contextHandoff !== undefined ? { contextHandoff } : {})
         };
 
         for await (const env of bridgeStream(bridge, bridgeParams)) {
@@ -4563,7 +4631,27 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
               assistantText += payload.delta;
             }
           } else if (payload.type === 'tool.approval_required') {
+            this.interactions.ensurePendingApprovalEntry(
+              {
+                projectId: env.projectId,
+                agentId: env.agentId,
+                runId: env.runId,
+                callId: payload.callId,
+                toolName: payload.toolName,
+                args: payload.args
+              },
+              controller.signal
+            );
             await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
+          } else if (payload.type === 'tool.approval_resolved') {
+            emittedBridgeApprovalResolutions.add(payload.callId);
+            await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+          } else if (payload.type === 'plan.updated') {
+            try {
+              this.orchestrator.store.upsertAgentPlan(project.projectId, payload.plan);
+            } catch {
+              // Best-effort ACP plan persistence
+            }
           } else if (payload.type === 'tool.started' || payload.type === 'turn.llm_request') {
             await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
           } else if (payload.type === 'run.paused') {
@@ -4573,6 +4661,12 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           await record(payload, env.timestamp, env.groupId);
           if (payload.type === 'run.finished') {
             finished = true;
+            bridgeFinalStatus = payload.status;
+            bridgeTokensDelta =
+              payload.totalUsage.inputTokens +
+              payload.totalUsage.cacheReadTokens +
+              payload.totalUsage.cacheWriteTokens +
+              payload.totalUsage.outputTokens;
             break;
           }
         }
@@ -4581,6 +4675,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       if (!finished && controller.signal.aborted) {
         retry = undefined;
         endedPaused = false;
+        bridgeFinalStatus = 'aborted';
         if (recordedEvents.length > 0) {
           await ensureUserMessageRecorded();
         }
@@ -4613,6 +4708,13 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         }
       }
     } finally {
+      await this.interactions.cleanupPendingApprovalsForRun(
+        project.projectId,
+        agent.agentId,
+        runId,
+        groupId,
+        emittedBridgeApprovalResolutions
+      );
       if (!retry) {
         const blocks: ContentBlock[] = [];
         if (assistantThinking.length > 0) {
@@ -4643,6 +4745,25 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           });
         } catch {
           // Best-effort persistence if agent/project was concurrently deleted.
+        }
+        if (finished && bridgeFinalStatus === 'completed') {
+          session.lastEngineType = engineType;
+        }
+        if (session.activeRun && !nativeCompleted) {
+          session.activeRun.swarmCompletion = {
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            runId,
+            status: endedPaused
+              ? 'paused'
+              : finished
+                ? bridgeFinalStatus
+                : controller.signal.aborted
+                  ? 'aborted'
+                  : 'failed',
+            tokensDelta: bridgeTokensDelta,
+            turnsDelta: finished && bridgeFinalStatus === 'completed' ? 1 : 0
+          };
         }
       }
       if (!endedPaused && !nativeCompleted) {

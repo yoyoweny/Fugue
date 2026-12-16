@@ -1,8 +1,10 @@
-import type {
-  AgentInstanceSummary,
-  ChatImageAttachment,
-  ExtractedDocumentFormat,
-  ProjectWorkspace
+import {
+  isValidAgentEngineType,
+  type AgentEngineType,
+  type AgentInstanceSummary,
+  type ChatImageAttachment,
+  type ExtractedDocumentFormat,
+  type ProjectWorkspace
 } from '@fugue/protocol';
 import type {
   ArtifactPreviewLanguage,
@@ -231,10 +233,8 @@ function sanitizeDraftState(raw: unknown): NewChatDraftState | null {
   }
   const rec = raw as Record<string, unknown>;
   const modelId = typeof rec.modelId === 'string' ? rec.modelId : '';
-  const engineType =
-    rec.engineType === 'native' ||
-    rec.engineType === 'bridge:codex' ||
-    rec.engineType === 'bridge:opencode'
+  const engineType: AgentEngineType =
+    typeof rec.engineType === 'string' && isValidAgentEngineType(rec.engineType)
       ? rec.engineType
       : 'native';
   const isolationMode =

@@ -5,6 +5,8 @@ import {
   inferProviderAccountId,
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
+  type AcpAgentDescriptor,
+  type AcpConfigureAgentRpcParams,
   type AgentEngineType,
   type AgentForkRpcParams,
   type AgentInspectDeleteSafetyRpcResult,
@@ -15,6 +17,18 @@ import {
   type BridgeStatusSummary,
   type ChatFileAttachment,
   type ChatImageAttachment,
+  type CloudCompleteOAuthRpcParams,
+  type CloudConnectionStatus,
+  type CloudProxyRemoteRpcParams,
+  type CloudProxyRemoteRpcResult,
+  type CloudRequestEmailCodeRpcParams,
+  type CloudRequestEmailCodeRpcResult,
+  type CloudSetHostRelayRpcParams,
+  type CloudStartOAuthRpcParams,
+  type CloudStartOAuthRpcResult,
+  type CloudSyncNowRpcResult,
+  type CloudUnlockSyncRpcResult,
+  type CloudVerifyEmailRpcParams,
   type EmbeddingProviderConfig,
   type EventEnvelope,
   type ExecutionPermissionMode,
@@ -137,6 +151,8 @@ import {
   clonePermissionPolicy,
   coalesceAgentDiffCards,
   createDemoFetchedModels,
+  defaultAcpAgentDescriptors,
+  defaultCloudConnectionStatus,
   defaultDialectForProvider,
   defaultDisabledBridgeStatuses,
   defaultKbEmbeddingResult,
@@ -246,6 +262,14 @@ export interface AgentRunActivity {
   startedAt: number;
 }
 
+export interface RemoteExecutionTarget {
+  deviceId: string;
+  deviceName: string;
+  engineType: AgentEngineType;
+  modelId: string;
+  displayName: string;
+}
+
 export type UpdateCheckSource = 'menu' | 'settings' | 'auto';
 
 export interface AppUpdateNotice {
@@ -330,6 +354,12 @@ export interface WorkbenchState extends WorkbenchDataset {
   swarmModeByAgent: Record<string, boolean>;
   workbenchTabsByAgent: Record<string, WorkbenchPaneTab[]>;
   activeWorkbenchTabIdByAgent: Record<string, string>;
+  /** Universal ACP native CLI agents (Claude Code, Codex, Gemini CLI, DSH, OpenCode, Custom). */
+  acpAgents: AcpAgentDescriptor[];
+  /** Optional multi-device Cloud E2EE Sync & Host-Node Relay connection status. */
+  cloudStatus: CloudConnectionStatus;
+  /** Optional active remote Host-Node execution target keyed by composer key (`agent:<id>` or `draft:*`). */
+  remoteTargetByKey: Record<string, RemoteExecutionTarget>;
   /**
    * Per-agent message buckets preserving strict array referential equality (`===`) for
    * untouched agents whenever another agent streams deltas or mutates messages.
@@ -463,6 +493,7 @@ export class WorkbenchStore {
       resolvers: Array<(result: WorkspaceGitDiffRpcResult | null) => void>;
     }
   >();
+  private readonly remoteAgentIdByTargetKey = new Map<string, string>();
   private disposed = false;
 
   constructor(initialDataset?: WorkbenchDataset, options?: WorkbenchStoreOptions) {
@@ -576,6 +607,9 @@ export class WorkbenchStore {
       generalPreferences: cloneGeneralPreferences(),
       mcpServers: [],
       mcpStatuses: [],
+      acpAgents: defaultAcpAgentDescriptors(),
+      cloudStatus: defaultCloudConnectionStatus(),
+      remoteTargetByKey: {},
       workspaceGitDiffByAgent: {},
       workspaceTreeByAgent: {},
       sideChatByAgent: {},
@@ -759,6 +793,8 @@ export class WorkbenchStore {
         configuredModelsRes,
         credRes,
         bridgeRes,
+        acpAgentsRes,
+        cloudStatusRes,
         globalKbCollections,
         permissionRes,
         generalPrefsRes,
@@ -776,6 +812,8 @@ export class WorkbenchStore {
             accounts: defaultProviderAccounts()
           })),
         client.listBridgeStatus().catch(() => ({ bridges: defaultDisabledBridgeStatuses() })),
+        client.listAcpAgents().catch(() => ({ agents: defaultAcpAgentDescriptors() })),
+        client.getCloudStatus().catch(() => ({ status: defaultCloudConnectionStatus() })),
         client.listKbCollections({ scope: 'global' }).catch(() => []),
         client
           .getPermissionPolicy()
@@ -802,6 +840,23 @@ export class WorkbenchStore {
       }
       const bridgeStatuses =
         bridgeRes.bridges.length > 0 ? bridgeRes.bridges : defaultDisabledBridgeStatuses();
+      const acpAgents =
+        Array.isArray(acpAgentsRes?.agents) && acpAgentsRes.agents.length > 0
+          ? acpAgentsRes.agents
+          : defaultAcpAgentDescriptors();
+      const cloudStatus =
+        cloudStatusRes?.status && typeof cloudStatusRes.status === 'object'
+          ? {
+              ...defaultCloudConnectionStatus(),
+              ...cloudStatusRes.status,
+              devices: Array.isArray(cloudStatusRes.status.devices)
+                ? cloudStatusRes.status.devices
+                : [],
+              availableOAuthProviders: Array.isArray(cloudStatusRes.status.availableOAuthProviders)
+                ? cloudStatusRes.status.availableOAuthProviders
+                : defaultCloudConnectionStatus().availableOAuthProviders
+            }
+          : defaultCloudConnectionStatus();
       const permissionPolicy = clonePermissionPolicy(permissionRes.policy);
       const generalPreferences = cloneGeneralPreferences(generalPrefsRes.preferences);
       const mcpServers = mcpServersRes.servers;
@@ -886,6 +941,8 @@ export class WorkbenchStore {
           vaultState: resolvedVaultState,
           vaultError: resolvedVaultError,
           bridgeStatuses,
+          acpAgents,
+          cloudStatus,
           permissionPolicy,
           generalPreferences,
           mcpServers,
@@ -989,6 +1046,8 @@ export class WorkbenchStore {
         vaultState: resolvedVaultState,
         vaultError: resolvedVaultError,
         bridgeStatuses,
+        acpAgents,
+        cloudStatus,
         permissionPolicy,
         generalPreferences,
         mcpServers,
@@ -1279,9 +1338,19 @@ export class WorkbenchStore {
   }
 
   hasAnyActiveModel(): boolean {
+    const hasOnlineRemoteHost =
+      this.state.cloudStatus.loggedIn &&
+      this.state.cloudStatus.devices.some(
+        (d) =>
+          d.online &&
+          d.isHostNode &&
+          d.deviceId !== this.state.cloudStatus.deviceId
+      );
     return (
       this.state.configuredModels.some((model) => model.enabled) ||
-      this.state.bridgeStatuses.some((bridge) => bridge.enabled && bridge.available)
+      this.state.acpAgents.some((agent) => agent.enabled && agent.available) ||
+      this.state.bridgeStatuses.some((bridge) => bridge.enabled && bridge.available) ||
+      hasOnlineRemoteHost
     );
   }
 
@@ -3183,6 +3252,18 @@ export class WorkbenchStore {
     }));
 
     if (connectionMode === 'live' && this.client) {
+      const activeRemoteTarget = this.state.remoteTargetByKey[`agent:${targetAgentId}`];
+      if (activeRemoteTarget) {
+        await this.dispatchPromptViaRemoteHost({
+          target: activeRemoteTarget,
+          localProjectId: targetProjectId,
+          localAgentId: targetAgentId,
+          prompt,
+          runId,
+          nextTurn
+        });
+        return;
+      }
       this.connectProjectStream(targetProjectId);
       try {
         const sendResult = await this.client.sendSessionPrompt({
@@ -4824,10 +4905,17 @@ export class WorkbenchStore {
     const draftComposerKey = draftSnapshot.projectId
       ? `draft:project:${draftSnapshot.projectId}`
       : 'draft:standalone';
+    const inheritedRemoteTarget = this.state.remoteTargetByKey[draftComposerKey];
     this.setState((prev) => ({
       ...prev,
       draftsByKey: omitRecordKey(prev.draftsByKey, draftComposerKey),
-      unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, draftComposerKey)
+      unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, draftComposerKey),
+      remoteTargetByKey: inheritedRemoteTarget
+        ? {
+            ...omitRecordKey(prev.remoteTargetByKey, draftComposerKey),
+            [`agent:${created.agentId}`]: inheritedRemoteTarget
+          }
+        : omitRecordKey(prev.remoteTargetByKey, draftComposerKey)
     }));
 
     await this.sendPrompt(prompt, {
@@ -6290,6 +6378,441 @@ export class WorkbenchStore {
     return updated;
   }
 
+  setRemoteExecutionTarget(composerKey: string, target: RemoteExecutionTarget | null): void {
+    const cleanKey = composerKey.trim();
+    if (!cleanKey) {
+      return;
+    }
+    this.setState((prev) => {
+      if (!target) {
+        if (!(cleanKey in prev.remoteTargetByKey)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          remoteTargetByKey: omitRecordKey(prev.remoteTargetByKey, cleanKey)
+        };
+      }
+      return {
+        ...prev,
+        remoteTargetByKey: {
+          ...prev.remoteTargetByKey,
+          [cleanKey]: target
+        }
+      };
+    });
+  }
+
+  private async dispatchPromptViaRemoteHost(input: {
+    target: RemoteExecutionTarget;
+    localProjectId: string;
+    localAgentId: string;
+    prompt: string;
+    runId: string;
+    nextTurn: number;
+  }): Promise<void> {
+    if (!this.client) {
+      return;
+    }
+    const { target, localProjectId, localAgentId, prompt, runId, nextTurn } = input;
+    const cacheKey = `${localAgentId}::${target.deviceId}::${target.engineType}::${target.modelId}`;
+    try {
+      let remoteAgentId = this.remoteAgentIdByTargetKey.get(cacheKey);
+      if (!remoteAgentId) {
+        const createdRes = await this.client.proxyRemoteRpc({
+          targetDeviceId: target.deviceId,
+          method: 'agent.createStandaloneChat',
+          params: {
+            displayName: deriveAgentTitleFromPrompt(prompt, 24) || target.displayName,
+            engineType: target.engineType,
+            modelId: target.modelId
+          }
+        });
+        const rec = createdRes.result as { agentId?: string } | undefined;
+        if (rec && typeof rec.agentId === 'string' && rec.agentId.trim().length > 0) {
+          remoteAgentId = rec.agentId.trim();
+          this.remoteAgentIdByTargetKey.set(cacheKey, remoteAgentId);
+        }
+      }
+
+      if (!remoteAgentId) {
+        throw new Error(`Remote device "${target.deviceName}" did not return an agent session ID.`);
+      }
+
+      await this.client.proxyRemoteRpc({
+        targetDeviceId: target.deviceId,
+        method: 'session.send',
+        params: {
+          projectId: GENERAL_PROJECT_ID,
+          agentId: remoteAgentId,
+          prompt
+        }
+      });
+
+      this.setState((prev) => ({
+        ...prev,
+        agents: prev.agents.map((a) =>
+          a.agentId === localAgentId ? { ...a, lifecycleState: 'WAITING' } : a
+        ),
+        agentActivityById: omitRecordKey(prev.agentActivityById, localAgentId),
+        messages: [
+          ...prev.messages,
+          {
+            id: generateClientId('remote'),
+            projectId: localProjectId,
+            agentId: localAgentId,
+            runId,
+            role: 'assistant',
+            kind: 'chat',
+            turn: nextTurn,
+            modelId: target.modelId,
+            text: `Dispatched over E2EE Relay to **${target.deviceName} · ${target.displayName}** (\`${remoteAgentId}\`).`,
+            streaming: false,
+            createdAt: Date.now()
+          }
+        ],
+        statusBanner: `Dispatched prompt to ${target.deviceName} · ${target.displayName}.`
+      }));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.setState((prev) => ({
+        ...prev,
+        agents: prev.agents.map((a) =>
+          a.agentId === localAgentId ? { ...a, lifecycleState: 'WAITING' } : a
+        ),
+        agentActivityById: omitRecordKey(prev.agentActivityById, localAgentId),
+        messages: [
+          ...prev.messages,
+          {
+            id: generateClientId('err'),
+            projectId: localProjectId,
+            agentId: localAgentId,
+            runId,
+            role: 'system',
+            kind: 'error',
+            turn: nextTurn,
+            text: detail,
+            errorDetail: detail,
+            failedPrompt: prompt,
+            createdAt: Date.now()
+          }
+        ],
+        statusBanner: `Remote host relay failed (${target.deviceName}): ${detail}`
+      }));
+    }
+  }
+
+  async refreshAcpAgents(): Promise<AcpAgentDescriptor[]> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.listAcpAgents();
+      const next =
+        Array.isArray(res?.agents) && res.agents.length > 0
+          ? res.agents
+          : defaultAcpAgentDescriptors();
+      this.setState((prev) => ({
+        ...prev,
+        acpAgents: next
+      }));
+      return next;
+    }
+    return this.state.acpAgents;
+  }
+
+  async configureAcpAgent(params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> {
+    let updated: AcpAgentDescriptor;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.configureAcpAgent(params);
+      updated = res.agent;
+    } else {
+      const existing = this.state.acpAgents.find((a) => a.id === params.id);
+      const presetId = params.presetId ?? existing?.presetId ?? 'custom';
+      const engineType =
+        existing?.engineType ??
+        (presetId === 'custom'
+          ? (`acp:custom:${params.id}` as Exclude<AgentEngineType, 'native'>)
+          : (`acp:${presetId}` as Exclude<AgentEngineType, 'native'>));
+      const probeNow = params.probeNow !== false;
+      updated = {
+        engineType,
+        presetId,
+        id: params.id,
+        displayName: params.displayName?.trim() || existing?.displayName || params.id,
+        ...(params.description !== undefined
+          ? { description: params.description }
+          : existing?.description !== undefined
+            ? { description: existing.description }
+            : {}),
+        enabled: params.enabled,
+        available: params.enabled ? (probeNow ? true : Boolean(existing?.available)) : false,
+        command: params.command?.trim() || existing?.command || params.id,
+        args: params.args ? [...params.args] : [...(existing?.args ?? [])],
+        ...(params.env !== undefined
+          ? { env: { ...params.env } }
+          : existing?.env !== undefined
+            ? { env: { ...existing.env } }
+            : {}),
+        ...(params.defaultModel === null || params.defaultModel === ''
+          ? {}
+          : params.defaultModel !== undefined
+            ? { defaultModel: params.defaultModel.trim() }
+            : existing?.defaultModel !== undefined
+              ? { defaultModel: existing.defaultModel }
+              : {}),
+        ...(params.fallbackModelId === null || params.fallbackModelId === ''
+          ? {}
+          : params.fallbackModelId !== undefined
+            ? { fallbackModelId: params.fallbackModelId.trim() }
+            : existing?.fallbackModelId !== undefined
+              ? { fallbackModelId: existing.fallbackModelId }
+              : {}),
+        quotaExhausted: false,
+        detail: params.enabled
+          ? probeNow
+            ? `${params.displayName?.trim() || existing?.displayName || params.id} detected and ready.`
+            : 'Enabled (probe skipped).'
+          : 'Disabled by user.',
+        capabilities: existing?.capabilities ?? {
+          supportsInteractiveApproval: true,
+          supportsSessionHistory: true,
+          supportsMidRunModelSwitch: true,
+          supportsTokenUsage: true
+        }
+      };
+    }
+
+    this.setState((prev) => {
+      const exists = prev.acpAgents.some((a) => a.id === updated.id);
+      const nextAcpAgents = exists
+        ? prev.acpAgents.map((a) => (a.id === updated.id ? updated : a))
+        : [...prev.acpAgents, updated];
+      return {
+        ...prev,
+        acpAgents: nextAcpAgents,
+        statusBanner: updated.enabled
+          ? `Enabled ${updated.displayName} (${updated.available ? 'ready' : 'unavailable'}).`
+          : `Disabled ${updated.displayName}.`
+      };
+    });
+
+    return updated;
+  }
+
+  async removeCustomAcpAgent(id: string): Promise<boolean> {
+    const cleanId = id.trim();
+    if (!cleanId) {
+      return false;
+    }
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.removeCustomAcpAgent({ id: cleanId });
+      if (!res.ok) {
+        return false;
+      }
+    }
+    this.setState((prev) => ({
+      ...prev,
+      acpAgents: prev.acpAgents.filter((a) => a.id !== cleanId || a.presetId !== 'custom')
+    }));
+    return true;
+  }
+
+  async refreshCloudStatus(): Promise<CloudConnectionStatus> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.getCloudStatus();
+      this.setState((prev) => ({
+        ...prev,
+        cloudStatus: res.status
+      }));
+      return res.status;
+    }
+    return this.state.cloudStatus;
+  }
+
+  async requestCloudEmailCode(
+    params: CloudRequestEmailCodeRpcParams
+  ): Promise<CloudRequestEmailCodeRpcResult> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      return this.client.requestCloudEmailCode(params);
+    }
+    return {
+      ok: true,
+      expiresInSec: 300,
+      devCodeHint: '000000'
+    };
+  }
+
+  async verifyCloudEmail(params: CloudVerifyEmailRpcParams): Promise<CloudConnectionStatus> {
+    let status: CloudConnectionStatus;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.verifyCloudEmail(params);
+      status = res.status;
+    } else {
+      const email = params.email.trim();
+      status = {
+        ...this.state.cloudStatus,
+        loggedIn: true,
+        serverUrl: params.serverUrl?.trim() || this.state.cloudStatus.serverUrl,
+        user: {
+          userId: 'demo-user',
+          email,
+          displayName: params.displayName?.trim() || email.split('@')[0] || 'Fugue User',
+          providers: ['email'],
+          createdAt: Date.now()
+        },
+        relayConnected: true,
+        error: undefined
+      };
+    }
+    this.setState((prev) => ({
+      ...prev,
+      cloudStatus: status
+    }));
+    return status;
+  }
+
+  async startCloudOAuth(params: CloudStartOAuthRpcParams): Promise<CloudStartOAuthRpcResult> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      return this.client.startCloudOAuth(params);
+    }
+    const baseUrl = (params.serverUrl?.trim() || this.state.cloudStatus.serverUrl).replace(/\/+$/, '');
+    const state = generateClientId('oauth');
+    return {
+      authorizeUrl: `${baseUrl}/v1/auth/oauth/${params.provider}/start?state=${encodeURIComponent(state)}`,
+      state
+    };
+  }
+
+  async completeCloudOAuth(params: CloudCompleteOAuthRpcParams): Promise<CloudConnectionStatus> {
+    let status: CloudConnectionStatus;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.completeCloudOAuth(params);
+      status = res.status;
+    } else {
+      status = {
+        ...this.state.cloudStatus,
+        loggedIn: true,
+        serverUrl: params.serverUrl?.trim() || this.state.cloudStatus.serverUrl,
+        user: {
+          userId: `demo-${params.provider}`,
+          email: `${params.provider}@example.invalid`,
+          displayName: `${params.provider} User`,
+          providers: [params.provider],
+          createdAt: Date.now()
+        },
+        relayConnected: true,
+        error: undefined
+      };
+    }
+    this.setState((prev) => ({
+      ...prev,
+      cloudStatus: status
+    }));
+    return status;
+  }
+
+  async logoutCloud(): Promise<CloudConnectionStatus> {
+    let status: CloudConnectionStatus;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.logoutCloud();
+      status = res.status;
+    } else {
+      status = {
+        ...defaultCloudConnectionStatus(),
+        serverUrl: this.state.cloudStatus.serverUrl,
+        deviceId: this.state.cloudStatus.deviceId,
+        deviceName: this.state.cloudStatus.deviceName
+      };
+    }
+    this.remoteAgentIdByTargetKey.clear();
+    this.setState((prev) => ({
+      ...prev,
+      cloudStatus: status,
+      remoteTargetByKey: {}
+    }));
+    return status;
+  }
+
+  async unlockCloudSync(passphrase: string): Promise<CloudUnlockSyncRpcResult> {
+    let result: CloudUnlockSyncRpcResult;
+    if (this.state.connectionMode === 'live' && this.client) {
+      result = await this.client.unlockCloudSync({ passphrase });
+    } else {
+      result = {
+        status: {
+          ...this.state.cloudStatus,
+          e2eeUnlocked: true,
+          keyFingerprint: 'demo-e2ee-fp01',
+          lastSyncedAt: Date.now(),
+          error: undefined
+        },
+        syncedDomains: ['providers_and_models', 'skills_and_memory', 'preferences', 'standalone_sessions']
+      };
+    }
+    this.setState((prev) => ({
+      ...prev,
+      cloudStatus: result.status
+    }));
+    if (this.state.connectionMode === 'live' && this.client) {
+      void this.refreshRuntimeSettings().catch(() => undefined);
+    }
+    return result;
+  }
+
+  async syncCloudNow(): Promise<CloudSyncNowRpcResult> {
+    let result: CloudSyncNowRpcResult;
+    if (this.state.connectionMode === 'live' && this.client) {
+      result = await this.client.syncCloudNow();
+    } else {
+      result = {
+        status: {
+          ...this.state.cloudStatus,
+          lastSyncedAt: Date.now(),
+          error: undefined
+        },
+        syncedDomains: ['providers_and_models', 'skills_and_memory', 'preferences', 'standalone_sessions']
+      };
+    }
+    this.setState((prev) => ({
+      ...prev,
+      cloudStatus: result.status
+    }));
+    if (this.state.connectionMode === 'live' && this.client) {
+      void this.refreshRuntimeSettings().catch(() => undefined);
+    }
+    return result;
+  }
+
+  async setCloudHostRelay(params: CloudSetHostRelayRpcParams): Promise<CloudConnectionStatus> {
+    let status: CloudConnectionStatus;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.setCloudHostRelay(params);
+      status = res.status;
+    } else {
+      status = {
+        ...this.state.cloudStatus,
+        hostRelayEnabled: params.enabled,
+        ...(params.deviceName?.trim() ? { deviceName: params.deviceName.trim() } : {})
+      };
+    }
+    this.setState((prev) => ({
+      ...prev,
+      cloudStatus: status
+    }));
+    return status;
+  }
+
+  async proxyRemoteRpc(params: CloudProxyRemoteRpcParams): Promise<CloudProxyRemoteRpcResult> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      return this.client.proxyRemoteRpc(params);
+    }
+    return {
+      result: {
+        ok: true,
+        targetDeviceId: params.targetDeviceId,
+        method: params.method
+      }
+    };
+  }
+
   async setProviderCredential(
     provider: ProviderFamily,
     apiKey: string,
@@ -6973,6 +7496,8 @@ export class WorkbenchStore {
     const [
       credRes,
       bridgeRes,
+      acpRes,
+      cloudRes,
       modelRes,
       configuredRes,
       permissionRes,
@@ -6981,6 +7506,8 @@ export class WorkbenchStore {
     ] = await Promise.all([
       client.listProviderCredentials().catch(() => undefined),
       client.listBridgeStatus().catch(() => undefined),
+      client.listAcpAgents().catch(() => undefined),
+      client.getCloudStatus().catch(() => undefined),
       client.listModelProfiles().catch(() => undefined),
       client.listConfiguredModels().catch(() => undefined),
       client.getPermissionPolicy().catch(() => undefined),
@@ -7010,6 +7537,21 @@ export class WorkbenchStore {
         vaultError,
         bridgeStatuses:
           bridgeRes && bridgeRes.bridges.length > 0 ? bridgeRes.bridges : prev.bridgeStatuses,
+        acpAgents:
+          Array.isArray(acpRes?.agents) && acpRes.agents.length > 0
+            ? acpRes.agents
+            : prev.acpAgents,
+        cloudStatus:
+          cloudRes?.status && typeof cloudRes.status === 'object'
+            ? {
+                ...defaultCloudConnectionStatus(),
+                ...cloudRes.status,
+                devices: Array.isArray(cloudRes.status.devices) ? cloudRes.status.devices : [],
+                availableOAuthProviders: Array.isArray(cloudRes.status.availableOAuthProviders)
+                  ? cloudRes.status.availableOAuthProviders
+                  : defaultCloudConnectionStatus().availableOAuthProviders
+              }
+            : prev.cloudStatus,
         models: modelRes && modelRes.models.length > 0 ? modelRes.models : prev.models,
         configuredModels: configuredRes?.models ?? prev.configuredModels,
         permissionPolicy: permissionRes
@@ -7768,6 +8310,16 @@ export class WorkbenchStore {
                 }
               : b
           ),
+          acpAgents: prev.acpAgents.map((a) =>
+            a.engineType === payload.fromEngine
+              ? {
+                  ...a,
+                  quotaExhausted:
+                    payload.reason === 'quota_exhausted' ? true : a.quotaExhausted,
+                  detail: payload.detail
+                }
+              : a
+          ),
           statusBanner: `Bridge fallback (${payload.fromEngine} → ${payload.toModelId}, ${payload.reason}): ${payload.detail}`
         }));
         break;
@@ -8403,7 +8955,17 @@ export class WorkbenchStore {
   }
 
   private resolveDefaultAgentSpec(): { engineType: AgentEngineType; modelId: string } {
-    // Strictly opt-in: NEVER pick an external bridge unless the user explicitly enabled it.
+    // Strictly opt-in: NEVER pick an external ACP agent or bridge unless the user explicitly enabled it.
+    const activeAcp = this.state.acpAgents.find(
+      (agent) => agent.enabled && agent.available && !agent.quotaExhausted
+    );
+    if (activeAcp) {
+      return {
+        engineType: activeAcp.engineType,
+        modelId: activeAcp.defaultModel?.trim() || activeAcp.id
+      };
+    }
+
     const codexBridge = this.state.bridgeStatuses.find(
       (bridge) =>
         bridge.engineType === 'bridge:codex' &&

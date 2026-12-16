@@ -1,6 +1,8 @@
 import {
   EXPLICIT_REASONING_EFFORTS,
   inferProviderAccountId,
+  isAcpEngineType,
+  type AcpPresetId,
   type ModelTrustDomain,
   type ProviderCredentialStatus,
   type ProviderDialect,
@@ -14,15 +16,87 @@ export const FLAT_SECTION_HEADING_CLASS =
 export const INPUT_FIELD_CLASS =
   'rounded-lg bg-[var(--surface-field)] ring-1 ring-inset ring-[var(--edge-whisper)] focus:outline-none focus:ring-[var(--accent-focus-ring)] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]';
 
+export type AcpSelectionId =
+  | 'acp:claude-code'
+  | 'acp:codex'
+  | 'acp:gemini'
+  | 'acp:dsh'
+  | 'acp:opencode'
+  | `acp:custom:${string}`
+  | 'acp:new';
+
 export type ProviderSelectionId =
   | 'openai'
   | 'deepseek'
   | 'anthropic'
   | 'gemini'
   | 'custom'
+  | AcpSelectionId
   | 'bridge:codex'
   | 'bridge:opencode'
   | 'oauth';
+
+export interface NativeAgentPreset {
+  id: AcpPresetId;
+  engineType: `acp:${AcpPresetId}`;
+  displayName: string;
+  defaultCommand: string;
+  defaultArgs: readonly string[];
+  descriptionZh: string;
+  descriptionEn: string;
+}
+
+export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
+  {
+    id: 'claude-code',
+    engineType: 'acp:claude-code',
+    displayName: 'Claude Code',
+    defaultCommand: 'claude',
+    defaultArgs: ['--acp'],
+    descriptionZh: '直接复用本机 Claude 订阅与原厂代码工具，无需额外配置 API Key。',
+    descriptionEn:
+      'Reuses your local Claude subscription and native coding tools with no separate API key.'
+  },
+  {
+    id: 'codex',
+    engineType: 'acp:codex',
+    displayName: 'Codex',
+    defaultCommand: 'codex',
+    defaultArgs: ['--acp'],
+    descriptionZh: '直接复用本机 ChatGPT / Codex 订阅与原厂工作区能力，配额不足时可自动回退。',
+    descriptionEn:
+      'Reuses your local ChatGPT / Codex subscription and native workspace tools, with automatic fallback.'
+  },
+  {
+    id: 'gemini',
+    engineType: 'acp:gemini',
+    displayName: 'Gemini CLI',
+    defaultCommand: 'gemini',
+    defaultArgs: ['--experimental-acp'],
+    descriptionZh: '直接连接本机 Gemini CLI 订阅与原厂搜索、代码编辑能力。',
+    descriptionEn:
+      'Connects directly to your local Gemini CLI subscription and built-in workspace tools.'
+  },
+  {
+    id: 'dsh',
+    engineType: 'acp:dsh',
+    displayName: 'DeepSeek Harness',
+    defaultCommand: 'dsh',
+    defaultArgs: ['--profile', 'acp'],
+    descriptionZh: '直接调用本机 DeepSeek Harness 原厂智能体与工作区执行环境。',
+    descriptionEn:
+      'Connects directly to your local DeepSeek Harness native agent and workspace runtime.'
+  },
+  {
+    id: 'opencode',
+    engineType: 'acp:opencode',
+    displayName: 'OpenCode',
+    defaultCommand: 'opencode',
+    defaultArgs: ['acp'],
+    descriptionZh: '直接复用本机 OpenCode 多模型智能体与本地工作区工具。',
+    descriptionEn: 'Reuses your local OpenCode agent setup and native workspace tools.'
+  }
+];
 
 export interface ApiProviderPreset {
   id: 'openai' | 'deepseek' | 'anthropic' | 'gemini' | 'custom';
@@ -137,7 +211,7 @@ export function inferTrustDomainFromBaseUrl(baseUrl: string): ModelTrustDomain {
   return 'public_cloud';
 }
 
-const VALID_PROVIDER_SELECTIONS: ReadonlySet<string> = new Set<ProviderSelectionId>([
+const VALID_PROVIDER_SELECTIONS: ReadonlySet<string> = new Set<string>([
   'openai',
   'deepseek',
   'anthropic',
@@ -145,11 +219,22 @@ const VALID_PROVIDER_SELECTIONS: ReadonlySet<string> = new Set<ProviderSelection
   'custom',
   'bridge:codex',
   'bridge:opencode',
-  'oauth'
+  'oauth',
+  'acp:new'
 ]);
 
+export function isAcpSelectionId(value: string | null | undefined): value is AcpSelectionId {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  return value === 'acp:new' || isAcpEngineType(value);
+}
+
 export function isProviderSelectionId(value: string | null | undefined): value is ProviderSelectionId {
-  return typeof value === 'string' && VALID_PROVIDER_SELECTIONS.has(value);
+  if (typeof value !== 'string') {
+    return false;
+  }
+  return VALID_PROVIDER_SELECTIONS.has(value) || isAcpEngineType(value);
 }
 
 export function resolveCredentialForPreset(

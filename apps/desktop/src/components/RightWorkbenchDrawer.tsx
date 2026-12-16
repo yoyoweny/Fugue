@@ -51,6 +51,7 @@ import type {
   WorkspaceTreeEntry
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../i18n';
+import { isWindowsDesktopShell } from '../services/desktop-bridge';
 import { browserTabClose, ptyKill } from '../services/native-workbench-client';
 import type {
   ChatTurnMessage,
@@ -1413,9 +1414,11 @@ export function RightWorkbenchDrawer({
         />
       </div>
 
-      {/* Codex 40px Dynamic Closable Multi-Tab Bar */}
+      {/* Codex 40px Dynamic Closable Multi-Tab Bar (reserves 120px right clearance on Windows frameless titlebar) */}
       <div
-        className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-1 border-b border-[var(--edge-whisper)] px-2"
+        className={`fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-1 border-b border-[var(--edge-whisper)] pl-2 ${
+          isWindowsDesktopShell() ? 'pr-[120px]' : 'pr-2'
+        }`}
       >
         <div
           role="tablist"

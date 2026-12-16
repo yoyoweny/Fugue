@@ -13,6 +13,8 @@ import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   inferProviderAccountId,
+  type CloudAuthProvider,
+  type CloudAuthSession,
   type CredentialVerificationStatus,
   type ModelProfile,
   type ProviderCredentialStatus,
@@ -63,6 +65,7 @@ interface AccountCredential extends Credential {
 interface VaultData {
   families: Partial<Record<ProviderFamily, Credential>>;
   accounts: Record<string, AccountCredential>;
+  cloudSession?: CloudAuthSession;
 }
 
 interface EncryptedVaultEnvelopeV2 {
@@ -327,6 +330,84 @@ function cloneAccountCredential(cred: AccountCredential): AccountCredential {
   };
 }
 
+function cloneCloudSession(session: CloudAuthSession): CloudAuthSession {
+  return {
+    accessToken: session.accessToken,
+    refreshToken: session.refreshToken,
+    expiresAt: session.expiresAt,
+    serverUrl: session.serverUrl,
+    user: {
+      userId: session.user.userId,
+      email: session.user.email,
+      displayName: session.user.displayName,
+      ...(session.user.avatarUrl !== undefined ? { avatarUrl: session.user.avatarUrl } : {}),
+      providers: [...session.user.providers],
+      createdAt: session.user.createdAt
+    }
+  };
+}
+
+const VALID_CLOUD_AUTH_PROVIDERS = new Set<CloudAuthProvider>([
+  'email',
+  'github',
+  'google',
+  'apple'
+]);
+
+function validateCloudSession(raw: unknown): CloudAuthSession | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.accessToken !== 'string' ||
+    !rec.accessToken.trim() ||
+    typeof rec.refreshToken !== 'string' ||
+    typeof rec.expiresAt !== 'number' ||
+    !Number.isFinite(rec.expiresAt) ||
+    typeof rec.serverUrl !== 'string' ||
+    !rec.serverUrl.trim() ||
+    !rec.user ||
+    typeof rec.user !== 'object' ||
+    Array.isArray(rec.user)
+  ) {
+    return undefined;
+  }
+  const userRec = rec.user as Record<string, unknown>;
+  if (
+    typeof userRec.userId !== 'string' ||
+    !userRec.userId.trim() ||
+    typeof userRec.email !== 'string' ||
+    typeof userRec.displayName !== 'string' ||
+    typeof userRec.createdAt !== 'number' ||
+    !Number.isFinite(userRec.createdAt)
+  ) {
+    return undefined;
+  }
+  const providers: CloudAuthProvider[] = Array.isArray(userRec.providers)
+    ? userRec.providers.filter(
+        (p): p is CloudAuthProvider =>
+          typeof p === 'string' && VALID_CLOUD_AUTH_PROVIDERS.has(p as CloudAuthProvider)
+      )
+    : [];
+  return {
+    accessToken: rec.accessToken.trim(),
+    refreshToken: rec.refreshToken.trim(),
+    expiresAt: rec.expiresAt,
+    serverUrl: rec.serverUrl.trim(),
+    user: {
+      userId: userRec.userId.trim(),
+      email: userRec.email.trim(),
+      displayName: userRec.displayName.trim() || userRec.email.trim(),
+      ...(typeof userRec.avatarUrl === 'string' && userRec.avatarUrl.trim()
+        ? { avatarUrl: userRec.avatarUrl.trim() }
+        : {}),
+      providers,
+      createdAt: userRec.createdAt
+    }
+  };
+}
+
 function cloneVaultData(data: VaultData): VaultData {
   const families: VaultData['families'] = {};
   for (const provider of PROVIDERS) {
@@ -339,7 +420,13 @@ function cloneVaultData(data: VaultData): VaultData {
   for (const [accountId, entry] of Object.entries(data.accounts)) {
     accounts[accountId] = cloneAccountCredential(entry);
   }
-  return { families, accounts };
+  return {
+    families,
+    accounts,
+    ...(data.cloudSession !== undefined
+      ? { cloudSession: cloneCloudSession(data.cloudSession) }
+      : {})
+  };
 }
 
 function maskHint(key: string): string {
@@ -486,9 +573,19 @@ function loadVaultData(
 
   const families: VaultData['families'] = {};
   const accounts: VaultData['accounts'] = {};
+  let cloudSession: CloudAuthSession | undefined;
   let dirty = false;
 
   for (const [key, entry] of Object.entries(parsed)) {
+    if (key === 'cloudSession') {
+      const validated = validateCloudSession(entry);
+      if (validated) {
+        cloudSession = validated;
+      } else if (entry !== undefined && entry !== null) {
+        dirty = true;
+      }
+      continue;
+    }
     if (key === 'accounts') {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
         dirty = true;
@@ -538,7 +635,11 @@ function loadVaultData(
   }
 
   return {
-    data: { families, accounts },
+    data: {
+      families,
+      accounts,
+      ...(cloudSession !== undefined ? { cloudSession } : {})
+    },
     vaultState: 'ready',
     dirty,
     needsEncryptionMigration
@@ -554,6 +655,9 @@ function serializeVaultData(data: VaultData, encryptionKey?: Buffer): string {
   }
   if (Object.keys(data.accounts).length > 0) {
     raw.accounts = data.accounts;
+  }
+  if (data.cloudSession) {
+    raw.cloudSession = data.cloudSession;
   }
   const plaintext = JSON.stringify(raw);
   return encryptionKey ? encryptVaultJson(plaintext, encryptionKey) : plaintext;
@@ -1061,6 +1165,125 @@ export class LocalProviderVault {
       return explicitAccount;
     }
     return undefined;
+  }
+
+  getCloudSession(): CloudAuthSession | undefined {
+    return this.vault.cloudSession ? cloneCloudSession(this.vault.cloudSession) : undefined;
+  }
+
+  async setCloudSession(session: CloudAuthSession): Promise<void> {
+    const validated = validateCloudSession(session);
+    if (!validated) {
+      throw new OrchestratorValidationError('Invalid CloudAuthSession payload.');
+    }
+    await this.mutateVault((draft) => {
+      draft.cloudSession = cloneCloudSession(validated);
+      return true;
+    });
+  }
+
+  async clearCloudSession(): Promise<void> {
+    if (!this.vault.cloudSession) {
+      return;
+    }
+    await this.mutateVault((draft) => {
+      if (!draft.cloudSession) {
+        return false;
+      }
+      delete draft.cloudSession;
+      return true;
+    });
+  }
+
+  /**
+   * Exports explicitly saved vault credentials (never host `process.env` keys) for E2EE sync.
+   */
+  exportSyncCredentials(): {
+    accounts: Record<
+      string,
+      {
+        provider: ProviderFamily;
+        apiKey: string;
+        baseUrl?: string;
+        verificationStatus?: CredentialVerificationStatus;
+      }
+    >;
+  } {
+    const accounts: Record<
+      string,
+      {
+        provider: ProviderFamily;
+        apiKey: string;
+        baseUrl?: string;
+        verificationStatus?: CredentialVerificationStatus;
+      }
+    > = {};
+    for (const [accountId, cred] of Object.entries(this.vault.accounts)) {
+      accounts[accountId] = {
+        provider: cred.provider,
+        apiKey: cred.apiKey,
+        ...(cred.baseUrl !== undefined ? { baseUrl: cred.baseUrl } : {}),
+        ...(cred.verificationStatus !== undefined
+          ? { verificationStatus: cred.verificationStatus }
+          : {})
+      };
+    }
+    for (const provider of PROVIDERS) {
+      const fam = this.vault.families[provider];
+      if (fam && !accounts[provider]) {
+        const canonicalId = provider === 'openai-compat' ? 'openai' : provider;
+        if (!accounts[canonicalId]) {
+          accounts[canonicalId] = {
+            provider,
+            apiKey: fam.apiKey,
+            ...(fam.baseUrl !== undefined ? { baseUrl: fam.baseUrl } : {}),
+            ...(fam.verificationStatus !== undefined
+              ? { verificationStatus: fam.verificationStatus }
+              : {})
+          };
+        }
+      }
+    }
+    return { accounts };
+  }
+
+  /**
+   * Merges E2EE-decrypted credentials from another synced device into this local vault.
+   */
+  async importSyncCredentials(snapshot: {
+    accounts?: Record<string, unknown>;
+  }): Promise<void> {
+    if (!snapshot.accounts || typeof snapshot.accounts !== 'object') {
+      return;
+    }
+    const rawAccounts = snapshot.accounts;
+    await this.mutateVault((draft) => {
+      let changed = false;
+      for (const [rawId, entry] of Object.entries(rawAccounts)) {
+        try {
+          const accountId = normalizeProviderId(rawId);
+          if (!accountId || !entry || typeof entry !== 'object') {
+            continue;
+          }
+          const rec = entry as Record<string, unknown>;
+          const provider = requireProvider(rec.provider ?? 'openai-compat');
+          const cred = validateCredential(rec, provider, true);
+          const existing = draft.accounts[accountId];
+          if (
+            !existing ||
+            existing.apiKey !== cred.apiKey ||
+            existing.baseUrl !== cred.baseUrl ||
+            existing.provider !== provider
+          ) {
+            draft.accounts[accountId] = { provider, ...cred };
+            changed = true;
+          }
+        } catch {
+          // Skip invalid synced entry without aborting valid accounts.
+        }
+      }
+      return changed;
+    });
   }
 
   private locateVaultEntryForMutation(

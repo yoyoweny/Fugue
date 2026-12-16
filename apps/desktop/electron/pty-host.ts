@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow } from 'electron';
-import { buildEnrichedUnixPath, resolvePersistentDataDir } from './paths';
+import { buildEnrichedHostPath, resolvePersistentDataDir } from './paths';
 
 const MAX_OUTPUT_RING_BYTES = 64 * 1024; // 64 KiB persistent ANSI scrollback buffer
 const MAX_PERSISTED_SNAPSHOT_BYTES = 32 * 1024; // 32 KiB per-session shutdown scrollback snapshot
@@ -131,9 +131,7 @@ function buildSanitizedPtyEnv(): Record<string, string | undefined> {
   env.TERM = 'xterm-256color';
   env.COLORTERM = 'truecolor';
   env.TERM_PROGRAM = 'Fugue';
-  if (process.platform !== 'win32') {
-    env.PATH = buildEnrichedUnixPath();
-  }
+  env.PATH = buildEnrichedHostPath();
   return env;
 }
 

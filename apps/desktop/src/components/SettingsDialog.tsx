@@ -10,6 +10,9 @@ import {
 } from '@phosphor-icons/react';
 import {
   inferProviderAccountId,
+  type AcpAgentDescriptor,
+  type AcpConfigureAgentRpcParams,
+  type AcpConfigureAgentRpcResult,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
   type EmbeddingProviderConfig,
@@ -91,6 +94,7 @@ export interface SettingsDialogProps {
   vaultError?: string | null;
   onRestartDaemon?: () => Promise<void> | void;
   bridges: BridgeStatusSummary[];
+  acpAgents?: readonly AcpAgentDescriptor[];
   /** Optional catalog profiles used to enrich manual model additions with known limits/capabilities. */
   models?: ModelProfile[];
   configuredModels: ProviderModelConfigItem[];
@@ -140,6 +144,10 @@ export interface SettingsDialogProps {
   onUpdateModelConfig: (params: ModelUpdateConfigRpcParams) => Promise<void>;
   onRemoveModel?: (modelId: string) => Promise<void>;
   onConfigureBridge: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
+  onConfigureAcpAgent?: (
+    params: AcpConfigureAgentRpcParams
+  ) => Promise<AcpAgentDescriptor | AcpConfigureAgentRpcResult | void>;
+  onRemoveCustomAcpAgent?: (id: string) => Promise<boolean | void>;
   onUpdatePermissionPolicy?: (patch: PermissionsUpdatePolicyRpcParams) => Promise<void>;
   onUpdateGeneralPreferences?: (patch: PreferencesUpdateRpcParams) => Promise<void>;
   onUpsertMcpServer?: (server: McpUpsertServerRpcParams) => Promise<void>;
@@ -186,6 +194,7 @@ export function SettingsDialog({
   vaultError,
   onRestartDaemon,
   bridges,
+  acpAgents,
   models,
   configuredModels,
   fetchedModelsByProvider,
@@ -220,6 +229,8 @@ export function SettingsDialog({
   onUpdateModelConfig,
   onRemoveModel,
   onConfigureBridge,
+  onConfigureAcpAgent,
+  onRemoveCustomAcpAgent,
   onUpdatePermissionPolicy,
   onUpdateGeneralPreferences,
   onUpsertMcpServer,
@@ -270,6 +281,17 @@ export function SettingsDialog({
     setResetNonce((n) => n + 1);
 
     const normalizedInitial = initialProviderId?.trim().toLowerCase();
+    const useNativeAgents = Boolean(onConfigureAcpAgent || (acpAgents && acpAgents.length > 0));
+    if (normalizedInitial && useNativeAgents) {
+      if (normalizedInitial === 'bridge:codex') {
+        setSelectedProvider('acp:codex');
+        return;
+      }
+      if (normalizedInitial === 'bridge:opencode') {
+        setSelectedProvider('acp:opencode');
+        return;
+      }
+    }
     if (isProviderSelectionId(normalizedInitial)) {
       setSelectedProvider(normalizedInitial);
       return;
@@ -316,13 +338,28 @@ export function SettingsDialog({
         }
       }
 
-      // 4. Finally prefer an enabled CLI bridge before falling back to OpenAI
+      // 4. Finally prefer an enabled Native Agent (ACP) or legacy CLI bridge before OpenAI
+      const enabledAcp = acpAgents?.find((a) => a.enabled);
+      if (enabledAcp && isProviderSelectionId(enabledAcp.engineType)) {
+        setSelectedProvider(enabledAcp.engineType);
+        return;
+      }
       const enabledBridge = bridges.find((b) => b.enabled);
       if (enabledBridge) {
         setSelectedProvider(enabledBridge.engineType);
       }
     }
-  }, [open, initialSection, initialProviderId, configuredModels, providerAccounts, credentials, bridges]);
+  }, [
+    open,
+    initialSection,
+    initialProviderId,
+    configuredModels,
+    providerAccounts,
+    credentials,
+    bridges,
+    acpAgents,
+    onConfigureAcpAgent
+  ]);
 
   useEffect(() => {
     if (!open) {
@@ -622,6 +659,7 @@ export function SettingsDialog({
                   vaultError={vaultError}
                   onRestartDaemon={onRestartDaemon}
                   bridges={bridges}
+                  acpAgents={acpAgents}
                   models={models}
                   configuredModels={configuredModels}
                   fetchedModelsByProvider={fetchedModelsByProvider}
@@ -633,6 +671,8 @@ export function SettingsDialog({
                   onUpdateModelConfig={onUpdateModelConfig}
                   onRemoveModel={onRemoveModel}
                   onConfigureBridge={onConfigureBridge}
+                  onConfigureAcpAgent={onConfigureAcpAgent}
+                  onRemoveCustomAcpAgent={onRemoveCustomAcpAgent}
                   onEditModel={setEditingModel}
                   onModelRemoved={(modelId) =>
                     setEditingModel((prev) => (prev?.modelId === modelId ? null : prev))

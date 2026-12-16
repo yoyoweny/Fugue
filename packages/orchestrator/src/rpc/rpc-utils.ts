@@ -1,4 +1,5 @@
 import {
+  isValidAgentEngineType,
   normalizeExecutionPermissionMode,
   normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
@@ -54,11 +55,9 @@ export const VALID_THINKING_METADATA_SOURCES = new Set<ThinkingMetadataSource>([
   'manual'
 ]);
 export const VALID_MCP_TRANSPORTS = new Set<McpServerTransport>(['stdio', 'http']);
-export const VALID_AGENT_ENGINE_TYPES = new Set<AgentEngineType>([
-  'native',
-  'bridge:opencode',
-  'bridge:codex'
-]);
+export function isSupportedRpcAgentEngineType(value: string): value is AgentEngineType {
+  return isValidAgentEngineType(value);
+}
 export const VALID_ISOLATION_MODES = new Set<WorkspaceIsolationMode>([
   'shared_tree',
   'git_worktree'

@@ -600,6 +600,8 @@ export interface ChatComposerProps {
   pendingChoicesCount: number;
   isSendBlocked: boolean;
   showProjectionHint: boolean;
+  /** Optional calm 1-line auto-fading notice after seamless mid-chat engine handoff or remote switch. */
+  engineSwitchNotice?: string | null;
   submitError: string | null;
   onSubmitErrorChange: (next: string | null) => void;
   latestGauge?: SweetSpotGaugeMetrics;
@@ -664,6 +666,7 @@ export function ChatComposer({
   pendingChoicesCount,
   isSendBlocked,
   showProjectionHint,
+  engineSwitchNotice,
   submitError,
   onSubmitErrorChange,
   latestGauge,
@@ -1407,6 +1410,21 @@ export function ChatComposer({
                 )}
               </>
             )}
+          </div>
+        )}
+
+        {engineSwitchNotice && hasAnyActiveModel && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="engine-handoff-strip"
+            className="mb-2 flex items-center gap-2 px-1 text-[11.5px] text-[var(--ink-secondary)] transition-opacity"
+          >
+            <span
+              aria-hidden="true"
+              className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--tone-emerald)]"
+            />
+            <span className="truncate">{engineSwitchNotice}</span>
           </div>
         )}
 

@@ -1,0 +1,20 @@
+# Expo & React Native generated directories
+node_modules/
+.expo/
+.expo-shared/
+dist/
+web-build/
+android/
+ios/
+
+# Signing & local mobile artifacts
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.apk
+*.aab
+*.ipa
+expo-env.d.ts
