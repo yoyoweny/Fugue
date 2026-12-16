@@ -280,9 +280,19 @@ jobs:
             ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
 
             echo "Generating differential update blockmap -> ${ZIP_PATH}.blockmap..."
-            APP_BUILDER_BIN="$(node -p "require('app-builder-bin').appBuilderPath")"
-            test -x "$APP_BUILDER_BIN"
-            "$APP_BUILDER_BIN" blockmap --input="$ZIP_PATH" --output="${ZIP_PATH}.blockmap" --compression=gzip
+            node -e '
+              const { createRequire } = require("node:module");
+              const ebPkg = require.resolve("electron-builder/package.json", { paths: [process.cwd(), "apps/desktop"] });
+              const { buildBlockMap } = createRequire(ebPkg)("app-builder-lib/out/targets/blockmap/blockmap");
+              buildBlockMap(process.argv[1], "gzip", process.argv[2])
+                .then((info) => {
+                  console.log("Generated blockmap:", JSON.stringify(info));
+                })
+                .catch((err) => {
+                  console.error(err);
+                  process.exit(1);
+                });
+            ' "$ZIP_PATH" "${ZIP_PATH}.blockmap"
             test -s "${ZIP_PATH}.blockmap"
             ls -lh "$ZIP_PATH" "${ZIP_PATH}.blockmap"
           fi
