@@ -1,5 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { ContextOverflowError, type InferenceRequest } from '@fugue/protocol';
+import {
+  ContextOverflowError,
+  type CanonicalMessage,
+  type InferenceRequest,
+  type ToolCallContentBlock,
+  type ToolResultContentBlock
+} from '@fugue/protocol';
 
 export interface FetchRequestInit {
   method?: string;
@@ -155,6 +161,110 @@ export function createToolCallIdSanitizer(): (rawId: string | undefined) => stri
     used.add(candidate);
     return candidate;
   };
+}
+
+export const PROVIDER_TOOL_INTERRUPTED_NOTICE =
+  'TOOL_INTERRUPTED_BY_APP_RESTART: The application restarted or stopped before this tool call finished. Check current workspace state if needed and continue.';
+
+/**
+ * Defense-in-depth provider-layer repair ensuring every `assistant` message with
+ * `tool_call` blocks is immediately followed by `role: 'tool'` `tool_result` blocks
+ * for every `callId`. Never mutates the caller's message array or message objects.
+ */
+export function repairUnpairedToolCallsForProvider(
+  messages: readonly CanonicalMessage[]
+): CanonicalMessage[] {
+  const usedIds = new Set<string>(messages.map((msg) => msg.id));
+  const repaired: CanonicalMessage[] = [];
+
+  let i = 0;
+  while (i < messages.length) {
+    const msg = messages[i];
+    if (!msg) {
+      i += 1;
+      continue;
+    }
+
+    repaired.push(msg);
+
+    if (msg.role !== 'assistant') {
+      i += 1;
+      continue;
+    }
+
+    const toolCalls = msg.blocks.filter(
+      (block): block is ToolCallContentBlock => block.type === 'tool_call'
+    );
+    if (toolCalls.length === 0) {
+      i += 1;
+      continue;
+    }
+
+    const coveredCallIds = new Set<string>();
+    let j = i + 1;
+    let lastToolRepairedIdx = -1;
+    while (j < messages.length && messages[j]?.role === 'tool') {
+      const toolMsg = messages[j];
+      if (!toolMsg) {
+        j += 1;
+        continue;
+      }
+      lastToolRepairedIdx = repaired.length;
+      repaired.push(toolMsg);
+      for (const block of toolMsg.blocks) {
+        if (block.type === 'tool_result') {
+          coveredCallIds.add(block.callId);
+        }
+      }
+      j += 1;
+    }
+
+    const missingResults: ToolResultContentBlock[] = [];
+    for (const tc of toolCalls) {
+      if (coveredCallIds.has(tc.callId)) {
+        continue;
+      }
+      coveredCallIds.add(tc.callId);
+      missingResults.push({
+        type: 'tool_result',
+        callId: tc.callId,
+        toolName: tc.toolName,
+        content: PROVIDER_TOOL_INTERRUPTED_NOTICE,
+        isError: true
+      });
+    }
+
+    if (missingResults.length > 0) {
+      if (lastToolRepairedIdx >= 0) {
+        const existingToolMsg = repaired[lastToolRepairedIdx];
+        if (existingToolMsg) {
+          repaired[lastToolRepairedIdx] = {
+            ...existingToolMsg,
+            blocks: [...existingToolMsg.blocks, ...missingResults]
+          };
+        }
+      } else {
+        let syntheticId = `${msg.id}_repaired_tool`;
+        let suffix = 1;
+        while (usedIds.has(syntheticId)) {
+          suffix += 1;
+          syntheticId = `${msg.id}_repaired_tool_${suffix}`;
+        }
+        usedIds.add(syntheticId);
+        repaired.push({
+          id: syntheticId,
+          role: 'tool',
+          turnIndex: msg.turnIndex,
+          blocks: missingResults,
+          createdAt: msg.createdAt + 1
+        });
+      }
+    }
+
+    i = j;
+  }
+
+  return repaired;
 }
 
 /**

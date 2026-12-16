@@ -1,11 +1,24 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
   createEventEnvelope,
+  type AgentInstanceSummary,
   type AnchoredStateCard,
   type EventEnvelope,
   type ModelProfile,
+  type ProjectWorkspace,
+  type ProviderModelConfigItem,
   type SwarmSessionSnapshot
 } from '@fugue/protocol';
+import { ChatStage } from './components/ChatStage';
+import {
+  ApprovalCardsList,
+  resolveApprovalRequesterMeta,
+  resolveDockedApprovalSelection,
+  sortPendingApprovalsForDock
+} from './components/chat/ApprovalChoiceCards';
 import { parseMarkdownBlocks } from './components/MarkdownContent';
 import {
   MAX_IMAGE_ATTACHMENT_BYTES,
@@ -5796,6 +5809,407 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
         hasToolSteps: true
       })
     ).toBe(true);
+
+    store.dispose();
+  });
+
+  it('v0.5.2 sticky composer action dock: prioritizes active agent, paginates queue, surfaces cross-project approvals in chat & draft without blocking draft input', async () => {
+    const projectAlpha: ProjectWorkspace = {
+      projectId: 'proj-alpha',
+      name: 'Alpha App',
+      workspaceRoot: '/ws/alpha',
+      createdAt: 100
+    };
+    const projectBeta: ProjectWorkspace = {
+      projectId: 'proj-beta',
+      name: 'Beta Service',
+      workspaceRoot: '/ws/beta',
+      createdAt: 200
+    };
+    const agentAlpha: AgentInstanceSummary = {
+      agentId: 'ag-alpha',
+      projectId: 'proj-alpha',
+      displayName: 'Alpha Lead',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WAITING',
+      createdAt: 101
+    };
+    const agentAlphaPeer: AgentInstanceSummary = {
+      agentId: 'ag-alpha-peer',
+      projectId: 'proj-alpha',
+      displayName: 'Alpha Reviewer',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'AWAITING_APPROVAL',
+      createdAt: 102
+    };
+    const agentBeta: AgentInstanceSummary = {
+      agentId: 'ag-beta',
+      projectId: 'proj-beta',
+      displayName: 'Beta Runner',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'AWAITING_APPROVAL',
+      createdAt: 201
+    };
+    const allAgents = [agentAlpha, agentAlphaPeer, agentBeta];
+    const projects = [projectAlpha, projectBeta];
+
+    const approvals = [
+      {
+        projectId: 'proj-beta',
+        agentId: 'ag-beta',
+        runId: 'run-b1',
+        callId: 'call-b1',
+        toolName: 'run_shell',
+        args: { command: 'pnpm test' },
+        status: 'pending' as const,
+        requestedAt: 1_000
+      },
+      {
+        projectId: 'proj-alpha',
+        agentId: 'ag-alpha-peer',
+        runId: 'run-a2',
+        callId: 'call-a2',
+        toolName: 'edit_file',
+        args: { path: 'src/index.ts' },
+        status: 'pending' as const,
+        requestedAt: 1_100
+      },
+      {
+        projectId: 'proj-alpha',
+        agentId: 'ag-alpha',
+        runId: 'run-a1',
+        callId: 'call-a1',
+        toolName: 'run_shell',
+        args: { command: 'git status' },
+        status: 'pending' as const,
+        requestedAt: 1_500
+      },
+      {
+        projectId: 'proj-beta',
+        agentId: 'ag-beta',
+        runId: 'run-b0',
+        callId: 'call-b0',
+        toolName: 'run_shell',
+        args: { command: 'echo done' },
+        status: 'approved' as const,
+        requestedAt: 500
+      }
+    ];
+
+    // 1. Sorting prioritizes activeAgent first (even with newer requestedAt), then background FIFO, excluding resolved
+    const sortedForAlpha = sortPendingApprovalsForDock(approvals, agentAlpha.agentId);
+    expect(sortedForAlpha.map((a) => a.callId)).toEqual(['call-a1', 'call-b1', 'call-a2']);
+
+    // When in draft mode (activeAgentId = null), all pending approvals across all projects stay visible in FIFO order
+    const sortedForDraft = sortPendingApprovalsForDock(approvals, null);
+    expect(sortedForDraft.map((a) => a.callId)).toEqual(['call-b1', 'call-a2', 'call-a1']);
+
+    // 2. Queue selection clamps safely when approvals arrive or resolve
+    expect(resolveDockedApprovalSelection([], 0)).toEqual({ current: null, index: 0, total: 0 });
+    expect(resolveDockedApprovalSelection(sortedForAlpha, -3)).toEqual({
+      current: sortedForAlpha[0],
+      index: 0,
+      total: 3
+    });
+    expect(resolveDockedApprovalSelection(sortedForAlpha, 99)).toEqual({
+      current: sortedForAlpha[2],
+      index: 2,
+      total: 3
+    });
+    expect(resolveDockedApprovalSelection(sortedForAlpha.slice(0, 1), 2)).toEqual({
+      current: sortedForAlpha[0],
+      index: 0,
+      total: 1
+    });
+
+    // 3. Cross-agent requester attribution resolves agent + project across workspace
+    expect(
+      resolveApprovalRequesterMeta(sortedForAlpha[0]!, agentAlpha, allAgents, projects)
+    ).toEqual({
+      isCrossAgent: false,
+      agentName: 'Alpha Lead'
+    });
+    expect(
+      resolveApprovalRequesterMeta(sortedForAlpha[1]!, agentAlpha, allAgents, projects)
+    ).toEqual({
+      isCrossAgent: true,
+      agentName: 'Beta Runner',
+      projectName: 'Beta Service'
+    });
+    expect(
+      resolveApprovalRequesterMeta(sortedForAlpha[2]!, agentAlpha, allAgents, projects)
+    ).toEqual({
+      isCrossAgent: true,
+      agentName: 'Alpha Reviewer'
+    });
+    expect(
+      resolveApprovalRequesterMeta(sortedForDraft[0]!, null, allAgents, projects)
+    ).toEqual({
+      isCrossAgent: true,
+      agentName: 'Beta Runner',
+      projectName: 'Beta Service'
+    });
+
+    // 4. ApprovalCardsList renders ONE compact card at a time with queue pager (1 / 3), never stacking 3 tall cards
+    const activeDockHtml = renderToStaticMarkup(
+      createElement(ApprovalCardsList, {
+        locale: 'zh-CN',
+        approvals,
+        activeAgent: agentAlpha,
+        allAgents,
+        projects,
+        resolvedPolicy: DEFAULT_EXECUTION_PERMISSION_POLICY,
+        onSelectAgent: () => {},
+        onResolveApproval: () => {}
+      })
+    );
+    expect(activeDockHtml.match(/data-testid="approval-dock-card"/g)).toHaveLength(1);
+    expect(activeDockHtml).toContain('data-testid="approval-queue-pager"');
+    expect(activeDockHtml).toContain('1 / 3');
+    expect(activeDockHtml).toContain('data-cross-agent="false"');
+    expect(activeDockHtml).toContain('git status');
+    expect(activeDockHtml).not.toContain('pnpm test');
+
+    // Cross-project background card in draft mode shows project + agent badge & switch button
+    const crossDockHtml = renderToStaticMarkup(
+      createElement(ApprovalCardsList, {
+        locale: 'zh-CN',
+        approvals: [approvals[0]!],
+        activeAgent: null,
+        allAgents,
+        projects,
+        resolvedPolicy: DEFAULT_EXECUTION_PERMISSION_POLICY,
+        onSelectAgent: () => {},
+        onResolveApproval: () => {}
+      })
+    );
+    expect(crossDockHtml).toContain('data-cross-agent="true"');
+    expect(crossDockHtml).toContain('Beta Service · Beta Runner');
+    expect(crossDockHtml).toContain('data-testid="approval-switch-agent"');
+    expect(crossDockHtml).toContain('data-testid="approval-allow-once"');
+    expect(crossDockHtml).toContain('data-testid="approval-allow-session"');
+    expect(crossDockHtml).toContain('data-testid="approval-decline"');
+
+    // Blocked command hides session-wide allow button while retaining allow-once & decline
+    const blockedDockHtml = renderToStaticMarkup(
+      createElement(ApprovalCardsList, {
+        locale: 'zh-CN',
+        approvals: [
+          {
+            ...approvals[0]!,
+            callId: 'call-danger',
+            args: { command: 'rm -rf /tmp/build' }
+          }
+        ],
+        activeAgent: agentAlpha,
+        allAgents,
+        projects,
+        resolvedPolicy: {
+          ...DEFAULT_EXECUTION_PERMISSION_POLICY,
+          deniedCommandPatterns: ['rm -rf']
+        },
+        onSelectAgent: () => {},
+        onResolveApproval: () => {}
+      })
+    );
+    expect(blockedDockHtml).toContain('data-testid="approval-allow-once"');
+    expect(blockedDockHtml).not.toContain('data-testid="approval-allow-session"');
+    expect(blockedDockHtml).toContain('data-testid="approval-decline"');
+
+    // 5. ChatStage docks PendingChoicesList + ApprovalCardsList OUTSIDE scrollContainerRef (between scroll end and composer)
+    const enabledModels: ProviderModelConfigItem[] = [
+      {
+        modelId: 'deepseek-flash',
+        displayName: 'DeepSeek Flash',
+        provider: 'openai-compat',
+        providerId: 'deepseek',
+        dialect: 'deepseek-reasoning',
+        enabled: true,
+        maxContextWindow: 1_048_576,
+        effectiveContextLimit: 512_000,
+        maxOutputTokens: 65_536,
+        trustDomain: 'public_cloud'
+      }
+    ];
+    const noop = () => {};
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const chatHtml = renderToStaticMarkup(
+        createElement(ChatStage, {
+          locale: 'zh-CN',
+          activeAgent: agentAlpha,
+          projects,
+          allAgents,
+          projectAgents: [agentAlpha, agentAlphaPeer],
+          enabledModels,
+          enabledBridges: [],
+          models: [],
+          sendShortcut: 'enter',
+          reasoningEffort: 'default',
+          permissionPolicy: DEFAULT_EXECUTION_PERMISSION_POLICY,
+          messages: [
+            {
+              id: 'm1',
+              projectId: 'proj-alpha',
+              agentId: 'ag-alpha',
+              role: 'user',
+              turn: 1,
+              text: 'Check status',
+              createdAt: 1_000
+            }
+          ],
+          diffs: [],
+          approvals: sortedForAlpha,
+          pendingChoices: [
+            {
+              projectId: 'proj-alpha',
+              agentId: 'ag-alpha',
+              runId: 'run-a1',
+              callId: 'choice-1',
+              question: 'Which build profile?',
+              options: [
+                { id: 'dev', label: 'Dev' },
+                { id: 'prod', label: 'Prod' }
+              ],
+              allowMultiple: false,
+              allowCustomInput: false,
+              requestedAt: 1_600
+            }
+          ],
+          onSubmitChoice: noop,
+          onSendPrompt: noop,
+          onOpenCitation: noop,
+          onResolveApproval: noop,
+          onSelectAgent: noop,
+          onOpenSettings: noop,
+          onOpenInspector: noop,
+          onNewStandaloneChat: noop,
+          onUpdateAgentConfig: async () => {}
+        })
+      );
+      const scrollEndPos = chatHtml.indexOf('data-chat-scroll-end="true"');
+      const dockPos = chatHtml.indexOf('data-testid="composer-action-dock"');
+      const choiceDockPos = chatHtml.indexOf('data-testid="choice-dock"');
+      const approvalDockPos = chatHtml.indexOf('data-testid="approval-dock"');
+      const composerTextareaPos = chatHtml.indexOf('<textarea');
+      expect(scrollEndPos).toBeGreaterThan(-1);
+      expect(dockPos).toBeGreaterThan(scrollEndPos);
+      expect(choiceDockPos).toBeGreaterThan(dockPos);
+      expect(approvalDockPos).toBeGreaterThan(dockPos);
+      expect(composerTextareaPos).toBeGreaterThan(approvalDockPos);
+
+      // In New-Chat Draft mode, background agent approval still docks above composer WITHOUT blocking draft input
+      const draftHtml = renderToStaticMarkup(
+        createElement(ChatStage, {
+          locale: 'zh-CN',
+          activeAgent: null,
+          newChatDraft: {
+            projectId: null,
+            baseBranch: null,
+            engineType: 'native',
+            modelId: 'deepseek-flash',
+            reasoningEffort: 'default',
+            isolationMode: 'shared_tree',
+            permissionMode: 'auto',
+            swarmMode: false
+          },
+          projects,
+          allAgents,
+          projectAgents: [],
+          enabledModels,
+          enabledBridges: [],
+          models: [],
+          sendShortcut: 'enter',
+          reasoningEffort: 'default',
+          permissionPolicy: DEFAULT_EXECUTION_PERMISSION_POLICY,
+          messages: [],
+          diffs: [],
+          approvals: [approvals[0]!],
+          onSendPrompt: noop,
+          onOpenCitation: noop,
+          onResolveApproval: noop,
+          onSelectAgent: noop,
+          onOpenSettings: noop,
+          onOpenInspector: noop,
+          onNewStandaloneChat: noop,
+          onUpdateAgentConfig: async () => {}
+        })
+      );
+      expect(draftHtml).toContain('data-testid="composer-action-dock"');
+      expect(draftHtml).toContain('<textarea');
+      expect(draftHtml.indexOf('data-testid="composer-action-dock"')).toBeLessThan(
+        draftHtml.indexOf('<textarea')
+      );
+      expect(draftHtml).toContain('Beta Service · Beta Runner');
+      expect(draftHtml).not.toContain('请先处理上方的操作确认…');
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+
+    // 6. WorkbenchStore end-to-end: approving a background cross-project agent keeps current agent/draft intact
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const snap0 = store.getSnapshot();
+    const initialActiveAgentId = snap0.activeAgentId;
+    const backgroundAgent =
+      snap0.agents.find((a) => a.agentId !== initialActiveAgentId) ?? snap0.agents[0]!;
+    expect(backgroundAgent.agentId).not.toBe(initialActiveAgentId);
+
+    // Switch to New-Chat Draft while background agent requests approval
+    store.startNewChatDraft(null);
+    expect(store.getSnapshot().activeAgentId).toBe('');
+    expect(store.getSnapshot().newChatDraft).not.toBeNull();
+
+    store.ingestEnvelope(
+      createEventEnvelope({
+        seq: 9_901,
+        projectId: backgroundAgent.projectId,
+        agentId: backgroundAgent.agentId,
+        runId: 'run-bg-approval',
+        payload: {
+          type: 'tool.approval_required',
+          callId: 'call-bg-1',
+          toolName: 'run_shell',
+          args: { command: 'ls -la' }
+        }
+      })
+    );
+
+    const dockedInDraft = sortPendingApprovalsForDock(
+      store.getSnapshot().approvals,
+      store.getSnapshot().activeAgentId || null
+    );
+    const bgApproval = dockedInDraft.find(
+      (a) => a.agentId === backgroundAgent.agentId && a.callId === 'call-bg-1'
+    );
+    expect(bgApproval).toBeDefined();
+
+    // 1-click approve from sticky dock resolves background agent without leaving draft mode
+    await store.resolveToolApproval(
+      resolveInteractionScopedKey(bgApproval!),
+      true,
+      undefined,
+      false
+    );
+    const afterResolve = store.getSnapshot();
+    expect(afterResolve.newChatDraft).not.toBeNull();
+    expect(afterResolve.activeAgentId).toBe('');
+    expect(
+      afterResolve.approvals.find((a) => a.callId === 'call-bg-1')?.status
+    ).toBe('approved');
+    expect(
+      afterResolve.agents.find((a) => a.agentId === backgroundAgent.agentId)?.lifecycleState
+    ).toBe('WORKING');
+
+    // Clicking "switch to agent" jumps directly to that agent and closes draft mode
+    store.selectAgent(backgroundAgent.agentId);
+    expect(store.getSnapshot().activeAgentId).toBe(backgroundAgent.agentId);
+    expect(store.getSnapshot().newChatDraft).toBeNull();
 
     store.dispose();
   });

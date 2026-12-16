@@ -2,6 +2,11 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
+  repairOrphanToolCalls,
+  TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
+  type RepairOrphanToolCallsResult
+} from '@fugue/core';
+import {
   createEventEnvelope,
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
@@ -69,6 +74,38 @@ export interface StoredSessionMessage {
   runId?: string;
   modelId?: string;
   message: CanonicalMessage;
+}
+
+export interface InterruptedAgentClaim {
+  agent: AgentInstanceSummary;
+  previousLifecycleState: 'WORKING' | 'AWAITING_APPROVAL';
+  latestMessageCreatedAt?: number;
+}
+
+export interface InterruptedHistoryHealSummary {
+  healedAgents: number;
+  repairedToolCalls: number;
+}
+
+export const AUTO_RESUME_PROMPT_PREFIX = '[System auto-resume after app restart]';
+
+export const INTERRUPTED_TOOL_RESULT_CONTENT = TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE;
+
+export function isInternalSystemUserPromptText(text: string): boolean {
+  return (
+    text.startsWith('[Session compacted into Tier-2') ||
+    text.startsWith(AUTO_RESUME_PROMPT_PREFIX)
+  );
+}
+
+/**
+ * Pure, idempotent repair pass ensuring every `assistant` `tool_call` in a session ledger
+ * is paired with an immediately following `role: 'tool'` `tool_result` block.
+ */
+export function healInterruptedToolCalls(
+  messages: readonly CanonicalMessage[]
+): RepairOrphanToolCallsResult {
+  return repairOrphanToolCalls(messages);
 }
 
 type SqlRow = Record<string, unknown>;
@@ -520,6 +557,7 @@ export class OrchestratorStore {
   private upsertSessionMessageStmt?: StatementSync;
   private lastSessionWriteCount = 0;
   private readonly startupMigrationSummary: LegacyDeltaMigrationSummary;
+  private readonly startupHealSummary: InterruptedHistoryHealSummary;
   private txDepth = 0;
   private closed = false;
 
@@ -584,13 +622,24 @@ export class OrchestratorStore {
       (fn) => this.withTransaction(fn),
       1_000
     );
-    if (this.startupMigrationSummary.prunedDeltaRows > 0) {
+    // v0.5.2: Self-heal any interrupted/orphan `tool_call` histories left behind in SQLite
+    // by an in-app update, power loss, or hard daemon restart mid-tool-call.
+    this.startupHealSummary = this.healAllInterruptedAgentHistories();
+    this.lastSessionWriteCount = 0;
+    if (
+      this.startupMigrationSummary.prunedDeltaRows > 0 ||
+      this.startupHealSummary.repairedToolCalls > 0
+    ) {
       this.checkpointWal();
     }
   }
 
   get legacyMigrationSummary(): LegacyDeltaMigrationSummary {
     return this.startupMigrationSummary;
+  }
+
+  get interruptedHistoryHealSummary(): InterruptedHistoryHealSummary {
+    return this.startupHealSummary;
   }
 
   get lastMessageWriteCount(): number {
@@ -801,6 +850,65 @@ export class OrchestratorStore {
       )
       .run();
     return Number(res.changes);
+  }
+
+  /**
+   * Atomically claims all agents left in `WORKING` or `AWAITING_APPROVAL` before an app update
+   * or daemon restart, transitions them to `WAITING` in SQLite, and returns their prior state
+   * and latest persisted activity timestamp so `AgentSessionHost` can seamlessly auto-resume
+   * eligible recent runs.
+   */
+  claimInterruptedAgents(): InterruptedAgentClaim[] {
+    return this.withTransaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT a.*,
+                  (SELECT MAX(sm.created_at) FROM session_messages sm WHERE sm.agent_id = a.agent_id) AS latest_msg_at,
+                  (SELECT MAX(el.created_at) FROM event_log el WHERE el.project_id = a.project_id AND el.agent_id = a.agent_id) AS latest_event_at
+             FROM agents a
+            WHERE a.lifecycle_state IN ('WORKING', 'AWAITING_APPROVAL')
+            ORDER BY a.created_at ASC, a.agent_id ASC`
+        )
+        .all() as SqlRow[];
+
+      if (rows.length === 0) {
+        return [];
+      }
+
+      this.db
+        .prepare(
+          `UPDATE agents
+              SET lifecycle_state = 'WAITING'
+            WHERE lifecycle_state IN ('WORKING', 'AWAITING_APPROVAL')`
+        )
+        .run();
+
+      return rows.map((row) => {
+        const previous = toAgentInstanceSummary(row);
+        const previousLifecycleState =
+          previous.lifecycleState === 'AWAITING_APPROVAL' ? 'AWAITING_APPROVAL' : 'WORKING';
+        const latestMsgAt =
+          row.latest_msg_at !== null && row.latest_msg_at !== undefined
+            ? asNumber(row.latest_msg_at, 'latest_msg_at')
+            : undefined;
+        const latestEventAt =
+          row.latest_event_at !== null && row.latest_event_at !== undefined
+            ? asNumber(row.latest_event_at, 'latest_event_at')
+            : undefined;
+        const latestMessageCreatedAt =
+          latestMsgAt !== undefined && latestEventAt !== undefined
+            ? Math.max(latestMsgAt, latestEventAt)
+            : (latestMsgAt ?? latestEventAt);
+        return {
+          agent: {
+            ...previous,
+            lifecycleState: 'WAITING'
+          },
+          previousLifecycleState,
+          ...(latestMessageCreatedAt !== undefined ? { latestMessageCreatedAt } : {})
+        };
+      });
+    });
   }
 
   updateAgentLifecycleState(
@@ -1824,7 +1932,13 @@ export class OrchestratorStore {
           continue;
         }
         const prevAtSlot = cache.bySeq.get(i);
-        const prevMeta = cache.byId.get(msg.id);
+        const parentHealedId =
+          msg.role === 'tool'
+            ? msg.id.replace(/_(?:repaired_tool|healed_tool_result)(?:_\d+)?$/, '')
+            : undefined;
+        const prevMeta =
+          cache.byId.get(msg.id) ??
+          (parentHealedId && parentHealedId !== msg.id ? cache.byId.get(parentHealedId) : undefined);
         const resolvedRunId =
           prevMeta?.runId ?? inferRunIdFromMessageId(msg.id) ?? params.runId ?? null;
         const resolvedModelId = msg.originModelId ?? prevMeta?.modelId ?? params.modelId ?? null;
@@ -1922,6 +2036,54 @@ export class OrchestratorStore {
 
   listAgentMessages(agentId: string): CanonicalMessage[] {
     return this.listAgentMessagesWithMeta(agentId).map((entry) => entry.message);
+  }
+
+  /**
+   * Repairs any unpaired/orphan `assistant` `tool_call` blocks in an agent's persisted
+   * `session_messages` ledger and writes the healed ledger back to SQLite when needed.
+   */
+  healAgentMessages(projectId: string, agentId: string): RepairOrphanToolCallsResult {
+    const existing = this.listAgentMessages(agentId);
+    if (existing.length === 0) {
+      return { messages: [], repairedCount: 0, repairedCallIds: [] };
+    }
+    const repaired = repairOrphanToolCalls(existing);
+    if (repaired.repairedCount > 0) {
+      this.replaceAgentMessages({
+        projectId,
+        agentId,
+        messages: repaired.messages
+      });
+    }
+    return repaired;
+  }
+
+  /**
+   * Scans stored agents that contain `tool_call` blocks and heals any interrupted or partial
+   * tool-call rows in SQLite so sessions remain 100% provider-compatible after restarts.
+   */
+  healAllInterruptedAgentHistories(): InterruptedHistoryHealSummary {
+    const candidates = this.db
+      .prepare(
+        `SELECT DISTINCT agent_id, project_id
+           FROM session_messages
+          WHERE role = 'assistant'
+            AND blocks_json LIKE '%"tool_call"%'`
+      )
+      .all() as SqlRow[];
+
+    let healedAgents = 0;
+    let repairedToolCalls = 0;
+    for (const row of candidates) {
+      const agentId = asString(row.agent_id, 'agent_id');
+      const projectId = asString(row.project_id, 'project_id');
+      const res = this.healAgentMessages(projectId, agentId);
+      if (res.repairedCount > 0) {
+        healedAgents += 1;
+        repairedToolCalls += res.repairedCount;
+      }
+    }
+    return { healedAgents, repairedToolCalls };
   }
 
   /**
@@ -2062,7 +2224,20 @@ export class OrchestratorStore {
     }
   ): SessionGetHistoryRpcResult {
     const latestSeq = this.getLatestEventSeq(projectId);
-    const storedMessages = this.listAgentMessagesWithMeta(agentId);
+    let storedMessages = this.listAgentMessagesWithMeta(agentId);
+    if (storedMessages.length > 0) {
+      const healed = repairOrphanToolCalls(storedMessages.map((entry) => entry.message));
+      if (healed.repairedCount > 0) {
+        const savedWriteCount = this.lastSessionWriteCount;
+        this.replaceAgentMessages({
+          projectId,
+          agentId,
+          messages: healed.messages
+        });
+        this.lastSessionWriteCount = savedWriteCount;
+        storedMessages = this.listAgentMessagesWithMeta(agentId);
+      }
+    }
     const agentEvents = this.listAgentEvents(projectId, agentId, {
       excludeDeltas: storedMessages.length > 0
     });
@@ -2240,6 +2415,73 @@ export class OrchestratorStore {
       }
     }
 
+    // Reconcile persisted `tool_result` blocks (e.g. from interrupted tool calls healed on restart
+    // where `tool.finished` or `run.finished` never reached `event_log`) so UI tool cards never hang.
+    if (storedMessages.length > 0) {
+      const toolCallMetaById = new Map<
+        string,
+        { runId: string; args: Record<string, unknown>; createdAt: number }
+      >();
+      for (const entry of storedMessages) {
+        if (entry.message.role !== 'assistant') {
+          continue;
+        }
+        const entryRunId =
+          entry.runId ?? inferRunIdFromMessageId(entry.message.id) ?? 'persisted';
+        for (const block of entry.message.blocks) {
+          if (block.type === 'tool_call') {
+            toolCallMetaById.set(block.callId, {
+              runId: entryRunId,
+              args: { ...block.args },
+              createdAt: entry.message.createdAt
+            });
+          }
+        }
+      }
+      for (const entry of storedMessages) {
+        if (entry.message.role !== 'tool') {
+          continue;
+        }
+        const fallbackRunId =
+          entry.runId ?? inferRunIdFromMessageId(entry.message.id) ?? 'persisted';
+        for (const block of entry.message.blocks) {
+          if (block.type !== 'tool_result') {
+            continue;
+          }
+          const existingStep = toolStepByCallId.get(block.callId);
+          if (existingStep) {
+            if (existingStep.status === 'running') {
+              existingStep.status = block.isError ? 'failed' : 'completed';
+              existingStep.ok = !block.isError;
+              existingStep.outputPreview =
+                existingStep.outputPreview ?? block.content.slice(0, 500);
+              existingStep.finishedAt = existingStep.finishedAt ?? entry.message.createdAt;
+            }
+          } else if (block.content.startsWith('TOOL_INTERRUPTED_BY_APP_RESTART:')) {
+            const callMeta = toolCallMetaById.get(block.callId);
+            const stepRunId = callMeta?.runId ?? fallbackRunId;
+            const synthStep: PersistedToolStep = {
+              callId: block.callId,
+              toolName: block.toolName,
+              args: callMeta?.args ?? {},
+              status: 'failed',
+              ok: false,
+              outputPreview: block.content.slice(0, 500),
+              startedAt: callMeta?.createdAt ?? entry.message.createdAt,
+              finishedAt: entry.message.createdAt
+            };
+            let list = toolStepsByRunId.get(stepRunId);
+            if (!list) {
+              list = [];
+              toolStepsByRunId.set(stepRunId, list);
+            }
+            list.push(synthStep);
+            toolStepByCallId.set(block.callId, synthStep);
+          }
+        }
+      }
+    }
+
     // 3. Build chronological chat transcript
     const chatItems: PersistedChatItem[] = [];
 
@@ -2317,7 +2559,7 @@ export class OrchestratorStore {
             }));
           if (
             (text.trim().length > 0 || imageAttachments.length > 0) &&
-            !text.startsWith('[Session compacted into Tier-2')
+            !isInternalSystemUserPromptText(text)
           ) {
             chatItems.push({
               id: msg.id,
@@ -2464,6 +2706,7 @@ export class OrchestratorStore {
           if (
             latestUserEv &&
             latestUserPayload &&
+            !isInternalSystemUserPromptText(latestUserPayload.text) &&
             !chatItems.some((item) => item.id === latestUserPayload.messageId)
           ) {
             chatItems.push({

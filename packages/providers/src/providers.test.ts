@@ -19,9 +19,11 @@ import {
   normalizeGeminiBaseUrl,
   normalizeOpenAICompatBaseUrl,
   OpenAICompatAdapter,
+  PROVIDER_TOOL_INTERRUPTED_NOTICE,
   ProviderHttpError,
   readSseEvents,
   redactKeyFragments,
+  repairUnpairedToolCallsForProvider,
   sanitizeToolSchemas,
   type FetchLike,
   type FetchRequestInit
@@ -3862,5 +3864,252 @@ describe('@fugue/providers URL normalization, non-chat filtering, effort safety,
     });
     expect(officialAfter?.trustDomain).toBe('public_cloud');
     expect(officialAfter?.effectiveContextLimit).toBe(128_000);
+  });
+
+  it('repairs orphan tool_calls and coalesces consecutive user turns across OpenAI, Anthropic, and Gemini adapters', async () => {
+    const registry = new ModelRegistry();
+    const corruptedHistory: CanonicalMessage[] = [
+      {
+        id: 'u_init',
+        role: 'user',
+        turnIndex: 1,
+        createdAt: 100,
+        blocks: [{ type: 'text', text: 'Inspect workspace' }]
+      },
+      {
+        id: 'a_orphan',
+        role: 'assistant',
+        turnIndex: 1,
+        createdAt: 200,
+        originProvider: 'openai-compat',
+        blocks: [
+          {
+            type: 'thinking',
+            thinking: 'Old reasoning before restart',
+            originProvider: 'openai-compat'
+          },
+          {
+            type: 'tool_call',
+            callId: 'call_orphan_restart_1',
+            toolName: 'run_shell',
+            args: { command: 'git status' }
+          }
+        ]
+      },
+      {
+        id: 'u_continue_1',
+        role: 'user',
+        turnIndex: 2,
+        createdAt: 300,
+        blocks: [{ type: 'text', text: '继续' }]
+      },
+      {
+        id: 'u_continue_2',
+        role: 'user',
+        turnIndex: 3,
+        createdAt: 400,
+        blocks: [{ type: 'text', text: '继续' }]
+      }
+    ];
+
+    // 1. OpenAI-compat (DeepSeek dialect): injects synthetic tool message AND coalesces consecutive user turns
+    const openaiBodies: Array<Record<string, unknown>> = [];
+    const openaiAdapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('fixture-oai-key'),
+      fetchImpl: async (_url, init) => {
+        openaiBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]);
+      }
+    });
+    await collectChunks(
+      openaiAdapter.streamInference({
+        model: registry.get('deepseek-flash')!,
+        messages: corruptedHistory,
+        tools: []
+      })
+    );
+    const oaiMessages = (openaiBodies[0]?.messages ?? []) as Array<Record<string, unknown>>;
+    expect(oaiMessages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'user']);
+    expect(oaiMessages[1]?.reasoning_content).toBeUndefined();
+    expect(oaiMessages[2]).toEqual({
+      role: 'tool',
+      tool_call_id: 'call_orphan_restart_1',
+      content: PROVIDER_TOOL_INTERRUPTED_NOTICE
+    });
+    expect(oaiMessages[3]).toEqual({
+      role: 'user',
+      content: '继续\n\n继续'
+    });
+
+    // 1b. OpenAI-compat multimodal + text consecutive user coalescing
+    const multimodalBodies: Array<Record<string, unknown>> = [];
+    const multimodalAdapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('fixture-oai-key'),
+      fetchImpl: async (_url, init) => {
+        multimodalBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]);
+      }
+    });
+    await collectChunks(
+      multimodalAdapter.streamInference({
+        model: registry.get('gpt-4o')!,
+        messages: [
+          {
+            id: 'u_text_first',
+            role: 'user',
+            turnIndex: 1,
+            createdAt: 1,
+            blocks: [{ type: 'text', text: 'First context' }]
+          },
+          {
+            id: 'u_img_second',
+            role: 'user',
+            turnIndex: 2,
+            createdAt: 2,
+            blocks: [
+              { type: 'text', text: 'See screenshot' },
+              { type: 'image', mimeType: 'image/png', dataBase64: 'AAAA' }
+            ]
+          },
+          {
+            id: 'u_text_third',
+            role: 'user',
+            turnIndex: 3,
+            createdAt: 3,
+            blocks: [{ type: 'text', text: '继续' }]
+          }
+        ],
+        tools: []
+      })
+    );
+    const mmMessages = (multimodalBodies[0]?.messages ?? []) as Array<Record<string, unknown>>;
+    expect(mmMessages).toHaveLength(1);
+    expect(mmMessages[0]?.role).toBe('user');
+    expect(mmMessages[0]?.content).toEqual([
+      { type: 'text', text: 'First context' },
+      { type: 'text', text: 'See screenshot' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+      { type: 'text', text: '继续' }
+    ]);
+
+    // 2. Anthropic: strictly alternating user/assistant/user with tool_result BEFORE coalesced user texts
+    const anthropicBodies: Array<Record<string, unknown>> = [];
+    const anthropicAdapter = new AnthropicAdapter({
+      auth: new ApiKeyAuth('fixture-ant-key', { headerName: 'x-api-key', prefix: '' }),
+      fetchImpl: async (_url, init) => {
+        anthropicBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        ]);
+      }
+    });
+    await collectChunks(
+      anthropicAdapter.streamInference({
+        model: registry.get('claude-sonnet-4-5')!,
+        messages: corruptedHistory,
+        tools: []
+      })
+    );
+    const antMessages = (anthropicBodies[0]?.messages ?? []) as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    expect(antMessages.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+    expect(antMessages[2]?.content).toEqual([
+      {
+        type: 'tool_result',
+        tool_use_id: 'call_orphan_restart_1',
+        content: PROVIDER_TOOL_INTERRUPTED_NOTICE,
+        is_error: true
+      },
+      { type: 'text', text: '继续' },
+      { type: 'text', text: '继续' }
+    ]);
+
+    // 3. Gemini: strictly alternating user/model/user with functionResponse BEFORE coalesced user texts
+    const geminiBodies: Array<Record<string, unknown>> = [];
+    const geminiAdapter = new GeminiAdapter({
+      auth: new ApiKeyAuth('fixture-gem-key', { headerName: 'x-goog-api-key', prefix: '' }),
+      fetchImpl: async (_url, init) => {
+        geminiBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'
+        ]);
+      }
+    });
+    await collectChunks(
+      geminiAdapter.streamInference({
+        model: registry.get('gemini-2.5-pro')!,
+        messages: corruptedHistory,
+        tools: []
+      })
+    );
+    const gemContents = (geminiBodies[0]?.contents ?? []) as Array<{
+      role: string;
+      parts: Array<Record<string, unknown>>;
+    }>;
+    expect(gemContents.map((c) => c.role)).toEqual(['user', 'model', 'user']);
+    expect(gemContents[2]?.parts).toEqual([
+      {
+        functionResponse: {
+          id: 'call_orphan_restart_1',
+          name: 'run_shell',
+          response: { error: PROVIDER_TOOL_INTERRUPTED_NOTICE }
+        }
+      },
+      { text: '继续' },
+      { text: '继续' }
+    ]);
+
+    // 4. Partial tool execution helper never mutates caller's tool message
+    const originalToolMsg: CanonicalMessage = {
+      id: 't_part',
+      role: 'tool',
+      turnIndex: 1,
+      createdAt: 210,
+      blocks: [
+        {
+          type: 'tool_result',
+          callId: 'c_done',
+          toolName: 'read_file',
+          content: 'file contents',
+          isError: false
+        }
+      ]
+    };
+    const partialRepaired = repairUnpairedToolCallsForProvider([
+      corruptedHistory[0]!,
+      {
+        id: 'a_two_calls',
+        role: 'assistant',
+        turnIndex: 1,
+        createdAt: 200,
+        blocks: [
+          { type: 'tool_call', callId: 'c_done', toolName: 'read_file', args: { path: 'a.ts' } },
+          { type: 'tool_call', callId: 'c_lost', toolName: 'run_shell', args: { command: 'pwd' } }
+        ]
+      },
+      originalToolMsg,
+      corruptedHistory[2]!
+    ]);
+    expect(originalToolMsg.blocks).toHaveLength(1);
+    expect(partialRepaired.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'user']);
+    expect(partialRepaired[2]?.blocks).toHaveLength(2);
+    expect(partialRepaired[2]?.blocks[1]).toEqual({
+      type: 'tool_result',
+      callId: 'c_lost',
+      toolName: 'run_shell',
+      content: PROVIDER_TOOL_INTERRUPTED_NOTICE,
+      isError: true
+    });
   });
 });

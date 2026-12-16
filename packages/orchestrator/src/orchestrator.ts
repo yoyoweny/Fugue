@@ -24,7 +24,11 @@ import {
   type TaskStatus,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
-import { OrchestratorStore, type OrchestratorStoreOptions } from './store.js';
+import {
+  OrchestratorStore,
+  type InterruptedAgentClaim,
+  type OrchestratorStoreOptions
+} from './store.js';
 import { inspectGitRepository } from './worktree-manager.js';
 
 export const GENERAL_WORKSPACE_PROJECT_ID = '__general__';
@@ -620,6 +624,10 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
 
   resetStaleAgentStates(): number {
     return this.store.resetStaleAgentStates();
+  }
+
+  claimInterruptedAgents(): InterruptedAgentClaim[] {
+    return this.store.claimInterruptedAgents();
   }
 
   deleteAgent(agentId: string): boolean {

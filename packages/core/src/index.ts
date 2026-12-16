@@ -48,9 +48,12 @@ export {
   emergencyArchiveToolOutputs,
   evictOldestMessageGroup,
   projectMultimodalMessagesForModel,
+  repairOrphanToolCalls,
+  TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
   type ArchiveColdOutputsResult,
   type AssembledSystemContext,
-  type EmergencyArchiveOutputsResult
+  type EmergencyArchiveOutputsResult,
+  type RepairOrphanToolCallsResult
 } from './context-projector.js';
 
 export {

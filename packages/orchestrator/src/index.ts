@@ -1,6 +1,12 @@
 export {
+  AUTO_RESUME_PROMPT_PREFIX,
+  INTERRUPTED_TOOL_RESULT_CONTENT,
   OrchestratorStore,
+  healInterruptedToolCalls,
+  isInternalSystemUserPromptText,
   type AgentActiveGroupMembership,
+  type InterruptedAgentClaim,
+  type InterruptedHistoryHealSummary,
   type OrchestratorStoreOptions,
   type StoredSessionMessage,
   type TaskUpdatePatch
@@ -51,12 +57,15 @@ export {
 
 export {
   AgentSessionHost,
+  MAX_AUTO_RESUME_AGE_MS,
   createRecallSessionHistoryTool,
   reconcileReasoningEffortForModel,
   type AgentRunSummary,
   type AgentRuntimeFactory,
   type AgentRuntimeFactoryContext,
   type AgentSessionHostOptions,
+  type AutoResumeInterruptedAgentsOptions,
+  type AutoResumeInterruptedAgentsResult,
   type BridgeRegistrationMetadata,
   type BridgedAgentEngineType,
   type ModelProfileLookup,

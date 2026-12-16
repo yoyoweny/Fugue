@@ -22,6 +22,7 @@ import {
   readSseEvents,
   redactSnapshotHeaders,
   redactSnapshotUrl,
+  repairUnpairedToolCallsForProvider,
   resolveFlatSystemPrompt,
   type FetchLike,
   type FetchRequestInit
@@ -166,12 +167,50 @@ function shouldRoundTripReasoningContent(dialect: ProviderDialect, modelId: stri
   return /(?:^|\/)(?:kimi|moonshot)/.test(normalized);
 }
 
+function pushOrCoalesceOpenAIUserMessage(
+  out: Array<Record<string, unknown>>,
+  content: string | Array<Record<string, unknown>>
+): void {
+  const previous = out[out.length - 1];
+  if (!previous || previous.role !== 'user') {
+    out.push({
+      role: 'user',
+      content
+    });
+    return;
+  }
+
+  const prevContent = previous.content;
+  if (typeof prevContent === 'string' && typeof content === 'string') {
+    if (prevContent.length === 0) {
+      previous.content = content;
+    } else if (content.length > 0) {
+      previous.content = `${prevContent}\n\n${content}`;
+    }
+    return;
+  }
+
+  const prevParts: Array<Record<string, unknown>> = Array.isArray(prevContent)
+    ? [...(prevContent as Array<Record<string, unknown>>)]
+    : typeof prevContent === 'string' && prevContent.length > 0
+      ? [{ type: 'text', text: prevContent }]
+      : [];
+  const nextParts: Array<Record<string, unknown>> = Array.isArray(content)
+    ? content
+    : content.length > 0
+      ? [{ type: 'text', text: content }]
+      : [];
+
+  previous.content = [...prevParts, ...nextParts];
+}
+
 function convertMessagesToOpenAI(
   messages: readonly CanonicalMessage[],
   systemPrompt: string | undefined,
   dialect: ProviderDialect,
   modelId: string
 ): Array<Record<string, unknown>> {
+  const sanitizedMessages = repairUnpairedToolCallsForProvider(messages);
   const out: Array<Record<string, unknown>> = [];
   const sanitizeCallId = createToolCallIdSanitizer();
 
@@ -183,22 +222,36 @@ function convertMessagesToOpenAI(
   }
 
   let lastUserIndex = -1;
-  for (let i = 0; i < messages.length; i += 1) {
-    if (messages[i]?.role === 'user') {
+  for (let i = 0; i < sanitizedMessages.length; i += 1) {
+    if (sanitizedMessages[i]?.role === 'user') {
       lastUserIndex = i;
     }
   }
 
   const preserveSubturnReasoning = shouldRoundTripReasoningContent(dialect, modelId);
 
-  for (let i = 0; i < messages.length; i += 1) {
-    const msg = messages[i];
+  for (let i = 0; i < sanitizedMessages.length; i += 1) {
+    const msg = sanitizedMessages[i];
     if (!msg) {
       continue;
     }
 
-    if (msg.role === 'system' || msg.role === 'user') {
-      const hasImages = msg.role === 'user' && msg.blocks.some((block) => block.type === 'image');
+    if (msg.role === 'system') {
+      const textParts: string[] = [];
+      for (const block of msg.blocks) {
+        if (block.type === 'text') {
+          textParts.push(block.text);
+        }
+      }
+      out.push({
+        role: 'system',
+        content: textParts.join('\n')
+      });
+      continue;
+    }
+
+    if (msg.role === 'user') {
+      const hasImages = msg.blocks.some((block) => block.type === 'image');
       if (hasImages) {
         const contentParts: Array<Record<string, unknown>> = [];
         for (const block of msg.blocks) {
@@ -216,10 +269,7 @@ function convertMessagesToOpenAI(
             });
           }
         }
-        out.push({
-          role: msg.role,
-          content: contentParts
-        });
+        pushOrCoalesceOpenAIUserMessage(out, contentParts);
       } else {
         const textParts: string[] = [];
         for (const block of msg.blocks) {
@@ -227,10 +277,7 @@ function convertMessagesToOpenAI(
             textParts.push(block.text);
           }
         }
-        out.push({
-          role: msg.role,
-          content: textParts.join('\n')
-        });
+        pushOrCoalesceOpenAIUserMessage(out, textParts.join('\n'));
       }
       continue;
     }

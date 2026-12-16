@@ -70,7 +70,10 @@ import {
   evictOldestMessageGroup,
   isOnlySyntheticResumeMessage,
   projectMultimodalMessagesForModel,
-  type AssembledSystemContext
+  repairOrphanToolCalls,
+  TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
+  type AssembledSystemContext,
+  type RepairOrphanToolCallsResult
 } from './context-projector.js';
 import { DoomLoopDetector, type DoomLoopDetectorOptions } from './doom-loop.js';
 import { DynamicTokenEstimator } from './token-estimator.js';
@@ -93,9 +96,12 @@ import {
 export {
   buildToolDiffMetadata,
   DEFAULT_DIFF_PREVIEW_CHARS,
+  repairOrphanToolCalls,
+  TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
   type ApprovalDecision,
   type ApprovalHandler,
   type ApprovalRequest,
+  type RepairOrphanToolCallsResult,
   type UserChoiceHandler
 };
 
@@ -370,13 +376,14 @@ export class NativeRuntimeKernel implements AgentRuntime {
       collabGroupSnapshot,
       stateCard: previousCard
     });
+    const repairedInputMessages = repairOrphanToolCalls(input.messages).messages;
     const beforeTokens = tokenEstimator.estimateMessages(
-      input.messages,
+      repairedInputMessages,
       flattenContextSegments(beforeSegments),
       sortedToolDefinitions
     );
 
-    const split = findSafeCompactionSplit(input.messages, {
+    const split = findSafeCompactionSplit(repairedInputMessages, {
       model: input.model,
       tokenEstimator,
       tailBudgetRatio: this.options.tier2TailBudgetRatio ?? DEFAULT_TIER2_TAIL_BUDGET_RATIO,
@@ -398,12 +405,14 @@ export class NativeRuntimeKernel implements AgentRuntime {
     await this.deps.anchors.saveStateCard?.(input.projectId, sessionId, mergeResult.stateCard);
 
     const rehydratedSection = formatRehydratedFilesSection(mergeResult.rehydratedFiles);
-    const retainedMessages = ensureLeadingUserAfterCompaction(
-      split.retainedMessages,
-      input.runId,
-      mergeResult.stateCard.compactionGeneration,
-      input.messages[input.messages.length - 1]?.turnIndex ?? 0
-    );
+    const retainedMessages = repairOrphanToolCalls(
+      ensureLeadingUserAfterCompaction(
+        split.retainedMessages,
+        input.runId,
+        mergeResult.stateCard.compactionGeneration,
+        repairedInputMessages[repairedInputMessages.length - 1]?.turnIndex ?? 0
+      )
+    ).messages;
 
     const systemSegments = assembleContextSegments({
       globalStaticPrompt,
@@ -628,8 +637,9 @@ export class NativeRuntimeKernel implements AgentRuntime {
       const baseSysCtx = buildSystemContext(baseUnscopedStateCard, []);
 
       // Append-only verbatim canonical session ledger — NEVER destructively spliced by Tier-2/Tier-3!
+      // Heal any orphaned tool_call left behind by an abrupt process exit before appending the new user turn.
       const messages: CanonicalMessage[] = input.initialMessages
-        ? cloneMessagesSnapshot(input.initialMessages)
+        ? repairOrphanToolCalls(input.initialMessages).messages
         : [];
       const initialTurnBase = messages.reduce(
         (maxTurn, msg) => (msg.turnIndex > maxTurn ? msg.turnIndex : maxTurn),
@@ -1112,7 +1122,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
             model: input.model,
             systemPrompt: activeSysCtx.flatPrompt,
             systemSegments: cloneSegmentsSnapshot(activeSysCtx.segments),
-            messages: cloneMessagesSnapshot(projectedMessages),
+            messages: repairOrphanToolCalls(projectedMessages).messages,
             tools: sortedToolDefinitions,
             ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
             ...(input.maxOutputTokens !== undefined

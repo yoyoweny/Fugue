@@ -6206,5 +6206,192 @@ describe(
     expect(hFirstIdx).toBeGreaterThan(0);
     expect(hFinalIdx).toBeGreaterThan(hFirstIdx);
   });
+
+  it('E2E-38: heals mid-tool-call orphan tool_calls in SQLite after abrupt app update restart and auto-resumes WORKING agent without HTTP 400 or fake user bubbles', async () => {
+    const { dataDir, daemon: daemon1, upstream, store: store1 } = await setupLiveEnv();
+    await enableDeepSeekFlash(store1, upstream);
+
+    const workspaceDir = await makeTempDir('fugue-e2e38-restart-');
+    const project = await store1.registerProject('ChanganRestart', workspaceDir);
+    const agent = await store1.createAgent({
+      projectId: project.projectId,
+      displayName: 'UpdateSurvivor',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+
+    // Phase 1: Start a run that emits assistant text + a long-running workspace python3 sleep tool call.
+    upstream.setChatHandler((_req, _idx, res) => {
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['正在执行长耗时分析脚本...'],
+          toolCalls: [
+            {
+              callId: 'call_interrupted_shell',
+              name: 'run_shell',
+              args: { command: 'python3 -c "import time; time.sleep(4)"' }
+            }
+          ]
+        })
+      );
+    });
+
+    store1.selectAgent(agent.agentId);
+    await store1.sendPrompt('执行长安志长耗时分析任务');
+
+    // Wait until assistant tool_call is persisted in SQLite and tool is actively running (no tool_result yet!)
+    await waitForState(
+      store1,
+      (s) =>
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          (m.toolSteps ?? []).some(
+            (t) => t.callId === 'call_interrupted_shell' && t.status === 'running'
+          )
+        ),
+      'E2E-38 tool call actively running before abrupt update restart'
+    );
+
+    // Simulate abrupt in-app update quit mid-tool-call (SIGKILL daemon1 before tool_result can ever be written)
+    const daemon1Exited = new Promise<void>((resolve) => {
+      if (daemon1.child.exitCode !== null || daemon1.child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      daemon1.child.once('exit', () => resolve());
+    });
+    daemon1.child.kill('SIGKILL');
+    await daemon1Exited;
+    store1.dispose();
+
+    // Phase 2: Switch upstream to strict OpenAI/DeepSeek tool-call pairing enforcement!
+    let sawStrictPairingError = false;
+    let sawHealedToolResult = false;
+    let resumeCalls = 0;
+
+    upstream.setChatHandler((req, _idx, res) => {
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+        tool_call_id?: string;
+        tool_calls?: Array<{ id?: string }>;
+      }>;
+
+      // Enforce exact OpenAI/DeepSeek invariant: every assistant tool_calls MUST be immediately followed by
+      // role:'tool' messages matching every tool_call_id!
+      for (let i = 0; i < msgs.length; i += 1) {
+        const msg = msgs[i];
+        if (msg?.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+          const expectedIds = new Set(
+            msg.tool_calls.map((tc) => tc.id).filter((id): id is string => typeof id === 'string')
+          );
+          const foundIds = new Set<string>();
+          let j = i + 1;
+          while (j < msgs.length && msgs[j]?.role === 'tool') {
+            const toolMsg = msgs[j]!;
+            if (typeof toolMsg.tool_call_id === 'string') {
+              foundIds.add(toolMsg.tool_call_id);
+              if (
+                toolMsg.tool_call_id === 'call_interrupted_shell' &&
+                String(toolMsg.content ?? '').includes('TOOL_INTERRUPTED_BY_APP_RESTART')
+              ) {
+                sawHealedToolResult = true;
+              }
+            }
+            j += 1;
+          }
+          for (const id of expectedIds) {
+            if (!foundIds.has(id)) {
+              sawStrictPairingError = true;
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  error: {
+                    message:
+                      "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'.",
+                    type: 'invalid_request_error'
+                  }
+                })
+              );
+              return;
+            }
+          }
+        }
+      }
+
+      resumeCalls += 1;
+      if (resumeCalls === 1) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            text: ['重启自愈成功，已无缝续跑并完成长安分析任务！']
+          })
+        );
+        return;
+      }
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['收到继续指令，一切状态正常！']
+        })
+      );
+    });
+
+    // Spawn daemon2 on the EXACT same FUGUE_DATA_DIR -> startup heals SQLite & auto-resumes UpdateSurvivor!
+    const daemon2 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon2.stopGracefully();
+    });
+    const store2 = await connectLiveStore(daemon2);
+    cleanups.push(() => store2.dispose());
+    store2.selectAgent(agent.agentId);
+
+    // Without sending ANY prompt, UpdateSurvivor MUST automatically resume and complete cleanly!
+    await waitForState(
+      store2,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          m.text.includes('重启自愈成功，已无缝续跑并完成长安分析任务！')
+        ),
+      'E2E-38 UpdateSurvivor auto-resumed and completed after restart',
+      15_000
+    );
+
+    expect(sawStrictPairingError).toBe(false);
+    expect(sawHealedToolResult).toBe(true);
+    expect(resumeCalls).toBe(1);
+
+    // Verify ZERO fake visible user bubbles were injected by auto-resume!
+    const msgsAfterResume = (store2.getSnapshot().messagesByAgent[agent.agentId] ?? []).filter(
+      (m) => m.role === 'user' || m.role === 'assistant'
+    );
+    const userMsgs = msgsAfterResume.filter((m) => m.role === 'user');
+    expect(userMsgs).toHaveLength(1);
+    expect(userMsgs[0]?.text).toContain('执行长安志长耗时分析任务');
+
+    const preCrashIdx = msgsAfterResume.findIndex((m) => m.text.includes('正在执行长耗时分析脚本...'));
+    const resumedIdx = msgsAfterResume.findIndex((m) =>
+      m.text.includes('重启自愈成功，已无缝续跑并完成长安分析任务！')
+    );
+    expect(preCrashIdx).toBeGreaterThan(0);
+    expect(resumedIdx).toBeGreaterThan(preCrashIdx);
+
+    // Manual follow-up "继续" prompt also succeeds cleanly with zero HTTP 400!
+    await store2.sendPrompt('继续');
+    await waitForState(
+      store2,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          m.text.includes('收到继续指令，一切状态正常！')
+        ),
+      'E2E-38 manual follow-up after auto-resume succeeded'
+    );
+    expect(sawStrictPairingError).toBe(false);
+  });
   }
 );

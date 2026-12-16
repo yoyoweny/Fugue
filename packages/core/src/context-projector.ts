@@ -7,7 +7,9 @@ import {
   type ImageContentBlock,
   type ModelProfile,
   type SystemPromptSegment,
-  type ToolDefinition
+  type ToolCallContentBlock,
+  type ToolDefinition,
+  type ToolResultContentBlock
 } from '@fugue/protocol';
 import {
   buildInlineTruncatedToolFallback,
@@ -23,6 +25,14 @@ export const DEFAULT_TIER1_HOT_TURNS = 6;
 export const DEFAULT_TIER1_ARCHIVE_CHAR_THRESHOLD = 3_000;
 export const EMERGENCY_ARCHIVE_CHAR_THRESHOLD = 300;
 const EMERGENCY_INLINE_TRUNCATE_MAX_CHARS = 600;
+export const TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE =
+  'TOOL_INTERRUPTED_BY_APP_RESTART: The application restarted or stopped before this tool call finished. Check current workspace state if needed and continue.';
+
+export interface RepairOrphanToolCallsResult {
+  messages: CanonicalMessage[];
+  repairedCount: number;
+  repairedCallIds: string[];
+}
 
 export interface AssembledSystemContext {
   segments: SystemPromptSegment[];
@@ -138,6 +148,112 @@ export function cloneMessagesSnapshot(messages: readonly CanonicalMessage[]): Ca
     ...(msg.originProvider !== undefined ? { originProvider: msg.originProvider } : {}),
     ...(msg.originModelId !== undefined ? { originModelId: msg.originModelId } : {})
   }));
+}
+
+/**
+ * Pure, non-destructive repair pass ensuring every `assistant` message containing
+ * `tool_call` blocks is immediately followed by `role: 'tool'` `tool_result` blocks
+ * covering every `callId`.
+ *
+ * Handles mid-history orphans (e.g., hard app restart mid-tool-call followed by a
+ * later `user` turn), tail orphans, and partial parallel tool execution without
+ * mutating the input array or dropping any existing messages.
+ */
+export function repairOrphanToolCalls(
+  messages: readonly CanonicalMessage[]
+): RepairOrphanToolCallsResult {
+  const cloned = cloneMessagesSnapshot(messages);
+  const usedIds = new Set<string>(cloned.map((msg) => msg.id));
+  const repaired: CanonicalMessage[] = [];
+  const repairedCallIds: string[] = [];
+
+  let i = 0;
+  while (i < cloned.length) {
+    const msg = cloned[i];
+    if (!msg) {
+      i += 1;
+      continue;
+    }
+
+    repaired.push(msg);
+
+    if (msg.role !== 'assistant') {
+      i += 1;
+      continue;
+    }
+
+    const toolCalls = msg.blocks.filter(
+      (block): block is ToolCallContentBlock => block.type === 'tool_call'
+    );
+    if (toolCalls.length === 0) {
+      i += 1;
+      continue;
+    }
+
+    const coveredCallIds = new Set<string>();
+    let j = i + 1;
+    let lastToolMessage: CanonicalMessage | undefined;
+    while (j < cloned.length && cloned[j]?.role === 'tool') {
+      const toolMsg = cloned[j];
+      if (!toolMsg) {
+        j += 1;
+        continue;
+      }
+      repaired.push(toolMsg);
+      lastToolMessage = toolMsg;
+      for (const block of toolMsg.blocks) {
+        if (block.type === 'tool_result') {
+          coveredCallIds.add(block.callId);
+        }
+      }
+      j += 1;
+    }
+
+    const missingResults: ToolResultContentBlock[] = [];
+    for (const tc of toolCalls) {
+      if (coveredCallIds.has(tc.callId)) {
+        continue;
+      }
+      coveredCallIds.add(tc.callId);
+      repairedCallIds.push(tc.callId);
+      missingResults.push({
+        type: 'tool_result',
+        callId: tc.callId,
+        toolName: tc.toolName,
+        content: TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
+        isError: true
+      });
+    }
+
+    if (missingResults.length > 0) {
+      if (lastToolMessage !== undefined) {
+        lastToolMessage.blocks.push(...missingResults);
+      } else {
+        let syntheticId = `${msg.id}_repaired_tool`;
+        let suffix = 1;
+        while (usedIds.has(syntheticId)) {
+          suffix += 1;
+          syntheticId = `${msg.id}_repaired_tool_${suffix}`;
+        }
+        usedIds.add(syntheticId);
+        repaired.push({
+          id: syntheticId,
+          role: 'tool',
+          turnIndex: msg.turnIndex,
+          blocks: missingResults,
+          createdAt: msg.createdAt + 1
+        });
+      }
+    }
+
+    i = j;
+  }
+
+  return {
+    messages: repaired,
+    repairedCount: repairedCallIds.length,
+    repairedCallIds
+  };
 }
 
 export function cloneSegmentsSnapshot(segments: readonly SystemPromptSegment[]): SystemPromptSegment[] {
@@ -497,8 +613,10 @@ export function evictOldestMessageGroup(
 
   const oldestRemovable = messages[1];
   let dropCount = 1;
-  if (oldestRemovable?.role === 'assistant' && messages[2]?.role === 'tool') {
-    dropCount = 2;
+  if (oldestRemovable?.role === 'assistant') {
+    while (messages[1 + dropCount]?.role === 'tool') {
+      dropCount += 1;
+    }
   }
   messages.splice(1, dropCount);
   return `Emergency Tier-3 context trim evicted ${dropCount} oldest message(s)${

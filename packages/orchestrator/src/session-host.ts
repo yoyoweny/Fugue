@@ -93,6 +93,12 @@ import {
   type LocalWorkspaceOrchestrator
 } from './orchestrator.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
+import {
+  AUTO_RESUME_PROMPT_PREFIX,
+  healInterruptedToolCalls,
+  isInternalSystemUserPromptText,
+  type InterruptedAgentClaim
+} from './store.js';
 import type {
   SwarmEngine,
   SwarmRunCompletionInfo,
@@ -257,8 +263,26 @@ export interface AgentSessionHostOptions {
   now?: () => number;
 }
 
+export const MAX_AUTO_RESUME_AGE_MS = 30 * 60 * 1000;
+
+const AUTO_RESUME_CONTINUATION_PROMPT = `${AUTO_RESUME_PROMPT_PREFIX} Fugue restarted (for example, during an in-app update) while this task was actively running. If a tool call was interrupted, inspect current workspace or process state as needed and continue the user's task seamlessly without repeating already-completed work.`;
+
+export interface AutoResumeInterruptedAgentsOptions {
+  /** Maximum age (ms) since latest persisted message/event eligible for automatic resumption (default: 30 minutes). */
+  maxAgeMs?: number;
+  /** Optional readiness predicate (e.g. checking unlocked vault / configured provider credentials). */
+  canRunModel?: (agent: AgentInstanceSummary) => boolean;
+}
+
+export interface AutoResumeInterruptedAgentsResult {
+  resumedAgentIds: string[];
+  skippedAgentIds: string[];
+  runIdsByAgentId: Record<string, string>;
+}
+
 interface LaunchRunParams extends SessionSendRpcParams {
-  userMessageSource?: 'user' | 'wakeup';
+  userMessageSource?: 'user' | 'wakeup' | 'system';
+  suppressUserMessageEvent?: boolean;
 }
 
 interface RunContext {
@@ -268,7 +292,8 @@ interface RunContext {
   runId: string;
   controller: AbortController;
   params: SessionSendRpcParams;
-  userMessageSource: 'user' | 'wakeup';
+  userMessageSource: 'user' | 'wakeup' | 'system';
+  suppressUserMessageEvent: boolean;
   userMessageRecorded: boolean;
   priorCanonicalMessages: CanonicalMessage[];
   prePersistedUserMessageId?: string;
@@ -1663,6 +1688,166 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     return promise;
   }
 
+  /**
+   * v0.5.2: Automatically resumes eligible agents that were actively running (`WORKING`, or
+   * `AWAITING_APPROVAL` under `auto`/`full_auto`) shortly before an in-app update or daemon
+   * restart, healing any interrupted tool calls and continuing without creating fake user bubbles.
+   */
+  async autoResumeInterruptedAgents(
+    claims: readonly InterruptedAgentClaim[],
+    options?: AutoResumeInterruptedAgentsOptions
+  ): Promise<AutoResumeInterruptedAgentsResult> {
+    const resumedAgentIds: string[] = [];
+    const skippedAgentIds: string[] = [];
+    const runIdsByAgentId: Record<string, string> = {};
+    const maxAgeMs = options?.maxAgeMs ?? MAX_AUTO_RESUME_AGE_MS;
+
+    for (const claim of claims) {
+      const agentId = claim.agent.agentId;
+      if (this.closed) {
+        skippedAgentIds.push(agentId);
+        continue;
+      }
+
+      const latestAgent = this.orchestrator.store.getAgent(agentId);
+      const project = latestAgent
+        ? this.orchestrator.store.getProject(latestAgent.projectId)
+        : undefined;
+      if (!latestAgent || !project) {
+        skippedAgentIds.push(agentId);
+        continue;
+      }
+
+      if (latestAgent.lifecycleState !== 'WAITING' || this.isAgentRunning(agentId)) {
+        skippedAgentIds.push(agentId);
+        continue;
+      }
+
+      const effectivePermMode = this.resolveCallerEffectivePermissionMode(agentId);
+      const eligibleState =
+        claim.previousLifecycleState === 'WORKING' ||
+        (claim.previousLifecycleState === 'AWAITING_APPROVAL' &&
+          (effectivePermMode === 'auto' || effectivePermMode === 'full_auto'));
+      if (!eligibleState) {
+        skippedAgentIds.push(agentId);
+        continue;
+      }
+
+      const session = this.getOrCreateSession(agentId);
+      if (session.messages.length > 0) {
+        const healed = healInterruptedToolCalls(session.messages);
+        if (healed.repairedCount > 0) {
+          session.messages = healed.messages;
+          try {
+            this.orchestrator.store.replaceAgentMessages({
+              projectId: project.projectId,
+              agentId,
+              messages: session.messages
+            });
+          } catch {
+            // Best-effort persistence
+          }
+        }
+      }
+
+      if (session.messages.length === 0) {
+        skippedAgentIds.push(agentId);
+        continue;
+      }
+
+      const lastMsg = session.messages[session.messages.length - 1];
+      const latestActivityAt = claim.latestMessageCreatedAt ?? lastMsg?.createdAt;
+      if (latestActivityAt === undefined || this.nowFn() - latestActivityAt > maxAgeMs) {
+        skippedAgentIds.push(agentId);
+        continue;
+      }
+
+      if (options?.canRunModel && !options.canRunModel(latestAgent)) {
+        skippedAgentIds.push(agentId);
+        continue;
+      }
+
+      // Drop any dangling unanswered auto-resume system prompt from a rapid back-to-back restart
+      while (session.messages.length > 0) {
+        const tail = session.messages[session.messages.length - 1];
+        if (
+          tail &&
+          tail.role === 'user' &&
+          extractCanonicalMessageText(tail).startsWith(AUTO_RESUME_PROMPT_PREFIX)
+        ) {
+          session.messages.pop();
+        } else {
+          break;
+        }
+      }
+
+      if (session.messages.length === 0) {
+        skippedAgentIds.push(agentId);
+        continue;
+      }
+
+      const tailMsg = session.messages[session.messages.length - 1];
+      const tailText = tailMsg && tailMsg.role === 'user' ? extractCanonicalMessageText(tailMsg) : '';
+      const hasUnansweredRealUserPrompt =
+        Boolean(tailMsg && tailMsg.role === 'user') && !isInternalSystemUserPromptText(tailText);
+
+      let activeRun: ActiveRunState;
+      if (hasUnansweredRealUserPrompt && tailMsg) {
+        const tailAttachments: ChatImageAttachment[] = tailMsg.blocks
+          .filter((b): b is Extract<ContentBlock, { type: 'image' }> => b.type === 'image')
+          .map((b) => ({
+            mimeType: b.mimeType as ChatImageAttachment['mimeType'],
+            dataBase64: b.dataBase64,
+            ...(b.fileName !== undefined ? { fileName: b.fileName } : {}),
+            ...(b.width !== undefined ? { width: b.width } : {}),
+            ...(b.height !== undefined ? { height: b.height } : {})
+          }));
+        const existingEvents = this.orchestrator.store.listAgentEvents(
+          project.projectId,
+          agentId,
+          { excludeDeltas: true }
+        );
+        const alreadyRecordedUserEvent = existingEvents.some(
+          (ev) => ev.payload.type === 'message.user' && ev.payload.messageId === tailMsg.id
+        );
+        activeRun = this.launchRun(project, latestAgent, {
+          projectId: project.projectId,
+          agentId,
+          prompt: tailText,
+          ...(tailAttachments.length > 0 ? { attachments: tailAttachments } : {}),
+          clientMessageId: tailMsg.id,
+          userMessageSource: 'user',
+          suppressUserMessageEvent: alreadyRecordedUserEvent
+        });
+      } else {
+        activeRun = this.launchRun(project, latestAgent, {
+          projectId: project.projectId,
+          agentId,
+          prompt: AUTO_RESUME_CONTINUATION_PROMPT,
+          userMessageSource: 'system',
+          suppressUserMessageEvent: true
+        });
+      }
+
+      void activeRun.promise.catch((err) => {
+        this.onRunError?.(err, {
+          projectId: project.projectId,
+          agentId,
+          runId: activeRun.runId
+        });
+      });
+
+      resumedAgentIds.push(agentId);
+      runIdsByAgentId[agentId] = activeRun.runId;
+    }
+
+    return {
+      resumedAgentIds,
+      skippedAgentIds,
+      runIdsByAgentId
+    };
+  }
+
   getActivePeerDepth(agentId: string): number {
     return this.activePeerDepthByAgent.get(agentId) ?? 0;
   }
@@ -2698,6 +2883,24 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       normalizeExecutionPermissionMode(agent.permissionMode) ??
       this.getPermissionPolicy?.().mode;
 
+    // v0.5.2: Guarantee any orphan/interrupted `tool_call` blocks in `session.messages` are healed
+    // and persisted before launching the next turn.
+    if (session.messages.length > 0) {
+      const healed = healInterruptedToolCalls(session.messages);
+      if (healed.repairedCount > 0) {
+        session.messages = healed.messages;
+        try {
+          this.orchestrator.store.replaceAgentMessages({
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            messages: session.messages
+          });
+        } catch {
+          // Best-effort self-healing persistence
+        }
+      }
+    }
+
     // P1-09: If the tail of session.messages is an unanswered user message from a previous
     // pre-flight model/adapter initialization failure, strip that dangling slot before
     // pre-persisting the new user prompt so retries stay clean while restarts always recover!
@@ -2717,6 +2920,41 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       session.danglingFailedUserMessageId = undefined;
     }
 
+    // v0.5.2: If pre-persisting a real user prompt and the tail ALREADY ends with one or more
+    // unanswered user messages having identical trimmed text & attachments (e.g. a retry of "继续"
+    // after an interrupted run), collapse and reuse that trailing user slot instead of piling duplicates.
+    let reusedTrailingUserId: string | undefined;
+    let collapsedTrailingUserCount = 0;
+    if (
+      (params.userMessageSource ?? 'user') === 'user' &&
+      !isInternalSystemUserPromptText(params.prompt)
+    ) {
+      const incomingText = params.prompt.trim();
+      const incomingImages = params.attachments ?? [];
+      while (session.messages.length > 0) {
+        const tailMsg = session.messages[session.messages.length - 1];
+        if (!tailMsg || tailMsg.role !== 'user') {
+          break;
+        }
+        const tailText = extractCanonicalMessageText(tailMsg).trim();
+        if (isInternalSystemUserPromptText(tailText) || tailText !== incomingText) {
+          break;
+        }
+        const tailImages = tailMsg.blocks.filter(
+          (b): b is Extract<ContentBlock, { type: 'image' }> => b.type === 'image'
+        );
+        const sameImages =
+          tailImages.length === incomingImages.length &&
+          tailImages.every((img, idx) => img.dataBase64 === incomingImages[idx]?.dataBase64);
+        if (!sameImages) {
+          break;
+        }
+        session.messages.pop();
+        reusedTrailingUserId = reusedTrailingUserId ?? tailMsg.id;
+        collapsedTrailingUserCount += 1;
+      }
+    }
+
     const priorCanonicalMessages = cloneCanonicalMessages(session.messages);
     let prePersistedUserMessageId: string | undefined;
 
@@ -2727,7 +2965,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       const nextTurn =
         priorCanonicalMessages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
       prePersistedUserMessageId =
-        params.clientMessageId?.trim() || `${runId}_msg_user_${nextTurn}`;
+        params.clientMessageId?.trim() ||
+        reusedTrailingUserId ||
+        `${runId}_msg_user_${nextTurn}`;
       const prePersistedUserMsg: CanonicalMessage = {
         id: prePersistedUserMessageId,
         role: 'user',
@@ -2744,6 +2984,12 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           runId,
           modelId: agent.modelId
         });
+        if (collapsedTrailingUserCount > 1) {
+          this.orchestrator.store.truncateAgentMessagesAfter({
+            agentId: agent.agentId,
+            keepCount: priorCanonicalMessages.length + 1
+          });
+        }
       } catch {
         // Best-effort pre-flight persistence
       }
@@ -2865,6 +3111,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         /^\/swarm(?:\s|$)/i.test(params.prompt) ||
         Boolean(this.swarmEngine?.hasSwarmForAgent(agent.agentId));
 
+      const effectiveSource = params.userMessageSource ?? 'user';
       context = {
         project,
         agent,
@@ -2872,7 +3119,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         runId,
         controller,
         params,
-        userMessageSource: params.userMessageSource ?? 'user',
+        userMessageSource: effectiveSource,
+        suppressUserMessageEvent:
+          params.suppressUserMessageEvent === true || effectiveSource === 'system',
         userMessageRecorded: false,
         priorCanonicalMessages,
         ...(prePersistedUserMessageId !== undefined ? { prePersistedUserMessageId } : {}),
@@ -2895,6 +3144,10 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       if (!terminalEventRecorded) {
         const errorMessage = err instanceof Error ? err.message : String(err);
         try {
+          const suppressFailureUserEvent =
+            context?.suppressUserMessageEvent === true ||
+            params.suppressUserMessageEvent === true ||
+            params.userMessageSource === 'system';
           if (!controller.signal.aborted && !context?.userMessageRecorded) {
             const turn =
               priorCanonicalMessages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
@@ -2914,24 +3167,28 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
               session.messages = [...priorCanonicalMessages, persistedMsg];
               session.danglingFailedUserMessageId = userMsgId;
             }
-            const userEvent = this.orchestrator.recordEvent({
-              projectId: project.projectId,
-              agentId: agent.agentId,
-              runId,
-              ...(groupId !== undefined ? { groupId } : {}),
-              timestamp: this.nowFn(),
-              payload: {
-                type: 'message.user',
-                messageId: userMsgId,
-                turn,
-                text: params.prompt,
-                source: params.userMessageSource ?? 'user',
-                ...(params.attachments && params.attachments.length > 0
-                  ? { attachments: params.attachments.map((a) => ({ ...a })) }
-                  : {})
-              }
-            });
-            await this.trace.appendEvent(userEvent).catch(() => {});
+            if (!suppressFailureUserEvent) {
+              const recordedSource: 'user' | 'wakeup' =
+                params.userMessageSource === 'wakeup' ? 'wakeup' : 'user';
+              const userEvent = this.orchestrator.recordEvent({
+                projectId: project.projectId,
+                agentId: agent.agentId,
+                runId,
+                ...(groupId !== undefined ? { groupId } : {}),
+                timestamp: this.nowFn(),
+                payload: {
+                  type: 'message.user',
+                  messageId: userMsgId,
+                  turn,
+                  text: params.prompt,
+                  source: recordedSource,
+                  ...(params.attachments && params.attachments.length > 0
+                    ? { attachments: params.attachments.map((a) => ({ ...a })) }
+                    : {})
+                }
+              });
+              await this.trace.appendEvent(userEvent).catch(() => {});
+            }
           } else if (controller.signal.aborted && prePersistedUserMessageId) {
             // Aborted before user message recorded: roll back pre-persisted slot
             try {
@@ -3093,7 +3350,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       ...(params.attachments && params.attachments.length > 0
         ? { attachments: params.attachments }
         : {}),
-      userMessageSource: context.userMessageSource,
+      userMessageSource: context.userMessageSource === 'system' ? 'wakeup' : context.userMessageSource,
       ...(systemPromptOverride !== undefined ? { systemPrompt: systemPromptOverride } : {}),
       ...(customInstructions && customInstructions.length > 0 ? { customInstructions } : {}),
       ...(effectiveUserMessageId !== undefined ? { userMessageId: effectiveUserMessageId } : {}),
@@ -3210,6 +3467,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         // fast RPC clients calling session.approveTool / session.answerChoice never hit a race.
         if (env.payload.type === 'message.user') {
           context.userMessageRecorded = true;
+          if (context.suppressUserMessageEvent) {
+            continue;
+          }
         } else if (env.payload.type === 'tool.approval_required') {
           this.interactions.ensurePendingApprovalEntry(
             {
@@ -3487,12 +3747,15 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         return;
       }
       context.userMessageRecorded = true;
+      if (context.suppressUserMessageEvent) {
+        return;
+      }
       await record({
         type: 'message.user',
         messageId: userMessage.id,
         turn: baseTurn,
         text: params.prompt,
-        source: context.userMessageSource
+        source: context.userMessageSource === 'wakeup' ? 'wakeup' : 'user'
       });
     };
 
@@ -3681,7 +3944,24 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     let session = this.sessions.get(agentId);
     if (!session) {
       let hydratedMessages = this.orchestrator.store.listAgentMessages(agentId);
-      if (hydratedMessages.length === 0) {
+      if (hydratedMessages.length > 0) {
+        const repaired = healInterruptedToolCalls(hydratedMessages);
+        if (repaired.repairedCount > 0) {
+          hydratedMessages = repaired.messages;
+          const existingAgent = this.orchestrator.store.getAgent(agentId);
+          if (existingAgent) {
+            try {
+              this.orchestrator.store.replaceAgentMessages({
+                projectId: existingAgent.projectId,
+                agentId,
+                messages: hydratedMessages
+              });
+            } catch {
+              // Best-effort self-healing persistence during hydration
+            }
+          }
+        }
+      } else {
         // Legacy pre-v0.2.7 continuity: recover user-led canonical turns if present in event_log.
         const agent = this.orchestrator.store.getAgent(agentId);
         if (agent) {

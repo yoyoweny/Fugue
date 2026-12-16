@@ -21,6 +21,7 @@ import {
   readSseEvents,
   redactSnapshotHeaders,
   redactSnapshotUrl,
+  repairUnpairedToolCallsForProvider,
   type FetchLike,
   type FetchRequestInit
 } from './adapter-utils.js';
@@ -247,11 +248,12 @@ function convertMessagesToAnthropic(messages: readonly CanonicalMessage[]): {
   anthropicMessages: AnthropicMessagePayload[];
   inlineSystemTexts: string[];
 } {
+  const sanitizedMessages = repairUnpairedToolCallsForProvider(messages);
   const anthropicMessages: AnthropicMessagePayload[] = [];
   const inlineSystemTexts: string[] = [];
   const sanitizeCallId = createToolCallIdSanitizer();
 
-  for (const msg of messages) {
+  for (const msg of sanitizedMessages) {
     if (msg.role === 'system') {
       const parts: string[] = [];
       for (const block of msg.blocks) {

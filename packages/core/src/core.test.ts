@@ -30,6 +30,8 @@ import {
   persistContentAddressedArtifact,
   projectMultimodalMessagesForModel,
   readArtifactById,
+  repairOrphanToolCalls,
+  TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
   type AgentRunInput,
   type RuntimeKernelDependencies,
   type RuntimeKernelOptions
@@ -1379,5 +1381,229 @@ describe('NativeRuntimeKernel', () => {
     expect(sessionAllowRules.has('run_shell:custom-lint')).toBe(true);
     expect(sessionAllowRules.has('run_shell:custom-fmt')).toBe(true);
     expect(sessionAllowRules.has('run_shell:cd')).toBe(false);
+  });
+
+  it('repairOrphanToolCalls heals mid-history, tail, and partial orphan tool_calls non-destructively and idempotently', () => {
+    const midHistoryInput: CanonicalMessage[] = [
+      {
+        id: 'u1',
+        role: 'user',
+        turnIndex: 1,
+        createdAt: 100,
+        blocks: [{ type: 'text', text: 'Run build' }]
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        turnIndex: 1,
+        createdAt: 200,
+        blocks: [
+          {
+            type: 'tool_call',
+            callId: 'call_mid_1',
+            toolName: 'run_shell',
+            args: { command: 'pnpm test' }
+          }
+        ]
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        turnIndex: 2,
+        createdAt: 300,
+        blocks: [{ type: 'text', text: '继续' }]
+      }
+    ];
+
+    const midRepaired = repairOrphanToolCalls(midHistoryInput);
+    expect(midHistoryInput).toHaveLength(3);
+    expect(midRepaired.repairedCount).toBe(1);
+    expect(midRepaired.repairedCallIds).toEqual(['call_mid_1']);
+    expect(midRepaired.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'user']);
+    const syntheticMidTool = midRepaired.messages[2];
+    expect(syntheticMidTool?.id).toBe('a1_repaired_tool');
+    expect(getToolResultBlocks(syntheticMidTool)).toEqual([
+      {
+        type: 'tool_result',
+        callId: 'call_mid_1',
+        toolName: 'run_shell',
+        content: TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
+        isError: true
+      }
+    ]);
+
+    // Idempotent on already-repaired history
+    const idempotentPass = repairOrphanToolCalls(midRepaired.messages);
+    expect(idempotentPass.repairedCount).toBe(0);
+    expect(idempotentPass.repairedCallIds).toEqual([]);
+    expect(idempotentPass.messages).toEqual(midRepaired.messages);
+
+    // Tail orphan (app exited before user sent anything else)
+    const tailInput: CanonicalMessage[] = [
+      midHistoryInput[0]!,
+      {
+        id: 'a_tail',
+        role: 'assistant',
+        turnIndex: 1,
+        createdAt: 250,
+        blocks: [
+          {
+            type: 'tool_call',
+            callId: 'call_tail_1',
+            toolName: 'read_file',
+            args: { path: 'README.md' }
+          }
+        ]
+      }
+    ];
+    const tailRepaired = repairOrphanToolCalls(tailInput);
+    expect(tailRepaired.repairedCount).toBe(1);
+    expect(tailRepaired.repairedCallIds).toEqual(['call_tail_1']);
+    expect(tailRepaired.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool']);
+    expect(getToolResultBlocks(tailRepaired.messages[2])[0]?.callId).toBe('call_tail_1');
+
+    // Partial parallel execution (1 of 2 tool_calls completed before crash)
+    const partialToolMsg: CanonicalMessage = {
+      id: 't_partial',
+      role: 'tool',
+      turnIndex: 1,
+      createdAt: 220,
+      blocks: [
+        {
+          type: 'tool_result',
+          callId: 'call_ok_1',
+          toolName: 'read_file',
+          content: 'ok',
+          isError: false
+        }
+      ]
+    };
+    const partialInput: CanonicalMessage[] = [
+      midHistoryInput[0]!,
+      {
+        id: 'a_partial',
+        role: 'assistant',
+        turnIndex: 1,
+        createdAt: 200,
+        blocks: [
+          { type: 'tool_call', callId: 'call_ok_1', toolName: 'read_file', args: { path: 'a.ts' } },
+          {
+            type: 'tool_call',
+            callId: 'call_missing_2',
+            toolName: 'run_shell',
+            args: { command: 'ls' }
+          }
+        ]
+      },
+      partialToolMsg,
+      midHistoryInput[2]!
+    ];
+    const partialRepaired = repairOrphanToolCalls(partialInput);
+    expect(partialToolMsg.blocks).toHaveLength(1);
+    expect(partialRepaired.repairedCount).toBe(1);
+    expect(partialRepaired.repairedCallIds).toEqual(['call_missing_2']);
+    expect(partialRepaired.messages.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'user'
+    ]);
+    const repairedToolBlocks = getToolResultBlocks(partialRepaired.messages[2]);
+    expect(repairedToolBlocks).toHaveLength(2);
+    expect(repairedToolBlocks[0]?.callId).toBe('call_ok_1');
+    expect(repairedToolBlocks[1]).toEqual({
+      type: 'tool_result',
+      callId: 'call_missing_2',
+      toolName: 'run_shell',
+      content: TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
+      isError: true
+    });
+  });
+
+  it('NativeRuntimeKernel repairs orphaned tool_calls in initialMessages before inference and persists healed ledger', async () => {
+    const persistedSnapshots: CanonicalMessage[][] = [];
+    const { kernel, provider } = createKernelFixture({
+      turns: [
+        chunksOf([
+          { type: 'text_delta', delta: 'Recovered cleanly after app restart.' },
+          { type: 'done', stopReason: 'end_turn' }
+        ])
+      ]
+    });
+
+    const corruptedHistory: CanonicalMessage[] = [
+      {
+        id: 'u_orig',
+        role: 'user',
+        turnIndex: 123,
+        createdAt: 1000,
+        blocks: [{ type: 'text', text: 'Run verification script' }]
+      },
+      {
+        id: 'a_orphan_246',
+        role: 'assistant',
+        turnIndex: 123,
+        createdAt: 2000,
+        blocks: [
+          {
+            type: 'tool_call',
+            callId: 'call_interrupted_246',
+            toolName: 'run_shell',
+            args: { command: 'pnpm test' }
+          }
+        ]
+      },
+      {
+        id: 'u_retry_247',
+        role: 'user',
+        turnIndex: 124,
+        createdAt: 3000,
+        blocks: [{ type: 'text', text: '继续' }]
+      }
+    ];
+
+    const events = await collectEvents(
+      kernel,
+      createRunInput({
+        userPrompt: '继续',
+        initialMessages: corruptedHistory,
+        onMessagesUpdated: (snapshot) => {
+          persistedSnapshots.push([...snapshot]);
+        }
+      })
+    );
+
+    const terminal = events.at(-1)?.payload;
+    expect(terminal?.type).toBe('run.finished');
+    if (terminal?.type === 'run.finished') {
+      expect(terminal.status).toBe('completed');
+    }
+
+    // Provider received repaired tool_result immediately after a_orphan_246 before user turns
+    expect(provider.requests).toHaveLength(1);
+    const sentMessages = provider.requests[0]!.messages;
+    expect(sentMessages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'user', 'user']);
+    const sentSyntheticTool = getToolResultBlocks(sentMessages[2]);
+    expect(sentSyntheticTool).toEqual([
+      {
+        type: 'tool_result',
+        callId: 'call_interrupted_246',
+        toolName: 'run_shell',
+        content: TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,
+        isError: true
+      }
+    ]);
+
+    // Persisted ledger also carries the healed synthetic tool message
+    const finalPersisted = persistedSnapshots.at(-1);
+    expect(finalPersisted?.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'user',
+      'user',
+      'assistant'
+    ]);
+    expect(getToolResultBlocks(finalPersisted?.[2])[0]?.callId).toBe('call_interrupted_246');
   });
 });

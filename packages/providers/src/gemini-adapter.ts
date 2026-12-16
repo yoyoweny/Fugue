@@ -21,6 +21,7 @@ import {
   readSseEvents,
   redactSnapshotHeaders,
   redactSnapshotUrl,
+  repairUnpairedToolCallsForProvider,
   type FetchLike,
   type FetchRequestInit
 } from './adapter-utils.js';
@@ -248,12 +249,13 @@ function convertMessagesToGemini(
   contents: GeminiContentPayload[];
   inlineSystemTexts: string[];
 } {
+  const sanitizedMessages = repairUnpairedToolCallsForProvider(messages);
   const contents: GeminiContentPayload[] = [];
   const inlineSystemTexts: string[] = [];
   const sanitizeCallId = createToolCallIdSanitizer();
   const requiresFunctionCallThoughtSignature = usesGeminiThinkingLevel(modelId);
 
-  for (const msg of messages) {
+  for (const msg of sanitizedMessages) {
     if (msg.role === 'system') {
       const textParts: string[] = [];
       for (const block of msg.blocks) {

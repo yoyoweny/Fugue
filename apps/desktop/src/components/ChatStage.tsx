@@ -98,6 +98,7 @@ export interface ChatStageProps {
   draftProjectGitLoading?: boolean;
   workspaceTree?: WorkspaceTreeEntry[];
   onRequestWorkspaceTree?: () => void;
+  allAgents?: AgentInstanceSummary[];
   projectAgents: AgentInstanceSummary[];
   enabledModels: ProviderModelConfigItem[];
   enabledBridges: BridgeStatusSummary[];
@@ -608,6 +609,7 @@ export function ChatStage({
   draftProjectGitLoading = false,
   workspaceTree,
   onRequestWorkspaceTree,
+  allAgents,
   projectAgents,
   enabledModels,
   enabledBridges,
@@ -843,9 +845,9 @@ export function ChatStage({
     effectiveEngineType === 'native' ? activeModelProfile?.capabilities.vision : undefined;
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
-  const activeAgentPendingApprovals = pendingApprovals.filter(
-    (a) => !activeAgent || a.agentId === activeAgent.agentId
-  );
+  const activeAgentPendingApprovals = activeAgent
+    ? pendingApprovals.filter((a) => a.agentId === activeAgent.agentId)
+    : [];
   const isWorking = activeAgent?.lifecycleState === 'WORKING';
   const isAwaitingApproval = activeAgent?.lifecycleState === 'AWAITING_APPROVAL';
   const isSendBlocked = Boolean(
@@ -1675,14 +1677,6 @@ export function ChatStage({
                 />
               )}
 
-              {pendingChoices.length > 0 && onSubmitChoice && (
-                <PendingChoicesList
-                  locale={locale}
-                  choices={pendingChoices}
-                  onSubmitChoice={onSubmitChoice}
-                />
-              )}
-
               {showWorkingStatusRow && (
                 <div
                   role="status"
@@ -1698,16 +1692,6 @@ export function ChatStage({
                   )}
                 </div>
               )}
-
-              <ApprovalCardsList
-                locale={locale}
-                approvals={pendingApprovals}
-                activeAgent={activeAgent}
-                projectAgents={projectAgents}
-                resolvedPolicy={resolvedPolicy}
-                onSelectAgent={onSelectAgent}
-                onResolveApproval={onResolveApproval}
-              />
 
               {dedupedDiffs.length > 0 && (
                 <section
@@ -1795,6 +1779,36 @@ export function ChatStage({
           )}
         </div>
       </div>
+
+      {/* Sticky Composer Action Dock: keeps pending choices & cross-workspace approvals anchored above composer */}
+      {(pendingApprovals.length > 0 ||
+        (!isDraftMode && pendingChoices.length > 0 && onSubmitChoice)) && (
+        <div
+          data-testid="composer-action-dock"
+          className="shrink-0 px-6 pt-1 pb-1"
+        >
+          <div className="mx-auto flex max-w-[740px] flex-col gap-2">
+            {!isDraftMode && pendingChoices.length > 0 && onSubmitChoice && (
+              <PendingChoicesList
+                locale={locale}
+                choices={pendingChoices}
+                onSubmitChoice={onSubmitChoice}
+              />
+            )}
+            <ApprovalCardsList
+              locale={locale}
+              approvals={pendingApprovals}
+              activeAgent={activeAgent}
+              allAgents={allAgents ?? projectAgents}
+              projectAgents={projectAgents}
+              projects={projects}
+              resolvedPolicy={resolvedPolicy}
+              onSelectAgent={onSelectAgent}
+              onResolveApproval={onResolveApproval}
+            />
+          </div>
+        </div>
+      )}
 
       <ChatComposer
         locale={locale}

@@ -101,6 +101,12 @@ export interface StartLocalDaemonOverrides {
   watchdogIntervalMs?: number;
   /** Automatically launch idle agents on orchestrator wakeups (default: true). */
   autoStartOnWakeup?: boolean;
+  /** Automatically resume eligible recent interrupted WORKING agents after restart / update (default: true). */
+  autoResumeOnStartup?: boolean;
+  /** Delay (ms) after HTTP/SSE gateway starts before triggering auto-resume runs (default: 800). */
+  autoResumeDelayMs?: number;
+  /** Optional clock provider for deterministic tests. */
+  now?: () => number;
 }
 
 export interface RunningLocalDaemon {
@@ -502,8 +508,11 @@ export async function startLocalDaemonFromEnv(
   });
   const runtimeSettings = new RuntimeSettingsStore({ dataDir });
   const store = new OrchestratorStore(path.join(dataDir, 'orchestrator.sqlite'));
-  const orchestrator = new LocalWorkspaceOrchestrator({ store });
-  orchestrator.resetStaleAgentStates();
+  const orchestrator = new LocalWorkspaceOrchestrator({
+    store,
+    ...(overrides.now !== undefined ? { now: overrides.now } : {})
+  });
+  const interruptedAgentClaims = orchestrator.claimInterruptedAgents();
   await runtimeSettings.healStaleModelContextLimits();
   const modelRegistry = new ModelRegistry();
 
@@ -701,7 +710,7 @@ export async function startLocalDaemonFromEnv(
     fallbackModelId: cfg.fallbackModelId ?? null
   });
 
-  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.5.1';
+  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.5.2';
   const mcpManager = new McpToolManager({
     clientInfo: { name: 'fugue-daemon', version: mcpClientVersion }
   });
@@ -844,6 +853,7 @@ export async function startLocalDaemonFromEnv(
     ...(overrides.bridges !== undefined ? { bridges: overrides.bridges } : {}),
     enableBridgeFallbackToNative: true,
     autoStartOnWakeup: overrides.autoStartOnWakeup ?? true,
+    ...(overrides.now !== undefined ? { now: overrides.now } : {}),
     getPermissionPolicy: () => runtimeSettings.getPermissionPolicy(),
     onProviderAuthError: async ({ model, errorMessage }) => {
       const accountId = inferProviderAccountId({
@@ -988,6 +998,39 @@ export async function startLocalDaemonFromEnv(
     watchdog.start(overrides.watchdogIntervalMs);
   }
 
+  let autoResumeTimer: ReturnType<typeof setTimeout> | undefined;
+  if ((overrides.autoResumeOnStartup ?? true) && interruptedAgentClaims.length > 0) {
+    const delayMs = Math.max(0, overrides.autoResumeDelayMs ?? 800);
+    autoResumeTimer = setTimeout(() => {
+      autoResumeTimer = undefined;
+      if (mcpShuttingDown) {
+        return;
+      }
+      void sessionHost
+        .autoResumeInterruptedAgents(interruptedAgentClaims, {
+          canRunModel: (agent) => {
+            if (overrides.provider) {
+              return true;
+            }
+            if (agent.engineType !== 'native') {
+              return true;
+            }
+            const vaultState = providerVault.getVaultState();
+            if (vaultState === 'locked' || vaultState === 'corrupt') {
+              return false;
+            }
+            const profile = modelRegistry.get(agent.modelId);
+            if (!profile) {
+              return false;
+            }
+            return Boolean(providerVault.resolveAuthForModel(profile));
+          }
+        })
+        .catch(() => undefined);
+    }, delayMs);
+    autoResumeTimer.unref?.();
+  }
+
   let shutdownPromise: Promise<void> | undefined;
   let detachSignals: (() => void) | undefined;
 
@@ -997,6 +1040,10 @@ export async function startLocalDaemonFromEnv(
     }
     shutdownPromise = (async () => {
       detachSignals?.();
+      if (autoResumeTimer !== undefined) {
+        clearTimeout(autoResumeTimer);
+        autoResumeTimer = undefined;
+      }
       mcpShuttingDown = true;
       mcpShutdownAbort.abort();
       swarmEngine.close();

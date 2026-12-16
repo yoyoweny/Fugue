@@ -32,6 +32,10 @@ import {
   type ChatImageAttachment
 } from '@fugue/protocol';
 import { ChatStage } from './components/ChatStage';
+import {
+  ApprovalCardsList,
+  sortPendingApprovalsForDock
+} from './components/chat/ApprovalChoiceCards';
 import { CitationDialog } from './components/CitationDialog';
 import { CollabTopologyView } from './components/CollabTopologyView';
 import { RightWorkbenchDrawer } from './components/RightWorkbenchDrawer';
@@ -663,26 +667,14 @@ export function App() {
     [state.diffs, activeAgent]
   );
 
-  const projectApprovals = useMemo(
-    () =>
-      activeAgent
-        ? state.approvals.filter(
-            (a) =>
-              a.projectId === activeAgent.projectId &&
-              (activeAgent.projectId !== GENERAL_PROJECT_ID || a.agentId === activeAgent.agentId)
-          )
-        : [],
-    [state.approvals, activeAgent]
-  );
-
-  const pendingApprovals = useMemo(
-    () => state.approvals.filter((a) => a.status === 'pending'),
-    [state.approvals]
+  const sortedPendingApprovals = useMemo(
+    () => sortPendingApprovalsForDock(state.approvals, activeAgent?.agentId),
+    [state.approvals, activeAgent?.agentId]
   );
 
   const pendingApprovalAgentIds = useMemo(
-    () => new Set(pendingApprovals.map((a) => a.agentId)),
-    [pendingApprovals]
+    () => new Set(sortedPendingApprovals.map((a) => a.agentId)),
+    [sortedPendingApprovals]
   );
 
   const activeModel = useMemo(
@@ -1189,11 +1181,11 @@ export function App() {
           </div>
 
           <div className="fg-no-drag flex shrink-0 items-center gap-2">
-            {pendingApprovals.length > 0 && (
+            {sortedPendingApprovals.length > 0 && (
               <button
                 type="button"
                 onClick={() => {
-                  const first = pendingApprovals[0];
+                  const first = sortedPendingApprovals[0];
                   if (first) {
                     store.selectAgent(first.agentId);
                   }
@@ -1202,7 +1194,7 @@ export function App() {
                 className="inline-flex items-center gap-1.5 rounded-full bg-[var(--tone-amber-soft)] px-2.5 py-1 text-[12px] font-medium text-[var(--tone-amber)] hover:brightness-105 transition cursor-pointer"
               >
                 <span className="fg-dot" data-state="AWAITING_APPROVAL" aria-hidden="true" />
-                <span>{m.topbar.pendingApprovalCount(pendingApprovals.length)}</span>
+                <span>{m.topbar.pendingApprovalCount(sortedPendingApprovals.length)}</span>
               </button>
             )}
 
@@ -1477,6 +1469,7 @@ export function App() {
                   }
                 : undefined
             }
+            allAgents={state.agents}
             projectAgents={projectAgents}
             enabledModels={enabledModels}
             enabledBridges={enabledBridges}
@@ -1519,7 +1512,7 @@ export function App() {
             messages={agentMessages}
             activeActivity={activeAgent ? state.agentActivityById[activeAgent.agentId] : undefined}
             diffs={agentDiffs}
-            approvals={projectApprovals}
+            approvals={sortedPendingApprovals}
             pendingChoices={activePendingChoices}
             resolvedChoices={activeResolvedChoices}
             onSubmitChoice={(callId, answer) =>
@@ -1554,7 +1547,10 @@ export function App() {
             onResolveApproval={(callId, approved, feedback, rememberForSession) => {
               void store.resolveToolApproval(callId, approved, feedback, rememberForSession);
             }}
-            onSelectAgent={(agentId) => store.selectAgent(agentId)}
+            onSelectAgent={(agentId) => {
+              store.selectAgent(agentId);
+              store.setActiveMainView('chat');
+            }}
             onOpenSettings={() => openSettings('providers', null, resolveActiveProviderTarget())}
             onOpenPermissionSettings={() => openSettings('permissions')}
             onOpenInspector={() => store.openRightPanel('inspector')}
@@ -1577,6 +1573,35 @@ export function App() {
             onDraftEffortChange={(effort) => store.setDraftReasoningEffort(effort)}
           />
         )}
+
+        {/* Global sticky permission dock when not on ChatStage (Idle or Team Topology view) */}
+        {sortedPendingApprovals.length > 0 &&
+          (!(activeAgent || state.newChatDraft) ||
+            Boolean(activeAgent && state.activeMainView === 'collab')) && (
+            <div
+              data-testid="composer-action-dock"
+              className="shrink-0 px-6 pt-1 pb-5"
+            >
+              <div className="mx-auto flex max-w-[740px] flex-col gap-2">
+                <ApprovalCardsList
+                  locale={locale}
+                  approvals={sortedPendingApprovals}
+                  activeAgent={activeAgent ?? null}
+                  allAgents={state.agents}
+                  projectAgents={projectAgents}
+                  projects={realProjects}
+                  resolvedPolicy={state.permissionPolicy}
+                  onSelectAgent={(agentId) => {
+                    store.selectAgent(agentId);
+                    store.setActiveMainView('chat');
+                  }}
+                  onResolveApproval={(callId, approved, feedback, rememberForSession) => {
+                    void store.resolveToolApproval(callId, approved, feedback, rememberForSession);
+                  }}
+                />
+              </div>
+            </div>
+          )}
       </main>
 
       {showRightWorkbench && activeAgent ? (

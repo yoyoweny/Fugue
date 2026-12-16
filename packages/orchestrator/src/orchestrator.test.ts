@@ -26,13 +26,16 @@ import type {
 } from '@fugue/protocol';
 import { persistContentAddressedArtifact } from '@fugue/core';
 import {
+  AUTO_RESUME_PROMPT_PREFIX,
   AdaptiveResourceGovernor,
   AgentSessionHost,
   CrossProjectIsolationError,
   GitWorktreeManager,
+  INTERRUPTED_TOOL_RESULT_CONTENT,
   LocalDaemonGateway,
   LocalProviderVault,
   LocalWorkspaceOrchestrator,
+  MAX_AUTO_RESUME_AGE_MS,
   OrchestratorStore,
   StallWatchdog,
   WorktreeScopeError,
@@ -3281,5 +3284,629 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     });
 
     host.close();
+  });
+
+  // ---------------------------------------------------------------------------
+  // v0.5.2: SQLite History Self-Healing & Seamless Post-Update Auto-Resume
+  // ---------------------------------------------------------------------------
+
+  it('heals 123-turn mid-history orphan tool_call ([seq 246: assistant(tool_call), seq 247: user("继续")]) on SQLite startup and deduplicates retry "继续"', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const root = await makeTempDir('ca-v052-heal-123-');
+    const dbPath = join(root, 'state', 'orchestrator.sqlite');
+    const workspaceRoot = join(root, 'workspace');
+    await mkdir(workspaceRoot, { recursive: true });
+
+    // 1. Create initial schema & agent via pre-restart store, then close and inject exact corrupted 248-row state
+    const seedStore = new OrchestratorStore(dbPath);
+    const seedOrch = new LocalWorkspaceOrchestrator({ store: seedStore });
+    const project = await seedOrch.registerProject('Founder123TurnRepo', workspaceRoot);
+    const agent = await seedOrch.createAgent({
+      agentId: 'agent_664b88e1d359',
+      projectId: project.projectId,
+      displayName: 'Main-Engineer',
+      modelId: 'gpt-4o-mini'
+    });
+    seedOrch.close();
+
+    const rawDb = new DatabaseSync(dbPath);
+    const insertStmt = rawDb.prepare(
+      `INSERT INTO session_messages (
+         agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
+         role, turn_index, blocks_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const baseTs = 1_760_000_000_000;
+    // seq_order 0..243 -> turns 1..122 (122 user + assistant pairs = 244 rows)
+    for (let turn = 1; turn <= 122; turn += 1) {
+      const userSeq = (turn - 1) * 2;
+      const asstSeq = userSeq + 1;
+      insertStmt.run(
+        agent.agentId,
+        project.projectId,
+        userSeq,
+        `run_hist_${turn}_msg_user_${turn}`,
+        `run_hist_${turn}`,
+        'gpt-4o-mini',
+        'openai',
+        'user',
+        turn,
+        JSON.stringify([{ type: 'text', text: `历史消息第 ${turn} 轮` }]),
+        baseTs + userSeq * 1_000
+      );
+      insertStmt.run(
+        agent.agentId,
+        project.projectId,
+        asstSeq,
+        `run_hist_${turn}_msg_assistant_${turn}`,
+        `run_hist_${turn}`,
+        'gpt-4o-mini',
+        'openai',
+        'assistant',
+        turn,
+        JSON.stringify([{ type: 'text', text: `历史回复第 ${turn} 轮` }]),
+        baseTs + asstSeq * 1_000
+      );
+    }
+    // seq_order 244..245 -> turn 123 initial prompt + tool step 1? Wait: make seq 245 user turn 123,
+    // seq 246 assistant(thinking + text + tool_call) with NO tool_result, and seq 247 user("继续")!
+    insertStmt.run(
+      agent.agentId,
+      project.projectId,
+      244,
+      'run_hist_122b_msg_assistant_extra',
+      'run_hist_122',
+      'gpt-4o-mini',
+      'openai',
+      'assistant',
+      122,
+      JSON.stringify([{ type: 'text', text: '准备进入第 123 轮构建检查。' }]),
+      baseTs + 244_000
+    );
+    insertStmt.run(
+      agent.agentId,
+      project.projectId,
+      245,
+      'run-f7529a4cef41_msg_user_123',
+      'run-f7529a4cef41',
+      'gpt-4o-mini',
+      'openai',
+      'user',
+      123,
+      JSON.stringify([{ type: 'text', text: '执行构建并汇报状态' }]),
+      baseTs + 245_000
+    );
+    // Exact reproduction: seq_order 246 = assistant([thinking, text, tool_call]) interrupted by v0.5.0 -> v0.5.1 update!
+    insertStmt.run(
+      agent.agentId,
+      project.projectId,
+      246,
+      'run-f7529a4cef41_msg_assistant_123',
+      'run-f7529a4cef41',
+      'gpt-4o-mini',
+      'openai',
+      'assistant',
+      123,
+      JSON.stringify([
+        { type: 'thinking', thinking: '先检查当前工作区构建状态。' },
+        { type: 'text', text: '正在执行构建检查命令...' },
+        {
+          type: 'tool_call',
+          callId: 'call_orphan_246',
+          toolName: 'bash_exec',
+          args: { command: 'echo build-check' }
+        }
+      ]),
+      baseTs + 246_000
+    );
+    // seq_order 247 = user("继续") persisted when user tried to continue after restart!
+    insertStmt.run(
+      agent.agentId,
+      project.projectId,
+      247,
+      'client_continue_247',
+      'run_failed_continue',
+      'gpt-4o-mini',
+      'openai',
+      'user',
+      124,
+      JSON.stringify([{ type: 'text', text: '继续' }]),
+      baseTs + 247_000
+    );
+    rawDb.close();
+
+    // 2. Boot v0.5.2 OrchestratorStore -> constructor MUST immediately self-heal seq_order 246 -> 247 in SQLite!
+    const healedStore = new OrchestratorStore(dbPath);
+    const orch = new LocalWorkspaceOrchestrator({ store: healedStore });
+    orchestratorsToClose.push(orch);
+
+    expect(healedStore.interruptedHistoryHealSummary).toEqual({
+      healedAgents: 1,
+      repairedToolCalls: 1
+    });
+
+    const persistedAfterBoot = healedStore.listAgentMessagesWithMeta(agent.agentId);
+    expect(persistedAfterBoot).toHaveLength(249);
+    expect(persistedAfterBoot[246]?.message.id).toBe('run-f7529a4cef41_msg_assistant_123');
+    expect(persistedAfterBoot[246]?.message.role).toBe('assistant');
+    expect(persistedAfterBoot[247]?.message.role).toBe('tool');
+    expect(persistedAfterBoot[247]?.runId).toBe('run-f7529a4cef41');
+    expect(persistedAfterBoot[247]?.modelId).toBe('gpt-4o-mini');
+    expect(persistedAfterBoot[247]?.message.blocks).toEqual([
+      {
+        type: 'tool_result',
+        callId: 'call_orphan_246',
+        toolName: 'bash_exec',
+        content: INTERRUPTED_TOOL_RESULT_CONTENT,
+        isError: true
+      }
+    ]);
+    expect(persistedAfterBoot[248]?.message.id).toBe('client_continue_247');
+    expect(persistedAfterBoot[248]?.message.role).toBe('user');
+
+    // 3. Strict OpenAI-style validator provider: throws HTTP 400 if ANY assistant tool_call lacks an immediately following tool_result
+    const capturedRequests: InferenceRequest[] = [];
+    const strictValidatorProvider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+        capturedRequests.push(req);
+        for (let idx = 0; idx < req.messages.length; idx += 1) {
+          const m = req.messages[idx]!;
+          if (m.role !== 'assistant') continue;
+          const tcs = m.blocks.filter((b) => b.type === 'tool_call');
+          if (tcs.length === 0) continue;
+          const next = req.messages[idx + 1];
+          if (!next || next.role !== 'tool') {
+            throw new Error(
+              `400 An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. Missing after index ${idx}`
+            );
+          }
+          const answered = new Set(
+            next.blocks
+              .filter((b): b is Extract<typeof b, { type: 'tool_result' }> => b.type === 'tool_result')
+              .map((b) => b.callId)
+          );
+          for (const tc of tcs) {
+            if (tc.type === 'tool_call' && !answered.has(tc.callId)) {
+              throw new Error(`400 tool_call_id ${tc.callId} did not have response messages`);
+            }
+          }
+        }
+        yield { type: 'text_delta', delta: '检测到中断工具调用已修复，现已无缝继续完成构建检查。' };
+        yield {
+          type: 'usage',
+          usage: { inputTokens: 120, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 24 }
+        };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    };
+
+    const testModel: ModelProfile = {
+      id: 'gpt-4o-mini',
+      displayName: 'GPT-4o Mini',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 96_000,
+      maxOutputTokens: 4_096,
+      trustDomain: 'public_cloud',
+      capabilities: {
+        tools: true,
+        thinking: false,
+        vision: false,
+        promptCaching: true
+      }
+    };
+
+    const host = new AgentSessionHost({
+      orchestrator: orch,
+      provider: strictValidatorProvider,
+      modelRegistry: { 'gpt-4o-mini': testModel }
+    });
+
+    // User retries sending "继续" -> must deduplicate trailing unanswered "继续" instead of piling two "继续" rows!
+    const sendRes = await host.sendPrompt({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: '继续'
+    });
+    const summary = await host.waitForRun(sendRes.runId);
+    expect(summary?.finalLifecycleState).toBe('WAITING');
+    expect(capturedRequests).toHaveLength(1);
+
+    const finalStored = healedStore.listAgentMessages(agent.agentId);
+    // 246 (assistant tool_call) -> 247 (healed tool_result) -> 248 (single deduplicated user "继续") -> 249 (new assistant reply)
+    expect(finalStored).toHaveLength(250);
+    const tailSlice = finalStored.slice(-4);
+    expect(tailSlice.map((m) => m.role)).toEqual(['assistant', 'tool', 'user', 'assistant']);
+    const continueTexts = tailSlice
+      .filter((m) => m.role === 'user')
+      .map((m) =>
+        m.blocks
+          .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+          .map((b) => b.text)
+          .join('')
+      );
+    expect(continueTexts).toEqual(['继续']);
+
+    host.close();
+  });
+
+  it('seamlessly auto-resumes a recent WORKING agent after daemon restart / app update without creating fake visible user bubbles', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const root = await makeTempDir('ca-v052-autoresume-');
+    const dataDir = join(root, 'fugue-data');
+    const workspaceRoot = join(root, 'project-repo');
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(workspaceRoot, { recursive: true });
+
+    const nowTs = Date.now();
+
+    // 1. Seed pre-update SQLite database in `dataDir`: Agent was actively WORKING mid-tool-call
+    //    when the user clicked "Restart to Update" (no tool_result or run.finished written yet).
+    const preUpdateStore = new OrchestratorStore(join(dataDir, 'orchestrator.sqlite'));
+    const preUpdateOrch = new LocalWorkspaceOrchestrator({ store: preUpdateStore });
+    const project = await preUpdateOrch.registerProject('AutoResumeApp', workspaceRoot);
+    const agent = await preUpdateOrch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Release-Builder',
+      modelId: 'gpt-4.1',
+      lifecycleState: 'WORKING'
+    });
+    preUpdateOrch.recordEvent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: 'run_before_update',
+      timestamp: nowTs - 8_000,
+      payload: {
+        type: 'run.started',
+        modelId: 'gpt-4.1',
+        workspaceRoot
+      }
+    });
+    preUpdateOrch.recordEvent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: 'run_before_update',
+      timestamp: nowTs - 7_500,
+      payload: {
+        type: 'message.user',
+        messageId: 'msg_user_initial_task',
+        turn: 1,
+        text: '请整理模块结构并输出重构完成报告',
+        source: 'user'
+      }
+    });
+    preUpdateOrch.recordEvent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: 'run_before_update',
+      timestamp: nowTs - 4_000,
+      payload: {
+        type: 'tool.started',
+        callId: 'call_interrupted_by_update',
+        toolName: 'list_files',
+        args: { path: '.' }
+      }
+    });
+    preUpdateOrch.close();
+
+    // Write the exact mid-tool-call `session_messages` rows directly (simulating process exit mid-tool)
+    const rawDb = new DatabaseSync(join(dataDir, 'orchestrator.sqlite'));
+    const ins = rawDb.prepare(
+      `INSERT INTO session_messages (
+         agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
+         role, turn_index, blocks_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    ins.run(
+      agent.agentId,
+      project.projectId,
+      0,
+      'msg_user_initial_task',
+      'run_before_update',
+      'gpt-4o-mini',
+      'openai',
+      'user',
+      1,
+      JSON.stringify([{ type: 'text', text: '请整理模块结构并输出重构完成报告' }]),
+      nowTs - 7_500
+    );
+    ins.run(
+      agent.agentId,
+      project.projectId,
+      1,
+      'run_before_update_msg_assistant_1',
+      'run_before_update',
+      'gpt-4o-mini',
+      'openai',
+      'assistant',
+      1,
+      JSON.stringify([
+        { type: 'text', text: '正在扫描工程目录结构...' },
+        {
+          type: 'tool_call',
+          callId: 'call_interrupted_by_update',
+          toolName: 'list_files',
+          args: { path: '.' }
+        }
+      ]),
+      nowTs - 4_000
+    );
+    rawDb.close();
+
+    // 2. Boot new v0.5.2 daemon (`startLocalDaemonFromEnv`) on the same dataDir!
+    let autoResumeReqSnapshot: InferenceRequest | undefined;
+    let resolveAutoResumeDone!: (runId: string) => void;
+    const autoResumeDone = new Promise<string>((resolve) => {
+      resolveAutoResumeDone = resolve;
+    });
+
+    let providerInvocationCount = 0;
+    const postUpdateProvider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+        providerInvocationCount += 1;
+        if (providerInvocationCount === 1) {
+          autoResumeReqSnapshot = req;
+          // Verify orphan tool_call was healed BEFORE reaching provider!
+          const assistantWithTool = req.messages.find((m) =>
+            m.blocks.some(
+              (b) => b.type === 'tool_call' && b.callId === 'call_interrupted_by_update'
+            )
+          );
+          expect(assistantWithTool).toBeDefined();
+          const toolReplyIdx = req.messages.indexOf(assistantWithTool!) + 1;
+          expect(req.messages[toolReplyIdx]?.role).toBe('tool');
+          expect(req.messages[toolReplyIdx]?.blocks).toEqual([
+            {
+              type: 'tool_result',
+              callId: 'call_interrupted_by_update',
+              toolName: 'list_files',
+              content: INTERRUPTED_TOOL_RESULT_CONTENT,
+              isError: true
+            }
+          ]);
+        }
+
+        yield {
+          type: 'text_delta',
+          delta: '应用更新重启后已自动恢复上下文并完成重构报告输出。'
+        };
+        yield {
+          type: 'usage',
+          usage: { inputTokens: 85, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 22 }
+        };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    };
+
+    const liveEmittedEvents: EventEnvelope[] = [];
+    const daemon = await startLocalDaemonFromEnv(
+      {
+        FUGUE_DATA_DIR: dataDir,
+        FUGUE_DAEMON_PORT: '0',
+        FUGUE_DAEMON_TOKEN: randomBytes(24).toString('hex')
+      },
+      {
+        emitBeaconToStdout: false,
+        provider: postUpdateProvider,
+        autoResumeOnStartup: true,
+        autoResumeDelayMs: 25
+      }
+    );
+
+    const unsub = daemon.orchestrator.onEvent((ev) => {
+      if (ev.agentId === agent.agentId) {
+        liveEmittedEvents.push(ev);
+        if (ev.payload.type === 'run.finished' && ev.payload.status === 'completed') {
+          resolveAutoResumeDone(ev.runId);
+        }
+      }
+    });
+
+    try {
+      const resumedRunId = await autoResumeDone;
+      await daemon.sessionHost.waitForRun(resumedRunId);
+
+      expect(autoResumeReqSnapshot).toBeDefined();
+      // Verify ZERO `message.user` SSE events were broadcast during the system auto-resume run!
+      expect(liveEmittedEvents.filter((ev) => ev.payload.type === 'message.user')).toHaveLength(0);
+      expect(daemon.store.getAgent(agent.agentId)?.lifecycleState).toBe('WAITING');
+
+      // Verify `session.getHistory` contains ZERO fake user bubbles (only the 1 real initial user message!)
+      const history = daemon.store.getAgentHistory(project.projectId, agent.agentId);
+      const userChatBubbles = history.messages.filter((m) => m.role === 'user');
+      expect(userChatBubbles).toHaveLength(1);
+      expect(userChatBubbles[0]?.text).toBe('请整理模块结构并输出重构完成报告');
+      expect(
+        history.messages.some((m) => m.text.includes(AUTO_RESUME_PROMPT_PREFIX))
+      ).toBe(false);
+
+      const assistantBubbles = history.messages.filter((m) => m.role === 'assistant');
+      expect(
+        assistantBubbles.some((m) =>
+          m.text.includes('应用更新重启后已自动恢复上下文并完成重构报告输出。')
+        )
+      ).toBe(true);
+      // Interrupted tool step from before the restart must be reconciled to 'failed' (NOT stuck in 'running')
+      const interruptedStep = assistantBubbles
+        .flatMap((m) => m.toolSteps ?? [])
+        .find((s) => s.callId === 'call_interrupted_by_update');
+      expect(interruptedStep?.status).toBe('failed');
+      expect(interruptedStep?.ok).toBe(false);
+
+      // Sub-case: interrupted WORKING agent whose tail ALREADY has an unanswered real user prompt ("继续")
+      // resumes directly from that prompt without duplicating it!
+      const trailingUserAgent = await daemon.orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'Trailing-User-Worker',
+        modelId: 'gpt-4.1',
+        lifecycleState: 'WORKING'
+      });
+      daemon.store.replaceAgentMessages({
+        projectId: project.projectId,
+        agentId: trailingUserAgent.agentId,
+        messages: [
+          {
+            id: 'trail_user_continue',
+            role: 'user',
+            turnIndex: 1,
+            blocks: [{ type: 'text', text: '继续' }],
+            createdAt: Date.now() - 2_000
+          }
+        ],
+        runId: 'run_interrupted_send',
+        modelId: 'gpt-4.1'
+      });
+      const trailingClaims = daemon.orchestrator.claimInterruptedAgents();
+      expect(trailingClaims.map((c) => c.agent.agentId)).toEqual([trailingUserAgent.agentId]);
+      const trailingResumed = await daemon.sessionHost.autoResumeInterruptedAgents(trailingClaims);
+      expect(trailingResumed.resumedAgentIds).toEqual([trailingUserAgent.agentId]);
+      await daemon.sessionHost.waitForRun(
+        trailingResumed.runIdsByAgentId[trailingUserAgent.agentId]!
+      );
+      const trailingMessages = daemon.store.listAgentMessages(trailingUserAgent.agentId);
+      expect(trailingMessages.map((m) => m.role)).toEqual(['user', 'assistant']);
+      expect(trailingMessages[0]?.id).toBe('trail_user_continue');
+    } finally {
+      unsub();
+      await daemon.shutdown();
+    }
+  });
+
+  it('heals stale WORKING agents older than 30 minutes and resets them to WAITING without firing surprise LLM calls', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const root = await makeTempDir('ca-v052-stale-skip-');
+    const dataDir = join(root, 'fugue-data-stale');
+    const workspaceRoot = join(root, 'stale-repo');
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(workspaceRoot, { recursive: true });
+
+    const fixedNow = 1_770_000_000_000;
+    const staleCreatedAt = fixedNow - (MAX_AUTO_RESUME_AGE_MS + 5 * 60 * 1_000); // 35 minutes old
+
+    const seedStore = new OrchestratorStore(join(dataDir, 'orchestrator.sqlite'));
+    const seedOrch = new LocalWorkspaceOrchestrator({ store: seedStore, now: () => staleCreatedAt });
+    const project = await seedOrch.registerProject('StaleSessionRepo', workspaceRoot);
+    const staleAgent = await seedOrch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Yesterday-Worker',
+      modelId: 'gpt-4.1',
+      lifecycleState: 'WORKING'
+    });
+    const manualAskAgent = await seedOrch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Manual-Ask-Worker',
+      modelId: 'gpt-4.1',
+      permissionMode: 'ask',
+      lifecycleState: 'AWAITING_APPROVAL'
+    });
+    seedOrch.close();
+
+    const rawDb = new DatabaseSync(join(dataDir, 'orchestrator.sqlite'));
+    const ins = rawDb.prepare(
+      `INSERT INTO session_messages (
+         agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
+         role, turn_index, blocks_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    ins.run(
+      staleAgent.agentId,
+      project.projectId,
+      0,
+      'stale_user_1',
+      'run_stale_1',
+      'gpt-4o-mini',
+      'openai',
+      'user',
+      1,
+      JSON.stringify([{ type: 'text', text: '35 分钟前的旧任务' }]),
+      staleCreatedAt
+    );
+    ins.run(
+      staleAgent.agentId,
+      project.projectId,
+      1,
+      'run_stale_1_msg_assistant_1',
+      'run_stale_1',
+      'gpt-4o-mini',
+      'openai',
+      'assistant',
+      1,
+      JSON.stringify([
+        {
+          type: 'tool_call',
+          callId: 'call_stale_orphan',
+          toolName: 'read_file',
+          args: { path: 'README.md' }
+        }
+      ]),
+      staleCreatedAt
+    );
+    ins.run(
+      manualAskAgent.agentId,
+      project.projectId,
+      0,
+      'ask_user_1',
+      'run_ask_1',
+      'gpt-4o-mini',
+      'openai',
+      'user',
+      1,
+      JSON.stringify([{ type: 'text', text: '需要人工逐条审批的任务' }]),
+      fixedNow - 5_000
+    );
+    rawDb.close();
+
+    let llmCallCount = 0;
+    const countingProvider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference(): AsyncIterable<ProviderStreamChunk> {
+        llmCallCount += 1;
+        yield { type: 'text_delta', delta: 'Should never be called!' };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    };
+
+    const daemon = await startLocalDaemonFromEnv(
+      {
+        FUGUE_DATA_DIR: dataDir,
+        FUGUE_DAEMON_PORT: '0',
+        FUGUE_DAEMON_TOKEN: randomBytes(24).toString('hex')
+      },
+      {
+        emitBeaconToStdout: false,
+        provider: countingProvider,
+        autoResumeOnStartup: true,
+        autoResumeDelayMs: 15,
+        now: () => fixedNow
+      }
+    );
+
+    try {
+      await new Promise((r) => setTimeout(r, 75));
+
+      // ZERO surprise LLM calls for >30m stale WORKING agent or 'ask'-mode AWAITING_APPROVAL agent!
+      expect(llmCallCount).toBe(0);
+      expect(daemon.store.getAgent(staleAgent.agentId)?.lifecycleState).toBe('WAITING');
+      expect(daemon.store.getAgent(manualAskAgent.agentId)?.lifecycleState).toBe('WAITING');
+
+      // Yet the stale agent's orphan tool_call IS already healed in SQLite so manual follow-up never 400s!
+      const healedMsgs = daemon.store.listAgentMessages(staleAgent.agentId);
+      expect(healedMsgs).toHaveLength(3);
+      expect(healedMsgs[2]?.role).toBe('tool');
+      expect(healedMsgs[2]?.blocks).toEqual([
+        {
+          type: 'tool_result',
+          callId: 'call_stale_orphan',
+          toolName: 'read_file',
+          content: INTERRUPTED_TOOL_RESULT_CONTENT,
+          isError: true
+        }
+      ]);
+    } finally {
+      await daemon.shutdown();
+    }
   });
 });
