@@ -56,11 +56,11 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.platforms }}" == "macos-arm64" ]]; then
             cat <<'EOF' >> "$GITHUB_OUTPUT"
-          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15","arch":"arm64","builder_args":"--mac --arm64 --publish never","app_dir":"apps/desktop/release/mac-arm64","artifact_glob":"apps/desktop/release/*.dmg"}]}
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15-intel","arch":"arm64","builder_args":"--mac --arm64 --publish never","app_dir":"apps/desktop/release/mac-arm64","artifact_glob":"apps/desktop/release/*.dmg"}]}
           EOF
           else
             cat <<'EOF' >> "$GITHUB_OUTPUT"
-          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15","arch":"arm64","builder_args":"--mac --arm64 --publish never","app_dir":"apps/desktop/release/mac-arm64","artifact_glob":"apps/desktop/release/*.dmg"},{"id":"macos-x64","label":"macOS Intel (.dmg)","artifact_name":"fugue-macos-x64","os":"macos-15","arch":"x64","builder_args":"--mac --x64 --publish never","app_dir":"apps/desktop/release/mac","artifact_glob":"apps/desktop/release/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.exe)","artifact_name":"fugue-windows-x64","os":"windows-latest","arch":"x64","builder_args":"--win --x64 --publish never","app_dir":"apps/desktop/release/win-unpacked","artifact_glob":"apps/desktop/release/*.exe"}]}
+          matrix={"include":[{"id":"macos-arm64","label":"macOS Apple Silicon (.dmg)","artifact_name":"fugue-macos-arm64","os":"macos-15-intel","arch":"arm64","builder_args":"--mac --arm64 --publish never","app_dir":"apps/desktop/release/mac-arm64","artifact_glob":"apps/desktop/release/*.dmg"},{"id":"macos-x64","label":"macOS Intel (.dmg)","artifact_name":"fugue-macos-x64","os":"macos-15-intel","arch":"x64","builder_args":"--mac --x64 --publish never","app_dir":"apps/desktop/release/mac","artifact_glob":"apps/desktop/release/*.dmg"},{"id":"windows-x64","label":"Windows x64 (.exe)","artifact_name":"fugue-windows-x64","os":"windows-latest","arch":"x64","builder_args":"--win --x64 --publish never","app_dir":"apps/desktop/release/win-unpacked","artifact_glob":"apps/desktop/release/*.exe"}]}
           EOF
           fi
 
@@ -149,6 +149,8 @@ jobs:
         shell: bash
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+          TARGET_ARCH: ${{ matrix.arch }}
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
           ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
@@ -163,6 +165,34 @@ jobs:
           mkdir -p apps/desktop/node_modules
           cp -RLp "$STAGE_DIR/node_modules/." apps/desktop/node_modules/
           rm -rf "$STAGE_DIR"
+
+          # Ensure exact target-arch @lydell/node-pty prebuild is materialized (supports cross-arch packaging,
+          # e.g. macos-15-intel x64 runner packaging native darwin-arm64 without modifying pnpm-lock.yaml).
+          if [[ "$MATRIX_OS" == macos-* ]]; then
+            TARGET_PTY_PKG="@lydell/node-pty-darwin-${TARGET_ARCH}"
+            TARGET_PTY_DIR="apps/desktop/node_modules/${TARGET_PTY_PKG}"
+            # Strip mismatched macOS arch prebuilds so codesign & app.asar.unpacked contain pure target arch.
+            for other_arch in arm64 x64; do
+              if [[ "$other_arch" != "$TARGET_ARCH" ]]; then
+                rm -rf "apps/desktop/node_modules/@lydell/node-pty-darwin-${other_arch}"
+              fi
+            done
+            if [[ ! -d "$TARGET_PTY_DIR" ]]; then
+              PTY_OPT_VER="$(node -p "require('./apps/desktop/node_modules/@lydell/node-pty/package.json').optionalDependencies['${TARGET_PTY_PKG}'] || ''")"
+              if [[ -z "$PTY_OPT_VER" ]]; then
+                echo "Missing optionalDependency version for ${TARGET_PTY_PKG} in @lydell/node-pty/package.json" >&2
+                exit 1
+              fi
+              echo "Fetching cross-arch prebuild ${TARGET_PTY_PKG}@${PTY_OPT_VER}..."
+              PACK_TMP="${RUNNER_TEMP:-/tmp}/fugue-pty-pack"
+              rm -rf "$PACK_TMP"
+              mkdir -p "$PACK_TMP" "$TARGET_PTY_DIR"
+              TARBALL="$(cd "$PACK_TMP" && npm pack "${TARGET_PTY_PKG}@${PTY_OPT_VER}" --silent | tail -n 1)"
+              tar -xzf "${PACK_TMP}/${TARBALL}" --strip-components=1 -C "$TARGET_PTY_DIR"
+              rm -rf "$PACK_TMP"
+            fi
+          fi
+
           find apps/desktop/node_modules/@lydell -name "spawn-helper" -exec chmod +x {} + 2>/dev/null || true
 
           echo "Verifying flat production runtime modules inside apps/desktop/node_modules..."
@@ -171,6 +201,7 @@ jobs:
             const path = require("node:path");
             const { createRequire } = require("node:module");
             const base = fs.realpathSync(path.resolve("apps/desktop/node_modules"));
+            const targetArch = process.env.TARGET_ARCH || process.arch;
 
             for (const rel of ["electron-updater", "@lydell/node-pty"]) {
               const dir = path.join(base, rel);
@@ -189,8 +220,19 @@ jobs:
               }
             }
 
-            const pty = require(path.join(base, "@lydell/node-pty"));
-            console.log("PROD_DEPS_OK", "pty=" + typeof pty.spawn);
+            if (process.platform === "darwin") {
+              const archPkgDir = path.join(base, "@lydell", `node-pty-darwin-${targetArch}`);
+              if (!fs.existsSync(path.join(archPkgDir, "package.json"))) {
+                throw new Error(`Missing target macOS node-pty prebuild package: ${archPkgDir}`);
+              }
+            }
+
+            if (process.arch === targetArch) {
+              const pty = require(path.join(base, "@lydell/node-pty"));
+              console.log("PROD_DEPS_OK (native)", "pty=" + typeof pty.spawn);
+            } else {
+              console.log(`PROD_DEPS_OK (cross-arch host=${process.arch} -> target=${targetArch})`);
+            }
           '
           ls -la apps/desktop/node_modules/@lydell
 
@@ -211,23 +253,95 @@ jobs:
           CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: ../../node_modules/.bin/electron-builder ${{ matrix.builder_args }} -c.electronVersion="${{ steps.electron_meta.outputs.electron_version }}"
 
-      - name: Verify packaged macOS Electron bundle & built-in Node runtime
+      - name: Verify packaged macOS Electron bundle, Mach-O arch & runtime deps
         if: startsWith(matrix.os, 'macos-')
         shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           APP_PATH="$(pwd)/${{ matrix.app_dir }}/Fugue.app"
           test -d "$APP_PATH"
           test -s "$APP_PATH/Contents/Resources/daemon.mjs"
           test -f "$APP_PATH/Contents/Resources/app.asar"
-          echo "Checking unpacked @lydell/node-pty native assets..."
-          UNPACKED_PTY="$(find "$APP_PATH/Contents/Resources/app.asar.unpacked" \( -name "*.node" -o -name "spawn-helper" \) -print)"
-          echo "$UNPACKED_PTY"
-          test -n "$UNPACKED_PTY"
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            echo "Verifying built-in Electron Node >= 22 + node:sqlite + ASAR runtime deps..."
+
+          HOST_ARCH="$(uname -m)"
+          if [[ "$HOST_ARCH" == "x86_64" ]]; then
+            HOST_ARCH="x64"
+          fi
+          LIPO_ARCH="$TARGET_ARCH"
+          if [[ "$TARGET_ARCH" == "x64" ]]; then
+            LIPO_ARCH="x86_64"
+          fi
+
+          echo "Verifying Mach-O architecture (${LIPO_ARCH}) on Fugue executable..."
+          FUGUE_ARCHS="$(lipo -archs "$APP_PATH/Contents/MacOS/Fugue")"
+          echo "  Fugue binary archs: ${FUGUE_ARCHS}"
+          file "$APP_PATH/Contents/MacOS/Fugue"
+          if [[ " ${FUGUE_ARCHS} " != *" ${LIPO_ARCH} "* ]]; then
+            echo "Expected ${LIPO_ARCH} in Fugue binary, got: ${FUGUE_ARCHS}" >&2
+            exit 1
+          fi
+
+          echo "Checking unpacked @lydell/node-pty native assets (${LIPO_ARCH})..."
+          PTY_NODES=()
+          SPAWN_HELPERS=()
+          while IFS= read -r bin_path; do
+            [[ -z "$bin_path" ]] && continue
+            echo "  - ${bin_path} ($(lipo -archs "$bin_path"))"
+            BIN_ARCHS="$(lipo -archs "$bin_path")"
+            if [[ " ${BIN_ARCHS} " != *" ${LIPO_ARCH} "* ]]; then
+              echo "Expected ${LIPO_ARCH} in ${bin_path}, got: ${BIN_ARCHS}" >&2
+              exit 1
+            fi
+            if [[ "$bin_path" == *.node ]]; then
+              PTY_NODES+=("$bin_path")
+            else
+              SPAWN_HELPERS+=("$bin_path")
+            fi
+          done < <(find "$APP_PATH/Contents/Resources/app.asar.unpacked" \( -name "*.node" -o -name "spawn-helper" \) -print)
+
+          if [[ ${#PTY_NODES[@]} -eq 0 || ${#SPAWN_HELPERS[@]} -eq 0 ]]; then
+            echo "Expected both pty.node and spawn-helper inside app.asar.unpacked!" >&2
+            exit 1
+          fi
+
+          echo "Verifying ASAR index contains runtime modules (electron-updater, builder-util-runtime, @lydell/node-pty)..."
+          node -e '
+            const fs = require("node:fs");
+            const asarPath = process.argv[1];
+            const targetArch = process.env.TARGET_ARCH;
+            const fd = fs.openSync(asarPath, "r");
+            try {
+              const hdr = Buffer.alloc(16);
+              fs.readSync(fd, hdr, 0, 16, 0);
+              const jsonLen = hdr.readUInt32LE(12);
+              const jsonBuf = Buffer.alloc(jsonLen);
+              fs.readSync(fd, jsonBuf, 0, jsonLen, 16);
+              const index = JSON.parse(jsonBuf.toString("utf8"));
+              const nm = index?.files?.node_modules?.files;
+              if (!nm) throw new Error("Missing node_modules inside app.asar");
+              const required = [
+                Boolean(nm["electron-updater"]?.files?.["package.json"]),
+                Boolean(nm["builder-util-runtime"]?.files?.["package.json"]),
+                Boolean(nm["@lydell"]?.files?.["node-pty"]?.files?.["package.json"]),
+                Boolean(nm["@lydell"]?.files?.[`node-pty-darwin-${targetArch}`]?.files?.["package.json"])
+              ];
+              if (required.some((ok) => !ok)) {
+                throw new Error("Missing required production module in app.asar: " + JSON.stringify(required));
+              }
+              console.log(`ASAR_INDEX_OK target=${targetArch} pty=node-pty-darwin-${targetArch} updater=true`);
+            } finally {
+              fs.closeSync(fd);
+            }
+          ' "$APP_PATH/Contents/Resources/app.asar"
+
+          if [[ "$HOST_ARCH" == "$TARGET_ARCH" ]]; then
+            echo "Verifying built-in Electron Node >= 22 + node:sqlite + ASAR runtime deps on native host (${HOST_ARCH})..."
             ELECTRON_RUN_AS_NODE=1 "$APP_PATH/Contents/MacOS/Fugue" -e \
               "const major = Number(process.versions.node.split('.')[0]); if (!Number.isFinite(major) || major < 22) throw new Error('Expected Node >= 22, got ' + process.versions.node); const s = require('node:sqlite'); const asar = process.argv[1] + '/Contents/Resources/app.asar'; const p = require(asar + '/node_modules/@lydell/node-pty'); const uPath = require.resolve(asar + '/node_modules/electron-updater'); const bPath = require.resolve(asar + '/node_modules/builder-util-runtime'); console.log('ELECTRON_NODE=' + process.versions.node + ' SQLITE=' + typeof s.DatabaseSync + ' PTY=' + typeof p.spawn + ' UPDATER=' + Boolean(uPath && bPath));" "$APP_PATH"
+          else
+            echo "Cross-arch macOS package verified cleanly (host=${HOST_ARCH} -> target=${TARGET_ARCH}, Mach-O ${LIPO_ARCH} + ASAR index PASS)."
           fi
 
       - name: Notarize, staple, re-zip & generate per-arch latest-mac fragment
