@@ -210,7 +210,7 @@ jobs:
           test -s "$APP_PATH/Contents/Resources/daemon.mjs"
           test -f "$APP_PATH/Contents/Resources/app.asar"
           echo "Checking unpacked @lydell/node-pty native assets..."
-          UNPACKED_PTY="$(find "$APP_PATH/Contents/Resources/app.asar.unpacked" -maxdepth 6 \( -name "*.node" -o -name "spawn-helper" \) -print)"
+          UNPACKED_PTY="$(find "$APP_PATH/Contents/Resources/app.asar.unpacked" \( -name "*.node" -o -name "spawn-helper" \) -print)"
           echo "$UNPACKED_PTY"
           test -n "$UNPACKED_PTY"
           if [[ "${{ matrix.arch }}" == "arm64" ]]; then
