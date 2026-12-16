@@ -93,6 +93,7 @@ export {
   browserHideAll,
   browserTabAction,
   browserTabBounds,
+  browserTabBoundsFast,
   browserTabClose,
   browserTabNavigate,
   browserTabOpen,

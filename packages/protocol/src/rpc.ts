@@ -210,6 +210,8 @@ export interface PersistedPendingApproval {
   requestedAt: number;
 }
 
+export type PersistedChatMessage = PersistedChatItem;
+
 export interface SessionGetHistoryRpcParams {
   projectId: string;
   agentId: string;
@@ -261,6 +263,28 @@ export interface SessionAbortRpcParams {
 export interface SessionAbortRpcResult {
   ok: boolean;
   aborted: boolean;
+}
+
+export interface SessionRewindToMessageRpcParams {
+  agentId: string;
+  messageId: string;
+  /** Optional projectId for explicit cross-project validation (inferred from agentId when omitted). */
+  projectId?: string;
+}
+
+export interface SessionRewindToMessageRpcResult {
+  agentId: string;
+  projectId: string;
+  removedCount: number;
+  rewoundText: string;
+  remainingMessages: PersistedChatItem[];
+}
+
+export interface AgentForkRpcParams {
+  agentId: string;
+  /** Optional message ID (canonical `session_messages.message_id` or live `stream-<agentId>-<runId>-<turn>`) to clone up to and including; clones full history when omitted. */
+  upToMessageId?: string;
+  displayName?: string;
 }
 
 export interface CollabListBoardMessagesRpcParams {

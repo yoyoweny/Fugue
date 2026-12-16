@@ -31,6 +31,7 @@ import {
   resolveModelThinkingSupport,
   type AccessClearanceTier,
   type AgentEngineType,
+  type AgentForkRpcParams,
   type AgentInstanceSummary,
   type AgentLifecycleState,
   type AnchoredStateCard,
@@ -56,6 +57,8 @@ import {
   type SessionApproveToolRpcParams,
   type SessionApproveToolRpcResult,
   type SessionGoalAnchor,
+  type SessionRewindToMessageRpcParams,
+  type SessionRewindToMessageRpcResult,
   type SessionSendRpcParams,
   type SessionSendRpcResult,
   type SessionSideChatRpcParams,
@@ -68,6 +71,11 @@ import {
 } from '@fugue/protocol';
 import { createCollaborationTools } from './collab-tools.js';
 import { InMemoryFileLeaseCoordinator } from './file-lease.js';
+import {
+  createPeerTools,
+  type PeerMessageDeliveryParams,
+  type PeerMessageDeliveryResult
+} from './peer-tools.js';
 import {
   CrossProjectIsolationError,
   GENERAL_WORKSPACE_PROJECT_ID,
@@ -837,6 +845,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   private readonly modelRegistry = new Map<string, ModelProfile>();
   private readonly agentModelOverrides = new Map<string, ModelProfile>();
   private readonly agentReasoningEfforts = new Map<string, ReasoningEffortLevel>();
+  private readonly activePeerDepthByAgent = new Map<string, number>();
   private readonly baseToolsOption?: SandboxedTool[] | ToolSetFactory;
   private readonly generalToolsOption?: SandboxedTool[] | ToolSetFactory;
   private swarmEngine?: SwarmEngine;
@@ -1304,6 +1313,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     this.agentModelOverrides.delete(trimmed);
     this.agentClearanceOverrides.delete(trimmed);
     this.agentReasoningEfforts.delete(trimmed);
+    this.activePeerDepthByAgent.delete(trimmed);
 
     const projectId = agent?.projectId ?? activeRun?.projectId;
     if (projectId) {
@@ -1448,6 +1458,468 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       return undefined;
     }
     return promise;
+  }
+
+  getActivePeerDepth(agentId: string): number {
+    return this.activePeerDepthByAgent.get(agentId) ?? 0;
+  }
+
+  /**
+   * Rewinds an agent's session strictly before `messageId` (which must reference a `user`
+   * message), aborting any active run, truncating persisted & in-memory messages, clearing
+   * stale post-rewind compaction/anchor state, and emitting `session.rewound`.
+   */
+  async rewindToMessage(
+    params: SessionRewindToMessageRpcParams
+  ): Promise<SessionRewindToMessageRpcResult> {
+    const targetAgentId = params.agentId.trim();
+    const targetMessageId = params.messageId.trim();
+    if (!targetAgentId || !targetMessageId) {
+      throw new OrchestratorValidationError('rewindToMessage requires non-empty agentId and messageId.');
+    }
+
+    const agent = this.orchestrator.store.getAgent(targetAgentId);
+    if (!agent) {
+      throw new OrchestratorNotFoundError(`Agent not found: ${targetAgentId}`);
+    }
+    if (params.projectId !== undefined && params.projectId !== agent.projectId) {
+      throw new CrossProjectIsolationError(
+        `Cross-project isolation violation: agent "${targetAgentId}" belongs to project "${agent.projectId}", not "${params.projectId}".`
+      );
+    }
+    const project = this.orchestrator.store.getProject(agent.projectId);
+    if (!project) {
+      throw new OrchestratorNotFoundError(`Project not found: ${agent.projectId}`);
+    }
+
+    // 1. Abort any active run cleanly and drop queued follow-ups before truncating
+    const session = this.getOrCreateSession(agent.agentId);
+    session.inbox.length = 0;
+    session.pendingSteeringFollowup = false;
+    session.pendingSteeringOptions = undefined;
+    if (session.activeRun) {
+      await this.abortAgent({ projectId: agent.projectId, agentId: agent.agentId });
+      await this.waitForAgentIdle(agent.agentId);
+    }
+
+    // 2. Locate targetMessageId in canonical SQLite session_messages (or rolled-back tail event_log)
+    const stored = this.orchestrator.store.listAgentMessagesWithMeta(agent.agentId);
+    const targetIdx = stored.findIndex((entry) => entry.message.id === targetMessageId);
+    let rewoundText: string;
+    let removedCount: number;
+    let remainingCanonical: CanonicalMessage[];
+
+    if (targetIdx >= 0) {
+      const targetEntry = stored[targetIdx]!;
+      if (targetEntry.message.role !== 'user') {
+        throw new OrchestratorValidationError(
+          `Message "${targetMessageId}" is not a user message (role="${targetEntry.message.role}"); rewind requires a user message.`
+        );
+      }
+      rewoundText = targetEntry.message.blocks
+        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n');
+      remainingCanonical = stored.slice(0, targetIdx).map((e) => e.message);
+      removedCount = stored.length - targetIdx;
+    } else {
+      // Fallback: user message from a failed/aborted latest run rolled back out of session_messages
+      const events = this.orchestrator.store.listAgentEvents(agent.projectId, agent.agentId, {
+        excludeDeltas: true
+      });
+      let matchedUserText: string | undefined;
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i];
+        if (ev?.payload.type === 'message.user' && ev.payload.messageId === targetMessageId) {
+          matchedUserText = ev.payload.text;
+          break;
+        }
+      }
+      if (matchedUserText === undefined) {
+        throw new OrchestratorNotFoundError(
+          `Message "${targetMessageId}" not found for agent "${targetAgentId}".`
+        );
+      }
+      rewoundText = matchedUserText;
+      remainingCanonical = stored.map((e) => e.message);
+      removedCount = 1;
+    }
+
+    // 3. Persist truncated canonical ledger & reset in-memory runtime/compaction caches
+    this.orchestrator.store.replaceAgentMessages({
+      projectId: agent.projectId,
+      agentId: agent.agentId,
+      messages: remainingCanonical
+    });
+    session.messages = cloneCanonicalMessages(remainingCanonical);
+    session.inbox.length = 0;
+    session.pendingSteeringFollowup = false;
+    session.pendingSteeringOptions = undefined;
+    session.projectionCache.clearSession(agent.agentId);
+
+    const anchorExt = this.anchors as Tier0AnchorStore & {
+      clearGoalAnchor?(projectId: string, sessionId: string): Promise<void>;
+      clearStateCard?(projectId: string, sessionId: string): Promise<void>;
+      getGoalAnchorPath?(projectId: string, sessionId: string): string;
+      getStateCardPath?(projectId: string, sessionId: string): string;
+    };
+    if (anchorExt.clearStateCard) {
+      await anchorExt.clearStateCard(agent.projectId, agent.agentId).catch(() => {});
+    } else if (anchorExt.getStateCardPath) {
+      await rm(anchorExt.getStateCardPath(agent.projectId, agent.agentId), { force: true }).catch(
+        () => {}
+      );
+    }
+    if (remainingCanonical.length === 0) {
+      if (anchorExt.clearGoalAnchor) {
+        await anchorExt.clearGoalAnchor(agent.projectId, agent.agentId).catch(() => {});
+      } else if (anchorExt.getGoalAnchorPath) {
+        await rm(anchorExt.getGoalAnchorPath(agent.projectId, agent.agentId), {
+          force: true
+        }).catch(() => {});
+      }
+    }
+
+    await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING');
+
+    const rewindEvent = this.orchestrator.recordEvent({
+      projectId: agent.projectId,
+      agentId: agent.agentId,
+      runId: `rewind_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      timestamp: this.nowFn(),
+      payload: {
+        type: 'session.rewound',
+        targetMessageId,
+        removedCount,
+        remainingCount: remainingCanonical.length
+      }
+    });
+    await this.trace.appendEvent(rewindEvent).catch(() => {});
+
+    const refreshedHistory = this.orchestrator.getAgentHistory(agent.projectId, agent.agentId);
+    return {
+      agentId: agent.agentId,
+      projectId: agent.projectId,
+      removedCount,
+      rewoundText,
+      remainingMessages: refreshedHistory.messages
+    };
+  }
+
+  /**
+   * Clones an existing agent into a new sibling agent in the same project, deep-cloning
+   * canonical `session_messages` up to and including `upToMessageId` (or full history when omitted).
+   */
+  async forkAgent(params: AgentForkRpcParams): Promise<AgentInstanceSummary> {
+    const sourceAgentId = params.agentId.trim();
+    if (!sourceAgentId) {
+      throw new OrchestratorValidationError('agent.fork requires a non-empty agentId.');
+    }
+    const source = this.orchestrator.store.getAgent(sourceAgentId);
+    if (!source) {
+      throw new OrchestratorNotFoundError(`Agent not found: ${sourceAgentId}`);
+    }
+
+    const stored = this.orchestrator.store.listAgentMessagesWithMeta(source.agentId);
+    let sliceEnd = stored.length;
+    const rawUpTo = params.upToMessageId?.trim();
+
+    if (rawUpTo && rawUpTo.length > 0) {
+      let matchedIdx = stored.findIndex((entry) => entry.message.id === rawUpTo);
+
+      // Also resolve live-streamed UI IDs (`stream-<agentId>-<runId>-<turn|tools|thinking>`)
+      if (matchedIdx < 0 && rawUpTo.startsWith(`stream-${source.agentId}-`)) {
+        const remainder = rawUpTo.slice(`stream-${source.agentId}-`.length);
+        const lastDash = remainder.lastIndexOf('-');
+        if (lastDash > 0) {
+          const parsedRunId = remainder.slice(0, lastDash);
+          const parsedTail = remainder.slice(lastDash + 1);
+          const runIndices: number[] = [];
+          for (let i = 0; i < stored.length; i += 1) {
+            const entry = stored[i];
+            if (!entry) continue;
+            const entryRunId =
+              entry.runId ??
+              (/^(.+?)_msg_(?:user|assistant|tool)_/.exec(entry.message.id)?.[1] ?? undefined);
+            if (entryRunId === parsedRunId) {
+              runIndices.push(i);
+            }
+          }
+          if (runIndices.length > 0) {
+            if (/^\d+$/.test(parsedTail)) {
+              const targetTurn = Number.parseInt(parsedTail, 10);
+              const exactTurnIdx = [...runIndices]
+                .reverse()
+                .find((idx) => {
+                  const m = stored[idx]?.message;
+                  return m?.role === 'assistant' && m.turnIndex === targetTurn;
+                });
+              if (exactTurnIdx !== undefined) {
+                matchedIdx = exactTurnIdx;
+              } else {
+                const assistantIndices = runIndices.filter(
+                  (idx) => stored[idx]?.message.role === 'assistant'
+                );
+                matchedIdx =
+                  assistantIndices[targetTurn - 1] ??
+                  assistantIndices[assistantIndices.length - 1] ??
+                  runIndices[runIndices.length - 1]!;
+              }
+            } else {
+              matchedIdx = runIndices[runIndices.length - 1]!;
+            }
+          }
+        }
+      }
+
+      if (matchedIdx < 0) {
+        throw new OrchestratorNotFoundError(
+          `Message "${rawUpTo}" not found for agent "${sourceAgentId}".`
+        );
+      }
+
+      sliceEnd = matchedIdx + 1;
+
+      // Preserve tool_call -> tool_result pairing if forking right on a tool-calling assistant turn
+      const boundaryMsg = stored[matchedIdx]?.message;
+      if (boundaryMsg?.role === 'assistant') {
+        const callIds = new Set<string>();
+        for (const b of boundaryMsg.blocks) {
+          if (b.type === 'tool_call') {
+            callIds.add(b.callId);
+          }
+        }
+        while (callIds.size > 0 && sliceEnd < stored.length) {
+          const nextMsg = stored[sliceEnd]?.message;
+          if (!nextMsg || nextMsg.role !== 'tool') {
+            break;
+          }
+          const matchesBoundary = nextMsg.blocks.some(
+            (b) => b.type === 'tool_result' && callIds.has(b.callId)
+          );
+          if (!matchesBoundary) {
+            break;
+          }
+          sliceEnd += 1;
+        }
+      }
+    }
+
+    const customName = params.displayName?.trim();
+    const cleanedBase = source.displayName
+      .replace(/\s*\((?:分支|Fork)\)\s*$/u, '')
+      .trim() || source.displayName;
+    const defaultSuffix = /[\u4e00-\u9fff]/.test(cleanedBase) ? '(分支)' : '(Fork)';
+    const displayName =
+      customName && customName.length > 0 ? customName : `${cleanedBase} ${defaultSuffix}`;
+
+    const forked = await this.orchestrator.createAgent({
+      projectId: source.projectId,
+      displayName,
+      engineType: source.engineType,
+      modelId: source.modelId,
+      isolationMode: 'shared_tree',
+      ...(source.baseBranch !== undefined ? { baseBranch: source.baseBranch } : {}),
+      ...(source.reasoningEffort !== undefined ? { reasoningEffort: source.reasoningEffort } : {}),
+      ...(source.permissionMode !== undefined ? { permissionMode: source.permissionMode } : {})
+    });
+
+    const forkTag = randomUUID().replace(/-/g, '').slice(0, 10);
+    const clonedMessages: CanonicalMessage[] = stored.slice(0, sliceEnd).map((entry, idx) => ({
+      ...structuredClone(entry.message),
+      id: `fork_${forkTag}_${idx}_${entry.message.role}`
+    }));
+
+    if (clonedMessages.length > 0) {
+      this.orchestrator.store.replaceAgentMessages({
+        projectId: forked.projectId,
+        agentId: forked.agentId,
+        messages: clonedMessages,
+        runId: `fork_${forkTag}`,
+        modelId: forked.modelId
+      });
+    }
+
+    return forked;
+  }
+
+  /**
+   * Delivers a peer-to-peer message from one agent to another (waking idle peers or
+   * queuing into active peers) and optionally waits for the target's resulting assistant reply.
+   */
+  async sendPeerMessage(params: PeerMessageDeliveryParams): Promise<PeerMessageDeliveryResult> {
+    const targetAgent = this.orchestrator.store.getAgent(params.targetAgentId);
+    if (!targetAgent) {
+      throw new OrchestratorNotFoundError(`Target peer agent not found: ${params.targetAgentId}`);
+    }
+
+    const formattedPrompt = `[来自协作 Agent「${params.senderName}」(${params.senderAgentId}) 的消息]\n\n${params.message}`;
+    const peerMsgId = `peer_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const prevDepth = this.activePeerDepthByAgent.get(targetAgent.agentId);
+    const restoreDepth = (): void => {
+      if (prevDepth === undefined) {
+        this.activePeerDepthByAgent.delete(targetAgent.agentId);
+      } else {
+        this.activePeerDepthByAgent.set(targetAgent.agentId, prevDepth);
+      }
+    };
+    this.activePeerDepthByAgent.set(targetAgent.agentId, params.nextDepth);
+
+    let lastFinishStatus: 'completed' | 'aborted' | 'failed' = 'completed';
+    let lastFinishError: string | undefined;
+    let deferredDepthCleanup = false;
+    const unsubscribe = params.waitForReply
+      ? this.orchestrator.onEvent((env) => {
+          if (env.agentId !== targetAgent.agentId || env.projectId !== targetAgent.projectId) {
+            return;
+          }
+          if (env.payload.type === 'run.finished') {
+            lastFinishStatus = env.payload.status;
+            lastFinishError = env.payload.error;
+          }
+        })
+      : undefined;
+
+    try {
+      const sendRes = await this.sendPrompt({
+        projectId: targetAgent.projectId,
+        agentId: targetAgent.agentId,
+        prompt: formattedPrompt,
+        clientMessageId: peerMsgId
+      });
+
+      if (!params.waitForReply) {
+        deferredDepthCleanup = true;
+        void this.waitForAgentIdle(targetAgent.agentId).finally(restoreDepth);
+        return {
+          delivered: true,
+          async: true,
+          targetAgentId: targetAgent.agentId,
+          targetName: targetAgent.displayName,
+          runId: sendRes.runId,
+          ...(sendRes.queued ? { queued: true } : {})
+        };
+      }
+
+      const waitStatus = await this.waitForTargetPeerIdle(
+        targetAgent.agentId,
+        params.timeoutMs,
+        params.signal
+      );
+
+      // Extract assistant text produced after peerMsgId
+      const targetMessages = this.getAgentMessages(targetAgent.agentId);
+      let startIdx = targetMessages.findIndex((m) => m.id === peerMsgId);
+      if (startIdx < 0) {
+        for (let i = targetMessages.length - 1; i >= 0; i -= 1) {
+          const msg = targetMessages[i];
+          if (
+            msg?.role === 'user' &&
+            msg.blocks.some((b) => b.type === 'text' && b.text.includes(params.message))
+          ) {
+            startIdx = i;
+            break;
+          }
+        }
+      }
+
+      const replyParts: string[] = [];
+      if (startIdx >= 0) {
+        for (let i = startIdx + 1; i < targetMessages.length; i += 1) {
+          const msg = targetMessages[i];
+          if (msg?.role !== 'assistant') {
+            continue;
+          }
+          const text = msg.blocks
+            .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+            .map((b) => b.text.trim())
+            .filter((t) => t.length > 0)
+            .join('\n');
+          if (text.length > 0) {
+            replyParts.push(text);
+          }
+        }
+      }
+
+      const rawReply = replyParts.join('\n\n').trim();
+      const reply =
+        rawReply.length > 8_000
+          ? `${rawReply.slice(0, 7_999)}…`
+          : rawReply.length > 0
+            ? rawReply
+            : lastFinishError
+              ? `(Target agent error: ${lastFinishError})`
+              : '';
+
+      const status: PeerMessageDeliveryResult['status'] =
+        waitStatus === 'timeout'
+          ? 'timeout'
+          : waitStatus === 'aborted'
+            ? 'aborted'
+            : lastFinishStatus;
+
+      return {
+        delivered: true,
+        targetAgentId: targetAgent.agentId,
+        targetName: targetAgent.displayName,
+        runId: sendRes.runId,
+        reply,
+        status
+      };
+    } finally {
+      unsubscribe?.();
+      if (!deferredDepthCleanup) {
+        restoreDepth();
+      }
+    }
+  }
+
+  private async waitForTargetPeerIdle(
+    agentId: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<'idle' | 'timeout' | 'aborted'> {
+    if (signal?.aborted) {
+      return 'aborted';
+    }
+    const session = this.sessions.get(agentId);
+    if (!session || (!session.activeRun && !session.pendingSteeringFollowup)) {
+      return 'idle';
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const deadlinePromise = new Promise<'timeout' | 'aborted'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), timeoutMs);
+      timer.unref?.();
+      if (signal) {
+        onAbort = () => resolve('aborted');
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+
+    const idlePromise = (async (): Promise<'idle'> => {
+      while (session.activeRun || session.pendingSteeringFollowup) {
+        const active = session.activeRun;
+        if (active) {
+          await active.promise.catch(() => {});
+        } else {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      }
+      return 'idle';
+    })();
+
+    try {
+      return await Promise.race([idlePromise, deadlinePromise]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
   }
 
   async waitForAgentIdle(agentId: string): Promise<void> {
@@ -2897,6 +3369,12 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         ]
       : [];
 
+    const peerTools = createPeerTools(this.orchestrator, this, {
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      displayName: agent.displayName
+    });
+
     const swarmTools =
       this.swarmEngine?.buildSwarmToolsForAgent(project.projectId, agent.agentId, {
         isSwarmMode: Boolean(swarmContext?.swarmMode),
@@ -2905,6 +3383,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
 
     const extraTools = this.getExtraTools?.() ?? [];
     const mergedCoreAndLayer2 = mergeSandboxedTools([...baseTools, ...generalTools], [
+      ...peerTools,
       ...collabTools,
       ...kbTools,
       ...recallTools,

@@ -57,6 +57,14 @@ const fugueDesktop = {
     height: number;
     visible: boolean;
   }) => ipcRenderer.invoke('browser:bounds', params),
+  browserTabBoundsFast: (params: {
+    tabId: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    visible: boolean;
+  }) => ipcRenderer.send('browser:bounds-fast', params),
   browserTabNavigate: (params: { tabId: string; url: string }) =>
     ipcRenderer.invoke('browser:navigate', params),
   browserTabAction: (params: {

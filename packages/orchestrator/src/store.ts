@@ -1949,9 +1949,16 @@ export class OrchestratorStore {
     const inspectorById = new Map<string, PersistedInspectorTurn>();
     const inspectorOrder: string[] = [];
     const modelByRunId = new Map<string, string>();
+    let lastRewindSeq = 0;
 
     for (const env of agentEvents) {
       const payload = env.payload;
+      if (payload.type === 'session.rewound') {
+        if (env.seq > lastRewindSeq) {
+          lastRewindSeq = env.seq;
+        }
+        continue;
+      }
       if (payload.type === 'run.started') {
         modelByRunId.set(env.runId, payload.modelId);
       } else if (payload.type === 'turn.llm_request') {
@@ -2256,7 +2263,17 @@ export class OrchestratorStore {
         const lastTurn = chatItems.reduce((m, item) => Math.max(m, item.turn), 0) || 1;
         flushPendingAssistantForRun(runId, lastTurn, modelByRunId.get(runId), Date.now());
       }
+      const persistedRunIds = new Set<string>();
+      for (const entry of storedMessages) {
+        const rId = entry.runId ?? inferRunIdFromMessageId(entry.message.id);
+        if (rId) {
+          persistedRunIds.add(rId);
+        }
+      }
       for (const [runId, allRunSteps] of toolStepsByRunId.entries()) {
+        if (lastRewindSeq > 0 && !persistedRunIds.has(runId)) {
+          continue;
+        }
         const unattached = allRunSteps.filter((step) => !attachedCallIds.has(step.callId));
         if (unattached.length === 0) {
           continue;
@@ -2357,7 +2374,7 @@ export class OrchestratorStore {
           }
         }
       }
-    } else if (agentEvents.length > 0) {
+    } else if (agentEvents.length > 0 && lastRewindSeq === 0) {
       // Legacy pre-v0.2.7 fallback: reconstruct distinct runs from event_log without merging across runIds.
       interface RunBucket {
         runId: string;

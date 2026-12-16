@@ -21,6 +21,7 @@ import type {
   ModelProviderAdapter,
   ProviderStreamChunk,
   SandboxedTool,
+  SessionRewindToMessageRpcResult,
   ToolExecutionContext
 } from '@fugue/protocol';
 import { persistContentAddressedArtifact } from '@fugue/core';
@@ -39,6 +40,7 @@ import {
   buildWorktreeBranchName,
   computeHardwareResourceProfile,
   createCollaborationTools,
+  GENERAL_WORKSPACE_PROJECT_ID,
   reconcileReasoningEffortForModel,
   startLocalDaemonFromEnv,
   type AgentWakeupEvent
@@ -2429,5 +2431,499 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     } finally {
       await daemon.shutdown();
     }
+  });
+
+  it('rewinds sessions via session.rewindToMessage with SQLite persistence, validation, and zero legacy resurrection', async () => {
+    const tempBase = await makeTempDir('ca-v041-rewind-');
+    const workspaceRoot = join(tempBase, 'workspace');
+    const dbPath = join(tempBase, 'orchestrator.sqlite');
+    await mkdir(workspaceRoot, { recursive: true });
+
+    const model: ModelProfile = {
+      id: 'gpt-rewind-test',
+      displayName: 'GPT Rewind Test',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 64_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+      trustDomain: 'public_cloud'
+    };
+
+    let replyCounter = 0;
+    const provider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference(): AsyncIterable<ProviderStreamChunk> {
+        replyCounter += 1;
+        yield { type: 'text_delta', delta: `Assistant reply #${replyCounter}` };
+        yield {
+          type: 'usage',
+          usage: { inputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 }
+        };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    };
+
+    const orch1 = new LocalWorkspaceOrchestrator({ dbPath });
+    const host1 = new AgentSessionHost({
+      orchestrator: orch1,
+      modelRegistry: { [model.id]: model },
+      provider
+    });
+    const gateway = new LocalDaemonGateway(orch1, {
+      sessionHost: host1,
+      sseHeartbeatMs: 0
+    });
+    const started = await gateway.start();
+    gatewaysToStop.push(gateway);
+
+    const project = await orch1.registerProject('Rewind Project', workspaceRoot);
+    const agent = await orch1.createAgent({
+      projectId: project.projectId,
+      displayName: 'Rewind Agent',
+      modelId: model.id
+    });
+
+    const rewoundEvents: EventEnvelope[] = [];
+    const unsub = orch1.onEvent((env) => {
+      if (env.payload.type === 'session.rewound') {
+        rewoundEvents.push(env);
+      }
+    });
+
+    await host1.runAgent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Turn 1 question',
+      clientMessageId: 'user_turn_1'
+    });
+    await host1.runAgent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Turn 2 question',
+      clientMessageId: 'user_turn_2'
+    });
+    await host1.runAgent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      prompt: 'Turn 3 question',
+      clientMessageId: 'user_turn_3'
+    });
+
+    const callRpc = async <T>(
+      method: string,
+      params: Record<string, unknown>
+    ): Promise<JsonRpcResponse<T>> => {
+      const res = await fetch(`${started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `${method}_${Date.now()}`,
+          method,
+          params
+        })
+      });
+      return (await res.json()) as JsonRpcResponse<T>;
+    };
+
+    const fullHistory = orch1.getAgentHistory(project.projectId, agent.agentId).messages;
+    expect(fullHistory).toHaveLength(6);
+    const assistantMsg = fullHistory.find((m) => m.role === 'assistant');
+    expect(assistantMsg).toBeDefined();
+
+    // 1. Reject assistant messageId & unknown messageId cleanly
+    const badAssistantRes = await callRpc<SessionRewindToMessageRpcResult>(
+      'session.rewindToMessage',
+      { agentId: agent.agentId, messageId: assistantMsg!.id }
+    );
+    expect('error' in badAssistantRes).toBe(true);
+    if ('error' in badAssistantRes) {
+      expect(badAssistantRes.error.message).toMatch(/not a user message/i);
+    }
+
+    const missingMsgRes = await callRpc<SessionRewindToMessageRpcResult>(
+      'session.rewindToMessage',
+      { agentId: agent.agentId, messageId: 'nonexistent_msg_id' }
+    );
+    expect('error' in missingMsgRes).toBe(true);
+
+    // 2. Rewind to Turn 2 user message -> keeps only Turn 1 (2 messages), removes 4
+    const rewindMidRes = await callRpc<SessionRewindToMessageRpcResult>(
+      'session.rewindToMessage',
+      { agentId: agent.agentId, messageId: 'user_turn_2' }
+    );
+    expect('error' in rewindMidRes).toBe(false);
+    if (!('error' in rewindMidRes)) {
+      expect(rewindMidRes.result.removedCount).toBe(4);
+      expect(rewindMidRes.result.rewoundText).toBe('Turn 2 question');
+      expect(rewindMidRes.result.remainingMessages).toHaveLength(2);
+      expect(rewindMidRes.result.remainingMessages[0]?.text).toBe('Turn 1 question');
+      expect(rewindMidRes.result.remainingMessages[1]?.text).toBe('Assistant reply #1');
+    }
+    expect(rewoundEvents).toHaveLength(1);
+    expect(host1.getAgentMessages(agent.agentId)).toHaveLength(2);
+
+    // 3. Rewind to Turn 1 user message -> empties history cleanly without legacy event_log resurrection
+    const rewindFirstRes = await callRpc<SessionRewindToMessageRpcResult>(
+      'session.rewindToMessage',
+      { agentId: agent.agentId, messageId: 'user_turn_1' }
+    );
+    expect('error' in rewindFirstRes).toBe(false);
+    if (!('error' in rewindFirstRes)) {
+      expect(rewindFirstRes.result.removedCount).toBe(2);
+      expect(rewindFirstRes.result.rewoundText).toBe('Turn 1 question');
+      expect(rewindFirstRes.result.remainingMessages).toEqual([]);
+    }
+
+    unsub();
+    await gateway.stop();
+    host1.close();
+    orch1.close();
+
+    // Verify persistence across full SQLite reopen
+    const orch2 = new LocalWorkspaceOrchestrator({ dbPath });
+    orchestratorsToClose.push(orch2);
+    expect(orch2.store.listAgentMessages(agent.agentId)).toEqual([]);
+    expect(orch2.getAgentHistory(project.projectId, agent.agentId).messages).toEqual([]);
+  });
+
+  it('forks agents via agent.fork (full history, canonical upToMessageId, and live stream ID) with full isolation', async () => {
+    const tempBase = await makeTempDir('ca-v041-fork-');
+    const workspaceRoot = join(tempBase, 'workspace');
+    await mkdir(workspaceRoot, { recursive: true });
+
+    const model: ModelProfile = {
+      id: 'gpt-fork-test',
+      displayName: 'GPT Fork Test',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 64_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+      trustDomain: 'public_cloud'
+    };
+
+    let replyNum = 0;
+    const provider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference(): AsyncIterable<ProviderStreamChunk> {
+        replyNum += 1;
+        yield { type: 'text_delta', delta: `Forkable reply #${replyNum}` };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    };
+
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: ':memory:' });
+    orchestratorsToClose.push(orch);
+    const host = new AgentSessionHost({
+      orchestrator: orch,
+      modelRegistry: { [model.id]: model },
+      provider
+    });
+    const gateway = new LocalDaemonGateway(orch, {
+      sessionHost: host,
+      sseHeartbeatMs: 0
+    });
+    const started = await gateway.start();
+    gatewaysToStop.push(gateway);
+
+    const project = await orch.registerProject('Fork Project', workspaceRoot);
+    const source = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: '架构讨论',
+      modelId: model.id,
+      reasoningEffort: 'high',
+      permissionMode: 'ask'
+    });
+
+    const run1 = await host.runAgent({
+      projectId: project.projectId,
+      agentId: source.agentId,
+      prompt: 'First prompt',
+      clientMessageId: 'fork_u1'
+    });
+    await host.runAgent({
+      projectId: project.projectId,
+      agentId: source.agentId,
+      prompt: 'Second prompt',
+      clientMessageId: 'fork_u2'
+    });
+
+    const callRpc = async <T>(
+      method: string,
+      params: Record<string, unknown>
+    ): Promise<JsonRpcResponse<T>> => {
+      const res = await fetch(`${started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${started.token}`,
+          'Content-Type': 'application/json',
+          Origin: 'tauri://localhost'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `${method}_${Date.now()}`,
+          method,
+          params
+        })
+      });
+      return (await res.json()) as JsonRpcResponse<T>;
+    };
+
+    // 1. Full fork -> inherits config, CJK default suffix `(分支)`, safe shared_tree, fresh message IDs
+    const fullForkRes = await callRpc<AgentInstanceSummary>('agent.fork', {
+      agentId: source.agentId
+    });
+    expect('error' in fullForkRes).toBe(false);
+    if ('error' in fullForkRes) {
+      throw new Error(fullForkRes.error.message);
+    }
+    const fullFork = fullForkRes.result;
+    expect(fullFork.agentId).not.toBe(source.agentId);
+    expect(fullFork.projectId).toBe(source.projectId);
+    expect(fullFork.displayName).toBe('架构讨论 (分支)');
+    expect(fullFork.modelId).toBe(model.id);
+    expect(fullFork.isolationMode).toBe('shared_tree');
+    expect(fullFork.reasoningEffort).toBe('high');
+    expect(fullFork.permissionMode).toBe('ask');
+
+    const sourceMsgs = orch.store.listAgentMessages(source.agentId);
+    const fullForkMsgs = orch.store.listAgentMessages(fullFork.agentId);
+    expect(fullForkMsgs).toHaveLength(4);
+    expect(fullForkMsgs.map((m) => m.id)).not.toEqual(sourceMsgs.map((m) => m.id));
+    expect(fullForkMsgs.map((m) => m.blocks)).toEqual(sourceMsgs.map((m) => m.blocks));
+
+    // 2. Partial fork using canonical assistant messageId (Turn 1) -> 2 messages only
+    const turn1AssistantId = sourceMsgs[1]!.id;
+    const partialCanonicalRes = await callRpc<AgentInstanceSummary>('agent.fork', {
+      agentId: source.agentId,
+      upToMessageId: turn1AssistantId,
+      displayName: 'Branch A'
+    });
+    expect('error' in partialCanonicalRes).toBe(false);
+    if ('error' in partialCanonicalRes) {
+      throw new Error(partialCanonicalRes.error.message);
+    }
+    const partialCanonicalMsgs = orch.store.listAgentMessages(partialCanonicalRes.result.agentId);
+    expect(partialCanonicalRes.result.displayName).toBe('Branch A');
+    expect(partialCanonicalMsgs).toHaveLength(2);
+    expect(partialCanonicalMsgs[1]?.blocks[0]).toEqual({
+      type: 'text',
+      text: 'Forkable reply #1'
+    });
+
+    // 3. Partial fork using live-streamed UI ID (`stream-<agentId>-<runId>-1`) -> resolves Turn 1 cleanly!
+    const partialStreamRes = await callRpc<AgentInstanceSummary>('agent.fork', {
+      agentId: source.agentId,
+      upToMessageId: `stream-${source.agentId}-${run1.runId}-1`
+    });
+    expect('error' in partialStreamRes).toBe(false);
+    if ('error' in partialStreamRes) {
+      throw new Error(partialStreamRes.error.message);
+    }
+    expect(orch.store.listAgentMessages(partialStreamRes.result.agentId)).toHaveLength(2);
+
+    // 4. Independence: rewinding source leaves forked agents 100% untouched
+    await host.rewindToMessage({ agentId: source.agentId, messageId: 'fork_u2' });
+    expect(orch.store.listAgentMessages(source.agentId)).toHaveLength(2);
+    expect(orch.store.listAgentMessages(fullFork.agentId)).toHaveLength(4);
+
+    host.close();
+  });
+
+  it('enables cross-agent discovery, context reading, and live send_peer_message round-trip with recursion & self guards', async () => {
+    const tempBase = await makeTempDir('ca-v041-peer-');
+    const workspaceRoot = join(tempBase, 'workspace');
+    const generalRoot = join(tempBase, 'general');
+    await mkdir(workspaceRoot, { recursive: true });
+    await mkdir(generalRoot, { recursive: true });
+
+    const model: ModelProfile = {
+      id: 'gpt-peer-test',
+      displayName: 'GPT Peer Test',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 64_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+      trustDomain: 'public_cloud'
+    };
+
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: ':memory:' });
+    orchestratorsToClose.push(orch);
+    await orch.ensureGeneralWorkspace(generalRoot);
+    const project = await orch.registerProject('Peer Workspace', workspaceRoot);
+
+    const alpha = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Agent Alpha',
+      modelId: model.id
+    });
+    const beta = await orch.createAgent({
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      displayName: 'Agent Beta',
+      modelId: model.id
+    });
+
+    let alphaStep = 0;
+    let betaPromptSeen = '';
+    const alphaToolOutputs: Record<string, string> = {};
+
+    const providerResolver = (
+      agent: AgentInstanceSummary,
+      _m: ModelProfile
+    ): ModelProviderAdapter => ({
+      family: 'openai-compat',
+      async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+        if (agent.agentId === alpha.agentId) {
+          // Record any prior tool outputs returned into Alpha's context
+          for (const msg of req.messages) {
+            if (msg.role === 'tool') {
+              for (const b of msg.blocks) {
+                if (b.type === 'tool_result') {
+                  alphaToolOutputs[b.callId] = b.content;
+                }
+              }
+            }
+          }
+
+          alphaStep += 1;
+          if (alphaStep === 1) {
+            // Step 1: call list_peer_agents + read_peer_context + self-send guard test
+            yield { type: 'tool_call_start', index: 0, callId: 'c_list', toolName: 'list_peer_agents' };
+            yield { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' };
+            yield { type: 'tool_call_start', index: 1, callId: 'c_read', toolName: 'read_peer_context' };
+            yield {
+              type: 'tool_call_args_delta',
+              index: 1,
+              argsDelta: JSON.stringify({ targetAgentId: beta.agentId, limit: 4 })
+            };
+            yield { type: 'tool_call_start', index: 2, callId: 'c_self', toolName: 'send_peer_message' };
+            yield {
+              type: 'tool_call_args_delta',
+              index: 2,
+              argsDelta: JSON.stringify({ targetAgentId: alpha.agentId, message: 'ping self' })
+            };
+            yield { type: 'done', stopReason: 'tool_calls' };
+            return;
+          }
+          if (alphaStep === 2) {
+            // Step 2: send a real live message to idle Agent Beta and wait for its reply
+            yield { type: 'tool_call_start', index: 0, callId: 'c_send', toolName: 'send_peer_message' };
+            yield {
+              type: 'tool_call_args_delta',
+              index: 0,
+              argsDelta: JSON.stringify({
+                targetAgentId: beta.agentId,
+                message: 'Please confirm your service port and health.'
+              })
+            };
+            yield { type: 'done', stopReason: 'tool_calls' };
+            return;
+          }
+          yield {
+            type: 'text_delta',
+            delta: `Alpha received peer report: ${alphaToolOutputs['c_send'] ?? ''}`
+          };
+          yield { type: 'done', stopReason: 'end_turn' };
+          return;
+        }
+
+        // Agent Beta
+        const lastUser = [...req.messages].reverse().find((m) => m.role === 'user');
+        const userText =
+          lastUser?.blocks
+            .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+            .map((b) => b.text)
+            .join('\n') ?? '';
+        betaPromptSeen = userText;
+        if (userText.includes('Please confirm your service port')) {
+          yield {
+            type: 'text_delta',
+            delta: 'Confirmed: running healthy on port 9091.'
+          };
+        } else {
+          yield {
+            type: 'text_delta',
+            delta: 'Noted: service port is 9091.'
+          };
+        }
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    });
+
+    const host = new AgentSessionHost({
+      orchestrator: orch,
+      modelRegistry: { [model.id]: model },
+      provider: providerResolver
+    });
+
+    // Seed Beta with prior context so read_peer_context has real turns to read
+    await host.runAgent({
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      agentId: beta.agentId,
+      prompt: 'Remember that my service port is 9091.'
+    });
+
+    // Run Alpha -> discovers Beta, reads Beta's context, tests self-message block, wakes Beta & receives reply
+    const alphaSummary = await host.runAgent({
+      projectId: project.projectId,
+      agentId: alpha.agentId,
+      prompt: 'Check peer agents and ask Agent Beta about its service port.'
+    });
+
+    // Verify list_peer_agents output
+    const listParsed = JSON.parse(alphaToolOutputs['c_list'] ?? '{}') as {
+      count: number;
+      agents: Array<{ agentId: string; displayName: string; isSelf: boolean; lastMessagePreview: string }>;
+    };
+    expect(listParsed.count).toBe(2);
+    expect(listParsed.agents.find((a) => a.agentId === alpha.agentId)?.isSelf).toBe(true);
+    const listedBeta = listParsed.agents.find((a) => a.agentId === beta.agentId);
+    expect(listedBeta?.isSelf).toBe(false);
+    expect(listedBeta?.lastMessagePreview).toContain('9091');
+
+    // Verify read_peer_context output
+    const readParsed = JSON.parse(alphaToolOutputs['c_read'] ?? '{}') as {
+      targetAgentId: string;
+      messages: Array<{ role: string; text: string }>;
+    };
+    expect(readParsed.targetAgentId).toBe(beta.agentId);
+    expect(readParsed.messages.some((m) => m.text.includes('9091'))).toBe(true);
+
+    // Verify self-messaging was cleanly rejected
+    expect(alphaToolOutputs['c_self']).toMatch(/Cannot send a peer message to yourself/i);
+
+    // Verify live send_peer_message woke idle Beta with formatted Chinese collaboration header & returned Beta's reply
+    expect(betaPromptSeen).toContain(`[来自协作 Agent「Agent Alpha」(${alpha.agentId}) 的消息]`);
+    const sendParsed = JSON.parse(alphaToolOutputs['c_send'] ?? '{}') as {
+      delivered: boolean;
+      targetAgentId: string;
+      targetName: string;
+      reply: string;
+      status: string;
+    };
+    expect(sendParsed).toMatchObject({
+      delivered: true,
+      targetAgentId: beta.agentId,
+      targetName: 'Agent Beta',
+      reply: 'Confirmed: running healthy on port 9091.',
+      status: 'completed'
+    });
+    expect(
+      alphaSummary.messages.some((m) =>
+        m.blocks.some((b) => b.type === 'text' && b.text.includes('running healthy on port 9091'))
+      )
+    ).toBe(true);
+
+    host.close();
   });
 });

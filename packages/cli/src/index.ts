@@ -403,6 +403,8 @@ export function formatEventLine(envelope: EventEnvelope): string {
       return `${prefix} ui.open_url target=${payload.target} url=${JSON.stringify(payload.url)}`;
     case 'swarm.updated':
       return `${prefix} swarm.updated swarmId=${payload.swarm.swarmId} status=${payload.swarm.status} workers=${payload.swarm.workers.length} board=${payload.swarm.boardMessages.length}`;
+    case 'session.rewound':
+      return `${prefix} session.rewound target=${payload.targetMessageId} removed=${payload.removedCount} remaining=${payload.remainingCount}`;
   }
 }
 

@@ -1,6 +1,7 @@
 import type {
   AgentDeleteRpcResult,
   AgentEngineType,
+  AgentForkRpcParams,
   AgentInstanceSummary,
   AgentUpdateConfigRpcParams,
   BlackboardTask,
@@ -74,6 +75,8 @@ import type {
   SessionApproveToolRpcResult,
   SessionGetHistoryRpcParams,
   SessionGetHistoryRpcResult,
+  SessionRewindToMessageRpcParams,
+  SessionRewindToMessageRpcResult,
   SessionSendRpcParams,
   SessionSendRpcResult,
   SessionSideChatRpcParams,
@@ -904,6 +907,13 @@ export class DaemonGatewayClient {
     return this.call('agent.delete', { agentId }, signal);
   }
 
+  async forkAgent(
+    params: AgentForkRpcParams,
+    signal?: AbortSignal
+  ): Promise<AgentInstanceSummary> {
+    return this.call('agent.fork', params, signal);
+  }
+
   async createStandaloneChat(
     params?: CreateStandaloneChatRpcParams,
     signal?: AbortSignal
@@ -1028,6 +1038,13 @@ export class DaemonGatewayClient {
 
   abortSession(params: SessionAbortRpcParams, signal?: AbortSignal): Promise<SessionAbortRpcResult> {
     return this.call('session.abort', params, signal, ABORT_RPC_TIMEOUT_MS);
+  }
+
+  rewindToMessage(
+    params: SessionRewindToMessageRpcParams,
+    signal?: AbortSignal
+  ): Promise<SessionRewindToMessageRpcResult> {
+    return this.call('session.rewindToMessage', params, signal);
   }
 
   listModelProfiles(signal?: AbortSignal): Promise<ModelListProfilesRpcResult> {

@@ -408,6 +408,27 @@ export function TerminalPane({
     // Intentionally respawn only on sessionId / cwd / explicit restart
   }, [sessionId, cwd, nativeSupported, spawnAttempt, fitAndSyncPty, m.rightPanel.terminal.webFallbackNotice]);
 
+  // Pause per-pixel xterm FitAddon/ptyResize thrashing during live splitter drag; refit cleanly on release
+  useEffect(() => {
+    const onResizeStart = () => {
+      isResizingRef.current = true;
+    };
+    const onResizeEnd = () => {
+      isResizingRef.current = false;
+      requestAnimationFrame(() => {
+        if (active) {
+          fitAndSyncPty();
+        }
+      });
+    };
+    window.addEventListener('fugue:workbench-resize-start', onResizeStart);
+    window.addEventListener('fugue:workbench-resize-end', onResizeEnd);
+    return () => {
+      window.removeEventListener('fugue:workbench-resize-start', onResizeStart);
+      window.removeEventListener('fugue:workbench-resize-end', onResizeEnd);
+    };
+  }, [active, fitAndSyncPty]);
+
   // Refit and focus cleanly whenever tab becomes visible or drag resize finishes
   useEffect(() => {
     if (!active || isResizing) {

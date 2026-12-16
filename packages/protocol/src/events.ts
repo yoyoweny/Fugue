@@ -119,6 +119,12 @@ export type AgentEventPayload =
   | {
       type: 'swarm.updated';
       swarm: SwarmSessionSnapshot;
+    }
+  | {
+      type: 'session.rewound';
+      targetMessageId: string;
+      removedCount: number;
+      remainingCount: number;
     };
 
 export interface EventEnvelope<T extends AgentEventPayload = AgentEventPayload> {

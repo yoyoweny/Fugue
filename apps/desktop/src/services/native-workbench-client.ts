@@ -198,6 +198,45 @@ export async function browserTabBounds(
   }
 }
 
+/**
+ * Fire-and-forget synchronous bounds update (`ipcRenderer.send('browser:bounds-fast')`)
+ * for zero-latency 120 FPS live splitter resizing with zero Promise round-trip overhead.
+ */
+export function browserTabBoundsFast(
+  params: BrowserTabBoundsParams,
+  options: NativeWorkbenchClientOptions = {}
+): void {
+  const tabId = params.tabId.trim();
+  if (!tabId) {
+    return;
+  }
+  const payload = {
+    tabId,
+    x: clampCoordinate(params.x),
+    y: clampCoordinate(params.y),
+    width: clampDimension(params.width),
+    height: clampDimension(params.height),
+    visible: Boolean(params.visible)
+  };
+
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.browserTabBoundsFast === 'function') {
+    bridge.browserTabBoundsFast(payload);
+    return;
+  }
+  if (bridge && typeof bridge.browserTabBounds === 'function') {
+    void bridge.browserTabBounds(payload).catch(() => undefined);
+    return;
+  }
+  if (options.invokeTauri) {
+    void options.invokeTauri<void>('browser_tab_bounds', payload).catch(() => undefined);
+    return;
+  }
+  if (hasLegacyTestIpcBridge()) {
+    void invokeLegacyTestIpc<void>('browser_tab_bounds', payload).catch(() => undefined);
+  }
+}
+
 export async function browserTabNavigate(
   params: BrowserTabNavigateParams,
   options: NativeWorkbenchClientOptions = {}

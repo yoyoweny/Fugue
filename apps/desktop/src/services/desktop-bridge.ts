@@ -117,6 +117,7 @@ export interface FugueDesktopApi {
   // Native Chromium `WebContentsView` multi-tab browser
   browserTabOpen(params: DesktopBrowserTabOpenParams): Promise<void>;
   browserTabBounds(params: DesktopBrowserTabBoundsParams): Promise<void>;
+  browserTabBoundsFast?(params: DesktopBrowserTabBoundsParams): void;
   browserTabNavigate(params: DesktopBrowserTabNavigateParams): Promise<void>;
   browserTabAction(params: DesktopBrowserTabActionParams): Promise<void>;
   browserTabClose(tabId: string): Promise<void>;

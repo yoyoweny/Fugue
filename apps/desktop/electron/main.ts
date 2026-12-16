@@ -312,6 +312,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('browser:bounds', (_event, params: ElectronBrowserBoundsParams) => {
     browserViews.setBounds(params);
   });
+  ipcMain.on('browser:bounds-fast', (_event, params: ElectronBrowserBoundsParams) => {
+    browserViews.setBounds(params);
+  });
   ipcMain.handle('browser:navigate', (_event, params: { tabId: string; url: string }) =>
     browserViews.navigate(params.tabId, params.url)
   );

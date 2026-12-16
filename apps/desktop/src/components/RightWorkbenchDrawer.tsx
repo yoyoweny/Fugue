@@ -7,7 +7,6 @@ import {
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent
 } from 'react';
-import { createPortal } from 'react-dom';
 import {
   ArrowBendUpLeft,
   ArrowClockwise,
@@ -534,9 +533,6 @@ export function RightWorkbenchDrawer({
   const sideEndRef = useRef<HTMLDivElement | null>(null);
   const sideComposingRef = useRef(false);
   const activeTabElRef = useRef<HTMLDivElement | null>(null);
-  const ghostGuideRef = useRef<HTMLDivElement | null>(null);
-  const ghostBadgeRef = useRef<HTMLSpanElement | null>(null);
-  const ghostStartWidthRef = useRef<number>(width);
 
   const activeTab: WorkbenchPaneTab | undefined =
     tabs.find((t) => t.id === activeTabId) ?? tabs[0];
@@ -727,40 +723,53 @@ export function RightWorkbenchDrawer({
     }
   }, [activeKind, sideChatMessages.length, sideChatBusy]);
 
-  // 120 FPS zero-reflow ghost drag resize: moves GPU-composited vertical guide via translate3d in RAF,
-  // zero CSS grid / KaTeX / xterm reflows during drag, commits final width once on pointerup.
+  // True 120 FPS live-following splitter resize: locks pointer capture across WebContentsView,
+  // mutates `--right-panel-width` directly on `.fg-shell-grid` in RAF (0 React renders / 0 localStorage
+  // writes during drag), syncs live BrowserPane bounds in the same frame, and commits once on pointerup.
   const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) {
       return;
     }
     event.preventDefault();
+    const handleEl = event.currentTarget;
+    const pointerId = event.pointerId;
+    try {
+      handleEl.setPointerCapture(pointerId);
+    } catch {
+      // Synthetic pointer events in tests may not support pointer capture.
+    }
+
+    const shellEl =
+      handleEl.closest<HTMLElement>('.fg-shell-grid') ??
+      document.querySelector<HTMLElement>('.fg-shell-grid');
+    if (shellEl) {
+      shellEl.dataset.resizing = 'true';
+    }
+
     const startX = event.clientX;
     const startWidth = width;
     let latestWidth = startWidth;
     let pendingWidth = startWidth;
     let rafId = 0;
 
-    ghostStartWidthRef.current = startWidth;
     setDragging(true);
-    onResizingChange?.(true);
+    window.dispatchEvent(new CustomEvent('fugue:workbench-resize-start'));
 
-    const updateGhostDom = (nextW: number) => {
-      const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1440;
-      const guideX = Math.max(0, Math.round(viewportW - nextW));
-      if (ghostGuideRef.current) {
-        ghostGuideRef.current.style.transform = `translate3d(${guideX}px, 0, 0)`;
+    const applyLiveWidth = (nextW: number) => {
+      if (shellEl) {
+        shellEl.style.setProperty('--right-panel-width', `${nextW}px`);
       }
-      if (ghostBadgeRef.current) {
-        ghostBadgeRef.current.textContent = `${Math.round(nextW)}px`;
-      }
+      onPreviewWidthChange?.(nextW);
+      window.dispatchEvent(
+        new CustomEvent('fugue:workbench-width-live', { detail: { width: nextW } })
+      );
     };
 
-    const flushGhost = () => {
+    const flushLive = () => {
       rafId = 0;
       if (pendingWidth !== latestWidth) {
         latestWidth = pendingWidth;
-        updateGhostDom(latestWidth);
-        onPreviewWidthChange?.(latestWidth);
+        applyLiveWidth(latestWidth);
       }
     };
 
@@ -768,7 +777,7 @@ export function RightWorkbenchDrawer({
       const delta = startX - moveEvent.clientX;
       pendingWidth = clampPanelWidth(startWidth + delta);
       if (rafId === 0) {
-        rafId = window.requestAnimationFrame(flushGhost);
+        rafId = window.requestAnimationFrame(flushLive);
       }
     };
 
@@ -777,10 +786,22 @@ export function RightWorkbenchDrawer({
         window.cancelAnimationFrame(rafId);
         rafId = 0;
       }
-      latestWidth = pendingWidth;
-      onPreviewWidthChange?.(latestWidth);
+      if (pendingWidth !== latestWidth) {
+        latestWidth = pendingWidth;
+        applyLiveWidth(latestWidth);
+      }
+      if (shellEl) {
+        shellEl.dataset.resizing = 'false';
+      }
+      try {
+        handleEl.releasePointerCapture(pointerId);
+      } catch {
+        // Ignore if capture was already released.
+      }
       setDragging(false);
-      onResizingChange?.(false);
+      window.dispatchEvent(
+        new CustomEvent('fugue:workbench-resize-end', { detail: { width: latestWidth } })
+      );
       onWidthChange(latestWidth);
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleEnd);
@@ -1139,9 +1160,9 @@ export function RightWorkbenchDrawer({
   return (
     <aside
       aria-label={isProjectAgent ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
-      className="fg-panel-reveal relative flex h-full min-h-0 w-full flex-col overflow-hidden border-l border-[var(--edge-whisper)] bg-[var(--surface-workbench)]"
+      className="fg-panel-reveal fg-workbench-contain relative flex h-full min-h-0 w-full flex-col overflow-hidden border-l border-[var(--edge-whisper)] bg-[var(--surface-workbench)]"
     >
-      {/* Left-Edge Drag Resize Handle */}
+      {/* True Live-Following Left-Edge Drag Resize Handle */}
       <div
         role="separator"
         aria-orientation="vertical"
@@ -1153,13 +1174,13 @@ export function RightWorkbenchDrawer({
         onPointerDown={handleResizePointerDown}
         onKeyDown={handleResizeKeyDown}
         onDoubleClick={() => onWidthChange(clampPanelWidth(DEFAULT_PANEL_WIDTH))}
-        className="group absolute inset-y-0 -left-[3px] z-20 flex w-[6px] cursor-col-resize items-stretch justify-center focus:outline-none"
+        className="group absolute inset-y-0 -left-[4px] z-20 flex w-[8px] cursor-col-resize items-stretch justify-center focus:outline-none"
       >
         <span
           aria-hidden="true"
-          className={`w-[1.5px] transition-colors ${
+          className={`w-[2px] transition-colors ${
             dragging
-              ? 'bg-[var(--edge-subtle)]'
+              ? 'bg-[var(--accent-ink)]'
               : 'bg-transparent group-hover:bg-[var(--edge-subtle)] group-focus-visible:bg-[var(--accent-ink)]'
           }`}
         />
@@ -1803,7 +1824,8 @@ export function RightWorkbenchDrawer({
               tabId={tab.id}
               url={tab.url}
               active={isCurrent}
-              occluded={Boolean(occluded || dragging)}
+              occluded={Boolean(occluded)}
+              resizing={dragging}
               onUrlChange={(nextUrl, nextTitle) => {
                 onUpdateTab(tab.id, {
                   url: nextUrl,
@@ -2219,37 +2241,6 @@ export function RightWorkbenchDrawer({
           onClose={onClose}
         />
       )}
-
-      {/* True 120 FPS Zero-Reflow GPU-Composited Ghost Resize Guide */}
-      {dragging &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            ref={ghostGuideRef}
-            data-ghost-resize-guide="true"
-            aria-hidden="true"
-            style={{
-              transform: `translate3d(${Math.max(
-                0,
-                Math.round(
-                  (typeof window !== 'undefined' ? window.innerWidth : 1440) -
-                    ghostStartWidthRef.current
-                )
-              )}px, 0, 0)`
-            }}
-            className="pointer-events-none fixed inset-y-0 left-0 z-40 flex items-center will-change-transform"
-          >
-            <div className="h-full w-[2px] bg-[var(--accent-ink)] opacity-85" />
-            <span
-              ref={ghostBadgeRef}
-              data-ghost-resize-badge="true"
-              className="ml-2 rounded-md bg-[var(--surface-modal-nested)] px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-popover)]"
-            >
-              {Math.round(ghostStartWidthRef.current)}px
-            </span>
-          </div>,
-          document.body
-        )}
     </aside>
   );
 }

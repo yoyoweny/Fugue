@@ -28,6 +28,7 @@ import {
   AUTO_CHECK_INTERVAL_MS,
   GENERAL_PROJECT_ID,
   WorkbenchStore,
+  browserTabBoundsFast,
   isDesktopShell,
   isElectronShell,
   pickKbFile,
@@ -1380,7 +1381,15 @@ describe(
       .map((t) => t.function?.name ?? t.name ?? '')
       .filter((name) => name.length > 0)
       .sort();
-    expect(toolNames).toEqual(['ask_user_choice', 'open_url', 'web_fetch', 'web_search']);
+    expect(toolNames).toEqual([
+      'ask_user_choice',
+      'list_peer_agents',
+      'open_url',
+      'read_peer_context',
+      'send_peer_message',
+      'web_fetch',
+      'web_search'
+    ]);
     for (const forbidden of [
       'read_file',
       'write_file',
@@ -4135,6 +4144,544 @@ describe(
     if (existsSync(walPath)) {
       expect((await stat(walPath)).size).toBe(0);
     }
+  });
+
+  it('E2E-28: rewinds a live multi-turn chat to Turn 2 WITHOUT reload using the live store message ID, restores composer draft + focus nonce, and cleanly resends edited Turn 2', async () => {
+    const { upstream, daemon, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    await store.createStandaloneChat();
+    const agentId = store.getSnapshot().activeAgentId;
+    expect(agentId).toBeTruthy();
+
+    let editedRequestMessages: unknown[] | null = null;
+    upstream.setChatHandler((req, idx, res) => {
+      if (idx === 0) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({ text: ['Turn 1 stable answer: keep me intact.'] })
+        );
+        return;
+      }
+      if (idx === 1) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({ text: ['Turn 2 draft answer: doomed to be rewound.'] })
+        );
+        return;
+      }
+      editedRequestMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+      writeSseChunks(
+        res,
+        makeChatSsePayload({ text: ['Turn 2 edited answer: clean fresh context.'] })
+      );
+    });
+
+    // Send Turn 1 and wait for completion
+    await store.sendPrompt('First turn question about architecture');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentId] &&
+        (s.messagesByAgent[agentId] ?? []).some(
+          (m) => m.role === 'assistant' && m.text.includes('Turn 1 stable answer')
+        ),
+      'E2E-28 Turn 1 complete'
+    );
+
+    // Send Turn 2 (to be rewound) and wait for completion
+    const turn2OriginalPrompt = 'Second turn typo question to undo';
+    await store.sendPrompt(turn2OriginalPrompt);
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentId] &&
+        (s.messagesByAgent[agentId] ?? []).some(
+          (m) => m.role === 'assistant' && m.text.includes('Turn 2 draft answer')
+        ),
+      'E2E-28 Turn 2 complete'
+    );
+
+    // NO reload! Grab the ACTUAL live Turn 2 user message ID straight from store.getSnapshot().messagesByAgent[agentId]
+    const liveBeforeRewind = store.getSnapshot().messagesByAgent[agentId] ?? [];
+    expect(liveBeforeRewind).toHaveLength(4);
+    const turn2UserMsg = liveBeforeRewind.find(
+      (m) => m.role === 'user' && m.text === turn2OriginalPrompt
+    );
+    expect(turn2UserMsg).toBeDefined();
+
+    const prevFocusNonce = store.getSnapshot().composerFocusNonce;
+    const rewindRes = await store.rewindToMessage(agentId, turn2UserMsg!.id);
+    expect(rewindRes).not.toBeNull();
+    expect(rewindRes!.removedCount).toBe(2);
+    expect(rewindRes!.rewoundText).toBe(turn2OriginalPrompt);
+
+    // Verify immediate store state: Turn 2 user + reply gone, draft restored, focus nonce bumped
+    const afterRewindSnap = store.getSnapshot();
+    const afterRewindMsgs = afterRewindSnap.messagesByAgent[agentId] ?? [];
+    expect(afterRewindMsgs).toHaveLength(2);
+    expect(afterRewindMsgs.map((m) => m.role)).toEqual(['user', 'assistant']);
+    expect(afterRewindMsgs[0]?.text).toBe('First turn question about architecture');
+    expect(afterRewindMsgs[1]?.text).toContain('Turn 1 stable answer');
+    expect(afterRewindSnap.draftsByKey[`agent:${agentId}`]).toBe(turn2OriginalPrompt);
+    expect(afterRewindSnap.composerFocusNonce).toBe(prevFocusNonce + 1);
+    expect(afterRewindSnap.pendingComposerInsert).toMatchObject({
+      agentId,
+      text: turn2OriginalPrompt,
+      mode: 'replace'
+    });
+
+    // Verify daemon SQLite history (session.getHistory) also reflects the exact truncation
+    const historyAfterRewindRes = await fetch(`${daemon.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.token}`
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e28-history-after-rewind',
+        method: 'session.getHistory',
+        params: { projectId: GENERAL_PROJECT_ID, agentId }
+      })
+    });
+    expect(historyAfterRewindRes.ok).toBe(true);
+    const historyAfterRewindJson = (await historyAfterRewindRes.json()) as {
+      result?: { messages?: Array<{ role: string; text: string }> };
+      error?: unknown;
+    };
+    expect(historyAfterRewindJson.error).toBeUndefined();
+    expect(historyAfterRewindJson.result?.messages).toHaveLength(2);
+    expect(
+      historyAfterRewindJson.result?.messages?.some((m) => m.text.includes('doomed to be rewound'))
+    ).toBe(false);
+
+    // Resend edited Turn 2 and assert zero orphaned context reaches upstream
+    await store.sendPrompt('Second turn edited cleanly');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentId] &&
+        (s.messagesByAgent[agentId] ?? []).some(
+          (m) => m.role === 'assistant' && m.text.includes('Turn 2 edited answer')
+        ),
+      'E2E-28 Edited Turn 2 complete'
+    );
+
+    expect(editedRequestMessages).not.toBeNull();
+    const serializedEditedReq = JSON.stringify(editedRequestMessages);
+    expect(serializedEditedReq).toContain('First turn question about architecture');
+    expect(serializedEditedReq).toContain('Turn 1 stable answer');
+    expect(serializedEditedReq).toContain('Second turn edited cleanly');
+    expect(serializedEditedReq).not.toContain(turn2OriginalPrompt);
+    expect(serializedEditedReq).not.toContain('doomed to be rewound');
+
+    const finalMsgs = store.getSnapshot().messagesByAgent[agentId] ?? [];
+    expect(finalMsgs).toHaveLength(4);
+    expect(finalMsgs.map((m) => m.text)).toEqual([
+      'First turn question about architecture',
+      'Turn 1 stable answer: keep me intact.',
+      'Second turn edited cleanly',
+      'Turn 2 edited answer: clean fresh context.'
+    ]);
+  });
+
+  it('E2E-29: forks an agent mid-conversation via live streamed reply ID and executes live cross-agent list_peer_agents, read_peer_context & send_peer_message waking an idle peer', async () => {
+    const { upstream, daemon, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    // Create Agent Alpha and run 2 turns live
+    await store.createStandaloneChat();
+    const agentAId = store.getSnapshot().activeAgentId;
+    expect(agentAId).toBeTruthy();
+    await store.renameAgent(agentAId, 'Agent Alpha');
+
+    let phase: 'seed-alpha' | 'seed-beta' | 'peer-live' = 'seed-alpha';
+    let seedAlphaIdx = 0;
+    let alphaPeerTurn = 0;
+    let observedAlphaToolResults: string[] = [];
+    let observedBetaPeerPrompt = '';
+    let agentBId = '';
+
+    upstream.setChatHandler((req, _idx, res) => {
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const serialized = JSON.stringify(msgs);
+
+      if (phase === 'seed-alpha') {
+        seedAlphaIdx += 1;
+        if (seedAlphaIdx === 1) {
+          writeSseChunks(res, makeChatSsePayload({ text: ['Alpha Reply 1 baseline.'] }));
+        } else {
+          writeSseChunks(res, makeChatSsePayload({ text: ['Alpha Reply 2 diverge.'] }));
+        }
+        return;
+      }
+
+      if (phase === 'seed-beta') {
+        writeSseChunks(res, makeChatSsePayload({ text: ['Stored BETA-7742 safely.'] }));
+        return;
+      }
+
+      // Live peer-to-peer phase: distinguish Agent Beta's awakened turn vs Agent Alpha's tool loop
+      const lastUserMsg = [...msgs].reverse().find((m) => m.role === 'user');
+      const lastUserText =
+        typeof lastUserMsg?.content === 'string'
+          ? lastUserMsg.content
+          : JSON.stringify(lastUserMsg?.content ?? '');
+
+      if (lastUserText.includes('Please verify BETA token')) {
+        observedBetaPeerPrompt = lastUserText;
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            text: ['Agent Beta live reply: token BETA-7742 confirmed healthy!']
+          })
+        );
+        return;
+      }
+
+      // Otherwise this is Agent Alpha's run
+      for (const m of msgs) {
+        if (m.role === 'tool') {
+          observedAlphaToolResults.push(
+            typeof m.content === 'string' ? m.content : JSON.stringify(m.content)
+          );
+        }
+      }
+
+      alphaPeerTurn += 1;
+      if (alphaPeerTurn === 1) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            toolCalls: [
+              { callId: 'call_peer_list', name: 'list_peer_agents', args: {} },
+              {
+                callId: 'call_peer_read',
+                name: 'read_peer_context',
+                args: { targetAgentId: agentBId, limit: 4 }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      if (alphaPeerTurn === 2) {
+        expect(serialized).toContain(agentBId);
+        expect(serialized).toContain('BETA-7742');
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            toolCalls: [
+              {
+                callId: 'call_peer_send',
+                name: 'send_peer_message',
+                args: {
+                  targetAgentId: agentBId,
+                  message: 'Please verify BETA token'
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      expect(serialized).toContain('Agent Beta live reply: token BETA-7742 confirmed healthy!');
+      writeSseChunks(
+        res,
+        makeChatSsePayload({
+          text: ['Peer check finished: Beta confirmed BETA-7742 healthy.']
+        })
+      );
+    });
+
+    await store.sendPrompt('Alpha Turn 1 baseline');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentAId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentAId] &&
+        (s.messagesByAgent[agentAId] ?? []).some((m) => m.text.includes('Alpha Reply 1 baseline')),
+      'E2E-29 Alpha Turn 1 complete'
+    );
+
+    await store.sendPrompt('Alpha Turn 2 diverge');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentAId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentAId] &&
+        (s.messagesByAgent[agentAId] ?? []).some((m) => m.text.includes('Alpha Reply 2 diverge')),
+      'E2E-29 Alpha Turn 2 complete'
+    );
+
+    // Part A: Fork mid-conversation using the LIVE streamed Turn 1 reply ID (no reload!)
+    const turn1LiveReply = (store.getSnapshot().messagesByAgent[agentAId] ?? []).find(
+      (m) => m.role === 'assistant' && m.text.includes('Alpha Reply 1 baseline')
+    );
+    expect(turn1LiveReply).toBeDefined();
+
+    const forked = await store.forkAgent(agentAId, {
+      upToMessageId: turn1LiveReply!.id,
+      displayName: 'Alpha Fork'
+    });
+    expect(forked).not.toBeNull();
+    expect(forked!.agentId).not.toBe(agentAId);
+    expect(forked!.displayName).toBe('Alpha Fork');
+    expect(store.getSnapshot().activeAgentId).toBe(forked!.agentId);
+
+    const forkedMsgs = store.getSnapshot().messagesByAgent[forked!.agentId] ?? [];
+    expect(forkedMsgs).toHaveLength(2);
+    expect(forkedMsgs[0]?.text).toBe('Alpha Turn 1 baseline');
+    expect(forkedMsgs[1]?.text).toContain('Alpha Reply 1 baseline');
+    expect(forkedMsgs.some((m) => m.text.includes('Alpha Turn 2 diverge'))).toBe(false);
+
+    // Source agent remains 100% independent with all 4 messages intact
+    expect(store.getSnapshot().messagesByAgent[agentAId] ?? []).toHaveLength(4);
+
+    // Part B: Create independent Agent Beta, seed context, leave it idle, then wake it from Agent Alpha via peer tools
+    phase = 'seed-beta';
+    await store.createStandaloneChat();
+    agentBId = store.getSnapshot().activeAgentId;
+    expect(agentBId).toBeTruthy();
+    expect(agentBId).not.toBe(agentAId);
+    await store.renameAgent(agentBId, 'Agent Beta');
+
+    await store.sendPrompt('Remember secret token BETA-7742');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentBId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentBId] &&
+        (s.messagesByAgent[agentBId] ?? []).some((m) => m.text.includes('Stored BETA-7742 safely')),
+      'E2E-29 Beta seed complete'
+    );
+
+    // Switch back to Agent Alpha and execute live peer discovery + context read + peer message round-trip
+    phase = 'peer-live';
+    store.selectAgent(agentAId);
+    await store.sendPrompt('Inspect peers and ask Agent Beta to verify token');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentAId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentAId] &&
+        (s.messagesByAgent[agentAId] ?? []).some(
+          (m) => m.role === 'assistant' && m.text.includes('Peer check finished: Beta confirmed BETA-7742 healthy')
+        ),
+      'E2E-29 Alpha peer round-trip complete'
+    );
+
+    // Verify Agent Beta received the formatted Chinese peer handoff header
+    expect(observedBetaPeerPrompt).toContain(`[来自协作 Agent「Agent Alpha」(${agentAId}) 的消息]`);
+    expect(observedBetaPeerPrompt).toContain('Please verify BETA token');
+    expect(
+      observedAlphaToolResults.some((out) =>
+        out.includes('Agent Beta live reply: token BETA-7742 confirmed healthy!')
+      )
+    ).toBe(true);
+
+    // Verify Agent Beta's persisted daemon history recorded the live woken turn & reply
+    const betaHistoryRes = await fetch(`${daemon.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.token}`
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e29-beta-history',
+        method: 'session.getHistory',
+        params: { projectId: GENERAL_PROJECT_ID, agentId: agentBId }
+      })
+    });
+    expect(betaHistoryRes.ok).toBe(true);
+    const betaHistoryJson = (await betaHistoryRes.json()) as {
+      result?: { messages?: Array<{ role: string; text: string }> };
+      error?: unknown;
+    };
+    expect(betaHistoryJson.error).toBeUndefined();
+    const betaPersisted = betaHistoryJson.result?.messages ?? [];
+    expect(betaPersisted).toHaveLength(4);
+    expect(betaPersisted[2]?.text).toContain(`[来自协作 Agent「Agent Alpha」(${agentAId}) 的消息]`);
+    expect(betaPersisted[3]?.text).toContain('Agent Beta live reply: token BETA-7742 confirmed healthy!');
+  });
+
+  it('E2E-30: routes live browser resize via fire-and-forget browserTabBoundsFast with zero browserHideAll, wires Electron IPC fast-path, and persists pinnedAgentIds sorting', async () => {
+    // Part A: Fire-and-forget browserTabBoundsFast sync path (zero Promise overhead, zero browserHideAll)
+    const fastBoundsSpy = vi.fn();
+    const asyncBoundsSpy = vi.fn(async () => {});
+    const hideAllSpy = vi.fn(async () => {});
+
+    const memoryStorage = new Map<string, string>();
+    const mockLocalStorage = {
+      getItem: (k: string) => (memoryStorage.has(k) ? memoryStorage.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        memoryStorage.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        memoryStorage.delete(k);
+      },
+      clear: () => {
+        memoryStorage.clear();
+      }
+    };
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+
+    const mockBridge: FugueDesktopApi = {
+      runtime: 'electron',
+      platform: 'darwin',
+      getDaemonConnection: async () => ({
+        port: 50998,
+        daemonToken: 't',
+        baseUrl: 'http://127.0.0.1:50998'
+      }),
+      restartDaemon: async () => ({
+        port: 50998,
+        daemonToken: 't',
+        baseUrl: 'http://127.0.0.1:50998'
+      }),
+      getAppVersion: async () => '0.4.1',
+      getDataDirPath: async () => '/tmp/fugue',
+      revealDataDir: async () => {},
+      openExternalUrl: async () => {},
+      pickWorkspaceDirectory: async () => '/tmp/workspace',
+      pickKbFile: async () => null,
+      setMenuLocale: async () => {},
+      onMenuAction: () => () => {},
+      checkForUpdate: async () => null,
+      downloadUpdate: async () => {},
+      installAndRestart: async () => {},
+      onUpdateProgress: () => () => {},
+      browserTabOpen: async () => {},
+      browserTabBounds: asyncBoundsSpy,
+      browserTabBoundsFast: fastBoundsSpy,
+      browserTabNavigate: async () => {},
+      browserTabAction: async () => {},
+      browserTabClose: async () => {},
+      browserHideAll: hideAllSpy,
+      onBrowserUrlChanged: () => () => {},
+      onBrowserTitleChanged: () => () => {},
+      ptySpawn: async () => {},
+      ptyWrite: async () => {},
+      ptyResize: async () => {},
+      ptyKill: async () => {},
+      onPtyOutput: () => () => {},
+      onPtyExit: () => () => {}
+    };
+
+    try {
+      (globalThis as { window?: unknown }).window = {
+        fugueDesktop: mockBridge,
+        localStorage: mockLocalStorage
+      };
+      (globalThis as { localStorage?: unknown }).localStorage = mockLocalStorage;
+
+      for (let i = 0; i < 10; i += 1) {
+        const width = 520 + i * 12;
+        const ret = browserTabBoundsFast({
+          tabId: 'tab-live-browser',
+          x: 1440 - width + 0.4,
+          y: 78.2,
+          width: width + 0.3,
+          height: 822.1,
+          visible: true
+        });
+        expect(ret).toBeUndefined();
+      }
+
+      expect(fastBoundsSpy).toHaveBeenCalledTimes(10);
+      expect(asyncBoundsSpy).not.toHaveBeenCalled();
+      expect(hideAllSpy).not.toHaveBeenCalled();
+      expect(fastBoundsSpy).toHaveBeenLastCalledWith({
+        tabId: 'tab-live-browser',
+        x: 812,
+        y: 78,
+        width: 628,
+        height: 822,
+        visible: true
+      });
+
+      // Fallback when browserTabBoundsFast is absent on a legacy bridge
+      const legacyBridge: Partial<FugueDesktopApi> = { browserTabBounds: asyncBoundsSpy };
+      browserTabBoundsFast(
+        { tabId: 'tab-fallback', x: 800, y: 80, width: 600, height: 800, visible: true },
+        { desktopBridge: legacyBridge }
+      );
+      expect(asyncBoundsSpy).toHaveBeenCalledTimes(1);
+      expect(hideAllSpy).not.toHaveBeenCalled();
+
+      // Part B: pinnedAgentIds persistence & pinned-first sorting across store reload
+      const store1 = new WorkbenchStore();
+      cleanups.push(() => store1.dispose());
+      await store1.createStandaloneChat();
+      const firstId = store1.getSnapshot().activeAgentId;
+      await store1.createStandaloneChat();
+      const secondId = store1.getSnapshot().activeAgentId;
+      await store1.createStandaloneChat();
+      const thirdId = store1.getSnapshot().activeAgentId;
+
+      const beforeOrder = store1.getStandaloneChats().map((a) => a.agentId);
+      const bottomId = beforeOrder[beforeOrder.length - 1]!;
+      expect([firstId, secondId, thirdId]).toContain(bottomId);
+
+      expect(store1.togglePinAgent(bottomId)).toBe(true);
+      expect(store1.isAgentPinned(bottomId)).toBe(true);
+      expect(store1.getStandaloneChats()[0]?.agentId).toBe(bottomId);
+
+      // Persisted in localStorage and rehydrated on a brand-new WorkbenchStore
+      const rawPinned = memoryStorage.get('fugue.pref.pinnedAgentIds');
+      expect(rawPinned).toBeDefined();
+      expect(JSON.parse(rawPinned!)).toEqual([bottomId]);
+
+      const store2 = new WorkbenchStore();
+      cleanups.push(() => store2.dispose());
+      expect(store2.getSnapshot().pinnedAgentIds).toEqual([bottomId]);
+      expect(store2.isAgentPinned(bottomId)).toBe(true);
+
+      // Unpin restores cleanly
+      expect(store1.togglePinAgent(bottomId)).toBe(false);
+      expect(store1.isAgentPinned(bottomId)).toBe(false);
+      expect(JSON.parse(memoryStorage.get('fugue.pref.pinnedAgentIds')!)).toEqual([]);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      if (prevLocalStorage === undefined) {
+        delete (globalThis as { localStorage?: unknown }).localStorage;
+      } else {
+        (globalThis as { localStorage?: unknown }).localStorage = prevLocalStorage;
+      }
+    }
+
+    // Part C: Compiled Electron main.cjs & preload.cjs wire fire-and-forget 'browser:bounds-fast'
+    if (!existsSync(BUILT_ELECTRON_MAIN) || !existsSync(BUILT_ELECTRON_PRELOAD)) {
+      execFileSync(
+        process.execPath,
+        [path.resolve(REPO_ROOT, 'apps/desktop/scripts/build-electron.mjs')],
+        {
+          cwd: path.resolve(REPO_ROOT, 'apps/desktop'),
+          stdio: 'pipe'
+        }
+      );
+    }
+    const [mainCode, preloadCode] = await Promise.all([
+      readFile(BUILT_ELECTRON_MAIN, 'utf8'),
+      readFile(BUILT_ELECTRON_PRELOAD, 'utf8')
+    ]);
+    expect(mainCode).toContain('browser:bounds-fast');
+    expect(preloadCode).toContain('browser:bounds-fast');
+    expect(preloadCode).toContain('browserTabBoundsFast');
   });
   }
 );

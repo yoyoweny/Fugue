@@ -26,6 +26,7 @@ import {
   type AccessClearanceTier,
   type AgentDeleteRpcResult,
   type AgentEngineType,
+  type AgentForkRpcParams,
   type AgentInstanceSummary,
   type AgentLifecycleState,
   type BridgeConfigureRpcParams,
@@ -82,6 +83,8 @@ import {
   type SessionApproveToolRpcParams,
   type SessionApproveToolRpcResult,
   type SessionGetHistoryRpcResult,
+  type SessionRewindToMessageRpcParams,
+  type SessionRewindToMessageRpcResult,
   type SessionSendRpcParams,
   type SessionSendRpcResult,
   type SessionSideChatRpcParams,
@@ -167,6 +170,8 @@ export interface GatewaySessionController {
   resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;
   answerUserChoice?(params: SessionAnswerChoiceRpcParams): Promise<SessionAnswerChoiceRpcResult>;
   abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult>;
+  rewindToMessage?(params: SessionRewindToMessageRpcParams): Promise<SessionRewindToMessageRpcResult>;
+  forkAgent?(params: AgentForkRpcParams): Promise<AgentInstanceSummary>;
   runSideChat?(params: SessionSideChatRpcParams): Promise<SessionSideChatRpcResult>;
 }
 
@@ -1207,6 +1212,21 @@ export class LocalDaemonGateway {
       return { ok: deleted, agentId };
     });
 
+    this.registerMethod('agent.fork', async (params): Promise<AgentInstanceSummary> => {
+      const agentId = readRpcRequiredString(params, 'agentId');
+      const upToMessageId = readRpcOptionalString(params, 'upToMessageId');
+      const displayName = readRpcOptionalString(params, 'displayName');
+      const forkParams: AgentForkRpcParams = {
+        agentId,
+        ...(upToMessageId !== undefined ? { upToMessageId } : {}),
+        ...(displayName !== undefined ? { displayName } : {})
+      };
+      if (this.sessionHost?.forkAgent) {
+        return this.sessionHost.forkAgent(forkParams);
+      }
+      throw new OrchestratorValidationError('agent.fork requires an active session host.');
+    });
+
     this.registerMethod('agent.snapshot', async (params) => {
       const agentId = String(params.agentId ?? '');
       const snapshot = await this.orchestrator.buildGroupSnapshotForAgent(agentId);
@@ -1399,6 +1419,23 @@ export class LocalDaemonGateway {
         };
         return sessionHost.sendPrompt(sendParams);
       });
+
+      if (sessionHost.rewindToMessage) {
+        const rewindFn = sessionHost.rewindToMessage.bind(sessionHost);
+        this.registerMethod(
+          'session.rewindToMessage',
+          async (params): Promise<SessionRewindToMessageRpcResult> => {
+            const agentId = readRpcRequiredString(params, 'agentId');
+            const messageId = readRpcRequiredString(params, 'messageId');
+            const projectId = readRpcOptionalString(params, 'projectId');
+            return rewindFn({
+              agentId,
+              messageId,
+              ...(projectId !== undefined ? { projectId } : {})
+            });
+          }
+        );
+      }
 
       if (sessionHost.answerUserChoice) {
         const answerUserChoice = sessionHost.answerUserChoice.bind(sessionHost);

@@ -1,15 +1,29 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent
+} from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowCircleUp,
   CaretDown,
   CaretRight,
   Check,
+  CheckCircle,
   CircleNotch,
+  Copy,
+  DotsThree,
   FolderSimple,
   GearSix,
+  GitFork,
   NotePencil,
   PencilSimple,
   Plus,
+  PushPinSimple,
+  TextT,
   Trash,
   UsersThree,
   WarningCircle,
@@ -51,6 +65,9 @@ export interface SidebarProps {
   onOpenProjectSettings: (projectId: string) => void;
   onRenameAgent: (agentId: string, displayName: string) => Promise<void>;
   onDeleteAgent: (agentId: string) => Promise<void>;
+  pinnedAgentIds?: readonly string[];
+  onTogglePinAgent?: (agentId: string) => void;
+  onForkAgent?: (agentId: string) => Promise<void> | void;
   onOpenCollab: (agentId?: string, groupId?: string) => void;
   onOpenSettings: () => void;
   onOpenProviders: () => void;
@@ -60,6 +77,50 @@ export interface SidebarProps {
   onDownloadUpdate?: () => void;
   onInstallUpdate?: () => void;
   onOpenUpdateSettings?: () => void;
+}
+
+interface AgentContextMenuState {
+  agent: AgentInstanceSummary;
+  x: number;
+  y: number;
+}
+
+const CONTEXT_MENU_WIDTH = 212;
+const CONTEXT_MENU_ESTIMATED_HEIGHT = 248;
+const CONTEXT_MENU_EDGE_MARGIN = 8;
+
+function shortenAgentId(agentId: string): string {
+  const clean = agentId.trim();
+  if (clean.length <= 10) {
+    return clean;
+  }
+  return `${clean.slice(0, 8)}…`;
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall back to execCommand below
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      document.execCommand('copy');
+    } catch {
+      // Ignore fallback failure
+    }
+    document.body.removeChild(textarea);
+  }
 }
 
 export function Sidebar({
@@ -87,6 +148,9 @@ export function Sidebar({
   onOpenProjectSettings,
   onRenameAgent,
   onDeleteAgent,
+  pinnedAgentIds,
+  onTogglePinAgent,
+  onForkAgent,
   onOpenCollab,
   onOpenSettings,
   onOpenProviders,
@@ -105,7 +169,81 @@ export function Sidebar({
   const [renamingAgentId, setRenamingAgentId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<AgentContextMenuState | null>(null);
+  const [copyToast, setCopyToast] = useState<string | null>(null);
   const confirmActionsRef = useRef<HTMLDivElement | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const copyToastTimerRef = useRef<number | null>(null);
+
+  const pinnedSet = useMemo(() => new Set(pinnedAgentIds ?? []), [pinnedAgentIds]);
+
+  const showCopyToast = (label: string) => {
+    setCopyToast(label);
+    if (copyToastTimerRef.current !== null) {
+      window.clearTimeout(copyToastTimerRef.current);
+    }
+    copyToastTimerRef.current = window.setTimeout(() => {
+      copyToastTimerRef.current = null;
+      setCopyToast(null);
+    }, 2000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (copyToastTimerRef.current !== null) {
+        window.clearTimeout(copyToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!contextMenu) {
+      return;
+    }
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setContextMenu(null);
+      }
+    };
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && contextMenuRef.current?.contains(target)) {
+        return;
+      }
+      setContextMenu(null);
+    };
+    const handleDismiss = () => {
+      setContextMenu(null);
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handlePointerDown, true);
+    window.addEventListener('scroll', handleDismiss, true);
+    window.addEventListener('resize', handleDismiss);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handlePointerDown, true);
+      window.removeEventListener('scroll', handleDismiss, true);
+      window.removeEventListener('resize', handleDismiss);
+    };
+  }, [contextMenu]);
+
+  const openAgentContextMenu = (agent: AgentInstanceSummary, clientX: number, clientY: number) => {
+    const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1440;
+    const viewportH = typeof window !== 'undefined' ? window.innerHeight : 900;
+    const x = Math.max(
+      CONTEXT_MENU_EDGE_MARGIN,
+      Math.min(Math.round(clientX), viewportW - CONTEXT_MENU_WIDTH - CONTEXT_MENU_EDGE_MARGIN)
+    );
+    const y = Math.max(
+      CONTEXT_MENU_EDGE_MARGIN,
+      Math.min(
+        Math.round(clientY),
+        viewportH - CONTEXT_MENU_ESTIMATED_HEIGHT - CONTEXT_MENU_EDGE_MARGIN
+      )
+    );
+    setConfirmDeleteId(null);
+    setContextMenu({ agent, x, y });
+  };
 
   useEffect(() => {
     if (!draftProjectId) {
@@ -168,14 +306,38 @@ export function Sidebar({
     const isActive = !isStandaloneDraft && !draftProjectId && agent.agentId === activeAgentId;
     const isRenaming = renamingAgentId === agent.agentId;
     const isConfirmingDelete = confirmDeleteId === agent.agentId;
+    const isMenuOpen = contextMenu?.agent.agentId === agent.agentId;
+    const isPinned = pinnedSet.has(agent.agentId);
     const needsApproval = pendingApprovalAgentIds.has(agent.agentId);
     const visualState = needsApproval ? 'AWAITING_APPROVAL' : agent.lifecycleState;
+
+    const handleRowContextMenu = (event: ReactMouseEvent<HTMLLIElement>) => {
+      if (isRenaming) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      openAgentContextMenu(agent, event.clientX, event.clientY);
+    };
+
+    const handleMoreClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
+      event.stopPropagation();
+      if (isMenuOpen) {
+        setContextMenu(null);
+        return;
+      }
+      const rect = event.currentTarget.getBoundingClientRect();
+      openAgentContextMenu(agent, rect.right - CONTEXT_MENU_WIDTH, rect.bottom + 4);
+    };
 
     return (
       <li
         key={agent.agentId}
+        data-sidebar-agent-id={agent.agentId}
+        data-pinned={isPinned ? 'true' : 'false'}
+        onContextMenu={handleRowContextMenu}
         className={`group flex items-center gap-1 rounded-lg pr-1 transition-colors ${
-          isActive
+          isActive || isMenuOpen
             ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
             : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
         }`}
@@ -198,6 +360,7 @@ export function Sidebar({
               aria-current={isActive ? 'true' : undefined}
               onClick={() => {
                 setConfirmDeleteId(null);
+                setContextMenu(null);
                 onSelectAgent(agent.agentId);
               }}
               title={`${agent.displayName} · ${formatLifecycleState(visualState, locale)}`}
@@ -207,6 +370,14 @@ export function Sidebar({
               <span className={`flex-1 truncate ${isActive ? 'font-medium' : 'font-normal'}`}>
                 {agent.displayName}
               </span>
+              {isPinned && (
+                <PushPinSimple
+                  size={11.5}
+                  weight="fill"
+                  className="shrink-0 text-[var(--ink-muted)] opacity-75"
+                  aria-hidden="true"
+                />
+              )}
               {prefix && (
                 <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">{prefix}</span>
               )}
@@ -215,7 +386,7 @@ export function Sidebar({
             <div
               ref={isConfirmingDelete ? confirmActionsRef : undefined}
               className={`shrink-0 items-center gap-0.5 ${
-                isConfirmingDelete
+                isConfirmingDelete || isMenuOpen
                   ? 'inline-flex'
                   : 'hidden group-hover:inline-flex group-focus-within:inline-flex'
               }`}
@@ -245,26 +416,17 @@ export function Sidebar({
                   </button>
                 </>
               ) : (
-                <>
-                  <button
-                    type="button"
-                    aria-label={m.sidebar.renameChat}
-                    title={m.common.rename}
-                    onClick={() => beginRename(agent)}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
-                  >
-                    <PencilSimple size={13} weight="regular" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={m.sidebar.deleteChat}
-                    title={m.common.delete}
-                    onClick={() => setConfirmDeleteId(agent.agentId)}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--tone-rose)] cursor-pointer"
-                  >
-                    <Trash size={13} weight="regular" aria-hidden="true" />
-                  </button>
-                </>
+                <button
+                  type="button"
+                  aria-label={m.sidebar.moreActions}
+                  aria-haspopup="menu"
+                  aria-expanded={isMenuOpen}
+                  title={m.sidebar.moreActions}
+                  onClick={handleMoreClick}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                >
+                  <DotsThree size={15} weight="bold" aria-hidden="true" />
+                </button>
               )}
             </div>
           </>
@@ -706,6 +868,168 @@ export function Sidebar({
         ) : null}
       </div>
       </div>
+
+      {/* Portal Right-Click / More Agent Context Menu (flat, viewport-clamped, zero nested boxes) */}
+      {contextMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const targetAgent = contextMenu.agent;
+            const isPinned = pinnedSet.has(targetAgent.agentId);
+            return (
+              <div
+                ref={contextMenuRef}
+                role="menu"
+                aria-label={targetAgent.displayName}
+                data-agent-context-menu={targetAgent.agentId}
+                style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+                className="fg-popover-menu fixed z-50 flex w-[212px] flex-col rounded-xl p-1.5 ring-1 ring-inset ring-[var(--edge-subtle)] select-none"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    beginRename(targetAgent);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                >
+                  <PencilSimple
+                    size={14}
+                    weight="regular"
+                    className="shrink-0 text-[var(--ink-muted)]"
+                    aria-hidden="true"
+                  />
+                  <span className="flex-1 truncate">{m.sidebar.renameChat}</span>
+                </button>
+
+                {onTogglePinAgent && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null);
+                      onTogglePinAgent(targetAgent.agentId);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                  >
+                    <PushPinSimple
+                      size={14}
+                      weight={isPinned ? 'fill' : 'regular'}
+                      className="shrink-0 text-[var(--ink-muted)]"
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1 truncate">
+                      {isPinned ? m.sidebar.unpinChat : m.sidebar.pinChat}
+                    </span>
+                  </button>
+                )}
+
+                <div role="separator" className="my-1 h-px bg-[var(--edge-whisper)]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    void copyTextToClipboard(targetAgent.agentId).then(() => {
+                      showCopyToast(m.sidebar.agentIdCopied);
+                    });
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                >
+                  <Copy
+                    size={14}
+                    weight="regular"
+                    className="shrink-0 text-[var(--ink-muted)]"
+                    aria-hidden="true"
+                  />
+                  <span className="flex-1 truncate">{m.sidebar.copyAgentId}</span>
+                  <span className="shrink-0 font-mono text-[10.5px] font-normal text-[var(--ink-muted)]">
+                    {shortenAgentId(targetAgent.agentId)}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    void copyTextToClipboard(targetAgent.displayName).then(() => {
+                      showCopyToast(m.sidebar.chatTitleCopied);
+                    });
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                >
+                  <TextT
+                    size={14}
+                    weight="regular"
+                    className="shrink-0 text-[var(--ink-muted)]"
+                    aria-hidden="true"
+                  />
+                  <span className="flex-1 truncate">{m.sidebar.copyChatTitle}</span>
+                </button>
+
+                {onForkAgent && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null);
+                      void Promise.resolve(onForkAgent(targetAgent.agentId)).catch(() => undefined);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                  >
+                    <GitFork
+                      size={14}
+                      weight="regular"
+                      className="shrink-0 text-[var(--ink-muted)]"
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1 truncate">{m.sidebar.forkChat}</span>
+                  </button>
+                )}
+
+                <div role="separator" className="my-1 h-px bg-[var(--edge-whisper)]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    setConfirmDeleteId(targetAgent.agentId);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] transition-colors cursor-pointer"
+                >
+                  <Trash size={14} weight="regular" className="shrink-0" aria-hidden="true" />
+                  <span className="flex-1 truncate">{m.sidebar.deleteChat}</span>
+                </button>
+              </div>
+            );
+          })(),
+          document.body
+        )}
+
+      {/* Compact 2s Copy Confirmation Pill */}
+      {copyToast &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="status"
+            aria-live="polite"
+            data-copy-toast="true"
+            className="fg-popover-menu pointer-events-none fixed bottom-5 left-1/2 z-50 -translate-x-1/2 inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)]"
+          >
+            <CheckCircle
+              size={14}
+              weight="fill"
+              className="shrink-0 text-[var(--tone-emerald)]"
+              aria-hidden="true"
+            />
+            <span>{copyToast}</span>
+          </div>,
+          document.body
+        )}
     </nav>
   );
 }

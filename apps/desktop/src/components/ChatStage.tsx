@@ -14,16 +14,19 @@ import {
   ArrowClockwise,
   ArrowRight,
   ArrowUp,
+  ArrowUUpLeft,
   Bug,
   CaretDown,
   CaretRight,
   Check,
   CircleNotch,
   Compass,
+  Copy,
   FileCode,
   FileText,
   FolderOpen,
   GitBranch,
+  GitFork,
   Globe,
   HandPalm,
   Key,
@@ -105,8 +108,14 @@ export interface ChatStageProps {
   permissionMode?: ExecutionPermissionMode;
   defaultExpandThinking?: boolean;
   showProjectionHint?: boolean;
-  pendingComposerInsert?: { agentId: string; text: string; nonce: number } | null;
+  pendingComposerInsert?: {
+    agentId: string;
+    text: string;
+    nonce: number;
+    mode?: 'append' | 'replace';
+  } | null;
   onConsumeComposerInsert?: () => void;
+  composerFocusNonce?: number;
   latestGauge?: SweetSpotGaugeMetrics;
   messages: ChatTurnMessage[];
   activeActivity?: AgentRunActivity;
@@ -120,6 +129,8 @@ export interface ChatStageProps {
   onSendPrompt: (prompt: string) => void | Promise<void>;
   onRetryFailedMessage?: (errorMsgId: string, prompt: string) => void | Promise<void>;
   onAbortRun?: (agentId: string) => void;
+  onForkFromMessage?: (messageId: string) => void | Promise<void>;
+  onRewindToMessage?: (messageId: string) => void | Promise<void>;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
   onResolveApproval: (
     callId: string,
@@ -915,11 +926,52 @@ function buildEngineModelKey(engineType: AgentEngineType, modelId: string): stri
   return `${engineType}::${modelId}`;
 }
 
+function formatMessageClockTime(timestamp: number): string {
+  return new Date(timestamp).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  });
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  if (typeof document === 'undefined') {
+    return false;
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 interface ChatMessageRowProps {
   msg: ChatTurnMessage;
   locale: EffectiveLocale;
   userTurnIndex?: number;
   assistantModelLabel: string;
+  isLatestAssistant: boolean;
+  canFork: boolean;
+  canRewind: boolean;
+  isActionBusy: boolean;
   defaultExpandThinking: boolean;
   canRetryError: boolean;
   retryPrompt?: string;
@@ -927,6 +979,8 @@ interface ChatMessageRowProps {
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
   onOpenSettings: () => void;
   onRetryError: (errorMsgId: string, prompt: string) => void;
+  onForkFromMessage: (messageId: string) => void;
+  onRewindToMessage: (messageId: string) => void;
 }
 
 const ChatMessageRow = memo(function ChatMessageRow({
@@ -934,16 +988,49 @@ const ChatMessageRow = memo(function ChatMessageRow({
   locale,
   userTurnIndex,
   assistantModelLabel,
+  isLatestAssistant,
+  canFork,
+  canRewind,
+  isActionBusy,
   defaultExpandThinking,
   canRetryError,
   retryPrompt,
   resolvedChoices,
   onOpenCitation,
   onOpenSettings,
-  onRetryError
+  onRetryError,
+  onForkFromMessage,
+  onRewindToMessage
 }: ChatMessageRowProps) {
   const m = getMessages(locale);
   const settledClass = msg.streaming ? '' : 'fg-msg-row-settled';
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyMessage = useCallback(async () => {
+    const ok = await copyTextToClipboard(msg.text);
+    if (!ok) {
+      return;
+    }
+    setCopied(true);
+    if (copiedTimerRef.current !== null) {
+      clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopied(false);
+    }, 1_800);
+  }, [msg.text]);
+
+  const timeLabel = formatMessageClockTime(msg.createdAt);
 
   if (msg.kind === 'error') {
     const errorHeading =
@@ -1042,11 +1129,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
   if (msg.role === 'user') {
     const richUserContent = hasRichMarkdownOrMath(msg.text);
+    const copyLabel = copied ? m.chat.copiedMessage : m.chat.copyMessage;
+    const undoLabel = m.chat.undoToHere;
     return (
       <div
         data-turn-msg-id={msg.id}
         data-turn-index={userTurnIndex}
-        className={`scroll-mt-5 flex justify-end ${settledClass}`}
+        className={`group/msg scroll-mt-5 flex flex-col items-end ${settledClass}`}
       >
         {richUserContent ? (
           <article className="max-w-[85%] rounded-2xl rounded-br-sm bg-[var(--surface-user)] px-4 py-2.5 text-[14px] text-[var(--ink-primary)]">
@@ -1063,22 +1152,66 @@ const ChatMessageRow = memo(function ChatMessageRow({
             {msg.text}
           </article>
         )}
+
+        <div
+          data-testid="user-msg-actions"
+          className="mt-1 flex h-6 items-center justify-end gap-1 pr-0.5 opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 transition-opacity duration-150"
+        >
+          <span className="mr-0.5 text-[11.5px] tabular-nums text-[var(--ink-muted)]">
+            {timeLabel}
+          </span>
+          <button
+            type="button"
+            aria-label={copyLabel}
+            title={copyLabel}
+            onClick={() => void handleCopyMessage()}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+          >
+            {copied ? (
+              <Check
+                size={13.5}
+                weight="bold"
+                className="text-[var(--tone-emerald)]"
+                aria-hidden="true"
+              />
+            ) : (
+              <Copy size={13.5} weight="regular" aria-hidden="true" />
+            )}
+          </button>
+          {canRewind && (
+            <div className="relative group/undo">
+              <button
+                type="button"
+                disabled={isActionBusy}
+                aria-label={undoLabel}
+                onClick={() => onRewindToMessage(msg.id)}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <ArrowUUpLeft size={13.5} weight="regular" aria-hidden="true" />
+              </button>
+              <span
+                role="tooltip"
+                className="pointer-events-none absolute bottom-[calc(100%+6px)] right-0 z-20 whitespace-nowrap rounded-full bg-[var(--surface-modal-nested)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-popover)] opacity-0 group-hover/undo:opacity-100 group-focus-within/undo:opacity-100 transition-opacity duration-150"
+              >
+                {undoLabel}
+              </span>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
 
+  const assistantCopyLabel = copied ? m.chat.copiedMessage : m.chat.copyMessage;
+  const forkLabel = m.chat.forkFromHere;
+
   return (
-    <article className={`flex flex-col gap-2 ${settledClass}`}>
+    <article className={`group/msg flex flex-col gap-2 ${settledClass}`}>
       <div className="flex items-center gap-2.5 text-[12px] text-[var(--ink-muted)]">
         <span className="font-medium text-[var(--ink-secondary)]">
           {assistantModelLabel}
         </span>
-        <span>
-          {new Date(msg.createdAt).toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit'
-          })}
-        </span>
+        <span>{timeLabel}</span>
         {msg.streaming && (
           <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent-ink)]">
             <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
@@ -1125,6 +1258,53 @@ const ChatMessageRow = memo(function ChatMessageRow({
           copiedLabel={m.common.copied}
         />
       )}
+
+      {!msg.streaming && (
+        <div
+          data-testid="assistant-msg-actions"
+          className={`mt-1.5 flex h-6 items-center gap-1 transition-opacity duration-150 ${
+            isLatestAssistant
+              ? 'opacity-75 hover:opacity-100 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
+              : 'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
+          }`}
+        >
+          {msg.text.length > 0 && (
+            <button
+              type="button"
+              aria-label={assistantCopyLabel}
+              title={assistantCopyLabel}
+              onClick={() => void handleCopyMessage()}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+            >
+              {copied ? (
+                <Check
+                  size={14}
+                  weight="bold"
+                  className="text-[var(--tone-emerald)]"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Copy size={14} weight="regular" aria-hidden="true" />
+              )}
+            </button>
+          )}
+          {canFork && (
+            <button
+              type="button"
+              disabled={isActionBusy}
+              aria-label={forkLabel}
+              title={forkLabel}
+              onClick={() => onForkFromMessage(msg.id)}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <GitFork size={14} weight="regular" aria-hidden="true" />
+            </button>
+          )}
+          <span className="ml-1 text-[11.5px] tabular-nums text-[var(--ink-muted)]">
+            {timeLabel}
+          </span>
+        </div>
+      )}
     </article>
   );
 });
@@ -1148,6 +1328,7 @@ export function ChatStage({
   showProjectionHint = false,
   pendingComposerInsert = null,
   onConsumeComposerInsert,
+  composerFocusNonce = 0,
   latestGauge,
   messages,
   activeActivity,
@@ -1161,6 +1342,8 @@ export function ChatStage({
   onSendPrompt,
   onRetryFailedMessage,
   onAbortRun,
+  onForkFromMessage,
+  onRewindToMessage,
   onOpenCitation,
   onResolveApproval,
   onSelectAgent,
@@ -1180,6 +1363,8 @@ export function ChatStage({
   const m = getMessages(locale);
   const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({});
   const [submittingByKey, setSubmittingByKey] = useState<Record<string, boolean>>({});
+  const [busyMsgActionId, setBusyMsgActionId] = useState<string | null>(null);
+  const busyMsgActionRef = useRef(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [feedbackByCallId, setFeedbackByCallId] = useState<Record<string, string>>({});
   const [argsOpenByCallId, setArgsOpenByCallId] = useState<Record<string, boolean>>({});
@@ -1201,6 +1386,10 @@ export function ChatStage({
   retryFailedRef.current = onRetryFailedMessage;
   const sendPromptRef = useRef(onSendPrompt);
   sendPromptRef.current = onSendPrompt;
+  const forkFromMessageRef = useRef(onForkFromMessage);
+  forkFromMessageRef.current = onForkFromMessage;
+  const rewindToMessageRef = useRef(onRewindToMessage);
+  rewindToMessageRef.current = onRewindToMessage;
 
   const stableOnOpenCitation = useCallback(
     (docId: string, startLine: number, endLine: number) => {
@@ -1217,6 +1406,40 @@ export function ChatStage({
     } else {
       void sendPromptRef.current(prompt);
     }
+  }, []);
+  const stableOnForkFromMessage = useCallback((messageId: string) => {
+    const handler = forkFromMessageRef.current;
+    if (!handler || busyMsgActionRef.current) {
+      return;
+    }
+    busyMsgActionRef.current = true;
+    setBusyMsgActionId(messageId);
+    setSubmitError(null);
+    void Promise.resolve(handler(messageId))
+      .catch((err) => {
+        setSubmitError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        busyMsgActionRef.current = false;
+        setBusyMsgActionId((prev) => (prev === messageId ? null : prev));
+      });
+  }, []);
+  const stableOnRewindToMessage = useCallback((messageId: string) => {
+    const handler = rewindToMessageRef.current;
+    if (!handler || busyMsgActionRef.current) {
+      return;
+    }
+    busyMsgActionRef.current = true;
+    setBusyMsgActionId(messageId);
+    setSubmitError(null);
+    void Promise.resolve(handler(messageId))
+      .catch((err) => {
+        setSubmitError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        busyMsgActionRef.current = false;
+        setBusyMsgActionId((prev) => (prev === messageId ? null : prev));
+      });
   }, []);
 
   const isDraftMode = !activeAgent && Boolean(newChatDraft);
@@ -1486,10 +1709,14 @@ export function ChatStage({
       return;
     }
     consumedInsertNonceRef.current = pendingComposerInsert.nonce;
-    const snippet = pendingComposerInsert.text.trim();
-    if (snippet) {
+    const isReplace = pendingComposerInsert.mode === 'replace';
+    const snippet = isReplace ? pendingComposerInsert.text : pendingComposerInsert.text.trim();
+    if (isReplace || snippet) {
       const targetKey = `agent:${pendingComposerInsert.agentId}`;
       setDraftForKey(targetKey, (prev) => {
+        if (isReplace) {
+          return snippet;
+        }
         const existing = prev.trim();
         return existing ? `${prev.trimEnd()}\n\n${snippet}` : snippet;
       });
@@ -1505,6 +1732,22 @@ export function ChatStage({
     }
     onConsumeComposerInsert?.();
   }, [pendingComposerInsert, activeAgent, onConsumeComposerInsert, setDraftForKey]);
+
+  const lastHandledFocusNonceRef = useRef(composerFocusNonce);
+  useEffect(() => {
+    if (composerFocusNonce <= 0 || composerFocusNonce === lastHandledFocusNonceRef.current) {
+      return;
+    }
+    lastHandledFocusNonceRef.current = composerFocusNonce;
+    window.requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  }, [composerFocusNonce]);
 
   const hasAnyActiveModel = enabledModels.length > 0 || enabledBridges.length > 0;
   const thinkingCapability = resolveActiveThinkingCapability(
@@ -2014,48 +2257,74 @@ export function ChatStage({
           </div>
         ) : (
         <div className="mx-auto max-w-[740px]">
-          {messages.length > 0 && (
-            <div className="flex flex-col gap-7">
-              {messages.map((msg) => {
-                const retryPrompt =
-                  msg.kind === 'error'
-                    ? (msg.failedPrompt ?? (msg.id === latestErrorMsgId ? lastUserPrompt : undefined))
-                    : undefined;
-                const canRetryError = Boolean(
-                  msg.kind === 'error' &&
-                    retryPrompt &&
-                    !isComposerLocked &&
-                    (msg.failedPrompt !== undefined || msg.id === latestErrorMsgId)
-                );
-                const assistantModelLabel =
-                  msg.role === 'assistant' && !msg.kind && !msg.fallbackNotice
-                    ? resolveAssistantDisplayName(
-                        msg.modelId,
-                        activeAgent?.modelId,
-                        enabledModels,
-                        models
-                      )
-                    : '';
+          {messages.length > 0 && (() => {
+            let latestCompletedAssistantMsgId: string | undefined;
+            for (let i = messages.length - 1; i >= 0; i -= 1) {
+              const cand = messages[i];
+              if (
+                cand &&
+                cand.role === 'assistant' &&
+                !cand.streaming &&
+                cand.kind !== 'error' &&
+                cand.kind !== 'aborted' &&
+                cand.kind !== 'bridge_fallback' &&
+                !cand.fallbackNotice
+              ) {
+                latestCompletedAssistantMsgId = cand.id;
+                break;
+              }
+            }
+            const canForkAny = Boolean(onForkFromMessage && activeAgent);
+            const canRewindAny = Boolean(onRewindToMessage && activeAgent);
+            return (
+              <div className="flex flex-col gap-7">
+                {messages.map((msg) => {
+                  const retryPrompt =
+                    msg.kind === 'error'
+                      ? (msg.failedPrompt ?? (msg.id === latestErrorMsgId ? lastUserPrompt : undefined))
+                      : undefined;
+                  const canRetryError = Boolean(
+                    msg.kind === 'error' &&
+                      retryPrompt &&
+                      !isComposerLocked &&
+                      (msg.failedPrompt !== undefined || msg.id === latestErrorMsgId)
+                  );
+                  const assistantModelLabel =
+                    msg.role === 'assistant' && !msg.kind && !msg.fallbackNotice
+                      ? resolveAssistantDisplayName(
+                          msg.modelId,
+                          activeAgent?.modelId,
+                          enabledModels,
+                          models
+                        )
+                      : '';
 
-                return (
-                  <ChatMessageRow
-                    key={msg.id}
-                    msg={msg}
-                    locale={locale}
-                    userTurnIndex={userTurnIndexByMsgId.get(msg.id)}
-                    assistantModelLabel={assistantModelLabel}
-                    defaultExpandThinking={defaultExpandThinking}
-                    canRetryError={canRetryError}
-                    retryPrompt={retryPrompt}
-                    resolvedChoices={resolvedChoicesByMsgId.get(msg.id)}
-                    onOpenCitation={stableOnOpenCitation}
-                    onOpenSettings={stableOnOpenSettings}
-                    onRetryError={stableOnRetryError}
-                  />
-                );
-              })}
-            </div>
-          )}
+                  return (
+                    <ChatMessageRow
+                      key={msg.id}
+                      msg={msg}
+                      locale={locale}
+                      userTurnIndex={userTurnIndexByMsgId.get(msg.id)}
+                      assistantModelLabel={assistantModelLabel}
+                      isLatestAssistant={msg.id === latestCompletedAssistantMsgId}
+                      canFork={canForkAny}
+                      canRewind={canRewindAny}
+                      isActionBusy={busyMsgActionId === msg.id}
+                      defaultExpandThinking={defaultExpandThinking}
+                      canRetryError={canRetryError}
+                      retryPrompt={retryPrompt}
+                      resolvedChoices={resolvedChoicesByMsgId.get(msg.id)}
+                      onOpenCitation={stableOnOpenCitation}
+                      onOpenSettings={stableOnOpenSettings}
+                      onRetryError={stableOnRetryError}
+                      onForkFromMessage={stableOnForkFromMessage}
+                      onRewindToMessage={stableOnRewindToMessage}
+                    />
+                  );
+                })}
+              </div>
+            );
+          })()}
 
           {orphanResolvedChoices.length > 0 && (
             <div className="mt-4 flex flex-wrap items-center gap-1.5">

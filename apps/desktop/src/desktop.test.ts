@@ -4040,4 +4040,343 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
     expect(liveWaitingAfterDone.nodes.find((n) => n.id === 'ag-w1')?.state).toBe('done');
     expect(liveWaitingAfterDone.doneWorkerCount).toBe(1);
   });
+
+  it('v0.4.1 store.rewindToMessage aborts active runs, truncates ledger, restores draft, and bumps composerFocusNonce', async () => {
+    const rpcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55301',
+      daemonToken: 'c'.repeat(64),
+      clientId: 'fugue_wb_rewind',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/events')) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+            }
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        const req = JSON.parse(String(init?.body ?? '{}')) as {
+          id: string;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        rpcCalls.push({ method: req.method, params: req.params });
+        let result: unknown = null;
+        switch (req.method) {
+          case 'gateway.ping':
+            result = { ok: true };
+            break;
+          case 'project.list':
+            result = [
+              {
+                projectId: 'proj-rw',
+                name: 'Rewind',
+                workspaceRoot: '/ws/rewind',
+                createdAt: 1_700_000_000_000
+              }
+            ];
+            break;
+          case 'agent.list':
+            result =
+              req.params?.projectId === 'proj-rw'
+                ? [
+                    {
+                      agentId: 'ag-rw-1',
+                      projectId: 'proj-rw',
+                      displayName: 'Primary',
+                      engineType: 'native',
+                      modelId: 'deepseek-flash',
+                      lifecycleState: 'WORKING',
+                      createdAt: 1_700_000_000_000
+                    },
+                    {
+                      agentId: 'ag-rw-2',
+                      projectId: 'proj-rw',
+                      displayName: 'Peer',
+                      engineType: 'native',
+                      modelId: 'deepseek-flash',
+                      lifecycleState: 'WAITING',
+                      createdAt: 1_700_000_000_001
+                    }
+                  ]
+                : [];
+            break;
+          case 'session.getHistory':
+            result = {
+              projectId: 'proj-rw',
+              agentId: String(req.params?.agentId ?? 'ag-rw-1'),
+              latestSeq: 4,
+              messages:
+                req.params?.agentId === 'ag-rw-1'
+                  ? [
+                      {
+                        id: 'msg-u1',
+                        projectId: 'proj-rw',
+                        agentId: 'ag-rw-1',
+                        role: 'user',
+                        turn: 1,
+                        text: 'First prompt',
+                        createdAt: 1_700_000_000_100
+                      },
+                      {
+                        id: 'msg-a1',
+                        projectId: 'proj-rw',
+                        agentId: 'ag-rw-1',
+                        role: 'assistant',
+                        turn: 1,
+                        text: 'First reply',
+                        createdAt: 1_700_000_000_200
+                      },
+                      {
+                        id: 'msg-u2',
+                        projectId: 'proj-rw',
+                        agentId: 'ag-rw-1',
+                        role: 'user',
+                        turn: 2,
+                        text: 'Second prompt to edit',
+                        createdAt: 1_700_000_000_300
+                      },
+                      {
+                        id: 'msg-a2',
+                        projectId: 'proj-rw',
+                        agentId: 'ag-rw-1',
+                        role: 'assistant',
+                        turn: 2,
+                        text: 'Second reply to drop',
+                        createdAt: 1_700_000_000_400
+                      }
+                    ]
+                  : [],
+              inspectorTurns: [],
+              pendingApprovals: [],
+              pendingChoices: []
+            };
+            break;
+          case 'session.abort':
+            result = { aborted: true };
+            break;
+          case 'session.rewindToMessage':
+            result = {
+              agentId: 'ag-rw-1',
+              projectId: 'proj-rw',
+              removedCount: 2,
+              rewoundText: 'Second prompt to edit',
+              remainingMessages: [
+                {
+                  id: 'msg-u1',
+                  projectId: 'proj-rw',
+                  agentId: 'ag-rw-1',
+                  role: 'user',
+                  turn: 1,
+                  text: 'First prompt',
+                  createdAt: 1_700_000_000_100
+                },
+                {
+                  id: 'msg-a1',
+                  projectId: 'proj-rw',
+                  agentId: 'ag-rw-1',
+                  role: 'assistant',
+                  turn: 1,
+                  text: 'First reply',
+                  createdAt: 1_700_000_000_200
+                }
+              ]
+            };
+            break;
+          case 'collab.listGroups':
+          case 'collab.listMembers':
+          case 'collab.listTasks':
+          case 'collab.listBoardMessages':
+          case 'kb.listCollections':
+          case 'kb.listDocuments':
+            result = [];
+            break;
+          case 'model.listProfiles':
+          case 'model.listConfigured':
+            result = { models: [] };
+            break;
+          case 'provider.listCredentials':
+            result = { credentials: [], accounts: [] };
+            break;
+          case 'bridge.listStatus':
+            result = { bridges: [] };
+            break;
+          case 'permissions.getPolicy':
+            result = {
+              policy: {
+                mode: 'auto',
+                workspaceWritePolicy: 'auto',
+                allowSafeReadOnlyShell: true,
+                allowedCommandPrefixes: [],
+                deniedCommandPatterns: []
+              }
+            };
+            break;
+          case 'preferences.get':
+            result = {
+              preferences: {
+                customInstructions: '',
+                defaultExpandThinking: false,
+                desktopNotifications: true
+              }
+            };
+            break;
+          case 'mcp.listServers':
+            result = { servers: [], statuses: [] };
+            break;
+          case 'swarm.getSession':
+            result = { swarm: null };
+            break;
+          case 'workspace.gitDiff':
+            result = { isGitRepo: false, files: [] };
+            break;
+          default:
+            result = null;
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    await (
+      store as unknown as {
+        hydrateLiveSession: (
+          client: DaemonGatewayClient,
+          conn: { port: number; baseUrl: string; daemonToken: string },
+          source: 'env'
+        ) => Promise<void>;
+      }
+    ).hydrateLiveSession(
+      client,
+      { port: 55301, baseUrl: 'http://127.0.0.1:55301', daemonToken: 'c'.repeat(64) },
+      'env'
+    );
+
+    const beforeFocusNonce = store.getSnapshot().composerFocusNonce;
+    const rewindRes = await store.rewindToMessage('ag-rw-1', 'msg-u2');
+    expect(rewindRes?.removedCount).toBe(2);
+    expect(rewindRes?.rewoundText).toBe('Second prompt to edit');
+    expect(rpcCalls.some((c) => c.method === 'session.abort')).toBe(true);
+    expect(
+      rpcCalls.some(
+        (c) =>
+          c.method === 'session.rewindToMessage' &&
+          c.params?.agentId === 'ag-rw-1' &&
+          c.params?.messageId === 'msg-u2'
+      )
+    ).toBe(true);
+
+    const after = store.getSnapshot();
+    expect(after.messagesByAgent['ag-rw-1']?.map((m) => m.id)).toEqual(['msg-u1', 'msg-a1']);
+    expect(after.draftsByKey['agent:ag-rw-1']).toBe('Second prompt to edit');
+    expect(after.composerFocusNonce).toBe(beforeFocusNonce + 1);
+    expect(after.pendingComposerInsert).toMatchObject({
+      agentId: 'ag-rw-1',
+      text: 'Second prompt to edit',
+      mode: 'replace'
+    });
+    expect(after.agents.find((a) => a.agentId === 'ag-rw-1')?.lifecycleState).toBe('WAITING');
+
+    store.dispose();
+  });
+
+  it('v0.4.1 store.forkAgent creates, hydrates, and selects a forked agent with cloned messages', async () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const initial = store.getSnapshot();
+    const sourceAgent = initial.agents.find(
+      (a) => (initial.messagesByAgent[a.agentId]?.length ?? 0) >= 2
+    )!;
+    expect(sourceAgent).toBeDefined();
+
+    const sourceMessages = initial.messagesByAgent[sourceAgent.agentId]!;
+    const cutMsg = sourceMessages[1]!;
+
+    const forked = await store.forkAgent(sourceAgent.agentId, {
+      upToMessageId: cutMsg.id,
+      displayName: 'Custom Fork'
+    });
+    expect(forked).not.toBeNull();
+    expect(forked!.displayName).toBe('Custom Fork');
+    expect(forked!.projectId).toBe(sourceAgent.projectId);
+    expect(forked!.isolationMode).toBe('shared_tree');
+
+    const after = store.getSnapshot();
+    expect(after.activeAgentId).toBe(forked!.agentId);
+    expect(after.messagesByAgent[forked!.agentId]).toHaveLength(2);
+    expect(after.messagesByAgent[forked!.agentId]?.[0]?.text).toBe(sourceMessages[0]?.text);
+    expect(after.messagesByAgent[forked!.agentId]?.[1]?.text).toBe(cutMsg.text);
+    // Source agent's message array stays completely untouched
+    expect(after.messagesByAgent[sourceAgent.agentId]).toHaveLength(sourceMessages.length);
+
+    store.dispose();
+  });
+
+  it('v0.4.1 store.togglePinAgent persists pinnedAgentIds and sorts pinned agents first per section', async () => {
+    const backing = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => backing.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        backing.set(key, val);
+      },
+      removeItem: (key: string) => {
+        backing.delete(key);
+      },
+      clear: () => {
+        backing.clear();
+      },
+      key: (idx: number) => Array.from(backing.keys())[idx] ?? null,
+      get length() {
+        return backing.size;
+      }
+    };
+    const originalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: fakeStorage,
+      configurable: true,
+      writable: true
+    });
+
+    try {
+      const dataset = createDemoWorkbenchSnapshot();
+      const store = new WorkbenchStore(dataset);
+      const firstProjectId = store.getSnapshot().projects[0]!.projectId;
+      const beforeList = store.getProjectAgents(firstProjectId);
+      expect(beforeList.length).toBeGreaterThanOrEqual(3);
+
+      const thirdAgent = beforeList[2]!;
+      expect(store.isAgentPinned(thirdAgent.agentId)).toBe(false);
+
+      const pinnedNow = store.togglePinAgent(thirdAgent.agentId);
+      expect(pinnedNow).toBe(true);
+      expect(store.isAgentPinned(thirdAgent.agentId)).toBe(true);
+      expect(store.getProjectAgents(firstProjectId)[0]?.agentId).toBe(thirdAgent.agentId);
+      expect(backing.get('fugue.pref.pinnedAgentIds')).toContain(thirdAgent.agentId);
+
+      // New store hydrates persisted pinned order from localStorage
+      const rehydrated = new WorkbenchStore(dataset);
+      expect(rehydrated.isAgentPinned(thirdAgent.agentId)).toBe(true);
+      expect(rehydrated.getProjectAgents(firstProjectId)[0]?.agentId).toBe(thirdAgent.agentId);
+
+      // Unpinning restores original relative order
+      expect(rehydrated.togglePinAgent(thirdAgent.agentId)).toBe(false);
+      expect(rehydrated.getProjectAgents(firstProjectId)[0]?.agentId).toBe(beforeList[0]!.agentId);
+
+      store.dispose();
+      rehydrated.dispose();
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        value: originalStorage,
+        configurable: true,
+        writable: true
+      });
+    }
+  });
 });

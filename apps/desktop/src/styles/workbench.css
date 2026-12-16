@@ -308,6 +308,11 @@
   cursor: col-resize;
 }
 
+.fg-canvas-contain,
+.fg-workbench-contain {
+  contain: layout style;
+}
+
 @keyframes fg-panel-reveal-in {
   from {
     opacity: 0;

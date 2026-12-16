@@ -84,6 +84,14 @@ export interface Messages {
     restartDaemon: string;
     renameChat: string;
     deleteChat: string;
+    moreActions: string;
+    pinChat: string;
+    unpinChat: string;
+    copyAgentId: string;
+    agentIdCopied: string;
+    copyChatTitle: string;
+    chatTitleCopied: string;
+    forkChat: string;
   };
   stage: {
     setupTitle: string;
@@ -147,6 +155,12 @@ export interface Messages {
     turnCount: (count: number) => string;
     jumpToTurn: (index: number) => string;
     emptyPromptFallback: string;
+    copyMessage: string;
+    copiedMessage: string;
+    forkFromHere: string;
+    undoToHere: string;
+    copyAgentId: string;
+    agentIdCopied: string;
   };
   composer: {
     placeholderEnter: string;
@@ -755,7 +769,15 @@ const ZH_CN: Messages = {
     daemonOffline: '引擎已离线',
     restartDaemon: '重启',
     renameChat: '重命名',
-    deleteChat: '删除'
+    deleteChat: '删除对话',
+    moreActions: '更多操作',
+    pinChat: '置顶对话',
+    unpinChat: '取消置顶',
+    copyAgentId: '复制 Agent ID',
+    agentIdCopied: '已复制 Agent ID',
+    copyChatTitle: '复制对话标题',
+    chatTitleCopied: '已复制对话标题',
+    forkChat: '分叉新对话'
   },
   stage: {
     setupTitle: '连接你的第一个模型',
@@ -840,7 +862,13 @@ const ZH_CN: Messages = {
     turnMinimapLabel: '对话轮次导航',
     turnCount: (n) => `${n} 轮`,
     jumpToTurn: (i) => `跳转到第 ${i} 轮`,
-    emptyPromptFallback: '（空消息）'
+    emptyPromptFallback: '（空消息）',
+    copyMessage: '复制',
+    copiedMessage: '已复制',
+    forkFromHere: '从此处分叉',
+    undoToHere: '撤回到此处并重新编辑',
+    copyAgentId: '复制 Agent ID',
+    agentIdCopied: '已复制 Agent ID'
   },
   composer: {
     placeholderEnter: '给当前 Agent 发消息…',
@@ -1467,7 +1495,15 @@ const EN: Messages = {
     daemonOffline: 'Daemon offline',
     restartDaemon: 'Restart',
     renameChat: 'Rename',
-    deleteChat: 'Delete'
+    deleteChat: 'Delete',
+    moreActions: 'More actions',
+    pinChat: 'Pin Conversation',
+    unpinChat: 'Unpin Conversation',
+    copyAgentId: 'Copy Agent ID',
+    agentIdCopied: 'Agent ID copied',
+    copyChatTitle: 'Copy Title',
+    chatTitleCopied: 'Title copied',
+    forkChat: 'Fork Conversation'
   },
   stage: {
     setupTitle: 'Connect your first model',
@@ -1555,7 +1591,13 @@ const EN: Messages = {
     turnMinimapLabel: 'Conversation turns',
     turnCount: (n) => `${n} ${n === 1 ? 'turn' : 'turns'}`,
     jumpToTurn: (i) => `Jump to turn ${i}`,
-    emptyPromptFallback: '(Empty message)'
+    emptyPromptFallback: '(Empty message)',
+    copyMessage: 'Copy',
+    copiedMessage: 'Copied',
+    forkFromHere: 'Fork from here',
+    undoToHere: 'Undo to this point',
+    copyAgentId: 'Copy Agent ID',
+    agentIdCopied: 'Agent ID copied'
   },
   composer: {
     placeholderEnter: 'Message this Agent…',

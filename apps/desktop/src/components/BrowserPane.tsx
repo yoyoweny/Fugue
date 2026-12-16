@@ -11,6 +11,7 @@ import { getMessages, type EffectiveLocale } from '../i18n';
 import {
   browserTabAction,
   browserTabBounds,
+  browserTabBoundsFast,
   browserTabNavigate,
   browserTabOpen,
   isNativeBrowserSupported,
@@ -25,6 +26,7 @@ export interface BrowserPaneProps {
   url?: string;
   active: boolean;
   occluded: boolean;
+  resizing?: boolean;
   onUrlChange: (nextUrl: string, nextTitle?: string) => void;
 }
 
@@ -68,6 +70,7 @@ export function BrowserPane({
   url,
   active,
   occluded,
+  resizing = false,
   onUrlChange
 }: BrowserPaneProps) {
   const m = getMessages(locale);
@@ -188,17 +191,17 @@ export function BrowserPane({
       void browserTabNavigate({ tabId, url: currentUrl! }).catch(() => undefined);
     }
 
-    void browserTabBounds({
+    browserTabBoundsFast({
       tabId,
       x: rect.left,
       y: rect.top,
       width: rect.width,
       height: rect.height,
       visible: true
-    }).catch(() => undefined);
+    });
   }, [active, currentUrl, nativeSupported, occluded, tabId]);
 
-  // Keep native child WKWebView strictly aligned to the DOM slot across resizes & layout transitions
+  // Keep native Chromium WebContentsView locked 1:1 to DOM slot across live splitter drag & resizes
   useEffect(() => {
     syncNativeWebview();
     if (!nativeSupported) {
@@ -217,11 +220,32 @@ export function BrowserPane({
       rafId = requestAnimationFrame(() => syncNativeWebview());
     };
 
+    // Synchronous same-frame fast path during live 120 FPS splitter dragging (zero black screen)
+    const handleLiveSplitterWidth = () => {
+      if (!mountedNativeRef.current || !active || occluded || !currentUrl) {
+        return;
+      }
+      const rect = slot.getBoundingClientRect();
+      if (rect.width < 10 || rect.height < 10) {
+        return;
+      }
+      browserTabBoundsFast({
+        tabId,
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+        visible: true
+      });
+    };
+
     const observer = new ResizeObserver(scheduleSync);
     observer.observe(slot);
     window.addEventListener('resize', scheduleSync);
+    window.addEventListener('fugue:workbench-width-live', handleLiveSplitterWidth);
+    window.addEventListener('fugue:workbench-resize-end', handleLiveSplitterWidth);
 
-    // Extra delayed sync after 240ms to catch end of 220ms CSS grid-template-columns transition
+    // Extra delayed sync after 240ms to catch end of 220ms CSS grid-template-columns sidebar slide
     const postTransitionTimer = window.setTimeout(scheduleSync, 240);
 
     return () => {
@@ -231,8 +255,10 @@ export function BrowserPane({
       window.clearTimeout(postTransitionTimer);
       observer.disconnect();
       window.removeEventListener('resize', scheduleSync);
+      window.removeEventListener('fugue:workbench-width-live', handleLiveSplitterWidth);
+      window.removeEventListener('fugue:workbench-resize-end', handleLiveSplitterWidth);
     };
-  }, [nativeSupported, syncNativeWebview]);
+  }, [active, currentUrl, nativeSupported, occluded, syncNativeWebview, tabId]);
 
   // Hide child WKWebView immediately on unmount (tab close calls browserTabClose separately)
   useEffect(() => {
@@ -383,14 +409,8 @@ export function BrowserPane({
       ) : nativeSupported ? (
         <div
           ref={slotRef}
-          className="relative flex min-h-0 flex-1 items-center justify-center bg-[var(--surface-code)]"
-        >
-          {occluded && (
-            <span className="px-4 text-center text-[12px] text-[var(--ink-muted)]">
-              {m.rightPanel.browser.nativeHiddenResizing}
-            </span>
-          )}
-        </div>
+          className="relative flex min-h-0 flex-1 items-center justify-center bg-[var(--surface-canvas)]"
+        />
       ) : (
         <div ref={slotRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <iframe
@@ -398,7 +418,7 @@ export function BrowserPane({
             src={currentUrl}
             title={m.rightPanel.tabs.browser}
             sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-            className={`min-h-0 flex-1 w-full border-0 bg-white ${occluded ? 'pointer-events-none' : ''}`}
+            className={`min-h-0 flex-1 w-full border-0 bg-white ${occluded || resizing ? 'pointer-events-none' : ''}`}
           />
         </div>
       )}

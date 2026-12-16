@@ -10,7 +10,9 @@ import {
 import {
   ArrowClockwise,
   ArrowRight,
+  Check,
   CheckCircle,
+  Copy,
   FolderPlus,
   FolderSimple,
   GitBranch,
@@ -59,9 +61,10 @@ export function App() {
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [activeCollabGroupId, setActiveCollabGroupId] = useState<string | null>(null);
   const [restartingDaemon, setRestartingDaemon] = useState(false);
-  const [isResizingRightPanel, setIsResizingRightPanel] = useState(false);
   const [dataDirPath, setDataDirPath] = useState<string | null>(null);
   const [updateToastHovered, setUpdateToastHovered] = useState(false);
+  const [copiedHeaderAgentId, setCopiedHeaderAgentId] = useState<string | null>(null);
+  const copiedHeaderTimerRef = useRef<number | null>(null);
 
   const macOverlay = useMemo(() => isMacDesktopShell(), []);
   const mod = useMemo(() => modKeyLabel(), []);
@@ -121,6 +124,52 @@ export function App() {
       document.documentElement.dataset.theme = state.themePreference;
     }
   }, [state.themePreference]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedHeaderTimerRef.current !== null) {
+        window.clearTimeout(copiedHeaderTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyHeaderAgentId = useCallback((agentId: string) => {
+    const write = async () => {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(agentId);
+          return;
+        } catch {
+          // Fall back to execCommand below
+        }
+      }
+      if (typeof document !== 'undefined') {
+        const ta = document.createElement('textarea');
+        ta.value = agentId;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+        } catch {
+          // Ignore fallback errors
+        }
+        document.body.removeChild(ta);
+      }
+    };
+    void write().then(() => {
+      setCopiedHeaderAgentId(agentId);
+      if (copiedHeaderTimerRef.current !== null) {
+        window.clearTimeout(copiedHeaderTimerRef.current);
+      }
+      copiedHeaderTimerRef.current = window.setTimeout(() => {
+        copiedHeaderTimerRef.current = null;
+        setCopiedHeaderAgentId(null);
+      }, 1800);
+    });
+  }, []);
 
   // Auto-dismiss transient "up-to-date" update toast after 4.5s (paused on hover)
   useEffect(() => {
@@ -680,9 +729,10 @@ export function App() {
   );
   const isSwarmLive = activeSwarmSession?.status === 'active';
 
-  const browserOccluded = anyDialogOpen || isResizingRightPanel || Boolean(state.updateNotice);
+  // Occlude native Chromium WebContentsView ONLY when a full-canvas modal dialog is open
+  // (NEVER during live splitter resize and NEVER for transient update toasts!)
+  const browserOccluded = anyDialogOpen;
 
-  // Hide any native Chromium WebContentsView whenever overlays/toasts open, panel collapses, or drag resizing runs
   useEffect(() => {
     if (browserOccluded || !showRightWorkbench) {
       void browserHideAll().catch(() => undefined);
@@ -766,7 +816,6 @@ export function App() {
       data-sidebar-open={state.sidebarOpen ? 'true' : 'false'}
       data-inspector-open={showRightWorkbench ? 'true' : 'false'}
       data-right-panel-open={showRightWorkbench ? 'true' : 'false'}
-      data-resizing={isResizingRightPanel ? 'true' : 'false'}
     >
       {/* Fixed macOS Overlay Top-Left Toolbar (never teleports when sidebar collapses) */}
       <div
@@ -833,6 +882,13 @@ export function App() {
         onOpenProjectSettings={(projectId) => store.openProjectSettings(projectId)}
         onRenameAgent={(agentId, displayName) => store.renameAgent(agentId, displayName)}
         onDeleteAgent={(agentId) => store.deleteAgent(agentId)}
+        pinnedAgentIds={state.pinnedAgentIds}
+        onTogglePinAgent={(agentId) => {
+          store.togglePinAgent(agentId);
+        }}
+        onForkAgent={async (agentId) => {
+          await store.forkAgent(agentId);
+        }}
         onOpenCollab={(agentId, groupId) => {
           if (groupId) {
             setActiveCollabGroupId(groupId);
@@ -861,7 +917,7 @@ export function App() {
       />
 
       <main
-        className={`relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)] ${
+        className={`fg-canvas-contain relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)] ${
           state.sidebarOpen ? 'fg-canvas-framed' : ''
         }`}
       >
@@ -872,7 +928,7 @@ export function App() {
         >
           <div className="pointer-events-none flex min-w-0 items-center gap-2.5">
             {activeAgent ? (
-              <div className="flex min-w-0 items-baseline gap-2.5">
+              <div className="flex min-w-0 items-center gap-2">
                 <h1 className="truncate text-[14.5px] font-semibold tracking-[-0.012em] text-[var(--ink-primary)]">
                   {activeAgent.displayName}
                 </h1>
@@ -894,6 +950,38 @@ export function App() {
                     <span>{m.chat.branchBadge(activeAgent.baseBranch)}</span>
                   </span>
                 ) : null}
+                <button
+                  type="button"
+                  data-copy-agent-id-btn="true"
+                  aria-label={
+                    copiedHeaderAgentId === activeAgent.agentId
+                      ? m.chat.agentIdCopied
+                      : m.chat.copyAgentId
+                  }
+                  title={
+                    copiedHeaderAgentId === activeAgent.agentId
+                      ? m.chat.agentIdCopied
+                      : `${m.chat.copyAgentId}: ${activeAgent.agentId}`
+                  }
+                  onClick={() => handleCopyHeaderAgentId(activeAgent.agentId)}
+                  className="fg-no-drag pointer-events-auto inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                >
+                  <span>
+                    {activeAgent.agentId.length > 10
+                      ? `${activeAgent.agentId.slice(0, 8)}…`
+                      : activeAgent.agentId}
+                  </span>
+                  {copiedHeaderAgentId === activeAgent.agentId ? (
+                    <Check
+                      size={11}
+                      weight="bold"
+                      className="shrink-0 text-[var(--tone-emerald)]"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Copy size={11} weight="regular" className="shrink-0" aria-hidden="true" />
+                  )}
+                </button>
               </div>
             ) : isDraftMode && draftProject ? (
               <div className="flex min-w-0 items-center gap-2">
@@ -1156,6 +1244,7 @@ export function App() {
             defaultExpandThinking={state.generalPreferences.defaultExpandThinking}
             showProjectionHint={showProjectionHint}
             pendingComposerInsert={state.pendingComposerInsert}
+            composerFocusNonce={state.composerFocusNonce}
             onConsumeComposerInsert={() => store.clearPendingComposerInsert()}
             latestGauge={latestGauge}
             messages={agentMessages}
@@ -1170,6 +1259,16 @@ export function App() {
             swarmMode={activeSwarmMode}
             onToggleSwarmMode={() => store.toggleSwarmMode(activeAgent?.agentId)}
             onSendPrompt={(prompt) => handleSendFromStage(prompt)}
+            onForkFromMessage={async (messageId) => {
+              if (activeAgent) {
+                await store.forkAgent(activeAgent.agentId, { upToMessageId: messageId });
+              }
+            }}
+            onRewindToMessage={async (messageId) => {
+              if (activeAgent) {
+                await store.rewindToMessage(activeAgent.agentId, messageId);
+              }
+            }}
             onRetryFailedMessage={(errorMsgId, prompt) =>
               store.retryFailedMessage(errorMsgId, prompt)
             }
@@ -1224,7 +1323,6 @@ export function App() {
           sidebarOpen={state.sidebarOpen}
           occluded={browserOccluded}
           onWidthChange={(nextWidth) => store.setRightPanelWidth(nextWidth)}
-          onResizingChange={setIsResizingRightPanel}
           onClose={() => store.toggleInspector(false)}
           swarmSession={activeSwarmSession}
           swarmWorkerMessagesByAgent={state.swarmWorkerMessagesByAgent}

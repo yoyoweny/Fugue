@@ -13,6 +13,7 @@ import {
   normalizeReasoningEffort,
   resolveModelThinkingSupport,
   type AgentEngineType,
+  type AgentForkRpcParams,
   type AgentInstanceSummary,
   type AgentUpdateConfigRpcParams,
   type BridgeConfigureRpcParams,
@@ -54,6 +55,7 @@ import {
   type ProviderFetchedModelItem,
   type ProviderModelConfigItem,
   type ReasoningEffortLevel,
+  type SessionRewindToMessageRpcResult,
   type SideChatMessageItem,
   type SwarmSessionSnapshot,
   type ThinkingSupportMode,
@@ -627,7 +629,15 @@ export interface WorkbenchState extends WorkbenchDataset {
   workspaceTreeByAgent: Record<string, WorkspaceTreeEntry[]>;
   sideChatByAgent: Record<string, SideChatTurn[]>;
   sideChatBusyByAgent: Record<string, boolean>;
-  pendingComposerInsert: { agentId: string; text: string; nonce: number } | null;
+  pendingComposerInsert: {
+    agentId: string;
+    text: string;
+    nonce: number;
+    mode?: 'append' | 'replace';
+  } | null;
+  draftsByKey: Record<string, string>;
+  composerFocusNonce: number;
+  pinnedAgentIds: string[];
   pendingChoicesByAgent: Record<string, PendingUserChoice[]>;
   resolvedChoicesByCallId: Record<string, ResolvedUserChoice>;
   previewUrlByAgent: Record<string, string>;
@@ -651,7 +661,8 @@ const STORAGE_KEYS = {
   sendShortcut: 'fugue.pref.sendShortcut',
   reasoningEffortByAgent: 'fugue.pref.reasoningEffortByAgent',
   autoDownloadUpdates: 'fugue.pref.autoDownloadUpdates',
-  rightPanelWidth: 'fugue.pref.rightPanelWidth'
+  rightPanelWidth: 'fugue.pref.rightPanelWidth',
+  pinnedAgentIds: 'fugue.pref.pinnedAgentIds'
 } as const;
 
 const INITIAL_UPDATE_CHECK_DELAY_MS = 8_000;
@@ -843,6 +854,61 @@ function readStoredReasoningMap(): Record<string, ReasoningEffortLevel> {
   } catch {
     return {};
   }
+}
+
+function readStoredPinnedAgentIds(): string[] {
+  const storage = getSafeStorage();
+  if (!storage) {
+    return [];
+  }
+  try {
+    const raw = storage.getItem(STORAGE_KEYS.pinnedAgentIds);
+    if (!raw) {
+      return [];
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string') {
+        const clean = item.trim();
+        if (clean.length > 0 && !seen.has(clean)) {
+          seen.add(clean);
+          result.push(clean);
+        }
+      }
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+function sortAgentsWithPinnedFirst(
+  agents: readonly AgentInstanceSummary[],
+  pinnedAgentIds: readonly string[]
+): AgentInstanceSummary[] {
+  if (pinnedAgentIds.length === 0) {
+    return [...agents];
+  }
+  const pinOrder = new Map<string, number>();
+  pinnedAgentIds.forEach((id, idx) => {
+    pinOrder.set(id, idx);
+  });
+  const pinned: AgentInstanceSummary[] = [];
+  const unpinned: AgentInstanceSummary[] = [];
+  for (const agent of agents) {
+    if (pinOrder.has(agent.agentId)) {
+      pinned.push(agent);
+    } else {
+      unpinned.push(agent);
+    }
+  }
+  pinned.sort((a, b) => (pinOrder.get(a.agentId) ?? 0) - (pinOrder.get(b.agentId) ?? 0));
+  return [...pinned, ...unpinned];
 }
 
 function normalizeWorkspacePath(rawPath: string): string {
@@ -1448,6 +1514,9 @@ export class WorkbenchStore {
       sideChatByAgent: {},
       sideChatBusyByAgent: {},
       pendingComposerInsert: null,
+      draftsByKey: {},
+      composerFocusNonce: 0,
+      pinnedAgentIds: readStoredPinnedAgentIds(),
       pendingChoicesByAgent: {},
       resolvedChoicesByCallId: {},
       previewUrlByAgent: {},
@@ -2904,20 +2973,57 @@ export class WorkbenchStore {
     }));
   }
 
-  insertIntoComposer(agentId: string, text: string): void {
-    const trimmed = text.trim();
-    if (!agentId || !trimmed) {
+  insertIntoComposer(agentId: string, text: string, mode: 'append' | 'replace' = 'append'): void {
+    const trimmed = mode === 'replace' ? text : text.trim();
+    if (!agentId || (!trimmed && mode !== 'replace')) {
       return;
     }
     this.composerInsertNonce += 1;
     this.setState((prev) => ({
       ...prev,
+      ...(mode === 'replace'
+        ? {
+            draftsByKey: {
+              ...prev.draftsByKey,
+              [`agent:${agentId}`]: trimmed
+            },
+            composerFocusNonce: prev.composerFocusNonce + 1
+          }
+        : {}),
       pendingComposerInsert: {
         agentId,
         text: trimmed,
-        nonce: this.composerInsertNonce
+        nonce: this.composerInsertNonce,
+        mode
       }
     }));
+  }
+
+  setComposerDraft(key: string, text: string): void {
+    if (!key) {
+      return;
+    }
+    this.setState((prev) => {
+      const current = prev.draftsByKey[key] ?? '';
+      if (current === text) {
+        return prev;
+      }
+      if (text.length === 0) {
+        if (!(key in prev.draftsByKey)) {
+          return prev;
+        }
+        const nextDrafts = { ...prev.draftsByKey };
+        delete nextDrafts[key];
+        return { ...prev, draftsByKey: nextDrafts };
+      }
+      return {
+        ...prev,
+        draftsByKey: {
+          ...prev.draftsByKey,
+          [key]: text
+        }
+      };
+    });
   }
 
   clearPendingComposerInsert(): void {
@@ -3004,12 +3110,39 @@ export class WorkbenchStore {
     }
   }
 
+  isAgentPinned(agentId: string): boolean {
+    return this.state.pinnedAgentIds.includes(agentId);
+  }
+
+  togglePinAgent(agentId: string): boolean {
+    const cleanId = agentId.trim();
+    if (!cleanId) {
+      return false;
+    }
+    const currentlyPinned = this.state.pinnedAgentIds.includes(cleanId);
+    const nextPinned = currentlyPinned
+      ? this.state.pinnedAgentIds.filter((id) => id !== cleanId)
+      : [cleanId, ...this.state.pinnedAgentIds];
+    writeStoredValue(STORAGE_KEYS.pinnedAgentIds, JSON.stringify(nextPinned));
+    this.setState((prev) => ({
+      ...prev,
+      pinnedAgentIds: nextPinned
+    }));
+    return !currentlyPinned;
+  }
+
   getStandaloneChats(): AgentInstanceSummary[] {
-    return this.state.agents.filter((agent) => agent.projectId === GENERAL_PROJECT_ID);
+    return sortAgentsWithPinnedFirst(
+      this.state.agents.filter((agent) => agent.projectId === GENERAL_PROJECT_ID),
+      this.state.pinnedAgentIds
+    );
   }
 
   getProjectAgents(projectId: string): AgentInstanceSummary[] {
-    return this.state.agents.filter((agent) => agent.projectId === projectId);
+    return sortAgentsWithPinnedFirst(
+      this.state.agents.filter((agent) => agent.projectId === projectId),
+      this.state.pinnedAgentIds
+    );
   }
 
   setActiveTab(tab: WorkbenchTabId): void {
@@ -4451,6 +4584,10 @@ export class WorkbenchStore {
       this.clearPendingDiffRefresh(agentId);
     }
     writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
+    const nextPinned = this.state.pinnedAgentIds.filter((id) => !removedAgentIds.has(id));
+    if (nextPinned.length !== this.state.pinnedAgentIds.length) {
+      writeStoredValue(STORAGE_KEYS.pinnedAgentIds, JSON.stringify(nextPinned));
+    }
 
     let nextFocusAgent: AgentInstanceSummary | undefined;
     let nextStreamProjectId = GENERAL_PROJECT_ID;
@@ -4488,6 +4625,7 @@ export class WorkbenchStore {
       const nextSideChatBusy = { ...prev.sideChatBusyByAgent };
       const nextWorkbenchTabs = { ...prev.workbenchTabsByAgent };
       const nextActiveWorkbenchTabs = { ...prev.activeWorkbenchTabIdByAgent };
+      const nextDrafts = { ...prev.draftsByKey };
       for (const agentId of removedAgentIds) {
         delete nextActivity[agentId];
         delete nextPendingChoices[agentId];
@@ -4500,6 +4638,7 @@ export class WorkbenchStore {
         delete nextSideChatBusy[agentId];
         delete nextWorkbenchTabs[agentId];
         delete nextActiveWorkbenchTabs[agentId];
+        delete nextDrafts[`agent:${agentId}`];
       }
 
       const nextExcerpts = { ...prev.kbExcerpts };
@@ -4543,6 +4682,8 @@ export class WorkbenchStore {
         sideChatBusyByAgent: nextSideChatBusy,
         workbenchTabsByAgent: nextWorkbenchTabs,
         activeWorkbenchTabIdByAgent: nextActiveWorkbenchTabs,
+        draftsByKey: nextDrafts,
+        pinnedAgentIds: nextPinned,
         newChatDraft:
           prev.newChatDraft?.projectId === cleanProjectId
             ? { ...prev.newChatDraft, projectId: null, baseBranch: null, isolationMode: 'shared_tree' }
@@ -5124,6 +5265,11 @@ export class WorkbenchStore {
     delete nextEffortMap[agentId];
     writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
 
+    const nextPinned = this.state.pinnedAgentIds.filter((id) => id !== agentId);
+    if (nextPinned.length !== this.state.pinnedAgentIds.length) {
+      writeStoredValue(STORAGE_KEYS.pinnedAgentIds, JSON.stringify(nextPinned));
+    }
+
     let nextFocusedAgent: AgentInstanceSummary | undefined;
     let nextStreamProjectId = GENERAL_PROJECT_ID;
 
@@ -5172,6 +5318,8 @@ export class WorkbenchStore {
         sideChatBusyByAgent: omitRecordKey(prev.sideChatBusyByAgent, agentId),
         workbenchTabsByAgent: omitRecordKey(prev.workbenchTabsByAgent, agentId),
         activeWorkbenchTabIdByAgent: omitRecordKey(prev.activeWorkbenchTabIdByAgent, agentId),
+        draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${agentId}`),
+        pinnedAgentIds: nextPinned,
         reasoningEffortByAgent: nextEffortMap,
         activeProjectId: nextActiveProjectId,
         activeAgentId: nextActiveAgentId,
@@ -5188,6 +5336,214 @@ export class WorkbenchStore {
         this.connectProjectStream(nextStreamProjectId);
       }
     }
+  }
+
+  async rewindToMessage(
+    agentId: string,
+    messageId: string
+  ): Promise<SessionRewindToMessageRpcResult | null> {
+    const cleanAgentId = agentId.trim();
+    const cleanMessageId = messageId.trim();
+    if (!cleanAgentId || !cleanMessageId) {
+      return null;
+    }
+
+    const agent = this.state.agents.find((a) => a.agentId === cleanAgentId);
+    if (!agent) {
+      return null;
+    }
+
+    if (agent.lifecycleState === 'WORKING' || this.state.agentActivityById[cleanAgentId]) {
+      await this.abortActiveRun(cleanAgentId);
+    }
+
+    this.batcher.flushNow();
+
+    let result: SessionRewindToMessageRpcResult;
+    let rewoundMessages: ChatTurnMessage[];
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      result = await this.client.rewindToMessage({
+        agentId: cleanAgentId,
+        messageId: cleanMessageId,
+        projectId: agent.projectId
+      });
+      rewoundMessages = persistedItemsToChatMessages(result.remainingMessages);
+    } else {
+      const currentAgentMessages =
+        this.state.messagesByAgent[cleanAgentId] ??
+        this.state.messages.filter((m) => m.agentId === cleanAgentId);
+      const targetIdx = currentAgentMessages.findIndex(
+        (m) => m.id === cleanMessageId && m.role === 'user'
+      );
+      if (targetIdx === -1) {
+        throw new Error(`User message "${cleanMessageId}" not found for rewind.`);
+      }
+      const targetMsg = currentAgentMessages[targetIdx]!;
+      rewoundMessages = currentAgentMessages.slice(0, targetIdx);
+      result = {
+        agentId: cleanAgentId,
+        projectId: agent.projectId,
+        removedCount: currentAgentMessages.length - targetIdx,
+        rewoundText: targetMsg.text,
+        remainingMessages: rewoundMessages.map((msg) => ({
+          id: msg.id,
+          projectId: msg.projectId,
+          agentId: msg.agentId,
+          runId: msg.runId ?? 'demo-run',
+          ...(msg.modelId ? { modelId: msg.modelId } : {}),
+          role: msg.role,
+          ...(msg.kind ? { kind: msg.kind } : {}),
+          turn: msg.turn,
+          ...(msg.thinking ? { thinking: msg.thinking } : {}),
+          text: msg.text,
+          ...(msg.toolSteps ? { toolSteps: msg.toolSteps } : {}),
+          createdAt: msg.createdAt
+        }))
+      };
+    }
+
+    this.composerInsertNonce += 1;
+    const insertNonce = this.composerInsertNonce;
+    const draftKey = `agent:${cleanAgentId}`;
+
+    this.setState((prev) => ({
+      ...prev,
+      agents: prev.agents.map((a) =>
+        a.agentId === cleanAgentId ? { ...a, lifecycleState: 'WAITING' } : a
+      ),
+      messages: [
+        ...prev.messages.filter((m) => m.agentId !== cleanAgentId),
+        ...rewoundMessages
+      ],
+      agentActivityById: omitRecordKey(prev.agentActivityById, cleanAgentId),
+      pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, cleanAgentId),
+      draftsByKey: {
+        ...prev.draftsByKey,
+        [draftKey]: result.rewoundText
+      },
+      composerFocusNonce: prev.composerFocusNonce + 1,
+      pendingComposerInsert: {
+        agentId: cleanAgentId,
+        text: result.rewoundText,
+        nonce: insertNonce,
+        mode: 'replace'
+      },
+      statusBanner: this.preferChineseLocale()
+        ? '已撤回至该消息，可重新编辑发送。'
+        : 'Rewound conversation to this message for editing.'
+    }));
+
+    return result;
+  }
+
+  async forkAgent(
+    agentId: string,
+    options?: string | { upToMessageId?: string; displayName?: string }
+  ): Promise<AgentInstanceSummary | null> {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) {
+      return null;
+    }
+    const source = this.state.agents.find((a) => a.agentId === cleanAgentId);
+    if (!source) {
+      return null;
+    }
+
+    const upToMessageId =
+      typeof options === 'string'
+        ? options.trim() || undefined
+        : options?.upToMessageId?.trim() || undefined;
+    const displayName =
+      typeof options === 'object' && options?.displayName
+        ? options.displayName.trim() || undefined
+        : undefined;
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      const rpcParams: AgentForkRpcParams = {
+        agentId: cleanAgentId,
+        ...(upToMessageId ? { upToMessageId } : {}),
+        ...(displayName ? { displayName } : {})
+      };
+      const forked = await this.client.forkAgent(rpcParams);
+      const nextEffortMap = mergeReasoningEffortsFromAgents(
+        this.state.reasoningEffortByAgent,
+        [forked]
+      );
+      writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
+
+      this.setState((prev) => ({
+        ...prev,
+        agents: [...prev.agents.filter((a) => a.agentId !== forked.agentId), forked],
+        reasoningEffortByAgent: nextEffortMap,
+        newChatDraft: null,
+        activeMainView: 'chat',
+        activeTab: 'chat',
+        activeProjectId: forked.projectId === GENERAL_PROJECT_ID ? '' : forked.projectId,
+        activeAgentId: forked.agentId,
+        statusBanner: this.preferChineseLocale()
+          ? `已分叉新对话「${forked.displayName}」。`
+          : `Forked conversation "${forked.displayName}".`
+      }));
+
+      await this.hydrateAgentHistory(forked.projectId, forked.agentId);
+      if (this.activeStreamProjectId !== forked.projectId) {
+        this.connectProjectStream(forked.projectId);
+      }
+      return forked;
+    }
+
+    // Demo mode fallback: clone source agent and messages up to `upToMessageId`
+    const forkedId = generateClientId('agent');
+    const forkSuffix = this.preferChineseLocale() ? ' (分支)' : ' (Fork)';
+    const forked: AgentInstanceSummary = {
+      ...source,
+      agentId: forkedId,
+      displayName: displayName || `${source.displayName}${forkSuffix}`,
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WAITING',
+      createdAt: Date.now()
+    };
+
+    const sourceMessages =
+      this.state.messagesByAgent[cleanAgentId] ??
+      this.state.messages.filter((m) => m.agentId === cleanAgentId);
+    let sliceEnd = sourceMessages.length;
+    if (upToMessageId) {
+      const matchIdx = sourceMessages.findIndex((m) => m.id === upToMessageId);
+      if (matchIdx !== -1) {
+        sliceEnd = matchIdx + 1;
+      }
+    }
+    const clonedMessages: ChatTurnMessage[] = sourceMessages.slice(0, sliceEnd).map((msg, idx) => ({
+      ...msg,
+      id: `${forkedId}-msg-${idx + 1}`,
+      agentId: forkedId,
+      streaming: false
+    }));
+
+    const nextEffortMap = mergeReasoningEffortsFromAgents(
+      this.state.reasoningEffortByAgent,
+      [forked]
+    );
+    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
+
+    this.setState((prev) => ({
+      ...prev,
+      agents: [...prev.agents, forked],
+      messages: [...prev.messages, ...clonedMessages],
+      reasoningEffortByAgent: nextEffortMap,
+      newChatDraft: null,
+      activeMainView: 'chat',
+      activeTab: 'chat',
+      activeProjectId: forked.projectId === GENERAL_PROJECT_ID ? '' : forked.projectId,
+      activeAgentId: forked.agentId,
+      statusBanner: this.preferChineseLocale()
+        ? `已分叉新对话「${forked.displayName}」。`
+        : `Forked conversation "${forked.displayName}".`
+    }));
+
+    return forked;
   }
 
   async fetchProviderModels(
@@ -7152,6 +7508,35 @@ export class WorkbenchStore {
             kind: 'swarm',
             reuseSingleton: true
           });
+        }
+        break;
+      }
+      case 'session.rewound': {
+        this.batcher.flushNow();
+        const existingAgentMsgs =
+          this.state.messagesByAgent[envelope.agentId] ??
+          this.state.messages.filter((m) => m.agentId === envelope.agentId);
+        const targetIdx = existingAgentMsgs.findIndex((m) => m.id === payload.targetMessageId);
+        if (targetIdx !== -1) {
+          const kept = existingAgentMsgs.slice(0, targetIdx);
+          this.setState((prev) => ({
+            ...prev,
+            agents: prev.agents.map((a) =>
+              a.agentId === envelope.agentId ? { ...a, lifecycleState: 'WAITING' } : a
+            ),
+            messages: [
+              ...prev.messages.filter((m) => m.agentId !== envelope.agentId),
+              ...kept
+            ],
+            agentActivityById: omitRecordKey(prev.agentActivityById, envelope.agentId),
+            pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, envelope.agentId)
+          }));
+        } else if (
+          this.state.connectionMode === 'live' &&
+          this.client &&
+          existingAgentMsgs.length !== payload.remainingCount
+        ) {
+          void this.hydrateAgentHistory(envelope.projectId, envelope.agentId).catch(() => undefined);
         }
         break;
       }
