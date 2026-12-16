@@ -399,7 +399,7 @@ jobs:
           fi
 
           shopt -s nullglob
-          ASSETS=(
+          CANDIDATES=(
             apps/desktop/release/*.dmg
             apps/desktop/release/*-mac.zip
             apps/desktop/release/*.exe
@@ -410,6 +410,13 @@ jobs:
             apps/desktop/release/tauri-bridge/latest.json
           )
           shopt -u nullglob
+
+          ASSETS=()
+          for candidate in "${CANDIDATES[@]}"; do
+            if [[ -f "$candidate" ]]; then
+              ASSETS+=("$candidate")
+            fi
+          done
 
           if [[ ${#ASSETS[@]} -eq 0 ]]; then
             echo "No release assets found to upload!" >&2
