@@ -387,6 +387,16 @@ export interface HostRelayClientOptions {
   }) => void;
 }
 
+type RelayInboundWireFrame =
+  | CloudRelayFrame
+  | {
+      type: 'sync.updated';
+      domain: string;
+      revision: number;
+      updatedAt: number;
+      updatedByDeviceId: string;
+    };
+
 interface PendingRelayRpc {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -636,17 +646,9 @@ export class HostRelayClient {
   }
 
   private handleRawFrame(raw: string): void {
-    let frame:
-      | CloudRelayFrame
-      | {
-          type: 'sync.updated';
-          domain: string;
-          revision: number;
-          updatedAt: number;
-          updatedByDeviceId: string;
-        };
+    let frame: RelayInboundWireFrame;
     try {
-      frame = JSON.parse(raw) as CloudRelayFrame;
+      frame = JSON.parse(raw) as RelayInboundWireFrame;
     } catch {
       return;
     }

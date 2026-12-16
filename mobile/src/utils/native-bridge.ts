@@ -127,10 +127,10 @@ export async function pickImageFromLibrary(): Promise<ChatImageAttachment | null
     base64: true,
     quality: 0.82
   });
-  if (result.canceled || !result.assets?.[0]?.base64) {
+  const asset = result.assets?.[0];
+  if (result.canceled || !asset || !asset.base64) {
     return null;
   }
-  const asset = result.assets[0];
   const rawMime = asset.mimeType ?? 'image/jpeg';
   const mimeType =
     rawMime === 'image/png' ||
@@ -158,10 +158,10 @@ export async function capturePhotoWithCamera(): Promise<ChatImageAttachment | nu
     base64: true,
     quality: 0.8
   });
-  if (result.canceled || !result.assets?.[0]?.base64) {
+  const asset = result.assets?.[0];
+  if (result.canceled || !asset || !asset.base64) {
     return null;
   }
-  const asset = result.assets[0];
   return {
     id: `cam_${Date.now()}`,
     mimeType: 'image/jpeg',
@@ -177,10 +177,10 @@ export async function pickTextOrCodeDocument(): Promise<ChatFileAttachment | nul
     type: ['text/*', 'application/json', 'application/javascript', 'application/xml', '*/*'],
     copyToCacheDirectory: true
   });
-  if (result.canceled || !result.assets?.[0]) {
+  const asset = result.assets?.[0];
+  if (result.canceled || !asset) {
     return null;
   }
-  const asset = result.assets[0];
   let textContent = '';
   try {
     const res = await fetch(asset.uri);
@@ -192,10 +192,10 @@ export async function pickTextOrCodeDocument(): Promise<ChatFileAttachment | nul
   return {
     id: `file_${Date.now()}`,
     fileName: asset.name,
-    mimeType: asset.mimeType,
+    ...(asset.mimeType ? { mimeType: asset.mimeType } : {}),
     format: asset.name.endsWith('.md') ? 'markdown' : 'text',
     textContent: truncated ? textContent.slice(0, 64_000) : textContent,
-    sizeBytes: asset.size,
+    ...(typeof asset.size === 'number' ? { sizeBytes: asset.size } : {}),
     truncated
   };
 }
@@ -226,9 +226,14 @@ export async function startHoldToTalkRecording(
       playsInSilentModeIOS: true
     });
 
+    const highQualityPreset = Audio.RecordingOptionsPresets.HIGH_QUALITY;
+    if (!highQualityPreset) {
+      return null;
+    }
+
     const recording = new Audio.Recording();
     await recording.prepareToRecordAsync({
-      ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
+      ...highQualityPreset,
       isMeteringEnabled: true
     });
 
