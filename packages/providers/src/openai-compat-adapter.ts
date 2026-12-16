@@ -13,7 +13,9 @@ import {
   type TokenUsage
 } from '@fugue/protocol';
 import {
+  assertValidSseResponseHeaders,
   createToolCallIdSanitizer,
+  createUniqueFallbackToolCallId,
   extractErrorSummary,
   isContextOverflowResponse,
   ProviderHttpError,
@@ -196,16 +198,40 @@ function convertMessagesToOpenAI(
     }
 
     if (msg.role === 'system' || msg.role === 'user') {
-      const textParts: string[] = [];
-      for (const block of msg.blocks) {
-        if (block.type === 'text') {
-          textParts.push(block.text);
+      const hasImages = msg.role === 'user' && msg.blocks.some((block) => block.type === 'image');
+      if (hasImages) {
+        const contentParts: Array<Record<string, unknown>> = [];
+        for (const block of msg.blocks) {
+          if (block.type === 'text' && block.text.length > 0) {
+            contentParts.push({
+              type: 'text',
+              text: block.text
+            });
+          } else if (block.type === 'image') {
+            contentParts.push({
+              type: 'image_url',
+              image_url: {
+                url: `data:${block.mimeType};base64,${block.dataBase64}`
+              }
+            });
+          }
         }
+        out.push({
+          role: msg.role,
+          content: contentParts
+        });
+      } else {
+        const textParts: string[] = [];
+        for (const block of msg.blocks) {
+          if (block.type === 'text') {
+            textParts.push(block.text);
+          }
+        }
+        out.push({
+          role: msg.role,
+          content: textParts.join('\n')
+        });
       }
-      out.push({
-        role: msg.role,
-        content: textParts.join('\n')
-      });
       continue;
     }
 
@@ -356,7 +382,7 @@ function flushToolCallClosures(
       chunks.push({
         type: 'tool_call_start',
         index,
-        callId: state.callId || `call_${index}`,
+        callId: state.callId || createUniqueFallbackToolCallId('call', index),
         toolName: state.toolName
       });
       for (const argsDelta of state.pendingArgs) {
@@ -522,19 +548,27 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
       );
     }
 
+    await assertValidSseResponseHeaders(response, 'Provider');
+
     if (!response.body) {
       throw new Error('Provider returned an empty response body for streaming request');
     }
 
     const activeToolCalls = new Map<number, ActiveToolCallState>();
     let finalStopReason: ProviderStopReason | undefined;
+    let sawDoneSentinel = false;
 
-    for await (const sseEvent of readSseEvents(response.body, { signal: request.signal })) {
+    for await (const sseEvent of readSseEvents(response.body, {
+      signal: request.signal,
+      rejectHtmlBody: true,
+      providerLabel: 'Provider'
+    })) {
       const trimmed = sseEvent.data.trim();
       if (trimmed.length === 0) {
         continue;
       }
       if (trimmed === '[DONE]') {
+        sawDoneSentinel = true;
         for (const chunk of flushToolCallClosures(activeToolCalls)) {
           yield chunk;
         }
@@ -609,7 +643,7 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
                 yield {
                   type: 'tool_call_start',
                   index,
-                  callId: state.callId || `call_${index}`,
+                  callId: state.callId || createUniqueFallbackToolCallId('call', index),
                   toolName: state.toolName
                 };
                 for (const bufferedArgs of state.pendingArgs) {
@@ -657,7 +691,18 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
       }
     }
 
-    // Close any open tool calls if the provider ended the stream without [DONE] or finish_reason
+    // `P1-14`: Require explicit protocol completion evidence ([DONE] or finish_reason).
+    // If EOF arrives early without completion, report `interrupted` instead of faking `end_turn` or executing partial tool calls.
+    if (!sawDoneSentinel && finalStopReason === undefined) {
+      yield {
+        type: 'done',
+        stopReason: 'interrupted',
+        error:
+          'Provider SSE stream terminated unexpectedly before completion ([DONE] or finish_reason missing).'
+      };
+      return;
+    }
+
     for (const closingChunk of flushToolCallClosures(activeToolCalls)) {
       yield closingChunk;
     }

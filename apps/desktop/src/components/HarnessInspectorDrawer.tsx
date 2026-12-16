@@ -32,6 +32,8 @@ export interface HarnessInspectorDrawerProps {
 
 type InspectorTab = 'memory' | 'request' | 'trace';
 
+const REQUEST_JSON_PREVIEW_MAX_CHARS = 64 * 1024;
+
 function formatTurnTime(timestamp: number): string {
   try {
     return new Date(timestamp).toLocaleTimeString([], {
@@ -59,6 +61,7 @@ export function HarnessInspectorDrawer({
   const [activeTab, setActiveTab] = useState<InspectorTab>('memory');
   const [selectedCompactionId, setSelectedCompactionId] = useState<string>('');
   const [copiedJson, setCopiedJson] = useState(false);
+  const [showFullRequestJson, setShowFullRequestJson] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -124,13 +127,24 @@ export function HarnessInspectorDrawer({
     ? computeStateCardDiff(selectedCompaction.previousStateCard, selectedCompaction.stateCard)
     : undefined;
 
-  const requestJson = useMemo(
-    () =>
-      selectedTurn?.requestSnapshot
-        ? JSON.stringify(selectedTurn.requestSnapshot, null, 2)
-        : '',
-    [selectedTurn?.requestSnapshot]
-  );
+  useEffect(() => {
+    setShowFullRequestJson(false);
+  }, [selectedTurn?.id]);
+
+  // PERF-02: only serialize the raw request snapshot when the Request tab is actually visible.
+  const requestJson = useMemo(() => {
+    if (activeTab !== 'request' || !selectedTurn?.requestSnapshot) {
+      return '';
+    }
+    return JSON.stringify(selectedTurn.requestSnapshot, null, 2);
+  }, [activeTab, selectedTurn?.requestSnapshot]);
+
+  const isRequestTruncated = requestJson.length > REQUEST_JSON_PREVIEW_MAX_CHARS;
+  const displayedRequestJson =
+    isRequestTruncated && !showFullRequestJson
+      ? `${requestJson.slice(0, REQUEST_JSON_PREVIEW_MAX_CHARS)}\n…`
+      : requestJson;
+  const requestSizeLabel = `${Math.max(1, Math.round(requestJson.length / 1024))} KB`;
 
   const handleCopyJson = () => {
     if (!requestJson || !navigator.clipboard?.writeText) {
@@ -638,23 +652,42 @@ export function HarnessInspectorDrawer({
                       {m.inspector.rawRequest}
                     </span>
                     {requestJson && (
-                      <button
-                        type="button"
-                        onClick={handleCopyJson}
-                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-                      >
-                        {copiedJson ? (
-                          <Check size={12} weight="bold" aria-hidden="true" />
-                        ) : (
-                          <Copy size={12} weight="regular" aria-hidden="true" />
+                      <div className="flex items-center gap-1">
+                        {isRequestTruncated && (
+                          <button
+                            type="button"
+                            onClick={() => setShowFullRequestJson((prev) => !prev)}
+                            className="rounded-md bg-[var(--surface-field)] px-2 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                          >
+                            {showFullRequestJson
+                              ? m.inspector.collapseJson
+                              : m.inspector.expandFullJson(requestSizeLabel)}
+                          </button>
                         )}
-                        <span>{copiedJson ? m.inspector.copiedJson : m.inspector.copyJson}</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={handleCopyJson}
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                        >
+                          {copiedJson ? (
+                            <Check size={12} weight="bold" aria-hidden="true" />
+                          ) : (
+                            <Copy size={12} weight="regular" aria-hidden="true" />
+                          )}
+                          <span>
+                            {copiedJson
+                              ? m.inspector.copiedJson
+                              : isRequestTruncated
+                                ? m.inspector.copyFullJson
+                                : m.inspector.copyJson}
+                          </span>
+                        </button>
+                      </div>
                     )}
                   </div>
                   {requestJson ? (
                     <pre className="max-h-[420px] overflow-auto rounded-xl bg-[var(--surface-code)] p-3 font-mono text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
-                      {requestJson}
+                      {displayedRequestJson}
                     </pre>
                   ) : (
                     <p className="text-[12.5px] text-[var(--ink-muted)]">
@@ -741,10 +774,7 @@ export function HarnessInspectorDrawer({
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-rail)]"
     >
       {/* Header matching 40px macOS Overlay top chrome height & drag region */}
-      <div
-        data-tauri-drag-region
-        className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-2 px-4"
-      >
+      <div className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-2 px-4">
         <h2 className="pointer-events-none truncate text-[13px] font-semibold text-[var(--ink-primary)]">
           {m.inspector.title}
         </h2>

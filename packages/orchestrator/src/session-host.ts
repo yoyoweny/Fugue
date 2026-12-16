@@ -35,10 +35,13 @@ import {
   type AgentInstanceSummary,
   type AgentLifecycleState,
   type AnchoredStateCard,
+  type BridgeRuntimeCapabilities,
   type BridgeStatusSummary,
   type CanonicalMessage,
+  type ChatImageAttachment,
   type ContentBlock,
   type EventEnvelope,
+  type ExecutionPermissionMode,
   type ExecutionPermissionPolicy,
   type ExplicitReasoningEffort,
   type FileLeaseCoordinator,
@@ -48,6 +51,8 @@ import {
   type ModelProviderAdapter,
   type PostToolVerificationHook,
   type ProjectWorkspace,
+  type ProviderDialect,
+  type ProviderFamily,
   type ReasoningEffortLevel,
   type SandboxedTool,
   type SessionAbortRpcParams,
@@ -66,13 +71,15 @@ import {
   type Tier0AnchorStore,
   type TokenUsage,
   type TraceRecorder,
-  type UserChoiceAnswer,
   type UserChoiceRequest
 } from '@fugue/protocol';
 import { createCollaborationTools } from './collab-tools.js';
 import { InMemoryFileLeaseCoordinator } from './file-lease.js';
+import { ForkRewindService } from './fork-rewind-service.js';
+import { InteractionRegistry } from './interaction-registry.js';
 import {
   createPeerTools,
+  type CrossProjectPeerAccessRequest,
   type PeerMessageDeliveryParams,
   type PeerMessageDeliveryResult
 } from './peer-tools.js';
@@ -90,6 +97,7 @@ import type {
   SwarmRunCompletionInfo,
   SwarmSessionHostBridge
 } from './swarm-engine.js';
+import type { GitWorktreeManager } from './worktree-manager.js';
 
 export interface AgentRuntimeFactoryContext {
   project: ProjectWorkspace;
@@ -137,7 +145,8 @@ export interface AgentRunSummary {
 
 export type BridgedAgentEngineType = Exclude<AgentEngineType, 'native'>;
 
-export interface SessionBridge extends ExternalRuntimeBridge {
+export interface SessionBridge extends Omit<ExternalRuntimeBridge, 'capabilities'> {
+  readonly capabilities?: BridgeRuntimeCapabilities;
   isQuotaExhausted?(): boolean;
   resetQuotaStatus?(): void;
   getResolvedBinaryPath?(): string;
@@ -151,6 +160,7 @@ export interface BridgeRegistrationMetadata {
   model?: string;
   reasoningEffort?: string;
   fallbackModelId?: string | null;
+  capabilities?: BridgeRuntimeCapabilities;
 }
 
 export interface ProviderAuthErrorContext {
@@ -164,6 +174,14 @@ export interface ProviderAuthErrorContext {
 
 export interface ModelProfileLookup {
   get(id: string): ModelProfile | undefined;
+  getScoped?(lookup: {
+    modelId: string;
+    accountId?: string;
+    providerId?: string;
+    provider?: ProviderFamily;
+    dialect?: ProviderDialect;
+    baseUrl?: string;
+  }): ModelProfile | undefined;
 }
 
 export interface AgentSessionHostOptions {
@@ -203,6 +221,8 @@ export interface AgentSessionHostOptions {
   generalTools?: SandboxedTool[] | ToolSetFactory;
   /** Optional Native SwarmEngine for autonomous multi-agent swarm coordination. */
   swarmEngine?: SwarmEngine;
+  /** Optional GitWorktreeManager used when forking `git_worktree` agents (`P1-08`). */
+  worktreeManager?: GitWorktreeManager;
   /** Optional hardware-adaptive resource governor throttling heavy shell/build tools cleanly. */
   resourceGovernor?: AdaptiveResourceGovernor;
   /** Optional post-tool verification hooks forwarded to default NativeRuntimeKernel instances. */
@@ -249,6 +269,8 @@ interface RunContext {
   params: SessionSendRpcParams;
   userMessageSource: 'user' | 'wakeup';
   userMessageRecorded: boolean;
+  priorCanonicalMessages: CanonicalMessage[];
+  prePersistedUserMessageId?: string;
   swarmMode: boolean;
   effectiveWorkspaceRoot: string;
   groupId?: string;
@@ -291,6 +313,7 @@ interface ActiveRunState {
   readonly runId: string;
   readonly projectId: string;
   readonly controller: AbortController;
+  permissionMode?: ExecutionPermissionMode;
   swarmCompletion?: SwarmRunCompletionInfo;
   promise: Promise<AgentRunSummary>;
 }
@@ -307,29 +330,19 @@ interface AgentSessionState {
   readonly fileHashTracker: Map<string, string>;
   readonly inbox: CanonicalMessage[];
   readonly sessionAllowRules: Set<string>;
+  /** Revocable cross-project peer access grants (`agent:<agentId>` or `project:<projectId>`) (`P0-04`). */
+  readonly peerAccessGrants: Set<string>;
+  /** Observed KB document clearance tiers for mid-session model downgrade redaction (`P1-16`). */
+  readonly observedDocClearance: Map<string, AccessClearanceTier>;
+  /** Observed KB lineage clearance tiers for mid-session model downgrade redaction (`P1-16`). */
+  readonly observedLineageClearance: Map<string, AccessClearanceTier>;
+  /** Tracks whether a pending pre-persisted user message came from an unanswered failed init (`P1-09`). */
+  danglingFailedUserMessageId?: string;
   readonly projectionCache: SessionProjectionCache;
   pendingSwarmWakeup?: boolean;
   pendingSteeringFollowup?: boolean;
   pendingSteeringOptions?: PendingSteeringOptions;
   activeRun?: ActiveRunState;
-}
-
-interface PendingApprovalEntry {
-  readonly key: string;
-  readonly request: ApprovalRequest;
-  readonly promise: Promise<ApprovalDecision>;
-  readonly resolve: (decision: ApprovalDecision) => void;
-  settled: boolean;
-  cleanupAbort?: () => void;
-}
-
-interface PendingChoiceEntry {
-  readonly key: string;
-  readonly request: UserChoiceRequest;
-  readonly promise: Promise<UserChoiceAnswer>;
-  readonly resolve: (answer: UserChoiceAnswer) => void;
-  settled: boolean;
-  cleanupAbort?: () => void;
 }
 
 class InMemoryTier0AnchorStore implements Tier0AnchorStore {
@@ -462,13 +475,248 @@ function detectProviderAuthHttpStatus(errOrMessage: unknown): 401 | 403 | undefi
   return undefined;
 }
 
-function makeApprovalKey(
-  projectId: string,
-  agentId: string,
-  runId: string,
-  callId: string
-): string {
-  return `${projectId}\0${agentId}\0${runId}\0${callId}`;
+const CLEARANCE_RANK: Readonly<Record<AccessClearanceTier, number>> = {
+  public: 0,
+  internal: 1,
+  confidential: 2
+};
+
+function maxClearanceRank(tiers: readonly AccessClearanceTier[]): number {
+  let maxRank = -1;
+  for (const tier of tiers) {
+    const rank = CLEARANCE_RANK[tier] ?? -1;
+    if (rank > maxRank) {
+      maxRank = rank;
+    }
+  }
+  return maxRank;
+}
+
+function extractArtifactIdsFromText(text: string): string[] {
+  const found: string[] = [];
+  const regex = /artifact=([A-Za-z0-9_.-]+)/g;
+  let match: RegExpExecArray | null = regex.exec(text);
+  while (match !== null) {
+    if (match[1]) {
+      found.push(match[1]);
+    }
+    match = regex.exec(text);
+  }
+  return found;
+}
+
+function detectExceedingClearanceTier(
+  text: string,
+  allowedTierSet: ReadonlySet<AccessClearanceTier>,
+  docClearances: ReadonlyMap<string, AccessClearanceTier>,
+  lineageClearances: ReadonlyMap<string, AccessClearanceTier>
+): AccessClearanceTier | undefined {
+  if (!text) {
+    return undefined;
+  }
+  for (const [docId, tier] of docClearances.entries()) {
+    if (!allowedTierSet.has(tier) && docId.length > 0 && text.includes(docId)) {
+      return tier;
+    }
+  }
+  for (const [lineageId, tier] of lineageClearances.entries()) {
+    if (!allowedTierSet.has(tier) && lineageId.length > 0 && text.includes(lineageId)) {
+      return tier;
+    }
+  }
+  if (
+    !allowedTierSet.has('confidential') &&
+    /(?:\btier\s*[:=]\s*["']?confidential\b|\baccessTier["']?\s*[:=]\s*["']?confidential["']?|\[clearance\s*[:=]\s*confidential\])/i.test(
+      text
+    )
+  ) {
+    return 'confidential';
+  }
+  if (
+    !allowedTierSet.has('internal') &&
+    /(?:\btier\s*[:=]\s*["']?internal\b|\baccessTier["']?\s*[:=]\s*["']?internal["']?|\[clearance\s*[:=]\s*internal\])/i.test(
+      text
+    )
+  ) {
+    return 'internal';
+  }
+  return undefined;
+}
+
+/**
+ * P1-16: Produces a non-destructive clearance-redacted copy of historical `CanonicalMessage[]`
+ * before each outbound LLM request or recall query so switching mid-conversation from a
+ * high-clearance model (`private_local` / `enterprise_lan`) to a lower-clearance model
+ * (`public_cloud` / `external_bridge`) never leaks confidential tool outputs, citations,
+ * compaction summaries, or archived artifacts.
+ */
+function sanitizeMessagesForModelClearance(params: {
+  messages: readonly CanonicalMessage[];
+  allowedTiers: readonly AccessClearanceTier[];
+  activeModelId: string;
+  docClearances: ReadonlyMap<string, AccessClearanceTier>;
+  lineageClearances: ReadonlyMap<string, AccessClearanceTier>;
+}): { messages: CanonicalMessage[]; blockedArtifactIds: Map<string, AccessClearanceTier> } {
+  const allowedSet = new Set<AccessClearanceTier>(params.allowedTiers);
+  const blockedArtifactIds = new Map<string, AccessClearanceTier>();
+
+  if (
+    allowedSet.has('public') &&
+    allowedSet.has('internal') &&
+    allowedSet.has('confidential')
+  ) {
+    return {
+      messages: cloneCanonicalMessages(params.messages),
+      blockedArtifactIds
+    };
+  }
+
+  const allowedLabel = params.allowedTiers.length > 0 ? params.allowedTiers.join(', ') : 'none';
+  const redactedRunTurnIndices = new Map<number, AccessClearanceTier>();
+
+  // Pass 1: identify restricted tool results, citations, and turns
+  for (const msg of params.messages) {
+    for (const block of msg.blocks) {
+      if (block.type === 'tool_result') {
+        const tier = detectExceedingClearanceTier(
+          block.content,
+          allowedSet,
+          params.docClearances,
+          params.lineageClearances
+        );
+        if (tier) {
+          redactedRunTurnIndices.set(msg.turnIndex, tier);
+          for (const artId of extractArtifactIdsFromText(block.content)) {
+            blockedArtifactIds.set(artId, tier);
+          }
+          if (block.archivedArtifactPath) {
+            const base = path.basename(block.archivedArtifactPath).replace(/\.[^.]+$/, '');
+            if (base) {
+              blockedArtifactIds.set(base, tier);
+            }
+          }
+        }
+      } else if (block.type === 'text') {
+        const tier = detectExceedingClearanceTier(
+          block.text,
+          allowedSet,
+          params.docClearances,
+          params.lineageClearances
+        );
+        if (tier) {
+          redactedRunTurnIndices.set(msg.turnIndex, tier);
+          for (const artId of extractArtifactIdsFromText(block.text)) {
+            blockedArtifactIds.set(artId, tier);
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 2: redact restricted blocks in a cloned array without mutating canonical messages
+  let activeTaintedTier: AccessClearanceTier | undefined;
+  const sanitized: CanonicalMessage[] = params.messages.map((msg) => {
+    if (msg.role === 'user' && !msg.blocks.some((b) => b.type === 'text' && b.text.startsWith('[Session compacted'))) {
+      activeTaintedTier = undefined;
+    }
+
+    const blocks: ContentBlock[] = msg.blocks.map((block) => {
+      if (block.type === 'tool_result') {
+        const exceeded =
+          detectExceedingClearanceTier(
+            block.content,
+            allowedSet,
+            params.docClearances,
+            params.lineageClearances
+          ) ??
+          ((block.toolName.startsWith('kb_') || block.toolName === 'recall_session_history')
+            ? redactedRunTurnIndices.get(msg.turnIndex)
+            : undefined);
+        if (exceeded) {
+          activeTaintedTier = exceeded;
+          return {
+            type: 'tool_result',
+            callId: block.callId,
+            toolName: block.toolName,
+            isError: block.isError,
+            content: `[REDACTED: Historical ${block.toolName} output requires "${exceeded}" clearance, which exceeds active model "${params.activeModelId}" max data clearance (${allowedLabel}).]`
+          };
+        }
+        return cloneCanonicalBlock(block);
+      }
+
+      if (block.type === 'text') {
+        const directExceeded = detectExceedingClearanceTier(
+          block.text,
+          allowedSet,
+          params.docClearances,
+          params.lineageClearances
+        );
+        const turnExceeded =
+          directExceeded ??
+          (msg.role === 'assistant'
+            ? (redactedRunTurnIndices.get(msg.turnIndex) ?? activeTaintedTier)
+            : undefined);
+        if (turnExceeded) {
+          return {
+            type: 'text',
+            text: `[REDACTED: Historical content/citation referencing "${turnExceeded}" clearance data withheld for active model "${params.activeModelId}" (max clearance: ${allowedLabel}).]`
+          };
+        }
+        return cloneCanonicalBlock(block);
+      }
+
+      if (block.type === 'thinking') {
+        const directExceeded = detectExceedingClearanceTier(
+          block.thinking,
+          allowedSet,
+          params.docClearances,
+          params.lineageClearances
+        );
+        const turnExceeded =
+          directExceeded ?? redactedRunTurnIndices.get(msg.turnIndex) ?? activeTaintedTier;
+        if (turnExceeded) {
+          return {
+            type: 'thinking',
+            thinking: `[REDACTED: Historical reasoning referencing "${turnExceeded}" clearance data withheld.]`
+          };
+        }
+        return cloneCanonicalBlock(block);
+      }
+
+      return cloneCanonicalBlock(block);
+    });
+
+    return {
+      ...msg,
+      blocks
+    };
+  });
+
+  return { messages: sanitized, blockedArtifactIds };
+}
+
+function buildUserContentBlocksForHost(
+  prompt: string,
+  attachments?: readonly ChatImageAttachment[]
+): ContentBlock[] {
+  const blocks: ContentBlock[] = [];
+  if (attachments && attachments.length > 0) {
+    for (const att of attachments) {
+      blocks.push({
+        type: 'image',
+        mimeType: att.mimeType,
+        dataBase64: att.dataBase64,
+        ...(att.fileName !== undefined ? { fileName: att.fileName } : {}),
+        ...(att.width !== undefined ? { width: att.width } : {}),
+        ...(att.height !== undefined ? { height: att.height } : {})
+      });
+    }
+  }
+  if (prompt.length > 0 || blocks.length === 0) {
+    blocks.push({ type: 'text', text: prompt });
+  }
+  return blocks;
 }
 
 function dedupeTiers(tiers: readonly AccessClearanceTier[]): AccessClearanceTier[] {
@@ -579,6 +827,15 @@ function cloneCanonicalBlock(block: ContentBlock): ContentBlock {
           ? { rawArgumentsJson: block.rawArgumentsJson }
           : {})
       };
+    case 'image':
+      return {
+        type: 'image',
+        mimeType: block.mimeType,
+        dataBase64: block.dataBase64,
+        ...(block.fileName !== undefined ? { fileName: block.fileName } : {}),
+        ...(block.width !== undefined ? { width: block.width } : {}),
+        ...(block.height !== undefined ? { height: block.height } : {})
+      };
     case 'tool_result':
       return {
         type: 'tool_result',
@@ -674,6 +931,7 @@ function formatMessageForRecall(msg: CanonicalMessage, maxChars = 1_500): string
 export function createRecallSessionHistoryTool(deps: {
   getMessages: () => readonly CanonicalMessage[];
   getArtifactDirs: () => readonly string[];
+  isArtifactBlocked?: (artifactId: string) => AccessClearanceTier | undefined;
 }): SandboxedTool {
   return {
     definition: {
@@ -717,6 +975,13 @@ export function createRecallSessionHistoryTool(deps: {
     async execute(args: Record<string, unknown>) {
       const rawArtifactId = typeof args['artifactId'] === 'string' ? args['artifactId'].trim() : '';
       if (rawArtifactId.length > 0) {
+        const blockedTier = deps.isArtifactBlocked?.(rawArtifactId);
+        if (blockedTier) {
+          return {
+            ok: false,
+            output: `[REDACTED: Archived artifact "${rawArtifactId}" requires "${blockedTier}" clearance, exceeding the active model's data clearance.]`
+          };
+        }
         const artifact = readArtifactById(deps.getArtifactDirs(), rawArtifactId, 12_000);
         if (!artifact) {
           return {
@@ -849,6 +1114,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   private readonly baseToolsOption?: SandboxedTool[] | ToolSetFactory;
   private readonly generalToolsOption?: SandboxedTool[] | ToolSetFactory;
   private swarmEngine?: SwarmEngine;
+  private worktreeManager?: GitWorktreeManager;
   private readonly verificationHooks?: PostToolVerificationHook[];
   private readonly kernelOptions?: Omit<RuntimeKernelOptions, 'approvalHandler'>;
   private readonly projectClearanceOverrides: Map<string, AccessClearanceTier[]>;
@@ -865,8 +1131,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
 
   private readonly sessions = new Map<string, AgentSessionState>();
   private readonly tokenEstimatorsByModelId = new Map<string, DynamicTokenEstimator>();
-  private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
-  private readonly pendingChoices = new Map<string, PendingChoiceEntry>();
+  private readonly interactions: InteractionRegistry;
+  private readonly forkRewind: ForkRewindService;
+  private readonly peerDispatchQueues = new Map<string, Promise<unknown>>();
   private readonly runPromises = new Map<string, Promise<AgentRunSummary>>();
   private readonly unsubscribeWakeup: () => void;
   private closed = false;
@@ -893,6 +1160,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     this.baseToolsOption = options.baseTools;
     this.generalToolsOption = options.generalTools;
     this.swarmEngine = options.swarmEngine;
+    this.worktreeManager = options.worktreeManager;
     this.verificationHooks = options.verificationHooks;
     this.kernelOptions = options.kernelOptions;
     this.projectClearanceOverrides = toTierOverrideMap(options.projectClearanceOverrides);
@@ -903,6 +1171,23 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     this.getPermissionPolicy = options.getPermissionPolicy;
     this.getGeneralPreferences = options.getGeneralPreferences;
     this.getExtraTools = options.getExtraTools;
+
+    this.interactions = new InteractionRegistry({
+      orchestrator: this.orchestrator,
+      trace: this.trace,
+      now: this.nowFn
+    });
+    this.forkRewind = new ForkRewindService({
+      orchestrator: this.orchestrator,
+      anchors: this.anchors,
+      trace: this.trace,
+      now: this.nowFn,
+      getWorktreeManager: () => this.worktreeManager,
+      getOrCreateSession: (agentId) => this.getOrCreateSession(agentId),
+      abortAgent: (abortParams) => this.abortAgent(abortParams),
+      waitForAgentIdle: (agentId) => this.waitForAgentIdle(agentId),
+      cloneMessages: (msgs) => cloneCanonicalMessages(msgs)
+    });
 
     if (options.bridges) {
       for (const [engineType, bridge] of Object.entries(options.bridges)) {
@@ -944,27 +1229,15 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       }
     }
 
-    for (const entry of this.pendingApprovals.values()) {
-      if (!entry.settled) {
-        entry.settled = true;
-        entry.cleanupAbort?.();
-        entry.resolve({ approved: false, feedback: 'Session host closed.' });
-      }
-    }
-    this.pendingApprovals.clear();
-
-    for (const entry of this.pendingChoices.values()) {
-      if (!entry.settled) {
-        entry.settled = true;
-        entry.cleanupAbort?.();
-        entry.resolve({ selectedOptionIds: [], cancelled: true });
-      }
-    }
-    this.pendingChoices.clear();
+    this.interactions.closeAll('Session host closed.');
   }
 
   attachSwarmEngine(engine: SwarmEngine): void {
     this.swarmEngine = engine;
+  }
+
+  attachWorktreeManager(manager: GitWorktreeManager): void {
+    this.worktreeManager = manager;
   }
 
   isAgentRunning(agentId: string): boolean {
@@ -983,21 +1256,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   }
 
   hasPendingHumanInteraction(agentIds: readonly string[]): boolean {
-    if (agentIds.length === 0) {
-      return false;
-    }
-    const idSet = new Set(agentIds);
-    for (const entry of this.pendingApprovals.values()) {
-      if (!entry.settled && idSet.has(entry.request.agentId)) {
-        return true;
-      }
-    }
-    for (const entry of this.pendingChoices.values()) {
-      if (!entry.settled && idSet.has(entry.request.agentId)) {
-        return true;
-      }
-    }
-    return false;
+    return this.interactions.hasPendingHumanInteraction(agentIds);
   }
 
   async deliverSwarmMessage(
@@ -1178,10 +1437,13 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       const reasoningEffort = bridge.getConfiguredReasoningEffort?.() ?? meta?.reasoningEffort;
       const fallbackModelId = this.resolveBridgeFallbackModelId(engineType);
 
+      const capabilities = bridge.capabilities ?? meta?.capabilities;
+
       if (binaryOrEndpoint !== undefined) status.binaryOrEndpoint = binaryOrEndpoint;
       if (model !== undefined) status.model = model;
       if (reasoningEffort !== undefined) status.reasoningEffort = reasoningEffort;
       if (fallbackModelId !== undefined) status.fallbackModelId = fallbackModelId;
+      if (capabilities !== undefined) status.capabilities = { ...capabilities };
 
       status.quotaExhausted = this.quotaExhausted(engineType, bridge);
       if (probeNow) {
@@ -1278,29 +1540,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       activeRun.controller.abort(new Error('Agent session deleted'));
     }
 
-    for (const [key, entry] of this.pendingApprovals.entries()) {
-      if (entry.request.agentId !== trimmed) {
-        continue;
-      }
-      if (!entry.settled) {
-        entry.settled = true;
-        entry.cleanupAbort?.();
-        entry.resolve({ approved: false, feedback: 'Agent deleted.' });
-      }
-      this.pendingApprovals.delete(key);
-    }
-
-    for (const [key, entry] of this.pendingChoices.entries()) {
-      if (entry.request.agentId !== trimmed) {
-        continue;
-      }
-      if (!entry.settled) {
-        entry.settled = true;
-        entry.cleanupAbort?.();
-        entry.resolve({ selectedOptionIds: [], cancelled: true });
-      }
-      this.pendingChoices.delete(key);
-    }
+    this.interactions.cancelForAgent(trimmed);
 
     this.swarmEngine?.cleanupAgent(trimmed);
 
@@ -1309,7 +1549,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     }
 
     session?.sessionAllowRules.clear();
+    session?.peerAccessGrants.clear();
     this.sessions.delete(trimmed);
+    this.peerDispatchQueues.delete(trimmed);
     this.agentModelOverrides.delete(trimmed);
     this.agentClearanceOverrides.delete(trimmed);
     this.agentReasoningEfforts.delete(trimmed);
@@ -1397,40 +1639,11 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   }
 
   listPendingApprovals(filter?: { projectId?: string; agentId?: string }): ApprovalRequest[] {
-    const out: ApprovalRequest[] = [];
-    for (const entry of this.pendingApprovals.values()) {
-      if (entry.settled) {
-        continue;
-      }
-      if (filter?.projectId !== undefined && entry.request.projectId !== filter.projectId) {
-        continue;
-      }
-      if (filter?.agentId !== undefined && entry.request.agentId !== filter.agentId) {
-        continue;
-      }
-      out.push(entry.request);
-    }
-    return out;
+    return this.interactions.listPendingApprovals(filter);
   }
 
   listPendingChoices(filter?: { projectId?: string; agentId?: string }): UserChoiceRequest[] {
-    const out: UserChoiceRequest[] = [];
-    for (const entry of this.pendingChoices.values()) {
-      if (entry.settled) {
-        continue;
-      }
-      if (filter?.projectId !== undefined && entry.request.projectId !== filter.projectId) {
-        continue;
-      }
-      if (filter?.agentId !== undefined && entry.request.agentId !== filter.agentId) {
-        continue;
-      }
-      out.push({
-        ...entry.request,
-        options: entry.request.options.map((opt) => ({ ...opt }))
-      });
-    }
-    return out;
+    return this.interactions.listPendingChoices(filter);
   }
 
   hasPendingApprovalsForGroup(groupId: string): boolean {
@@ -1438,18 +1651,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     if (members.length === 0) {
       return false;
     }
-    const memberIds = new Set(members.map((m) => m.agentId));
-    for (const entry of this.pendingApprovals.values()) {
-      if (!entry.settled && memberIds.has(entry.request.agentId)) {
-        return true;
-      }
-    }
-    for (const entry of this.pendingChoices.values()) {
-      if (!entry.settled && memberIds.has(entry.request.agentId)) {
-        return true;
-      }
-    }
-    return false;
+    return this.interactions.hasPendingHumanInteraction(members.map((m) => m.agentId));
   }
 
   async waitForRun(runId: string): Promise<AgentRunSummary | undefined> {
@@ -1465,460 +1667,455 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   }
 
   /**
-   * Rewinds an agent's session strictly before `messageId` (which must reference a `user`
-   * message), aborting any active run, truncating persisted & in-memory messages, clearing
-   * stale post-rewind compaction/anchor state, and emitting `session.rewound`.
+   * P0-04: Grants revocable cross-project peer access for an agent session.
    */
+  grantPeerAccess(
+    agentId: string,
+    grant: { targetAgentId?: string; targetProjectId?: string }
+  ): void {
+    const session = this.getOrCreateSession(agentId);
+    if (grant.targetAgentId) {
+      session.peerAccessGrants.add(`agent:${grant.targetAgentId}`);
+    }
+    if (grant.targetProjectId) {
+      session.peerAccessGrants.add(`project:${grant.targetProjectId}`);
+    }
+  }
+
+  /**
+   * P0-04: Revokes a specific cross-project peer grant (or all grants when `grant` is omitted).
+   */
+  revokePeerAccess(
+    agentId: string,
+    grant?: { targetAgentId?: string; targetProjectId?: string }
+  ): void {
+    const session = this.sessions.get(agentId);
+    if (!session) {
+      return;
+    }
+    if (!grant) {
+      session.peerAccessGrants.clear();
+      return;
+    }
+    if (grant.targetAgentId) {
+      session.peerAccessGrants.delete(`agent:${grant.targetAgentId}`);
+    }
+    if (grant.targetProjectId) {
+      session.peerAccessGrants.delete(`project:${grant.targetProjectId}`);
+    }
+  }
+
+  hasPeerAccessGrant(
+    agentId: string,
+    grant: { targetAgentId?: string; targetProjectId?: string }
+  ): boolean {
+    const session = this.sessions.get(agentId);
+    if (!session) {
+      return false;
+    }
+    if (grant.targetProjectId && session.peerAccessGrants.has(`project:${grant.targetProjectId}`)) {
+      return true;
+    }
+    if (grant.targetAgentId && session.peerAccessGrants.has(`agent:${grant.targetAgentId}`)) {
+      return true;
+    }
+    return false;
+  }
+
+  listPeerAccessGrants(agentId: string): string[] {
+    const session = this.sessions.get(agentId);
+    return session ? [...session.peerAccessGrants].sort() : [];
+  }
+
+  private resolveCallerEffectivePermissionMode(agentId: string): ExecutionPermissionMode {
+    const session = this.sessions.get(agentId);
+    if (session?.activeRun?.permissionMode) {
+      return session.activeRun.permissionMode;
+    }
+    const agent = this.orchestrator.store.getAgent(agentId);
+    const agentMode = normalizeExecutionPermissionMode(agent?.permissionMode);
+    if (agentMode) {
+      return agentMode;
+    }
+    const globalPolicy = this.getPermissionPolicy?.();
+    if (globalPolicy) {
+      return globalPolicy.mode;
+    }
+    return DEFAULT_EXECUTION_PERMISSION_POLICY.mode;
+  }
+
+  /**
+   * P0-04: Enforces interactive approval + revocable session-scoped `peerAccessGrants` for
+   * any cross-project / standalone peer listing, context read, or message/wakeup in `auto`
+   * or `ask` permission mode (allowing `full_auto` directly).
+   */
+  async ensureCrossProjectPeerAccess(
+    req: CrossProjectPeerAccessRequest
+  ): Promise<{ allowed: boolean; reason?: string }> {
+    if (req.targetProjectId === req.callerProjectId) {
+      return { allowed: true };
+    }
+
+    const effectiveMode = this.resolveCallerEffectivePermissionMode(req.callerAgentId);
+    if (effectiveMode === 'full_auto') {
+      return { allowed: true };
+    }
+
+    if (
+      this.hasPeerAccessGrant(req.callerAgentId, {
+        targetAgentId: req.targetAgentId,
+        targetProjectId: req.targetProjectId
+      })
+    ) {
+      return { allowed: true };
+    }
+
+    const prompt =
+      req.targetAgentId && req.targetAgentName
+        ? `允许本会话与项目「${req.targetProjectName}」的 Agent「${req.targetAgentName}」互通`
+        : `允许本会话访问项目「${req.targetProjectName}」的 Agent 列表`;
+
+    const session = this.getOrCreateSession(req.callerAgentId);
+    const runSignal =
+      req.signal ?? session.activeRun?.controller.signal ?? new AbortController().signal;
+    const memberships = this.orchestrator.store.listActiveMembershipsForAgent(req.callerAgentId);
+    const groupId = memberships[0]?.group.groupId;
+    const callId = `peer_grant_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
+
+    const decision = await this.interactions.requestStandaloneToolApproval(
+      {
+        projectId: req.callerProjectId,
+        agentId: req.callerAgentId,
+        runId: req.runId,
+        callId,
+        toolName: req.toolName,
+        args: {
+          prompt,
+          description: prompt,
+          approvalPrompt: prompt,
+          targetProjectId: req.targetProjectId,
+          targetProjectName: req.targetProjectName,
+          ...(req.targetAgentId !== undefined ? { targetAgentId: req.targetAgentId } : {}),
+          ...(req.targetAgentName !== undefined ? { targetAgentName: req.targetAgentName } : {})
+        }
+      },
+      runSignal,
+      groupId
+    );
+
+    if (!decision.approved) {
+      return {
+        allowed: false,
+        reason:
+          decision.feedback ??
+          `PermissionDenied: User declined cross-project peer access ("${prompt}").`
+      };
+    }
+
+    if (decision.rememberForSession || effectiveMode === 'auto') {
+      if (req.targetAgentId) {
+        session.peerAccessGrants.add(`agent:${req.targetAgentId}`);
+      } else {
+        session.peerAccessGrants.add(`project:${req.targetProjectId}`);
+      }
+    }
+
+    return { allowed: true };
+  }
+
   async rewindToMessage(
     params: SessionRewindToMessageRpcParams
   ): Promise<SessionRewindToMessageRpcResult> {
-    const targetAgentId = params.agentId.trim();
-    const targetMessageId = params.messageId.trim();
-    if (!targetAgentId || !targetMessageId) {
-      throw new OrchestratorValidationError('rewindToMessage requires non-empty agentId and messageId.');
-    }
-
-    const agent = this.orchestrator.store.getAgent(targetAgentId);
-    if (!agent) {
-      throw new OrchestratorNotFoundError(`Agent not found: ${targetAgentId}`);
-    }
-    if (params.projectId !== undefined && params.projectId !== agent.projectId) {
-      throw new CrossProjectIsolationError(
-        `Cross-project isolation violation: agent "${targetAgentId}" belongs to project "${agent.projectId}", not "${params.projectId}".`
-      );
-    }
-    const project = this.orchestrator.store.getProject(agent.projectId);
-    if (!project) {
-      throw new OrchestratorNotFoundError(`Project not found: ${agent.projectId}`);
-    }
-
-    // 1. Abort any active run cleanly and drop queued follow-ups before truncating
-    const session = this.getOrCreateSession(agent.agentId);
-    session.inbox.length = 0;
-    session.pendingSteeringFollowup = false;
-    session.pendingSteeringOptions = undefined;
-    if (session.activeRun) {
-      await this.abortAgent({ projectId: agent.projectId, agentId: agent.agentId });
-      await this.waitForAgentIdle(agent.agentId);
-    }
-
-    // 2. Locate targetMessageId in canonical SQLite session_messages (or rolled-back tail event_log)
-    const stored = this.orchestrator.store.listAgentMessagesWithMeta(agent.agentId);
-    const targetIdx = stored.findIndex((entry) => entry.message.id === targetMessageId);
-    let rewoundText: string;
-    let removedCount: number;
-    let remainingCanonical: CanonicalMessage[];
-
-    if (targetIdx >= 0) {
-      const targetEntry = stored[targetIdx]!;
-      if (targetEntry.message.role !== 'user') {
-        throw new OrchestratorValidationError(
-          `Message "${targetMessageId}" is not a user message (role="${targetEntry.message.role}"); rewind requires a user message.`
-        );
-      }
-      rewoundText = targetEntry.message.blocks
-        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-        .map((b) => b.text)
-        .join('\n');
-      remainingCanonical = stored.slice(0, targetIdx).map((e) => e.message);
-      removedCount = stored.length - targetIdx;
-    } else {
-      // Fallback: user message from a failed/aborted latest run rolled back out of session_messages
-      const events = this.orchestrator.store.listAgentEvents(agent.projectId, agent.agentId, {
-        excludeDeltas: true
-      });
-      let matchedUserText: string | undefined;
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const ev = events[i];
-        if (ev?.payload.type === 'message.user' && ev.payload.messageId === targetMessageId) {
-          matchedUserText = ev.payload.text;
-          break;
-        }
-      }
-      if (matchedUserText === undefined) {
-        throw new OrchestratorNotFoundError(
-          `Message "${targetMessageId}" not found for agent "${targetAgentId}".`
-        );
-      }
-      rewoundText = matchedUserText;
-      remainingCanonical = stored.map((e) => e.message);
-      removedCount = 1;
-    }
-
-    // 3. Persist truncated canonical ledger & reset in-memory runtime/compaction caches
-    this.orchestrator.store.replaceAgentMessages({
-      projectId: agent.projectId,
-      agentId: agent.agentId,
-      messages: remainingCanonical
-    });
-    session.messages = cloneCanonicalMessages(remainingCanonical);
-    session.inbox.length = 0;
-    session.pendingSteeringFollowup = false;
-    session.pendingSteeringOptions = undefined;
-    session.projectionCache.clearSession(agent.agentId);
-
-    const anchorExt = this.anchors as Tier0AnchorStore & {
-      clearGoalAnchor?(projectId: string, sessionId: string): Promise<void>;
-      clearStateCard?(projectId: string, sessionId: string): Promise<void>;
-      getGoalAnchorPath?(projectId: string, sessionId: string): string;
-      getStateCardPath?(projectId: string, sessionId: string): string;
-    };
-    if (anchorExt.clearStateCard) {
-      await anchorExt.clearStateCard(agent.projectId, agent.agentId).catch(() => {});
-    } else if (anchorExt.getStateCardPath) {
-      await rm(anchorExt.getStateCardPath(agent.projectId, agent.agentId), { force: true }).catch(
-        () => {}
-      );
-    }
-    if (remainingCanonical.length === 0) {
-      if (anchorExt.clearGoalAnchor) {
-        await anchorExt.clearGoalAnchor(agent.projectId, agent.agentId).catch(() => {});
-      } else if (anchorExt.getGoalAnchorPath) {
-        await rm(anchorExt.getGoalAnchorPath(agent.projectId, agent.agentId), {
-          force: true
-        }).catch(() => {});
-      }
-    }
-
-    await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING');
-
-    const rewindEvent = this.orchestrator.recordEvent({
-      projectId: agent.projectId,
-      agentId: agent.agentId,
-      runId: `rewind_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-      timestamp: this.nowFn(),
-      payload: {
-        type: 'session.rewound',
-        targetMessageId,
-        removedCount,
-        remainingCount: remainingCanonical.length
-      }
-    });
-    await this.trace.appendEvent(rewindEvent).catch(() => {});
-
-    const refreshedHistory = this.orchestrator.getAgentHistory(agent.projectId, agent.agentId);
-    return {
-      agentId: agent.agentId,
-      projectId: agent.projectId,
-      removedCount,
-      rewoundText,
-      remainingMessages: refreshedHistory.messages
-    };
+    return this.forkRewind.rewindToMessage(params);
   }
 
-  /**
-   * Clones an existing agent into a new sibling agent in the same project, deep-cloning
-   * canonical `session_messages` up to and including `upToMessageId` (or full history when omitted).
-   */
   async forkAgent(params: AgentForkRpcParams): Promise<AgentInstanceSummary> {
-    const sourceAgentId = params.agentId.trim();
-    if (!sourceAgentId) {
-      throw new OrchestratorValidationError('agent.fork requires a non-empty agentId.');
-    }
-    const source = this.orchestrator.store.getAgent(sourceAgentId);
-    if (!source) {
-      throw new OrchestratorNotFoundError(`Agent not found: ${sourceAgentId}`);
-    }
-
-    const stored = this.orchestrator.store.listAgentMessagesWithMeta(source.agentId);
-    let sliceEnd = stored.length;
-    const rawUpTo = params.upToMessageId?.trim();
-
-    if (rawUpTo && rawUpTo.length > 0) {
-      let matchedIdx = stored.findIndex((entry) => entry.message.id === rawUpTo);
-
-      // Also resolve live-streamed UI IDs (`stream-<agentId>-<runId>-<turn|tools|thinking>`)
-      if (matchedIdx < 0 && rawUpTo.startsWith(`stream-${source.agentId}-`)) {
-        const remainder = rawUpTo.slice(`stream-${source.agentId}-`.length);
-        const lastDash = remainder.lastIndexOf('-');
-        if (lastDash > 0) {
-          const parsedRunId = remainder.slice(0, lastDash);
-          const parsedTail = remainder.slice(lastDash + 1);
-          const runIndices: number[] = [];
-          for (let i = 0; i < stored.length; i += 1) {
-            const entry = stored[i];
-            if (!entry) continue;
-            const entryRunId =
-              entry.runId ??
-              (/^(.+?)_msg_(?:user|assistant|tool)_/.exec(entry.message.id)?.[1] ?? undefined);
-            if (entryRunId === parsedRunId) {
-              runIndices.push(i);
-            }
-          }
-          if (runIndices.length > 0) {
-            if (/^\d+$/.test(parsedTail)) {
-              const targetTurn = Number.parseInt(parsedTail, 10);
-              const exactTurnIdx = [...runIndices]
-                .reverse()
-                .find((idx) => {
-                  const m = stored[idx]?.message;
-                  return m?.role === 'assistant' && m.turnIndex === targetTurn;
-                });
-              if (exactTurnIdx !== undefined) {
-                matchedIdx = exactTurnIdx;
-              } else {
-                const assistantIndices = runIndices.filter(
-                  (idx) => stored[idx]?.message.role === 'assistant'
-                );
-                matchedIdx =
-                  assistantIndices[targetTurn - 1] ??
-                  assistantIndices[assistantIndices.length - 1] ??
-                  runIndices[runIndices.length - 1]!;
-              }
-            } else {
-              matchedIdx = runIndices[runIndices.length - 1]!;
-            }
-          }
-        }
-      }
-
-      if (matchedIdx < 0) {
-        throw new OrchestratorNotFoundError(
-          `Message "${rawUpTo}" not found for agent "${sourceAgentId}".`
-        );
-      }
-
-      sliceEnd = matchedIdx + 1;
-
-      // Preserve tool_call -> tool_result pairing if forking right on a tool-calling assistant turn
-      const boundaryMsg = stored[matchedIdx]?.message;
-      if (boundaryMsg?.role === 'assistant') {
-        const callIds = new Set<string>();
-        for (const b of boundaryMsg.blocks) {
-          if (b.type === 'tool_call') {
-            callIds.add(b.callId);
-          }
-        }
-        while (callIds.size > 0 && sliceEnd < stored.length) {
-          const nextMsg = stored[sliceEnd]?.message;
-          if (!nextMsg || nextMsg.role !== 'tool') {
-            break;
-          }
-          const matchesBoundary = nextMsg.blocks.some(
-            (b) => b.type === 'tool_result' && callIds.has(b.callId)
-          );
-          if (!matchesBoundary) {
-            break;
-          }
-          sliceEnd += 1;
-        }
-      }
-    }
-
-    const customName = params.displayName?.trim();
-    const cleanedBase = source.displayName
-      .replace(/\s*\((?:分支|Fork)\)\s*$/u, '')
-      .trim() || source.displayName;
-    const defaultSuffix = /[\u4e00-\u9fff]/.test(cleanedBase) ? '(分支)' : '(Fork)';
-    const displayName =
-      customName && customName.length > 0 ? customName : `${cleanedBase} ${defaultSuffix}`;
-
-    const forked = await this.orchestrator.createAgent({
-      projectId: source.projectId,
-      displayName,
-      engineType: source.engineType,
-      modelId: source.modelId,
-      isolationMode: 'shared_tree',
-      ...(source.baseBranch !== undefined ? { baseBranch: source.baseBranch } : {}),
-      ...(source.reasoningEffort !== undefined ? { reasoningEffort: source.reasoningEffort } : {}),
-      ...(source.permissionMode !== undefined ? { permissionMode: source.permissionMode } : {})
-    });
-
-    const forkTag = randomUUID().replace(/-/g, '').slice(0, 10);
-    const clonedMessages: CanonicalMessage[] = stored.slice(0, sliceEnd).map((entry, idx) => ({
-      ...structuredClone(entry.message),
-      id: `fork_${forkTag}_${idx}_${entry.message.role}`
-    }));
-
-    if (clonedMessages.length > 0) {
-      this.orchestrator.store.replaceAgentMessages({
-        projectId: forked.projectId,
-        agentId: forked.agentId,
-        messages: clonedMessages,
-        runId: `fork_${forkTag}`,
-        modelId: forked.modelId
-      });
-    }
-
-    return forked;
+    return this.forkRewind.forkAgent(params);
   }
 
   /**
-   * Delivers a peer-to-peer message from one agent to another (waking idle peers or
-   * queuing into active peers) and optionally waits for the target's resulting assistant reply.
+   * Contracts L400: Delivers a peer-to-peer message correlated strictly to its own dedicated
+   * `runId` / turn via a per-target FIFO dispatch queue so concurrent senders messaging the
+   * same peer never mix replies or coalesce prompts.
    */
   async sendPeerMessage(params: PeerMessageDeliveryParams): Promise<PeerMessageDeliveryResult> {
     const targetAgent = this.orchestrator.store.getAgent(params.targetAgentId);
     if (!targetAgent) {
       throw new OrchestratorNotFoundError(`Target peer agent not found: ${params.targetAgentId}`);
     }
+    const targetProject = this.orchestrator.store.getProject(targetAgent.projectId);
+    if (!targetProject) {
+      throw new OrchestratorNotFoundError(`Target peer project not found: ${targetAgent.projectId}`);
+    }
 
     const formattedPrompt = `[来自协作 Agent「${params.senderName}」(${params.senderAgentId}) 的消息]\n\n${params.message}`;
     const peerMsgId = `peer_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const prevDepth = this.activePeerDepthByAgent.get(targetAgent.agentId);
-    const restoreDepth = (): void => {
-      if (prevDepth === undefined) {
-        this.activePeerDepthByAgent.delete(targetAgent.agentId);
-      } else {
-        this.activePeerDepthByAgent.set(targetAgent.agentId, prevDepth);
+    const correlatedRunId = `run_peer_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const startedAt = this.nowFn();
+
+    const raceWithDeadline = async <T>(
+      work: () => Promise<T>,
+      remainingMs: number,
+      onCancel?: () => void
+    ): Promise<{ kind: 'done'; value: T } | { kind: 'timeout' | 'aborted' }> => {
+      if (params.signal?.aborted) {
+        onCancel?.();
+        return { kind: 'aborted' };
+      }
+      if (remainingMs <= 0) {
+        onCancel?.();
+        return { kind: 'timeout' };
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      const deadline = new Promise<{ kind: 'timeout' | 'aborted' }>((resolve) => {
+        timer = setTimeout(() => {
+          onCancel?.();
+          resolve({ kind: 'timeout' });
+        }, remainingMs);
+        timer.unref?.();
+        if (params.signal) {
+          onAbort = () => {
+            onCancel?.();
+            resolve({ kind: 'aborted' });
+          };
+          params.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+      try {
+        return await Promise.race([
+          work().then((value) => ({ kind: 'done' as const, value })),
+          deadline
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (params.signal && onAbort) {
+          params.signal.removeEventListener('abort', onAbort);
+        }
       }
     };
-    this.activePeerDepthByAgent.set(targetAgent.agentId, params.nextDepth);
 
-    let lastFinishStatus: 'completed' | 'aborted' | 'failed' = 'completed';
-    let lastFinishError: string | undefined;
-    let deferredDepthCleanup = false;
-    const unsubscribe = params.waitForReply
-      ? this.orchestrator.onEvent((env) => {
-          if (env.agentId !== targetAgent.agentId || env.projectId !== targetAgent.projectId) {
+    const prevQueue = this.peerDispatchQueues.get(targetAgent.agentId) ?? Promise.resolve();
+    const targetSession = this.getOrCreateSession(targetAgent.agentId);
+    const wasInitiallyBusy =
+      Boolean(targetSession.activeRun) || this.peerDispatchQueues.has(targetAgent.agentId);
+
+    if (!params.waitForReply) {
+      const asyncTask = prevQueue
+        .catch(() => {})
+        .then(async () => {
+          if (this.closed || params.signal?.aborted) {
             return;
           }
-          if (env.payload.type === 'run.finished') {
-            lastFinishStatus = env.payload.status;
-            lastFinishError = env.payload.error;
+          await this.waitForAgentIdle(targetAgent.agentId);
+          if (this.closed || params.signal?.aborted) {
+            return;
           }
-        })
-      : undefined;
+          const latestAgent = this.orchestrator.store.getAgent(targetAgent.agentId);
+          if (!latestAgent) {
+            return;
+          }
+          const prevDepth = this.activePeerDepthByAgent.get(targetAgent.agentId);
+          this.activePeerDepthByAgent.set(targetAgent.agentId, params.nextDepth);
+          try {
+            const active = this.launchRun(targetProject, latestAgent, {
+              projectId: targetProject.projectId,
+              agentId: latestAgent.agentId,
+              runId: correlatedRunId,
+              prompt: formattedPrompt,
+              clientMessageId: peerMsgId,
+              userMessageSource: 'wakeup'
+            });
+            await active.promise.catch((err) => {
+              this.onRunError?.(err, {
+                projectId: targetProject.projectId,
+                agentId: latestAgent.agentId,
+                runId: active.runId
+              });
+            });
+          } finally {
+            if (prevDepth === undefined) {
+              this.activePeerDepthByAgent.delete(targetAgent.agentId);
+            } else {
+              this.activePeerDepthByAgent.set(targetAgent.agentId, prevDepth);
+            }
+          }
+        });
 
-    try {
-      const sendRes = await this.sendPrompt({
-        projectId: targetAgent.projectId,
-        agentId: targetAgent.agentId,
-        prompt: formattedPrompt,
-        clientMessageId: peerMsgId
+      const trackedAsync = asyncTask.finally(() => {
+        if (this.peerDispatchQueues.get(targetAgent.agentId) === trackedAsync) {
+          this.peerDispatchQueues.delete(targetAgent.agentId);
+        }
       });
-
-      if (!params.waitForReply) {
-        deferredDepthCleanup = true;
-        void this.waitForAgentIdle(targetAgent.agentId).finally(restoreDepth);
-        return {
-          delivered: true,
-          async: true,
-          targetAgentId: targetAgent.agentId,
-          targetName: targetAgent.displayName,
-          runId: sendRes.runId,
-          ...(sendRes.queued ? { queued: true } : {})
-        };
-      }
-
-      const waitStatus = await this.waitForTargetPeerIdle(
-        targetAgent.agentId,
-        params.timeoutMs,
-        params.signal
-      );
-
-      // Extract assistant text produced after peerMsgId
-      const targetMessages = this.getAgentMessages(targetAgent.agentId);
-      let startIdx = targetMessages.findIndex((m) => m.id === peerMsgId);
-      if (startIdx < 0) {
-        for (let i = targetMessages.length - 1; i >= 0; i -= 1) {
-          const msg = targetMessages[i];
-          if (
-            msg?.role === 'user' &&
-            msg.blocks.some((b) => b.type === 'text' && b.text.includes(params.message))
-          ) {
-            startIdx = i;
-            break;
-          }
-        }
-      }
-
-      const replyParts: string[] = [];
-      if (startIdx >= 0) {
-        for (let i = startIdx + 1; i < targetMessages.length; i += 1) {
-          const msg = targetMessages[i];
-          if (msg?.role !== 'assistant') {
-            continue;
-          }
-          const text = msg.blocks
-            .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-            .map((b) => b.text.trim())
-            .filter((t) => t.length > 0)
-            .join('\n');
-          if (text.length > 0) {
-            replyParts.push(text);
-          }
-        }
-      }
-
-      const rawReply = replyParts.join('\n\n').trim();
-      const reply =
-        rawReply.length > 8_000
-          ? `${rawReply.slice(0, 7_999)}…`
-          : rawReply.length > 0
-            ? rawReply
-            : lastFinishError
-              ? `(Target agent error: ${lastFinishError})`
-              : '';
-
-      const status: PeerMessageDeliveryResult['status'] =
-        waitStatus === 'timeout'
-          ? 'timeout'
-          : waitStatus === 'aborted'
-            ? 'aborted'
-            : lastFinishStatus;
+      this.peerDispatchQueues.set(targetAgent.agentId, trackedAsync);
 
       return {
         delivered: true,
+        async: true,
         targetAgentId: targetAgent.agentId,
         targetName: targetAgent.displayName,
-        runId: sendRes.runId,
-        reply,
-        status
+        runId: correlatedRunId,
+        ...(wasInitiallyBusy ? { queued: true } : {})
       };
-    } finally {
-      unsubscribe?.();
-      if (!deferredDepthCleanup) {
-        restoreDepth();
-      }
-    }
-  }
-
-  private async waitForTargetPeerIdle(
-    agentId: string,
-    timeoutMs: number,
-    signal?: AbortSignal
-  ): Promise<'idle' | 'timeout' | 'aborted'> {
-    if (signal?.aborted) {
-      return 'aborted';
-    }
-    const session = this.sessions.get(agentId);
-    if (!session || (!session.activeRun && !session.pendingSteeringFollowup)) {
-      return 'idle';
     }
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-    const deadlinePromise = new Promise<'timeout' | 'aborted'>((resolve) => {
-      timer = setTimeout(() => resolve('timeout'), timeoutMs);
-      timer.unref?.();
-      if (signal) {
-        onAbort = () => resolve('aborted');
-        signal.addEventListener('abort', onAbort, { once: true });
+    let releaseTurnSlot!: () => void;
+    const turnSlotDone = new Promise<void>((resolve) => {
+      releaseTurnSlot = resolve;
+    });
+    const nextQueueTail = prevQueue.catch(() => {}).then(() => turnSlotDone);
+    const trackedTail = nextQueueTail.finally(() => {
+      if (this.peerDispatchQueues.get(targetAgent.agentId) === trackedTail) {
+        this.peerDispatchQueues.delete(targetAgent.agentId);
       }
     });
-
-    const idlePromise = (async (): Promise<'idle'> => {
-      while (session.activeRun || session.pendingSteeringFollowup) {
-        const active = session.activeRun;
-        if (active) {
-          await active.promise.catch(() => {});
-        } else {
-          await new Promise((r) => setTimeout(r, 10));
-        }
-      }
-      return 'idle';
-    })();
+    this.peerDispatchQueues.set(targetAgent.agentId, trackedTail);
 
     try {
-      return await Promise.race([idlePromise, deadlinePromise]);
+      // 1. Wait for our turn on targetAgent's serialized peer queue + any in-flight active run
+      const queueWaitOutcome = await raceWithDeadline(
+        async () => {
+          await prevQueue.catch(() => {});
+          await this.waitForAgentIdle(targetAgent.agentId);
+        },
+        params.timeoutMs
+      );
+
+      if (queueWaitOutcome.kind !== 'done') {
+        return {
+          delivered: false,
+          targetAgentId: targetAgent.agentId,
+          targetName: targetAgent.displayName,
+          runId: correlatedRunId,
+          reply: '',
+          status: queueWaitOutcome.kind
+        };
+      }
+
+      const latestAgent = this.orchestrator.store.getAgent(targetAgent.agentId);
+      if (!latestAgent) {
+        throw new OrchestratorNotFoundError(`Target peer agent deleted: ${targetAgent.agentId}`);
+      }
+
+      // 2. Launch a dedicated run correlated strictly to correlatedRunId & peerMsgId
+      const prevDepth = this.activePeerDepthByAgent.get(targetAgent.agentId);
+      this.activePeerDepthByAgent.set(targetAgent.agentId, params.nextDepth);
+
+      let lastFinishStatus: 'completed' | 'aborted' | 'failed' = 'completed';
+      let lastFinishError: string | undefined;
+      const unsubscribe = this.orchestrator.onEvent((env) => {
+        if (env.runId !== correlatedRunId || env.agentId !== targetAgent.agentId) {
+          return;
+        }
+        if (env.payload.type === 'run.finished') {
+          lastFinishStatus = env.payload.status;
+          lastFinishError = env.payload.error;
+        }
+      });
+
+      try {
+        const activeRun = this.launchRun(targetProject, latestAgent, {
+          projectId: targetProject.projectId,
+          agentId: latestAgent.agentId,
+          runId: correlatedRunId,
+          prompt: formattedPrompt,
+          clientMessageId: peerMsgId,
+          userMessageSource: 'wakeup'
+        });
+
+        const remainingMs = Math.max(1, params.timeoutMs - (this.nowFn() - startedAt));
+        const runOutcome = await raceWithDeadline(
+          () => activeRun.promise,
+          remainingMs,
+          () => {
+            void this.abortAgent({
+              projectId: targetProject.projectId,
+              agentId: latestAgent.agentId,
+              runId: correlatedRunId
+            }).catch(() => {});
+          }
+        );
+
+        let runMessages: CanonicalMessage[];
+        if (runOutcome.kind === 'done') {
+          runMessages = runOutcome.value.messages;
+        } else {
+          await activeRun.promise.catch(() => {});
+          runMessages = this.getAgentMessages(targetAgent.agentId);
+        }
+
+        // Extract ONLY assistant replies belonging to THIS peerMsgId turn (stopping before any subsequent user turn)
+        let startIdx = runMessages.findIndex((m) => m.id === peerMsgId);
+        if (startIdx < 0) {
+          for (let i = runMessages.length - 1; i >= 0; i -= 1) {
+            const msg = runMessages[i];
+            if (
+              msg?.role === 'user' &&
+              msg.blocks.some((b) => b.type === 'text' && b.text === formattedPrompt)
+            ) {
+              startIdx = i;
+              break;
+            }
+          }
+        }
+
+        const replyParts: string[] = [];
+        if (startIdx >= 0) {
+          for (let i = startIdx + 1; i < runMessages.length; i += 1) {
+            const msg = runMessages[i];
+            if (!msg) continue;
+            if (msg.role === 'user') {
+              break;
+            }
+            if (msg.role !== 'assistant') {
+              continue;
+            }
+            const text = msg.blocks
+              .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+              .map((b) => b.text.trim())
+              .filter((t) => t.length > 0)
+              .join('\n');
+            if (text.length > 0) {
+              replyParts.push(text);
+            }
+          }
+        }
+
+        const rawReply = replyParts.join('\n\n').trim();
+        const reply =
+          rawReply.length > 8_000
+            ? `${rawReply.slice(0, 7_999)}…`
+            : rawReply.length > 0
+              ? rawReply
+              : lastFinishError
+                ? `(Target agent error: ${lastFinishError})`
+                : '';
+
+        const status: PeerMessageDeliveryResult['status'] =
+          runOutcome.kind === 'timeout'
+            ? 'timeout'
+            : runOutcome.kind === 'aborted'
+              ? 'aborted'
+              : lastFinishStatus;
+
+        return {
+          delivered: true,
+          targetAgentId: targetAgent.agentId,
+          targetName: targetAgent.displayName,
+          runId: correlatedRunId,
+          reply,
+          status
+        };
+      } finally {
+        unsubscribe();
+        if (prevDepth === undefined) {
+          this.activePeerDepthByAgent.delete(targetAgent.agentId);
+        } else {
+          this.activePeerDepthByAgent.set(targetAgent.agentId, prevDepth);
+        }
+      }
     } finally {
-      if (timer) {
-        clearTimeout(timer);
-      }
-      if (signal && onAbort) {
-        signal.removeEventListener('abort', onAbort);
-      }
+      releaseTurnSlot();
     }
   }
 
@@ -1968,7 +2165,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   async sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult> {
     const { project, agent } = this.assertAgentInProject(params.projectId, params.agentId);
     const prompt = params.prompt.trim();
-    if (!prompt) {
+    const hasAttachments = Boolean(params.attachments && params.attachments.length > 0);
+    if (!prompt && !hasAttachments) {
       throw new OrchestratorValidationError('Session prompt must be non-empty.');
     }
 
@@ -1987,7 +2185,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         id: userMessageId,
         role: 'user',
         turnIndex: nextTurnBase + 1,
-        blocks: [{ type: 'text', text: prompt }],
+        blocks: buildUserContentBlocksForHost(prompt, params.attachments),
         createdAt: now
       });
       session.pendingSteeringFollowup = true;
@@ -2011,7 +2209,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
           messageId: userMessageId,
           turn: nextTurnBase + 1,
           text: prompt,
-          source: 'user'
+          source: 'user',
+          ...(hasAttachments ? { attachments: params.attachments!.map((a) => ({ ...a })) } : {})
         }
       });
       await this.trace.appendEvent(userEvent).catch(() => {});
@@ -2054,7 +2253,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   async runAgent(params: SessionSendRpcParams): Promise<AgentRunSummary> {
     const { project, agent } = this.assertAgentInProject(params.projectId, params.agentId);
     const prompt = params.prompt.trim();
-    if (!prompt) {
+    const hasAttachments = Boolean(params.attachments && params.attachments.length > 0);
+    if (!prompt && !hasAttachments) {
       throw new OrchestratorValidationError('Session prompt must be non-empty.');
     }
 
@@ -2113,12 +2313,22 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         ? await this.provider(agent, model)
         : this.provider;
 
-    // Strictly read-only snapshot of parent conversation (never mutates session or event_log).
-    const existingSession = this.sessions.get(agent.agentId);
-    const parentMessages = existingSession
-      ? existingSession.messages
-      : this.orchestrator.store.listAgentMessages(agent.agentId);
-    const recentParentTurns = parentMessages.slice(-8);
+    // Strictly read-only snapshot of parent conversation, clearance-redacted for the side-chat model (P1-16).
+    const existingSession = this.getOrCreateSession(agent.agentId);
+    await this.refreshKnownDocClearances(project.projectId, existingSession);
+    const sideAllowedTiers = this.resolveAllowedTiersForAgent(
+      project.projectId,
+      agent.agentId,
+      model
+    );
+    const sanitizedParent = sanitizeMessagesForModelClearance({
+      messages: existingSession.messages,
+      allowedTiers: sideAllowedTiers,
+      activeModelId: model.id,
+      docClearances: existingSession.observedDocClearance,
+      lineageClearances: existingSession.observedLineageClearance
+    }).messages;
+    const recentParentTurns = sanitizedParent.slice(-8);
 
     const snapshotLines: string[] = [];
     for (const msg of recentParentTurns) {
@@ -2234,68 +2444,14 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     params: SessionApproveToolRpcParams
   ): Promise<SessionApproveToolRpcResult> {
     this.assertAgentInProject(params.projectId, params.agentId);
-    const key = makeApprovalKey(params.projectId, params.agentId, params.runId, params.callId);
-    const entry = this.pendingApprovals.get(key);
-    if (!entry || entry.settled) {
-      return {
-        ok: false,
-        callId: params.callId,
-        approved: params.approved
-      };
-    }
-
-    entry.settled = true;
-    entry.cleanupAbort?.();
-    this.pendingApprovals.delete(key);
-
-    await this.orchestrator.updateAgentLifecycleState(params.agentId, 'WORKING');
-
-    const decision: ApprovalDecision = {
-      approved: params.approved,
-      ...(params.feedback !== undefined ? { feedback: params.feedback } : {}),
-      ...(params.rememberForSession ? { rememberForSession: true } : {})
-    };
-    entry.resolve(decision);
-
-    return {
-      ok: true,
-      callId: params.callId,
-      approved: params.approved
-    };
+    return this.interactions.resolveToolApproval(params);
   }
 
   async answerUserChoice(
     params: SessionAnswerChoiceRpcParams
   ): Promise<SessionAnswerChoiceRpcResult> {
     this.assertAgentInProject(params.projectId, params.agentId);
-    const key = makeApprovalKey(params.projectId, params.agentId, params.runId, params.callId);
-    const entry = this.pendingChoices.get(key);
-    if (!entry || entry.settled) {
-      return {
-        ok: false,
-        callId: params.callId,
-        ...(params.cancelled ? { cancelled: true } : {})
-      };
-    }
-
-    entry.settled = true;
-    entry.cleanupAbort?.();
-    this.pendingChoices.delete(key);
-
-    await this.orchestrator.updateAgentLifecycleState(params.agentId, 'WORKING');
-
-    const answer: UserChoiceAnswer = {
-      selectedOptionIds: [...params.selectedOptionIds],
-      ...(params.customText !== undefined ? { customText: params.customText } : {}),
-      ...(params.cancelled !== undefined ? { cancelled: params.cancelled } : {})
-    };
-    entry.resolve(answer);
-
-    return {
-      ok: true,
-      callId: params.callId,
-      ...(params.cancelled ? { cancelled: true } : {})
-    };
+    return this.interactions.answerUserChoice(params);
   }
 
   async abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult> {
@@ -2427,11 +2583,67 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     const session = this.getOrCreateSession(agent.agentId);
     const runId = params.runId?.trim() || `run_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const controller = new AbortController();
+    const resolvedPermMode =
+      normalizeExecutionPermissionMode(params.permissionMode) ??
+      normalizeExecutionPermissionMode(agent.permissionMode) ??
+      this.getPermissionPolicy?.().mode;
+
+    // P1-09: If the tail of session.messages is an unanswered user message from a previous
+    // pre-flight model/adapter initialization failure, strip that dangling slot before
+    // pre-persisting the new user prompt so retries stay clean while restarts always recover!
+    if (session.danglingFailedUserMessageId) {
+      const lastMsg = session.messages[session.messages.length - 1];
+      if (lastMsg && lastMsg.id === session.danglingFailedUserMessageId && lastMsg.role === 'user') {
+        session.messages.pop();
+        try {
+          this.orchestrator.store.truncateAgentMessagesAfter({
+            agentId: agent.agentId,
+            keepCount: session.messages.length
+          });
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+      session.danglingFailedUserMessageId = undefined;
+    }
+
+    const priorCanonicalMessages = cloneCanonicalMessages(session.messages);
+    let prePersistedUserMessageId: string | undefined;
+
+    // P1-09: Persist the user prompt into SQLite `session_messages` IMMEDIATELY BEFORE
+    // model/adapter initialization so if init fails (even right after a rewind to 0 messages),
+    // daemon restart still preserves the prompt + error for retry!
+    if ((params.userMessageSource ?? 'user') === 'user') {
+      const nextTurn =
+        priorCanonicalMessages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
+      prePersistedUserMessageId =
+        params.clientMessageId?.trim() || `${runId}_msg_user_${nextTurn}`;
+      const prePersistedUserMsg: CanonicalMessage = {
+        id: prePersistedUserMessageId,
+        role: 'user',
+        turnIndex: nextTurn,
+        blocks: buildUserContentBlocksForHost(params.prompt, params.attachments),
+        createdAt: this.nowFn()
+      };
+      try {
+        this.orchestrator.store.appendOrUpdateAgentMessages({
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          startIndex: priorCanonicalMessages.length,
+          messages: [prePersistedUserMsg],
+          runId,
+          modelId: agent.modelId
+        });
+      } catch {
+        // Best-effort pre-flight persistence
+      }
+    }
 
     const activeState: ActiveRunState = {
       runId,
       projectId: project.projectId,
       controller,
+      ...(resolvedPermMode !== undefined ? { permissionMode: resolvedPermMode } : {}),
       promise: Promise.resolve({
         projectId: project.projectId,
         agentId: agent.agentId,
@@ -2446,8 +2658,16 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     session.activeRun = activeState;
     const releaseRunTrack = this.resourceGovernor.trackRunStart();
 
-    const promise = this.executeRun(project, agent, session, runId, controller, params).finally(
-      () => {
+    const promise = this.executeRun(
+      project,
+      agent,
+      session,
+      runId,
+      controller,
+      params,
+      priorCanonicalMessages,
+      prePersistedUserMessageId
+    ).finally(() => {
         releaseRunTrack();
         if (session.activeRun === activeState) {
           session.activeRun = undefined;
@@ -2500,8 +2720,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
             }
           );
         }
-      }
-    );
+    });
 
     activeState.promise = promise;
     this.runPromises.set(runId, promise);
@@ -2514,7 +2733,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     session: AgentSessionState,
     runId: string,
     controller: AbortController,
-    params: LaunchRunParams
+    params: LaunchRunParams,
+    priorCanonicalMessages: CanonicalMessage[],
+    prePersistedUserMessageId?: string
   ): Promise<AgentRunSummary> {
     let groupId: string | undefined;
     let terminalEventRecorded = false;
@@ -2543,6 +2764,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         params,
         userMessageSource: params.userMessageSource ?? 'user',
         userMessageRecorded: false,
+        priorCanonicalMessages,
+        ...(prePersistedUserMessageId !== undefined ? { prePersistedUserMessageId } : {}),
         swarmMode,
         effectiveWorkspaceRoot,
         groupId,
@@ -2564,9 +2787,23 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         try {
           if (!controller.signal.aborted && !context?.userMessageRecorded) {
             const turn =
-              session.messages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
+              priorCanonicalMessages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
             const userMsgId =
-              params.clientMessageId?.trim() || `${runId}_msg_user_${turn}`;
+              prePersistedUserMessageId ||
+              params.clientMessageId?.trim() ||
+              `${runId}_msg_user_${turn}`;
+            if (prePersistedUserMessageId) {
+              // Keep pre-persisted user prompt in SQLite session_messages for daemon restart recovery!
+              const persistedMsg: CanonicalMessage = {
+                id: userMsgId,
+                role: 'user',
+                turnIndex: turn,
+                blocks: buildUserContentBlocksForHost(params.prompt, params.attachments),
+                createdAt: this.nowFn()
+              };
+              session.messages = [...priorCanonicalMessages, persistedMsg];
+              session.danglingFailedUserMessageId = userMsgId;
+            }
             const userEvent = this.orchestrator.recordEvent({
               projectId: project.projectId,
               agentId: agent.agentId,
@@ -2578,10 +2815,23 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
                 messageId: userMsgId,
                 turn,
                 text: params.prompt,
-                source: params.userMessageSource ?? 'user'
+                source: params.userMessageSource ?? 'user',
+                ...(params.attachments && params.attachments.length > 0
+                  ? { attachments: params.attachments.map((a) => ({ ...a })) }
+                  : {})
               }
             });
             await this.trace.appendEvent(userEvent).catch(() => {});
+          } else if (controller.signal.aborted && prePersistedUserMessageId) {
+            // Aborted before user message recorded: roll back pre-persisted slot
+            try {
+              this.orchestrator.store.truncateAgentMessagesAfter({
+                agentId: agent.agentId,
+                keepCount: priorCanonicalMessages.length
+              });
+            } catch {
+              // Best-effort rollback
+            }
           }
           const failureEvent = this.orchestrator.recordEvent({
             projectId: project.projectId,
@@ -2630,8 +2880,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       swarmMode,
       initialGoal: params.prompt.replace(/^\/swarm\s*/i, '').trim()
     });
-    const approvalHandler = this.createApprovalHandler(controller.signal);
-    const userChoiceHandler = this.createUserChoiceHandler(controller.signal);
+    const approvalHandler = this.interactions.createApprovalHandler(controller.signal);
+    const userChoiceHandler = this.interactions.createUserChoiceHandler(controller.signal);
     const runtime = await this.resolveRuntime({
       project,
       agent,
@@ -2700,6 +2950,27 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       ? `${this.kernelOptions?.baseSystemPrompt ?? (runMode === 'general_chat' ? GENERAL_CHAT_SYSTEM_PROMPT : DEFAULT_SYSTEM_PROMPT)}\n\n${swarmAddendum}`
       : undefined;
 
+    await this.refreshKnownDocClearances(project.projectId, session);
+    const priorCanonical = context.priorCanonicalMessages;
+    const priorLen = priorCanonical.length;
+    const outboundPriorMessages =
+      priorLen > 0
+        ? sanitizeMessagesForModelClearance({
+            messages: priorCanonical,
+            allowedTiers,
+            activeModelId: model.id,
+            docClearances: session.observedDocClearance,
+            lineageClearances: session.observedLineageClearance
+          }).messages
+        : [];
+
+    const effectiveUserMessageId =
+      context.prePersistedUserMessageId ?? params.clientMessageId;
+
+    let incrementalTailCursor = priorLen;
+    let lastPersistedTotal = priorLen + (context.prePersistedUserMessageId ? 1 : 0);
+    let prefixReplacedByCompaction = false;
+
     const runInput: AgentRunInput = {
       projectId: project.projectId,
       agentId: agent.agentId,
@@ -2709,36 +2980,95 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       mode: runMode,
       model,
       userPrompt: params.prompt,
+      ...(params.attachments && params.attachments.length > 0
+        ? { attachments: params.attachments }
+        : {}),
       userMessageSource: context.userMessageSource,
       ...(systemPromptOverride !== undefined ? { systemPrompt: systemPromptOverride } : {}),
       ...(customInstructions && customInstructions.length > 0 ? { customInstructions } : {}),
-      ...(params.clientMessageId !== undefined ? { userMessageId: params.clientMessageId } : {}),
+      ...(effectiveUserMessageId !== undefined ? { userMessageId: effectiveUserMessageId } : {}),
       initialSeq: this.orchestrator.getLatestEventSeq(project.projectId),
       fileHashTracker: session.fileHashTracker,
       fileLease: this.fileLease,
       drainInboxMessages,
       onMessagesUpdated: (updatedMessages) => {
-        const cloned = cloneCanonicalMessages(updatedMessages);
-        session.messages = cloned;
+        // Detect Tier-2 history compaction (prefix replaced or shrunk below priorLen)
+        if (
+          prefixReplacedByCompaction ||
+          updatedMessages.length < priorLen ||
+          (priorLen > 0 && updatedMessages[0]?.id !== outboundPriorMessages[0]?.id)
+        ) {
+          prefixReplacedByCompaction = true;
+          const fullClone = cloneCanonicalMessages(updatedMessages);
+          session.messages = fullClone;
+          try {
+            this.orchestrator.store.replaceAgentMessages({
+              projectId: project.projectId,
+              agentId: agent.agentId,
+              messages: fullClone,
+              runId,
+              modelId: model.id
+            });
+          } catch {
+            // Best-effort persistence if agent/project was concurrently deleted.
+          }
+          incrementalTailCursor = Math.max(0, fullClone.length - 1);
+          lastPersistedTotal = fullClone.length;
+          return;
+        }
+
+        // P2-22 + P1-16: O(1) incremental tail persistence! Preserves canonical unredacted
+        // prefix `priorCanonical[0..priorLen)` while serializing ONLY the dirty tail slots.
+        const startIdx = Math.max(priorLen, incrementalTailCursor);
+        const dirtyTail: CanonicalMessage[] = [];
+        for (let i = startIdx; i < updatedMessages.length; i += 1) {
+          const m = updatedMessages[i];
+          if (m) {
+            dirtyTail.push({
+              ...m,
+              blocks: m.blocks.map(cloneCanonicalBlock)
+            });
+          }
+        }
+
+        if (session.messages.length > startIdx) {
+          session.messages.length = startIdx;
+        } else if (session.messages.length < priorLen) {
+          session.messages = cloneCanonicalMessages(priorCanonical);
+        }
+        for (const clonedTailMsg of dirtyTail) {
+          session.messages.push(clonedTailMsg);
+        }
+
         try {
-          this.orchestrator.store.replaceAgentMessages({
-            projectId: project.projectId,
-            agentId: agent.agentId,
-            messages: cloned,
-            runId,
-            modelId: model.id
-          });
+          if (dirtyTail.length > 0) {
+            this.orchestrator.store.appendOrUpdateAgentMessages({
+              projectId: project.projectId,
+              agentId: agent.agentId,
+              startIndex: startIdx,
+              messages: dirtyTail,
+              runId,
+              modelId: model.id
+            });
+          }
+          if (updatedMessages.length < lastPersistedTotal) {
+            this.orchestrator.store.truncateAgentMessagesAfter({
+              agentId: agent.agentId,
+              keepCount: updatedMessages.length
+            });
+          }
         } catch {
           // Best-effort persistence if agent/project was concurrently deleted.
         }
+
+        incrementalTailCursor = Math.max(priorLen, updatedMessages.length - 1);
+        lastPersistedTotal = updatedMessages.length;
       },
       signal: controller.signal,
       ...(groupId !== undefined ? { groupId } : {}),
       ...(collabGroupSnapshot !== undefined ? { collabGroupSnapshot } : {}),
       ...(this.knowledge !== undefined ? { knowledgeAllowedTiers: allowedTiers } : {}),
-      ...(session.messages.length > 0
-        ? { initialMessages: cloneCanonicalMessages(session.messages) }
-        : {}),
+      ...(outboundPriorMessages.length > 0 ? { initialMessages: outboundPriorMessages } : {}),
       ...(params.hardConstraints !== undefined ? { hardConstraints: params.hardConstraints } : {}),
       ...(params.activeSubPath !== undefined ? { activeSubPath: params.activeSubPath } : {}),
       ...(params.compactFocus !== undefined ? { compactFocus: params.compactFocus } : {}),
@@ -2771,7 +3101,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         if (env.payload.type === 'message.user') {
           context.userMessageRecorded = true;
         } else if (env.payload.type === 'tool.approval_required') {
-          this.ensurePendingApprovalEntry(
+          this.interactions.ensurePendingApprovalEntry(
             {
               projectId: env.projectId,
               agentId: env.agentId,
@@ -2786,7 +3116,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         } else if (env.payload.type === 'tool.approval_resolved') {
           emittedApprovalResolutions.add(env.payload.callId);
         } else if (env.payload.type === 'interaction.choice_requested') {
-          this.ensurePendingChoiceEntry(
+          this.interactions.ensurePendingChoiceEntry(
             {
               projectId: env.projectId,
               agentId: env.agentId,
@@ -2877,20 +3207,51 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       }
       throw err;
     } finally {
-      await this.cleanupPendingApprovalsForRun(
+      await this.interactions.cleanupPendingApprovalsForRun(
         project.projectId,
         agent.agentId,
         runId,
         groupId,
         emittedApprovalResolutions
       );
-      await this.cleanupPendingChoicesForRun(
+      await this.interactions.cleanupPendingChoicesForRun(
         project.projectId,
         agent.agentId,
         runId,
         groupId,
         emittedChoiceResolutions
       );
+      // P1-09: If the native run failed with zero assistant output and kernel rolled back its
+      // in-run user message, preserve the user prompt in SQLite if this was after a rewind (0 messages)!
+      if (
+        runFinalStatus === 'failed' &&
+        !controller.signal.aborted &&
+        session.messages.length === priorLen &&
+        context.prePersistedUserMessageId
+      ) {
+        const turn = priorCanonical.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
+        const retainedUserMsg: CanonicalMessage = {
+          id: context.prePersistedUserMessageId,
+          role: 'user',
+          turnIndex: turn,
+          blocks: buildUserContentBlocksForHost(params.prompt, params.attachments),
+          createdAt: this.nowFn()
+        };
+        session.messages = [...priorCanonical, retainedUserMsg];
+        session.danglingFailedUserMessageId = retainedUserMsg.id;
+        try {
+          this.orchestrator.store.appendOrUpdateAgentMessages({
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            startIndex: priorLen,
+            messages: [retainedUserMsg],
+            runId,
+            modelId: model.id
+          });
+        } catch {
+          // Best-effort retention
+        }
+      }
       if (!endedPaused) {
         finalState = 'WAITING';
         await this.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((err) => {
@@ -2997,13 +3358,17 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     let assistantThinking = '';
     let assistantText = '';
     let retry: { native: NativeRun; failure: BridgeFailure } | undefined;
-    const baseTurn = session.messages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
-    const userMessageId = params.clientMessageId?.trim() || `${runId}_msg_user_${baseTurn}`;
+    const baseTurn =
+      context.priorCanonicalMessages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
+    const userMessageId =
+      context.prePersistedUserMessageId ||
+      params.clientMessageId?.trim() ||
+      `${runId}_msg_user_${baseTurn}`;
     const userMessage: CanonicalMessage = {
       id: userMessageId,
       role: 'user',
       turnIndex: baseTurn,
-      blocks: [{ type: 'text', text: params.prompt }],
+      blocks: buildUserContentBlocksForHost(params.prompt, params.attachments),
       createdAt: this.nowFn()
     };
 
@@ -3247,6 +3612,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         fileHashTracker: new Map<string, string>(),
         inbox: [],
         sessionAllowRules: new Set<string>(),
+        peerAccessGrants: new Set<string>(),
+        observedDocClearance: new Map<string, AccessClearanceTier>(),
+        observedLineageClearance: new Map<string, AccessClearanceTier>(),
         projectionCache: new SessionProjectionCache()
       };
       this.sessions.set(agentId, session);
@@ -3324,6 +3692,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
         });
 
     let includeKbTools = false;
+    const session = this.getOrCreateSession(agent.agentId);
     if (this.knowledge) {
       if (this.knowledge.buildCatalogMap) {
         try {
@@ -3337,15 +3706,19 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       }
     }
 
+    await this.refreshKnownDocClearances(project.projectId, session);
+    const trackingKnowledge = this.knowledge
+      ? this.createClearanceTrackingKnowledgeView(this.knowledge, session, allowedTiers)
+      : undefined;
+
     const kbTools =
-      this.knowledge && includeKbTools
-        ? createKnowledgeTools(this.knowledge, {
+      trackingKnowledge && includeKbTools
+        ? createKnowledgeTools(trackingKnowledge, {
             projectId: project.projectId,
             allowedTiers
           })
         : [];
 
-    const session = this.getOrCreateSession(agent.agentId);
     const effectiveWorkspaceRoot =
       agent.isolationMode === 'git_worktree' && agent.worktreePath
         ? agent.worktreePath
@@ -3357,7 +3730,22 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     const recallTools: SandboxedTool[] = includeRecallTool
       ? [
           createRecallSessionHistoryTool({
-            getMessages: () => session.messages,
+            getMessages: () =>
+              sanitizeMessagesForModelClearance({
+                messages: session.messages,
+                allowedTiers,
+                activeModelId: model.id,
+                docClearances: session.observedDocClearance,
+                lineageClearances: session.observedLineageClearance
+              }).messages,
+            isArtifactBlocked: (artifactId) =>
+              sanitizeMessagesForModelClearance({
+                messages: session.messages,
+                allowedTiers,
+                activeModelId: model.id,
+                docClearances: session.observedDocClearance,
+                lineageClearances: session.observedLineageClearance
+              }).blockedArtifactIds.get(artifactId),
             getArtifactDirs: () => {
               const dirs: string[] = [path.join(effectiveWorkspaceRoot, '.trace', 'artifacts')];
               if (this.kernelOptions?.artifactDir) {
@@ -3452,201 +3840,123 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     );
   }
 
-  private ensurePendingApprovalEntry(
-    req: ApprovalRequest,
-    runSignal: AbortSignal
-  ): PendingApprovalEntry {
-    const key = makeApprovalKey(req.projectId, req.agentId, req.runId, req.callId);
-    const existing = this.pendingApprovals.get(key);
-    if (existing) {
-      return existing;
+  private recordObservedDocClearance(
+    session: AgentSessionState,
+    docId: string,
+    lineageId: string,
+    tier: AccessClearanceTier
+  ): void {
+    const prevDoc = session.observedDocClearance.get(docId);
+    if (!prevDoc || CLEARANCE_RANK[tier] > CLEARANCE_RANK[prevDoc]) {
+      session.observedDocClearance.set(docId, tier);
     }
-
-    let resolveFn!: (decision: ApprovalDecision) => void;
-    const promise = new Promise<ApprovalDecision>((resolve) => {
-      resolveFn = resolve;
-    });
-
-    const entry: PendingApprovalEntry = {
-      key,
-      request: req,
-      promise,
-      resolve: resolveFn,
-      settled: false
-    };
-
-    const onAbort = (): void => {
-      if (entry.settled) {
-        return;
-      }
-      entry.settled = true;
-      entry.cleanupAbort?.();
-      this.pendingApprovals.delete(key);
-      entry.resolve({ approved: false, feedback: 'Run aborted while awaiting tool approval.' });
-    };
-
-    if (runSignal.aborted) {
-      onAbort();
-      return entry;
+    const prevLin = session.observedLineageClearance.get(lineageId);
+    if (!prevLin || CLEARANCE_RANK[tier] > CLEARANCE_RANK[prevLin]) {
+      session.observedLineageClearance.set(lineageId, tier);
     }
-
-    runSignal.addEventListener('abort', onAbort, { once: true });
-    entry.cleanupAbort = () => {
-      runSignal.removeEventListener('abort', onAbort);
-    };
-
-    this.pendingApprovals.set(key, entry);
-    return entry;
   }
 
-  private createApprovalHandler(runSignal: AbortSignal): ApprovalHandler {
-    return async (req: ApprovalRequest): Promise<ApprovalDecision> => {
-      const entry = this.ensurePendingApprovalEntry(req, runSignal);
-      if (!entry.settled) {
-        await this.orchestrator.updateAgentLifecycleState(req.agentId, 'AWAITING_APPROVAL');
-      }
-      return entry.promise;
-    };
-  }
-
-  private async cleanupPendingApprovalsForRun(
+  private async refreshKnownDocClearances(
     projectId: string,
-    agentId: string,
-    runId: string,
-    groupId?: string,
-    alreadyEmittedCallIds?: ReadonlySet<string>
+    session: AgentSessionState
   ): Promise<void> {
-    const prefix = `${projectId}\0${agentId}\0${runId}\0`;
-    for (const [key, entry] of this.pendingApprovals.entries()) {
-      if (!key.startsWith(prefix)) {
-        continue;
-      }
-      if (!entry.settled) {
-        entry.settled = true;
-        entry.cleanupAbort?.();
-        const feedback = 'Run ended before tool approval completed.';
-        entry.resolve({ approved: false, feedback });
-        if (!alreadyEmittedCallIds?.has(entry.request.callId)) {
-          try {
-            const resolvedEvent = this.orchestrator.recordEvent({
-              projectId,
-              agentId,
-              runId,
-              ...(groupId !== undefined ? { groupId } : {}),
-              timestamp: this.nowFn(),
-              payload: {
-                type: 'tool.approval_resolved',
-                callId: entry.request.callId,
-                toolName: entry.request.toolName,
-                approved: false,
-                feedback
-              }
-            });
-            await this.trace.appendEvent(resolvedEvent).catch(() => {});
-          } catch {
-            // Best-effort broadcast if project/agent was concurrently deleted.
-          }
+    if (!this.knowledge?.listCollections || !this.knowledge?.listDocuments) {
+      return;
+    }
+    try {
+      const collections = await this.knowledge.listCollections({ projectId });
+      for (const col of collections) {
+        const docs = await this.knowledge.listDocuments(col.collectionId);
+        for (const doc of docs) {
+          this.recordObservedDocClearance(session, doc.docId, doc.lineageId, doc.accessTier);
         }
       }
-      this.pendingApprovals.delete(key);
+    } catch {
+      // Best-effort KB catalog scan for clearance enforcement
     }
   }
 
-  private ensurePendingChoiceEntry(
-    req: UserChoiceRequest,
-    runSignal: AbortSignal
-  ): PendingChoiceEntry {
-    const key = makeApprovalKey(req.projectId, req.agentId, req.runId, req.callId);
-    const existing = this.pendingChoices.get(key);
-    if (existing) {
-      return existing;
-    }
+  private createClearanceTrackingKnowledgeView(
+    inner: TemporalKnowledgeEngine,
+    session: AgentSessionState,
+    allowedTiers: readonly AccessClearanceTier[]
+  ): TemporalKnowledgeEngine {
+    const highestSessionTier: AccessClearanceTier =
+      maxClearanceRank(allowedTiers) >= CLEARANCE_RANK.confidential
+        ? 'confidential'
+        : maxClearanceRank(allowedTiers) >= CLEARANCE_RANK.internal
+          ? 'internal'
+          : 'public';
 
-    let resolveFn!: (answer: UserChoiceAnswer) => void;
-    const promise = new Promise<UserChoiceAnswer>((resolve) => {
-      resolveFn = resolve;
-    });
-
-    const entry: PendingChoiceEntry = {
-      key,
-      request: req,
-      promise,
-      resolve: resolveFn,
-      settled: false
-    };
-
-    const onAbort = (): void => {
-      if (entry.settled) {
-        return;
-      }
-      entry.settled = true;
-      entry.cleanupAbort?.();
-      this.pendingChoices.delete(key);
-      entry.resolve({ selectedOptionIds: [], cancelled: true });
-    };
-
-    if (runSignal.aborted) {
-      onAbort();
-      return entry;
-    }
-
-    runSignal.addEventListener('abort', onAbort, { once: true });
-    entry.cleanupAbort = () => {
-      runSignal.removeEventListener('abort', onAbort);
-    };
-
-    this.pendingChoices.set(key, entry);
-    return entry;
-  }
-
-  private createUserChoiceHandler(runSignal: AbortSignal): UserChoiceHandler {
-    return async (req: UserChoiceRequest): Promise<UserChoiceAnswer> => {
-      const entry = this.ensurePendingChoiceEntry(req, runSignal);
-      if (!entry.settled) {
-        await this.orchestrator.updateAgentLifecycleState(req.agentId, 'AWAITING_APPROVAL');
-      }
-      return entry.promise;
-    };
-  }
-
-  private async cleanupPendingChoicesForRun(
-    projectId: string,
-    agentId: string,
-    runId: string,
-    groupId?: string,
-    alreadyEmittedCallIds?: ReadonlySet<string>
-  ): Promise<void> {
-    const prefix = `${projectId}\0${agentId}\0${runId}\0`;
-    for (const [key, entry] of this.pendingChoices.entries()) {
-      if (!key.startsWith(prefix)) {
-        continue;
-      }
-      if (!entry.settled) {
-        entry.settled = true;
-        entry.cleanupAbort?.();
-        entry.resolve({ selectedOptionIds: [], cancelled: true });
-        if (!alreadyEmittedCallIds?.has(entry.request.callId)) {
-          try {
-            const resolvedEvent = this.orchestrator.recordEvent({
-              projectId,
-              agentId,
-              runId,
-              ...(groupId !== undefined ? { groupId } : {}),
-              timestamp: this.nowFn(),
-              payload: {
-                type: 'interaction.choice_resolved',
-                callId: entry.request.callId,
-                selectedOptionIds: [],
-                cancelled: true
-              }
-            });
-            await this.trace.appendEvent(resolvedEvent).catch(() => {});
-          } catch {
-            // Best-effort broadcast if project/agent was concurrently deleted.
+    return {
+      search: async (queryParams) => {
+        const hits = await inner.search(queryParams);
+        for (const hit of hits) {
+          const docId = hit.citation.docId;
+          const lineageId = hit.citation.lineageId;
+          if (!session.observedDocClearance.has(docId)) {
+            let resolvedTier: AccessClearanceTier | undefined;
+            try {
+              const lineageDocs = await inner.getLineageHistory(
+                lineageId,
+                [...queryParams.allowedTiers],
+                queryParams.projectId
+              );
+              resolvedTier = lineageDocs.find((d) => d.docId === docId)?.accessTier;
+            } catch {
+              resolvedTier = undefined;
+            }
+            this.recordObservedDocClearance(
+              session,
+              docId,
+              lineageId,
+              resolvedTier ?? highestSessionTier
+            );
           }
         }
-      }
-      this.pendingChoices.delete(key);
-    }
+        return hits;
+      },
+      getLineageHistory: async (lineageId, tiers, projId) => {
+        const docs = await inner.getLineageHistory(lineageId, tiers, projId);
+        for (const doc of docs) {
+          this.recordObservedDocClearance(session, doc.docId, doc.lineageId, doc.accessTier);
+        }
+        return docs;
+      },
+      ...(inner.readSection
+        ? {
+            readSection: async (docId, sectionId, opts) => {
+              const sec = await inner.readSection!(docId, sectionId, opts);
+              if (sec && !session.observedDocClearance.has(sec.docId)) {
+                this.recordObservedDocClearance(
+                  session,
+                  sec.docId,
+                  sec.lineageId,
+                  highestSessionTier
+                );
+              }
+              return sec;
+            }
+          }
+        : {}),
+      ...(inner.buildCatalogMap
+        ? { buildCatalogMap: inner.buildCatalogMap.bind(inner) }
+        : {}),
+      ...(inner.compareVersions
+        ? { compareVersions: inner.compareVersions.bind(inner) }
+        : {}),
+      ...(inner.listCollections
+        ? { listCollections: inner.listCollections.bind(inner) }
+        : {}),
+      ...(inner.listDocuments
+        ? { listDocuments: inner.listDocuments.bind(inner) }
+        : {}),
+      ...(inner.deleteDocument
+        ? { deleteDocument: inner.deleteDocument.bind(inner) }
+        : {}),
+      ...(inner.deleteCollection
+        ? { deleteCollection: inner.deleteCollection.bind(inner) }
+        : {})
+    };
   }
 }

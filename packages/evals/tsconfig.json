@@ -6,6 +6,9 @@
   },
   "references": [
     { "path": "../protocol" },
+    { "path": "../core" },
+    { "path": "../tools" },
+    { "path": "../knowledge" },
     { "path": "../orchestrator" },
     { "path": "../trace" }
   ],

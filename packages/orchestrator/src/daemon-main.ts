@@ -471,15 +471,35 @@ export async function startLocalDaemonFromEnv(
   env: DaemonEnv = process.env,
   overrides: StartLocalDaemonOverrides = {}
 ): Promise<RunningLocalDaemon> {
+  // SEC-01: Immediately capture sensitive bootstrap secrets into local variables and scrub
+  // them from global `process.env` before any tool, git, MCP, or bridge subprocess can spawn.
+  const capturedVaultKey = env.FUGUE_VAULT_KEY?.trim() || undefined;
   const daemonToken = env.FUGUE_DAEMON_TOKEN?.trim() || undefined;
   const port = parsePort(env.FUGUE_DAEMON_PORT);
   const allowedOrigins = parseAllowedOrigins(env.FUGUE_ALLOWED_ORIGINS);
   const rawDataDir = env.FUGUE_DATA_DIR?.trim();
+
+  if (env === process.env) {
+    delete process.env.FUGUE_VAULT_KEY;
+    delete process.env.FUGUE_DAEMON_TOKEN;
+    delete process.env.ELECTRON_RUN_AS_NODE;
+  }
+
+  const sanitizedEnvSnapshot: Record<string, string | undefined> = { ...env };
+  delete sanitizedEnvSnapshot.FUGUE_VAULT_KEY;
+  delete sanitizedEnvSnapshot.FUGUE_DAEMON_TOKEN;
+  delete sanitizedEnvSnapshot.ELECTRON_RUN_AS_NODE;
+  const safeDaemonEnv: DaemonEnv = sanitizedEnvSnapshot;
+
   const dataDir = path.resolve(rawDataDir && rawDataDir.length > 0 ? rawDataDir : path.join(homedir(), '.fugue'));
 
   await mkdir(dataDir, { recursive: true });
 
-  const providerVault = new LocalProviderVault({ dataDir, env });
+  const providerVault = new LocalProviderVault({
+    dataDir,
+    env: safeDaemonEnv,
+    ...(capturedVaultKey !== undefined ? { encryptionKeyHex: capturedVaultKey } : {})
+  });
   const runtimeSettings = new RuntimeSettingsStore({ dataDir });
   const store = new OrchestratorStore(path.join(dataDir, 'orchestrator.sqlite'));
   const orchestrator = new LocalWorkspaceOrchestrator({ store });
@@ -489,7 +509,13 @@ export async function startLocalDaemonFromEnv(
 
   // Restore user-persisted model configurations (enablement, sweet spots, custom remote models).
   for (const item of runtimeSettings.listConfiguredModels()) {
-    const existing = modelRegistry.get(item.modelId);
+    const existing = modelRegistry.getScoped({
+      modelId: item.modelId,
+      providerId: item.providerId,
+      provider: item.provider,
+      dialect: item.dialect,
+      baseUrl: item.baseUrl
+    });
     const inferred = inferModelThinkingCapabilities(item.modelId, item.provider, item.dialect);
     const thinkingSupport =
       item.thinkingSupport ?? existing?.capabilities.thinkingSupport ?? inferred.thinkingSupport;
@@ -540,7 +566,11 @@ export async function startLocalDaemonFromEnv(
       ...(item.baseUrl !== undefined ? { baseUrl: item.baseUrl } : {})
     };
     try {
-      modelRegistry.register(restoredProfile);
+      if (item.providerId === 'custom' || (item.baseUrl && !existing)) {
+        modelRegistry.registerScoped(restoredProfile);
+      } else {
+        modelRegistry.register(restoredProfile);
+      }
     } catch {
       // Skip invalid persisted entry without blocking daemon startup.
     }
@@ -561,7 +591,7 @@ export async function startLocalDaemonFromEnv(
         }
       }
     : resolveConfiguredEmbeddingProvider(runtimeSettings.getEmbeddingConfig(), {
-        env,
+        env: safeDaemonEnv,
         providerVault,
         ...(overrides.embeddingFetchImpl ? { fetchImpl: overrides.embeddingFetchImpl } : {})
       });
@@ -582,7 +612,7 @@ export async function startLocalDaemonFromEnv(
       const savedConfig = runtimeSettings.getEmbeddingConfig();
       if (!overrides.embedder && !activeEmbeddingStatus.configured && savedConfig.mode !== 'hash') {
         const refreshed = resolveConfiguredEmbeddingProvider(savedConfig, {
-          env,
+          env: safeDaemonEnv,
           providerVault,
           ...(overrides.embeddingFetchImpl ? { fetchImpl: overrides.embeddingFetchImpl } : {})
         });
@@ -603,7 +633,7 @@ export async function startLocalDaemonFromEnv(
     ): Promise<KbUpdateEmbeddingConfigRpcResult> => {
       const savedConfig = await runtimeSettings.updateEmbeddingConfig(params);
       const next = resolveConfiguredEmbeddingProvider(savedConfig, {
-        env,
+        env: safeDaemonEnv,
         providerVault,
         ...(overrides.embeddingFetchImpl ? { fetchImpl: overrides.embeddingFetchImpl } : {})
       });
@@ -671,7 +701,7 @@ export async function startLocalDaemonFromEnv(
     fallbackModelId: cfg.fallbackModelId ?? null
   });
 
-  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.4.1';
+  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.5.0';
   const mcpManager = new McpToolManager({
     clientInfo: { name: 'fugue-daemon', version: mcpClientVersion }
   });
@@ -888,6 +918,7 @@ export async function startLocalDaemonFromEnv(
   const worktreeManager = new GitWorktreeManager({
     worktreeBaseDir: path.join(dataDir, 'worktrees')
   });
+  sessionHost.attachWorktreeManager(worktreeManager);
   const swarmEngine = new SwarmEngine({
     orchestrator,
     sessionHost,

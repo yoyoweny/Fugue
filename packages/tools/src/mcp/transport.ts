@@ -7,6 +7,7 @@ import type {
 import {
   createNonInteractiveEnv,
   killProcessGroup,
+  sanitizeChildProcessEnv,
   spawnIsolatedProcess,
   type SpawnFn
 } from '../process-group.js';
@@ -243,7 +244,7 @@ export class StdioMcpTransport implements McpTransport {
 
     const env: NodeJS.ProcessEnv = {
       ...createNonInteractiveEnv(),
-      ...(this.config.env ?? {})
+      ...sanitizeChildProcessEnv(this.config.env ?? {})
     };
 
     let spawned: ChildProcess;

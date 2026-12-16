@@ -1,5 +1,6 @@
 import {
   normalizeReasoningEffort,
+  type BridgeRuntimeCapabilities,
   type EventEnvelope,
   type ReasoningEffortLevel,
   type TokenUsage
@@ -54,6 +55,13 @@ const DEFAULT_PROMPT_PATH = '/session/prompt';
 const DEFAULT_MODEL_ID = 'opencode/default';
 const DEFAULT_TIMEOUT_MS = 300_000;
 const DEFAULT_HEALTH_TIMEOUT_MS = 5_000;
+
+export const OPENCODE_BRIDGE_CAPABILITIES: Readonly<BridgeRuntimeCapabilities> = {
+  supportsInteractiveApproval: false,
+  supportsSessionHistory: true,
+  supportsMidRunModelSwitch: false,
+  supportsTokenUsage: true
+};
 
 function joinUrl(baseUrl: string, endpointPath: string): string {
   const cleanBase = baseUrl.replace(/\/+$/, '');
@@ -115,6 +123,7 @@ function extractHttpErrorSummary(bodyText: string, fallback: string): string {
  */
 export class OpenCodeBridge implements ExternalRuntimeBridge {
   readonly engineType = 'bridge:opencode' as const;
+  readonly capabilities: BridgeRuntimeCapabilities = { ...OPENCODE_BRIDGE_CAPABILITIES };
 
   private readonly baseUrl: string;
   private readonly authHeaders: Record<string, string>;
@@ -224,6 +233,27 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
       'x-opencode-directory': params.workspaceRoot
     });
 
+    const permissionPayload =
+      params.permissionMode === 'ask'
+        ? {
+            permissionMode: 'ask',
+            approvalPolicy: 'read_only',
+            allowMutations: false
+          }
+        : params.permissionMode === 'auto'
+          ? {
+              permissionMode: 'auto',
+              approvalPolicy: 'workspace_write',
+              allowMutations: true
+            }
+          : params.permissionMode === 'full_auto'
+            ? {
+                permissionMode: 'full_auto',
+                approvalPolicy: 'full_auto',
+                allowMutations: true
+              }
+            : {};
+
     const requestBody: Record<string, unknown> = {
       projectId: params.projectId,
       agentId: params.agentId,
@@ -233,6 +263,7 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
       prompt: params.prompt,
       ...(explicitModel !== undefined ? { model: explicitModel } : {}),
       ...(effectiveEffort !== 'default' ? { reasoningEffort: effectiveEffort } : {}),
+      ...permissionPayload,
       stream: true
     };
 

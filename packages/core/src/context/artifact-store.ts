@@ -20,6 +20,10 @@ export interface PersistArtifactParams {
 export interface PersistArtifactResult {
   artifactId: string;
   artifactPath: string;
+  /** True only when payload fit within budget, persisted to disk, survived LRU bounds, and passed readback verification. */
+  persisted: boolean;
+  /** Diagnostic reason when `persisted` is false. */
+  reason?: string;
 }
 
 export interface BuildToolClueStubParams {
@@ -34,6 +38,10 @@ export interface BuildToolClueStubResult {
   stub: string;
   artifactId: string;
   artifactPath: string;
+  /** True only when the underlying cold artifact passed write, budget, and readback verification. */
+  persisted: boolean;
+  /** Non-empty diagnostic warning when persistence failed so callers keep inline text instead of an unreadable stub. */
+  warning?: string;
 }
 
 export interface ReadArtifactResult {
@@ -102,10 +110,12 @@ export function extractToolTargetHint(
 export function enforceArtifactDirBounds(
   artifactDir: string,
   maxBytes: number = DEFAULT_ARTIFACT_MAX_BYTES,
-  maxFiles: number = DEFAULT_ARTIFACT_MAX_FILES
+  maxFiles: number = DEFAULT_ARTIFACT_MAX_FILES,
+  protectedPath?: string
 ): { removedCount: number; remainingBytes: number; remainingFiles: number } {
   const safeMaxBytes = Math.max(1_024, Math.floor(maxBytes));
   const safeMaxFiles = Math.max(1, Math.floor(maxFiles));
+  const resolvedProtected = protectedPath !== undefined ? path.resolve(protectedPath) : undefined;
 
   let entries: fs.Dirent[];
   try {
@@ -118,6 +128,7 @@ export function enforceArtifactDirBounds(
     fullPath: string;
     size: number;
     mtimeMs: number;
+    isProtected: boolean;
   }
 
   const files: ArtifactFileStat[] = [];
@@ -133,7 +144,12 @@ export function enforceArtifactDirBounds(
     const fullPath = path.join(artifactDir, entry.name);
     try {
       const st = fs.statSync(fullPath);
-      files.push({ fullPath, size: st.size, mtimeMs: st.mtimeMs });
+      files.push({
+        fullPath,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        isProtected: resolvedProtected !== undefined && path.resolve(fullPath) === resolvedProtected
+      });
       totalBytes += st.size;
     } catch {
       // Ignore concurrently removed files.
@@ -144,8 +160,13 @@ export function enforceArtifactDirBounds(
     return { removedCount: 0, remainingBytes: totalBytes, remainingFiles: files.length };
   }
 
-  // LRU eviction: oldest mtime first
-  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  // LRU eviction: oldest mtime first, evicting non-protected files strictly before protectedPath
+  files.sort((a, b) => {
+    if (a.isProtected !== b.isProtected) {
+      return a.isProtected ? 1 : -1;
+    }
+    return a.mtimeMs - b.mtimeMs;
+  });
   let removedCount = 0;
   let remainingFiles = files.length;
 
@@ -167,9 +188,11 @@ export function enforceArtifactDirBounds(
 }
 
 /**
- * Persists a raw tool payload content-addressed by SHA-256 (automatic deduplication)
- * and enforces bounded per-project LRU eviction (default: 50 MB / 500 files).
- * Disk failures are non-fatal so virtual workspace paths in unit tests never throw.
+ * Persists a raw tool payload content-addressed by SHA-256 (automatic deduplication),
+ * verifies payload budget + bounded per-project LRU eviction (default: 50 MB / 500 files),
+ * AND verifies disk readback before reporting `persisted: true`.
+ * Disk/budget failures are returned explicitly (`persisted: false`) instead of throwing so
+ * callers never substitute canonical context with an unreadable artifact stub.
  */
 export function persistContentAddressedArtifact(
   params: PersistArtifactParams
@@ -177,34 +200,95 @@ export function persistContentAddressedArtifact(
   const hash = createHash('sha256').update(params.content, 'utf8').digest('hex');
   const artifactId = hash.slice(0, 16);
   const artifactPath = path.join(params.artifactDir, `${artifactId}.txt`);
+  const safeMaxBytes = Math.max(1_024, Math.floor(params.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES));
+  const safeMaxFiles = Math.max(1, Math.floor(params.maxFiles ?? DEFAULT_ARTIFACT_MAX_FILES));
+  const payloadBytes = Buffer.byteLength(params.content, 'utf8');
+
+  if (payloadBytes > safeMaxBytes) {
+    return {
+      artifactId,
+      artifactPath,
+      persisted: false,
+      reason: `payload_exceeds_budget (${payloadBytes} bytes > ${safeMaxBytes} bytes)`
+    };
+  }
 
   try {
     fs.mkdirSync(params.artifactDir, { recursive: true });
+    let alreadyMatches = false;
     if (fs.existsSync(artifactPath)) {
-      const now = new Date();
       try {
-        fs.utimesSync(artifactPath, now, now);
+        const existing = fs.readFileSync(artifactPath, 'utf8');
+        if (existing === params.content) {
+          alreadyMatches = true;
+          const now = new Date();
+          try {
+            fs.utimesSync(artifactPath, now, now);
+          } catch {
+            // Ignore mtime refresh errors.
+          }
+        }
       } catch {
-        // Ignore mtime refresh errors.
+        alreadyMatches = false;
       }
-    } else {
-      fs.writeFileSync(artifactPath, params.content, 'utf8');
     }
-    enforceArtifactDirBounds(
-      params.artifactDir,
-      params.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES,
-      params.maxFiles ?? DEFAULT_ARTIFACT_MAX_FILES
-    );
-  } catch {
-    // Non-fatal on read-only or virtual test workspace paths.
-  }
 
-  return { artifactId, artifactPath };
+    if (!alreadyMatches) {
+      const tmpPath = `${artifactPath}.tmp.${process.pid}.${Date.now()}`;
+      try {
+        fs.writeFileSync(tmpPath, params.content, 'utf8');
+        fs.renameSync(tmpPath, artifactPath);
+      } catch {
+        try {
+          if (fs.existsSync(tmpPath)) {
+            fs.unlinkSync(tmpPath);
+          }
+        } catch {
+          // Ignore temp cleanup errors.
+        }
+        fs.writeFileSync(artifactPath, params.content, 'utf8');
+      }
+    }
+
+    enforceArtifactDirBounds(params.artifactDir, safeMaxBytes, safeMaxFiles, artifactPath);
+
+    // Mandatory readback verification: guarantee the persisted file still exists and matches verbatim.
+    if (!fs.existsSync(artifactPath)) {
+      return {
+        artifactId,
+        artifactPath,
+        persisted: false,
+        reason: 'readback_missing_after_eviction'
+      };
+    }
+    const readback = fs.readFileSync(artifactPath, 'utf8');
+    if (readback !== params.content) {
+      return {
+        artifactId,
+        artifactPath,
+        persisted: false,
+        reason: 'readback_content_mismatch'
+      };
+    }
+
+    return { artifactId, artifactPath, persisted: true };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      artifactId,
+      artifactPath,
+      persisted: false,
+      reason: `write_failed (${detail})`
+    };
+  }
 }
 
 /**
  * Formats a compact Structured Clue Stub for Tier-1 cold tool output archival:
  * `[Tool Clue | <toolName> | target=<shortTarget> | chars=<N> | artifact=<artifactId> | preview=<120c>]`
+ *
+ * Always checks write, budget, and readback verification; when `persisted === false`,
+ * callers MUST NOT replace canonical tool output with the stub.
  */
 export function buildStructuredToolClueStub(
   params: BuildToolClueStubParams
@@ -223,8 +307,31 @@ export function buildStructuredToolClueStub(
   return {
     stub,
     artifactId: persisted.artifactId,
-    artifactPath: persisted.artifactPath
+    artifactPath: persisted.artifactPath,
+    persisted: persisted.persisted,
+    ...(persisted.persisted
+      ? {}
+      : {
+          warning: `Cold artifact archival skipped for tool "${block.toolName}" (${persisted.reason ?? 'unknown_error'}).`
+        })
   };
+}
+
+/**
+ * Safe inline truncation fallback used strictly during emergency overflow healing when
+ * cold artifact persistence is unavailable, preventing unreadable artifact references.
+ */
+export function buildInlineTruncatedToolFallback(
+  block: ToolResultContentBlock,
+  maxChars: number,
+  warningReason: string
+): string {
+  const notice = `\n...[Inline truncated from ${block.content.length} chars; cold artifact archival unavailable: ${warningReason}]`;
+  const safeBudget = Math.max(64, maxChars - notice.length);
+  if (block.content.length <= maxChars) {
+    return block.content;
+  }
+  return `${block.content.slice(0, safeBudget)}${notice}`;
 }
 
 const SAFE_ARTIFACT_ID_RE = /^[a-zA-Z0-9._-]+$/;

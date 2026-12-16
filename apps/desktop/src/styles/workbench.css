@@ -263,8 +263,9 @@
 
 /* Shell Layout Transitions (Codex-style 220ms smooth slide + subtle inset rail background) */
 .fg-shell-grid {
+  --sidebar-width: 256px;
   display: grid;
-  grid-template-columns: 256px minmax(0, 1fr) 0px;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr) 0px;
   block-size: 100dvh;
   overflow: hidden;
   background: var(--surface-rail);
@@ -276,7 +277,7 @@
 
 .fg-shell-grid[data-inspector-open="true"],
 .fg-shell-grid[data-right-panel-open="true"] {
-  grid-template-columns: 256px minmax(0, 1fr) var(--right-panel-width, 520px);
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--right-panel-width, 520px);
 }
 
 .fg-shell-grid[data-sidebar-open="false"][data-inspector-open="true"],
@@ -284,16 +285,72 @@
   grid-template-columns: 0px minmax(0, 1fr) var(--right-panel-width, 520px);
 }
 
-@media (max-width: 1080px) {
+.fg-workbench-overlay-backdrop {
+  display: none;
+}
+
+/* 1280–1439px: slightly tighter max right workbench so main chat stays generous */
+@media (max-width: 1439px) {
   .fg-shell-grid[data-inspector-open="true"],
   .fg-shell-grid[data-right-panel-open="true"] {
-    grid-template-columns: 232px minmax(0, 1fr) min(var(--right-panel-width, 520px), 52vw);
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr) min(var(--right-panel-width, 460px), 44vw);
   }
 
   .fg-shell-grid[data-sidebar-open="false"][data-inspector-open="true"],
   .fg-shell-grid[data-sidebar-open="false"][data-right-panel-open="true"] {
-    grid-template-columns: 0px minmax(0, 1fr) min(var(--right-panel-width, 520px), 52vw);
+    grid-template-columns: 0px minmax(0, 1fr) min(var(--right-panel-width, 460px), 44vw);
   }
+}
+
+/* 1120–1279px: compact 216px sidebar rail + balanced right workbench */
+@media (max-width: 1279px) {
+  .fg-shell-grid {
+    --sidebar-width: 216px;
+  }
+
+  .fg-shell-grid[data-inspector-open="true"],
+  .fg-shell-grid[data-right-panel-open="true"] {
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr) min(var(--right-panel-width, 420px), 42vw);
+  }
+
+  .fg-shell-grid[data-sidebar-open="false"][data-inspector-open="true"],
+  .fg-shell-grid[data-sidebar-open="false"][data-right-panel-open="true"] {
+    grid-template-columns: 0px minmax(0, 1fr) min(var(--right-panel-width, 420px), 42vw);
+  }
+}
+
+/* 1024–1119px minimum window: Right Workbench floats cleanly as overlay so chat keeps >= 560px */
+@media (max-width: 1119px) {
+  .fg-shell-grid[data-inspector-open="true"],
+  .fg-shell-grid[data-right-panel-open="true"] {
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr) 0px;
+  }
+
+  .fg-shell-grid[data-sidebar-open="false"][data-inspector-open="true"],
+  .fg-shell-grid[data-sidebar-open="false"][data-right-panel-open="true"] {
+    grid-template-columns: 0px minmax(0, 1fr) 0px;
+  }
+
+  .fg-workbench-overlay-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 24;
+    background: var(--scrim-base);
+  }
+
+  .fg-right-workbench {
+    position: fixed !important;
+    inset: 0 0 0 auto;
+    width: min(var(--right-panel-width, 480px), calc(100vw - 240px)) !important;
+    z-index: 25;
+    box-shadow: var(--shadow-dialog);
+  }
+}
+
+.fg-diff-file-section {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
 }
 
 @media (prefers-reduced-motion: no-preference) {

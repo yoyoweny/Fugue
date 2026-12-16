@@ -1,15 +1,11 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { basename, extname, resolve as resolvePath } from 'node:path';
-import {
-  extractDocumentTextFromBuffer,
-  type EmbeddingProvider,
-  type ExtractedDocumentResult,
-  type KnowledgeIngestionPipeline,
-  type SqliteKnowledgeStore,
-  type SqliteTemporalKnowledgeEngine
+import type {
+  EmbeddingProvider,
+  KnowledgeIngestionPipeline,
+  SqliteKnowledgeStore,
+  SqliteTemporalKnowledgeEngine
 } from '@fugue/knowledge';
 import {
   clampSwarmMaxWorkers,
@@ -19,33 +15,24 @@ import {
   DEFAULT_GENERAL_USER_PREFERENCES,
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
-  normalizeExecutionPermissionMode,
-  normalizeExplicitReasoningEffort,
-  normalizeReasoningEffort,
   validateSweetSpotConfig,
-  type AccessClearanceTier,
-  type AgentDeleteRpcResult,
-  type AgentEngineType,
   type AgentForkRpcParams,
   type AgentInstanceSummary,
-  type AgentLifecycleState,
   type BridgeConfigureRpcParams,
   type BridgeListStatusRpcResult,
   type BridgeStatusSummary,
+  type ChatImageAttachment,
   type DaemonHandshakeBeacon,
-  type EmbeddingProviderMode,
   type EventEnvelope,
-  type ExecutionPermissionMode,
   type ExplicitReasoningEffort,
+  type ImageAttachmentMimeType,
   type JsonRpcErrorFrame,
   type JsonRpcRequest,
   type JsonRpcResponse,
   type JsonRpcSuccess,
   type KbGetEmbeddingConfigRpcResult,
-  type KbIngestFileRpcResult,
   type KbUpdateEmbeddingConfigRpcParams,
   type KbUpdateEmbeddingConfigRpcResult,
-  type KnowledgeScope,
   type McpListServersRpcResult,
   type McpRemoveServerRpcResult,
   type McpServerConfigItem,
@@ -66,9 +53,6 @@ import {
   type PreferencesGetRpcResult,
   type PreferencesUpdateRpcParams,
   type PreferencesUpdateRpcResult,
-  type ProjectDeleteRpcResult,
-  type ProjectInspectGitRpcResult,
-  type ProjectRenameRpcResult,
   type ProviderCredentialStatus,
   type ProviderDialect,
   type ProviderFamily,
@@ -95,15 +79,9 @@ import {
   type SwarmGetWorkerMessagesRpcResult,
   type SwarmSessionSnapshot,
   type SwarmStopAllRpcResult,
-  type TemporalDocStatus,
   type ThinkingMetadataSource,
   type ThinkingSupportMode,
   type UserChoiceRequest,
-  type WorkspaceGitDiffRpcResult,
-  type WorkspaceIsolationMode,
-  type WorkspaceListTreeRpcResult,
-  type WorkspaceReadFileRpcResult,
-  type WorkspaceRunCommandRpcResult,
   type WorkspaceWritePolicy
 } from '@fugue/protocol';
 import {
@@ -116,36 +94,47 @@ import {
   type ModelRegistry
 } from '@fugue/providers';
 import { SandboxViolationError } from '@fugue/tools';
-import { normalizeProviderId, requireProvider, type LocalProviderVault } from './provider-vault.js';
-import {
-  sanitizeMcpServerConfigInput,
-  type RuntimeSettingsStore,
-  type StoredBridgeEngineType
-} from './runtime-config.js';
-import type { AdaptiveResourceGovernor } from './resource-governor.js';
-import {
-  inspectWorkspaceGitDiff,
-  listWorkspaceTree,
-  readWorkspaceFile,
-  runWorkspaceTerminalCommand
-} from './workspace-inspector.js';
-import {
-  GitWorktreeManager,
-  inspectGitRepository
-} from './worktree-manager.js';
 import {
   CrossProjectIsolationError,
   GENERAL_WORKSPACE_PROJECT_ID,
   OrchestratorNotFoundError,
   OrchestratorValidationError,
   StallWatchdog,
-  type CreateAgentParams,
   type CreateTaskParams,
   type FormOrUpdateCollabGroupParams,
   type LocalWorkspaceOrchestrator,
   type PostBoardMessageParams,
   type UpdateTaskStatusParams
 } from './orchestrator.js';
+import { normalizeProviderId, requireProvider, type LocalProviderVault } from './provider-vault.js';
+import type { AdaptiveResourceGovernor } from './resource-governor.js';
+import { registerKnowledgeBaseRpcMethods } from './rpc/kb-rpc.js';
+import { registerProjectAndAgentRpcMethods } from './rpc/project-rpc.js';
+import {
+  isRecord,
+  readRpcOptionalExplicitEffort,
+  readRpcOptionalFiniteNumber,
+  readRpcOptionalPermissionMode,
+  readRpcOptionalReasoningEffort,
+  readRpcOptionalString,
+  readRpcOptionalStringArray,
+  readRpcOptionalStringRecord,
+  readRpcOptionalSupportedEfforts,
+  readRpcRequiredString,
+  VALID_BRIDGED_ENGINES,
+  VALID_DIALECTS,
+  VALID_MCP_TRANSPORTS,
+  VALID_THINKING_METADATA_SOURCES,
+  VALID_THINKING_SUPPORT,
+  VALID_TRUST_DOMAINS
+} from './rpc/rpc-utils.js';
+import { registerWorkspaceRpcMethods } from './rpc/workspace-rpc.js';
+import {
+  sanitizeMcpServerConfigInput,
+  type RuntimeSettingsStore,
+  type StoredBridgeEngineType
+} from './runtime-config.js';
+import { GitWorktreeManager } from './worktree-manager.js';
 
 export type RpcMethodHandler = (params: Record<string, unknown>) => unknown | Promise<unknown>;
 
@@ -285,48 +274,11 @@ const JSON_RPC_INVALID_PARAMS = -32602;
 const JSON_RPC_INTERNAL_ERROR = -32603;
 const JSON_RPC_DOMAIN_ERROR = -32000;
 
-const VALID_CLEARANCE_TIERS = new Set<AccessClearanceTier>([
-  'public',
-  'internal',
-  'confidential'
-]);
-const VALID_KB_SCOPES = new Set<KnowledgeScope>(['global', 'project']);
-const VALID_EMBEDDING_MODES = new Set<EmbeddingProviderMode>([
-  'auto',
-  'openai-compat',
-  'gemini',
-  'hash'
-]);
-const MAX_KB_INGEST_FILE_BYTES = 20 * 1024 * 1024;
-const VALID_TEMPORAL_STATUSES = new Set<TemporalDocStatus>(['active', 'superseded', 'archived']);
-const VALID_THINKING_SUPPORT = new Set<ThinkingSupportMode>(['none', 'always_on', 'effort_levels']);
-const VALID_THINKING_METADATA_SOURCES = new Set<ThinkingMetadataSource>([
-  'remote',
-  'catalog',
-  'manual'
-]);
-const VALID_MCP_TRANSPORTS = new Set<McpServerTransport>(['stdio', 'http']);
-const VALID_AGENT_ENGINE_TYPES = new Set<AgentEngineType>([
-  'native',
-  'bridge:opencode',
-  'bridge:codex'
-]);
-const VALID_ISOLATION_MODES = new Set<WorkspaceIsolationMode>(['shared_tree', 'git_worktree']);
-const VALID_BRIDGED_ENGINES = new Set<StoredBridgeEngineType>(['bridge:codex', 'bridge:opencode']);
-const VALID_DIALECTS = new Set<ProviderDialect>([
-  'openai-standard',
-  'deepseek-reasoning',
-  'qwen-compatible',
-  'glm-compatible',
-  'minimax-compatible',
-  'anthropic-messages',
-  'gemini-native'
-]);
-const VALID_TRUST_DOMAINS = new Set<ModelTrustDomain>([
-  'private_local',
-  'enterprise_lan',
-  'public_cloud',
-  'external_bridge'
+const VALID_IMAGE_MIME_TYPES = new Set<ImageAttachmentMimeType>([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif'
 ]);
 
 function defaultDialectForProvider(provider: ProviderFamily): ProviderDialect {
@@ -334,91 +286,8 @@ function defaultDialectForProvider(provider: ProviderFamily): ProviderDialect {
   if (provider === 'gemini') return 'gemini-native';
   return 'openai-standard';
 }
-const ALL_CLEARANCE_TIERS: readonly AccessClearanceTier[] = [
-  'public',
-  'internal',
-  'confidential'
-];
 
-function readRpcRequiredString(params: Record<string, unknown>, field: string): string {
-  const val = params[field];
-  if (typeof val !== 'string' || val.trim().length === 0) {
-    throw new OrchestratorValidationError(`RPC parameter "${field}" must be a non-empty string.`);
-  }
-  return val;
-}
-
-function readRpcOptionalString(
-  params: Record<string, unknown>,
-  field: string
-): string | undefined {
-  const val = params[field];
-  if (val === undefined || val === null) {
-    return undefined;
-  }
-  if (typeof val !== 'string') {
-    throw new OrchestratorValidationError(`RPC parameter "${field}" must be a string.`);
-  }
-  return val;
-}
-
-function readRpcOptionalFiniteNumber(
-  params: Record<string, unknown>,
-  field: string
-): number | undefined {
-  const val = params[field];
-  if (val === undefined || val === null) {
-    return undefined;
-  }
-  if (typeof val !== 'number' || !Number.isFinite(val)) {
-    throw new OrchestratorValidationError(`RPC parameter "${field}" must be a finite number.`);
-  }
-  return val;
-}
-
-function readRpcOptionalBoolean(
-  params: Record<string, unknown>,
-  field: string
-): boolean | undefined {
-  const val = params[field];
-  if (val === undefined || val === null) {
-    return undefined;
-  }
-  if (typeof val !== 'boolean') {
-    throw new OrchestratorValidationError(`RPC parameter "${field}" must be a boolean.`);
-  }
-  return val;
-}
-
-function readRpcOptionalClearanceTiers(
-  params: Record<string, unknown>,
-  field = 'allowedTiers'
-): AccessClearanceTier[] | undefined {
-  const val = params[field];
-  if (val === undefined || val === null) {
-    return undefined;
-  }
-  if (!Array.isArray(val) || val.length === 0) {
-    throw new OrchestratorValidationError(
-      `RPC parameter "${field}" must be a non-empty array of clearance tiers.`
-    );
-  }
-  const out: AccessClearanceTier[] = [];
-  for (const item of val) {
-    if (typeof item !== 'string' || !VALID_CLEARANCE_TIERS.has(item as AccessClearanceTier)) {
-      throw new OrchestratorValidationError(
-        `Invalid clearance tier in "${field}": ${String(item)}`
-      );
-    }
-    out.push(item as AccessClearanceTier);
-  }
-  return out;
-}
-
-function normalizeModelBaseUrl(
-  provider: ProviderFamily,
-  rawUrl: string
-): string {
+function normalizeModelBaseUrl(provider: ProviderFamily, rawUrl: string): string {
   if (provider === 'openai-compat') {
     return normalizeOpenAICompatBaseUrl(rawUrl);
   }
@@ -432,62 +301,6 @@ function normalizeModelBaseUrl(
     trimmed = trimmed.slice(0, -'/models'.length).replace(/\/+$/, '');
   }
   return trimmed;
-}
-
-function readRpcOptionalPermissionMode(
-  params: Record<string, unknown>,
-  field = 'permissionMode'
-): ExecutionPermissionMode | undefined {
-  const val = readRpcOptionalString(params, field);
-  if (val === undefined) {
-    return undefined;
-  }
-  const normalized = normalizeExecutionPermissionMode(val);
-  if (!normalized) {
-    throw new OrchestratorValidationError(
-      `RPC parameter "${field}" must be one of auto|ask|full_auto, got "${val}".`
-    );
-  }
-  return normalized;
-}
-
-function readRpcOptionalStringArray(
-  params: Record<string, unknown>,
-  field: string
-): string[] | undefined {
-  const val = params[field];
-  if (val === undefined || val === null) {
-    return undefined;
-  }
-  if (!Array.isArray(val) || !val.every((item): item is string => typeof item === 'string')) {
-    throw new OrchestratorValidationError(`RPC parameter "${field}" must be an array of strings.`);
-  }
-  return val;
-}
-
-function readRpcOptionalStringRecord(
-  params: Record<string, unknown>,
-  field: string
-): Record<string, string> | undefined {
-  const val = params[field];
-  if (val === undefined || val === null) {
-    return undefined;
-  }
-  if (!isRecord(val)) {
-    throw new OrchestratorValidationError(
-      `RPC parameter "${field}" must be a string key-value object.`
-    );
-  }
-  const out: Record<string, string> = {};
-  for (const [key, entry] of Object.entries(val)) {
-    if (typeof entry !== 'string') {
-      throw new OrchestratorValidationError(
-        `RPC parameter "${field}.${key}" must be a string.`
-      );
-    }
-    out[key] = entry;
-  }
-  return out;
 }
 
 function parseRpcMcpUpsertParams(params: Record<string, unknown>): McpUpsertServerRpcParams {
@@ -523,66 +336,64 @@ function parseRpcMcpUpsertParams(params: Record<string, unknown>): McpUpsertServ
   };
 }
 
-function readRpcOptionalReasoningEffort(
-  params: Record<string, unknown>,
-  field = 'reasoningEffort'
-): ReasoningEffortLevel | undefined {
-  const val = readRpcOptionalString(params, field);
-  if (val === undefined) {
+function parseRpcImageAttachments(
+  params: Record<string, unknown>
+): ChatImageAttachment[] | undefined {
+  const raw = params.attachments;
+  if (raw === undefined || raw === null) {
     return undefined;
   }
-  const normalized = normalizeReasoningEffort(val);
-  if (!normalized) {
-    throw new OrchestratorValidationError(
-      `RPC parameter "${field}" must be one of default|none|minimal|low|medium|high|xhigh|max, got "${val}".`
-    );
+  if (!Array.isArray(raw)) {
+    throw new OrchestratorValidationError('RPC parameter "attachments" must be an array.');
   }
-  return normalized;
-}
-
-function readRpcOptionalSupportedEfforts(
-  params: Record<string, unknown>,
-  field = 'supportedReasoningEfforts'
-): ExplicitReasoningEffort[] | undefined {
-  const val = params[field];
-  if (val === undefined || val === null) {
-    return undefined;
-  }
-  if (!Array.isArray(val)) {
-    throw new OrchestratorValidationError(
-      `RPC parameter "${field}" must be an array of explicit reasoning effort tiers.`
-    );
-  }
-  const out: ExplicitReasoningEffort[] = [];
-  for (const item of val) {
-    const normalized = normalizeExplicitReasoningEffort(item);
-    if (!normalized) {
+  const out: ChatImageAttachment[] = [];
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    const entry = raw[idx];
+    if (!isRecord(entry)) {
       throw new OrchestratorValidationError(
-        `Invalid reasoning effort tier in "${field}": ${String(item)}`
+        `RPC parameter "attachments[${idx}]" must be an object.`
       );
     }
-    if (!out.includes(normalized)) {
-      out.push(normalized);
+    const id = typeof entry.id === 'string' && entry.id.trim().length > 0 ? entry.id.trim() : `att_${idx + 1}`;
+    const mimeType = typeof entry.mimeType === 'string' ? entry.mimeType.trim() : '';
+    if (!VALID_IMAGE_MIME_TYPES.has(mimeType as ImageAttachmentMimeType)) {
+      throw new OrchestratorValidationError(
+        `RPC parameter "attachments[${idx}].mimeType" must be image/png|image/jpeg|image/webp|image/gif.`
+      );
     }
+    const dataBase64 = typeof entry.dataBase64 === 'string' ? entry.dataBase64.trim() : '';
+    if (dataBase64.length === 0) {
+      throw new OrchestratorValidationError(
+        `RPC parameter "attachments[${idx}].dataBase64" must be a non-empty base64 string.`
+      );
+    }
+    const fileName =
+      typeof entry.fileName === 'string' && entry.fileName.trim().length > 0
+        ? entry.fileName.trim()
+        : undefined;
+    const sizeBytes =
+      typeof entry.sizeBytes === 'number' && Number.isFinite(entry.sizeBytes) && entry.sizeBytes >= 0
+        ? Math.floor(entry.sizeBytes)
+        : undefined;
+    const width =
+      typeof entry.width === 'number' && Number.isFinite(entry.width) && entry.width > 0
+        ? Math.floor(entry.width)
+        : undefined;
+    const height =
+      typeof entry.height === 'number' && Number.isFinite(entry.height) && entry.height > 0
+        ? Math.floor(entry.height)
+        : undefined;
+    out.push({
+      id,
+      mimeType: mimeType as ImageAttachmentMimeType,
+      dataBase64,
+      ...(fileName !== undefined ? { fileName } : {}),
+      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {})
+    });
   }
   return out;
-}
-
-function readRpcOptionalExplicitEffort(
-  params: Record<string, unknown>,
-  field = 'defaultReasoningEffort'
-): ExplicitReasoningEffort | undefined {
-  const val = readRpcOptionalString(params, field);
-  if (val === undefined) {
-    return undefined;
-  }
-  const normalized = normalizeExplicitReasoningEffort(val);
-  if (!normalized) {
-    throw new OrchestratorValidationError(
-      `Invalid reasoning effort value in "${field}": "${val}".`
-    );
-  }
-  return normalized;
 }
 
 function sha256Buffer(value: string): Buffer {
@@ -593,10 +404,6 @@ function constantTimeTokenEquals(expected: string, actual: string): boolean {
   const a = sha256Buffer(expected);
   const b = sha256Buffer(actual);
   return timingSafeEqual(a, b);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function parseBearerToken(authHeader: string | undefined): string | undefined {
@@ -617,6 +424,84 @@ function parseNonNegativeInt(raw: string | null | undefined): number | undefined
   }
   const parsed = Number.parseInt(trimmed, 10);
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function parseGlobalProjectCursors(
+  rawHeader: string | string[] | undefined,
+  rawQuery: string | null
+): { provided: false } | { provided: true; cursors: Map<string, number> } | { error: string } {
+  const candidate = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader) ?? rawQuery ?? undefined;
+  if (candidate === undefined) {
+    return { provided: false };
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0) {
+    return { provided: false };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { error: 'Invalid X-Fugue-Project-Cursors JSON payload.' };
+  }
+  if (!isRecord(parsed)) {
+    return { error: 'X-Fugue-Project-Cursors must be a JSON object mapping projectId to seq.' };
+  }
+  const cursors = new Map<string, number>();
+  for (const [projId, rawSeq] of Object.entries(parsed)) {
+    const cleanId = projId.trim();
+    if (!cleanId) {
+      continue;
+    }
+    if (typeof rawSeq !== 'number' || !Number.isSafeInteger(rawSeq) || rawSeq < 0) {
+      return {
+        error: `Cursor for project "${cleanId}" must be a non-negative safe integer.`
+      };
+    }
+    cursors.set(cleanId, rawSeq);
+  }
+  return { provided: true, cursors };
+}
+
+function mergeProjectBacklogQueues(queues: EventEnvelope[][]): EventEnvelope[] {
+  const nonEmpty = queues
+    .filter((q) => q.length > 0)
+    .map((events) => ({ events, index: 0 }));
+  if (nonEmpty.length === 0) {
+    return [];
+  }
+  if (nonEmpty.length === 1) {
+    return nonEmpty[0]!.events;
+  }
+
+  const merged: EventEnvelope[] = [];
+  while (true) {
+    let bestIdx = -1;
+    let bestEnv: EventEnvelope | undefined;
+    for (let i = 0; i < nonEmpty.length; i += 1) {
+      const slot = nonEmpty[i]!;
+      if (slot.index >= slot.events.length) {
+        continue;
+      }
+      const candidate = slot.events[slot.index]!;
+      if (
+        !bestEnv ||
+        candidate.timestamp < bestEnv.timestamp ||
+        (candidate.timestamp === bestEnv.timestamp &&
+          (candidate.projectId < bestEnv.projectId ||
+            (candidate.projectId === bestEnv.projectId && candidate.seq < bestEnv.seq)))
+      ) {
+        bestEnv = candidate;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1 || !bestEnv) {
+      break;
+    }
+    merged.push(bestEnv);
+    nonEmpty[bestIdx]!.index += 1;
+  }
+  return merged;
 }
 
 function formatSseFrame(envelope: EventEnvelope): string {
@@ -667,7 +552,8 @@ function makeRpcError(
 /**
  * Anti-CSWSH local loopback daemon gateway (`127.0.0.1:0`) exposing:
  * - `POST /rpc`: JSON-RPC 2.0 router over Layer 2 orchestration operations
- * - `GET /events?projectId=<id>&lastSeenSeq=<n>`: scoped SSE event stream with gap-free catch-up replay
+ * - `GET /events?projectId=<id>&lastSeenSeq=<n>` & `GET /events?scope=all` (`X-Fugue-Project-Cursors`):
+ *   scoped and global multiplexed SSE event streams with gap-free catch-up replay
  *
  * Security boundaries:
  * - Binds exclusively to `127.0.0.1`.
@@ -749,7 +635,7 @@ export class LocalDaemonGateway {
     this.allowedOrigins = new Set(origins.map((origin) => origin.trim()).filter(Boolean));
     this.requireOriginHeader = options.requireOriginHeader ?? false;
     this.requestedPort = options.port ?? 0;
-    this.maxBodyBytes = options.maxBodyBytes ?? 2 * 1024 * 1024;
+    this.maxBodyBytes = options.maxBodyBytes ?? 4 * 1024 * 1024;
     this.sseHeartbeatMs = options.sseHeartbeatMs ?? 15_000;
     this.beaconWriter = options.beaconWriter;
     this.emitBeaconToStdout = options.emitBeaconToStdout ?? false;
@@ -891,6 +777,8 @@ export class LocalDaemonGateway {
   // ---------------------------------------------------------------------------
 
   private registerBuiltinMethods(): void {
+    const registerMethod = this.registerMethod.bind(this);
+
     this.registerMethod('gateway.ping', () => ({
       ok: true,
       status: 'ready' as const,
@@ -901,336 +789,31 @@ export class LocalDaemonGateway {
       status: this.resourceGovernor ? this.resourceGovernor.getStatus() : null
     }));
 
-    this.registerMethod('project.register', async (params) => {
-      const name = String(params.name ?? '');
-      const workspaceRoot = String(params.workspaceRoot ?? '');
-      if (workspaceRoot) this.providerVault?.assertOutsideWorkspace(workspaceRoot);
-      return this.orchestrator.registerProject(name, workspaceRoot);
+    registerProjectAndAgentRpcMethods({
+      registerMethod,
+      orchestrator: this.orchestrator,
+      worktreeManager: this.worktreeManager,
+      sessionHost: this.sessionHost,
+      providerVault: this.providerVault,
+      runtimeSettings: this.runtimeSettings,
+      modelRegistry: this.modelRegistry,
+      generalWorkspaceRoot: this.generalWorkspaceRoot
     });
 
-    this.registerMethod('project.list', async () => this.orchestrator.listProjects());
-
-    this.registerMethod('project.rename', (params): ProjectRenameRpcResult => {
-      const projectId = readRpcRequiredString(params, 'projectId');
-      const name = readRpcRequiredString(params, 'name');
-      return this.orchestrator.renameProject(projectId, name);
+    registerWorkspaceRpcMethods({
+      registerMethod,
+      orchestrator: this.orchestrator
     });
 
-    this.registerMethod('project.delete', async (params): Promise<ProjectDeleteRpcResult> => {
-      const projectId = readRpcRequiredString(params, 'projectId');
-      if (projectId.trim() === GENERAL_WORKSPACE_PROJECT_ID) {
-        throw new OrchestratorValidationError('Cannot delete the built-in general workspace.');
-      }
-      const project = this.orchestrator.store.getProject(projectId);
-      if (project) {
-        const agents = this.orchestrator.store.listProjectAgents(project.projectId);
-        for (const agent of agents) {
-          await this.sessionHost?.cleanupAgentSession?.(agent.agentId);
-          if (agent.worktreePath) {
-            try {
-              await this.worktreeManager.removeWorktree({
-                workspaceRoot: project.workspaceRoot,
-                worktreePath: agent.worktreePath,
-                ...(agent.worktreeBranch ? { branchName: agent.worktreeBranch } : {}),
-                force: true,
-                deleteBranch: true
-              });
-            } catch {
-              // Best-effort cleanup so a manually removed worktree never blocks project deletion.
-            }
-          }
-        }
-      }
-      const deleted = this.orchestrator.deleteProject(projectId);
-      return { ok: deleted, projectId };
-    });
-
-    this.registerMethod(
-      'project.inspectGit',
-      async (params): Promise<ProjectInspectGitRpcResult> => {
-        const projectId = readRpcRequiredString(params, 'projectId');
-        return this.orchestrator.inspectProjectGit(projectId);
-      }
-    );
-
-    this.registerMethod('agent.create', async (params) => {
-      const createParams: CreateAgentParams = {
-        ...(params as unknown as CreateAgentParams)
-      };
-      const baseBranch = readRpcOptionalString(params, 'baseBranch')?.trim() || undefined;
-      const reasoningEffort = readRpcOptionalReasoningEffort(params);
-      const permissionMode = readRpcOptionalPermissionMode(params);
-      if (baseBranch !== undefined) {
-        createParams.baseBranch = baseBranch;
-      }
-      if (reasoningEffort !== undefined) {
-        createParams.reasoningEffort = reasoningEffort;
-      }
-      if (permissionMode !== undefined) {
-        createParams.permissionMode = permissionMode;
-      }
-
-      if (
-        createParams.isolationMode === 'git_worktree' &&
-        (!createParams.worktreePath || !createParams.worktreePath.trim()) &&
-        typeof createParams.projectId === 'string' &&
-        createParams.projectId.trim().length > 0
-      ) {
-        const project = await this.orchestrator.getProject(createParams.projectId);
-        if (project) {
-          const gitInfo = await inspectGitRepository(project.workspaceRoot);
-          if (!gitInfo.isGitRepo || gitInfo.worktreeSupported === false || gitInfo.branches.length === 0) {
-            throw new OrchestratorValidationError(
-              'Cannot enable git_worktree isolation: workspace must be a Git repository root with at least one commit.'
-            );
-          }
-          const rawAlias = `${createParams.displayName ?? 'agent'}-${randomUUID().slice(0, 6)}`;
-          const safeAlias = /[a-zA-Z0-9]/.test(rawAlias)
-            ? rawAlias
-            : `agent-${randomUUID().slice(0, 8)}`;
-          try {
-            const wt = await this.worktreeManager.createWorktree({
-              projectId: project.projectId,
-              workspaceRoot: project.workspaceRoot,
-              alias: safeAlias,
-              baseRef: baseBranch ?? gitInfo.currentBranch
-            });
-            createParams.worktreePath = wt.worktreePath;
-            createParams.worktreeBranch = wt.branchName;
-            if (!createParams.baseBranch && gitInfo.currentBranch) {
-              createParams.baseBranch = gitInfo.currentBranch;
-            }
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new OrchestratorValidationError(
-              `Failed to provision git_worktree isolation: ${detail}`
-            );
-          }
-        }
-      }
-
-      if (typeof createParams.worktreePath === 'string' && createParams.worktreePath) {
-        this.providerVault?.assertOutsideWorkspace(createParams.worktreePath);
-      }
-      const created = await this.orchestrator.createAgent(createParams);
-      if (reasoningEffort !== undefined) {
-        this.sessionHost?.setAgentReasoningEffort?.(created.agentId, reasoningEffort);
-      }
-      return created;
-    });
-
-    this.registerMethod('agent.list', async (params) => {
-      const projectId = String(params.projectId ?? '');
-      return this.orchestrator.listProjectAgents(projectId);
-    });
-
-    this.registerMethod('agent.updateState', async (params) => {
-      const agentId = String(params.agentId ?? '');
-      const lifecycleState = String(params.lifecycleState ?? '') as AgentLifecycleState;
-      return this.orchestrator.updateAgentLifecycleState(agentId, lifecycleState);
-    });
-
-    this.registerMethod('agent.updateConfig', async (params): Promise<AgentInstanceSummary> => {
-      const agentId = readRpcRequiredString(params, 'agentId');
-      const displayName = readRpcOptionalString(params, 'displayName');
-      const rawEngineType = readRpcOptionalString(params, 'engineType');
-      if (
-        rawEngineType !== undefined &&
-        !VALID_AGENT_ENGINE_TYPES.has(rawEngineType as AgentEngineType)
-      ) {
-        throw new OrchestratorValidationError(
-          `RPC parameter "engineType" must be native|bridge:opencode|bridge:codex, got "${rawEngineType}".`
-        );
-      }
-      const modelId = readRpcOptionalString(params, 'modelId');
-      const rawIsolationMode = readRpcOptionalString(params, 'isolationMode');
-      if (
-        rawIsolationMode !== undefined &&
-        !VALID_ISOLATION_MODES.has(rawIsolationMode as WorkspaceIsolationMode)
-      ) {
-        throw new OrchestratorValidationError(
-          `RPC parameter "isolationMode" must be shared_tree|git_worktree, got "${rawIsolationMode}".`
-        );
-      }
-      const reasoningEffort = readRpcOptionalReasoningEffort(params);
-      const permissionMode = readRpcOptionalPermissionMode(params);
-      const forceWorktreeRemoval = readRpcOptionalBoolean(params, 'forceWorktreeRemoval') ?? false;
-
-      const existing = this.orchestrator.store.getAgent(agentId);
-      if (!existing) {
-        throw new OrchestratorNotFoundError(`Agent not found: ${agentId}`);
-      }
-
-      let provisionedWorktree: { worktreePath: string; branchName: string } | undefined;
-      let shouldClearWorktree = false;
-
-      if (rawIsolationMode === 'git_worktree' && !existing.worktreePath) {
-        const project = this.orchestrator.store.getProject(existing.projectId);
-        if (!project) {
-          throw new OrchestratorNotFoundError(`Project not found: ${existing.projectId}`);
-        }
-        const gitInfo = await inspectGitRepository(project.workspaceRoot);
-        if (!gitInfo.isGitRepo || gitInfo.worktreeSupported === false || gitInfo.branches.length === 0) {
-          throw new OrchestratorValidationError(
-            'Cannot switch agent to git_worktree isolation: workspace must be a Git repository root with at least one commit.'
-          );
-        }
-        const rawAlias = `${displayName ?? existing.displayName}-${randomUUID().slice(0, 6)}`;
-        const safeAlias = /[a-zA-Z0-9]/.test(rawAlias)
-          ? rawAlias
-          : `agent-${randomUUID().slice(0, 8)}`;
-        try {
-          const wt = await this.worktreeManager.createWorktree({
-            projectId: project.projectId,
-            workspaceRoot: project.workspaceRoot,
-            alias: safeAlias,
-            baseRef: existing.baseBranch ?? gitInfo.currentBranch
-          });
-          this.providerVault?.assertOutsideWorkspace(wt.worktreePath);
-          provisionedWorktree = {
-            worktreePath: wt.worktreePath,
-            branchName: wt.branchName
-          };
-        } catch (err) {
-          if (err instanceof OrchestratorValidationError) {
-            throw err;
-          }
-          const detail = err instanceof Error ? err.message : String(err);
-          throw new OrchestratorValidationError(
-            `Failed to provision git_worktree isolation: ${detail}`
-          );
-        }
-      } else if (rawIsolationMode === 'shared_tree' && existing.worktreePath) {
-        const project = this.orchestrator.store.getProject(existing.projectId);
-        if (project) {
-          if (!forceWorktreeRemoval) {
-            const safety = await this.worktreeManager.inspectWorktreeSafety({
-              workspaceRoot: project.workspaceRoot,
-              worktreePath: existing.worktreePath,
-              ...(existing.worktreeBranch ? { branchName: existing.worktreeBranch } : {}),
-              ...(existing.baseBranch ? { baseRef: existing.baseBranch } : {})
-            });
-            if (safety.hasUncommittedChanges || safety.unmergedCommitCount > 0) {
-              const reasons: string[] = [];
-              if (safety.hasUncommittedChanges) {
-                const preview = safety.dirtyFiles.slice(0, 5).join(', ');
-                const extra =
-                  safety.dirtyFiles.length > 5
-                    ? ` (+${safety.dirtyFiles.length - 5} more)`
-                    : '';
-                reasons.push(`${safety.dirtyFiles.length} uncommitted file(s): ${preview}${extra}`);
-              }
-              if (safety.unmergedCommitCount > 0) {
-                const baseLabel = safety.baseRefUsed ?? existing.baseBranch ?? 'HEAD';
-                reasons.push(
-                  `${safety.unmergedCommitCount} unmerged commit(s) ahead of "${baseLabel}"`
-                );
-              }
-              throw new OrchestratorValidationError(
-                `Refusing to remove dirty git worktree "${existing.worktreePath}" when switching to shared_tree (${reasons.join('; ')}). Commit, merge, or stash your changes first, or retry with forceWorktreeRemoval: true to discard them.`
-              );
-            }
-          }
-          try {
-            await this.worktreeManager.removeWorktree({
-              workspaceRoot: project.workspaceRoot,
-              worktreePath: existing.worktreePath,
-              ...(existing.worktreeBranch ? { branchName: existing.worktreeBranch } : {}),
-              force: forceWorktreeRemoval,
-              deleteBranch: true
-            });
-          } catch (err) {
-            if (!forceWorktreeRemoval) {
-              const detail = err instanceof Error ? err.message : String(err);
-              if (!/is not registered under project repo|not a Git repository/i.test(detail)) {
-                throw new OrchestratorValidationError(
-                  `Failed to safely remove git worktree when switching to shared_tree: ${detail}`
-                );
-              }
-            }
-          }
-        }
-        shouldClearWorktree = true;
-      }
-
-      let updated = this.orchestrator.updateAgentConfig({
-        agentId,
-        ...(displayName !== undefined ? { displayName } : {}),
-        ...(rawEngineType !== undefined ? { engineType: rawEngineType as AgentEngineType } : {}),
-        ...(modelId !== undefined ? { modelId } : {}),
-        ...(rawIsolationMode !== undefined
-          ? { isolationMode: rawIsolationMode as WorkspaceIsolationMode }
-          : {}),
-        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-        ...(permissionMode !== undefined ? { permissionMode } : {})
-      });
-
-      if (provisionedWorktree) {
-        updated = await this.orchestrator.updateAgentWorktree(agentId, {
-          isolationMode: 'git_worktree',
-          worktreePath: provisionedWorktree.worktreePath,
-          worktreeBranch: provisionedWorktree.branchName
-        });
-      } else if (shouldClearWorktree) {
-        updated = await this.orchestrator.updateAgentWorktree(agentId, {
-          isolationMode: 'shared_tree',
-          worktreePath: null,
-          worktreeBranch: null
-        });
-      }
-
-      if (modelId !== undefined) {
-        this.sessionHost?.clearAgentModelProfile?.(updated.agentId);
-      }
-      if (reasoningEffort !== undefined) {
-        this.sessionHost?.setAgentReasoningEffort?.(updated.agentId, reasoningEffort);
-      }
-      return updated;
-    });
-
-    this.registerMethod('agent.delete', async (params): Promise<AgentDeleteRpcResult> => {
-      const agentId = readRpcRequiredString(params, 'agentId');
-      const existingAgent = this.orchestrator.store.getAgent(agentId);
-      const project = existingAgent
-        ? this.orchestrator.store.getProject(existingAgent.projectId)
-        : undefined;
-      await this.sessionHost?.cleanupAgentSession?.(agentId);
-      if (existingAgent?.worktreePath && project) {
-        try {
-          await this.worktreeManager.removeWorktree({
-            workspaceRoot: project.workspaceRoot,
-            worktreePath: existingAgent.worktreePath,
-            ...(existingAgent.worktreeBranch ? { branchName: existingAgent.worktreeBranch } : {}),
-            force: true,
-            deleteBranch: true
-          });
-        } catch {
-          // Best-effort cleanup so a manually removed worktree never blocks agent deletion.
-        }
-      }
-      const deleted = this.orchestrator.deleteAgent(agentId);
-      return { ok: deleted, agentId };
-    });
-
-    this.registerMethod('agent.fork', async (params): Promise<AgentInstanceSummary> => {
-      const agentId = readRpcRequiredString(params, 'agentId');
-      const upToMessageId = readRpcOptionalString(params, 'upToMessageId');
-      const displayName = readRpcOptionalString(params, 'displayName');
-      const forkParams: AgentForkRpcParams = {
-        agentId,
-        ...(upToMessageId !== undefined ? { upToMessageId } : {}),
-        ...(displayName !== undefined ? { displayName } : {})
-      };
-      if (this.sessionHost?.forkAgent) {
-        return this.sessionHost.forkAgent(forkParams);
-      }
-      throw new OrchestratorValidationError('agent.fork requires an active session host.');
-    });
-
-    this.registerMethod('agent.snapshot', async (params) => {
-      const agentId = String(params.agentId ?? '');
-      const snapshot = await this.orchestrator.buildGroupSnapshotForAgent(agentId);
-      return { snapshot: snapshot ?? null };
+    registerKnowledgeBaseRpcMethods({
+      registerMethod,
+      orchestrator: this.orchestrator,
+      knowledgeEngine: this.knowledgeEngine,
+      knowledgeStore: this.knowledgeStore,
+      knowledgeIngestion: this.knowledgeIngestion,
+      kbEmbeddingController: this.kbEmbeddingController,
+      defaultEmbeddingModel: this.defaultEmbeddingModel,
+      defaultEmbeddingDim: this.defaultEmbeddingDim
     });
 
     this.registerMethod('collab.formOrUpdateGroup', async (params) =>
@@ -1375,7 +958,19 @@ export class LocalDaemonGateway {
       this.registerMethod('session.send', async (params): Promise<SessionSendRpcResult> => {
         const projectId = readRpcRequiredString(params, 'projectId');
         const agentId = readRpcRequiredString(params, 'agentId');
-        const prompt = readRpcRequiredString(params, 'prompt');
+        const attachments = parseRpcImageAttachments(params);
+        let prompt: string;
+        if (attachments && attachments.length > 0) {
+          if (params.prompt === undefined || params.prompt === null) {
+            prompt = '';
+          } else if (typeof params.prompt === 'string') {
+            prompt = params.prompt;
+          } else {
+            throw new OrchestratorValidationError('RPC parameter "prompt" must be a string.');
+          }
+        } else {
+          prompt = readRpcRequiredString(params, 'prompt');
+        }
         const runId = readRpcOptionalString(params, 'runId');
         const clientMessageId = readRpcOptionalString(params, 'clientMessageId');
         const activeSubPath = readRpcOptionalString(params, 'activeSubPath');
@@ -1415,7 +1010,8 @@ export class LocalDaemonGateway {
           ...(compactFocus !== undefined ? { compactFocus } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
           ...(permissionMode !== undefined ? { permissionMode } : {}),
-          ...(swarmMode !== undefined ? { swarmMode } : {})
+          ...(swarmMode !== undefined ? { swarmMode } : {}),
+          ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {})
         };
         return sessionHost.sendPrompt(sendParams);
       });
@@ -1568,125 +1164,6 @@ export class LocalDaemonGateway {
       }
     }
 
-    const resolveWorkspaceRootForRpc = (projectId: string, agentId?: string): string => {
-      const project = this.orchestrator.store.getProject(projectId);
-      if (!project) {
-        throw new OrchestratorNotFoundError(`Project not found: ${projectId}`);
-      }
-      if (agentId !== undefined && agentId.trim().length > 0) {
-        const trimmedAgentId = agentId.trim();
-        const agent = this.orchestrator.store.getAgent(trimmedAgentId);
-        if (!agent) {
-          throw new OrchestratorNotFoundError(`Agent not found: ${trimmedAgentId}`);
-        }
-        if (agent.projectId !== projectId) {
-          throw new CrossProjectIsolationError(
-            `Agent "${trimmedAgentId}" belongs to project "${agent.projectId}", not "${projectId}".`
-          );
-        }
-        if (agent.worktreePath && agent.worktreePath.trim().length > 0) {
-          return agent.worktreePath;
-        }
-      }
-      return project.workspaceRoot;
-    };
-
-    this.registerMethod(
-      'workspace.listTree',
-      async (params): Promise<WorkspaceListTreeRpcResult> => {
-        const projectId = readRpcRequiredString(params, 'projectId');
-        const agentId = readRpcOptionalString(params, 'agentId');
-        const subPath = readRpcOptionalString(params, 'subPath');
-        const depth = readRpcOptionalFiniteNumber(params, 'depth');
-        const workspaceRoot = resolveWorkspaceRootForRpc(projectId, agentId);
-        return listWorkspaceTree(workspaceRoot, {
-          ...(subPath !== undefined ? { subPath } : {}),
-          ...(depth !== undefined ? { depth } : {})
-        });
-      }
-    );
-
-    this.registerMethod(
-      'workspace.readFile',
-      async (params): Promise<WorkspaceReadFileRpcResult> => {
-        const projectId = readRpcRequiredString(params, 'projectId');
-        const agentId = readRpcOptionalString(params, 'agentId');
-        const filePath = readRpcRequiredString(params, 'path');
-        const maxBytes = readRpcOptionalFiniteNumber(params, 'maxBytes');
-        const workspaceRoot = resolveWorkspaceRootForRpc(projectId, agentId);
-        return readWorkspaceFile(workspaceRoot, filePath, {
-          ...(maxBytes !== undefined ? { maxBytes } : {})
-        });
-      }
-    );
-
-    this.registerMethod(
-      'workspace.gitDiff',
-      async (params): Promise<WorkspaceGitDiffRpcResult> => {
-        const projectId = readRpcRequiredString(params, 'projectId');
-        const agentId = readRpcOptionalString(params, 'agentId');
-        const workspaceRoot = resolveWorkspaceRootForRpc(projectId, agentId);
-        return inspectWorkspaceGitDiff(workspaceRoot);
-      }
-    );
-
-    this.registerMethod(
-      'workspace.runCommand',
-      async (params): Promise<WorkspaceRunCommandRpcResult> => {
-        const projectId = readRpcRequiredString(params, 'projectId');
-        const agentId = readRpcOptionalString(params, 'agentId');
-        const command = readRpcRequiredString(params, 'command');
-        const timeoutMs = readRpcOptionalFiniteNumber(params, 'timeoutMs');
-        const workspaceRoot = resolveWorkspaceRootForRpc(projectId, agentId);
-        return runWorkspaceTerminalCommand(workspaceRoot, command, {
-          ...(timeoutMs !== undefined ? { timeoutMs } : {})
-        });
-      }
-    );
-
-    if (this.generalWorkspaceRoot) {
-      const generalRoot = this.generalWorkspaceRoot;
-      this.registerMethod('chat.createStandalone', async (params): Promise<AgentInstanceSummary> => {
-        const rawDisplayName = readRpcOptionalString(params, 'displayName');
-        const displayName =
-          rawDisplayName && rawDisplayName.trim().length > 0 ? rawDisplayName.trim() : 'New Chat';
-        const rawEngineType = readRpcOptionalString(params, 'engineType');
-        if (
-          rawEngineType !== undefined &&
-          !VALID_AGENT_ENGINE_TYPES.has(rawEngineType as AgentEngineType)
-        ) {
-          throw new OrchestratorValidationError(
-            `RPC parameter "engineType" must be native|bridge:opencode|bridge:codex, got "${rawEngineType}".`
-          );
-        }
-        const engineType = (rawEngineType as AgentEngineType | undefined) ?? 'native';
-        const rawModelId = readRpcOptionalString(params, 'modelId');
-        const configuredEnabled = this.runtimeSettings
-          ?.listConfiguredModels()
-          .find((item) => item.enabled);
-        const defaultModelId =
-          configuredEnabled?.modelId ?? this.modelRegistry?.list()[0]?.id ?? 'gpt-4.1';
-        const modelId =
-          rawModelId && rawModelId.trim().length > 0 ? rawModelId.trim() : defaultModelId;
-        const reasoningEffort = readRpcOptionalReasoningEffort(params);
-        const permissionMode = readRpcOptionalPermissionMode(params);
-
-        const generalProject = await this.orchestrator.ensureGeneralWorkspace(generalRoot);
-        const created = await this.orchestrator.createAgent({
-          projectId: generalProject.projectId,
-          displayName,
-          engineType,
-          modelId,
-          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-          ...(permissionMode !== undefined ? { permissionMode } : {})
-        });
-        if (reasoningEffort !== undefined) {
-          this.sessionHost?.setAgentReasoningEffort?.(created.agentId, reasoningEffort);
-        }
-        return created;
-      });
-    }
-
     if (sessionHost?.listBridgeStatuses) {
       const listStatuses = sessionHost.listBridgeStatuses.bind(sessionHost);
       this.registerMethod('bridge.listStatus', async (): Promise<BridgeListStatusRpcResult> => ({
@@ -1775,8 +1252,7 @@ export class LocalDaemonGateway {
             `No API key provided or saved for provider "${providerId ?? provider}".`
           );
         }
-        const baseUrl =
-          rawBaseUrl && rawBaseUrl.length > 0 ? rawBaseUrl : fallbackCred?.baseUrl;
+        const baseUrl = rawBaseUrl && rawBaseUrl.length > 0 ? rawBaseUrl : fallbackCred?.baseUrl;
         const effectiveProviderId =
           providerId ??
           inferProviderAccountId({
@@ -1817,9 +1293,6 @@ export class LocalDaemonGateway {
           models: stampedModels
         };
 
-        // When live remote `/models` verification succeeds:
-        // - If user supplied an explicit API key, auto-persist it as `verified`.
-        // - Otherwise mark the saved vault account as `verified`.
         if (fetchedResult.source === 'remote' && this.providerVault) {
           try {
             if (rawKey && rawKey.length > 0) {
@@ -1847,15 +1320,18 @@ export class LocalDaemonGateway {
               );
             }
           } catch {
-            // Do not fail model listing if vault persistence encounters a workspace boundary conflict.
+            // Do not fail model listing if vault is locked/corrupt or outside-workspace check fails.
           }
         }
 
-        // Automatically refresh server-published capability/window metadata for already-saved models
-        // so re-fetching updates existing entries without wiping user enablement or customized sweet spots.
         if (this.runtimeSettings && this.modelRegistry) {
           for (const fetched of stampedModels) {
-            const existingCfg = this.runtimeSettings.getConfiguredModel(fetched.id);
+            const existingCfg = this.runtimeSettings.getConfiguredModel(fetched.id, {
+              providerId: effectiveProviderId,
+              provider: fetched.provider,
+              dialect: fetched.dialect,
+              ...(baseUrl !== undefined ? { baseUrl } : {})
+            });
             if (!existingCfg || existingCfg.provider !== fetched.provider) {
               continue;
             }
@@ -1923,7 +1399,14 @@ export class LocalDaemonGateway {
                 : {})
             };
 
-            const existingProfile = this.modelRegistry.get(fetched.id);
+            const existingProfile =
+              this.modelRegistry.getScoped({
+                modelId: fetched.id,
+                providerId: existingProviderId,
+                provider: refreshedItem.provider,
+                dialect: refreshedItem.dialect,
+                baseUrl: refreshedItem.baseUrl
+              }) ?? this.modelRegistry.get(fetched.id);
             const refreshedProfile: ModelProfile = {
               id: refreshedItem.modelId,
               displayName: refreshedItem.displayName,
@@ -1960,7 +1443,21 @@ export class LocalDaemonGateway {
             try {
               validateSweetSpotConfig(refreshedProfile);
               await this.runtimeSettings.upsertConfiguredModel(refreshedItem);
-              this.modelRegistry.register(refreshedProfile);
+              const currentPrimary = this.modelRegistry.get(refreshedProfile.id);
+              const primaryAccountId = currentPrimary
+                ? inferProviderAccountId({
+                    provider: currentPrimary.provider,
+                    providerId: currentPrimary.providerId,
+                    dialect: currentPrimary.dialect,
+                    baseUrl: currentPrimary.baseUrl,
+                    modelId: currentPrimary.id
+                  })
+                : undefined;
+              if (!currentPrimary || primaryAccountId === existingProviderId) {
+                this.modelRegistry.register(refreshedProfile);
+              } else {
+                this.modelRegistry.registerScoped(refreshedProfile);
+              }
             } catch {
               // Keep existing valid persisted model if newly fetched bounds are inconsistent.
             }
@@ -1981,10 +1478,21 @@ export class LocalDaemonGateway {
           }
         }
       };
-      this.registerMethod('provider.listCredentials', (): ProviderListCredentialsRpcResult => ({
-        credentials: vault.listStatuses(),
-        accounts: vault.listAccountStatuses()
-      }));
+
+      const buildVaultStatusResult = (): ProviderListCredentialsRpcResult => {
+        const vaultError = vault.getVaultError();
+        return {
+          credentials: vault.listStatuses(),
+          accounts: vault.listAccountStatuses(),
+          vaultState: vault.getVaultState(),
+          ...(vaultError !== undefined ? { vaultError } : {})
+        };
+      };
+
+      this.registerMethod('provider.listCredentials', buildVaultStatusResult);
+      this.registerMethod('provider.credentialsStatus', buildVaultStatusResult);
+      this.registerMethod('provider.accounts', buildVaultStatusResult);
+
       this.registerMethod(
         'provider.setCredential',
         async (params): Promise<ProviderCredentialStatus> => {
@@ -2044,18 +1552,33 @@ export class LocalDaemonGateway {
               if ((cfg.baseUrl ?? undefined) === status.baseUrl) {
                 continue;
               }
-              const { baseUrl: _prevBaseUrl, ...restCfg } = cfg;
+              const { baseUrl: prevBaseUrl, ...restCfg } = cfg;
               const nextCfg: ProviderModelConfigItem = {
                 ...restCfg,
+                providerId: cfgAccountId,
                 ...(status.baseUrl !== undefined ? { baseUrl: status.baseUrl } : {})
               };
+              await this.runtimeSettings.removeConfiguredModel(cfg.modelId, {
+                providerId: cfgAccountId,
+                provider: cfg.provider,
+                dialect: cfg.dialect,
+                ...(prevBaseUrl !== undefined ? { baseUrl: prevBaseUrl } : {})
+              });
               await this.runtimeSettings.upsertConfiguredModel(nextCfg);
-              const existingProfile = this.modelRegistry.get(cfg.modelId);
+              const existingProfile =
+                this.modelRegistry.getScoped({
+                  modelId: cfg.modelId,
+                  providerId: cfgAccountId,
+                  provider: cfg.provider,
+                  dialect: cfg.dialect,
+                  baseUrl: prevBaseUrl
+                }) ?? this.modelRegistry.get(cfg.modelId);
               if (existingProfile) {
                 const { baseUrl: _prevProfileUrl, ...restProfile } = existingProfile;
                 try {
-                  this.modelRegistry.register({
+                  this.modelRegistry.registerScoped({
                     ...restProfile,
+                    providerId: cfgAccountId,
                     ...(status.baseUrl !== undefined ? { baseUrl: status.baseUrl } : {})
                   });
                 } catch {
@@ -2069,9 +1592,9 @@ export class LocalDaemonGateway {
             const resolvedCred =
               apiKey !== undefined
                 ? { apiKey, baseUrl: status.baseUrl }
-                : (providerId
-                    ? vault.resolveRawCredential(provider, providerId)
-                    : vault.resolveRawCredential(provider));
+                : providerId
+                  ? vault.resolveRawCredential(provider, providerId)
+                  : vault.resolveRawCredential(provider);
             if (resolvedCred?.apiKey) {
               try {
                 const check = await this.fetchProviderModelsImpl({
@@ -2112,6 +1635,7 @@ export class LocalDaemonGateway {
           return status;
         }
       );
+
       this.registerMethod('provider.clearCredential', (params) => {
         const provider = requireProvider(params.provider);
         const providerId = normalizeProviderId(params.providerId);
@@ -2134,7 +1658,21 @@ export class LocalDaemonGateway {
             'RPC parameter "effectiveContextLimit" must be a finite number.'
           );
         }
-        const existing = modelRegistry.get(modelId);
+        const rawProvider = readRpcOptionalString(params, 'provider');
+        const provider = rawProvider ? requireProvider(rawProvider) : undefined;
+        const providerId = normalizeProviderId(params.providerId);
+        const baseUrl = readRpcOptionalString(params, 'baseUrl')?.trim() || undefined;
+        const hasScope =
+          providerId !== undefined || baseUrl !== undefined || provider !== undefined;
+
+        const existing = hasScope
+          ? modelRegistry.getScoped({
+              modelId,
+              ...(providerId !== undefined ? { providerId } : {}),
+              ...(provider !== undefined ? { provider } : {}),
+              ...(baseUrl !== undefined ? { baseUrl } : {})
+            })
+          : modelRegistry.get(modelId);
         if (!existing) {
           throw new OrchestratorNotFoundError(`Unknown model profile: ${modelId}`);
         }
@@ -2142,11 +1680,34 @@ export class LocalDaemonGateway {
           ...existing,
           effectiveContextLimit
         });
-        const updatedProfile = modelRegistry.setEffectiveContextLimit(
-          modelId,
-          effectiveContextLimit
-        );
-        const existingCfg = this.runtimeSettings?.getConfiguredModel(modelId);
+        const updatedProfile = hasScope
+          ? modelRegistry.setScopedEffectiveContextLimit(
+              {
+                modelId,
+                ...(providerId !== undefined
+                  ? { providerId }
+                  : existing.providerId !== undefined
+                    ? { providerId: existing.providerId }
+                    : {}),
+                provider: provider ?? existing.provider,
+                dialect: existing.dialect,
+                ...(baseUrl !== undefined
+                  ? { baseUrl }
+                  : existing.baseUrl !== undefined
+                    ? { baseUrl: existing.baseUrl }
+                    : {})
+              },
+              effectiveContextLimit
+            )
+          : modelRegistry.setEffectiveContextLimit(modelId, effectiveContextLimit);
+
+        const existingCfg = hasScope
+          ? this.runtimeSettings?.getConfiguredModel(modelId, {
+              ...(providerId !== undefined ? { providerId } : {}),
+              ...(provider !== undefined ? { provider } : {}),
+              ...(baseUrl !== undefined ? { baseUrl } : {})
+            })
+          : this.runtimeSettings?.getConfiguredModel(modelId);
         if (existingCfg && this.runtimeSettings) {
           await this.runtimeSettings.upsertConfiguredModel({
             ...existingCfg,
@@ -2351,7 +1912,14 @@ export class LocalDaemonGateway {
           if (item.thinkingSupport !== undefined) {
             return item.providerId === providerId ? item : { ...item, providerId };
           }
-          const profile = modelRegistry?.get(item.modelId);
+          const profile =
+            modelRegistry?.getScoped({
+              modelId: item.modelId,
+              providerId,
+              provider: item.provider,
+              dialect: item.dialect,
+              baseUrl: item.baseUrl
+            }) ?? modelRegistry?.get(item.modelId);
           const inferred = inferModelThinkingCapabilities(item.modelId, item.provider, item.dialect);
           const thinkingSupport =
             profile?.capabilities.thinkingSupport ?? inferred.thinkingSupport;
@@ -2379,7 +1947,22 @@ export class LocalDaemonGateway {
         'model.removeConfig',
         async (params): Promise<ModelRemoveConfigRpcResult> => {
           const modelId = readRpcRequiredString(params, 'modelId').trim();
-          const removed = await runtimeSettings.removeConfiguredModel(modelId);
+          const providerId = normalizeProviderId(params.providerId);
+          const rawProvider = readRpcOptionalString(params, 'provider');
+          const provider = rawProvider ? requireProvider(rawProvider) : undefined;
+          const baseUrl = readRpcOptionalString(params, 'baseUrl')?.trim() || undefined;
+          const hasScope =
+            providerId !== undefined || provider !== undefined || baseUrl !== undefined;
+          const removed = await runtimeSettings.removeConfiguredModel(
+            modelId,
+            hasScope
+              ? {
+                  ...(providerId !== undefined ? { providerId } : {}),
+                  ...(provider !== undefined ? { provider } : {}),
+                  ...(baseUrl !== undefined ? { baseUrl } : {})
+                }
+              : undefined
+          );
           return { ok: removed, modelId };
         }
       );
@@ -2389,34 +1972,102 @@ export class LocalDaemonGateway {
           'model.updateConfig',
           async (params): Promise<ProviderModelConfigItem> => {
             const modelId = readRpcRequiredString(params, 'modelId').trim();
-            const existingCfg = runtimeSettings.getConfiguredModel(modelId);
-            const existingProfile = modelRegistry.get(modelId);
-
             const rawProvider = readRpcOptionalString(params, 'provider');
+            const explicitProviderId = normalizeProviderId(params.providerId);
+            let explicitBaseUrl: string | null | undefined;
+            if (params.baseUrl !== undefined) {
+              if (params.baseUrl === null) {
+                explicitBaseUrl = null;
+              } else if (typeof params.baseUrl === 'string') {
+                explicitBaseUrl = params.baseUrl.trim();
+              } else {
+                throw new OrchestratorValidationError('RPC parameter "baseUrl" must be a string.');
+              }
+            }
+
+            const hasExplicitScope =
+              explicitProviderId !== undefined ||
+              (typeof explicitBaseUrl === 'string' && explicitBaseUrl.length > 0);
+            const fallbackUnscopedCfg = runtimeSettings.getConfiguredModel(modelId);
+            const builtinProfile = modelRegistry.get(modelId);
+
             const provider = rawProvider
               ? requireProvider(rawProvider)
-              : (existingCfg?.provider ?? existingProfile?.provider);
+              : (fallbackUnscopedCfg?.provider ?? builtinProfile?.provider);
             if (!provider) {
               throw new OrchestratorValidationError(
                 `RPC parameter "provider" is required when configuring unknown model "${modelId}".`
               );
             }
 
+            const normalizedExplicitBaseUrl =
+              typeof explicitBaseUrl === 'string' && explicitBaseUrl.length > 0
+                ? normalizeModelBaseUrl(provider, explicitBaseUrl)
+                : undefined;
+
             const rawDialect = readRpcOptionalString(params, 'dialect');
             if (rawDialect !== undefined && !VALID_DIALECTS.has(rawDialect as ProviderDialect)) {
               throw new OrchestratorValidationError(`Unsupported model dialect: "${rawDialect}".`);
             }
+
+            // P1-16: Look up existing config/profile strictly within the requested (providerId, baseUrl, modelId)
+            // scope when explicit scope fields are supplied, preventing trust-domain bleed across endpoints!
+            const existingCfg = hasExplicitScope
+              ? runtimeSettings.getConfiguredModel(modelId, {
+                  provider,
+                  ...(explicitProviderId !== undefined ? { providerId: explicitProviderId } : {}),
+                  ...(rawDialect !== undefined ? { dialect: rawDialect as ProviderDialect } : {}),
+                  ...(normalizedExplicitBaseUrl !== undefined
+                    ? { baseUrl: normalizedExplicitBaseUrl }
+                    : {})
+                })
+              : fallbackUnscopedCfg;
+
+            let baseUrl: string | undefined;
+            if (explicitBaseUrl === null) {
+              baseUrl = undefined;
+            } else if (normalizedExplicitBaseUrl !== undefined) {
+              baseUrl = normalizedExplicitBaseUrl;
+            } else if (existingCfg?.baseUrl !== undefined) {
+              baseUrl = existingCfg.baseUrl;
+            } else if (!hasExplicitScope) {
+              baseUrl = builtinProfile?.baseUrl;
+            }
+
             const dialect: ProviderDialect =
               (rawDialect as ProviderDialect | undefined) ??
               existingCfg?.dialect ??
-              existingProfile?.dialect ??
+              builtinProfile?.dialect ??
               defaultDialectForProvider(provider);
+
+            const inheritedProviderId =
+              existingCfg?.provider === provider
+                ? existingCfg.providerId
+                : !hasExplicitScope && builtinProfile?.provider === provider
+                  ? builtinProfile.providerId
+                  : undefined;
+            const resolvedProviderId = inferProviderAccountId({
+              provider,
+              providerId: explicitProviderId ?? inheritedProviderId,
+              dialect,
+              baseUrl,
+              modelId
+            });
+
+            const existingScopedProfile = modelRegistry.getScoped({
+              modelId,
+              providerId: resolvedProviderId,
+              provider,
+              dialect,
+              ...(baseUrl !== undefined ? { baseUrl } : {})
+            });
+            const referenceProfile = existingScopedProfile ?? builtinProfile;
 
             const rawDisplayName = readRpcOptionalString(params, 'displayName');
             const displayName =
               rawDisplayName && rawDisplayName.trim().length > 0
                 ? rawDisplayName.trim()
-                : (existingCfg?.displayName ?? existingProfile?.displayName ?? modelId);
+                : (existingCfg?.displayName ?? referenceProfile?.displayName ?? modelId);
 
             let enabled = existingCfg?.enabled ?? false;
             if (params.enabled !== undefined && params.enabled !== null) {
@@ -2429,17 +2080,17 @@ export class LocalDaemonGateway {
             const maxContextWindow =
               readRpcOptionalFiniteNumber(params, 'maxContextWindow') ??
               existingCfg?.maxContextWindow ??
-              existingProfile?.maxContextWindow ??
+              referenceProfile?.maxContextWindow ??
               128_000;
             const maxOutputTokens =
               readRpcOptionalFiniteNumber(params, 'maxOutputTokens') ??
               existingCfg?.maxOutputTokens ??
-              existingProfile?.maxOutputTokens ??
+              referenceProfile?.maxOutputTokens ??
               16_384;
             const effectiveContextLimit =
               readRpcOptionalFiniteNumber(params, 'effectiveContextLimit') ??
               existingCfg?.effectiveContextLimit ??
-              existingProfile?.effectiveContextLimit ??
+              referenceProfile?.effectiveContextLimit ??
               computeDefaultEffectiveContextLimit(maxContextWindow, maxOutputTokens);
 
             let effectiveContextLimitCustomized = existingCfg?.effectiveContextLimitCustomized;
@@ -2464,38 +2115,12 @@ export class LocalDaemonGateway {
                 `Unsupported trustDomain: "${rawTrustDomain}".`
               );
             }
+            // P1-16: Never inherit trustDomain from a differently-scoped profile — only from exact scoped match!
             const trustDomain: ModelTrustDomain =
               (rawTrustDomain as ModelTrustDomain | undefined) ??
               existingCfg?.trustDomain ??
-              existingProfile?.trustDomain ??
+              existingScopedProfile?.trustDomain ??
               'public_cloud';
-
-            let baseUrl: string | undefined = existingCfg?.baseUrl ?? existingProfile?.baseUrl;
-            if (params.baseUrl !== undefined) {
-              if (params.baseUrl === null) {
-                baseUrl = undefined;
-              } else if (typeof params.baseUrl === 'string') {
-                const trimmed = params.baseUrl.trim();
-                baseUrl = trimmed.length > 0 ? normalizeModelBaseUrl(provider, trimmed) : undefined;
-              } else {
-                throw new OrchestratorValidationError('RPC parameter "baseUrl" must be a string.');
-              }
-            }
-
-            const explicitProviderId = normalizeProviderId(params.providerId);
-            const inheritedProviderId =
-              existingCfg?.provider === provider
-                ? existingCfg.providerId
-                : existingProfile?.provider === provider
-                  ? existingProfile.providerId
-                  : undefined;
-            const resolvedProviderId = inferProviderAccountId({
-              provider,
-              providerId: explicitProviderId ?? inheritedProviderId,
-              dialect,
-              baseUrl,
-              modelId
-            });
 
             const rawThinkingSupport = readRpcOptionalString(params, 'thinkingSupport');
             if (
@@ -2516,7 +2141,7 @@ export class LocalDaemonGateway {
             const thinkingSupport: ThinkingSupportMode =
               (rawThinkingSupport as ThinkingSupportMode | undefined) ??
               existingCfg?.thinkingSupport ??
-              existingProfile?.capabilities.thinkingSupport ??
+              referenceProfile?.capabilities.thinkingSupport ??
               inferredThinking.thinkingSupport;
 
             const supportedReasoningEfforts: ExplicitReasoningEffort[] | undefined =
@@ -2526,9 +2151,9 @@ export class LocalDaemonGateway {
                   : existingCfg?.supportedReasoningEfforts &&
                       existingCfg.supportedReasoningEfforts.length > 0
                     ? [...existingCfg.supportedReasoningEfforts]
-                    : existingProfile?.capabilities.supportedReasoningEfforts &&
-                        existingProfile.capabilities.supportedReasoningEfforts.length > 0
-                      ? [...existingProfile.capabilities.supportedReasoningEfforts]
+                    : referenceProfile?.capabilities.supportedReasoningEfforts &&
+                        referenceProfile.capabilities.supportedReasoningEfforts.length > 0
+                      ? [...referenceProfile.capabilities.supportedReasoningEfforts]
                       : inferredThinking.supportedReasoningEfforts ?? [...DEFAULT_REASONING_EFFORTS]
                 : undefined;
 
@@ -2536,7 +2161,7 @@ export class LocalDaemonGateway {
               thinkingSupport === 'effort_levels' && !clearingDefaultEffort
                 ? (explicitDefaultEffort ??
                   existingCfg?.defaultReasoningEffort ??
-                  existingProfile?.capabilities.defaultReasoningEffort ??
+                  referenceProfile?.capabilities.defaultReasoningEffort ??
                   inferredThinking.defaultReasoningEffort)
                 : undefined;
             const defaultReasoningEffort: ExplicitReasoningEffort | undefined =
@@ -2573,19 +2198,21 @@ export class LocalDaemonGateway {
               effectiveContextLimit,
               maxOutputTokens,
               capabilities: {
-                tools: existingProfile?.capabilities.tools ?? true,
+                tools: referenceProfile?.capabilities.tools ?? true,
                 thinking: thinkingSupport !== 'none',
                 vision:
-                  existingProfile?.capabilities.vision ??
+                  referenceProfile?.capabilities.vision ??
                   (provider === 'anthropic' || provider === 'gemini'),
-                promptCaching: existingProfile?.capabilities.promptCaching ?? true,
+                promptCaching: referenceProfile?.capabilities.promptCaching ?? true,
                 thinkingSupport,
                 ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
                 ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {})
               },
-              ...(existingProfile?.pricingPerMillion
-                ? { pricingPerMillion: existingProfile.pricingPerMillion }
-                : {}),
+              ...(existingScopedProfile?.pricingPerMillion
+                ? { pricingPerMillion: existingScopedProfile.pricingPerMillion }
+                : !hasExplicitScope && builtinProfile?.pricingPerMillion
+                  ? { pricingPerMillion: builtinProfile.pricingPerMillion }
+                  : {}),
               trustDomain,
               ...(baseUrl !== undefined ? { baseUrl } : {})
             };
@@ -2614,392 +2241,15 @@ export class LocalDaemonGateway {
             };
 
             const persisted = await runtimeSettings.upsertConfiguredModel(item);
-            modelRegistry.register(nextProfile);
+            if (hasExplicitScope) {
+              modelRegistry.registerScoped(nextProfile);
+            } else {
+              modelRegistry.register(nextProfile);
+            }
             return persisted;
           }
         );
       }
-    }
-
-    const kbEngine = this.knowledgeEngine;
-    const kbStore = this.knowledgeStore;
-    const kbIngestion = this.knowledgeIngestion;
-
-    if (kbEngine || kbStore) {
-      this.registerMethod('kb.listCollections', async (params) => {
-        const rawScope = readRpcOptionalString(params, 'scope');
-        if (rawScope !== undefined && !VALID_KB_SCOPES.has(rawScope as KnowledgeScope)) {
-          throw new OrchestratorValidationError(
-            `RPC parameter "scope" must be "global" or "project", got "${rawScope}".`
-          );
-        }
-        const projectId = readRpcOptionalString(params, 'projectId');
-        const filter = {
-          ...(rawScope !== undefined ? { scope: rawScope as KnowledgeScope } : {}),
-          ...(projectId !== undefined ? { projectId } : {})
-        };
-        if (kbEngine) {
-          return kbEngine.listCollections(filter);
-        }
-        return kbStore!.listCollections(filter);
-      });
-
-      this.registerMethod('kb.listDocuments', async (params) => {
-        const collectionId = readRpcRequiredString(params, 'collectionId');
-        const rawStatus = readRpcOptionalString(params, 'status');
-        if (
-          rawStatus !== undefined &&
-          !VALID_TEMPORAL_STATUSES.has(rawStatus as TemporalDocStatus)
-        ) {
-          throw new OrchestratorValidationError(
-            `RPC parameter "status" must be "active", "superseded", or "archived", got "${rawStatus}".`
-          );
-        }
-        const allowedTiers = readRpcOptionalClearanceTiers(params, 'allowedTiers');
-        const options = {
-          ...(rawStatus !== undefined ? { status: rawStatus as TemporalDocStatus } : {}),
-          ...(allowedTiers !== undefined ? { allowedTiers } : {})
-        };
-        if (kbEngine) {
-          return kbEngine.listDocuments(collectionId, options);
-        }
-        return kbStore!.listDocuments(collectionId, options);
-      });
-
-      this.registerMethod('kb.deleteDocument', async (params) => {
-        const docId = readRpcRequiredString(params, 'docId');
-        const deleted = kbEngine
-          ? await kbEngine.deleteDocument(docId)
-          : kbStore!.deleteDocument(docId);
-        return { ok: true, docId, deleted };
-      });
-
-      this.registerMethod('kb.deleteCollection', async (params) => {
-        const collectionId = readRpcRequiredString(params, 'collectionId');
-        const deleted = kbEngine
-          ? await kbEngine.deleteCollection(collectionId)
-          : kbStore!.deleteCollection(collectionId);
-        return { ok: true, collectionId, deleted };
-      });
-    }
-
-    if (kbStore) {
-      this.registerMethod('kb.createCollection', (params) => {
-        const name = readRpcRequiredString(params, 'name');
-        const rawScope = readRpcRequiredString(params, 'scope');
-        if (!VALID_KB_SCOPES.has(rawScope as KnowledgeScope)) {
-          throw new OrchestratorValidationError(
-            `RPC parameter "scope" must be "global" or "project", got "${rawScope}".`
-          );
-        }
-        const scope = rawScope as KnowledgeScope;
-        const projectId = readRpcOptionalString(params, 'projectId');
-        if (scope === 'project' && (!projectId || projectId.trim().length === 0)) {
-          throw new OrchestratorValidationError(
-            'RPC parameter "projectId" is required when creating a project-scoped collection.'
-          );
-        }
-        const rawTier = readRpcRequiredString(params, 'defaultTier');
-        if (!VALID_CLEARANCE_TIERS.has(rawTier as AccessClearanceTier)) {
-          throw new OrchestratorValidationError(
-            `RPC parameter "defaultTier" must be "public", "internal", or "confidential", got "${rawTier}".`
-          );
-        }
-        const collectionId =
-          readRpcOptionalString(params, 'collectionId')?.trim() ||
-          `col_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-        const activeEmbedder = this.kbEmbeddingController?.getActiveEmbedder();
-        const embeddingModel =
-          readRpcOptionalString(params, 'embeddingModel')?.trim() ||
-          activeEmbedder?.modelId ||
-          this.defaultEmbeddingModel;
-        const embeddingDim =
-          readRpcOptionalFiniteNumber(params, 'embeddingDim') ??
-          activeEmbedder?.dimensions ??
-          this.defaultEmbeddingDim;
-
-        return kbStore.createCollection({
-          collectionId,
-          name,
-          scope,
-          ...(projectId !== undefined ? { projectId } : {}),
-          defaultTier: rawTier as AccessClearanceTier,
-          embeddingModel,
-          embeddingDim: Math.floor(embeddingDim)
-        });
-      });
-    }
-
-    if (kbIngestion) {
-      this.registerMethod('kb.ingestDocument', async (params) => {
-        const collectionId = readRpcRequiredString(params, 'collectionId');
-        const lineageId = readRpcRequiredString(params, 'lineageId');
-        const title = readRpcRequiredString(params, 'title');
-        const version = readRpcRequiredString(params, 'version');
-        const effectiveFrom = readRpcRequiredString(params, 'effectiveFrom');
-        const rawTier = readRpcRequiredString(params, 'accessTier');
-        if (!VALID_CLEARANCE_TIERS.has(rawTier as AccessClearanceTier)) {
-          throw new OrchestratorValidationError(
-            `RPC parameter "accessTier" must be "public", "internal", or "confidential", got "${rawTier}".`
-          );
-        }
-        const sourceUri = readRpcRequiredString(params, 'sourceUri');
-        const content = readRpcRequiredString(params, 'content');
-        const changeSummary = readRpcOptionalString(params, 'changeSummary');
-
-        return kbIngestion.ingestDocument({
-          collectionId,
-          lineageId,
-          title,
-          version,
-          effectiveFrom,
-          accessTier: rawTier as AccessClearanceTier,
-          sourceUri,
-          content,
-          ...(changeSummary !== undefined ? { changeSummary } : {})
-        });
-      });
-
-      this.registerMethod('kb.ingestFile', async (params): Promise<KbIngestFileRpcResult> => {
-        const collectionId = readRpcRequiredString(params, 'collectionId');
-        const fileName = readRpcRequiredString(params, 'fileName').trim();
-        const rawFilePath = readRpcOptionalString(params, 'filePath')?.trim();
-        const rawContentBase64 = readRpcOptionalString(params, 'contentBase64');
-        const rawContentText = readRpcOptionalString(params, 'contentText');
-
-        let bytes: Uint8Array;
-        let sourceUri: string;
-
-        if (rawFilePath && rawFilePath.length > 0) {
-          const resolved = resolvePath(rawFilePath);
-          const lowerBase = basename(resolved).toLowerCase();
-          if (lowerBase === 'provider-credentials.json' || lowerBase === 'vault-key.bin') {
-            throw new OrchestratorValidationError(
-              'Refusing to ingest private daemon credential storage files.'
-            );
-          }
-          const fileStat = await stat(resolved).catch(() => undefined);
-          if (!fileStat) {
-            throw new OrchestratorNotFoundError(`File not found: ${resolved}`);
-          }
-          if (!fileStat.isFile()) {
-            throw new OrchestratorValidationError(`Path is not a readable file: ${resolved}`);
-          }
-          if (fileStat.size > MAX_KB_INGEST_FILE_BYTES) {
-            throw new OrchestratorValidationError(
-              `File "${fileName}" exceeds the 20 MiB knowledge ingestion limit (${fileStat.size} bytes).`
-            );
-          }
-          const buf = await readFile(resolved);
-          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-          sourceUri = `file://${resolved}`;
-        } else if (rawContentBase64 !== undefined) {
-          const buf = Buffer.from(rawContentBase64, 'base64');
-          if (buf.byteLength > MAX_KB_INGEST_FILE_BYTES) {
-            throw new OrchestratorValidationError(
-              `File "${fileName}" exceeds the 20 MiB knowledge ingestion limit.`
-            );
-          }
-          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-          sourceUri = `upload://${fileName}`;
-        } else if (rawContentText !== undefined) {
-          const buf = Buffer.from(rawContentText, 'utf8');
-          if (buf.byteLength > MAX_KB_INGEST_FILE_BYTES) {
-            throw new OrchestratorValidationError(
-              `File "${fileName}" exceeds the 20 MiB knowledge ingestion limit.`
-            );
-          }
-          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-          sourceUri = `upload://${fileName}`;
-        } else {
-          throw new OrchestratorValidationError(
-            'RPC method "kb.ingestFile" requires at least one of "filePath", "contentBase64", or "contentText".'
-          );
-        }
-
-        let extracted: ExtractedDocumentResult;
-        try {
-          extracted = extractDocumentTextFromBuffer(bytes, fileName);
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          throw new OrchestratorValidationError(
-            `Failed to extract text from "${fileName}": ${detail}`
-          );
-        }
-
-        if (extracted.text.trim().length === 0) {
-          throw new OrchestratorValidationError(
-            extracted.warning ?? `No extractable text found in "${fileName}".`
-          );
-        }
-
-        const rawTier = readRpcOptionalString(params, 'accessTier');
-        if (rawTier !== undefined && !VALID_CLEARANCE_TIERS.has(rawTier as AccessClearanceTier)) {
-          throw new OrchestratorValidationError(
-            `RPC parameter "accessTier" must be "public", "internal", or "confidential", got "${rawTier}".`
-          );
-        }
-        const collectionMeta = kbStore?.getCollection(collectionId);
-        const accessTier: AccessClearanceTier =
-          (rawTier as AccessClearanceTier | undefined) ?? collectionMeta?.defaultTier ?? 'internal';
-
-        const baseTitle = basename(fileName, extname(fileName)).trim() || fileName;
-        const title = readRpcOptionalString(params, 'title')?.trim() || baseTitle;
-        const version = readRpcOptionalString(params, 'version')?.trim() || 'v1';
-        const effectiveFrom =
-          readRpcOptionalString(params, 'effectiveFrom')?.trim() ||
-          new Date().toISOString().slice(0, 10);
-        const explicitLineage = readRpcOptionalString(params, 'lineageId')?.trim();
-        const slug = baseTitle
-          .toLowerCase()
-          .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-')
-          .replace(/^-+|-+$/g, '')
-          .slice(0, 36);
-        const lineageHash = createHash('sha256').update(fileName).digest('hex').slice(0, 8);
-        const lineageId =
-          explicitLineage && explicitLineage.length > 0
-            ? explicitLineage
-            : `file_${slug || 'doc'}_${lineageHash}`;
-        const changeSummary = readRpcOptionalString(params, 'changeSummary');
-
-        const ingestResult = await kbIngestion.ingestDocument({
-          collectionId,
-          lineageId,
-          title,
-          version,
-          effectiveFrom,
-          accessTier,
-          sourceUri,
-          content: extracted.text,
-          ...(changeSummary !== undefined ? { changeSummary } : {})
-        });
-
-        return {
-          ...ingestResult,
-          format: extracted.format,
-          extractedChars: extracted.text.length,
-          ...(extracted.pageCount !== undefined ? { pageCount: extracted.pageCount } : {}),
-          ...(extracted.warning !== undefined ? { warning: extracted.warning } : {})
-        };
-      });
-    }
-
-    const kbEmbeddingController = this.kbEmbeddingController;
-    if (kbEmbeddingController) {
-      this.registerMethod('kb.getEmbeddingConfig', (): KbGetEmbeddingConfigRpcResult => {
-        return kbEmbeddingController.getConfig();
-      });
-
-      this.registerMethod(
-        'kb.updateEmbeddingConfig',
-        async (params): Promise<KbUpdateEmbeddingConfigRpcResult> => {
-          const rawMode = readRpcRequiredString(params, 'mode');
-          if (!VALID_EMBEDDING_MODES.has(rawMode as EmbeddingProviderMode)) {
-            throw new OrchestratorValidationError(
-              `RPC parameter "mode" must be auto|openai-compat|gemini|hash, got "${rawMode}".`
-            );
-          }
-          const readNullableString = (field: string): string | null | undefined => {
-            if (!(field in params)) {
-              return undefined;
-            }
-            const val = params[field];
-            if (val === null) {
-              return null;
-            }
-            if (val === undefined) {
-              return undefined;
-            }
-            if (typeof val !== 'string') {
-              throw new OrchestratorValidationError(
-                `RPC parameter "${field}" must be a string or null.`
-              );
-            }
-            return val;
-          };
-          const readNullableNumber = (field: string): number | null | undefined => {
-            if (!(field in params)) {
-              return undefined;
-            }
-            const val = params[field];
-            if (val === null) {
-              return null;
-            }
-            if (val === undefined) {
-              return undefined;
-            }
-            if (typeof val !== 'number' || !Number.isFinite(val)) {
-              throw new OrchestratorValidationError(
-                `RPC parameter "${field}" must be a finite number or null.`
-              );
-            }
-            return val;
-          };
-
-          const baseUrl = readNullableString('baseUrl');
-          const model = readNullableString('model');
-          const credentialProviderId = readNullableString('credentialProviderId');
-          const dimensions = readNullableNumber('dimensions');
-
-          return kbEmbeddingController.updateConfig({
-            mode: rawMode as EmbeddingProviderMode,
-            ...(baseUrl !== undefined ? { baseUrl } : {}),
-            ...(model !== undefined ? { model } : {}),
-            ...(credentialProviderId !== undefined ? { credentialProviderId } : {}),
-            ...(dimensions !== undefined ? { dimensions } : {})
-          });
-        }
-      );
-    }
-
-    if (kbEngine) {
-      this.registerMethod('kb.search', async (params) => {
-        const projectId = readRpcRequiredString(params, 'projectId');
-        const query = readRpcRequiredString(params, 'query');
-        const allowedTiers = readRpcOptionalClearanceTiers(params, 'allowedTiers') ?? [
-          ...ALL_CLEARANCE_TIERS
-        ];
-        const rawScope = readRpcOptionalString(params, 'scope');
-        if (rawScope !== undefined && !VALID_KB_SCOPES.has(rawScope as KnowledgeScope)) {
-          throw new OrchestratorValidationError(
-            `RPC parameter "scope" must be "global" or "project", got "${rawScope}".`
-          );
-        }
-        const lineageId = readRpcOptionalString(params, 'lineageId');
-        const asOfDate = readRpcOptionalString(params, 'asOfDate');
-        const topK = readRpcOptionalFiniteNumber(params, 'topK');
-
-        return kbEngine.search({
-          projectId,
-          query,
-          allowedTiers,
-          ...(rawScope !== undefined ? { scope: rawScope as KnowledgeScope } : {}),
-          ...(lineageId !== undefined ? { lineageId } : {}),
-          ...(asOfDate !== undefined ? { asOfDate } : {}),
-          ...(topK !== undefined ? { topK } : {})
-        });
-      });
-
-      this.registerMethod('kb.history', async (params) => {
-        const lineageId = readRpcRequiredString(params, 'lineageId');
-        const projectId = readRpcOptionalString(params, 'projectId');
-        const allowedTiers = readRpcOptionalClearanceTiers(params, 'allowedTiers') ?? [
-          ...ALL_CLEARANCE_TIERS
-        ];
-        return kbEngine.getLineageHistory(lineageId, allowedTiers, projectId);
-      });
-
-      this.registerMethod('kb.readSection', async (params) => {
-        const docId = readRpcRequiredString(params, 'docId');
-        const sectionId = readRpcRequiredString(params, 'sectionId');
-        const projectId = readRpcOptionalString(params, 'projectId');
-        const allowedTiers = readRpcOptionalClearanceTiers(params, 'allowedTiers');
-        const section = await kbEngine.readSection(docId, sectionId, {
-          ...(projectId !== undefined ? { projectId } : {}),
-          ...(allowedTiers !== undefined ? { allowedTiers } : {})
-        });
-        return section ?? null;
-      });
     }
   }
 
@@ -3084,7 +2334,8 @@ export class LocalDaemonGateway {
       res.writeHead(204, {
         ...corsHeaders,
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type, Last-Event-ID',
+        'Access-Control-Allow-Headers':
+          'Authorization, Content-Type, Last-Event-ID, X-Fugue-Project-Cursors',
         'Access-Control-Max-Age': '600'
       });
       res.end();
@@ -3330,7 +2581,28 @@ export class LocalDaemonGateway {
       return;
     }
 
-    if (!isGlobalScope && projectId) {
+    let globalCursors: Map<string, number> | undefined;
+    if (isGlobalScope) {
+      const parsedCursors = parseGlobalProjectCursors(
+        req.headers['x-fugue-project-cursors'],
+        url.searchParams.get('cursors')
+      );
+      if ('error' in parsedCursors) {
+        writeJson(
+          res,
+          400,
+          {
+            error: 'INVALID_PROJECT_CURSORS',
+            message: parsedCursors.error
+          },
+          corsHeaders
+        );
+        return;
+      }
+      if (parsedCursors.provided) {
+        globalCursors = parsedCursors.cursors;
+      }
+    } else if (projectId) {
       let project = this.orchestrator.store.getProject(projectId);
       if (!project && projectId === GENERAL_WORKSPACE_PROJECT_ID && this.generalWorkspaceRoot) {
         project = await this.orchestrator.ensureGeneralWorkspace(this.generalWorkspaceRoot);
@@ -3347,7 +2619,7 @@ export class LocalDaemonGateway {
     }
 
     // Immediately evict & destroy any previous SSE socket for the same clientId so
-    // macOS WKWebView (6-connection HTTP/1.1 pool limit) releases its slot immediately.
+    // macOS WKWebView / Chromium connection pools release their slot immediately.
     if (clientId) {
       const prior = this.sseClientsByClientId.get(clientId);
       if (prior) {
@@ -3374,7 +2646,13 @@ export class LocalDaemonGateway {
     const highestSentSeqByProject = new Map<string, number>();
     if (!isGlobalScope && projectId) {
       highestSentSeqByProject.set(projectId, lastSeenSeq);
+    } else if (isGlobalScope && globalCursors) {
+      for (const [projId, seq] of globalCursors.entries()) {
+        highestSentSeqByProject.set(projId, seq);
+      }
     }
+
+    const shouldReplayGlobal = isGlobalScope && globalCursors !== undefined;
 
     const client: SseClient = {
       scope: isGlobalScope ? 'all' : 'project',
@@ -3383,7 +2661,7 @@ export class LocalDaemonGateway {
       req,
       res,
       highestSentSeqByProject,
-      replaying: !isGlobalScope,
+      replaying: !isGlobalScope || shouldReplayGlobal,
       buffer: [],
       closed: false
     };
@@ -3400,10 +2678,60 @@ export class LocalDaemonGateway {
     res.once('error', onDisconnect);
 
     if (isGlobalScope) {
-      if (!res.writableEnded) {
+      if (!shouldReplayGlobal) {
+        if (!res.writableEnded) {
+          try {
+            res.write(
+              `: subscribed scope=all${clientId ? ` clientId=${clientId}` : ''}\n\n`
+            );
+          } catch {
+            this.removeSseClient(client, true);
+          }
+        }
+        return;
+      }
+
+      // ARCH-01 / P1-13: Gap-free per-project cursor catch-up replay across all projects while
+      // buffering concurrent live events, then draining & deduplicating strictly by (projectId, seq).
+      const replayProjectIds = new Set<string>();
+      for (const project of this.orchestrator.store.listProjects()) {
+        replayProjectIds.add(project.projectId);
+      }
+      if (this.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) {
+        replayProjectIds.add(GENERAL_WORKSPACE_PROJECT_ID);
+      }
+      for (const cursorProjectId of globalCursors!.keys()) {
+        replayProjectIds.add(cursorProjectId);
+      }
+
+      const queues: EventEnvelope[][] = [];
+      for (const pid of replayProjectIds) {
+        const afterSeq = globalCursors!.get(pid) ?? 0;
+        const events = this.orchestrator.listEventsSince(pid, afterSeq);
+        if (events.length > 0) {
+          queues.push(events);
+        }
+      }
+
+      const mergedBacklog = mergeProjectBacklogQueues(queues);
+      for (const env of mergedBacklog) {
+        if (!this.writeSseEnvelope(client, env)) {
+          return;
+        }
+      }
+
+      client.replaying = false;
+      for (const buffered of client.buffer) {
+        if (!this.writeSseEnvelope(client, buffered)) {
+          return;
+        }
+      }
+      client.buffer.length = 0;
+
+      if (mergedBacklog.length === 0 && !client.closed && !res.writableEnded) {
         try {
           res.write(
-            `: subscribed scope=all${clientId ? ` clientId=${clientId}` : ''}\n\n`
+            `: subscribed scope=all replayed=0${clientId ? ` clientId=${clientId}` : ''}\n\n`
           );
         } catch {
           this.removeSseClient(client, true);

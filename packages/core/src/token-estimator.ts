@@ -9,6 +9,8 @@ const SYSTEM_PROMPT_OVERHEAD_TOKENS = 4;
 const MESSAGE_OVERHEAD_TOKENS = 4;
 const TOOL_DEFINITION_OVERHEAD_TOKENS = 12;
 const TOOL_BLOCK_OVERHEAD_TOKENS = 8;
+/** Fixed conservative token estimate per canonical multimodal image block (independent of base64 byte length). */
+export const DEFAULT_IMAGE_BLOCK_TOKENS = 800;
 
 export interface TokenEstimatorOptions {
   /** Initial EMA calibration multiplier (default: 1.05). */
@@ -209,6 +211,8 @@ export class DynamicTokenEstimator {
         return this.estimateRaw(block.text);
       case 'thinking':
         return this.estimateRaw(block.thinking);
+      case 'image':
+        return DEFAULT_IMAGE_BLOCK_TOKENS;
       case 'tool_call': {
         const serializedArgs =
           block.rawArgumentsJson !== undefined

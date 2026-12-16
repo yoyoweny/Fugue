@@ -9,9 +9,11 @@
     "node": ">=22.0.0"
   },
   "scripts": {
+    "dev": "pnpm --filter @fugue/desktop dev",
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
+    "evals": "pnpm --filter @fugue/evals test",
     "security:scan": "bash scripts/check-hygiene.sh",
     "remote:sync": "bash scripts/remote-dev.sh sync",
     "remote:verify": "bash scripts/remote-dev.sh verify"

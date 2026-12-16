@@ -115,6 +115,8 @@ export function TerminalPane({
   isResizingRef.current = isResizing;
   const fallbackCmdRef = useRef(onRunFallbackCommand);
   fallbackCmdRef.current = onRunFallbackCommand;
+  const webFallbackNoticeRef = useRef(m.rightPanel.terminal.webFallbackNotice);
+  webFallbackNoticeRef.current = m.rightPanel.terminal.webFallbackNotice;
 
   const [spawnAttempt, setSpawnAttempt] = useState(0);
   const [exitedCode, setExitedCode] = useState<number | null | undefined>(undefined);
@@ -242,12 +244,21 @@ export function TerminalPane({
         unlistenExit = offExit;
 
         try {
-          await ptySpawn({
+          const attach = await ptySpawn({
             sessionId,
             cwd: cwd || '.',
             cols: term.cols,
-            rows: term.rows
+            rows: term.rows,
+            forceRestart: spawnAttempt > 0
           });
+          if (!disposed) {
+            if (attach.attached && attach.bufferedOutput) {
+              term.write(attach.bufferedOutput);
+            }
+            if (attach.exitedCode !== null) {
+              setExitedCode(attach.exitedCode);
+            }
+          }
         } catch (err) {
           if (!disposed) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -284,7 +295,7 @@ export function TerminalPane({
     const history: string[] = [];
     let historyCursor = -1;
 
-    term.writeln(`\x1b[90m${m.rightPanel.terminal.webFallbackNotice}\x1b[0m`);
+    term.writeln(`\x1b[90m${webFallbackNoticeRef.current}\x1b[0m`);
     writePrompt();
 
     const dataDisposable = term.onData((chunk) => {
@@ -405,8 +416,8 @@ export function TerminalPane({
       termRef.current = null;
       fitRef.current = null;
     };
-    // Intentionally respawn only on sessionId / cwd / explicit restart
-  }, [sessionId, cwd, nativeSupported, spawnAttempt, fitAndSyncPty, m.rightPanel.terminal.webFallbackNotice]);
+    // Intentionally attach/respawn only on sessionId / cwd / explicit restart (never locale change!)
+  }, [sessionId, cwd, nativeSupported, spawnAttempt, fitAndSyncPty]);
 
   // Pause per-pixel xterm FitAddon/ptyResize thrashing during live splitter drag; refit cleanly on release
   useEffect(() => {

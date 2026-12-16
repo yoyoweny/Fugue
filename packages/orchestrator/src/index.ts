@@ -138,10 +138,50 @@ export {
   listWorkspaceTree,
   readWorkspaceFile,
   runWorkspaceTerminalCommand,
+  sanitizeChildProcessEnv,
   type ListWorkspaceTreeOptions,
   type ReadWorkspaceFileOptions,
   type RunWorkspaceTerminalCommandOptions
 } from './workspace-inspector.js';
+
+export {
+  ForkRewindService,
+  type ForkRewindServiceDeps,
+  type RewindableSessionView
+} from './fork-rewind-service.js';
+
+export {
+  InteractionRegistry,
+  makeInteractionKey,
+  type InteractionRegistryDeps,
+  type PendingApprovalEntry,
+  type PendingChoiceEntry
+} from './interaction-registry.js';
+
+export {
+  extractLastUserPromptFromRequestSnapshot,
+  extractTextFromRequestMessageContent,
+  migrateAndPruneLegacyEventDeltas,
+  reconstructLegacyChatItemsFromEvents,
+  type LegacyDeltaMigrationSummary
+} from './legacy-migration.js';
+
+export {
+  isBlockedSensitiveKbPath,
+  registerKnowledgeBaseRpcMethods,
+  type KbRpcRegistrationContext
+} from './rpc/kb-rpc.js';
+
+export {
+  inspectAgentWorktreeDeleteSafety,
+  registerProjectAndAgentRpcMethods,
+  type ProjectRpcRegistrationContext
+} from './rpc/project-rpc.js';
+
+export {
+  registerWorkspaceRpcMethods,
+  type WorkspaceRpcRegistrationContext
+} from './rpc/workspace-rpc.js';
 
 export {
   resolveConfiguredEmbeddingProvider,

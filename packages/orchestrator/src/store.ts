@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
   createEventEnvelope,
   normalizeExecutionPermissionMode,
@@ -13,11 +13,13 @@ import {
   type BlackboardTask,
   type BoardMessage,
   type CanonicalMessage,
+  type ChatImageAttachment,
   type CollabGroup,
   type CollabGroupMember,
   type ContentBlock,
   type EventEnvelope,
   type ExecutionPermissionMode,
+  type ImageAttachmentMimeType,
   type MessageRole,
   type PersistedChatItem,
   type PersistedInspectorTurn,
@@ -33,6 +35,11 @@ import {
   type TaskStatus,
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
+import {
+  migrateAndPruneLegacyEventDeltas,
+  reconstructLegacyChatItemsFromEvents,
+  type LegacyDeltaMigrationSummary
+} from './legacy-migration.js';
 
 export interface OrchestratorStoreOptions {
   /** SQLite database file path or ':memory:' for in-memory storage. */
@@ -313,74 +320,6 @@ function inferRunIdFromMessageId(messageId: string): string | undefined {
   return match?.[1];
 }
 
-function extractTextFromRequestMessageContent(content: unknown): string {
-  if (typeof content === 'string') {
-    return content;
-  }
-  if (Array.isArray(content)) {
-    const parts: string[] = [];
-    for (const part of content) {
-      if (
-        typeof part === 'object' &&
-        part !== null &&
-        'type' in part &&
-        (part as { type?: unknown }).type === 'text' &&
-        'text' in part &&
-        typeof (part as { text?: unknown }).text === 'string'
-      ) {
-        parts.push((part as { text: string }).text);
-      }
-    }
-    return parts.join('\n');
-  }
-  return '';
-}
-
-function extractLastUserPromptFromRequestSnapshot(
-  snapshot: { body?: Record<string, unknown> } | undefined
-): string | undefined {
-  const body = snapshot?.body;
-  if (!body || typeof body !== 'object') {
-    return undefined;
-  }
-  // OpenAI-compat / Anthropic shape: body.messages[]
-  const rawMessages = body['messages'];
-  if (Array.isArray(rawMessages)) {
-    for (let i = rawMessages.length - 1; i >= 0; i -= 1) {
-      const entry = rawMessages[i];
-      if (typeof entry === 'object' && entry !== null && (entry as { role?: unknown }).role === 'user') {
-        const text = extractTextFromRequestMessageContent((entry as { content?: unknown }).content).trim();
-        if (text.length > 0) {
-          return text;
-        }
-      }
-    }
-  }
-  // Gemini shape: body.contents[]
-  const rawContents = body['contents'];
-  if (Array.isArray(rawContents)) {
-    for (let i = rawContents.length - 1; i >= 0; i -= 1) {
-      const entry = rawContents[i];
-      if (typeof entry === 'object' && entry !== null && (entry as { role?: unknown }).role === 'user') {
-        const parts = (entry as { parts?: unknown }).parts;
-        if (Array.isArray(parts)) {
-          const texts = parts
-            .map((p) =>
-              typeof p === 'object' && p !== null && typeof (p as { text?: unknown }).text === 'string'
-                ? (p as { text: string }).text
-                : ''
-            )
-            .filter((t) => t.length > 0);
-          if (texts.length > 0) {
-            return texts.join('\n').trim();
-          }
-        }
-      }
-    }
-  }
-  return undefined;
-}
-
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
   project_id          TEXT PRIMARY KEY,
@@ -529,6 +468,12 @@ interface CachedSessionMessageRow {
   turnIndex: number;
   blocksJson: string;
   createdAt: number;
+  msgRef?: CanonicalMessage;
+}
+
+interface AgentSessionMessageCache {
+  bySeq: Map<number, CachedSessionMessageRow>;
+  byId: Map<string, CachedSessionMessageRow>;
 }
 
 const VALID_SWARM_STATUSES = new Set<SwarmSessionSnapshot['status']>([
@@ -571,8 +516,10 @@ export class OrchestratorStore {
   private readonly dbPath: string;
   private readonly liveSeqByProject = new Map<string, number>();
   private readonly ephemeralDeltasByProject = new Map<string, EventEnvelope[]>();
-  private readonly persistedMessagesByAgent = new Map<string, Map<number, CachedSessionMessageRow>>();
+  private readonly persistedMessagesByAgent = new Map<string, AgentSessionMessageCache>();
+  private upsertSessionMessageStmt?: StatementSync;
   private lastSessionWriteCount = 0;
+  private readonly startupMigrationSummary: LegacyDeltaMigrationSummary;
   private txDepth = 0;
   private closed = false;
 
@@ -630,18 +577,24 @@ export class OrchestratorStore {
           );`
     );
 
-    // v0.3.2 storage hygiene: reclaim legacy pre-v0.3.2 per-token message.delta bloat on startup
-    // while keeping monotonic projects.last_event_seq and all durable audit/session records intact.
-    const legacyDeltaRow = this.db
-      .prepare("SELECT COUNT(*) AS total FROM event_log WHERE event_type = 'message.delta'")
-      .get() as SqlRow | undefined;
-    const legacyDeltaCount = legacyDeltaRow ? asNumber(legacyDeltaRow.total, 'total') : 0;
-    if (legacyDeltaCount > 1_000) {
-      this.withTransaction(() => {
-        this.db.prepare("DELETE FROM event_log WHERE event_type = 'message.delta'").run();
-      });
+    // P0-05: Transactionally reconstruct & verify any legacy event_log-only runs into
+    // session_messages BEFORE pruning > 1,000 message.delta rows on startup.
+    this.startupMigrationSummary = migrateAndPruneLegacyEventDeltas(
+      this.db,
+      (fn) => this.withTransaction(fn),
+      1_000
+    );
+    if (this.startupMigrationSummary.prunedDeltaRows > 0) {
       this.checkpointWal();
     }
+  }
+
+  get legacyMigrationSummary(): LegacyDeltaMigrationSummary {
+    return this.startupMigrationSummary;
+  }
+
+  get lastMessageWriteCount(): number {
+    return this.lastSessionWriteCount;
   }
 
   get path(): string {
@@ -1643,66 +1596,9 @@ export class OrchestratorStore {
     return this.lastSessionWriteCount;
   }
 
-  private loadPersistedSessionRows(agentId: string): Map<number, CachedSessionMessageRow> {
-    const existing = this.persistedMessagesByAgent.get(agentId);
-    if (existing) {
-      return existing;
-    }
-    const rows = this.db
-      .prepare(
-        `SELECT seq_order, message_id, run_id, model_id, origin_provider,
-                role, turn_index, blocks_json, created_at
-           FROM session_messages
-          WHERE agent_id = ?
-          ORDER BY seq_order ASC`
-      )
-      .all(agentId) as SqlRow[];
-    const map = new Map<number, CachedSessionMessageRow>();
-    for (const row of rows) {
-      const seqOrder = asNumber(row.seq_order, 'seq_order');
-      const rawOrigin = asOptionalString(row.origin_provider);
-      const originProvider =
-        rawOrigin !== undefined && VALID_PROVIDER_FAMILIES.has(rawOrigin as ProviderFamily)
-          ? (rawOrigin as ProviderFamily)
-          : null;
-      map.set(seqOrder, {
-        messageId: asString(row.message_id, 'message_id'),
-        runId: asOptionalString(row.run_id) ?? null,
-        modelId: asOptionalString(row.model_id) ?? null,
-        originProvider,
-        role: asString(row.role, 'role') as MessageRole,
-        turnIndex: asNumber(row.turn_index, 'turn_index'),
-        blocksJson: asString(row.blocks_json, 'blocks_json'),
-        createdAt: asNumber(row.created_at, 'created_at')
-      });
-    }
-    this.persistedMessagesByAgent.set(agentId, map);
-    return map;
-  }
-
-  replaceAgentMessages(params: {
-    projectId: string;
-    agentId: string;
-    messages: readonly CanonicalMessage[];
-    runId?: string;
-    modelId?: string;
-  }): void {
-    let writeCount = 0;
-    this.withTransaction(() => {
-      const cachedRows = this.loadPersistedSessionRows(params.agentId);
-      const existingMetaById = new Map<
-        string,
-        { runId: string | null; modelId: string | null; originProvider: ProviderFamily | null }
-      >();
-      for (const row of cachedRows.values()) {
-        existingMetaById.set(row.messageId, {
-          runId: row.runId,
-          modelId: row.modelId,
-          originProvider: row.originProvider
-        });
-      }
-
-      const upsertStmt = this.db.prepare(
+  private getUpsertSessionMessageStmt(): StatementSync {
+    if (!this.upsertSessionMessageStmt) {
+      this.upsertSessionMessageStmt = this.db.prepare(
         `INSERT INTO session_messages (
           agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
           role, turn_index, blocks_json, created_at
@@ -1718,18 +1614,239 @@ export class OrchestratorStore {
           blocks_json = excluded.blocks_json,
           created_at = excluded.created_at`
       );
+    }
+    return this.upsertSessionMessageStmt;
+  }
 
-      const nextCache = new Map<number, CachedSessionMessageRow>();
+  private loadPersistedSessionRows(agentId: string): AgentSessionMessageCache {
+    const existing = this.persistedMessagesByAgent.get(agentId);
+    if (existing) {
+      return existing;
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT seq_order, message_id, run_id, model_id, origin_provider,
+                role, turn_index, blocks_json, created_at
+           FROM session_messages
+          WHERE agent_id = ?
+          ORDER BY seq_order ASC`
+      )
+      .all(agentId) as SqlRow[];
+    const bySeq = new Map<number, CachedSessionMessageRow>();
+    const byId = new Map<string, CachedSessionMessageRow>();
+    for (const row of rows) {
+      const seqOrder = asNumber(row.seq_order, 'seq_order');
+      const rawOrigin = asOptionalString(row.origin_provider);
+      const originProvider =
+        rawOrigin !== undefined && VALID_PROVIDER_FAMILIES.has(rawOrigin as ProviderFamily)
+          ? (rawOrigin as ProviderFamily)
+          : null;
+      const entry: CachedSessionMessageRow = {
+        messageId: asString(row.message_id, 'message_id'),
+        runId: asOptionalString(row.run_id) ?? null,
+        modelId: asOptionalString(row.model_id) ?? null,
+        originProvider,
+        role: asString(row.role, 'role') as MessageRole,
+        turnIndex: asNumber(row.turn_index, 'turn_index'),
+        blocksJson: asString(row.blocks_json, 'blocks_json'),
+        createdAt: asNumber(row.created_at, 'created_at')
+      };
+      bySeq.set(seqOrder, entry);
+      byId.set(entry.messageId, entry);
+    }
+    const cache: AgentSessionMessageCache = { bySeq, byId };
+    this.persistedMessagesByAgent.set(agentId, cache);
+    return cache;
+  }
+
+  /**
+   * P2-22 O(K) / O(1) incremental tail write: serializes and UPSERTs ONLY the dirty slice
+   * starting at `startIndex` (`0`-based `seq_order`), completely avoiding O(N) history
+   * traversal and `JSON.stringify` across earlier messages (`P95 <= 5 ms` at 5,000+ messages).
+   */
+  appendOrUpdateAgentMessages(params: {
+    projectId: string;
+    agentId: string;
+    startIndex: number;
+    messages: readonly CanonicalMessage[];
+    runId?: string;
+    modelId?: string;
+  }): number {
+    const startIndex = Math.max(0, Math.floor(params.startIndex));
+    if (params.messages.length === 0) {
+      this.lastSessionWriteCount = 0;
+      return 0;
+    }
+
+    let writeCount = 0;
+    this.withTransaction(() => {
+      const cache = this.loadPersistedSessionRows(params.agentId);
+      const upsertStmt = this.getUpsertSessionMessageStmt();
+
+      for (let offset = 0; offset < params.messages.length; offset += 1) {
+        const msg = params.messages[offset];
+        if (!msg) {
+          continue;
+        }
+        const slot = startIndex + offset;
+        const prevAtSlot = cache.bySeq.get(slot);
+        const prevById = cache.byId.get(msg.id);
+
+        const resolvedRunId =
+          prevById?.runId ?? inferRunIdFromMessageId(msg.id) ?? params.runId ?? null;
+        const resolvedModelId = msg.originModelId ?? prevById?.modelId ?? params.modelId ?? null;
+        const resolvedOriginProvider = msg.originProvider ?? prevById?.originProvider ?? null;
+
+        if (
+          prevAtSlot !== undefined &&
+          prevAtSlot.msgRef === msg &&
+          prevAtSlot.messageId === msg.id &&
+          prevAtSlot.runId === resolvedRunId &&
+          prevAtSlot.modelId === resolvedModelId &&
+          prevAtSlot.originProvider === resolvedOriginProvider
+        ) {
+          continue;
+        }
+
+        const blocksJson = JSON.stringify(msg.blocks);
+        const nextRow: CachedSessionMessageRow = {
+          messageId: msg.id,
+          runId: resolvedRunId,
+          modelId: resolvedModelId,
+          originProvider: resolvedOriginProvider,
+          role: msg.role,
+          turnIndex: msg.turnIndex,
+          blocksJson,
+          createdAt: msg.createdAt,
+          msgRef: msg
+        };
+
+        if (
+          prevAtSlot !== undefined &&
+          prevAtSlot.messageId === nextRow.messageId &&
+          prevAtSlot.runId === nextRow.runId &&
+          prevAtSlot.modelId === nextRow.modelId &&
+          prevAtSlot.originProvider === nextRow.originProvider &&
+          prevAtSlot.role === nextRow.role &&
+          prevAtSlot.turnIndex === nextRow.turnIndex &&
+          prevAtSlot.blocksJson === nextRow.blocksJson &&
+          prevAtSlot.createdAt === nextRow.createdAt
+        ) {
+          prevAtSlot.msgRef = msg;
+          continue;
+        }
+
+        if (prevAtSlot && prevAtSlot.messageId !== nextRow.messageId) {
+          cache.byId.delete(prevAtSlot.messageId);
+        }
+        cache.bySeq.set(slot, nextRow);
+        cache.byId.set(nextRow.messageId, nextRow);
+
+        upsertStmt.run(
+          params.agentId,
+          params.projectId,
+          slot,
+          nextRow.messageId,
+          nextRow.runId,
+          nextRow.modelId,
+          nextRow.originProvider,
+          nextRow.role,
+          nextRow.turnIndex,
+          nextRow.blocksJson,
+          nextRow.createdAt
+        );
+        writeCount += 1;
+      }
+    });
+
+    this.lastSessionWriteCount = writeCount;
+    return writeCount;
+  }
+
+  /**
+   * P2-22 incremental tail truncation: deletes canonical rows with `seq_order >= keepCount`
+   * (or `seq_order > afterSeqOrder`) without re-reading or re-serializing surviving prefix rows.
+   */
+  truncateAgentMessagesAfter(params: {
+    agentId: string;
+    keepCount?: number;
+    afterSeqOrder?: number;
+  }): number {
+    const cutoff =
+      params.keepCount !== undefined
+        ? Math.max(0, Math.floor(params.keepCount))
+        : params.afterSeqOrder !== undefined
+          ? Math.max(0, Math.floor(params.afterSeqOrder) + 1)
+          : 0;
+
+    let removedCount = 0;
+    this.withTransaction(() => {
+      const delRes = this.db
+        .prepare('DELETE FROM session_messages WHERE agent_id = ? AND seq_order >= ?')
+        .run(params.agentId, cutoff);
+      removedCount = Number(delRes.changes ?? 0);
+
+      const cache = this.persistedMessagesByAgent.get(params.agentId);
+      if (cache) {
+        for (const [slot, row] of Array.from(cache.bySeq.entries())) {
+          if (slot >= cutoff) {
+            cache.bySeq.delete(slot);
+            if (cache.byId.get(row.messageId) === row) {
+              cache.byId.delete(row.messageId);
+            }
+          }
+        }
+      }
+    });
+
+    this.lastSessionWriteCount = removedCount;
+    return removedCount;
+  }
+
+  replaceAgentMessages(params: {
+    projectId: string;
+    agentId: string;
+    messages: readonly CanonicalMessage[];
+    runId?: string;
+    modelId?: string;
+  }): void {
+    let writeCount = 0;
+    this.withTransaction(() => {
+      const cache = this.loadPersistedSessionRows(params.agentId);
+      const upsertStmt = this.getUpsertSessionMessageStmt();
+
+      const nextBySeq = new Map<number, CachedSessionMessageRow>();
+      const nextById = new Map<string, CachedSessionMessageRow>();
+
       for (let i = 0; i < params.messages.length; i += 1) {
         const msg = params.messages[i];
         if (!msg) {
           continue;
         }
-        const prevMeta = existingMetaById.get(msg.id);
-        const resolvedRunId = prevMeta?.runId ?? inferRunIdFromMessageId(msg.id) ?? params.runId ?? null;
+        const prevAtSlot = cache.bySeq.get(i);
+        const prevMeta = cache.byId.get(msg.id);
+        const resolvedRunId =
+          prevMeta?.runId ?? inferRunIdFromMessageId(msg.id) ?? params.runId ?? null;
         const resolvedModelId = msg.originModelId ?? prevMeta?.modelId ?? params.modelId ?? null;
         const resolvedOriginProvider = msg.originProvider ?? prevMeta?.originProvider ?? null;
-        const blocksJson = JSON.stringify(msg.blocks);
+
+        if (
+          prevAtSlot !== undefined &&
+          prevAtSlot.msgRef === msg &&
+          prevAtSlot.messageId === msg.id &&
+          prevAtSlot.runId === resolvedRunId &&
+          prevAtSlot.modelId === resolvedModelId &&
+          prevAtSlot.originProvider === resolvedOriginProvider
+        ) {
+          nextBySeq.set(i, prevAtSlot);
+          nextById.set(prevAtSlot.messageId, prevAtSlot);
+          continue;
+        }
+
+        const blocksJson =
+          prevAtSlot !== undefined && prevAtSlot.msgRef === msg
+            ? prevAtSlot.blocksJson
+            : JSON.stringify(msg.blocks);
 
         const nextRow: CachedSessionMessageRow = {
           messageId: msg.id,
@@ -1739,11 +1856,12 @@ export class OrchestratorStore {
           role: msg.role,
           turnIndex: msg.turnIndex,
           blocksJson,
-          createdAt: msg.createdAt
+          createdAt: msg.createdAt,
+          msgRef: msg
         };
-        nextCache.set(i, nextRow);
+        nextBySeq.set(i, nextRow);
+        nextById.set(nextRow.messageId, nextRow);
 
-        const prevAtSlot = cachedRows.get(i);
         if (
           prevAtSlot !== undefined &&
           prevAtSlot.messageId === nextRow.messageId &&
@@ -1774,14 +1892,17 @@ export class OrchestratorStore {
         writeCount += 1;
       }
 
-      if (cachedRows.size > params.messages.length) {
+      if (cache.bySeq.size > params.messages.length) {
         const delRes = this.db
           .prepare('DELETE FROM session_messages WHERE agent_id = ? AND seq_order >= ?')
           .run(params.agentId, params.messages.length);
         writeCount += Number(delRes.changes ?? 0);
       }
 
-      this.persistedMessagesByAgent.set(params.agentId, nextCache);
+      this.persistedMessagesByAgent.set(params.agentId, {
+        bySeq: nextBySeq,
+        byId: nextById
+      });
     });
     this.lastSessionWriteCount = writeCount;
   }
@@ -1863,6 +1984,7 @@ export class OrchestratorStore {
         .map((block) => {
           if (block.type === 'text') return block.text;
           if (block.type === 'thinking') return block.thinking;
+          if (block.type === 'image') return `[image ${block.fileName ?? block.mimeType}]`;
           if (block.type === 'tool_result') return `${block.toolName} ${block.content}`;
           return `${block.toolName} ${JSON.stringify(block.args)}`;
         })
@@ -2184,7 +2306,19 @@ export class OrchestratorStore {
             .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
             .map((b) => b.text)
             .join('\n');
-          if (text.trim().length > 0 && !text.startsWith('[Session compacted into Tier-2')) {
+          const imageAttachments: ChatImageAttachment[] = msg.blocks
+            .filter((b): b is Extract<ContentBlock, { type: 'image' }> => b.type === 'image')
+            .map((b) => ({
+              mimeType: b.mimeType as ImageAttachmentMimeType,
+              dataBase64: b.dataBase64,
+              ...(b.fileName !== undefined ? { fileName: b.fileName } : {}),
+              ...(b.width !== undefined ? { width: b.width } : {}),
+              ...(b.height !== undefined ? { height: b.height } : {})
+            }));
+          if (
+            (text.trim().length > 0 || imageAttachments.length > 0) &&
+            !text.startsWith('[Session compacted into Tier-2')
+          ) {
             chatItems.push({
               id: msg.id,
               projectId,
@@ -2194,6 +2328,7 @@ export class OrchestratorStore {
               kind: 'chat',
               turn: msg.turnIndex,
               text,
+              ...(imageAttachments.length > 0 ? { attachments: imageAttachments } : {}),
               createdAt: msg.createdAt
             });
           }
@@ -2340,6 +2475,9 @@ export class OrchestratorStore {
               kind: 'chat',
               turn: latestUserPayload.turn,
               text: latestUserPayload.text,
+              ...(latestUserPayload.attachments && latestUserPayload.attachments.length > 0
+                ? { attachments: [...latestUserPayload.attachments] }
+                : {}),
               createdAt: latestUserEv.timestamp
             });
           }
@@ -2375,252 +2513,60 @@ export class OrchestratorStore {
         }
       }
     } else if (agentEvents.length > 0 && lastRewindSeq === 0) {
-      // Legacy pre-v0.2.7 fallback: reconstruct distinct runs from event_log without merging across runIds.
-      interface RunBucket {
-        runId: string;
-        modelId?: string;
-        userMessage?: { id: string; text: string; createdAt: number };
-        assistantTurns: Map<number, { thinking: string; text: string; createdAt: number }>;
-        assistantTurnOrder: number[];
-        fallbackEvents: EventEnvelope[];
-        finishEvent?: EventEnvelope;
-      }
-
-      const runOrder: string[] = [];
-      const runsById = new Map<string, RunBucket>();
-
-      const getBucket = (runId: string): RunBucket => {
-        let bucket = runsById.get(runId);
-        if (!bucket) {
-          bucket = {
-            runId,
-            assistantTurns: new Map(),
-            assistantTurnOrder: [],
-            fallbackEvents: []
-          };
-          runsById.set(runId, bucket);
-          runOrder.push(runId);
-        }
-        return bucket;
-      };
-
-      for (const env of agentEvents) {
-        const bucket = getBucket(env.runId);
-        const payload = env.payload;
-        if (payload.type === 'run.started') {
-          bucket.modelId = payload.modelId;
-        } else if (payload.type === 'message.user') {
-          bucket.userMessage = {
-            id: payload.messageId,
-            text: payload.text,
-            createdAt: env.timestamp
-          };
-        } else if (payload.type === 'turn.llm_request') {
-          if (payload.modelId) {
-            bucket.modelId = payload.modelId;
-          }
-          if (!bucket.userMessage) {
-            const recoveredPrompt = extractLastUserPromptFromRequestSnapshot(payload.requestSnapshot);
-            if (recoveredPrompt) {
-              bucket.userMessage = {
-                id: `${env.runId}_recovered_user`,
-                text: recoveredPrompt,
-                createdAt: env.timestamp
-              };
-            }
-          }
-        } else if (payload.type === 'message.delta') {
-          let turnAcc = bucket.assistantTurns.get(payload.turn);
-          if (!turnAcc) {
-            turnAcc = { thinking: '', text: '', createdAt: env.timestamp };
-            bucket.assistantTurns.set(payload.turn, turnAcc);
-            bucket.assistantTurnOrder.push(payload.turn);
-          }
-          if (payload.channel === 'thinking') {
-            turnAcc.thinking += payload.delta;
-          } else {
-            turnAcc.text += payload.delta;
-          }
-        } else if (payload.type === 'bridge.fallback') {
-          bucket.fallbackEvents.push(env);
-        } else if (payload.type === 'run.finished') {
-          bucket.finishEvent = env;
-        }
-      }
-
-      // Skip historical superseded failure-only runs when later runs succeeded
-      const lastSucceededRunIndex = runOrder.reduce((lastIdx, runId, idx) => {
-        const b = runsById.get(runId);
-        if (b && b.assistantTurnOrder.length > 0) {
-          return idx;
-        }
-        return lastIdx;
-      }, -1);
-
-      let displayTurn = 0;
-      for (let i = 0; i < runOrder.length; i += 1) {
-        const runId = runOrder[i];
-        if (!runId) continue;
-        const bucket = runsById.get(runId);
-        if (!bucket) continue;
-        const hasAssistant = bucket.assistantTurnOrder.length > 0;
-        const isLastRun = i === runOrder.length - 1;
-
-        if (!hasAssistant && lastSucceededRunIndex > i) {
-          // Hide old pre-fix failed runs once later turns succeeded
-          continue;
-        }
-
-        displayTurn += 1;
-        if (bucket.userMessage) {
-          chatItems.push({
-            id: bucket.userMessage.id,
-            projectId,
-            agentId,
-            runId,
-            role: 'user',
-            kind: 'chat',
-            turn: displayTurn,
-            text: bucket.userMessage.text,
-            createdAt: bucket.userMessage.createdAt
-          });
-        }
-
-        for (const fb of bucket.fallbackEvents) {
-          if (fb.payload.type === 'bridge.fallback') {
+      chatItems.push(
+        ...reconstructLegacyChatItemsFromEvents({
+          projectId,
+          agentId,
+          agentEvents,
+          toolStepsByRunId
+        })
+      );
+    } else if (agentEvents.length > 0 && lastRewindSeq > 0) {
+      // P1-09 defense-in-depth: if a session was rewound to 0 messages and a subsequent run
+      // failed/aborted, still surface the post-rewind user prompt and error card on reload!
+      const postRewindEvents = agentEvents.filter((ev) => ev.seq > lastRewindSeq);
+      const lastEvent = postRewindEvents[postRewindEvents.length - 1];
+      if (lastEvent) {
+        const latestRunEvents = postRewindEvents.filter((ev) => ev.runId === lastEvent.runId);
+        const latestFinish = [...latestRunEvents]
+          .reverse()
+          .find((ev) => ev.payload.type === 'run.finished');
+        if (
+          latestFinish &&
+          latestFinish.payload.type === 'run.finished' &&
+          (latestFinish.payload.status === 'failed' || latestFinish.payload.status === 'aborted')
+        ) {
+          const latestUserEv = latestRunEvents.find((ev) => ev.payload.type === 'message.user');
+          if (latestUserEv && latestUserEv.payload.type === 'message.user') {
             chatItems.push({
-              id: `fallback-${fb.runId}-${fb.seq}`,
+              id: latestUserEv.payload.messageId,
               projectId,
               agentId,
-              runId,
-              role: 'system',
-              kind: 'bridge_fallback',
-              turn: displayTurn,
-              text: `Automatic fallback from ${fb.payload.fromEngine} to native model ${fb.payload.toModelId} (${fb.payload.reason}): ${fb.payload.detail}`,
-              fallbackNotice: {
-                fromEngine: fb.payload.fromEngine,
-                toModelId: fb.payload.toModelId,
-                reason: fb.payload.reason,
-                detail: fb.payload.detail
-              },
-              createdAt: fb.timestamp
-            });
-          }
-        }
-
-        const runSteps = toolStepsByRunId.get(runId);
-        const carriedThinking: string[] = [];
-        let carriedCreatedAt: number | undefined;
-        let carriedRawTurn: number | undefined;
-        let emittedTextCount = 0;
-        let lastEmittedAssistantIdx = -1;
-
-        for (let tIdx = 0; tIdx < bucket.assistantTurnOrder.length; tIdx += 1) {
-          const rawTurn = bucket.assistantTurnOrder[tIdx];
-          if (rawTurn === undefined) {
-            continue;
-          }
-          const acc = bucket.assistantTurns.get(rawTurn);
-          if (!acc || (acc.text.trim().length === 0 && acc.thinking.length === 0)) {
-            continue;
-          }
-          if (acc.text.trim().length === 0) {
-            if (acc.thinking.length > 0) {
-              carriedThinking.push(acc.thinking);
-              carriedCreatedAt ??= acc.createdAt;
-              carriedRawTurn = rawTurn;
-            }
-            continue;
-          }
-          const combinedThinkingParts =
-            acc.thinking.length > 0 ? [...carriedThinking, acc.thinking] : [...carriedThinking];
-          const combinedThinking = combinedThinkingParts.join('\n\n');
-          const createdAt = carriedCreatedAt ?? acc.createdAt;
-          carriedThinking.length = 0;
-          carriedCreatedAt = undefined;
-          carriedRawTurn = undefined;
-          emittedTextCount += 1;
-          chatItems.push({
-            id: `stream-${agentId}-${runId}-${rawTurn}`,
-            projectId,
-            agentId,
-            runId,
-            role: 'assistant',
-            kind: 'chat',
-            turn: displayTurn,
-            ...(combinedThinking.length > 0 ? { thinking: combinedThinking } : {}),
-            text: acc.text,
-            ...(bucket.modelId !== undefined ? { modelId: bucket.modelId } : {}),
-            createdAt
-          });
-          lastEmittedAssistantIdx = chatItems.length - 1;
-        }
-
-        if (carriedThinking.length > 0) {
-          chatItems.push({
-            id: `stream-${agentId}-${runId}-${carriedRawTurn ?? 'thinking'}`,
-            projectId,
-            agentId,
-            runId,
-            role: 'assistant',
-            kind: 'chat',
-            turn: displayTurn,
-            thinking: carriedThinking.join('\n\n'),
-            text: '',
-            ...(runSteps && runSteps.length > 0 ? { toolSteps: runSteps } : {}),
-            ...(bucket.modelId !== undefined ? { modelId: bucket.modelId } : {}),
-            createdAt: carriedCreatedAt ?? runSteps?.[0]?.startedAt ?? Date.now()
-          });
-        } else if (runSteps && runSteps.length > 0) {
-          if (emittedTextCount > 0 && lastEmittedAssistantIdx >= 0) {
-            const target = chatItems[lastEmittedAssistantIdx];
-            if (target) {
-              target.toolSteps = runSteps;
-            }
-          } else {
-            chatItems.push({
-              id: `stream-${agentId}-${runId}-tools`,
-              projectId,
-              agentId,
-              runId,
-              role: 'assistant',
+              runId: latestUserEv.runId,
+              role: 'user',
               kind: 'chat',
-              turn: displayTurn,
-              text: '',
-              toolSteps: runSteps,
-              ...(bucket.modelId !== undefined ? { modelId: bucket.modelId } : {}),
-              createdAt: runSteps[0]?.startedAt ?? Date.now()
+              turn: latestUserEv.payload.turn,
+              text: latestUserEv.payload.text,
+              ...(latestUserEv.payload.attachments && latestUserEv.payload.attachments.length > 0
+                ? { attachments: [...latestUserEv.payload.attachments] }
+                : {}),
+              createdAt: latestUserEv.timestamp
             });
           }
-        }
-
-        if (isLastRun && bucket.finishEvent && bucket.finishEvent.payload.type === 'run.finished') {
-          if (bucket.finishEvent.payload.status === 'failed') {
+          if (latestFinish.payload.status === 'failed') {
             const detail =
-              bucket.finishEvent.payload.error?.trim() || 'Model request failed with an unknown error.';
+              latestFinish.payload.error?.trim() || 'Model request failed with an unknown error.';
             chatItems.push({
-              id: `run-err-${bucket.finishEvent.runId}-${bucket.finishEvent.seq}`,
+              id: `run-err-${latestFinish.runId}-${latestFinish.seq}`,
               projectId,
               agentId,
-              runId,
+              runId: latestFinish.runId,
               role: 'system',
               kind: 'error',
-              turn: displayTurn,
+              turn: 1,
               text: detail,
               errorDetail: detail,
-              createdAt: bucket.finishEvent.timestamp
-            });
-          } else if (bucket.finishEvent.payload.status === 'aborted' && !hasAssistant) {
-            chatItems.push({
-              id: `run-abort-${bucket.finishEvent.runId}-${bucket.finishEvent.seq}`,
-              projectId,
-              agentId,
-              runId,
-              role: 'system',
-              kind: 'aborted',
-              turn: displayTurn,
-              text: 'Generation stopped.',
-              createdAt: bucket.finishEvent.timestamp
+              createdAt: latestFinish.timestamp
             });
           }
         }

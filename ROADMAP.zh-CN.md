@@ -59,25 +59,25 @@
 - [x] **组级看板、定向 `@mention` 反应式唤醒与零 Token 停滞看门狗**：仅在同组成员内按点名精准唤醒（未入组独立 Agent 与未点名休眠组员零开销），全组静默停滞时自动脉冲唤醒组负责人。
 - [x] **并发写协调器**：实现共享目录轻量协同的 `File Lease` 文件租约锁与重度并行模块的 `Git Worktree` 自动分支挂载管理。
 - [x] **分级与时态版本化知识库（`packages/knowledge` — 从属子系统 3D 与 Layer 2 权限绑定）**：
-  * 基于嵌入式 `SQLite (WAL) + FTS5 + sqlite-vec` 构建双路混合索引（< 10ms 冷启动懒加载 + 后台低优先级 `SHA-256` 增量索引队列，确保前台零卡顿）。
-  * 支持全局（企业级）与项目专属双层挂载、密级与模型信任域访问控制（`public` / `internal` / `confidential`），以及确定性时态版本族谱路由（`active` 现行规章硬过滤 vs. `superseded` 历史版本演变溯源）与强制章节引用溯源。
+  * 基于嵌入式 `SQLite (WAL) + FTS5 + 缓存连续 Float32Array 向量矩阵` 构建双路混合索引（< 10ms 冷启动懒加载、支持热切换 `OpenAI 兼容` / `Google Gemini` / `本地哈希` Embedding、纯 Node `.pdf` / `.docx` / `.html` / `.md` / `.txt` 文档解析导入，以及后台低优先级 `SHA-256` 增量索引队列，确保前台零卡顿）。
+  * 支持全局（企业级）与项目专属双层挂载、密级与模型信任域访问控制（`public` / `internal` / `confidential`），以及确定性时态版本族谱路由（`active` 现行规章硬过滤 vs. `superseded` 历史版本修订演变与 `asOfDate` 查询）与强制章节引用溯源。
 
 ---
 
 ## Stage 4：Layer 1 跨平台桌面端、Harness 透视面板与外部引擎桥接
 
 ### 阶段目标
-交付完整的 Tauri 2 跨平台桌面客户端、实时运行时透视面板、异构外部引擎混编桥接与云端签名公证发布流水线。
+交付完整的 Electron 45 跨平台桌面客户端、实时运行时透视面板、异构外部引擎混编桥接与云端多架构签名公证发布流水线。
 
 ### 核心交付物
-- [x] **Tauri 2 + React 桌面客户端（`apps/desktop`）**：
-  * 多项目工作区导航栏 + 同项目多 Agent 并发拓扑与协同动态看板。
-  * 流式对话视图、多 Agent 统一 Diff 审阅与安全审批卡片、模型甜品区配置中心，以及全局/项目知识库挂载管理与带版本生效期的引用溯源卡片。
-  * **右侧「Harness 运行时透视抽屉（Inspector）」**：实时查看甜品区填充水位、前缀缓存命中率、逐轮原始 JSON 报文与压缩前后对照。
+- [x] **Electron 45 + React 19 桌面客户端（`apps/desktop`）**：
+  * 零前置依赖内置 Chromium 156 与 Node 24（`ELECTRON_RUN_AS_NODE=1` Sidecar）、具备 ANSI 环形缓冲断线重连的持久化 `@lydell/node-pty` + `xterm.js` 终端、权限加固且支持浮层防闪烁快照的多标签 `WebContentsView` 浏览器，以及 fail-closed 系统钥匙串（`safeStorage`）AES-256-GCM 凭证保险箱。
+  * 多项目工作区导航栏与快捷筛选、同项目多 Agent 并发拓扑与原生 Swarm 蜂巢视图、带脏检查保护的 `Git Worktree` 安全删除提示、多模态图片附件输入、流式对话视图与代码语法高亮，以及全局/项目知识库修订版本链与引用溯源卡片。
+  * **右侧「Harness 运行时透视抽屉（Inspector）」**：实时查看甜品区填充水位、前缀缓存命中率、只读美元成本估算、按需惰性序列化的逐轮原始 JSON 报文与压缩前后对照。
 - [x] **外部引擎桥接与 MCP 集成（`packages/bridges`, `packages/tools`）**：
-  * 通过公开服务/CLI 协议实现 `OpenCode Bridge` 与 `Codex Bridge`，支持在同一项目内与自研 Native Kernel 实例混编并发。
+  * 通过公开服务/CLI 协议实现 `OpenCode Bridge` 与 `Codex Bridge`（携带显式能力矩阵声明），支持在同一项目内与自研 Native Kernel 实例混编并发。
   * 接入标准 MCP Client。
-- [x] **跨平台云端发布流水线（`.github/workflows/release.yml`）**：自动完成 Apple `Developer ID` 签名与官方公证，发布 macOS `.dmg` 与 Windows `.msi`/`.exe`。
+- [x] **跨平台云端多架构发布流水线（`.github/workflows/release.yml`）**：自动完成 Apple `Developer ID` 签名与官方公证，下游统一合并多架构 `latest-mac.yml` 清单，发布 macOS（`arm64` + `x64`）`.dmg`/`.zip` 与 Windows `.exe`。
 
 ---
 
@@ -87,5 +87,5 @@
 通过外围自动化评测基准量化验证防漂移与多 Agent 协同表现，沉淀高含金量开源工程资产。
 
 ### 核心交付物
-- [ ] **外围自动化评测套件（`packages/evals`）**：覆盖常规多文件修复、长程跨多次压缩约束保真测试与同项目多 Agent 分工协同测试，自动输出多维度对比报告。
+- [x] **外围自动化评测套件（`packages/evals`，可通过 `pnpm evals` 运行）**：覆盖多文件工程修复、长程跨多次压缩约束保真、时态知识库防幻觉与同项目多 Agent 协同评测，自动输出多维度 JSON/Markdown 评分报告。
 - [ ] 完善中英双语开源文档体系、Inspector 交互演示与基于真实 Eval 数据的《Agent Harness 架构与调优实战》系列专题。

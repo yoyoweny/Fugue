@@ -230,6 +230,47 @@ export function inferProviderAccountId(input: {
   return 'openai';
 }
 
+/**
+ * Normalizes a provider base URL for deterministic composite registry keying.
+ */
+export function normalizeProviderBaseUrl(baseUrl?: string): string {
+  const trimmed = (baseUrl ?? '').trim().toLowerCase();
+  if (!trimmed) {
+    return '';
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+/**
+ * Builds a composite `(accountId, baseUrl, modelId)` key so custom endpoints with colliding
+ * model names (e.g. `gpt-4o` on a third-party relay) never silently inherit official model
+ * trust domains or clearance tiers.
+ */
+export function buildScopedModelKey(input: {
+  modelId: string;
+  accountId?: string;
+  providerId?: string;
+  provider?: ProviderFamily;
+  dialect?: ProviderDialect;
+  baseUrl?: string;
+}): string {
+  const rawAccount = (input.accountId ?? input.providerId ?? '').trim().toLowerCase();
+  const accountId =
+    rawAccount.length > 0 && rawAccount !== 'openai-compat'
+      ? rawAccount
+      : input.provider
+        ? inferProviderAccountId({
+            provider: input.provider,
+            providerId: input.providerId,
+            dialect: input.dialect,
+            baseUrl: input.baseUrl,
+            modelId: input.modelId
+          })
+        : 'default';
+  const normalizedUrl = normalizeProviderBaseUrl(input.baseUrl);
+  return `${accountId}::${normalizedUrl}::${input.modelId.trim()}`;
+}
+
 export const DEFAULT_OUTPUT_RESERVE_CAP = 16_384;
 
 /**

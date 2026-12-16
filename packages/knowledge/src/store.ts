@@ -11,10 +11,27 @@ import type {
 } from '@fugue/protocol';
 import type { ParsedSection, StructuredChunk } from './chunker.js';
 import { l2Normalize, quantizeInt8 } from './embedding.js';
+import {
+  KnnWorkerPool,
+  scanQuantizedSlicesInThread,
+  type QuantizedSliceTransfer
+} from './knn-worker-pool.js';
 
 type SqlBindValue = string | number | bigint | null;
 
 export type VectorQuantizationMode = 'int8' | 'float32';
+
+export const DEFAULT_MAX_VECTOR_CACHE_BYTES = 64 * 1024 * 1024; // 64 MiB strict LRU budget
+export const DEFAULT_KNN_WORKER_THRESHOLD_VECTORS = 2_048;
+
+export interface InProcessBlobVectorIndexOptions {
+  /** Strict byte-bounded LRU cap for cached Int8 vector slices (default: 64 MiB). */
+  maxCacheBytes?: number;
+  /** Vector count threshold at or above which async KNN scans offload to worker_threads (default: 2,048). */
+  workerThresholdVectors?: number;
+  /** Maximum pooled worker threads for large-scope KNN scans. */
+  maxWorkers?: number;
+}
 
 export interface VectorSearchResult {
   chunkRowid: number;
@@ -31,6 +48,10 @@ export interface VectorIndexCacheStats {
   cachedScopes: number;
   cacheHits: number;
   cacheMisses: number;
+  cachedBytes?: number;
+  maxCacheBytes?: number;
+  evictions?: number;
+  workerScans?: number;
 }
 
 /**
@@ -43,12 +64,20 @@ export interface VectorIndexBackend {
   upsertVectors(db: DatabaseSync, entries: readonly VectorUpsertEntry[]): void;
   deleteByDocId(db: DatabaseSync, docId: string): void;
   invalidateAll?(db: DatabaseSync): void;
+  close?(): void;
   searchKnn(
     db: DatabaseSync,
     queryVector: Float32Array,
     candidateDocIds: readonly string[],
     topK: number
   ): VectorSearchResult[];
+  searchKnnAsync?(
+    db: DatabaseSync,
+    queryVector: Float32Array,
+    candidateDocIds: readonly string[],
+    topK: number,
+    signal?: AbortSignal
+  ): Promise<VectorSearchResult[]>;
 }
 
 export interface LexicalSearchHit {
@@ -151,6 +180,12 @@ export interface SqliteKnowledgeStoreOptions {
   vectorQuantization?: VectorQuantizationMode;
   /** Optional custom vector backend (e.g., future sqlite-vec extension adapter). */
   vectorBackend?: VectorIndexBackend;
+  /** Strict byte-bounded LRU cap for default vector cache (default: 64 MiB). */
+  maxVectorCacheBytes?: number;
+  /** Vector count threshold for offloading async KNN scans to worker_threads (default: 2,048). */
+  knnWorkerThresholdVectors?: number;
+  /** Max pooled worker threads for large-scope KNN scans. */
+  knnMaxWorkers?: number;
   /** SQLite WAL busy timeout in ms (default: 5000). */
   busyTimeoutMs?: number;
 }
@@ -334,93 +369,133 @@ function escapeSqlLikePattern(term: string): string {
   return term.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
-interface CachedDocVectorSlice {
-  dim: number;
-  count: number;
-  chunkRowids: Float64Array;
-  /** Contiguous L2-normalized vectors: row `i` starts at `i * dim`. */
-  matrix: Float32Array;
+interface CachedDocQuantizedSlice extends QuantizedSliceTransfer {
+  readonly dim: number;
+  readonly count: number;
+  readonly byteLength: number;
+  readonly buffer: SharedArrayBuffer | ArrayBuffer;
 }
 
-interface CachedScopeVectorMatrix {
-  dim: number;
-  count: number;
-  chunkRowids: Float64Array;
-  /** Contiguous L2-normalized matrix across all candidate documents in this scope. */
-  matrix: Float32Array;
-  docIds: Set<string>;
+interface CachedDocBucket {
+  readonly byDim: Map<number, CachedDocQuantizedSlice>;
+  readonly byteLength: number;
+}
+
+interface CachedScopeDescriptor {
+  readonly dim: number;
+  readonly docIds: Set<string>;
+  readonly orderedDocIds: readonly string[];
 }
 
 interface DbVectorCacheState {
-  docBuckets: Map<string, Map<number, CachedDocVectorSlice>>;
-  scopeMatrices: Map<string, CachedScopeVectorMatrix>;
+  /** Map preserving insertion order as LRU -> MRU for strict byte-bounded eviction. */
+  docBuckets: Map<string, CachedDocBucket>;
+  /** Lightweight zero-copy scope descriptors (no duplicated vector arrays). */
+  scopeDescriptors: Map<string, CachedScopeDescriptor>;
+  cachedBytes: number;
   cacheHits: number;
   cacheMisses: number;
+  evictions: number;
+  workerScans: number;
 }
 
-const MAX_CACHED_SCOPE_MATRICES = 32;
+const MAX_CACHED_SCOPE_DESCRIPTORS = 64;
 
-function decodeBlobToNormalizedFloat32(
+function allocateSharedOrArrayBuffer(byteLength: number): SharedArrayBuffer | ArrayBuffer {
+  if (typeof SharedArrayBuffer !== 'undefined') {
+    return new SharedArrayBuffer(byteLength);
+  }
+  return new ArrayBuffer(byteLength);
+}
+
+function decodeBlobToQuantizedRow(
   quantType: string,
   blob: Uint8Array,
   dim: number,
-  target: Float32Array,
-  targetOffset: number
-): boolean {
+  targetVectors: Int8Array,
+  targetVectorOffset: number
+): number | null {
   if (dim <= 0) {
-    return false;
+    return null;
   }
   if (quantType === 'int8') {
     if (blob.byteLength !== dim) {
-      return false;
+      return null;
     }
     const int8 = new Int8Array(blob.buffer, blob.byteOffset, dim);
     let normSq = 0;
     for (let i = 0; i < dim; i += 1) {
       const v = int8[i] ?? 0;
+      targetVectors[targetVectorOffset + i] = v;
       normSq += v * v;
     }
     if (normSq <= 0) {
-      return false;
+      return null;
     }
-    const invNorm = 1 / Math.sqrt(normSq);
-    for (let i = 0; i < dim; i += 1) {
-      target[targetOffset + i] = (int8[i] ?? 0) * invNorm;
-    }
-    return true;
+    return 1 / Math.sqrt(normSq);
   }
 
   if (blob.byteLength !== dim * 4) {
-    return false;
+    return null;
   }
   const aligned = blob.byteOffset % 4 === 0 ? blob : blob.slice();
   const f32 = new Float32Array(aligned.buffer, aligned.byteOffset, dim);
+  const { data } = quantizeInt8(f32);
   let normSq = 0;
   for (let i = 0; i < dim; i += 1) {
-    const v = f32[i] ?? 0;
+    const v = data[i] ?? 0;
+    targetVectors[targetVectorOffset + i] = v;
     normSq += v * v;
   }
   if (normSq <= 0 || !Number.isFinite(normSq)) {
-    return false;
+    return null;
   }
-  const invNorm = 1 / Math.sqrt(normSq);
-  for (let i = 0; i < dim; i += 1) {
-    target[targetOffset + i] = (f32[i] ?? 0) * invNorm;
-  }
-  return true;
+  return 1 / Math.sqrt(normSq);
 }
 
 /**
  * Default zero-dependency vector index storing Int8-quantized or Float32 unit vectors
- * inside SQLite `kb_chunks_vec` BLOBs, backed by an in-memory per-scope contiguous
- * `Float32Array` matrix + chunkRowid index with incremental invalidation on upsert/delete.
+ * inside SQLite `kb_chunks_vec` BLOBs, backed by a single-copy `Int8Array` + `Float32Array`
+ * inverse-norm scale cache under a strict 64 MiB byte-bounded LRU budget, with large-scope
+ * (`>= 2,048` vectors) async scans offloaded to a pooled `node:worker_threads` executor.
  */
 export class InProcessBlobVectorIndex implements VectorIndexBackend {
   readonly quantization: VectorQuantizationMode;
+  readonly maxCacheBytes: number;
+  readonly workerThresholdVectors: number;
+  private readonly maxWorkers?: number;
   private readonly cachesByDb = new WeakMap<DatabaseSync, DbVectorCacheState>();
+  private workerPool?: KnnWorkerPool;
 
-  constructor(quantization: VectorQuantizationMode = 'int8') {
+  constructor(
+    quantization: VectorQuantizationMode = 'int8',
+    options: InProcessBlobVectorIndexOptions = {}
+  ) {
     this.quantization = quantization;
+    this.maxCacheBytes = Math.max(
+      0,
+      Math.floor(options.maxCacheBytes ?? DEFAULT_MAX_VECTOR_CACHE_BYTES)
+    );
+    this.workerThresholdVectors = Math.max(
+      1,
+      Math.floor(options.workerThresholdVectors ?? DEFAULT_KNN_WORKER_THRESHOLD_VECTORS)
+    );
+    this.maxWorkers = options.maxWorkers;
+  }
+
+  private getOrCreateWorkerPool(): KnnWorkerPool {
+    if (!this.workerPool) {
+      this.workerPool = new KnnWorkerPool(this.maxWorkers);
+    }
+    return this.workerPool;
+  }
+
+  close(): void {
+    if (this.workerPool) {
+      const pool = this.workerPool;
+      this.workerPool = undefined;
+      void pool.close();
+    }
   }
 
   private getOrCreateCache(db: DatabaseSync): DbVectorCacheState {
@@ -428,9 +503,12 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
     if (!state) {
       state = {
         docBuckets: new Map(),
-        scopeMatrices: new Map(),
+        scopeDescriptors: new Map(),
+        cachedBytes: 0,
         cacheHits: 0,
-        cacheMisses: 0
+        cacheMisses: 0,
+        evictions: 0,
+        workerScans: 0
       };
       this.cachesByDb.set(db, state);
     }
@@ -440,13 +518,26 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
   getCacheStats(db: DatabaseSync): VectorIndexCacheStats {
     const state = this.cachesByDb.get(db);
     if (!state) {
-      return { cachedDocs: 0, cachedScopes: 0, cacheHits: 0, cacheMisses: 0 };
+      return {
+        cachedDocs: 0,
+        cachedScopes: 0,
+        cacheHits: 0,
+        cacheMisses: 0,
+        cachedBytes: 0,
+        maxCacheBytes: this.maxCacheBytes,
+        evictions: 0,
+        workerScans: 0
+      };
     }
     return {
       cachedDocs: state.docBuckets.size,
-      cachedScopes: state.scopeMatrices.size,
+      cachedScopes: state.scopeDescriptors.size,
       cacheHits: state.cacheHits,
-      cacheMisses: state.cacheMisses
+      cacheMisses: state.cacheMisses,
+      cachedBytes: state.cachedBytes,
+      maxCacheBytes: this.maxCacheBytes,
+      evictions: state.evictions,
+      workerScans: state.workerScans
     };
   }
 
@@ -456,7 +547,22 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
       return;
     }
     state.docBuckets.clear();
-    state.scopeMatrices.clear();
+    state.scopeDescriptors.clear();
+    state.cachedBytes = 0;
+  }
+
+  private removeScopesContainingDocs(state: DbVectorCacheState, docIds: ReadonlySet<string>): void {
+    if (docIds.size === 0 || state.scopeDescriptors.size === 0) {
+      return;
+    }
+    for (const [scopeKey, desc] of state.scopeDescriptors.entries()) {
+      for (const docId of docIds) {
+        if (desc.docIds.has(docId)) {
+          state.scopeDescriptors.delete(scopeKey);
+          break;
+        }
+      }
+    }
   }
 
   private invalidateDocs(db: DatabaseSync, docIds: Iterable<string>): void {
@@ -467,19 +573,64 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
     const invalidated = new Set<string>();
     for (const docId of docIds) {
       invalidated.add(docId);
-      state.docBuckets.delete(docId);
-    }
-    if (invalidated.size === 0) {
-      return;
-    }
-    for (const [scopeKey, cachedScope] of state.scopeMatrices.entries()) {
-      for (const docId of invalidated) {
-        if (cachedScope.docIds.has(docId)) {
-          state.scopeMatrices.delete(scopeKey);
-          break;
-        }
+      const existing = state.docBuckets.get(docId);
+      if (existing) {
+        state.cachedBytes = Math.max(0, state.cachedBytes - existing.byteLength);
+        state.docBuckets.delete(docId);
       }
     }
+    this.removeScopesContainingDocs(state, invalidated);
+  }
+
+  private touchCachedDoc(state: DbVectorCacheState, docId: string): CachedDocBucket | undefined {
+    const existing = state.docBuckets.get(docId);
+    if (!existing) {
+      return undefined;
+    }
+    state.docBuckets.delete(docId);
+    state.docBuckets.set(docId, existing);
+    return existing;
+  }
+
+  private insertCachedDocWithLruEviction(
+    state: DbVectorCacheState,
+    docId: string,
+    bucket: CachedDocBucket
+  ): void {
+    const prior = state.docBuckets.get(docId);
+    if (prior) {
+      state.cachedBytes = Math.max(0, state.cachedBytes - prior.byteLength);
+      state.docBuckets.delete(docId);
+    }
+
+    if (bucket.byteLength > this.maxCacheBytes) {
+      // Single document exceeds entire cache budget: do not retain in LRU cache
+      this.removeScopesContainingDocs(state, new Set([docId]));
+      return;
+    }
+
+    const evictedDocs = new Set<string>();
+    while (
+      state.docBuckets.size > 0 &&
+      state.cachedBytes + bucket.byteLength > this.maxCacheBytes
+    ) {
+      const oldestEntry = state.docBuckets.entries().next();
+      if (oldestEntry.done) {
+        break;
+      }
+      const [oldestDocId, oldestBucket] = oldestEntry.value;
+      state.docBuckets.delete(oldestDocId);
+      state.cachedBytes = Math.max(0, state.cachedBytes - oldestBucket.byteLength);
+      state.evictions += 1;
+      evictedDocs.add(oldestDocId);
+    }
+
+    if (evictedDocs.size > 0) {
+      this.removeScopesContainingDocs(state, evictedDocs);
+    }
+
+    state.docBuckets.set(docId, bucket);
+    state.cachedBytes += bucket.byteLength;
   }
 
   upsertVectors(db: DatabaseSync, entries: readonly VectorUpsertEntry[]): void {
@@ -514,7 +665,7 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
 
     // Incrementally invalidate only the documents touched by these upserted chunk rowids
     const state = this.cachesByDb.get(db);
-    if (state && (state.docBuckets.size > 0 || state.scopeMatrices.size > 0)) {
+    if (state && (state.docBuckets.size > 0 || state.scopeDescriptors.size > 0)) {
       const affectedDocIds = new Set<string>();
       const rowidBatches = chunkArray(
         entries.map((e) => e.chunkRowid),
@@ -548,31 +699,25 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
     this.invalidateDocs(db, [docId]);
   }
 
-  private ensureDocsLoaded(
+  private loadMissingDocBuckets(
     db: DatabaseSync,
     state: DbVectorCacheState,
-    docIds: readonly string[]
-  ): void {
-    const missing: string[] = [];
-    for (const docId of docIds) {
-      if (!state.docBuckets.has(docId)) {
-        missing.push(docId);
-      }
-    }
-    if (missing.length === 0) {
-      return;
+    missingDocIds: readonly string[]
+  ): Map<string, CachedDocBucket> {
+    const loaded = new Map<string, CachedDocBucket>();
+    if (missingDocIds.length === 0) {
+      return loaded;
     }
 
     const grouped = new Map<
       string,
       Map<number, Array<{ chunkRowid: number; quantType: string; blob: Uint8Array }>>
     >();
-    for (const docId of missing) {
-      state.docBuckets.set(docId, new Map());
+    for (const docId of missingDocIds) {
       grouped.set(docId, new Map());
     }
 
-    for (const batch of chunkArray(missing, DOC_ID_BATCH_SIZE)) {
+    for (const batch of chunkArray(missingDocIds, DOC_ID_BATCH_SIZE)) {
       const placeholders = makePlaceholders(batch.length);
       const rows = db
         .prepare(`
@@ -603,100 +748,151 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
     }
 
     for (const [docId, byDim] of grouped.entries()) {
-      const dimSlices = new Map<number, CachedDocVectorSlice>();
+      const dimSlices = new Map<number, CachedDocQuantizedSlice>();
+      let docBytes = 0;
+
       for (const [dim, rawItems] of byDim.entries()) {
         if (dim <= 0 || rawItems.length === 0) {
           continue;
         }
-        const tempRowids = new Float64Array(rawItems.length);
-        const tempMatrix = new Float32Array(rawItems.length * dim);
+        const maxCount = rawItems.length;
+        const tempRowids = new Float64Array(maxCount);
+        const tempScales = new Float32Array(maxCount);
+        const tempVectors = new Int8Array(maxCount * dim);
         let validCount = 0;
+
         for (const item of rawItems) {
-          if (
-            decodeBlobToNormalizedFloat32(
-              item.quantType,
-              item.blob,
-              dim,
-              tempMatrix,
-              validCount * dim
-            )
-          ) {
+          const invNorm = decodeBlobToQuantizedRow(
+            item.quantType,
+            item.blob,
+            dim,
+            tempVectors,
+            validCount * dim
+          );
+          if (invNorm !== null) {
             tempRowids[validCount] = item.chunkRowid;
+            tempScales[validCount] = invNorm;
             validCount += 1;
           }
         }
+
         if (validCount > 0) {
+          const byteLength = validCount * (12 + dim);
+          const sharedBuf = allocateSharedOrArrayBuffer(byteLength);
+          new Float64Array(sharedBuf, 0, validCount).set(tempRowids.subarray(0, validCount));
+          new Float32Array(sharedBuf, validCount * 8, validCount).set(
+            tempScales.subarray(0, validCount)
+          );
+          new Int8Array(sharedBuf, validCount * 12, validCount * dim).set(
+            tempVectors.subarray(0, validCount * dim)
+          );
+
           dimSlices.set(dim, {
             dim,
             count: validCount,
-            chunkRowids:
-              validCount === rawItems.length ? tempRowids : tempRowids.slice(0, validCount),
-            matrix:
-              validCount === rawItems.length
-                ? tempMatrix
-                : tempMatrix.slice(0, validCount * dim)
+            byteLength,
+            buffer: sharedBuf
           });
+          docBytes += byteLength;
         }
       }
-      state.docBuckets.set(docId, dimSlices);
+
+      const bucket: CachedDocBucket = {
+        byDim: dimSlices,
+        byteLength: docBytes
+      };
+      loaded.set(docId, bucket);
+      this.insertCachedDocWithLruEviction(state, docId, bucket);
     }
+
+    return loaded;
   }
 
-  private getOrBuildScopeMatrix(
+  private resolveScopeSlices(
     db: DatabaseSync,
     dim: number,
     candidateDocIds: readonly string[]
-  ): CachedScopeVectorMatrix {
+  ): { slices: CachedDocQuantizedSlice[]; totalVectors: number } {
     const state = this.getOrCreateCache(db);
     const uniqueSorted = [...new Set(candidateDocIds)].sort();
     const scopeKey = `${dim}\u0000${uniqueSorted.join('\u0001')}`;
 
-    const cached = state.scopeMatrices.get(scopeKey);
-    if (cached) {
+    const cachedDesc = state.scopeDescriptors.get(scopeKey);
+    let allDocsResident = cachedDesc !== undefined;
+    if (cachedDesc) {
+      for (const docId of cachedDesc.orderedDocIds) {
+        if (!state.docBuckets.has(docId)) {
+          allDocsResident = false;
+          break;
+        }
+      }
+    }
+
+    let transientLoaded: Map<string, CachedDocBucket> | undefined;
+    if (cachedDesc && allDocsResident) {
       state.cacheHits += 1;
-      state.scopeMatrices.delete(scopeKey);
-      state.scopeMatrices.set(scopeKey, cached);
-      return cached;
+      state.scopeDescriptors.delete(scopeKey);
+      state.scopeDescriptors.set(scopeKey, cachedDesc);
+    } else {
+      state.cacheMisses += 1;
+      const missing: string[] = [];
+      for (const docId of uniqueSorted) {
+        if (!state.docBuckets.has(docId)) {
+          missing.push(docId);
+        }
+      }
+      transientLoaded = this.loadMissingDocBuckets(db, state, missing);
+
+      // Record scope descriptor only if all member documents currently fit inside the LRU cache
+      let fitsEntireScope = true;
+      for (const docId of uniqueSorted) {
+        if (!state.docBuckets.has(docId)) {
+          fitsEntireScope = false;
+          break;
+        }
+      }
+      if (fitsEntireScope) {
+        if (state.scopeDescriptors.size >= MAX_CACHED_SCOPE_DESCRIPTORS) {
+          const oldestKey = state.scopeDescriptors.keys().next().value;
+          if (oldestKey !== undefined) {
+            state.scopeDescriptors.delete(oldestKey);
+          }
+        }
+        state.scopeDescriptors.set(scopeKey, {
+          dim,
+          docIds: new Set(uniqueSorted),
+          orderedDocIds: uniqueSorted
+        });
+      } else {
+        state.scopeDescriptors.delete(scopeKey);
+      }
     }
 
-    state.cacheMisses += 1;
-    this.ensureDocsLoaded(db, state, uniqueSorted);
-
-    let totalCount = 0;
-    const matchedSlices: CachedDocVectorSlice[] = [];
+    const slices: CachedDocQuantizedSlice[] = [];
+    let totalVectors = 0;
     for (const docId of uniqueSorted) {
-      const slice = state.docBuckets.get(docId)?.get(dim);
+      const bucket = this.touchCachedDoc(state, docId) ?? transientLoaded?.get(docId);
+      const slice = bucket?.byDim.get(dim);
       if (slice && slice.count > 0) {
-        matchedSlices.push(slice);
-        totalCount += slice.count;
+        slices.push(slice);
+        totalVectors += slice.count;
       }
     }
 
-    const chunkRowids = new Float64Array(totalCount);
-    const matrix = new Float32Array(totalCount * dim);
-    let rowCursor = 0;
-    for (const slice of matchedSlices) {
-      chunkRowids.set(slice.chunkRowids, rowCursor);
-      matrix.set(slice.matrix, rowCursor * dim);
-      rowCursor += slice.count;
-    }
+    return { slices, totalVectors };
+  }
 
-    const built: CachedScopeVectorMatrix = {
-      dim,
-      count: totalCount,
-      chunkRowids,
-      matrix,
-      docIds: new Set(uniqueSorted)
-    };
-
-    if (state.scopeMatrices.size >= MAX_CACHED_SCOPE_MATRICES) {
-      const oldestKey = state.scopeMatrices.keys().next().value;
-      if (oldestKey !== undefined) {
-        state.scopeMatrices.delete(oldestKey);
-      }
+  private normalizeNonZeroQuery(queryVector: Float32Array): Float32Array | null {
+    if (queryVector.length === 0) {
+      return null;
     }
-    state.scopeMatrices.set(scopeKey, built);
-    return built;
+    const qNormVec = l2Normalize(queryVector);
+    let qNormSq = 0;
+    for (let i = 0; i < qNormVec.length; i += 1) {
+      const v = qNormVec[i] ?? 0;
+      qNormSq += v * v;
+    }
+    return qNormSq > 0 ? qNormVec : null;
   }
 
   searchKnn(
@@ -705,52 +901,58 @@ export class InProcessBlobVectorIndex implements VectorIndexBackend {
     candidateDocIds: readonly string[],
     topK: number
   ): VectorSearchResult[] {
-    if (candidateDocIds.length === 0 || topK <= 0 || queryVector.length === 0) {
+    if (candidateDocIds.length === 0 || topK <= 0) {
+      return [];
+    }
+    const qNormVec = this.normalizeNonZeroQuery(queryVector);
+    if (!qNormVec) {
       return [];
     }
 
-    const qNormVec = l2Normalize(queryVector);
-    const dim = qNormVec.length;
-    let qNormSq = 0;
-    for (let i = 0; i < dim; i += 1) {
-      const v = qNormVec[i] ?? 0;
-      qNormSq += v * v;
-    }
-    if (qNormSq <= 0) {
+    const { slices, totalVectors } = this.resolveScopeSlices(db, qNormVec.length, candidateDocIds);
+    if (totalVectors === 0) {
       return [];
     }
 
-    const scopeMatrix = this.getOrBuildScopeMatrix(db, dim, candidateDocIds);
-    if (scopeMatrix.count === 0) {
+    return scanQuantizedSlicesInThread(qNormVec.length, qNormVec, slices, topK);
+  }
+
+  async searchKnnAsync(
+    db: DatabaseSync,
+    queryVector: Float32Array,
+    candidateDocIds: readonly string[],
+    topK: number,
+    signal?: AbortSignal
+  ): Promise<VectorSearchResult[]> {
+    if (signal?.aborted) {
+      throw new Error('Knowledge search aborted.');
+    }
+    if (candidateDocIds.length === 0 || topK <= 0) {
+      return [];
+    }
+    const qNormVec = this.normalizeNonZeroQuery(queryVector);
+    if (!qNormVec) {
       return [];
     }
 
-    const { matrix, chunkRowids, count } = scopeMatrix;
-    const scored: VectorSearchResult[] = [];
-
-    for (let row = 0; row < count; row += 1) {
-      const base = row * dim;
-      let dot = 0;
-      for (let d = 0; d < dim; d += 1) {
-        dot += (qNormVec[d] ?? 0) * (matrix[base + d] ?? 0);
-      }
-      if (dot > 1e-6) {
-        const clamped = dot > 1 ? 1 : dot;
-        scored.push({
-          chunkRowid: chunkRowids[row] ?? 0,
-          similarity: clamped
-        });
-      }
+    const { slices, totalVectors } = this.resolveScopeSlices(db, qNormVec.length, candidateDocIds);
+    if (totalVectors === 0) {
+      return [];
     }
 
-    scored.sort((a, b) => {
-      if (b.similarity !== a.similarity) {
-        return b.similarity - a.similarity;
-      }
-      return a.chunkRowid - b.chunkRowid;
-    });
+    if (totalVectors >= this.workerThresholdVectors) {
+      const state = this.getOrCreateCache(db);
+      state.workerScans += 1;
+      return this.getOrCreateWorkerPool().scan({
+        dim: qNormVec.length,
+        topK,
+        queryVector: qNormVec,
+        slices,
+        signal
+      });
+    }
 
-    return scored.slice(0, topK);
+    return scanQuantizedSlicesInThread(qNormVec.length, qNormVec, slices, topK);
   }
 }
 
@@ -768,7 +970,12 @@ export class SqliteKnowledgeStore {
   constructor(options: SqliteKnowledgeStoreOptions = {}) {
     this.dbPath = options.dbPath ?? ':memory:';
     this.vectorBackend =
-      options.vectorBackend ?? new InProcessBlobVectorIndex(options.vectorQuantization ?? 'int8');
+      options.vectorBackend ??
+      new InProcessBlobVectorIndex(options.vectorQuantization ?? 'int8', {
+        maxCacheBytes: options.maxVectorCacheBytes,
+        workerThresholdVectors: options.knnWorkerThresholdVectors,
+        maxWorkers: options.knnMaxWorkers
+      });
 
     if (this.dbPath !== ':memory:' && !this.dbPath.startsWith('file:')) {
       fs.mkdirSync(path.dirname(path.resolve(this.dbPath)), { recursive: true });
@@ -800,6 +1007,8 @@ export class SqliteKnowledgeStore {
 
   close(): void {
     if (!this.closed) {
+      this.vectorBackend.invalidateAll?.(this.db);
+      this.vectorBackend.close?.();
       this.db.close();
       this.closed = true;
     }
@@ -1459,6 +1668,18 @@ export class SqliteKnowledgeStore {
     candidateDocIds: readonly string[],
     topK: number
   ): VectorSearchResult[] {
+    return this.vectorBackend.searchKnn(this.db, queryVector, candidateDocIds, topK);
+  }
+
+  async searchVectorAsync(
+    queryVector: Float32Array,
+    candidateDocIds: readonly string[],
+    topK: number,
+    signal?: AbortSignal
+  ): Promise<VectorSearchResult[]> {
+    if (this.vectorBackend.searchKnnAsync) {
+      return this.vectorBackend.searchKnnAsync(this.db, queryVector, candidateDocIds, topK, signal);
+    }
     return this.vectorBackend.searchKnn(this.db, queryVector, candidateDocIds, topK);
   }
 

@@ -13,6 +13,7 @@ import {
   createFindFilesTool,
   createGeneralPurposeTools,
   createListDirTool,
+  createNonInteractiveEnv,
   createOpenUrlTool,
   createReadFileTool,
   createRunShellTool,
@@ -20,9 +21,12 @@ import {
   createWebFetchTool,
   createWebSearchTool,
   evaluateToolPermission,
+  isPrivateOrReservedIp,
   MAX_SHELL_OUTPUT_CHARS,
+  resolveAndValidatePublicHost,
   rollbackSnapshot,
   SandboxViolationError,
+  sanitizeChildProcessEnv,
   type GeneralToolsFetchFn,
   type ToolExecutionContext,
   type UiOpenUrlAction
@@ -1237,6 +1241,136 @@ describe('@fugue/tools sandboxed tool engine', () => {
         cancelled: true
       });
       expect(receivedRequests).toHaveLength(2);
+    });
+
+    it('strips FUGUE_* and ELECTRON_* secrets from child process environments while keeping dev vars (SEC-01)', () => {
+      const baseEnv: NodeJS.ProcessEnv = {
+        PATH: '/usr/bin:/bin',
+        HOME: '/home/tester',
+        GITHUB_TOKEN: 'ghp_fixture_dev_token',
+        FUGUE_VAULT_KEY: 'fixture-vault-secret',
+        FUGUE_DAEMON_TOKEN: 'fixture-daemon-token',
+        FUGUE_EXTRA_FLAG: '1',
+        ELECTRON_RUN_AS_NODE: '1',
+        ELECTRON_NO_ASAR: '1'
+      };
+
+      const sanitized = sanitizeChildProcessEnv(baseEnv);
+      expect(sanitized['PATH']).toBe('/usr/bin:/bin');
+      expect(sanitized['HOME']).toBe('/home/tester');
+      expect(sanitized['GITHUB_TOKEN']).toBe('ghp_fixture_dev_token');
+      expect(sanitized['FUGUE_VAULT_KEY']).toBeUndefined();
+      expect(sanitized['FUGUE_DAEMON_TOKEN']).toBeUndefined();
+      expect(sanitized['FUGUE_EXTRA_FLAG']).toBeUndefined();
+      expect(sanitized['ELECTRON_RUN_AS_NODE']).toBeUndefined();
+      expect(sanitized['ELECTRON_NO_ASAR']).toBeUndefined();
+
+      const nonInteractive = createNonInteractiveEnv(baseEnv);
+      expect(nonInteractive['CI']).toBe('true');
+      expect(nonInteractive['GITHUB_TOKEN']).toBe('ghp_fixture_dev_token');
+      expect(nonInteractive['FUGUE_VAULT_KEY']).toBeUndefined();
+      expect(nonInteractive['FUGUE_DAEMON_TOKEN']).toBeUndefined();
+      expect(nonInteractive['ELECTRON_RUN_AS_NODE']).toBeUndefined();
+    });
+
+    it('blocks DNS rebinding and multi-record private IPs across initial and redirect hops in web_fetch (SEC-02)', async () => {
+      expect(isPrivateOrReservedIp('127.0.0.1')).not.toBeNull();
+      expect(isPrivateOrReservedIp('169.254.169.254')).not.toBeNull();
+      expect(isPrivateOrReservedIp('::ffff:127.0.0.1')).not.toBeNull();
+      expect(isPrivateOrReservedIp('fc00::1')).not.toBeNull();
+      expect(isPrivateOrReservedIp('fe80::1')).not.toBeNull();
+      expect(isPrivateOrReservedIp('93.184.216.34')).toBeNull();
+
+      // Multi-record DNS where one IP is public and one is AWS metadata -> MUST block
+      const splitRes = await resolveAndValidatePublicHost(
+        new URL('https://dual.example.test/page'),
+        async () => [
+          { address: '93.184.216.34', family: 4 },
+          { address: '169.254.169.254', family: 4 }
+        ]
+      );
+      expect(splitRes.ok).toBe(false);
+
+      // End-to-end web_fetch: initial nip.io rebinding blocked with ZERO fetch calls
+      let fetchCalls = 0;
+      const rebindFetchTool = createWebFetchTool({
+        dnsLookupImpl: async (hostname) => {
+          if (hostname.includes('nip.io')) {
+            return [{ address: '127.0.0.1', family: 4 }];
+          }
+          if (hostname === 'internal-hop.example.test') {
+            return [{ address: '10.0.0.42', family: 4 }];
+          }
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        fetchImpl: async (input) => {
+          fetchCalls += 1;
+          const urlStr = String(input);
+          if (urlStr.includes('public-start.example.test')) {
+            return new Response(null, {
+              status: 302,
+              headers: { Location: 'http://internal-hop.example.test/secret' }
+            });
+          }
+          return new Response('should not reach', { status: 200 });
+        }
+      });
+
+      const directRebind = await rebindFetchTool.execute(
+        { url: 'http://127.0.0.1.nip.io/admin' },
+        fixture.ctx
+      );
+      expect(directRebind.ok).toBe(false);
+      expect(directRebind.output).toContain('SSRF_BLOCKED');
+      expect(fetchCalls).toBe(0);
+
+      // Redirect hop that resolves via DNS to private RFC1918 10.0.0.42 -> blocked on hop 2
+      const redirectRebind = await rebindFetchTool.execute(
+        { url: 'https://public-start.example.test/go' },
+        fixture.ctx
+      );
+      expect(redirectRebind.ok).toBe(false);
+      expect(redirectRebind.output).toContain('SSRF_BLOCKED');
+      expect(fetchCalls).toBe(1);
+    });
+
+    it('enforces web_fetch total timeout through stalled response body streaming (P1-15)', async () => {
+      const encoder = new TextEncoder();
+      let streamCancelled = false;
+
+      const stalledFetch: GeneralToolsFetchFn = async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('<html><body>First chunk...'));
+            // Intentionally never enqueue more chunks or close to simulate post-header body hang
+          },
+          cancel() {
+            streamCancelled = true;
+          }
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' }
+        });
+      };
+
+      const fetchTool = createWebFetchTool({
+        fetchImpl: stalledFetch,
+        timeoutMs: 80
+      });
+
+      const started = Date.now();
+      const res = await fetchTool.execute(
+        { url: 'https://stalled.example.test/slow-body' },
+        fixture.ctx
+      );
+      const elapsedMs = Date.now() - started;
+
+      expect(res.ok).toBe(false);
+      expect(res.output).toContain('WEB_FETCH_FAILED');
+      expect(res.output).toMatch(/timed out/i);
+      expect(streamCancelled).toBe(true);
+      expect(elapsedMs).toBeLessThan(2_000);
     });
   });
 });

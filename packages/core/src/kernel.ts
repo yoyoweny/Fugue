@@ -9,6 +9,7 @@ import {
   type AgentEventPayload,
   type AnchoredStateCard,
   type CanonicalMessage,
+  type ChatImageAttachment,
   type ContentBlock,
   type ContextProjectionTelemetry,
   type EventEnvelope,
@@ -29,24 +30,13 @@ import {
   type Tier0AnchorStore,
   type TokenUsage,
   type ToolCallContentBlock,
-  type ToolDefinition,
   type ToolExecutionContext,
   type ToolResultContentBlock,
-  type TraceRecorder,
-  type UiOpenUrlAction,
-  type UserChoiceAnswer,
-  type UserChoiceRequest
+  type TraceRecorder
 } from '@fugue/protocol';
 import {
-  buildToolPermissionRuleKey,
-  evaluateToolPermission,
-  type ToolPermissionEvaluation
-} from '@fugue/tools';
-import {
-  buildStructuredToolClueStub,
   DEFAULT_ARTIFACT_MAX_BYTES,
-  DEFAULT_ARTIFACT_MAX_FILES,
-  isArchivedToolStub
+  DEFAULT_ARTIFACT_MAX_FILES
 } from './context/artifact-store.js';
 import {
   assembleContextSegments,
@@ -65,11 +55,49 @@ import {
   type RehydratedFileHeader
 } from './context/state-card-merger.js';
 import {
-  DoomLoopDetector,
-  type DoomLoopAction,
-  type DoomLoopDetectorOptions
-} from './doom-loop.js';
+  archiveColdToolOutputs,
+  buildGlobalStaticPrompt,
+  buildUserContentBlocks,
+  cloneAnchoredStateCard,
+  cloneContentBlock,
+  cloneMessagesSnapshot,
+  cloneSegmentsSnapshot,
+  dedupeConstraints,
+  DEFAULT_TIER1_ARCHIVE_CHAR_THRESHOLD,
+  DEFAULT_TIER1_HOT_TURNS,
+  emergencyArchiveToolOutputs,
+  ensureLeadingUserAfterCompaction,
+  evictOldestMessageGroup,
+  isOnlySyntheticResumeMessage,
+  projectMultimodalMessagesForModel,
+  type AssembledSystemContext
+} from './context-projector.js';
+import { DoomLoopDetector, type DoomLoopDetectorOptions } from './doom-loop.js';
 import { DynamicTokenEstimator } from './token-estimator.js';
+import {
+  buildToolDiffMetadata,
+  DEFAULT_DIFF_PREVIEW_CHARS,
+  DEFAULT_OUTPUT_PREVIEW_CHARS,
+  formatRuntimeErrorMessage,
+  parseAccumulatedToolCall,
+  scheduleToolCalls,
+  sortToolDefinitionsDeterministically,
+  type ApprovalDecision,
+  type ApprovalHandler,
+  type ApprovalRequest,
+  type ParsedToolCall,
+  type PendingToolCallAccumulator,
+  type UserChoiceHandler
+} from './tool-scheduler.js';
+
+export {
+  buildToolDiffMetadata,
+  DEFAULT_DIFF_PREVIEW_CHARS,
+  type ApprovalDecision,
+  type ApprovalHandler,
+  type ApprovalRequest,
+  type UserChoiceHandler
+};
 
 export const DEFAULT_SYSTEM_PROMPT = [
   'You are Fugue, an autonomous, high-precision AI engineering assistant.',
@@ -82,20 +110,13 @@ export const DEFAULT_SYSTEM_PROMPT = [
 
 export const GENERAL_CHAT_SYSTEM_PROMPT = [
   'You are Fugue, a sharp, direct, and capable AI assistant.',
-  'Reply naturally in the user\'s language. Answer Q&A, reasoning, writing, and math directly without unnecessary tool calls; format equations in standard LaTeX ($...$ inline, $$...$$ display).',
+  "Reply naturally in the user's language. Answer Q&A, reasoning, writing, and math directly without unnecessary tool calls; format equations in standard LaTeX ($...$ inline, $$...$$ display).",
   'Use web_search, web_fetch, or open_url whenever live facts, documentation, or opening a page are useful.',
   'Use ask_user_choice only when genuine multi-option ambiguity calls for a quick user choice.',
   'When Swarm mode is active and swarm_* tools are available, spawn only the specialists needed on demand, coordinate concisely via the shared board, and deliver a clear synthesized answer.'
 ].join('\n');
 
 const GENERAL_WORKSPACE_PROJECT_ID = '__general__';
-
-const COMPACT_RESUME_PREFIX = '[Session compacted into Tier-2 Anchored State Card';
-const DEFAULT_OUTPUT_PREVIEW_CHARS = 400;
-export const DEFAULT_DIFF_PREVIEW_CHARS = 1_500;
-const DEFAULT_TIER1_HOT_TURNS = 6;
-const DEFAULT_TIER1_ARCHIVE_CHAR_THRESHOLD = 3_000;
-const EMERGENCY_ARCHIVE_CHAR_THRESHOLD = 300;
 const MAX_OVERFLOW_HEAL_ATTEMPTS = 3;
 
 export interface RuntimeKernelDependencies {
@@ -117,6 +138,8 @@ export interface AgentRunInput {
   workspaceRoot: string;
   model: ModelProfile;
   userPrompt: string;
+  /** Optional multimodal image attachments included on this user turn. */
+  attachments?: readonly ChatImageAttachment[];
   groupId?: string;
   sessionId?: string;
   /** Optional explicit runtime mode: `'general_chat'` avoids workspace/engineering prompt noise and greeting goal-anchor pinning. */
@@ -203,26 +226,6 @@ export interface AgentRuntime {
   runTurnLoop(input: AgentRunInput): AsyncIterable<EventEnvelope>;
 }
 
-export interface ApprovalRequest {
-  projectId: string;
-  agentId: string;
-  runId: string;
-  callId: string;
-  toolName: string;
-  args: Record<string, unknown>;
-}
-
-export interface ApprovalDecision {
-  approved: boolean;
-  feedback?: string;
-  /** When true, remembers the approved permission rule for the rest of this session. */
-  rememberForSession?: boolean;
-}
-
-export type ApprovalHandler = (req: ApprovalRequest) => Promise<ApprovalDecision>;
-
-export type UserChoiceHandler = (req: UserChoiceRequest) => Promise<UserChoiceAnswer>;
-
 export type RunDirResolver = (
   input: Pick<AgentRunInput, 'projectId' | 'agentId' | 'runId' | 'workspaceRoot'>
 ) => string;
@@ -272,76 +275,6 @@ export interface RuntimeKernelOptions {
   tier1ArchiveCharThreshold?: number;
 }
 
-interface PendingToolCallAccumulator {
-  index: number;
-  callId: string;
-  toolName: string;
-  rawArgsChunks: string[];
-  ended: boolean;
-}
-
-interface ParsedToolCall {
-  index: number;
-  callId: string;
-  toolName: string;
-  args: Record<string, unknown>;
-  rawArgumentsJson: string;
-  schemaError?: string;
-}
-
-interface ToolCallExecutionOutcome {
-  call: ParsedToolCall;
-  toolResult: ToolResultContentBlock;
-  durationMs: number;
-  doomArgs: Record<string, unknown>;
-}
-
-interface AssembledSystemContext {
-  segments: SystemPromptSegment[];
-  flatPrompt: string;
-  breakpoints: number[];
-}
-
-class InlineEventQueue<T> {
-  private readonly items: T[] = [];
-  private readonly waiters: Array<() => void> = [];
-  private closed = false;
-
-  push(item: T): void {
-    if (this.closed) {
-      return;
-    }
-    this.items.push(item);
-    const waiter = this.waiters.shift();
-    waiter?.();
-  }
-
-  close(): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    while (this.waiters.length > 0) {
-      this.waiters.shift()?.();
-    }
-  }
-
-  async *drain(): AsyncGenerator<T> {
-    while (true) {
-      while (this.items.length > 0) {
-        const next = this.items.shift()!;
-        yield next;
-      }
-      if (this.closed) {
-        return;
-      }
-      await new Promise<void>((resolve) => {
-        this.waiters.push(resolve);
-      });
-    }
-  }
-}
-
 function createEmptyUsage(): TokenUsage {
   return {
     inputTokens: 0,
@@ -361,397 +294,22 @@ function addUsage(target: TokenUsage, delta: TokenUsage): void {
   }
 }
 
-function truncatePreview(text: string, maxChars: number): string {
-  if (text.length <= maxChars) {
-    return text;
-  }
-  const safeLimit = Math.max(16, maxChars);
-  return `${text.slice(0, safeLimit - 3)}...`;
-}
-
-function redactKeyFragments(text: string): string {
-  return text
-    .replace(/\b(?:sk-[A-Za-z0-9*_.-]{8,}|AIza[A-Za-z0-9*_.-]{12,})\b/g, '[REDACTED_KEY]')
-    .replace(/(Bearer\s+)[A-Za-z0-9*_.-]{8,}/gi, '$1[REDACTED_KEY]');
-}
-
-function formatErrorMessage(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return redactKeyFragments(raw);
-}
-
-function buildGlobalStaticPrompt(
-  basePrompt: string,
-  model: Pick<ModelProfile, 'id' | 'displayName'>,
-  customInstructions?: string
-): string {
-  const trimmed = basePrompt.trim();
-  const displayName = model.displayName?.trim();
-  const modelLabel =
-    displayName && displayName.length > 0 && displayName !== model.id
-      ? `${displayName} (${model.id})`
-      : model.id;
-  const runtimeLine = `Active Runtime Model: ${modelLabel}`;
-  const corePrompt =
-    trimmed.length === 0
-      ? runtimeLine
-      : trimmed.includes('Active Runtime Model:')
-        ? trimmed
-        : `${trimmed}\n${runtimeLine}`;
-  const trimmedInstructions = customInstructions?.trim() ?? '';
-  if (trimmedInstructions.length === 0) {
-    return corePrompt;
-  }
-  return `${corePrompt}\n\n## User Instructions\n${trimmedInstructions}`;
-}
-
-function dedupeConstraints(items: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of items) {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0 || seen.has(trimmed)) {
-      continue;
-    }
-    seen.add(trimmed);
-    out.push(trimmed);
-  }
-  return out;
-}
-
-function sortToolDefinitionsDeterministically(tools: readonly SandboxedTool[]): ToolDefinition[] {
-  return tools
-    .map((tool) => tool.definition)
-    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-}
-
-function cloneContentBlock(block: ContentBlock): ContentBlock {
-  switch (block.type) {
-    case 'text':
-      return { type: 'text', text: block.text };
-    case 'thinking':
-      return {
-        type: 'thinking',
-        thinking: block.thinking,
-        ...(block.originProvider !== undefined ? { originProvider: block.originProvider } : {}),
-        ...(block.originModelId !== undefined ? { originModelId: block.originModelId } : {}),
-        ...(block.providerOpaqueMeta !== undefined
-          ? { providerOpaqueMeta: { ...block.providerOpaqueMeta } }
-          : {})
-      };
-    case 'tool_call':
-      return {
-        type: 'tool_call',
-        callId: block.callId,
-        toolName: block.toolName,
-        args: { ...block.args },
-        ...(block.rawArgumentsJson !== undefined
-          ? { rawArgumentsJson: block.rawArgumentsJson }
-          : {})
-      };
-    case 'tool_result':
-      return {
-        type: 'tool_result',
-        callId: block.callId,
-        toolName: block.toolName,
-        content: block.content,
-        isError: block.isError,
-        ...(block.archivedArtifactPath !== undefined
-          ? { archivedArtifactPath: block.archivedArtifactPath }
-          : {})
-      };
-  }
-}
-
-function cloneMessagesSnapshot(messages: readonly CanonicalMessage[]): CanonicalMessage[] {
-  return messages.map((msg) => ({
-    id: msg.id,
-    role: msg.role,
-    turnIndex: msg.turnIndex,
-    blocks: msg.blocks.map(cloneContentBlock),
-    createdAt: msg.createdAt,
-    ...(msg.originProvider !== undefined ? { originProvider: msg.originProvider } : {}),
-    ...(msg.originModelId !== undefined ? { originModelId: msg.originModelId } : {})
-  }));
-}
-
-function cloneSegmentsSnapshot(segments: readonly SystemPromptSegment[]): SystemPromptSegment[] {
-  return segments.map((segment) => ({
-    id: segment.id,
-    content: segment.content,
-    cacheable: segment.cacheable
-  }));
-}
-
-function cloneAnchoredStateCard(card: AnchoredStateCard): AnchoredStateCard {
-  return {
-    compactionGeneration: card.compactionGeneration,
-    slot1_goalAndHardConstraintsRef: [...card.slot1_goalAndHardConstraintsRef],
-    slot2_architecturalConsensus: [...card.slot2_architecturalConsensus],
-    slot3_modifiedFilesLedger: card.slot3_modifiedFilesLedger.map((entry) => ({
-      path: entry.path,
-      symbolsChanged: [...entry.symbolsChanged],
-      changeSummary: entry.changeSummary
-    })),
-    slot4_ruledOutHypothesesAndFixes: card.slot4_ruledOutHypothesesAndFixes.map((entry) => ({
-      issue: entry.issue,
-      failedAttempt: entry.failedAttempt,
-      rootCauseOrResolution: entry.rootCauseOrResolution
-    })),
-    slot5_keyUserDirectivesVerbatim: [...card.slot5_keyUserDirectivesVerbatim],
-    slot6_currentActiveFocus: card.slot6_currentActiveFocus,
-    slot7_pendingNextSteps: [...card.slot7_pendingNextSteps],
-    ...(card.coveredThroughTurn !== undefined
-      ? { coveredThroughTurn: card.coveredThroughTurn }
-      : {}),
-    ...(card.topicCue !== undefined ? { topicCue: card.topicCue } : {})
-  };
-}
-
-function pickStringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
-  for (const key of keys) {
-    const value = args[key];
-    if (typeof value === 'string') {
-      return value;
-    }
-  }
-  return undefined;
-}
-
-function splitDiffLines(text: string): string[] {
-  if (text.length === 0) {
-    return [];
-  }
-  const normalized = text.replace(/\r\n/g, '\n');
-  const lines = normalized.split('\n');
-  if (lines.length > 0 && lines[lines.length - 1] === '') {
-    lines.pop();
-  }
-  return lines;
-}
-
-function truncateDiffPreview(diff: string, maxChars: number): string {
-  if (diff.length <= maxChars) {
-    return diff;
-  }
-  const suffix = '\n... [diff truncated]';
-  const budget = Math.max(32, maxChars - suffix.length);
-  return `${diff.slice(0, budget)}${suffix}`;
-}
-
-/**
- * Generates bounded unified diff metadata (`filePath` and `diffPreview`) for successful
- * `edit_file` and `write_file` invocations to feed Layer 1 Diff Review panels directly.
- */
-export function buildToolDiffMetadata(
-  toolName: string,
-  args: Record<string, unknown>,
-  maxChars: number = DEFAULT_DIFF_PREVIEW_CHARS
-): { filePath?: string; diffPreview?: string } {
-  if (toolName !== 'edit_file' && toolName !== 'write_file') {
-    return {};
-  }
-
-  const rawPath = pickStringArg(args, ['path', 'filePath', 'file_path']);
-  if (rawPath === undefined || rawPath.trim().length === 0) {
-    return {};
-  }
-  const filePath = rawPath.trim();
-
-  if (toolName === 'edit_file') {
-    const oldText = pickStringArg(args, ['oldString', 'old_string', 'target']);
-    const newText = pickStringArg(args, ['newString', 'new_string', 'replacement']);
-    if (oldText === undefined && newText === undefined) {
-      return { filePath };
-    }
-
-    const oldLines = splitDiffLines(oldText ?? '');
-    const newLines = splitDiffLines(newText ?? '');
-    const diffLines: string[] = [
-      `--- a/${filePath}`,
-      `+++ b/${filePath}`,
-      `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
-      ...oldLines.map((line) => `-${line}`),
-      ...newLines.map((line) => `+${line}`)
-    ];
-    return {
-      filePath,
-      diffPreview: truncateDiffPreview(diffLines.join('\n'), maxChars)
-    };
-  }
-
-  const content = pickStringArg(args, ['content', 'text']);
-  if (content === undefined) {
-    return { filePath };
-  }
-
-  const newLines = splitDiffLines(content);
-  const diffLines: string[] = [
-    `--- a/${filePath}`,
-    `+++ b/${filePath}`,
-    `@@ -0,0 +1,${newLines.length} @@`,
-    ...newLines.map((line) => `+${line}`)
-  ];
-  return {
-    filePath,
-    diffPreview: truncateDiffPreview(diffLines.join('\n'), maxChars)
-  };
-}
-
-function buildToolFinishedPayload(
-  outcome: ToolCallExecutionOutcome,
-  previewChars: number,
-  diffPreviewChars: number
-): Extract<AgentEventPayload, { type: 'tool.finished' }> {
-  const ok = !outcome.toolResult.isError;
-  const diffMeta = ok
-    ? buildToolDiffMetadata(outcome.call.toolName, outcome.call.args, diffPreviewChars)
-    : {};
-
-  return {
-    type: 'tool.finished',
-    callId: outcome.call.callId,
-    toolName: outcome.call.toolName,
-    ok,
-    outputPreview: truncatePreview(outcome.toolResult.content, previewChars),
-    ...(outcome.toolResult.archivedArtifactPath !== undefined
-      ? { archivedArtifactPath: outcome.toolResult.archivedArtifactPath }
-      : {}),
-    durationMs: outcome.durationMs,
-    ...(diffMeta.filePath !== undefined ? { filePath: diffMeta.filePath } : {}),
-    ...(diffMeta.diffPreview !== undefined ? { diffPreview: diffMeta.diffPreview } : {})
-  };
-}
-
-function buildToolCallArgsLookup(
-  messages: readonly CanonicalMessage[]
-): Map<string, Record<string, unknown>> {
-  const map = new Map<string, Record<string, unknown>>();
-  for (const msg of messages) {
-    if (msg.role !== 'assistant') {
-      continue;
-    }
-    for (const block of msg.blocks) {
-      if (block.type === 'tool_call') {
-        map.set(block.callId, block.args);
-      }
-    }
-  }
-  return map;
-}
-
-function isOnlySyntheticResumeMessage(deltaMessages: readonly CanonicalMessage[]): boolean {
-  if (deltaMessages.length !== 1) {
-    return false;
-  }
-  const only = deltaMessages[0];
-  if (only === undefined || only.role !== 'user' || only.blocks.length !== 1) {
-    return false;
-  }
-  const block = only.blocks[0];
-  return block?.type === 'text' && block.text.startsWith(COMPACT_RESUME_PREFIX);
-}
-
-function ensureLeadingUserAfterCompaction(
-  retainedMessages: readonly CanonicalMessage[],
-  runId: string,
-  compactionGeneration: number,
-  turnIndex: number
-): CanonicalMessage[] {
-  const cloned = cloneMessagesSnapshot(retainedMessages);
-  if (cloned.length > 0 && cloned[0]?.role === 'user') {
-    return cloned;
-  }
-
-  const bridgeMsg: CanonicalMessage = {
-    id: `${runId}_compact_resume_gen_${compactionGeneration}`,
-    role: 'user',
-    turnIndex,
-    blocks: [
-      {
-        type: 'text',
-        text: `${COMPACT_RESUME_PREFIX} (Gen ${compactionGeneration}). Continue executing pending steps while honoring Tier-0 hard constraints.]`
-      }
-    ],
-    createdAt: Date.now()
-  };
-  return [bridgeMsg, ...cloned];
-}
-
-function parseAccumulatedToolCall(acc: PendingToolCallAccumulator): ParsedToolCall {
-  const rawArgumentsJson = acc.rawArgsChunks.join('');
-  const trimmed = rawArgumentsJson.trim();
-
-  if (trimmed.length === 0) {
-    return {
-      index: acc.index,
-      callId: acc.callId,
-      toolName: acc.toolName,
-      args: {},
-      rawArgumentsJson
-    };
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(rawArgumentsJson);
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      const actualType = parsed === null ? 'null' : Array.isArray(parsed) ? 'array' : typeof parsed;
-      return {
-        index: acc.index,
-        callId: acc.callId,
-        toolName: acc.toolName,
-        args: {},
-        rawArgumentsJson,
-        schemaError: `TOOL_ARG_SCHEMA_ERROR: Arguments for tool "${acc.toolName}" must be a JSON object, but got ${actualType}. Please fix the arguments and retry.`
-      };
-    }
-
-    return {
-      index: acc.index,
-      callId: acc.callId,
-      toolName: acc.toolName,
-      args: parsed as Record<string, unknown>,
-      rawArgumentsJson
-    };
-  } catch (err) {
-    return {
-      index: acc.index,
-      callId: acc.callId,
-      toolName: acc.toolName,
-      args: {},
-      rawArgumentsJson,
-      schemaError: `TOOL_ARG_SCHEMA_ERROR: Invalid JSON arguments for tool "${acc.toolName}" (${formatErrorMessage(err)}). Please fix the JSON syntax/escaping and re-invoke the tool.`
-    };
-  }
-}
-
-function appendDoomLoopReminder(block: ToolResultContentBlock): ToolResultContentBlock {
-  const reminder = [
-    '',
-    `[SYSTEM REMINDER - DOOM LOOP WARNING]: Tool "${block.toolName}" has failed 3 consecutive times with identical arguments.`,
-    'Stop repeating the same failing call. Re-examine the error output, change your hypothesis, or inspect different context before retrying.'
-  ].join('\n');
-
-  return {
-    ...block,
-    content: `${block.content}${reminder}`
-  };
+function isAbnormalProviderStopReason(stopReason: ProviderStopReason): boolean {
+  return (
+    stopReason === 'error' ||
+    stopReason === 'interrupted' ||
+    stopReason === 'protocol_error'
+  );
 }
 
 /**
  * Layer 3 Native Agent Runtime Kernel.
  *
  * Implements an unbounded streaming turn loop strictly against `@fugue/protocol`
- * contracts with:
- * - Zero hard turn or cost caps
- * - 4-segment byte-aligned prompt-caching prefix assembly (`systemSegments`)
- * - 4-tier anti-drift context engine (Tier-0 verbatim anchors, Tier-1 sliding archival,
- *   Tier-2 7-slot incremental state card merger + re-hydration, Tier-3 overflow healing)
- * - Deterministic PostToolVerificationHook pipeline feeding errors directly back to model
- * - Lossless multi-vendor ThinkingContentBlock.providerOpaqueMeta round-tripping
- * - Incremental tool-call JSON fragment assembly with TOOL_ARG_SCHEMA_ERROR self-healing
- * - Read-only parallel / mutating serial scheduling with ask_user approval gate
- * - Sliding-window DoomLoopDetector (3rd failure reminder, 4th failure graceful pause)
+ * contracts, delegating context projection (`context-projector.ts`) and tool
+ * execution scheduling (`tool-scheduler.ts`) cleanly while preserving lossless
+ * multi-vendor reasoning, multimodal image blocks, verified Tier-1 cold archival,
+ * and abnormal stream termination safety.
  */
 export class NativeRuntimeKernel implements AgentRuntime {
   private readonly deps: RuntimeKernelDependencies;
@@ -963,9 +521,6 @@ export class NativeRuntimeKernel implements AgentRuntime {
         input.mode === 'general_chat' ||
         (input.mode === undefined && input.projectId === GENERAL_WORKSPACE_PROJECT_ID);
 
-      // Load or persist Tier-0 Session Goal Anchor (append-only verbatim hard constraints).
-      // In general_chat mode, avoid freezing casual greetings (e.g. "你好") as a permanent
-      // Tier-0 objective unless explicit hardConstraints are provided.
       const sessionId = input.sessionId ?? input.runId;
       let goalAnchor = await this.deps.anchors.loadGoalAnchor(input.projectId, sessionId);
       const requestedConstraints = dedupeConstraints(input.hardConstraints ?? []);
@@ -1020,7 +575,6 @@ export class NativeRuntimeKernel implements AgentRuntime {
         }
       }
 
-      // Load hierarchical project rules, Tier-0 collab snapshot (on-demand), KB catalog map, & historical Tier-2 state card
       const projectRules = isGeneralChat
         ? []
         : await this.loadProjectRulesChain(input.workspaceRoot, input.activeSubPath);
@@ -1036,9 +590,6 @@ export class NativeRuntimeKernel implements AgentRuntime {
       );
       const persistedAnchorCard: AnchoredStateCard | undefined =
         await this.deps.anchors.loadStateCard?.(input.projectId, sessionId);
-      // Pre-seeded or manual /compact state cards without a window-projection boundary stay mounted
-      // in Segment 3 even when full canonical history fits, whereas window-scoped projections are
-      // resolved dynamically per model effectiveContextLimit.
       const baseUnscopedStateCard: AnchoredStateCard | undefined =
         persistedAnchorCard !== undefined && persistedAnchorCard.coveredThroughTurn === undefined
           ? persistedAnchorCard
@@ -1114,7 +665,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
         id: userMessageId,
         role: 'user',
         turnIndex: userTurnIndex,
-        blocks: [{ type: 'text', text: input.userPrompt }],
+        blocks: buildUserContentBlocks(input.userPrompt, input.attachments),
         createdAt: Date.now()
       };
       messages.push(userMessage);
@@ -1125,10 +676,13 @@ export class NativeRuntimeKernel implements AgentRuntime {
         turn: userTurnIndex,
         messageId: userMessage.id,
         text: input.userPrompt,
-        source: input.userMessageSource ?? 'user'
+        source: input.userMessageSource ?? 'user',
+        ...(input.attachments && input.attachments.length > 0
+          ? { attachments: input.attachments.map((att) => ({ ...att })) }
+          : {})
       });
 
-      const persistPartialOrRollbackOnAbort = async (
+      const persistPartialOrRollbackOnStop = async (
         turn: number,
         partialBlocks: readonly ContentBlock[]
       ): Promise<void> => {
@@ -1304,7 +858,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
       // Unbounded streaming turn loop with globally monotonic cross-run turn numbering
       for (let turn = userTurnIndex; ; turn += 1) {
         if (input.signal?.aborted) {
-          await persistPartialOrRollbackOnAbort(turn, []);
+          await persistPartialOrRollbackOnStop(turn, []);
           yield await emit({
             type: 'run.finished',
             status: 'aborted',
@@ -1322,8 +876,8 @@ export class NativeRuntimeKernel implements AgentRuntime {
           }
         }
 
-        // Tier-1 zero-LLM-cost sliding-window archival into bounded content-addressed Clue Stubs
-        const archiveStats = this.archiveColdToolOutputs(
+        // Tier-1 zero-LLM-cost sliding-window archival with verified write/budget/readback (`P1-19`)
+        const archiveStats = archiveColdToolOutputs(
           messages,
           turn,
           tier1HotTurns,
@@ -1332,6 +886,17 @@ export class NativeRuntimeKernel implements AgentRuntime {
           artifactMaxBytes,
           artifactMaxFiles
         );
+        if (archiveStats.warnings.length > 0) {
+          await this.deps.trace.appendRawRecord?.({
+            type: 'artifact_archive_warning',
+            projectId: input.projectId,
+            agentId: input.agentId,
+            runId: input.runId,
+            turn,
+            timestamp: Date.now(),
+            warnings: archiveStats.warnings
+          });
+        }
         if (archiveStats.archivedCallIds.length > 0) {
           await markMessagesMutatedAndNotify();
           yield await emit({
@@ -1341,11 +906,15 @@ export class NativeRuntimeKernel implements AgentRuntime {
           });
         }
 
-        // Non-destructive adaptive per-model context projection:
-        // If full canonical ledger fits under input.model's sweet-spot threshold, project verbatim;
-        // otherwise reuse or incrementally update a window-scoped AnchoredStateCard projection
-        // WITHOUT deleting or mutating canonicalMessages.
-        let projectedMessages: CanonicalMessage[] = cloneMessagesSnapshot(messages);
+        // Non-destructive adaptive per-model context & multimodal projection (`UX-03`)
+        const multimodalBase = projectMultimodalMessagesForModel({
+          messages,
+          model: input.model,
+          tokenEstimator,
+          systemPrompt: baseSysCtx.flatPrompt,
+          tools: sortedToolDefinitions
+        });
+        let projectedMessages: CanonicalMessage[] = multimodalBase.messages;
         let activeSysCtx: AssembledSystemContext = baseSysCtx;
         let activeStateCard: AnchoredStateCard | undefined = baseUnscopedStateCard;
         let activeCoveredPrefixLen = 0;
@@ -1373,12 +942,18 @@ export class NativeRuntimeKernel implements AgentRuntime {
               cached.stateCard,
               cachedRehydrated !== undefined ? [cachedRehydrated] : []
             );
-            const cachedProjected = ensureLeadingUserAfterCompaction(
-              tailSlice,
-              'projection',
-              cached.stateCard.compactionGeneration,
-              cached.coveredThroughTurn
-            );
+            const cachedProjected = projectMultimodalMessagesForModel({
+              messages: ensureLeadingUserAfterCompaction(
+                tailSlice,
+                'projection',
+                cached.stateCard.compactionGeneration,
+                cached.coveredThroughTurn
+              ),
+              model: input.model,
+              tokenEstimator,
+              systemPrompt: cachedSysCtx.flatPrompt,
+              tools: sortedToolDefinitions
+            }).messages;
             const cachedTokens = tokenEstimator.estimateMessages(
               cachedProjected,
               cachedSysCtx.flatPrompt,
@@ -1408,7 +983,13 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 compactOutcome.projectedMessages !== undefined &&
                 compactOutcome.sysCtx !== undefined
               ) {
-                projectedMessages = compactOutcome.projectedMessages;
+                projectedMessages = projectMultimodalMessagesForModel({
+                  messages: compactOutcome.projectedMessages,
+                  model: input.model,
+                  tokenEstimator,
+                  systemPrompt: compactOutcome.sysCtx.flatPrompt,
+                  tools: sortedToolDefinitions
+                }).messages;
                 activeSysCtx = compactOutcome.sysCtx;
                 activeStateCard = compactOutcome.stateCard;
                 activeCoveredPrefixLen = compactOutcome.coveredPrefixLen ?? cached.coveredPrefixLen;
@@ -1448,7 +1029,13 @@ export class NativeRuntimeKernel implements AgentRuntime {
               compactOutcome.projectedMessages !== undefined &&
               compactOutcome.sysCtx !== undefined
             ) {
-              projectedMessages = compactOutcome.projectedMessages;
+              projectedMessages = projectMultimodalMessagesForModel({
+                messages: compactOutcome.projectedMessages,
+                model: input.model,
+                tokenEstimator,
+                systemPrompt: compactOutcome.sysCtx.flatPrompt,
+                tools: sortedToolDefinitions
+              }).messages;
               activeSysCtx = compactOutcome.sysCtx;
               activeStateCard = compactOutcome.stateCard;
               activeCoveredPrefixLen = compactOutcome.coveredPrefixLen ?? 0;
@@ -1471,6 +1058,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
         let turnStartMs = Date.now();
         let firstTokenMs: number | undefined;
         let stopReason: ProviderStopReason = 'end_turn';
+        let streamStopError: string | undefined;
         let turnUsage = createEmptyUsage();
         let assistantBlocks: ContentBlock[] = [];
         let pendingToolCalls = new Map<number, PendingToolCallAccumulator>();
@@ -1481,6 +1069,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
           turnStartMs = Date.now();
           firstTokenMs = undefined;
           stopReason = 'end_turn';
+          streamStopError = undefined;
           turnUsage = createEmptyUsage();
           assistantBlocks = [];
           pendingToolCalls = new Map<number, PendingToolCallAccumulator>();
@@ -1541,7 +1130,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
           try {
             for await (const chunk of this.deps.provider.streamInference(inferenceRequest)) {
               if (input.signal?.aborted) {
-                await persistPartialOrRollbackOnAbort(turn, assistantBlocks);
+                await persistPartialOrRollbackOnStop(turn, assistantBlocks);
                 yield await emit({
                   type: 'run.finished',
                   status: 'aborted',
@@ -1687,22 +1276,23 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 }
                 case 'done': {
                   stopReason = chunk.stopReason;
+                  if (chunk.error !== undefined) {
+                    streamStopError = chunk.error;
+                  }
                   break;
                 }
               }
             }
 
-            // Ensure turn.llm_request is emitted even if provider yielded zero chunks
             if (!llmRequestEmitted) {
               llmRequestEmitted = true;
               yield await emit(buildLlmRequestPayload());
             }
 
-            // Inference succeeded — break out of Tier-3 healing loop
             break;
           } catch (err) {
             if (input.signal?.aborted) {
-              await persistPartialOrRollbackOnAbort(turn, assistantBlocks);
+              await persistPartialOrRollbackOnStop(turn, assistantBlocks);
               yield await emit({
                 type: 'run.finished',
                 status: 'aborted',
@@ -1723,13 +1313,23 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 sortedToolDefinitions
               );
 
-              // Step 1: Zero-LLM-cost aggressive Tier-1 archival strictly on projectedMessages
-              const emergencyArchive = this.emergencyArchiveToolOutputs(
+              const emergencyArchive = emergencyArchiveToolOutputs(
                 projectedMessages,
                 artifactDir,
                 artifactMaxBytes,
                 artifactMaxFiles
               );
+              if (emergencyArchive.warnings.length > 0) {
+                await this.deps.trace.appendRawRecord?.({
+                  type: 'artifact_archive_warning',
+                  projectId: input.projectId,
+                  agentId: input.agentId,
+                  runId: input.runId,
+                  turn,
+                  timestamp: Date.now(),
+                  warnings: emergencyArchive.warnings
+                });
+              }
               if (emergencyArchive.archivedCount > 0 && healAttempt === 0) {
                 yield await emit({
                   type: 'context.healed',
@@ -1739,7 +1339,6 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 continue;
               }
 
-              // Step 2: Tighten hot tail budget & invoke non-destructive Tier-2 projection compaction
               const tightenedRatio = Math.max(
                 0.05,
                 tier2TailBudgetRatio / Math.pow(2, healAttempt + 1)
@@ -1763,7 +1362,13 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 emergencyCompact.projectedMessages !== undefined &&
                 emergencyCompact.sysCtx !== undefined
               ) {
-                projectedMessages = emergencyCompact.projectedMessages;
+                projectedMessages = projectMultimodalMessagesForModel({
+                  messages: emergencyCompact.projectedMessages,
+                  model: input.model,
+                  tokenEstimator,
+                  systemPrompt: emergencyCompact.sysCtx.flatPrompt,
+                  tools: sortedToolDefinitions
+                }).messages;
                 activeSysCtx = emergencyCompact.sysCtx;
                 activeStateCard = emergencyCompact.stateCard;
                 activeCoveredPrefixLen = emergencyCompact.coveredPrefixLen ?? activeCoveredPrefixLen;
@@ -1786,8 +1391,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 continue;
               }
 
-              // Step 3: Last-resort pair-preserving eviction strictly on projectedMessages (canonical ledger stays intact)
-              const evictionDetail = this.evictOldestMessageGroup(
+              const evictionDetail = evictOldestMessageGroup(
                 projectedMessages,
                 emergencyArchive.archivedCount,
                 healAttempt
@@ -1810,6 +1414,11 @@ export class NativeRuntimeKernel implements AgentRuntime {
                 });
                 continue;
               }
+            }
+
+            // Preserve any partial text/thinking streamed before a mid-stream error (`P1-14`)
+            if (assistantBlocks.length > 0) {
+              await persistPartialOrRollbackOnStop(turn, assistantBlocks);
             }
             throw err;
           }
@@ -1837,6 +1446,22 @@ export class NativeRuntimeKernel implements AgentRuntime {
           ttftMs,
           totalLatencyMs
         });
+
+        // `P1-14`: Guard abnormal stream termination BEFORE parsing or executing any partial tool calls.
+        if (isAbnormalProviderStopReason(stopReason)) {
+          await persistPartialOrRollbackOnStop(turn, assistantBlocks);
+          const errorDetail =
+            streamStopError !== undefined && streamStopError.trim().length > 0
+              ? formatRuntimeErrorMessage(streamStopError)
+              : `Provider terminated stream abnormally with stopReason "${stopReason}".`;
+          yield await emit({
+            type: 'run.finished',
+            status: 'failed',
+            totalUsage: { ...totalUsage },
+            error: errorDetail
+          });
+          return;
+        }
 
         // Parse accumulated streaming tool-call fragments with schema self-healing
         const parsedToolCalls: ParsedToolCall[] = [];
@@ -1873,22 +1498,6 @@ export class NativeRuntimeKernel implements AgentRuntime {
 
         // No tool calls -> phase delivery complete
         if (parsedToolCalls.length === 0) {
-          if (stopReason === 'error') {
-            if (!runProducedAssistantOutput && messages.at(-1)?.id === userMessage.id) {
-              messages.pop();
-              await markMessagesMutatedAndNotify();
-            } else {
-              await flushFinalMessagesIfNeeded();
-            }
-            yield await emit({
-              type: 'run.finished',
-              status: 'failed',
-              totalUsage: { ...totalUsage },
-              error: 'Provider terminated stream with stopReason "error".'
-            });
-            return;
-          }
-
           await flushFinalMessagesIfNeeded();
           yield await emit({
             type: 'run.finished',
@@ -1910,454 +1519,58 @@ export class NativeRuntimeKernel implements AgentRuntime {
           ...(input.signal !== undefined ? { signal: input.signal } : {})
         };
 
-        const createCallToolCtx = (
-          callId: string,
-          inlineQueue: InlineEventQueue<AgentEventPayload>
-        ): ToolExecutionContext => {
-          const userChoiceHandler = this.options.userChoiceHandler;
-          const emitUiAction = (action: UiOpenUrlAction): void => {
-            inlineQueue.push({
-              type: 'ui.open_url',
-              url: action.url,
-              target: action.target,
-              ...(action.title !== undefined ? { title: action.title } : {})
-            });
-          };
-          if (!userChoiceHandler) {
-            return {
-              ...baseToolCtx,
-              emitUiAction
-            };
-          }
-          return {
-            ...baseToolCtx,
-            emitUiAction,
-            askUserChoice: async (req): Promise<UserChoiceAnswer> => {
-              const fullReq: UserChoiceRequest = {
-                projectId: input.projectId,
-                agentId: input.agentId,
-                runId: input.runId,
-                callId,
-                question: req.question,
-                options: req.options.map((opt) => ({
-                  id: opt.id,
-                  label: opt.label,
-                  ...(opt.description !== undefined ? { description: opt.description } : {})
-                })),
-                ...(req.allowMultiple !== undefined ? { allowMultiple: req.allowMultiple } : {}),
-                ...(req.allowCustomInput !== undefined
-                  ? { allowCustomInput: req.allowCustomInput }
-                  : {})
-              };
-
-              inlineQueue.push({
-                type: 'interaction.choice_requested',
-                callId: fullReq.callId,
-                question: fullReq.question,
-                options: fullReq.options,
-                ...(fullReq.allowMultiple !== undefined
-                  ? { allowMultiple: fullReq.allowMultiple }
-                  : {}),
-                ...(fullReq.allowCustomInput !== undefined
-                  ? { allowCustomInput: fullReq.allowCustomInput }
-                  : {})
-              });
-
-              const abortSignal = input.signal;
-              let answer: UserChoiceAnswer;
-              try {
-                if (abortSignal) {
-                  if (abortSignal.aborted) {
-                    answer = { selectedOptionIds: [], cancelled: true };
-                  } else {
-                    let onAbort!: () => void;
-                    const abortedPromise = new Promise<UserChoiceAnswer>((resolve) => {
-                      onAbort = () => resolve({ selectedOptionIds: [], cancelled: true });
-                      abortSignal.addEventListener('abort', onAbort, { once: true });
-                    });
-                    try {
-                      answer = await Promise.race([userChoiceHandler(fullReq), abortedPromise]);
-                    } finally {
-                      abortSignal.removeEventListener('abort', onAbort);
-                    }
-                  }
-                } else {
-                  answer = await userChoiceHandler(fullReq);
-                }
-              } catch (err) {
-                inlineQueue.push({
-                  type: 'interaction.choice_resolved',
-                  callId: fullReq.callId,
-                  selectedOptionIds: [],
-                  cancelled: true
-                });
-                throw err;
-              }
-
-              inlineQueue.push({
-                type: 'interaction.choice_resolved',
-                callId: fullReq.callId,
-                selectedOptionIds: [...answer.selectedOptionIds],
-                ...(answer.customText !== undefined ? { customText: answer.customText } : {}),
-                ...(answer.cancelled !== undefined ? { cancelled: answer.cancelled } : {})
-              });
-
-              return answer;
-            }
-          };
-        };
-
         const effectivePermissionPolicy =
           input.permissionPolicy ?? this.options.permissionPolicy;
         const effectiveSessionAllowRules =
           input.sessionAllowRules ?? this.options.sessionAllowRules ?? new Set<string>();
 
-        const resolveCallPermission = (
-          tool: SandboxedTool,
-          callArgs: Record<string, unknown>
-        ): ToolPermissionEvaluation => {
-          if (effectivePermissionPolicy !== undefined) {
-            return evaluateToolPermission({
-              toolName: tool.definition.name,
-              defaultPermission: tool.definition.defaultPermission,
-              isReadOnly: tool.definition.readOnly,
-              args: callArgs,
-              policy: effectivePermissionPolicy,
-              sessionAllowRules: effectiveSessionAllowRules
-            });
-          }
+        const scheduleResult = yield* scheduleToolCalls({
+          projectId: input.projectId,
+          agentId: input.agentId,
+          runId: input.runId,
+          parsedToolCalls,
+          toolMap,
+          sortedToolDefinitions,
+          baseToolCtx,
+          verificationHooks: this.deps.verificationHooks,
+          permissionPolicy: effectivePermissionPolicy,
+          sessionAllowRules: effectiveSessionAllowRules,
+          approvalHandler: this.options.approvalHandler,
+          userChoiceHandler: this.options.userChoiceHandler,
+          doomLoop,
+          previewChars,
+          diffPreviewChars,
+          signal: input.signal,
+          emit
+        });
 
-          const ruleKey = buildToolPermissionRuleKey(tool.definition.name, callArgs);
-          if (tool.definition.defaultPermission === 'deny') {
-            return {
-              decision: 'deny',
-              reason: `Tool "${tool.definition.name}" is denied by policy.`,
-              ruleKey
-            };
-          }
-          if (tool.definition.defaultPermission === 'ask_user') {
-            if (
-              effectiveSessionAllowRules.has(ruleKey) ||
-              effectiveSessionAllowRules.has(tool.definition.name)
-            ) {
-              return {
-                decision: 'allow',
-                reason: `Allowed by session rule "${ruleKey}".`,
-                ruleKey
-              };
-            }
-            return {
-              decision: 'ask',
-              reason: `Tool "${tool.definition.name}" requires user approval.`,
-              ruleKey
-            };
-          }
-          return {
-            decision: 'allow',
-            reason: 'Auto-allowed tool.',
-            ruleKey
-          };
-        };
-
-        const canExecuteInParallel =
-          parsedToolCalls.length > 1 &&
-          parsedToolCalls.every((call) => {
-            if (call.schemaError !== undefined) {
-              return true;
-            }
-            if (call.toolName === 'ask_user_choice') {
-              return false;
-            }
-            const tool = toolMap.get(call.toolName);
-            if (!tool) {
-              return true;
-            }
-            if (!tool.definition.readOnly) {
-              return false;
-            }
-            const perm = resolveCallPermission(tool, call.args);
-            if (perm.decision === 'deny') {
-              return false;
-            }
-            if (perm.decision === 'ask' && this.options.approvalHandler) {
-              return false;
-            }
-            return true;
+        if (scheduleResult.aborted) {
+          await ensureCompleteToolResults(
+            turn,
+            parsedToolCalls,
+            scheduleResult.toolResultBlocks,
+            'TOOL_EXECUTION_ABORTED'
+          );
+          yield await emit({
+            type: 'run.finished',
+            status: 'aborted',
+            totalUsage: { ...totalUsage }
           });
-
-        const toolResultBlocks: ToolResultContentBlock[] = [];
-        let pauseDetail: string | undefined;
-
-        if (canExecuteInParallel) {
-          for (const call of parsedToolCalls) {
-            if (call.schemaError !== undefined) {
-              continue;
-            }
-            const tool = toolMap.get(call.toolName);
-            if (!tool || tool.definition.defaultPermission === 'deny') {
-              continue;
-            }
-            yield await emit({
-              type: 'tool.started',
-              callId: call.callId,
-              toolName: call.toolName,
-              args: { ...call.args }
-            });
-          }
-
-          const parallelInlineQueue = new InlineEventQueue<AgentEventPayload>();
-          const outcomesPromise = Promise.all(
-            parsedToolCalls.map((call) =>
-              this.executeSingleToolCall(
-                call,
-                toolMap,
-                createCallToolCtx(call.callId, parallelInlineQueue)
-              )
-            )
-          ).finally(() => {
-            parallelInlineQueue.close();
-          });
-
-          for await (const inlinePayload of parallelInlineQueue.drain()) {
-            yield await emit(inlinePayload);
-          }
-
-          const outcomes = await outcomesPromise;
-
-          if (input.signal?.aborted) {
-            await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
-            yield await emit({
-              type: 'run.finished',
-              status: 'aborted',
-              totalUsage: { ...totalUsage }
-            });
-            return;
-          }
-
-          for (const outcome of outcomes) {
-            yield await emit(
-              buildToolFinishedPayload(outcome, previewChars, diffPreviewChars)
-            );
-
-            const doomAction = doomLoop.observe(
-              outcome.call.toolName,
-              outcome.doomArgs,
-              outcome.toolResult.isError
-            );
-            const finalBlock = this.applyDoomLoopAction(
-              doomAction,
-              outcome.toolResult,
-              outcome.call.toolName,
-              doomLoop.fingerprint(outcome.call.toolName, outcome.doomArgs)
-            );
-            toolResultBlocks.push(finalBlock.block);
-            if (finalBlock.pauseDetail !== undefined && pauseDetail === undefined) {
-              pauseDetail = finalBlock.pauseDetail;
-            }
-          }
-        } else {
-          // Strict serial approval and execution in model-declared order
-          for (const call of parsedToolCalls) {
-            if (input.signal?.aborted) {
-              await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
-              yield await emit({
-                type: 'run.finished',
-                status: 'aborted',
-                totalUsage: { ...totalUsage }
-              });
-              return;
-            }
-
-            let outcome: ToolCallExecutionOutcome;
-
-            if (call.schemaError !== undefined) {
-              outcome = {
-                call,
-                toolResult: {
-                  type: 'tool_result',
-                  callId: call.callId,
-                  toolName: call.toolName,
-                  content: call.schemaError,
-                  isError: true
-                },
-                durationMs: 0,
-                doomArgs: { __rawArgumentsJson: call.rawArgumentsJson }
-              };
-            } else {
-              const tool = toolMap.get(call.toolName);
-              if (!tool) {
-                const available = sortedToolDefinitions.map((d) => d.name).join(', ');
-                outcome = {
-                  call,
-                  toolResult: {
-                    type: 'tool_result',
-                    callId: call.callId,
-                    toolName: call.toolName,
-                    content: `TOOL_NOT_FOUND_ERROR: Tool "${call.toolName}" is not registered. Available tools: [${available}].`,
-                    isError: true
-                  },
-                  durationMs: 0,
-                  doomArgs: call.args
-                };
-              } else {
-                const perm = resolveCallPermission(tool, call.args);
-                if (perm.decision === 'deny') {
-                  outcome = {
-                    call,
-                    toolResult: {
-                      type: 'tool_result',
-                      callId: call.callId,
-                      toolName: call.toolName,
-                      content: `PERMISSION_DENIED: Tool "${call.toolName}" is denied by policy (${perm.reason}).`,
-                      isError: true
-                    },
-                    durationMs: 0,
-                    doomArgs: call.args
-                  };
-                } else {
-                  let approved = true;
-                  let denialFeedback: string | undefined;
-                  const approvalStartMs = Date.now();
-
-                  if (
-                    perm.decision === 'ask' &&
-                    this.options.approvalHandler !== undefined
-                  ) {
-                    yield await emit({
-                      type: 'tool.approval_required',
-                      callId: call.callId,
-                      toolName: call.toolName,
-                      args: { ...call.args }
-                    });
-
-                    const decision = await this.options.approvalHandler({
-                      projectId: input.projectId,
-                      agentId: input.agentId,
-                      runId: input.runId,
-                      callId: call.callId,
-                      toolName: call.toolName,
-                      args: { ...call.args }
-                    });
-
-                    if (input.signal?.aborted) {
-                      yield await emit({
-                        type: 'tool.approval_resolved',
-                        callId: call.callId,
-                        toolName: call.toolName,
-                        approved: false,
-                        feedback: 'Run aborted while awaiting approval.'
-                      });
-                      await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
-                      yield await emit({
-                        type: 'run.finished',
-                        status: 'aborted',
-                        totalUsage: { ...totalUsage }
-                      });
-                      return;
-                    }
-
-                    approved = decision.approved;
-                    denialFeedback = decision.feedback;
-                    if (approved && decision.rememberForSession) {
-                      effectiveSessionAllowRules.add(perm.ruleKey);
-                    }
-                    yield await emit({
-                      type: 'tool.approval_resolved',
-                      callId: call.callId,
-                      toolName: call.toolName,
-                      approved,
-                      ...(denialFeedback !== undefined && denialFeedback.trim().length > 0
-                        ? { feedback: denialFeedback.trim() }
-                        : {})
-                    });
-                  }
-
-                  if (!approved) {
-                    const feedbackNote =
-                      denialFeedback !== undefined && denialFeedback.trim().length > 0
-                        ? denialFeedback.trim()
-                        : 'No feedback provided.';
-                    outcome = {
-                      call,
-                      toolResult: {
-                        type: 'tool_result',
-                        callId: call.callId,
-                        toolName: call.toolName,
-                        content: `USER_APPROVAL_DENIED: Execution of tool "${call.toolName}" was rejected by user. Feedback: ${feedbackNote}`,
-                        isError: true
-                      },
-                      durationMs: Math.max(0, Date.now() - approvalStartMs),
-                      doomArgs: call.args
-                    };
-                  } else {
-                    yield await emit({
-                      type: 'tool.started',
-                      callId: call.callId,
-                      toolName: call.toolName,
-                      args: { ...call.args }
-                    });
-
-                    const serialInlineQueue = new InlineEventQueue<AgentEventPayload>();
-                    const outcomePromise = this.executeSingleToolCall(
-                      call,
-                      toolMap,
-                      createCallToolCtx(call.callId, serialInlineQueue)
-                    ).finally(() => {
-                      serialInlineQueue.close();
-                    });
-
-                    for await (const inlinePayload of serialInlineQueue.drain()) {
-                      yield await emit(inlinePayload);
-                    }
-
-                    outcome = await outcomePromise;
-
-                    if (input.signal?.aborted) {
-                      toolResultBlocks.push(outcome.toolResult);
-                      await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_ABORTED');
-                      yield await emit({
-                        type: 'run.finished',
-                        status: 'aborted',
-                        totalUsage: { ...totalUsage }
-                      });
-                      return;
-                    }
-                  }
-                }
-              }
-            }
-
-            yield await emit(
-              buildToolFinishedPayload(outcome, previewChars, diffPreviewChars)
-            );
-
-            const doomAction = doomLoop.observe(
-              outcome.call.toolName,
-              outcome.doomArgs,
-              outcome.toolResult.isError
-            );
-            const finalBlock = this.applyDoomLoopAction(
-              doomAction,
-              outcome.toolResult,
-              outcome.call.toolName,
-              doomLoop.fingerprint(outcome.call.toolName, outcome.doomArgs)
-            );
-            toolResultBlocks.push(finalBlock.block);
-
-            if (finalBlock.pauseDetail !== undefined) {
-              pauseDetail = finalBlock.pauseDetail;
-              break;
-            }
-          }
+          return;
         }
 
-        if (pauseDetail !== undefined) {
-          await ensureCompleteToolResults(turn, parsedToolCalls, toolResultBlocks, 'TOOL_EXECUTION_PAUSED');
+        if (scheduleResult.pauseDetail !== undefined) {
+          await ensureCompleteToolResults(
+            turn,
+            parsedToolCalls,
+            scheduleResult.toolResultBlocks,
+            'TOOL_EXECUTION_PAUSED'
+          );
           await flushFinalMessagesIfNeeded();
           yield await emit({
             type: 'run.paused',
             reason: 'doom_loop',
-            detail: pauseDetail
+            detail: scheduleResult.pauseDetail
           });
           return;
         }
@@ -2366,7 +1579,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
           id: `${input.runId}_msg_tool_${turn}`,
           role: 'tool',
           turnIndex: turn,
-          blocks: toolResultBlocks,
+          blocks: scheduleResult.toolResultBlocks,
           createdAt: Date.now()
         });
         await markMessagesMutatedAndNotify();
@@ -2395,7 +1608,7 @@ export class NativeRuntimeKernel implements AgentRuntime {
         type: 'run.finished',
         status: 'failed',
         totalUsage: { ...totalUsage },
-        error: formatErrorMessage(err)
+        error: formatRuntimeErrorMessage(err)
       });
     }
   }
@@ -2419,12 +1632,6 @@ export class NativeRuntimeKernel implements AgentRuntime {
     return [];
   }
 
-  /**
-   * Resolves Tier-0 on-demand CollabGroup snapshot:
-   * - Explicit `explicitSnapshot` takes precedence (trimmed; empty string opts out).
-   * - Otherwise, if `groupId` is non-empty, loads from `anchors.loadCollabGroupSnapshot`.
-   * - For standalone agents (neither `explicitSnapshot` nor `groupId`), returns `undefined` (0 bytes).
-   */
   private async resolveCollabGroupSnapshot(
     projectId: string,
     agentId: string,
@@ -2446,11 +1653,6 @@ export class NativeRuntimeKernel implements AgentRuntime {
     return undefined;
   }
 
-  /**
-   * Resolves Tier-0 deterministic KB catalog map once per Run:
-   * uses explicit `deps.knowledgeCatalogSummary` if provided; otherwise queries
-   * `deps.knowledge.buildCatalogMap(projectId, allowedTiers)` when `allowedTiers` is non-empty.
-   */
   private async resolveKnowledgeCatalogSummary(
     projectId: string,
     allowedTiers?: readonly AccessClearanceTier[]
@@ -2491,279 +1693,5 @@ export class NativeRuntimeKernel implements AgentRuntime {
       return this.options.snapshotDir;
     }
     return path.join(input.workspaceRoot, '.trace', 'snapshots', input.runId);
-  }
-
-  private async executeSingleToolCall(
-    call: ParsedToolCall,
-    toolMap: ReadonlyMap<string, SandboxedTool>,
-    toolCtx: ToolExecutionContext
-  ): Promise<ToolCallExecutionOutcome> {
-    if (call.schemaError !== undefined) {
-      return {
-        call,
-        toolResult: {
-          type: 'tool_result',
-          callId: call.callId,
-          toolName: call.toolName,
-          content: call.schemaError,
-          isError: true
-        },
-        durationMs: 0,
-        doomArgs: { __rawArgumentsJson: call.rawArgumentsJson }
-      };
-    }
-
-    const tool = toolMap.get(call.toolName);
-    if (!tool) {
-      return {
-        call,
-        toolResult: {
-          type: 'tool_result',
-          callId: call.callId,
-          toolName: call.toolName,
-          content: `TOOL_NOT_FOUND_ERROR: Tool "${call.toolName}" is not registered.`,
-          isError: true
-        },
-        durationMs: 0,
-        doomArgs: call.args
-      };
-    }
-
-    if (tool.definition.defaultPermission === 'deny') {
-      return {
-        call,
-        toolResult: {
-          type: 'tool_result',
-          callId: call.callId,
-          toolName: call.toolName,
-          content: `PERMISSION_DENIED: Tool "${call.toolName}" is denied by policy.`,
-          isError: true
-        },
-        durationMs: 0,
-        doomArgs: call.args
-      };
-    }
-
-    const startMs = Date.now();
-    try {
-      const result = await tool.execute(call.args, toolCtx);
-      const outputWithVerification = await this.runVerificationHooks(
-        call.toolName,
-        call.args,
-        result,
-        toolCtx
-      );
-      const durationMs = Math.max(0, Date.now() - startMs);
-      return {
-        call,
-        toolResult: {
-          type: 'tool_result',
-          callId: call.callId,
-          toolName: call.toolName,
-          content: outputWithVerification,
-          isError: !result.ok,
-          ...(result.archivedArtifactPath !== undefined
-            ? { archivedArtifactPath: result.archivedArtifactPath }
-            : {})
-        },
-        durationMs,
-        doomArgs: call.args
-      };
-    } catch (err) {
-      const durationMs = Math.max(0, Date.now() - startMs);
-      return {
-        call,
-        toolResult: {
-          type: 'tool_result',
-          callId: call.callId,
-          toolName: call.toolName,
-          content: `TOOL_EXECUTION_ERROR: ${formatErrorMessage(err)}`,
-          isError: true
-        },
-        durationMs,
-        doomArgs: call.args
-      };
-    }
-  }
-
-  private async runVerificationHooks(
-    toolName: string,
-    args: Record<string, unknown>,
-    result: { ok: boolean; output: string; archivedArtifactPath?: string; snapshotPath?: string; fileSha256?: string },
-    ctx: ToolExecutionContext
-  ): Promise<string> {
-    const hooks = this.deps.verificationHooks;
-    if (!hooks || hooks.length === 0) {
-      return result.output;
-    }
-
-    const failedDiagnostics: string[] = [];
-    for (const hook of hooks) {
-      let matched = false;
-      try {
-        matched = hook.shouldRun(toolName, args, result);
-      } catch {
-        matched = false;
-      }
-      if (!matched) {
-        continue;
-      }
-
-      try {
-        const hookResult = await hook.run(ctx, toolName, args);
-        if (!hookResult.ok) {
-          failedDiagnostics.push(
-            `[POST-TOOL VERIFICATION FAILED | hook=${hookResult.hookName} | duration=${hookResult.durationMs}ms]\n${hookResult.diagnostics.trim()}`
-          );
-        }
-      } catch (err) {
-        failedDiagnostics.push(
-          `[POST-TOOL VERIFICATION FAILED | hook=${hook.name}]\nHook execution error: ${formatErrorMessage(err)}`
-        );
-      }
-    }
-
-    if (failedDiagnostics.length === 0) {
-      return result.output;
-    }
-
-    return `${result.output}\n\n${failedDiagnostics.join('\n\n')}`;
-  }
-
-  private applyDoomLoopAction(
-    action: DoomLoopAction,
-    block: ToolResultContentBlock,
-    toolName: string,
-    fingerprint: string
-  ): { block: ToolResultContentBlock; pauseDetail?: string } {
-    if (action === 'inject_reminder') {
-      return { block: appendDoomLoopReminder(block) };
-    }
-    if (action === 'pause') {
-      return {
-        block,
-        pauseDetail: `Doom loop detected: tool "${toolName}" repeated identical failing call (fingerprint=${fingerprint.slice(0, 12)}...). Pausing run for guidance.`
-      };
-    }
-    return { block };
-  }
-
-  private archiveColdToolOutputs(
-    messages: CanonicalMessage[],
-    currentTurn: number,
-    hotTurns: number,
-    charThreshold: number,
-    artifactDir: string,
-    maxBytes: number = DEFAULT_ARTIFACT_MAX_BYTES,
-    maxFiles: number = DEFAULT_ARTIFACT_MAX_FILES
-  ): { archivedCallIds: string[]; reclaimedChars: number } {
-    const archivedCallIds: string[] = [];
-    let reclaimedChars = 0;
-    const toolArgsByCallId = buildToolCallArgsLookup(messages);
-
-    for (const msg of messages) {
-      if (msg.role !== 'tool' || msg.turnIndex > currentTurn - hotTurns) {
-        continue;
-      }
-
-      for (let i = 0; i < msg.blocks.length; i += 1) {
-        const block = msg.blocks[i];
-        if (
-          block === undefined ||
-          block.type !== 'tool_result' ||
-          block.content.length <= charThreshold ||
-          isArchivedToolStub(block.content)
-        ) {
-          continue;
-        }
-
-        const { stub, artifactPath } = buildStructuredToolClueStub({
-          block,
-          artifactDir,
-          toolArgs: toolArgsByCallId.get(block.callId),
-          maxBytes,
-          maxFiles
-        });
-        if (stub.length >= block.content.length) {
-          continue;
-        }
-
-        reclaimedChars += block.content.length - stub.length;
-        archivedCallIds.push(block.callId);
-        msg.blocks[i] = {
-          ...block,
-          content: stub,
-          archivedArtifactPath: artifactPath
-        };
-      }
-    }
-
-    return { archivedCallIds, reclaimedChars };
-  }
-
-  private emergencyArchiveToolOutputs(
-    messages: CanonicalMessage[],
-    artifactDir: string,
-    maxBytes: number = DEFAULT_ARTIFACT_MAX_BYTES,
-    maxFiles: number = DEFAULT_ARTIFACT_MAX_FILES
-  ): { archivedCount: number; reclaimedChars: number } {
-    let archivedCount = 0;
-    let reclaimedChars = 0;
-    const toolArgsByCallId = buildToolCallArgsLookup(messages);
-
-    for (const msg of messages) {
-      if (msg.role !== 'tool') {
-        continue;
-      }
-      for (let i = 0; i < msg.blocks.length; i += 1) {
-        const block = msg.blocks[i];
-        if (
-          block === undefined ||
-          block.type !== 'tool_result' ||
-          block.content.length <= EMERGENCY_ARCHIVE_CHAR_THRESHOLD ||
-          isArchivedToolStub(block.content)
-        ) {
-          continue;
-        }
-        const { stub, artifactPath } = buildStructuredToolClueStub({
-          block,
-          artifactDir,
-          toolArgs: toolArgsByCallId.get(block.callId),
-          maxBytes,
-          maxFiles
-        });
-        if (stub.length < block.content.length) {
-          reclaimedChars += block.content.length - stub.length;
-          archivedCount += 1;
-          msg.blocks[i] = {
-            ...block,
-            content: stub,
-            archivedArtifactPath: artifactPath
-          };
-        }
-      }
-    }
-
-    return { archivedCount, reclaimedChars };
-  }
-
-  private evictOldestMessageGroup(
-    messages: CanonicalMessage[],
-    archivedCount: number,
-    attempt: number
-  ): string | undefined {
-    if (messages.length <= 2) {
-      return undefined;
-    }
-
-    const oldestRemovable = messages[1];
-    let dropCount = 1;
-    if (oldestRemovable?.role === 'assistant' && messages[2]?.role === 'tool') {
-      dropCount = 2;
-    }
-    messages.splice(1, dropCount);
-    return `Emergency Tier-3 context trim evicted ${dropCount} oldest message(s)${
-      archivedCount > 0 ? ` and archived ${archivedCount} tool output(s)` : ''
-    } (attempt ${attempt + 1}).`;
   }
 }

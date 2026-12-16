@@ -3,11 +3,13 @@ import {
   ArrowClockwise,
   CaretRight,
   Key,
+  LockKey,
   MagnifyingGlass,
   Plug,
   SlidersHorizontal,
   Terminal,
-  Trash
+  Trash,
+  WarningCircle
 } from '@phosphor-icons/react';
 import {
   computeDefaultEffectiveContextLimit,
@@ -22,6 +24,7 @@ import {
   type ProviderFetchedModelItem,
   type ProviderFetchModelsRpcResult,
   type ProviderModelConfigItem,
+  type ProviderVaultState,
   type ReasoningEffortLevel
 } from '@fugue/protocol';
 import { formatEffortLabel, getMessages, type EffectiveLocale } from '../../i18n';
@@ -47,6 +50,9 @@ export interface ProvidersSettingsPanelProps {
   onSelectProvider: (nextId: ProviderSelectionId) => void;
   credentials: ProviderCredentialStatus[];
   providerAccounts?: ProviderCredentialStatus[];
+  vaultState?: ProviderVaultState;
+  vaultError?: string | null;
+  onRestartDaemon?: () => Promise<void> | void;
   bridges: BridgeStatusSummary[];
   models?: ModelProfile[];
   configuredModels: ProviderModelConfigItem[];
@@ -85,6 +91,9 @@ export function ProvidersSettingsPanel({
   onSelectProvider,
   credentials,
   providerAccounts,
+  vaultState,
+  vaultError,
+  onRestartDaemon,
   bridges,
   models,
   configuredModels,
@@ -113,6 +122,34 @@ export function ProvidersSettingsPanel({
   const [fetchingModels, setFetchingModels] = useState(false);
   const [removingModelId, setRemovingModelId] = useState<string | null>(null);
   const [busyBridge, setBusyBridge] = useState(false);
+  const [restartingDaemon, setRestartingDaemon] = useState(false);
+
+  const effectiveVaultState: ProviderVaultState | undefined = useMemo(() => {
+    if (vaultState) {
+      return vaultState;
+    }
+    const allCreds = [...(providerAccounts ?? []), ...credentials];
+    const blocked = allCreds.find(
+      (item) => item.vaultState === 'corrupt' || item.vaultState === 'locked'
+    );
+    return blocked?.vaultState;
+  }, [vaultState, providerAccounts, credentials]);
+
+  const isVaultBlocked = effectiveVaultState === 'locked' || effectiveVaultState === 'corrupt';
+
+  const handleRestartDaemonClick = async () => {
+    if (!onRestartDaemon || restartingDaemon) {
+      return;
+    }
+    setRestartingDaemon(true);
+    try {
+      await onRestartDaemon();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRestartingDaemon(false);
+    }
+  };
 
   const [bridgeBinaryPathDrafts, setBridgeBinaryPathDrafts] = useState<Record<string, string>>({});
   const [bridgeEndpointDrafts, setBridgeEndpointDrafts] = useState<Record<string, string>>({});
@@ -256,7 +293,7 @@ export function ProvidersSettingsPanel({
   );
 
   const handleUpdateBaseUrl = async () => {
-    if (!activePreset || !onUpdateBaseUrl) return;
+    if (!activePreset || !onUpdateBaseUrl || isVaultBlocked) return;
     onError(null);
     setBusyKey(true);
     try {
@@ -274,7 +311,7 @@ export function ProvidersSettingsPanel({
   };
 
   const handleSaveCredential = async () => {
-    if (!activePreset) return;
+    if (!activePreset || isVaultBlocked) return;
     const apiKey = activeKeyDraft.trim();
     if (!apiKey) {
       if (canUpdateBaseUrlOnly && onUpdateBaseUrl) {
@@ -305,7 +342,7 @@ export function ProvidersSettingsPanel({
   };
 
   const handleClearCredential = async () => {
-    if (!activePreset) return;
+    if (!activePreset || isVaultBlocked) return;
     onError(null);
     setFetchStatusNote(null);
     setBusyKey(true);
@@ -357,7 +394,13 @@ export function ProvidersSettingsPanel({
   const handleToggleModel = async (item: ProviderModelConfigItem, nextEnabled: boolean) => {
     onError(null);
     try {
-      if (nextEnabled && !activeCredential?.configured && activeKeyDraft.trim() && activePreset) {
+      if (
+        !isVaultBlocked &&
+        nextEnabled &&
+        !activeCredential?.configured &&
+        activeKeyDraft.trim() &&
+        activePreset
+      ) {
         await onSaveCredential(
           activePreset.family,
           activeKeyDraft.trim(),
@@ -406,7 +449,7 @@ export function ProvidersSettingsPanel({
     if (!modelId) return;
     onError(null);
     try {
-      if (!activeCredential?.configured && activeKeyDraft.trim()) {
+      if (!isVaultBlocked && !activeCredential?.configured && activeKeyDraft.trim()) {
         await onSaveCredential(
           activePreset.family,
           activeKeyDraft.trim(),
@@ -569,7 +612,55 @@ export function ProvidersSettingsPanel({
   };
 
   return (
-    <div className="grid grid-cols-[164px_minmax(0,1fr)] items-start gap-6">
+    <div className="flex flex-col gap-5">
+      {isVaultBlocked && (
+        <div
+          role="alert"
+          data-testid="vault-state-banner"
+          data-vault-state={effectiveVaultState}
+          className={`flex flex-wrap items-start justify-between gap-3 rounded-xl px-4 py-3 text-[12.5px] ${
+            effectiveVaultState === 'corrupt'
+              ? 'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]'
+              : 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+          }`}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            {effectiveVaultState === 'corrupt' ? (
+              <WarningCircle size={16} weight="fill" className="mt-0.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <LockKey size={16} weight="fill" className="mt-0.5 shrink-0" aria-hidden="true" />
+            )}
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="font-semibold">
+                {effectiveVaultState === 'corrupt'
+                  ? m.settings.vaultCorruptTitle
+                  : m.settings.vaultLockedTitle}
+              </span>
+              <span className="leading-relaxed opacity-95" title={vaultError ?? undefined}>
+                {effectiveVaultState === 'corrupt'
+                  ? m.settings.vaultCorruptDesc
+                  : m.settings.vaultLockedDesc}
+                {!zh &&
+                  vaultError &&
+                  !/^VAULT_(?:LOCKED|CORRUPT):/i.test(vaultError.trim()) &&
+                  ` (${vaultError.trim()})`}
+              </span>
+            </div>
+          </div>
+          {onRestartDaemon && (
+            <button
+              type="button"
+              disabled={restartingDaemon}
+              onClick={() => void handleRestartDaemonClick()}
+              className="shrink-0 rounded-lg bg-[var(--surface-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+            >
+              {m.settings.vaultRestartDaemon}
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="grid grid-cols-[164px_minmax(0,1fr)] items-start gap-6">
       {/* Provider Directory */}
       <div className="flex flex-col gap-4">
         <div className="flex flex-col gap-0.5">
@@ -761,7 +852,7 @@ export function ProvidersSettingsPanel({
                       </button>
                       <button
                         type="button"
-                        disabled={busyKey}
+                        disabled={busyKey || isVaultBlocked}
                         onClick={() => void handleClearCredential()}
                         className="rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
                       >
@@ -797,6 +888,7 @@ export function ProvidersSettingsPanel({
                   <input
                     type="password"
                     autoComplete="off"
+                    disabled={isVaultBlocked}
                     value={activeKeyDraft}
                     onChange={(e) =>
                       setKeyDrafts((prev) => ({
@@ -835,7 +927,7 @@ export function ProvidersSettingsPanel({
                     {activeCredential?.configured && (
                       <button
                         type="button"
-                        disabled={busyKey}
+                        disabled={busyKey || isVaultBlocked}
                         onClick={() => void handleClearCredential()}
                         className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
                       >
@@ -845,7 +937,9 @@ export function ProvidersSettingsPanel({
                     )}
                     <button
                       type="button"
-                      disabled={busyKey || (!activeKeyDraft.trim() && !canUpdateBaseUrlOnly)}
+                      disabled={
+                        isVaultBlocked || busyKey || (!activeKeyDraft.trim() && !canUpdateBaseUrlOnly)
+                      }
                       onClick={() => void handleSaveCredential()}
                       className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                     >
@@ -1229,6 +1323,7 @@ export function ProvidersSettingsPanel({
             </p>
           </section>
         )}
+      </div>
       </div>
     </div>
   );

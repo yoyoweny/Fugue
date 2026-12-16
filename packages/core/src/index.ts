@@ -1,4 +1,5 @@
 export {
+  DEFAULT_IMAGE_BLOCK_TOKENS,
   DEFAULT_TOKEN_ALPHA,
   DEFAULT_TOKEN_SMOOTHING,
   DynamicTokenEstimator,
@@ -18,6 +19,7 @@ export {
 } from './doom-loop.js';
 
 export {
+  buildInlineTruncatedToolFallback,
   buildStructuredToolClueStub,
   DEFAULT_ARTIFACT_MAX_BYTES,
   DEFAULT_ARTIFACT_MAX_FILES,
@@ -34,6 +36,33 @@ export {
   type PersistArtifactResult,
   type ReadArtifactResult
 } from './context/artifact-store.js';
+
+export {
+  archiveColdToolOutputs,
+  buildGlobalStaticPrompt,
+  buildUserContentBlocks,
+  cloneAnchoredStateCard,
+  cloneContentBlock,
+  cloneMessagesSnapshot,
+  cloneSegmentsSnapshot,
+  emergencyArchiveToolOutputs,
+  evictOldestMessageGroup,
+  projectMultimodalMessagesForModel,
+  type ArchiveColdOutputsResult,
+  type AssembledSystemContext,
+  type EmergencyArchiveOutputsResult
+} from './context-projector.js';
+
+export {
+  InlineEventQueue,
+  parseAccumulatedToolCall,
+  scheduleToolCalls,
+  type ParsedToolCall,
+  type PendingToolCallAccumulator,
+  type ScheduleToolCallsParams,
+  type ScheduleToolCallsResult,
+  type ToolCallExecutionOutcome
+} from './tool-scheduler.js';
 
 export {
   computeContextLimitBucket,

@@ -92,6 +92,19 @@ export interface Messages {
     copyChatTitle: string;
     chatTitleCopied: string;
     forkChat: string;
+    filterChatsPlaceholder: string;
+    clearFilter: string;
+    noFilteredChats: string;
+    dirtyWorktreeDeleteTitle: string;
+    dirtyWorktreeDeleteDesc: (branch?: string) => string;
+    dirtyWorktreeFilesSummary: (
+      dirtyCount: number,
+      untrackedCount: number,
+      unmergedCount: number
+    ) => string;
+    dirtyWorktreeUninspectable: string;
+    keepWorktreeDeleteChat: string;
+    discardWorktreeDeleteChat: string;
   };
   stage: {
     setupTitle: string;
@@ -161,6 +174,10 @@ export interface Messages {
     undoToHere: string;
     copyAgentId: string;
     agentIdCopied: string;
+    loadEarlierMessages: (count: number) => string;
+    findInChatPlaceholder: string;
+    findPrevious: string;
+    findNext: string;
   };
   composer: {
     placeholderEnter: string;
@@ -168,6 +185,13 @@ export interface Messages {
     draftPlaceholderEnter: string;
     draftPlaceholderModEnter: string;
     workingSteerPlaceholder: string;
+    attachImages: string;
+    removeAttachment: string;
+    maxAttachmentsHint: (max: number) => string;
+    visionUnsupportedHint: string;
+    fileMentionEmpty: string;
+    restorePreviousDraft: string;
+    dismissPreviousDraft: string;
     noModelsHint: string;
     goToSettings: string;
     modelAndEffort: string;
@@ -324,6 +348,9 @@ export interface Messages {
     rawRequest: string;
     copyJson: string;
     copiedJson: string;
+    copyFullJson: string;
+    expandFullJson: (bytesLabel: string) => string;
+    collapseJson: string;
     noRequestSnapshot: string;
     turnTimeline: string;
     turnLabel: (seq: number) => string;
@@ -378,6 +405,14 @@ export interface Messages {
     documentTitle: string;
     documentTitlePlaceholder: string;
     documentVersionLabel: string;
+    ingestModeNew: string;
+    ingestModeRevise: string;
+    selectTargetDocLabel: string;
+    selectTargetDocPlaceholder: string;
+    effectiveFromLabel: string;
+    changeSummaryLabel: string;
+    changeSummaryPlaceholder: string;
+    noExistingDocsToRevise: string;
     documentContent: string;
     documentContentPlaceholder: string;
     importMarkdownFile: string;
@@ -399,6 +434,11 @@ export interface Messages {
     navProviders: string;
     permissionsNav: string;
     mcpNav: string;
+    vaultLockedTitle: string;
+    vaultLockedDesc: string;
+    vaultCorruptTitle: string;
+    vaultCorruptDesc: string;
+    vaultRestartDaemon: string;
     navGlobalKb: string;
     appearanceLabel: string;
     appearanceHint: string;
@@ -645,6 +685,8 @@ export interface Messages {
       filesChanged: (count: number) => string;
       stagedBadge: string;
       untrackedBadge: string;
+      expandFullPatch: (lines: number) => string;
+      collapsePatch: string;
       branchLabel: string;
       changedFilesTitle: string;
       toggleFilesPane: string;
@@ -777,7 +819,25 @@ const ZH_CN: Messages = {
     agentIdCopied: '已复制 Agent ID',
     copyChatTitle: '复制对话标题',
     chatTitleCopied: '已复制对话标题',
-    forkChat: '分叉新对话'
+    forkChat: '分叉新对话',
+    filterChatsPlaceholder: '筛选对话…',
+    clearFilter: '清除筛选',
+    noFilteredChats: '未找到匹配的对话',
+    dirtyWorktreeDeleteTitle: '检测到未保存的 Worktree 改动',
+    dirtyWorktreeDeleteDesc: (branch) =>
+      branch
+        ? `分支 ${branch} 的独立 Worktree 中存在尚未提交或尚未合并的本地代码，请选择处理方式：`
+        : '该对话关联的独立 Worktree 中存在尚未提交或尚未合并的本地代码，请选择处理方式：',
+    dirtyWorktreeFilesSummary: (dirtyCount, untrackedCount, unmergedCount) => {
+      const parts: string[] = [];
+      if (dirtyCount > 0) parts.push(`${dirtyCount} 个已修改文件`);
+      if (untrackedCount > 0) parts.push(`${untrackedCount} 个未跟踪文件`);
+      if (unmergedCount > 0) parts.push(`${unmergedCount} 个未合并提交`);
+      return parts.join(' · ');
+    },
+    dirtyWorktreeUninspectable: '无法检查该 Worktree 的 Git 状态，默认按存在未保存改动保护。',
+    keepWorktreeDeleteChat: '仅删除对话（保留代码）',
+    discardWorktreeDeleteChat: '彻底删除并丢弃改动'
   },
   stage: {
     setupTitle: '连接你的第一个模型',
@@ -868,7 +928,11 @@ const ZH_CN: Messages = {
     forkFromHere: '从此处分叉',
     undoToHere: '撤回到此处并重新编辑',
     copyAgentId: '复制 Agent ID',
-    agentIdCopied: '已复制 Agent ID'
+    agentIdCopied: '已复制 Agent ID',
+    loadEarlierMessages: (count) => `加载更早的 ${count} 条消息`,
+    findInChatPlaceholder: '在对话中查找…',
+    findPrevious: '上一个匹配',
+    findNext: '下一个匹配'
   },
   composer: {
     placeholderEnter: '给当前 Agent 发消息…',
@@ -876,6 +940,13 @@ const ZH_CN: Messages = {
     draftPlaceholderEnter: '输入第一条消息开始新对话…',
     draftPlaceholderModEnter: '输入第一条消息开始新对话…（⌘/Ctrl+Enter 发送）',
     workingSteerPlaceholder: '运行中 · 输入内容可直接插话引导…',
+    attachImages: '添加图片',
+    removeAttachment: '移除图片',
+    maxAttachmentsHint: (max) => `单条消息最多附加 ${max} 张图片`,
+    visionUnsupportedHint: '当前模型未声明支持视觉输入，附加图片可能会被忽略或报错。',
+    fileMentionEmpty: '未找到匹配的工作区文件',
+    restorePreviousDraft: '恢复原草稿',
+    dismissPreviousDraft: '忽略',
     noModelsHint: '尚未启用可用模型，请前往模型提供商配置',
     goToSettings: '前往配置',
     modelAndEffort: '切换模型',
@@ -1044,6 +1115,9 @@ const ZH_CN: Messages = {
     rawRequest: '脱敏请求原文',
     copyJson: '复制 JSON',
     copiedJson: '已复制',
+    copyFullJson: '复制完整 JSON',
+    expandFullJson: (bytesLabel) => `展开全部（${bytesLabel}）`,
+    collapseJson: '收起预览',
     noRequestSnapshot: '本轮暂无请求记录。',
     turnTimeline: '调用轮次',
     turnLabel: (seq) => `第 ${seq} 次调用`,
@@ -1098,6 +1172,14 @@ const ZH_CN: Messages = {
     documentTitle: '文档标题',
     documentTitlePlaceholder: '例如：接口安全规范 v1',
     documentVersionLabel: '版本号',
+    ingestModeNew: '新建文档',
+    ingestModeRevise: '修订已有文档',
+    selectTargetDocLabel: '选择要修订的文档',
+    selectTargetDocPlaceholder: '请选择同谱系文档…',
+    effectiveFromLabel: '生效日期',
+    changeSummaryLabel: '变更说明（可选）',
+    changeSummaryPlaceholder: '简述本次修订的核心变化…',
+    noExistingDocsToRevise: '当前集合中尚无可修订的文档',
     documentContent: '文档正文（支持 Markdown / 纯文本）',
     documentContentPlaceholder: '粘贴文档内容，或点击右上角按钮导入本地文件…',
     importMarkdownFile: '从本地导入文件',
@@ -1119,6 +1201,13 @@ const ZH_CN: Messages = {
     navProviders: '模型提供商',
     permissionsNav: '权限与安全',
     mcpNav: 'MCP 工具扩展',
+    vaultLockedTitle: '密钥保险箱已锁定',
+    vaultLockedDesc:
+      '系统钥匙串当前被锁定或拒绝访问。已禁止覆盖写入凭证以保护磁盘上已有的加密密钥，请解锁系统钥匙串后重启守护进程重试。',
+    vaultCorruptTitle: '密钥保险箱完整性校验失败',
+    vaultCorruptDesc:
+      '磁盘上的加密凭证文件未能通过认证校验。已禁止覆盖写入以防止数据丢失，请检查备份或重启守护进程。',
+    vaultRestartDaemon: '重启守护进程重试解锁',
     navGlobalKb: '全局知识库',
     appearanceLabel: '外观主题',
     appearanceHint: '默认跟随系统的浅色 / 深色外观自动切换',
@@ -1371,6 +1460,8 @@ const ZH_CN: Messages = {
       filesChanged: (count) => `${count} 个文件改动`,
       stagedBadge: '已暂存',
       untrackedBadge: '未跟踪',
+      expandFullPatch: (lines) => `展开完整补丁（共 ${lines} 行）`,
+      collapsePatch: '收起大补丁',
       branchLabel: '分支',
       changedFilesTitle: '已更改的文件',
       toggleFilesPane: '切换变更文件列表'
@@ -1503,7 +1594,26 @@ const EN: Messages = {
     agentIdCopied: 'Agent ID copied',
     copyChatTitle: 'Copy Title',
     chatTitleCopied: 'Title copied',
-    forkChat: 'Fork Conversation'
+    forkChat: 'Fork Conversation',
+    filterChatsPlaceholder: 'Filter conversations…',
+    clearFilter: 'Clear filter',
+    noFilteredChats: 'No matching conversations',
+    dirtyWorktreeDeleteTitle: 'Uncommitted Worktree Changes Detected',
+    dirtyWorktreeDeleteDesc: (branch) =>
+      branch
+        ? `The isolated worktree on branch ${branch} has uncommitted or unmerged local code. Choose how to proceed:`
+        : 'This conversation’s isolated worktree contains uncommitted or unmerged local code. Choose how to proceed:',
+    dirtyWorktreeFilesSummary: (dirtyCount, untrackedCount, unmergedCount) => {
+      const parts: string[] = [];
+      if (dirtyCount > 0) parts.push(`${dirtyCount} modified ${dirtyCount === 1 ? 'file' : 'files'}`);
+      if (untrackedCount > 0) parts.push(`${untrackedCount} untracked ${untrackedCount === 1 ? 'file' : 'files'}`);
+      if (unmergedCount > 0) parts.push(`${unmergedCount} unmerged ${unmergedCount === 1 ? 'commit' : 'commits'}`);
+      return parts.join(' · ');
+    },
+    dirtyWorktreeUninspectable:
+      'Unable to inspect Git status for this worktree; treating it as containing unsaved changes.',
+    keepWorktreeDeleteChat: 'Delete Chat Only (Keep Code)',
+    discardWorktreeDeleteChat: 'Delete & Discard Changes'
   },
   stage: {
     setupTitle: 'Connect your first model',
@@ -1597,7 +1707,11 @@ const EN: Messages = {
     forkFromHere: 'Fork from here',
     undoToHere: 'Undo to this point',
     copyAgentId: 'Copy Agent ID',
-    agentIdCopied: 'Agent ID copied'
+    agentIdCopied: 'Agent ID copied',
+    loadEarlierMessages: (count) => `Load ${count} earlier messages`,
+    findInChatPlaceholder: 'Find in conversation…',
+    findPrevious: 'Previous match',
+    findNext: 'Next match'
   },
   composer: {
     placeholderEnter: 'Message this Agent…',
@@ -1605,6 +1719,13 @@ const EN: Messages = {
     draftPlaceholderEnter: 'Send a message to start a new conversation…',
     draftPlaceholderModEnter: 'Send a message to start a new conversation… (⌘/Ctrl+Enter)',
     workingSteerPlaceholder: 'Working · type to steer or queue a follow-up…',
+    attachImages: 'Attach images',
+    removeAttachment: 'Remove image',
+    maxAttachmentsHint: (max) => `Up to ${max} images per message`,
+    visionUnsupportedHint: 'Current model does not declare vision support; attached images may be ignored.',
+    fileMentionEmpty: 'No matching workspace files',
+    restorePreviousDraft: 'Restore previous draft',
+    dismissPreviousDraft: 'Dismiss',
     noModelsHint: 'No active model yet — open Model Providers to enable one',
     goToSettings: 'Configure',
     modelAndEffort: 'Model',
@@ -1779,6 +1900,9 @@ const EN: Messages = {
     rawRequest: 'Redacted request payload',
     copyJson: 'Copy JSON',
     copiedJson: 'Copied',
+    copyFullJson: 'Copy full JSON',
+    expandFullJson: (bytesLabel) => `Expand all (${bytesLabel})`,
+    collapseJson: 'Collapse preview',
     noRequestSnapshot: 'No request payload recorded for this turn.',
     turnTimeline: 'Recent turns',
     turnLabel: (seq) => `Call #${seq}`,
@@ -1834,6 +1958,14 @@ const EN: Messages = {
     documentTitle: 'Document title',
     documentTitlePlaceholder: 'e.g. API Security Policy v1',
     documentVersionLabel: 'Version',
+    ingestModeNew: 'New document',
+    ingestModeRevise: 'Revise existing',
+    selectTargetDocLabel: 'Document to revise',
+    selectTargetDocPlaceholder: 'Select target document…',
+    effectiveFromLabel: 'Effective date',
+    changeSummaryLabel: 'Change summary (optional)',
+    changeSummaryPlaceholder: 'Summarize what changed in this revision…',
+    noExistingDocsToRevise: 'No existing documents to revise in this collection',
     documentContent: 'Document content (Markdown or plain text)',
     documentContentPlaceholder: 'Paste document content, or import a local file above…',
     importMarkdownFile: 'Import file',
@@ -1855,6 +1987,13 @@ const EN: Messages = {
     navProviders: 'Model Providers',
     permissionsNav: 'Permissions',
     mcpNav: 'MCP Servers',
+    vaultLockedTitle: 'Credential Vault Locked',
+    vaultLockedDesc:
+      'The OS keychain is currently locked or access was denied. Writes are disabled to protect your existing encrypted keys — unlock the keychain and restart the daemon to retry.',
+    vaultCorruptTitle: 'Credential Vault Integrity Error',
+    vaultCorruptDesc:
+      'The encrypted credentials file failed authentication verification. Writes are disabled to prevent overwriting your vault.',
+    vaultRestartDaemon: 'Restart Daemon to Unlock',
     navGlobalKb: 'Global Knowledge',
     appearanceLabel: 'Appearance',
     appearanceHint: 'Follows your OS light or dark mode by default',
@@ -2118,6 +2257,8 @@ const EN: Messages = {
       filesChanged: (count) => `${count} ${count === 1 ? 'file' : 'files'} changed`,
       stagedBadge: 'Staged',
       untrackedBadge: 'Untracked',
+      expandFullPatch: (lines) => `Expand full patch (${lines} lines)`,
+      collapsePatch: 'Collapse large patch',
       branchLabel: 'Branch',
       changedFilesTitle: 'Changed files',
       toggleFilesPane: 'Toggle changed files'

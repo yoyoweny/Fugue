@@ -2324,6 +2324,20 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
       const docxPath = join(filesDir, 'migration.docx');
       await writeFile(docxPath, Buffer.concat([localHdr, nameBuf, compressed, centralHdr, nameBuf, eocd]));
 
+      // SEC-03: Unregistered external filePath is blocked until workspace is registered
+      const blockedBeforeRegister = await callRpc<KbIngestFileRpcResult>('kb.ingestFile', {
+        collectionId,
+        filePath: docxPath,
+        fileName: 'migration.docx'
+      });
+      expect('error' in blockedBeforeRegister).toBe(true);
+
+      const regKbWorkspace = await callRpc<{ projectId: string }>('project.register', {
+        name: 'KB Docs Workspace',
+        workspaceRoot: filesDir
+      });
+      expect('error' in regKbWorkspace).toBe(false);
+
       const docxIngestRes = await callRpc<KbIngestFileRpcResult>('kb.ingestFile', {
         collectionId,
         filePath: docxPath,
@@ -2765,6 +2779,12 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     const alpha = await orch.createAgent({
       projectId: project.projectId,
       displayName: 'Agent Alpha',
+      modelId: model.id,
+      permissionMode: 'auto'
+    });
+    const gamma = await orch.createAgent({
+      projectId: project.projectId,
+      displayName: 'Agent Gamma',
       modelId: model.id
     });
     const beta = await orch.createAgent({
@@ -2797,7 +2817,7 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
 
           alphaStep += 1;
           if (alphaStep === 1) {
-            // Step 1: call list_peer_agents + read_peer_context + self-send guard test
+            // Step 1: default project-scoped list_peer_agents + cross-project read_peer_context (gated by interactive approval) + self-send guard test
             yield { type: 'tool_call_start', index: 0, callId: 'c_list', toolName: 'list_peer_agents' };
             yield { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' };
             yield { type: 'tool_call_start', index: 1, callId: 'c_read', toolName: 'read_peer_context' };
@@ -2816,7 +2836,7 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
             return;
           }
           if (alphaStep === 2) {
-            // Step 2: send a real live message to idle Agent Beta and wait for its reply
+            // Step 2: send a real live message to idle Agent Beta (reusing cached cross-project session grant!) and wait for its reply
             yield { type: 'tool_call_start', index: 0, callId: 'c_send', toolName: 'send_peer_message' };
             yield {
               type: 'tool_call_args_delta',
@@ -2837,7 +2857,7 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
           return;
         }
 
-        // Agent Beta
+        // Agent Beta / Gamma
         const lastUser = [...req.messages].reverse().find((m) => m.role === 'user');
         const userText =
           lastUser?.blocks
@@ -2866,6 +2886,25 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
       provider: providerResolver
     });
 
+    const approvalPromptsSeen: string[] = [];
+    const unsubscribeEvents = orch.onEvent((env) => {
+      if (
+        env.payload.type === 'tool.approval_required' &&
+        env.agentId === alpha.agentId
+      ) {
+        const promptArg = String(env.payload.args.approvalPrompt ?? '');
+        approvalPromptsSeen.push(promptArg);
+        void host.resolveToolApproval({
+          projectId: env.projectId,
+          agentId: env.agentId,
+          runId: env.runId,
+          callId: env.payload.callId,
+          approved: true,
+          rememberForSession: true
+        });
+      }
+    });
+
     // Seed Beta with prior context so read_peer_context has real turns to read
     await host.runAgent({
       projectId: GENERAL_WORKSPACE_PROJECT_ID,
@@ -2873,23 +2912,29 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
       prompt: 'Remember that my service port is 9091.'
     });
 
-    // Run Alpha -> discovers Beta, reads Beta's context, tests self-message block, wakes Beta & receives reply
+    // Run Alpha -> default list_peer_agents stays strictly inside Alpha's project, while cross-project Beta access triggers interactive approval once and caches grant for Step 2!
     const alphaSummary = await host.runAgent({
       projectId: project.projectId,
       agentId: alpha.agentId,
       prompt: 'Check peer agents and ask Agent Beta about its service port.'
     });
+    unsubscribeEvents();
 
-    // Verify list_peer_agents output
+    // P0-04: Verify default list_peer_agents ONLY lists same-project peers (Alpha + Gamma), never snooping Standalone Beta unprompted!
     const listParsed = JSON.parse(alphaToolOutputs['c_list'] ?? '{}') as {
       count: number;
       agents: Array<{ agentId: string; displayName: string; isSelf: boolean; lastMessagePreview: string }>;
     };
     expect(listParsed.count).toBe(2);
     expect(listParsed.agents.find((a) => a.agentId === alpha.agentId)?.isSelf).toBe(true);
-    const listedBeta = listParsed.agents.find((a) => a.agentId === beta.agentId);
-    expect(listedBeta?.isSelf).toBe(false);
-    expect(listedBeta?.lastMessagePreview).toContain('9091');
+    expect(listParsed.agents.find((a) => a.agentId === gamma.agentId)?.isSelf).toBe(false);
+    expect(listParsed.agents.find((a) => a.agentId === beta.agentId)).toBeUndefined();
+
+    // P0-04: Cross-project read_peer_context triggered exactly 1 interactive approval prompt and cached session grant for send_peer_message
+    expect(approvalPromptsSeen).toHaveLength(1);
+    expect(approvalPromptsSeen[0]).toContain('允许本会话与项目');
+    expect(approvalPromptsSeen[0]).toContain('Agent「Agent Beta」互通');
+    expect(host.listPeerAccessGrants(alpha.agentId)).toHaveLength(1);
 
     // Verify read_peer_context output
     const readParsed = JSON.parse(alphaToolOutputs['c_read'] ?? '{}') as {

@@ -42,6 +42,8 @@ export {
 } from './extractors.js';
 
 export {
+  DEFAULT_KNN_WORKER_THRESHOLD_VECTORS,
+  DEFAULT_MAX_VECTOR_CACHE_BYTES,
   escapeFts5Phrase,
   extractFts5QueryTerms,
   InProcessBlobVectorIndex,
@@ -52,6 +54,7 @@ export {
   type CreateCollectionInput,
   type ExtractedQueryTerms,
   type HydratedChunkRow,
+  type InProcessBlobVectorIndexOptions,
   type InsertDocumentTransactionParams,
   type InsertDocumentTransactionResult,
   type KnowledgeSectionContent,
@@ -68,8 +71,18 @@ export {
 } from './store.js';
 
 export {
+  KnnWorkerPool,
+  scanQuantizedSlicesInThread,
+  type KnnWorkerScanHit,
+  type KnnWorkerScanRequest,
+  type QuantizedSliceTransfer
+} from './knn-worker-pool.js';
+
+export {
   computeContentSha256,
+  deriveStableLineageId,
   KnowledgeIngestionPipeline,
+  suggestNextDocumentVersion,
   type IngestDocumentInput,
   type IngestDocumentResult,
   type KnowledgeIngestionPipelineOptions

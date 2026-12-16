@@ -573,6 +573,9 @@ function serializeDeltaMessagesForMerge(deltaMessages: readonly CanonicalMessage
         case 'thinking':
           lines.push(`[thinking] ${block.thinking}`);
           break;
+        case 'image':
+          lines.push(`[image] ${block.fileName ?? block.mimeType}`);
+          break;
         case 'tool_call':
           lines.push(
             `[tool_call ${block.callId}] ${block.toolName}(${block.rawArgumentsJson ?? JSON.stringify(block.args)})`

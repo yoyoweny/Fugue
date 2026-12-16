@@ -166,6 +166,27 @@ function deriveLineageId(title: string): string {
   return `lin-${base}-${Date.now().toString(36).slice(-4)}`;
 }
 
+function bumpRevisionVersion(previousVersion: string): string {
+  const trimmed = previousVersion.trim();
+  const match = trimmed.match(/^(v?)(\d+)(?:\.(\d+))?(.*)$/i);
+  if (!match) {
+    return trimmed ? `${trimmed}-rev` : 'v2.0';
+  }
+  const prefix = match[1] ?? '';
+  const major = Number.parseInt(match[2] ?? '1', 10);
+  const minorRaw = match[3];
+  const suffix = match[4] ?? '';
+  if (minorRaw !== undefined) {
+    const minor = Number.parseInt(minorRaw, 10);
+    return `${prefix}${major}.${minor + 1}${suffix}`;
+  }
+  return `${prefix}${major + 1}${suffix}`;
+}
+
+function todayIsoDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
 function stripFileExtension(fileName: string): string {
   const idx = fileName.lastIndexOf('.');
   return idx > 0 ? fileName.slice(0, idx) : fileName;
@@ -256,9 +277,13 @@ export function KnowledgeManagerView({
   const [colTier, setColTier] = useState<AccessClearanceTier>('internal');
 
   // Ingest document draft
+  const [ingestMode, setIngestMode] = useState<'new' | 'revise'>('new');
+  const [targetLineageId, setTargetLineageId] = useState('');
   const [docCollectionId, setDocCollectionId] = useState('');
   const [docTitle, setDocTitle] = useState('');
   const [docVersion, setDocVersion] = useState('v1.0');
+  const [docEffectiveFrom, setDocEffectiveFrom] = useState(() => todayIsoDate());
+  const [docChangeSummary, setDocChangeSummary] = useState('');
   const [docTier, setDocTier] = useState<AccessClearanceTier>('internal');
   const [docSourceUri, setDocSourceUri] = useState('');
   const [docContent, setDocContent] = useState('');
@@ -342,6 +367,62 @@ export function KnowledgeManagerView({
     () => new Map(visibleCollections.map((c) => [c.collectionId, c])),
     [visibleCollections]
   );
+
+  // Latest active (or latest available) revision per lineage within the current scope for revision mode (P1-18).
+  const revisableDocs = useMemo(() => {
+    const byLineage = new Map<string, KnowledgeDocumentMeta>();
+    for (const doc of documents) {
+      if (!visibleCollectionIds.has(doc.collectionId)) {
+        continue;
+      }
+      const existing = byLineage.get(doc.lineageId);
+      if (!existing) {
+        byLineage.set(doc.lineageId, doc);
+        continue;
+      }
+      const existingActive = existing.status === 'active';
+      const candidateActive = doc.status === 'active';
+      if (candidateActive && !existingActive) {
+        byLineage.set(doc.lineageId, doc);
+      } else if (
+        candidateActive === existingActive &&
+        doc.effectiveFrom.localeCompare(existing.effectiveFrom) >= 0
+      ) {
+        byLineage.set(doc.lineageId, doc);
+      }
+    }
+    return Array.from(byLineage.values()).sort((a, b) => a.title.localeCompare(b.title));
+  }, [documents, visibleCollectionIds]);
+
+  const selectedRevisionTarget = useMemo(
+    () => revisableDocs.find((doc) => doc.lineageId === targetLineageId) ?? null,
+    [revisableDocs, targetLineageId]
+  );
+
+  const applyRevisionTarget = (target: KnowledgeDocumentMeta | null) => {
+    if (!target) {
+      setTargetLineageId('');
+      return;
+    }
+    setTargetLineageId(target.lineageId);
+    setDocCollectionId(target.collectionId);
+    setDocTier(target.accessTier);
+    setDocTitle(target.title);
+    setDocVersion(bumpRevisionVersion(target.version));
+  };
+
+  const resetDocumentForm = () => {
+    setIngestMode('new');
+    setTargetLineageId('');
+    setDocTitle('');
+    setDocVersion('v1.0');
+    setDocEffectiveFrom(todayIsoDate());
+    setDocChangeSummary('');
+    setDocSourceUri('');
+    setDocContent('');
+    setStagedFile(null);
+    setLoadedFileMeta(null);
+  };
 
   const tierOptions: readonly { value: AccessClearanceTier; label: string }[] = [
     { value: 'public', label: formatAccessTier('public', locale) },
@@ -453,8 +534,9 @@ export function KnowledgeManagerView({
           return;
         }
         const ext = getFileExtension(picked.fileName);
+        const hasBase64Only = Boolean(picked.contentBase64) && picked.content === undefined;
         const isDaemonExtracted =
-          picked.isBinary || DAEMON_EXTRACTED_EXTENSIONS.has(ext);
+          picked.isBinary || DAEMON_EXTRACTED_EXTENSIONS.has(ext) || hasBase64Only;
         if (picked.isBinary && !DAEMON_EXTRACTED_EXTENSIONS.has(ext)) {
           setStagedFile(null);
           setLoadedFileMeta(null);
@@ -493,7 +575,7 @@ export function KnowledgeManagerView({
             daemonExtracted: false
           });
         }
-        if (!docTitle.trim() || loadedFileMeta !== null) {
+        if (ingestMode !== 'revise' && (!docTitle.trim() || loadedFileMeta !== null)) {
           setDocTitle(stripFileExtension(picked.fileName));
         }
         setDocSourceUri(picked.path || picked.fileName);
@@ -562,7 +644,7 @@ export function KnowledgeManagerView({
         });
       }
 
-      if (!docTitle.trim() || loadedFileMeta !== null) {
+      if (ingestMode !== 'revise' && (!docTitle.trim() || loadedFileMeta !== null)) {
         setDocTitle(stripFileExtension(file.name));
       }
       setDocSourceUri(file.name);
@@ -607,19 +689,29 @@ export function KnowledgeManagerView({
           targetCollectionId = created.collectionId;
         }
       }
-      const today = new Date().toISOString().slice(0, 10);
+      const effectiveDate = docEffectiveFrom.trim() || todayIsoDate();
+      const resolvedLineageId =
+        ingestMode === 'revise' && selectedRevisionTarget
+          ? selectedRevisionTarget.lineageId
+          : deriveLineageId(cleanTitle);
+      const cleanChangeSummary = docChangeSummary.trim();
       if (useFileIngest && onIngestFile && stagedFile) {
+        // SEC-03: prefer trusted main-process bytes (`contentBase64` / `contentText`) over raw `filePath`
+        // so user-selected files outside registered project roots never fail daemon path sandboxing.
+        const hasInlinePayload =
+          Boolean(stagedFile.contentBase64) || stagedFile.contentText !== undefined;
         const result = await onIngestFile({
           collectionId: targetCollectionId,
-          ...(stagedFile.filePath ? { filePath: stagedFile.filePath } : {}),
+          ...(!hasInlinePayload && stagedFile.filePath ? { filePath: stagedFile.filePath } : {}),
           fileName: stagedFile.fileName,
           ...(stagedFile.contentBase64 ? { contentBase64: stagedFile.contentBase64 } : {}),
           ...(stagedFile.contentText !== undefined ? { contentText: stagedFile.contentText } : {}),
-          lineageId: deriveLineageId(cleanTitle),
+          lineageId: resolvedLineageId,
           title: cleanTitle,
           version: docVersion.trim() || 'v1.0',
-          effectiveFrom: today,
+          effectiveFrom: effectiveDate,
           accessTier: docTier,
+          ...(cleanChangeSummary ? { changeSummary: cleanChangeSummary } : {}),
           scope: scopeMode,
           ...(scopeMode === 'project' && projectId ? { projectId } : {}),
           defaultCollectionName: defaultColName
@@ -645,24 +737,20 @@ export function KnowledgeManagerView({
       } else if (onIngestDocument) {
         await onIngestDocument({
           collectionId: targetCollectionId,
-          lineageId: deriveLineageId(cleanTitle),
+          lineageId: resolvedLineageId,
           title: cleanTitle,
           version: docVersion.trim() || 'v1.0',
-          effectiveFrom: today,
+          effectiveFrom: effectiveDate,
           accessTier: docTier,
           sourceUri: docSourceUri.trim() || `local://${cleanTitle}`,
           content: cleanContent,
+          ...(cleanChangeSummary ? { changeSummary: cleanChangeSummary } : {}),
           scope: scopeMode,
           ...(scopeMode === 'project' && projectId ? { projectId } : {}),
           defaultCollectionName: defaultColName
         });
       }
-      setDocTitle('');
-      setDocVersion('v1.0');
-      setDocSourceUri('');
-      setDocContent('');
-      setStagedFile(null);
-      setLoadedFileMeta(null);
+      resetDocumentForm();
       setActiveForm('none');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
@@ -1000,9 +1088,51 @@ export function KnowledgeManagerView({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
-                {m.kb.ingestDocument}
-              </span>
+              <div
+                role="radiogroup"
+                aria-label={m.kb.ingestDocument}
+                className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--surface-field)] p-0.5"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={ingestMode === 'new'}
+                  data-testid="kb-mode-new"
+                  onClick={() => {
+                    setIngestMode('new');
+                    setTargetLineageId('');
+                    setDocVersion('v1.0');
+                  }}
+                  className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                    ingestMode === 'new'
+                      ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  {m.kb.ingestModeNew}
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={ingestMode === 'revise'}
+                  data-testid="kb-mode-revise"
+                  disabled={revisableDocs.length === 0}
+                  onClick={() => {
+                    setIngestMode('revise');
+                    const initialTarget = selectedRevisionTarget ?? revisableDocs[0] ?? null;
+                    if (initialTarget) {
+                      applyRevisionTarget(initialTarget);
+                    }
+                  }}
+                  className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+                    ingestMode === 'revise'
+                      ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  {m.kb.ingestModeRevise}
+                </button>
+              </div>
               <span className="font-mono text-[11px] text-[var(--ink-muted)]">
                 .pdf · .docx · .md · .txt · .html
               </span>
@@ -1024,6 +1154,30 @@ export function KnowledgeManagerView({
               <span>{isZh ? '导入本地文件' : 'Import local file'}</span>
             </button>
           </div>
+
+          {ingestMode === 'revise' && (
+            <div className="flex flex-col gap-1">
+              <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                {m.kb.selectTargetDocLabel}
+              </span>
+              {revisableDocs.length > 0 ? (
+                <SelectMenu
+                  ariaLabel={m.kb.selectTargetDocLabel}
+                  value={selectedRevisionTarget?.lineageId ?? ''}
+                  options={revisableDocs.map((doc) => ({
+                    value: doc.lineageId,
+                    label: `${doc.title} (${doc.version})`
+                  }))}
+                  onChange={(nextLineageId) => {
+                    const found = revisableDocs.find((d) => d.lineageId === nextLineageId) ?? null;
+                    applyRevisionTarget(found);
+                  }}
+                />
+              ) : (
+                <p className="text-[12px] text-[var(--ink-muted)]">{m.kb.noExistingDocsToRevise}</p>
+              )}
+            </div>
+          )}
 
           {loadedFileMeta && (
             <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--tone-emerald-soft)] px-2.5 py-1.5 text-[12px] text-[var(--tone-emerald)]">
@@ -1122,6 +1276,32 @@ export function KnowledgeManagerView({
               </div>
             </div>
 
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[164px_minmax(0,1fr)]">
+              <div className="flex flex-col gap-1">
+                <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  {m.kb.effectiveFromLabel}
+                </label>
+                <input
+                  type="date"
+                  value={docEffectiveFrom}
+                  onChange={(e) => setDocEffectiveFrom(e.target.value)}
+                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 font-mono text-[12px] text-[var(--ink-primary)]"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  {m.kb.changeSummaryLabel}
+                </label>
+                <input
+                  type="text"
+                  value={docChangeSummary}
+                  onChange={(e) => setDocChangeSummary(e.target.value)}
+                  placeholder={m.kb.changeSummaryPlaceholder}
+                  className="w-full rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+                />
+              </div>
+            </div>
+
             {!stagedFile?.isDaemonExtracted && (
               <div className="flex flex-col gap-1">
                 <label className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
@@ -1145,8 +1325,7 @@ export function KnowledgeManagerView({
               <button
                 type="button"
                 onClick={() => {
-                  setStagedFile(null);
-                  setLoadedFileMeta(null);
+                  resetDocumentForm();
                   setActiveForm('none');
                 }}
                 disabled={formBusy}
@@ -1159,6 +1338,7 @@ export function KnowledgeManagerView({
                 disabled={
                   formBusy ||
                   !docTitle.trim() ||
+                  (ingestMode === 'revise' && !selectedRevisionTarget) ||
                   (!docContent.trim() && !stagedFile?.isDaemonExtracted)
                 }
                 className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"

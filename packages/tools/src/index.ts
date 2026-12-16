@@ -150,22 +150,30 @@ export {
   DEFAULT_WEB_SEARCH_MAX_RESULTS,
   DEFAULT_WEB_USER_AGENT,
   extractTextFromHtml,
+  isPrivateOrReservedIp,
   MAX_WEB_FETCH_CHARS,
   MAX_WEB_FETCH_REDIRECTS,
   MAX_WEB_FETCH_RESPONSE_BYTES,
   MAX_WEB_SEARCH_RESULTS,
   parseBingRssOrHtml,
   parseDuckDuckGoHtml,
+  resolveAndValidatePublicHost,
   unwrapDuckDuckGoUrl,
   validateOpenableHttpUrl,
   validatePublicHttpUrl,
+  type DnsLookupFn,
   type GeneralToolsFetchFn,
   type GeneralToolsOptions,
+  type ResolvedPublicHostResult,
   type UrlValidationResult,
   type WebSearchResultItem
 } from './general-tools.js';
 
-export { type SpawnFn } from './process-group.js';
+export {
+  createNonInteractiveEnv,
+  sanitizeChildProcessEnv,
+  type SpawnFn
+} from './process-group.js';
 
 export function createCoreToolSet(): SandboxedTool[] {
   return [

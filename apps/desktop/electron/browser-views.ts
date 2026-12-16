@@ -1,4 +1,4 @@
-import { type BrowserWindow, WebContentsView } from 'electron';
+import { session, type BrowserWindow, WebContentsView } from 'electron';
 import { validateExternalHttpUrl } from './paths';
 
 const BROWSER_PARTITION = 'persist:fugue-browser';
@@ -44,16 +44,32 @@ interface ManagedBrowserTab {
 }
 
 /**
- * Real Chromium multi-tab embedded browser powered by Electron 35+ `WebContentsView`.
- * Uses isolated persistent session `persist:fugue-browser` so embedded tabs share cookies/logins
- * cleanly across launches while staying strictly isolated from `fugue://app` IPC and daemon tokens.
+ * Real Chromium multi-tab embedded browser powered by Electron `WebContentsView`.
+ * Uses isolated persistent session `persist:fugue-browser` with strict permission lockdown
+ * (denying camera/mic/geolocation/notifications/midi/hid/serial/clipboard-read, allowing only
+ * safe `clipboard-sanitized-write`) while staying completely isolated from `fugue://app` IPC.
  */
 export class ElectronBrowserViewManager {
   private readonly tabs = new Map<string, ManagedBrowserTab>();
   private mainWindow: BrowserWindow | null = null;
+  private sessionConfigured = false;
 
   attachWindow(win: BrowserWindow | null): void {
     this.mainWindow = win;
+  }
+
+  configureBrowserSession(): void {
+    if (this.sessionConfigured) {
+      return;
+    }
+    this.sessionConfigured = true;
+    const browserSession = session.fromPartition(BROWSER_PARTITION);
+    browserSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      callback(permission === 'clipboard-sanitized-write');
+    });
+    browserSession.setPermissionCheckHandler((_webContents, permission) => {
+      return permission === 'clipboard-sanitized-write';
+    });
   }
 
   private emitToRenderer(channel: string, payload: unknown): void {
@@ -87,6 +103,8 @@ export class ElectronBrowserViewManager {
   }
 
   async openTab(params: ElectronBrowserOpenParams): Promise<void> {
+    this.configureBrowserSession();
+
     const tabId = params.tabId.trim();
     if (!tabId) {
       throw new Error('Browser tab ID must not be empty.');
@@ -232,6 +250,26 @@ export class ElectronBrowserViewManager {
     }
   }
 
+  /**
+   * Captures a PNG data URL snapshot of a mounted browser tab so overlapping DOM popovers
+   * or dialogs can paint smoothly above the frozen page frame with zero black flash.
+   */
+  async capturePreview(tabId: string): Promise<string | null> {
+    const entry = this.tabs.get(tabId.trim());
+    if (!entry || !entry.attached || entry.view.webContents.isDestroyed()) {
+      return null;
+    }
+    try {
+      const image = await entry.view.webContents.capturePage();
+      if (image.isEmpty()) {
+        return null;
+      }
+      return image.toDataURL();
+    } catch {
+      return null;
+    }
+  }
+
   closeTab(tabId: string): void {
     const cleanId = tabId.trim();
     const entry = this.tabs.get(cleanId);
@@ -246,6 +284,14 @@ export class ElectronBrowserViewManager {
         entry.view.webContents.closeDevTools();
       }
       entry.view.webContents.close();
+    }
+  }
+
+  closeTabs(tabIds: readonly string[]): void {
+    for (const tabId of tabIds) {
+      if (typeof tabId === 'string' && tabId.trim()) {
+        this.closeTab(tabId);
+      }
     }
   }
 

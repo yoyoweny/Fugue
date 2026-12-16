@@ -115,13 +115,28 @@ describe('@fugue/cli headless entrypoint', () => {
     );
   });
 
-  it('resolves vendor API keys from environment variables without hardcoding', () => {
+  it('strictly binds vendor API keys per provider dialect and refuses cross-provider fallback (P0-03)', () => {
     expect(
       getCandidateApiKeyEnvVars({ provider: 'openai-compat', dialect: 'deepseek-reasoning' })
-    ).toEqual(['DEEPSEEK_API_KEY', 'OPENAI_API_KEY']);
+    ).toEqual(['DEEPSEEK_API_KEY']);
     expect(
       getCandidateApiKeyEnvVars({ provider: 'openai-compat', dialect: 'qwen-compatible' })
-    ).toEqual(['QWEN_API_KEY', 'DASHSCOPE_API_KEY', 'OPENAI_API_KEY']);
+    ).toEqual(['QWEN_API_KEY', 'DASHSCOPE_API_KEY']);
+    expect(
+      getCandidateApiKeyEnvVars({ provider: 'openai-compat', dialect: 'glm-compatible' })
+    ).toEqual(['GLM_API_KEY', 'ZHIPU_API_KEY']);
+    expect(
+      getCandidateApiKeyEnvVars({ provider: 'openai-compat', dialect: 'minimax-compatible' })
+    ).toEqual(['MINIMAX_API_KEY']);
+    expect(
+      getCandidateApiKeyEnvVars({ provider: 'anthropic', dialect: 'anthropic-messages' })
+    ).toEqual(['ANTHROPIC_API_KEY']);
+    expect(
+      getCandidateApiKeyEnvVars({ provider: 'gemini', dialect: 'gemini-native' })
+    ).toEqual(['GEMINI_API_KEY', 'GOOGLE_API_KEY']);
+    expect(
+      getCandidateApiKeyEnvVars({ provider: 'openai-compat', dialect: 'openai-standard' })
+    ).toEqual(['OPENAI_API_KEY']);
 
     const resolved = resolveApiKeyFromEnv(
       { provider: 'openai-compat', dialect: 'deepseek-reasoning' },
@@ -132,8 +147,29 @@ describe('@fugue/cli headless entrypoint', () => {
       envVarName: 'DEEPSEEK_API_KEY'
     });
 
+    // Having only OPENAI_API_KEY MUST NOT leak to DeepSeek, Anthropic, Gemini, or Qwen
+    for (const target of [
+      { provider: 'openai-compat' as const, dialect: 'deepseek-reasoning' as const, expectedVar: /DEEPSEEK_API_KEY/ },
+      { provider: 'anthropic' as const, dialect: 'anthropic-messages' as const, expectedVar: /ANTHROPIC_API_KEY/ },
+      { provider: 'gemini' as const, dialect: 'gemini-native' as const, expectedVar: /GEMINI_API_KEY/ },
+      { provider: 'openai-compat' as const, dialect: 'qwen-compatible' as const, expectedVar: /QWEN_API_KEY/ }
+    ]) {
+      expect(() =>
+        resolveApiKeyFromEnv(target, { env: { OPENAI_API_KEY: 'fixture-openai-must-not-leak' } })
+      ).toThrow(target.expectedVar);
+    }
+
+    // createLiveRuntime also fails before any outbound request when matching provider key is absent
+    expect(() =>
+      createLiveRuntime({
+        workspaceRoot: '/workspace/strict-binding',
+        modelId: 'deepseek-chat',
+        env: { OPENAI_API_KEY: 'fixture-openai-must-not-leak' }
+      })
+    ).toThrow(/DEEPSEEK_API_KEY/);
+
     const explicit = resolveApiKeyFromEnv(
-      { provider: 'openai-compat', dialect: 'openai-standard' },
+      { provider: 'openai-compat', dialect: 'deepseek-reasoning' },
       { apiKeyEnv: 'CUSTOM_GW_KEY', env: { CUSTOM_GW_KEY: 'test-env-custom-token' } }
     );
     expect(explicit).toEqual({
@@ -230,5 +266,20 @@ describe('@fugue/cli headless entrypoint', () => {
     });
     expect(geminiBundle.deps.provider.family).toBe('gemini');
     expect(geminiBundle.apiKeyEnvUsed).toBe('GEMINI_API_KEY');
+
+    const userWithImages = createEventEnvelope({
+      projectId: 'p1',
+      agentId: 'a1',
+      runId: 'r1',
+      seq: 2,
+      payload: {
+        type: 'message.user',
+        turn: 1,
+        messageId: 'u_img_1',
+        text: 'Check UI',
+        attachments: [{ mimeType: 'image/png', dataBase64: 'AAA=' }]
+      }
+    });
+    expect(formatEventLine(userWithImages)).toContain('attachments=1');
   });
 });

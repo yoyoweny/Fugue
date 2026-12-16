@@ -523,6 +523,7 @@ export function RightWorkbenchDrawer({
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffTreeUserPref, setDiffTreeUserPref] = useState<boolean | null>(null);
   const [activeDiffJumpPath, setActiveDiffJumpPath] = useState<string | null>(null);
+  const [expandedLargeDiffs, setExpandedLargeDiffs] = useState<Record<string, boolean>>({});
   const diffSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const diffAutoLoadedAgentRef = useRef<string | null>(null);
 
@@ -1158,10 +1159,17 @@ export function RightWorkbenchDrawer({
       ];
 
   return (
-    <aside
-      aria-label={isProjectAgent ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
-      className="fg-panel-reveal fg-workbench-contain relative flex h-full min-h-0 w-full flex-col overflow-hidden border-l border-[var(--edge-whisper)] bg-[var(--surface-workbench)]"
-    >
+    <>
+      {/* Overlay scrim rendered ONLY below 1120px viewport width (P2-21 responsive overlay drawer) */}
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="fg-workbench-overlay-backdrop"
+      />
+      <aside
+        aria-label={isProjectAgent ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle}
+        className="fg-panel-reveal fg-workbench-contain fg-right-workbench relative flex h-full min-h-0 w-full flex-col overflow-hidden border-l border-[var(--edge-whisper)] bg-[var(--surface-workbench)]"
+      >
       {/* True Live-Following Left-Edge Drag Resize Handle */}
       <div
         role="separator"
@@ -1188,7 +1196,6 @@ export function RightWorkbenchDrawer({
 
       {/* Codex 40px Dynamic Closable Multi-Tab Bar */}
       <div
-        data-tauri-drag-region
         className="fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-1 border-b border-[var(--edge-whisper)] px-2"
       >
         <div
@@ -1824,7 +1831,7 @@ export function RightWorkbenchDrawer({
               tabId={tab.id}
               url={tab.url}
               active={isCurrent}
-              occluded={Boolean(occluded)}
+              occluded={Boolean(occluded || moreMenuOpen)}
               resizing={dragging}
               onUrlChange={(nextUrl, nextTitle) => {
                 onUpdateTab(tab.id, {
@@ -1924,6 +1931,8 @@ export function RightWorkbenchDrawer({
                   const fileLang = detectSyntaxLanguage(file.path);
                   const diffRows = parseUnifiedDiffDisplay(file.diff || '');
                   const status = statusLetterMeta(file.status);
+                  const isLargeDiff = diffRows.length > 250;
+                  const isDiffExpanded = !isLargeDiff || Boolean(expandedLargeDiffs[file.path]);
 
                   return (
                     <div
@@ -1931,7 +1940,7 @@ export function RightWorkbenchDrawer({
                       ref={(el) => {
                         diffSectionRefs.current[file.path] = el;
                       }}
-                      className="flex flex-col"
+                      className="fg-diff-file-section flex flex-col"
                     >
                       {/* Flat File Header Strip */}
                       <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-[var(--edge-whisper)] bg-[var(--surface-workbench)] px-3.5 py-2">
@@ -1946,67 +1955,97 @@ export function RightWorkbenchDrawer({
                             )}
                           </span>
                         </div>
-                        <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                          {file.additions > 0 && (
-                            <span className="text-[var(--tone-emerald)]">+{file.additions}</span>
+                        <div className="inline-flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+                          {isLargeDiff && isDiffExpanded && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedLargeDiffs((prev) => ({ ...prev, [file.path]: false }))
+                              }
+                              className="rounded px-1.5 py-0.5 font-sans text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                            >
+                              {m.rightPanel.diff.collapsePatch}
+                            </button>
                           )}
-                          {file.deletions > 0 && (
-                            <span className="text-[var(--tone-rose)]">-{file.deletions}</span>
-                          )}
-                        </span>
-                      </div>
-
-                      {/* Full-Bleed Line-Numbered Syntax-Highlighted Unified Diff */}
-                      <div className="overflow-x-auto bg-[var(--surface-code)] py-1.5 font-mono text-[12px] leading-[1.6]">
-                        <div className="min-w-max">
-                          {diffRows.map((row, idx) => {
-                            if (row.kind === 'hunk') {
-                              return (
-                                <div
-                                  key={idx}
-                                  className="my-0.5 bg-[var(--surface-field)] px-3 py-1 text-[11px] text-[var(--ink-muted)]"
-                                >
-                                  {row.text}
-                                </div>
-                              );
-                            }
-                            const rowBg =
-                              row.kind === 'add'
-                                ? 'bg-[var(--tone-emerald-soft)]'
-                                : row.kind === 'del'
-                                  ? 'bg-[var(--tone-rose-soft)]'
-                                  : '';
-                            const gutterSign =
-                              row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' ';
-                            const gutterColor =
-                              row.kind === 'add'
-                                ? 'text-[var(--tone-emerald)]'
-                                : row.kind === 'del'
-                                  ? 'text-[var(--tone-rose)]'
-                                  : 'text-[var(--ink-muted)] opacity-45';
-                            const displayLineNo = row.newLine ?? row.oldLine;
-                            return (
-                              <div key={idx} className={`flex px-2 ${rowBg}`}>
-                                <span
-                                  aria-hidden="true"
-                                  className="inline-block w-9 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums text-[var(--ink-muted)] opacity-55"
-                                >
-                                  {displayLineNo ?? ''}
-                                </span>
-                                <span
-                                  aria-hidden="true"
-                                  className={`inline-block w-4 shrink-0 select-none text-center ${gutterColor}`}
-                                >
-                                  {gutterSign}
-                                </span>
-                                <span className="whitespace-pre pr-4">
-                                  {renderSyntaxTokens(row.body, fileLang)}
-                                </span>
-                              </div>
-                            );
-                          })}
+                          <span className="inline-flex items-center gap-1.5">
+                            {file.additions > 0 && (
+                              <span className="text-[var(--tone-emerald)]">+{file.additions}</span>
+                            )}
+                            {file.deletions > 0 && (
+                              <span className="text-[var(--tone-rose)]">-{file.deletions}</span>
+                            )}
+                          </span>
                         </div>
                       </div>
+
+                      {/* Full-Bleed Line-Numbered Syntax-Highlighted Unified Diff (default-collapsed >250 lines) */}
+                      {!isDiffExpanded ? (
+                        <div className="flex items-center justify-between gap-3 bg-[var(--surface-code)] px-4 py-3 text-[12px]">
+                          <span className="text-[var(--ink-muted)] tabular-nums">
+                            {m.rightPanel.diff.expandFullPatch(diffRows.length)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedLargeDiffs((prev) => ({ ...prev, [file.path]: true }))
+                            }
+                            className="rounded-md bg-[var(--surface-field)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                          >
+                            {m.rightPanel.diff.expandFullPatch(diffRows.length)}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto bg-[var(--surface-code)] py-1.5 font-mono text-[12px] leading-[1.6]">
+                          <div className="min-w-max">
+                            {diffRows.map((row, idx) => {
+                              if (row.kind === 'hunk') {
+                                return (
+                                  <div
+                                    key={idx}
+                                    className="my-0.5 bg-[var(--surface-field)] px-3 py-1 text-[11px] text-[var(--ink-muted)]"
+                                  >
+                                    {row.text}
+                                  </div>
+                                );
+                              }
+                              const rowBg =
+                                row.kind === 'add'
+                                  ? 'bg-[var(--tone-emerald-soft)]'
+                                  : row.kind === 'del'
+                                    ? 'bg-[var(--tone-rose-soft)]'
+                                    : '';
+                              const gutterSign =
+                                row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' ';
+                              const gutterColor =
+                                row.kind === 'add'
+                                  ? 'text-[var(--tone-emerald)]'
+                                  : row.kind === 'del'
+                                    ? 'text-[var(--tone-rose)]'
+                                    : 'text-[var(--ink-muted)] opacity-45';
+                              const displayLineNo = row.newLine ?? row.oldLine;
+                              return (
+                                <div key={idx} className={`flex px-2 ${rowBg}`}>
+                                  <span
+                                    aria-hidden="true"
+                                    className="inline-block w-9 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums text-[var(--ink-muted)] opacity-55"
+                                  >
+                                    {displayLineNo ?? ''}
+                                  </span>
+                                  <span
+                                    aria-hidden="true"
+                                    className={`inline-block w-4 shrink-0 select-none text-center ${gutterColor}`}
+                                  >
+                                    {gutterSign}
+                                  </span>
+                                  <span className="whitespace-pre pr-4">
+                                    {renderSyntaxTokens(row.body, fileLang)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -2241,6 +2280,7 @@ export function RightWorkbenchDrawer({
           onClose={onClose}
         />
       )}
-    </aside>
+      </aside>
+    </>
   );
 }

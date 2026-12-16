@@ -59,25 +59,25 @@ Deliver the Layer 2 Daemon Gateway and orchestration backbone enabling strict in
 - [x] **Group Collaboration Board, Targeted `@mention` Wakeups & Stall Watchdog**: Deliver reactive `@mention` wakeups strictly within the group (zero noise or token overhead for standalone peers and unmentioned members) plus deterministic group stall recovery.
 - [x] **Concurrency Coordinator**: Implement `File Lease` optimistic locking for shared-tree edits and automated `Git Worktree` branch provisioning for heavy parallel work.
 - [x] **Scoped & Temporal Knowledge Base (`packages/knowledge` — Subsystem 3D & Layer 2 ACL)**:
-  * Embedded `SQLite (WAL) + FTS5 + sqlite-vec` dual index with sub-10ms lazy startup and background low-priority `SHA-256` incremental ingestion worker.
-  * Global (Enterprise) vs. Project-scoped mounting, classification clearance ACL (`public` / `internal` / `confidential`), and deterministic temporal version lineage (`active` vs. `superseded` history & `asOfDate` queries) with mandatory section citations.
+  * Embedded `SQLite (WAL) + FTS5 + Cached Contiguous Float32Array Vector` hybrid index with sub-10ms lazy startup, hot-swappable Embedding providers (`OpenAI-compatible` / `Google Gemini` / `local hash`), pure-Node `.pdf` / `.docx` / `.html` / `.md` / `.txt` ingestion (`kb.ingestFile`), and background low-priority `SHA-256` incremental ingestion worker.
+  * Global (Enterprise) vs. Project-scoped mounting, classification clearance ACL (`public` / `internal` / `confidential`), and deterministic temporal version lineage (`active` vs. `superseded` history, UI revision mode & `asOfDate` queries) with mandatory section citations.
 
 ---
 
 ## Stage 4: Layer 1 Cross-Platform Desktop Client, Inspector & External Bridges
 
 ### Objective
-Ship the Tauri 2 desktop workbench with live runtime inspection, heterogeneous external engine bridging, and automated signed/notarized installers.
+Ship the Electron 45 desktop workbench with live runtime inspection, heterogeneous external engine bridging, and automated multi-arch signed/notarized installers.
 
 ### Deliverables
-- [x] **Tauri 2 + React Desktop App (`apps/desktop`)**:
-  * Multi-project workspace switcher and intra-project multi-agent collaboration topology view.
-  * Streaming chat, unified multi-agent Diff review & human approval cards, model sweet-spot configuration UI, and Global/Project Knowledge Base management with clickable version-citation cards.
-  * **Harness Runtime Inspector Drawer**: Live sweet-spot fill gauge, cache hit metrics, raw per-turn JSON payload viewer, and compaction diff inspector.
+- [x] **Electron 45 + React 19 Desktop App (`apps/desktop`)**:
+  * Zero-prerequisite Chromium 156 + built-in Node 24 (`ELECTRON_RUN_AS_NODE=1` sidecar), persistent `@lydell/node-pty` + `xterm.js` terminal sessions with ANSI ring-buffer re-attach, permission-hardened multi-tab `WebContentsView` browser with popover occlusion snapshots, and fail-closed OS Keychain (`safeStorage`) AES-256-GCM credential vault.
+  * Multi-project workspace switcher, intra-project multi-agent collaboration topology & Native Swarm Hive Graph, dirty-checked `Git Worktree` safe deletion guards, multimodal image attachments, conversation search/filtering, and Global/Project Knowledge Base management with temporal revision lineage and clickable version-citation cards.
+  * **Harness Runtime Inspector Drawer**: Live sweet-spot fill gauge, cache hit metrics, read-only USD cost estimates, lazy-serialized raw per-turn JSON payload viewer, and compaction diff inspector.
 - [x] **Peer External Bridges & MCP (`packages/bridges`, `packages/tools`)**:
-  * `OpenCode Bridge` and `Codex Bridge` via public service/CLI protocols, enabling hybrid collaboration alongside Native Kernel agents within the same project.
+  * `OpenCode Bridge` and `Codex Bridge` via public service/CLI protocols with explicit capability flags, enabling hybrid collaboration alongside Native Kernel agents within the same project.
   * Standard MCP Client integration.
-- [x] **Cloud Release Pipeline (`.github/workflows/release.yml`)**: Automated Apple `Developer ID` signing + notarization producing macOS `.dmg` and Windows `.msi`/`.exe` releases.
+- [x] **Cloud Multi-Arch Release Pipeline (`.github/workflows/release.yml`)**: Automated Apple `Developer ID` signing + notarization with unified multi-arch `latest-mac.yml` manifest assembly producing macOS (`arm64` + `x64`) `.dmg`/`.zip` and Windows `.exe` releases.
 
 ---
 
@@ -87,5 +87,5 @@ Ship the Tauri 2 desktop workbench with live runtime inspection, heterogeneous e
 Quantitatively benchmark anti-drift fidelity and multi-agent coordination, delivering a high-signal open-source reference project.
 
 ### Deliverables
-- [ ] **External Eval Suite (`packages/evals`)**: Multi-file engineering tasks, multi-compaction constraint-retention benchmarks, and intra-project multi-agent collaboration benchmarks with automated comparison reports.
+- [x] **External Eval Suite (`packages/evals`, runnable via `pnpm evals`)**: Deterministic benchmarks covering multi-file engineering, multi-compaction constraint retention, temporal KB anti-hallucination, and intra-project multi-agent collaboration with automated JSON/Markdown scoring reports.
 - [ ] Bilingual architecture walkthroughs, interactive Inspector demos, and data-backed Harness tuning case studies.

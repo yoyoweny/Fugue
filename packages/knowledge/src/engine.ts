@@ -237,7 +237,7 @@ export class SqliteTemporalKnowledgeEngine implements TemporalKnowledgeEngine {
     const [lexicalHits, vectorHits] = await Promise.all([
       Promise.resolve().then(() => this.store.searchLexical(query, candidateDocIds, channelLimit)),
       this.embedQueryCached(query, params.signal).then((queryVec) =>
-        this.store.searchVector(queryVec, candidateDocIds, channelLimit)
+        this.store.searchVectorAsync(queryVec, candidateDocIds, channelLimit, params.signal)
       )
     ]);
 

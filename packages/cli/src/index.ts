@@ -358,7 +358,7 @@ export function formatEventLine(envelope: EventEnvelope): string {
     case 'run.started':
       return `${prefix} run.started model=${payload.modelId} workspace=${payload.workspaceRoot}`;
     case 'message.user':
-      return `${prefix} message.user turn=${payload.turn} id=${payload.messageId}${payload.source ? ` source=${payload.source}` : ''} text=${JSON.stringify(payload.text)}`;
+      return `${prefix} message.user turn=${payload.turn} id=${payload.messageId}${payload.source ? ` source=${payload.source}` : ''}${payload.attachments && payload.attachments.length > 0 ? ` attachments=${payload.attachments.length}` : ''} text=${JSON.stringify(payload.text)}`;
     case 'turn.llm_request':
       return `${prefix} turn.llm_request turn=${payload.turn} estInputTokens=${payload.estimatedInputTokens} alpha=${payload.calibrationFactor.toFixed(3)} cacheSegments=${payload.cacheBreakpoints.length} cacheBreakpoints=[${payload.cacheBreakpoints.join(',')}]`;
     case 'message.delta':
@@ -558,6 +558,8 @@ export async function runCli(
       },
       io: { stdout, stderr }
     });
+
+    await liveBundle.traceRecorder.flush();
 
     const traceFilePath = liveBundle.traceRecorder.getTraceFilePath({
       projectId,

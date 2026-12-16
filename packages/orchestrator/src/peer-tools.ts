@@ -36,10 +36,25 @@ export interface PeerMessageDeliveryResult {
   status?: 'completed' | 'aborted' | 'failed' | 'timeout';
 }
 
+export interface CrossProjectPeerAccessRequest {
+  callerProjectId: string;
+  callerAgentId: string;
+  runId: string;
+  toolName: 'list_peer_agents' | 'read_peer_context' | 'send_peer_message';
+  targetProjectId: string;
+  targetProjectName: string;
+  targetAgentId?: string;
+  targetAgentName?: string;
+  signal?: AbortSignal;
+}
+
 export interface PeerToolsHostBridge {
   getAgentMessages(agentId: string): CanonicalMessage[];
   getActivePeerDepth(agentId: string): number;
   sendPeerMessage(params: PeerMessageDeliveryParams): Promise<PeerMessageDeliveryResult>;
+  ensureCrossProjectPeerAccess?(
+    req: CrossProjectPeerAccessRequest
+  ): Promise<{ allowed: boolean; reason?: string }>;
 }
 
 export interface PeerToolScope {
@@ -144,13 +159,14 @@ export function createPeerTools(
     definition: {
       name: 'list_peer_agents',
       description:
-        'List active peer agents across workspaces (ID, title, project, model, state, and latest message preview).',
+        'List active peer agents in your current workspace project (ID, title, project, model, state, and latest message preview).',
       inputSchema: {
         type: 'object',
         properties: {
           projectId: {
             type: 'string',
-            description: 'Optional projectId filter; omit to list agents across all projects and standalone chats.'
+            description:
+              'Optional projectId filter; defaults strictly to your own projectId (cross-project listing requires explicit user authorization).'
           }
         },
         additionalProperties: false
@@ -158,10 +174,39 @@ export function createPeerTools(
       defaultPermission: 'auto_allow',
       readOnly: true
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       try {
-        const filterProjectId = readOptionalString(args, 'projectId')?.trim();
-        const projects = orchestrator.store.listProjects();
+        const explicitProjectId = readOptionalString(args, 'projectId')?.trim();
+        const effectiveProjectId =
+          explicitProjectId && explicitProjectId.length > 0 ? explicitProjectId : scope.projectId;
+
+        if (effectiveProjectId !== scope.projectId && host.ensureCrossProjectPeerAccess) {
+          const targetProj = orchestrator.store.getProject(effectiveProjectId);
+          const targetProjectName =
+            effectiveProjectId === GENERAL_WORKSPACE_PROJECT_ID
+              ? 'Standalone Chats'
+              : (targetProj?.name ?? effectiveProjectId);
+          const gate = await host.ensureCrossProjectPeerAccess({
+            callerProjectId: scope.projectId,
+            callerAgentId: scope.agentId,
+            runId: ctx.runId,
+            toolName: 'list_peer_agents',
+            targetProjectId: effectiveProjectId,
+            targetProjectName,
+            ...(ctx.signal ? { signal: ctx.signal } : {})
+          });
+          if (!gate.allowed) {
+            return {
+              ok: false,
+              output:
+                gate.reason ??
+                `PermissionDenied: Cross-project peer listing for "${targetProjectName}" was not approved.`
+            };
+          }
+        }
+
+        const project = orchestrator.store.getProject(effectiveProjectId);
+        const projects = project ? [project] : [];
         const peers: Array<{
           agentId: string;
           displayName: string;
@@ -174,13 +219,10 @@ export function createPeerTools(
           isSelf: boolean;
         }> = [];
 
-        for (const project of projects) {
-          if (filterProjectId && project.projectId !== filterProjectId) {
-            continue;
-          }
+        for (const proj of projects) {
           const projectName =
-            project.projectId === GENERAL_WORKSPACE_PROJECT_ID ? 'Standalone Chats' : project.name;
-          const agents = orchestrator.store.listProjectAgents(project.projectId);
+            proj.projectId === GENERAL_WORKSPACE_PROJECT_ID ? 'Standalone Chats' : proj.name;
+          const agents = orchestrator.store.listProjectAgents(proj.projectId);
           for (const agent of agents) {
             const messages = host.getAgentMessages(agent.agentId);
             let lastPreview = '';
@@ -198,7 +240,7 @@ export function createPeerTools(
             peers.push({
               agentId: agent.agentId,
               displayName: agent.displayName,
-              projectId: project.projectId,
+              projectId: proj.projectId,
               projectName,
               modelId: agent.modelId,
               lifecycleState: agent.lifecycleState,
@@ -244,7 +286,7 @@ export function createPeerTools(
       defaultPermission: 'auto_allow',
       readOnly: true
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       try {
         const targetAgentId = readRequiredString(args, 'targetAgentId');
         const rawLimit = readOptionalInt(args, 'limit') ?? 8;
@@ -263,6 +305,28 @@ export function createPeerTools(
           targetAgent.projectId === GENERAL_WORKSPACE_PROJECT_ID
             ? 'Standalone Chats'
             : (project?.name ?? targetAgent.projectId);
+
+        if (targetAgent.projectId !== scope.projectId && host.ensureCrossProjectPeerAccess) {
+          const gate = await host.ensureCrossProjectPeerAccess({
+            callerProjectId: scope.projectId,
+            callerAgentId: scope.agentId,
+            runId: ctx.runId,
+            toolName: 'read_peer_context',
+            targetProjectId: targetAgent.projectId,
+            targetProjectName: projectName,
+            targetAgentId: targetAgent.agentId,
+            targetAgentName: targetAgent.displayName,
+            ...(ctx.signal ? { signal: ctx.signal } : {})
+          });
+          if (!gate.allowed) {
+            return {
+              ok: false,
+              output:
+                gate.reason ??
+                `PermissionDenied: Cross-project access to agent "${targetAgent.displayName}" in "${projectName}" was not approved.`
+            };
+          }
+        }
 
         const allMessages = host.getAgentMessages(targetAgentId);
         const readableTurns: Array<{
@@ -358,6 +422,33 @@ export function createPeerTools(
             ok: false,
             output: `Peer agent not found: "${targetAgentId}". Call list_peer_agents to see valid agent IDs.`
           };
+        }
+
+        if (targetAgent.projectId !== scope.projectId && host.ensureCrossProjectPeerAccess) {
+          const project = orchestrator.store.getProject(targetAgent.projectId);
+          const projectName =
+            targetAgent.projectId === GENERAL_WORKSPACE_PROJECT_ID
+              ? 'Standalone Chats'
+              : (project?.name ?? targetAgent.projectId);
+          const gate = await host.ensureCrossProjectPeerAccess({
+            callerProjectId: scope.projectId,
+            callerAgentId: scope.agentId,
+            runId: ctx.runId,
+            toolName: 'send_peer_message',
+            targetProjectId: targetAgent.projectId,
+            targetProjectName: projectName,
+            targetAgentId: targetAgent.agentId,
+            targetAgentName: targetAgent.displayName,
+            ...(ctx.signal ? { signal: ctx.signal } : {})
+          });
+          if (!gate.allowed) {
+            return {
+              ok: false,
+              output:
+                gate.reason ??
+                `PermissionDenied: Cross-project messaging to agent "${targetAgent.displayName}" in "${projectName}" was not approved.`
+            };
+          }
         }
 
         const currentDepth = host.getActivePeerDepth(scope.agentId);

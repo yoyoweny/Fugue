@@ -1,6 +1,6 @@
 import type { AgentEngineType, BlackboardTask, BoardMessage } from './collaboration.js';
 import type { AnchoredStateCard } from './context.js';
-import type { TokenUsage } from './messages.js';
+import type { ChatImageAttachment, TokenUsage } from './messages.js';
 import type { SwarmSessionSnapshot } from './swarm.js';
 import type { UserChoiceOption } from './tools.js';
 
@@ -27,6 +27,7 @@ export type AgentEventPayload =
       messageId: string;
       text: string;
       source?: 'user' | 'wakeup';
+      attachments?: readonly ChatImageAttachment[];
     }
   | {
       type: 'turn.llm_request';

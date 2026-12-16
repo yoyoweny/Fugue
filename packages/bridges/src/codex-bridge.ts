@@ -2,7 +2,9 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { existsSync } from 'node:fs';
 import {
   normalizeReasoningEffort,
+  type BridgeRuntimeCapabilities,
   type EventEnvelope,
+  type ExecutionPermissionMode,
   type ReasoningEffortLevel
 } from '@fugue/protocol';
 import {
@@ -14,6 +16,7 @@ import {
   formatErrorMessage,
   isRecord,
   parseUsageObject,
+  sanitizeBridgeChildEnv,
   truncatePreview
 } from './bridge-utils.js';
 import type { BridgeDispatchParams, BridgeFailureReason, ExternalRuntimeBridge } from './types.js';
@@ -38,6 +41,43 @@ export const MACOS_CHATGPT_CODEX_BINARY_PATH =
   '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 
 export const DEFAULT_CODEX_MODEL = 'gpt-6.3-astra';
+
+export const CODEX_BRIDGE_CAPABILITIES: Readonly<BridgeRuntimeCapabilities> = {
+  supportsInteractiveApproval: false,
+  supportsSessionHistory: false,
+  supportsMidRunModelSwitch: false,
+  supportsTokenUsage: true
+};
+
+function resolveCodexPermissionFlags(
+  permissionMode: ExecutionPermissionMode | undefined,
+  defaultSandbox: CodexSandboxMode,
+  defaultApproval: CodexApprovalPolicy
+): { sandboxMode: CodexSandboxMode; approvalPolicy: CodexApprovalPolicy } {
+  if (permissionMode === 'ask') {
+    // Non-interactive `codex exec --json` cannot prompt mid-run; map `ask` safely to read-only + on-request.
+    return {
+      sandboxMode: 'read-only',
+      approvalPolicy: 'on-request'
+    };
+  }
+  if (permissionMode === 'auto') {
+    return {
+      sandboxMode: 'workspace-write',
+      approvalPolicy: 'never'
+    };
+  }
+  if (permissionMode === 'full_auto') {
+    return {
+      sandboxMode: 'danger-full-access',
+      approvalPolicy: 'never'
+    };
+  }
+  return {
+    sandboxMode: defaultSandbox,
+    approvalPolicy: defaultApproval
+  };
+}
 
 export interface CodexBridgeOptions {
   /** Path or executable name of the official Codex CLI (auto-detected when omitted). */
@@ -358,6 +398,7 @@ function extractFileChangeMetadata(item: Record<string, unknown>): {
  */
 export class CodexBridge implements ExternalRuntimeBridge {
   readonly engineType = 'bridge:codex' as const;
+  readonly capabilities: BridgeRuntimeCapabilities = { ...CODEX_BRIDGE_CAPABILITIES };
 
   private readonly binaryPath: string;
   private readonly model: string;
@@ -421,12 +462,11 @@ export class CodexBridge implements ExternalRuntimeBridge {
   }
 
   private buildEnv(): NodeJS.ProcessEnv {
-    // Preserve full host environment (including ALL_PROXY / HTTPS_PROXY / HTTP_PROXY)
-    // while layering non-interactive guardrails and optional caller overrides.
+    // Preserve host proxy & developer env vars while strictly stripping FUGUE_* and ELECTRON_* secrets (`SEC-01`).
     return {
-      ...process.env,
+      ...sanitizeBridgeChildEnv(process.env),
       ...CODEX_NON_INTERACTIVE_ENV,
-      ...this.extraEnv
+      ...sanitizeBridgeChildEnv(this.extraEnv)
     };
   }
 
@@ -538,16 +578,22 @@ export class CodexBridge implements ExternalRuntimeBridge {
         ? requestedEffort
         : this.reasoningEffort;
 
+    const effectivePermissions = resolveCodexPermissionFlags(
+      params.permissionMode,
+      this.sandboxMode,
+      this.approvalPolicy
+    );
+
     const managedArgs: string[] = [
       '-m',
       effectiveModel,
       '-c',
-      `approval_policy="${this.approvalPolicy}"`
+      `approval_policy="${effectivePermissions.approvalPolicy}"`
     ];
     if (effectiveEffortConfig !== 'default') {
       managedArgs.push('-c', `model_reasoning_effort="${effectiveEffortConfig}"`);
     }
-    managedArgs.push('-s', this.sandboxMode);
+    managedArgs.push('-s', effectivePermissions.sandboxMode);
     if (this.ephemeral) {
       managedArgs.push('--ephemeral');
     }

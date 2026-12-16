@@ -12,7 +12,9 @@ import {
   type TokenUsage
 } from '@fugue/protocol';
 import {
+  assertValidSseResponseHeaders,
   createToolCallIdSanitizer,
+  createUniqueFallbackToolCallId,
   extractErrorSummary,
   isContextOverflowResponse,
   ProviderHttpError,
@@ -270,6 +272,15 @@ function convertMessagesToAnthropic(messages: readonly CanonicalMessage[]): {
           userBlocks.push({
             type: 'text',
             text: block.text
+          });
+        } else if (block.type === 'image') {
+          userBlocks.push({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: block.mimeType,
+              data: block.dataBase64
+            }
           });
         } else if (block.type === 'tool_result') {
           const resultBlock: Record<string, unknown> = {
@@ -616,6 +627,8 @@ export class AnthropicAdapter implements ModelProviderAdapter {
       );
     }
 
+    await assertValidSseResponseHeaders(response, 'Anthropic');
+
     if (!response.body) {
       throw new Error('Anthropic returned an empty response body for streaming request');
     }
@@ -630,9 +643,14 @@ export class AnthropicAdapter implements ModelProviderAdapter {
     let hasUsage = false;
     let nextToolCallIndex = 0;
     let sawToolCalls = false;
+    let sawMessageStop = false;
     let finalStopReason: ProviderStopReason | undefined;
 
-    for await (const sseEvent of readSseEvents(response.body, { signal: request.signal })) {
+    for await (const sseEvent of readSseEvents(response.body, {
+      signal: request.signal,
+      rejectHtmlBody: true,
+      providerLabel: 'Anthropic'
+    })) {
       const trimmed = sseEvent.data.trim();
       if (trimmed.length === 0) {
         continue;
@@ -706,7 +724,9 @@ export class AnthropicAdapter implements ModelProviderAdapter {
           sawToolCalls = true;
 
           const callId =
-            typeof cb.id === 'string' && cb.id.length > 0 ? cb.id : `toolu_${toolCallIndex}`;
+            typeof cb.id === 'string' && cb.id.length > 0
+              ? cb.id
+              : createUniqueFallbackToolCallId('toolu', toolCallIndex);
           const toolName = typeof cb.name === 'string' ? cb.name : '';
           const initialInputJson =
             cb.input && Object.keys(cb.input).length > 0
@@ -821,8 +841,24 @@ export class AnthropicAdapter implements ModelProviderAdapter {
       }
 
       if (eventType === 'message_stop') {
+        sawMessageStop = true;
         break;
       }
+    }
+
+    if (!sawMessageStop) {
+      if (hasUsage) {
+        yield {
+          type: 'usage',
+          usage: { ...usage }
+        };
+      }
+      yield {
+        type: 'done',
+        stopReason: 'interrupted',
+        error: 'Anthropic SSE stream terminated unexpectedly before message_stop.'
+      };
+      return;
     }
 
     for (const chunk of flushOpenAnthropicBlocks(activeBlocks)) {

@@ -56,11 +56,33 @@ const NON_INTERACTIVE_ENV: Readonly<Record<string, string>> = {
   FORCE_COLOR: '0'
 };
 
+/**
+ * Strips internal daemon/Electron secret and runtime variables (`FUGUE_*`, `ELECTRON_*`)
+ * from child git/shell environments while preserving standard developer host variables
+ * (`GITHUB_TOKEN`, `PATH`, `SSH_AUTH_SOCK`, etc.).
+ */
+export function sanitizeChildProcessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) {
+      continue;
+    }
+    const upper = key.toUpperCase();
+    if (upper.startsWith('FUGUE_') || upper.startsWith('ELECTRON_')) {
+      continue;
+    }
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
 function createNonInteractiveEnv(
   baseEnv: NodeJS.ProcessEnv = process.env
 ): NodeJS.ProcessEnv {
   return {
-    ...baseEnv,
+    ...sanitizeChildProcessEnv(baseEnv),
     ...NON_INTERACTIVE_ENV
   };
 }

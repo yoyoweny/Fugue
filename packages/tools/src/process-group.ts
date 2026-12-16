@@ -20,11 +20,35 @@ export const NON_INTERACTIVE_ENV: Readonly<Record<string, string>> = {
   FORCE_COLOR: '0'
 };
 
+const SENSITIVE_CHILD_ENV_PREFIX_RE = /^(?:FUGUE_|ELECTRON_)/i;
+
+/**
+ * Strips Fugue-internal and Electron runtime environment variables (`FUGUE_*`, `ELECTRON_*`,
+ * including `FUGUE_VAULT_KEY`, `FUGUE_DAEMON_TOKEN`, and `ELECTRON_RUN_AS_NODE`) before
+ * spawning external shells, MCP servers, or agent bridges (`SEC-01`), while preserving
+ * normal developer environment variables (`PATH`, `HOME`, `GITHUB_TOKEN`, etc.).
+ */
+export function sanitizeChildProcessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (SENSITIVE_CHILD_ENV_PREFIX_RE.test(key)) {
+      continue;
+    }
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
 export function createNonInteractiveEnv(
   baseEnv: NodeJS.ProcessEnv = process.env
 ): NodeJS.ProcessEnv {
   return {
-    ...baseEnv,
+    ...sanitizeChildProcessEnv(baseEnv),
     ...NON_INTERACTIVE_ENV
   };
 }

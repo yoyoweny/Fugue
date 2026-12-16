@@ -11,7 +11,7 @@ import type {
   ModelTrustDomain,
   TemporalDocStatus
 } from './knowledge.js';
-import type { TokenUsage } from './messages.js';
+import type { ChatImageAttachment, TokenUsage } from './messages.js';
 import type {
   ExplicitReasoningEffort,
   ModelProfile,
@@ -92,13 +92,44 @@ export interface ProjectInspectGitRpcResult {
   hasChanges?: boolean;
 }
 
+export type WorktreeDeleteAction = 'prompt' | 'keep' | 'discard';
+
 export interface ProjectDeleteRpcParams {
   projectId: string;
+  /** How to handle dirty or unmerged managed Git worktrees belonging to agents in this project. */
+  worktreeAction?: WorktreeDeleteAction;
 }
 
 export interface ProjectDeleteRpcResult {
   ok: boolean;
   projectId: string;
+}
+
+export interface AgentInspectDeleteSafetyRpcParams {
+  agentId: string;
+  projectId?: string;
+}
+
+export interface AgentInspectDeleteSafetyRpcResult {
+  agentId: string;
+  hasWorktree: boolean;
+  safeToDelete: boolean;
+  dirtyFiles: string[];
+  untrackedFiles: string[];
+  unmergedCommitCount: number;
+  uninspectable?: boolean;
+  worktreePath?: string;
+  branchName?: string;
+}
+
+export interface ProjectInspectDeleteSafetyRpcParams {
+  projectId: string;
+}
+
+export interface ProjectInspectDeleteSafetyRpcResult {
+  projectId: string;
+  safeToDelete: boolean;
+  unsafeAgents: AgentInspectDeleteSafetyRpcResult[];
 }
 
 export interface ProjectRenameRpcParams {
@@ -141,6 +172,8 @@ export interface SessionSendRpcParams {
   permissionMode?: ExecutionPermissionMode;
   /** When true, activates autonomous multi-agent Swarm tools for this turn/session. */
   swarmMode?: boolean;
+  /** Optional multimodal image attachments submitted with this user turn. */
+  attachments?: readonly ChatImageAttachment[];
 }
 
 export interface PersistedToolStep {
@@ -167,6 +200,8 @@ export interface PersistedChatItem {
   turn: number;
   thinking?: string;
   text: string;
+  /** Optional multimodal image attachments persisted on user turns. */
+  attachments?: ChatImageAttachment[];
   toolSteps?: PersistedToolStep[];
   modelId?: string;
   errorDetail?: string;
@@ -284,6 +319,12 @@ export interface AgentForkRpcParams {
   agentId: string;
   /** Optional message ID (canonical `session_messages.message_id` or live `stream-<agentId>-<runId>-<turn>`) to clone up to and including; clones full history when omitted. */
   upToMessageId?: string;
+  /** Optional last canonical message ID for merged multi-turn assistant bubbles (takes precedence when `upToMessageId` targets an earlier chunk). */
+  lastMessageId?: string;
+  /** Optional run ID boundary to resolve merged assistant turn groups deterministically. */
+  runId?: string;
+  /** Optional workspace isolation override for the forked agent. */
+  isolationMode?: WorkspaceIsolationMode;
   displayName?: string;
 }
 
@@ -440,6 +481,8 @@ export interface KbReadSectionRpcParams {
 
 export type CredentialVerificationStatus = 'verified' | 'unverified' | 'invalid';
 
+export type ProviderVaultState = 'ready' | 'uninitialized' | 'locked' | 'corrupt';
+
 export interface ProviderCredentialStatus {
   provider: ProviderFamily;
   /** Logical provider account / preset slot (e.g. `'openai'`, `'deepseek'`, `'anthropic'`, `'gemini'`, `'custom'`). */
@@ -452,12 +495,18 @@ export interface ProviderCredentialStatus {
   verifiedAt?: number;
   lastError?: string;
   isLegacy?: boolean;
+  /** Current encrypted vault readiness state (`'ready' | 'uninitialized' | 'locked' | 'corrupt'`). */
+  vaultState?: ProviderVaultState;
 }
 
 export interface ProviderListCredentialsRpcResult {
   credentials: ProviderCredentialStatus[];
   /** Per-provider-account statuses keeping OpenAI, DeepSeek, Custom, Anthropic, and Gemini isolated. */
   accounts?: ProviderCredentialStatus[];
+  /** Overall encrypted vault state surfaced explicitly so locked/corrupt vaults are never silently misreported as empty. */
+  vaultState?: ProviderVaultState;
+  /** Human-readable diagnostic when `vaultState` is `'locked'` or `'corrupt'`. */
+  vaultError?: string;
 }
 
 export interface ProviderSetCredentialRpcParams {
@@ -475,6 +524,13 @@ export interface ProviderClearCredentialRpcParams {
   providerId?: string;
 }
 
+export interface BridgeRuntimeCapabilities {
+  supportsInteractiveApproval: boolean;
+  supportsSessionHistory: boolean;
+  supportsMidRunModelSwitch: boolean;
+  supportsTokenUsage: boolean;
+}
+
 export interface BridgeStatusSummary {
   engineType: Exclude<AgentEngineType, 'native'>;
   /** Bridges are strictly opt-in (false by default); zero local probing happens while disabled. */
@@ -486,6 +542,8 @@ export interface BridgeStatusSummary {
   fallbackModelId?: string;
   quotaExhausted?: boolean;
   detail?: string;
+  /** Explicit runtime capability matrix declared by the bridge implementation. */
+  capabilities?: BridgeRuntimeCapabilities;
 }
 
 export interface BridgeListStatusRpcResult {
@@ -600,6 +658,8 @@ export interface AgentUpdateConfigRpcParams {
 
 export interface AgentDeleteRpcParams {
   agentId: string;
+  /** How to handle dirty or unmerged managed Git worktrees (`'prompt'` blocks and reports unsafe status by default). */
+  worktreeAction?: WorktreeDeleteAction;
 }
 
 export interface AgentDeleteRpcResult {

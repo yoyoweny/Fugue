@@ -31,7 +31,8 @@ import {
   type ProviderFamily,
   type ProviderFetchedModelItem,
   type ProviderFetchModelsRpcResult,
-  type ProviderModelConfigItem
+  type ProviderModelConfigItem,
+  type ProviderVaultState
 } from '@fugue/protocol';
 import {
   getMessages,
@@ -73,6 +74,9 @@ export interface SettingsDialogProps {
   sendShortcut: SendShortcutPreference;
   credentials: ProviderCredentialStatus[];
   providerAccounts?: ProviderCredentialStatus[];
+  vaultState?: ProviderVaultState;
+  vaultError?: string | null;
+  onRestartDaemon?: () => Promise<void> | void;
   bridges: BridgeStatusSummary[];
   /** Optional catalog profiles used to enrich manual model additions with known limits/capabilities. */
   models?: ModelProfile[];
@@ -146,6 +150,9 @@ export function SettingsDialog({
   sendShortcut,
   credentials,
   providerAccounts,
+  vaultState,
+  vaultError,
+  onRestartDaemon,
   bridges,
   models,
   configuredModels,
@@ -198,6 +205,8 @@ export function SettingsDialog({
   const [error, setError] = useState<string | null>(null);
   const [resetNonce, setResetNonce] = useState(0);
   const wasOpenRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
@@ -268,22 +277,92 @@ export function SettingsDialog({
 
   useEffect(() => {
     if (!open) {
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
       return;
     }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) {
+
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const frameId = window.requestAnimationFrame(() => {
+      const container = dialogRef.current;
+      if (!container) {
         return;
       }
-      if (editingModel !== null) {
-        event.preventDefault();
-        setEditingModel(null);
-      } else {
-        event.preventDefault();
-        onClose();
+      if (container.contains(document.activeElement)) {
+        return;
+      }
+      const firstFocusable = container.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      );
+      (firstFocusable ?? container).focus();
+    });
+
+    const getFocusableElements = (root: HTMLElement): HTMLElement[] =>
+      Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null && !el.hasAttribute('aria-hidden'));
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) {
+        return;
+      }
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        if (editingModel !== null) {
+          event.preventDefault();
+          event.stopPropagation();
+          setEditingModel(null);
+        } else {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }
+        return;
+      }
+
+      if (event.key === 'Tab') {
+        const container = dialogRef.current;
+        if (!container) {
+          return;
+        }
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl?.closest('[data-fg-select-portal="true"]')) {
+          return;
+        }
+        const focusables = getFocusableElements(container);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          container.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (!activeEl || !container.contains(activeEl)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first)?.focus();
+          return;
+        }
+        if (event.shiftKey && activeEl === first) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && activeEl === last) {
+          event.preventDefault();
+          first?.focus();
+        }
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
   }, [open, editingModel, onClose]);
 
   const activePreset = API_PRESETS.find((p) => p.id === selectedProvider);
@@ -325,20 +404,23 @@ export function SettingsDialog({
 
   return (
     <div
-      role="region"
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
       aria-label={m.settings.title}
-      className="fixed inset-0 z-40 grid h-[100dvh] grid-cols-[224px_minmax(0,1fr)] bg-[var(--surface-canvas)] text-[var(--ink-primary)]"
+      tabIndex={-1}
+      onKeyDown={(event) => event.stopPropagation()}
+      className="fixed inset-0 z-40 grid h-[100dvh] grid-cols-[224px_minmax(0,1fr)] bg-[var(--surface-canvas)] text-[var(--ink-primary)] outline-none"
     >
       {/* Left 224px Quiet Rail fused cleanly with macOS traffic lights */}
       <aside className="flex min-h-0 flex-col border-r border-[var(--edge-whisper)] bg-[var(--surface-rail)] select-none">
         <div
-          data-tauri-drag-region
-          className={`flex h-[40px] shrink-0 items-center pr-3 ${macOverlay ? 'pl-[78px]' : 'pl-3'}`}
+          className={`fg-drag-region flex h-[40px] shrink-0 items-center pr-3 ${macOverlay ? 'pl-[78px]' : 'pl-3'}`}
         >
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+            className="fg-no-drag inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
           >
             <ArrowLeft size={14} weight="regular" aria-hidden="true" />
             <span>{zh ? '返回工作台' : 'Back'}</span>
@@ -382,7 +464,7 @@ export function SettingsDialog({
 
       {/* Right Airy Scrollable Canvas */}
       <div className="flex min-w-0 min-h-0 flex-col bg-[var(--surface-canvas)]">
-        <div data-tauri-drag-region className="h-[40px] shrink-0" />
+        <div className="fg-drag-region h-[40px] shrink-0" />
 
         <div className="fg-scroll-contain flex-1 min-h-0 overflow-y-auto px-8 pt-4 pb-16">
           {isInlineModelDetail && editingModel ? (
@@ -471,6 +553,9 @@ export function SettingsDialog({
                   }}
                   credentials={credentials}
                   providerAccounts={providerAccounts}
+                  vaultState={vaultState}
+                  vaultError={vaultError}
+                  onRestartDaemon={onRestartDaemon}
                   bridges={bridges}
                   models={models}
                   configuredModels={configuredModels}

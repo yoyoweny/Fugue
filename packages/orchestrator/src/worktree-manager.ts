@@ -3,6 +3,7 @@ import { mkdir, realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { sanitizeChildProcessEnv } from './workspace-inspector.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -86,8 +87,15 @@ export interface InspectWorktreeSafetyParams {
 
 export interface WorktreeSafetyCheck {
   hasUncommittedChanges: boolean;
+  /** Combined list of all modified/staged and untracked files in the worktree. */
   dirtyFiles: string[];
+  /** Tracked modified/added/deleted/renamed files only. */
+  trackedDirtyFiles: string[];
+  /** Untracked files discovered via `git status --porcelain=v1 -uall`. */
+  untrackedFiles: string[];
   unmergedCommitCount: number;
+  /** True when the worktree or parent Git repository cannot be reliably inspected (treated as dirty/unsafe). */
+  uninspectable?: boolean;
   baseRefUsed?: string;
 }
 
@@ -207,7 +215,7 @@ async function runGit(cwd: string, args: readonly string[]): Promise<GitCommandR
       cwd,
       maxBuffer: 10 * 1024 * 1024,
       env: {
-        ...process.env,
+        ...sanitizeChildProcessEnv(process.env),
         GIT_TERMINAL_PROMPT: '0',
         LC_ALL: 'C'
       }
@@ -414,6 +422,29 @@ export class GitWorktreeManager {
     return parsePorcelainWorktreeList(res.stdout);
   }
 
+  /**
+   * Resolves the exact `HEAD` commit SHA of a managed Git worktree so `agent.fork` (`P1-08`)
+   * can branch a fresh sibling worktree directly from the source worktree's committed state.
+   */
+  async resolveWorktreeHeadCommit(worktreePath: string): Promise<string> {
+    const canonicalWorktree = await realpath(worktreePath);
+    const info = await stat(canonicalWorktree);
+    if (!info.isDirectory()) {
+      throw new WorktreeScopeError(`Worktree path is not a directory: ${canonicalWorktree}`);
+    }
+    const headRes = await runGit(canonicalWorktree, ['rev-parse', '--verify', 'HEAD']);
+    const sha = headRes.stdout.trim();
+    if (headRes.exitCode !== 0 || !/^[0-9a-f]{40,64}$/i.test(sha)) {
+      throw new WorktreeGitError(
+        `Failed to resolve HEAD commit in worktree "${canonicalWorktree}": ${headRes.stderr.trim()}`,
+        headRes.exitCode,
+        headRes.stdout,
+        headRes.stderr
+      );
+    }
+    return sha;
+  }
+
   async createWorktree(params: CreateWorktreeParams): Promise<WorktreeInfo> {
     const repoRoot = await this.resolveVerifiedRepoRoot(params.workspaceRoot);
     const branchName = buildWorktreeBranchName(params.projectId, params.alias);
@@ -544,31 +575,63 @@ export class GitWorktreeManager {
 
   /**
    * Inspects a managed Git worktree before removal or switching back to `shared_tree`
-   * to detect uncommitted/untracked changes and unmerged commits ahead of the base ref.
+   * to detect uncommitted tracked changes, untracked files (`-uall`), unmerged commits
+   * ahead of the base ref, and uninspectable/missing-git directories (treated as dirty).
    */
   async inspectWorktreeSafety(params: InspectWorktreeSafetyParams): Promise<WorktreeSafetyCheck> {
     const dirtyFiles: string[] = [];
+    const trackedDirtyFiles: string[] = [];
+    const untrackedFiles: string[] = [];
+    let uninspectable = false;
     let canonicalWorktree: string | undefined;
 
     try {
       const info = await stat(params.worktreePath);
       if (info.isDirectory()) {
         canonicalWorktree = await realpath(params.worktreePath);
+      } else {
+        uninspectable = true;
       }
     } catch {
       canonicalWorktree = undefined;
+      uninspectable = true;
     }
 
     if (canonicalWorktree) {
-      const statusRes = await runGit(canonicalWorktree, ['status', '--porcelain']);
-      if (statusRes.exitCode === 0) {
-        for (const rawLine of statusRes.stdout.split(/\r?\n/)) {
-          if (rawLine.trim().length === 0) {
-            continue;
-          }
-          const fileEntry = rawLine.length > 3 ? rawLine.slice(3).trim() : rawLine.trim();
-          if (fileEntry.length > 0) {
+      const insideRes = await runGit(canonicalWorktree, ['rev-parse', '--is-inside-work-tree']);
+      if (insideRes.exitCode !== 0 || insideRes.stdout.trim() !== 'true') {
+        uninspectable = true;
+      } else {
+        const statusRes = await runGit(canonicalWorktree, [
+          '-c',
+          'core.quotepath=false',
+          'status',
+          '--porcelain=v1',
+          '-uall'
+        ]);
+        if (statusRes.exitCode !== 0) {
+          uninspectable = true;
+        } else {
+          for (const rawLine of statusRes.stdout.split(/\r?\n/)) {
+            if (rawLine.trim().length === 0) {
+              continue;
+            }
+            const statusPrefix = rawLine.slice(0, 2);
+            if (statusPrefix === '!!') {
+              continue;
+            }
+            const rawEntry = rawLine.length > 3 ? rawLine.slice(3).trim() : rawLine.trim();
+            const renameIdx = rawEntry.indexOf(' -> ');
+            const fileEntry = renameIdx >= 0 ? rawEntry.slice(renameIdx + 4).trim() : rawEntry;
+            if (fileEntry.length === 0) {
+              continue;
+            }
             dirtyFiles.push(fileEntry);
+            if (statusPrefix === '??') {
+              untrackedFiles.push(fileEntry);
+            } else {
+              trackedDirtyFiles.push(fileEntry);
+            }
           }
         }
       }
@@ -582,6 +645,7 @@ export class GitWorktreeManager {
       repoRoot = await this.resolveVerifiedRepoRoot(params.workspaceRoot);
     } catch {
       repoRoot = undefined;
+      uninspectable = true;
     }
 
     if (repoRoot) {
@@ -597,42 +661,54 @@ export class GitWorktreeManager {
             }
           }
         } catch {
-          // Ignore lookup error; keep branchRef undefined.
+          uninspectable = true;
         }
       }
 
       if (branchRef) {
-        const safeBranch = assertSafeGitRef(branchRef, 'branchName');
-        const candidateBases: string[] = [];
-        if (params.baseRef && params.baseRef.trim().length > 0) {
-          candidateBases.push(assertSafeGitRef(params.baseRef, 'baseRef'));
-        }
-        if (!candidateBases.includes('HEAD')) {
-          candidateBases.push('HEAD');
-        }
+        try {
+          const safeBranch = assertSafeGitRef(branchRef, 'branchName');
+          const candidateBases: string[] = [];
+          if (params.baseRef && params.baseRef.trim().length > 0) {
+            candidateBases.push(assertSafeGitRef(params.baseRef, 'baseRef'));
+          }
+          if (!candidateBases.includes('HEAD')) {
+            candidateBases.push('HEAD');
+          }
 
-        for (const candidateBase of candidateBases) {
-          const countRes = await runGit(repoRoot, [
-            'rev-list',
-            '--count',
-            `${candidateBase}..${safeBranch}`
-          ]);
-          if (countRes.exitCode === 0) {
-            const parsed = Number.parseInt(countRes.stdout.trim(), 10);
-            if (Number.isFinite(parsed) && parsed >= 0) {
-              unmergedCommitCount = parsed;
-              baseRefUsed = candidateBase;
-              break;
+          let resolvedAnyBase = false;
+          for (const candidateBase of candidateBases) {
+            const countRes = await runGit(repoRoot, [
+              'rev-list',
+              '--count',
+              `${candidateBase}..${safeBranch}`
+            ]);
+            if (countRes.exitCode === 0) {
+              const parsed = Number.parseInt(countRes.stdout.trim(), 10);
+              if (Number.isFinite(parsed) && parsed >= 0) {
+                unmergedCommitCount = parsed;
+                baseRefUsed = candidateBase;
+                resolvedAnyBase = true;
+                break;
+              }
             }
           }
+          if (!resolvedAnyBase) {
+            uninspectable = true;
+          }
+        } catch {
+          uninspectable = true;
         }
       }
     }
 
     return {
-      hasUncommittedChanges: dirtyFiles.length > 0,
+      hasUncommittedChanges: dirtyFiles.length > 0 || uninspectable,
       dirtyFiles,
+      trackedDirtyFiles,
+      untrackedFiles,
       unmergedCommitCount,
+      ...(uninspectable ? { uninspectable: true } : {}),
       ...(baseRefUsed !== undefined ? { baseRefUsed } : {})
     };
   }

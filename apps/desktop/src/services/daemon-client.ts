@@ -1,7 +1,10 @@
 import type {
+  AgentDeleteRpcParams,
   AgentDeleteRpcResult,
   AgentEngineType,
   AgentForkRpcParams,
+  AgentInspectDeleteSafetyRpcParams,
+  AgentInspectDeleteSafetyRpcResult,
   AgentInstanceSummary,
   AgentUpdateConfigRpcParams,
   BlackboardTask,
@@ -55,6 +58,8 @@ import type {
   PreferencesUpdateRpcResult,
   ProjectDeleteRpcParams,
   ProjectDeleteRpcResult,
+  ProjectInspectDeleteSafetyRpcParams,
+  ProjectInspectDeleteSafetyRpcResult,
   ProjectInspectGitRpcResult,
   ProjectRenameRpcParams,
   ProjectRenameRpcResult,
@@ -92,6 +97,7 @@ import type {
   WorkspaceGitDiffRpcParams,
   WorkspaceGitDiffRpcResult,
   WorkspaceIsolationMode,
+  WorktreeDeleteAction,
   WorkspaceListTreeRpcParams,
   WorkspaceListTreeRpcResult,
   WorkspaceReadFileRpcParams,
@@ -122,12 +128,12 @@ export type ResolvedDaemonConnection =
   | {
       mode: 'live';
       connection: DaemonConnectionInfo;
-      source: 'tauri-ipc' | 'env';
+      source: 'desktop-ipc' | 'env';
     }
   | {
       mode: 'error';
       reason: string;
-      source: 'tauri-ipc';
+      source: 'desktop-ipc';
     }
   | {
       mode: 'demo';
@@ -137,7 +143,9 @@ export type ResolvedDaemonConnection =
 export interface ResolveDaemonConnectionOptions {
   /** Optional injectable Electron desktop API bridge for deterministic tests. */
   desktopBridge?: DesktopBridgeTestOptions['desktopBridge'];
-  /** Optional injectable legacy IPC invoker for deterministic tests. */
+  /** Optional injectable desktop IPC invoker for deterministic tests. */
+  invokeDesktopIpc?: <T>(command: string) => Promise<T>;
+  /** @deprecated Legacy alias for `invokeDesktopIpc`, kept for backward-compatible test stubs. */
   invokeTauri?: <T>(command: string) => Promise<T>;
   /** Optional explicit fallback URL & token (e.g., remote preview dev env). */
   envBaseUrl?: string;
@@ -147,7 +155,9 @@ export interface ResolveDaemonConnectionOptions {
 export interface PickWorkspaceDirectoryOptions {
   /** Optional injectable Electron desktop API bridge for deterministic tests. */
   desktopBridge?: DesktopBridgeTestOptions['desktopBridge'];
-  /** Optional injectable legacy IPC invoker for deterministic tests. */
+  /** Optional injectable desktop IPC invoker for deterministic tests. */
+  invokeDesktopIpc?: <T>(command: string) => Promise<T>;
+  /** @deprecated Legacy alias for `invokeDesktopIpc`, kept for backward-compatible test stubs. */
   invokeTauri?: <T>(command: string) => Promise<T>;
 }
 
@@ -205,6 +215,8 @@ export interface SubscribeEventsOptions {
   onEnvelope: EnvelopeSubscriber;
   onError?: (error: Error) => void;
   onStatusChange?: (status: EventStreamStatus) => void;
+  /** Invoked when a dropped SSE stream re-establishes successfully so callers can reconcile state. */
+  onReconnect?: () => void;
   autoReconnect?: boolean;
   reconnectDelayMs?: number;
   maxReconnectAttempts?: number;
@@ -213,11 +225,15 @@ export interface SubscribeEventsOptions {
 
 export interface SubscribeAllEventsOptions {
   lastSeenSeqByProject?: Readonly<Record<string, number>>;
+  /** Live supplier for per-project sequence cursors sent in `X-Fugue-Project-Cursors` on connect/reconnect. */
+  getProjectCursors?: () => Readonly<Record<string, number>>;
   /** Optional fallback projectId if connected to an older daemon without `scope=all`. */
   fallbackProjectId?: string;
   onEnvelope: EnvelopeSubscriber;
   onError?: (error: Error) => void;
   onStatusChange?: (status: EventStreamStatus) => void;
+  /** Invoked when a dropped SSE stream re-establishes successfully so callers can reconcile state. */
+  onReconnect?: () => void;
   autoReconnect?: boolean;
   reconnectDelayMs?: number;
   maxReconnectAttempts?: number;
@@ -249,6 +265,7 @@ export interface CreateStandaloneChatRpcParams {
 export interface EventStreamSubscription {
   close(): void;
   getLastSeenSeq(): number;
+  getProjectCursors?(): Record<string, number>;
   readonly done: Promise<void>;
 }
 
@@ -471,7 +488,8 @@ export class DaemonGatewayClient {
 
   /**
    * Opens a single multiplexed global SSE stream (`GET /events?scope=all&clientId=...`) covering
-   * ALL projects so switching projects never leaks WKWebView HTTP/1.1 connections.
+   * ALL projects with per-project `X-Fugue-Project-Cursors` replay so offline/reconnect drops
+   * never lose durable events (`tool.approval_required`, `interaction.choice_requested`, `run.finished`).
    * Gracefully falls back to `?projectId=...` if an older daemon returns HTTP 400.
    */
   subscribeAllEvents(options: SubscribeAllEventsOptions): EventStreamSubscription {
@@ -479,10 +497,12 @@ export class DaemonGatewayClient {
       scope: 'all',
       projectId: options.fallbackProjectId,
       lastSeenSeqByProject: options.lastSeenSeqByProject,
+      getProjectCursors: options.getProjectCursors,
       clientId: this.clientId,
       onEnvelope: options.onEnvelope,
       onError: options.onError,
       onStatusChange: options.onStatusChange,
+      onReconnect: options.onReconnect,
       autoReconnect: options.autoReconnect,
       reconnectDelayMs: options.reconnectDelayMs,
       maxReconnectAttempts: options.maxReconnectAttempts,
@@ -505,6 +525,7 @@ export class DaemonGatewayClient {
       onEnvelope: options.onEnvelope,
       onError: options.onError,
       onStatusChange: options.onStatusChange,
+      onReconnect: options.onReconnect,
       autoReconnect: options.autoReconnect,
       reconnectDelayMs: options.reconnectDelayMs,
       maxReconnectAttempts: options.maxReconnectAttempts,
@@ -517,10 +538,12 @@ export class DaemonGatewayClient {
     projectId?: string;
     lastSeenSeq?: number;
     lastSeenSeqByProject?: Readonly<Record<string, number>>;
+    getProjectCursors?: () => Readonly<Record<string, number>>;
     clientId?: string;
     onEnvelope: EnvelopeSubscriber;
     onError?: (error: Error) => void;
     onStatusChange?: (status: EventStreamStatus) => void;
+    onReconnect?: () => void;
     autoReconnect?: boolean;
     reconnectDelayMs?: number;
     maxReconnectAttempts?: number;
@@ -666,6 +689,31 @@ export class DaemonGatewayClient {
             url = `${this.baseUrl}/events?scope=all&clientId=${encodeURIComponent(
               options.clientId ?? this.clientId
             )}`;
+            const externalCursors = options.getProjectCursors?.();
+            if (externalCursors) {
+              for (const [projId, seq] of Object.entries(externalCursors)) {
+                if (
+                  projId.trim().length > 0 &&
+                  typeof seq === 'number' &&
+                  Number.isSafeInteger(seq) &&
+                  seq >= 0
+                ) {
+                  const prev = cursorByProject.get(projId) ?? 0;
+                  if (seq > prev) {
+                    cursorByProject.set(projId, seq);
+                  }
+                }
+              }
+            }
+            const cursorPayload: Record<string, number> = {};
+            for (const [projId, seq] of cursorByProject.entries()) {
+              if (projId.trim().length > 0 && Number.isSafeInteger(seq) && seq >= 0) {
+                cursorPayload[projId] = seq;
+              }
+            }
+            if (Object.keys(cursorPayload).length > 0) {
+              headers['X-Fugue-Project-Cursors'] = JSON.stringify(cursorPayload);
+            }
           } else {
             const targetProjectId = options.projectId ?? '';
             const projectCursor = Math.max(cursor, cursorByProject.get(targetProjectId) ?? 0);
@@ -720,10 +768,14 @@ export class DaemonGatewayClient {
             throw new Error('Daemon SSE response did not include a readable body stream.');
           }
 
+          const isReconnect = hasConnectedOnce;
           hasConnectedOnce = true;
           errorAttempts = 0;
           const connectedAt = Date.now();
           options.onStatusChange?.('connected');
+          if (isReconnect) {
+            options.onReconnect?.();
+          }
 
           const reader = response.body.getReader();
           activeReader = reader;
@@ -847,6 +899,7 @@ export class DaemonGatewayClient {
     return {
       close,
       getLastSeenSeq: () => cursor,
+      getProjectCursors: () => Object.fromEntries(cursorByProject.entries()),
       done
     };
   }
@@ -885,6 +938,17 @@ export class DaemonGatewayClient {
     return this.call('project.delete', params, signal);
   }
 
+  inspectDeleteProjectSafety(
+    projectIdOrParams: string | ProjectInspectDeleteSafetyRpcParams,
+    signal?: AbortSignal
+  ): Promise<ProjectInspectDeleteSafetyRpcResult> {
+    const params: ProjectInspectDeleteSafetyRpcParams =
+      typeof projectIdOrParams === 'string'
+        ? { projectId: projectIdOrParams }
+        : projectIdOrParams;
+    return this.call('project.inspectDeleteSafety', params, signal, 10_000);
+  }
+
   listAgents(projectId: string, signal?: AbortSignal): Promise<AgentInstanceSummary[]> {
     return this.call('agent.list', { projectId }, signal);
   }
@@ -903,8 +967,36 @@ export class DaemonGatewayClient {
     return this.call('agent.updateConfig', params, signal);
   }
 
-  async deleteAgent(agentId: string, signal?: AbortSignal): Promise<AgentDeleteRpcResult> {
-    return this.call('agent.delete', { agentId }, signal);
+  inspectDeleteAgentSafety(
+    agentIdOrParams: string | AgentInspectDeleteSafetyRpcParams,
+    signal?: AbortSignal
+  ): Promise<AgentInspectDeleteSafetyRpcResult> {
+    const params: AgentInspectDeleteSafetyRpcParams =
+      typeof agentIdOrParams === 'string' ? { agentId: agentIdOrParams } : agentIdOrParams;
+    return this.call('agent.inspectDeleteSafety', params, signal, 10_000);
+  }
+
+  async deleteAgent(
+    agentIdOrParams: string | AgentDeleteRpcParams,
+    worktreeActionOrSignal?: WorktreeDeleteAction | AbortSignal,
+    signal?: AbortSignal
+  ): Promise<AgentDeleteRpcResult> {
+    let params: AgentDeleteRpcParams;
+    let effectiveSignal = signal;
+    if (typeof agentIdOrParams === 'string') {
+      if (typeof worktreeActionOrSignal === 'string') {
+        params = { agentId: agentIdOrParams, worktreeAction: worktreeActionOrSignal };
+      } else {
+        params = { agentId: agentIdOrParams };
+        effectiveSignal = worktreeActionOrSignal;
+      }
+    } else {
+      params = agentIdOrParams;
+      if (worktreeActionOrSignal && typeof worktreeActionOrSignal !== 'string') {
+        effectiveSignal = worktreeActionOrSignal;
+      }
+    }
+    return this.call('agent.delete', params, effectiveSignal);
   }
 
   async forkAgent(
@@ -1319,30 +1411,31 @@ export async function resolveDaemonConnection(
   options: ResolveDaemonConnectionOptions = {}
 ): Promise<ResolvedDaemonConnection> {
   const bridge = getDesktopBridge(options);
-  if (bridge || options.invokeTauri || hasLegacyTestIpcBridge()) {
+  const ipcInvoker = options.invokeDesktopIpc ?? options.invokeTauri;
+  if (bridge || ipcInvoker || hasLegacyTestIpcBridge()) {
     try {
       const info = bridge
         ? await bridge.getDaemonConnection()
-        : options.invokeTauri
-          ? await options.invokeTauri<DaemonConnectionInfo>('get_daemon_connection')
+        : ipcInvoker
+          ? await ipcInvoker<DaemonConnectionInfo>('get_daemon_connection')
           : await invokeLegacyTestIpc<DaemonConnectionInfo>('get_daemon_connection');
       if (info && info.port > 0 && info.daemonToken && info.baseUrl) {
         return {
           mode: 'live',
           connection: info,
-          source: 'tauri-ipc'
+          source: 'desktop-ipc'
         };
       }
       return {
         mode: 'error',
-        source: 'tauri-ipc',
+        source: 'desktop-ipc',
         reason: 'Desktop daemon handshake returned incomplete connection details.'
       };
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       return {
         mode: 'error',
-        source: 'tauri-ipc',
+        source: 'desktop-ipc',
         reason: detail || 'Local Fugue daemon sidecar failed to start.'
       };
     }
@@ -1387,33 +1480,34 @@ export async function restartDaemonConnection(
   options: ResolveDaemonConnectionOptions = {}
 ): Promise<ResolvedDaemonConnection> {
   const bridge = getDesktopBridge(options);
-  if (!bridge && !options.invokeTauri && !hasLegacyTestIpcBridge()) {
+  const ipcInvoker = options.invokeDesktopIpc ?? options.invokeTauri;
+  if (!bridge && !ipcInvoker && !hasLegacyTestIpcBridge()) {
     return resolveDaemonConnection(options);
   }
 
   try {
     const info = bridge
       ? await bridge.restartDaemon()
-      : options.invokeTauri
-        ? await options.invokeTauri<DaemonConnectionInfo>('restart_daemon')
+      : ipcInvoker
+        ? await ipcInvoker<DaemonConnectionInfo>('restart_daemon')
         : await invokeLegacyTestIpc<DaemonConnectionInfo>('restart_daemon');
     if (info && info.port > 0 && info.daemonToken && info.baseUrl) {
       return {
         mode: 'live',
         connection: info,
-        source: 'tauri-ipc'
+        source: 'desktop-ipc'
       };
     }
     return {
       mode: 'error',
-      source: 'tauri-ipc',
+      source: 'desktop-ipc',
       reason: 'Daemon restart returned incomplete connection details.'
     };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     return {
       mode: 'error',
-      source: 'tauri-ipc',
+      source: 'desktop-ipc',
       reason: detail || 'Failed to restart local Fugue daemon.'
     };
   }
@@ -1427,15 +1521,16 @@ export async function pickWorkspaceDirectory(
   options: PickWorkspaceDirectoryOptions = {}
 ): Promise<string | null> {
   const bridge = getDesktopBridge(options);
-  if (!bridge && !options.invokeTauri && !hasLegacyTestIpcBridge()) {
+  const ipcInvoker = options.invokeDesktopIpc ?? options.invokeTauri;
+  if (!bridge && !ipcInvoker && !hasLegacyTestIpcBridge()) {
     return null;
   }
 
   try {
     const selected = bridge
       ? await bridge.pickWorkspaceDirectory()
-      : options.invokeTauri
-        ? await options.invokeTauri<string | null>('pick_workspace_directory')
+      : ipcInvoker
+        ? await ipcInvoker<string | null>('pick_workspace_directory')
         : await invokeLegacyTestIpc<string | null>('pick_workspace_directory');
     if (typeof selected === 'string') {
       const trimmed = selected.trim();

@@ -145,6 +145,30 @@ export function formatErrorMessage(err: unknown): string {
   return String(err);
 }
 
+const SENSITIVE_BRIDGE_ENV_PREFIX_RE = /^(?:FUGUE_|ELECTRON_)/i;
+
+/**
+ * Strips Fugue-internal and Electron runtime secrets (`FUGUE_*`, `ELECTRON_*`,
+ * including `FUGUE_VAULT_KEY`, `FUGUE_DAEMON_TOKEN`, `ELECTRON_RUN_AS_NODE`)
+ * from spawned bridge child environments (`SEC-01`) while preserving proxy and
+ * standard developer environment variables.
+ */
+export function sanitizeBridgeChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (SENSITIVE_BRIDGE_ENV_PREFIX_RE.test(key)) {
+      continue;
+    }
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
 export function isAbortError(err: unknown): boolean {
   if (err instanceof Error) {
     return err.name === 'AbortError' || /abort/i.test(err.message);

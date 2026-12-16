@@ -208,6 +208,109 @@ describe('@fugue/trace JsonlTraceRecorder', () => {
       })
     ).toThrow(Error);
   });
+
+  it('batches high-frequency message.delta frames asynchronously while preserving strict ordering and explicit flush (P2-23)', async () => {
+    const baseDir = await makeTempDir('fugue-trace-batch-');
+    const recorder = new JsonlTraceRecorder({
+      baseDir,
+      projectId: 'proj_stream',
+      agentId: 'agent_01',
+      runId: 'run_batch',
+      flushIntervalMs: 120,
+      batchMaxLines: 128
+    });
+
+    // Queue 25 streaming delta frames without blocking on individual disk appends
+    for (let i = 1; i <= 25; i += 1) {
+      await recorder.appendEvent(
+        createEventEnvelope({
+          projectId: 'proj_stream',
+          agentId: 'agent_01',
+          runId: 'run_batch',
+          seq: i,
+          timestamp: 1_700_000_000_000 + i,
+          payload: {
+            type: 'message.delta',
+            turn: 1,
+            channel: 'text',
+            delta: `tok_${i} `
+          }
+        })
+      );
+    }
+
+    // Explicit flush commits all buffered delta lines durably in strict sequence order
+    await recorder.flush();
+    const replayed = await recorder.readAll<EventEnvelope>();
+    expect(replayed).toHaveLength(25);
+    expect(replayed.map((e) => e.seq)).toEqual(Array.from({ length: 25 }, (_, idx) => idx + 1));
+
+    // Durable event following buffered deltas automatically flushes preceding deltas in exact order
+    await recorder.appendEvent(
+      createEventEnvelope({
+        projectId: 'proj_stream',
+        agentId: 'agent_01',
+        runId: 'run_batch',
+        seq: 26,
+        payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'final' }
+      })
+    );
+    await recorder.appendEvent(
+      createEventEnvelope({
+        projectId: 'proj_stream',
+        agentId: 'agent_01',
+        runId: 'run_batch',
+        seq: 27,
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 }
+        }
+      })
+    );
+
+    const afterDurable = await recorder.readAll<EventEnvelope>();
+    expect(afterDurable).toHaveLength(27);
+    expect(afterDurable[25]?.seq).toBe(26);
+    expect(afterDurable[26]?.seq).toBe(27);
+    expect(afterDurable[26]?.payload.type).toBe('run.finished');
+  });
+
+  it('prunes oldest .jsonl trace files once maxFiles or maxTotalBytes disk quotas are exceeded (P2-23)', async () => {
+    const baseDir = await makeTempDir('fugue-trace-quota-');
+    const recorder = new JsonlTraceRecorder({
+      baseDir,
+      maxFiles: 3,
+      maxTotalBytes: 2_048
+    });
+
+    for (let i = 1; i <= 5; i += 1) {
+      await recorder.appendEvent(
+        createEventEnvelope({
+          projectId: 'proj_quota',
+          agentId: 'agent_q',
+          runId: `run_${i}`,
+          seq: 1,
+          timestamp: 1_700_000_000_000 + i * 1_000,
+          payload: {
+            type: 'run.started',
+            modelId: 'gpt-4o',
+            workspaceRoot: `/workspace/run_${i}_${'x'.repeat(250)}`
+          }
+        })
+      );
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    await recorder.flush();
+    await recorder.pruneExpiredTraces();
+
+    const agentDir = path.join(baseDir, 'proj_quota', 'agent_q');
+    const remainingFiles = (await readdir(agentDir)).filter((f) => f.endsWith('.jsonl')).sort();
+    expect(remainingFiles.length).toBeLessThanOrEqual(3);
+    // Newest run must survive pruning
+    expect(remainingFiles).toContain('run_5.jsonl');
+  });
 });
 
 describe('@fugue/trace FileTier0AnchorStore', () => {

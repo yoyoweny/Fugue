@@ -4,7 +4,10 @@ import {
   invokeLegacyTestIpc,
   type DesktopBridgeTestOptions,
   type DesktopBrowserAction,
-  type DesktopBrowserTitleChangedEvent
+  type DesktopBrowserTitleChangedEvent,
+  type DesktopFindInPageOptions,
+  type DesktopFoundInPageEvent,
+  type DesktopPtyAttachResult
 } from './desktop-bridge';
 
 export const BROWSER_URL_CHANGED_EVENT = 'browser://url-changed';
@@ -54,7 +57,12 @@ export interface PtySpawnParams {
   cwd: string;
   cols?: number;
   rows?: number;
+  forceRestart?: boolean;
 }
+
+export type PtyAttachResult = DesktopPtyAttachResult;
+export type FindInPageOptions = DesktopFindInPageOptions;
+export type FoundInPageEvent = DesktopFoundInPageEvent;
 
 export interface PtyOutputEvent {
   sessionId: string;
@@ -305,6 +313,42 @@ export async function browserTabClose(
   }
 }
 
+export async function browserCloseTabs(
+  tabIds: readonly string[],
+  options: NativeWorkbenchClientOptions = {}
+): Promise<void> {
+  const cleanIds = tabIds.map((id) => id.trim()).filter((id) => id.length > 0);
+  if (cleanIds.length === 0) {
+    return;
+  }
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.browserCloseTabs === 'function') {
+    await bridge.browserCloseTabs(cleanIds);
+    return;
+  }
+  await Promise.all(cleanIds.map((id) => browserTabClose(id, options).catch(() => undefined)));
+}
+
+export async function browserCapturePreview(
+  tabId: string,
+  options: NativeWorkbenchClientOptions = {}
+): Promise<string | null> {
+  const cleanTabId = tabId.trim();
+  if (!cleanTabId) {
+    return null;
+  }
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.browserCapturePreview === 'function') {
+    try {
+      const dataUrl = await bridge.browserCapturePreview(cleanTabId);
+      return typeof dataUrl === 'string' && dataUrl.startsWith('data:image/') ? dataUrl : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export async function browserHideAll(
   options: NativeWorkbenchClientOptions = {}
 ): Promise<void> {
@@ -421,7 +465,7 @@ export async function listenBrowserTitleChanged(
 export async function ptySpawn(
   params: PtySpawnParams,
   options: NativeWorkbenchClientOptions = {}
-): Promise<void> {
+): Promise<PtyAttachResult> {
   const sessionId = params.sessionId.trim();
   const cwd = params.cwd.trim();
   if (!sessionId || !cwd) {
@@ -431,22 +475,39 @@ export async function ptySpawn(
     sessionId,
     cwd,
     cols: clampCols(params.cols),
-    rows: clampRows(params.rows)
+    rows: clampRows(params.rows),
+    ...(params.forceRestart ? { forceRestart: true } : {})
+  };
+
+  const normalizeResult = (raw: unknown): PtyAttachResult => {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const rec = raw as Record<string, unknown>;
+      return {
+        attached: Boolean(rec.attached),
+        bufferedOutput: typeof rec.bufferedOutput === 'string' ? rec.bufferedOutput : '',
+        exitedCode: typeof rec.exitedCode === 'number' ? rec.exitedCode : null
+      };
+    }
+    return { attached: false, bufferedOutput: '', exitedCode: null };
   };
 
   const bridge = getDesktopBridge(options);
   if (bridge && typeof bridge.ptySpawn === 'function') {
-    await bridge.ptySpawn(payload);
-    return;
+    const res = await bridge.ptySpawn(payload);
+    return normalizeResult(res);
   }
   if (options.invokeTauri) {
-    await options.invokeTauri<void>('pty_spawn', payload);
-    return;
+    const res = await options.invokeTauri<PtyAttachResult | void>('pty_spawn', payload);
+    return normalizeResult(res);
   }
   if (hasLegacyTestIpcBridge()) {
-    await invokeLegacyTestIpc<void>('pty_spawn', payload);
+    const res = await invokeLegacyTestIpc<PtyAttachResult | void>('pty_spawn', payload);
+    return normalizeResult(res);
   }
+  return { attached: false, bufferedOutput: '', exitedCode: null };
 }
+
+export const ptyAttachOrSpawn = ptySpawn;
 
 export async function ptyWrite(
   sessionId: string,
@@ -525,6 +586,87 @@ export async function ptyKill(
   if (hasLegacyTestIpcBridge()) {
     await invokeLegacyTestIpc<void>('pty_kill', { sessionId: cleanSessionId });
   }
+}
+
+export async function ptyKillSessions(
+  sessionIds: readonly string[],
+  options: NativeWorkbenchClientOptions = {}
+): Promise<void> {
+  const cleanIds = sessionIds.map((id) => id.trim()).filter((id) => id.length > 0);
+  if (cleanIds.length === 0) {
+    return;
+  }
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.ptyKillSessions === 'function') {
+    await bridge.ptyKillSessions(cleanIds);
+    return;
+  }
+  await Promise.all(cleanIds.map((id) => ptyKill(id, options).catch(() => undefined)));
+}
+
+export async function ptyKillPrefix(
+  prefix: string,
+  options: NativeWorkbenchClientOptions = {}
+): Promise<void> {
+  const cleanPrefix = prefix.trim();
+  if (!cleanPrefix) {
+    return;
+  }
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.ptyKillPrefix === 'function') {
+    await bridge.ptyKillPrefix(cleanPrefix);
+  }
+}
+
+export function isNativeFindInPageSupported(options: NativeWorkbenchClientOptions = {}): boolean {
+  const bridge = getDesktopBridge(options);
+  return Boolean(bridge && typeof bridge.findInPage === 'function');
+}
+
+export async function findInPage(
+  text: string,
+  findOptions?: FindInPageOptions,
+  options: NativeWorkbenchClientOptions = {}
+): Promise<number> {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.findInPage === 'function') {
+    return bridge.findInPage(text, findOptions);
+  }
+  return 0;
+}
+
+export async function stopFindInPage(
+  action: 'clearSelection' | 'keepSelection' | 'activateSelection' = 'clearSelection',
+  options: NativeWorkbenchClientOptions = {}
+): Promise<void> {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.stopFindInPage === 'function') {
+    await bridge.stopFindInPage(action);
+  }
+}
+
+export function listenFoundInPage(
+  listener: (event: FoundInPageEvent) => void,
+  options: NativeWorkbenchClientOptions = {}
+): () => void {
+  const bridge = getDesktopBridge(options);
+  if (bridge && typeof bridge.onFoundInPage === 'function') {
+    try {
+      return bridge.onFoundInPage((payload) => {
+        if (payload && typeof payload === 'object') {
+          listener({
+            activeMatchOrdinal:
+              typeof payload.activeMatchOrdinal === 'number' ? payload.activeMatchOrdinal : 0,
+            matches: typeof payload.matches === 'number' ? payload.matches : 0,
+            finalUpdate: Boolean(payload.finalUpdate)
+          });
+        }
+      });
+    } catch {
+      return () => {};
+    }
+  }
+  return () => {};
 }
 
 export async function listenPtyOutput(

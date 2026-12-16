@@ -7,6 +7,36 @@ export interface TextContentBlock {
   text: string;
 }
 
+export type ImageAttachmentMimeType =
+  | 'image/png'
+  | 'image/jpeg'
+  | 'image/webp'
+  | 'image/gif';
+
+/**
+ * Multimodal image attachment passed via RPC (`session.send`) and stored on persisted chat items.
+ */
+export interface ChatImageAttachment {
+  id?: string;
+  mimeType: ImageAttachmentMimeType;
+  dataBase64: string;
+  fileName?: string;
+  width?: number;
+  height?: number;
+}
+
+/**
+ * Canonical multimodal image content block preserved losslessly across provider adapters.
+ */
+export interface ImageContentBlock {
+  type: 'image';
+  mimeType: string;
+  dataBase64: string;
+  fileName?: string;
+  width?: number;
+  height?: number;
+}
+
 /**
  * Preserves cross-vendor reasoning blocks and cryptographic signatures
  * (e.g., Anthropic thinking.signature, Gemini thoughtSignature, DeepSeek reasoning_content)
@@ -46,6 +76,7 @@ export interface ToolResultContentBlock {
 export type ContentBlock =
   | TextContentBlock
   | ThinkingContentBlock
+  | ImageContentBlock
   | ToolCallContentBlock
   | ToolResultContentBlock;
 

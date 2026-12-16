@@ -28,6 +28,21 @@ const fugueDesktop = {
   pickWorkspaceDirectory: () => ipcRenderer.invoke('dialog:pick-workspace-dir'),
   pickKbFile: () => ipcRenderer.invoke('dialog:pick-kb-file'),
 
+  // Native find-in-page (`Cmd/Ctrl+F`)
+  findInPage: (
+    text: string,
+    options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean }
+  ) => ipcRenderer.invoke('window:find-in-page', text, options),
+  stopFindInPage: (action?: 'clearSelection' | 'keepSelection' | 'activateSelection') =>
+    ipcRenderer.invoke('window:stop-find-in-page', action),
+  onFoundInPage: (
+    listener: (result: { activeMatchOrdinal: number; matches: number; finalUpdate: boolean }) => void
+  ) =>
+    subscribeChannel<{ activeMatchOrdinal: number; matches: number; finalUpdate: boolean }>(
+      'window:found-in-page',
+      listener
+    ),
+
   // Native menu bar
   setMenuLocale: (locale: string) => ipcRenderer.invoke('menu:set-locale', locale),
   onMenuAction: (listener: (actionId: string) => void) =>
@@ -72,19 +87,28 @@ const fugueDesktop = {
     action: 'back' | 'forward' | 'reload' | 'devtools';
   }) => ipcRenderer.invoke('browser:action', params),
   browserTabClose: (tabId: string) => ipcRenderer.invoke('browser:close', tabId),
+  browserCloseTabs: (tabIds: string[]) => ipcRenderer.invoke('browser:close-many', tabIds),
+  browserCapturePreview: (tabId: string) => ipcRenderer.invoke('browser:capture-preview', tabId),
   browserHideAll: () => ipcRenderer.invoke('browser:hide-all'),
   onBrowserUrlChanged: (listener: (event: { tabId: string; url: string }) => void) =>
     subscribeChannel<{ tabId: string; url: string }>('browser:url-changed', listener),
   onBrowserTitleChanged: (listener: (event: { tabId: string; title: string }) => void) =>
     subscribeChannel<{ tabId: string; title: string }>('browser:title-changed', listener),
 
-  // Native interactive PTY terminal (`@lydell/node-pty`)
-  ptySpawn: (params: { sessionId: string; cwd: string; cols?: number; rows?: number }) =>
-    ipcRenderer.invoke('pty:spawn', params),
+  // Native persistent interactive PTY terminal (`@lydell/node-pty`)
+  ptySpawn: (params: {
+    sessionId: string;
+    cwd: string;
+    cols?: number;
+    rows?: number;
+    forceRestart?: boolean;
+  }) => ipcRenderer.invoke('pty:spawn', params),
   ptyWrite: (sessionId: string, data: string) => ipcRenderer.invoke('pty:write', sessionId, data),
   ptyResize: (sessionId: string, cols: number, rows: number) =>
     ipcRenderer.invoke('pty:resize', sessionId, cols, rows),
   ptyKill: (sessionId: string) => ipcRenderer.invoke('pty:kill', sessionId),
+  ptyKillSessions: (sessionIds: string[]) => ipcRenderer.invoke('pty:kill-many', sessionIds),
+  ptyKillPrefix: (prefix: string) => ipcRenderer.invoke('pty:kill-prefix', prefix),
   onPtyOutput: (listener: (event: { sessionId: string; data: string }) => void) =>
     subscribeChannel<{ sessionId: string; data: string }>('pty:output', listener),
   onPtyExit: (listener: (event: { sessionId: string; code: number | null }) => void) =>

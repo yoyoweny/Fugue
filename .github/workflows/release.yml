@@ -87,6 +87,9 @@ jobs:
       - name: Run unit and integration tests
         run: pnpm test
 
+      - name: Run @fugue/evals benchmark gate
+        run: pnpm evals
+
   build-installers:
     name: Build Installer (${{ matrix.label }})
     needs: pre-release-verify
@@ -200,7 +203,7 @@ jobs:
           CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: ../../node_modules/.bin/electron-builder ${{ matrix.builder_args }} -c.electronVersion="${{ steps.electron_meta.outputs.electron_version }}"
 
-      - name: Verify packaged macOS Electron bundle & built-in Node 22 runtime
+      - name: Verify packaged macOS Electron bundle & built-in Node runtime
         if: startsWith(matrix.os, 'macos-')
         shell: bash
         run: |
@@ -214,12 +217,12 @@ jobs:
           echo "$UNPACKED_PTY"
           test -n "$UNPACKED_PTY"
           if [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            echo "Verifying built-in Electron Node 22 + node:sqlite + ASAR runtime deps..."
+            echo "Verifying built-in Electron Node >= 22 + node:sqlite + ASAR runtime deps..."
             ELECTRON_RUN_AS_NODE=1 "$APP_PATH/Contents/MacOS/Fugue" -e \
-              "const s = require('node:sqlite'); const asar = process.argv[1] + '/Contents/Resources/app.asar'; const p = require(asar + '/node_modules/@lydell/node-pty'); const uPath = require.resolve(asar + '/node_modules/electron-updater'); const bPath = require.resolve(asar + '/node_modules/builder-util-runtime'); console.log('ELECTRON_NODE=' + process.versions.node + ' SQLITE=' + typeof s.DatabaseSync + ' PTY=' + typeof p.spawn + ' UPDATER=' + Boolean(uPath && bPath));" "$APP_PATH"
+              "const major = Number(process.versions.node.split('.')[0]); if (!Number.isFinite(major) || major < 22) throw new Error('Expected Node >= 22, got ' + process.versions.node); const s = require('node:sqlite'); const asar = process.argv[1] + '/Contents/Resources/app.asar'; const p = require(asar + '/node_modules/@lydell/node-pty'); const uPath = require.resolve(asar + '/node_modules/electron-updater'); const bPath = require.resolve(asar + '/node_modules/builder-util-runtime'); console.log('ELECTRON_NODE=' + process.versions.node + ' SQLITE=' + typeof s.DatabaseSync + ' PTY=' + typeof p.spawn + ' UPDATER=' + Boolean(uPath && bPath));" "$APP_PATH"
           fi
 
-      - name: Notarize, staple, re-zip & refresh latest-mac.yml
+      - name: Notarize, staple, re-zip & generate per-arch latest-mac fragment
         if: >-
           startsWith(matrix.os, 'macos-') &&
           (github.event_name == 'push' || inputs.release_mode != 'preview')
@@ -279,15 +282,16 @@ jobs:
           xcrun stapler staple "$DMG_PATH"
           xcrun stapler validate "$DMG_PATH"
 
-          # Always synthesize/refresh latest-mac.yml directly from the notarized & stapled .zip + .dmg
-          # (`electron-builder --publish never` may skip generating latest-mac.yml, and stapling changes bytes/sha512).
+          # Synthesize per-arch latest-mac-${TARGET_ARCH}.yml directly from the notarized & stapled .zip + .dmg
+          # so the downstream publish-release job can merge arm64 + x64 into ONE unified multi-arch latest-mac.yml.
           node -e '
             const crypto = require("node:crypto");
             const fs = require("node:fs");
             const path = require("node:path");
             const version = process.env.PKG_VERSION;
+            const arch = process.env.TARGET_ARCH;
             const releaseDir = "apps/desktop/release";
-            const ymlPath = path.join(releaseDir, "latest-mac.yml");
+            const ymlPath = path.join(releaseDir, `latest-mac-${arch}.yml`);
             const zipFile = path.basename(process.argv[1]);
             const dmgFile = path.basename(process.argv[2]);
 
@@ -308,7 +312,7 @@ jobs:
               entries.push(hashFile(dmgFile));
             }
             if (entries.length === 0) {
-              throw new Error("Cannot synthesize latest-mac.yml: no .zip or .dmg artifacts found.");
+              throw new Error(`Cannot synthesize latest-mac-${arch}.yml: no .zip or .dmg artifacts found.`);
             }
 
             const primary = entries.find((e) => e.url.endsWith(".zip")) || entries[0];
@@ -326,11 +330,61 @@ jobs:
               ""
             ];
             fs.writeFileSync(ymlPath, lines.join("\n"), "utf8");
-            console.log("Synthesized latest-mac.yml:\n" + fs.readFileSync(ymlPath, "utf8"));
+            console.log(`Synthesized latest-mac-${arch}.yml:\n` + fs.readFileSync(ymlPath, "utf8"));
           ' "${ZIP_PATH:-}" "$DMG_PATH"
-          test -s apps/desktop/release/latest-mac.yml
+          test -s "apps/desktop/release/latest-mac-${TARGET_ARCH}.yml"
 
-      - name: Build one-time Tauri v0.3.x -> Electron v0.4.x Ed25519 bridge archive (macOS arm64)
+      - name: Synthesize Windows latest.yml manifest
+        if: >-
+          startsWith(matrix.os, 'windows-') &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release'))
+        env:
+          PKG_VERSION: ${{ steps.release_meta.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const version = process.env.PKG_VERSION;
+            const releaseDir = "apps/desktop/release";
+            const exes = fs
+              .readdirSync(releaseDir)
+              .filter((name) => name.toLowerCase().endsWith(".exe"))
+              .sort();
+            if (exes.length === 0) {
+              throw new Error("No Windows .exe installer found in apps/desktop/release");
+            }
+            const entries = exes.map((fileName) => {
+              const buf = fs.readFileSync(path.join(releaseDir, fileName));
+              return {
+                url: fileName,
+                sha512: crypto.createHash("sha512").update(buf).digest("base64"),
+                size: buf.length
+              };
+            });
+            const primary = entries[0];
+            const lines = [
+              `version: ${version}`,
+              "files:",
+              ...entries.flatMap((e) => [
+                `  - url: ${e.url}`,
+                `    sha512: ${e.sha512}`,
+                `    size: ${e.size}`
+              ]),
+              `path: ${primary.url}`,
+              `sha512: ${primary.sha512}`,
+              `releaseDate: \x27${new Date().toISOString()}\x27`,
+              ""
+            ];
+            const ymlPath = path.join(releaseDir, "latest.yml");
+            fs.writeFileSync(ymlPath, lines.join("\n"), "utf8");
+            console.log("Synthesized Windows latest.yml:\n" + fs.readFileSync(ymlPath, "utf8"));
+          '
+          test -s apps/desktop/release/latest.yml
+
+      - name: Build one-time Tauri v0.3.x -> Electron Ed25519 bridge archive (macOS arm64)
         if: >-
           matrix.id == 'macos-arm64' &&
           (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release'))
@@ -365,7 +419,7 @@ jobs:
             const sig = fs.readFileSync(process.argv[1], "utf8").trim();
             const manifest = {
               version,
-              notes: `Fugue ${tag} — upgraded to Electron 35+ with built-in Node 22, native Chromium browser, node-pty terminal, OS Keychain vault, PDF/DOCX knowledge base, and Swarm Hive Graph.`,
+              notes: `Fugue ${tag} — Electron 45 (Node 24 + Chromium 156), persistent node-pty terminal, hardened WebContentsView browser, fail-closed OS Keychain vault, temporal KB revisions, and Swarm Hive Graph.`,
               pub_date: new Date().toISOString(),
               platforms: {
                 "darwin-aarch64": {
@@ -378,8 +432,300 @@ jobs:
             console.log("Generated Tauri->Electron bridge latest.json (signature length " + sig.length + ")");
           ' "$SIG_PATH" "${BRIDGE_DIR}/latest.json"
 
-      - name: Publish installers & auto-update manifests to GitHub Release
+      - name: Upload per-target release bundle for unified GitHub Release
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.id }}
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*-mac.zip
+            apps/desktop/release/*.exe
+            apps/desktop/release/latest-mac-*.yml
+            apps/desktop/release/latest.yml
+            apps/desktop/release/tauri-bridge/Fugue_aarch64.app.tar.gz
+            apps/desktop/release/tauri-bridge/Fugue_aarch64.app.tar.gz.sig
+            apps/desktop/release/tauri-bridge/latest.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload installer artifacts for direct download
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_glob }}
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish-release:
+    name: Merge Multi-Arch Manifests & Publish GitHub Release
+    needs: [pre-release-verify, build-installers]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'release')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Compute release metadata
+        id: release_meta
+        shell: bash
+        run: |
+          PKG_VERSION="$(node -p "require('./apps/desktop/package.json').version")"
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+          else
+            RELEASE_TAG="v${PKG_VERSION}"
+          fi
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Publishing unified release ${RELEASE_TAG} (version ${PKG_VERSION})"
+
+      - name: Download all per-target release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: release-stage
+
+      - name: Merge multi-arch latest-mac.yml, verify hashes & assemble release payload
+        env:
+          PKG_VERSION: ${{ steps.release_meta.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+
+            const version = process.env.PKG_VERSION;
+            const stageRoot = path.resolve("release-stage");
+            const outDir = path.resolve("publish-out");
+            fs.rmSync(outDir, { recursive: true, force: true });
+            fs.mkdirSync(outDir, { recursive: true });
+
+            const walkFiles = (dir) => {
+              const found = [];
+              if (!fs.existsSync(dir)) return found;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                  found.push(...walkFiles(full));
+                } else if (entry.isFile()) {
+                  found.push(full);
+                }
+              }
+              return found;
+            };
+
+            const sha512Base64 = (filePath) =>
+              crypto.createHash("sha512").update(fs.readFileSync(filePath)).digest("base64");
+
+            const parseManifestFiles = (ymlText) => {
+              const entries = [];
+              let inFiles = false;
+              let current = null;
+              for (const rawLine of ymlText.split(/\r?\n/)) {
+                if (/^files:\s*$/.test(rawLine)) {
+                  inFiles = true;
+                  continue;
+                }
+                if (!inFiles) continue;
+                if (/^\S/.test(rawLine)) {
+                  break;
+                }
+                const urlMatch = rawLine.match(/^\s+-\s*url:\s*(.+?)\s*$/);
+                if (urlMatch) {
+                  if (current) entries.push(current);
+                  current = { url: urlMatch[1].replace(/^[\x27"]|[\x27"]$/g, "") };
+                  continue;
+                }
+                if (!current) continue;
+                const shaMatch = rawLine.match(/^\s+sha512:\s*(.+?)\s*$/);
+                if (shaMatch) {
+                  current.sha512 = shaMatch[1].replace(/^[\x27"]|[\x27"]$/g, "");
+                  continue;
+                }
+                const sizeMatch = rawLine.match(/^\s+size:\s*(\d+)\s*$/);
+                if (sizeMatch) {
+                  current.size = Number.parseInt(sizeMatch[1], 10);
+                }
+              }
+              if (current) entries.push(current);
+              return entries;
+            };
+
+            const allFiles = walkFiles(stageRoot);
+            const macFragments = [];
+            const winFragments = [];
+
+            const copyAsset = (srcPath) => {
+              const base = path.basename(srcPath);
+              const dest = path.join(outDir, base);
+              if (fs.existsSync(dest)) {
+                if (sha512Base64(srcPath) !== sha512Base64(dest)) {
+                  throw new Error(`Conflicting duplicate release asset: ${base}`);
+                }
+                return;
+              }
+              fs.copyFileSync(srcPath, dest);
+            };
+
+            for (const filePath of allFiles) {
+              const base = path.basename(filePath);
+              if (/^latest-mac-.*\.yml$/i.test(base)) {
+                macFragments.push(filePath);
+                continue;
+              }
+              if (base === "latest.yml") {
+                winFragments.push(filePath);
+                continue;
+              }
+              if (
+                base.endsWith(".dmg") ||
+                base.endsWith("-mac.zip") ||
+                base.toLowerCase().endsWith(".exe") ||
+                base === "Fugue_aarch64.app.tar.gz" ||
+                base === "Fugue_aarch64.app.tar.gz.sig" ||
+                base === "latest.json"
+              ) {
+                copyAsset(filePath);
+              }
+            }
+
+            // Build unified multi-arch latest-mac.yml and cross-check sha512 & size against actual artifacts.
+            const macEntryMap = new Map();
+            for (const fragPath of macFragments) {
+              const parsed = parseManifestFiles(fs.readFileSync(fragPath, "utf8"));
+              for (const item of parsed) {
+                const assetPath = path.join(outDir, item.url);
+                if (!fs.existsSync(assetPath)) {
+                  throw new Error(`Manifest ${path.basename(fragPath)} references missing asset: ${item.url}`);
+                }
+                const actualSha = sha512Base64(assetPath);
+                const actualSize = fs.statSync(assetPath).size;
+                if (item.sha512 && item.sha512 !== actualSha) {
+                  throw new Error(`SHA-512 mismatch for ${item.url}: manifest vs downloaded asset`);
+                }
+                if (typeof item.size === "number" && item.size !== actualSize) {
+                  throw new Error(`Size mismatch for ${item.url}: expected ${item.size}, got ${actualSize}`);
+                }
+                macEntryMap.set(item.url, { url: item.url, sha512: actualSha, size: actualSize });
+              }
+            }
+
+            // Also ensure any notarized macOS .zip/.dmg present in outDir is included cleanly.
+            for (const base of fs.readdirSync(outDir)) {
+              if ((base.endsWith("-mac.zip") || base.endsWith(".dmg")) && !macEntryMap.has(base)) {
+                const assetPath = path.join(outDir, base);
+                macEntryMap.set(base, {
+                  url: base,
+                  sha512: sha512Base64(assetPath),
+                  size: fs.statSync(assetPath).size
+                });
+              }
+            }
+
+            const macRank = (url) => {
+              const isZip = url.endsWith(".zip") ? 0 : 1;
+              const archRank = url.includes("arm64") ? 0 : url.includes("x64") ? 1 : 2;
+              return `${isZip}-${archRank}-${url}`;
+            };
+
+            const macEntries = Array.from(macEntryMap.values()).sort((a, b) =>
+              macRank(a.url).localeCompare(macRank(b.url))
+            );
+            const nowIso = new Date().toISOString();
+
+            if (macEntries.length > 0) {
+              const primary =
+                macEntries.find((e) => e.url.endsWith(".zip") && e.url.includes("arm64")) ||
+                macEntries.find((e) => e.url.endsWith(".zip")) ||
+                macEntries[0];
+              const yml = [
+                `version: ${version}`,
+                "files:",
+                ...macEntries.flatMap((e) => [
+                  `  - url: ${e.url}`,
+                  `    sha512: ${e.sha512}`,
+                  `    size: ${e.size}`
+                ]),
+                `path: ${primary.url}`,
+                `sha512: ${primary.sha512}`,
+                `releaseDate: \x27${nowIso}\x27`,
+                ""
+              ].join("\n");
+              fs.writeFileSync(path.join(outDir, "latest-mac.yml"), yml, "utf8");
+              console.log("Unified multi-arch latest-mac.yml:\n" + yml);
+            }
+
+            // Verify and assemble Windows latest.yml when Windows .exe installers are present.
+            const winEntryMap = new Map();
+            for (const fragPath of winFragments) {
+              const parsed = parseManifestFiles(fs.readFileSync(fragPath, "utf8"));
+              for (const item of parsed) {
+                const assetPath = path.join(outDir, item.url);
+                if (!fs.existsSync(assetPath)) {
+                  throw new Error(`Windows manifest references missing asset: ${item.url}`);
+                }
+                const actualSha = sha512Base64(assetPath);
+                const actualSize = fs.statSync(assetPath).size;
+                if (item.sha512 && item.sha512 !== actualSha) {
+                  throw new Error(`SHA-512 mismatch for Windows asset ${item.url}`);
+                }
+                if (typeof item.size === "number" && item.size !== actualSize) {
+                  throw new Error(`Size mismatch for Windows asset ${item.url}`);
+                }
+                winEntryMap.set(item.url, { url: item.url, sha512: actualSha, size: actualSize });
+              }
+            }
+            for (const base of fs.readdirSync(outDir)) {
+              if (base.toLowerCase().endsWith(".exe") && !winEntryMap.has(base)) {
+                const assetPath = path.join(outDir, base);
+                winEntryMap.set(base, {
+                  url: base,
+                  sha512: sha512Base64(assetPath),
+                  size: fs.statSync(assetPath).size
+                });
+              }
+            }
+            const winEntries = Array.from(winEntryMap.values()).sort((a, b) =>
+              a.url.localeCompare(b.url)
+            );
+            if (winEntries.length > 0) {
+              const primaryWin = winEntries[0];
+              const winYml = [
+                `version: ${version}`,
+                "files:",
+                ...winEntries.flatMap((e) => [
+                  `  - url: ${e.url}`,
+                  `    sha512: ${e.sha512}`,
+                  `    size: ${e.size}`
+                ]),
+                `path: ${primaryWin.url}`,
+                `sha512: ${primaryWin.sha512}`,
+                `releaseDate: \x27${nowIso}\x27`,
+                ""
+              ].join("\n");
+              fs.writeFileSync(path.join(outDir, "latest.yml"), winYml, "utf8");
+              console.log("Verified Windows latest.yml:\n" + winYml);
+            }
+
+            const finalAssets = fs.readdirSync(outDir).sort();
+            if (finalAssets.length === 0) {
+              throw new Error("No release assets assembled in publish-out/");
+            }
+            console.log(`Assembled ${finalAssets.length} verified release assets:`);
+            for (const name of finalAssets) {
+              console.log(`  - ${name} (${fs.statSync(path.join(outDir, name)).size} bytes)`);
+            }
+          '
+
+      - name: Create GitHub Release & upload unified multi-arch assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
@@ -394,43 +740,19 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" \
               --title "Fugue ${RELEASE_TAG}" \
-              --notes "Cross-platform Fugue desktop release built on Electron 35+ (built-in Node 22, native Chromium WebContentsView, node-pty terminal, OS Keychain vault), Apple signed and notarized via GitHub Actions." \
-              $DRAFT_FLAG || true
+              --notes "Cross-platform Fugue desktop release built on Electron 45 (built-in Node 24 + Chromium 156, persistent node-pty terminal, hardened WebContentsView browser, fail-closed OS Keychain vault, unified multi-arch auto-updates), Apple signed and notarized via GitHub Actions." \
+              $DRAFT_FLAG
           fi
 
           shopt -s nullglob
-          CANDIDATES=(
-            apps/desktop/release/*.dmg
-            apps/desktop/release/*-mac.zip
-            apps/desktop/release/*.exe
-            apps/desktop/release/latest-mac.yml
-            apps/desktop/release/latest.yml
-            apps/desktop/release/tauri-bridge/Fugue_aarch64.app.tar.gz
-            apps/desktop/release/tauri-bridge/Fugue_aarch64.app.tar.gz.sig
-            apps/desktop/release/tauri-bridge/latest.json
-          )
+          ASSETS=(publish-out/*)
           shopt -u nullglob
 
-          ASSETS=()
-          for candidate in "${CANDIDATES[@]}"; do
-            if [[ -f "$candidate" ]]; then
-              ASSETS+=("$candidate")
-            fi
-          done
-
           if [[ ${#ASSETS[@]} -eq 0 ]]; then
-            echo "No release assets found to upload!" >&2
+            echo "No release assets found in publish-out/!" >&2
             exit 1
           fi
 
           echo "Uploading ${#ASSETS[@]} release assets to ${RELEASE_TAG}:"
           printf '  - %s\n' "${ASSETS[@]}"
           gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
-
-      - name: Upload installer artifacts for direct download
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_glob }}
-          if-no-files-found: warn
-          retention-days: 14

@@ -4,6 +4,11 @@ import katex from 'katex';
 import { isDesktopShell } from '../services/desktop-bridge';
 import { openExternalUrl } from '../services/updater-client';
 import { parseCitations } from '../state/inspector-metrics';
+import {
+  detectSyntaxLanguage,
+  SYNTAX_TOKEN_CLASS,
+  tokenizeCodeLines
+} from '../utils/syntax-highlight';
 
 export interface MarkdownContentProps {
   text: string;
@@ -1047,7 +1052,7 @@ function renderListBlock(
   );
 }
 
-function CodeBlock({
+const CodeBlock = memo(function CodeBlock({
   lang,
   code,
   copyLabel,
@@ -1060,6 +1065,12 @@ function CodeBlock({
 }) {
   const [copied, setCopied] = useState(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const syntaxLang = useMemo(() => detectSyntaxLanguage(lang), [lang]);
+  const tokenizedLines = useMemo(
+    () => (syntaxLang === 'plain' ? null : tokenizeCodeLines(code, syntaxLang)),
+    [code, syntaxLang]
+  );
 
   useEffect(() => {
     return () => {
@@ -1107,12 +1118,32 @@ function CodeBlock({
           <span>{copied ? copiedLabel : copyLabel}</span>
         </button>
       </div>
-      <pre className="md-code-pre font-mono">
-        <code>{code}</code>
+      <pre className="md-code-pre font-mono" data-syntax-lang={syntaxLang}>
+        <code>
+          {tokenizedLines
+            ? tokenizedLines.map((tokens, lineIdx) => (
+                <span key={`ln-${lineIdx}`}>
+                  {tokens.map((token, tokIdx) =>
+                    token.type === 'plain' ? (
+                      token.text
+                    ) : (
+                      <span
+                        key={`t-${tokIdx}`}
+                        className={SYNTAX_TOKEN_CLASS[token.type]}
+                      >
+                        {token.text}
+                      </span>
+                    )
+                  )}
+                  {lineIdx < tokenizedLines.length - 1 ? '\n' : ''}
+                </span>
+              ))
+            : code}
+        </code>
       </pre>
     </div>
   );
-}
+});
 
 export const MarkdownContent = memo(function MarkdownContent({
   text,

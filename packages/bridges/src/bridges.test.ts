@@ -5,12 +5,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EventEnvelope } from '@fugue/protocol';
 import {
   classifyBridgeFailureReason,
+  CODEX_BRIDGE_CAPABILITIES,
   CodexBridge,
   createExternalBridge,
   DEFAULT_CODEX_MODEL,
   MACOS_CHATGPT_CODEX_BINARY_PATH,
+  OPENCODE_BRIDGE_CAPABILITIES,
   OpenCodeBridge,
   resolveCodexBinaryPath,
+  sanitizeBridgeChildEnv,
   selectDynamicReasoningEffort,
   type BridgeDispatchParams,
   type BridgeFetchLike,
@@ -977,5 +980,127 @@ describe('@fugue/bridges createExternalBridge factory', () => {
 
     const cx2 = createExternalBridge({ engineType: 'bridge:codex', modelId: 'codex-o3' });
     expect(cx2).toBeInstanceOf(CodexBridge);
+  });
+
+  it('declares honest BridgeRuntimeCapabilities, maps permissionMode safely, and strips FUGUE_*/ELECTRON_* child env (P1-17, SEC-01)', async () => {
+    const capturedSpawns: Array<{ args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
+    const spawnImpl: SpawnLike = (_cmd, args, opts) => {
+      capturedSpawns.push({ args, env: opts.env });
+      const handle = createMockChildProcess(55001);
+      queueMicrotask(() => {
+        handle.stdout.write(`${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } })}\n`);
+        handle.stdout.end();
+        handle.emitClose(0, null);
+      });
+      return handle.child;
+    };
+
+    const prevVault = process.env.FUGUE_VAULT_KEY;
+    const prevDaemon = process.env.FUGUE_DAEMON_TOKEN;
+    const prevElectron = process.env.ELECTRON_RUN_AS_NODE;
+    process.env.FUGUE_VAULT_KEY = 'fixture-secret-vault';
+    process.env.FUGUE_DAEMON_TOKEN = 'fixture-secret-daemon';
+    process.env.ELECTRON_RUN_AS_NODE = '1';
+
+    try {
+      const codex = new CodexBridge({
+        binaryPath: 'codex',
+        spawnImpl,
+        env: {
+          HTTPS_PROXY: 'http://127.0.0.1:7890',
+          FUGUE_INJECTED_TEST: 'must-strip',
+          ELECTRON_CUSTOM_FLAG: 'must-strip'
+        }
+      });
+
+      expect(codex.capabilities).toEqual(CODEX_BRIDGE_CAPABILITIES);
+      expect(codex.capabilities.supportsInteractiveApproval).toBe(false);
+
+      // permissionMode: 'ask' -> read-only sandbox + on-request approval (never silent workspace-write/never!)
+      for await (const _env of codex.dispatchPrompt({
+        projectId: 'proj_p',
+        agentId: 'agent_p',
+        runId: 'run_ask',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Inspect repo',
+        permissionMode: 'ask'
+      })) {
+        // drain
+      }
+
+      const askSpawn = capturedSpawns[0]!;
+      expect(askSpawn.args).toContain('approval_policy="on-request"');
+      expect(askSpawn.args[askSpawn.args.indexOf('-s') + 1]).toBe('read-only');
+      // SEC-01: FUGUE_* and ELECTRON_* stripped while proxy preserved
+      expect(askSpawn.env?.HTTPS_PROXY).toBe('http://127.0.0.1:7890');
+      expect(askSpawn.env?.FUGUE_VAULT_KEY).toBeUndefined();
+      expect(askSpawn.env?.FUGUE_DAEMON_TOKEN).toBeUndefined();
+      expect(askSpawn.env?.FUGUE_INJECTED_TEST).toBeUndefined();
+      expect(askSpawn.env?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+      expect(askSpawn.env?.ELECTRON_CUSTOM_FLAG).toBeUndefined();
+
+      // permissionMode: 'full_auto' -> danger-full-access + never
+      for await (const _env of codex.dispatchPrompt({
+        projectId: 'proj_p',
+        agentId: 'agent_p',
+        runId: 'run_full',
+        workspaceRoot: '/workspace/demo',
+        prompt: 'Fix build',
+        permissionMode: 'full_auto'
+      })) {
+        // drain
+      }
+      const fullSpawn = capturedSpawns[1]!;
+      expect(fullSpawn.args).toContain('approval_policy="never"');
+      expect(fullSpawn.args[fullSpawn.args.indexOf('-s') + 1]).toBe('danger-full-access');
+    } finally {
+      if (prevVault === undefined) delete process.env.FUGUE_VAULT_KEY;
+      else process.env.FUGUE_VAULT_KEY = prevVault;
+      if (prevDaemon === undefined) delete process.env.FUGUE_DAEMON_TOKEN;
+      else process.env.FUGUE_DAEMON_TOKEN = prevDaemon;
+      if (prevElectron === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+      else process.env.ELECTRON_RUN_AS_NODE = prevElectron;
+    }
+
+    // OpenCodeBridge capabilities & permissionMode mapping
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const oc = new OpenCodeBridge({
+      baseUrl: 'http://127.0.0.1:4096',
+      fetchImpl: async (_url, init) => {
+        sentBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return new Response(
+          'data: {"type":"message.delta","channel":"text","delta":"ok"}\n\ndata: [DONE]\n\n',
+          {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' }
+          }
+        );
+      }
+    });
+    expect(oc.capabilities).toEqual(OPENCODE_BRIDGE_CAPABILITIES);
+    expect(oc.capabilities.supportsInteractiveApproval).toBe(false);
+
+    for await (const _env of oc.dispatchPrompt({
+      projectId: 'proj_oc',
+      agentId: 'agent_oc',
+      runId: 'run_oc_ask',
+      workspaceRoot: '/workspace/demo',
+      prompt: 'Audit files',
+      permissionMode: 'ask'
+    })) {
+      // drain
+    }
+    expect(sentBodies[0]?.permissionMode).toBe('ask');
+    expect(sentBodies[0]?.approvalPolicy).toBe('read_only');
+    expect(sentBodies[0]?.allowMutations).toBe(false);
+
+    const sanitized = sanitizeBridgeChildEnv({
+      PATH: '/usr/bin',
+      FUGUE_VAULT_KEY: 'fixture-x',
+      ELECTRON_RUN_AS_NODE: '1'
+    });
+    expect(sanitized.PATH).toBe('/usr/bin');
+    expect(sanitized.FUGUE_VAULT_KEY).toBeUndefined();
+    expect(sanitized.ELECTRON_RUN_AS_NODE).toBeUndefined();
   });
 });

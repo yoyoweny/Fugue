@@ -1,29 +1,22 @@
 import {
-  ALL_REASONING_EFFORTS,
-  clampSwarmMaxWorkers,
-  computeOutputReserve,
   computeTriggerThreshold,
   DEFAULT_EMBEDDING_PROVIDER_CONFIG,
-  DEFAULT_EXECUTION_PERMISSION_POLICY,
-  DEFAULT_GENERAL_USER_PREFERENCES,
   DEFAULT_REASONING_EFFORTS,
-  DEFAULT_SWARM_MAX_WORKERS,
   inferProviderAccountId,
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
-  resolveModelThinkingSupport,
   type AgentEngineType,
   type AgentForkRpcParams,
+  type AgentInspectDeleteSafetyRpcResult,
   type AgentInstanceSummary,
   type AgentUpdateConfigRpcParams,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
+  type ChatImageAttachment,
   type EmbeddingProviderConfig,
   type EventEnvelope,
   type ExecutionPermissionMode,
   type ExecutionPermissionPolicy,
-  type ExplicitReasoningEffort,
-  type ExtractedDocumentFormat,
   type GeneralUserPreferences,
   type KbEmbeddingActiveStatus,
   type KbGetEmbeddingConfigRpcResult,
@@ -38,35 +31,31 @@ import {
   type McpTestServerRpcResult,
   type McpUpsertServerRpcParams,
   type ModelProfile,
-  type ModelTrustDomain,
   type ModelUpdateConfigRpcParams,
   type PermissionsUpdatePolicyRpcParams,
-  type PersistedChatItem,
-  type PersistedInspectorTurn,
-  type PersistedPendingApproval,
-  type PersistedToolStep,
   type PreferencesUpdateRpcParams,
+  type ProjectInspectDeleteSafetyRpcResult,
   type ProjectInspectGitRpcResult,
   type ProjectWorkspace,
   type ProviderCredentialStatus,
-  type ProviderDialect,
   type ProviderFamily,
   type ProviderFetchModelsRpcResult,
   type ProviderFetchedModelItem,
+  type ProviderListCredentialsRpcResult,
   type ProviderModelConfigItem,
+  type ProviderVaultState,
   type ReasoningEffortLevel,
   type SessionRewindToMessageRpcResult,
   type SideChatMessageItem,
   type SwarmSessionSnapshot,
-  type ThinkingSupportMode,
   type UserChoiceAnswer,
-  type UserChoiceOption,
-  type UserChoiceRequest,
   type WorkspaceGitDiffRpcResult,
   type WorkspaceIsolationMode,
   type WorkspaceReadFileRpcResult,
   type WorkspaceRunCommandRpcResult,
-  type WorkspaceTreeEntry
+  type WorkspaceTreeEntry,
+  type WorktreeDeleteAction,
+  type PersistedToolStep
 } from '@fugue/protocol';
 import type {
   CreateKbCollectionInput,
@@ -82,6 +71,11 @@ import {
   type EventStreamSubscription
 } from '../services/daemon-client';
 import { isDesktopShell } from '../services/desktop-bridge';
+import {
+  browserCloseTabs,
+  ptyKillPrefix,
+  ptyKillSessions
+} from '../services/native-workbench-client';
 import {
   createTauriUpdaterClient,
   openExternalUrl,
@@ -108,14 +102,91 @@ import {
   type WorkbenchPaneTabKind,
   type WorkbenchTabId
 } from './demo-data';
+import {
+  buildDemoTurnCompletionPatch,
+  runDemoStreamingTurn
+} from './demo-simulator';
+import {
+  buildInteractionScopedKey,
+  clampEffortForCapability,
+  clampSweetSpot,
+  classifyRunError,
+  cloneAttachments,
+  cloneGeneralPreferences,
+  clonePermissionPolicy,
+  createDemoFetchedModels,
+  defaultDialectForProvider,
+  defaultDisabledBridgeStatuses,
+  defaultKbEmbeddingResult,
+  defaultKbEmbeddingStatus,
+  defaultProviderAccounts,
+  defaultProviderCredentials,
+  deriveAccountsFromFamilyCredentials,
+  deriveAgentTitleFromPrompt,
+  extractFolderBasename,
+  generateClientId,
+  groupMessagesByAgent,
+  hasSwarmSlashPrefix,
+  inferFormatFromFileName,
+  inferTrustDomainFromBaseUrl,
+  isGenericAgentTitle,
+  maskApiKey,
+  matchesInteractionKey,
+  mergeReasoningEffortsFromAgents,
+  normalizeWorkspacePath,
+  omitRecordKey,
+  persistedApprovalToPending,
+  persistedItemsToChatMessages,
+  persistedTurnToTelemetry,
+  readStoredBooleanPreference,
+  readStoredPinnedAgentIds,
+  readStoredPreference,
+  readStoredReasoningMap,
+  readStoredRightPanelWidth,
+  reconcileMessagesByAgent,
+  resolveActiveThinkingCapability,
+  resolveChoiceLabels,
+  resolveInteractionScopedKey,
+  sanitizeStringList,
+  sortAgentsWithPinnedFirst,
+  sortInspectorTurnsDesc,
+  STORAGE_KEYS,
+  syncModelProfileFromConfig,
+  userChoiceRequestToPending,
+  VALID_LOCALES,
+  VALID_SHORTCUTS,
+  VALID_THEMES,
+  writeStoredValue,
+  type LocalePreference,
+  type ResolvedThinkingCapability,
+  type SendShortcutPreference,
+  type ThemePreference
+} from './store-helpers';
 import { StreamDeltaBatcher, type StreamDeltaBatchFlush } from './stream-buffer';
+import {
+  clampRightPanelWidth,
+  collectAgentNativeResources,
+  deriveWorkbenchTabTitle,
+  isRightPanelTabAllowedForStandalone,
+  legacyRightPanelTabToPaneKind,
+  paneKindToLegacyRightPanelTab,
+  PROJECT_ONLY_WORKBENCH_TAB_KINDS,
+  SINGLETON_WORKBENCH_TAB_KINDS
+} from './workbench-tabs-state';
+
+export {
+  resolveActiveThinkingCapability,
+  type LocalePreference,
+  type ResolvedThinkingCapability,
+  type SendShortcutPreference,
+  type ThemePreference
+};
 
 export const GENERAL_PROJECT_ID = '__general__';
 const GLOBAL_SSE_SCOPE = '__all__';
+const DEFAULT_STALE_UPDATE_CHECK_MS = 30 * 60 * 1_000;
+const LONG_RUN_NOTIFICATION_THRESHOLD_MS = 5_000;
 
-export type ThemePreference = 'system' | 'dark' | 'light';
-export type LocalePreference = 'system' | 'zh-CN' | 'en';
-export type SendShortcutPreference = 'enter' | 'mod-enter';
 export type ActiveMainView = 'chat' | 'collab' | 'knowledge';
 
 export interface ActiveCitationModal {
@@ -150,445 +221,6 @@ export interface AppUpdateNotice {
   nonce: number;
 }
 
-function defaultKbEmbeddingStatus(): KbEmbeddingActiveStatus {
-  return {
-    activeMode: 'hash',
-    modelId: 'local-hash-256',
-    dimensions: 256,
-    configured: false
-  };
-}
-
-function defaultKbEmbeddingResult(): KbGetEmbeddingConfigRpcResult {
-  return {
-    config: { ...DEFAULT_EMBEDDING_PROVIDER_CONFIG },
-    status: defaultKbEmbeddingStatus()
-  };
-}
-
-function inferFormatFromFileName(fileName: string): ExtractedDocumentFormat {
-  const lower = fileName.trim().toLowerCase();
-  if (lower.endsWith('.pdf')) {
-    return 'pdf';
-  }
-  if (lower.endsWith('.docx')) {
-    return 'docx';
-  }
-  if (lower.endsWith('.html') || lower.endsWith('.htm')) {
-    return 'html';
-  }
-  if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
-    return 'markdown';
-  }
-  return 'text';
-}
-
-function generateClientId(prefix: string): string {
-  const randomUuid = globalThis.crypto?.randomUUID?.();
-  if (randomUuid) {
-    return `${prefix}-${randomUuid.replace(/-/g, '').slice(0, 12)}`;
-  }
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function classifyRunError(message: string): {
-  isCredentialError: boolean;
-  errorCode: 'missing_key' | 'auth_rejected' | 'generic';
-} {
-  if (
-    /\bHTTP\s*(?:401|403)\b|\b401\b|\b403\b|unauthorized|forbidden|invalid_api_key|authentication_error|incorrect api key/i.test(
-      message
-    )
-  ) {
-    return { isCredentialError: true, errorCode: 'auth_rejected' };
-  }
-  if (/no api key|api key|credential|authentication|未配置|missing.*key/i.test(message)) {
-    return { isCredentialError: true, errorCode: 'missing_key' };
-  }
-  return { isCredentialError: false, errorCode: 'generic' };
-}
-
-function sortInspectorTurnsDesc(
-  turns: readonly InspectorTurnTelemetry[]
-): InspectorTurnTelemetry[] {
-  return [...turns].sort((a, b) => b.timestamp - a.timestamp || b.turn - a.turn);
-}
-
-function clampEffortForCapability(
-  engineType: AgentEngineType,
-  modelId: string,
-  requested: ReasoningEffortLevel | undefined,
-  models: readonly ModelProfile[],
-  configuredModels: readonly ProviderModelConfigItem[]
-): ReasoningEffortLevel {
-  const normalized = normalizeReasoningEffort(requested) ?? 'default';
-  const cap = resolveActiveThinkingCapability(engineType, modelId, models, configuredModels);
-  if (cap.mode !== 'effort_levels') {
-    return 'default';
-  }
-  if (normalized === 'default' || cap.efforts.includes(normalized)) {
-    return normalized;
-  }
-  return 'default';
-}
-
-function clonePermissionPolicy(
-  policy?: ExecutionPermissionPolicy
-): ExecutionPermissionPolicy {
-  const source = policy ?? DEFAULT_EXECUTION_PERMISSION_POLICY;
-  return {
-    mode: normalizeExecutionPermissionMode(source.mode) ?? DEFAULT_EXECUTION_PERMISSION_POLICY.mode,
-    workspaceWritePolicy: source.workspaceWritePolicy === 'ask' ? 'ask' : 'auto',
-    allowSafeReadOnlyShell: Boolean(source.allowSafeReadOnlyShell),
-    allowedCommandPrefixes: [...(source.allowedCommandPrefixes ?? [])],
-    deniedCommandPatterns: [...(source.deniedCommandPatterns ?? [])]
-  };
-}
-
-function cloneGeneralPreferences(
-  prefs?: Partial<GeneralUserPreferences>
-): GeneralUserPreferences {
-  return {
-    customInstructions:
-      typeof prefs?.customInstructions === 'string'
-        ? prefs.customInstructions
-        : DEFAULT_GENERAL_USER_PREFERENCES.customInstructions,
-    defaultExpandThinking:
-      typeof prefs?.defaultExpandThinking === 'boolean'
-        ? prefs.defaultExpandThinking
-        : DEFAULT_GENERAL_USER_PREFERENCES.defaultExpandThinking,
-    desktopNotifications:
-      typeof prefs?.desktopNotifications === 'boolean'
-        ? prefs.desktopNotifications
-        : DEFAULT_GENERAL_USER_PREFERENCES.desktopNotifications,
-    ...(prefs?.swarmMaxWorkers !== undefined
-      ? {
-          swarmMaxWorkers: clampSwarmMaxWorkers(
-            prefs.swarmMaxWorkers,
-            DEFAULT_SWARM_MAX_WORKERS
-          )
-        }
-      : {})
-  };
-}
-
-const RIGHT_PANEL_DEFAULT_WIDTH = 520;
-const RIGHT_PANEL_MIN_WIDTH = 360;
-const RIGHT_PANEL_MAX_WIDTH = 860;
-const DEFAULT_STALE_UPDATE_CHECK_MS = 30 * 60 * 1_000;
-const LONG_RUN_NOTIFICATION_THRESHOLD_MS = 5_000;
-
-const PROJECT_ONLY_RIGHT_PANEL_TABS: ReadonlySet<RightPanelTabId> = new Set<RightPanelTabId>([
-  'diff',
-  'files',
-  'terminal'
-]);
-
-const PROJECT_ONLY_WORKBENCH_TAB_KINDS: ReadonlySet<WorkbenchPaneTabKind> =
-  new Set<WorkbenchPaneTabKind>(['diff', 'files', 'terminal']);
-
-const SINGLETON_WORKBENCH_TAB_KINDS: ReadonlySet<WorkbenchPaneTabKind> =
-  new Set<WorkbenchPaneTabKind>(['diff', 'subchat', 'swarm', 'inspector', 'new-tab']);
-
-function legacyRightPanelTabToPaneKind(tab: RightPanelTabId): WorkbenchPaneTabKind {
-  switch (tab) {
-    case 'diff':
-      return 'diff';
-    case 'files':
-      return 'files';
-    case 'terminal':
-      return 'terminal';
-    case 'side-chat':
-      return 'subchat';
-    case 'preview':
-      return 'browser';
-    case 'inspector':
-      return 'inspector';
-    case 'swarm':
-      return 'swarm';
-  }
-}
-
-function paneKindToLegacyRightPanelTab(
-  kind: WorkbenchPaneTabKind,
-  fallback: RightPanelTabId = 'files'
-): RightPanelTabId {
-  switch (kind) {
-    case 'diff':
-      return 'diff';
-    case 'files':
-      return 'files';
-    case 'terminal':
-      return 'terminal';
-    case 'subchat':
-      return 'side-chat';
-    case 'browser':
-      return 'preview';
-    case 'inspector':
-      return 'inspector';
-    case 'swarm':
-      return 'swarm';
-    case 'new-tab':
-      return fallback;
-  }
-}
-
-function deriveWorkbenchTabTitle(
-  spec: { kind: WorkbenchPaneTabKind; title?: string; filePath?: string; url?: string },
-  preferChinese: boolean
-): string {
-  const explicit = spec.title?.trim();
-  if (explicit) {
-    return explicit;
-  }
-  if (spec.kind === 'files' && spec.filePath?.trim()) {
-    const cleanPath = spec.filePath.trim().replace(/[\\/]+$/, '');
-    const parts = cleanPath.split(/[\\/]+/).filter(Boolean);
-    const base = parts[parts.length - 1];
-    if (base) {
-      return base;
-    }
-  }
-  if (spec.kind === 'browser' && spec.url?.trim()) {
-    try {
-      const parsed = new URL(spec.url.trim());
-      if (parsed.host) {
-        return parsed.host;
-      }
-    } catch {
-      // Fall through to localized default
-    }
-  }
-  if (preferChinese) {
-    switch (spec.kind) {
-      case 'new-tab':
-        return '新标签页';
-      case 'files':
-        return '文件';
-      case 'terminal':
-        return '终端';
-      case 'diff':
-        return '变更';
-      case 'browser':
-        return '页面';
-      case 'subchat':
-        return '子对话';
-      case 'swarm':
-        return '蜂群';
-      case 'inspector':
-        return '透视';
-    }
-  }
-  switch (spec.kind) {
-    case 'new-tab':
-      return 'New Tab';
-    case 'files':
-      return 'Files';
-    case 'terminal':
-      return 'Terminal';
-    case 'diff':
-      return 'Changes';
-    case 'browser':
-      return 'Browser';
-    case 'subchat':
-      return 'Sub-Chat';
-    case 'swarm':
-      return 'Swarm';
-    case 'inspector':
-      return 'Inspector';
-  }
-}
-
-const SWARM_SLASH_PREFIX_REGEX = /^\/swarm(?:\s+|$)/i;
-
-function hasSwarmSlashPrefix(text: string): boolean {
-  return SWARM_SLASH_PREFIX_REGEX.test(text.trim());
-}
-
-function resolveChoiceLabels(
-  options: readonly UserChoiceOption[],
-  selectedOptionIds: readonly string[]
-): string[] {
-  const labelById = new Map(options.map((opt) => [opt.id, opt.label]));
-  return selectedOptionIds.map((id) => labelById.get(id) ?? id);
-}
-
-function userChoiceRequestToPending(
-  req: UserChoiceRequest,
-  requestedAt = Date.now()
-): PendingUserChoice {
-  return {
-    callId: req.callId,
-    projectId: req.projectId,
-    agentId: req.agentId,
-    runId: req.runId,
-    question: req.question,
-    options: req.options.map((opt) => ({ ...opt })),
-    allowMultiple: req.allowMultiple === true,
-    allowCustomInput: req.allowCustomInput !== false,
-    requestedAt
-  };
-}
-
-function isRightPanelTabAllowedForStandalone(
-  tab: RightPanelTabId,
-  agentId: string,
-  previewUrlByAgent: Readonly<Record<string, string>>
-): boolean {
-  if (PROJECT_ONLY_RIGHT_PANEL_TABS.has(tab)) {
-    return false;
-  }
-  if (tab === 'preview') {
-    return Boolean(previewUrlByAgent[agentId]?.trim());
-  }
-  return true;
-}
-
-function clampRightPanelWidth(raw: number): number {
-  if (!Number.isFinite(raw)) {
-    return RIGHT_PANEL_DEFAULT_WIDTH;
-  }
-  return Math.min(RIGHT_PANEL_MAX_WIDTH, Math.max(RIGHT_PANEL_MIN_WIDTH, Math.round(raw)));
-}
-
-function sanitizeStringList(list: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const entry of list) {
-    const trimmed = entry.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const key = trimmed.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(trimmed);
-    }
-  }
-  return out;
-}
-
-function persistedItemsToChatMessages(items: readonly PersistedChatItem[]): ChatTurnMessage[] {
-  const result: ChatTurnMessage[] = [];
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i];
-    if (!item) {
-      continue;
-    }
-    const base: ChatTurnMessage = {
-      id: item.id,
-      projectId: item.projectId,
-      agentId: item.agentId,
-      runId: item.runId,
-      ...(item.modelId !== undefined ? { modelId: item.modelId } : {}),
-      role: item.role,
-      ...(item.kind !== undefined ? { kind: item.kind } : {}),
-      turn: item.turn,
-      ...(item.thinking !== undefined ? { thinking: item.thinking } : {}),
-      text: item.text,
-      ...(item.toolSteps && item.toolSteps.length > 0
-        ? {
-            toolSteps: item.toolSteps.map((step) => ({
-              ...step,
-              args: { ...step.args }
-            }))
-          }
-        : {}),
-      streaming: false,
-      ...(item.fallbackNotice !== undefined ? { fallbackNotice: item.fallbackNotice } : {}),
-      ...(item.errorDetail !== undefined ? { errorDetail: item.errorDetail } : {}),
-      createdAt: item.createdAt
-    };
-
-    if (item.kind === 'error') {
-      const detail = item.errorDetail ?? item.text;
-      const classified = classifyRunError(detail);
-      let failedPrompt: string | undefined;
-      for (let j = i - 1; j >= 0; j -= 1) {
-        const prev = items[j];
-        if (!prev) {
-          continue;
-        }
-        if (prev.role === 'user' && (prev.runId === item.runId || failedPrompt === undefined)) {
-          failedPrompt = prev.text;
-          if (prev.runId === item.runId) {
-            break;
-          }
-        }
-      }
-      base.isCredentialError = classified.isCredentialError;
-      base.errorCode = classified.errorCode;
-      if (failedPrompt !== undefined) {
-        base.failedPrompt = failedPrompt;
-      }
-    }
-
-    result.push(base);
-  }
-  return result;
-}
-
-function persistedTurnToTelemetry(turn: PersistedInspectorTurn): InspectorTurnTelemetry {
-  return {
-    id: turn.id,
-    projectId: turn.projectId,
-    agentId: turn.agentId,
-    runId: turn.runId,
-    turn: turn.turn,
-    modelId: turn.modelId,
-    estimatedInputTokens: turn.estimatedInputTokens,
-    calibrationFactor: turn.calibrationFactor,
-    effectiveContextLimit: turn.effectiveContextLimit,
-    triggerThreshold: turn.triggerThreshold,
-    cacheBreakpoints: [...turn.cacheBreakpoints],
-    ...(turn.requestSnapshot !== undefined ? { requestSnapshot: turn.requestSnapshot } : {}),
-    ...(turn.projection !== undefined ? { projection: turn.projection } : {}),
-    ...(turn.usage !== undefined ? { usage: turn.usage } : {}),
-    ...(turn.stopReason !== undefined ? { stopReason: turn.stopReason } : {}),
-    ...(turn.ttftMs !== undefined ? { ttftMs: turn.ttftMs } : {}),
-    ...(turn.totalLatencyMs !== undefined ? { totalLatencyMs: turn.totalLatencyMs } : {}),
-    timestamp: turn.timestamp
-  };
-}
-
-function persistedApprovalToPending(approval: PersistedPendingApproval): PendingToolApproval {
-  return {
-    callId: approval.callId,
-    projectId: approval.projectId,
-    agentId: approval.agentId,
-    runId: approval.runId,
-    toolName: approval.toolName,
-    args: { ...approval.args },
-    requestedAt: approval.requestedAt,
-    status: 'pending'
-  };
-}
-
-function mergeReasoningEffortsFromAgents(
-  current: Readonly<Record<string, ReasoningEffortLevel>>,
-  agents: readonly AgentInstanceSummary[]
-): Record<string, ReasoningEffortLevel> {
-  let changed = false;
-  const next: Record<string, ReasoningEffortLevel> = { ...current };
-  for (const agent of agents) {
-    const normalized = normalizeReasoningEffort(agent.reasoningEffort);
-    if (normalized !== undefined && next[agent.agentId] !== normalized) {
-      next[agent.agentId] = normalized;
-      changed = true;
-    }
-  }
-  return changed ? next : (current as Record<string, ReasoningEffortLevel>);
-}
-
-function omitRecordKey<T>(record: Record<string, T>, key: string): Record<string, T> {
-  if (!(key in record)) {
-    return record;
-  }
-  const next = { ...record };
-  delete next[key];
-  return next;
-}
-
 export interface WorkbenchState extends WorkbenchDataset {
   connectionMode: 'connecting' | 'live' | 'demo' | 'error';
   connectionNote: string;
@@ -612,6 +244,10 @@ export interface WorkbenchState extends WorkbenchDataset {
   reasoningEffortByAgent: Record<string, ReasoningEffortLevel>;
   agentActivityById: Record<string, AgentRunActivity>;
   providerAccounts: ProviderCredentialStatus[];
+  /** Current encrypted vault state (`'ready' | 'uninitialized' | 'locked' | 'corrupt'`). */
+  vaultState: ProviderVaultState;
+  /** Optional diagnostic detail when `vaultState` is `'locked'` or `'corrupt'`. */
+  vaultError?: string;
   fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;
   fetchedModelsByAccount: Record<string, ProviderFetchedModelItem[]>;
   projectSettingsProjectId: string | null;
@@ -636,6 +272,8 @@ export interface WorkbenchState extends WorkbenchDataset {
     mode?: 'append' | 'replace';
   } | null;
   draftsByKey: Record<string, string>;
+  /** Unsent composer drafts preserved when rewinding a conversation (`P1-09`), keyed by agentId. */
+  previousDraftByAgent: Record<string, string>;
   composerFocusNonce: number;
   pinnedAgentIds: string[];
   pendingChoicesByAgent: Record<string, PendingUserChoice[]>;
@@ -655,74 +293,10 @@ export interface WorkbenchState extends WorkbenchDataset {
 
 type StoreListener = () => void;
 
-const STORAGE_KEYS = {
-  theme: 'fugue.pref.theme',
-  locale: 'fugue.pref.locale',
-  sendShortcut: 'fugue.pref.sendShortcut',
-  reasoningEffortByAgent: 'fugue.pref.reasoningEffortByAgent',
-  autoDownloadUpdates: 'fugue.pref.autoDownloadUpdates',
-  rightPanelWidth: 'fugue.pref.rightPanelWidth',
-  pinnedAgentIds: 'fugue.pref.pinnedAgentIds'
-} as const;
-
 const INITIAL_UPDATE_CHECK_DELAY_MS = 8_000;
 export const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1_000;
 const PERIODIC_UPDATE_CHECK_INTERVAL_MS = AUTO_CHECK_INTERVAL_MS;
 export const WORKSPACE_DIFF_DEBOUNCE_MS = 350;
-
-function groupMessagesByAgent(
-  messages: readonly ChatTurnMessage[]
-): Record<string, ChatTurnMessage[]> {
-  const grouped: Record<string, ChatTurnMessage[]> = {};
-  for (const msg of messages) {
-    const bucket = grouped[msg.agentId];
-    if (bucket) {
-      bucket.push(msg);
-    } else {
-      grouped[msg.agentId] = [msg];
-    }
-  }
-  return grouped;
-}
-
-function sameMessageArray(
-  prev: readonly ChatTurnMessage[] | undefined,
-  next: readonly ChatTurnMessage[]
-): boolean {
-  if (!prev || prev.length !== next.length) {
-    return false;
-  }
-  for (let i = 0; i < prev.length; i += 1) {
-    if (prev[i] !== next[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function reconcileMessagesByAgent(
-  prevMap: Record<string, ChatTurnMessage[]>,
-  nextMessages: readonly ChatTurnMessage[]
-): Record<string, ChatTurnMessage[]> {
-  const grouped = groupMessagesByAgent(nextMessages);
-  const nextMap: Record<string, ChatTurnMessage[]> = {};
-  const nextKeys = Object.keys(grouped);
-  const prevKeys = Object.keys(prevMap);
-  let changed = nextKeys.length !== prevKeys.length;
-
-  for (const agentId of nextKeys) {
-    const candidate = grouped[agentId]!;
-    const existing = prevMap[agentId];
-    if (sameMessageArray(existing, candidate)) {
-      nextMap[agentId] = existing!;
-    } else {
-      nextMap[agentId] = candidate;
-      changed = true;
-    }
-  }
-
-  return changed ? nextMap : prevMap;
-}
 
 export interface AgentContextProjectionStatus {
   agentId: string;
@@ -733,603 +307,6 @@ export interface AgentContextProjectionStatus {
   usagePercent: number;
   exceedsModelThreshold: boolean;
   isModelSwitched: boolean;
-}
-
-const VALID_THEMES: ReadonlySet<string> = new Set<ThemePreference>(['system', 'dark', 'light']);
-const VALID_LOCALES: ReadonlySet<string> = new Set<LocalePreference>(['system', 'zh-CN', 'en']);
-const VALID_SHORTCUTS: ReadonlySet<string> = new Set<SendShortcutPreference>([
-  'enter',
-  'mod-enter'
-]);
-
-function getSafeStorage(): Storage | undefined {
-  try {
-    const storage = (globalThis as { localStorage?: Storage }).localStorage;
-    if (
-      storage &&
-      typeof storage.getItem === 'function' &&
-      typeof storage.setItem === 'function'
-    ) {
-      return storage;
-    }
-  } catch {
-    // Ignore restricted/unavailable localStorage in Node or hardened WebViews.
-  }
-  return undefined;
-}
-
-function readStoredPreference<T extends string>(
-  key: string,
-  validValues: ReadonlySet<string>,
-  fallback: T
-): T {
-  const storage = getSafeStorage();
-  if (!storage) {
-    return fallback;
-  }
-  try {
-    const raw = storage.getItem(key);
-    if (raw && validValues.has(raw)) {
-      return raw as T;
-    }
-  } catch {
-    // Ignore read failure.
-  }
-  return fallback;
-}
-
-function writeStoredValue(key: string, value: string): void {
-  const storage = getSafeStorage();
-  if (!storage) {
-    return;
-  }
-  try {
-    storage.setItem(key, value);
-  } catch {
-    // Ignore quota or privacy-mode storage errors.
-  }
-}
-
-function readStoredBooleanPreference(key: string, fallback: boolean): boolean {
-  const storage = getSafeStorage();
-  if (!storage) {
-    return fallback;
-  }
-  try {
-    const raw = storage.getItem(key);
-    if (raw === 'true') {
-      return true;
-    }
-    if (raw === 'false') {
-      return false;
-    }
-  } catch {
-    // Ignore read failure.
-  }
-  return fallback;
-}
-
-function readStoredRightPanelWidth(): number {
-  const storage = getSafeStorage();
-  if (!storage) {
-    return RIGHT_PANEL_DEFAULT_WIDTH;
-  }
-  try {
-    const raw = storage.getItem(STORAGE_KEYS.rightPanelWidth);
-    if (!raw) {
-      return RIGHT_PANEL_DEFAULT_WIDTH;
-    }
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isFinite(parsed)) {
-      return clampRightPanelWidth(parsed);
-    }
-  } catch {
-    // Ignore read failure.
-  }
-  return RIGHT_PANEL_DEFAULT_WIDTH;
-}
-
-function readStoredReasoningMap(): Record<string, ReasoningEffortLevel> {
-  const storage = getSafeStorage();
-  if (!storage) {
-    return {};
-  }
-  try {
-    const raw = storage.getItem(STORAGE_KEYS.reasoningEffortByAgent);
-    if (!raw) {
-      return {};
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      return {};
-    }
-    const result: Record<string, ReasoningEffortLevel> = {};
-    for (const [agentId, level] of Object.entries(parsed as Record<string, unknown>)) {
-      const normalized = normalizeReasoningEffort(level);
-      if (normalized) {
-        result[agentId] = normalized;
-      }
-    }
-    return result;
-  } catch {
-    return {};
-  }
-}
-
-function readStoredPinnedAgentIds(): string[] {
-  const storage = getSafeStorage();
-  if (!storage) {
-    return [];
-  }
-  try {
-    const raw = storage.getItem(STORAGE_KEYS.pinnedAgentIds);
-    if (!raw) {
-      return [];
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    const seen = new Set<string>();
-    const result: string[] = [];
-    for (const item of parsed) {
-      if (typeof item === 'string') {
-        const clean = item.trim();
-        if (clean.length > 0 && !seen.has(clean)) {
-          seen.add(clean);
-          result.push(clean);
-        }
-      }
-    }
-    return result;
-  } catch {
-    return [];
-  }
-}
-
-function sortAgentsWithPinnedFirst(
-  agents: readonly AgentInstanceSummary[],
-  pinnedAgentIds: readonly string[]
-): AgentInstanceSummary[] {
-  if (pinnedAgentIds.length === 0) {
-    return [...agents];
-  }
-  const pinOrder = new Map<string, number>();
-  pinnedAgentIds.forEach((id, idx) => {
-    pinOrder.set(id, idx);
-  });
-  const pinned: AgentInstanceSummary[] = [];
-  const unpinned: AgentInstanceSummary[] = [];
-  for (const agent of agents) {
-    if (pinOrder.has(agent.agentId)) {
-      pinned.push(agent);
-    } else {
-      unpinned.push(agent);
-    }
-  }
-  pinned.sort((a, b) => (pinOrder.get(a.agentId) ?? 0) - (pinOrder.get(b.agentId) ?? 0));
-  return [...pinned, ...unpinned];
-}
-
-function normalizeWorkspacePath(rawPath: string): string {
-  const trimmed = rawPath.trim();
-  const stripped = trimmed.replace(/[\\/]+$/, '');
-  return stripped.length > 0 ? stripped : trimmed;
-}
-
-function extractFolderBasename(workspaceRoot: string): string {
-  const normalized = normalizeWorkspacePath(workspaceRoot);
-  const segments = normalized.split(/[\\/]+/).filter((segment) => segment.length > 0);
-  return segments[segments.length - 1] ?? 'Workspace';
-}
-
-function isGenericAgentTitle(displayName: string): boolean {
-  const trimmed = displayName.trim();
-  return (
-    trimmed.length === 0 ||
-    trimmed === 'New Chat' ||
-    trimmed === '新对话' ||
-    trimmed.startsWith('Chat ') ||
-    trimmed.startsWith('对话 ')
-  );
-}
-
-function deriveAgentTitleFromPrompt(prompt: string, maxChars = 24): string {
-  const cleanedPrompt = prompt.trim().replace(/^\/swarm\s+/i, '');
-  const source = cleanedPrompt.length > 0 ? cleanedPrompt : prompt;
-  const firstNonEmptyLine =
-    source
-      .split(/\r?\n/)
-      .map((line) => line.replace(/\s+/g, ' ').trim())
-      .find((line) => line.length > 0) ?? source.replace(/\s+/g, ' ').trim();
-
-  if (firstNonEmptyLine.length <= maxChars) {
-    return firstNonEmptyLine;
-  }
-  return `${firstNonEmptyLine.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-}
-
-function clampSweetSpot(
-  effectiveContextLimit: number,
-  maxContextWindow: number,
-  maxOutputTokens: number
-): number {
-  const reserve = computeOutputReserve({ maxOutputTokens });
-  const minValid = Math.min(maxContextWindow, reserve + 4_096);
-  return Math.min(maxContextWindow, Math.max(minValid, Math.round(effectiveContextLimit)));
-}
-
-function maskApiKey(apiKey: string): string {
-  const trimmed = apiKey.trim();
-  if (trimmed.length <= 4) {
-    return '****';
-  }
-  return `****${trimmed.slice(-4)}`;
-}
-
-function defaultProviderCredentials(): ProviderCredentialStatus[] {
-  return [
-    { provider: 'openai-compat', configured: false, source: 'none' },
-    { provider: 'anthropic', configured: false, source: 'none' },
-    { provider: 'gemini', configured: false, source: 'none' }
-  ];
-}
-
-function defaultProviderAccounts(): ProviderCredentialStatus[] {
-  return [
-    { provider: 'openai-compat', providerId: 'openai', configured: false, source: 'none' },
-    { provider: 'openai-compat', providerId: 'deepseek', configured: false, source: 'none' },
-    { provider: 'anthropic', providerId: 'anthropic', configured: false, source: 'none' },
-    { provider: 'gemini', providerId: 'gemini', configured: false, source: 'none' },
-    { provider: 'openai-compat', providerId: 'custom', configured: false, source: 'none' }
-  ];
-}
-
-function deriveAccountsFromFamilyCredentials(
-  credentials: readonly ProviderCredentialStatus[]
-): ProviderCredentialStatus[] {
-  const canonical = defaultProviderAccounts();
-  return canonical.map((slot) => {
-    const direct = credentials.find((c) => c.providerId === slot.providerId);
-    if (direct) {
-      return { ...direct, provider: slot.provider, providerId: slot.providerId };
-    }
-    const familyMatch = credentials.find(
-      (c) =>
-        c.provider === slot.provider &&
-        c.configured &&
-        inferProviderAccountId({
-          provider: c.provider,
-          providerId: c.providerId,
-          baseUrl: c.baseUrl
-        }) === slot.providerId
-    );
-    if (familyMatch) {
-      return { ...familyMatch, provider: slot.provider, providerId: slot.providerId };
-    }
-    return slot;
-  });
-}
-
-function defaultDisabledBridgeStatuses(): BridgeStatusSummary[] {
-  return [
-    {
-      engineType: 'bridge:codex',
-      enabled: false,
-      available: false,
-      model: 'gpt-6.3-astra',
-      reasoningEffort: 'default',
-      quotaExhausted: false,
-      detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
-    },
-    {
-      engineType: 'bridge:opencode',
-      enabled: false,
-      available: false,
-      model: 'gpt-4.1',
-      quotaExhausted: false,
-      detail: 'Disabled by default (strict opt-in — zero unsolicited local probing).'
-    }
-  ];
-}
-
-function inferTrustDomainFromBaseUrl(baseUrl?: string): ModelTrustDomain {
-  if (!baseUrl) {
-    return 'public_cloud';
-  }
-  const lower = baseUrl.toLowerCase();
-  if (
-    lower.includes('127.0.0.1') ||
-    lower.includes('localhost') ||
-    lower.includes('[::1]')
-  ) {
-    return 'private_local';
-  }
-  if (lower.includes('.internal') || lower.includes('.local')) {
-    return 'enterprise_lan';
-  }
-  return 'public_cloud';
-}
-
-function defaultDialectForProvider(provider: ProviderFamily): ProviderDialect {
-  if (provider === 'anthropic') {
-    return 'anthropic-messages';
-  }
-  if (provider === 'gemini') {
-    return 'gemini-native';
-  }
-  return 'openai-standard';
-}
-
-function createDemoFetchedModels(
-  provider: ProviderFamily,
-  accountId?: string
-): ProviderFetchedModelItem[] {
-  if (provider === 'anthropic') {
-    return [
-      {
-        id: 'claude-sonnet-4-5',
-        displayName: 'Anthropic Claude Sonnet 4.5',
-        provider: 'anthropic',
-        providerId: 'anthropic',
-        dialect: 'anthropic-messages',
-        maxContextWindow: 200_000,
-        effectiveContextLimit: 180_000,
-        maxOutputTokens: 16_384,
-        thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
-      },
-      {
-        id: 'claude-opus-4-1',
-        displayName: 'Anthropic Claude Opus 4.1',
-        provider: 'anthropic',
-        providerId: 'anthropic',
-        dialect: 'anthropic-messages',
-        maxContextWindow: 200_000,
-        effectiveContextLimit: 160_000,
-        maxOutputTokens: 16_384,
-        thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high', 'max']
-      }
-    ];
-  }
-  if (provider === 'gemini') {
-    return [
-      {
-        id: 'gemini-2.5-pro',
-        displayName: 'Google Gemini 2.5 Pro',
-        provider: 'gemini',
-        providerId: 'gemini',
-        dialect: 'gemini-native',
-        maxContextWindow: 1_048_576,
-        effectiveContextLimit: 320_000,
-        maxOutputTokens: 65_536,
-        thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high']
-      },
-      {
-        id: 'gemini-2.5-flash',
-        displayName: 'Google Gemini 2.5 Flash',
-        provider: 'gemini',
-        providerId: 'gemini',
-        dialect: 'gemini-native',
-        maxContextWindow: 1_048_576,
-        effectiveContextLimit: 256_000,
-        maxOutputTokens: 65_536,
-        thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high']
-      }
-    ];
-  }
-  const resolvedAccount = accountId?.trim().toLowerCase() || 'openai';
-  if (resolvedAccount === 'deepseek') {
-    return [
-      {
-        id: 'deepseek-chat',
-        displayName: 'DeepSeek Chat (V3)',
-        provider: 'openai-compat',
-        providerId: 'deepseek',
-        dialect: 'deepseek-reasoning',
-        maxContextWindow: 128_000,
-        effectiveContextLimit: 104_000,
-        maxOutputTokens: 8_192,
-        thinkingSupport: 'none'
-      },
-      {
-        id: 'deepseek-reasoner',
-        displayName: 'DeepSeek Reasoner',
-        provider: 'openai-compat',
-        providerId: 'deepseek',
-        dialect: 'deepseek-reasoning',
-        maxContextWindow: 128_000,
-        effectiveContextLimit: 104_000,
-        maxOutputTokens: 16_384,
-        thinkingSupport: 'always_on'
-      }
-    ];
-  }
-  if (resolvedAccount !== 'openai') {
-    return [
-      {
-        id: 'qwen3-coder-plus',
-        displayName: 'Qwen3 Coder Plus',
-        provider: 'openai-compat',
-        providerId: resolvedAccount,
-        dialect: 'openai-standard',
-        maxContextWindow: 262_144,
-        effectiveContextLimit: 192_000,
-        maxOutputTokens: 16_384,
-        thinkingSupport: 'effort_levels',
-        supportedReasoningEfforts: ['low', 'medium', 'high']
-      }
-    ];
-  }
-  return [
-    {
-      id: 'gpt-4.1',
-      displayName: 'OpenAI GPT-4.1',
-      provider: 'openai-compat',
-      providerId: 'openai',
-      dialect: 'openai-standard',
-      maxContextWindow: 1_047_576,
-      effectiveContextLimit: 256_000,
-      maxOutputTokens: 32_768,
-      thinkingSupport: 'none'
-    },
-    {
-      id: 'o3',
-      displayName: 'OpenAI o3',
-      provider: 'openai-compat',
-      providerId: 'openai',
-      dialect: 'openai-standard',
-      maxContextWindow: 200_000,
-      effectiveContextLimit: 160_000,
-      maxOutputTokens: 100_000,
-      thinkingSupport: 'effort_levels',
-      supportedReasoningEfforts: ['low', 'medium', 'high']
-    }
-  ];
-}
-
-function syncModelProfileFromConfig(
-  existingModels: readonly ModelProfile[],
-  config: ProviderModelConfigItem
-): ModelProfile[] {
-  const existing = existingModels.find((m) => m.id === config.modelId);
-  const resolvedProviderId = inferProviderAccountId({
-    provider: config.provider,
-    providerId: config.providerId ?? existing?.providerId,
-    dialect: config.dialect,
-    baseUrl: config.baseUrl ?? existing?.baseUrl,
-    modelId: config.modelId
-  });
-  const resolvedMode =
-    config.thinkingSupport ??
-    existing?.capabilities.thinkingSupport ??
-    (existing?.capabilities.thinking ? 'effort_levels' : 'none');
-  const resolvedEfforts =
-    resolvedMode === 'effort_levels'
-      ? config.supportedReasoningEfforts && config.supportedReasoningEfforts.length > 0
-        ? [...config.supportedReasoningEfforts]
-        : existing?.capabilities.supportedReasoningEfforts &&
-            existing.capabilities.supportedReasoningEfforts.length > 0
-          ? [...existing.capabilities.supportedReasoningEfforts]
-          : [...DEFAULT_REASONING_EFFORTS]
-      : undefined;
-
-  const resolvedDefaultEffort =
-    resolvedMode === 'effort_levels'
-      ? (config.defaultReasoningEffort ?? existing?.capabilities.defaultReasoningEffort)
-      : undefined;
-
-  if (existing) {
-    return existingModels.map((m) =>
-      m.id === config.modelId
-        ? {
-            ...m,
-            displayName: config.displayName,
-            provider: config.provider,
-            providerId: resolvedProviderId,
-            dialect: config.dialect,
-            maxContextWindow: config.maxContextWindow,
-            effectiveContextLimit: config.effectiveContextLimit,
-            maxOutputTokens: config.maxOutputTokens,
-            capabilities: {
-              ...m.capabilities,
-              thinking: resolvedMode !== 'none',
-              thinkingSupport: resolvedMode,
-              ...(resolvedEfforts !== undefined
-                ? { supportedReasoningEfforts: resolvedEfforts }
-                : { supportedReasoningEfforts: undefined }),
-              ...(resolvedDefaultEffort !== undefined
-                ? { defaultReasoningEffort: resolvedDefaultEffort }
-                : { defaultReasoningEffort: undefined })
-            },
-            trustDomain: config.trustDomain,
-            ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {})
-          }
-        : m
-    );
-  }
-  const created: ModelProfile = {
-    id: config.modelId,
-    displayName: config.displayName,
-    provider: config.provider,
-    providerId: resolvedProviderId,
-    dialect: config.dialect,
-    ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
-    maxContextWindow: config.maxContextWindow,
-    effectiveContextLimit: config.effectiveContextLimit,
-    maxOutputTokens: config.maxOutputTokens,
-    capabilities: {
-      tools: true,
-      thinking: resolvedMode !== 'none',
-      vision: config.provider !== 'openai-compat' || config.dialect === 'openai-standard',
-      promptCaching: config.trustDomain !== 'private_local',
-      thinkingSupport: resolvedMode,
-      ...(resolvedEfforts !== undefined ? { supportedReasoningEfforts: resolvedEfforts } : {}),
-      ...(resolvedDefaultEffort !== undefined
-        ? { defaultReasoningEffort: resolvedDefaultEffort }
-        : {})
-    },
-    trustDomain: config.trustDomain
-  };
-  return [...existingModels, created];
-}
-
-export interface ResolvedThinkingCapability {
-  mode: ThinkingSupportMode;
-  efforts: readonly ExplicitReasoningEffort[];
-  defaultEffort?: ExplicitReasoningEffort;
-}
-
-/**
- * Resolves the authoritative thinking capability for an engine + model pair across
- * Codex CLI bridges, configured user overrides, and built-in model profiles.
- */
-export function resolveActiveThinkingCapability(
-  engineType: AgentEngineType,
-  modelId: string,
-  models: readonly ModelProfile[],
-  configuredModels: readonly ProviderModelConfigItem[]
-): ResolvedThinkingCapability {
-  if (engineType === 'bridge:codex') {
-    return {
-      mode: 'effort_levels',
-      efforts: ALL_REASONING_EFFORTS
-    };
-  }
-  if (engineType === 'bridge:opencode') {
-    return { mode: 'none', efforts: [] };
-  }
-
-  const configured = configuredModels.find((item) => item.modelId === modelId);
-  if (configured?.thinkingSupport !== undefined) {
-    if (configured.thinkingSupport === 'none') {
-      return { mode: 'none', efforts: [] };
-    }
-    if (configured.thinkingSupport === 'always_on') {
-      return { mode: 'always_on', efforts: [] };
-    }
-    const efforts =
-      configured.supportedReasoningEfforts && configured.supportedReasoningEfforts.length > 0
-        ? configured.supportedReasoningEfforts
-        : DEFAULT_REASONING_EFFORTS;
-    return {
-      mode: 'effort_levels',
-      efforts,
-      ...(configured.defaultReasoningEffort !== undefined
-        ? { defaultEffort: configured.defaultReasoningEffort }
-        : {})
-    };
-  }
-
-  const profile = models.find((m) => m.id === modelId);
-  if (profile) {
-    return resolveModelThinkingSupport(profile.capabilities);
-  }
-
-  return { mode: 'none', efforts: [] };
 }
 
 export interface CreateWorkbenchAgentInput {
@@ -1370,14 +347,22 @@ export interface UpdateAgentConfigPatch {
   isolationMode?: WorkspaceIsolationMode;
 }
 
+export interface NativeResourceCleanupPayload {
+  browserTabIds: string[];
+  ptySessionIds: string[];
+  ptyPrefixes?: string[];
+}
+
 export interface WorkbenchStoreOptions {
   /** Optional injectable updater client for deterministic tests. */
   updaterClient?: UpdaterClient;
   /** Optional injectable external URL opener for deterministic tests. */
   openExternalUrl?: (url: string) => Promise<void>;
+  /** Optional injectable native browser/PTY cleanup hook for deterministic tests (`ARCH-02`). */
+  cleanupNativeResources?: (payload: NativeResourceCleanupPayload) => Promise<void>;
   /** Optional initial silent update check delay override in ms (defaults to 8_000). */
   initialUpdateCheckDelayMs?: number;
-  /** Optional periodic silent update check interval override in ms (defaults to 4 hours). */
+  /** Optional periodic silent update check interval override in ms (defaults to 1 hour). */
   periodicUpdateCheckIntervalMs?: number;
   /** Optional trailing debounce delay in ms for workspace.gitDiff refreshes (defaults to 350). */
   workspaceDiffDebounceMs?: number;
@@ -1402,6 +387,9 @@ export class WorkbenchStore {
   private readonly latestSeqByProject = new Map<string, number>();
   private readonly seenUiActionKeys = new Set<string>();
   private readonly openExternalUrlImpl: (url: string) => Promise<void>;
+  private readonly cleanupNativeResourcesImpl: (
+    payload: NativeResourceCleanupPayload
+  ) => Promise<void>;
   private composerInsertNonce = 0;
   private updateNoticeNonce = 0;
   private updaterClient: UpdaterClient;
@@ -1423,6 +411,23 @@ export class WorkbenchStore {
     const inDesktop = isDesktopShell();
     this.updaterClient = options?.updaterClient ?? createTauriUpdaterClient();
     this.openExternalUrlImpl = options?.openExternalUrl ?? ((url) => openExternalUrl(url));
+    this.cleanupNativeResourcesImpl =
+      options?.cleanupNativeResources ??
+      (async ({ browserTabIds, ptySessionIds, ptyPrefixes }) => {
+        const tasks: Array<Promise<void>> = [];
+        if (browserTabIds.length > 0) {
+          tasks.push(browserCloseTabs(browserTabIds));
+        }
+        if (ptySessionIds.length > 0) {
+          tasks.push(ptyKillSessions(ptySessionIds));
+        }
+        for (const prefix of ptyPrefixes ?? []) {
+          tasks.push(ptyKillPrefix(prefix));
+        }
+        if (tasks.length > 0) {
+          await Promise.allSettled(tasks);
+        }
+      });
     this.initialUpdateCheckDelayMs =
       options?.initialUpdateCheckDelayMs ?? INITIAL_UPDATE_CHECK_DELAY_MS;
     this.periodicUpdateCheckIntervalMs =
@@ -1492,6 +497,7 @@ export class WorkbenchStore {
       ),
       agentActivityById: {},
       providerAccounts: deriveAccountsFromFamilyCredentials(dataset.providerCredentials),
+      vaultState: 'ready',
       fetchedModelsByProvider: {},
       fetchedModelsByAccount: {},
       projectSettingsProjectId: null,
@@ -1515,6 +521,7 @@ export class WorkbenchStore {
       sideChatBusyByAgent: {},
       pendingComposerInsert: null,
       draftsByKey: {},
+      previousDraftByAgent: {},
       composerFocusNonce: 0,
       pinnedAgentIds: readStoredPinnedAgentIds(),
       pendingChoicesByAgent: {},
@@ -1551,7 +558,7 @@ export class WorkbenchStore {
     this.setState((prev) => ({
       ...prev,
       connectionMode: 'connecting',
-      connectionNote: 'Checking local Tauri daemon IPC handshake...'
+      connectionNote: 'Checking local Fugue daemon IPC handshake...'
     }));
 
     const updaterInitPromise = this.initUpdaterOnBootstrap();
@@ -1663,7 +670,7 @@ export class WorkbenchStore {
   private async hydrateLiveSession(
     client: DaemonGatewayClient,
     connection: DaemonConnectionInfo,
-    source: 'tauri-ipc' | 'env'
+    source: 'desktop-ipc' | 'env'
   ): Promise<void> {
     this.client = client;
 
@@ -1688,7 +695,7 @@ export class WorkbenchStore {
         client.listConfiguredModels().catch(() => ({ models: [] })),
         client
           .listProviderCredentials()
-          .catch(() => ({
+          .catch((): ProviderListCredentialsRpcResult => ({
             credentials: defaultProviderCredentials(),
             accounts: defaultProviderAccounts()
           })),
@@ -1724,6 +731,12 @@ export class WorkbenchStore {
         credRes.accounts && credRes.accounts.length > 0
           ? credRes.accounts
           : deriveAccountsFromFamilyCredentials(providerCredentials);
+      const resolvedVaultState: ProviderVaultState =
+        credRes.vaultState ??
+        providerAccounts.find((a) => a.vaultState)?.vaultState ??
+        providerCredentials.find((c) => c.vaultState)?.vaultState ??
+        'ready';
+      const resolvedVaultError = credRes.vaultError;
 
       if (projects.length === 0) {
         const globalKbDocLists = await Promise.all(
@@ -1762,6 +775,8 @@ export class WorkbenchStore {
           fetchedModelsByAccount: {},
           providerCredentials,
           providerAccounts,
+          vaultState: resolvedVaultState,
+          vaultError: resolvedVaultError,
           bridgeStatuses,
           permissionPolicy,
           generalPreferences,
@@ -1845,6 +860,8 @@ export class WorkbenchStore {
         fetchedModelsByAccount: {},
         providerCredentials,
         providerAccounts,
+        vaultState: resolvedVaultState,
+        vaultError: resolvedVaultError,
         bridgeStatuses,
         permissionPolicy,
         generalPreferences,
@@ -1891,7 +908,7 @@ export class WorkbenchStore {
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       this.client = undefined;
-      if (source === 'tauri-ipc' || isDesktopShell()) {
+      if (source === 'desktop-ipc' || isDesktopShell()) {
         this.setState((prev) => ({
           ...prev,
           connectionMode: 'error',
@@ -1963,15 +980,16 @@ export class WorkbenchStore {
         const mergedTurns = [...otherTurns, ...mergedAgentTurns];
 
         const otherApprovals = prev.approvals.filter((a) => a.agentId !== agentId);
-        const approvalByCallId = new Map<string, PendingToolApproval>();
+        const approvalByKey = new Map<string, PendingToolApproval>();
         for (const a of hydratedApprovals) {
-          approvalByCallId.set(a.callId, a);
+          approvalByKey.set(resolveInteractionScopedKey(a), a);
         }
-        const mergedApprovals = [...otherApprovals, ...Array.from(approvalByCallId.values())];
+        const mergedApprovals = [...otherApprovals, ...Array.from(approvalByKey.values())];
 
-        const filteredChoices = hydratedChoices.filter(
-          (choice) => !prev.resolvedChoicesByCallId[choice.callId]
-        );
+        const filteredChoices = hydratedChoices.filter((choice) => {
+          const scoped = resolveInteractionScopedKey(choice);
+          return !prev.resolvedChoicesByCallId[scoped] && !prev.resolvedChoicesByCallId[choice.callId];
+        });
         const nextPendingChoicesByAgent =
           filteredChoices.length > 0
             ? {
@@ -3661,48 +2679,65 @@ export class WorkbenchStore {
     this.setState((prev) => ({ ...prev, activeCitation: null }));
   }
 
-  async sendPrompt(text: string, options?: { swarmMode?: boolean }): Promise<void> {
+  async sendPrompt(
+    text: string,
+    options?: {
+      swarmMode?: boolean;
+      attachments?: readonly ChatImageAttachment[];
+      agentId?: string;
+      projectId?: string;
+    }
+  ): Promise<void> {
     const prompt = text.trim();
-    if (!prompt) {
+    const clonedAttachments = cloneAttachments(options?.attachments);
+    if (!prompt && (!clonedAttachments || clonedAttachments.length === 0)) {
       return;
     }
 
-    if (!this.state.activeAgentId) {
+    let targetAgentId = options?.agentId?.trim() || this.state.activeAgentId;
+    if (!targetAgentId) {
       await this.createStandaloneChat();
+      targetAgentId = this.state.activeAgentId;
     }
 
-    const { activeAgentId, connectionMode } = this.state;
-    if (!activeAgentId) {
+    const { connectionMode } = this.state;
+    if (!targetAgentId) {
       return;
     }
 
-    const activeAgent = this.state.agents.find((a) => a.agentId === activeAgentId);
+    const activeAgent = this.state.agents.find((a) => a.agentId === targetAgentId);
     if (activeAgent && activeAgent.lifecycleState === 'AWAITING_APPROVAL') {
       return;
     }
     const isMidRunSteer = activeAgent?.lifecycleState === 'WORKING';
 
     const targetProjectId =
-      activeAgent?.projectId || this.state.activeProjectId || GENERAL_PROJECT_ID;
+      options?.projectId?.trim() ||
+      activeAgent?.projectId ||
+      this.state.activeProjectId ||
+      GENERAL_PROJECT_ID;
     const swarmMode =
       options?.swarmMode === true ||
       hasSwarmSlashPrefix(prompt) ||
-      Boolean(this.state.swarmModeByAgent[activeAgentId]);
+      Boolean(this.state.swarmModeByAgent[targetAgentId]);
 
     if (activeAgent && isGenericAgentTitle(activeAgent.displayName)) {
-      const autoTitle = deriveAgentTitleFromPrompt(prompt, 24);
+      const autoTitle = deriveAgentTitleFromPrompt(
+        prompt || (clonedAttachments?.length ? clonedAttachments[0]?.fileName ?? 'Image' : ''),
+        24
+      );
       if (autoTitle.length > 0) {
         // Optimistic title updates synchronously; persist asynchronously without blocking session.send.
-        void this.renameAgent(activeAgentId, autoTitle).catch(() => undefined);
+        void this.renameAgent(targetAgentId, autoTitle).catch(() => undefined);
       }
     }
 
-    const agentMessages = this.state.messages.filter((m) => m.agentId === activeAgentId);
+    const agentMessages = this.state.messages.filter((m) => m.agentId === targetAgentId);
     const nextTurn =
       agentMessages.reduce((max, item) => Math.max(max, item.turn), 0) + 1;
     const rawEffort: ReasoningEffortLevel =
       normalizeReasoningEffort(
-        this.state.reasoningEffortByAgent[activeAgentId] ?? activeAgent?.reasoningEffort
+        this.state.reasoningEffortByAgent[targetAgentId] ?? activeAgent?.reasoningEffort
       ) ?? 'default';
     const reasoningEffort = activeAgent
       ? clampEffortForCapability(
@@ -3724,32 +2759,37 @@ export class WorkbenchStore {
     const userMsg: ChatTurnMessage = {
       id: clientMessageId,
       projectId: targetProjectId,
-      agentId: activeAgentId,
+      agentId: targetAgentId,
       runId,
       role: 'user',
       kind: 'chat',
       turn: nextTurn,
       text: prompt,
+      ...(clonedAttachments && clonedAttachments.length > 0
+        ? { attachments: clonedAttachments }
+        : {}),
       createdAt: startedAt
     };
 
     this.setState((prev) => ({
       ...prev,
       messages: [...prev.messages, userMsg],
+      draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${targetAgentId}`),
+      previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, targetAgentId),
       agents: prev.agents.map((a) =>
-        a.agentId === activeAgentId ? { ...a, lifecycleState: 'WORKING' } : a
+        a.agentId === targetAgentId ? { ...a, lifecycleState: 'WORKING' } : a
       ),
       agentActivityById: isMidRunSteer
         ? {
             ...prev.agentActivityById,
-            [activeAgentId]: prev.agentActivityById[activeAgentId] ?? {
+            [targetAgentId]: prev.agentActivityById[targetAgentId] ?? {
               phase: 'connecting',
               startedAt
             }
           }
         : {
             ...prev.agentActivityById,
-            [activeAgentId]: { phase: 'connecting', startedAt }
+            [targetAgentId]: { phase: 'connecting', startedAt }
           }
     }));
 
@@ -3758,7 +2798,7 @@ export class WorkbenchStore {
       try {
         const sendResult = await this.client.sendSessionPrompt({
           projectId: targetProjectId,
-          agentId: activeAgentId,
+          agentId: targetAgentId,
           prompt,
           runId,
           clientMessageId,
@@ -3766,7 +2806,10 @@ export class WorkbenchStore {
           ...(activeAgent?.permissionMode !== undefined
             ? { permissionMode: activeAgent.permissionMode }
             : {}),
-          ...(swarmMode ? { swarmMode: true } : {})
+          ...(swarmMode ? { swarmMode: true } : {}),
+          ...(clonedAttachments && clonedAttachments.length > 0
+            ? { attachments: clonedAttachments }
+            : {})
         });
         if (sendResult && !sendResult.accepted) {
           this.promptByRunId.delete(runId);
@@ -3802,15 +2845,15 @@ export class WorkbenchStore {
           this.setState((prev) => ({
             ...prev,
             agents: prev.agents.map((a) =>
-              a.agentId === activeAgentId ? { ...a, lifecycleState: 'WAITING' } : a
+              a.agentId === targetAgentId ? { ...a, lifecycleState: 'WAITING' } : a
             ),
-            agentActivityById: omitRecordKey(prev.agentActivityById, activeAgentId),
+            agentActivityById: omitRecordKey(prev.agentActivityById, targetAgentId),
             messages: [
               ...prev.messages,
               {
                 id: generateClientId('err'),
                 projectId: targetProjectId,
-                agentId: activeAgentId,
+                agentId: targetAgentId,
                 runId,
                 role: 'system',
                 kind: 'error',
@@ -3834,7 +2877,7 @@ export class WorkbenchStore {
     }
 
     if (!isMidRunSteer) {
-      this.simulateDemoStreamingTurn(targetProjectId, activeAgentId, nextTurn, prompt, runId);
+      this.simulateDemoStreamingTurn(targetProjectId, targetAgentId, nextTurn, prompt, runId);
     }
   }
 
@@ -3907,9 +2950,12 @@ export class WorkbenchStore {
       const nextResolved = { ...prev.resolvedChoicesByCallId };
       const now = Date.now();
       for (const pending of pendingForAgent) {
-        if (!nextResolved[pending.callId]) {
-          nextResolved[pending.callId] = {
+        const scopedKey = resolveInteractionScopedKey(pending);
+        if (!nextResolved[scopedKey]) {
+          nextResolved[scopedKey] = {
             callId: pending.callId,
+            scopedKey,
+            runId: pending.runId,
             projectId: pending.projectId,
             agentId: pending.agentId,
             question: pending.question,
@@ -3967,20 +3013,26 @@ export class WorkbenchStore {
     }
   }
 
-  async sendChatMessage(promptText: string, options?: { swarmMode?: boolean }): Promise<void> {
+  async sendChatMessage(
+    promptText: string,
+    options?: { swarmMode?: boolean; attachments?: readonly ChatImageAttachment[] }
+  ): Promise<void> {
     return this.sendPrompt(promptText, options);
   }
 
   async resolveToolApproval(
-    callId: string,
+    callIdOrScopedKey: string,
     approved: boolean,
     feedback?: string,
     rememberForSession?: boolean
   ): Promise<void> {
-    const approval = this.state.approvals.find((a) => a.callId === callId);
+    const approval = this.state.approvals.find(
+      (a) => a.status === 'pending' && matchesInteractionKey(a, callIdOrScopedKey)
+    );
     if (!approval || approval.status !== 'pending') {
       return;
     }
+    const targetScopedKey = resolveInteractionScopedKey(approval);
 
     if (this.state.connectionMode === 'live' && this.client) {
       await this.client.approveTool({
@@ -3998,7 +3050,7 @@ export class WorkbenchStore {
     this.setState((prev) => ({
       ...prev,
       approvals: prev.approvals.map((a) =>
-        a.callId === callId
+        resolveInteractionScopedKey(a) === targetScopedKey
           ? {
               ...a,
               status: approved ? 'approved' : 'rejected',
@@ -4037,14 +3089,17 @@ export class WorkbenchStore {
 
   async submitUserChoice(
     agentId: string,
-    callId: string,
+    callIdOrScopedKey: string,
     answer: UserChoiceAnswer
   ): Promise<void> {
     const pendingList = this.state.pendingChoicesByAgent[agentId] ?? [];
-    const choice = pendingList.find((item) => item.callId === callId);
+    const choice = pendingList.find((item) =>
+      matchesInteractionKey(item, callIdOrScopedKey, { agentId })
+    );
     if (!choice) {
       return;
     }
+    const scopedKey = resolveInteractionScopedKey(choice);
 
     const selectedOptionIds = Array.isArray(answer.selectedOptionIds)
       ? answer.selectedOptionIds.filter((id): id is string => typeof id === 'string')
@@ -4069,6 +3124,8 @@ export class WorkbenchStore {
 
     const resolved: ResolvedUserChoice = {
       callId: choice.callId,
+      scopedKey,
+      runId: choice.runId,
       projectId: choice.projectId,
       agentId: choice.agentId,
       question: choice.question,
@@ -4082,7 +3139,7 @@ export class WorkbenchStore {
 
     this.setState((prev) => {
       const remaining = (prev.pendingChoicesByAgent[agentId] ?? []).filter(
-        (item) => item.callId !== callId
+        (item) => resolveInteractionScopedKey(item) !== scopedKey
       );
       const nextPendingByAgent =
         remaining.length > 0
@@ -4094,7 +3151,7 @@ export class WorkbenchStore {
         pendingChoicesByAgent: nextPendingByAgent,
         resolvedChoicesByCallId: {
           ...prev.resolvedChoicesByCallId,
-          [callId]: resolved
+          [scopedKey]: resolved
         },
         agents: prev.agents.map((ag) =>
           ag.agentId === agentId && ag.lifecycleState === 'AWAITING_APPROVAL'
@@ -4547,7 +3604,31 @@ export class WorkbenchStore {
     return updated;
   }
 
-  async deleteProject(projectId: string): Promise<void> {
+  async inspectDeleteProjectSafety(
+    projectId: string
+  ): Promise<ProjectInspectDeleteSafetyRpcResult | null> {
+    const cleanProjectId = projectId.trim();
+    if (!cleanProjectId) {
+      return null;
+    }
+    const target = this.state.projects.find((p) => p.projectId === cleanProjectId);
+    if (!target) {
+      return null;
+    }
+    if (this.state.connectionMode === 'live' && this.client) {
+      return this.client.inspectDeleteProjectSafety(cleanProjectId);
+    }
+    return {
+      projectId: cleanProjectId,
+      safeToDelete: true,
+      unsafeAgents: []
+    };
+  }
+
+  async deleteProject(
+    projectId: string,
+    worktreeAction?: WorktreeDeleteAction
+  ): Promise<void> {
     const cleanProjectId = projectId.trim();
     const target = this.state.projects.find((p) => p.projectId === cleanProjectId);
     if (!target) {
@@ -4555,12 +3636,30 @@ export class WorkbenchStore {
     }
 
     if (this.state.connectionMode === 'live' && this.client) {
-      await this.client.deleteProject({ projectId: cleanProjectId });
+      await this.client.deleteProject({
+        projectId: cleanProjectId,
+        ...(worktreeAction !== undefined ? { worktreeAction } : {})
+      });
     }
 
     const removedAgentIds = new Set(
       this.state.agents.filter((a) => a.projectId === cleanProjectId).map((a) => a.agentId)
     );
+    const nativeResources = collectAgentNativeResources(
+      this.state.workbenchTabsByAgent,
+      removedAgentIds
+    );
+    const ptyPrefixes = Array.from(removedAgentIds).map((id) => `pty-${id}-`);
+    if (
+      nativeResources.browserTabIds.length > 0 ||
+      nativeResources.ptySessionIds.length > 0 ||
+      ptyPrefixes.length > 0
+    ) {
+      void this.cleanupNativeResourcesImpl({
+        ...nativeResources,
+        ptyPrefixes
+      }).catch(() => undefined);
+    }
     const removedGroupIds = new Set(
       this.state.collabGroups.filter((g) => g.projectId === cleanProjectId).map((g) => g.groupId)
     );
@@ -4626,6 +3725,7 @@ export class WorkbenchStore {
       const nextWorkbenchTabs = { ...prev.workbenchTabsByAgent };
       const nextActiveWorkbenchTabs = { ...prev.activeWorkbenchTabIdByAgent };
       const nextDrafts = { ...prev.draftsByKey };
+      const nextPreviousDrafts = { ...prev.previousDraftByAgent };
       for (const agentId of removedAgentIds) {
         delete nextActivity[agentId];
         delete nextPendingChoices[agentId];
@@ -4639,6 +3739,13 @@ export class WorkbenchStore {
         delete nextWorkbenchTabs[agentId];
         delete nextActiveWorkbenchTabs[agentId];
         delete nextDrafts[`agent:${agentId}`];
+        delete nextPreviousDrafts[agentId];
+      }
+      const nextResolvedChoices: Record<string, ResolvedUserChoice> = {};
+      for (const [k, v] of Object.entries(prev.resolvedChoicesByCallId)) {
+        if (v.projectId !== cleanProjectId && !removedAgentIds.has(v.agentId)) {
+          nextResolvedChoices[k] = v;
+        }
       }
 
       const nextExcerpts = { ...prev.kbExcerpts };
@@ -4673,6 +3780,7 @@ export class WorkbenchStore {
         reasoningEffortByAgent: nextEffortMap,
         agentActivityById: nextActivity,
         pendingChoicesByAgent: nextPendingChoices,
+        resolvedChoicesByCallId: nextResolvedChoices,
         previewUrlByAgent: nextPreviewUrls,
         swarmSessionsByAgent: nextSwarmSessions,
         swarmModeByAgent: nextSwarmModes,
@@ -4683,6 +3791,7 @@ export class WorkbenchStore {
         workbenchTabsByAgent: nextWorkbenchTabs,
         activeWorkbenchTabIdByAgent: nextActiveWorkbenchTabs,
         draftsByKey: nextDrafts,
+        previousDraftByAgent: nextPreviousDrafts,
         pinnedAgentIds: nextPinned,
         newChatDraft:
           prev.newChatDraft?.projectId === cleanProjectId
@@ -5124,68 +4233,190 @@ export class WorkbenchStore {
     }));
   }
 
-  async submitDraftPrompt(text: string): Promise<void> {
+  async submitDraftPrompt(
+    text: string,
+    options?: { attachments?: readonly ChatImageAttachment[] }
+  ): Promise<void> {
     const prompt = text.trim();
-    if (!prompt) {
+    const clonedAttachments = cloneAttachments(options?.attachments);
+    if (!prompt && (!clonedAttachments || clonedAttachments.length === 0)) {
       return;
     }
     const draft = this.state.newChatDraft;
     if (!draft) {
-      await this.sendPrompt(prompt);
+      await this.sendPrompt(prompt, {
+        ...(clonedAttachments ? { attachments: clonedAttachments } : {})
+      });
       return;
     }
 
-    if (draft.projectId && !this.state.projectGitById[draft.projectId]) {
-      await this.inspectProjectGit(draft.projectId);
-    }
-    const latestDraft = this.state.newChatDraft ?? draft;
-    const draftSwarmMode = Boolean(latestDraft.swarmMode);
-    const title = deriveAgentTitleFromPrompt(prompt, 24) || this.getDefaultChatTitle();
-    const gitInfo = latestDraft.projectId
-      ? this.state.projectGitById[latestDraft.projectId]
+    // P1-07: Atomically snapshot the submitted draft parameters BEFORE any async `await`
+    // so switching projects/chats mid-flight NEVER hijacks the target project or drops
+    // the user's newly selected draft.
+    const draftIdentity = draft;
+    const draftSnapshot = {
+      projectId: draft.projectId,
+      baseBranch: draft.baseBranch,
+      isolationMode: draft.isolationMode,
+      engineType: draft.engineType,
+      modelId: draft.modelId,
+      reasoningEffort: normalizeReasoningEffort(draft.reasoningEffort) ?? 'default',
+      permissionMode: normalizeExecutionPermissionMode(draft.permissionMode),
+      swarmMode: Boolean(draft.swarmMode)
+    };
+
+    let gitInfo = draftSnapshot.projectId
+      ? this.state.projectGitById[draftSnapshot.projectId]
       : undefined;
+    if (draftSnapshot.projectId && !gitInfo) {
+      gitInfo = await this.inspectProjectGit(draftSnapshot.projectId);
+    }
+
+    const title =
+      deriveAgentTitleFromPrompt(
+        prompt || (clonedAttachments?.length ? clonedAttachments[0]?.fileName ?? 'Image' : ''),
+        24
+      ) || this.getDefaultChatTitle();
     const isGitRepo = Boolean(gitInfo?.isGitRepo);
     const canUseWorktree = isGitRepo && gitInfo?.worktreeSupported !== false;
+    const resolvedBaseBranch =
+      isGitRepo
+        ? (draftSnapshot.baseBranch &&
+          gitInfo?.branches.includes(draftSnapshot.baseBranch)
+            ? draftSnapshot.baseBranch
+            : (draftSnapshot.baseBranch ?? gitInfo?.currentBranch ?? gitInfo?.branches[0] ?? undefined))
+        : undefined;
 
-    if (!latestDraft.projectId) {
-      await this.createStandaloneChat({
-        displayName: title,
-        engineType: latestDraft.engineType,
-        modelId: latestDraft.modelId,
-        reasoningEffort: latestDraft.reasoningEffort,
-        ...(latestDraft.permissionMode !== undefined
-          ? { permissionMode: latestDraft.permissionMode }
-          : {})
-      });
+    let created: AgentInstanceSummary;
+    if (!draftSnapshot.projectId) {
+      const defaults = this.resolveDefaultAgentSpec();
+      const engineType = draftSnapshot.engineType ?? defaults.engineType;
+      const modelId = draftSnapshot.modelId.trim() || defaults.modelId;
+      if (this.state.connectionMode === 'live' && this.client) {
+        created = await this.client.createStandaloneChat({
+          displayName: title,
+          engineType,
+          modelId,
+          reasoningEffort: draftSnapshot.reasoningEffort,
+          ...(draftSnapshot.permissionMode !== undefined
+            ? { permissionMode: draftSnapshot.permissionMode }
+            : {})
+        });
+      } else {
+        created = {
+          agentId: `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          projectId: GENERAL_PROJECT_ID,
+          displayName: title,
+          engineType,
+          modelId,
+          isolationMode: 'shared_tree',
+          ...(draftSnapshot.permissionMode !== undefined
+            ? { permissionMode: draftSnapshot.permissionMode }
+            : {}),
+          lifecycleState: 'WAITING',
+          createdAt: Date.now()
+        };
+      }
     } else {
-      await this.createNewChat(latestDraft.projectId, {
-        displayName: title,
-        engineType: latestDraft.engineType,
-        modelId: latestDraft.modelId,
-        reasoningEffort: latestDraft.reasoningEffort,
-        ...(latestDraft.permissionMode !== undefined
-          ? { permissionMode: latestDraft.permissionMode }
-          : {}),
-        isolationMode: canUseWorktree ? latestDraft.isolationMode : 'shared_tree',
-        ...(isGitRepo && latestDraft.baseBranch ? { baseBranch: latestDraft.baseBranch } : {})
-      });
+      const targetProjectId = draftSnapshot.projectId;
+      const defaults = this.resolveDefaultAgentSpec();
+      const engineType = draftSnapshot.engineType ?? defaults.engineType;
+      const modelId = draftSnapshot.modelId.trim() || defaults.modelId;
+      const effectiveIsolation: WorkspaceIsolationMode = canUseWorktree
+        ? draftSnapshot.isolationMode
+        : 'shared_tree';
+      if (this.state.connectionMode === 'live' && this.client) {
+        created = await this.client.createAgent({
+          projectId: targetProjectId,
+          displayName: title,
+          engineType,
+          modelId,
+          isolationMode: effectiveIsolation,
+          ...(resolvedBaseBranch ? { baseBranch: resolvedBaseBranch } : {}),
+          reasoningEffort: draftSnapshot.reasoningEffort,
+          ...(draftSnapshot.permissionMode !== undefined
+            ? { permissionMode: draftSnapshot.permissionMode }
+            : {})
+        });
+      } else {
+        const slug =
+          title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '')
+            .slice(0, 18) || 'agent';
+        created = {
+          agentId: `agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          projectId: targetProjectId,
+          displayName: title,
+          engineType,
+          modelId,
+          isolationMode: effectiveIsolation,
+          ...(resolvedBaseBranch ? { baseBranch: resolvedBaseBranch } : {}),
+          ...(effectiveIsolation === 'git_worktree'
+            ? { worktreeBranch: `ca/${targetProjectId.replace(/^proj[-_]?/, '').slice(0, 10)}/${slug}` }
+            : {}),
+          reasoningEffort: draftSnapshot.reasoningEffort,
+          ...(draftSnapshot.permissionMode !== undefined
+            ? { permissionMode: draftSnapshot.permissionMode }
+            : {}),
+          lifecycleState: 'WAITING',
+          createdAt: Date.now()
+        };
+      }
     }
 
-    const createdAgentId = this.state.activeAgentId;
-    this.setState((prev) => ({
-      ...prev,
-      newChatDraft: null,
-      ...(draftSwarmMode && createdAgentId
-        ? {
-            swarmModeByAgent: {
-              ...prev.swarmModeByAgent,
-              [createdAgentId]: true
-            }
-          }
-        : {})
-    }));
+    const nextEffortMap: Record<string, ReasoningEffortLevel> = {
+      ...this.state.reasoningEffortByAgent,
+      [created.agentId]: draftSnapshot.reasoningEffort
+    };
+    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
 
-    await this.sendPrompt(prompt, { swarmMode: draftSwarmMode });
+    this.setState((prev) => {
+      // Only activate the newly created agent and clear `newChatDraft` if the user did NOT
+      // navigate away to another project/draft/agent while creation was in-flight.
+      const stillOnSubmittedDraft =
+        prev.newChatDraft === draftIdentity ||
+        (prev.newChatDraft !== null &&
+          prev.newChatDraft.projectId === draftSnapshot.projectId &&
+          prev.activeAgentId === '');
+      return {
+        ...prev,
+        agents: [...prev.agents.filter((a) => a.agentId !== created.agentId), created],
+        projects: prev.projects.filter((p) => p.projectId !== GENERAL_PROJECT_ID),
+        reasoningEffortByAgent: nextEffortMap,
+        ...(draftSnapshot.swarmMode
+          ? {
+              swarmModeByAgent: {
+                ...prev.swarmModeByAgent,
+                [created.agentId]: true
+              }
+            }
+          : {}),
+        ...(stillOnSubmittedDraft
+          ? {
+              activeProjectId:
+                created.projectId === GENERAL_PROJECT_ID ? '' : created.projectId,
+              activeAgentId: created.agentId,
+              newChatDraft: null,
+              activeMainView: 'chat' as ActiveMainView,
+              activeTab: 'chat' as WorkbenchTabId,
+              selectedInspectorTurnId: undefined
+            }
+          : {})
+      };
+    });
+
+    if (this.state.connectionMode === 'live' && this.client) {
+      this.connectProjectStream(created.projectId);
+    }
+
+    await this.sendPrompt(prompt, {
+      agentId: created.agentId,
+      projectId: created.projectId,
+      swarmMode: draftSnapshot.swarmMode,
+      ...(clonedAttachments ? { attachments: clonedAttachments } : {})
+    });
   }
 
   async renameAgent(agentId: string, displayName: string): Promise<void> {
@@ -5246,15 +4477,54 @@ export class WorkbenchStore {
     }
   }
 
-  async deleteAgent(agentId: string): Promise<void> {
+  async inspectDeleteAgentSafety(
+    agentId: string
+  ): Promise<AgentInspectDeleteSafetyRpcResult | null> {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) {
+      return null;
+    }
+    const target = this.state.agents.find((agent) => agent.agentId === cleanAgentId);
+    if (!target) {
+      return null;
+    }
+    if (this.state.connectionMode === 'live' && this.client) {
+      return this.client.inspectDeleteAgentSafety({
+        agentId: cleanAgentId,
+        projectId: target.projectId
+      });
+    }
+    return {
+      agentId: cleanAgentId,
+      hasWorktree: target.isolationMode === 'git_worktree',
+      safeToDelete: true,
+      dirtyFiles: [],
+      untrackedFiles: [],
+      unmergedCommitCount: 0,
+      ...(target.worktreePath ? { worktreePath: target.worktreePath } : {}),
+      ...(target.worktreeBranch ? { branchName: target.worktreeBranch } : {})
+    };
+  }
+
+  async deleteAgent(
+    agentId: string,
+    worktreeAction?: WorktreeDeleteAction
+  ): Promise<void> {
     const target = this.state.agents.find((agent) => agent.agentId === agentId);
     if (!target) {
       return;
     }
 
     if (this.state.connectionMode === 'live' && this.client) {
-      await this.client.deleteAgent(agentId);
+      await this.client.deleteAgent(agentId, worktreeAction);
     }
+
+    const nativeResources = collectAgentNativeResources(this.state.workbenchTabsByAgent, [agentId]);
+    const ptyPrefixes = [`pty-${agentId}-`];
+    void this.cleanupNativeResourcesImpl({
+      ...nativeResources,
+      ptyPrefixes
+    }).catch(() => undefined);
 
     this.hydratedAgents.delete(agentId);
     this.clearPendingDiffRefresh(agentId);
@@ -5298,6 +4568,13 @@ export class WorkbenchStore {
         remainingTurns.filter((t) => t.agentId === nextActiveAgentId)
       )[0];
 
+      const nextResolvedChoices: Record<string, ResolvedUserChoice> = {};
+      for (const [k, v] of Object.entries(prev.resolvedChoicesByCallId)) {
+        if (v.agentId !== agentId) {
+          nextResolvedChoices[k] = v;
+        }
+      }
+
       return {
         ...prev,
         agents: remainingAgents,
@@ -5309,6 +4586,7 @@ export class WorkbenchStore {
         compactions: prev.compactions.filter((c) => c.agentId !== agentId),
         agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
         pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, agentId),
+        resolvedChoicesByCallId: nextResolvedChoices,
         previewUrlByAgent: omitRecordKey(prev.previewUrlByAgent, agentId),
         swarmSessionsByAgent: omitRecordKey(prev.swarmSessionsByAgent, agentId),
         swarmModeByAgent: omitRecordKey(prev.swarmModeByAgent, agentId),
@@ -5319,6 +4597,7 @@ export class WorkbenchStore {
         workbenchTabsByAgent: omitRecordKey(prev.workbenchTabsByAgent, agentId),
         activeWorkbenchTabIdByAgent: omitRecordKey(prev.activeWorkbenchTabIdByAgent, agentId),
         draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${agentId}`),
+        previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, agentId),
         pinnedAgentIds: nextPinned,
         reasoningEffortByAgent: nextEffortMap,
         activeProjectId: nextActiveProjectId,
@@ -5338,9 +4617,55 @@ export class WorkbenchStore {
     }
   }
 
+  restorePreviousDraft(agentId: string): void {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) {
+      return;
+    }
+    const savedDraft = this.state.previousDraftByAgent[cleanAgentId];
+    if (savedDraft === undefined) {
+      return;
+    }
+    this.composerInsertNonce += 1;
+    const insertNonce = this.composerInsertNonce;
+    const draftKey = `agent:${cleanAgentId}`;
+    this.setState((prev) => ({
+      ...prev,
+      previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, cleanAgentId),
+      draftsByKey: {
+        ...prev.draftsByKey,
+        [draftKey]: savedDraft
+      },
+      composerFocusNonce: prev.composerFocusNonce + 1,
+      pendingComposerInsert: {
+        agentId: cleanAgentId,
+        text: savedDraft,
+        nonce: insertNonce,
+        mode: 'replace'
+      }
+    }));
+  }
+
+  dismissPreviousDraft(agentId: string): void {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) {
+      return;
+    }
+    this.setState((prev) => {
+      if (!(cleanAgentId in prev.previousDraftByAgent)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, cleanAgentId)
+      };
+    });
+  }
+
   async rewindToMessage(
     agentId: string,
-    messageId: string
+    messageId: string,
+    currentUnsentDraft?: string
   ): Promise<SessionRewindToMessageRpcResult | null> {
     const cleanAgentId = agentId.trim();
     const cleanMessageId = messageId.trim();
@@ -5397,6 +4722,7 @@ export class WorkbenchStore {
           turn: msg.turn,
           ...(msg.thinking ? { thinking: msg.thinking } : {}),
           text: msg.text,
+          ...(msg.attachments ? { attachments: msg.attachments } : {}),
           ...(msg.toolSteps ? { toolSteps: msg.toolSteps } : {}),
           createdAt: msg.createdAt
         }))
@@ -5407,39 +4733,64 @@ export class WorkbenchStore {
     const insertNonce = this.composerInsertNonce;
     const draftKey = `agent:${cleanAgentId}`;
 
-    this.setState((prev) => ({
-      ...prev,
-      agents: prev.agents.map((a) =>
-        a.agentId === cleanAgentId ? { ...a, lifecycleState: 'WAITING' } : a
-      ),
-      messages: [
-        ...prev.messages.filter((m) => m.agentId !== cleanAgentId),
-        ...rewoundMessages
-      ],
-      agentActivityById: omitRecordKey(prev.agentActivityById, cleanAgentId),
-      pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, cleanAgentId),
-      draftsByKey: {
-        ...prev.draftsByKey,
-        [draftKey]: result.rewoundText
-      },
-      composerFocusNonce: prev.composerFocusNonce + 1,
-      pendingComposerInsert: {
-        agentId: cleanAgentId,
-        text: result.rewoundText,
-        nonce: insertNonce,
-        mode: 'replace'
-      },
-      statusBanner: this.preferChineseLocale()
-        ? '已撤回至该消息，可重新编辑发送。'
-        : 'Rewound conversation to this message for editing.'
-    }));
+    this.setState((prev) => {
+      // P1-09: Preserve any non-empty unsent draft before replacing the composer with rewoundText.
+      const priorUnsentDraft =
+        currentUnsentDraft !== undefined ? currentUnsentDraft : (prev.draftsByKey[draftKey] ?? '');
+      const shouldPreservePriorDraft =
+        priorUnsentDraft.trim().length > 0 &&
+        priorUnsentDraft.trim() !== result.rewoundText.trim();
+
+      return {
+        ...prev,
+        agents: prev.agents.map((a) =>
+          a.agentId === cleanAgentId ? { ...a, lifecycleState: 'WAITING' } : a
+        ),
+        messages: [
+          ...prev.messages.filter((m) => m.agentId !== cleanAgentId),
+          ...rewoundMessages
+        ],
+        agentActivityById: omitRecordKey(prev.agentActivityById, cleanAgentId),
+        pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, cleanAgentId),
+        draftsByKey: {
+          ...prev.draftsByKey,
+          [draftKey]: result.rewoundText
+        },
+        ...(shouldPreservePriorDraft
+          ? {
+              previousDraftByAgent: {
+                ...prev.previousDraftByAgent,
+                [cleanAgentId]: priorUnsentDraft
+              }
+            }
+          : {}),
+        composerFocusNonce: prev.composerFocusNonce + 1,
+        pendingComposerInsert: {
+          agentId: cleanAgentId,
+          text: result.rewoundText,
+          nonce: insertNonce,
+          mode: 'replace'
+        },
+        statusBanner: this.preferChineseLocale()
+          ? '已撤回至该消息，可重新编辑发送。'
+          : 'Rewound conversation to this message for editing.'
+      };
+    });
 
     return result;
   }
 
   async forkAgent(
     agentId: string,
-    options?: string | { upToMessageId?: string; displayName?: string }
+    options?:
+      | string
+      | {
+          upToMessageId?: string;
+          lastMessageId?: string;
+          runId?: string;
+          isolationMode?: WorkspaceIsolationMode;
+          displayName?: string;
+        }
   ): Promise<AgentInstanceSummary | null> {
     const cleanAgentId = agentId.trim();
     if (!cleanAgentId) {
@@ -5450,19 +4801,42 @@ export class WorkbenchStore {
       return null;
     }
 
-    const upToMessageId =
+    const rawUpToMessageId =
       typeof options === 'string'
         ? options.trim() || undefined
         : options?.upToMessageId?.trim() || undefined;
+    const explicitLastMessageId =
+      typeof options === 'object' ? options?.lastMessageId?.trim() || undefined : undefined;
+    const explicitRunId =
+      typeof options === 'object' ? options?.runId?.trim() || undefined : undefined;
+    const isolationMode =
+      typeof options === 'object' ? options?.isolationMode : undefined;
     const displayName =
       typeof options === 'object' && options?.displayName
         ? options.displayName.trim() || undefined
         : undefined;
 
+    // P1-08: When forking a merged multi-turn assistant bubble, always advance the cutoff
+    // to `lastMessageId` so tool-using final answers are never truncated.
+    const sourceMessages =
+      this.state.messagesByAgent[cleanAgentId] ??
+      this.state.messages.filter((m) => m.agentId === cleanAgentId);
+    const matchedBubble = rawUpToMessageId
+      ? sourceMessages.find(
+          (m) => m.id === rawUpToMessageId || m.lastMessageId === rawUpToMessageId
+        )
+      : undefined;
+    const resolvedLastMessageId = explicitLastMessageId ?? matchedBubble?.lastMessageId;
+    const resolvedRunId = explicitRunId ?? matchedBubble?.runId;
+    const effectiveUpToMessageId = resolvedLastMessageId ?? rawUpToMessageId;
+
     if (this.state.connectionMode === 'live' && this.client) {
       const rpcParams: AgentForkRpcParams = {
         agentId: cleanAgentId,
-        ...(upToMessageId ? { upToMessageId } : {}),
+        ...(effectiveUpToMessageId ? { upToMessageId: effectiveUpToMessageId } : {}),
+        ...(resolvedLastMessageId ? { lastMessageId: resolvedLastMessageId } : {}),
+        ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+        ...(isolationMode ? { isolationMode } : {}),
         ...(displayName ? { displayName } : {})
       };
       const forked = await this.client.forkAgent(rpcParams);
@@ -5493,24 +4867,26 @@ export class WorkbenchStore {
       return forked;
     }
 
-    // Demo mode fallback: clone source agent and messages up to `upToMessageId`
+    // Demo mode fallback: clone source agent and messages up to `effectiveUpToMessageId`
     const forkedId = generateClientId('agent');
     const forkSuffix = this.preferChineseLocale() ? ' (分支)' : ' (Fork)';
     const forked: AgentInstanceSummary = {
       ...source,
       agentId: forkedId,
       displayName: displayName || `${source.displayName}${forkSuffix}`,
-      isolationMode: 'shared_tree',
+      isolationMode: isolationMode ?? 'shared_tree',
       lifecycleState: 'WAITING',
       createdAt: Date.now()
     };
 
-    const sourceMessages =
-      this.state.messagesByAgent[cleanAgentId] ??
-      this.state.messages.filter((m) => m.agentId === cleanAgentId);
     let sliceEnd = sourceMessages.length;
-    if (upToMessageId) {
-      const matchIdx = sourceMessages.findIndex((m) => m.id === upToMessageId);
+    if (effectiveUpToMessageId) {
+      const matchIdx = sourceMessages.findIndex(
+        (m) =>
+          m.id === effectiveUpToMessageId ||
+          m.lastMessageId === effectiveUpToMessageId ||
+          (rawUpToMessageId !== undefined && m.id === rawUpToMessageId)
+      );
       if (matchIdx !== -1) {
         sliceEnd = matchIdx + 1;
       }
@@ -5560,6 +4936,9 @@ export class WorkbenchStore {
 
     let refreshedCredentials: ProviderCredentialStatus[] | undefined;
     let refreshedAccounts: ProviderCredentialStatus[] | undefined;
+    let refreshedVaultState: ProviderVaultState | undefined;
+    let refreshedVaultError: string | undefined;
+    let hasRefreshedCredList = false;
     let liveConfiguredModels: ProviderModelConfigItem[] | undefined;
     let liveModels: ModelProfile[] | undefined;
     let result: ProviderFetchModelsRpcResult;
@@ -5579,8 +4958,17 @@ export class WorkbenchStore {
       ]);
       liveConfiguredModels = configuredRes?.models;
       liveModels = profileRes?.models;
-      refreshedCredentials = credList?.credentials;
-      refreshedAccounts = credList?.accounts;
+      if (credList) {
+        hasRefreshedCredList = true;
+        refreshedCredentials = credList.credentials;
+        refreshedAccounts = credList.accounts;
+        refreshedVaultState =
+          credList.vaultState ??
+          credList.accounts?.find((a) => a.vaultState)?.vaultState ??
+          credList.credentials.find((c) => c.vaultState)?.vaultState ??
+          'ready';
+        refreshedVaultError = credList.vaultError;
+      }
     } else {
       result = {
         provider,
@@ -5683,6 +5071,12 @@ export class WorkbenchStore {
         ...prev,
         providerCredentials: nextProviderCredentials,
         providerAccounts: nextProviderAccounts,
+        ...(hasRefreshedCredList
+          ? {
+              vaultState: refreshedVaultState ?? prev.vaultState,
+              vaultError: refreshedVaultError
+            }
+          : {}),
         fetchedModelsByProvider: {
           ...prev.fetchedModelsByProvider,
           [provider]: taggedFetchedModels
@@ -6682,10 +6076,19 @@ export class WorkbenchStore {
           ? credRes.accounts
           : deriveAccountsFromFamilyCredentials(providerCredentials)
         : prev.providerAccounts;
+      const vaultState: ProviderVaultState = credRes
+        ? (credRes.vaultState ??
+          providerAccounts.find((a) => a.vaultState)?.vaultState ??
+          providerCredentials.find((c) => c.vaultState)?.vaultState ??
+          'ready')
+        : prev.vaultState;
+      const vaultError = credRes ? credRes.vaultError : prev.vaultError;
       return {
         ...prev,
         providerCredentials,
         providerAccounts,
+        vaultState,
+        vaultError,
         bridgeStatuses:
           bridgeRes && bridgeRes.bridges.length > 0 ? bridgeRes.bridges : prev.bridgeStatuses,
         models: modelRes && modelRes.models.length > 0 ? modelRes.models : prev.models,
@@ -6757,6 +6160,7 @@ export class WorkbenchStore {
       }
       case 'message.user': {
         this.promptByRunId.set(envelope.runId, payload.text);
+        const incomingAttachments = cloneAttachments(payload.attachments);
         this.setState((prev) => {
           const byIdIdx = prev.messages.findIndex((m) => m.id === payload.messageId);
           if (byIdIdx !== -1) {
@@ -6768,7 +6172,8 @@ export class WorkbenchStore {
             nextMessages[byIdIdx] = {
               ...existing,
               runId: envelope.runId,
-              turn: payload.turn
+              turn: payload.turn,
+              ...(incomingAttachments ? { attachments: incomingAttachments } : {})
             };
             return { ...prev, messages: nextMessages };
           }
@@ -6790,7 +6195,8 @@ export class WorkbenchStore {
             nextMessages[sameRunIdx] = {
               ...existing,
               id: payload.messageId,
-              turn: payload.turn
+              turn: payload.turn,
+              ...(incomingAttachments ? { attachments: incomingAttachments } : {})
             };
             return { ...prev, messages: nextMessages };
           }
@@ -6804,6 +6210,7 @@ export class WorkbenchStore {
             kind: 'chat',
             turn: payload.turn,
             text: payload.text,
+            ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
             createdAt: envelope.timestamp
           };
           return {
@@ -6941,9 +6348,12 @@ export class WorkbenchStore {
           const remainingChoices = pendingForAgent.filter((c) => c.runId !== envelope.runId);
           const nextResolvedChoices = { ...prev.resolvedChoicesByCallId };
           for (const dangling of pendingForAgent) {
-            if (dangling.runId === envelope.runId && !nextResolvedChoices[dangling.callId]) {
-              nextResolvedChoices[dangling.callId] = {
+            const scopedKey = resolveInteractionScopedKey(dangling);
+            if (dangling.runId === envelope.runId && !nextResolvedChoices[scopedKey]) {
+              nextResolvedChoices[scopedKey] = {
                 callId: dangling.callId,
+                scopedKey,
+                runId: dangling.runId,
                 projectId: dangling.projectId,
                 agentId: dangling.agentId,
                 question: dangling.question,
@@ -7068,8 +6478,15 @@ export class WorkbenchStore {
       }
       case 'tool.approval_required': {
         this.batcher.flushNow();
+        const scopedKey = buildInteractionScopedKey(
+          envelope.projectId,
+          envelope.agentId,
+          envelope.runId,
+          payload.callId
+        );
         const approval: PendingToolApproval = {
           callId: payload.callId,
+          scopedKey,
           projectId: envelope.projectId,
           agentId: envelope.agentId,
           runId: envelope.runId,
@@ -7084,7 +6501,7 @@ export class WorkbenchStore {
             a.agentId === envelope.agentId ? { ...a, lifecycleState: 'AWAITING_APPROVAL' } : a
           ),
           approvals: [
-            ...prev.approvals.filter((a) => a.callId !== payload.callId),
+            ...prev.approvals.filter((a) => resolveInteractionScopedKey(a) !== scopedKey),
             approval
           ]
         }));
@@ -7098,10 +6515,16 @@ export class WorkbenchStore {
         break;
       }
       case 'tool.approval_resolved': {
+        const scopedKey = buildInteractionScopedKey(
+          envelope.projectId,
+          envelope.agentId,
+          envelope.runId,
+          payload.callId
+        );
         this.setState((prev) => ({
           ...prev,
           approvals: prev.approvals.map((a) =>
-            a.callId === payload.callId
+            resolveInteractionScopedKey(a) === scopedKey
               ? {
                   ...a,
                   status: payload.approved ? 'approved' : 'rejected',
@@ -7177,11 +6600,17 @@ export class WorkbenchStore {
             });
           }
 
+          const startedScopedKey = buildInteractionScopedKey(
+            envelope.projectId,
+            envelope.agentId,
+            envelope.runId,
+            payload.callId
+          );
           return {
             ...prev,
             messages: nextMessages,
             approvals: prev.approvals.map((a) =>
-              a.callId === payload.callId && a.status === 'pending'
+              resolveInteractionScopedKey(a) === startedScopedKey && a.status === 'pending'
                 ? { ...a, status: 'approved' }
                 : a
             ),
@@ -7204,10 +6633,17 @@ export class WorkbenchStore {
       }
       case 'tool.finished': {
         this.batcher.flushNow();
+        const finishedScopedKey = buildInteractionScopedKey(
+          envelope.projectId,
+          envelope.agentId,
+          envelope.runId,
+          payload.callId
+        );
         this.setState((prev) => {
           const nextMessages = prev.messages.map((m) => {
             if (
               m.agentId !== envelope.agentId ||
+              (m.runId !== undefined && m.runId !== envelope.runId) ||
               !m.toolSteps ||
               !m.toolSteps.some((s) => s.callId === payload.callId)
             ) {
@@ -7238,7 +6674,7 @@ export class WorkbenchStore {
             ...prev,
             messages: nextMessages,
             approvals: prev.approvals.map((a) =>
-              a.callId === payload.callId && a.status === 'pending'
+              resolveInteractionScopedKey(a) === finishedScopedKey && a.status === 'pending'
                 ? { ...a, status: !payload.ok ? 'rejected' : 'approved' }
                 : a
             ),
@@ -7373,8 +6809,15 @@ export class WorkbenchStore {
       }
       case 'interaction.choice_requested': {
         this.batcher.flushNow();
+        const scopedKey = buildInteractionScopedKey(
+          envelope.projectId,
+          envelope.agentId,
+          envelope.runId,
+          payload.callId
+        );
         const choice: PendingUserChoice = {
           callId: payload.callId,
+          scopedKey,
           projectId: envelope.projectId,
           agentId: envelope.agentId,
           runId: envelope.runId,
@@ -7385,11 +6828,14 @@ export class WorkbenchStore {
           requestedAt: envelope.timestamp
         };
         this.setState((prev) => {
-          if (prev.resolvedChoicesByCallId[payload.callId]) {
+          if (prev.resolvedChoicesByCallId[scopedKey]) {
             return prev;
           }
           const existing = prev.pendingChoicesByAgent[envelope.agentId] ?? [];
-          const nextList = [...existing.filter((item) => item.callId !== payload.callId), choice];
+          const nextList = [
+            ...existing.filter((item) => resolveInteractionScopedKey(item) !== scopedKey),
+            choice
+          ];
           return {
             ...prev,
             pendingChoicesByAgent: {
@@ -7408,11 +6854,21 @@ export class WorkbenchStore {
         break;
       }
       case 'interaction.choice_resolved': {
+        const scopedKey = buildInteractionScopedKey(
+          envelope.projectId,
+          envelope.agentId,
+          envelope.runId,
+          payload.callId
+        );
         this.setState((prev) => {
           const existingList = prev.pendingChoicesByAgent[envelope.agentId] ?? [];
-          const pending = existingList.find((item) => item.callId === payload.callId);
-          const remaining = existingList.filter((item) => item.callId !== payload.callId);
-          const priorResolved = prev.resolvedChoicesByCallId[payload.callId];
+          const pending = existingList.find(
+            (item) => resolveInteractionScopedKey(item) === scopedKey
+          );
+          const remaining = existingList.filter(
+            (item) => resolveInteractionScopedKey(item) !== scopedKey
+          );
+          const priorResolved = prev.resolvedChoicesByCallId[scopedKey];
           const options = pending?.options ?? priorResolved?.options ?? [];
           const question = pending?.question ?? priorResolved?.question ?? '';
           const customText =
@@ -7421,6 +6877,8 @@ export class WorkbenchStore {
               : undefined;
           const resolved: ResolvedUserChoice = {
             callId: payload.callId,
+            scopedKey,
+            runId: envelope.runId,
             projectId: envelope.projectId,
             agentId: envelope.agentId,
             question,
@@ -7439,7 +6897,7 @@ export class WorkbenchStore {
                 : omitRecordKey(prev.pendingChoicesByAgent, envelope.agentId),
             resolvedChoicesByCallId: {
               ...prev.resolvedChoicesByCallId,
-              [payload.callId]: resolved
+              [scopedKey]: resolved
             }
           };
         });
@@ -7651,6 +7109,11 @@ export class WorkbenchStore {
             continue;
           }
           const isTurnTransition = current.turn !== batch.turn;
+          const incomingTurnStreamId = batch.runId
+            ? `stream-${batch.agentId}-${batch.runId}-${batch.turn}`
+            : `stream-${batch.agentId}-${batch.turn}`;
+          const shouldRecordLastMessageId =
+            isTurnTransition || current.id !== incomingTurnStreamId;
           const nextThinking =
             batch.channel === 'thinking'
               ? current.thinking && current.thinking.length > 0 && isTurnTransition
@@ -7665,6 +7128,7 @@ export class WorkbenchStore {
               : current.text;
           const updatedMsg: ChatTurnMessage = {
             ...current,
+            ...(shouldRecordLastMessageId ? { lastMessageId: incomingTurnStreamId } : {}),
             turn: batch.turn,
             thinking: nextThinking,
             text: nextText,
@@ -7701,144 +7165,37 @@ export class WorkbenchStore {
     prompt: string,
     runId: string
   ): void {
-    const agent = this.state.agents.find((a) => a.agentId === agentId);
-    const model = this.state.models.find((m) => m.id === agent?.modelId) ?? this.state.models[0];
-    const effectiveLimit = model?.effectiveContextLimit ?? 180_000;
-    const triggerThreshold = model ? computeTriggerThreshold(model) : 163_616;
-    const priorTurn = sortInspectorTurnsDesc(
-      this.state.inspectorTurns.filter((t) => t.agentId === agentId)
-    )[0];
-    const estimatedInputTokens = Math.min(
-      Math.round(triggerThreshold * 0.94),
-      (priorTurn?.estimatedInputTokens ?? 42_000) + Math.max(1_240, prompt.length * 14)
-    );
-
-    const turnId = `demo-turn-${agentId}-${runId}-${turn}`;
-    const newTelemetry: InspectorTurnTelemetry = {
-      id: turnId,
-      projectId,
-      agentId,
-      runId,
-      turn,
-      modelId: model?.id ?? 'claude-sonnet-4-5',
-      estimatedInputTokens,
-      calibrationFactor: 1.028,
-      effectiveContextLimit: effectiveLimit,
-      triggerThreshold,
-      cacheBreakpoints: [0, 1, 2],
-      timestamp: Date.now(),
-      requestSnapshot: {
-        url: `${model?.baseUrl ?? 'https://api.anthropic.com/v1'}/messages`,
-        headers: {
-          'content-type': 'application/json',
-          authorization: 'Bearer [REDACTED]'
+    runDemoStreamingTurn(
+      {
+        getAgents: () => this.state.agents,
+        getModels: () => this.state.models,
+        getInspectorTurns: () => this.state.inspectorTurns,
+        batcher: this.batcher,
+        registerTimer: (timer) => {
+          this.demoStreamTimers.add(timer);
         },
-        body: {
-          model: model?.id ?? 'claude-sonnet-4-5',
-          stream: true,
-          cache_breakpoints: [0, 1, 2],
-          user_prompt_preview: prompt.slice(0, 120)
+        deleteTimer: (timer) => {
+          this.demoStreamTimers.delete(timer);
+        },
+        clearPromptRunId: (id) => {
+          this.promptByRunId.delete(id);
+        },
+        appendTelemetry: (telemetry) => {
+          this.setState((prev) => ({
+            ...prev,
+            inspectorTurns: [...prev.inspectorTurns, telemetry],
+            selectedInspectorTurnId: telemetry.id
+          }));
+        },
+        finishDemoTurn: (params) => {
+          this.setState((prev) => ({
+            ...prev,
+            ...buildDemoTurnCompletionPatch(prev, params)
+          }));
         }
-      }
-    };
-
-    this.setState((prev) => ({
-      ...prev,
-      inspectorTurns: [...prev.inspectorTurns, newTelemetry],
-      selectedInspectorTurnId: turnId
-    }));
-
-    const thinkingChunks = [
-      'Checking Tier-0 anchors and active KB temporal filter (status=active)... ',
-      'Segment 1-3 prefix cache aligned; estimating token headroom under sweet-spot budget.'
-    ];
-    const citationRef =
-      projectId === 'proj-telemetry-sdk'
-        ? '[[cite:doc-tel-spec-v1#L18-L32]]'
-        : '[[cite:doc-sec-v3#L42-L58]]';
-
-    const replyChunks = [
-      'Acknowledged — running inside isolated project scope `',
-      projectId,
-      '` with 60fps rAF stream batching.\n\n',
-      'Per the active governing specification ',
-      citationRef,
-      ', every state mutation stays strictly bounded by the configured sweet-spot trigger (',
-      `${triggerThreshold.toLocaleString()} tokens`,
-      ') while preserving prefix-cache byte alignment across turns.'
-    ];
-
-    let delay = 40;
-    for (const chunk of thinkingChunks) {
-      const timer = setTimeout(() => {
-        this.demoStreamTimers.delete(timer);
-        this.batcher.push({
-          projectId,
-          agentId,
-          runId,
-          turn,
-          channel: 'thinking',
-          delta: chunk,
-          timestamp: Date.now()
-        });
-      }, delay);
-      this.demoStreamTimers.add(timer);
-      delay += 55;
-    }
-
-    for (const chunk of replyChunks) {
-      const timer = setTimeout(() => {
-        this.demoStreamTimers.delete(timer);
-        this.batcher.push({
-          projectId,
-          agentId,
-          runId,
-          turn,
-          channel: 'text',
-          delta: chunk,
-          timestamp: Date.now()
-        });
-      }, delay);
-      this.demoStreamTimers.add(timer);
-      delay += 45;
-    }
-
-    const doneTimer = setTimeout(() => {
-      this.demoStreamTimers.delete(doneTimer);
-      this.batcher.flushNow();
-      this.promptByRunId.delete(runId);
-      const cacheReadTokens = Math.round(estimatedInputTokens * 0.875);
-      this.setState((prev) => ({
-        ...prev,
-        agents: prev.agents.map((a) =>
-          a.agentId === agentId ? { ...a, lifecycleState: 'WAITING' } : a
-        ),
-        agentActivityById: omitRecordKey(prev.agentActivityById, agentId),
-        messages: prev.messages.map((m) =>
-          m.agentId === agentId && m.runId === runId && m.turn === turn && m.role === 'assistant'
-            ? { ...m, streaming: false }
-            : m
-        ),
-        inspectorTurns: prev.inspectorTurns.map((t) =>
-          t.id === turnId
-            ? {
-                ...t,
-                usage: {
-                  inputTokens: estimatedInputTokens,
-                  cacheReadTokens,
-                  cacheWriteTokens: 1_920,
-                  outputTokens: 312,
-                  reasoningTokens: 118
-                },
-                stopReason: 'end_turn',
-                ttftMs: 340,
-                totalLatencyMs: 1_180
-              }
-            : t
-        )
-      }));
-    }, delay + 50);
-    this.demoStreamTimers.add(doneTimer);
+      },
+      { projectId, agentId, turn, prompt, runId }
+    );
   }
 
   private async refreshLiveProject(projectId: string): Promise<void> {
@@ -7964,30 +7321,55 @@ export class WorkbenchStore {
     }
   }
 
+  getProjectCursors(): Record<string, number> {
+    const merged: Record<string, number> = {
+      ...this.state.lastSeenSeqByProject
+    };
+    for (const [projId, seq] of this.latestSeqByProject.entries()) {
+      merged[projId] = Math.max(merged[projId] ?? 0, seq);
+    }
+    return merged;
+  }
+
+  private async reconcileAfterReconnect(): Promise<void> {
+    if (this.disposed || this.state.connectionMode !== 'live' || !this.client) {
+      return;
+    }
+    const activeAgent = this.state.agents.find((a) => a.agentId === this.state.activeAgentId);
+    if (!activeAgent) {
+      return;
+    }
+    await this.hydrateAgentHistory(activeAgent.projectId, activeAgent.agentId).catch(
+      () => undefined
+    );
+    void this.refreshSwarmSession(activeAgent.agentId).catch(() => undefined);
+    if (activeAgent.projectId !== GENERAL_PROJECT_ID) {
+      void this.refreshWorkspaceDiff(activeAgent.agentId);
+    }
+  }
+
   private connectProjectStream(projectId: string): void {
     if (!this.client) {
       return;
     }
     // Single multiplexed global SSE connection: switching projects NEVER tears down or opens
-    // extra WKWebView HTTP/1.1 connections (preventing 6-connection pool exhaustion).
+    // extra connections, and every connect/reconnect forwards `X-Fugue-Project-Cursors`
+    // for zero-gap offline event replay (`ARCH-01` / `P1-13`).
     if (this.activeSubscription && this.activeStreamProjectId === GLOBAL_SSE_SCOPE) {
       return;
     }
     this.activeSubscription?.close();
     this.activeStreamProjectId = GLOBAL_SSE_SCOPE;
 
-    const mergedSeqByProject: Record<string, number> = {
-      ...this.state.lastSeenSeqByProject
-    };
-    for (const [projId, seq] of this.latestSeqByProject.entries()) {
-      mergedSeqByProject[projId] = Math.max(mergedSeqByProject[projId] ?? 0, seq);
-    }
-
     this.activeSubscription = this.client.subscribeAllEvents({
       fallbackProjectId: projectId || GENERAL_PROJECT_ID,
-      lastSeenSeqByProject: mergedSeqByProject,
+      lastSeenSeqByProject: this.getProjectCursors(),
+      getProjectCursors: () => this.getProjectCursors(),
       maxReconnectAttempts: Number.POSITIVE_INFINITY,
       onEnvelope: (envelope) => this.ingestEnvelope(envelope),
+      onReconnect: () => {
+        void this.reconcileAfterReconnect();
+      },
       onStatusChange: (streamStatus) => {
         this.setState((prev) => ({ ...prev, streamStatus }));
       },

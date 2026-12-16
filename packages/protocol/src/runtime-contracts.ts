@@ -14,6 +14,8 @@ export type ProviderStopReason =
   | 'tool_calls'
   | 'max_tokens'
   | 'stop_sequence'
+  | 'interrupted'
+  | 'protocol_error'
   | 'error';
 
 export type ProviderStreamChunk =
@@ -33,7 +35,7 @@ export type ProviderStreamChunk =
   | { type: 'tool_call_args_delta'; index: number; argsDelta: string }
   | { type: 'tool_call_end'; index: number }
   | { type: 'usage'; usage: TokenUsage }
-  | { type: 'done'; stopReason: ProviderStopReason };
+  | { type: 'done'; stopReason: ProviderStopReason; error?: string };
 
 export class ContextOverflowError extends Error {
   readonly statusCode: number;
@@ -165,6 +167,7 @@ export interface PostToolVerificationHook {
 export interface TraceRecorder {
   appendEvent(envelope: EventEnvelope): Promise<void>;
   appendRawRecord?(record: Record<string, unknown>): Promise<void>;
+  flush?(): Promise<void>;
 }
 
 export interface Tier0AnchorStore {

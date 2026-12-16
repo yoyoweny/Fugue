@@ -61,6 +61,25 @@ export interface DesktopPtySpawnParams {
   cwd: string;
   cols?: number;
   rows?: number;
+  forceRestart?: boolean;
+}
+
+export interface DesktopPtyAttachResult {
+  attached: boolean;
+  bufferedOutput: string;
+  exitedCode: number | null;
+}
+
+export interface DesktopFindInPageOptions {
+  forward?: boolean;
+  findNext?: boolean;
+  matchCase?: boolean;
+}
+
+export interface DesktopFoundInPageEvent {
+  activeMatchOrdinal: number;
+  matches: number;
+  finalUpdate: boolean;
 }
 
 export interface DesktopPtyOutputEvent {
@@ -104,6 +123,11 @@ export interface FugueDesktopApi {
   pickWorkspaceDirectory(): Promise<string | null>;
   pickKbFile(): Promise<PickedKbFileResult | null>;
 
+  // Native find-in-page (`Cmd/Ctrl+F`)
+  findInPage?(text: string, options?: DesktopFindInPageOptions): Promise<number>;
+  stopFindInPage?(action?: 'clearSelection' | 'keepSelection' | 'activateSelection'): Promise<void>;
+  onFoundInPage?(listener: (result: DesktopFoundInPageEvent) => void): () => void;
+
   // Native menu bar
   setMenuLocale(locale: string): Promise<void>;
   onMenuAction(listener: (actionId: string) => void): () => void;
@@ -121,15 +145,19 @@ export interface FugueDesktopApi {
   browserTabNavigate(params: DesktopBrowserTabNavigateParams): Promise<void>;
   browserTabAction(params: DesktopBrowserTabActionParams): Promise<void>;
   browserTabClose(tabId: string): Promise<void>;
+  browserCloseTabs?(tabIds: string[]): Promise<void>;
+  browserCapturePreview?(tabId: string): Promise<string | null>;
   browserHideAll(): Promise<void>;
   onBrowserUrlChanged(listener: (event: DesktopBrowserUrlChangedEvent) => void): () => void;
   onBrowserTitleChanged(listener: (event: DesktopBrowserTitleChangedEvent) => void): () => void;
 
-  // Native interactive PTY terminal (`@lydell/node-pty`)
-  ptySpawn(params: DesktopPtySpawnParams): Promise<void>;
+  // Native persistent interactive PTY terminal (`@lydell/node-pty`)
+  ptySpawn(params: DesktopPtySpawnParams): Promise<DesktopPtyAttachResult | void>;
   ptyWrite(sessionId: string, data: string): Promise<void>;
   ptyResize(sessionId: string, cols: number, rows: number): Promise<void>;
   ptyKill(sessionId: string): Promise<void>;
+  ptyKillSessions?(sessionIds: string[]): Promise<void>;
+  ptyKillPrefix?(prefix: string): Promise<void>;
   onPtyOutput(listener: (event: DesktopPtyOutputEvent) => void): () => void;
   onPtyExit(listener: (event: DesktopPtyExitEvent) => void): () => void;
 }

@@ -1,6 +1,8 @@
 import {
   ALL_REASONING_EFFORTS,
+  buildScopedModelKey,
   DEFAULT_REASONING_EFFORTS,
+  normalizeProviderBaseUrl,
   resolveModelThinkingSupport,
   validateSweetSpotConfig,
   type ExplicitReasoningEffort,
@@ -623,12 +625,26 @@ function cloneModelProfile(profile: ModelProfile): ModelProfile {
   };
 }
 
+export interface ScopedModelLookup {
+  modelId: string;
+  accountId?: string;
+  providerId?: string;
+  provider?: ProviderFamily;
+  dialect?: ProviderDialect;
+  baseUrl?: string;
+}
+
 /**
  * Central registry of model physical specifications and user-configurable
  * sweet-spot context budgets (`effectiveContextLimit`).
+ *
+ * Maintains composite `(accountId, baseUrl, modelId)` indexing (`P1-16`) so custom
+ * endpoints with colliding model names never silently inherit official `trustDomain`
+ * or clearance tiers while preserving backward-compatible `get(id)` lookup.
  */
 export class ModelRegistry {
   private readonly profiles = new Map<string, ModelProfile>();
+  private readonly scopedProfiles = new Map<string, ModelProfile>();
 
   constructor(initialProfiles: readonly ModelProfile[] = BUILTIN_MODEL_PROFILES) {
     for (const profile of initialProfiles) {
@@ -641,12 +657,66 @@ export class ModelRegistry {
     return profile ? cloneModelProfile(profile) : undefined;
   }
 
+  /**
+   * Resolves a model profile by composite `(accountId, baseUrl, modelId)` key (`P1-16`).
+   * When an explicit `baseUrl` or `accountId === 'custom'` is specified and does NOT match
+   * any registered scoped profile, returns `undefined` instead of silently inheriting an
+   * official model's `trustDomain` / clearance tier.
+   */
+  getScoped(lookup: ScopedModelLookup): ModelProfile | undefined {
+    const exactKey = buildScopedModelKey(lookup);
+    const exact = this.scopedProfiles.get(exactKey);
+    if (exact) {
+      return cloneModelProfile(exact);
+    }
+
+    const normalizedUrl = normalizeProviderBaseUrl(lookup.baseUrl);
+    const rawAccount = (lookup.accountId ?? lookup.providerId ?? '').trim().toLowerCase();
+
+    // If caller specified a concrete endpoint URL, require exact URL match to prevent trust-tier spoofing.
+    if (normalizedUrl.length > 0) {
+      return undefined;
+    }
+
+    // If caller specified an explicit account without URL, match only profiles belonging to that account.
+    if (rawAccount.length > 0 && rawAccount !== 'openai-compat') {
+      const targetModelId = lookup.modelId.trim();
+      for (const candidate of this.scopedProfiles.values()) {
+        if (candidate.id !== targetModelId) {
+          continue;
+        }
+        const candidateKey = buildScopedModelKey({
+          modelId: candidate.id,
+          providerId: candidate.providerId,
+          provider: candidate.provider,
+          dialect: candidate.dialect,
+          baseUrl: candidate.baseUrl
+        });
+        if (candidateKey.startsWith(`${rawAccount}::`)) {
+          return cloneModelProfile(candidate);
+        }
+      }
+      return undefined;
+    }
+
+    const fallback = this.profiles.get(lookup.modelId.trim());
+    return fallback ? cloneModelProfile(fallback) : undefined;
+  }
+
   has(id: string): boolean {
     return this.profiles.has(id);
   }
 
+  hasScoped(lookup: ScopedModelLookup): boolean {
+    return this.getScoped(lookup) !== undefined;
+  }
+
   list(): ModelProfile[] {
     return Array.from(this.profiles.values(), (profile) => cloneModelProfile(profile));
+  }
+
+  listScoped(): ModelProfile[] {
+    return Array.from(this.scopedProfiles.values(), (profile) => cloneModelProfile(profile));
   }
 
   register(profile: ModelProfile): ModelProfile {
@@ -655,7 +725,39 @@ export class ModelRegistry {
     }
     validateSweetSpotConfig(profile);
     const stored = cloneModelProfile(profile);
+    const scopedKey = buildScopedModelKey({
+      modelId: stored.id,
+      providerId: stored.providerId,
+      provider: stored.provider,
+      dialect: stored.dialect,
+      baseUrl: stored.baseUrl
+    });
     this.profiles.set(stored.id, stored);
+    this.scopedProfiles.set(scopedKey, stored);
+    return cloneModelProfile(stored);
+  }
+
+  /**
+   * Registers a profile under its composite `(accountId, baseUrl, modelId)` key without
+   * overwriting an existing differently-scoped profile that happens to share the same `id`.
+   */
+  registerScoped(profile: ModelProfile): ModelProfile {
+    if (!profile.id || profile.id.trim().length === 0) {
+      throw new Error('ModelProfile.id must be a non-empty string');
+    }
+    validateSweetSpotConfig(profile);
+    const stored = cloneModelProfile(profile);
+    const scopedKey = buildScopedModelKey({
+      modelId: stored.id,
+      providerId: stored.providerId,
+      provider: stored.provider,
+      dialect: stored.dialect,
+      baseUrl: stored.baseUrl
+    });
+    this.scopedProfiles.set(scopedKey, stored);
+    if (!this.profiles.has(stored.id)) {
+      this.profiles.set(stored.id, stored);
+    }
     return cloneModelProfile(stored);
   }
 
@@ -670,6 +772,48 @@ export class ModelRegistry {
     };
     validateSweetSpotConfig(updated);
     this.profiles.set(id, updated);
+    const scopedKey = buildScopedModelKey({
+      modelId: updated.id,
+      providerId: updated.providerId,
+      provider: updated.provider,
+      dialect: updated.dialect,
+      baseUrl: updated.baseUrl
+    });
+    this.scopedProfiles.set(scopedKey, updated);
+    return cloneModelProfile(updated);
+  }
+
+  setScopedEffectiveContextLimit(lookup: ScopedModelLookup, limit: number): ModelProfile {
+    const existing = this.getScoped(lookup);
+    if (!existing) {
+      throw new Error(`Unknown scoped model profile: ${buildScopedModelKey(lookup)}`);
+    }
+    const updated: ModelProfile = {
+      ...cloneModelProfile(existing),
+      effectiveContextLimit: limit
+    };
+    validateSweetSpotConfig(updated);
+    const scopedKey = buildScopedModelKey({
+      modelId: updated.id,
+      providerId: updated.providerId,
+      provider: updated.provider,
+      dialect: updated.dialect,
+      baseUrl: updated.baseUrl
+    });
+    this.scopedProfiles.set(scopedKey, updated);
+    const legacy = this.profiles.get(updated.id);
+    if (
+      legacy &&
+      buildScopedModelKey({
+        modelId: legacy.id,
+        providerId: legacy.providerId,
+        provider: legacy.provider,
+        dialect: legacy.dialect,
+        baseUrl: legacy.baseUrl
+      }) === scopedKey
+    ) {
+      this.profiles.set(updated.id, updated);
+    }
     return cloneModelProfile(updated);
   }
 }

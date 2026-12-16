@@ -3573,4 +3573,294 @@ describe('@fugue/providers URL normalization, non-chat filtering, effort safety,
     expect((timeoutCaught as Error).message).toMatch(/stalled.*40ms/i);
     expect(stalledStreamCancelled).toBe(true);
   });
+
+  it('serializes canonical image blocks natively across OpenAI, Anthropic, and Gemini adapters (UX-03)', async () => {
+    const imageMessage: CanonicalMessage = {
+      id: 'u_img',
+      role: 'user',
+      turnIndex: 1,
+      blocks: [
+        { type: 'text', text: 'Describe this diagram.' },
+        {
+          type: 'image',
+          mimeType: 'image/png',
+          dataBase64: 'iVBORw0KGgoAAAANSUhEUg==',
+          fileName: 'arch.png'
+        }
+      ],
+      createdAt: 1
+    };
+
+    const openaiBodies: Array<Record<string, unknown>> = [];
+    const openaiAdapter = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('fixture-openai-key'),
+      fetchImpl: async (_url, init) => {
+        openaiBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]);
+      }
+    });
+    const registry = new ModelRegistry();
+    await collectChunks(
+      openaiAdapter.streamInference({
+        model: registry.get('gpt-4o')!,
+        messages: [imageMessage],
+        tools: []
+      })
+    );
+    const openaiMessages = openaiBodies[0]?.messages as Array<{ role: string; content: unknown }>;
+    expect(openaiMessages[0]?.content).toEqual([
+      { type: 'text', text: 'Describe this diagram.' },
+      {
+        type: 'image_url',
+        image_url: { url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==' }
+      }
+    ]);
+
+    const anthropicBodies: Array<Record<string, unknown>> = [];
+    const anthropicAdapter = new AnthropicAdapter({
+      auth: new ApiKeyAuth('fixture-ant-key', { headerName: 'x-api-key', prefix: '' }),
+      fetchImpl: async (_url, init) => {
+        anthropicBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        ]);
+      }
+    });
+    await collectChunks(
+      anthropicAdapter.streamInference({
+        model: registry.get('claude-sonnet-4-5')!,
+        messages: [imageMessage],
+        tools: []
+      })
+    );
+    const antMessages = anthropicBodies[0]?.messages as Array<{ role: string; content: unknown }>;
+    expect(antMessages[0]?.content).toEqual([
+      { type: 'text', text: 'Describe this diagram.' },
+      {
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: 'image/png',
+          data: 'iVBORw0KGgoAAAANSUhEUg=='
+        }
+      }
+    ]);
+
+    const geminiBodies: Array<Record<string, unknown>> = [];
+    const geminiAdapter = new GeminiAdapter({
+      auth: new ApiKeyAuth('fixture-gem-key', { headerName: 'x-goog-api-key', prefix: '' }),
+      fetchImpl: async (_url, init) => {
+        geminiBodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+        return createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'
+        ]);
+      }
+    });
+    await collectChunks(
+      geminiAdapter.streamInference({
+        model: registry.get('gemini-2.5-pro')!,
+        messages: [imageMessage],
+        tools: []
+      })
+    );
+    const gemContents = geminiBodies[0]?.contents as Array<{ role: string; parts: unknown }>;
+    expect(gemContents[0]?.parts).toEqual([
+      { text: 'Describe this diagram.' },
+      {
+        inlineData: {
+          mimeType: 'image/png',
+          data: 'iVBORw0KGgoAAAANSUhEUg=='
+        }
+      }
+    ]);
+  });
+
+  it('rejects HTTP 200 HTML gateway errors and flags premature EOF as interrupted across adapters (P1-14)', async () => {
+    const registry = new ModelRegistry();
+    const baseMsg: CanonicalMessage[] = [
+      { id: 'u1', role: 'user', turnIndex: 1, blocks: [{ type: 'text', text: 'hi' }], createdAt: 1 }
+    ];
+
+    // 1. OpenAI: HTTP 200 text/html rejected as ProviderHttpError
+    const openaiHtml = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('fixture-key'),
+      fetchImpl: async () =>
+        new Response('<!DOCTYPE html><html><body>502 Bad Gateway</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' }
+        })
+    });
+    await expect(
+      collectChunks(
+        openaiHtml.streamInference({ model: registry.get('gpt-4o')!, messages: baseMsg, tools: [] })
+      )
+    ).rejects.toThrow(ProviderHttpError);
+
+    // 2. OpenAI: HTTP 200 disguised HTML body under text/event-stream also rejected
+    const openaiDisguisedHtml = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('fixture-key'),
+      fetchImpl: async () =>
+        createSseResponse(['<!DOCTYPE html><html><body>Gateway Login</body></html>'])
+    });
+    await expect(
+      collectChunks(
+        openaiDisguisedHtml.streamInference({
+          model: registry.get('gpt-4o')!,
+          messages: baseMsg,
+          tools: []
+        })
+      )
+    ).rejects.toThrow(ProviderHttpError);
+
+    // 3. OpenAI: Premature EOF without [DONE] or finish_reason yields stopReason: 'interrupted'
+    const openaiTruncated = new OpenAICompatAdapter({
+      auth: new ApiKeyAuth('fixture-key'),
+      fetchImpl: async () =>
+        createSseResponse([
+          'data: {"choices":[{"index":0,"delta":{"content":"Halfway answer"},"finish_reason":null}]}\n\n'
+        ])
+    });
+    const openaiChunks = await collectChunks(
+      openaiTruncated.streamInference({
+        model: registry.get('gpt-4o')!,
+        messages: baseMsg,
+        tools: []
+      })
+    );
+    const openaiDone = openaiChunks.at(-1);
+    expect(openaiDone?.type).toBe('done');
+    if (openaiDone?.type === 'done') {
+      expect(openaiDone.stopReason).toBe('interrupted');
+      expect(openaiDone.error).toContain('[DONE]');
+    }
+
+    // 4. Anthropic: Premature EOF without message_stop yields stopReason: 'interrupted'
+    const antTruncated = new AnthropicAdapter({
+      auth: new ApiKeyAuth('fixture-ant-key', { headerName: 'x-api-key', prefix: '' }),
+      fetchImpl: async () =>
+        createSseResponse([
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Cut off"}}\n\n'
+        ])
+    });
+    const antChunks = await collectChunks(
+      antTruncated.streamInference({
+        model: registry.get('claude-sonnet-4-5')!,
+        messages: baseMsg,
+        tools: []
+      })
+    );
+    const antDone = antChunks.at(-1);
+    expect(antDone?.type).toBe('done');
+    if (antDone?.type === 'done') {
+      expect(antDone.stopReason).toBe('interrupted');
+      expect(antDone.error).toContain('message_stop');
+    }
+
+    // 5. Gemini: Premature EOF without finishReason yields stopReason: 'interrupted'
+    const gemTruncated = new GeminiAdapter({
+      auth: new ApiKeyAuth('fixture-gem-key', { headerName: 'x-goog-api-key', prefix: '' }),
+      fetchImpl: async () =>
+        createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Cut off"}]}}]}\n\n'
+        ])
+    });
+    const gemChunks = await collectChunks(
+      gemTruncated.streamInference({
+        model: registry.get('gemini-2.5-pro')!,
+        messages: baseMsg,
+        tools: []
+      })
+    );
+    const gemDone = gemChunks.at(-1);
+    expect(gemDone?.type).toBe('done');
+    if (gemDone?.type === 'done') {
+      expect(gemDone.stopReason).toBe('interrupted');
+      expect(gemDone.error).toContain('finishReason');
+    }
+  });
+
+  it('generates collision-free UUID-backed fallback tool call IDs in GeminiAdapter (P1-11)', async () => {
+    const registry = new ModelRegistry();
+    const adapter = new GeminiAdapter({
+      auth: new ApiKeyAuth('fixture-gem-key', { headerName: 'x-goog-api-key', prefix: '' }),
+      fetchImpl: async () =>
+        createSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.ts"}}}]},"finishReason":"STOP"}]}\n\n'
+        ])
+    });
+    const req: InferenceRequest = {
+      model: registry.get('gemini-2.5-pro')!,
+      messages: [
+        { id: 'u1', role: 'user', turnIndex: 1, blocks: [{ type: 'text', text: 'read' }], createdAt: 1 }
+      ],
+      tools: []
+    };
+
+    const run1 = await collectChunks(adapter.streamInference(req));
+    const run2 = await collectChunks(adapter.streamInference(req));
+    const call1 = run1.find((c) => c.type === 'tool_call_start');
+    const call2 = run2.find((c) => c.type === 'tool_call_start');
+
+    expect(call1?.type).toBe('tool_call_start');
+    expect(call2?.type).toBe('tool_call_start');
+    if (call1?.type === 'tool_call_start' && call2?.type === 'tool_call_start') {
+      expect(call1.callId).toMatch(/^gemini_call_[0-9a-f]{8}_0$/);
+      expect(call2.callId).toMatch(/^gemini_call_[0-9a-f]{8}_0$/);
+      expect(call1.callId).not.toBe(call2.callId);
+    }
+  });
+
+  it('isolates custom endpoints via composite (accountId, baseUrl, modelId) lookup in ModelRegistry (P1-16)', () => {
+    const registry = new ModelRegistry();
+    const official = registry.getScoped({
+      accountId: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      modelId: 'gpt-4o'
+    });
+    expect(official?.trustDomain).toBe('public_cloud');
+
+    // Unregistered third-party relay sharing modelId 'gpt-4o' MUST NOT inherit official profile
+    const unknownRelay = registry.getScoped({
+      accountId: 'custom',
+      baseUrl: 'https://relay.example.invalid/v1',
+      modelId: 'gpt-4o'
+    });
+    expect(unknownRelay).toBeUndefined();
+
+    // Explicitly registering a private local endpoint under 'gpt-4o' isolates cleanly without clobbering official OpenAI
+    registry.registerScoped({
+      id: 'gpt-4o',
+      displayName: 'Local Enterprise Proxy GPT-4o',
+      provider: 'openai-compat',
+      providerId: 'enterprise-local',
+      dialect: 'openai-standard',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 100_000,
+      maxOutputTokens: 16_384,
+      capabilities: { tools: true, thinking: false, vision: true, promptCaching: false },
+      trustDomain: 'private_local'
+    });
+
+    const localScoped = registry.getScoped({
+      accountId: 'enterprise-local',
+      baseUrl: 'http://127.0.0.1:8080/v1/',
+      modelId: 'gpt-4o'
+    });
+    expect(localScoped?.trustDomain).toBe('private_local');
+    expect(localScoped?.effectiveContextLimit).toBe(100_000);
+
+    // Official OpenAI gpt-4o remains intact and unaffected
+    const officialAfter = registry.getScoped({
+      accountId: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      modelId: 'gpt-4o'
+    });
+    expect(officialAfter?.trustDomain).toBe('public_cloud');
+    expect(officialAfter?.effectiveContextLimit).toBe(128_000);
+  });
 });

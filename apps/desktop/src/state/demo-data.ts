@@ -6,6 +6,7 @@ import {
   type BlackboardTask,
   type BoardMessage,
   type BridgeStatusSummary,
+  type ChatImageAttachment,
   type CollabGroup,
   type CollabGroupMember,
   type ContextProjectionTelemetry,
@@ -73,6 +74,8 @@ export interface OpenWorkbenchTabSpec {
 
 export interface PendingUserChoice {
   callId: string;
+  /** Scoped composite key (`${projectId}:${agentId}:${runId}:${callId}`) preventing cross-turn/agent collisions. */
+  scopedKey?: string;
   projectId: string;
   agentId: string;
   runId: string;
@@ -85,6 +88,9 @@ export interface PendingUserChoice {
 
 export interface ResolvedUserChoice {
   callId: string;
+  /** Scoped composite key (`${projectId}:${agentId}:${runId}:${callId}`) preventing cross-turn/agent collisions. */
+  scopedKey?: string;
+  runId?: string;
   projectId: string;
   agentId: string;
   question: string;
@@ -114,6 +120,8 @@ export interface BridgeFallbackNotice {
 
 export interface ChatTurnMessage {
   id: string;
+  /** Final message/turn ID when multiple turns of one run merged into a single bubble (used as fork cutoff). */
+  lastMessageId?: string;
   agentId: string;
   projectId: string;
   runId?: string;
@@ -123,6 +131,8 @@ export interface ChatTurnMessage {
   turn: number;
   thinking?: string;
   text: string;
+  /** Optional multimodal image attachments submitted with user turns. */
+  attachments?: ChatImageAttachment[];
   toolSteps?: PersistedToolStep[];
   streaming?: boolean;
   fallbackNotice?: BridgeFallbackNotice;
@@ -150,6 +160,8 @@ export interface MultiAgentDiffCard {
 
 export interface PendingToolApproval {
   callId: string;
+  /** Scoped composite key (`${projectId}:${agentId}:${runId}:${callId}`) preventing cross-turn/agent collisions. */
+  scopedKey?: string;
   projectId: string;
   agentId: string;
   runId: string;

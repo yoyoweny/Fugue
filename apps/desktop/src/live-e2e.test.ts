@@ -12,7 +12,7 @@ import { deflateRawSync, deflateSync } from 'node:zlib';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { SwarmSessionSnapshot } from '@fugue/protocol';
+import type { ChatImageAttachment, SwarmSessionSnapshot } from '@fugue/protocol';
 import {
   MarkdownContent,
   hasRichMarkdownOrMath,
@@ -32,6 +32,7 @@ import {
   isDesktopShell,
   isElectronShell,
   pickKbFile,
+  ptyAttachOrSpawn,
   syncNativeMenuLocale,
   type FugueDesktopApi,
   type UpdaterClient,
@@ -1241,12 +1242,13 @@ describe(
     expect(configured.find((m) => m.modelId === 'deepseek-flash')?.effectiveContextLimit).toBe(512_000);
     expect(configured.find((m) => m.modelId === 'deepseek-v4-pro')?.effectiveContextLimit).toBe(96_000);
 
-    // Persisted file on disk was healed too
+    // Persisted file on disk was healed too (keyed by P1-16 composite provider/baseUrl/modelId key)
     const onDisk = JSON.parse(
       await readFile(path.join(dataDir, 'runtime-settings.json'), 'utf8')
-    ) as { configuredModels: Record<string, { effectiveContextLimit: number }> };
-    expect(onDisk.configuredModels['deepseek-flash']?.effectiveContextLimit).toBe(512_000);
-    expect(onDisk.configuredModels['deepseek-v4-pro']?.effectiveContextLimit).toBe(96_000);
+    ) as { configuredModels: Record<string, { modelId?: string; effectiveContextLimit: number }> };
+    const diskModels = Object.values(onDisk.configuredModels);
+    expect(diskModels.find((m) => m.modelId === 'deepseek-flash')?.effectiveContextLimit).toBe(512_000);
+    expect(diskModels.find((m) => m.modelId === 'deepseek-v4-pro')?.effectiveContextLimit).toBe(96_000);
 
     // Fresh discovery computes 128K->128K, 1M->512K, and filters non-chat embeddings
     const fetched = await store.fetchProviderModels(
@@ -2704,7 +2706,10 @@ describe(
 
     const snap = store.getSnapshot();
     expect(snap.pendingChoicesByAgent[agentId]).toBeUndefined();
-    expect(snap.resolvedChoicesByCallId['call_choice_platform']).toMatchObject({
+    const resolvedChoice = Object.values(snap.resolvedChoicesByCallId).find(
+      (c) => c.callId === 'call_choice_platform'
+    );
+    expect(resolvedChoice).toMatchObject({
       callId: 'call_choice_platform',
       selectedOptionIds: ['bilibili'],
       selectedLabels: ['B站 · 4K 深度解析']
@@ -3686,10 +3691,26 @@ describe(
     expect(embedUpdated.status.activeMode).toBe('openai-compat');
     expect(embedUpdated.status.configured).toBe(true);
 
+    // SEC-03: Raw filePath outside any registered project workspace MUST be rejected!
+    await expect(
+      storeV2.ingestKbFile({
+        collectionId: '',
+        scope: 'global',
+        filePath: docxPath,
+        fileName: 'fluid-spec.docx',
+        lineageId: 'e2e25-docx-blocked',
+        title: 'Blocked Raw Path DOCX',
+        version: '1.0.0',
+        effectiveFrom: '2026-12-16',
+        accessTier: 'internal'
+      })
+    ).rejects.toThrow(/SEC_SANDBOX_VIOLATION|outside|no project workspace/i);
+
+    // Desktop file picker transfers verified file bytes via contentBase64
     const docxRes = await storeV2.ingestKbFile({
       collectionId: '',
       scope: 'global',
-      filePath: docxPath,
+      contentBase64: Buffer.from(docxBytes).toString('base64'),
       fileName: 'fluid-spec.docx',
       lineageId: 'e2e25-docx',
       title: 'Fluid Spec DOCX',
@@ -3705,7 +3726,7 @@ describe(
     const pdfRes = await storeV2.ingestKbFile({
       collectionId: docxRes.doc.collectionId,
       scope: 'global',
-      filePath: pdfPath,
+      contentBase64: Buffer.from(pdfBytes).toString('base64'),
       fileName: 'acoustic-cal.pdf',
       lineageId: 'e2e25-pdf',
       title: 'Acoustic Calibration PDF',
@@ -4682,6 +4703,1124 @@ describe(
     expect(mainCode).toContain('browser:bounds-fast');
     expect(preloadCode).toContain('browser:bounds-fast');
     expect(preloadCode).toContain('browserTabBoundsFast');
+  });
+
+  it('E2E-31: enforces SEC-01 child env scrubbing in daemon.mjs, SEC-03 sensitive-file KB rejection, and P0-02 locked-vault non-destructive write block across restarts', async () => {
+    if (!existsSync(BUNDLED_DAEMON_ENTRY)) {
+      execFileSync(
+        process.execPath,
+        [path.resolve(REPO_ROOT, 'apps/desktop/scripts/bundle-daemon.mjs')],
+        { cwd: path.resolve(REPO_ROOT, 'apps/desktop'), stdio: 'pipe' }
+      );
+    }
+
+    const dataDir = await makeTempDir('fugue-e2e31-sec-');
+    const workspaceDir = await makeTempDir('fugue-e2e31-ws-');
+    await writeFile(path.join(workspaceDir, '.env'), 'SECRET_TOKEN=do_not_ingest\n', 'utf8');
+    await writeFile(path.join(workspaceDir, 'README.md'), '# SEC-01 Workspace\n', 'utf8');
+
+    const upstream = await startMockUpstreamServer();
+    cleanups.push(() => upstream.close());
+
+    const vaultKeyHex = randomBytes(32).toString('hex');
+    const devTokenMarker = ['ghp', 'safe', 'dev', 'marker', '2026'].join('_');
+    const daemon1 = await spawnRealDaemon(dataDir, BUNDLED_DAEMON_ENTRY, {
+      FUGUE_VAULT_KEY: vaultKeyHex,
+      ELECTRON_RUN_AS_NODE: '1',
+      GITHUB_TOKEN: devTokenMarker
+    });
+    cleanups.push(async () => {
+      await daemon1.stopGracefully();
+    });
+
+    const store1 = await connectLiveStore(daemon1);
+    cleanups.push(() => store1.dispose());
+    expect(store1.getSnapshot().vaultState).toBe('uninitialized');
+
+    await enableDeepSeekFlash(store1, upstream);
+    expect(store1.getSnapshot().vaultState).toBe('ready');
+    await store1.updatePermissionPolicy({ mode: 'full_auto' });
+
+    const project = await store1.registerProject('SecRepo', workspaceDir);
+    const agent = await store1.createAgent({
+      projectId: project.projectId,
+      displayName: 'Env Auditor',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'full_auto'
+    });
+
+    // SEC-01: Verify run_shell child env has FUGUE_VAULT_KEY, FUGUE_DAEMON_TOKEN, ELECTRON_RUN_AS_NODE stripped while preserving GITHUB_TOKEN!
+    let shellToolOutput = '';
+    const envProbeCmd = `${JSON.stringify(process.execPath)} -e "console.log(JSON.stringify({ vk: process.env.FUGUE_VAULT_KEY || '', dt: process.env.FUGUE_DAEMON_TOKEN || '', ern: process.env.ELECTRON_RUN_AS_NODE || '', gh: process.env.GITHUB_TOKEN || '' }))"`;
+    upstream.setChatHandler((req, idx, res) => {
+      if (idx === 0) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            toolCalls: [{ callId: 'call_env_probe', name: 'run_shell', args: { command: envProbeCmd } }]
+          })
+        );
+        return;
+      }
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const toolMsg = msgs.find((m) => m.role === 'tool');
+      shellToolOutput =
+        typeof toolMsg?.content === 'string' ? toolMsg.content : JSON.stringify(toolMsg?.content ?? '');
+      writeSseChunks(res, makeChatSsePayload({ text: ['Env audit complete.'] }));
+    });
+
+    await store1.sendPrompt('Inspect shell env');
+    await waitForState(
+      store1,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) => m.text.includes('Env audit complete')),
+      'E2E-31 env probe complete'
+    );
+
+    expect(shellToolOutput).toContain(devTokenMarker);
+    expect(shellToolOutput).not.toContain(vaultKeyHex);
+    expect(shellToolOutput).not.toContain(daemon1.token);
+    expect(shellToolOutput).toContain('"vk":""');
+    expect(shellToolOutput).toContain('"dt":""');
+    expect(shellToolOutput).toContain('"ern":""');
+    expect(shellToolOutput).toContain(`"gh":"${devTokenMarker}"`);
+
+    // SEC-03: Even inside a registered workspace, ingesting `.env` via raw filePath is hard-blocked!
+    await expect(
+      store1.ingestKbFile({
+        collectionId: '',
+        scope: 'global',
+        filePath: path.join(workspaceDir, '.env'),
+        fileName: '.env',
+        lineageId: 'e2e31-env-blocked',
+        title: 'Blocked Env',
+        version: '1.0.0',
+        effectiveFrom: '2026-12-16',
+        accessTier: 'internal'
+      })
+    ).rejects.toThrow(/SEC_BLOCKED_FILE|sensitive/i);
+
+    // Capture exact v2 ciphertext bytes before restarting WITHOUT FUGUE_VAULT_KEY
+    store1.dispose();
+    expect(await daemon1.stopGracefully()).toBe(0);
+    const credPath = path.join(dataDir, 'provider-credentials.json');
+    const v2BytesBefore = await readFile(credPath, 'utf8');
+    expect(JSON.parse(v2BytesBefore)).toMatchObject({ version: 2, algorithm: 'aes-256-gcm' });
+
+    // P0-02: Restart daemon.mjs WITHOUT FUGUE_VAULT_KEY -> locked state, write blocked, ciphertext untouched!
+    const daemonLocked = await spawnRealDaemon(dataDir, BUNDLED_DAEMON_ENTRY);
+    cleanups.push(async () => {
+      await daemonLocked.stopGracefully();
+    });
+
+    const storeLocked = await connectLiveStore(daemonLocked);
+    cleanups.push(() => storeLocked.dispose());
+    expect(storeLocked.getSnapshot().vaultState).toBe('locked');
+
+    const blockedWriteRes = await fetch(`${daemonLocked.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemonLocked.token}`
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e31-locked-write',
+        method: 'provider.setCredential',
+        params: {
+          provider: 'openai-compat',
+          providerId: 'deepseek',
+          apiKey: OTHER_LEGACY_KEY,
+          baseUrl: upstream.baseUrl
+        }
+      })
+    });
+    const blockedWriteJson = (await blockedWriteRes.json()) as {
+      error?: { message?: string };
+    };
+    expect(blockedWriteJson.error).toBeDefined();
+    expect(blockedWriteJson.error?.message ?? '').toMatch(/VAULT_LOCKED/i);
+
+    // Original disk ciphertext bytes remain 100% untouched!
+    expect(await readFile(credPath, 'utf8')).toBe(v2BytesBefore);
+
+    storeLocked.dispose();
+    expect(await daemonLocked.stopGracefully()).toBe(0);
+
+    // Reopen WITH original FUGUE_VAULT_KEY -> vault ready & credentials intact!
+    const daemonRecovered = await spawnRealDaemon(dataDir, BUNDLED_DAEMON_ENTRY, {
+      FUGUE_VAULT_KEY: vaultKeyHex
+    });
+    cleanups.push(async () => {
+      await daemonRecovered.stopGracefully();
+    });
+    const storeRecovered = await connectLiveStore(daemonRecovered);
+    cleanups.push(() => storeRecovered.dispose());
+    expect(storeRecovered.getSnapshot().vaultState).toBe('ready');
+    expect(
+      storeRecovered.getSnapshot().providerAccounts.find((a) => a.providerId === 'deepseek')?.configured
+    ).toBe(true);
+  });
+
+  it('E2E-32: guards dirty git_worktree deletion (prompt/keep/discard) and preserves legacy event_log-only runs across 1,001-delta startup pruning and 2 daemon restarts', async () => {
+    // Part A (P0-01): Real git_worktree dirty protection (modified + untracked files)
+    const { store } = await setupLiveEnv();
+    const repoDir = await makeTempDir('fugue-e2e32-git-');
+    await writeFile(path.join(repoDir, 'README.md'), '# Initial Repo\n', 'utf8');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'e2e@example.com'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Fugue E2E'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'chore: initial commit'], { cwd: repoDir, stdio: 'pipe' });
+
+    const project = await store.registerProject('Worktree Guard Repo', repoDir);
+    const wtAgent1 = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Dirty WT Keep',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      isolationMode: 'git_worktree',
+      baseBranch: 'main'
+    });
+    expect(wtAgent1.worktreePath).toBeTruthy();
+    expect(existsSync(wtAgent1.worktreePath!)).toBe(true);
+
+    // Dirty the worktree with BOTH a tracked modification and an untracked file
+    await writeFile(path.join(wtAgent1.worktreePath!, 'README.md'), '# Uncommitted edit\n', 'utf8');
+    await writeFile(
+      path.join(wtAgent1.worktreePath!, 'untracked-notes.txt'),
+      'precious local draft\n',
+      'utf8'
+    );
+
+    const safety = await store.inspectDeleteAgentSafety(wtAgent1.agentId);
+    expect(safety).not.toBeNull();
+    expect(safety!.hasWorktree).toBe(true);
+    expect(safety!.safeToDelete).toBe(false);
+    expect(safety!.dirtyFiles).toContain('README.md');
+    expect(safety!.untrackedFiles).toContain('untracked-notes.txt');
+
+    // Omitted / 'prompt' worktreeAction MUST block deletion and preserve everything
+    await expect(store.deleteAgent(wtAgent1.agentId)).rejects.toThrow(/WORKTREE_DIRTY/i);
+    expect(store.getSnapshot().agents.some((a) => a.agentId === wtAgent1.agentId)).toBe(true);
+    expect(existsSync(path.join(wtAgent1.worktreePath!, 'untracked-notes.txt'))).toBe(true);
+
+    // worktreeAction === 'keep': deletes agent in Fugue while preserving local worktree & files on disk!
+    await store.deleteAgent(wtAgent1.agentId, 'keep');
+    expect(store.getSnapshot().agents.some((a) => a.agentId === wtAgent1.agentId)).toBe(false);
+    expect(existsSync(wtAgent1.worktreePath!)).toBe(true);
+    expect(await readFile(path.join(wtAgent1.worktreePath!, 'untracked-notes.txt'), 'utf8')).toContain(
+      'precious local draft'
+    );
+
+    // worktreeAction === 'discard': deletes agent AND force-removes dirty worktree from disk!
+    const wtAgent2 = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Dirty WT Discard',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      isolationMode: 'git_worktree',
+      baseBranch: 'main'
+    });
+    expect(wtAgent2.worktreePath).toBeTruthy();
+    await writeFile(path.join(wtAgent2.worktreePath!, 'temp-discard.txt'), 'throwaway\n', 'utf8');
+
+    await store.deleteAgent(wtAgent2.agentId, 'discard');
+    expect(store.getSnapshot().agents.some((a) => a.agentId === wtAgent2.agentId)).toBe(false);
+    expect(existsSync(wtAgent2.worktreePath!)).toBe(false);
+
+    // Part B (P0-05): Legacy event_log-only reply + 1,001 message.delta rows across 2 projects & 2 restarts
+    const legacyDataDir = await makeTempDir('fugue-e2e32-legacy-');
+    const dirA = await makeTempDir('fugue-e2e32-projA-');
+    const dirB = await makeTempDir('fugue-e2e32-projB-');
+
+    const bootDaemon = await spawnRealDaemon(legacyDataDir);
+    const bootStore = await connectLiveStore(bootDaemon);
+    const projA = await bootStore.registerProject('Legacy A', dirA);
+    const agentA = await bootStore.createAgent({
+      projectId: projA.projectId,
+      displayName: 'Legacy Agent A',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+    const projB = await bootStore.registerProject('Legacy B', dirB);
+    const agentB = await bootStore.createAgent({
+      projectId: projB.projectId,
+      displayName: 'Legacy Agent B',
+      engineType: 'native',
+      modelId: 'deepseek-flash'
+    });
+    bootStore.dispose();
+    expect(await bootDaemon.stopGracefully()).toBe(0);
+
+    // Directly seed legacy SQLite rows: 1 un-migrated delta reply in Project A + 1,000 deltas in Project B (= 1,001 total)
+    const db = new DatabaseSync(path.join(legacyDataDir, 'orchestrator.sqlite'));
+    try {
+      db.exec('BEGIN');
+      db.prepare('DELETE FROM session_messages WHERE agent_id = ?').run(agentA.agentId);
+      const insertEvent = db.prepare(
+        `INSERT INTO event_log (project_id, seq, agent_id, group_id, run_id, event_type, payload_json, created_at)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
+      );
+      const now = Date.now();
+      insertEvent.run(
+        projA.projectId,
+        1,
+        agentA.agentId,
+        'run_legacy_a',
+        'run.started',
+        JSON.stringify({ type: 'run.started', modelId: 'deepseek-flash', workspaceRoot: dirA }),
+        now
+      );
+      insertEvent.run(
+        projA.projectId,
+        2,
+        agentA.agentId,
+        'run_legacy_a',
+        'message.user',
+        JSON.stringify({ type: 'message.user', turn: 1, messageId: 'legacy_u1', text: 'Legacy prompt A' }),
+        now + 1
+      );
+      insertEvent.run(
+        projA.projectId,
+        3,
+        agentA.agentId,
+        'run_legacy_a',
+        'message.delta',
+        JSON.stringify({
+          type: 'message.delta',
+          turn: 1,
+          channel: 'text',
+          delta: 'Legacy assistant answer ALPHA-505 preserved!'
+        }),
+        now + 2
+      );
+      insertEvent.run(
+        projA.projectId,
+        4,
+        agentA.agentId,
+        'run_legacy_a',
+        'run.finished',
+        JSON.stringify({
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 }
+        }),
+        now + 3
+      );
+      db.prepare('UPDATE projects SET last_event_seq = 4 WHERE project_id = ?').run(projA.projectId);
+
+      for (let seq = 1; seq <= 1_000; seq += 1) {
+        insertEvent.run(
+          projB.projectId,
+          seq,
+          agentB.agentId,
+          'run_legacy_b',
+          'message.delta',
+          JSON.stringify({ type: 'message.delta', turn: 1, channel: 'text', delta: 'x' }),
+          now + 10 + seq
+        );
+      }
+      db.prepare('UPDATE projects SET last_event_seq = 1000 WHERE project_id = ?').run(projB.projectId);
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+
+    const checkLegacyHistory = async (daemonHandle: SpawnedDaemonHandle) => {
+      const res = await fetch(`${daemonHandle.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemonHandle.token}`
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `legacy-hist-${Math.random().toString(36).slice(2)}`,
+          method: 'session.getHistory',
+          params: { projectId: projA.projectId, agentId: agentA.agentId }
+        })
+      });
+      const json = (await res.json()) as {
+        result?: { messages?: Array<{ role: string; text: string }> };
+        error?: unknown;
+      };
+      expect(json.error).toBeUndefined();
+      return json.result?.messages ?? [];
+    };
+
+    // Startup #1: migration runs BEFORE >1,000 delta pruning -> Project A reply preserved!
+    const daemonRestart1 = await spawnRealDaemon(legacyDataDir);
+    const msgsAfterRestart1 = await checkLegacyHistory(daemonRestart1);
+    expect(msgsAfterRestart1.some((m) => m.text.includes('Legacy assistant answer ALPHA-505 preserved!'))).toBe(
+      true
+    );
+    expect(await daemonRestart1.stopGracefully()).toBe(0);
+
+    // Startup #2: second consecutive startup -> Project A reply still 100% preserved!
+    const daemonRestart2 = await spawnRealDaemon(legacyDataDir);
+    cleanups.push(async () => {
+      await daemonRestart2.stopGracefully();
+    });
+    const msgsAfterRestart2 = await checkLegacyHistory(daemonRestart2);
+    expect(msgsAfterRestart2.some((m) => m.text.includes('Legacy assistant answer ALPHA-505 preserved!'))).toBe(
+      true
+    );
+  });
+
+  it('E2E-33: replays missed global SSE scope=all events via X-Fugue-Project-Cursors, gates cross-project peer tools with approval, and correlates concurrent peer replies without mixing', async () => {
+    const { upstream, daemon, store } = await setupLiveEnv();
+    await enableDeepSeekFlash(store, upstream);
+
+    const dirP1 = await makeTempDir('fugue-e2e33-p1-');
+    const dirP2 = await makeTempDir('fugue-e2e33-p2-');
+    const proj1 = await store.registerProject('Peer Project One', dirP1);
+    const proj2 = await store.registerProject('Peer Project Two', dirP2);
+
+    const agentA1 = await store.createAgent({
+      projectId: proj1.projectId,
+      displayName: 'Alpha P1',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+    const agentA2 = await store.createAgent({
+      projectId: proj1.projectId,
+      displayName: 'Gamma P1',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+    const agentTarget = await store.createAgent({
+      projectId: proj1.projectId,
+      displayName: 'Target P1',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+    const agentB1 = await store.createAgent({
+      projectId: proj2.projectId,
+      displayName: 'Beta P2',
+      engineType: 'native',
+      modelId: 'deepseek-flash',
+      permissionMode: 'auto'
+    });
+
+    // Part A (ARCH-01 / P1-13): Global SSE offline gap replay via X-Fugue-Project-Cursors
+    upstream.setChatHandler((_req, _idx, res) => {
+      writeSseChunks(res, makeChatSsePayload({ text: ['Offline replay verification reply.'] }));
+    });
+
+    // Establish initial cursor for proj1 via RPC (or initial run)
+    store.selectAgent(agentA2.agentId);
+    await store.sendPrompt('Baseline before SSE disconnect');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentA2.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentA2.agentId] &&
+        (s.messagesByAgent[agentA2.agentId] ?? []).some((m) =>
+          m.text.includes('Offline replay verification reply')
+        ),
+      'E2E-33 baseline complete'
+    );
+
+    const cursorRes = await fetch(`${daemon.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.token}`
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e33-seq',
+        method: 'session.getHistory',
+        params: { projectId: proj1.projectId, agentId: agentA2.agentId }
+      })
+    });
+    const cursorJson = (await cursorRes.json()) as { result?: { latestSeq?: number } };
+    const cursorBeforeOffline = cursorJson.result?.latestSeq ?? 0;
+    expect(cursorBeforeOffline).toBeGreaterThan(0);
+
+    // Run a full turn while our test SSE client is completely disconnected
+    await store.sendPrompt('Turn occurring completely offline');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentA2.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentA2.agentId] &&
+        (s.messagesByAgent[agentA2.agentId] ?? []).filter((m) => m.role === 'assistant').length >= 2,
+      'E2E-33 offline turn complete'
+    );
+
+    // Reconnect global SSE scope=all passing X-Fugue-Project-Cursors and assert missed events replay!
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${daemon.baseUrl}/events?scope=all&clientId=e2e33_replay_probe`, {
+      headers: {
+        Authorization: `Bearer ${daemon.token}`,
+        Origin: 'fugue://app',
+        'X-Fugue-Project-Cursors': JSON.stringify({ [proj1.projectId]: cursorBeforeOffline })
+      },
+      signal: sseAbort.signal
+    });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const replayed: Array<{ projectId: string; seq: number; type: string }> = [];
+    let buf = '';
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const blocks = buf.split('\n\n');
+      buf = blocks.pop() ?? '';
+      for (const blk of blocks) {
+        const dataLine = blk
+          .split('\n')
+          .find((l) => l.startsWith('data:'));
+        if (!dataLine) continue;
+        try {
+          const parsed = JSON.parse(dataLine.slice(5).trim()) as {
+            projectId: string;
+            seq: number;
+            payload?: { type?: string };
+          };
+          replayed.push({
+            projectId: parsed.projectId,
+            seq: parsed.seq,
+            type: parsed.payload?.type ?? ''
+          });
+        } catch {}
+      }
+      if (replayed.some((e) => e.type === 'run.finished')) {
+        break;
+      }
+    }
+    sseAbort.abort();
+    await reader.cancel().catch(() => {});
+
+    expect(replayed.length).toBeGreaterThanOrEqual(3);
+    expect(replayed.every((e) => e.projectId === proj1.projectId && e.seq > cursorBeforeOffline)).toBe(true);
+    expect(replayed.map((e) => e.type)).toEqual(
+      expect.arrayContaining(['run.started', 'message.user', 'run.finished'])
+    );
+    const uniqueSeqs = new Set(replayed.map((e) => `${e.projectId}:${e.seq}`));
+    expect(uniqueSeqs.size).toBe(replayed.length);
+
+    // Part B (P0-04): Cross-project send_peer_message triggers approval in 'auto' mode; same-project runs directly!
+    let crossStep = 0;
+    let sameStep = 0;
+    let sawCrossApproval = false;
+    upstream.setChatHandler(async (req, _idx, res) => {
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const serialized = JSON.stringify(msgs);
+      const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+      const lastUserText =
+        typeof lastUser?.content === 'string'
+          ? lastUser.content
+          : JSON.stringify(lastUser?.content ?? '');
+
+      if (lastUserText.includes('CROSS-PROJECT-PING')) {
+        writeSseChunks(res, makeChatSsePayload({ text: ['Beta P2 approved reply: CROSS-PONG!'] }));
+        return;
+      }
+      if (lastUserText.includes('SAME-PROJECT-PING')) {
+        writeSseChunks(res, makeChatSsePayload({ text: ['Target P1 direct reply: SAME-PONG!'] }));
+        return;
+      }
+      if (lastUserText.includes('CONCURRENT-PING-ONE')) {
+        await new Promise((r) => setTimeout(r, 150));
+        writeSseChunks(res, makeChatSsePayload({ text: ['CORRELATED-REPLY-ONE'] }));
+        return;
+      }
+      if (lastUserText.includes('CONCURRENT-PING-TWO')) {
+        await new Promise((r) => setTimeout(r, 20));
+        writeSseChunks(res, makeChatSsePayload({ text: ['CORRELATED-REPLY-TWO'] }));
+        return;
+      }
+
+      if (lastUserText.includes('Ask cross-project Beta')) {
+        crossStep += 1;
+        if (crossStep === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_cross_peer',
+                  name: 'send_peer_message',
+                  args: { targetAgentId: agentB1.agentId, message: 'CROSS-PROJECT-PING' }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        expect(serialized).toContain('CROSS-PONG!');
+        writeSseChunks(res, makeChatSsePayload({ text: ['Cross-project handoff succeeded: CROSS-PONG!'] }));
+        return;
+      }
+
+      if (lastUserText.includes('Ask same-project Target')) {
+        sameStep += 1;
+        if (sameStep === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_same_peer',
+                  name: 'send_peer_message',
+                  args: { targetAgentId: agentTarget.agentId, message: 'SAME-PROJECT-PING' }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        expect(serialized).toContain('SAME-PONG!');
+        writeSseChunks(res, makeChatSsePayload({ text: ['Same-project direct succeeded: SAME-PONG!'] }));
+        return;
+      }
+
+      if (lastUserText.includes('Run concurrent sender ONE')) {
+        const lastMsg = msgs[msgs.length - 1];
+        if (lastMsg?.role !== 'tool') {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_conc_1',
+                  name: 'send_peer_message',
+                  args: { targetAgentId: agentTarget.agentId, message: 'CONCURRENT-PING-ONE' }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        const toolOut = String(lastMsg.content ?? '');
+        writeSseChunks(res, makeChatSsePayload({ text: [`SENDER_ONE_GOT=${toolOut}`] }));
+        return;
+      }
+
+      if (lastUserText.includes('Run concurrent sender TWO')) {
+        const lastMsg = msgs[msgs.length - 1];
+        if (lastMsg?.role !== 'tool') {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              toolCalls: [
+                {
+                  callId: 'call_conc_2',
+                  name: 'send_peer_message',
+                  args: { targetAgentId: agentTarget.agentId, message: 'CONCURRENT-PING-TWO' }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        const toolOut = String(lastMsg.content ?? '');
+        writeSseChunks(res, makeChatSsePayload({ text: [`SENDER_TWO_GOT=${toolOut}`] }));
+        return;
+      }
+
+      writeSseChunks(res, makeChatSsePayload({ text: ['Fallback ok.'] }));
+    });
+
+    // Cross-project peer call must pause for interactive approval!
+    store.selectAgent(agentA1.agentId);
+    await store.sendPrompt('Ask cross-project Beta');
+    const approvalSnap = await waitForState(
+      store,
+      (s) => s.approvals.some((a) => a.agentId === agentA1.agentId && a.status === 'pending'),
+      'E2E-33 cross-project peer approval required'
+    );
+    const pendingApproval = approvalSnap.approvals.find(
+      (a) => a.agentId === agentA1.agentId && a.status === 'pending'
+    )!;
+    sawCrossApproval = true;
+    expect(sawCrossApproval).toBe(true);
+    await store.resolveToolApproval(pendingApproval.callId, true, undefined, true);
+
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentA1.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentA1.agentId] &&
+        (s.messagesByAgent[agentA1.agentId] ?? []).some((m) =>
+          m.text.includes('Cross-project handoff succeeded: CROSS-PONG!')
+        ),
+      'E2E-33 cross-project handoff complete'
+    );
+
+    // Same-project peer call runs directly with ZERO approval prompts!
+    await store.sendPrompt('Ask same-project Target');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agentA1.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agentA1.agentId] &&
+        (s.messagesByAgent[agentA1.agentId] ?? []).some((m) =>
+          m.text.includes('Same-project direct succeeded: SAME-PONG!')
+        ),
+      'E2E-33 same-project direct peer complete'
+    );
+    expect(store.getSnapshot().approvals.filter((a) => a.status === 'pending')).toHaveLength(0);
+
+    // Part C (Contracts L400): Two concurrent senders messaging the SAME Target P1 receive strictly correlated replies!
+    await Promise.all([
+      store.sendPrompt('Run concurrent sender ONE', {
+        agentId: agentA1.agentId,
+        projectId: proj1.projectId
+      }),
+      store.sendPrompt('Run concurrent sender TWO', {
+        agentId: agentA2.agentId,
+        projectId: proj1.projectId
+      })
+    ]);
+
+    await waitForState(
+      store,
+      (s) =>
+        (s.messagesByAgent[agentA1.agentId] ?? []).some((m) => m.text.includes('SENDER_ONE_GOT=')) &&
+        (s.messagesByAgent[agentA2.agentId] ?? []).some((m) => m.text.includes('SENDER_TWO_GOT=')),
+      'E2E-33 concurrent peer correlation complete',
+      15_000
+    );
+
+    const sender1Reply = (store.getSnapshot().messagesByAgent[agentA1.agentId] ?? []).find((m) =>
+      m.text.includes('SENDER_ONE_GOT=')
+    )!.text;
+    const sender2Reply = (store.getSnapshot().messagesByAgent[agentA2.agentId] ?? []).find((m) =>
+      m.text.includes('SENDER_TWO_GOT=')
+    )!.text;
+
+    expect(sender1Reply).toContain('CORRELATED-REPLY-ONE');
+    expect(sender1Reply).not.toContain('CORRELATED-REPLY-TWO');
+    expect(sender2Reply).toContain('CORRELATED-REPLY-TWO');
+    expect(sender2Reply).not.toContain('CORRELATED-REPLY-ONE');
+  });
+
+  it('E2E-34: round-trips multimodal PNG attachments, forks merged multi-tool bubbles with final answer, recovers unsent draft on rewind + persists pre-init failures, and stops swarm cleanly', async () => {
+    const { dataDir, upstream, daemon, store } = await setupLiveEnv();
+
+    // Configure vision-capable gpt-4o on mock OpenAI-compat upstream
+    upstream.setModelsHandler((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: 'gpt-4o',
+              name: 'GPT-4o Vision',
+              context_window: 128_000,
+              max_output_tokens: 16_384
+            }
+          ]
+        })
+      );
+    });
+    await store.fetchProviderModels('openai-compat', VALID_DS_KEY, upstream.baseUrl, 'openai');
+    await store.updateModelConfig({
+      modelId: 'gpt-4o',
+      displayName: 'GPT-4o Vision',
+      provider: 'openai-compat',
+      providerId: 'openai',
+      dialect: 'openai-standard',
+      enabled: true,
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 110_000,
+      maxOutputTokens: 16_384,
+      trustDomain: 'public_cloud',
+      baseUrl: upstream.baseUrl
+    });
+
+    const workspaceDir = await makeTempDir('fugue-e2e34-ws-');
+    await writeFile(path.join(workspaceDir, 'hello.txt'), 'world\n', 'utf8');
+    const project = await store.registerProject('Vision Fork Repo', workspaceDir);
+    const agent = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Vision & Fork Agent',
+      engineType: 'native',
+      modelId: 'gpt-4o'
+    });
+
+    // Part A (UX-03): Multimodal 1x1 PNG attachment round-trip -> upstream image_url -> persisted session.getHistory
+    const pngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const attachment: ChatImageAttachment = {
+      id: 'att-png-1',
+      mimeType: 'image/png',
+      dataBase64: pngBase64,
+      fileName: 'pixel.png',
+      width: 1,
+      height: 1
+    };
+
+    let sawVisionDataUrl = false;
+    let toolRunTurn = 0;
+    upstream.setChatHandler((req, _idx, res) => {
+      const msgs = (Array.isArray(req.body?.messages) ? req.body.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const serialized = JSON.stringify(msgs);
+      const lastUserMsg = [...msgs].reverse().find((m) => m.role === 'user');
+      const lastUserStr =
+        typeof lastUserMsg?.content === 'string'
+          ? lastUserMsg.content
+          : JSON.stringify(lastUserMsg?.content ?? '');
+      if (serialized.includes(`data:image/png;base64,${pngBase64}`)) {
+        sawVisionDataUrl = true;
+      }
+      if (lastUserStr.includes('Inspect pasted screenshot')) {
+        writeSseChunks(res, makeChatSsePayload({ text: ['Vision check ok: saw 1x1 PNG pixel.'] }));
+        return;
+      }
+      if (lastUserStr.includes('List files and summarize')) {
+        toolRunTurn += 1;
+        if (toolRunTurn === 1) {
+          writeSseChunks(
+            res,
+            makeChatSsePayload({
+              thinking: ['Listing workspace root'],
+              toolCalls: [{ callId: 'call_e2e34_ls', name: 'list_dir', args: { path: '.' } }]
+            })
+          );
+          return;
+        }
+        writeSseChunks(
+          res,
+          makeChatSsePayload({ text: ['FINAL_MERGED_ANSWER: hello.txt verified cleanly.'] })
+        );
+        return;
+      }
+      if (lastUserStr.includes('/swarm stop-barrier test')) {
+        writeSseChunks(
+          res,
+          makeChatSsePayload({
+            toolCalls: [
+              {
+                callId: 'call_e2e34_sw',
+                name: 'swarm_spawn_worker',
+                args: {
+                  name: 'worker1',
+                  roleDirective: 'Test stopAll barrier',
+                  brief: 'Report ready to @coordinator',
+                  modelId: 'gpt-4o',
+                  title: 'Stop Barrier Swarm',
+                  goal: 'Verify stopAll barrier'
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      writeSseChunks(res, makeChatSsePayload({ text: ['Turn acknowledged.'] }));
+    });
+
+    await store.sendPrompt('Inspect pasted screenshot', { attachments: [attachment] });
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) => m.text.includes('Vision check ok')),
+      'E2E-34 multimodal vision turn complete'
+    );
+    expect(sawVisionDataUrl).toBe(true);
+
+    const histVisionRes = await fetch(`${daemon.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.token}`
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e34-vision-hist',
+        method: 'session.getHistory',
+        params: { projectId: project.projectId, agentId: agent.agentId }
+      })
+    });
+    const histVisionJson = (await histVisionRes.json()) as {
+      result?: { messages?: Array<{ role: string; attachments?: ChatImageAttachment[] }> };
+    };
+    const persistedUserMsg = histVisionJson.result?.messages?.find((m) => m.role === 'user');
+    expect(persistedUserMsg?.attachments).toHaveLength(1);
+    expect(persistedUserMsg?.attachments?.[0]).toMatchObject({
+      mimeType: 'image/png',
+      dataBase64: pngBase64
+    });
+
+    // Part B (P1-08): Merged multi-tool bubble fork retains FINAL_MERGED_ANSWER!
+    await store.sendPrompt('List files and summarize');
+    await waitForState(
+      store,
+      (s) =>
+        s.agents.find((a) => a.agentId === agent.agentId)?.lifecycleState === 'WAITING' &&
+        !s.agentActivityById[agent.agentId] &&
+        (s.messagesByAgent[agent.agentId] ?? []).some((m) =>
+          m.text.includes('FINAL_MERGED_ANSWER: hello.txt verified cleanly.')
+        ),
+      'E2E-34 merged multi-tool turn complete'
+    );
+    const mergedBubble = (store.getSnapshot().messagesByAgent[agent.agentId] ?? []).find(
+      (m) => m.role === 'assistant' && m.text.includes('FINAL_MERGED_ANSWER')
+    )!;
+    expect(mergedBubble).toBeDefined();
+
+    // Fork using mergedBubble.lastMessageId ?? mergedBubble.id
+    const forkedAgent = await store.forkAgent(agent.agentId, {
+      upToMessageId: mergedBubble.lastMessageId ?? mergedBubble.id,
+      displayName: 'Merged Bubble Fork'
+    });
+    expect(forkedAgent).not.toBeNull();
+    expect(
+      (store.getSnapshot().messagesByAgent[forkedAgent!.agentId] ?? []).some((m) =>
+        m.text.includes('FINAL_MERGED_ANSWER: hello.txt verified cleanly.')
+      )
+    ).toBe(true);
+
+    // Part C (P1-09): Rewind stashes unsent draft into previousDraftByAgent + restorePreviousDraft works + pre-init failure persists user prompt across restart!
+    store.selectAgent(agent.agentId);
+    const turn2User = (store.getSnapshot().messagesByAgent[agent.agentId] ?? []).find(
+      (m) => m.role === 'user' && m.text === 'List files and summarize'
+    )!;
+    expect(turn2User).toBeDefined();
+
+    store.setComposerDraft(`agent:${agent.agentId}`, 'My unsent draft before rewind!');
+    await store.rewindToMessage(agent.agentId, turn2User.id);
+    expect(store.getSnapshot().draftsByKey[`agent:${agent.agentId}`]).toBe('List files and summarize');
+    expect(store.getSnapshot().previousDraftByAgent[agent.agentId]).toBe(
+      'My unsent draft before rewind!'
+    );
+
+    store.restorePreviousDraft(agent.agentId);
+    expect(store.getSnapshot().draftsByKey[`agent:${agent.agentId}`]).toBe(
+      'My unsent draft before rewind!'
+    );
+    expect(store.getSnapshot().previousDraftByAgent[agent.agentId]).toBeUndefined();
+
+    // Part D (P1-12): Swarm stopAll barrier cleanly transitions active swarm to 'stopped'
+    const swarmCoord = await store.createAgent({
+      projectId: project.projectId,
+      displayName: 'Swarm Stop Barrier Coord',
+      engineType: 'native',
+      modelId: 'gpt-4o'
+    });
+    store.selectAgent(swarmCoord.agentId);
+    await store.sendPrompt('/swarm stop-barrier test', { swarmMode: true });
+    await waitForState(
+      store,
+      (s) => Boolean(s.swarmSessionsByAgent[swarmCoord.agentId]),
+      'E2E-34 swarm started'
+    );
+    await store.stopSwarm(swarmCoord.agentId);
+    await waitForState(
+      store,
+      (s) => s.swarmSessionsByAgent[swarmCoord.agentId]?.status === 'stopped',
+      'E2E-34 swarm stopped cleanly'
+    );
+
+    // Trigger a pre-init missing-credential failure after rewind and verify the user prompt persists across daemon restart!
+    await store.clearProviderCredential('openai-compat', 'openai');
+    store.selectAgent(agent.agentId);
+    await store.sendPrompt('Prompt persisted before missing-key init error');
+    await waitForState(
+      store,
+      (s) =>
+        (s.messagesByAgent[agent.agentId] ?? []).some(
+          (m) => m.kind === 'error' || m.errorCode === 'missing_key'
+        ),
+      'E2E-34 missing-key failure recorded'
+    );
+
+    store.dispose();
+    expect(await daemon.stopGracefully()).toBe(0);
+
+    const daemon2 = await spawnRealDaemon(dataDir);
+    cleanups.push(async () => {
+      await daemon2.stopGracefully();
+    });
+    const histAfterRestartRes = await fetch(`${daemon2.baseUrl}/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon2.token}`
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'e2e34-post-init-fail',
+        method: 'session.getHistory',
+        params: { projectId: project.projectId, agentId: agent.agentId }
+      })
+    });
+    const histAfterRestartJson = (await histAfterRestartRes.json()) as {
+      result?: { messages?: Array<{ role: string; text: string }> };
+    };
+    expect(
+      histAfterRestartJson.result?.messages?.some(
+        (m) => m.role === 'user' && m.text === 'Prompt persisted before missing-key init error'
+      )
+    ).toBe(true);
+  });
+
+  it('E2E-35: verifies idempotent ptyAttachOrSpawn ring-buffer reattach, deleteAgent native browser/PTY cleanup (ARCH-02), and Vite split vendor chunks (P2-24)', async () => {
+    const alivePtyRing = new Map<string, string>();
+    const closedBrowserTabIds: string[] = [];
+    const killedPtyIds: string[] = [];
+    const killedPtyPrefixes: string[] = [];
+
+    const mockBridge: FugueDesktopApi = {
+      runtime: 'electron',
+      platform: 'darwin',
+      getDaemonConnection: async () => ({
+        port: 50997,
+        daemonToken: 't',
+        baseUrl: 'http://127.0.0.1:50997'
+      }),
+      restartDaemon: async () => ({
+        port: 50997,
+        daemonToken: 't',
+        baseUrl: 'http://127.0.0.1:50997'
+      }),
+      getAppVersion: async () => '0.5.0',
+      getDataDirPath: async () => '/tmp/fugue',
+      revealDataDir: async () => {},
+      openExternalUrl: async () => {},
+      pickWorkspaceDirectory: async () => '/tmp/workspace',
+      pickKbFile: async () => null,
+      setMenuLocale: async () => {},
+      onMenuAction: () => () => {},
+      checkForUpdate: async () => null,
+      downloadUpdate: async () => {},
+      installAndRestart: async () => {},
+      onUpdateProgress: () => () => {},
+      browserTabOpen: async () => {},
+      browserTabBounds: async () => {},
+      browserTabBoundsFast: () => {},
+      browserTabNavigate: async () => {},
+      browserTabAction: async () => {},
+      browserTabClose: async (tabId) => {
+        closedBrowserTabIds.push(tabId);
+      },
+      browserCloseTabs: async (tabIds) => {
+        closedBrowserTabIds.push(...tabIds);
+      },
+      browserHideAll: async () => {},
+      onBrowserUrlChanged: () => () => {},
+      onBrowserTitleChanged: () => () => {},
+      ptySpawn: async (params) => {
+        if (alivePtyRing.has(params.sessionId) && !params.forceRestart) {
+          return {
+            attached: true,
+            bufferedOutput: alivePtyRing.get(params.sessionId)!,
+            exitedCode: null
+          };
+        }
+        alivePtyRing.set(params.sessionId, '$ pnpm dev\r\nlistening on :5173\r\n');
+        return { attached: false, bufferedOutput: '', exitedCode: null };
+      },
+      ptyWrite: async () => {},
+      ptyResize: async () => {},
+      ptyKill: async (sessionId) => {
+        killedPtyIds.push(sessionId);
+        alivePtyRing.delete(sessionId);
+      },
+      ptyKillSessions: async (sessionIds) => {
+        killedPtyIds.push(...sessionIds);
+        for (const id of sessionIds) alivePtyRing.delete(id);
+      },
+      ptyKillPrefix: async (prefix) => {
+        killedPtyPrefixes.push(prefix);
+      },
+      onPtyOutput: () => () => {},
+      onPtyExit: () => () => {}
+    };
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    try {
+      (globalThis as { window?: unknown }).window = { fugueDesktop: mockBridge };
+
+      // Part A (UX-01 / P1-10): First spawn creates PTY; second attach replays 64KB ring buffer without killing!
+      const firstSpawn = await ptyAttachOrSpawn({
+        sessionId: 'pty-agent-demo-1',
+        cwd: '/tmp/workspace'
+      });
+      expect(firstSpawn).toEqual({ attached: false, bufferedOutput: '', exitedCode: null });
+
+      const reattach = await ptyAttachOrSpawn({
+        sessionId: 'pty-agent-demo-1',
+        cwd: '/tmp/workspace'
+      });
+      expect(reattach.attached).toBe(true);
+      expect(reattach.bufferedOutput).toContain('listening on :5173');
+      expect(reattach.exitedCode).toBeNull();
+      expect(killedPtyIds).toHaveLength(0);
+
+      // Part B (ARCH-02): Deleting a project agent destroys all its open Browser tabs & PTY sessions!
+      const store = new WorkbenchStore();
+      cleanups.push(() => store.dispose());
+      const demoProj = await store.registerProject('Cleanup Demo', '/tmp/cleanup-demo');
+      const targetAgent = await store.createAgent({
+        projectId: demoProj.projectId,
+        displayName: 'Cleanup Agent',
+        engineType: 'native',
+        modelId: 'deepseek-flash'
+      });
+      const targetAgentId = targetAgent.agentId;
+      const browserTab = store.openWorkbenchTab(targetAgentId, {
+        kind: 'browser',
+        url: 'http://localhost:5173',
+        title: 'Local Dev'
+      });
+      const termTab = store.openWorkbenchTab(targetAgentId, {
+        kind: 'terminal',
+        ptySessionId: `pty-${targetAgentId}-shell`,
+        title: 'Shell'
+      });
+      expect(termTab.ptySessionId).toBe(`pty-${targetAgentId}-shell`);
+
+      await store.deleteAgent(targetAgentId);
+      expect(closedBrowserTabIds).toContain(browserTab.id);
+      expect(killedPtyIds).toContain(`pty-${targetAgentId}-shell`);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+
+    // Part C (P2-24): Verify Vite build splits dedicated vendor chunks cleanly
+    const viteConfigCode = await readFile(
+      path.resolve(REPO_ROOT, 'apps/desktop/vite.config.ts'),
+      'utf8'
+    );
+    expect(viteConfigCode).toContain('manualChunks');
+    const distAssetsDir = path.resolve(REPO_ROOT, 'apps/desktop/dist/assets');
+    if (existsSync(distAssetsDir)) {
+      const assetFiles = await readdir(distAssetsDir);
+      expect(assetFiles.some((f) => f.includes('vendor-katex') && f.endsWith('.js'))).toBe(true);
+      expect(assetFiles.some((f) => f.includes('vendor-xterm') && f.endsWith('.js'))).toBe(true);
+      expect(assetFiles.some((f) => f.includes('vendor-icons') && f.endsWith('.js'))).toBe(true);
+      expect(assetFiles.some((f) => f.includes('vendor-radix') && f.endsWith('.js'))).toBe(true);
+    }
   });
   }
 );

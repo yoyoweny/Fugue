@@ -12,7 +12,9 @@ import {
   type TokenUsage
 } from '@fugue/protocol';
 import {
+  assertValidSseResponseHeaders,
   createToolCallIdSanitizer,
+  createUniqueFallbackToolCallId,
   extractErrorSummary,
   isContextOverflowResponse,
   ProviderHttpError,
@@ -270,6 +272,13 @@ function convertMessagesToGemini(
       for (const block of msg.blocks) {
         if (block.type === 'text' && block.text.length > 0) {
           parts.push({ text: block.text });
+        } else if (block.type === 'image') {
+          parts.push({
+            inlineData: {
+              mimeType: block.mimeType,
+              data: block.dataBase64
+            }
+          });
         } else if (block.type === 'tool_result') {
           parts.push({
             functionResponse: {
@@ -634,6 +643,8 @@ export class GeminiAdapter implements ModelProviderAdapter {
       );
     }
 
+    await assertValidSseResponseHeaders(response, 'Gemini');
+
     if (!response.body) {
       throw new Error('Gemini returned an empty response body for streaming request');
     }
@@ -643,7 +654,11 @@ export class GeminiAdapter implements ModelProviderAdapter {
     let rawFinishReason: string | undefined;
     let latestUsage: TokenUsage | undefined;
 
-    for await (const sseEvent of readSseEvents(response.body, { signal: request.signal })) {
+    for await (const sseEvent of readSseEvents(response.body, {
+      signal: request.signal,
+      rejectHtmlBody: true,
+      providerLabel: 'Gemini'
+    })) {
       const trimmed = sseEvent.data.trim();
       if (trimmed.length === 0 || trimmed === '[DONE]') {
         continue;
@@ -713,7 +728,7 @@ export class GeminiAdapter implements ModelProviderAdapter {
               const callId =
                 typeof part.functionCall.id === 'string' && part.functionCall.id.length > 0
                   ? part.functionCall.id
-                  : `gemini_call_${index}`;
+                  : createUniqueFallbackToolCallId('gemini_call', index);
 
               yield {
                 type: 'tool_call_start',
@@ -773,6 +788,15 @@ export class GeminiAdapter implements ModelProviderAdapter {
         type: 'usage',
         usage: latestUsage
       };
+    }
+
+    if (rawFinishReason === undefined) {
+      yield {
+        type: 'done',
+        stopReason: 'interrupted',
+        error: 'Gemini SSE stream terminated unexpectedly before finishReason.'
+      };
+      return;
     }
 
     yield {

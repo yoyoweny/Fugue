@@ -19,6 +19,7 @@ import {
   FolderSimple,
   GearSix,
   GitFork,
+  MagnifyingGlass,
   NotePencil,
   PencilSimple,
   Plus,
@@ -30,14 +31,17 @@ import {
   X
 } from '@phosphor-icons/react';
 import type {
+  AgentInspectDeleteSafetyRpcResult,
   AgentInstanceSummary,
   CollabGroup,
   CollabGroupMember,
-  ProjectWorkspace
+  ProjectWorkspace,
+  WorktreeDeleteAction
 } from '@fugue/protocol';
 import { formatLifecycleState, getMessages, modKeyLabel, type EffectiveLocale } from '../i18n';
 import type { EventStreamStatus } from '../services/daemon-client';
 import type { AppUpdateState } from '../services/updater-client';
+import { DialogShell } from './ui/DialogShell';
 import { FugueMark } from './ui/FugueMark';
 
 export interface SidebarProps {
@@ -64,7 +68,10 @@ export interface SidebarProps {
   onCreateProjectAgent: (projectId: string) => void;
   onOpenProjectSettings: (projectId: string) => void;
   onRenameAgent: (agentId: string, displayName: string) => Promise<void>;
-  onDeleteAgent: (agentId: string) => Promise<void>;
+  onDeleteAgent: (agentId: string, worktreeAction?: WorktreeDeleteAction) => Promise<void>;
+  onInspectDeleteAgentSafety?: (
+    agentId: string
+  ) => Promise<AgentInspectDeleteSafetyRpcResult | null>;
   pinnedAgentIds?: readonly string[];
   onTogglePinAgent?: (agentId: string) => void;
   onForkAgent?: (agentId: string) => Promise<void> | void;
@@ -148,6 +155,7 @@ export function Sidebar({
   onOpenProjectSettings,
   onRenameAgent,
   onDeleteAgent,
+  onInspectDeleteAgentSafety,
   pinnedAgentIds,
   onTogglePinAgent,
   onForkAgent,
@@ -166,9 +174,16 @@ export function Sidebar({
 
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [filterQuery, setFilterQuery] = useState('');
   const [renamingAgentId, setRenamingAgentId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null);
+  const [dirtyDeleteModal, setDirtyDeleteModal] = useState<{
+    agent: AgentInstanceSummary;
+    safety: AgentInspectDeleteSafetyRpcResult;
+  } | null>(null);
+  const [dirtyDeleteError, setDirtyDeleteError] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<AgentContextMenuState | null>(null);
   const [copyToast, setCopyToast] = useState<string | null>(null);
   const confirmActionsRef = useRef<HTMLDivElement | null>(null);
@@ -176,6 +191,84 @@ export function Sidebar({
   const copyToastTimerRef = useRef<number | null>(null);
 
   const pinnedSet = useMemo(() => new Set(pinnedAgentIds ?? []), [pinnedAgentIds]);
+
+  const normalizedFilter = filterQuery.trim().toLowerCase();
+  const totalChatCount = useMemo(
+    () =>
+      standaloneChats.length +
+      projects.reduce((sum, project) => sum + getProjectAgents(project.projectId).length, 0),
+    [standaloneChats, projects, getProjectAgents]
+  );
+  const showFilterInput = totalChatCount > 4 || filterQuery.length > 0;
+
+  const matchesAgentFilter = (agent: AgentInstanceSummary): boolean => {
+    if (!normalizedFilter) {
+      return true;
+    }
+    return (
+      agent.displayName.toLowerCase().includes(normalizedFilter) ||
+      agent.agentId.toLowerCase().includes(normalizedFilter)
+    );
+  };
+
+  const filteredStandaloneChats = useMemo(
+    () => (normalizedFilter ? standaloneChats.filter(matchesAgentFilter) : standaloneChats),
+    [standaloneChats, normalizedFilter]
+  );
+
+  const handleRequestDeleteAgent = async (agent: AgentInstanceSummary) => {
+    if (deletingAgentId) {
+      return;
+    }
+    setConfirmDeleteId(null);
+    setDirtyDeleteError(null);
+    setDeletingAgentId(agent.agentId);
+    try {
+      if (onInspectDeleteAgentSafety) {
+        const safety = await onInspectDeleteAgentSafety(agent.agentId).catch(() => null);
+        if (safety && safety.hasWorktree && !safety.safeToDelete) {
+          setDirtyDeleteModal({ agent, safety });
+          return;
+        }
+      }
+      await onDeleteAgent(agent.agentId);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes('WORKTREE_DIRTY')) {
+        setDirtyDeleteModal({
+          agent,
+          safety: {
+            agentId: agent.agentId,
+            hasWorktree: true,
+            safeToDelete: false,
+            dirtyFiles: [],
+            untrackedFiles: [],
+            unmergedCommitCount: 0,
+            uninspectable: true,
+            ...(agent.worktreeBranch ? { branchName: agent.worktreeBranch } : {})
+          }
+        });
+      }
+    } finally {
+      setDeletingAgentId(null);
+    }
+  };
+
+  const handleResolveDirtyDelete = async (action: 'keep' | 'discard') => {
+    if (!dirtyDeleteModal || deletingAgentId) {
+      return;
+    }
+    setDeletingAgentId(dirtyDeleteModal.agent.agentId);
+    setDirtyDeleteError(null);
+    try {
+      await onDeleteAgent(dirtyDeleteModal.agent.agentId, action);
+      setDirtyDeleteModal(null);
+    } catch (err) {
+      setDirtyDeleteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingAgentId(null);
+    }
+  };
 
   const showCopyToast = (label: string) => {
     setCopyToast(label);
@@ -397,11 +490,9 @@ export function Sidebar({
                     type="button"
                     aria-label={m.common.delete}
                     title={m.common.delete}
-                    onClick={() => {
-                      setConfirmDeleteId(null);
-                      void onDeleteAgent(agent.agentId).catch(() => undefined);
-                    }}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--tone-rose)] hover:bg-[var(--surface-elevated)] cursor-pointer"
+                    disabled={deletingAgentId === agent.agentId}
+                    onClick={() => void handleRequestDeleteAgent(agent)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--tone-rose)] hover:bg-[var(--surface-elevated)] disabled:opacity-45 cursor-pointer"
                   >
                     <Check size={13} weight="bold" aria-hidden="true" />
                   </button>
@@ -461,13 +552,12 @@ export function Sidebar({
       className="min-w-0 min-h-0 overflow-hidden bg-[var(--surface-rail)] select-none"
     >
       <div
-        className={`flex h-full w-[256px] flex-col transition-opacity duration-200 ${
+        className={`flex h-full w-[var(--sidebar-width,256px)] flex-col transition-opacity duration-200 ${
           isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
       {/* Fused 40px macOS Overlay Header aligned with traffic lights & fixed toggle */}
       <div
-        data-tauri-drag-region
         className={`fg-drag-region flex h-[40px] shrink-0 items-center pr-3 ${
           macOverlay ? 'pl-[114px]' : 'pl-[46px]'
         }`}
@@ -480,8 +570,8 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Primary Action: Borderless Ghost New Chat */}
-      <div className="px-3 pt-1.5 pb-3">
+      {/* Primary Action: Borderless Ghost New Chat + Quiet Filter */}
+      <div className="flex flex-col gap-2 px-3 pt-1.5 pb-3">
         <button
           type="button"
           aria-current={isStandaloneDraft ? 'page' : undefined}
@@ -498,27 +588,89 @@ export function Sidebar({
           </span>
           <span className="font-mono text-[11px] text-[var(--ink-muted)]">{mod}N</span>
         </button>
+
+        {showFilterInput && (
+          <div className="relative flex items-center">
+            <MagnifyingGlass
+              size={12.5}
+              weight="regular"
+              aria-hidden="true"
+              className="pointer-events-none absolute left-2.5 text-[var(--ink-muted)]"
+            />
+            <input
+              type="text"
+              value={filterQuery}
+              aria-label={m.sidebar.filterChatsPlaceholder}
+              placeholder={m.sidebar.filterChatsPlaceholder}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && filterQuery) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setFilterQuery('');
+                }
+              }}
+              data-testid="sidebar-chat-filter"
+              className="h-7 w-full rounded-lg bg-[var(--surface-field)] pl-7 pr-6 text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-focus-ring)]"
+            />
+            {filterQuery && (
+              <button
+                type="button"
+                aria-label={m.sidebar.clearFilter}
+                title={m.sidebar.clearFilter}
+                onClick={() => setFilterQuery('')}
+                className="absolute right-1 inline-flex h-5 w-5 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+              >
+                <X size={11} weight="bold" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Scrollable Navigation Tree */}
       <div className="fg-scroll-contain flex-1 min-h-0 overflow-y-auto px-3 pb-4 flex flex-col gap-5">
+        {(() => {
+          const matchingProjects = projects.filter((project) => {
+            if (!normalizedFilter) {
+              return true;
+            }
+            if (project.name.toLowerCase().includes(normalizedFilter)) {
+              return true;
+            }
+            return getProjectAgents(project.projectId).some(matchesAgentFilter);
+          });
+
+          if (normalizedFilter && filteredStandaloneChats.length === 0 && matchingProjects.length === 0) {
+            return (
+              <p className="px-2.5 py-2 text-[12px] text-[var(--ink-muted)]">
+                {m.sidebar.noFilteredChats}
+              </p>
+            );
+          }
+
+          return (
+            <>
         {/* Standalone Chats */}
+        {(!normalizedFilter || filteredStandaloneChats.length > 0) && (
         <section className="flex flex-col gap-1">
           <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium tracking-[0.03em] text-[var(--ink-muted)]">
             <span>{m.sidebar.chatsSection}</span>
           </div>
-          {standaloneChats.length === 0 ? (
+          {filteredStandaloneChats.length === 0 ? (
             <p className="px-2.5 py-1 text-[12px] text-[var(--ink-muted)]">
               {m.sidebar.emptyChats}
             </p>
           ) : (
             <ul className="flex flex-col gap-0.5" role="list">
-              {standaloneChats.map((agent) => renderThreadRow(agent))}
+              {filteredStandaloneChats.map((agent) => renderThreadRow(agent))}
             </ul>
           )}
         </section>
+        )}
 
         {/* Local Projects */}
+        {(!normalizedFilter || matchingProjects.length > 0) && (
         <section className="flex flex-col gap-1">
           <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium tracking-[0.03em] text-[var(--ink-muted)]">
             <span>{m.sidebar.projectsSection}</span>
@@ -543,13 +695,22 @@ export function Sidebar({
             </button>
           ) : (
             <div className="flex flex-col gap-1">
-              {projects.map((project) => {
+              {matchingProjects.map((project) => {
                 const hasProjectDraft = Boolean(draftProjectId && draftProjectId === project.projectId);
                 const isActiveProject =
                   hasProjectDraft ||
                   (!isStandaloneDraft && !draftProjectId && project.projectId === activeProjectId);
-                const isCollapsed = collapsedProjects[project.projectId] ?? !isActiveProject;
-                const projectAgents = getProjectAgents(project.projectId);
+                const isCollapsed = normalizedFilter
+                  ? false
+                  : (collapsedProjects[project.projectId] ?? !isActiveProject);
+                const rawProjectAgents = getProjectAgents(project.projectId);
+                const projectNameMatches = Boolean(
+                  normalizedFilter && project.name.toLowerCase().includes(normalizedFilter)
+                );
+                const projectAgents =
+                  normalizedFilter && !projectNameMatches
+                    ? rawProjectAgents.filter(matchesAgentFilter)
+                    : rawProjectAgents;
                 const projectGroups = collabGroups.filter((g) => g.projectId === project.projectId);
 
                 const memberByAgentId = new Map<string, CollabGroupMember>();
@@ -559,7 +720,16 @@ export function Sidebar({
                   }
                 }
                 const ungroupedAgents = projectAgents.filter((a) => !memberByAgentId.has(a.agentId));
-                const isProjectEmpty = projectGroups.length === 0 && ungroupedAgents.length === 0;
+                const visibleProjectGroups = normalizedFilter
+                  ? projectGroups.filter((g) =>
+                      collabMembers.some(
+                        (mem) =>
+                          mem.groupId === g.groupId &&
+                          projectAgents.some((a) => a.agentId === mem.agentId)
+                      )
+                    )
+                  : projectGroups;
+                const isProjectEmpty = visibleProjectGroups.length === 0 && ungroupedAgents.length === 0;
 
                 return (
                   <div key={project.projectId} className="flex flex-col gap-0.5">
@@ -638,7 +808,7 @@ export function Sidebar({
 
                     {!isCollapsed && (
                       <div className="pl-2.5 flex flex-col gap-0.5">
-                        {hasProjectDraft && (
+                        {hasProjectDraft && !normalizedFilter && (
                           <div
                             aria-current="page"
                             className="flex items-center gap-2 rounded-lg bg-[var(--surface-active)] px-2.5 py-1.5 text-[13px] text-[var(--ink-primary)]"
@@ -654,9 +824,11 @@ export function Sidebar({
                             </span>
                           </div>
                         )}
-                        {projectGroups.map((group) => {
+                        {visibleProjectGroups.map((group) => {
                           const members = collabMembers.filter((mem) => mem.groupId === group.groupId);
-                          const groupExpanded = expandedGroups[group.groupId] ?? false;
+                          const groupExpanded = normalizedFilter
+                            ? true
+                            : (expandedGroups[group.groupId] ?? false);
                           const anyWorking = members.some((mem) => {
                             const ag = projectAgents.find((a) => a.agentId === mem.agentId);
                             return ag?.lifecycleState === 'WORKING';
@@ -725,7 +897,7 @@ export function Sidebar({
                           </ul>
                         )}
 
-                        {isProjectEmpty && !hasProjectDraft && (
+                        {isProjectEmpty && !hasProjectDraft && !normalizedFilter && (
                           <button
                             type="button"
                             onClick={() => onCreateProjectAgent(project.projectId)}
@@ -743,6 +915,10 @@ export function Sidebar({
             </div>
           )}
         </section>
+        )}
+            </>
+          );
+        })()}
       </div>
 
       {/* Quiet Non-Intrusive Update Pill (visible for manual menu checking / downloading / available / ready) */}
@@ -1009,6 +1185,115 @@ export function Sidebar({
           })(),
           document.body
         )}
+
+      {/* Flat Dirty-Worktree Safe Deletion Confirmation Modal (P0-01) */}
+      <DialogShell
+        open={Boolean(dirtyDeleteModal)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !deletingAgentId) {
+            setDirtyDeleteModal(null);
+            setDirtyDeleteError(null);
+          }
+        }}
+        title={m.sidebar.dirtyWorktreeDeleteTitle}
+        description={
+          dirtyDeleteModal
+            ? m.sidebar.dirtyWorktreeDeleteDesc(
+                dirtyDeleteModal.safety.branchName ?? dirtyDeleteModal.agent.worktreeBranch
+              )
+            : undefined
+        }
+        closeLabel={m.common.close}
+        size="sm"
+      >
+        {dirtyDeleteModal && (() => {
+          const { safety } = dirtyDeleteModal;
+          const previewPaths = [...safety.dirtyFiles, ...safety.untrackedFiles];
+          const shownPaths = previewPaths.slice(0, 8);
+          const remainingCount = previewPaths.length - shownPaths.length;
+          const busy = deletingAgentId === dirtyDeleteModal.agent.agentId;
+          return (
+            <div
+              onKeyDown={(e) => e.stopPropagation()}
+              className="flex flex-col gap-4 px-6 pb-5"
+            >
+              <div className="flex items-start gap-2.5 rounded-lg bg-[var(--tone-amber-soft)] px-3 py-2.5 text-[12.5px] leading-relaxed text-[var(--tone-amber)]">
+                <WarningCircle size={18} weight="fill" className="mt-0.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {safety.uninspectable
+                    ? m.sidebar.dirtyWorktreeUninspectable
+                    : m.sidebar.dirtyWorktreeFilesSummary(
+                        safety.dirtyFiles.length,
+                        safety.untrackedFiles.length,
+                        safety.unmergedCommitCount
+                      )}
+                </span>
+              </div>
+
+              {(shownPaths.length > 0 || safety.worktreePath) && (
+                <div className="flex flex-col gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-2.5 font-mono text-[11.5px] text-[var(--ink-secondary)]">
+                  {safety.worktreePath && (
+                    <div className="truncate text-[11px] text-[var(--ink-muted)]" title={safety.worktreePath}>
+                      {safety.worktreePath}
+                    </div>
+                  )}
+                  {shownPaths.map((filePath) => (
+                    <div key={filePath} className="truncate">
+                      {filePath}
+                    </div>
+                  ))}
+                  {remainingCount > 0 && (
+                    <div className="text-[11px] text-[var(--ink-muted)]">+{remainingCount}</div>
+                  )}
+                </div>
+              )}
+
+              {dirtyDeleteError && (
+                <div
+                  role="alert"
+                  className="rounded-lg bg-[var(--tone-rose-soft)] px-3 py-2 text-[12px] text-[var(--tone-rose)]"
+                >
+                  {dirtyDeleteError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setDirtyDeleteModal(null);
+                    setDirtyDeleteError(null);
+                  }}
+                  className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                >
+                  {m.common.cancel}
+                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    data-testid="dirty-worktree-keep-btn"
+                    onClick={() => void handleResolveDirtyDelete('keep')}
+                    className="rounded-lg bg-[var(--surface-active)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:brightness-105 disabled:opacity-45 transition cursor-pointer"
+                  >
+                    {m.sidebar.keepWorktreeDeleteChat}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    data-testid="dirty-worktree-discard-btn"
+                    onClick={() => void handleResolveDirtyDelete('discard')}
+                    className="rounded-lg bg-[var(--tone-rose-soft)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--tone-rose)] hover:brightness-105 disabled:opacity-45 transition cursor-pointer"
+                  >
+                    {m.sidebar.discardWorktreeDeleteChat}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+      </DialogShell>
 
       {/* Compact 2s Copy Confirmation Pill */}
       {copyToast &&

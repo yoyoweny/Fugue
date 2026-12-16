@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import type { InferenceRequest } from '@fugue/protocol';
+import { createHash, randomUUID } from 'node:crypto';
+import { ContextOverflowError, type InferenceRequest } from '@fugue/protocol';
 
 export interface FetchRequestInit {
   method?: string;
@@ -185,6 +185,65 @@ export interface ReadSseEventsOptions {
   signal?: AbortSignal;
   /** Maximum idle gap (ms) waiting for the next chunk before failing (default: 120_000; <= 0 disables). */
   idleTimeoutMs?: number;
+  /** When true, rejects HTTP 200 HTML error pages masquerading as SSE streams (`P1-14`). */
+  rejectHtmlBody?: boolean;
+  /** Human-readable provider label used in HTML gateway error messages. */
+  providerLabel?: string;
+}
+
+/**
+ * Generates a collision-resistant fallback tool call ID (`<prefix>_<8hex>_<index>`)
+ * when an upstream provider omits `functionCall.id` / `tool_calls[].id` (`P1-11`).
+ */
+export function createUniqueFallbackToolCallId(prefix: string, index: number): string {
+  const entropy = randomUUID().replace(/-/g, '').slice(0, 8);
+  return `${prefix}_${entropy}_${index}`;
+}
+
+const HTML_BODY_START_PATTERN = /^[\s\uFEFF]*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i;
+
+export function looksLikeHtmlBody(text: string): boolean {
+  return HTML_BODY_START_PATTERN.test(text);
+}
+
+/**
+ * Validates HTTP 200 streaming response headers before starting SSE parsing (`P1-14`).
+ * Rejects upstream reverse-proxy HTML error pages (`text/html`) and JSON error envelopes
+ * (`application/json`) rather than silently completing an empty stream as `end_turn`.
+ */
+export async function assertValidSseResponseHeaders(
+  response: Response,
+  providerLabel: string
+): Promise<void> {
+  const rawContentType = response.headers?.get('content-type') ?? '';
+  const contentType = rawContentType.toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+    const snippet = (await response.text().catch(() => '')).slice(0, 500);
+    throw new ProviderHttpError(
+      `${providerLabel} upstream gateway error (HTTP ${response.status}): expected SSE stream, received HTML (${rawContentType || 'text/html'}).`,
+      response.status,
+      snippet
+    );
+  }
+  if (contentType.includes('application/json')) {
+    const bodyText = (await response.text().catch(() => '')).slice(0, 1_000);
+    const summary = extractErrorSummary(
+      bodyText,
+      `expected SSE stream, received JSON (${rawContentType})`
+    );
+    if (isContextOverflowResponse(400, bodyText)) {
+      throw new ContextOverflowError(
+        `${providerLabel} context overflow (HTTP ${response.status}): ${summary}`,
+        response.status,
+        bodyText
+      );
+    }
+    throw new ProviderHttpError(
+      `${providerLabel} protocol error (HTTP ${response.status}): ${summary}`,
+      response.status,
+      bodyText
+    );
+  }
 }
 
 function createAbortError(message = 'Provider stream aborted'): Error {
@@ -287,21 +346,51 @@ export async function* readSseEvents(
   const decoder = new TextDecoder('utf-8');
   const signal = options.signal;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_SSE_IDLE_TIMEOUT_MS;
+  const rejectHtmlBody = options.rejectHtmlBody === true;
+  const providerLabel = options.providerLabel ?? 'Provider';
 
   let lineBuffer = '';
   let currentEvent: string | undefined;
   let dataLines: string[] = [];
   let streamEnded = false;
+  let inspectedHeaderPrefix = false;
+  let leadingRawSample = '';
 
   try {
     while (true) {
       const { done, value } = await readChunkWithGuards(reader, signal, idleTimeoutMs);
       if (value !== undefined) {
-        lineBuffer += decoder.decode(value, { stream: true });
+        const decodedChunk = decoder.decode(value, { stream: true });
+        if (rejectHtmlBody && !inspectedHeaderPrefix) {
+          leadingRawSample += decodedChunk;
+          if (looksLikeHtmlBody(leadingRawSample)) {
+            throw new ProviderHttpError(
+              `${providerLabel} upstream gateway returned HTML instead of an SSE stream.`,
+              502,
+              leadingRawSample.slice(0, 500)
+            );
+          }
+          if (leadingRawSample.trimStart().length >= 32) {
+            inspectedHeaderPrefix = true;
+          }
+        }
+        lineBuffer += decodedChunk;
       }
       if (done) {
         streamEnded = true;
-        lineBuffer += decoder.decode();
+        const tailDecoded = decoder.decode();
+        if (rejectHtmlBody && !inspectedHeaderPrefix) {
+          leadingRawSample += tailDecoded;
+          if (looksLikeHtmlBody(leadingRawSample)) {
+            throw new ProviderHttpError(
+              `${providerLabel} upstream gateway returned HTML instead of an SSE stream.`,
+              502,
+              leadingRawSample.slice(0, 500)
+            );
+          }
+          inspectedHeaderPrefix = true;
+        }
+        lineBuffer += tailDecoded;
       }
 
       let newlineIdx = lineBuffer.indexOf('\n');

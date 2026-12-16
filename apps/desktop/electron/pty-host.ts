@@ -4,6 +4,8 @@ import { homedir } from 'node:os';
 import type { BrowserWindow } from 'electron';
 import { buildEnrichedUnixPath } from './paths';
 
+const MAX_OUTPUT_RING_BYTES = 64 * 1024; // 64 KiB persistent ANSI scrollback buffer
+
 interface NodePtyProcess {
   onData(listener: (data: string) => void): { dispose(): void };
   onExit(listener: (ev: { exitCode: number; signal?: number }) => void): { dispose(): void };
@@ -31,12 +33,24 @@ export interface ElectronPtySpawnParams {
   cwd: string;
   cols?: number;
   rows?: number;
+  /** When true, terminates any prior session for `sessionId` and spawns a fresh shell. */
+  forceRestart?: boolean;
+}
+
+export interface ElectronPtyAttachResult {
+  attached: boolean;
+  bufferedOutput: string;
+  exitedCode: number | null;
 }
 
 interface ManagedPtySession {
+  alive: boolean;
+  exitedCode: number | null;
   write(data: string): void;
   resize(cols: number, rows: number): void;
   kill(): void;
+  appendOutput(chunk: string): void;
+  getBufferedOutput(): string;
 }
 
 function clampCols(cols?: number): number {
@@ -85,6 +99,59 @@ function resolveDefaultShell(): { shell: string; args: string[] } {
   return { shell: '/bin/sh', args: [] };
 }
 
+function buildSanitizedPtyEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.startsWith('FUGUE_') || key.startsWith('ELECTRON_')) {
+      continue;
+    }
+    env[key] = value;
+  }
+  env.TERM = 'xterm-256color';
+  env.COLORTERM = 'truecolor';
+  env.TERM_PROGRAM = 'Fugue';
+  if (process.platform !== 'win32') {
+    env.PATH = buildEnrichedUnixPath();
+  }
+  return env;
+}
+
+function createOutputRingBuffer(): {
+  append(chunk: string): void;
+  snapshot(): string;
+} {
+  const chunks: string[] = [];
+  let totalBytes = 0;
+
+  return {
+    append(chunk: string) {
+      if (!chunk) {
+        return;
+      }
+      const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+      if (chunkBytes >= MAX_OUTPUT_RING_BYTES) {
+        chunks.length = 0;
+        const tailBuf = Buffer.from(chunk, 'utf8').subarray(chunkBytes - MAX_OUTPUT_RING_BYTES);
+        const tailStr = tailBuf.toString('utf8');
+        chunks.push(tailStr);
+        totalBytes = Buffer.byteLength(tailStr, 'utf8');
+        return;
+      }
+      chunks.push(chunk);
+      totalBytes += chunkBytes;
+      while (totalBytes > MAX_OUTPUT_RING_BYTES && chunks.length > 1) {
+        const dropped = chunks.shift();
+        if (dropped) {
+          totalBytes = Math.max(0, totalBytes - Buffer.byteLength(dropped, 'utf8'));
+        }
+      }
+    },
+    snapshot(): string {
+      return chunks.join('');
+    }
+  };
+}
+
 function loadNodePty(): NodePtyModule | null {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -102,8 +169,9 @@ function loadNodePty(): NodePtyModule | null {
 }
 
 /**
- * Interactive multi-tab PTY terminal host backed by `@lydell/node-pty` (prebuilt N-API),
- * with a clean `/usr/bin/script` fallback on Unix if the native module cannot load.
+ * Interactive persistent multi-tab PTY terminal host backed by `@lydell/node-pty` (prebuilt N-API),
+ * retaining a 64 KiB ANSI ring buffer per session so drawer collapses, chat switches, and locale
+ * updates reattach seamlessly without killing running dev servers or shell tasks.
  */
 export class ElectronPtyHost {
   private readonly sessions = new Map<string, ManagedPtySession>();
@@ -129,30 +197,38 @@ export class ElectronPtyHost {
     return this.cachedNodePty;
   }
 
-  spawnSession(params: ElectronPtySpawnParams): void {
+  /**
+   * Idempotently attaches to an existing PTY session (replaying its 64 KiB ANSI ring buffer)
+   * or spawns a new PTY when no session exists (or when `forceRestart` is explicitly true).
+   */
+  spawnSession(params: ElectronPtySpawnParams): ElectronPtyAttachResult {
     const sessionId = params.sessionId.trim();
     if (!sessionId) {
       throw new Error('PTY sessionId must not be empty.');
     }
 
-    // Replace any existing session cleanly
-    this.killSession(sessionId);
+    const existing = this.sessions.get(sessionId);
+    if (existing && !params.forceRestart) {
+      if (existing.alive && params.cols !== undefined && params.rows !== undefined) {
+        existing.resize(clampCols(params.cols), clampRows(params.rows));
+      }
+      return {
+        attached: true,
+        bufferedOutput: existing.getBufferedOutput(),
+        exitedCode: existing.alive ? null : existing.exitedCode
+      };
+    }
+
+    if (existing) {
+      this.killSession(sessionId);
+    }
 
     const cwd = resolveWorkingDirectory(params.cwd);
     const cols = clampCols(params.cols);
     const rows = clampRows(params.rows);
     const { shell, args } = resolveDefaultShell();
-
-    const env: Record<string, string | undefined> = {
-      ...process.env,
-      TERM: 'xterm-256color',
-      COLORTERM: 'truecolor',
-      TERM_PROGRAM: 'Fugue'
-    };
-    delete env.ELECTRON_RUN_AS_NODE;
-    if (process.platform !== 'win32') {
-      env.PATH = buildEnrichedUnixPath();
-    }
+    const env = buildSanitizedPtyEnv();
+    const ring = createOutputRingBuffer();
 
     const nodePty = this.getNodePty();
     if (nodePty) {
@@ -165,23 +241,15 @@ export class ElectronPtyHost {
           env
         });
 
-        const dataSub = proc.onData((data) => {
-          this.emitToRenderer('pty:output', { sessionId, data });
-        });
-        const exitSub = proc.onExit(({ exitCode }) => {
-          dataSub.dispose();
-          exitSub.dispose();
-          if (this.sessions.get(sessionId) === managed) {
-            this.sessions.delete(sessionId);
-          }
-          this.emitToRenderer('pty:exit', {
-            sessionId,
-            code: typeof exitCode === 'number' ? exitCode : null
-          });
-        });
-
         const managed: ManagedPtySession = {
+          alive: true,
+          exitedCode: null,
+          appendOutput: (chunk) => ring.append(chunk),
+          getBufferedOutput: () => ring.snapshot(),
           write: (data) => {
+            if (!managed.alive) {
+              return;
+            }
             try {
               proc.write(data);
             } catch {
@@ -189,6 +257,9 @@ export class ElectronPtyHost {
             }
           },
           resize: (nextCols, nextRows) => {
+            if (!managed.alive) {
+              return;
+            }
             try {
               proc.resize(clampCols(nextCols), clampRows(nextRows));
             } catch {
@@ -196,6 +267,7 @@ export class ElectronPtyHost {
             }
           },
           kill: () => {
+            managed.alive = false;
             dataSub.dispose();
             exitSub.dispose();
             try {
@@ -206,8 +278,23 @@ export class ElectronPtyHost {
           }
         };
 
+        const dataSub = proc.onData((data) => {
+          managed.appendOutput(data);
+          this.emitToRenderer('pty:output', { sessionId, data });
+        });
+        const exitSub = proc.onExit(({ exitCode }) => {
+          dataSub.dispose();
+          exitSub.dispose();
+          managed.alive = false;
+          managed.exitedCode = typeof exitCode === 'number' ? exitCode : null;
+          this.emitToRenderer('pty:exit', {
+            sessionId,
+            code: managed.exitedCode
+          });
+        });
+
         this.sessions.set(sessionId, managed);
-        return;
+        return { attached: false, bufferedOutput: '', exitedCode: null };
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         process.stderr.write(
@@ -240,17 +327,15 @@ export class ElectronPtyHost {
       });
     }
 
-    child.stdout?.setEncoding('utf8');
-    child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (data: string) => {
-      this.emitToRenderer('pty:output', { sessionId, data });
-    });
-    child.stderr?.on('data', (data: string) => {
-      this.emitToRenderer('pty:output', { sessionId, data });
-    });
-
     const managed: ManagedPtySession = {
+      alive: true,
+      exitedCode: null,
+      appendOutput: (chunk) => ring.append(chunk),
+      getBufferedOutput: () => ring.snapshot(),
       write: (data) => {
+        if (!managed.alive) {
+          return;
+        }
         try {
           child.stdin?.write(data);
         } catch {
@@ -261,6 +346,7 @@ export class ElectronPtyHost {
         // Fallback piped shell does not support TIOCSWINSZ.
       },
       kill: () => {
+        managed.alive = false;
         try {
           child.kill('SIGTERM');
         } catch {
@@ -269,17 +355,28 @@ export class ElectronPtyHost {
       }
     };
 
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (data: string) => {
+      managed.appendOutput(data);
+      this.emitToRenderer('pty:output', { sessionId, data });
+    });
+    child.stderr?.on('data', (data: string) => {
+      managed.appendOutput(data);
+      this.emitToRenderer('pty:output', { sessionId, data });
+    });
+
     child.once('exit', (code) => {
-      if (this.sessions.get(sessionId) === managed) {
-        this.sessions.delete(sessionId);
-      }
+      managed.alive = false;
+      managed.exitedCode = typeof code === 'number' ? code : null;
       this.emitToRenderer('pty:exit', {
         sessionId,
-        code: typeof code === 'number' ? code : null
+        code: managed.exitedCode
       });
     });
 
     this.sessions.set(sessionId, managed);
+    return { attached: false, bufferedOutput: '', exitedCode: null };
   }
 
   write(sessionId: string, data: string): void {
@@ -298,6 +395,26 @@ export class ElectronPtyHost {
     }
     this.sessions.delete(cleanId);
     existing.kill();
+  }
+
+  killSessions(sessionIds: readonly string[]): void {
+    for (const id of sessionIds) {
+      if (typeof id === 'string' && id.trim()) {
+        this.killSession(id);
+      }
+    }
+  }
+
+  killByPrefix(prefix: string): void {
+    const cleanPrefix = prefix.trim();
+    if (!cleanPrefix) {
+      return;
+    }
+    for (const sessionId of Array.from(this.sessions.keys())) {
+      if (sessionId.startsWith(cleanPrefix)) {
+        this.killSession(sessionId);
+      }
+    }
   }
 
   killAll(): void {

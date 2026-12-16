@@ -14,7 +14,8 @@ export { ContextOverflowError } from '@fugue/protocol';
 export {
   BUILTIN_MODEL_PROFILES,
   inferModelThinkingCapabilities,
-  ModelRegistry
+  ModelRegistry,
+  type ScopedModelLookup
 } from './model-registry.js';
 export { ApiKeyAuth, type ApiKeyAuthConfig, type ApiKeyAuthOptions } from './auth.js';
 export {
@@ -23,9 +24,12 @@ export {
   sanitizeToolSchemas
 } from './schema-sanitizer.js';
 export {
+  assertValidSseResponseHeaders,
   createToolCallIdSanitizer,
+  createUniqueFallbackToolCallId,
   DEFAULT_SSE_IDLE_TIMEOUT_MS,
   isContextOverflowResponse,
+  looksLikeHtmlBody,
   ProviderHttpError,
   readSseEvents,
   redactSnapshotHeaders,

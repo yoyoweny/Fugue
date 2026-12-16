@@ -8,9 +8,22 @@ import {
 } from '@fugue/protocol';
 import { parseMarkdownBlocks } from './components/MarkdownContent';
 import {
+  MAX_IMAGE_ATTACHMENT_BYTES,
+  applyAtMentionSelection,
+  extractAtMentionContext,
+  filterWorkspaceMentionCandidates,
+  flattenWorkspaceTreeEntries,
+  validateImageFile
+} from './components/chat/ChatComposer';
+import {
   buildSwarmHiveStepSnapshot,
   computeSwarmHiveHexPoints
 } from './components/SwarmHiveGraph';
+import {
+  buildInteractionScopedKey,
+  persistedItemsToChatMessages,
+  resolveInteractionScopedKey
+} from './state/store-helpers';
 import {
   AUTO_CHECK_INTERVAL_MS,
   BROWSER_URL_CHANGED_EVENT,
@@ -812,12 +825,12 @@ describe('DaemonGatewayClient & resolveDaemonConnection', () => {
     expect((errors[0] as DaemonHttpError).status).toBe(403);
   });
 
-  it('resolves Tauri IPC connection when available and falls back cleanly to demo mode in Node', async () => {
+  it('resolves desktop IPC connection when available (supporting invokeDesktopIpc & legacy invokeTauri) and falls back cleanly to demo mode in Node', async () => {
     const demo = await resolveDaemonConnection();
     expect(demo.mode).toBe('demo');
 
     const live = await resolveDaemonConnection({
-      invokeTauri: async <T,>() =>
+      invokeDesktopIpc: async <T,>() =>
         ({
           port: 49152,
           daemonToken: TEST_TOKEN,
@@ -826,11 +839,29 @@ describe('DaemonGatewayClient & resolveDaemonConnection', () => {
     });
     expect(live).toEqual({
       mode: 'live',
-      source: 'tauri-ipc',
+      source: 'desktop-ipc',
       connection: {
         port: 49152,
         daemonToken: TEST_TOKEN,
         baseUrl: 'http://127.0.0.1:49152'
+      }
+    });
+
+    const legacyLive = await resolveDaemonConnection({
+      invokeTauri: async <T,>() =>
+        ({
+          port: 49153,
+          daemonToken: TEST_TOKEN,
+          baseUrl: 'http://127.0.0.1:49153'
+        }) as T
+    });
+    expect(legacyLive).toEqual({
+      mode: 'live',
+      source: 'desktop-ipc',
+      connection: {
+        port: 49153,
+        daemonToken: TEST_TOKEN,
+        baseUrl: 'http://127.0.0.1:49153'
       }
     });
   });
@@ -2453,7 +2484,10 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
       customText: 'Add unit tests too'
     });
     expect(store.getSnapshot().pendingChoicesByAgent[activeAgent.agentId]).toBeUndefined();
-    expect(store.getSnapshot().resolvedChoicesByCallId['call-c1']).toMatchObject({
+    const resolvedC1 = Object.values(store.getSnapshot().resolvedChoicesByCallId).find(
+      (item) => item.callId === 'call-c1'
+    );
+    expect(resolvedC1).toMatchObject({
       callId: 'call-c1',
       selectedOptionIds: ['fast'],
       selectedLabels: ['Fast patch'],
@@ -2490,7 +2524,10 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
       })
     );
     expect(store.getSnapshot().pendingChoicesByAgent[activeAgent.agentId]).toBeUndefined();
-    expect(store.getSnapshot().resolvedChoicesByCallId['call-c2']?.cancelled).toBe(true);
+    const resolvedC2 = Object.values(store.getSnapshot().resolvedChoicesByCallId).find(
+      (item) => item.callId === 'call-c2'
+    );
+    expect(resolvedC2?.cancelled).toBe(true);
 
     // 3b. ui.open_url: external_browser opens once, duplicate & historical replays do NOT re-open
     const extEnvelope = createEventEnvelope({
@@ -4378,5 +4415,952 @@ describe('Tauri 2 Native Auto-Updater Client & WorkbenchStore State Machine', ()
         writable: true
       });
     }
+  });
+});
+
+describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource Lifecycle', () => {
+  it('ARCH-01 / P1-13: subscribeAllEvents sends X-Fugue-Project-Cursors on connect/reconnect and invokes onReconnect only after drop', async () => {
+    const capturedCursorHeaders: Array<Record<string, number> | null> = [];
+    let attempt = 0;
+    let reconnectCount = 0;
+    const receivedSeqs: number[] = [];
+
+    const dynamicCursors: Record<string, number> = {
+      'proj-a': 10,
+      '__general__': 4
+    };
+
+    const fetchMock: FetchFn = async (_input, init) => {
+      attempt += 1;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const rawHeader = headers['X-Fugue-Project-Cursors'];
+      capturedCursorHeaders.push(rawHeader ? (JSON.parse(rawHeader) as Record<string, number>) : null);
+
+      const encoder = new TextEncoder();
+      if (attempt === 1) {
+        const env = createEventEnvelope({
+          projectId: 'proj-a',
+          agentId: 'ag-1',
+          runId: 'run-1',
+          seq: 12,
+          payload: { type: 'run.started', modelId: 'gpt-4.1', workspaceRoot: '/tmp/a' }
+        });
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`id: 12\ndata: ${JSON.stringify(env)}\n\n`));
+            // Drop connection to trigger reconnect
+            controller.close();
+          }
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' }
+        });
+      }
+
+      const env2 = createEventEnvelope({
+        projectId: 'proj-a',
+        agentId: 'ag-1',
+        runId: 'run-1',
+        seq: 15,
+        payload: {
+          type: 'tool.approval_required',
+          callId: 'call-offline-1',
+          toolName: 'run_shell',
+          args: { command: 'pnpm test' }
+        }
+      });
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(`id: 15\ndata: ${JSON.stringify(env2)}\n\n`));
+          controller.close();
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' }
+      });
+    };
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55401',
+      daemonToken: 'd'.repeat(64),
+      fetchImpl: fetchMock,
+      defaultReconnectDelayMs: 5,
+      defaultMaxReconnectAttempts: 1
+    });
+
+    const sub = client.subscribeAllEvents({
+      lastSeenSeqByProject: dynamicCursors,
+      getProjectCursors: () => dynamicCursors,
+      reconnectDelayMs: 5,
+      maxReconnectAttempts: 1,
+      onReconnect: () => {
+        reconnectCount += 1;
+      },
+      onEnvelope: (env) => {
+        receivedSeqs.push(env.seq);
+        dynamicCursors[env.projectId] = Math.max(dynamicCursors[env.projectId] ?? 0, env.seq);
+      }
+    });
+
+    await sub.done;
+    expect(attempt).toBe(2);
+    expect(reconnectCount).toBe(1);
+    expect(receivedSeqs).toEqual([12, 15]);
+    expect(capturedCursorHeaders[0]).toEqual({ 'proj-a': 10, '__general__': 4 });
+    expect(capturedCursorHeaders[1]).toEqual({ 'proj-a': 12, '__general__': 4 });
+    expect(sub.getProjectCursors?.()).toEqual({ 'proj-a': 15, '__general__': 4 });
+  });
+
+  it('P1-07: submitDraftPrompt snapshots target project atomically and preserves new draft if user switches mid-flight', async () => {
+    const rpcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    let resolveInspectGit!: () => void;
+    const inspectGitGate = new Promise<void>((resolve) => {
+      resolveInspectGit = resolve;
+    });
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55402',
+      daemonToken: 'e'.repeat(64),
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/events')) {
+          return new Response(new ReadableStream({ start() {} }), {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        const req = JSON.parse(String(init?.body ?? '{}')) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        rpcCalls.push({ method: req.method, params: req.params });
+
+        let result: unknown = null;
+        switch (req.method) {
+          case 'gateway.ping':
+            result = { ok: true, status: 'ready', timestamp: Date.now() };
+            break;
+          case 'project.list':
+            result = [
+              { projectId: 'proj-alpha', name: 'Alpha', workspaceRoot: '/ws/alpha', createdAt: 1 },
+              { projectId: 'proj-beta', name: 'Beta', workspaceRoot: '/ws/beta', createdAt: 2 }
+            ];
+            break;
+          case 'agent.list':
+            result = [];
+            break;
+          case 'project.inspectGit':
+            if (req.params?.projectId === 'proj-alpha') {
+              await inspectGitGate;
+              result = {
+                projectId: 'proj-alpha',
+                isGitRepo: true,
+                worktreeSupported: true,
+                currentBranch: 'feat/alpha',
+                branches: ['main', 'feat/alpha']
+              };
+            } else {
+              result = {
+                projectId: String(req.params?.projectId ?? ''),
+                isGitRepo: true,
+                worktreeSupported: true,
+                currentBranch: 'main',
+                branches: ['main']
+              };
+            }
+            break;
+          case 'agent.create':
+            result = {
+              agentId: 'ag-alpha-created',
+              projectId: req.params?.projectId,
+              displayName: req.params?.displayName,
+              engineType: req.params?.engineType ?? 'native',
+              modelId: req.params?.modelId ?? 'gpt-4.1',
+              isolationMode: req.params?.isolationMode ?? 'shared_tree',
+              baseBranch: req.params?.baseBranch,
+              lifecycleState: 'WAITING',
+              createdAt: Date.now()
+            };
+            break;
+          case 'session.send':
+            result = {
+              projectId: req.params?.projectId,
+              agentId: req.params?.agentId,
+              runId: req.params?.runId ?? 'run-alpha-1',
+              accepted: true
+            };
+            break;
+          case 'model.listProfiles':
+            result = { models: createDemoWorkbenchSnapshot().models };
+            break;
+          case 'model.listConfigured':
+            result = {
+              models: [
+                {
+                  modelId: 'gpt-4.1',
+                  displayName: 'GPT-4.1',
+                  provider: 'openai-compat',
+                  dialect: 'openai-standard',
+                  enabled: true,
+                  maxContextWindow: 1_047_576,
+                  effectiveContextLimit: 256_000,
+                  maxOutputTokens: 32_768,
+                  trustDomain: 'public_cloud'
+                }
+              ]
+            };
+            break;
+          case 'provider.listCredentials':
+            result = { credentials: [], accounts: [], vaultState: 'ready' };
+            break;
+          case 'bridge.listStatus':
+            result = { bridges: [] };
+            break;
+          case 'collab.listGroups':
+          case 'kb.listCollections':
+          case 'kb.listDocuments':
+            result = [];
+            break;
+          case 'permissions.getPolicy':
+            result = {
+              policy: {
+                mode: 'auto',
+                workspaceWritePolicy: 'auto',
+                allowSafeReadOnlyShell: true,
+                allowedCommandPrefixes: [],
+                deniedCommandPatterns: []
+              }
+            };
+            break;
+          case 'preferences.get':
+            result = {
+              preferences: {
+                customInstructions: '',
+                defaultExpandThinking: false,
+                desktopNotifications: true
+              }
+            };
+            break;
+          case 'mcp.listServers':
+            result = { servers: [], statuses: [] };
+            break;
+          default:
+            result = null;
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    await (
+      store as unknown as {
+        hydrateLiveSession: (
+          c: DaemonGatewayClient,
+          conn: { port: number; baseUrl: string; daemonToken: string },
+          source: 'env'
+        ) => Promise<void>;
+      }
+    ).hydrateLiveSession(
+      client,
+      { port: 55402, baseUrl: 'http://127.0.0.1:55402', daemonToken: 'e'.repeat(64) },
+      'env'
+    );
+
+    // Start draft on Project Alpha and submit BEFORE inspectProjectGit resolves
+    store.startNewChatDraft('proj-alpha');
+    store.setDraftIsolationMode('git_worktree');
+    const submitPromise = store.submitDraftPrompt('Build alpha pipeline');
+
+    // User immediately switches to a fresh draft on Project Beta while Alpha is still awaiting git check
+    store.startNewChatDraft('proj-beta');
+    expect(store.getSnapshot().newChatDraft?.projectId).toBe('proj-beta');
+
+    resolveInspectGit();
+    await submitPromise;
+
+    const createCall = rpcCalls.find((c) => c.method === 'agent.create');
+    expect(createCall?.params?.projectId).toBe('proj-alpha');
+    expect(createCall?.params?.isolationMode).toBe('git_worktree');
+
+    const sendCall = rpcCalls.find((c) => c.method === 'session.send');
+    expect(sendCall?.params?.projectId).toBe('proj-alpha');
+    expect(sendCall?.params?.agentId).toBe('ag-alpha-created');
+    expect(sendCall?.params?.prompt).toBe('Build alpha pipeline');
+
+    // User's Project Beta draft remained intact instead of being wiped!
+    expect(store.getSnapshot().newChatDraft?.projectId).toBe('proj-beta');
+    expect(store.getSnapshot().agents.some((a) => a.agentId === 'ag-alpha-created')).toBe(true);
+
+    store.dispose();
+  });
+
+  it('P1-08: merged multi-turn assistant bubbles record lastMessageId and forkAgent forwards lastMessageId + runId', async () => {
+    // 1. Persisted history merge records lastMessageId
+    const merged = persistedItemsToChatMessages([
+      {
+        id: 'm-user-1',
+        projectId: 'proj-1',
+        agentId: 'ag-1',
+        runId: 'run-m1',
+        role: 'user',
+        turn: 1,
+        text: 'Inspect repo',
+        createdAt: 100
+      },
+      {
+        id: 'm-asst-tool-1',
+        projectId: 'proj-1',
+        agentId: 'ag-1',
+        runId: 'run-m1',
+        role: 'assistant',
+        turn: 1,
+        thinking: 'Checking files...',
+        text: '',
+        toolSteps: [
+          {
+            callId: 'c1',
+            toolName: 'list_dir',
+            args: { path: '.' },
+            status: 'completed',
+            ok: true,
+            startedAt: 110,
+            finishedAt: 120
+          }
+        ],
+        createdAt: 110
+      },
+      {
+        id: 'm-asst-final-2',
+        projectId: 'proj-1',
+        agentId: 'ag-1',
+        runId: 'run-m1',
+        role: 'assistant',
+        turn: 2,
+        text: 'Here is the final answer after reading files.',
+        createdAt: 130
+      }
+    ]);
+
+    expect(merged).toHaveLength(2);
+    expect(merged[1]?.id).toBe('m-asst-tool-1');
+    expect(merged[1]?.lastMessageId).toBe('m-asst-final-2');
+    expect(merged[1]?.text).toBe('Here is the final answer after reading files.');
+
+    // 2. Live streaming merge records lastMessageId and forwards it to agent.fork RPC
+    const forkPayloads: Array<Record<string, unknown>> = [];
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55403',
+      daemonToken: 'f'.repeat(64),
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/events')) {
+          return new Response(new ReadableStream({ start() {} }), {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        const req = JSON.parse(String(init?.body ?? '{}')) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        let result: unknown = null;
+        if (req.method === 'agent.fork') {
+          forkPayloads.push(req.params ?? {});
+          result = {
+            agentId: 'ag-forked-1',
+            projectId: 'proj-1',
+            displayName: 'Forked',
+            engineType: 'native',
+            modelId: 'gpt-4.1',
+            isolationMode: 'shared_tree',
+            lifecycleState: 'WAITING',
+            createdAt: Date.now()
+          };
+        } else if (req.method === 'session.getHistory') {
+          result = {
+            projectId: 'proj-1',
+            agentId: String(req.params?.agentId ?? ''),
+            latestSeq: 10,
+            messages: [],
+            inspectorTurns: [],
+            pendingApprovals: [],
+            pendingChoices: []
+          };
+        } else if (req.method === 'gateway.ping') {
+          result = { ok: true, status: 'ready', timestamp: Date.now() };
+        } else if (req.method === 'project.list') {
+          result = [{ projectId: 'proj-1', name: 'P1', workspaceRoot: '/ws/p1', createdAt: 1 }];
+        } else if (req.method === 'agent.list') {
+          result =
+            req.params?.projectId === 'proj-1'
+              ? [
+                  {
+                    agentId: 'ag-1',
+                    projectId: 'proj-1',
+                    displayName: 'Lead',
+                    engineType: 'native',
+                    modelId: 'gpt-4.1',
+                    isolationMode: 'shared_tree',
+                    lifecycleState: 'WAITING',
+                    createdAt: 1
+                  }
+                ]
+              : [];
+        } else if (req.method === 'provider.listCredentials') {
+          result = { credentials: [], accounts: [], vaultState: 'ready' };
+        } else if (req.method === 'model.listProfiles') {
+          result = { models: createDemoWorkbenchSnapshot().models };
+        } else if (req.method === 'model.listConfigured') {
+          result = { models: [] };
+        } else if (req.method === 'bridge.listStatus') {
+          result = { bridges: [] };
+        } else if (req.method === 'permissions.getPolicy') {
+          result = {
+            policy: {
+              mode: 'auto',
+              workspaceWritePolicy: 'auto',
+              allowSafeReadOnlyShell: true,
+              allowedCommandPrefixes: [],
+              deniedCommandPatterns: []
+            }
+          };
+        } else if (req.method === 'preferences.get') {
+          result = {
+            preferences: {
+              customInstructions: '',
+              defaultExpandThinking: false,
+              desktopNotifications: true
+            }
+          };
+        } else if (req.method === 'mcp.listServers') {
+          result = { servers: [], statuses: [] };
+        } else if (
+          req.method === 'collab.listGroups' ||
+          req.method === 'kb.listCollections' ||
+          req.method === 'kb.listDocuments'
+        ) {
+          result = [];
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    await (
+      store as unknown as {
+        hydrateLiveSession: (
+          c: DaemonGatewayClient,
+          conn: { port: number; baseUrl: string; daemonToken: string },
+          source: 'env'
+        ) => Promise<void>;
+      }
+    ).hydrateLiveSession(
+      client,
+      { port: 55403, baseUrl: 'http://127.0.0.1:55403', daemonToken: 'f'.repeat(64) },
+      'env'
+    );
+
+    // Simulate turn 1 thinking + tool, then turn 2 final answer merging into the same bubble
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: 'proj-1',
+        agentId: 'ag-1',
+        runId: 'run-live-9',
+        seq: 11,
+        payload: { type: 'message.delta', turn: 1, channel: 'thinking', delta: 'Step 1 thinking' }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: 'proj-1',
+        agentId: 'ag-1',
+        runId: 'run-live-9',
+        seq: 12,
+        payload: { type: 'tool.started', callId: 'tc-1', toolName: 'read_file', args: { path: 'a.ts' } }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: 'proj-1',
+        agentId: 'ag-1',
+        runId: 'run-live-9',
+        seq: 13,
+        payload: { type: 'message.delta', turn: 2, channel: 'text', delta: 'Final merged answer!' }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: 'proj-1',
+        agentId: 'ag-1',
+        runId: 'run-live-9',
+        seq: 14,
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 20 }
+        }
+      })
+    );
+
+    const liveBubble = store.getSnapshot().messagesByAgent['ag-1']?.[0];
+    expect(liveBubble?.id).toBe('stream-ag-1-run-live-9-1');
+    expect(liveBubble?.lastMessageId).toBe('stream-ag-1-run-live-9-2');
+
+    // Forking using the bubble's original id resolves & sends `lastMessageId` so turn 2 is never dropped!
+    await store.forkAgent('ag-1', { upToMessageId: liveBubble!.id });
+    expect(forkPayloads[0]).toMatchObject({
+      agentId: 'ag-1',
+      upToMessageId: 'stream-ag-1-run-live-9-2',
+      lastMessageId: 'stream-ag-1-run-live-9-2',
+      runId: 'run-live-9'
+    });
+
+    store.dispose();
+  });
+
+  it('P1-09: rewindToMessage preserves distinct unsent draft in previousDraftByAgent and supports restore/dismiss', async () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const snap = store.getSnapshot();
+    const targetAgent = snap.agents.find((a) =>
+      (snap.messagesByAgent[a.agentId] ?? []).some((m) => m.role === 'user')
+    )!;
+    const userMsg = snap.messagesByAgent[targetAgent.agentId]!.find((m) => m.role === 'user')!;
+
+    await store.rewindToMessage(targetAgent.agentId, userMsg.id, 'My long half-written draft');
+    expect(store.getSnapshot().previousDraftByAgent[targetAgent.agentId]).toBe(
+      'My long half-written draft'
+    );
+    expect(store.getSnapshot().draftsByKey[`agent:${targetAgent.agentId}`]).toBe(userMsg.text);
+
+    // Restore puts unsent draft back into composer and clears previousDraftByAgent
+    store.restorePreviousDraft(targetAgent.agentId);
+    expect(store.getSnapshot().previousDraftByAgent[targetAgent.agentId]).toBeUndefined();
+    expect(store.getSnapshot().draftsByKey[`agent:${targetAgent.agentId}`]).toBe(
+      'My long half-written draft'
+    );
+    expect(store.getSnapshot().pendingComposerInsert?.text).toBe('My long half-written draft');
+
+    // Re-save via rewind and test dismiss
+    store.setComposerDraft(`agent:${targetAgent.agentId}`, 'Another unsent draft');
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: targetAgent.projectId,
+        agentId: targetAgent.agentId,
+        runId: 'run-rw-demo',
+        seq: 1,
+        payload: {
+          type: 'message.user',
+          turn: 1,
+          messageId: 'u-demo-2',
+          text: 'Earlier prompt'
+        }
+      })
+    );
+    await store.rewindToMessage(targetAgent.agentId, 'u-demo-2');
+    expect(store.getSnapshot().previousDraftByAgent[targetAgent.agentId]).toBe(
+      'Another unsent draft'
+    );
+    store.dismissPreviousDraft(targetAgent.agentId);
+    expect(store.getSnapshot().previousDraftByAgent[targetAgent.agentId]).toBeUndefined();
+
+    store.dispose();
+  });
+
+  it('P1-11: composite interaction keys isolate repeated fallback callIds across runs and agents', async () => {
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const [agentA, agentB] = store.getSnapshot().agents;
+    expect(agentA && agentB).toBeTruthy();
+
+    // Two approvals sharing identical fallback vendor callId `gemini_call_0` in different runs/agents
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agentA!.projectId,
+        agentId: agentA!.agentId,
+        runId: 'run-A1',
+        seq: 101,
+        payload: {
+          type: 'tool.approval_required',
+          callId: 'gemini_call_0',
+          toolName: 'run_shell',
+          args: { command: 'echo alpha' }
+        }
+      })
+    );
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agentB!.projectId,
+        agentId: agentB!.agentId,
+        runId: 'run-B1',
+        seq: 102,
+        payload: {
+          type: 'tool.approval_required',
+          callId: 'gemini_call_0',
+          toolName: 'run_shell',
+          args: { command: 'echo beta' }
+        }
+      })
+    );
+
+    const matchingApprovals = store
+      .getSnapshot()
+      .approvals.filter((a) => a.callId === 'gemini_call_0' && a.status === 'pending');
+    expect(matchingApprovals).toHaveLength(2);
+
+    const keyA = buildInteractionScopedKey(
+      agentA!.projectId,
+      agentA!.agentId,
+      'run-A1',
+      'gemini_call_0'
+    );
+    const keyB = buildInteractionScopedKey(
+      agentB!.projectId,
+      agentB!.agentId,
+      'run-B1',
+      'gemini_call_0'
+    );
+
+    await store.resolveToolApproval(keyA, true);
+    const afterA = store.getSnapshot().approvals;
+    expect(afterA.find((a) => resolveInteractionScopedKey(a) === keyA)?.status).toBe('approved');
+    expect(afterA.find((a) => resolveInteractionScopedKey(a) === keyB)?.status).toBe('pending');
+
+    // Two choices sharing `gemini_call_0` in different runs on the SAME agent
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agentA!.projectId,
+        agentId: agentA!.agentId,
+        runId: 'run-choice-1',
+        seq: 103,
+        payload: {
+          type: 'interaction.choice_requested',
+          callId: 'gemini_call_0',
+          question: 'Pick color?',
+          options: [{ id: 'red', label: 'Red' }]
+        }
+      })
+    );
+    const choiceKey1 = buildInteractionScopedKey(
+      agentA!.projectId,
+      agentA!.agentId,
+      'run-choice-1',
+      'gemini_call_0'
+    );
+    await store.submitUserChoice(agentA!.agentId, choiceKey1, { selectedOptionIds: ['red'] });
+
+    // A later run with the same fallback callId `gemini_call_0` MUST NOT be dropped as already-resolved!
+    store.applyEnvelope(
+      createEventEnvelope({
+        projectId: agentA!.projectId,
+        agentId: agentA!.agentId,
+        runId: 'run-choice-2',
+        seq: 104,
+        payload: {
+          type: 'interaction.choice_requested',
+          callId: 'gemini_call_0',
+          question: 'Pick size?',
+          options: [{ id: 'lg', label: 'Large' }]
+        }
+      })
+    );
+    expect(store.getSnapshot().pendingChoicesByAgent[agentA!.agentId]).toHaveLength(1);
+    expect(store.getSnapshot().pendingChoicesByAgent[agentA!.agentId]?.[0]?.question).toBe(
+      'Pick size?'
+    );
+
+    store.dispose();
+  });
+
+  it('ARCH-02 + P0-01 + P0-02: deleteAgent/deleteProject clean native browser+PTY resources, forward worktreeAction, and hydrate vaultState', async () => {
+    const cleanups: Array<{ browserTabIds: string[]; ptySessionIds: string[]; ptyPrefixes?: string[] }> =
+      [];
+    const rpcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55404',
+      daemonToken: 'a'.repeat(64),
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/events')) {
+          return new Response(new ReadableStream({ start() {} }), {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        const req = JSON.parse(String(init?.body ?? '{}')) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        rpcCalls.push({ method: req.method, params: req.params });
+        let result: unknown = null;
+        switch (req.method) {
+          case 'gateway.ping':
+            result = { ok: true, status: 'ready', timestamp: Date.now() };
+            break;
+          case 'project.list':
+            result = [{ projectId: 'proj-del', name: 'DelProj', workspaceRoot: '/ws/del', createdAt: 1 }];
+            break;
+          case 'agent.list':
+            result =
+              req.params?.projectId === 'proj-del'
+                ? [
+                    {
+                      agentId: 'ag-del-1',
+                      projectId: 'proj-del',
+                      displayName: 'Agent One',
+                      engineType: 'native',
+                      modelId: 'gpt-4.1',
+                      isolationMode: 'git_worktree',
+                      lifecycleState: 'WAITING',
+                      createdAt: 1
+                    },
+                    {
+                      agentId: 'ag-del-2',
+                      projectId: 'proj-del',
+                      displayName: 'Agent Two',
+                      engineType: 'native',
+                      modelId: 'gpt-4.1',
+                      isolationMode: 'git_worktree',
+                      lifecycleState: 'WAITING',
+                      createdAt: 2
+                    }
+                  ]
+                : [];
+            break;
+          case 'provider.listCredentials':
+            result = {
+              credentials: [],
+              accounts: [],
+              vaultState: 'locked',
+              vaultError: 'macOS Keychain locked'
+            };
+            break;
+          case 'agent.inspectDeleteSafety':
+            result = {
+              agentId: req.params?.agentId,
+              hasWorktree: true,
+              safeToDelete: false,
+              dirtyFiles: ['src/app.ts'],
+              untrackedFiles: ['notes.tmp'],
+              unmergedCommitCount: 1,
+              branchName: 'ca/del/agent-one'
+            };
+            break;
+          case 'agent.delete':
+            result = { ok: true, agentId: req.params?.agentId };
+            break;
+          case 'project.delete':
+            result = { ok: true, projectId: req.params?.projectId };
+            break;
+          case 'session.getHistory':
+            result = {
+              projectId: 'proj-del',
+              agentId: String(req.params?.agentId ?? ''),
+              latestSeq: 1,
+              messages: [],
+              inspectorTurns: [],
+              pendingApprovals: [],
+              pendingChoices: []
+            };
+            break;
+          case 'model.listProfiles':
+            result = { models: createDemoWorkbenchSnapshot().models };
+            break;
+          case 'model.listConfigured':
+            result = { models: [] };
+            break;
+          case 'bridge.listStatus':
+            result = { bridges: [] };
+            break;
+          case 'collab.listGroups':
+          case 'kb.listCollections':
+          case 'kb.listDocuments':
+            result = [];
+            break;
+          case 'permissions.getPolicy':
+            result = {
+              policy: {
+                mode: 'auto',
+                workspaceWritePolicy: 'auto',
+                allowSafeReadOnlyShell: true,
+                allowedCommandPrefixes: [],
+                deniedCommandPatterns: []
+              }
+            };
+            break;
+          case 'preferences.get':
+            result = {
+              preferences: {
+                customInstructions: '',
+                defaultExpandThinking: false,
+                desktopNotifications: true
+              }
+            };
+            break;
+          case 'mcp.listServers':
+            result = { servers: [], statuses: [] };
+            break;
+          default:
+            result = null;
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot(), {
+      cleanupNativeResources: async (payload) => {
+        cleanups.push(payload);
+      }
+    });
+    await (
+      store as unknown as {
+        hydrateLiveSession: (
+          c: DaemonGatewayClient,
+          conn: { port: number; baseUrl: string; daemonToken: string },
+          source: 'env'
+        ) => Promise<void>;
+      }
+    ).hydrateLiveSession(
+      client,
+      { port: 55404, baseUrl: 'http://127.0.0.1:55404', daemonToken: 'a'.repeat(64) },
+      'env'
+    );
+
+    // P0-02: vaultState & vaultError hydrated
+    expect(store.getSnapshot().vaultState).toBe('locked');
+    expect(store.getSnapshot().vaultError).toBe('macOS Keychain locked');
+
+    // Open browser + terminal tabs on both agents
+    store.openWorkbenchTab('ag-del-1', { id: 'br-1', kind: 'browser', url: 'https://example.com' });
+    store.openWorkbenchTab('ag-del-1', {
+      id: 'term-1',
+      kind: 'terminal',
+      ptySessionId: 'pty-ag-del-1-main'
+    });
+    store.openWorkbenchTab('ag-del-2', { id: 'br-2', kind: 'browser', url: 'https://fugue.dev' });
+    store.openWorkbenchTab('ag-del-2', {
+      id: 'term-2',
+      kind: 'terminal',
+      ptySessionId: 'pty-ag-del-2-main'
+    });
+
+    // P0-01: inspectDeleteAgentSafety + deleteAgent('keep')
+    const safety = await store.inspectDeleteAgentSafety('ag-del-1');
+    expect(safety?.safeToDelete).toBe(false);
+    expect(safety?.dirtyFiles).toEqual(['src/app.ts']);
+
+    await store.deleteAgent('ag-del-1', 'keep');
+    expect(
+      rpcCalls.find((c) => c.method === 'agent.delete')?.params
+    ).toEqual({ agentId: 'ag-del-1', worktreeAction: 'keep' });
+    expect(cleanups[0]).toMatchObject({
+      browserTabIds: ['br-1'],
+      ptySessionIds: ['pty-ag-del-1-main'],
+      ptyPrefixes: ['pty-ag-del-1-']
+    });
+
+    // deleteProject('discard') cleans remaining agent resources
+    await store.deleteProject('proj-del', 'discard');
+    expect(
+      rpcCalls.find((c) => c.method === 'project.delete')?.params
+    ).toEqual({ projectId: 'proj-del', worktreeAction: 'discard' });
+    expect(cleanups[1]).toMatchObject({
+      browserTabIds: ['br-2'],
+      ptySessionIds: ['pty-ag-del-2-main'],
+      ptyPrefixes: ['pty-ag-del-2-']
+    });
+
+    store.dispose();
+  });
+
+  it('UX-03: validates image attachments, sends multimodal attachments, and matches @file fuzzy autocomplete candidates', async () => {
+    // 1. Image attachment validation
+    expect(validateImageFile({ type: 'image/png', size: 1024 })).toEqual({
+      ok: true,
+      mimeType: 'image/png'
+    });
+    expect(validateImageFile({ type: 'image/svg+xml', size: 1024 })).toEqual({
+      ok: false,
+      reason: 'unsupported_type'
+    });
+    expect(
+      validateImageFile({ type: 'image/jpeg', size: MAX_IMAGE_ATTACHMENT_BYTES + 1 })
+    ).toEqual({
+      ok: false,
+      reason: 'too_large'
+    });
+
+    // 2. @file extraction, fuzzy ranking, and insertion
+    expect(extractAtMentionContext('Please check @chat', 18)).toEqual({
+      startIndex: 13,
+      query: 'chat'
+    });
+    expect(extractAtMentionContext('email user@example.com', 22)).toBeNull();
+
+    const flattened = flattenWorkspaceTreeEntries([
+      {
+        name: 'apps',
+        path: 'apps',
+        type: 'directory',
+        children: [
+          {
+            name: 'ChatStage.tsx',
+            path: 'apps/desktop/src/components/ChatStage.tsx',
+            type: 'file'
+          },
+          {
+            name: 'workbench-store.ts',
+            path: 'apps/desktop/src/state/workbench-store.ts',
+            type: 'file'
+          }
+        ]
+      }
+    ]);
+    const filtered = filterWorkspaceMentionCandidates(flattened, 'chstage');
+    expect(filtered[0]?.path).toBe('apps/desktop/src/components/ChatStage.tsx');
+
+    const applied = applyAtMentionSelection(
+      'Please check @chstage right now',
+      13,
+      21,
+      'apps/desktop/src/components/ChatStage.tsx'
+    );
+    expect(applied.nextText).toBe(
+      'Please check @apps/desktop/src/components/ChatStage.tsx right now'
+    );
+
+    // 3. Store sends multimodal attachments on optimistic user bubble
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const targetAgentId = store.getSnapshot().activeAgentId;
+    await store.sendChatMessage('Look at this screenshot', {
+      attachments: [
+        {
+          id: 'att-1',
+          mimeType: 'image/png',
+          dataBase64: 'iVBORw0KGgo=',
+          fileName: 'shot.png'
+        }
+      ]
+    });
+    const lastUser = [...(store.getSnapshot().messagesByAgent[targetAgentId] ?? [])]
+      .reverse()
+      .find((m) => m.role === 'user');
+    expect(lastUser?.attachments).toHaveLength(1);
+    expect(lastUser?.attachments?.[0]?.fileName).toBe('shot.png');
+
+    store.dispose();
   });
 });

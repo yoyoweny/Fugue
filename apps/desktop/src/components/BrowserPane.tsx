@@ -9,6 +9,7 @@ import {
 } from '@phosphor-icons/react';
 import { getMessages, type EffectiveLocale } from '../i18n';
 import {
+  browserCapturePreview,
   browserTabAction,
   browserTabBounds,
   browserTabBoundsFast,
@@ -80,9 +81,12 @@ export function BrowserPane({
     url ? (normalizeBrowserUrl(url) ?? url) : null
   );
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [previewSnapshotUrl, setPreviewSnapshotUrl] = useState<string | null>(null);
   const slotRef = useRef<HTMLDivElement | null>(null);
   const mountedNativeRef = useRef(false);
   const lastLoadedUrlRef = useRef<string | null>(null);
+  const occludedRef = useRef(occluded);
+  occludedRef.current = occluded;
   const onUrlChangeRef = useRef(onUrlChange);
   onUrlChangeRef.current = onUrlChange;
 
@@ -153,17 +157,44 @@ export function BrowserPane({
 
     if (!shouldShow) {
       if (mountedNativeRef.current) {
-        void browserTabBounds({
-          tabId,
-          x: 0,
-          y: 0,
-          width: 1,
-          height: 1,
-          visible: false
-        }).catch(() => undefined);
+        // UX-02: Capture frozen PNG frame before hiding native WebContentsView when occluded by a
+        // popover/dialog so overlapping menus render cleanly above the page with zero black flash.
+        if (occluded && active && currentUrl) {
+          void browserCapturePreview(tabId)
+            .then((snap) => {
+              if (snap && occludedRef.current) {
+                setPreviewSnapshotUrl(snap);
+              }
+            })
+            .catch(() => undefined)
+            .finally(() => {
+              if (occludedRef.current) {
+                void browserTabBounds({
+                  tabId,
+                  x: 0,
+                  y: 0,
+                  width: 1,
+                  height: 1,
+                  visible: false
+                }).catch(() => undefined);
+              }
+            });
+        } else {
+          setPreviewSnapshotUrl(null);
+          void browserTabBounds({
+            tabId,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            visible: false
+          }).catch(() => undefined);
+        }
       }
       return;
     }
+
+    setPreviewSnapshotUrl(null);
 
     const rect = slot!.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) {
@@ -409,8 +440,17 @@ export function BrowserPane({
       ) : nativeSupported ? (
         <div
           ref={slotRef}
-          className="relative flex min-h-0 flex-1 items-center justify-center bg-[var(--surface-canvas)]"
-        />
+          className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[var(--surface-canvas)]"
+        >
+          {occluded && previewSnapshotUrl && (
+            <img
+              src={previewSnapshotUrl}
+              alt=""
+              data-browser-occlusion-snapshot="true"
+              className="pointer-events-none h-full w-full select-none object-cover object-top"
+            />
+          )}
+        </div>
       ) : (
         <div ref={slotRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <iframe

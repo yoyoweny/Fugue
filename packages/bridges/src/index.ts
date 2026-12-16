@@ -1,4 +1,4 @@
-export type { ReasoningEffortLevel } from '@fugue/protocol';
+export type { BridgeRuntimeCapabilities, ReasoningEffortLevel } from '@fugue/protocol';
 export type {
   BridgeDispatchParams,
   BridgeFailureReason,
@@ -10,10 +10,16 @@ export type {
 
 export {
   classifyBridgeFailureReason,
-  formatBridgeErrorWithFallbackTag
+  formatBridgeErrorWithFallbackTag,
+  sanitizeBridgeChildEnv
 } from './bridge-utils.js';
-export { OpenCodeBridge, type OpenCodeBridgeOptions } from './opencode-bridge.js';
 export {
+  OPENCODE_BRIDGE_CAPABILITIES,
+  OpenCodeBridge,
+  type OpenCodeBridgeOptions
+} from './opencode-bridge.js';
+export {
+  CODEX_BRIDGE_CAPABILITIES,
   CODEX_NON_INTERACTIVE_ENV,
   CodexBridge,
   DEFAULT_CODEX_MODEL,

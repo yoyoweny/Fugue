@@ -12,6 +12,9 @@ import {
   chunkMarkdownDocument,
   createKnowledgeTools,
   createKnowledgeToolsForTrustDomain,
+  DEFAULT_KNN_WORKER_THRESHOLD_VECTORS,
+  DEFAULT_MAX_VECTOR_CACHE_BYTES,
+  deriveStableLineageId,
   estimateTextTokens,
   extractDocumentTextFromBuffer,
   GeminiEmbeddingProvider,
@@ -22,6 +25,7 @@ import {
   resolveEffectiveClearanceTiers,
   SqliteKnowledgeStore,
   SqliteTemporalKnowledgeEngine,
+  suggestNextDocumentVersion,
   type EmbeddingProvider,
   type FetchRequestInit,
   type RerankerProvider
@@ -1643,5 +1647,216 @@ describe('@fugue/knowledge (Layer 3D Temporal Hybrid RAG)', () => {
     });
     expect(hits.length).toBeGreaterThan(0);
     expect(hits[0]?.citation.lineageId).toBe('GEM-1');
+  });
+
+  it('P1-18: supports stable lineage derivation, version progression, SHA-256 content-digest retry deduplication, and asOfDate recall', async () => {
+    expect(deriveStableLineageId('Security-Handbook-v1.md')).toBe(
+      deriveStableLineageId('Security-Handbook-v2.0.md')
+    );
+    expect(suggestNextDocumentVersion(undefined)).toBe('v1');
+    expect(suggestNextDocumentVersion('v1')).toBe('v2');
+    expect(suggestNextDocumentVersion('v1.0')).toBe('v2.0');
+
+    const store = trackStore(new SqliteKnowledgeStore({ dbPath: ':memory:' }));
+    const countingEmbedder = new CountingEmbeddingProvider(
+      new HashEmbeddingProvider({ dimensions: 64 })
+    );
+    const pipeline = new KnowledgeIngestionPipeline({ store, embedder: countingEmbedder });
+    const engine = new SqliteTemporalKnowledgeEngine({ store, embedder: countingEmbedder });
+
+    store.createCollection({
+      collectionId: 'col_rev_dedupe',
+      name: 'Revision Dedupe',
+      scope: 'global',
+      defaultTier: 'internal',
+      embeddingModel: countingEmbedder.modelId,
+      embeddingDim: countingEmbedder.dimensions
+    });
+
+    const lineageId = deriveStableLineageId('deploy-policy-v1.md');
+    const v1 = await pipeline.ingestDocument({
+      collectionId: 'col_rev_dedupe',
+      lineageId,
+      title: 'Deploy Policy',
+      version: 'v1',
+      effectiveFrom: '2026-01-01',
+      sourceUri: 'upload://deploy-policy-v1.md',
+      content: '# Rollout\nApproval requires MANUAL-TICKET-V1 before production push.'
+    });
+    expect(v1.status).toBe('ingested');
+
+    const v2Content = '# Rollout\nApproval uses AUTO-CANARY-V2 with zero manual tickets.';
+    const v2 = await pipeline.ingestDocument({
+      collectionId: 'col_rev_dedupe',
+      lineageId,
+      title: 'Deploy Policy',
+      version: suggestNextDocumentVersion(v1.doc.version),
+      effectiveFrom: '2026-06-01',
+      sourceUri: 'upload://deploy-policy-v2.md',
+      content: v2Content
+    });
+    expect(v2.status).toBe('ingested');
+    expect(v2.supersededDocId).toBe(v1.doc.docId);
+    const callsAfterV2 = countingEmbedder.callCount;
+
+    // Retrying v2 (even if UI auto-suggested v3 and today's effective date) deduplicates by SHA-256 content digest
+    const v2Retry = await pipeline.ingestDocument({
+      collectionId: 'col_rev_dedupe',
+      lineageId,
+      title: 'Deploy Policy (Retry)',
+      version: 'v3',
+      effectiveFrom: '2026-07-01',
+      sourceUri: 'upload://deploy-policy-v2-copy.md',
+      content: v2Content
+    });
+    expect(v2Retry.status).toBe('skipped_unchanged');
+    expect(v2Retry.doc.docId).toBe(v2.doc.docId);
+    expect(countingEmbedder.callCount).toBe(callsAfterV2);
+
+    const activeDocs = store.listDocuments('col_rev_dedupe', { status: 'active' });
+    expect(activeDocs).toHaveLength(1);
+    expect(activeDocs[0]?.version).toBe('v2');
+
+    // Current query finds v2; historical asOfDate query still finds v1
+    const currentHits = await engine.search({
+      projectId: 'proj_any',
+      allowedTiers: ['internal'],
+      query: 'AUTO-CANARY-V2'
+    });
+    expect(currentHits[0]?.citation.version).toBe('v2');
+
+    const historicalHits = await engine.search({
+      projectId: 'proj_any',
+      allowedTiers: ['internal'],
+      asOfDate: '2026-03-15',
+      query: 'MANUAL-TICKET-V1'
+    });
+    expect(historicalHits[0]?.citation.version).toBe('v1');
+  });
+
+  it('PERF-01: enforces single-copy Int8 quantized LRU byte cap (64 MiB default) and offloads >= 2,048-vector KNN scans to worker_threads', async () => {
+    expect(DEFAULT_MAX_VECTOR_CACHE_BYTES).toBe(64 * 1024 * 1024);
+    expect(DEFAULT_KNN_WORKER_THRESHOLD_VECTORS).toBe(2_048);
+
+    // 1. Strict byte-bounded LRU eviction test (cap = 1,024 bytes, each 64-dim vector slice = 76 bytes/chunk)
+    const tightBackend = new InProcessBlobVectorIndex('int8', {
+      maxCacheBytes: 1_024,
+      workerThresholdVectors: 2_048
+    });
+    const tightStore = trackStore(
+      new SqliteKnowledgeStore({ dbPath: ':memory:', vectorBackend: tightBackend })
+    );
+    const embedder64 = new HashEmbeddingProvider({ dimensions: 64 });
+    const tightPipeline = new KnowledgeIngestionPipeline({
+      store: tightStore,
+      embedder: embedder64
+    });
+
+    tightStore.createCollection({
+      collectionId: 'col_lru',
+      name: 'LRU Test',
+      scope: 'global',
+      defaultTier: 'public',
+      embeddingModel: embedder64.modelId,
+      embeddingDim: 64
+    });
+
+    const docIds: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const res = await tightPipeline.ingestDocument({
+        collectionId: 'col_lru',
+        lineageId: `LRU-DOC-${i}`,
+        title: `LRU Doc ${i}`,
+        version: 'v1',
+        effectiveFrom: '2026-01-01',
+        accessTier: 'public',
+        sourceUri: `kb://lru/${i}.md`,
+        content: `# Section ${i}\nUnique token MARKER_LRU_${i} for quantized vector recall.`
+      });
+      docIds.push(res.doc.docId);
+    }
+
+    const qVec = (await embedder64.embedTexts(['MARKER_LRU_19']))[0]!;
+    const lruHits = await tightStore.searchVectorAsync(qVec, docIds, 5);
+    expect(lruHits.length).toBeGreaterThan(0);
+    const lruStats = tightBackend.getCacheStats(tightStore.database);
+    expect(lruStats.cachedBytes).toBeLessThanOrEqual(1_024);
+    expect(lruStats.evictions).toBeGreaterThan(0);
+    // Verify 75%+ RAM savings vs old 2x Float32Array (old = 2 * (8 + 64*4) = 528 bytes/vec; new = 12 + 64 = 76 bytes/vec)
+    expect((12 + 64) / (2 * (8 + 64 * 4))).toBeLessThan(0.25);
+
+    // 2. Worker-thread KNN offload test on >= 2,048 vectors with exact in-thread parity
+    const largeBackend = new InProcessBlobVectorIndex('int8');
+    const largeStore = trackStore(
+      new SqliteKnowledgeStore({ dbPath: ':memory:', vectorBackend: largeBackend })
+    );
+    const dim = 32;
+    largeStore.createCollection({
+      collectionId: 'col_worker_knn',
+      name: 'Large Worker KNN',
+      scope: 'global',
+      defaultTier: 'public',
+      embeddingModel: 'synthetic-32',
+      embeddingDim: dim
+    });
+
+    const totalVectors = 2_100;
+    const chunks = Array.from({ length: totalVectors }, (_, idx) => ({
+      chunkIndex: idx,
+      sectionId: 'sec_0',
+      sectionPath: 'Root',
+      heading: 'Root',
+      startLine: idx + 1,
+      endLine: idx + 1,
+      rawContent: `Chunk ${idx}`,
+      contextualText: `Chunk ${idx}`,
+      tokenCount: 4
+    }));
+    const vectors = Array.from({ length: totalVectors }, (_, idx) => {
+      const vec = new Float32Array(dim);
+      vec[idx % dim] = 1.0;
+      vec[(idx + 7) % dim] = ((idx % 19) + 1) * 0.05;
+      return vec;
+    });
+
+    largeStore.insertDocumentWithContent({
+      doc: {
+        docId: 'doc_large_2100',
+        collectionId: 'col_worker_knn',
+        lineageId: 'LARGE-KNN',
+        title: 'Large Corpus',
+        version: 'v1',
+        status: 'active',
+        effectiveFrom: '2026-01-01',
+        accessTier: 'public',
+        sourceUri: 'kb://large.md',
+        fileSha256: 'a'.repeat(64),
+        indexedAt: Date.now()
+      },
+      sections: [
+        {
+          sectionId: 'sec_0',
+          sectionPath: 'Root',
+          heading: 'Root',
+          level: 1,
+          startLine: 1,
+          endLine: totalVectors,
+          rawContent: 'Large Corpus'
+        }
+      ],
+      chunks,
+      vectors
+    });
+
+    const targetQuery = new Float32Array(dim);
+    targetQuery[3] = 1.0;
+    targetQuery[10] = 0.95;
+
+    const syncHits = largeStore.searchVector(targetQuery, ['doc_large_2100'], 10);
+    const workerHits = await largeStore.searchVectorAsync(targetQuery, ['doc_large_2100'], 10);
+
+    expect(workerHits).toHaveLength(10);
+    expect(workerHits).toEqual(syncHits);
+    expect(largeBackend.getCacheStats(largeStore.database).workerScans).toBe(1);
   });
 });

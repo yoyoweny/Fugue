@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -18,11 +20,16 @@ import {
   type TraceRecorder
 } from '@fugue/protocol';
 import {
+  buildStructuredToolClueStub,
   canonicalizeJson,
   computeToolFingerprint,
+  DEFAULT_IMAGE_BLOCK_TOKENS,
   DoomLoopDetector,
   DynamicTokenEstimator,
   NativeRuntimeKernel,
+  persistContentAddressedArtifact,
+  projectMultimodalMessagesForModel,
+  readArtifactById,
   type AgentRunInput,
   type RuntimeKernelDependencies,
   type RuntimeKernelOptions
@@ -836,74 +843,80 @@ describe('NativeRuntimeKernel', () => {
       }
     };
 
-    const { kernel, provider } = createKernelFixture({
-      tools: [denyTool, verboseReadTool],
-      options: {
-        tier1HotTurns: 1,
-        tier1ArchiveCharThreshold: 1_000
-      },
-      turns: [
-        // Turn 1: thinking delta with separate trailing metadata-only chunk + large read
-        chunksOf([
-          { type: 'thinking_delta', delta: 'Checking opaque signature.' },
-          {
-            type: 'thinking_delta',
-            delta: '',
-            providerOpaqueMeta: {
-              signature: 'trailing_sig_42',
-              redactedPayload: 'opaque_blob_abc'
-            }
-          },
-          { type: 'tool_call_start', index: 0, callId: 'c_verbose', toolName: 'verbose_read' },
-          { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' },
-          { type: 'done', stopReason: 'tool_calls' }
-        ]),
-        // Turn 2: call denied tool (and triggers Tier-1 archival of Turn 1 cold output!)
-        chunksOf([
-          { type: 'tool_call_start', index: 0, callId: 'c_deny', toolName: 'dangerous_tool' },
-          { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' },
-          { type: 'done', stopReason: 'tool_calls' }
-        ]),
-        // Turn 3: complete
-        chunksOf([
-          { type: 'text_delta', delta: 'Handled policy denial cleanly.' },
-          { type: 'done', stopReason: 'end_turn' }
-        ])
-      ]
-    });
+    const tempArtifactDir = mkdtempSync(path.join(tmpdir(), 'fugue-core-tier1-'));
+    try {
+      const { kernel, provider } = createKernelFixture({
+        tools: [denyTool, verboseReadTool],
+        options: {
+          artifactDir: tempArtifactDir,
+          tier1HotTurns: 1,
+          tier1ArchiveCharThreshold: 1_000
+        },
+        turns: [
+          // Turn 1: thinking delta with separate trailing metadata-only chunk + large read
+          chunksOf([
+            { type: 'thinking_delta', delta: 'Checking opaque signature.' },
+            {
+              type: 'thinking_delta',
+              delta: '',
+              providerOpaqueMeta: {
+                signature: 'trailing_sig_42',
+                redactedPayload: 'opaque_blob_abc'
+              }
+            },
+            { type: 'tool_call_start', index: 0, callId: 'c_verbose', toolName: 'verbose_read' },
+            { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' },
+            { type: 'done', stopReason: 'tool_calls' }
+          ]),
+          // Turn 2: call denied tool (and triggers Tier-1 archival of Turn 1 cold output!)
+          chunksOf([
+            { type: 'tool_call_start', index: 0, callId: 'c_deny', toolName: 'dangerous_tool' },
+            { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' },
+            { type: 'done', stopReason: 'tool_calls' }
+          ]),
+          // Turn 3: complete
+          chunksOf([
+            { type: 'text_delta', delta: 'Handled policy denial cleanly.' },
+            { type: 'done', stopReason: 'end_turn' }
+          ])
+        ]
+      });
 
-    const events = await collectEvents(kernel, createRunInput());
+      const events = await collectEvents(kernel, createRunInput());
 
-    expect(deniedExecuted).toBe(false);
+      expect(deniedExecuted).toBe(false);
 
-    // Tier-1 archive fired for Turn 1's large output when entering Turn 2 (hotTurns = 1)
-    const archivedEvents = events.filter((e) => e.payload.type === 'context.archived');
-    expect(archivedEvents.length).toBe(1);
-    const archivedPayload = archivedEvents[0]?.payload;
-    if (archivedPayload?.type === 'context.archived') {
-      expect(archivedPayload.archivedCallIds).toEqual(['c_verbose']);
-      expect(archivedPayload.reclaimedChars).toBeGreaterThan(2_000);
+      // Tier-1 archive fired for Turn 1's large output when entering Turn 2 (hotTurns = 1)
+      const archivedEvents = events.filter((e) => e.payload.type === 'context.archived');
+      expect(archivedEvents.length).toBe(1);
+      const archivedPayload = archivedEvents[0]?.payload;
+      if (archivedPayload?.type === 'context.archived') {
+        expect(archivedPayload.archivedCallIds).toEqual(['c_verbose']);
+        expect(archivedPayload.reclaimedChars).toBeGreaterThan(2_000);
+      }
+
+      // Turn 2 request still has Turn 1 thinking block with trailing signature + redactedPayload
+      const turn2Req = provider.requests[1];
+      const turn1Assistant = turn2Req?.messages.find(
+        (m) => m.role === 'assistant' && m.turnIndex === 1
+      );
+      const thinking = turn1Assistant?.blocks.find(
+        (b): b is ThinkingContentBlock => b.type === 'thinking'
+      );
+      expect(thinking?.providerOpaqueMeta).toEqual({
+        signature: 'trailing_sig_42',
+        redactedPayload: 'opaque_blob_abc'
+      });
+
+      // Turn 3 request received PERMISSION_DENIED tool_result
+      const turn3Req = provider.requests[2];
+      const turn2ToolMsg = turn3Req?.messages.find((m) => m.role === 'tool' && m.turnIndex === 2);
+      const results = getToolResultBlocks(turn2ToolMsg);
+      expect(results[0]?.isError).toBe(true);
+      expect(results[0]?.content).toContain('PERMISSION_DENIED');
+    } finally {
+      rmSync(tempArtifactDir, { recursive: true, force: true });
     }
-
-    // Turn 2 request still has Turn 1 thinking block with trailing signature + redactedPayload
-    const turn2Req = provider.requests[1];
-    const turn1Assistant = turn2Req?.messages.find(
-      (m) => m.role === 'assistant' && m.turnIndex === 1
-    );
-    const thinking = turn1Assistant?.blocks.find(
-      (b): b is ThinkingContentBlock => b.type === 'thinking'
-    );
-    expect(thinking?.providerOpaqueMeta).toEqual({
-      signature: 'trailing_sig_42',
-      redactedPayload: 'opaque_blob_abc'
-    });
-
-    // Turn 3 request received PERMISSION_DENIED tool_result
-    const turn3Req = provider.requests[2];
-    const turn2ToolMsg = turn3Req?.messages.find((m) => m.role === 'tool' && m.turnIndex === 2);
-    const results = getToolResultBlocks(turn2ToolMsg);
-    expect(results[0]?.isError).toBe(true);
-    expect(results[0]?.content).toContain('PERMISSION_DENIED');
   });
 
   it('streams interaction.choice_requested live without deadlock and emits ui.open_url inline', async () => {
@@ -1001,5 +1014,273 @@ describe('NativeRuntimeKernel', () => {
     const turn2ToolMsg = provider.requests[1]?.messages.find((m) => m.role === 'tool');
     const toolResults = getToolResultBlocks(turn2ToolMsg);
     expect(toolResults[0]?.content).toContain('"react"');
+  });
+
+  it('refuses unreadable artifact stubs when disk write or budget verification fails (P1-19)', async () => {
+    const tempBase = mkdtempSync(path.join(tmpdir(), 'fugue-core-p119-'));
+    try {
+      // 1. Oversize payload exceeding maxBytes is rejected before writing
+      const oversizeRes = persistContentAddressedArtifact({
+        artifactDir: tempBase,
+        content: 'X'.repeat(5_000),
+        maxBytes: 2_048
+      });
+      expect(oversizeRes.persisted).toBe(false);
+      expect(oversizeRes.reason).toContain('payload_exceeds_budget');
+
+      // 2. Unwritable artifactDir (a regular file blocks mkdirSync) reports persisted: false
+      const blockerFile = path.join(tempBase, 'not-a-directory');
+      writeFileSync(blockerFile, 'occupied', 'utf8');
+      const blockedDir = path.join(blockerFile, 'nested');
+      const blockedClue = buildStructuredToolClueStub({
+        block: {
+          type: 'tool_result',
+          callId: 'c_blocked',
+          toolName: 'read_file',
+          content: `INLINE_PAYLOAD_${'Z'.repeat(3_500)}`,
+          isError: false
+        },
+        artifactDir: blockedDir
+      });
+      expect(blockedClue.persisted).toBe(false);
+      expect(blockedClue.warning).toContain('skipped');
+
+      // 3. Kernel keeps inline canonical output intact when cold archival cannot persist & verify
+      const verboseTool: SandboxedTool = {
+        definition: {
+          name: 'big_reader',
+          description: 'Produces large output.',
+          inputSchema: { type: 'object' },
+          defaultPermission: 'auto_allow',
+          readOnly: true
+        },
+        async execute(): Promise<ToolExecutionResult> {
+          return { ok: true, output: `KEEP_INLINE_MARKER_${'Q'.repeat(2_500)}` };
+        }
+      };
+
+      const { kernel, provider, trace } = createKernelFixture({
+        tools: [verboseTool],
+        options: {
+          artifactDir: blockedDir,
+          tier1HotTurns: 1,
+          tier1ArchiveCharThreshold: 1_000
+        },
+        turns: [
+          chunksOf([
+            { type: 'tool_call_start', index: 0, callId: 'c_keep', toolName: 'big_reader' },
+            { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' },
+            { type: 'done', stopReason: 'tool_calls' }
+          ]),
+          chunksOf([
+            { type: 'tool_call_start', index: 0, callId: 'c_keep_2', toolName: 'big_reader' },
+            { type: 'tool_call_args_delta', index: 0, argsDelta: '{}' },
+            { type: 'done', stopReason: 'tool_calls' }
+          ]),
+          chunksOf([
+            { type: 'text_delta', delta: 'Done.' },
+            { type: 'done', stopReason: 'end_turn' }
+          ])
+        ]
+      });
+
+      const events = await collectEvents(kernel, createRunInput());
+      expect(events.filter((e) => e.payload.type === 'context.archived')).toHaveLength(0);
+      expect(trace.rawRecords.some((r) => r.type === 'artifact_archive_warning')).toBe(true);
+
+      // Turn 3 still receives verbatim inline text rather than an unreadable [Tool Clue] stub
+      const turn3ToolMsg = provider.requests[2]?.messages.find(
+        (m) => m.role === 'tool' && m.turnIndex === 1
+      );
+      const turn3Results = getToolResultBlocks(turn3ToolMsg);
+      expect(turn3Results[0]?.content).toContain('KEEP_INLINE_MARKER_');
+      expect(turn3Results[0]?.content).not.toContain('[Tool Clue |');
+
+      // 4. Writable directory passes write + readback verification
+      const validDir = path.join(tempBase, 'valid-artifacts');
+      const okRes = persistContentAddressedArtifact({
+        artifactDir: validDir,
+        content: 'VERIFIED_ARTIFACT_CONTENT'
+      });
+      expect(okRes.persisted).toBe(true);
+      expect(readArtifactById([validDir], okRes.artifactId)?.content).toBe('VERIFIED_ARTIFACT_CONTENT');
+    } finally {
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it('estimates image blocks cleanly and preserves or stubs multimodal blocks per model capability (UX-03)', async () => {
+    const estimator = new DynamicTokenEstimator({ initialAlpha: 1.0 });
+    const hugeBase64 = 'A'.repeat(200_000);
+    const imgMsg: CanonicalMessage = {
+      id: 'u_img_1',
+      role: 'user',
+      turnIndex: 1,
+      blocks: [
+        { type: 'text', text: 'Inspect this screenshot.' },
+        {
+          type: 'image',
+          mimeType: 'image/png',
+          dataBase64: hugeBase64,
+          fileName: 'ui.png',
+          width: 1280,
+          height: 720
+        }
+      ],
+      createdAt: 1
+    };
+
+    const rawTokens = estimator.estimateMessagesRaw([imgMsg]);
+    expect(rawTokens).toBeGreaterThanOrEqual(DEFAULT_IMAGE_BLOCK_TOKENS);
+    // Must NEVER count 200KB base64 bytes as ~50K text tokens!
+    expect(rawTokens).toBeLessThan(DEFAULT_IMAGE_BLOCK_TOKENS + 50);
+
+    const visionModel: ModelProfile = {
+      ...testModel,
+      id: 'vision-pro',
+      capabilities: { ...testModel.capabilities, vision: true }
+    };
+
+    // Vision model keeps image block losslessly through NativeRuntimeKernel
+    const { kernel, provider } = createKernelFixture({
+      turns: [
+        chunksOf([
+          { type: 'text_delta', delta: 'I see the screenshot.' },
+          { type: 'done', stopReason: 'end_turn' }
+        ])
+      ]
+    });
+    const events = await collectEvents(
+      kernel,
+      createRunInput({
+        model: visionModel,
+        userPrompt: 'What is in ui.png?',
+        attachments: [
+          {
+            mimeType: 'image/png',
+            dataBase64: 'iVBORw0KGgo=',
+            fileName: 'ui.png',
+            width: 320,
+            height: 200
+          }
+        ]
+      })
+    );
+    const userEvt = events.find((e) => e.payload.type === 'message.user');
+    expect(userEvt?.payload.type === 'message.user' && userEvt.payload.attachments?.length).toBe(1);
+    const sentUserMsg = provider.requests[0]?.messages.find((m) => m.role === 'user');
+    expect(sentUserMsg?.blocks.some((b) => b.type === 'image' && b.dataBase64 === 'iVBORw0KGgo=')).toBe(
+      true
+    );
+
+    // Non-vision model stubs image cleanly without mutating original canonical message
+    const nonVisionProjected = projectMultimodalMessagesForModel({
+      messages: [imgMsg],
+      model: testModel,
+      tokenEstimator: estimator
+    });
+    expect(nonVisionProjected.stubbedImageCount).toBe(1);
+    expect(nonVisionProjected.messages[0]?.blocks.some((b) => b.type === 'image')).toBe(false);
+    expect(
+      nonVisionProjected.messages[0]?.blocks.some(
+        (b) => b.type === 'text' && b.text.includes('does not support vision')
+      )
+    ).toBe(true);
+    // Original canonical ledger remains untouched
+    expect(imgMsg.blocks[1]?.type).toBe('image');
+
+    // Tight vision window stubs older turn image while preserving the latest turn image
+    const tightVisionModel: ModelProfile = {
+      ...visionModel,
+      maxContextWindow: 2_500,
+      effectiveContextLimit: 2_200,
+      maxOutputTokens: 1_024
+    };
+    const imgMsg2: CanonicalMessage = {
+      id: 'u_img_2',
+      role: 'user',
+      turnIndex: 2,
+      blocks: [
+        { type: 'text', text: 'Latest screenshot' },
+        { type: 'image', mimeType: 'image/jpeg', dataBase64: 'LATEST_IMG', fileName: 'latest.jpg' }
+      ],
+      createdAt: 2
+    };
+    const tightProjected = projectMultimodalMessagesForModel({
+      messages: [imgMsg, imgMsg2],
+      model: tightVisionModel,
+      tokenEstimator: estimator
+    });
+    expect(tightProjected.stubbedImageCount).toBe(1);
+    expect(tightProjected.messages[0]?.blocks.some((b) => b.type === 'image')).toBe(false);
+    expect(
+      tightProjected.messages[1]?.blocks.some(
+        (b) => b.type === 'image' && b.dataBase64 === 'LATEST_IMG'
+      )
+    ).toBe(true);
+  });
+
+  it('never executes partial tool calls on abnormal stream termination and preserves partial text (P1-14)', async () => {
+    let toolExecuted = false;
+    const writeTool: SandboxedTool = {
+      definition: {
+        name: 'write_file',
+        description: 'Writes a file.',
+        inputSchema: { type: 'object' },
+        defaultPermission: 'auto_allow',
+        readOnly: false
+      },
+      async execute(): Promise<ToolExecutionResult> {
+        toolExecuted = true;
+        return { ok: true, output: 'written' };
+      }
+    };
+
+    const persistedSnapshots: CanonicalMessage[][] = [];
+    const { kernel } = createKernelFixture({
+      tools: [writeTool],
+      turns: [
+        chunksOf([
+          { type: 'text_delta', delta: 'Partial explanation before disconnect.' },
+          { type: 'tool_call_start', index: 0, callId: 'c_partial', toolName: 'write_file' },
+          { type: 'tool_call_args_delta', index: 0, argsDelta: '{"path":"a.ts"' },
+          {
+            type: 'done',
+            stopReason: 'interrupted',
+            error: 'Upstream SSE stream ended unexpectedly before [DONE].'
+          }
+        ])
+      ]
+    });
+
+    const events = await collectEvents(
+      kernel,
+      createRunInput({
+        onMessagesUpdated: (msgs) => {
+          persistedSnapshots.push([...msgs]);
+        }
+      })
+    );
+
+    expect(toolExecuted).toBe(false);
+    expect(events.some((e) => e.payload.type === 'tool.started')).toBe(false);
+
+    const terminal = events.at(-1)?.payload;
+    expect(terminal?.type).toBe('run.finished');
+    if (terminal?.type === 'run.finished') {
+      expect(terminal.status).toBe('failed');
+      expect(terminal.error).toContain('ended unexpectedly');
+    }
+
+    const finalMessages = persistedSnapshots.at(-1) ?? [];
+    const assistantMsg = finalMessages.find((m) => m.role === 'assistant');
+    expect(assistantMsg).toBeDefined();
+    expect(
+      assistantMsg?.blocks.some(
+        (b) => b.type === 'text' && b.text.includes('Partial explanation before disconnect.')
+      )
+    ).toBe(true);
+    // Partial unconfirmed tool call must NOT be persisted into canonical history
+    expect(assistantMsg?.blocks.some((b) => b.type === 'tool_call')).toBe(false);
   });
 });

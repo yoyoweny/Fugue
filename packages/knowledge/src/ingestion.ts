@@ -54,9 +54,47 @@ export interface IngestDocumentResult {
 }
 
 const ISO_DATE_PREFIX_REGEX = /^\d{4}-\d{2}-\d{2}(?:$|T)/;
+const TRAILING_VERSION_SUFFIX_REGEX = /(?:[-_.\s]+v?\d+(?:\.\d+)*)+$/i;
 
 export function computeContentSha256(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+/**
+ * Derives a deterministic, version-agnostic lineage slug from a document title or filename
+ * (never timestamp-based) so revising `policy-v1.md` -> `policy-v2.md` shares the same lineage
+ * when an explicit `lineageId` is not supplied.
+ */
+export function deriveStableLineageId(seed: string): string {
+  const withoutExt = seed.trim().replace(/\.[A-Za-z0-9]{1,8}$/, '');
+  const stem = withoutExt.replace(TRAILING_VERSION_SUFFIX_REGEX, '').trim() || withoutExt.trim() || 'doc';
+  const normalized = stem.toLowerCase();
+  const slug = normalized
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36);
+  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 8);
+  return `doc_${slug || 'item'}_${hash}`;
+}
+
+/**
+ * Suggests the next sequential version tag when revising an existing lineage document
+ * (e.g. `v1` -> `v2`, `v1.0` -> `v2.0`, `1.2` -> `1.3`).
+ */
+export function suggestNextDocumentVersion(previousVersion?: string): string {
+  const trimmed = (previousVersion ?? '').trim();
+  if (trimmed.length === 0) {
+    return 'v1';
+  }
+  const majorDotZero = /^([vV]?)(\d+)\.0$/.exec(trimmed);
+  if (majorDotZero) {
+    return `${majorDotZero[1] ?? 'v'}${Number(majorDotZero[2]) + 1}.0`;
+  }
+  const trailingInt = /^(.*?)(\d+)$/.exec(trimmed);
+  if (trailingInt) {
+    return `${trailingInt[1] ?? ''}${Number(trailingInt[2]) + 1}`;
+  }
+  return `${trimmed}-rev2`;
 }
 
 function generateDocId(
@@ -165,13 +203,12 @@ export class KnowledgeIngestionPipeline {
 
     if (targetStatus === 'active') {
       const currentActive = this.store.getActiveDocumentsByLineage(input.collectionId, lineageId);
+      const requestedEffectiveUntil = input.effectiveUntil?.trim();
       const matchingActive = currentActive.find(
         (doc) =>
           doc.fileSha256 === fileSha256 &&
-          doc.version === version &&
           doc.accessTier === accessTier &&
-          doc.title === input.title &&
-          doc.effectiveFrom === effectiveFrom
+          (requestedEffectiveUntil === undefined || doc.effectiveUntil === requestedEffectiveUntil)
       );
       if (matchingActive) {
         return {

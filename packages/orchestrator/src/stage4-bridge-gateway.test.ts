@@ -109,6 +109,12 @@ function createMockBridge(
 ): ExternalRuntimeBridge {
   return {
     engineType,
+    capabilities: {
+      supportsInteractiveApproval: false,
+      supportsSessionHistory: true,
+      supportsMidRunModelSwitch: false,
+      supportsTokenUsage: true
+    },
     async isAvailable(): Promise<boolean> {
       return true;
     },

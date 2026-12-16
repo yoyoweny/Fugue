@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -10,6 +12,8 @@ import {
 import {
   ArrowClockwise,
   ArrowRight,
+  CaretDown,
+  CaretUp,
   Check,
   CheckCircle,
   Copy,
@@ -22,20 +26,29 @@ import {
   WarningCircle,
   X
 } from '@phosphor-icons/react';
-import { computeTriggerThreshold, inferProviderAccountId } from '@fugue/protocol';
+import {
+  computeTriggerThreshold,
+  inferProviderAccountId,
+  type ChatImageAttachment
+} from '@fugue/protocol';
 import { ChatStage } from './components/ChatStage';
 import { CitationDialog } from './components/CitationDialog';
 import { CollabTopologyView } from './components/CollabTopologyView';
-import { ProjectSettingsDialog } from './components/ProjectSettingsDialog';
 import { RightWorkbenchDrawer } from './components/RightWorkbenchDrawer';
-import { SettingsDialog, type SettingsSection } from './components/SettingsDialog';
+import type { SettingsSection } from './components/SettingsDialog';
 import { RegisterProjectDialog } from './components/SetupDialogs';
 import { Sidebar } from './components/Sidebar';
 import { FugueMark } from './components/ui/FugueMark';
 import { getMessages, modKeyLabel, resolveEffectiveLocale } from './i18n';
 import { pickWorkspaceDirectory } from './services/daemon-client';
 import { isDesktopShell, isMacDesktopShell } from './services/desktop-bridge';
-import { browserHideAll } from './services/native-workbench-client';
+import {
+  browserHideAll,
+  findInPage,
+  isNativeFindInPageSupported,
+  listenFoundInPage,
+  stopFindInPage
+} from './services/native-workbench-client';
 import {
   getDataDirPath,
   listenNativeMenuActions,
@@ -44,6 +57,40 @@ import {
 } from './services/updater-client';
 import { computeSweetSpotGauge } from './state/inspector-metrics';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
+
+const SettingsDialog = lazy(() =>
+  import('./components/SettingsDialog').then((mod) => ({ default: mod.SettingsDialog }))
+);
+const ProjectSettingsDialog = lazy(() =>
+  import('./components/ProjectSettingsDialog').then((mod) => ({
+    default: mod.ProjectSettingsDialog
+  }))
+);
+
+function collectDomFindMatches(container: HTMLElement | null, query: string): HTMLElement[] {
+  const needle = query.trim().toLowerCase();
+  if (!container || !needle || typeof document === 'undefined') {
+    return [];
+  }
+  const matches: HTMLElement[] = [];
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node) {
+    const parent = node.parentElement;
+    if (parent && !parent.closest('[data-find-bar="true"]')) {
+      const text = (node.textContent ?? '').toLowerCase();
+      if (text.length > 0) {
+        let pos = text.indexOf(needle);
+        while (pos !== -1) {
+          matches.push(parent);
+          pos = text.indexOf(needle, pos + needle.length);
+        }
+      }
+    }
+    node = walker.nextNode();
+  }
+  return matches;
+}
 
 export function App() {
   const storeRef = useRef<WorkbenchStore | null>(null);
@@ -65,6 +112,17 @@ export function App() {
   const [updateToastHovered, setUpdateToastHovered] = useState(false);
   const [copiedHeaderAgentId, setCopiedHeaderAgentId] = useState<string | null>(null);
   const copiedHeaderTimerRef = useRef<number | null>(null);
+  const [findBarOpen, setFindBarOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findMatches, setFindMatches] = useState<{ active: number; total: number }>({
+    active: 0,
+    total: 0
+  });
+  const [topBarPopoverOpen] = useState(false);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const topLeftToolbarRef = useRef<HTMLDivElement | null>(null);
+  const domMatchIndexRef = useRef(0);
 
   const macOverlay = useMemo(() => isMacDesktopShell(), []);
   const mod = useMemo(() => modKeyLabel(), []);
@@ -237,6 +295,104 @@ export function App() {
 
   const isDaemonError = state.connectionMode === 'error';
 
+  // P1-06: Apply native `inert` to background shell regions while any modal dialog is open
+  // so Tab/Enter keyboard input inside Settings/Dialogs can never bleed into background chat.
+  useEffect(() => {
+    const targets = [mainRef.current, topLeftToolbarRef.current];
+    for (const el of targets) {
+      if (el) {
+        (el as HTMLElement & { inert: boolean }).inert = anyDialogOpen;
+      }
+    }
+    if (anyDialogOpen && typeof document !== 'undefined') {
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        (mainRef.current?.contains(activeEl) || topLeftToolbarRef.current?.contains(activeEl))
+      ) {
+        activeEl.blur();
+      }
+    }
+  }, [anyDialogOpen]);
+
+  const closeFindBar = useCallback(() => {
+    setFindBarOpen(false);
+    setFindMatches({ active: 0, total: 0 });
+    domMatchIndexRef.current = 0;
+    if (isNativeFindInPageSupported()) {
+      void stopFindInPage('clearSelection').catch(() => undefined);
+    }
+  }, []);
+
+  const runFindQuery = useCallback(
+    (query: string, opts?: { forward?: boolean; findNext?: boolean }) => {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        setFindMatches({ active: 0, total: 0 });
+        domMatchIndexRef.current = 0;
+        if (isNativeFindInPageSupported()) {
+          void stopFindInPage('clearSelection').catch(() => undefined);
+        }
+        return;
+      }
+      if (isNativeFindInPageSupported()) {
+        void findInPage(trimmed, {
+          forward: opts?.forward ?? true,
+          findNext: opts?.findNext ?? false
+        }).catch(() => undefined);
+        return;
+      }
+      const domMatches = collectDomFindMatches(mainRef.current, trimmed);
+      if (domMatches.length === 0) {
+        domMatchIndexRef.current = 0;
+        setFindMatches({ active: 0, total: 0 });
+        return;
+      }
+      let nextIdx = 0;
+      if (opts?.findNext) {
+        const step = opts.forward === false ? -1 : 1;
+        nextIdx = (domMatchIndexRef.current + step + domMatches.length) % domMatches.length;
+      }
+      domMatchIndexRef.current = nextIdx;
+      setFindMatches({ active: nextIdx + 1, total: domMatches.length });
+      domMatches[nextIdx]?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    },
+    []
+  );
+
+  // Subscribe to native Chromium `found-in-page` ordinal counts while Find bar is open
+  useEffect(() => {
+    if (!findBarOpen || !isNativeFindInPageSupported()) {
+      return;
+    }
+    const unlisten = listenFoundInPage((ev) => {
+      setFindMatches({
+        active: ev.activeMatchOrdinal,
+        total: ev.matches
+      });
+    });
+    return () => {
+      unlisten();
+    };
+  }, [findBarOpen]);
+
+  // Dismiss Find bar cleanly when switching agents or opening a modal dialog
+  useEffect(() => {
+    if (findBarOpen && anyDialogOpen) {
+      closeFindBar();
+    }
+  }, [anyDialogOpen, closeFindBar, findBarOpen]);
+
+  useEffect(() => {
+    if (findBarOpen) {
+      setFindMatches({ active: 0, total: 0 });
+      domMatchIndexRef.current = 0;
+      if (findQuery.trim()) {
+        runFindQuery(findQuery, { forward: true, findNext: false });
+      }
+    }
+  }, [state.activeAgentId]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const openSettings = useCallback(
     (
       section: SettingsSection = 'general',
@@ -312,7 +468,17 @@ export function App() {
       if (anyDialogOpen) {
         return;
       }
-      if (key === 'b') {
+      if (key === 'f') {
+        event.preventDefault();
+        setFindBarOpen(true);
+        window.requestAnimationFrame(() => {
+          const el = findInputRef.current;
+          if (el) {
+            el.focus();
+            el.select();
+          }
+        });
+      } else if (key === 'b') {
         event.preventDefault();
         store.toggleSidebar();
       } else if (key === 'n') {
@@ -640,19 +806,23 @@ export function App() {
   const teamCompletedCount = activeGroupTasks.filter((t) => t.status === 'completed').length;
 
   const handleSendFromStage = useCallback(
-    async (prompt: string) => {
+    async (prompt: string, attachments?: readonly ChatImageAttachment[]) => {
       if (!hasAnyActiveModel) {
         openSettings('providers', m.stage.needModelBanner);
         return;
       }
       if (!activeAgent && state.newChatDraft) {
-        await store.submitDraftPrompt(prompt);
+        await store.submitDraftPrompt(prompt, {
+          ...(attachments && attachments.length > 0 ? { attachments } : {})
+        });
         return;
       }
       if (!activeAgent) {
         return;
       }
-      await store.sendChatMessage(prompt);
+      await store.sendChatMessage(prompt, {
+        ...(attachments && attachments.length > 0 ? { attachments } : {})
+      });
     },
     [hasAnyActiveModel, openSettings, m.stage.needModelBanner, activeAgent, state.newChatDraft, store]
   );
@@ -729,9 +899,9 @@ export function App() {
   );
   const isSwarmLive = activeSwarmSession?.status === 'active';
 
-  // Occlude native Chromium WebContentsView ONLY when a full-canvas modal dialog is open
+  // Occlude native Chromium WebContentsView when a modal dialog or top-bar popover is open
   // (NEVER during live splitter resize and NEVER for transient update toasts!)
-  const browserOccluded = anyDialogOpen;
+  const browserOccluded = anyDialogOpen || topBarPopoverOpen;
 
   useEffect(() => {
     if (browserOccluded || !showRightWorkbench) {
@@ -753,7 +923,6 @@ export function App() {
   if (isBootingDesktop) {
     return (
       <div
-        data-tauri-drag-region
         className="fg-drag-region flex h-[100dvh] w-full items-center justify-center bg-[var(--surface-canvas)]"
       >
         <FugueMark size={24} className="pointer-events-none text-[var(--ink-muted)] opacity-50" />
@@ -764,10 +933,7 @@ export function App() {
   if (isDaemonError) {
     return (
       <div className="flex h-[100dvh] w-full flex-col bg-[var(--surface-canvas)]">
-        <div
-          data-tauri-drag-region
-          className="fg-drag-region h-[40px] w-full shrink-0"
-        />
+        <div className="fg-drag-region h-[40px] w-full shrink-0" />
         <main className="flex flex-1 flex-col items-center justify-center px-8 pb-16 text-center">
           <div className="flex max-w-[520px] flex-col items-center gap-4">
             <div className="inline-flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]">
@@ -819,6 +985,7 @@ export function App() {
     >
       {/* Fixed macOS Overlay Top-Left Toolbar (never teleports when sidebar collapses) */}
       <div
+        ref={topLeftToolbarRef}
         className={`fg-no-drag fixed top-[6px] z-30 flex items-center gap-1 ${
           macOverlay ? 'left-[78px]' : 'left-3'
         }`}
@@ -881,7 +1048,8 @@ export function App() {
         onCreateProjectAgent={handleCreateProjectAgent}
         onOpenProjectSettings={(projectId) => store.openProjectSettings(projectId)}
         onRenameAgent={(agentId, displayName) => store.renameAgent(agentId, displayName)}
-        onDeleteAgent={(agentId) => store.deleteAgent(agentId)}
+        onDeleteAgent={(agentId, worktreeAction) => store.deleteAgent(agentId, worktreeAction)}
+        onInspectDeleteAgentSafety={(agentId) => store.inspectDeleteAgentSafety(agentId)}
         pinnedAgentIds={state.pinnedAgentIds}
         onTogglePinAgent={(agentId) => {
           store.togglePinAgent(agentId);
@@ -917,37 +1085,39 @@ export function App() {
       />
 
       <main
+        ref={mainRef}
         className={`fg-canvas-contain relative flex min-w-0 min-h-0 flex-col overflow-hidden bg-[var(--surface-canvas)] ${
           state.sidebarOpen ? 'fg-canvas-framed' : ''
         }`}
       >
         {/* Seamless 40px macOS Overlay drag & context bar (exact traffic-light centerline) */}
         <header
-          data-tauri-drag-region
           className={`fg-drag-region flex h-[40px] shrink-0 items-center justify-between gap-3 pr-5 ${stageHeaderLeftPad}`}
         >
           <div className="pointer-events-none flex min-w-0 items-center gap-2.5">
             {activeAgent ? (
               <div className="flex min-w-0 items-center gap-2">
-                <h1 className="truncate text-[14.5px] font-semibold tracking-[-0.012em] text-[var(--ink-primary)]">
+                <h1 className="min-w-[120px] truncate text-[14.5px] font-semibold tracking-[-0.012em] text-[var(--ink-primary)]">
                   {activeAgent.displayName}
                 </h1>
-                <span className="shrink-0 text-[12.5px] text-[var(--ink-muted)]">
+                <span className="hidden sm:inline max-w-[140px] shrink-0 truncate text-[12.5px] text-[var(--ink-muted)]">
                   {isStandaloneActive ? m.chat.standaloneLabel : activeProject?.name}
                 </span>
                 {hasRealWorktree ? (
-                  <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-                    <GitBranch size={11} weight="regular" aria-hidden="true" />
-                    <span>
+                  <span className="inline-flex max-w-[132px] shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                    <GitBranch size={11} weight="regular" className="shrink-0" aria-hidden="true" />
+                    <span className="max-w-[110px] truncate">
                       {m.chat.isolatedBranch(
                         activeAgent.worktreeBranch ?? activeAgent.baseBranch ?? 'worktree'
                       )}
                     </span>
                   </span>
                 ) : activeAgent.baseBranch ? (
-                  <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-                    <GitBranch size={11} weight="regular" aria-hidden="true" />
-                    <span>{m.chat.branchBadge(activeAgent.baseBranch)}</span>
+                  <span className="inline-flex max-w-[132px] shrink-0 items-center gap-1 rounded-md bg-[var(--surface-field)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                    <GitBranch size={11} weight="regular" className="shrink-0" aria-hidden="true" />
+                    <span className="max-w-[110px] truncate">
+                      {m.chat.branchBadge(activeAgent.baseBranch)}
+                    </span>
                   </span>
                 ) : null}
                 <button
@@ -964,7 +1134,7 @@ export function App() {
                       : `${m.chat.copyAgentId}: ${activeAgent.agentId}`
                   }
                   onClick={() => handleCopyHeaderAgentId(activeAgent.agentId)}
-                  className="fg-no-drag pointer-events-auto inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                  className="fg-no-drag pointer-events-auto hidden xl:inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                 >
                   <span>
                     {activeAgent.agentId.length > 10
@@ -1136,6 +1306,76 @@ export function App() {
           </div>
         </header>
 
+        {/* Compact Floating Top-Right In-Conversation Find Bar (Cmd/Ctrl+F, UX-04) */}
+        {findBarOpen && (
+          <div
+            data-find-bar="true"
+            role="search"
+            aria-label={m.chat.findInChatPlaceholder}
+            className="fg-popover-menu absolute top-[46px] right-4 z-30 flex w-[284px] items-center gap-1.5 px-2.5 py-1.5 ring-1 ring-inset ring-[var(--edge-subtle)]"
+          >
+            <input
+              ref={findInputRef}
+              type="text"
+              value={findQuery}
+              placeholder={m.chat.findInChatPlaceholder}
+              aria-label={m.chat.findInChatPlaceholder}
+              onChange={(e) => {
+                const next = e.target.value;
+                setFindQuery(next);
+                runFindQuery(next, { forward: true, findNext: false });
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  closeFindBar();
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  runFindQuery(findQuery, { forward: !e.shiftKey, findNext: true });
+                }
+              }}
+              className="min-w-0 flex-1 bg-transparent text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+            />
+            {findQuery.trim().length > 0 && (
+              <span
+                data-testid="find-match-counter"
+                className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--ink-muted)]"
+              >
+                {findMatches.total > 0 ? `${findMatches.active}/${findMatches.total}` : '0/0'}
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={!findQuery.trim()}
+              aria-label={m.chat.findPrevious}
+              title={m.chat.findPrevious}
+              onClick={() => runFindQuery(findQuery, { forward: false, findNext: true })}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35 transition-colors cursor-pointer"
+            >
+              <CaretUp size={13} weight="bold" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              disabled={!findQuery.trim()}
+              aria-label={m.chat.findNext}
+              title={m.chat.findNext}
+              onClick={() => runFindQuery(findQuery, { forward: true, findNext: true })}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35 transition-colors cursor-pointer"
+            >
+              <CaretDown size={13} weight="bold" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              aria-label={m.common.close}
+              title={m.common.close}
+              onClick={closeFindBar}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+            >
+              <X size={13} weight="bold" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {/* Strict 3-State Stage Machine (+ New-Chat Draft Stage) */}
         {!activeAgent && !state.newChatDraft ? (
           !hasAnyActiveModel ? (
@@ -1225,6 +1465,18 @@ export function App() {
             projects={realProjects}
             draftProjectGit={draftProjectGit}
             draftProjectGitLoading={draftProjectGitLoading}
+            workspaceTree={
+              activeAgent && !isStandaloneActive
+                ? state.workspaceTreeByAgent[activeAgent.agentId]
+                : undefined
+            }
+            onRequestWorkspaceTree={
+              activeAgent && !isStandaloneActive
+                ? () => {
+                    void store.loadWorkspaceTree(activeAgent.agentId);
+                  }
+                : undefined
+            }
             projectAgents={projectAgents}
             enabledModels={enabledModels}
             enabledBridges={enabledBridges}
@@ -1246,6 +1498,23 @@ export function App() {
             pendingComposerInsert={state.pendingComposerInsert}
             composerFocusNonce={state.composerFocusNonce}
             onConsumeComposerInsert={() => store.clearPendingComposerInsert()}
+            previousDraft={
+              activeAgent ? state.previousDraftByAgent[activeAgent.agentId] : undefined
+            }
+            onRestorePreviousDraft={
+              activeAgent
+                ? () => {
+                    store.restorePreviousDraft(activeAgent.agentId);
+                  }
+                : undefined
+            }
+            onDismissPreviousDraft={
+              activeAgent
+                ? () => {
+                    store.dismissPreviousDraft(activeAgent.agentId);
+                  }
+                : undefined
+            }
             latestGauge={latestGauge}
             messages={agentMessages}
             activeActivity={activeAgent ? state.agentActivityById[activeAgent.agentId] : undefined}
@@ -1258,15 +1527,19 @@ export function App() {
             }
             swarmMode={activeSwarmMode}
             onToggleSwarmMode={() => store.toggleSwarmMode(activeAgent?.agentId)}
-            onSendPrompt={(prompt) => handleSendFromStage(prompt)}
-            onForkFromMessage={async (messageId) => {
+            onSendPrompt={(prompt, attachments) => handleSendFromStage(prompt, attachments)}
+            onForkFromMessage={async (messageId, meta) => {
               if (activeAgent) {
-                await store.forkAgent(activeAgent.agentId, { upToMessageId: messageId });
+                await store.forkAgent(activeAgent.agentId, {
+                  upToMessageId: messageId,
+                  ...(meta?.lastMessageId ? { lastMessageId: meta.lastMessageId } : {}),
+                  ...(meta?.runId ? { runId: meta.runId } : {})
+                });
               }
             }}
-            onRewindToMessage={async (messageId) => {
+            onRewindToMessage={async (messageId, currentUnsentDraft) => {
               if (activeAgent) {
-                await store.rewindToMessage(activeAgent.agentId, messageId);
+                await store.rewindToMessage(activeAgent.agentId, messageId, currentUnsentDraft);
               }
             }}
             onRetryFailedMessage={(errorMsgId, prompt) =>
@@ -1307,7 +1580,13 @@ export function App() {
       </main>
 
       {showRightWorkbench && activeAgent ? (
-        <RightWorkbenchDrawer
+        <>
+          <div
+            className="fg-workbench-overlay-backdrop"
+            aria-hidden="true"
+            onClick={() => store.toggleInspector(false)}
+          />
+          <RightWorkbenchDrawer
           locale={locale}
           agentId={activeAgent.agentId}
           isProjectAgent={!isStandaloneActive}
@@ -1359,6 +1638,7 @@ export function App() {
           activeModel={activeModel}
           onSelectTurn={(turnId) => store.selectInspectorTurn(turnId)}
         />
+        </>
       ) : (
         <div aria-hidden="true" className="min-w-0 min-h-0 overflow-hidden" />
       )}
@@ -1403,112 +1683,128 @@ export function App() {
         }}
       />
 
-      <ProjectSettingsDialog
-        locale={locale}
-        project={settingsProject}
-        collections={state.kbCollections}
-        documents={state.kbDocuments}
-        onClose={() => store.openProjectSettings(null)}
-        onInspectDocument={(docId) => {
-          const excerpt = state.kbExcerpts[docId];
-          const firstLine = excerpt?.lines[0]?.lineNumber ?? 1;
-          const lastLine = excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
-          store.openCitation(docId, firstLine, lastLine);
-        }}
-        onRenameProject={async (projectId, name) => {
-          await store.renameProject(projectId, name);
-        }}
-        onDeleteProject={(projectId) => store.deleteProject(projectId)}
-        onCreateCollection={async (input) => {
-          await store.createKbCollection(input);
-        }}
-        onIngestDocument={async (input) => {
-          await store.ingestKbDocument(input);
-        }}
-        onIngestFile={(input) => store.ingestKbFile(input)}
-        onDeleteDocument={(docId) => store.deleteKbDocument(docId)}
-      />
+      {settingsProject && (
+        <Suspense fallback={null}>
+          <ProjectSettingsDialog
+            locale={locale}
+            project={settingsProject}
+            collections={state.kbCollections}
+            documents={state.kbDocuments}
+            onClose={() => store.openProjectSettings(null)}
+            onInspectDocument={(docId) => {
+              const excerpt = state.kbExcerpts[docId];
+              const firstLine = excerpt?.lines[0]?.lineNumber ?? 1;
+              const lastLine = excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
+              store.openCitation(docId, firstLine, lastLine);
+            }}
+            onRenameProject={async (projectId, name) => {
+              await store.renameProject(projectId, name);
+            }}
+            onInspectDeleteProjectSafety={(projectId) =>
+              store.inspectDeleteProjectSafety(projectId)
+            }
+            onDeleteProject={(projectId, worktreeAction) =>
+              store.deleteProject(projectId, worktreeAction)
+            }
+            onCreateCollection={async (input) => {
+              await store.createKbCollection(input);
+            }}
+            onIngestDocument={async (input) => {
+              await store.ingestKbDocument(input);
+            }}
+            onIngestFile={(input) => store.ingestKbFile(input)}
+            onDeleteDocument={(docId) => store.deleteKbDocument(docId)}
+          />
+        </Suspense>
+      )}
 
-      <SettingsDialog
-        open={settingsDialogOpen}
-        macOverlay={macOverlay}
-        initialSection={settingsSection}
-        initialProviderId={settingsInitialProviderId}
-        notice={settingsNotice}
-        locale={locale}
-        themePreference={state.themePreference}
-        localePreference={state.localePreference}
-        sendShortcut={state.sendShortcut}
-        permissionPolicy={state.permissionPolicy}
-        generalPreferences={state.generalPreferences}
-        mcpServers={state.mcpServers}
-        mcpStatuses={state.mcpStatuses}
-        dataDirPath={dataDirPath}
-        updateState={state.updateState}
-        credentials={state.providerCredentials}
-        providerAccounts={state.providerAccounts}
-        bridges={state.bridgeStatuses}
-        models={state.models}
-        configuredModels={state.configuredModels}
-        fetchedModelsByProvider={state.fetchedModelsByProvider}
-        fetchedModelsByAccount={state.fetchedModelsByAccount}
-        collections={state.kbCollections}
-        documents={state.kbDocuments}
-        kbEmbeddingConfig={state.kbEmbeddingConfig}
-        kbEmbeddingStatus={state.kbEmbeddingStatus}
-        onClose={() => {
-          setSettingsDialogOpen(false);
-          setSettingsNotice(null);
-          setSettingsInitialProviderId(null);
-        }}
-        onChangeTheme={(pref) => store.setThemePreference(pref)}
-        onChangeLocale={(pref) => store.setLocalePreference(pref)}
-        onChangeSendShortcut={(pref) => store.setSendShortcut(pref)}
-        onUpdatePermissionPolicy={(patch) => store.updatePermissionPolicy(patch)}
-        onUpdateGeneralPreferences={(patch) => store.updateGeneralPreferences(patch)}
-        onUpsertMcpServer={async (server) => {
-          await store.upsertMcpServer(server);
-        }}
-        onRemoveMcpServer={(id) => store.removeMcpServer(id)}
-        onTestMcpServer={async (id) => {
-          await store.testMcpServer(id);
-        }}
-        onRevealDataDir={() => revealDataDir()}
-        onCheckForUpdate={() => store.checkForUpdate({ silent: false, source: 'settings' })}
-        onDownloadUpdate={() => store.downloadUpdate({ silent: false })}
-        onInstallUpdate={() => store.installAndRestartUpdate()}
-        onSetAutoDownloadUpdates={(enabled) => store.setAutoDownloadUpdates(enabled)}
-        onSaveCredential={(provider, apiKey, baseUrl, providerId) =>
-          store.setProviderCredential(provider, apiKey, baseUrl, providerId)
-        }
-        onUpdateBaseUrl={(provider, baseUrl, providerId) =>
-          store.updateProviderBaseUrl(provider, baseUrl, providerId)
-        }
-        onClearCredential={(provider, providerId) =>
-          store.clearProviderCredential(provider, providerId)
-        }
-        onFetchProviderModels={(provider, apiKey, baseUrl, providerId) =>
-          store.fetchProviderModels(provider, apiKey, baseUrl, providerId)
-        }
-        onUpdateModelConfig={(params) => store.updateModelConfig(params)}
-        onRemoveModel={(modelId) => store.removeModelConfig(modelId)}
-        onConfigureBridge={(params) => store.configureBridge(params)}
-        onInspectDocument={(docId) => {
-          const excerpt = state.kbExcerpts[docId];
-          const firstLine = excerpt?.lines[0]?.lineNumber ?? 1;
-          const lastLine = excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
-          store.openCitation(docId, firstLine, lastLine);
-        }}
-        onCreateKbCollection={async (input) => {
-          await store.createKbCollection(input);
-        }}
-        onIngestKbDocument={async (input) => {
-          await store.ingestKbDocument(input);
-        }}
-        onIngestKbFile={(input) => store.ingestKbFile(input)}
-        onUpdateKbEmbeddingConfig={(params) => store.updateKbEmbeddingConfig(params)}
-        onDeleteKbDocument={(docId) => store.deleteKbDocument(docId)}
-      />
+      {settingsDialogOpen && (
+        <Suspense fallback={null}>
+          <SettingsDialog
+            open={settingsDialogOpen}
+            macOverlay={macOverlay}
+            initialSection={settingsSection}
+            initialProviderId={settingsInitialProviderId}
+            notice={settingsNotice}
+            locale={locale}
+            themePreference={state.themePreference}
+            localePreference={state.localePreference}
+            sendShortcut={state.sendShortcut}
+            permissionPolicy={state.permissionPolicy}
+            generalPreferences={state.generalPreferences}
+            mcpServers={state.mcpServers}
+            mcpStatuses={state.mcpStatuses}
+            dataDirPath={dataDirPath}
+            updateState={state.updateState}
+            credentials={state.providerCredentials}
+            providerAccounts={state.providerAccounts}
+            vaultState={state.vaultState}
+            vaultError={state.vaultError}
+            onRestartDaemon={() => handleRestartDaemon()}
+            bridges={state.bridgeStatuses}
+            models={state.models}
+            configuredModels={state.configuredModels}
+            fetchedModelsByProvider={state.fetchedModelsByProvider}
+            fetchedModelsByAccount={state.fetchedModelsByAccount}
+            collections={state.kbCollections}
+            documents={state.kbDocuments}
+            kbEmbeddingConfig={state.kbEmbeddingConfig}
+            kbEmbeddingStatus={state.kbEmbeddingStatus}
+            onClose={() => {
+              setSettingsDialogOpen(false);
+              setSettingsNotice(null);
+              setSettingsInitialProviderId(null);
+            }}
+            onChangeTheme={(pref) => store.setThemePreference(pref)}
+            onChangeLocale={(pref) => store.setLocalePreference(pref)}
+            onChangeSendShortcut={(pref) => store.setSendShortcut(pref)}
+            onUpdatePermissionPolicy={(patch) => store.updatePermissionPolicy(patch)}
+            onUpdateGeneralPreferences={(patch) => store.updateGeneralPreferences(patch)}
+            onUpsertMcpServer={async (server) => {
+              await store.upsertMcpServer(server);
+            }}
+            onRemoveMcpServer={(id) => store.removeMcpServer(id)}
+            onTestMcpServer={async (id) => {
+              await store.testMcpServer(id);
+            }}
+            onRevealDataDir={() => revealDataDir()}
+            onCheckForUpdate={() => store.checkForUpdate({ silent: false, source: 'settings' })}
+            onDownloadUpdate={() => store.downloadUpdate({ silent: false })}
+            onInstallUpdate={() => store.installAndRestartUpdate()}
+            onSetAutoDownloadUpdates={(enabled) => store.setAutoDownloadUpdates(enabled)}
+            onSaveCredential={(provider, apiKey, baseUrl, providerId) =>
+              store.setProviderCredential(provider, apiKey, baseUrl, providerId)
+            }
+            onUpdateBaseUrl={(provider, baseUrl, providerId) =>
+              store.updateProviderBaseUrl(provider, baseUrl, providerId)
+            }
+            onClearCredential={(provider, providerId) =>
+              store.clearProviderCredential(provider, providerId)
+            }
+            onFetchProviderModels={(provider, apiKey, baseUrl, providerId) =>
+              store.fetchProviderModels(provider, apiKey, baseUrl, providerId)
+            }
+            onUpdateModelConfig={(params) => store.updateModelConfig(params)}
+            onRemoveModel={(modelId) => store.removeModelConfig(modelId)}
+            onConfigureBridge={(params) => store.configureBridge(params)}
+            onInspectDocument={(docId) => {
+              const excerpt = state.kbExcerpts[docId];
+              const firstLine = excerpt?.lines[0]?.lineNumber ?? 1;
+              const lastLine = excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
+              store.openCitation(docId, firstLine, lastLine);
+            }}
+            onCreateKbCollection={async (input) => {
+              await store.createKbCollection(input);
+            }}
+            onIngestKbDocument={async (input) => {
+              await store.ingestKbDocument(input);
+            }}
+            onIngestKbFile={(input) => store.ingestKbFile(input)}
+            onUpdateKbEmbeddingConfig={(params) => store.updateKbEmbeddingConfig(params)}
+            onDeleteKbDocument={(docId) => store.deleteKbDocument(docId)}
+          />
+        </Suspense>
+      )}
 
       {/* Codex-Style Floating Top-Right Update Notice Toast (beneath 40px header, never collides with composer) */}
       {state.updateNotice && (

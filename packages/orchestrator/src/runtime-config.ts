@@ -3,6 +3,7 @@ import { chmodSync, readFileSync, renameSync } from 'node:fs';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  buildScopedModelKey,
   clampSwarmMaxWorkers,
   computeDefaultEffectiveContextLimit,
   DEFAULT_EMBEDDING_PROVIDER_CONFIG,
@@ -10,6 +11,7 @@ import {
   DEFAULT_GENERAL_USER_PREFERENCES,
   normalizeExecutionPermissionMode,
   normalizeExplicitReasoningEffort,
+  normalizeProviderBaseUrl,
   normalizeReasoningEffort,
   type AgentEngineType,
   type EmbeddingProviderConfig,
@@ -35,6 +37,29 @@ import {
 import { OrchestratorValidationError } from './orchestrator.js';
 
 export type StoredBridgeEngineType = Exclude<AgentEngineType, 'native'>;
+
+export interface ConfiguredModelLookupScope {
+  providerId?: string;
+  provider?: ProviderFamily;
+  dialect?: ProviderDialect;
+  baseUrl?: string;
+}
+
+export function buildConfiguredModelStoreKey(item: {
+  modelId: string;
+  providerId?: string;
+  provider?: ProviderFamily;
+  dialect?: ProviderDialect;
+  baseUrl?: string;
+}): string {
+  return buildScopedModelKey({
+    modelId: item.modelId,
+    providerId: item.providerId,
+    provider: item.provider,
+    dialect: item.dialect,
+    baseUrl: item.baseUrl
+  });
+}
 
 export interface StoredBridgeConfig {
   enabled: boolean;
@@ -730,7 +755,8 @@ function loadSettings(filePath: string): PersistedRuntimeSettings {
     for (const entry of Object.values(rawModels)) {
       const normalized = normalizeModelConfig(entry);
       if (normalized) {
-        settings.configuredModels[normalized.modelId] = normalized;
+        const scopedKey = buildConfiguredModelStoreKey(normalized);
+        settings.configuredModels[scopedKey] = normalized;
       }
     }
   }
@@ -834,14 +860,16 @@ export class RuntimeSettingsStore {
     let applied = 0;
     await this.mutate((draft) => {
       for (const updated of updates) {
-        const current = draft.configuredModels[updated.modelId];
+        const scopedKey = buildConfiguredModelStoreKey(updated);
+        const current = draft.configuredModels[scopedKey] ?? draft.configuredModels[updated.modelId];
         if (
           current &&
           current.effectiveContextLimitCustomized !== true &&
           current.maxContextWindow >= 256_000 &&
           current.effectiveContextLimit <= 96_000
         ) {
-          draft.configuredModels[updated.modelId] = updated;
+          delete draft.configuredModels[updated.modelId];
+          draft.configuredModels[scopedKey] = updated;
           applied += 1;
         }
       }
@@ -852,28 +880,132 @@ export class RuntimeSettingsStore {
   listConfiguredModels(): ProviderModelConfigItem[] {
     return Object.values(this.settings.configuredModels)
       .map(cloneModelConfig)
-      .sort((a, b) => a.modelId.localeCompare(b.modelId));
+      .sort((a, b) => {
+        const idCmp = a.modelId.localeCompare(b.modelId);
+        if (idCmp !== 0) {
+          return idCmp;
+        }
+        const acctCmp = (a.providerId ?? '').localeCompare(b.providerId ?? '');
+        if (acctCmp !== 0) {
+          return acctCmp;
+        }
+        return (a.baseUrl ?? '').localeCompare(b.baseUrl ?? '');
+      });
   }
 
-  getConfiguredModel(modelId: string): ProviderModelConfigItem | undefined {
-    const found = this.settings.configuredModels[modelId];
-    return found ? cloneModelConfig(found) : undefined;
+  /**
+   * P1-16: Resolves a configured model by composite `(providerId, baseUrl, modelId)` key
+   * when `scope` is provided (never leaking trustDomain across distinct endpoints!), while
+   * retaining backward-compatible `getConfiguredModel(modelId)` lookup when `scope` is omitted.
+   */
+  getConfiguredModel(
+    modelId: string,
+    scope?: ConfiguredModelLookupScope
+  ): ProviderModelConfigItem | undefined {
+    const trimmedId = modelId.trim();
+    if (!trimmedId) {
+      return undefined;
+    }
+
+    if (
+      scope &&
+      (scope.providerId !== undefined || scope.baseUrl !== undefined || scope.provider !== undefined)
+    ) {
+      const exactKey = buildConfiguredModelStoreKey({
+        modelId: trimmedId,
+        providerId: scope.providerId,
+        provider: scope.provider,
+        dialect: scope.dialect,
+        baseUrl: scope.baseUrl
+      });
+      const exact = this.settings.configuredModels[exactKey];
+      if (exact) {
+        return cloneModelConfig(exact);
+      }
+
+      const targetUrl = normalizeProviderBaseUrl(scope.baseUrl);
+      if (targetUrl.length > 0) {
+        return undefined;
+      }
+
+      const rawAcct = (scope.providerId ?? '').trim().toLowerCase();
+      if (rawAcct.length > 0 && rawAcct !== 'openai-compat') {
+        for (const [k, item] of Object.entries(this.settings.configuredModels)) {
+          if (item.modelId === trimmedId && k.startsWith(`${rawAcct}::`)) {
+            return cloneModelConfig(item);
+          }
+        }
+        return undefined;
+      }
+    }
+
+    const direct = this.settings.configuredModels[trimmedId];
+    if (direct) {
+      return cloneModelConfig(direct);
+    }
+
+    let fallbackMatch: ProviderModelConfigItem | undefined;
+    for (const item of Object.values(this.settings.configuredModels)) {
+      if (item.modelId !== trimmedId) {
+        continue;
+      }
+      if (!fallbackMatch) {
+        fallbackMatch = item;
+      } else if (fallbackMatch.providerId === 'custom' && item.providerId !== 'custom') {
+        fallbackMatch = item;
+      }
+    }
+    return fallbackMatch ? cloneModelConfig(fallbackMatch) : undefined;
   }
 
   async upsertConfiguredModel(item: ProviderModelConfigItem): Promise<ProviderModelConfigItem> {
     const cloned = cloneModelConfig(item);
+    const scopedKey = buildConfiguredModelStoreKey(cloned);
     await this.mutate((draft) => {
-      draft.configuredModels[cloned.modelId] = cloned;
+      if (cloned.modelId in draft.configuredModels) {
+        const legacy = draft.configuredModels[cloned.modelId];
+        if (legacy && buildConfiguredModelStoreKey(legacy) === scopedKey) {
+          delete draft.configuredModels[cloned.modelId];
+        }
+      }
+      draft.configuredModels[scopedKey] = cloned;
     });
     return cloneModelConfig(cloned);
   }
 
-  async removeConfiguredModel(modelId: string): Promise<boolean> {
+  async removeConfiguredModel(
+    modelId: string,
+    scope?: ConfiguredModelLookupScope
+  ): Promise<boolean> {
+    const trimmedId = modelId.trim();
+    if (!trimmedId) {
+      return false;
+    }
     let existed = false;
     await this.mutate((draft) => {
-      if (modelId in draft.configuredModels) {
-        existed = true;
-        delete draft.configuredModels[modelId];
+      if (
+        scope &&
+        (scope.providerId !== undefined || scope.baseUrl !== undefined || scope.provider !== undefined)
+      ) {
+        const exactKey = buildConfiguredModelStoreKey({
+          modelId: trimmedId,
+          providerId: scope.providerId,
+          provider: scope.provider,
+          dialect: scope.dialect,
+          baseUrl: scope.baseUrl
+        });
+        if (exactKey in draft.configuredModels) {
+          existed = true;
+          delete draft.configuredModels[exactKey];
+        }
+        return;
+      }
+
+      for (const [key, entry] of Object.entries(draft.configuredModels)) {
+        if (key === trimmedId || entry.modelId === trimmedId) {
+          existed = true;
+          delete draft.configuredModels[key];
+        }
       }
     });
     return existed;

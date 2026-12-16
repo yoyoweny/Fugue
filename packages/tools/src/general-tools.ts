@@ -1,3 +1,7 @@
+import { promises as dns } from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
+import type { LookupAddress } from 'node:dns';
 import type {
   SandboxedTool,
   ToolExecutionContext,
@@ -11,9 +15,13 @@ export type GeneralToolsFetchFn = (
   init?: RequestInit
 ) => Promise<Response>;
 
+export type DnsLookupFn = (hostname: string) => Promise<LookupAddress[]>;
+
 export interface GeneralToolsOptions {
   /** Injectable fetch implementation for deterministic unit tests. */
   fetchImpl?: GeneralToolsFetchFn;
+  /** Injectable DNS resolver for deterministic SSRF/rebinding unit tests (defaults to `dns.promises.lookup(host, { all: true })`). */
+  dnsLookupImpl?: DnsLookupFn;
   /** Override DuckDuckGo HTML search endpoint. */
   searchEndpoint?: string;
   /** Override Bing RSS/HTML fallback search endpoint. */
@@ -323,6 +331,99 @@ function isBlockedIpv6(hextets: readonly number[]): string | null {
 }
 
 /**
+ * Checks whether an IPv4 or IPv6 literal belongs to any private, loopback, link-local,
+ * carrier-grade NAT, unspecified, or metadata-service address block (`SEC-02`).
+ * Returns a human-readable block reason, or `null` if the IP is publicly routable.
+ */
+export function isPrivateOrReservedIp(rawIp: string): string | null {
+  const unwrapped =
+    rawIp.startsWith('[') && rawIp.endsWith(']') ? rawIp.slice(1, -1) : rawIp;
+  const trimmed = unwrapped.trim();
+  if (!trimmed) {
+    return 'Empty IP address';
+  }
+  if (trimmed.includes(':')) {
+    const hextets = parseIpv6Hextets(trimmed);
+    if (!hextets) {
+      return `Unparseable IPv6 address "${trimmed}"`;
+    }
+    return isBlockedIpv6(hextets);
+  }
+  const ipv4 = parseIpv4Octets(trimmed);
+  if (!ipv4) {
+    return `Unparseable IP address "${trimmed}"`;
+  }
+  return isBlockedIpv4(ipv4);
+}
+
+export type ResolvedPublicHostResult =
+  | { ok: true; addresses: LookupAddress[] }
+  | { ok: false; reason: string };
+
+/**
+ * Resolves a public URL's hostname via DNS (`all: true`) and enforces that EVERY
+ * returned IPv4/IPv6 record passes `!isPrivateOrReservedIp(ip)` to block DNS Rebinding
+ * (`127.0.0.1.nip.io`, split-horizon internal A/AAAA records, IPv4-mapped IPv6, etc.).
+ */
+export async function resolveAndValidatePublicHost(
+  url: URL,
+  dnsLookupImpl?: DnsLookupFn
+): Promise<ResolvedPublicHostResult> {
+  const rawHost = url.hostname.toLowerCase();
+  const unwrapped =
+    rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  const normalizedHost = unwrapped.replace(/\.+$/, '');
+
+  if (!normalizedHost) {
+    return { ok: false, reason: 'URL is missing a valid hostname.' };
+  }
+
+  // Literal IPv6 or IPv4: validate directly without DNS lookup
+  if (normalizedHost.includes(':')) {
+    const v6Reason = isPrivateOrReservedIp(normalizedHost);
+    if (v6Reason) {
+      return { ok: false, reason: `Blocked ${v6Reason}.` };
+    }
+    return { ok: true, addresses: [{ address: normalizedHost, family: 6 }] };
+  }
+  const literalV4 = parseIpv4Octets(normalizedHost);
+  if (literalV4) {
+    const v4Reason = isBlockedIpv4(literalV4);
+    if (v4Reason) {
+      return { ok: false, reason: `Blocked ${v4Reason}.` };
+    }
+    return { ok: true, addresses: [{ address: normalizedHost, family: 4 }] };
+  }
+
+  const lookupFn: DnsLookupFn =
+    dnsLookupImpl ?? ((host) => dns.lookup(host, { all: true }));
+
+  let addresses: LookupAddress[];
+  try {
+    addresses = await lookupFn(normalizedHost);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: `DNS resolution failed for "${normalizedHost}": ${detail}` };
+  }
+
+  if (!Array.isArray(addresses) || addresses.length === 0) {
+    return { ok: false, reason: `DNS lookup returned no addresses for "${normalizedHost}".` };
+  }
+
+  for (const entry of addresses) {
+    const blockedReason = isPrivateOrReservedIp(entry.address);
+    if (blockedReason) {
+      return {
+        ok: false,
+        reason: `DNS resolved "${normalizedHost}" to blocked address ${entry.address} (${blockedReason}).`
+      };
+    }
+  }
+
+  return { ok: true, addresses };
+}
+
+/**
  * Validates that a URL is a well-formed `http:` or `https:` URL with a non-empty host.
  * Allows `localhost` for user-facing UI actions such as `open_url` into the Preview panel.
  */
@@ -561,15 +662,31 @@ export function parseBingRssOrHtml(body: string, maxResults: number): WebSearchR
   return results;
 }
 
-async function fetchWithTimeout(
-  fetchImpl: GeneralToolsFetchFn,
-  url: string,
-  init: RequestInit,
+interface RequestDeadlineGuard {
+  readonly signal: AbortSignal;
+  readonly didTimeout: () => boolean;
+  readonly timeoutMs: number;
+  dispose: () => void;
+}
+
+function createRequestDeadlineGuard(
   timeoutMs: number,
   parentSignal?: AbortSignal
-): Promise<Response> {
+): RequestDeadlineGuard {
   const controller = new AbortController();
   let timedOut = false;
+
+  const onParentAbort = (): void => {
+    controller.abort();
+  };
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
 
   const timer = setTimeout(() => {
     timedOut = true;
@@ -577,39 +694,238 @@ async function fetchWithTimeout(
   }, timeoutMs);
   (timer as { unref?: () => void }).unref?.();
 
-  const onParentAbort = (): void => {
-    controller.abort();
-  };
-  if (parentSignal) {
-    if (parentSignal.aborted) {
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    timeoutMs,
+    dispose: () => {
       clearTimeout(timer);
-      throw new Error('Request aborted.');
+      parentSignal?.removeEventListener('abort', onParentAbort);
     }
-    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  };
+}
+
+function mapGuardAbortError(guard: RequestDeadlineGuard, fallbackErr?: unknown): Error {
+  if (guard.didTimeout()) {
+    return new Error(`Request timed out after ${guard.timeoutMs}ms.`);
+  }
+  if (guard.signal.aborted) {
+    return new Error('Request aborted.');
+  }
+  return fallbackErr instanceof Error ? fallbackErr : new Error(String(fallbackErr));
+}
+
+/**
+ * Performs an HTTP/HTTPS GET pinned directly to a pre-validated DNS IP address (`SEC-02`)
+ * via Node `http.request` / `https.request` custom `lookup` callback, preserving the real
+ * `Host` header and TLS SNI (`servername`) while completely eliminating DNS Rebinding TOCTOU.
+ */
+function performPinnedHttpGet(
+  url: URL,
+  pinnedAddress: LookupAddress,
+  headers: Record<string, string>,
+  guard: RequestDeadlineGuard
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    if (guard.signal.aborted) {
+      reject(mapGuardAbortError(guard));
+      return;
+    }
+
+    const isHttps = url.protocol === 'https:';
+    const rawHost = url.hostname.replace(/^\[|\]$/g, '');
+    const customLookup = (
+      _hostname: string,
+      options: unknown,
+      callback: (...args: unknown[]) => void
+    ): void => {
+      const wantAll =
+        typeof options === 'object' &&
+        options !== null &&
+        'all' in options &&
+        Boolean((options as { all?: unknown }).all);
+      if (wantAll) {
+        callback(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
+      } else {
+        callback(null, pinnedAddress.address, pinnedAddress.family);
+      }
+    };
+
+    const reqOptions: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname: rawHost,
+      port: url.port ? Number.parseInt(url.port, 10) : isHttps ? 443 : 80,
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      headers,
+      lookup: customLookup as unknown as http.RequestOptions['lookup'],
+      ...(isHttps ? { servername: rawHost } : {})
+    };
+
+    let settled = false;
+    const req = (isHttps ? https : http).request(reqOptions, (res) => {
+      if (settled) {
+        res.destroy();
+        return;
+      }
+      settled = true;
+
+      const webHeaders = new Headers();
+      for (const [key, val] of Object.entries(res.headers)) {
+        if (val === undefined) {
+          continue;
+        }
+        if (Array.isArray(val)) {
+          for (const item of val) {
+            webHeaders.append(key, item);
+          }
+        } else {
+          webHeaders.set(key, val);
+        }
+      }
+
+      const status = res.statusCode ?? 200;
+      const bodyStream =
+        status === 204 || status === 304
+          ? null
+          : new ReadableStream<Uint8Array>({
+              start(controller) {
+                const onStreamAbort = (): void => {
+                  const err = mapGuardAbortError(guard);
+                  res.destroy(err);
+                  try {
+                    controller.error(err);
+                  } catch {
+                    // Stream may already be closed or errored.
+                  }
+                };
+                if (guard.signal.aborted) {
+                  onStreamAbort();
+                  return;
+                }
+                guard.signal.addEventListener('abort', onStreamAbort, { once: true });
+
+                res.on('data', (chunk: Buffer | string) => {
+                  const bytes =
+                    typeof chunk === 'string'
+                      ? Buffer.from(chunk, 'utf8')
+                      : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+                  try {
+                    controller.enqueue(bytes);
+                  } catch {
+                    res.destroy();
+                  }
+                });
+                res.on('end', () => {
+                  guard.signal.removeEventListener('abort', onStreamAbort);
+                  try {
+                    controller.close();
+                  } catch {
+                    // Ignore double close.
+                  }
+                });
+                res.on('error', (err) => {
+                  guard.signal.removeEventListener('abort', onStreamAbort);
+                  try {
+                    controller.error(err);
+                  } catch {
+                    // Ignore already-errored stream.
+                  }
+                });
+              },
+              cancel() {
+                res.destroy();
+                req.destroy();
+              }
+            });
+
+      resolve(
+        new Response(bodyStream, {
+          status,
+          statusText: res.statusMessage ?? '',
+          headers: webHeaders
+        })
+      );
+    });
+
+    const onRequestAbort = (): void => {
+      const err = mapGuardAbortError(guard);
+      req.destroy(err);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+    guard.signal.addEventListener('abort', onRequestAbort, { once: true });
+
+    req.on('error', (err) => {
+      guard.signal.removeEventListener('abort', onRequestAbort);
+      if (!settled) {
+        settled = true;
+        reject(mapGuardAbortError(guard, err));
+      }
+    });
+
+    req.end();
+  });
+}
+
+async function readChunkGuarded(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  guard: RequestDeadlineGuard
+): Promise<Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>>> {
+  if (guard.signal.aborted) {
+    await reader.cancel().catch(() => undefined);
+    throw mapGuardAbortError(guard);
   }
 
-  try {
-    return await fetchImpl(url, {
-      ...init,
-      signal: controller.signal
-    });
-  } catch (err) {
-    if (timedOut) {
-      throw new Error(`Request timed out after ${timeoutMs}ms.`);
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    parentSignal?.removeEventListener('abort', onParentAbort);
-  }
+  const readPromise = reader.read();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+
+    const onAbort = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      void readPromise.catch(() => undefined);
+      void reader.cancel().catch(() => undefined);
+      reject(mapGuardAbortError(guard));
+    };
+
+    guard.signal.addEventListener('abort', onAbort, { once: true });
+
+    readPromise.then(
+      (result) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        guard.signal.removeEventListener('abort', onAbort);
+        resolve(result);
+      },
+      (err) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        guard.signal.removeEventListener('abort', onAbort);
+        reject(mapGuardAbortError(guard, err));
+      }
+    );
+  });
 }
 
 async function readResponseTextBounded(
   response: Response,
-  maxBytes: number
+  maxBytes: number,
+  guard?: RequestDeadlineGuard
 ): Promise<{ text: string; bytesTruncated: boolean }> {
   const body = response.body;
   if (!body) {
+    if (guard?.signal.aborted) {
+      throw mapGuardAbortError(guard);
+    }
     const raw = await response.text();
     const byteLen = Buffer.byteLength(raw, 'utf8');
     if (byteLen <= maxBytes) {
@@ -628,7 +944,9 @@ async function readResponseTextBounded(
 
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = guard
+        ? await readChunkGuarded(reader, guard)
+        : await reader.read();
       if (done) {
         break;
       }
@@ -726,25 +1044,31 @@ export function createWebSearchTool(options?: GeneralToolsOptions): SandboxedToo
 
       try {
         const ddgUrl = buildSearchRequestUrl(searchEndpoint, rawQuery);
-        const res = await fetchWithTimeout(
-          fetchImpl,
-          ddgUrl,
-          {
+        const primaryGuard = createRequestDeadlineGuard(timeoutMs, ctx.signal);
+        try {
+          const res = await fetchImpl(ddgUrl, {
             method: 'GET',
             headers: {
               'User-Agent': userAgent,
               Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
               'Accept-Language': 'en-US,en;q=0.9'
-            }
-          },
-          timeoutMs,
-          ctx.signal
-        );
-        if (res.ok) {
-          const { text } = await readResponseTextBounded(res, MAX_WEB_FETCH_RESPONSE_BYTES);
-          results = parseDuckDuckGoHtml(text, maxResults);
-        } else {
-          primaryError = `DuckDuckGo HTTP ${res.status}`;
+            },
+            signal: primaryGuard.signal
+          });
+          if (res.ok) {
+            const { text } = await readResponseTextBounded(
+              res,
+              MAX_WEB_FETCH_RESPONSE_BYTES,
+              primaryGuard
+            );
+            results = parseDuckDuckGoHtml(text, maxResults);
+          } else {
+            primaryError = `DuckDuckGo HTTP ${res.status}`;
+          }
+        } catch (err) {
+          throw mapGuardAbortError(primaryGuard, err);
+        } finally {
+          primaryGuard.dispose();
         }
       } catch (err) {
         primaryError = err instanceof Error ? err.message : String(err);
@@ -753,35 +1077,38 @@ export function createWebSearchTool(options?: GeneralToolsOptions): SandboxedToo
       if (results.length === 0) {
         try {
           const bingUrl = buildSearchRequestUrl(fallbackEndpoint, rawQuery);
-          const fallbackRes = await fetchWithTimeout(
-            fetchImpl,
-            bingUrl,
-            {
+          const fallbackGuard = createRequestDeadlineGuard(timeoutMs, ctx.signal);
+          try {
+            const fallbackRes = await fetchImpl(bingUrl, {
               method: 'GET',
               headers: {
                 'User-Agent': userAgent,
                 Accept: 'application/rss+xml,application/xml,text/xml,text/html;q=0.8,*/*;q=0.5',
                 'Accept-Language': 'en-US,en;q=0.9'
+              },
+              signal: fallbackGuard.signal
+            });
+            if (fallbackRes.ok) {
+              const { text } = await readResponseTextBounded(
+                fallbackRes,
+                MAX_WEB_FETCH_RESPONSE_BYTES,
+                fallbackGuard
+              );
+              const fallbackResults = parseBingRssOrHtml(text, maxResults);
+              if (fallbackResults.length > 0) {
+                results = fallbackResults;
+                source = 'bing_fallback';
               }
-            },
-            timeoutMs,
-            ctx.signal
-          );
-          if (fallbackRes.ok) {
-            const { text } = await readResponseTextBounded(
-              fallbackRes,
-              MAX_WEB_FETCH_RESPONSE_BYTES
-            );
-            const fallbackResults = parseBingRssOrHtml(text, maxResults);
-            if (fallbackResults.length > 0) {
-              results = fallbackResults;
-              source = 'bing_fallback';
+            } else if (primaryError) {
+              return {
+                ok: false,
+                output: `WEB_SEARCH_FAILED: Primary search failed (${primaryError}) and fallback returned HTTP ${fallbackRes.status}.`
+              };
             }
-          } else if (primaryError) {
-            return {
-              ok: false,
-              output: `WEB_SEARCH_FAILED: Primary search failed (${primaryError}) and fallback returned HTTP ${fallbackRes.status}.`
-            };
+          } catch (err) {
+            throw mapGuardAbortError(fallbackGuard, err);
+          } finally {
+            fallbackGuard.dispose();
           }
         } catch (err) {
           if (primaryError) {
@@ -811,7 +1138,8 @@ export function createWebSearchTool(options?: GeneralToolsOptions): SandboxedToo
 }
 
 export function createWebFetchTool(options?: GeneralToolsOptions): SandboxedTool {
-  const fetchImpl: GeneralToolsFetchFn = options?.fetchImpl ?? globalThis.fetch;
+  const customFetchImpl = options?.fetchImpl;
+  const dnsLookupImpl = options?.dnsLookupImpl;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_WEB_REQUEST_TIMEOUT_MS;
   const userAgent = options?.userAgent ?? DEFAULT_WEB_USER_AGENT;
 
@@ -867,25 +1195,54 @@ export function createWebFetchTool(options?: GeneralToolsOptions): SandboxedTool
 
       let currentUrl = initialValidation.url;
       let response: Response | undefined;
+      const headers: Record<string, string> = {
+        'User-Agent': userAgent,
+        Accept:
+          'text/html,application/xhtml+xml,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5',
+        'Accept-Language': 'en-US,en;q=0.9'
+      };
+
+      // Single total deadline guard stays active across DNS, redirects, headers, AND body streaming (`P1-15`).
+      const guard = createRequestDeadlineGuard(timeoutMs, ctx.signal);
+      let rawBody = '';
+      let bytesTruncated = false;
+      let contentType = '';
 
       try {
         for (let hop = 0; hop <= MAX_WEB_FETCH_REDIRECTS; hop += 1) {
-          const res = await fetchWithTimeout(
-            fetchImpl,
-            currentUrl.toString(),
-            {
-              method: 'GET',
-              redirect: 'manual',
-              headers: {
-                'User-Agent': userAgent,
-                Accept:
-                  'text/html,application/xhtml+xml,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5',
-                'Accept-Language': 'en-US,en;q=0.9'
-              }
-            },
-            timeoutMs,
-            ctx.signal
-          );
+          let pinnedAddress: LookupAddress | undefined;
+          // Always run DNS + private-IP check in production mode (no custom fetchImpl) OR whenever dnsLookupImpl is provided (`SEC-02`).
+          if (!customFetchImpl || dnsLookupImpl !== undefined) {
+            const resolved = await resolveAndValidatePublicHost(currentUrl, dnsLookupImpl);
+            if (!resolved.ok) {
+              return {
+                ok: false,
+                output: `SSRF_BLOCKED: ${resolved.reason}`
+              };
+            }
+            pinnedAddress = resolved.addresses[0];
+          }
+
+          let res: Response;
+          try {
+            if (customFetchImpl) {
+              res = await customFetchImpl(currentUrl.toString(), {
+                method: 'GET',
+                redirect: 'manual',
+                headers,
+                signal: guard.signal
+              });
+            } else if (pinnedAddress) {
+              res = await performPinnedHttpGet(currentUrl, pinnedAddress, headers, guard);
+            } else {
+              return {
+                ok: false,
+                output: 'SSRF_BLOCKED: Unable to resolve a validated public IP address.'
+              };
+            }
+          } catch (err) {
+            throw mapGuardAbortError(guard, err);
+          }
 
           if (res.status >= 300 && res.status < 400) {
             const location = res.headers.get('location')?.trim();
@@ -893,6 +1250,8 @@ export function createWebFetchTool(options?: GeneralToolsOptions): SandboxedTool
               response = res;
               break;
             }
+            // Drain/cancel redirect body so underlying sockets are released cleanly.
+            await res.body?.cancel().catch(() => undefined);
             if (hop === MAX_WEB_FETCH_REDIRECTS) {
               return {
                 ok: false,
@@ -922,46 +1281,54 @@ export function createWebFetchTool(options?: GeneralToolsOptions): SandboxedTool
           response = res;
           break;
         }
+
+        if (!response) {
+          return {
+            ok: false,
+            output: 'WEB_FETCH_FAILED: No HTTP response received.'
+          };
+        }
+
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          return {
+            ok: false,
+            output: `WEB_FETCH_HTTP_ERROR: HTTP ${response.status} ${response.statusText || ''} fetching ${currentUrl.toString()}`.trim()
+          };
+        }
+
+        contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+        if (
+          contentType.startsWith('image/') ||
+          contentType.startsWith('video/') ||
+          contentType.startsWith('audio/') ||
+          contentType.includes('application/pdf') ||
+          contentType.includes('application/octet-stream') ||
+          contentType.includes('application/zip')
+        ) {
+          await response.body?.cancel().catch(() => undefined);
+          return {
+            ok: false,
+            output: `UNSUPPORTED_CONTENT_TYPE: Cannot extract text from binary content-type "${contentType}".`
+          };
+        }
+
+        const readResult = await readResponseTextBounded(
+          response,
+          MAX_WEB_FETCH_RESPONSE_BYTES,
+          guard
+        );
+        rawBody = readResult.text;
+        bytesTruncated = readResult.bytesTruncated;
       } catch (err) {
+        const mapped = mapGuardAbortError(guard, err);
         return {
           ok: false,
-          output: `WEB_FETCH_FAILED: ${err instanceof Error ? err.message : String(err)}`
+          output: `WEB_FETCH_FAILED: ${mapped.message}`
         };
+      } finally {
+        guard.dispose();
       }
-
-      if (!response) {
-        return {
-          ok: false,
-          output: 'WEB_FETCH_FAILED: No HTTP response received.'
-        };
-      }
-
-      if (!response.ok) {
-        return {
-          ok: false,
-          output: `WEB_FETCH_HTTP_ERROR: HTTP ${response.status} ${response.statusText || ''} fetching ${currentUrl.toString()}`.trim()
-        };
-      }
-
-      const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-      if (
-        contentType.startsWith('image/') ||
-        contentType.startsWith('video/') ||
-        contentType.startsWith('audio/') ||
-        contentType.includes('application/pdf') ||
-        contentType.includes('application/octet-stream') ||
-        contentType.includes('application/zip')
-      ) {
-        return {
-          ok: false,
-          output: `UNSUPPORTED_CONTENT_TYPE: Cannot extract text from binary content-type "${contentType}".`
-        };
-      }
-
-      const { text: rawBody, bytesTruncated } = await readResponseTextBounded(
-        response,
-        MAX_WEB_FETCH_RESPONSE_BYTES
-      );
 
       const looksLikeHtml =
         contentType.includes('text/html') ||

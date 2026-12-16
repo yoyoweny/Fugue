@@ -89,6 +89,10 @@ interface SwarmSessionInternal {
   title: string;
   goal: string;
   status: 'active' | 'completed' | 'stopped';
+  /** Monotonic cancellation generation incremented on every `stopAll` (`P1-12`). */
+  stopGeneration: number;
+  /** Blocks late parallel `swarm_spawn_worker` calls from a stopped coordinator run from spinning up a new session. */
+  stoppedWhileCoordinatorRunning: boolean;
   maxWorkers: number;
   workersByName: Map<string, SwarmWorkerInternal>;
   workersByAgentId: Map<string, SwarmWorkerInternal>;
@@ -384,7 +388,12 @@ export class SwarmEngine {
     }
 
     this.clearWatchdog(session);
+    session.stopGeneration += 1;
+    const wasAlreadyStopped = session.status === 'stopped';
     session.status = 'stopped';
+    session.stoppedWhileCoordinatorRunning = this.sessionHost.isAgentRunning(
+      session.coordinatorAgentId
+    );
     session.waiters.clear();
     session.updatedAt = this.nowFn();
 
@@ -399,18 +408,23 @@ export class SwarmEngine {
       }
     }
 
-    this.appendBoardEntry(session, {
-      authorName: 'system',
-      authorAgentId: 'system:swarm',
-      content: 'Swarm stopped by user.',
-      mentions: []
-    });
+    if (!wasAlreadyStopped) {
+      this.appendBoardEntry(session, {
+        authorName: 'system',
+        authorAgentId: 'system:swarm',
+        content: 'Swarm stopped by user.',
+        mentions: []
+      });
+    }
 
     await Promise.all(
       memberIds.map((memberId) =>
         this.sessionHost.abortAgent({ projectId: session.projectId, agentId: memberId }).catch(() => {})
       )
     );
+    for (const memberId of memberIds) {
+      this.sessionHost.clearAgentInbox(memberId);
+    }
 
     const snapshot = this.emitSwarmUpdated(session);
     return snapshot;
@@ -427,6 +441,10 @@ export class SwarmEngine {
     const session = this.sessionByAgentId.get(info.agentId);
     if (!session || session.projectId !== info.projectId) {
       return;
+    }
+
+    if (info.agentId === session.coordinatorAgentId && session.stoppedWhileCoordinatorRunning) {
+      session.stoppedWhileCoordinatorRunning = false;
     }
 
     const worker = session.workersByAgentId.get(info.agentId);
@@ -484,7 +502,9 @@ export class SwarmEngine {
     session.waiters.delete(agentId);
     if (session.coordinatorAgentId === agentId) {
       this.clearWatchdog(session);
+      session.stopGeneration += 1;
       session.status = 'stopped';
+      session.stoppedWhileCoordinatorRunning = false;
       session.updatedAt = this.nowFn();
       this.persistSession(session);
     }
@@ -875,7 +895,8 @@ export class SwarmEngine {
             workspaceMode,
             ...(title && title.length > 0 ? { title } : {}),
             ...(goal && goal.length > 0 ? { goal } : {}),
-            fallbackGoal: options?.initialGoal
+            fallbackGoal: options?.initialGoal,
+            ...(ctx.signal ? { signal: ctx.signal } : {})
           });
 
           return {
@@ -949,21 +970,28 @@ export class SwarmEngine {
     goal?: string;
   }): Promise<SwarmSessionInternal> {
     const existing = this.sessionByCoordinatorId.get(params.coordinatorAgentId);
-    if (existing && existing.projectId === params.projectId && existing.status === 'active') {
-      let metadataChanged = false;
-      if (params.title && params.title !== existing.title) {
-        existing.title = params.title;
-        metadataChanged = true;
+    if (existing && existing.projectId === params.projectId) {
+      if (existing.status === 'stopped' && existing.stoppedWhileCoordinatorRunning) {
+        throw new OrchestratorValidationError(
+          `Swarm "${existing.swarmId}" was stopped; late worker admission is closed.`
+        );
       }
-      if (params.goal && params.goal !== existing.goal) {
-        existing.goal = params.goal;
-        metadataChanged = true;
+      if (existing.status === 'active') {
+        let metadataChanged = false;
+        if (params.title && params.title !== existing.title) {
+          existing.title = params.title;
+          metadataChanged = true;
+        }
+        if (params.goal && params.goal !== existing.goal) {
+          existing.goal = params.goal;
+          metadataChanged = true;
+        }
+        if (metadataChanged) {
+          existing.updatedAt = this.nowFn();
+          this.persistSession(existing);
+        }
+        return existing;
       }
-      if (metadataChanged) {
-        existing.updatedAt = this.nowFn();
-        this.persistSession(existing);
-      }
-      return existing;
     }
 
     const coordinator = this.orchestrator.store.getAgent(params.coordinatorAgentId);
@@ -1004,6 +1032,8 @@ export class SwarmEngine {
       title,
       goal,
       status: 'active',
+      stopGeneration: 0,
+      stoppedWhileCoordinatorRunning: false,
       maxWorkers: this.resolveMaxWorkers(),
       workersByName: new Map(),
       workersByAgentId: new Map(),
@@ -1077,12 +1107,15 @@ export class SwarmEngine {
     title?: string;
     goal?: string;
     fallbackGoal?: string;
+    signal?: AbortSignal;
   }): Promise<{
     swarmId: string;
     worker: SwarmWorkerStatus;
     boardSeq: number;
-    worktreeFallbackReason?: string;
   }> {
+    if (this.closed || params.signal?.aborted) {
+      throw new OrchestratorValidationError('Swarm worker spawn cancelled.');
+    }
     const coordinator = this.orchestrator.store.getAgent(params.coordinatorAgentId);
     if (!coordinator) {
       throw new OrchestratorNotFoundError(`Coordinator agent not found: ${params.coordinatorAgentId}`);
@@ -1098,6 +1131,18 @@ export class SwarmEngine {
       ...(params.title ? { title: params.title } : {}),
       ...(params.goal ?? params.fallbackGoal ? { goal: params.goal ?? params.fallbackGoal } : {})
     });
+    const expectedStopGen = session.stopGeneration;
+    const isStoppedOrAborted = (): boolean =>
+      this.closed ||
+      Boolean(params.signal?.aborted) ||
+      session.status !== 'active' ||
+      session.stopGeneration !== expectedStopGen;
+
+    if (isStoppedOrAborted()) {
+      throw new OrchestratorValidationError(
+        `Swarm "${session.swarmId}" has been stopped; worker "@${params.name}" admission cancelled.`
+      );
+    }
 
     if (session.workersByName.has(params.name)) {
       throw new OrchestratorValidationError(
@@ -1120,42 +1165,84 @@ export class SwarmEngine {
     let effectiveWorkspaceMode: SwarmWorkspaceMode = 'inherit';
     let worktreePath: string | undefined;
     let worktreeBranch: string | undefined;
-    let worktreeFallbackReason: string | undefined;
 
+    const cleanupProvisionedWorktree = async (): Promise<void> => {
+      if (!worktreePath || !this.worktreeManager) {
+        return;
+      }
+      await this.worktreeManager
+        .removeWorktree({
+          workspaceRoot: project.workspaceRoot,
+          worktreePath,
+          ...(worktreeBranch ? { branchName: worktreeBranch } : {}),
+          force: true,
+          deleteBranch: true
+        })
+        .catch(() => {});
+    };
+
+    // P1-12: Never silently fall back from requested isolated worktree mode to shared execution!
     if (params.workspaceMode === 'worktree') {
       if (params.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
-        worktreeFallbackReason = 'Standalone chat has no Git repository; using workspaceMode="inherit".';
-      } else if (!this.worktreeManager) {
-        worktreeFallbackReason = 'GitWorktreeManager is not configured; using workspaceMode="inherit".';
-      } else {
-        try {
-          const wt = await this.worktreeManager.createWorktree({
-            projectId: params.projectId,
-            workspaceRoot: project.workspaceRoot,
-            alias: `${session.swarmId.slice(-6)}-${params.name}`
-          });
-          effectiveWorkspaceMode = 'worktree';
-          worktreePath = wt.worktreePath;
-          worktreeBranch = wt.branchName;
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          worktreeFallbackReason = `Could not create Git worktree (${detail}); using workspaceMode="inherit".`;
-        }
+        throw new OrchestratorValidationError(
+          'Cannot spawn isolated worktree worker in standalone chat (no Git repository). Pass workspaceMode="inherit" explicitly if shared execution is intended.'
+        );
+      }
+      if (!this.worktreeManager) {
+        throw new OrchestratorValidationError(
+          'Cannot spawn isolated worktree worker: GitWorktreeManager is not configured. Pass workspaceMode="inherit" explicitly if shared execution is intended.'
+        );
+      }
+      try {
+        const wt = await this.worktreeManager.createWorktree({
+          projectId: params.projectId,
+          workspaceRoot: project.workspaceRoot,
+          alias: `${session.swarmId.slice(-6)}-${params.name}`
+        });
+        effectiveWorkspaceMode = 'worktree';
+        worktreePath = wt.worktreePath;
+        worktreeBranch = wt.branchName;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new OrchestratorValidationError(
+          `Failed to provision isolated Git worktree for Swarm worker "@${params.name}": ${detail}. Resolve the repository issue or explicitly specify workspaceMode="inherit".`
+        );
+      }
+
+      if (isStoppedOrAborted()) {
+        await cleanupProvisionedWorktree();
+        throw new OrchestratorValidationError(
+          `Swarm "${session.swarmId}" stopped during worktree provisioning for "@${params.name}"; partial worktree cleaned up.`
+        );
       }
     }
 
-    const workerAgent: AgentInstanceSummary = await this.orchestrator.createAgent({
-      projectId: params.projectId,
-      displayName: `Swarm · @${params.name}`,
-      engineType: 'native',
-      modelId: resolvedModelId,
-      isolationMode: effectiveWorkspaceMode === 'worktree' ? 'git_worktree' : 'shared_tree',
-      ...(worktreePath !== undefined ? { worktreePath } : {}),
-      ...(worktreeBranch !== undefined ? { worktreeBranch } : {}),
-      ...(coordinator.permissionMode !== undefined
-        ? { permissionMode: coordinator.permissionMode }
-        : {})
-    });
+    let workerAgent: AgentInstanceSummary;
+    try {
+      workerAgent = await this.orchestrator.createAgent({
+        projectId: params.projectId,
+        displayName: `Swarm · @${params.name}`,
+        engineType: 'native',
+        modelId: resolvedModelId,
+        isolationMode: effectiveWorkspaceMode === 'worktree' ? 'git_worktree' : 'shared_tree',
+        ...(worktreePath !== undefined ? { worktreePath } : {}),
+        ...(worktreeBranch !== undefined ? { worktreeBranch } : {}),
+        ...(coordinator.permissionMode !== undefined
+          ? { permissionMode: coordinator.permissionMode }
+          : {})
+      });
+    } catch (err) {
+      await cleanupProvisionedWorktree();
+      throw err;
+    }
+
+    if (isStoppedOrAborted() || session.workersByName.has(params.name)) {
+      this.orchestrator.store.deleteAgent(workerAgent.agentId);
+      await cleanupProvisionedWorktree();
+      throw new OrchestratorValidationError(
+        `Swarm "${session.swarmId}" stopped before worker "@${params.name}" admission completed; partial worker cleaned up.`
+      );
+    }
 
     const worker: SwarmWorkerInternal = {
       agentId: workerAgent.agentId,
@@ -1173,6 +1260,18 @@ export class SwarmEngine {
     this.sessionByAgentId.set(worker.agentId, session);
 
     await this.syncCollabGroupMembers(session);
+
+    if (isStoppedOrAborted()) {
+      session.workersByName.delete(worker.name);
+      session.workersByAgentId.delete(worker.agentId);
+      this.sessionByAgentId.delete(worker.agentId);
+      this.orchestrator.store.deleteAgent(worker.agentId);
+      await cleanupProvisionedWorktree();
+      await this.syncCollabGroupMembers(session).catch(() => {});
+      throw new OrchestratorValidationError(
+        `Swarm "${session.swarmId}" stopped before worker "@${params.name}" dispatch; cleaned up unfinished provisioning.`
+      );
+    }
 
     const briefContent = params.brief.startsWith(`@${worker.name}`)
       ? params.brief
@@ -1199,13 +1298,25 @@ export class SwarmEngine {
       `When finished (or if blocked), call swarm_post_board tagging @coordinator (prefix completed deliverables with "[done]").`
     ].join('\n');
 
-    void this.sessionHost
-      .deliverSwarmMessage(session.projectId, worker.agentId, assignmentPrompt)
-      .catch(() => {
-        worker.state = 'error';
-        session.updatedAt = this.nowFn();
-        this.emitSwarmUpdated(session);
-      });
+    if (!isStoppedOrAborted()) {
+      void this.sessionHost
+        .deliverSwarmMessage(session.projectId, worker.agentId, assignmentPrompt)
+        .then(async () => {
+          if (session.stopGeneration !== expectedStopGen || session.status !== 'active') {
+            this.sessionHost.clearAgentInbox(worker.agentId);
+            await this.sessionHost
+              .abortAgent({ projectId: session.projectId, agentId: worker.agentId })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {
+          if (session.status === 'active') {
+            worker.state = 'error';
+            session.updatedAt = this.nowFn();
+            this.emitSwarmUpdated(session);
+          }
+        });
+    }
 
     return {
       swarmId: session.swarmId,
@@ -1220,8 +1331,7 @@ export class SwarmEngine {
         turnsCompleted: worker.turnsCompleted,
         lastBoardSeq: worker.lastBoardSeq
       },
-      boardSeq: entry.seq,
-      ...(worktreeFallbackReason !== undefined ? { worktreeFallbackReason } : {})
+      boardSeq: entry.seq
     };
   }
 
@@ -1302,9 +1412,13 @@ export class SwarmEngine {
       }
     }
 
+    const expectedStopGen = session.stopGeneration;
     this.emitSwarmUpdated(session);
 
     for (const target of wakeupTargets) {
+      if (this.closed || session.status !== 'active' || session.stopGeneration !== expectedStopGen) {
+        break;
+      }
       const relevantEntries = session.boardMessages.filter((msg) => msg.seq > target.sinceSeq);
       const entriesToDeliver = relevantEntries.length > 0 ? relevantEntries : [entry];
       const wakeupPrompt = [
@@ -1583,6 +1697,8 @@ export class SwarmEngine {
         title: snap.title,
         goal: snap.goal,
         status,
+        stopGeneration: 0,
+        stoppedWhileCoordinatorRunning: false,
         maxWorkers: snap.maxWorkers,
         workersByName,
         workersByAgentId,
@@ -1712,13 +1828,19 @@ export class SwarmEngine {
     session.updatedAt = this.nowFn();
     this.emitSwarmUpdated(session);
 
+    const expectedStopGen = session.stopGeneration;
+    if (this.closed || session.status !== 'active') {
+      return;
+    }
     const wakeupPrompt = [
       `[Swarm Watchdog Wakeup | swarm=${session.swarmId} | board=#${entry.seq}]`,
       entry.content
     ].join('\n\n');
 
-    await this.sessionHost
-      .deliverSwarmMessage(session.projectId, session.coordinatorAgentId, wakeupPrompt)
-      .catch(() => {});
+    if (session.stopGeneration === expectedStopGen && session.status === 'active') {
+      await this.sessionHost
+        .deliverSwarmMessage(session.projectId, session.coordinatorAgentId, wakeupPrompt)
+        .catch(() => {});
+    }
   }
 }

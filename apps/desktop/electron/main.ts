@@ -134,6 +134,16 @@ function createMainWindow(): BrowserWindow {
     win.show();
   });
 
+  win.webContents.on('found-in-page', (_event, result) => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('window:found-in-page', {
+        activeMatchOrdinal: result.activeMatchOrdinal,
+        matches: result.matches,
+        finalUpdate: result.finalUpdate
+      });
+    }
+  });
+
   // Never allow the main renderer window to navigate away to external sites
   win.webContents.on('will-navigate', (event, navUrl) => {
     const devUrl = process.env.FUGUE_DEV_URL?.trim();
@@ -248,40 +258,28 @@ function registerIpcHandlers(): void {
     const fileName = path.basename(filePath);
     const ext = path.extname(fileName).toLowerCase();
     const isDeclaredBinary = BINARY_DOC_EXTENSIONS.has(ext);
+    const buf = await readFile(filePath);
 
-    if (isDeclaredBinary) {
-      return {
-        path: filePath,
-        fileName,
-        sizeBytes: info.size,
-        isBinary: true
-      };
-    }
-
-    if (info.size <= MAX_INLINE_TEXT_BYTES) {
-      const buf = await readFile(filePath);
+    let hasNul = isDeclaredBinary;
+    if (!hasNul) {
       const sniffLen = Math.min(buf.length, 4096);
-      let hasNul = false;
       for (let i = 0; i < sniffLen; i += 1) {
         if (buf[i] === 0) {
           hasNul = true;
           break;
         }
       }
-      if (hasNul) {
-        return {
-          path: filePath,
-          fileName,
-          sizeBytes: info.size,
-          isBinary: true
-        };
-      }
+    }
+
+    // SEC-03: Always read the user-picked file inside the trusted Electron main process and pass
+    // content / contentBase64 to the daemon so kb.ingestFile never needs arbitrary host path access.
+    if (hasNul || info.size > MAX_INLINE_TEXT_BYTES) {
       return {
         path: filePath,
         fileName,
         sizeBytes: info.size,
-        content: buf.toString('utf8'),
-        isBinary: false
+        contentBase64: buf.toString('base64'),
+        isBinary: hasNul
       };
     }
 
@@ -289,9 +287,45 @@ function registerIpcHandlers(): void {
       path: filePath,
       fileName,
       sizeBytes: info.size,
+      content: buf.toString('utf8'),
       isBinary: false
     };
   });
+
+  // Native find-in-page (`Cmd/Ctrl+F`)
+  ipcMain.handle(
+    'window:find-in-page',
+    (
+      _event,
+      text: string,
+      options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean }
+    ) => {
+      const win = mainWindow;
+      const clean = typeof text === 'string' ? text : '';
+      if (!win || win.isDestroyed() || win.webContents.isDestroyed()) {
+        return 0;
+      }
+      if (!clean) {
+        win.webContents.stopFindInPage('clearSelection');
+        return 0;
+      }
+      return win.webContents.findInPage(clean, {
+        forward: options?.forward ?? true,
+        findNext: options?.findNext ?? false,
+        matchCase: options?.matchCase ?? false
+      });
+    }
+  );
+  ipcMain.handle(
+    'window:stop-find-in-page',
+    (_event, action?: 'clearSelection' | 'keepSelection' | 'activateSelection') => {
+      const win = mainWindow;
+      if (!win || win.isDestroyed() || win.webContents.isDestroyed()) {
+        return;
+      }
+      win.webContents.stopFindInPage(action ?? 'clearSelection');
+    }
+  );
 
   // Native menu bar locale
   ipcMain.handle('menu:set-locale', (_event, locale: string) => {
@@ -324,14 +358,22 @@ function registerIpcHandlers(): void {
   ipcMain.handle('browser:close', (_event, tabId: string) => {
     browserViews.closeTab(tabId);
   });
+  ipcMain.handle('browser:close-many', (_event, tabIds: string[]) => {
+    if (Array.isArray(tabIds)) {
+      browserViews.closeTabs(tabIds);
+    }
+  });
+  ipcMain.handle('browser:capture-preview', (_event, tabId: string) =>
+    browserViews.capturePreview(tabId)
+  );
   ipcMain.handle('browser:hide-all', () => {
     browserViews.hideAll();
   });
 
-  // Native PTY terminal
-  ipcMain.handle('pty:spawn', (_event, params: ElectronPtySpawnParams) => {
-    ptyHost.spawnSession(params);
-  });
+  // Native persistent PTY terminal
+  ipcMain.handle('pty:spawn', (_event, params: ElectronPtySpawnParams) =>
+    ptyHost.spawnSession(params)
+  );
   ipcMain.handle('pty:write', (_event, sessionId: string, data: string) => {
     ptyHost.write(sessionId, data);
   });
@@ -340,6 +382,16 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('pty:kill', (_event, sessionId: string) => {
     ptyHost.killSession(sessionId);
+  });
+  ipcMain.handle('pty:kill-many', (_event, sessionIds: string[]) => {
+    if (Array.isArray(sessionIds)) {
+      ptyHost.killSessions(sessionIds);
+    }
+  });
+  ipcMain.handle('pty:kill-prefix', (_event, prefix: string) => {
+    if (typeof prefix === 'string') {
+      ptyHost.killByPrefix(prefix);
+    }
   });
 }
 
@@ -360,6 +412,7 @@ if (!gotSingleInstanceLock) {
 
   void app.whenReady().then(() => {
     registerAppProtocol();
+    browserViews.configureBrowserSession();
     registerIpcHandlers();
     menuController.install();
 

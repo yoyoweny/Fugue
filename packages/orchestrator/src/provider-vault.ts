@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  copyFileSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -16,7 +17,8 @@ import {
   type ModelProfile,
   type ProviderCredentialStatus,
   type ProviderFamily,
-  type ProviderSetCredentialRpcParams
+  type ProviderSetCredentialRpcParams,
+  type ProviderVaultState
 } from '@fugue/protocol';
 import {
   ApiKeyAuth,
@@ -359,14 +361,14 @@ function canonicalDirectory(directory: string): string {
   }
 }
 
-function backupCorruptFile(filePath: string): void {
+function copyCorruptBackupFile(filePath: string): void {
   try {
     const backupPath = `${filePath}.corrupt.${Date.now()}.bak`;
-    renameSync(filePath, backupPath);
+    copyFileSync(filePath, backupPath);
     try {
       chmodSync(backupPath, 0o600);
     } catch {
-      // Best-effort permission hardening on backup file.
+      // Best-effort permission hardening on backup copy.
     }
   } catch {
     // Best-effort backup; never block startup or expose file contents.
@@ -376,47 +378,106 @@ function backupCorruptFile(filePath: string): void {
 function loadVaultData(
   filePath: string,
   encryptionKey?: Buffer
-): { data: VaultData; dirty: boolean; needsEncryptionMigration: boolean } {
+): {
+  data: VaultData;
+  vaultState: ProviderVaultState;
+  vaultError?: string;
+  dirty: boolean;
+  needsEncryptionMigration: boolean;
+} {
   let contents: string;
   try {
     contents = readFileSync(filePath, 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+      return {
+        data: { families: {}, accounts: {} },
+        vaultState: 'uninitialized',
+        dirty: false,
+        needsEncryptionMigration: false
+      };
     }
     throw err;
   }
 
-  // JSON parser errors can contain excerpts of the secret. Recover cleanly without echoing them.
+  // JSON parser errors can contain excerpts of the secret. Recover cleanly without echoing them,
+  // while preserving original disk bytes untouched and blocking destructive overwrites.
   let parsed: unknown;
   try {
     parsed = JSON.parse(contents);
   } catch {
-    backupCorruptFile(filePath);
-    return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+    copyCorruptBackupFile(filePath);
+    return {
+      data: { families: {}, accounts: {} },
+      vaultState: 'corrupt',
+      vaultError:
+        'VAULT_CORRUPT: Provider vault file on disk is malformed JSON. Writes are blocked to preserve original bytes on disk.',
+      dirty: false,
+      needsEncryptionMigration: false
+    };
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    backupCorruptFile(filePath);
-    return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+    copyCorruptBackupFile(filePath);
+    return {
+      data: { families: {}, accounts: {} },
+      vaultState: 'corrupt',
+      vaultError:
+        'VAULT_CORRUPT: Provider vault file on disk does not contain a valid JSON object. Writes are blocked to preserve original bytes on disk.',
+      dirty: false,
+      needsEncryptionMigration: false
+    };
   }
 
   let needsEncryptionMigration = false;
-  if (isEncryptedEnvelopeV2(parsed)) {
+  const parsedRec = parsed as Record<string, unknown>;
+  if (parsedRec.version === 2) {
+    if (!isEncryptedEnvelopeV2(parsed)) {
+      copyCorruptBackupFile(filePath);
+      return {
+        data: { families: {}, accounts: {} },
+        vaultState: 'corrupt',
+        vaultError:
+          'VAULT_CORRUPT: Encrypted v2 provider vault envelope is incomplete or tampered. Writes are blocked to preserve original bytes on disk.',
+        dirty: false,
+        needsEncryptionMigration: false
+      };
+    }
     if (!encryptionKey) {
-      // Encrypted v2 vault opened without OS keychain master key: do not destroy the file on disk.
-      return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+      // Encrypted v2 vault opened without OS keychain master key: preserve ciphertext untouched and block writes.
+      return {
+        data: { families: {}, accounts: {} },
+        vaultState: 'locked',
+        vaultError:
+          'VAULT_LOCKED: Encrypted provider vault is locked because FUGUE_VAULT_KEY / OS Keychain master key is unavailable. Writes are blocked to protect existing credentials.',
+        dirty: false,
+        needsEncryptionMigration: false
+      };
     }
     try {
       const decryptedJson = decryptVaultEnvelopeV2(parsed, encryptionKey);
       parsed = JSON.parse(decryptedJson);
     } catch {
-      backupCorruptFile(filePath);
-      return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+      copyCorruptBackupFile(filePath);
+      return {
+        data: { families: {}, accounts: {} },
+        vaultState: 'corrupt',
+        vaultError:
+          'VAULT_CORRUPT: AES-256-GCM authentication tag or ciphertext decryption failed for provider vault. Writes are blocked to preserve original encrypted bytes on disk.',
+        dirty: false,
+        needsEncryptionMigration: false
+      };
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      backupCorruptFile(filePath);
-      return { data: { families: {}, accounts: {} }, dirty: false, needsEncryptionMigration: false };
+      copyCorruptBackupFile(filePath);
+      return {
+        data: { families: {}, accounts: {} },
+        vaultState: 'corrupt',
+        vaultError:
+          'VAULT_CORRUPT: Decrypted provider vault payload is invalid. Writes are blocked to preserve original encrypted bytes on disk.',
+        dirty: false,
+        needsEncryptionMigration: false
+      };
     }
   } else if (encryptionKey) {
     // Plain-text v1 vault loaded with an active OS keychain master key -> migrate seamlessly to v2!
@@ -476,7 +537,12 @@ function loadVaultData(
     }
   }
 
-  return { data: { families, accounts }, dirty, needsEncryptionMigration };
+  return {
+    data: { families, accounts },
+    vaultState: 'ready',
+    dirty,
+    needsEncryptionMigration
+  };
 }
 
 function serializeVaultData(data: VaultData, encryptionKey?: Buffer): string {
@@ -549,6 +615,8 @@ export class LocalProviderVault {
   private readonly env: NonNullable<LocalProviderVaultOptions['env']>;
   private readonly encryptionKey?: Buffer;
   private vault: VaultData;
+  private vaultState: ProviderVaultState;
+  private vaultError?: string;
   private pending: Promise<void> = Promise.resolve();
 
   constructor(options: LocalProviderVaultOptions) {
@@ -562,20 +630,49 @@ export class LocalProviderVault {
     );
     const loaded = loadVaultData(this.filePath, this.encryptionKey);
     this.vault = loaded.data;
-    if (loaded.needsEncryptionMigration) {
-      try {
-        writeVaultFileSync(this.filePath, serializeVaultData(this.vault, this.encryptionKey));
-      } catch {
+    this.vaultState = loaded.vaultState;
+    this.vaultError = loaded.vaultError;
+    if (this.vaultState === 'ready') {
+      if (loaded.needsEncryptionMigration) {
+        try {
+          writeVaultFileSync(this.filePath, serializeVaultData(this.vault, this.encryptionKey));
+        } catch {
+          void this.mutateVault(() => true).catch(() => {});
+        }
+      } else if (loaded.dirty) {
         void this.mutateVault(() => true).catch(() => {});
       }
-    } else if (loaded.dirty) {
-      void this.mutateVault(() => true).catch(() => {});
     }
   }
 
   /** True when AES-256-GCM at-rest encryption is active via FUGUE_VAULT_KEY / encryptionKeyHex. */
   isEncrypted(): boolean {
     return this.encryptionKey !== undefined;
+  }
+
+  /** Returns the current vault readiness state: `'ready' | 'uninitialized' | 'locked' | 'corrupt'`. */
+  getVaultState(): ProviderVaultState {
+    return this.vaultState;
+  }
+
+  /** Returns human-readable diagnostic reason when the vault is `'locked'` or `'corrupt'`. */
+  getVaultError(): string | undefined {
+    return this.vaultError;
+  }
+
+  private assertVaultWritable(): void {
+    if (this.vaultState === 'locked') {
+      throw new OrchestratorValidationError(
+        this.vaultError ??
+          'VAULT_LOCKED: Provider vault is locked (missing FUGUE_VAULT_KEY). Unlock OS Keychain and restart daemon before saving credentials.'
+      );
+    }
+    if (this.vaultState === 'corrupt') {
+      throw new OrchestratorValidationError(
+        this.vaultError ??
+          'VAULT_CORRUPT: Provider vault failed decryption or integrity verification. Writes are blocked to preserve original disk bytes.'
+      );
+    }
   }
 
   /** Guard both project registration and credential writes for existing projects. */
@@ -621,6 +718,7 @@ export class LocalProviderVault {
     params: ProviderSetCredentialRpcParams,
     options?: SetCredentialOptions
   ): Promise<ProviderCredentialStatus> {
+    this.assertVaultWritable();
     const provider = requireProvider(params.provider);
     const providerId = normalizeProviderId(params.providerId);
 
@@ -666,6 +764,38 @@ export class LocalProviderVault {
     return this.status(provider);
   }
 
+  async setApiKey(
+    provider: ProviderFamily,
+    apiKey: string,
+    options?: { providerId?: string; baseUrl?: string; verificationStatus?: CredentialVerificationStatus }
+  ): Promise<ProviderCredentialStatus> {
+    return this.setCredential(
+      {
+        provider,
+        apiKey,
+        ...(options?.providerId !== undefined ? { providerId: options.providerId } : {}),
+        ...(options?.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {})
+      },
+      options?.verificationStatus !== undefined
+        ? { verificationStatus: options.verificationStatus }
+        : undefined
+    );
+  }
+
+  async saveProviderAccount(
+    params: ProviderSetCredentialRpcParams,
+    options?: SetCredentialOptions
+  ): Promise<ProviderCredentialStatus> {
+    return this.setCredential(params, options);
+  }
+
+  async deleteCredential(
+    provider: ProviderFamily,
+    providerId?: string
+  ): Promise<{ ok: true; provider: ProviderFamily; providerId?: string }> {
+    return this.clearCredential(provider, providerId);
+  }
+
   /**
    * Updates only `baseUrl` on an existing saved vault credential without requiring
    * the user to re-enter their API key. Passing `undefined` or `""` clears `baseUrl`.
@@ -675,6 +805,7 @@ export class LocalProviderVault {
     baseUrl: string | undefined,
     providerId?: string
   ): Promise<ProviderCredentialStatus> {
+    this.assertVaultWritable();
     const verifiedProvider = requireProvider(provider);
     const normalizedId = normalizeProviderId(providerId);
 
@@ -722,6 +853,7 @@ export class LocalProviderVault {
    * fetch succeeds) and migrates any matching legacy `openai-compat` entry into `accounts`.
    */
   async markAccountVerified(provider: ProviderFamily, providerId?: string): Promise<void> {
+    this.assertVaultWritable();
     const verifiedProvider = requireProvider(provider);
     const normalizedId = normalizeProviderId(providerId);
 
@@ -764,6 +896,7 @@ export class LocalProviderVault {
     error: string,
     providerId?: string
   ): Promise<void> {
+    this.assertVaultWritable();
     const verifiedProvider = requireProvider(provider);
     const normalizedId = normalizeProviderId(providerId);
     const safeError = sanitizeLastError(error) ?? 'Authentication rejected by provider.';
@@ -804,6 +937,7 @@ export class LocalProviderVault {
     provider: ProviderFamily,
     providerId?: string
   ): Promise<{ ok: true; provider: ProviderFamily; providerId?: string }> {
+    this.assertVaultWritable();
     const verifiedProvider = requireProvider(provider);
     const normalizedId = normalizeProviderId(providerId);
     await this.mutateVault((draft) => {
@@ -1037,7 +1171,18 @@ export class LocalProviderVault {
   private status(provider: ProviderFamily): ProviderCredentialStatus {
     const saved = this.vault.families[provider];
     const key = saved?.apiKey ?? this.envKey(provider);
-    if (!key) return { provider, configured: false, source: 'none' };
+    const nonHealthyState =
+      this.vaultState === 'locked' || this.vaultState === 'corrupt'
+        ? { vaultState: this.vaultState }
+        : {};
+    if (!key) {
+      return {
+        provider,
+        configured: false,
+        source: 'none',
+        ...nonHealthyState
+      };
+    }
     return {
       provider,
       configured: true,
@@ -1046,7 +1191,8 @@ export class LocalProviderVault {
       ...(saved?.baseUrl ? { baseUrl: saved.baseUrl } : {}),
       ...(saved?.verificationStatus ? { verificationStatus: saved.verificationStatus } : {}),
       ...(saved?.verifiedAt !== undefined ? { verifiedAt: saved.verifiedAt } : {}),
-      ...(saved?.lastError ? { lastError: saved.lastError } : {})
+      ...(saved?.lastError ? { lastError: saved.lastError } : {}),
+      ...nonHealthyState
     };
   }
 
@@ -1059,7 +1205,8 @@ export class LocalProviderVault {
         provider,
         providerId: accountId,
         configured: false,
-        source: 'none'
+        source: 'none',
+        vaultState: this.vaultState
       };
     }
     return {
@@ -1072,7 +1219,8 @@ export class LocalProviderVault {
       verificationStatus: saved ? (saved.verificationStatus ?? 'unverified') : 'unverified',
       ...(saved?.verifiedAt !== undefined ? { verifiedAt: saved.verifiedAt } : {}),
       ...(saved?.lastError ? { lastError: saved.lastError } : {}),
-      ...(found?.fromLegacy ? { isLegacy: true } : {})
+      ...(found?.fromLegacy ? { isLegacy: true } : {}),
+      vaultState: this.vaultState
     };
   }
 
@@ -1121,8 +1269,10 @@ export class LocalProviderVault {
   }
 
   private mutateVault(updater: (draft: VaultData) => boolean): Promise<void> {
+    this.assertVaultWritable();
     // Serialize read/modify/write across concurrent RPCs, including recovery after a failed write.
     const write = this.pending.then(async () => {
+      this.assertVaultWritable();
       const next = cloneVaultData(this.vault);
       const changed = updater(next);
       if (!changed) {
@@ -1139,6 +1289,7 @@ export class LocalProviderVault {
         await chmod(temp, 0o600);
         await rename(temp, this.filePath);
         this.vault = next;
+        this.vaultState = 'ready';
         await chmod(this.filePath, 0o600);
       } finally {
         await rm(temp, { force: true });

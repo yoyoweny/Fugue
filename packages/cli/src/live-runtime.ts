@@ -53,8 +53,9 @@ export interface LiveRuntimeBundle {
 }
 
 /**
- * Returns ordered candidate environment variable names for API key resolution
- * based on explicit override or model dialect/provider.
+ * Returns strictly provider-bound candidate environment variable names for API key resolution (`P0-03`).
+ * Never falls back to `OPENAI_API_KEY` for non-OpenAI provider dialects (DeepSeek, Anthropic,
+ * Gemini, Qwen, GLM, MiniMax) so credentials are never silently sent to the wrong upstream vendor.
  */
 export function getCandidateApiKeyEnvVars(
   profile: Pick<ModelProfile, 'dialect' | 'provider'>,
@@ -66,24 +67,25 @@ export function getCandidateApiKeyEnvVars(
 
   switch (profile.dialect) {
     case 'deepseek-reasoning':
-      return ['DEEPSEEK_API_KEY', 'OPENAI_API_KEY'];
+      return ['DEEPSEEK_API_KEY'];
     case 'qwen-compatible':
-      return ['QWEN_API_KEY', 'DASHSCOPE_API_KEY', 'OPENAI_API_KEY'];
+      return ['QWEN_API_KEY', 'DASHSCOPE_API_KEY'];
     case 'glm-compatible':
-      return ['GLM_API_KEY', 'ZHIPU_API_KEY', 'OPENAI_API_KEY'];
+      return ['GLM_API_KEY', 'ZHIPU_API_KEY'];
     case 'minimax-compatible':
-      return ['MINIMAX_API_KEY', 'OPENAI_API_KEY'];
+      return ['MINIMAX_API_KEY'];
     case 'anthropic-messages':
-      return ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY'];
+      return ['ANTHROPIC_API_KEY'];
     case 'gemini-native':
-      return ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'OPENAI_API_KEY'];
+      return ['GEMINI_API_KEY', 'GOOGLE_API_KEY'];
     case 'openai-standard':
       return ['OPENAI_API_KEY'];
   }
 }
 
 /**
- * Resolves an API key strictly from environment variables (never hardcoded).
+ * Resolves an API key strictly from matching provider environment variables (never hardcoded,
+ * never cross-bound across different vendors).
  */
 export function resolveApiKeyFromEnv(
   profile: Pick<ModelProfile, 'dialect' | 'provider'>,
@@ -103,7 +105,7 @@ export function resolveApiKeyFromEnv(
   }
 
   throw new Error(
-    `Missing API key for model dialect "${profile.dialect}". Set one of [${candidates.join(', ')}] in the environment or pass --api-key-env <VAR_NAME>.`
+    `Missing API key for provider "${profile.provider}" (dialect "${profile.dialect}"). Set one of [${candidates.join(', ')}] in the environment or pass --api-key-env <VAR_NAME> explicitly (credentials are strictly bound per provider).`
   );
 }
 
