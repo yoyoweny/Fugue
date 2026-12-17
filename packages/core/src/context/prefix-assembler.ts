@@ -14,6 +14,8 @@ export interface AssembleContextSegmentsParams {
   goalAnchor?: SessionGoalAnchor;
   /** Segment 2 (cacheable): optional read-only knowledge catalog map summary. */
   knowledgeCatalogSummary?: string;
+  /** Segment 2 (cacheable): optional static collaboration role topology / member charter that rarely changes. */
+  collabStaticTopology?: string;
   /** Segment 4 (non-cacheable): optional dynamic CollabGroup snapshot placed after cached prefixes to prevent multi-agent cache invalidation. */
   collabGroupSnapshot?: string;
   /** Segment 3 (cacheable): Tier-2 7-slot AnchoredStateCard (mutates ONLY on compaction turns). */
@@ -149,6 +151,15 @@ export function assembleContextSegments(
   ) {
     tier0Parts.push(
       `## Knowledge Catalog Map (Tier-0)\n${params.knowledgeCatalogSummary.trim()}`
+    );
+  }
+
+  if (
+    params.collabStaticTopology !== undefined &&
+    params.collabStaticTopology.trim().length > 0
+  ) {
+    tier0Parts.push(
+      `## Collaboration Topology (Tier-0)\n${params.collabStaticTopology.trim()}`
     );
   }
 

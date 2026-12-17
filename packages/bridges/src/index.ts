@@ -17,13 +17,26 @@ export {
   AcpBridge,
   applyCrossEngineHandoffToPrompt,
   buildCrossEngineHandoffPrompt,
+  defaultAcpProbeRunner,
+  detectAcpAuthRequiredSignal,
+  diagnoseAcpAgentHealth,
+  diagnoseAllAcpPresets,
+  discoverAcpBinary,
   getAcpPresetSpec,
+  getWellKnownAcpSearchDirs,
   listAcpPresetSpecs,
   resolveSandboxedAcpPath,
   type AcpBridgeOptions,
+  type AcpDiagnosticTarget,
+  type AcpHealthDiagnostic,
+  type AcpHealthStatus,
   type AcpLauncherCommand,
   type AcpPresetSpec,
-  type BuildCrossEngineHandoffOptions
+  type AcpProbeResult,
+  type AcpProbeRunner,
+  type BuildCrossEngineHandoffOptions,
+  type DiagnoseAcpHealthOptions,
+  type DiscoverAcpBinaryOptions
 } from './acp-bridge.js';
 
 export {

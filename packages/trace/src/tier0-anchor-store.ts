@@ -1,24 +1,21 @@
-import { randomBytes } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import {
-  lstat,
-  mkdir,
-  readFile,
-  readlink,
-  realpath,
-  rename,
-  rm,
-  stat,
-  writeFile
-} from 'node:fs/promises';
+import { readFile, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   AnchoredStateCard,
-  ModifiedFileLedgerEntry,
-  RuledOutHypothesisEntry,
   SessionGoalAnchor,
   Tier0AnchorStore
 } from '@fugue/protocol';
+import {
+  assertSafePathSegment,
+  atomicWriteJson,
+  atomicWriteText,
+  isEnoentError,
+  isErrnoWithCode,
+  isInsideRoot,
+  resolveCanonicalPath
+} from './tier0-anchor-helpers.js';
+import { validateGoalAnchor, validateStateCard } from './tier0-anchor-serialization.js';
 
 export interface FileTier0AnchorStoreOptions {
   baseDir: string;
@@ -28,215 +25,6 @@ const GOAL_ANCHOR_FILENAME = 'session-goal-anchor.json';
 const STATE_CARD_FILENAME = 'state-card.json';
 const COLLAB_GROUP_SNAPSHOT_FILENAME = 'collab-group-snapshot.md';
 const PROJECT_RULES_FILENAME = 'AGENTS.md';
-const MAX_SYMLINK_HOPS = 40;
-
-function assertSafePathSegment(value: string, label: string): string {
-  const trimmed = value.trim();
-  if (
-    trimmed.length === 0 ||
-    trimmed === '.' ||
-    trimmed === '..' ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  ) {
-    throw new Error(`Invalid anchor path segment for ${label}: ${JSON.stringify(value)}`);
-  }
-  return trimmed;
-}
-
-function isErrnoWithCode(err: unknown, codes: readonly string[]): boolean {
-  if (typeof err !== 'object' || err === null || !('code' in err)) {
-    return false;
-  }
-  const code = (err as { code?: unknown }).code;
-  return typeof code === 'string' && codes.includes(code);
-}
-
-function isEnoentError(err: unknown): boolean {
-  return isErrnoWithCode(err, ['ENOENT']);
-}
-
-function isInsideRoot(canonicalRoot: string, canonicalCandidate: string): boolean {
-  const rel = path.relative(canonicalRoot, canonicalCandidate);
-  return (
-    rel !== '..' &&
-    !rel.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(rel)
-  );
-}
-
-async function resolveCanonicalPath(candidate: string, hops = 0): Promise<string> {
-  if (hops > MAX_SYMLINK_HOPS) {
-    throw new Error(`Too many symbolic link levels while resolving path: ${candidate}`);
-  }
-
-  try {
-    return await realpath(candidate);
-  } catch (err) {
-    if (!isErrnoWithCode(err, ['ENOENT', 'ENOTDIR'])) {
-      throw err;
-    }
-  }
-
-  const missingSegments: string[] = [];
-  let current = candidate;
-
-  while (true) {
-    try {
-      const linkStat = await lstat(current);
-      if (linkStat.isSymbolicLink()) {
-        const linkTarget = await readlink(current);
-        const resolvedLink = path.resolve(path.dirname(current), linkTarget);
-        const nextCandidate =
-          missingSegments.length > 0
-            ? path.resolve(resolvedLink, ...missingSegments)
-            : resolvedLink;
-        return resolveCanonicalPath(nextCandidate, hops + 1);
-      }
-
-      const realCurrent = await realpath(current);
-      return missingSegments.length > 0
-        ? path.resolve(realCurrent, ...missingSegments)
-        : realCurrent;
-    } catch (err) {
-      if (!isErrnoWithCode(err, ['ENOENT', 'ENOTDIR'])) {
-        throw err;
-      }
-    }
-
-    const parent = path.dirname(current);
-    if (parent === current) {
-      throw new Error(`Could not locate an existing ancestor directory for path: ${candidate}`);
-    }
-
-    missingSegments.unshift(path.basename(current));
-    current = parent;
-
-    try {
-      const realParent = await realpath(parent);
-      return path.resolve(realParent, ...missingSegments);
-    } catch (err) {
-      if (!isErrnoWithCode(err, ['ENOENT', 'ENOTDIR'])) {
-        throw err;
-      }
-    }
-  }
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
-}
-
-function validateGoalAnchor(raw: unknown): SessionGoalAnchor {
-  if (typeof raw !== 'object' || raw === null) {
-    throw new Error('Corrupted session-goal-anchor.json: expected JSON object');
-  }
-  const obj = raw as Record<string, unknown>;
-  if (
-    typeof obj['sessionId'] !== 'string' ||
-    typeof obj['initialObjectiveVerbatim'] !== 'string' ||
-    !isStringArray(obj['hardConstraintsVerbatim']) ||
-    typeof obj['updatedAt'] !== 'number'
-  ) {
-    throw new Error('Corrupted session-goal-anchor.json: invalid SessionGoalAnchor schema');
-  }
-  return {
-    sessionId: obj['sessionId'],
-    initialObjectiveVerbatim: obj['initialObjectiveVerbatim'],
-    hardConstraintsVerbatim: [...obj['hardConstraintsVerbatim']],
-    updatedAt: obj['updatedAt']
-  };
-}
-
-function validateModifiedFileEntry(raw: unknown): ModifiedFileLedgerEntry {
-  if (typeof raw !== 'object' || raw === null) {
-    throw new Error('Corrupted state-card.json: invalid ModifiedFileLedgerEntry');
-  }
-  const entry = raw as Record<string, unknown>;
-  if (
-    typeof entry['path'] !== 'string' ||
-    !isStringArray(entry['symbolsChanged']) ||
-    typeof entry['changeSummary'] !== 'string'
-  ) {
-    throw new Error('Corrupted state-card.json: invalid ModifiedFileLedgerEntry fields');
-  }
-  return {
-    path: entry['path'],
-    symbolsChanged: [...entry['symbolsChanged']],
-    changeSummary: entry['changeSummary']
-  };
-}
-
-function validateRuledOutEntry(raw: unknown): RuledOutHypothesisEntry {
-  if (typeof raw !== 'object' || raw === null) {
-    throw new Error('Corrupted state-card.json: invalid RuledOutHypothesisEntry');
-  }
-  const entry = raw as Record<string, unknown>;
-  if (
-    typeof entry['issue'] !== 'string' ||
-    typeof entry['failedAttempt'] !== 'string' ||
-    typeof entry['rootCauseOrResolution'] !== 'string'
-  ) {
-    throw new Error('Corrupted state-card.json: invalid RuledOutHypothesisEntry fields');
-  }
-  return {
-    issue: entry['issue'],
-    failedAttempt: entry['failedAttempt'],
-    rootCauseOrResolution: entry['rootCauseOrResolution']
-  };
-}
-
-function validateStateCard(raw: unknown): AnchoredStateCard {
-  if (typeof raw !== 'object' || raw === null) {
-    throw new Error('Corrupted state-card.json: expected JSON object');
-  }
-  const obj = raw as Record<string, unknown>;
-  if (
-    typeof obj['compactionGeneration'] !== 'number' ||
-    !Number.isInteger(obj['compactionGeneration']) ||
-    obj['compactionGeneration'] < 0 ||
-    !isStringArray(obj['slot1_goalAndHardConstraintsRef']) ||
-    !isStringArray(obj['slot2_architecturalConsensus']) ||
-    !Array.isArray(obj['slot3_modifiedFilesLedger']) ||
-    !Array.isArray(obj['slot4_ruledOutHypothesesAndFixes']) ||
-    !isStringArray(obj['slot5_keyUserDirectivesVerbatim']) ||
-    typeof obj['slot6_currentActiveFocus'] !== 'string' ||
-    !isStringArray(obj['slot7_pendingNextSteps'])
-  ) {
-    throw new Error('Corrupted state-card.json: invalid AnchoredStateCard schema');
-  }
-
-  return {
-    compactionGeneration: obj['compactionGeneration'],
-    slot1_goalAndHardConstraintsRef: [...obj['slot1_goalAndHardConstraintsRef']],
-    slot2_architecturalConsensus: [...obj['slot2_architecturalConsensus']],
-    slot3_modifiedFilesLedger: obj['slot3_modifiedFilesLedger'].map(validateModifiedFileEntry),
-    slot4_ruledOutHypothesesAndFixes:
-      obj['slot4_ruledOutHypothesesAndFixes'].map(validateRuledOutEntry),
-    slot5_keyUserDirectivesVerbatim: [...obj['slot5_keyUserDirectivesVerbatim']],
-    slot6_currentActiveFocus: obj['slot6_currentActiveFocus'],
-    slot7_pendingNextSteps: [...obj['slot7_pendingNextSteps']]
-  };
-}
-
-async function atomicWriteText(targetPath: string, content: string): Promise<void> {
-  const parentDir = path.dirname(targetPath);
-  await mkdir(parentDir, { recursive: true });
-
-  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
-  try {
-    await writeFile(tempPath, content, 'utf8');
-    await rename(tempPath, targetPath);
-  } catch (err) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw err;
-  }
-}
-
-async function atomicWriteJson(targetPath: string, payload: unknown): Promise<void> {
-  await atomicWriteText(targetPath, `${JSON.stringify(payload, null, 2)}\n`);
-}
 
 /**
  * File-backed Tier-0 Anchor & Tier-2 State Card Store persisting:

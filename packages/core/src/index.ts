@@ -57,11 +57,16 @@ export {
 } from './context-projector.js';
 
 export {
+  DIRECTORY_SCOPE_RULE_PREFIX,
+  evaluatePlanModeGuard,
   InlineEventQueue,
+  normalizeDirectoryScopeRule,
   parseAccumulatedToolCall,
+  PLAN_MODE_ALLOWED_TOOLS,
   scheduleToolCalls,
   type ParsedToolCall,
   type PendingToolCallAccumulator,
+  type PlanModeGuardResult,
   type ScheduleToolCallsParams,
   type ScheduleToolCallsResult,
   type ToolCallExecutionOutcome

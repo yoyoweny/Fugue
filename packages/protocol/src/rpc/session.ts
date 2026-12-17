@@ -6,6 +6,7 @@ import type {
   TokenUsage
 } from '../messages.js';
 import type { ReasoningEffortLevel } from '../models.js';
+import type { ExecutionMode } from '../parts.js';
 import type {
   AgentPlanSnapshot,
   ExecutionPermissionMode,
@@ -26,6 +27,8 @@ export interface SessionSendRpcParams {
   reasoningEffort?: ReasoningEffortLevel;
   /** Optional per-turn execution permission mode override. */
   permissionMode?: ExecutionPermissionMode;
+  /** Optional explicit Plan -> Build execution mode ('plan' enforces read-only planning; 'build' allows writes). */
+  executionMode?: ExecutionMode;
   /** When true, activates autonomous multi-agent Swarm tools for this turn/session. */
   swarmMode?: boolean;
   /** Optional multimodal image attachments submitted with this user turn. */
@@ -145,6 +148,8 @@ export interface SessionApproveToolRpcParams {
   feedback?: string;
   /** When true, remembers the approved rule for the rest of this agent session. */
   rememberForSession?: boolean;
+  /** Optional normalized directory path to grant session-wide scoped approval for safe operations inside that subtree. */
+  allowDirectoryScope?: string;
 }
 
 export interface SessionApproveToolRpcResult {
