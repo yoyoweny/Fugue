@@ -1,0 +1,280 @@
+import type { SwarmSessionSnapshot } from '../swarm.js';
+import type {
+  ExecutionPermissionMode,
+  ExecutionPermissionPolicy,
+  WorkspaceWritePolicy
+} from '../tools.js';
+import type { PersistedChatItem } from './session.js';
+
+export interface PermissionsGetPolicyRpcResult {
+  policy: ExecutionPermissionPolicy;
+}
+
+export interface PermissionsUpdatePolicyRpcParams {
+  mode?: ExecutionPermissionMode;
+  workspaceWritePolicy?: WorkspaceWritePolicy;
+  allowSafeReadOnlyShell?: boolean;
+  allowedCommandPrefixes?: string[];
+  deniedCommandPatterns?: string[];
+}
+
+export interface PermissionsUpdatePolicyRpcResult {
+  policy: ExecutionPermissionPolicy;
+}
+
+export const MIN_SWARM_MAX_WORKERS = 3;
+export const MAX_SWARM_MAX_WORKERS = 8;
+export const DEFAULT_SWARM_MAX_WORKERS = 5;
+
+export function clampSwarmMaxWorkers(
+  value: unknown,
+  fallback = DEFAULT_SWARM_MAX_WORKERS
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(MAX_SWARM_MAX_WORKERS, Math.max(MIN_SWARM_MAX_WORKERS, Math.round(value)));
+}
+
+export type UpdateChannel = 'stable' | 'beta';
+
+export interface GeneralUserPreferences {
+  customInstructions: string;
+  defaultExpandThinking: boolean;
+  desktopNotifications: boolean;
+  /** Maximum concurrent Swarm workers (clamped 3..8, default 5; spawned strictly on demand). */
+  swarmMaxWorkers?: number;
+  /** Auto-update release channel (`'stable'` by default; `'beta'` opts into prerelease builds). */
+  updateChannel?: UpdateChannel;
+}
+
+export const DEFAULT_GENERAL_USER_PREFERENCES: Readonly<GeneralUserPreferences> = {
+  customInstructions: '',
+  defaultExpandThinking: false,
+  desktopNotifications: true
+};
+
+export interface PreferencesGetRpcResult {
+  preferences: GeneralUserPreferences;
+}
+
+export type PreferencesUpdateRpcParams = Partial<GeneralUserPreferences>;
+
+export interface PreferencesUpdateRpcResult {
+  preferences: GeneralUserPreferences;
+}
+
+export type McpServerTransport = 'stdio' | 'http';
+
+export interface McpServerConfigItem {
+  id: string;
+  name: string;
+  transport: McpServerTransport;
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+}
+
+export interface McpServerRuntimeStatus {
+  id: string;
+  connected: boolean;
+  toolCount: number;
+  toolNames: string[];
+  lastError?: string;
+}
+
+export interface McpListServersRpcResult {
+  servers: McpServerConfigItem[];
+  statuses: McpServerRuntimeStatus[];
+}
+
+export interface McpUpsertServerRpcParams {
+  id?: string;
+  name: string;
+  transport: McpServerTransport;
+  enabled?: boolean;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+}
+
+export interface McpUpsertServerRpcResult {
+  server: McpServerConfigItem;
+  status?: McpServerRuntimeStatus;
+}
+
+export interface McpRemoveServerRpcParams {
+  id: string;
+}
+
+export interface McpRemoveServerRpcResult {
+  ok: boolean;
+  id: string;
+}
+
+export interface McpTestServerRpcParams {
+  id?: string;
+  server?: McpUpsertServerRpcParams;
+}
+
+export interface McpTestServerRpcResult {
+  ok: boolean;
+  status: McpServerRuntimeStatus;
+}
+
+export interface WorkspaceTreeEntry {
+  name: string;
+  path: string;
+  type: 'file' | 'directory';
+  size?: number;
+  children?: WorkspaceTreeEntry[];
+}
+
+export interface WorkspaceListTreeRpcParams {
+  projectId: string;
+  agentId?: string;
+  subPath?: string;
+  depth?: number;
+}
+
+export interface WorkspaceListTreeRpcResult {
+  rootPath: string;
+  entries: WorkspaceTreeEntry[];
+}
+
+export interface WorkspaceReadFileRpcParams {
+  projectId: string;
+  agentId?: string;
+  path: string;
+  maxBytes?: number;
+}
+
+export interface WorkspaceReadFileRpcResult {
+  path: string;
+  content: string;
+  lineCount: number;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export type WorkspaceGitFileStatus =
+  | 'modified'
+  | 'added'
+  | 'deleted'
+  | 'renamed'
+  | 'untracked';
+
+export interface WorkspaceGitFileChange {
+  path: string;
+  status: WorkspaceGitFileStatus;
+  staged: boolean;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export interface WorkspaceGitDiffRpcParams {
+  projectId: string;
+  agentId?: string;
+}
+
+export interface WorkspaceGitDiffRpcResult {
+  isGitRepo: boolean;
+  branch?: string;
+  files: WorkspaceGitFileChange[];
+}
+
+export interface WorkspaceGitDiscardRpcParams {
+  projectId: string;
+  agentId?: string;
+  /** Relative file paths within the workspace/worktree to discard. */
+  paths?: string[];
+  /** Optional single relative path shorthand for discarding one changed/untracked file. */
+  filePath?: string;
+}
+
+export interface WorkspaceGitDiscardRpcResult {
+  ok: boolean;
+  discardedPaths: string[];
+  detail?: string;
+}
+
+export interface WorkspaceGitCommitRpcParams {
+  projectId: string;
+  agentId?: string;
+  message: string;
+  /** Optional subset of relative paths to stage & commit; commits all current changes when omitted/empty. */
+  paths?: string[];
+}
+
+export interface WorkspaceGitCommitRpcResult {
+  ok: boolean;
+  commitHash?: string;
+  branch?: string;
+  summary?: string;
+  detail?: string;
+}
+
+export interface WorkspaceGitGenerateCommitMessageRpcParams {
+  projectId: string;
+  agentId?: string;
+  /** Optional subset of relative paths to summarize; defaults to all current diff hunks. */
+  paths?: string[];
+  /** Optional model ID override for AI commit message generation. */
+  modelId?: string;
+}
+
+export interface WorkspaceGitGenerateCommitMessageRpcResult {
+  message: string;
+  modelId?: string;
+  source: 'llm' | 'heuristic';
+}
+
+export interface WorkspaceRunCommandRpcParams {
+  projectId: string;
+  agentId?: string;
+  command: string;
+  timeoutMs?: number;
+}
+
+export interface WorkspaceRunCommandRpcResult {
+  cwd: string;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut: boolean;
+}
+
+export interface SwarmGetSessionRpcParams {
+  projectId: string;
+  agentId: string;
+}
+
+export interface SwarmGetSessionRpcResult {
+  swarm: SwarmSessionSnapshot | null;
+}
+
+export interface SwarmStopAllRpcParams {
+  projectId: string;
+  coordinatorAgentId: string;
+}
+
+export interface SwarmStopAllRpcResult {
+  ok: boolean;
+  swarm: SwarmSessionSnapshot | null;
+}
+
+export interface SwarmGetWorkerMessagesRpcParams {
+  projectId: string;
+  workerAgentId: string;
+  limit?: number;
+}
+
+export interface SwarmGetWorkerMessagesRpcResult {
+  workerAgentId: string;
+  messages: PersistedChatItem[];
+}

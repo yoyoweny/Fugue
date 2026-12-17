@@ -10,6 +10,9 @@
     "declaration": false,
     "declarationMap": false
   },
-  "references": [{ "path": "../../packages/protocol" }],
+  "references": [
+    { "path": "../../packages/protocol" },
+    { "path": "../../packages/client-core" }
+  ],
   "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"]
 }

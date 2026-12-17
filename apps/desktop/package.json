@@ -20,6 +20,7 @@
     "electron-updater": "^6.8.11"
   },
   "devDependencies": {
+    "@fugue/client-core": "workspace:*",
     "@fugue/protocol": "workspace:*",
     "@phosphor-icons/react": "^2.1.7",
     "@radix-ui/react-dialog": "^1.1.6",
