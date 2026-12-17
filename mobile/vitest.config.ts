@@ -1,6 +1,13 @@
+import path from 'node:path';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+  resolve: {
+    alias: {
+      '@fugue/client-core': path.resolve(__dirname, '../packages/client-core/src/index.ts'),
+      '@fugue/protocol': path.resolve(__dirname, '../packages/protocol/src/index.ts')
+    }
+  },
   test: {
     include: ['src/core/**/*.test.ts'],
     environment: 'node',

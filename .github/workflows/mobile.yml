@@ -6,6 +6,8 @@ on:
     paths:
       - 'mobile/**'
       - 'packages/protocol/**'
+      - 'packages/client-core/**'
+      - 'scripts/check-structure.mjs'
       - '.github/workflows/mobile.yml'
     tags:
       - 'v*.*.*'
@@ -14,6 +16,8 @@ on:
     paths:
       - 'mobile/**'
       - 'packages/protocol/**'
+      - 'packages/client-core/**'
+      - 'scripts/check-structure.mjs'
       - '.github/workflows/mobile.yml'
   workflow_dispatch:
     inputs:
@@ -54,6 +58,9 @@ jobs:
 
       - name: Open-source secret & privacy hygiene check
         run: bash scripts/check-hygiene.sh
+
+      - name: Structure ratchet & client dependency boundary check
+        run: node scripts/check-structure.mjs
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
