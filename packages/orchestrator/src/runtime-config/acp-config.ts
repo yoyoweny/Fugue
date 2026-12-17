@@ -1,0 +1,258 @@
+import { getAcpPresetSpec, listAcpPresetSpecs } from '@fugue/bridges';
+import {
+  isAcpEngineType,
+  normalizeReasoningEffort,
+  type AcpConfigureAgentRpcParams,
+  type AgentEngineType
+} from '@fugue/protocol';
+import { OrchestratorValidationError } from '../orchestrator.js';
+import { sanitizeMcpHeaders } from './mcp-sanitizer.js';
+import type { StoredAcpAgentConfig, StoredBridgeConfig } from './types.js';
+
+export function cloneAcpAgentConfig(item: StoredAcpAgentConfig): StoredAcpAgentConfig {
+  return {
+    id: item.id,
+    presetId: item.presetId,
+    engineType: item.engineType,
+    displayName: item.displayName,
+    ...(item.description !== undefined ? { description: item.description } : {}),
+    enabled: item.enabled,
+    command: item.command,
+    args: [...item.args],
+    ...(item.env !== undefined ? { env: { ...item.env } } : {}),
+    ...(item.defaultModel !== undefined ? { defaultModel: item.defaultModel } : {}),
+    ...(item.fallbackModelId !== undefined ? { fallbackModelId: item.fallbackModelId } : {})
+  };
+}
+
+export function sanitizeAcpCustomId(raw: string): string {
+  const stripped = raw
+    .trim()
+    .replace(/^acp:custom:/i, '')
+    .replace(/^acp:/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  if (!stripped || !/^[a-z0-9]/.test(stripped)) {
+    throw new OrchestratorValidationError(
+      `Invalid custom ACP agent id "${raw}" (expected lowercase letters, numbers, "-" or "_").`
+    );
+  }
+  return stripped;
+}
+
+export function normalizeStoredAcpAgent(raw: unknown): StoredAcpAgentConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const rawEngine = typeof obj.engineType === 'string' ? obj.engineType.trim() : '';
+  const preset = getAcpPresetSpec(rawEngine || rawId);
+
+  const id = preset ? preset.id : rawId ? sanitizeAcpCustomId(rawId) : '';
+  if (!id) {
+    return undefined;
+  }
+  const engineType: Exclude<AgentEngineType, 'native'> = preset
+    ? preset.engineType
+    : (`acp:custom:${id}` as Exclude<AgentEngineType, 'native'>);
+  if (!isAcpEngineType(engineType)) {
+    return undefined;
+  }
+  const command =
+    typeof obj.command === 'string' && obj.command.trim().length > 0
+      ? obj.command.trim()
+      : (preset?.command ?? '');
+  if (!command) {
+    return undefined;
+  }
+  const args = Array.isArray(obj.args)
+    ? obj.args.filter((a): a is string => typeof a === 'string')
+    : preset
+      ? [...preset.args]
+      : [];
+  const env = sanitizeMcpHeaders(obj.env);
+  const displayName =
+    typeof obj.displayName === 'string' && obj.displayName.trim().length > 0
+      ? obj.displayName.trim()
+      : (preset?.displayName ?? id);
+  const description =
+    typeof obj.description === 'string' && obj.description.trim().length > 0
+      ? obj.description.trim()
+      : preset?.description;
+  const defaultModel =
+    typeof obj.defaultModel === 'string' && obj.defaultModel.trim().length > 0
+      ? obj.defaultModel.trim()
+      : preset?.defaultModel;
+  const fallbackModelId =
+    typeof obj.fallbackModelId === 'string' && obj.fallbackModelId.trim().length > 0
+      ? obj.fallbackModelId.trim()
+      : undefined;
+
+  return {
+    id,
+    presetId: preset ? preset.presetId : 'custom',
+    engineType,
+    displayName,
+    ...(description !== undefined ? { description } : {}),
+    enabled: obj.enabled === true,
+    command,
+    args,
+    ...(env !== undefined ? { env } : {}),
+    ...(defaultModel !== undefined ? { defaultModel } : {}),
+    ...(fallbackModelId !== undefined ? { fallbackModelId } : {})
+  };
+}
+
+export function listMergedAcpAgents(
+  storedMap: Record<string, StoredAcpAgentConfig>
+): StoredAcpAgentConfig[] {
+  const out: StoredAcpAgentConfig[] = [];
+  const seenIds = new Set<string>();
+
+  for (const preset of listAcpPresetSpecs()) {
+    seenIds.add(preset.id);
+    const saved = storedMap[preset.id];
+    if (saved) {
+      out.push(cloneAcpAgentConfig(saved));
+    } else {
+      out.push({
+        id: preset.id,
+        presetId: preset.presetId,
+        engineType: preset.engineType,
+        displayName: preset.displayName,
+        description: preset.description,
+        enabled: false,
+        command: preset.command,
+        args: [...preset.args],
+        ...(preset.defaultModel !== undefined ? { defaultModel: preset.defaultModel } : {})
+      });
+    }
+  }
+
+  const customItems = Object.values(storedMap)
+    .filter((item) => !seenIds.has(item.id))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  for (const item of customItems) {
+    out.push(cloneAcpAgentConfig(item));
+  }
+  return out;
+}
+
+export function buildUpsertedAcpAgent(
+  params: AcpConfigureAgentRpcParams,
+  existingLookup: (id: string) => StoredAcpAgentConfig | undefined
+): StoredAcpAgentConfig {
+  const rawId = params.id.trim();
+  if (!rawId) {
+    throw new OrchestratorValidationError('ACP agent "id" must be non-empty.');
+  }
+  const preset =
+    (params.presetId && params.presetId !== 'custom'
+      ? getAcpPresetSpec(params.presetId)
+      : undefined) ?? getAcpPresetSpec(rawId);
+  const id = preset ? preset.id : sanitizeAcpCustomId(rawId);
+  const existing = existingLookup(id);
+  const engineType: Exclude<AgentEngineType, 'native'> = preset
+    ? preset.engineType
+    : (`acp:custom:${id}` as Exclude<AgentEngineType, 'native'>);
+
+  const command =
+    params.command !== undefined && params.command.trim().length > 0
+      ? params.command.trim()
+      : (existing?.command ?? preset?.command ?? '');
+  if (!command) {
+    throw new OrchestratorValidationError(
+      `Custom ACP agent "${id}" requires a non-empty executable "command".`
+    );
+  }
+
+  const args =
+    params.args !== undefined
+      ? params.args.filter((a): a is string => typeof a === 'string')
+      : existing
+        ? [...existing.args]
+        : preset
+          ? [...preset.args]
+          : [];
+  const env = params.env !== undefined ? sanitizeMcpHeaders(params.env) : existing?.env;
+  const displayName =
+    params.displayName !== undefined && params.displayName.trim().length > 0
+      ? params.displayName.trim()
+      : (existing?.displayName ?? preset?.displayName ?? id);
+  const description =
+    params.description !== undefined
+      ? params.description.trim() || undefined
+      : (existing?.description ?? preset?.description);
+  const defaultModel =
+    params.defaultModel === null
+      ? undefined
+      : params.defaultModel !== undefined
+        ? params.defaultModel.trim() || undefined
+        : (existing?.defaultModel ?? preset?.defaultModel);
+  const fallbackModelId =
+    params.fallbackModelId === null
+      ? undefined
+      : params.fallbackModelId !== undefined
+        ? params.fallbackModelId.trim() || undefined
+        : existing?.fallbackModelId;
+
+  return {
+    id,
+    presetId: preset ? preset.presetId : 'custom',
+    engineType,
+    displayName,
+    ...(description !== undefined ? { description } : {}),
+    enabled: Boolean(params.enabled),
+    command,
+    args,
+    ...(env !== undefined ? { env } : {}),
+    ...(defaultModel !== undefined ? { defaultModel } : {}),
+    ...(fallbackModelId !== undefined ? { fallbackModelId } : {})
+  };
+}
+
+export function cloneBridgeConfig(cfg: StoredBridgeConfig): StoredBridgeConfig {
+  return {
+    enabled: cfg.enabled,
+    ...(cfg.binaryPath !== undefined ? { binaryPath: cfg.binaryPath } : {}),
+    ...(cfg.endpointUrl !== undefined ? { endpointUrl: cfg.endpointUrl } : {}),
+    ...(cfg.model !== undefined ? { model: cfg.model } : {}),
+    ...(cfg.reasoningEffort !== undefined ? { reasoningEffort: cfg.reasoningEffort } : {}),
+    ...(cfg.fallbackModelId !== undefined ? { fallbackModelId: cfg.fallbackModelId } : {})
+  };
+}
+
+export function normalizeBridgeConfig(raw: unknown): StoredBridgeConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { enabled: false };
+  }
+  const obj = raw as Record<string, unknown>;
+  const enabled = obj.enabled === true;
+  const binaryPath =
+    typeof obj.binaryPath === 'string' && obj.binaryPath.trim().length > 0
+      ? obj.binaryPath.trim()
+      : undefined;
+  const endpointUrl =
+    typeof obj.endpointUrl === 'string' && obj.endpointUrl.trim().length > 0
+      ? obj.endpointUrl.trim()
+      : undefined;
+  const model =
+    typeof obj.model === 'string' && obj.model.trim().length > 0 ? obj.model.trim() : undefined;
+  const reasoningEffort = normalizeReasoningEffort(obj.reasoningEffort);
+  const fallbackModelId =
+    typeof obj.fallbackModelId === 'string' && obj.fallbackModelId.trim().length > 0
+      ? obj.fallbackModelId.trim()
+      : undefined;
+
+  return {
+    enabled,
+    ...(binaryPath !== undefined ? { binaryPath } : {}),
+    ...(endpointUrl !== undefined ? { endpointUrl } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(fallbackModelId !== undefined ? { fallbackModelId } : {})
+  };
+}

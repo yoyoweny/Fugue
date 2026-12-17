@@ -1,0 +1,107 @@
+import type { CloudDeviceEngineCapability, EventEnvelope } from '@fugue/protocol';
+import type { ModelRegistry } from '@fugue/providers';
+import { CloudConnector } from '../cloud-connector.js';
+import type { GatewayAcpController, LocalDaemonGateway } from '../gateway.js';
+import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
+import type { LocalProviderVault } from '../provider-vault.js';
+import type { AdaptiveResourceGovernor } from '../resource-governor.js';
+import type { RuntimeSettingsStore } from '../runtime-config.js';
+import type { AgentSessionHost } from '../session-host.js';
+import type { SkillsManager } from '../skills-manager.js';
+import { registerSyncedModelConfigInRegistry } from './model-restorer.js';
+import type { DaemonEnv, StartLocalDaemonOverrides } from './types.js';
+
+export function createDaemonCloudConnector(params: {
+  dataDir: string;
+  appVersion: string;
+  safeDaemonEnv: DaemonEnv;
+  overrides: StartLocalDaemonOverrides;
+  orchestrator: LocalWorkspaceOrchestrator;
+  providerVault: LocalProviderVault;
+  runtimeSettings: RuntimeSettingsStore;
+  skillsManager: SkillsManager;
+  modelRegistry: ModelRegistry;
+  resourceGovernor: AdaptiveResourceGovernor;
+  acpController: GatewayAcpController;
+  sessionHost: AgentSessionHost;
+  getGateway: () => LocalDaemonGateway | undefined;
+}): CloudConnector {
+  const defaultCloudUrl =
+    params.overrides.cloudServerUrl?.trim() ||
+    params.safeDaemonEnv.FUGUE_CLOUD_SERVER_URL?.trim() ||
+    params.safeDaemonEnv.FUGUE_CLOUD_URL?.trim();
+
+  return new CloudConnector({
+    dataDir: params.dataDir,
+    orchestrator: params.orchestrator,
+    providerVault: params.providerVault,
+    runtimeSettings: params.runtimeSettings,
+    skillsManager: params.skillsManager,
+    appVersion: params.appVersion,
+    ...(defaultCloudUrl ? { defaultServerUrl: defaultCloudUrl } : {}),
+    getActiveRunCount: () => params.resourceGovernor.getStatus().activeRuns,
+    getDeviceEngines: async (): Promise<CloudDeviceEngineCapability[]> => {
+      const capabilities: CloudDeviceEngineCapability[] = [];
+      const acpAgents = await params.acpController.listAgents();
+      for (const acp of acpAgents) {
+        if (acp.enabled) {
+          capabilities.push({
+            engineType: acp.engineType,
+            displayName: acp.displayName,
+            ...(acp.defaultModel !== undefined ? { modelId: acp.defaultModel } : {}),
+            available: acp.available && !acp.quotaExhausted
+          });
+        }
+      }
+      const configuredModels = params.runtimeSettings
+        .listConfiguredModels()
+        .filter((m) => m.enabled);
+      for (const item of configuredModels) {
+        const profile = params.modelRegistry.getScoped({
+          modelId: item.modelId,
+          providerId: item.providerId,
+          provider: item.provider,
+          dialect: item.dialect,
+          baseUrl: item.baseUrl
+        });
+        const hasAuth =
+          Boolean(params.overrides.provider) ||
+          (profile ? Boolean(params.providerVault.resolveAuthForModel(profile)) : false);
+        capabilities.push({
+          engineType: 'native',
+          displayName: item.displayName,
+          modelId: item.modelId,
+          available: hasAuth
+        });
+      }
+      if (configuredModels.length === 0 && params.overrides.provider) {
+        capabilities.push({
+          engineType: 'native',
+          displayName: 'Fugue Native',
+          available: true
+        });
+      }
+      return capabilities;
+    },
+    onRemoteRelayEvent: (sourceDeviceId: string, envelope: EventEnvelope) => {
+      params.overrides.onRemoteRelayEvent?.(sourceDeviceId, envelope);
+      params.getGateway()?.broadcastExternalRelayEvent(envelope);
+    },
+    onStandaloneSessionSynced: (agentId: string) => {
+      params.sessionHost.reloadAgentMessagesFromStore(agentId);
+    },
+    onModelConfigSynced: (item, deleted) => {
+      if (deleted) {
+        return;
+      }
+      registerSyncedModelConfigInRegistry(params.modelRegistry, item);
+    },
+    ...(params.overrides.cloudFetchImpl !== undefined
+      ? { fetchImpl: params.overrides.cloudFetchImpl }
+      : {}),
+    ...(params.overrides.cloudWebSocketFactory !== undefined
+      ? { webSocketFactory: params.overrides.cloudWebSocketFactory }
+      : {}),
+    ...(params.overrides.now !== undefined ? { now: params.overrides.now } : {})
+  });
+}

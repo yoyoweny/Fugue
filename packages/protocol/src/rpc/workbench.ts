@@ -202,6 +202,37 @@ export interface WorkspaceGitDiscardRpcResult {
   detail?: string;
 }
 
+export interface WorkspaceRevertDiffHunkInput {
+  header?: string;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  lines: string[];
+}
+
+export interface WorkspaceRevertDiffHunkRpcParams {
+  projectId: string;
+  agentId?: string;
+  /** Relative file path within the workspace/worktree sandbox. */
+  filePath: string;
+  /** Single unified-diff hunk to deterministically revert (new -> old). */
+  hunk?: WorkspaceRevertDiffHunkInput;
+  /** Optional short-lived undo token returned by a prior revert to restore the snapshot. */
+  undoToken?: string;
+  /** Optional explicit pre-revert snapshot text for stateless undo restoration. */
+  restoreText?: string;
+}
+
+export interface WorkspaceRevertDiffHunkRpcResult {
+  ok: boolean;
+  filePath: string;
+  undoToken?: string;
+  undoText?: string;
+  appliedStartLine?: number;
+  error?: string;
+}
+
 export interface WorkspaceGitCommitRpcParams {
   projectId: string;
   agentId?: string;

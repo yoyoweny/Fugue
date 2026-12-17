@@ -177,6 +177,9 @@ importers:
       '@fugue/bridges':
         specifier: workspace:*
         version: link:../bridges
+      '@fugue/client-core':
+        specifier: workspace:*
+        version: link:../client-core
       '@fugue/core':
         specifier: workspace:*
         version: link:../core

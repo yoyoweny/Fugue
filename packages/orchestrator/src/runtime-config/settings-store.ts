@@ -1,0 +1,371 @@
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { getAcpPresetSpec } from '@fugue/bridges';
+import type {
+  AcpConfigureAgentRpcParams,
+  AgentEngineType,
+  EmbeddingProviderConfig,
+  ExecutionPermissionPolicy,
+  GeneralUserPreferences,
+  KbUpdateEmbeddingConfigRpcParams,
+  McpServerConfigItem,
+  McpUpsertServerRpcParams,
+  PermissionsUpdatePolicyRpcParams,
+  PreferencesUpdateRpcParams,
+  ProviderModelConfigItem
+} from '@fugue/protocol';
+import { OrchestratorValidationError } from '../orchestrator.js';
+import {
+  buildUpsertedAcpAgent,
+  cloneAcpAgentConfig,
+  cloneBridgeConfig,
+  listMergedAcpAgents,
+  normalizeBridgeConfig,
+  sanitizeAcpCustomId
+} from './acp-config.js';
+import {
+  cloneEmbeddingConfig,
+  cloneMcpServer,
+  sanitizeEmbeddingConfigInput,
+  sanitizeMcpServerConfigInput
+} from './mcp-sanitizer.js';
+import {
+  cloneModelConfig,
+  computeStaleModelLimitUpgrades,
+  findConfiguredModel,
+  listSortedConfiguredModels
+} from './model-config.js';
+import {
+  applyGeneralPreferencesPatch,
+  applyPermissionPolicyPatch,
+  cloneGeneralPreferences,
+  clonePermissionPolicy
+} from './policy-prefs.js';
+import { loadSettings } from './settings-io.js';
+import {
+  buildConfiguredModelStoreKey,
+  type ConfiguredModelLookupScope,
+  type PersistedRuntimeSettings,
+  type RuntimeSettingsStoreOptions,
+  type StoredAcpAgentConfig,
+  type StoredBridgeConfig,
+  type StoredBridgeConfigInput,
+  type StoredBridgeEngineType
+} from './types.js';
+
+/**
+ * Atomic, 0o600-protected JSON persistence store for opt-in local CLI bridge
+ * configurations and per-model enablement / sweet-spot settings at
+ * `<dataDir>/runtime-settings.json`.
+ */
+export class RuntimeSettingsStore {
+  readonly filePath: string;
+  private settings: PersistedRuntimeSettings;
+  private pending: Promise<void> = Promise.resolve();
+
+  constructor(options: RuntimeSettingsStoreOptions) {
+    if (!options.dataDir.trim()) {
+      throw new OrchestratorValidationError('RuntimeSettingsStore requires a non-empty dataDir.');
+    }
+    this.filePath = path.resolve(options.dataDir, options.filePath ?? 'runtime-settings.json');
+    this.settings = loadSettings(this.filePath);
+  }
+
+  getBridgeConfig(engineType: StoredBridgeEngineType): StoredBridgeConfig {
+    return cloneBridgeConfig(this.settings.bridgeConfigs[engineType]);
+  }
+
+  getBridgeConfigs(): Record<StoredBridgeEngineType, StoredBridgeConfig> {
+    return {
+      'bridge:codex': this.getBridgeConfig('bridge:codex'),
+      'bridge:opencode': this.getBridgeConfig('bridge:opencode')
+    };
+  }
+
+  async setBridgeConfig(
+    engineType: StoredBridgeEngineType,
+    config: StoredBridgeConfig | StoredBridgeConfigInput
+  ): Promise<StoredBridgeConfig> {
+    const normalized = normalizeBridgeConfig(config);
+    await this.mutate((draft) => {
+      draft.bridgeConfigs[engineType] = normalized;
+    });
+    return this.getBridgeConfig(engineType);
+  }
+
+  listStoredAcpAgents(): StoredAcpAgentConfig[] {
+    return listMergedAcpAgents(this.settings.acpAgents ?? {});
+  }
+
+  getStoredAcpAgent(idOrEngineType: string): StoredAcpAgentConfig | undefined {
+    const trimmed = idOrEngineType.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    const all = this.listStoredAcpAgents();
+    return all.find((item) => item.id === trimmed || item.engineType === trimmed);
+  }
+
+  async upsertStoredAcpAgent(params: AcpConfigureAgentRpcParams): Promise<StoredAcpAgentConfig> {
+    const next = buildUpsertedAcpAgent(params, (id) => this.getStoredAcpAgent(id));
+    await this.mutate((draft) => {
+      draft.acpAgents = draft.acpAgents ?? {};
+      draft.acpAgents[next.id] = cloneAcpAgentConfig(next);
+    });
+    return cloneAcpAgentConfig(next);
+  }
+
+  async removeCustomAcpAgent(idOrEngineType: string): Promise<{
+    removed: boolean;
+    id: string;
+    engineType?: Exclude<AgentEngineType, 'native'>;
+  }> {
+    const trimmed = idOrEngineType.trim();
+    if (!trimmed) {
+      throw new OrchestratorValidationError('ACP agent "id" must be non-empty.');
+    }
+    if (getAcpPresetSpec(trimmed)) {
+      throw new OrchestratorValidationError(
+        `Built-in ACP preset "${trimmed}" cannot be deleted; disable it with acp.configureAgent({ enabled: false }) instead.`
+      );
+    }
+    const id = sanitizeAcpCustomId(trimmed);
+    let removedEngine: Exclude<AgentEngineType, 'native'> | undefined;
+    await this.mutate((draft) => {
+      const map = draft.acpAgents ?? {};
+      const found = map[id];
+      if (found && found.presetId === 'custom') {
+        removedEngine = found.engineType;
+        delete map[id];
+        draft.acpAgents = map;
+      }
+    });
+    return {
+      removed: removedEngine !== undefined,
+      id,
+      ...(removedEngine !== undefined ? { engineType: removedEngine } : {})
+    };
+  }
+
+  async healStaleModelContextLimits(): Promise<number> {
+    const updates = computeStaleModelLimitUpgrades(this.settings.configuredModels);
+    if (updates.length === 0) {
+      return 0;
+    }
+
+    let applied = 0;
+    await this.mutate((draft) => {
+      for (const updated of updates) {
+        const scopedKey = buildConfiguredModelStoreKey(updated);
+        const current = draft.configuredModels[scopedKey] ?? draft.configuredModels[updated.modelId];
+        if (
+          current &&
+          current.effectiveContextLimitCustomized !== true &&
+          current.maxContextWindow >= 256_000 &&
+          current.effectiveContextLimit <= 96_000
+        ) {
+          delete draft.configuredModels[updated.modelId];
+          draft.configuredModels[scopedKey] = updated;
+          applied += 1;
+        }
+      }
+    });
+    return applied;
+  }
+
+  listConfiguredModels(): ProviderModelConfigItem[] {
+    return listSortedConfiguredModels(this.settings.configuredModels);
+  }
+
+  getConfiguredModel(
+    modelId: string,
+    scope?: ConfiguredModelLookupScope
+  ): ProviderModelConfigItem | undefined {
+    return findConfiguredModel(this.settings.configuredModels, modelId, scope);
+  }
+
+  async upsertConfiguredModel(item: ProviderModelConfigItem): Promise<ProviderModelConfigItem> {
+    const cloned = cloneModelConfig(item);
+    const scopedKey = buildConfiguredModelStoreKey(cloned);
+    await this.mutate((draft) => {
+      if (cloned.modelId in draft.configuredModels) {
+        const legacy = draft.configuredModels[cloned.modelId];
+        if (legacy && buildConfiguredModelStoreKey(legacy) === scopedKey) {
+          delete draft.configuredModels[cloned.modelId];
+        }
+      }
+      draft.configuredModels[scopedKey] = cloned;
+    });
+    return cloneModelConfig(cloned);
+  }
+
+  async removeConfiguredModel(
+    modelId: string,
+    scope?: ConfiguredModelLookupScope
+  ): Promise<boolean> {
+    const trimmedId = modelId.trim();
+    if (!trimmedId) {
+      return false;
+    }
+    let existed = false;
+    await this.mutate((draft) => {
+      if (
+        scope &&
+        (scope.providerId !== undefined || scope.baseUrl !== undefined || scope.provider !== undefined)
+      ) {
+        const exactKey = buildConfiguredModelStoreKey({
+          modelId: trimmedId,
+          providerId: scope.providerId,
+          provider: scope.provider,
+          dialect: scope.dialect,
+          baseUrl: scope.baseUrl
+        });
+        if (exactKey in draft.configuredModels) {
+          existed = true;
+          delete draft.configuredModels[exactKey];
+        }
+        return;
+      }
+
+      for (const [key, entry] of Object.entries(draft.configuredModels)) {
+        if (key === trimmedId || entry.modelId === trimmedId) {
+          existed = true;
+          delete draft.configuredModels[key];
+        }
+      }
+    });
+    return existed;
+  }
+
+  getPermissionPolicy(): ExecutionPermissionPolicy {
+    return clonePermissionPolicy(this.settings.permissionPolicy);
+  }
+
+  async updatePermissionPolicy(
+    patch: PermissionsUpdatePolicyRpcParams
+  ): Promise<ExecutionPermissionPolicy> {
+    await this.mutate((draft) => {
+      draft.permissionPolicy = applyPermissionPolicyPatch(draft.permissionPolicy, patch);
+    });
+    return this.getPermissionPolicy();
+  }
+
+  getGeneralPreferences(): GeneralUserPreferences {
+    return cloneGeneralPreferences(this.settings.generalPreferences);
+  }
+
+  async updateGeneralPreferences(
+    patch: PreferencesUpdateRpcParams
+  ): Promise<GeneralUserPreferences> {
+    await this.mutate((draft) => {
+      draft.generalPreferences = applyGeneralPreferencesPatch(draft.generalPreferences, patch);
+    });
+    return this.getGeneralPreferences();
+  }
+
+  listMcpServers(): McpServerConfigItem[] {
+    return this.settings.mcpServers.map(cloneMcpServer);
+  }
+
+  getMcpServer(id: string): McpServerConfigItem | undefined {
+    const found = this.settings.mcpServers.find((entry) => entry.id === id);
+    return found ? cloneMcpServer(found) : undefined;
+  }
+
+  async upsertMcpServer(input: McpUpsertServerRpcParams): Promise<McpServerConfigItem> {
+    const sanitized = sanitizeMcpServerConfigInput(input);
+    await this.mutate((draft) => {
+      const idx = draft.mcpServers.findIndex((entry) => entry.id === sanitized.id);
+      if (idx >= 0) {
+        draft.mcpServers[idx] = cloneMcpServer(sanitized);
+      } else {
+        draft.mcpServers.push(cloneMcpServer(sanitized));
+      }
+    });
+    return cloneMcpServer(sanitized);
+  }
+
+  async removeMcpServer(id: string): Promise<boolean> {
+    const trimmed = id.trim();
+    if (trimmed.length === 0) {
+      return false;
+    }
+    let existed = false;
+    await this.mutate((draft) => {
+      const next = draft.mcpServers.filter((entry) => entry.id !== trimmed);
+      if (next.length !== draft.mcpServers.length) {
+        existed = true;
+        draft.mcpServers = next;
+      }
+    });
+    return existed;
+  }
+
+  getEmbeddingConfig(): EmbeddingProviderConfig {
+    return cloneEmbeddingConfig(this.settings.embeddingConfig);
+  }
+
+  async updateEmbeddingConfig(
+    patch: KbUpdateEmbeddingConfigRpcParams
+  ): Promise<EmbeddingProviderConfig> {
+    const current = this.settings.embeddingConfig;
+    const merged: Record<string, unknown> = {
+      mode: patch.mode,
+      baseUrl: patch.baseUrl === undefined ? current.baseUrl : patch.baseUrl,
+      model: patch.model === undefined ? current.model : patch.model,
+      credentialProviderId:
+        patch.credentialProviderId === undefined
+          ? current.credentialProviderId
+          : patch.credentialProviderId,
+      dimensions: patch.dimensions === undefined ? current.dimensions : patch.dimensions
+    };
+    const sanitized = sanitizeEmbeddingConfigInput(merged, true);
+    await this.mutate((draft) => {
+      draft.embeddingConfig = cloneEmbeddingConfig(sanitized);
+    });
+    return this.getEmbeddingConfig();
+  }
+
+  getSnapshot(): PersistedRuntimeSettings {
+    const configuredModels: Record<string, ProviderModelConfigItem> = {};
+    for (const [id, item] of Object.entries(this.settings.configuredModels)) {
+      configuredModels[id] = cloneModelConfig(item);
+    }
+    const acpAgents: Record<string, StoredAcpAgentConfig> = {};
+    for (const [id, item] of Object.entries(this.settings.acpAgents ?? {})) {
+      acpAgents[id] = cloneAcpAgentConfig(item);
+    }
+    return {
+      version: 1,
+      bridgeConfigs: this.getBridgeConfigs(),
+      acpAgents,
+      configuredModels,
+      permissionPolicy: this.getPermissionPolicy(),
+      generalPreferences: this.getGeneralPreferences(),
+      mcpServers: this.listMcpServers(),
+      embeddingConfig: this.getEmbeddingConfig()
+    };
+  }
+
+  private mutate(updater: (draft: PersistedRuntimeSettings) => void): Promise<void> {
+    const write = this.pending.then(async () => {
+      const next = this.getSnapshot();
+      updater(next);
+
+      await mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+      const temp = `${this.filePath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temp, JSON.stringify(next, null, 2), { mode: 0o600, flag: 'wx' });
+        await chmod(temp, 0o600);
+        await rename(temp, this.filePath);
+        this.settings = next;
+        await chmod(this.filePath, 0o600);
+      } finally {
+        await rm(temp, { force: true });
+      }
+    });
+    this.pending = write.catch(() => {});
+    return write;
+  }
+}

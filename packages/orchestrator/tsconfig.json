@@ -6,6 +6,7 @@
   },
   "references": [
     { "path": "../protocol" },
+    { "path": "../client-core" },
     { "path": "../providers" },
     { "path": "../core" },
     { "path": "../bridges" },

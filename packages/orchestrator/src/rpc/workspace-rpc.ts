@@ -5,6 +5,8 @@ import type {
   WorkspaceGitGenerateCommitMessageRpcResult,
   WorkspaceListTreeRpcResult,
   WorkspaceReadFileRpcResult,
+  WorkspaceRevertDiffHunkInput,
+  WorkspaceRevertDiffHunkRpcResult,
   WorkspaceRunCommandRpcResult
 } from '@fugue/protocol';
 import type { RpcMethodHandler } from '../gateway.js';
@@ -21,9 +23,11 @@ import {
   inspectWorkspaceGitDiff,
   listWorkspaceTree,
   readWorkspaceFile,
+  revertWorkspaceDiffHunk,
   runWorkspaceTerminalCommand
 } from '../workspace-inspector.js';
 import {
+  isRecord,
   readRpcOptionalFiniteNumber,
   readRpcOptionalString,
   readRpcOptionalStringArray,
@@ -163,6 +167,88 @@ export function registerWorkspaceRpcMethods(ctx: WorkspaceRpcRegistrationContext
             }
           : {})
       });
+    }
+  );
+
+  ctx.registerMethod(
+    'workspace.revertDiffHunk',
+    async (params): Promise<WorkspaceRevertDiffHunkRpcResult> => {
+      const projectId = readRpcRequiredString(params, 'projectId');
+      const agentId = readRpcOptionalString(params, 'agentId');
+      const filePath = readRpcRequiredString(params, 'filePath');
+      const undoToken = readRpcOptionalString(params, 'undoToken');
+      const restoreText = readRpcOptionalString(params, 'restoreText');
+
+      let hunk: WorkspaceRevertDiffHunkInput | undefined;
+      if (params.hunk !== undefined && params.hunk !== null) {
+        if (!isRecord(params.hunk)) {
+          throw new OrchestratorValidationError('RPC parameter "hunk" must be an object.');
+        }
+        const rawHunk = params.hunk;
+        const oldStart = rawHunk.oldStart;
+        const oldCount = rawHunk.oldCount;
+        const newStart = rawHunk.newStart;
+        const newCount = rawHunk.newCount;
+        const rawLines = rawHunk.lines;
+        const header = rawHunk.header;
+
+        if (
+          typeof oldStart !== 'number' ||
+          !Number.isFinite(oldStart) ||
+          typeof oldCount !== 'number' ||
+          !Number.isFinite(oldCount) ||
+          typeof newStart !== 'number' ||
+          !Number.isFinite(newStart) ||
+          typeof newCount !== 'number' ||
+          !Number.isFinite(newCount)
+        ) {
+          throw new OrchestratorValidationError(
+            'RPC parameter "hunk" requires finite numeric oldStart, oldCount, newStart, and newCount.'
+          );
+        }
+        if (
+          !Array.isArray(rawLines) ||
+          !rawLines.every((line): line is string => typeof line === 'string')
+        ) {
+          throw new OrchestratorValidationError(
+            'RPC parameter "hunk.lines" must be an array of strings.'
+          );
+        }
+        if (header !== undefined && header !== null && typeof header !== 'string') {
+          throw new OrchestratorValidationError(
+            'RPC parameter "hunk.header" must be a string when provided.'
+          );
+        }
+
+        hunk = {
+          ...(typeof header === 'string' ? { header } : {}),
+          oldStart,
+          oldCount,
+          newStart,
+          newCount,
+          lines: rawLines
+        };
+      }
+
+      const hasUndoToken = undoToken !== undefined && undoToken.trim().length > 0;
+      if (!hunk && !hasUndoToken && restoreText === undefined) {
+        throw new OrchestratorValidationError(
+          'workspace.revertDiffHunk requires at least one of "hunk", "undoToken", or "restoreText".'
+        );
+      }
+
+      const workspaceRoot = resolveWorkspaceRootForRpc(projectId, agentId);
+      try {
+        return await revertWorkspaceDiffHunk(workspaceRoot, {
+          filePath,
+          ...(hunk !== undefined ? { hunk } : {}),
+          ...(undoToken !== undefined ? { undoToken } : {}),
+          ...(restoreText !== undefined ? { restoreText } : {})
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new OrchestratorValidationError(msg);
+      }
     }
   );
 

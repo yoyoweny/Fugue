@@ -197,6 +197,7 @@ export {
   inspectWorkspaceGitDiff,
   listWorkspaceTree,
   readWorkspaceFile,
+  revertWorkspaceDiffHunk,
   runWorkspaceTerminalCommand,
   sanitizeChildProcessEnv,
   type ListWorkspaceTreeOptions,
