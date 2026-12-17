@@ -19,6 +19,7 @@ import {
   type ChatImageAttachment,
   type CloudCompleteOAuthRpcParams,
   type CloudConnectionStatus,
+  type CloudCreatePairTokenRpcResult,
   type CloudProxyRemoteRpcParams,
   type CloudProxyRemoteRpcResult,
   type CloudRequestEmailCodeRpcParams,
@@ -6798,6 +6799,53 @@ export class WorkbenchStore {
       cloudStatus: status
     }));
     return status;
+  }
+
+  async revokeCloudDevice(targetDeviceId: string): Promise<CloudConnectionStatus> {
+    const cleanId = targetDeviceId.trim();
+    if (!cleanId) {
+      return this.state.cloudStatus;
+    }
+    let status: CloudConnectionStatus;
+    if (this.state.connectionMode === 'live' && this.client) {
+      const res = await this.client.revokeCloudDevice({ targetDeviceId: cleanId });
+      status = res.status;
+    } else {
+      status = {
+        ...this.state.cloudStatus,
+        devices: this.state.cloudStatus.devices.filter((device) => device.deviceId !== cleanId)
+      };
+    }
+    this.setState((prev) => {
+      const nextRemoteTargets = { ...prev.remoteTargetByKey };
+      let remoteChanged = false;
+      for (const [key, target] of Object.entries(nextRemoteTargets)) {
+        if (target?.deviceId === cleanId) {
+          delete nextRemoteTargets[key];
+          remoteChanged = true;
+        }
+      }
+      return {
+        ...prev,
+        cloudStatus: status,
+        ...(remoteChanged ? { remoteTargetByKey: nextRemoteTargets } : {})
+      };
+    });
+    return status;
+  }
+
+  async createCloudPairToken(): Promise<CloudCreatePairTokenRpcResult> {
+    if (this.state.connectionMode === 'live' && this.client) {
+      return this.client.createCloudPairToken();
+    }
+    const server = (this.state.cloudStatus.serverUrl || 'https://cloud.fugue.app').replace(/\/+$/, '');
+    const token = generateClientId('pair');
+    const deviceId = this.state.cloudStatus.deviceId;
+    return {
+      token,
+      qrPayload: `fugue://pair?server=${encodeURIComponent(server)}&token=${encodeURIComponent(token)}&deviceId=${encodeURIComponent(deviceId)}`,
+      expiresAt: new Date(Date.now() + 5 * 60_000).toISOString()
+    };
   }
 
   async proxyRemoteRpc(params: CloudProxyRemoteRpcParams): Promise<CloudProxyRemoteRpcResult> {

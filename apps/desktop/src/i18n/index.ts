@@ -2,6 +2,7 @@ import type {
   AccessClearanceTier,
   AgentEngineType,
   AgentLifecycleState,
+  CloudDevicePlatform,
   ExecutionPermissionMode,
   ExplicitReasoningEffort,
   ModelTrustDomain,
@@ -760,6 +761,87 @@ export interface Messages {
       emptyHint: string;
       nativeHiddenResizing: string;
     };
+  };
+  accountSync: {
+    title: string;
+    optionalDescription: string;
+    oauthOpening: string;
+    oauthPrompt: string;
+    oauthReopen: string;
+    oauthCodePlaceholder: string;
+    oauthVerifying: string;
+    oauthComplete: string;
+    orEmailDivider: string;
+    emailLabel: string;
+    emailCodeLabel: string;
+    usePassword: string;
+    useEmailCode: string;
+    sendCode: string;
+    sendingCode: string;
+    codeSentNotice: string;
+    devCodeLabel: (code: string) => string;
+    passwordLabel: string;
+    passwordPlaceholder: string;
+    signInOrCreate: string;
+    signingIn: string;
+    selfHostedServerTitle: string;
+    selfHostedServerHint: string;
+    signOut: string;
+    signingOut: string;
+    e2eeTitle: string;
+    e2eeReady: string;
+    e2eeLocked: string;
+    e2eePassphraseHint: string;
+    e2eePassphrasePlaceholder: string;
+    unlockAndSync: string;
+    unlocking: string;
+    unlockedNotice: string;
+    syncedNotice: string;
+    e2eeActiveLabel: string;
+    lastSyncedAt: (time: string) => string;
+    deltaLiveCursor: (seq: number) => string;
+    deltaOutboxPending: (count: number) => string;
+    clockOffsetLabel: (ms: number) => string;
+    syncNow: string;
+    syncing: string;
+    lanPairingTitle: string;
+    lanPairingSubtitle: string;
+    lanPairingQrAlt: string;
+    lanPairingCopyCode: string;
+    lanPairingCopyAddress: string;
+    lanPairingCopied: string;
+    lanPairingUnavailableHint: string;
+    cloudQrPairingTitle: string;
+    cloudQrPairingSubtitle: string;
+    cloudQrPairingAlt: string;
+    cloudQrPairingLoading: string;
+    cloudQrPairingRefresh: string;
+    cloudQrPairingGenerate: string;
+    cloudQrPairingCopyLink: string;
+    cloudQrPairingCopied: string;
+    cloudQrPairingExpiresAt: (time: string) => string;
+    cloudQrPairingError: string;
+    devicesSectionTitle: (count: number) => string;
+    relayConnected: string;
+    relayConnecting: string;
+    relayLocalOnly: string;
+    deviceNameLabel: string;
+    hostRelayToggleTitle: string;
+    hostRelayToggleDesc: string;
+    noOtherDevices: string;
+    thisDeviceTag: string;
+    online: string;
+    offline: string;
+    lastActiveJustNow: string;
+    lastActiveMinutesAgo: (minutes: number) => string;
+    lastActiveHoursAgo: (hours: number) => string;
+    lastActiveDaysAgo: (days: number) => string;
+    revokeDevice: string;
+    revokingDevice: string;
+    deviceRevokedNotice: (name: string) => string;
+    hostNodeFallback: string;
+    clientDeviceFallback: string;
+    platforms: Record<CloudDevicePlatform, string>;
   };
 }
 
@@ -1541,6 +1623,99 @@ const ZH_CN: Messages = {
       emptyTitle: '内嵌浏览器',
       emptyHint: '输入任意网址或本地开发服务地址即可在工作台内直接浏览，不中断主对话。',
       nativeHiddenResizing: '调整布局或打开浮层时已临时隐藏原生视图'
+    }
+  },
+  accountSync: {
+    title: '多端账号与加密同步',
+    optionalDescription:
+      '完全可选：使用同一账号在 Mac、Windows 与手机间零知识端到端实时同步配置、记忆与对话，并可远程操控本机智能体。',
+    oauthOpening: '打开中…',
+    oauthPrompt: '已在浏览器打开授权页，完成后请粘贴授权码：',
+    oauthReopen: '重开',
+    oauthCodePlaceholder: '输入或粘贴 OAuth 授权码',
+    oauthVerifying: '验证中…',
+    oauthComplete: '完成登录',
+    orEmailDivider: '或使用邮箱登录',
+    emailLabel: '邮箱地址',
+    emailCodeLabel: '6 位邮箱验证码',
+    usePassword: '改用密码登录',
+    useEmailCode: '改用邮箱验证码',
+    sendCode: '获取验证码',
+    sendingCode: '发送中…',
+    codeSentNotice: '验证码已发送，请查收邮箱（6 位数字）。',
+    devCodeLabel: (code) => `本地测试验证码：${code}`,
+    passwordLabel: '登录密码',
+    passwordPlaceholder: '输入账号密码',
+    signInOrCreate: '登录 / 注册',
+    signingIn: '登录中…',
+    selfHostedServerTitle: '自托管服务器地址',
+    selfHostedServerHint: '留空将使用默认官方同步服务；也可指向你自行部署的 Fugue Cloud 实例。',
+    signOut: '退出登录',
+    signingOut: '退出中…',
+    e2eeTitle: '端到端加密同步',
+    e2eeReady: '已就绪',
+    e2eeLocked: '需解锁同步',
+    e2eePassphraseHint:
+      '设置或输入同步口令以在本地派生 AES-256-GCM 密钥。服务器只保存密文，永不接触你的 API Key 或聊天内容。',
+    e2eePassphrasePlaceholder: '输入端到端同步口令',
+    unlockAndSync: '解锁并同步',
+    unlocking: '解锁中…',
+    unlockedNotice: '端到端加密已解锁并完成同步。',
+    syncedNotice: '已完成加密同步。',
+    e2eeActiveLabel: '端到端加密已就绪',
+    lastSyncedAt: (time) => `上次同步 ${time}`,
+    deltaLiveCursor: (seq) => `已实时同步 · 游标 #${seq}`,
+    deltaOutboxPending: (count) => `待同步队列 ${count} 项`,
+    clockOffsetLabel: (ms) => `时钟校准 ${ms >= 0 ? `+${ms}` : ms}ms`,
+    syncNow: '立即同步',
+    syncing: '同步中…',
+    lanPairingTitle: '局域网免账号连手机',
+    lanPairingSubtitle: '手机与本机处于同一 Wi-Fi 时，扫码或粘贴配对码即可 1 秒直连，无需登录云端账号。',
+    lanPairingQrAlt: '局域网手机配对二维码',
+    lanPairingCopyCode: '复制配对码',
+    lanPairingCopyAddress: '复制地址',
+    lanPairingCopied: '已复制',
+    lanPairingUnavailableHint: '正在检测本机局域网地址，确保桌面端与手机处于同一 Wi-Fi 网络。',
+    cloudQrPairingTitle: '扫码关联移动设备',
+    cloudQrPairingSubtitle:
+      '在手机端 Fugue Go 中扫码即可一键登录同一账号，或直接在手机上使用相同邮箱登录。',
+    cloudQrPairingAlt: '扫码关联移动设备二维码',
+    cloudQrPairingLoading: '正在生成一次性配对二维码…',
+    cloudQrPairingRefresh: '刷新二维码',
+    cloudQrPairingGenerate: '生成配对二维码',
+    cloudQrPairingCopyLink: '复制配对链接',
+    cloudQrPairingCopied: '已复制',
+    cloudQrPairingExpiresAt: (time) => `有效期至 ${time}`,
+    cloudQrPairingError: '暂时无法生成配对二维码，请点击重试。',
+    devicesSectionTitle: (count) => (count > 0 ? `已登录设备 (${count})` : '已登录设备'),
+    relayConnected: '中继在线',
+    relayConnecting: '正在连接中继',
+    relayLocalOnly: '仅本地运行',
+    deviceNameLabel: '本机名称',
+    hostRelayToggleTitle: '允许其他设备远程调用本机智能体',
+    hostRelayToggleDesc: '开启后，手机或其他电脑可通过加密中继直接调度本机工作区与订阅智能体。',
+    noOtherDevices: '当前仅本机已登录，在另一台设备登录即可实时互联。',
+    thisDeviceTag: '(本机)',
+    online: '在线',
+    offline: '离线',
+    lastActiveJustNow: '刚刚活跃',
+    lastActiveMinutesAgo: (minutes) => `${minutes} 分钟前`,
+    lastActiveHoursAgo: (hours) => `${hours} 小时前`,
+    lastActiveDaysAgo: (days) => `${days} 天前`,
+    revokeDevice: '移除',
+    revokingDevice: '移除中…',
+    deviceRevokedNotice: (name) => `已移除设备「${name}」的登录会话。`,
+    hostNodeFallback: '托管节点',
+    clientDeviceFallback: '客户端设备',
+    platforms: {
+      macos: 'macOS',
+      windows: 'Windows',
+      linux: 'Linux',
+      ios: 'iOS',
+      android: 'Android',
+      harmonyos: 'HarmonyOS',
+      'harmonyos-pc': 'HarmonyOS PC',
+      web: 'Web'
     }
   }
 };
@@ -2345,6 +2520,103 @@ const EN: Messages = {
       emptyTitle: 'Embedded Browser',
       emptyHint: 'Enter any URL or local dev server address to browse directly inside the workbench.',
       nativeHiddenResizing: 'Native browser paused while resizing or viewing an overlay'
+    }
+  },
+  accountSync: {
+    title: 'Account & Encrypted Sync',
+    optionalDescription:
+      'Optional: sign in with the same account across Mac, Windows, and mobile for zero-knowledge end-to-end sync and remote agent control.',
+    oauthOpening: 'Opening…',
+    oauthPrompt: 'Browser opened for authorization. Paste the callback code below:',
+    oauthReopen: 'Reopen',
+    oauthCodePlaceholder: 'Paste OAuth authorization code',
+    oauthVerifying: 'Verifying…',
+    oauthComplete: 'Complete',
+    orEmailDivider: 'Or sign in with email',
+    emailLabel: 'Email address',
+    emailCodeLabel: '6-digit verification code',
+    usePassword: 'Use password',
+    useEmailCode: 'Use email code',
+    sendCode: 'Send code',
+    sendingCode: 'Sending…',
+    codeSentNotice: 'Verification code sent. Check your inbox for the 6-digit code.',
+    devCodeLabel: (code) => `Local dev code: ${code}`,
+    passwordLabel: 'Password',
+    passwordPlaceholder: 'Enter password',
+    signInOrCreate: 'Sign in / Create account',
+    signingIn: 'Signing in…',
+    selfHostedServerTitle: 'Self-hosted server URL',
+    selfHostedServerHint:
+      'Leave default for Fugue Cloud, or point to your own self-hosted Fugue Cloud instance.',
+    signOut: 'Sign out',
+    signingOut: 'Signing out…',
+    e2eeTitle: 'End-to-End Encrypted Sync',
+    e2eeReady: 'Ready',
+    e2eeLocked: 'Locked',
+    e2eePassphraseHint:
+      'Enter your sync passphrase to derive an AES-256-GCM key locally. The server only stores ciphertext and never sees your API keys or chats.',
+    e2eePassphrasePlaceholder: 'Enter E2EE sync passphrase',
+    unlockAndSync: 'Unlock & sync',
+    unlocking: 'Unlocking…',
+    unlockedNotice: 'End-to-end encryption unlocked and synced.',
+    syncedNotice: 'Encrypted sync complete.',
+    e2eeActiveLabel: 'End-to-end encryption active',
+    lastSyncedAt: (time) => `Last synced ${time}`,
+    deltaLiveCursor: (seq) => `Live sync · cursor #${seq}`,
+    deltaOutboxPending: (count) => `${count} pending in outbox`,
+    clockOffsetLabel: (ms) => `Clock offset ${ms >= 0 ? `+${ms}` : ms}ms`,
+    syncNow: 'Sync now',
+    syncing: 'Syncing…',
+    lanPairingTitle: 'LAN Direct Pairing (No Account)',
+    lanPairingSubtitle:
+      'On the same Wi-Fi, scan this QR or paste the pairing code in Fugue Go to connect directly in 1 second.',
+    lanPairingQrAlt: 'LAN direct phone pairing QR code',
+    lanPairingCopyCode: 'Copy pairing code',
+    lanPairingCopyAddress: 'Copy URL',
+    lanPairingCopied: 'Copied',
+    lanPairingUnavailableHint:
+      'Waiting for local LAN address — ensure this computer and your phone share the same Wi-Fi.',
+    cloudQrPairingTitle: 'Pair Mobile Device via QR',
+    cloudQrPairingSubtitle:
+      'Scan this QR in Fugue Go to sign in to this account instantly, or simply sign in with the same email on your phone.',
+    cloudQrPairingAlt: 'Mobile device cloud pairing QR code',
+    cloudQrPairingLoading: 'Generating one-time pairing QR…',
+    cloudQrPairingRefresh: 'Refresh QR',
+    cloudQrPairingGenerate: 'Generate pairing QR',
+    cloudQrPairingCopyLink: 'Copy pairing link',
+    cloudQrPairingCopied: 'Copied',
+    cloudQrPairingExpiresAt: (time) => `Expires at ${time}`,
+    cloudQrPairingError: 'Unable to generate pairing QR. Click to retry.',
+    devicesSectionTitle: (count) => (count > 0 ? `Logged-In Devices (${count})` : 'Logged-In Devices'),
+    relayConnected: 'Relay connected',
+    relayConnecting: 'Connecting relay',
+    relayLocalOnly: 'Local only',
+    deviceNameLabel: 'Device name',
+    hostRelayToggleTitle: 'Allow other devices to invoke local agents',
+    hostRelayToggleDesc:
+      'Lets your phone or other desktops invoke workspaces and native agents on this machine.',
+    noOtherDevices: 'Only this device is connected so far. Sign in on another device to link them.',
+    thisDeviceTag: '(This device)',
+    online: 'Online',
+    offline: 'Offline',
+    lastActiveJustNow: 'Active just now',
+    lastActiveMinutesAgo: (minutes) => `${minutes}m ago`,
+    lastActiveHoursAgo: (hours) => `${hours}h ago`,
+    lastActiveDaysAgo: (days) => `${days}d ago`,
+    revokeDevice: 'Revoke',
+    revokingDevice: 'Revoking…',
+    deviceRevokedNotice: (name) => `Removed device "${name}".`,
+    hostNodeFallback: 'Host node',
+    clientDeviceFallback: 'Client device',
+    platforms: {
+      macos: 'macOS',
+      windows: 'Windows',
+      linux: 'Linux',
+      ios: 'iOS',
+      android: 'Android',
+      harmonyos: 'HarmonyOS',
+      'harmonyos-pc': 'HarmonyOS PC',
+      web: 'Web'
     }
   }
 };

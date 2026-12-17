@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -7,45 +7,158 @@ import {
   Text,
   View
 } from 'react-native';
-import type { MobileDiffEntry, SwarmSessionSnapshot } from '../core';
-import type { MobileStrings } from '../i18n/mobile-i18n';
-import { STUDIO_METRICS, type StudioPalette } from '../theme/monochrome-studio';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import type { SwarmBoardEntry, SwarmSessionSnapshot, SwarmWorkerStatus } from '../core';
+import { formatCompactModelShortName, type MobileStrings } from '../i18n/mobile-i18n';
+import {
+  STUDIO_METRICS,
+  STUDIO_SPACING,
+  type StudioPalette
+} from '../theme/monochrome-studio';
 import { triggerSelectionHaptic, triggerWarningHaptic } from '../utils/native-bridge';
-import { CloseIcon, GitDiffIcon, SwarmNodesIcon } from './MobileIcons';
+import {
+  CheckIcon,
+  ClockIcon,
+  CloseIcon,
+  ShieldAlertIcon,
+  StopSquareIcon,
+  SwarmNodesIcon,
+  TerminalIcon
+} from './MobileIcons';
+
+export type SwarmSheetTabId = 'members' | 'board';
 
 export interface MobileSwarmSheetProps {
   visible: boolean;
-  initialTab?: 'swarm' | 'diff';
+  initialTab?: SwarmSheetTabId | 'swarm';
   palette: StudioPalette;
   t: MobileStrings;
   hapticsEnabled: boolean;
   swarm: SwarmSessionSnapshot | null | undefined;
-  diffs: MobileDiffEntry[];
   onStopAllSwarm?: () => void;
   onClose: () => void;
 }
 
+function formatCompactTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) {
+    return '0';
+  }
+  if (tokens < 1000) {
+    return String(Math.round(tokens));
+  }
+  return `${(tokens / 1000).toFixed(1)}k`;
+}
+
+function formatBoardClockTime(timestamp: number): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+    return '';
+  }
+  try {
+    const d = new Date(timestamp);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  } catch {
+    return '';
+  }
+}
+
+function renderBoardContentWithMentions(
+  content: string,
+  palette: StudioPalette
+): React.ReactNode {
+  const parts = content.split(/(@[a-zA-Z0-9_-]+)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('@') && part.length > 1) {
+      return (
+        <Text
+          key={idx}
+          style={[styles.mentionToken, { color: palette.accentTint }]}
+        >
+          {part}
+        </Text>
+      );
+    }
+    return part;
+  });
+}
+
 export function MobileSwarmSheet({
   visible,
-  initialTab = 'swarm',
+  initialTab = 'members',
   palette,
   t,
   hapticsEnabled,
   swarm,
-  diffs,
   onStopAllSwarm,
   onClose
 }: MobileSwarmSheetProps) {
-  const [tab, setTab] = useState<'swarm' | 'diff'>(initialTab);
-  const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
+  const insets = useSafeAreaInsets();
+  const safeBottomPadding = Math.max(20, insets.bottom + 12);
+  const normalizedInitial: SwarmSheetTabId =
+    initialTab === 'board' ? 'board' : 'members';
+  const [tab, setTab] = useState<SwarmSheetTabId>(normalizedInitial);
 
-  const totalAdditions = diffs.reduce((acc, d) => acc + d.additions, 0);
-  const totalDeletions = diffs.reduce((acc, d) => acc + d.deletions, 0);
+  useEffect(() => {
+    if (visible) {
+      setTab(initialTab === 'board' ? 'board' : 'members');
+    }
+  }, [visible, initialTab]);
+
+  const completedWorkersCount = useMemo(
+    () => swarm?.workers.filter((w) => w.state === 'done').length ?? 0,
+    [swarm]
+  );
+
+  const renderWorkerStateIndicator = (worker: SwarmWorkerStatus) => {
+    switch (worker.state) {
+      case 'working':
+        return (
+          <View style={styles.workerStatusBadge}>
+            <View style={[styles.statusDot, { backgroundColor: palette.emerald }]} />
+            <Text
+              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+              style={[styles.workerStateLabel, { color: palette.emerald }]}
+            >
+              {t.swarmWorkerWorkingLabel}
+            </Text>
+          </View>
+        );
+      case 'done':
+        return (
+          <View style={styles.workerStatusBadge}>
+            <CheckIcon size={13} color={palette.emerald} />
+          </View>
+        );
+      case 'error':
+        return (
+          <View style={styles.workerStatusBadge}>
+            <ShieldAlertIcon size={13} color={palette.rose} />
+          </View>
+        );
+      case 'waiting':
+      case 'stopped':
+      default:
+        return (
+          <View style={styles.workerStatusBadge}>
+            <ClockIcon size={12} color={palette.inkMuted} />
+            <Text
+              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+              style={[styles.workerStateLabel, { color: palette.inkMuted }]}
+            >
+              {worker.state}
+            </Text>
+          </View>
+        );
+    }
+  };
 
   return (
     <Modal
       visible={visible}
       transparent
+      statusBarTranslucent={true}
       animationType="slide"
       onRequestClose={onClose}
     >
@@ -54,43 +167,49 @@ export function MobileSwarmSheet({
           style={[styles.backdrop, { backgroundColor: palette.scrim }]}
           onPress={onClose}
         />
+
         <View
           style={[
             styles.sheet,
             {
               backgroundColor: palette.rail,
-              borderTopColor: palette.hairline
+              borderTopColor: palette.hairline,
+              paddingBottom: safeBottomPadding
             }
           ]}
         >
           <View style={[styles.grabber, { backgroundColor: palette.hairlineStrong }]} />
 
-          {/* Flat 2-Tab Header */}
+          {/* 2-Tab Segmented Header: Members & Progress | Board @mention */}
           <View style={styles.headerRow}>
             <View style={[styles.segmentedBar, { backgroundColor: palette.elevated }]}>
               <Pressable
                 onPress={() => {
                   triggerSelectionHaptic(hapticsEnabled);
-                  setTab('swarm');
+                  setTab('members');
                 }}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: tab === 'members' }}
                 style={[
                   styles.segmentBtn,
-                  tab === 'swarm' ? { backgroundColor: palette.field } : null
+                  tab === 'members' ? { backgroundColor: palette.field } : null
                 ]}
               >
                 <SwarmNodesIcon
                   size={14}
-                  color={tab === 'swarm' ? palette.inkPrimary : palette.inkMuted}
+                  color={tab === 'members' ? palette.inkPrimary : palette.inkMuted}
                 />
                 <Text
+                  numberOfLines={1}
+                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
                   style={[
                     styles.segmentText,
                     {
-                      color: tab === 'swarm' ? palette.inkPrimary : palette.inkSecondary
+                      color: tab === 'members' ? palette.inkPrimary : palette.inkSecondary
                     }
                   ]}
                 >
-                  {t.swarmSheetTabSwarm}
+                  {t.swarmHiveTabMembers}
                   {swarm?.workers?.length ? ` (${swarm.workers.length})` : ''}
                 </Text>
               </Pressable>
@@ -98,32 +217,42 @@ export function MobileSwarmSheet({
               <Pressable
                 onPress={() => {
                   triggerSelectionHaptic(hapticsEnabled);
-                  setTab('diff');
+                  setTab('board');
                 }}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: tab === 'board' }}
                 style={[
                   styles.segmentBtn,
-                  tab === 'diff' ? { backgroundColor: palette.field } : null
+                  tab === 'board' ? { backgroundColor: palette.field } : null
                 ]}
               >
-                <GitDiffIcon
+                <TerminalIcon
                   size={14}
-                  color={tab === 'diff' ? palette.inkPrimary : palette.inkMuted}
+                  color={tab === 'board' ? palette.inkPrimary : palette.inkMuted}
                 />
                 <Text
+                  numberOfLines={1}
+                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
                   style={[
                     styles.segmentText,
                     {
-                      color: tab === 'diff' ? palette.inkPrimary : palette.inkSecondary
+                      color: tab === 'board' ? palette.inkPrimary : palette.inkSecondary
                     }
                   ]}
                 >
-                  {t.swarmSheetTabDiff}
-                  {diffs.length > 0 ? ` (${diffs.length})` : ''}
+                  {t.swarmHiveTabBoard}
+                  {swarm?.boardMessages?.length ? ` (${swarm.boardMessages.length})` : ''}
                 </Text>
               </Pressable>
             </View>
 
-            <Pressable onPress={onClose} hitSlop={10} style={styles.closeBtn}>
+            <Pressable
+              onPress={onClose}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={t.close}
+              style={styles.closeBtn}
+            >
               <CloseIcon size={18} color={palette.inkSecondary} />
             </Pressable>
           </View>
@@ -133,182 +262,185 @@ export function MobileSwarmSheet({
             contentContainerStyle={styles.bodyContent}
             showsVerticalScrollIndicator={false}
           >
-            {tab === 'swarm' ? (
-              !swarm ? (
-                <Text style={[styles.emptyText, { color: palette.inkSecondary }]}>
-                  {t.noActiveSwarm}
-                </Text>
-              ) : (
-                <View style={styles.swarmSection}>
-                  <View style={styles.swarmMetaHeader}>
-                    <View style={styles.swarmTitleCol}>
-                      <Text style={[styles.swarmTitle, { color: palette.inkPrimary }]}>
+            {!swarm ? (
+              <Text style={[styles.emptyText, { color: palette.inkSecondary }]}>
+                {t.noActiveSwarm}
+              </Text>
+            ) : (
+              <View style={styles.swarmSection}>
+                {/* Swarm Title, Progress & Emergency Stop All Button */}
+                <View style={styles.swarmMetaHeader}>
+                  <View style={styles.swarmTitleCol}>
+                    <View style={styles.swarmTitleRow}>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.swarmTitle, { color: palette.inkPrimary }]}
+                      >
                         {swarm.title}
                       </Text>
-                      <Text style={[styles.swarmGoal, { color: palette.inkSecondary }]}>
-                        {swarm.goal}
+                      <Text
+                        maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                        style={[styles.swarmCompletedCount, { color: palette.inkMuted }]}
+                      >
+                        {t.swarmCardCompletedCount(
+                          completedWorkersCount,
+                          swarm.workers.length
+                        )}
                       </Text>
                     </View>
-                    {swarm.status === 'active' && onStopAllSwarm ? (
-                      <Pressable
-                        onPress={() => {
-                          triggerWarningHaptic(hapticsEnabled);
-                          onStopAllSwarm();
-                        }}
-                        style={[styles.stopSwarmBtn, { backgroundColor: palette.roseSoft }]}
+                    {swarm.goal ? (
+                      <Text
+                        numberOfLines={2}
+                        style={[styles.swarmGoal, { color: palette.inkSecondary }]}
                       >
-                        <Text style={[styles.stopSwarmText, { color: palette.rose }]}>
-                          {t.stopAllSwarm}
-                        </Text>
-                      </Pressable>
+                        {swarm.goal}
+                      </Text>
                     ) : null}
                   </View>
 
-                  <View style={[styles.hairline, { backgroundColor: palette.hairline }]} />
+                  {swarm.status === 'active' && onStopAllSwarm ? (
+                    <Pressable
+                      onPress={() => {
+                        triggerWarningHaptic(hapticsEnabled);
+                        onStopAllSwarm();
+                      }}
+                      hitSlop={6}
+                      accessibilityRole="button"
+                      accessibilityLabel={t.stopAllSwarm}
+                      style={[
+                        styles.stopSwarmBtn,
+                        { backgroundColor: palette.roseSoft }
+                      ]}
+                    >
+                      <StopSquareIcon size={12} color={palette.rose} />
+                      <Text
+                        maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                        style={[styles.stopSwarmText, { color: palette.rose }]}
+                      >
+                        {t.stopAllSwarm}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
 
-                  {swarm.workers.map((worker, idx) => {
-                    const dotColor =
-                      worker.state === 'working'
-                        ? palette.emerald
-                        : worker.state === 'error'
-                          ? palette.rose
-                          : worker.state === 'done'
-                            ? palette.inkPrimary
-                            : palette.inkMuted;
-                    return (
+                <View style={[styles.hairline, { backgroundColor: palette.hairline }]} />
+
+                {tab === 'members' ? (
+                  <View style={styles.listCol}>
+                    {swarm.workers.map((worker, idx) => (
                       <View key={worker.agentId}>
                         {idx > 0 ? (
-                          <View style={[styles.hairline, { backgroundColor: palette.hairline }]} />
+                          <View
+                            style={[styles.hairline, { backgroundColor: palette.hairline }]}
+                          />
                         ) : null}
                         <View style={styles.workerRow}>
                           <View style={styles.workerTop}>
                             <View style={styles.workerNameGroup}>
-                              <View style={[styles.workerDot, { backgroundColor: dotColor }]} />
-                              <Text style={[styles.workerName, { color: palette.inkPrimary }]}>
+                              {renderWorkerStateIndicator(worker)}
+                              <Text
+                                numberOfLines={1}
+                                style={[styles.workerName, { color: palette.inkPrimary }]}
+                              >
                                 @{worker.name}
                               </Text>
-                              <Text style={[styles.workerState, { color: palette.inkMuted }]}>
-                                {worker.state}
-                              </Text>
+                              {worker.modelId ? (
+                                <Text
+                                  numberOfLines={1}
+                                  maxFontSizeMultiplier={
+                                    STUDIO_METRICS.maxChromeFontMultiplier
+                                  }
+                                  style={[styles.workerModel, { color: palette.inkMuted }]}
+                                >
+                                  {formatCompactModelShortName(worker.modelId)}
+                                </Text>
+                              ) : null}
                             </View>
-                            <Text style={[styles.workerTelemetry, { color: palette.inkMuted }]}>
-                              {worker.turnsCompleted}t · {(worker.tokensUsed / 1000).toFixed(1)}k
+
+                            <Text
+                              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                              style={[
+                                styles.workerTelemetry,
+                                {
+                                  color: palette.inkMuted,
+                                  fontFamily: STUDIO_METRICS.monoFont
+                                }
+                              ]}
+                            >
+                              {worker.turnsCompleted}t ·{' '}
+                              {formatCompactTokenCount(worker.tokensUsed)} tok
                             </Text>
                           </View>
-                          <Text style={[styles.workerRole, { color: palette.inkSecondary }]}>
-                            {worker.roleDirective}
-                          </Text>
+
+                          {worker.roleDirective ? (
+                            <Text
+                              numberOfLines={2}
+                              style={[styles.workerRole, { color: palette.inkSecondary }]}
+                            >
+                              {worker.roleDirective}
+                            </Text>
+                          ) : null}
                         </View>
                       </View>
-                    );
-                  })}
-
-                  {swarm.boardMessages.length > 0 ? (
-                    <View style={styles.boardMessagesBlock}>
-                      <View style={[styles.hairline, { backgroundColor: palette.hairline }]} />
-                      {swarm.boardMessages.slice(-4).map((entry) => (
-                        <View key={entry.seq} style={styles.boardEntry}>
-                          <Text style={[styles.boardAuthor, { color: palette.inkPrimary }]}>
-                            @{entry.authorName}
-                          </Text>
-                          <Text
-                            numberOfLines={3}
-                            style={[styles.boardContent, { color: palette.inkSecondary }]}
-                          >
-                            {entry.content}
-                          </Text>
-                        </View>
-                      ))}
-                    </View>
-                  ) : null}
-                </View>
-              )
-            ) : diffs.length === 0 ? (
-              <Text style={[styles.emptyText, { color: palette.inkSecondary }]}>
-                {t.noDiffsYet}
-              </Text>
-            ) : (
-              <View style={styles.diffList}>
-                <View style={styles.diffSummaryBar}>
-                  <Text style={[styles.diffAddText, { color: palette.emerald }]}>
-                    +{totalAdditions}
+                    ))}
+                  </View>
+                ) : swarm.boardMessages.length === 0 ? (
+                  <Text style={[styles.emptyText, { color: palette.inkSecondary }]}>
+                    {t.swarmHiveTabBoard}
                   </Text>
-                  <Text style={[styles.diffDelText, { color: palette.rose }]}>
-                    -{totalDeletions}
-                  </Text>
-                </View>
-
-                {diffs.map((item, idx) => {
-                  const isOpen = expandedDiffId === item.id || (expandedDiffId === null && idx === 0);
-                  const lines = item.diffPreview.split('\n').slice(0, 80);
-                  return (
-                    <View key={item.id} style={styles.diffItemBlock}>
-                      {idx > 0 ? (
-                        <View style={[styles.hairline, { backgroundColor: palette.hairline }]} />
-                      ) : null}
-                      <Pressable
-                        onPress={() => {
-                          triggerSelectionHaptic(hapticsEnabled);
-                          setExpandedDiffId(isOpen ? '__closed__' : item.id);
-                        }}
-                        style={styles.diffFileHeader}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            styles.diffFilePath,
-                            {
-                              color: palette.inkPrimary,
-                              fontFamily: STUDIO_METRICS.monoFont
-                            }
-                          ]}
-                        >
-                          {item.filePath}
-                        </Text>
-                        <View style={styles.diffCountsGroup}>
-                          <Text style={[styles.diffAddText, { color: palette.emerald }]}>
-                            +{item.additions}
-                          </Text>
-                          <Text style={[styles.diffDelText, { color: palette.rose }]}>
-                            -{item.deletions}
-                          </Text>
-                        </View>
-                      </Pressable>
-
-                      {isOpen ? (
-                        <View style={[styles.diffCodeSurface, { backgroundColor: palette.codeSurface }]}>
-                          {lines.map((line, lIdx) => {
-                            const isAdd = line.startsWith('+') && !line.startsWith('+++');
-                            const isDel = line.startsWith('-') && !line.startsWith('---');
-                            return (
+                ) : (
+                  <View style={styles.listCol}>
+                    {swarm.boardMessages.map((entry: SwarmBoardEntry, idx: number) => (
+                      <View key={entry.seq}>
+                        {idx > 0 ? (
+                          <View
+                            style={[styles.hairline, { backgroundColor: palette.hairline }]}
+                          />
+                        ) : null}
+                        <View style={styles.boardEntryRow}>
+                          <View style={styles.boardMetaTop}>
+                            <View style={styles.boardAuthorGroup}>
                               <Text
-                                key={lIdx}
                                 style={[
-                                  styles.diffCodeLine,
+                                  styles.boardSeq,
                                   {
-                                    fontFamily: STUDIO_METRICS.monoFont,
-                                    color: isAdd
-                                      ? palette.emerald
-                                      : isDel
-                                        ? palette.rose
-                                        : palette.inkSecondary,
-                                    backgroundColor: isAdd
-                                      ? palette.emeraldSoft
-                                      : isDel
-                                        ? palette.roseSoft
-                                        : 'transparent'
+                                    color: palette.inkMuted,
+                                    fontFamily: STUDIO_METRICS.monoFont
                                   }
                                 ]}
                               >
-                                {line}
+                                #{entry.seq}
                               </Text>
-                            );
-                          })}
+                              <Text
+                                style={[styles.boardAuthor, { color: palette.inkPrimary }]}
+                              >
+                                @{entry.authorName}
+                              </Text>
+                            </View>
+                            <Text
+                              style={[
+                                styles.boardTimestamp,
+                                {
+                                  color: palette.inkMuted,
+                                  fontFamily: STUDIO_METRICS.monoFont
+                                }
+                              ]}
+                            >
+                              {formatBoardClockTime(entry.timestamp)}
+                            </Text>
+                          </View>
+
+                          <Text
+                            selectable
+                            style={[styles.boardContent, { color: palette.inkSecondary }]}
+                          >
+                            {renderBoardContentWithMentions(entry.content, palette)}
+                          </Text>
                         </View>
-                      ) : null}
-                    </View>
-                  );
-                })}
+                      </View>
+                    ))}
+                  </View>
+                )}
               </View>
             )}
           </ScrollView>
@@ -327,93 +459,108 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject
   },
   sheet: {
-    maxHeight: '82%',
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
+    maxHeight: '84%',
+    borderTopLeftRadius: STUDIO_METRICS.radiusLg,
+    borderTopRightRadius: STUDIO_METRICS.radiusLg,
     borderTopWidth: STUDIO_METRICS.hairlineWidth,
-    paddingBottom: 28
+    paddingBottom: STUDIO_SPACING.section
   },
   grabber: {
     alignSelf: 'center',
     width: 36,
     height: 4,
     borderRadius: 2,
-    marginTop: 10
+    marginTop: STUDIO_SPACING.md
   },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingTop: 14,
-    paddingBottom: 10,
-    gap: 10
+    paddingHorizontal: STUDIO_SPACING.xl,
+    paddingTop: STUDIO_SPACING.lg,
+    paddingBottom: STUDIO_SPACING.md,
+    gap: STUDIO_SPACING.md
   },
   segmentedBar: {
     flex: 1,
     flexDirection: 'row',
     borderRadius: STUDIO_METRICS.radiusMd,
-    padding: 3
+    padding: STUDIO_SPACING.xs
   },
   segmentBtn: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    height: 34,
+    height: 36,
     borderRadius: STUDIO_METRICS.radiusSm,
-    gap: 6
+    paddingHorizontal: STUDIO_SPACING.sm,
+    gap: STUDIO_SPACING.sm
   },
   segmentText: {
-    fontSize: 13,
-    fontWeight: '600'
+    fontSize: 12.5,
+    fontWeight: '600',
+    flexShrink: 1
   },
   closeBtn: {
-    width: 36,
-    height: 36,
+    width: 40,
+    height: 40,
     alignItems: 'center',
     justifyContent: 'center'
   },
   body: {
-    paddingHorizontal: 18
+    paddingHorizontal: STUDIO_SPACING.xl
   },
   bodyContent: {
-    paddingBottom: 16
+    paddingBottom: STUDIO_SPACING.xl
   },
   emptyText: {
     fontSize: 14,
     lineHeight: 20,
-    paddingVertical: 28,
+    paddingVertical: STUDIO_SPACING.section,
     textAlign: 'center'
   },
   swarmSection: {
-    gap: 6
+    gap: STUDIO_SPACING.xs
   },
   swarmMetaHeader: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 12,
-    paddingVertical: 6
+    gap: STUDIO_SPACING.lg,
+    paddingVertical: STUDIO_SPACING.sm
   },
   swarmTitleCol: {
     flex: 1,
-    gap: 3
+    gap: STUDIO_SPACING.xs,
+    minWidth: 0
+  },
+  swarmTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: STUDIO_SPACING.md
   },
   swarmTitle: {
     fontSize: 15.5,
-    fontWeight: '600'
+    fontWeight: '600',
+    flexShrink: 1
+  },
+  swarmCompletedCount: {
+    fontSize: 12,
+    fontVariant: ['tabular-nums']
   },
   swarmGoal: {
     fontSize: 13,
     lineHeight: 18
   },
   stopSwarmBtn: {
-    minHeight: 34,
-    paddingHorizontal: 11,
+    minHeight: 40,
+    paddingHorizontal: STUDIO_SPACING.lg,
     borderRadius: STUDIO_METRICS.radiusSm,
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center'
+    justifyContent: 'center',
+    gap: STUDIO_SPACING.sm
   },
   stopSwarmText: {
     fontSize: 12.5,
@@ -421,104 +568,90 @@ const styles = StyleSheet.create({
   },
   hairline: {
     height: STUDIO_METRICS.hairlineWidth,
-    marginVertical: 8
+    marginVertical: STUDIO_SPACING.md
+  },
+  listCol: {
+    gap: STUDIO_SPACING.xs
   },
   workerRow: {
-    paddingVertical: 6,
-    gap: 4
+    paddingVertical: STUDIO_SPACING.xs,
+    gap: STUDIO_SPACING.xs
   },
   workerTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between'
+    justifyContent: 'space-between',
+    gap: STUDIO_SPACING.md
   },
   workerNameGroup: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7
+    gap: STUDIO_SPACING.sm,
+    minWidth: 0
   },
-  workerDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 3.5
+  workerStatusBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: STUDIO_SPACING.xs
+  },
+  statusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3
+  },
+  workerStateLabel: {
+    fontSize: 11.5,
+    fontWeight: '600'
   },
   workerName: {
     fontSize: 14,
-    fontWeight: '600'
+    fontWeight: '600',
+    flexShrink: 1
   },
-  workerState: {
-    fontSize: 12,
-    textTransform: 'uppercase'
+  workerModel: {
+    fontSize: 11.5
   },
   workerTelemetry: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontVariant: ['tabular-nums']
   },
   workerRole: {
     fontSize: 13,
     lineHeight: 18
   },
-  boardMessagesBlock: {
-    gap: 6
+  boardEntryRow: {
+    paddingVertical: STUDIO_SPACING.xs,
+    gap: STUDIO_SPACING.xs
   },
-  boardEntry: {
-    paddingVertical: 4,
-    gap: 2
-  },
-  boardAuthor: {
-    fontSize: 12.5,
-    fontWeight: '600'
-  },
-  boardContent: {
-    fontSize: 12.5,
-    lineHeight: 17
-  },
-  diffList: {
-    gap: 4
-  },
-  diffSummaryBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingVertical: 4
-  },
-  diffItemBlock: {
-    gap: 6
-  },
-  diffFileHeader: {
+  boardMetaTop: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    minHeight: 40,
-    gap: 10
+    gap: STUDIO_SPACING.md
   },
-  diffFilePath: {
-    fontSize: 13,
-    flex: 1
-  },
-  diffCountsGroup: {
+  boardAuthorGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8
+    gap: STUDIO_SPACING.sm
   },
-  diffAddText: {
-    fontSize: 12.5,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums']
-  },
-  diffDelText: {
-    fontSize: 12.5,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums']
-  },
-  diffCodeSurface: {
-    borderRadius: STUDIO_METRICS.radiusSm,
-    paddingVertical: 8,
-    overflow: 'hidden'
-  },
-  diffCodeLine: {
+  boardSeq: {
     fontSize: 11.5,
-    lineHeight: 17,
-    paddingHorizontal: 10
+    fontVariant: ['tabular-nums']
+  },
+  boardAuthor: {
+    fontSize: 13,
+    fontWeight: '600'
+  },
+  boardTimestamp: {
+    fontSize: 11.5,
+    fontVariant: ['tabular-nums']
+  },
+  boardContent: {
+    fontSize: 13,
+    lineHeight: 19
+  },
+  mentionToken: {
+    fontWeight: '600'
   }
 });

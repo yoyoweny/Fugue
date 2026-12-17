@@ -1,6 +1,6 @@
 {
   "name": "@fugue/cloud",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -15,7 +15,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/server-main.js",
-    "test": "vitest run"
+    "test": "vitest run --root ../.. services/cloud/src/cloud.test.ts"
   },
   "dependencies": {
     "@fugue/protocol": "workspace:*"

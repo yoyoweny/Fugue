@@ -6,34 +6,50 @@ import {
   randomBytes,
   randomUUID
 } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { hostname } from 'node:os';
+import { hostname, networkInterfaces } from 'node:os';
 import path from 'node:path';
 import {
+  ALL_CLOUD_DEVICE_PLATFORMS,
   ALL_CLOUD_SYNC_DOMAINS,
+  buildScopedModelKey,
   type AgentInstanceSummary,
   type CanonicalMessage,
   type CloudAuthProvider,
   type CloudAuthSession,
+  type CloudClockSyncResponse,
   type CloudCompleteOAuthRpcParams,
   type CloudCompleteOAuthRpcResult,
   type CloudConnectionStatus,
+  type CloudCreatePairTokenRpcResult,
+  type CloudDeltaPullResponse,
+  type CloudDeltaPushRequest,
+  type CloudDeltaPushResponse,
   type CloudDeviceEngineCapability,
   type CloudDevicePlatform,
   type CloudDeviceSummary,
   type CloudGetStatusRpcResult,
+  type CloudLanPairingInfo,
   type CloudLogoutRpcResult,
   type CloudProxyRemoteRpcParams,
   type CloudProxyRemoteRpcResult,
   type CloudRelayFrame,
   type CloudRequestEmailCodeRpcParams,
   type CloudRequestEmailCodeRpcResult,
+  type CloudRevokeDeviceRpcParams,
+  type CloudRevokeDeviceRpcResult,
   type CloudSetHostRelayRpcParams,
   type CloudSetHostRelayRpcResult,
   type CloudStartOAuthRpcParams,
   type CloudStartOAuthRpcResult,
+  type CloudSyncConversationEventType,
   type CloudSyncDomain,
+  type CloudSyncEventPushInput,
+  type CloudSyncEventRecord,
+  type CloudSyncItemKind,
+  type CloudSyncItemPushInput,
+  type CloudSyncItemRecord,
   type CloudSyncNowRpcResult,
   type CloudSyncPullResponse,
   type CloudSyncPushRequest,
@@ -48,27 +64,241 @@ import {
   type EventEnvelope,
   type ExecutionPermissionPolicy,
   type GeneralUserPreferences,
-  type ProviderModelConfigItem
+  type ProviderFamily,
+  type ProviderModelConfigItem,
+  type ReasoningEffortLevel,
+  type SyncedConversationMessagePayload,
+  type SyncedConversationMetaPayload
 } from '@fugue/protocol';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
   OrchestratorValidationError,
   type LocalWorkspaceOrchestrator
 } from './orchestrator.js';
-import type { LocalProviderVault } from './provider-vault.js';
+import {
+  normalizeProviderId,
+  requireProvider,
+  type LocalProviderVault
+} from './provider-vault.js';
 import type { RuntimeSettingsStore } from './runtime-config.js';
 import type { SkillsManager } from './skills-manager.js';
+import { isInternalSystemUserPromptText } from './store.js';
 
-export const DEFAULT_CLOUD_SERVER_URL = 'https://cloud.fugue.app';
+declare const __FUGUE_BUILD_CLOUD_SERVER_URL__: string | undefined;
+
+export const LEGACY_PLACEHOLDER_CLOUD_SERVER_URL = 'https://cloud.fugue.app';
+
+export function resolveDefaultCloudServerUrl(): string {
+  const envUrl =
+    typeof process !== 'undefined' && process.env
+      ? process.env.FUGUE_CLOUD_SERVER_URL?.trim() || process.env.FUGUE_CLOUD_URL?.trim()
+      : undefined;
+  if (envUrl && envUrl.length > 0) {
+    return envUrl.replace(/\/+$/, '');
+  }
+  const buildUrl =
+    typeof __FUGUE_BUILD_CLOUD_SERVER_URL__ !== 'undefined' &&
+    typeof __FUGUE_BUILD_CLOUD_SERVER_URL__ === 'string'
+      ? __FUGUE_BUILD_CLOUD_SERVER_URL__.trim()
+      : '';
+  if (buildUrl.length > 0) {
+    return buildUrl.replace(/\/+$/, '');
+  }
+  return LEGACY_PLACEHOLDER_CLOUD_SERVER_URL;
+}
+
+export const DEFAULT_CLOUD_SERVER_URL: string = resolveDefaultCloudServerUrl();
 export const E2EE_PBKDF2_ITERATIONS = 210_000;
 export const E2EE_KEY_BYTES = 32;
+export const REMOTE_SYNC_EVENT_RUN_PREFIX = 'sync_remote_';
 const DEFAULT_REMOTE_RPC_TIMEOUT_MS = 30_000;
+const MAX_APPLIED_EVENT_IDS = 2_048;
 const DEFAULT_OAUTH_PROVIDERS: readonly CloudAuthProvider[] = [
   'email',
   'github',
   'google',
   'apple'
 ];
+const VALID_DEVICE_PLATFORMS = new Set<string>(ALL_CLOUD_DEVICE_PLATFORMS);
+
+export interface LwwVersionStamp {
+  calibratedTsMs: number;
+  deviceId: string;
+}
+
+/**
+ * Deterministic Last-Write-Wins (LWW) total order across `(calibratedTsMs, deviceId)`.
+ * Returns `> 0` when `a` is strictly newer than `b`, `< 0` when older, and `0` when equal.
+ */
+export function compareLwwTimestamps(a: LwwVersionStamp, b: LwwVersionStamp): number {
+  if (a.calibratedTsMs !== b.calibratedTsMs) {
+    return a.calibratedTsMs - b.calibratedTsMs;
+  }
+  return a.deviceId.localeCompare(b.deviceId);
+}
+
+/**
+ * Checks whether an IPv4 address belongs to a private RFC-1918 LAN subnet (`10/8`, `172.16/12`, `192.168/16`).
+ */
+export function isPrivateLanIpv4(ip: string): boolean {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  const nums = parts.map((segment) => {
+    if (!/^\d{1,3}$/.test(segment)) {
+      return -1;
+    }
+    return Number.parseInt(segment, 10);
+  });
+  if (nums.some((n) => n < 0 || n > 255)) {
+    return false;
+  }
+  const a = nums[0]!;
+  const b = nums[1]!;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+/**
+ * Detects the primary non-internal IPv4 LAN address of the current desktop machine
+ * for zero-account Wi-Fi QR pairing (`fugue://lan?...`).
+ */
+export function detectPrimaryLanIpv4(
+  interfacesOverride?: ReturnType<typeof networkInterfaces>
+): string | undefined {
+  const ifaces = interfacesOverride ?? networkInterfaces();
+  const fallbackCandidates: string[] = [];
+
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!entries) continue;
+    const lowerName = name.toLowerCase();
+    // Deprioritize virtual bridge/tunnel interfaces behind physical Wi-Fi / Ethernet NICs.
+    const isVirtual =
+      lowerName.startsWith('utun') ||
+      lowerName.startsWith('tun') ||
+      lowerName.startsWith('tap') ||
+      lowerName.startsWith('docker') ||
+      lowerName.startsWith('br-') ||
+      lowerName.startsWith('veth') ||
+      lowerName.startsWith('vmnet') ||
+      lowerName.startsWith('vboxnet') ||
+      lowerName.includes('wsl');
+
+    for (const entry of entries) {
+      const family = String(entry.family);
+      if (entry.internal || (family !== 'IPv4' && family !== '4')) {
+        continue;
+      }
+      const addr = entry.address.trim();
+      if (!isPrivateLanIpv4(addr)) {
+        continue;
+      }
+      if (!isVirtual) {
+        return addr;
+      }
+      fallbackCandidates.push(addr);
+    }
+  }
+
+  return fallbackCandidates[0];
+}
+
+export interface StrippedSyncTranscriptEntry {
+  messageId: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAtMs: number;
+}
+
+/**
+ * Extracts clean user prompts and final assistant answers from canonical session history,
+ * stripping intermediate `thinking` blocks and `tool_call` / `tool_result` logs (`v0.8.0`).
+ */
+export function stripCanonicalMessagesForSync(
+  messages: readonly CanonicalMessage[]
+): StrippedSyncTranscriptEntry[] {
+  const result: StrippedSyncTranscriptEntry[] = [];
+  let pendingAssistantGroup: CanonicalMessage[] = [];
+
+  const flushAssistantGroup = (): void => {
+    if (pendingAssistantGroup.length === 0) {
+      return;
+    }
+    // Prefer terminal assistant turns without tool_call blocks; fall back to the last text-bearing turn.
+    let chosen: CanonicalMessage | undefined;
+    for (let i = pendingAssistantGroup.length - 1; i >= 0; i -= 1) {
+      const candidate = pendingAssistantGroup[i]!;
+      const hasToolCall = candidate.blocks.some((b) => b.type === 'tool_call');
+      const hasText = candidate.blocks.some((b) => b.type === 'text' && b.text.trim().length > 0);
+      if (!hasToolCall && hasText) {
+        chosen = candidate;
+        break;
+      }
+    }
+    if (!chosen) {
+      for (let i = pendingAssistantGroup.length - 1; i >= 0; i -= 1) {
+        const candidate = pendingAssistantGroup[i]!;
+        if (candidate.blocks.some((b) => b.type === 'text' && b.text.trim().length > 0)) {
+          chosen = candidate;
+          break;
+        }
+      }
+    }
+    pendingAssistantGroup = [];
+    if (!chosen) {
+      return;
+    }
+    const cleanText = chosen.blocks
+      .filter((b): b is Extract<CanonicalMessage['blocks'][number], { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+    if (cleanText.length > 0) {
+      result.push({
+        messageId: chosen.id,
+        role: 'assistant',
+        text: cleanText,
+        createdAtMs: chosen.createdAt
+      });
+    }
+  };
+
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      const hasOnlyToolResults =
+        msg.blocks.length > 0 && msg.blocks.every((b) => b.type === 'tool_result');
+      if (hasOnlyToolResults) {
+        continue;
+      }
+      flushAssistantGroup();
+      const userText = msg.blocks
+        .filter((b): b is Extract<CanonicalMessage['blocks'][number], { type: 'text' }> => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n')
+        .trim();
+      if (!userText || isInternalSystemUserPromptText(userText)) {
+        continue;
+      }
+      result.push({
+        messageId: msg.id,
+        role: 'user',
+        text: userText,
+        createdAtMs: msg.createdAt
+      });
+      continue;
+    }
+
+    if (msg.role === 'assistant') {
+      pendingAssistantGroup.push(msg);
+    }
+  }
+
+  flushAssistantGroup();
+  return result;
+}
 
 export interface RelayWebSocketLike {
   readonly readyState: number;
@@ -100,7 +330,7 @@ export type CloudFetchLike = (
 }>;
 
 interface PersistedCloudMetadata {
-  version: 1;
+  version: 2;
   deviceId: string;
   deviceName: string;
   serverUrl: string;
@@ -109,11 +339,45 @@ interface PersistedCloudMetadata {
   keyFingerprint?: string;
   lastSyncedAt?: number;
   domainRevisions: Partial<Record<CloudSyncDomain, number>>;
+  syncCursorSeq: number;
+  clockOffsetMs: number;
+  itemVersions: Record<string, LwwVersionStamp>;
+  itemDigests: Record<string, string>;
+  syncedConversationIds: string[];
+  appliedEventIds: string[];
 }
 
 interface StandaloneSyncedAgentRecord {
   agent: AgentInstanceSummary;
   messages: CanonicalMessage[];
+}
+
+interface PendingOutboxItemEntry {
+  itemKind: CloudSyncItemKind;
+  itemKey: string;
+  calibratedTsMs: number;
+  deviceId: string;
+  deleted?: boolean;
+  payload: unknown;
+  digest: string;
+}
+
+interface PendingOutboxEventEntry {
+  eventId: string;
+  conversationId: string;
+  eventType: CloudSyncConversationEventType;
+  calibratedTsMs: number;
+  deviceId: string;
+  payload: unknown;
+}
+
+class CloudHttpStatusError extends OrchestratorValidationError {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
 }
 
 export interface CloudConnectorOptions {
@@ -128,10 +392,16 @@ export interface CloudConnectorOptions {
   getDeviceEngines?: () => Promise<CloudDeviceEngineCapability[]> | CloudDeviceEngineCapability[];
   /** Supplies live active run count advertised in `relay.hello`. */
   getActiveRunCount?: () => number;
+  /** Supplies zero-account LAN direct pairing coordinates (`fugue://lan?...`) when gateway is listening. */
+  getLanPairingInfo?: (deviceName: string) => CloudLanPairingInfo | undefined;
   /** Executes incoming `relay.rpc_request` frames against local `gateway` RPC handlers. */
   dispatchLocalRpc?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
   /** Optional listener invoked when a remote Host Node streams a `relay.event` to this client. */
   onRemoteRelayEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
+  /** Optional callback invoked when remote `sync.delta` updates a standalone session's canonical messages. */
+  onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
+  /** Optional callback invoked when remote `sync.delta` upserts or removes a configured model profile. */
+  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
   /** Optional HTTP fetch override for deterministic offline unit/E2E tests. */
   fetchImpl?: CloudFetchLike;
   /** Optional WebSocket factory override for deterministic offline unit/E2E tests. */
@@ -181,6 +451,14 @@ function computeKeyFingerprint(key: Buffer): string {
   return createHash('sha256').update(key).digest('hex').slice(0, 16);
 }
 
+function computePayloadDigest(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function itemCompositeKey(itemKind: CloudSyncItemKind, itemKey: string): string {
+  return `${itemKind}:${itemKey}`;
+}
+
 function pbkdf2Sha256Async(passphrase: string, salt: Buffer): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     pbkdf2(
@@ -202,7 +480,7 @@ function pbkdf2Sha256Async(passphrase: string, salt: Buffer): Promise<Buffer> {
 
 /**
  * Derives a 256-bit AES-GCM key from the user's sync passphrase using `PBKDF2-SHA256`
- * with 210,000 iterations (`v0.7.0` Zero-Knowledge E2EE Sync).
+ * with 210,000 iterations (`v0.7.0+` Zero-Knowledge E2EE Sync).
  */
 export async function deriveE2eeKey(
   passphrase: string,
@@ -333,12 +611,18 @@ function isRecord(val: unknown): val is Record<string, unknown> {
 function loadCloudMetadataSync(filePath: string, defaultServerUrl: string): PersistedCloudMetadata {
   const fallbackName = hostname().trim() || 'Fugue Desktop';
   const fallback: PersistedCloudMetadata = {
-    version: 1,
+    version: 2,
     deviceId: `dev_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
     deviceName: fallbackName,
     serverUrl: defaultServerUrl,
     hostRelayEnabled: false,
-    domainRevisions: {}
+    domainRevisions: {},
+    syncCursorSeq: 0,
+    clockOffsetMs: 0,
+    itemVersions: {},
+    itemDigests: {},
+    syncedConversationIds: [],
+    appliedEventIds: []
   };
 
   let raw: string;
@@ -376,15 +660,64 @@ function loadCloudMetadataSync(filePath: string, defaultServerUrl: string): Pers
       }
     }
     let serverUrl = defaultServerUrl;
+    let upgradedLegacyServerUrl = false;
     if (typeof parsed.serverUrl === 'string' && parsed.serverUrl.trim().length > 0) {
       try {
-        serverUrl = normalizeServerUrl(parsed.serverUrl, defaultServerUrl);
+        const normalizedPersisted = normalizeServerUrl(parsed.serverUrl, defaultServerUrl);
+        if (
+          normalizedPersisted === LEGACY_PLACEHOLDER_CLOUD_SERVER_URL &&
+          defaultServerUrl !== LEGACY_PLACEHOLDER_CLOUD_SERVER_URL
+        ) {
+          serverUrl = defaultServerUrl;
+          upgradedLegacyServerUrl = true;
+        } else {
+          serverUrl = normalizedPersisted;
+        }
       } catch {
         serverUrl = defaultServerUrl;
       }
     }
-    return {
-      version: 1,
+
+    const itemVersions: Record<string, LwwVersionStamp> = {};
+    if (isRecord(parsed.itemVersions)) {
+      for (const [k, v] of Object.entries(parsed.itemVersions)) {
+        if (
+          isRecord(v) &&
+          typeof v.calibratedTsMs === 'number' &&
+          Number.isFinite(v.calibratedTsMs) &&
+          typeof v.deviceId === 'string' &&
+          v.deviceId.trim().length > 0
+        ) {
+          itemVersions[k] = {
+            calibratedTsMs: v.calibratedTsMs,
+            deviceId: v.deviceId.trim()
+          };
+        }
+      }
+    }
+
+    const itemDigests: Record<string, string> = {};
+    if (isRecord(parsed.itemDigests)) {
+      for (const [k, v] of Object.entries(parsed.itemDigests)) {
+        if (typeof v === 'string' && v.length > 0) {
+          itemDigests[k] = v;
+        }
+      }
+    }
+
+    const syncedConversationIds = Array.isArray(parsed.syncedConversationIds)
+      ? parsed.syncedConversationIds.filter(
+          (id): id is string => typeof id === 'string' && id.trim().length > 0
+        )
+      : [];
+    const appliedEventIds = Array.isArray(parsed.appliedEventIds)
+      ? parsed.appliedEventIds
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          .slice(-MAX_APPLIED_EVENT_IDS)
+      : [];
+
+    const loadedMeta: PersistedCloudMetadata = {
+      version: 2,
       deviceId:
         typeof parsed.deviceId === 'string' && parsed.deviceId.trim().length >= 4
           ? parsed.deviceId.trim()
@@ -404,8 +737,34 @@ function loadCloudMetadataSync(filePath: string, defaultServerUrl: string): Pers
       ...(typeof parsed.lastSyncedAt === 'number' && Number.isFinite(parsed.lastSyncedAt)
         ? { lastSyncedAt: parsed.lastSyncedAt }
         : {}),
-      domainRevisions
+      domainRevisions,
+      syncCursorSeq:
+        typeof parsed.syncCursorSeq === 'number' &&
+        Number.isSafeInteger(parsed.syncCursorSeq) &&
+        parsed.syncCursorSeq >= 0
+          ? parsed.syncCursorSeq
+          : 0,
+      clockOffsetMs:
+        typeof parsed.clockOffsetMs === 'number' && Number.isFinite(parsed.clockOffsetMs)
+          ? Math.round(parsed.clockOffsetMs)
+          : 0,
+      itemVersions,
+      itemDigests,
+      syncedConversationIds,
+      appliedEventIds
     };
+    if (upgradedLegacyServerUrl) {
+      try {
+        const tmp = `${filePath}.${randomUUID()}.tmp`;
+        writeFileSync(tmp, JSON.stringify(loadedMeta, null, 2), { mode: 0o600, flag: 'wx' });
+        chmodSync(tmp, 0o600);
+        renameSync(tmp, filePath);
+        chmodSync(filePath, 0o600);
+      } catch {
+        // Best-effort persistence of upgraded default serverUrl.
+      }
+    }
+    return loadedMeta;
   } catch {
     return fallback;
   }
@@ -461,6 +820,37 @@ function extractCloudAuthSession(raw: unknown, serverUrl: string): CloudAuthSess
   };
 }
 
+function normalizeRemoteDeviceSummary(raw: unknown): CloudDeviceSummary | undefined {
+  if (!isRecord(raw) || typeof raw.deviceId !== 'string' || !raw.deviceId.trim()) {
+    return undefined;
+  }
+  const rawPlatform = typeof raw.platform === 'string' ? raw.platform.trim() : 'web';
+  const platform: CloudDevicePlatform = VALID_DEVICE_PLATFORMS.has(rawPlatform)
+    ? (rawPlatform as CloudDevicePlatform)
+    : 'web';
+  return {
+    deviceId: raw.deviceId.trim(),
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : raw.deviceId.trim(),
+    platform,
+    isHostNode: raw.isHostNode === true,
+    online: raw.online === true,
+    lastSeenAt:
+      typeof raw.lastSeenAt === 'number' && Number.isFinite(raw.lastSeenAt)
+        ? raw.lastSeenAt
+        : Date.now(),
+    activeRunCount:
+      typeof raw.activeRunCount === 'number' && Number.isFinite(raw.activeRunCount)
+        ? Math.max(0, Math.floor(raw.activeRunCount))
+        : 0,
+    engines: Array.isArray(raw.engines)
+      ? (raw.engines as CloudDeviceEngineCapability[])
+      : [],
+    ...(typeof raw.appVersion === 'string' && raw.appVersion.trim()
+      ? { appVersion: raw.appVersion.trim() }
+      : {})
+  };
+}
+
 const BLOCKED_RELAY_RPC_PREFIXES: readonly string[] = ['cloud.'];
 const BLOCKED_RELAY_RPC_METHODS = new Set<string>([
   'provider.setCredential',
@@ -468,14 +858,15 @@ const BLOCKED_RELAY_RPC_METHODS = new Set<string>([
 ]);
 
 /**
- * Local daemon Cloud E2EE Sync & Host-Node WebSocket Relay Connector (`v0.7.0`).
+ * Local daemon Cloud Lock-Free Delta Sync, Zero-Knowledge E2EE & Host-Node Relay Connector (`v0.8.0`).
  *
- * - Persists sensitive `CloudAuthSession` tokens encrypted inside `LocalProviderVault`.
- * - Encrypts/decrypts all 4 sync domains (`providers_and_models`, `skills_and_memory`,
- *   `preferences`, `standalone_sessions`) client-side with `PBKDF2-SHA256` (210k) + `AES-256-GCM`.
- * - Maintains an opt-in auto-reconnecting `/v1/relay` WebSocket advertising live ACP/Native
- *   engine capabilities, serving `relay.rpc_request` against local gateway handlers, and
- *   streaming live `EventEnvelope`s to mobile and secondary desktop devices.
+ * - Calibrates NTP-style `clockOffsetMs` via `GET /v1/time`, `/v1/delta/*`, and `relay.pong`.
+ * - Pushes/pulls per-item millisecond LWW records (`provider`, `model`, `skill`, `memory`,
+ *   `preference`, `conversation_meta`) and stripped real-time standalone conversation messages
+ *   (`message.user`, `message.assistant_result`) via `/v1/delta/*` + live WS `sync.delta`,
+ *   with automatic fallback to legacy `v0.7.0` `/v1/sync` servers.
+ * - Supports multi-instance device revocation (`DELETE /v1/devices/:id`) and zero-account
+ *   LAN direct pairing (`status.lanPairing` -> `fugue://lan?...`).
  */
 export class CloudConnector {
   private readonly filePath: string;
@@ -486,17 +877,29 @@ export class CloudConnector {
   private readonly appVersion: string;
   private readonly getDeviceEnginesFn?: CloudConnectorOptions['getDeviceEngines'];
   private readonly getActiveRunCountFn?: () => number;
+  private getLanPairingInfoFn?: (deviceName: string) => CloudLanPairingInfo | undefined;
   private dispatchLocalRpcFn?: (
     method: string,
     params: Record<string, unknown>
   ) => Promise<unknown>;
   private readonly onRemoteRelayEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
+  private readonly onStandaloneSessionSynced?: (
+    agentId: string,
+    messages: CanonicalMessage[]
+  ) => void;
+  private readonly onModelConfigSynced?: (
+    item: ProviderModelConfigItem,
+    deleted: boolean
+  ) => void;
   private readonly fetchImpl: CloudFetchLike;
   private readonly webSocketFactory: RelayWebSocketFactory;
   private readonly nowFn: () => number;
 
   private meta: PersistedCloudMetadata;
   private metaWriteQueue: Promise<void> = Promise.resolve();
+  private syncQueue: Promise<void> = Promise.resolve();
+  private lastIssuedCalibratedTsMs = 0;
+
   private unlockedE2ee?: {
     passphrase: string;
     key: Buffer;
@@ -506,6 +909,16 @@ export class CloudConnector {
   private availableOAuthProviders: CloudAuthProvider[] = [...DEFAULT_OAUTH_PROVIDERS];
   private remoteDevices: CloudDeviceSummary[] = [];
   private lastError?: string;
+
+  private readonly pendingItemOutbox = new Map<string, PendingOutboxItemEntry>();
+  private readonly pendingEventOutbox: PendingOutboxEventEntry[] = [];
+  private readonly pendingOutboxEventIds = new Set<string>();
+  private readonly appliedEventIdSet = new Set<string>();
+  private readonly activeStandaloneRunText = new Map<
+    string,
+    { agentId: string; text: string }
+  >();
+  private deltaEndpointSupported: boolean | undefined;
 
   private relaySocket?: RelayWebSocketLike;
   private relayConnected = false;
@@ -525,23 +938,30 @@ export class CloudConnector {
   >();
 
   constructor(options: CloudConnectorOptions) {
-    const defaultUrl = normalizeServerUrl(options.defaultServerUrl, DEFAULT_CLOUD_SERVER_URL);
+    const defaultUrl = normalizeServerUrl(
+      options.defaultServerUrl,
+      resolveDefaultCloudServerUrl()
+    );
     this.filePath = path.resolve(options.dataDir, 'cloud-state.json');
     this.orchestrator = options.orchestrator;
     this.providerVault = options.providerVault;
     this.runtimeSettings = options.runtimeSettings;
     this.skillsManager = options.skillsManager;
-    this.appVersion = options.appVersion ?? '0.7.0';
+    this.appVersion = options.appVersion ?? '0.8.0';
     this.getDeviceEnginesFn = options.getDeviceEngines;
     this.getActiveRunCountFn = options.getActiveRunCount;
+    this.getLanPairingInfoFn = options.getLanPairingInfo;
     this.dispatchLocalRpcFn = options.dispatchLocalRpc;
     this.onRemoteRelayEvent = options.onRemoteRelayEvent;
+    this.onStandaloneSessionSynced = options.onStandaloneSessionSynced;
+    this.onModelConfigSynced = options.onModelConfigSynced;
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.webSocketFactory =
       options.webSocketFactory ??
       ((url) => {
-        const GlobalWs = (globalThis as unknown as { WebSocket?: new (u: string) => RelayWebSocketLike })
-          .WebSocket;
+        const GlobalWs = (
+          globalThis as unknown as { WebSocket?: new (u: string) => RelayWebSocketLike }
+        ).WebSocket;
         if (!GlobalWs) {
           throw new Error('Global WebSocket runtime is unavailable in this Node.js process.');
         }
@@ -549,12 +969,15 @@ export class CloudConnector {
       });
     this.nowFn = options.now ?? Date.now;
     this.meta = loadCloudMetadataSync(this.filePath, defaultUrl);
+    for (const id of this.meta.appliedEventIds) {
+      this.appliedEventIdSet.add(id);
+    }
 
     this.unsubscribeOrchestratorEvents = this.orchestrator.onEvent((envelope) => {
       this.forwardLiveEventOverRelay(envelope);
+      this.observeLocalStandaloneConversationEvent(envelope);
     });
 
-    // If already logged in and hostRelayEnabled was opted-in previously, connect non-blockingly.
     const existingSession = this.safeGetCloudSession();
     if (existingSession && this.meta.hostRelayEnabled) {
       queueMicrotask(() => {
@@ -571,6 +994,86 @@ export class CloudConnector {
     this.dispatchLocalRpcFn = dispatcher;
   }
 
+  setLanPairingInfoProvider(
+    provider: (deviceName: string) => CloudLanPairingInfo | undefined
+  ): void {
+    this.getLanPairingInfoFn = provider;
+  }
+
+  getDeviceId(): string {
+    return this.meta.deviceId;
+  }
+
+  getDeviceName(): string {
+    return this.meta.deviceName;
+  }
+
+  isHostRelayEnabled(): boolean {
+    return this.meta.hostRelayEnabled;
+  }
+
+  getClockOffsetMs(): number {
+    return this.meta.clockOffsetMs;
+  }
+
+  /**
+   * Returns current wall-clock time in milliseconds adjusted by the NTP-calibrated server offset.
+   */
+  calibratedNowMs(): number {
+    return Math.round(this.nowFn() + this.meta.clockOffsetMs);
+  }
+
+  private nextCalibratedTimestampMs(): number {
+    const candidate = this.calibratedNowMs();
+    const monotonic =
+      candidate > this.lastIssuedCalibratedTsMs ? candidate : this.lastIssuedCalibratedTsMs + 1;
+    this.lastIssuedCalibratedTsMs = monotonic;
+    return monotonic;
+  }
+
+  private updateClockOffsetFromServerTime(serverTimeMs: unknown, localReferenceMs?: number): void {
+    if (typeof serverTimeMs !== 'number' || !Number.isFinite(serverTimeMs) || serverTimeMs <= 0) {
+      return;
+    }
+    const refLocal =
+      typeof localReferenceMs === 'number' && Number.isFinite(localReferenceMs)
+        ? localReferenceMs
+        : this.nowFn();
+    const measuredOffset = Math.round(serverTimeMs - refLocal);
+    this.meta.clockOffsetMs = measuredOffset;
+  }
+
+  /**
+   * Performs an NTP-style round-trip clock offset measurement against `GET /v1/time`.
+   * Gracefully returns the existing offset when offline or against legacy `v0.7.0` servers.
+   */
+  async calibrateClock(serverUrl?: string): Promise<number> {
+    const t0 = this.nowFn();
+    try {
+      const res = await this.requestJson<CloudClockSyncResponse>({
+        ...(serverUrl ? { serverUrl } : {}),
+        path: '/v1/time',
+        method: 'GET',
+        authenticated: Boolean(this.safeGetCloudSession())
+      });
+      const t1 = this.nowFn();
+      if (isRecord(res) && typeof res.serverTimeMs === 'number') {
+        const midpoint = t0 + (t1 - t0) / 2;
+        this.updateClockOffsetFromServerTime(res.serverTimeMs, midpoint);
+        await this.persistMetadata((draft) => {
+          draft.clockOffsetMs = this.meta.clockOffsetMs;
+        });
+      }
+    } catch {
+      // Offline or v0.7.0 server without /v1/time: retain last calibrated offset.
+    }
+    return this.meta.clockOffsetMs;
+  }
+
+  getPendingOutboxCount(): number {
+    return this.pendingItemOutbox.size + this.pendingEventOutbox.length;
+  }
+
   private safeGetCloudSession(): CloudAuthSession | undefined {
     try {
       return this.providerVault.getCloudSession();
@@ -583,9 +1086,17 @@ export class CloudConnector {
     const write = this.metaWriteQueue.then(async () => {
       const next: PersistedCloudMetadata = {
         ...this.meta,
-        domainRevisions: { ...this.meta.domainRevisions }
+        version: 2,
+        domainRevisions: { ...this.meta.domainRevisions },
+        itemVersions: { ...this.meta.itemVersions },
+        itemDigests: { ...this.meta.itemDigests },
+        syncedConversationIds: [...this.meta.syncedConversationIds],
+        appliedEventIds: [...this.meta.appliedEventIds]
       };
       updater(next);
+      if (next.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
+        next.appliedEventIds = next.appliedEventIds.slice(-MAX_APPLIED_EVENT_IDS);
+      }
       await mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
       const tmp = `${this.filePath}.${randomUUID()}.tmp`;
       try {
@@ -602,6 +1113,24 @@ export class CloudConnector {
     return write;
   }
 
+  private markEventAppliedInMemory(eventId: string): boolean {
+    if (!eventId || this.appliedEventIdSet.has(eventId)) {
+      return false;
+    }
+    this.appliedEventIdSet.add(eventId);
+    this.meta.appliedEventIds.push(eventId);
+    if (this.meta.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
+      const evicted = this.meta.appliedEventIds.splice(
+        0,
+        this.meta.appliedEventIds.length - MAX_APPLIED_EVENT_IDS
+      );
+      for (const oldId of evicted) {
+        this.appliedEventIdSet.delete(oldId);
+      }
+    }
+    return true;
+  }
+
   private async buildSelfDeviceSummary(): Promise<CloudDeviceSummary> {
     const engines = (await this.getDeviceEnginesFn?.()) ?? [];
     const activeRunCount = this.getActiveRunCountFn?.() ?? 0;
@@ -611,7 +1140,7 @@ export class CloudConnector {
       platform: detectHostPlatform(),
       isHostNode: this.meta.hostRelayEnabled,
       online: true,
-      lastSeenAt: this.nowFn(),
+      lastSeenAt: this.calibratedNowMs(),
       activeRunCount,
       engines,
       appVersion: this.appVersion
@@ -633,6 +1162,8 @@ export class CloudConnector {
     }
 
     const keyFingerprint = this.unlockedE2ee?.keyFingerprint ?? this.meta.keyFingerprint;
+    const lanPairing = this.getLanPairingInfoFn?.(this.meta.deviceName);
+
     return {
       loggedIn: Boolean(session),
       serverUrl,
@@ -646,6 +1177,10 @@ export class CloudConnector {
       ...(this.meta.lastSyncedAt !== undefined ? { lastSyncedAt: this.meta.lastSyncedAt } : {}),
       availableOAuthProviders: [...this.availableOAuthProviders],
       devices: mergedDevices,
+      syncCursorSeq: this.meta.syncCursorSeq,
+      clockOffsetMs: this.meta.clockOffsetMs,
+      pendingOutboxCount: this.getPendingOutboxCount(),
+      ...(lanPairing !== undefined ? { lanPairing } : {}),
       ...(this.lastError !== undefined ? { error: this.lastError } : {})
     };
   }
@@ -685,11 +1220,13 @@ export class CloudConnector {
         ...(params.body !== undefined ? { body: JSON.stringify(params.body) } : {})
       });
 
+    const t0 = this.nowFn();
     let res = await doFetch(params.authenticated ? accessToken : undefined);
     if (res.status === 401 && params.authenticated && session?.refreshToken) {
       const refreshed = await this.tryRefreshSession(session);
       res = await doFetch(refreshed.accessToken);
     }
+    const t1 = this.nowFn();
 
     if (!res.ok) {
       const rawErrText = await res.text().catch(() => '');
@@ -708,10 +1245,14 @@ export class CloudConnector {
           errMsg = `${errMsg}: ${rawErrText.slice(0, 240)}`;
         }
       }
-      throw new OrchestratorValidationError(errMsg);
+      throw new CloudHttpStatusError(res.status, errMsg);
     }
 
-    return (await res.json()) as T;
+    const json = (await res.json()) as T;
+    if (isRecord(json) && typeof json.serverTimeMs === 'number') {
+      this.updateClockOffsetFromServerTime(json.serverTimeMs, t0 + (t1 - t0) / 2);
+    }
+    return json;
   }
 
   private async tryRefreshSession(session: CloudAuthSession): Promise<CloudAuthSession> {
@@ -722,7 +1263,7 @@ export class CloudConnector {
           Accept: 'application/json',
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ refreshToken: session.refreshToken })
+        body: JSON.stringify({ refreshToken: session.refreshToken, deviceId: this.meta.deviceId })
       });
       if (!res.ok) {
         return session;
@@ -746,10 +1287,15 @@ export class CloudConnector {
         method: 'GET',
         authenticated: true
       });
-      if (Array.isArray(raw)) {
-        this.remoteDevices = raw as CloudDeviceSummary[];
-      } else if (isRecord(raw) && Array.isArray(raw.devices)) {
-        this.remoteDevices = raw.devices as CloudDeviceSummary[];
+      const list = Array.isArray(raw)
+        ? raw
+        : isRecord(raw) && Array.isArray(raw.devices)
+          ? raw.devices
+          : undefined;
+      if (list) {
+        this.remoteDevices = list
+          .map(normalizeRemoteDeviceSummary)
+          .filter((d): d is CloudDeviceSummary => d !== undefined);
       }
     } catch {
       // Keep last known presence list when offline or relay-only.
@@ -818,10 +1364,12 @@ export class CloudConnector {
     });
     const session = extractCloudAuthSession(raw, serverUrl);
     await this.providerVault.setCloudSession(session);
+    this.deltaEndpointSupported = undefined;
     await this.persistMetadata((draft) => {
       draft.serverUrl = serverUrl;
     });
     this.lastError = undefined;
+    await this.calibrateClock(serverUrl);
     await this.refreshRemoteDevicesBestEffort();
     if (this.meta.hostRelayEnabled) {
       await this.ensureRelayConnected().catch((err) => {
@@ -891,10 +1439,12 @@ export class CloudConnector {
     });
     const session = extractCloudAuthSession(raw, serverUrl);
     await this.providerVault.setCloudSession(session);
+    this.deltaEndpointSupported = undefined;
     await this.persistMetadata((draft) => {
       draft.serverUrl = serverUrl;
     });
     this.lastError = undefined;
+    await this.calibrateClock(serverUrl);
     await this.refreshRemoteDevicesBestEffort();
     if (this.meta.hostRelayEnabled) {
       await this.ensureRelayConnected().catch((err) => {
@@ -902,6 +1452,75 @@ export class CloudConnector {
       });
     }
     return {
+      status: await this.buildStatusSnapshot()
+    };
+  }
+
+  async createPairToken(): Promise<CloudCreatePairTokenRpcResult> {
+    const session = this.safeGetCloudSession();
+    if (!session) {
+      throw new OrchestratorValidationError(
+        'CLOUD_UNAUTHENTICATED: Sign in to Fugue Cloud before generating a pairing QR code.'
+      );
+    }
+    const serverUrl = normalizeServerUrl(
+      session.serverUrl || this.meta.serverUrl,
+      this.meta.serverUrl
+    );
+    const res = await this.requestJson<Record<string, unknown>>({
+      serverUrl,
+      path: '/v1/auth/pair/create',
+      method: 'POST',
+      body: {
+        deviceId: this.meta.deviceId,
+        targetDeviceId: this.meta.deviceId
+      },
+      authenticated: true
+    });
+    const token =
+      (typeof res.token === 'string' && res.token.trim()) ||
+      (typeof res.pairingToken === 'string' && res.pairingToken.trim()) ||
+      '';
+    if (!token) {
+      throw new OrchestratorValidationError(
+        'Cloud server returned an empty pairing token from /v1/auth/pair/create.'
+      );
+    }
+    const expiresAt =
+      typeof res.expiresAt === 'string' && res.expiresAt.trim().length > 0
+        ? res.expiresAt.trim()
+        : typeof res.expiresAt === 'number' && Number.isFinite(res.expiresAt)
+          ? new Date(res.expiresAt).toISOString()
+          : new Date(this.calibratedNowMs() + 300_000).toISOString();
+    const qrPayload = `fugue://pair?server=${encodeURIComponent(serverUrl)}&token=${encodeURIComponent(token)}&deviceId=${encodeURIComponent(this.meta.deviceId)}`;
+    this.lastError = undefined;
+    return {
+      token,
+      qrPayload,
+      expiresAt
+    };
+  }
+
+  async revokeDevice(params: CloudRevokeDeviceRpcParams): Promise<CloudRevokeDeviceRpcResult> {
+    const targetDeviceId = params.targetDeviceId.trim();
+    if (!targetDeviceId) {
+      throw new OrchestratorValidationError('targetDeviceId is required.');
+    }
+    if (targetDeviceId === this.meta.deviceId) {
+      throw new OrchestratorValidationError(
+        'Cannot revoke the current active device; use cloud.logout instead.'
+      );
+    }
+    await this.requestJson<unknown>({
+      path: `/v1/devices/${encodeURIComponent(targetDeviceId)}`,
+      method: 'DELETE',
+      authenticated: true
+    });
+    this.remoteDevices = this.remoteDevices.filter((dev) => dev.deviceId !== targetDeviceId);
+    await this.refreshRemoteDevicesBestEffort();
+    this.lastError = undefined;
+    return {
+      ok: true,
       status: await this.buildStatusSnapshot()
     };
   }
@@ -920,6 +1539,9 @@ export class CloudConnector {
     this.disconnectRelay();
     this.unlockedE2ee = undefined;
     this.remoteDevices = [];
+    this.pendingItemOutbox.clear();
+    this.pendingEventOutbox.length = 0;
+    this.pendingOutboxEventIds.clear();
     this.lastError = undefined;
     await this.providerVault.clearCloudSession().catch(() => undefined);
     return {
@@ -928,8 +1550,17 @@ export class CloudConnector {
   }
 
   // ---------------------------------------------------------------------------
-  // Zero-Knowledge E2EE Sync (`PBKDF2-SHA256` 210k -> `AES-256-GCM`)
+  // Zero-Knowledge E2EE Sync (`v0.8.0` Lock-Free Delta LWW + `v0.7.0` Fallback)
   // ---------------------------------------------------------------------------
+
+  private runSerializedSync<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.syncQueue.catch(() => undefined).then(task);
+    this.syncQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
 
   async unlockSync(params: CloudUnlockSyncRpcParams): Promise<CloudUnlockSyncRpcResult> {
     if (!this.safeGetCloudSession()) {
@@ -944,9 +1575,10 @@ export class CloudConnector {
     };
     try {
       const synced = await this.syncNow();
+      // Connect WebSocket in background so live `sync.delta` frames stream in real time.
+      void this.ensureRelayConnected().catch(() => undefined);
       return synced;
     } catch (err) {
-      // If passphrase verification against existing remote ciphertext failed, do not stay unlocked.
       if (err instanceof Error && err.message.includes('E2EE_PASSPHRASE_MISMATCH')) {
         this.unlockedE2ee = undefined;
       }
@@ -962,6 +1594,1225 @@ export class CloudConnector {
       throw new OrchestratorValidationError('E2EE_LOCKED: Unlock E2EE sync with your passphrase first.');
     }
 
+    return this.runSerializedSync(async () => {
+      await this.calibrateClock();
+
+      if (this.deltaEndpointSupported !== false) {
+        try {
+          return await this.syncNowViaDeltaEngine();
+        } catch (err) {
+          if (err instanceof CloudHttpStatusError && err.status === 404) {
+            this.deltaEndpointSupported = false;
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      return this.syncNowLegacyDomains();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // v0.8.0 Lock-Free Calibrated-Millisecond Delta Engine (`/v1/delta/*` + WS)
+  // ---------------------------------------------------------------------------
+
+  private async syncNowViaDeltaEngine(): Promise<CloudSyncNowRpcResult> {
+    await this.pullAndApplyDeltasInternal();
+    await this.enqueueLocalStateDiffs();
+    await this.flushOutboxInternal();
+    // Catch up any concurrent deltas inserted by other devices before/during our push.
+    await this.pullAndApplyDeltasInternal();
+
+    this.deltaEndpointSupported = true;
+    const syncedAt = this.calibratedNowMs();
+    const activeE2ee = this.unlockedE2ee!;
+    await this.persistMetadata((draft) => {
+      draft.kdfSaltBase64 = activeE2ee.kdfSaltBase64;
+      draft.keyFingerprint = activeE2ee.keyFingerprint;
+      draft.lastSyncedAt = syncedAt;
+      draft.clockOffsetMs = this.meta.clockOffsetMs;
+      draft.syncCursorSeq = this.meta.syncCursorSeq;
+      draft.itemVersions = { ...this.meta.itemVersions };
+      draft.itemDigests = { ...this.meta.itemDigests };
+      draft.syncedConversationIds = [...this.meta.syncedConversationIds];
+      draft.appliedEventIds = [...this.meta.appliedEventIds];
+    });
+    this.lastError = undefined;
+
+    return {
+      status: await this.buildStatusSnapshot(),
+      syncedDomains: [...ALL_CLOUD_SYNC_DOMAINS]
+    };
+  }
+
+  private async pullAndApplyDeltasInternal(): Promise<void> {
+    if (!this.unlockedE2ee) {
+      return;
+    }
+    let safetyPages = 0;
+    while (safetyPages < 50) {
+      safetyPages += 1;
+      const afterSeq = this.meta.syncCursorSeq;
+      const pullRes = await this.requestJson<CloudDeltaPullResponse>({
+        path: `/v1/delta/pull?afterSeq=${afterSeq}`,
+        method: 'GET',
+        authenticated: true
+      });
+      this.deltaEndpointSupported = true;
+      const items = Array.isArray(pullRes.items) ? pullRes.items : [];
+      const events = Array.isArray(pullRes.events) ? pullRes.events : [];
+
+      await this.decryptAndApplyDeltaBatch(items, events);
+
+      if (typeof pullRes.latestSeq === 'number' && pullRes.latestSeq > this.meta.syncCursorSeq) {
+        this.meta.syncCursorSeq = pullRes.latestSeq;
+      }
+      if (!pullRes.hasMore || (items.length === 0 && events.length === 0)) {
+        break;
+      }
+    }
+  }
+
+  private async decryptAndApplyDeltaBatch(
+    items: readonly CloudSyncItemRecord[],
+    events: readonly CloudSyncEventRecord[]
+  ): Promise<void> {
+    if (!this.unlockedE2ee || (items.length === 0 && events.length === 0)) {
+      return;
+    }
+
+    // Pass 1: Decrypt & authenticate every envelope BEFORE mutating local state so an
+    // incorrect passphrase throws `E2EE_PASSPHRASE_MISMATCH` atomically without partial writes.
+    const decryptedItems: Array<{ record: CloudSyncItemRecord; payload: unknown }> = [];
+    for (const record of items) {
+      const dec: {
+        payload: unknown;
+        key: Buffer;
+        kdfSaltBase64: string;
+        keyFingerprint: string;
+      } = await decryptE2eeEnvelope({
+        envelope: record.envelope,
+        passphrase: this.unlockedE2ee.passphrase,
+        cachedKey: {
+          key: this.unlockedE2ee.key,
+          kdfSaltBase64: this.unlockedE2ee.kdfSaltBase64
+        }
+      });
+      this.unlockedE2ee = {
+        passphrase: this.unlockedE2ee.passphrase,
+        key: dec.key,
+        kdfSaltBase64: dec.kdfSaltBase64,
+        keyFingerprint: dec.keyFingerprint
+      };
+      decryptedItems.push({ record, payload: dec.payload });
+    }
+
+    const decryptedEvents: Array<{ record: CloudSyncEventRecord; payload: unknown }> = [];
+    for (const record of events) {
+      const dec: {
+        payload: unknown;
+        key: Buffer;
+        kdfSaltBase64: string;
+        keyFingerprint: string;
+      } = await decryptE2eeEnvelope({
+        envelope: record.envelope,
+        passphrase: this.unlockedE2ee.passphrase,
+        cachedKey: {
+          key: this.unlockedE2ee.key,
+          kdfSaltBase64: this.unlockedE2ee.kdfSaltBase64
+        }
+      });
+      this.unlockedE2ee = {
+        passphrase: this.unlockedE2ee.passphrase,
+        key: dec.key,
+        kdfSaltBase64: dec.kdfSaltBase64,
+        keyFingerprint: dec.keyFingerprint
+      };
+      decryptedEvents.push({ record, payload: dec.payload });
+    }
+
+    // Pass 2: Apply LWW items strictly when `(incoming.calibratedTsMs, incoming.deviceId)` wins.
+    for (const { record, payload } of decryptedItems) {
+      await this.applyIncomingLwwItem(record, payload);
+    }
+
+    // Pass 3: Sort conversation events by `(calibratedTsMs, deviceId, seq)` and apply idempotently.
+    const orderedEvents = [...decryptedEvents].sort((a, b) => {
+      if (a.record.calibratedTsMs !== b.record.calibratedTsMs) {
+        return a.record.calibratedTsMs - b.record.calibratedTsMs;
+      }
+      const devCmp = a.record.deviceId.localeCompare(b.record.deviceId);
+      if (devCmp !== 0) {
+        return devCmp;
+      }
+      return a.record.seq - b.record.seq;
+    });
+    for (const { record, payload } of orderedEvents) {
+      await this.applyIncomingConversationEvent(record, payload);
+    }
+  }
+
+  private async applyIncomingLwwItem(
+    record: CloudSyncItemRecord,
+    payload: unknown
+  ): Promise<void> {
+    const composite = itemCompositeKey(record.itemKind, record.itemKey);
+    const incomingStamp: LwwVersionStamp = {
+      calibratedTsMs: record.calibratedTsMs,
+      deviceId: record.deviceId
+    };
+
+    const localStamp = this.meta.itemVersions[composite];
+    if (localStamp && compareLwwTimestamps(incomingStamp, localStamp) <= 0) {
+      return;
+    }
+
+    const pendingLocal = this.pendingItemOutbox.get(composite);
+    if (pendingLocal) {
+      const pendingStamp: LwwVersionStamp = {
+        calibratedTsMs: pendingLocal.calibratedTsMs,
+        deviceId: pendingLocal.deviceId
+      };
+      if (compareLwwTimestamps(incomingStamp, pendingStamp) <= 0) {
+        // Unpushed local mutation has a newer calibrated timestamp; keep local winner in outbox.
+        return;
+      }
+      this.pendingItemOutbox.delete(composite);
+    }
+
+    // Update LWW version & digest before/after applying so subsequent local diff scan won't re-push.
+    this.meta.itemVersions[composite] = incomingStamp;
+    if (record.deleted) {
+      delete this.meta.itemDigests[composite];
+    } else {
+      this.meta.itemDigests[composite] = computePayloadDigest(payload);
+    }
+
+    if (record.deviceId === this.meta.deviceId) {
+      return;
+    }
+
+    if (record.itemKind === 'provider') {
+      await this.applyRemoteProviderItem(record.itemKey, payload, Boolean(record.deleted));
+      return;
+    }
+    if (record.itemKind === 'model') {
+      await this.applyRemoteModelItem(record.itemKey, payload, Boolean(record.deleted));
+      return;
+    }
+    if (record.itemKind === 'skill') {
+      await this.applyRemoteSkillItem(record.itemKey, payload, Boolean(record.deleted));
+      return;
+    }
+    if (record.itemKind === 'memory') {
+      await this.applyRemoteMemoryItem(payload, Boolean(record.deleted));
+      return;
+    }
+    if (record.itemKind === 'preference') {
+      await this.applyRemotePreferenceItem(record.itemKey, payload, Boolean(record.deleted));
+      return;
+    }
+    if (record.itemKind === 'conversation_meta') {
+      await this.applyRemoteConversationMetaItem(
+        record.itemKey,
+        payload,
+        Boolean(record.deleted)
+      );
+      if (!record.deleted) {
+        const refreshed = this.captureConversationMetaPayload(record.itemKey);
+        if (refreshed) {
+          this.meta.itemDigests[composite] = computePayloadDigest(refreshed);
+        }
+      }
+    }
+  }
+
+  private async applyRemoteProviderItem(
+    itemKey: string,
+    payload: unknown,
+    deleted: boolean
+  ): Promise<void> {
+    const accountId = normalizeProviderId(itemKey);
+    if (!accountId) {
+      return;
+    }
+    if (deleted) {
+      const existing = this.providerVault.resolveRawCredentialByAccountId(accountId);
+      if (existing) {
+        await this.providerVault
+          .clearCredential(existing.provider, accountId)
+          .catch(() => undefined);
+      }
+      return;
+    }
+    if (!isRecord(payload) || typeof payload.apiKey !== 'string' || !payload.apiKey.trim()) {
+      return;
+    }
+    await this.providerVault
+      .importSyncCredentials({
+        accounts: {
+          [accountId]: payload
+        }
+      })
+      .catch(() => undefined);
+    const exported = this.providerVault.exportSyncCredentials().accounts[accountId];
+    if (exported) {
+      this.meta.itemDigests[itemCompositeKey('provider', accountId)] =
+        computePayloadDigest(exported);
+    }
+  }
+
+  private async applyRemoteModelItem(
+    itemKey: string,
+    payload: unknown,
+    deleted: boolean
+  ): Promise<void> {
+    if (!this.runtimeSettings) {
+      return;
+    }
+    if (deleted) {
+      const modelId = isRecord(payload) && typeof payload.modelId === 'string'
+        ? payload.modelId
+        : itemKey;
+      await this.runtimeSettings.removeConfiguredModel(modelId).catch(() => undefined);
+      if (isRecord(payload) && typeof payload.modelId === 'string') {
+        this.onModelConfigSynced?.(payload as unknown as ProviderModelConfigItem, true);
+      }
+      return;
+    }
+    if (!isRecord(payload) || typeof payload.modelId !== 'string') {
+      return;
+    }
+    const saved = await this.runtimeSettings
+      .upsertConfiguredModel(payload as unknown as ProviderModelConfigItem)
+      .catch(() => undefined);
+    if (saved) {
+      this.meta.itemDigests[itemCompositeKey('model', itemKey)] = computePayloadDigest(saved);
+      this.onModelConfigSynced?.(saved, false);
+    }
+  }
+
+  private async applyRemoteSkillItem(
+    itemKey: string,
+    payload: unknown,
+    deleted: boolean
+  ): Promise<void> {
+    if (!this.skillsManager) {
+      return;
+    }
+    if (deleted) {
+      const listed = await this.skillsManager.listSkills({ scope: 'global' }).catch(() => undefined);
+      const target = listed?.skills.find((s) => s.slug === itemKey || s.id === itemKey);
+      if (target) {
+        await this.skillsManager.deleteSkill({ id: target.id }).catch(() => undefined);
+      }
+      return;
+    }
+    if (!isRecord(payload) || typeof payload.name !== 'string' || typeof payload.content !== 'string') {
+      return;
+    }
+    await this.skillsManager
+      .upsertSkill({
+        slug: typeof payload.slug === 'string' ? payload.slug : itemKey,
+        name: payload.name,
+        ...(typeof payload.description === 'string' ? { description: payload.description } : {}),
+        scope: 'global',
+        ...(typeof payload.enabled === 'boolean' ? { enabled: payload.enabled } : {}),
+        content: payload.content
+      })
+      .catch(() => undefined);
+  }
+
+  private async applyRemoteMemoryItem(payload: unknown, deleted: boolean): Promise<void> {
+    if (!this.skillsManager) {
+      return;
+    }
+    const content = deleted
+      ? ''
+      : typeof payload === 'string'
+        ? payload
+        : isRecord(payload) && typeof payload.content === 'string'
+          ? payload.content
+          : undefined;
+    if (content === undefined) {
+      return;
+    }
+    await this.skillsManager
+      .updateMemory({
+        scope: 'global',
+        content
+      })
+      .catch(() => undefined);
+    this.meta.itemDigests[itemCompositeKey('memory', 'global')] = computePayloadDigest({
+      content
+    });
+  }
+
+  private async applyRemotePreferenceItem(
+    itemKey: string,
+    payload: unknown,
+    deleted: boolean
+  ): Promise<void> {
+    if (!this.runtimeSettings || deleted || !isRecord(payload)) {
+      return;
+    }
+    const generalPatch = isRecord(payload.generalPreferences)
+      ? (payload.generalPreferences as Partial<GeneralUserPreferences>)
+      : itemKey === 'general'
+        ? (payload as Partial<GeneralUserPreferences>)
+        : undefined;
+    if (generalPatch) {
+      const updated = await this.runtimeSettings
+        .updateGeneralPreferences(generalPatch)
+        .catch(() => undefined);
+      if (updated) {
+        this.meta.itemDigests[itemCompositeKey('preference', 'general')] = computePayloadDigest({
+          generalPreferences: updated
+        });
+      }
+    }
+
+    const permPatch = isRecord(payload.permissionPolicy)
+      ? (payload.permissionPolicy as Partial<ExecutionPermissionPolicy>)
+      : itemKey === 'permissions'
+        ? (payload as Partial<ExecutionPermissionPolicy>)
+        : undefined;
+    if (permPatch) {
+      const updated = await this.runtimeSettings
+        .updatePermissionPolicy(permPatch)
+        .catch(() => undefined);
+      if (updated) {
+        this.meta.itemDigests[itemCompositeKey('preference', 'permissions')] = computePayloadDigest(
+          { permissionPolicy: updated }
+        );
+      }
+    }
+
+    const embPatch = isRecord(payload.embeddingConfig)
+      ? (payload.embeddingConfig as unknown as EmbeddingProviderConfig)
+      : itemKey === 'embedding' && typeof payload.mode === 'string'
+        ? (payload as unknown as EmbeddingProviderConfig)
+        : undefined;
+    if (embPatch && typeof embPatch.mode === 'string') {
+      const updated = await this.runtimeSettings
+        .updateEmbeddingConfig({
+          mode: embPatch.mode,
+          ...(embPatch.baseUrl !== undefined ? { baseUrl: embPatch.baseUrl } : {}),
+          ...(embPatch.model !== undefined ? { model: embPatch.model } : {}),
+          ...(embPatch.credentialProviderId !== undefined
+            ? { credentialProviderId: embPatch.credentialProviderId }
+            : {}),
+          ...(embPatch.dimensions !== undefined ? { dimensions: embPatch.dimensions } : {})
+        })
+        .catch(() => undefined);
+      if (updated) {
+        this.meta.itemDigests[itemCompositeKey('preference', 'embedding')] = computePayloadDigest({
+          embeddingConfig: updated
+        });
+      }
+    }
+  }
+
+  private async applyRemoteConversationMetaItem(
+    itemKey: string,
+    payload: unknown,
+    deleted: boolean
+  ): Promise<void> {
+    if (!this.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) {
+      return;
+    }
+    const conversationId =
+      isRecord(payload) && typeof payload.conversationId === 'string'
+        ? payload.conversationId.trim()
+        : itemKey.trim();
+    if (!conversationId) {
+      return;
+    }
+
+    if (deleted) {
+      const existing = this.orchestrator.store.getAgent(conversationId);
+      if (existing && existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
+        this.orchestrator.store.deleteAgent(conversationId);
+      }
+      this.meta.syncedConversationIds = this.meta.syncedConversationIds.filter(
+        (id) => id !== conversationId
+      );
+      return;
+    }
+
+    if (!isRecord(payload)) {
+      return;
+    }
+    const meta = payload as unknown as SyncedConversationMetaPayload;
+    const title =
+      typeof meta.title === 'string' && meta.title.trim().length > 0
+        ? meta.title.trim()
+        : 'Synced Chat';
+    const modelId =
+      typeof meta.modelId === 'string' && meta.modelId.trim().length > 0
+        ? meta.modelId.trim()
+        : 'gpt-4.1';
+
+    const existing = this.orchestrator.store.getAgent(conversationId);
+    if (!existing) {
+      await this.orchestrator
+        .createAgent({
+          agentId: conversationId,
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          displayName: title,
+          engineType: 'native',
+          modelId,
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WAITING',
+          ...(typeof meta.reasoningEffort === 'string'
+            ? { reasoningEffort: meta.reasoningEffort as ReasoningEffortLevel }
+            : {})
+        })
+        .catch(() => undefined);
+      if (meta.archived === true) {
+        this.orchestrator.store.updateAgentConfig(
+          { agentId: conversationId, archived: true },
+          typeof meta.updatedAtMs === 'number' ? meta.updatedAtMs : this.calibratedNowMs()
+        );
+      }
+    } else if (existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
+      this.orchestrator.store.updateAgentConfig(
+        {
+          agentId: conversationId,
+          displayName: title,
+          modelId,
+          ...(typeof meta.archived === 'boolean' ? { archived: meta.archived } : {})
+        },
+        typeof meta.updatedAtMs === 'number' ? meta.updatedAtMs : this.calibratedNowMs()
+      );
+    }
+
+    if (!this.meta.syncedConversationIds.includes(conversationId)) {
+      this.meta.syncedConversationIds.push(conversationId);
+    }
+  }
+
+  private async applyIncomingConversationEvent(
+    record: CloudSyncEventRecord,
+    rawPayload: unknown
+  ): Promise<void> {
+    if (!this.markEventAppliedInMemory(record.eventId)) {
+      return;
+    }
+    if (record.deviceId === this.meta.deviceId) {
+      return;
+    }
+    const generalProject = this.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
+    if (!generalProject) {
+      return;
+    }
+
+    const conversationId = record.conversationId.trim();
+    if (!conversationId) {
+      return;
+    }
+
+    if (record.eventType === 'conversation.deleted') {
+      const existing = this.orchestrator.store.getAgent(conversationId);
+      if (existing && existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
+        this.orchestrator.store.deleteAgent(conversationId);
+      }
+      this.meta.syncedConversationIds = this.meta.syncedConversationIds.filter(
+        (id) => id !== conversationId
+      );
+      return;
+    }
+
+    if (!isRecord(rawPayload)) {
+      return;
+    }
+    const msgPayload = rawPayload as unknown as SyncedConversationMessagePayload;
+    const messageId =
+      typeof msgPayload.messageId === 'string' && msgPayload.messageId.trim()
+        ? msgPayload.messageId.trim()
+        : record.eventId;
+    const role: 'user' | 'assistant' =
+      record.eventType === 'message.user' || msgPayload.role === 'user' ? 'user' : 'assistant';
+    const text = typeof msgPayload.text === 'string' ? msgPayload.text : '';
+    const tsMs =
+      typeof msgPayload.calibratedTsMs === 'number' && Number.isFinite(msgPayload.calibratedTsMs)
+        ? msgPayload.calibratedTsMs
+        : record.calibratedTsMs;
+    const modelId =
+      typeof msgPayload.modelId === 'string' && msgPayload.modelId.trim()
+        ? msgPayload.modelId.trim()
+        : 'gpt-4.1';
+
+    let agent = this.orchestrator.store.getAgent(conversationId);
+    if (!agent) {
+      const fallbackTitle = text.trim().slice(0, 36) || 'Synced Chat';
+      agent = await this.orchestrator
+        .createAgent({
+          agentId: conversationId,
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          displayName: fallbackTitle,
+          engineType: 'native',
+          modelId,
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WAITING'
+        })
+        .catch(() => undefined);
+    }
+    if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
+      return;
+    }
+    if (!this.meta.syncedConversationIds.includes(conversationId)) {
+      this.meta.syncedConversationIds.push(conversationId);
+    }
+
+    const currentMessages = this.orchestrator.store.listAgentMessages(conversationId);
+    if (currentMessages.some((m) => m.id === messageId)) {
+      return;
+    }
+
+    const newCanonical: CanonicalMessage = {
+      id: messageId,
+      role,
+      turnIndex: currentMessages.length,
+      blocks: [{ type: 'text', text }],
+      createdAt: tsMs
+    };
+
+    const merged = [...currentMessages, newCanonical]
+      .sort((a, b) => {
+        if (a.createdAt !== b.createdAt) {
+          return a.createdAt - b.createdAt;
+        }
+        if (a.role !== b.role) {
+          return a.role === 'user' ? -1 : 1;
+        }
+        return a.id.localeCompare(b.id);
+      })
+      .map((msg, idx) => ({
+        ...msg,
+        turnIndex: idx
+      }));
+
+    this.orchestrator.store.replaceAgentMessages({
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      agentId: conversationId,
+      messages: merged,
+      modelId: agent.modelId
+    });
+    this.onStandaloneSessionSynced?.(conversationId, merged);
+
+    // Emit live SSE events tagged with REMOTE_SYNC_EVENT_RUN_PREFIX so open Desktop UI windows
+    // update in real time without triggering outbound sync re-echo!
+    const remoteRunId = `${REMOTE_SYNC_EVENT_RUN_PREFIX}${record.eventId}`;
+    const turnNumber = merged.length;
+    if (role === 'user') {
+      this.orchestrator.recordEvent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: conversationId,
+        runId: remoteRunId,
+        timestamp: tsMs,
+        payload: {
+          type: 'message.user',
+          turn: turnNumber,
+          messageId,
+          text,
+          source: 'user'
+        }
+      });
+    } else {
+      this.orchestrator.recordEvent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: conversationId,
+        runId: remoteRunId,
+        timestamp: tsMs,
+        payload: {
+          type: 'run.started',
+          modelId: msgPayload.modelId ?? agent.modelId,
+          workspaceRoot: generalProject.workspaceRoot
+        }
+      });
+      this.orchestrator.recordEvent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: conversationId,
+        runId: remoteRunId,
+        timestamp: tsMs,
+        payload: {
+          type: 'message.delta',
+          turn: turnNumber,
+          channel: 'text',
+          delta: text
+        }
+      });
+      this.orchestrator.recordEvent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: conversationId,
+        runId: remoteRunId,
+        timestamp: tsMs,
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: {
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0
+          }
+        }
+      });
+    }
+  }
+
+  private captureConversationMetaPayload(
+    agentOrId: AgentInstanceSummary | string
+  ): SyncedConversationMetaPayload | undefined {
+    const agent =
+      typeof agentOrId === 'string'
+        ? this.orchestrator.store.getAgent(agentOrId)
+        : agentOrId;
+    if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
+      return undefined;
+    }
+    return {
+      conversationId: agent.agentId,
+      title: agent.displayName,
+      modelId: agent.modelId,
+      ...(agent.reasoningEffort !== undefined ? { reasoningEffort: agent.reasoningEffort } : {}),
+      createdAtMs: agent.createdAt,
+      updatedAtMs: agent.archivedAt ?? agent.createdAt,
+      archived: agent.archivedAt !== undefined
+    };
+  }
+
+  private stageItemIfChanged(
+    itemKind: CloudSyncItemKind,
+    itemKey: string,
+    payload: unknown,
+    options?: { deleted?: boolean; explicitTsMs?: number }
+  ): void {
+    const composite = itemCompositeKey(itemKind, itemKey);
+    const deleted = options?.deleted === true;
+    const digest = deleted ? '__deleted__' : computePayloadDigest(payload);
+    if (!deleted && this.meta.itemDigests[composite] === digest && !this.pendingItemOutbox.has(composite)) {
+      return;
+    }
+    if (deleted && !(composite in this.meta.itemDigests) && !(composite in this.meta.itemVersions)) {
+      return;
+    }
+
+    const calibratedTsMs = options?.explicitTsMs ?? this.nextCalibratedTimestampMs();
+    const stamp: LwwVersionStamp = {
+      calibratedTsMs,
+      deviceId: this.meta.deviceId
+    };
+    const existingStamp = this.meta.itemVersions[composite];
+    if (existingStamp && compareLwwTimestamps(stamp, existingStamp) <= 0) {
+      stamp.calibratedTsMs = existingStamp.calibratedTsMs + 1;
+      this.lastIssuedCalibratedTsMs = Math.max(this.lastIssuedCalibratedTsMs, stamp.calibratedTsMs);
+    }
+
+    this.meta.itemVersions[composite] = stamp;
+    if (deleted) {
+      delete this.meta.itemDigests[composite];
+    } else {
+      this.meta.itemDigests[composite] = digest;
+    }
+
+    this.pendingItemOutbox.set(composite, {
+      itemKind,
+      itemKey,
+      calibratedTsMs: stamp.calibratedTsMs,
+      deviceId: this.meta.deviceId,
+      ...(deleted ? { deleted: true } : {}),
+      payload,
+      digest
+    });
+  }
+
+  private stageConversationEvent(entry: PendingOutboxEventEntry): void {
+    if (
+      this.appliedEventIdSet.has(entry.eventId) ||
+      this.pendingOutboxEventIds.has(entry.eventId)
+    ) {
+      return;
+    }
+    this.pendingOutboxEventIds.add(entry.eventId);
+    this.pendingEventOutbox.push(entry);
+  }
+
+  private async enqueueLocalStateDiffs(): Promise<void> {
+    // 1. Providers
+    const exportedCreds = this.providerVault.exportSyncCredentials();
+    const currentProviderKeys = new Set<string>();
+    for (const [accountId, cred] of Object.entries(exportedCreds.accounts)) {
+      currentProviderKeys.add(accountId);
+      this.stageItemIfChanged('provider', accountId, cred);
+    }
+    for (const composite of Object.keys(this.meta.itemDigests)) {
+      if (composite.startsWith('provider:')) {
+        const key = composite.slice('provider:'.length);
+        if (!currentProviderKeys.has(key)) {
+          this.stageItemIfChanged('provider', key, { deleted: true }, { deleted: true });
+        }
+      }
+    }
+
+    // 2. Models
+    if (this.runtimeSettings) {
+      const currentModelKeys = new Set<string>();
+      for (const item of this.runtimeSettings.listConfiguredModels()) {
+        const key = buildScopedModelKey({
+          modelId: item.modelId,
+          providerId: item.providerId,
+          provider: item.provider,
+          dialect: item.dialect,
+          baseUrl: item.baseUrl
+        });
+        currentModelKeys.add(key);
+        this.stageItemIfChanged('model', key, item);
+      }
+      for (const composite of Object.keys(this.meta.itemDigests)) {
+        if (composite.startsWith('model:')) {
+          const key = composite.slice('model:'.length);
+          if (!currentModelKeys.has(key)) {
+            this.stageItemIfChanged('model', key, { modelId: key }, { deleted: true });
+          }
+        }
+      }
+
+      // 3. Preferences
+      this.stageItemIfChanged('preference', 'general', {
+        generalPreferences: this.runtimeSettings.getGeneralPreferences()
+      });
+      this.stageItemIfChanged('preference', 'permissions', {
+        permissionPolicy: this.runtimeSettings.getPermissionPolicy()
+      });
+      this.stageItemIfChanged('preference', 'embedding', {
+        embeddingConfig: this.runtimeSettings.getEmbeddingConfig()
+      });
+    }
+
+    // 4. Skills & Memory
+    if (this.skillsManager) {
+      const listed = await this.skillsManager.listSkills({ scope: 'global' });
+      const currentSkillKeys = new Set<string>();
+      for (const summary of listed.skills) {
+        const detail = await this.skillsManager
+          .getSkill({ id: summary.id })
+          .then((r) => r.skill)
+          .catch(() => undefined);
+        if (detail) {
+          currentSkillKeys.add(detail.slug);
+          this.stageItemIfChanged('skill', detail.slug, {
+            slug: detail.slug,
+            name: detail.name,
+            description: detail.description,
+            enabled: detail.enabled,
+            content: detail.content
+          });
+        }
+      }
+      for (const composite of Object.keys(this.meta.itemDigests)) {
+        if (composite.startsWith('skill:')) {
+          const slug = composite.slice('skill:'.length);
+          if (!currentSkillKeys.has(slug)) {
+            this.stageItemIfChanged('skill', slug, { slug }, { deleted: true });
+          }
+        }
+      }
+
+      this.stageItemIfChanged('memory', 'global', {
+        content: listed.globalMemory
+      });
+    }
+
+    // 5. Standalone Conversations & Stripped Messages (`__general__`)
+    const standaloneAgents = this.orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
+    const activeConvIds = new Set<string>();
+    for (const agent of standaloneAgents) {
+      activeConvIds.add(agent.agentId);
+      if (!this.meta.syncedConversationIds.includes(agent.agentId)) {
+        this.meta.syncedConversationIds.push(agent.agentId);
+      }
+      const metaPayload = this.captureConversationMetaPayload(agent);
+      if (metaPayload) {
+        this.stageItemIfChanged('conversation_meta', agent.agentId, metaPayload);
+      }
+
+      const stripped = stripCanonicalMessagesForSync(
+        this.orchestrator.store.listAgentMessages(agent.agentId)
+      );
+      for (const entry of stripped) {
+        if (this.appliedEventIdSet.has(entry.messageId)) {
+          continue;
+        }
+        const calibratedTsMs =
+          Number.isFinite(entry.createdAtMs) && entry.createdAtMs > 0
+            ? entry.createdAtMs
+            : this.nextCalibratedTimestampMs();
+        const msgPayload: SyncedConversationMessagePayload = {
+          messageId: entry.messageId,
+          conversationId: agent.agentId,
+          role: entry.role,
+          text: entry.text,
+          modelId: agent.modelId,
+          calibratedTsMs,
+          sourceDeviceId: this.meta.deviceId
+        };
+        this.stageConversationEvent({
+          eventId: entry.messageId,
+          conversationId: agent.agentId,
+          eventType: entry.role === 'user' ? 'message.user' : 'message.assistant_result',
+          calibratedTsMs,
+          deviceId: this.meta.deviceId,
+          payload: msgPayload
+        });
+      }
+    }
+
+    for (const prevConvId of [...this.meta.syncedConversationIds]) {
+      if (!activeConvIds.has(prevConvId)) {
+        this.meta.syncedConversationIds = this.meta.syncedConversationIds.filter(
+          (id) => id !== prevConvId
+        );
+        const delTs = this.nextCalibratedTimestampMs();
+        this.stageItemIfChanged(
+          'conversation_meta',
+          prevConvId,
+          { conversationId: prevConvId, deleted: true },
+          { deleted: true, explicitTsMs: delTs }
+        );
+        this.stageConversationEvent({
+          eventId: `conv_del_${prevConvId}_${delTs}`,
+          conversationId: prevConvId,
+          eventType: 'conversation.deleted',
+          calibratedTsMs: delTs,
+          deviceId: this.meta.deviceId,
+          payload: { conversationId: prevConvId, calibratedTsMs: delTs }
+        });
+      }
+    }
+  }
+
+  private async flushOutboxInternal(): Promise<void> {
+    if (!this.unlockedE2ee || !this.safeGetCloudSession()) {
+      return;
+    }
+    if (this.pendingItemOutbox.size === 0 && this.pendingEventOutbox.length === 0) {
+      return;
+    }
+
+    const activeE2ee = this.unlockedE2ee;
+    const itemEntries = Array.from(this.pendingItemOutbox.entries());
+    const eventEntries = [...this.pendingEventOutbox];
+
+    const itemsPayload: CloudSyncItemPushInput[] = itemEntries.map(([, entry]) => ({
+      itemKind: entry.itemKind,
+      itemKey: entry.itemKey,
+      calibratedTsMs: entry.calibratedTsMs,
+      deviceId: entry.deviceId,
+      ...(entry.deleted ? { deleted: true } : {}),
+      envelope: encryptE2eeEnvelope({
+        payload: entry.payload,
+        key: activeE2ee.key,
+        kdfSaltBase64: activeE2ee.kdfSaltBase64,
+        keyFingerprint: activeE2ee.keyFingerprint,
+        revision: 1,
+        deviceId: this.meta.deviceId,
+        now: entry.calibratedTsMs
+      })
+    }));
+
+    const eventsPayload: CloudSyncEventPushInput[] = eventEntries.map((entry) => ({
+      eventId: entry.eventId,
+      conversationId: entry.conversationId,
+      eventType: entry.eventType,
+      calibratedTsMs: entry.calibratedTsMs,
+      deviceId: entry.deviceId,
+      envelope: encryptE2eeEnvelope({
+        payload: entry.payload,
+        key: activeE2ee.key,
+        kdfSaltBase64: activeE2ee.kdfSaltBase64,
+        keyFingerprint: activeE2ee.keyFingerprint,
+        revision: 1,
+        deviceId: this.meta.deviceId,
+        now: entry.calibratedTsMs
+      })
+    }));
+
+    const reqBody: CloudDeltaPushRequest = {
+      deviceId: this.meta.deviceId,
+      clientSentAtMs: this.calibratedNowMs(),
+      ...(itemsPayload.length > 0 ? { items: itemsPayload } : {}),
+      ...(eventsPayload.length > 0 ? { events: eventsPayload } : {})
+    };
+
+    const res = await this.requestJson<CloudDeltaPushResponse>({
+      path: '/v1/delta/push',
+      method: 'POST',
+      body: reqBody,
+      authenticated: true
+    });
+    this.deltaEndpointSupported = true;
+
+    const ackedItemKeys = new Set<string>();
+    let sawLwwRejection = false;
+    for (const ack of res.itemAcks ?? []) {
+      const composite = itemCompositeKey(ack.itemKind, ack.itemKey);
+      ackedItemKeys.add(composite);
+      if (ack.applied) {
+        this.meta.itemVersions[composite] = {
+          calibratedTsMs: ack.winnerTsMs,
+          deviceId: ack.winnerDeviceId
+        };
+      } else {
+        sawLwwRejection = true;
+      }
+    }
+    for (const [composite, pushed] of itemEntries) {
+      if (ackedItemKeys.size === 0 || ackedItemKeys.has(composite)) {
+        const current = this.pendingItemOutbox.get(composite);
+        if (current === pushed) {
+          this.pendingItemOutbox.delete(composite);
+        }
+      }
+    }
+
+    const ackedEventIds = new Set<string>((res.eventAcks ?? []).map((a) => a.eventId));
+    for (const pushedEvent of eventEntries) {
+      if (ackedEventIds.size === 0 || ackedEventIds.has(pushedEvent.eventId)) {
+        this.markEventAppliedInMemory(pushedEvent.eventId);
+        this.pendingOutboxEventIds.delete(pushedEvent.eventId);
+        const idx = this.pendingEventOutbox.indexOf(pushedEvent);
+        if (idx >= 0) {
+          this.pendingEventOutbox.splice(idx, 1);
+        }
+      }
+    }
+
+    if (sawLwwRejection) {
+      await this.pullAndApplyDeltasInternal();
+    }
+  }
+
+  /**
+   * Non-blocking background delta flush triggered when local settings or standalone
+   * conversation messages mutate while E2EE sync is unlocked.
+   */
+  notifyLocalMutation(): void {
+    if (
+      this.closed ||
+      !this.unlockedE2ee ||
+      !this.safeGetCloudSession() ||
+      this.deltaEndpointSupported === false
+    ) {
+      return;
+    }
+    void this.runSerializedSync(async () => {
+      await this.enqueueLocalStateDiffs();
+      await this.flushOutboxInternal();
+      await this.persistMetadata((draft) => {
+        draft.lastSyncedAt = this.calibratedNowMs();
+        draft.clockOffsetMs = this.meta.clockOffsetMs;
+        draft.syncCursorSeq = this.meta.syncCursorSeq;
+        draft.itemVersions = { ...this.meta.itemVersions };
+        draft.itemDigests = { ...this.meta.itemDigests };
+        draft.syncedConversationIds = [...this.meta.syncedConversationIds];
+        draft.appliedEventIds = [...this.meta.appliedEventIds];
+      });
+    }).catch((err) => {
+      this.lastError = err instanceof Error ? err.message : String(err);
+    });
+  }
+
+  private observeLocalStandaloneConversationEvent(envelope: EventEnvelope): void {
+    if (
+      this.closed ||
+      envelope.projectId !== GENERAL_WORKSPACE_PROJECT_ID ||
+      envelope.runId.startsWith(REMOTE_SYNC_EVENT_RUN_PREFIX)
+    ) {
+      return;
+    }
+
+    const payload = envelope.payload;
+    if (payload.type === 'message.user') {
+      if (payload.source === 'wakeup' || isInternalSystemUserPromptText(payload.text)) {
+        return;
+      }
+      const agent = this.orchestrator.store.getAgent(envelope.agentId);
+      if (!agent) {
+        return;
+      }
+      const ts = this.nextCalibratedTimestampMs();
+      const metaPayload = this.captureConversationMetaPayload(agent);
+      if (metaPayload) {
+        this.stageItemIfChanged(
+          'conversation_meta',
+          agent.agentId,
+          { ...metaPayload, updatedAtMs: ts },
+          { explicitTsMs: ts }
+        );
+      }
+      if (!this.meta.syncedConversationIds.includes(agent.agentId)) {
+        this.meta.syncedConversationIds.push(agent.agentId);
+      }
+
+      const attachmentsMeta: NonNullable<SyncedConversationMessagePayload['attachmentsMeta']> = [];
+      for (const img of payload.attachments ?? []) {
+        attachmentsMeta.push({
+          id: img.id ?? randomUUID(),
+          ...(img.fileName ? { fileName: img.fileName } : {}),
+          mimeType: img.mimeType
+        });
+      }
+      for (const file of payload.fileAttachments ?? []) {
+        attachmentsMeta.push({
+          id: file.id ?? randomUUID(),
+          fileName: file.fileName,
+          ...(file.mimeType ? { mimeType: file.mimeType } : {})
+        });
+      }
+
+      const userSyncPayload: SyncedConversationMessagePayload = {
+        messageId: payload.messageId,
+        conversationId: agent.agentId,
+        role: 'user',
+        text: payload.text,
+        modelId: agent.modelId,
+        calibratedTsMs: ts,
+        sourceDeviceId: this.meta.deviceId,
+        ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
+      };
+      this.stageConversationEvent({
+        eventId: payload.messageId,
+        conversationId: agent.agentId,
+        eventType: 'message.user',
+        calibratedTsMs: ts,
+        deviceId: this.meta.deviceId,
+        payload: userSyncPayload
+      });
+
+      this.flushRealtimeOutboxIfUnlocked();
+      return;
+    }
+
+    if (payload.type === 'message.delta') {
+      // Strictly accumulate ONLY final answer text (`channel === 'text'`), never `thinking`!
+      if (payload.channel === 'text' && payload.delta.length > 0) {
+        const current = this.activeStandaloneRunText.get(envelope.runId);
+        if (current) {
+          current.text += payload.delta;
+        } else {
+          this.activeStandaloneRunText.set(envelope.runId, {
+            agentId: envelope.agentId,
+            text: payload.delta
+          });
+        }
+      }
+      return;
+    }
+
+    if (payload.type === 'run.finished') {
+      const tracked = this.activeStandaloneRunText.get(envelope.runId);
+      this.activeStandaloneRunText.delete(envelope.runId);
+      if (payload.status !== 'completed') {
+        return;
+      }
+
+      // Defer one microtask so `AgentSessionHost` finishes committing canonical `session_messages`.
+      queueMicrotask(() => {
+        if (this.closed) {
+          return;
+        }
+        const agent = this.orchestrator.store.getAgent(envelope.agentId);
+        if (!agent) {
+          return;
+        }
+        const stripped = stripCanonicalMessagesForSync(
+          this.orchestrator.store.listAgentMessages(agent.agentId)
+        );
+        const lastAssistant = [...stripped].reverse().find((m) => m.role === 'assistant');
+        const cleanText = lastAssistant?.text ?? tracked?.text.trim() ?? '';
+        if (!cleanText) {
+          return;
+        }
+        const messageId = lastAssistant?.messageId ?? `${envelope.runId}_assistant_result`;
+        const ts = this.nextCalibratedTimestampMs();
+
+        const metaPayload = this.captureConversationMetaPayload(agent);
+        if (metaPayload) {
+          this.stageItemIfChanged(
+            'conversation_meta',
+            agent.agentId,
+            { ...metaPayload, updatedAtMs: ts },
+            { explicitTsMs: ts }
+          );
+        }
+        const assistantSyncPayload: SyncedConversationMessagePayload = {
+          messageId,
+          conversationId: agent.agentId,
+          role: 'assistant',
+          text: cleanText,
+          modelId: agent.modelId,
+          calibratedTsMs: ts,
+          sourceDeviceId: this.meta.deviceId
+        };
+        this.stageConversationEvent({
+          eventId: messageId,
+          conversationId: agent.agentId,
+          eventType: 'message.assistant_result',
+          calibratedTsMs: ts,
+          deviceId: this.meta.deviceId,
+          payload: assistantSyncPayload
+        });
+
+        this.flushRealtimeOutboxIfUnlocked();
+      });
+    }
+  }
+
+  private flushRealtimeOutboxIfUnlocked(): void {
+    if (
+      this.closed ||
+      !this.unlockedE2ee ||
+      !this.safeGetCloudSession() ||
+      this.deltaEndpointSupported === false
+    ) {
+      return;
+    }
+    void this.runSerializedSync(async () => {
+      try {
+        await this.flushOutboxInternal();
+        await this.persistMetadata((draft) => {
+          draft.lastSyncedAt = this.calibratedNowMs();
+          draft.clockOffsetMs = this.meta.clockOffsetMs;
+          draft.syncCursorSeq = this.meta.syncCursorSeq;
+          draft.itemVersions = { ...this.meta.itemVersions };
+          draft.itemDigests = { ...this.meta.itemDigests };
+          draft.syncedConversationIds = [...this.meta.syncedConversationIds];
+          draft.appliedEventIds = [...this.meta.appliedEventIds];
+        });
+      } catch (err) {
+        if (err instanceof CloudHttpStatusError && err.status === 404) {
+          this.deltaEndpointSupported = false;
+          return;
+        }
+        throw err;
+      }
+    }).catch((err) => {
+      this.lastError = err instanceof Error ? err.message : String(err);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Legacy v0.7.0 4-Domain Snapshot Fallback (`/v1/sync`)
+  // ---------------------------------------------------------------------------
+
+  private async syncNowLegacyDomains(): Promise<CloudSyncNowRpcResult> {
+    if (!this.unlockedE2ee) {
+      throw new OrchestratorValidationError('E2EE_LOCKED: Unlock E2EE sync with your passphrase first.');
+    }
+
     const pullRes = await this.requestJson<CloudSyncPullResponse>({
       path: '/v1/sync',
       method: 'GET',
@@ -969,8 +2820,6 @@ export class CloudConnector {
     });
     const remoteItems = isRecord(pullRes?.items) ? pullRes.items : {};
 
-    // First pass: verify & decrypt ALL remote envelopes BEFORE mutating any local domain so an
-    // incorrect passphrase on an existing account never half-applies or overwrites remote data.
     const decryptedByDomain = new Map<
       CloudSyncDomain,
       { envelope: E2eeEncryptedEnvelope; payload: unknown }
@@ -994,7 +2843,6 @@ export class CloudConnector {
           kdfSaltBase64: this.unlockedE2ee.kdfSaltBase64
         }
       });
-      // Adopt canonical account salt from the first remote envelope so all 4 devices converge on 1 salt.
       this.unlockedE2ee = {
         passphrase: this.unlockedE2ee.passphrase,
         key: decrypted.key,
@@ -1033,7 +2881,7 @@ export class CloudConnector {
         keyFingerprint: this.unlockedE2ee.keyFingerprint,
         revision: nextRevision,
         deviceId: this.meta.deviceId,
-        now: this.nowFn()
+        now: this.calibratedNowMs()
       });
 
       const pushReq: CloudSyncPushRequest = {
@@ -1067,7 +2915,7 @@ export class CloudConnector {
           keyFingerprint: conflictDecrypted.keyFingerprint,
           revision: retryRev,
           deviceId: this.meta.deviceId,
-          now: this.nowFn()
+          now: this.calibratedNowMs()
         });
         const retryRes = await this.requestJson<CloudSyncPushResponse>({
           path: '/v1/sync',
@@ -1087,7 +2935,12 @@ export class CloudConnector {
       syncedDomains.push(domain);
     }
 
-    const syncedAt = this.nowFn();
+    // Legacy v0.7.0 server consumed any auto-staged events via full domain snapshot; clear outbox.
+    this.pendingItemOutbox.clear();
+    this.pendingEventOutbox.length = 0;
+    this.pendingOutboxEventIds.clear();
+
+    const syncedAt = this.calibratedNowMs();
     const activeE2ee = this.unlockedE2ee;
     await this.persistMetadata((draft) => {
       draft.kdfSaltBase64 = activeE2ee.kdfSaltBase64;
@@ -1150,10 +3003,23 @@ export class CloudConnector {
 
     // domain === 'standalone_sessions'
     const standaloneAgents = this.orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
-    const sessions: StandaloneSyncedAgentRecord[] = standaloneAgents.map((agent) => ({
-      agent,
-      messages: this.orchestrator.store.listAgentMessages(agent.agentId)
-    }));
+    const sessions: StandaloneSyncedAgentRecord[] = standaloneAgents.map((agent) => {
+      // Strip intermediate thinking & tool bloat even in legacy snapshot fallback
+      const stripped = stripCanonicalMessagesForSync(
+        this.orchestrator.store.listAgentMessages(agent.agentId)
+      );
+      const cleanMessages: CanonicalMessage[] = stripped.map((entry, idx) => ({
+        id: entry.messageId,
+        role: entry.role,
+        turnIndex: idx,
+        blocks: [{ type: 'text', text: entry.text }],
+        createdAt: entry.createdAtMs
+      }));
+      return {
+        agent,
+        messages: cleanMessages
+      };
+    });
     return { sessions };
   }
 
@@ -1171,9 +3037,12 @@ export class CloudConnector {
       if (this.runtimeSettings && Array.isArray(rawPayload.configuredModels)) {
         for (const item of rawPayload.configuredModels) {
           if (isRecord(item) && typeof item.modelId === 'string') {
-            await this.runtimeSettings
+            const saved = await this.runtimeSettings
               .upsertConfiguredModel(item as unknown as ProviderModelConfigItem)
               .catch(() => undefined);
+            if (saved) {
+              this.onModelConfigSynced?.(saved, false);
+            }
           }
         }
       }
@@ -1304,6 +3173,7 @@ export class CloudConnector {
             messages: remoteMessages,
             modelId: remoteAgent.modelId
           });
+          this.onStandaloneSessionSynced?.(remoteAgent.agentId, remoteMessages);
         }
       }
     }
@@ -1330,7 +3200,7 @@ export class CloudConnector {
         });
         await this.sendRelayHello();
       } else if (this.relayConnected) {
-        if (this.clientRelayDemand) {
+        if (this.clientRelayDemand || Boolean(this.unlockedE2ee)) {
           await this.sendRelayHello();
         } else {
           this.disconnectRelay();
@@ -1390,7 +3260,7 @@ export class CloudConnector {
             keyFingerprint: this.unlockedE2ee.keyFingerprint,
             revision: 1,
             deviceId: this.meta.deviceId,
-            now: this.nowFn()
+            now: this.calibratedNowMs()
           })
         }
       : {
@@ -1429,7 +3299,7 @@ export class CloudConnector {
     return (
       !this.closed &&
       Boolean(this.safeGetCloudSession()) &&
-      (this.meta.hostRelayEnabled || this.clientRelayDemand)
+      (this.meta.hostRelayEnabled || this.clientRelayDemand || Boolean(this.unlockedE2ee))
     );
   }
 
@@ -1614,7 +3484,12 @@ export class CloudConnector {
   }
 
   private forwardLiveEventOverRelay(envelope: EventEnvelope): void {
-    if (!this.relayConnected || !this.meta.hostRelayEnabled || !this.relaySocket) {
+    if (
+      !this.relayConnected ||
+      !this.meta.hostRelayEnabled ||
+      !this.relaySocket ||
+      envelope.runId.startsWith(REMOTE_SYNC_EVENT_RUN_PREFIX)
+    ) {
       return;
     }
     try {
@@ -1629,7 +3504,7 @@ export class CloudConnector {
               keyFingerprint: this.unlockedE2ee.keyFingerprint,
               revision: 1,
               deviceId: this.meta.deviceId,
-              now: this.nowFn()
+              now: this.calibratedNowMs()
             })
           }
         : {
@@ -1655,18 +3530,83 @@ export class CloudConnector {
     }
 
     if (frame.type === 'relay.ping') {
+      if (typeof frame.serverTimeMs === 'number') {
+        this.updateClockOffsetFromServerTime(frame.serverTimeMs);
+      }
       try {
-        this.sendRelayFrame({ type: 'relay.pong', ts: frame.ts });
+        this.sendRelayFrame({
+          type: 'relay.pong',
+          ts: frame.ts,
+          serverTimeMs: this.calibratedNowMs()
+        });
       } catch {
         // Ignore
       }
       return;
     }
 
+    if (frame.type === 'relay.pong') {
+      if (typeof frame.serverTimeMs === 'number') {
+        const now = this.nowFn();
+        const midpoint =
+          typeof frame.ts === 'number' && frame.ts > 0 && frame.ts <= now
+            ? frame.ts + (now - frame.ts) / 2
+            : now;
+        this.updateClockOffsetFromServerTime(frame.serverTimeMs, midpoint);
+      }
+      return;
+    }
+
     if (frame.type === 'relay.presence') {
       if (Array.isArray(frame.devices)) {
-        this.remoteDevices = frame.devices;
+        this.remoteDevices = frame.devices
+          .map(normalizeRemoteDeviceSummary)
+          .filter((d): d is CloudDeviceSummary => d !== undefined);
       }
+      return;
+    }
+
+    if (frame.type === 'sync.delta') {
+      if (typeof frame.serverTimeMs === 'number') {
+        this.updateClockOffsetFromServerTime(frame.serverTimeMs);
+      }
+      if (!this.unlockedE2ee) {
+        return;
+      }
+      void this.runSerializedSync(async () => {
+        const items = Array.isArray(frame.items) ? frame.items : [];
+        const events = Array.isArray(frame.events) ? frame.events : [];
+        const allSeqs = [
+          ...items.map((i) => i.seq),
+          ...events.map((e) => e.seq)
+        ].filter((s): s is number => typeof s === 'number' && Number.isSafeInteger(s));
+        const minIncomingSeq = allSeqs.length > 0 ? Math.min(...allSeqs) : undefined;
+
+        await this.decryptAndApplyDeltaBatch(items, events);
+
+        // If a gap exists between local syncCursorSeq and incoming frame seq, pull missing range.
+        if (
+          (minIncomingSeq !== undefined && minIncomingSeq > this.meta.syncCursorSeq + 1) ||
+          (allSeqs.length === 0 && frame.latestSeq > this.meta.syncCursorSeq)
+        ) {
+          await this.pullAndApplyDeltasInternal().catch(() => undefined);
+        } else if (
+          typeof frame.latestSeq === 'number' &&
+          frame.latestSeq > this.meta.syncCursorSeq
+        ) {
+          this.meta.syncCursorSeq = frame.latestSeq;
+        }
+
+        await this.persistMetadata((draft) => {
+          draft.lastSyncedAt = this.calibratedNowMs();
+          draft.clockOffsetMs = this.meta.clockOffsetMs;
+          draft.syncCursorSeq = this.meta.syncCursorSeq;
+          draft.itemVersions = { ...this.meta.itemVersions };
+          draft.itemDigests = { ...this.meta.itemDigests };
+          draft.syncedConversationIds = [...this.meta.syncedConversationIds];
+          draft.appliedEventIds = [...this.meta.appliedEventIds];
+        });
+      }).catch(() => undefined);
       return;
     }
 
@@ -1783,7 +3723,7 @@ export class CloudConnector {
                 keyFingerprint: this.unlockedE2ee.keyFingerprint,
                 revision: 1,
                 deviceId: this.meta.deviceId,
-                now: this.nowFn()
+                now: this.calibratedNowMs()
               })
             });
             return;

@@ -34,10 +34,13 @@ import {
   type ChatImageAttachment,
   type CloudAuthProvider,
   type CloudCompleteOAuthRpcResult,
+  type CloudCreatePairTokenRpcResult,
   type CloudGetStatusRpcResult,
+  type CloudLanPairingInfo,
   type CloudLogoutRpcResult,
   type CloudProxyRemoteRpcResult,
   type CloudRequestEmailCodeRpcResult,
+  type CloudRevokeDeviceRpcResult,
   type CloudSetHostRelayRpcResult,
   type CloudStartOAuthRpcResult,
   type CloudSyncNowRpcResult,
@@ -130,7 +133,11 @@ import {
   type ModelRegistry
 } from '@fugue/providers';
 import { assertPathInSandbox, SandboxViolationError } from '@fugue/tools';
-import type { CloudConnector } from './cloud-connector.js';
+import {
+  detectPrimaryLanIpv4,
+  isPrivateLanIpv4,
+  type CloudConnector
+} from './cloud-connector.js';
 import {
   CrossProjectIsolationError,
   GENERAL_WORKSPACE_PROJECT_ID,
@@ -294,8 +301,16 @@ export interface LocalDaemonGatewayOptions {
   skillsManager?: SkillsManager;
   /** Optional Universal ACP lifecycle controller enabling `acp.listAgents`, `acp.configureAgent`, and `acp.removeCustomAgent` RPCs (`v0.7.0`). */
   acpController?: GatewayAcpController;
-  /** Optional Cloud E2EE Sync & Host-Node Relay connector enabling `cloud.*` RPCs (`v0.7.0`). */
+  /** Optional Cloud E2EE Sync & Host-Node Relay connector enabling `cloud.*` RPCs (`v0.7.0+`). */
   cloudConnector?: CloudConnector;
+  /**
+   * When true (or returning true), binds a companion LAN listener on the primary RFC-1918 IPv4
+   * interface and permits authenticated 256-bit Bearer-token requests from LAN mobile clients (`v0.8.0`).
+   * Default: `false` (strict loopback-only `127.0.0.1`).
+   */
+  allowLanAccess?: boolean | (() => boolean);
+  /** Optional LAN IPv4 host override used for deterministic LAN pairing tests. */
+  lanHostOverride?: string;
 }
 
 export interface StartedDaemonGateway {
@@ -330,6 +345,24 @@ const JSON_RPC_METHOD_NOT_FOUND = -32601;
 const JSON_RPC_INVALID_PARAMS = -32602;
 const JSON_RPC_INTERNAL_ERROR = -32603;
 const JSON_RPC_DOMAIN_ERROR = -32000;
+
+const SYNC_MUTATION_RPC_METHODS = new Set<string>([
+  'provider.setCredential',
+  'provider.clearCredential',
+  'model.updateConfig',
+  'model.removeConfig',
+  'preferences.update',
+  'permissions.updatePolicy',
+  'kb.updateEmbeddingConfig',
+  'skills.upsert',
+  'skills.toggle',
+  'skills.delete',
+  'skills.importExternal',
+  'memory.update',
+  'chat.createStandalone',
+  'agent.updateConfig',
+  'agent.delete'
+]);
 
 const VALID_IMAGE_MIME_TYPES = new Set<ImageAttachmentMimeType>([
   'image/png',
@@ -722,6 +755,8 @@ export class LocalDaemonGateway {
   private readonly skillsManager?: SkillsManager;
   private readonly acpController?: GatewayAcpController;
   private readonly cloudConnector?: CloudConnector;
+  private readonly allowLanAccessOpt?: boolean | (() => boolean);
+  private readonly lanHostOverride?: string;
   private readonly defaultEmbeddingModel: string;
   private readonly defaultEmbeddingDim: number;
   private readonly daemonToken: string;
@@ -738,6 +773,9 @@ export class LocalDaemonGateway {
   private readonly sseClientsByClientId = new Map<string, SseClient>();
   private server: Server | undefined;
   private boundPort: number | undefined;
+  private lanServer: Server | undefined;
+  private lanBoundHost: string | undefined;
+  private lanBoundPort: number | undefined;
   private unsubscribeOrchestratorEvents: (() => void) | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -762,6 +800,8 @@ export class LocalDaemonGateway {
     this.skillsManager = options.skillsManager;
     this.acpController = options.acpController;
     this.cloudConnector = options.cloudConnector;
+    this.allowLanAccessOpt = options.allowLanAccess;
+    this.lanHostOverride = options.lanHostOverride?.trim() || undefined;
     this.defaultEmbeddingModel = options.defaultEmbeddingModel ?? 'hash-embed-v1';
     this.defaultEmbeddingDim = options.defaultEmbeddingDim ?? 128;
 
@@ -816,7 +856,124 @@ export class LocalDaemonGateway {
     if (!handler) {
       throw new OrchestratorValidationError(`Method not found: ${method}`);
     }
-    return await handler(params);
+    const result = await handler(params);
+    if (SYNC_MUTATION_RPC_METHODS.has(method)) {
+      this.cloudConnector?.notifyLocalMutation();
+    }
+    return result;
+  }
+
+  isLanAccessAllowed(): boolean {
+    if (typeof this.allowLanAccessOpt === 'function') {
+      return Boolean(this.allowLanAccessOpt());
+    }
+    return Boolean(this.allowLanAccessOpt);
+  }
+
+  getLanPairingInfo(deviceName = 'Fugue Desktop'): CloudLanPairingInfo | undefined {
+    if (this.boundPort === undefined || !this.isLanAccessAllowed()) {
+      return undefined;
+    }
+    const host = this.lanBoundHost ?? this.lanHostOverride ?? detectPrimaryLanIpv4();
+    if (!host) {
+      return undefined;
+    }
+    const port = this.lanBoundPort ?? this.boundPort;
+    const cleanName = deviceName.trim() || 'Fugue Desktop';
+    return {
+      lanUrl: `http://${host}:${port}`,
+      qrPayload: `fugue://lan?host=${encodeURIComponent(host)}&port=${port}&token=${encodeURIComponent(this.daemonToken)}&name=${encodeURIComponent(cleanName)}`,
+      host,
+      port,
+      deviceName: cleanName
+    };
+  }
+
+  private async closeLanServer(): Promise<void> {
+    const lanSrv = this.lanServer;
+    this.lanServer = undefined;
+    this.lanBoundHost = undefined;
+    this.lanBoundPort = undefined;
+    if (!lanSrv) {
+      return;
+    }
+    await new Promise<void>((resolveClose) => {
+      lanSrv.close(() => {
+        resolveClose();
+      });
+      lanSrv.closeAllConnections();
+    });
+  }
+
+  async syncLanListener(): Promise<void> {
+    if (!this.server || this.boundPort === undefined) {
+      return;
+    }
+    if (!this.isLanAccessAllowed()) {
+      await this.closeLanServer();
+      return;
+    }
+    const targetHost = this.lanHostOverride ?? detectPrimaryLanIpv4();
+    if (!targetHost) {
+      await this.closeLanServer();
+      return;
+    }
+    if (targetHost === '127.0.0.1') {
+      await this.closeLanServer();
+      this.lanBoundHost = '127.0.0.1';
+      this.lanBoundPort = this.boundPort;
+      return;
+    }
+    if (this.lanServer && this.lanBoundHost === targetHost && this.lanBoundPort !== undefined) {
+      return;
+    }
+
+    await this.closeLanServer();
+
+    const tryBindPort = (portToTry: number): Promise<number> =>
+      new Promise<number>((resolvePort, rejectBind) => {
+        const candidate = createServer((req, res) => {
+          void this.handleRequest(req, res);
+        });
+        candidate.once('error', (err) => {
+          rejectBind(err);
+        });
+        candidate.listen(portToTry, targetHost, () => {
+          candidate.removeAllListeners('error');
+          const addr = candidate.address();
+          if (!addr || typeof addr === 'string') {
+            candidate.close();
+            rejectBind(new Error('Unexpected non-TCP LAN server address'));
+            return;
+          }
+          this.lanServer = candidate;
+          resolvePort((addr as AddressInfo).port);
+        });
+      });
+
+    try {
+      const bound = await tryBindPort(this.boundPort);
+      this.lanBoundHost = targetHost;
+      this.lanBoundPort = bound;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EADDRINUSE') {
+        try {
+          const fallbackBound = await tryBindPort(0);
+          this.lanBoundHost = targetHost;
+          this.lanBoundPort = fallbackBound;
+          return;
+        } catch {
+          // Fall through
+        }
+      }
+      // Synthetic `lanHostOverride` in unit tests or transient Wi-Fi interface transitions:
+      // keep loopback server running and expose targetHost + primary boundPort for Host-header validation.
+      if (this.lanHostOverride === targetHost) {
+        this.lanBoundHost = targetHost;
+        this.lanBoundPort = this.boundPort;
+      }
+    }
   }
 
   async start(): Promise<StartedDaemonGateway> {
@@ -880,6 +1037,7 @@ export class LocalDaemonGateway {
     });
 
     this.boundPort = port;
+    await this.syncLanListener();
     const beacon: DaemonHandshakeBeacon = { port, status: 'ready' };
     const beaconLine = `${JSON.stringify(beacon)}\n`;
 
@@ -915,6 +1073,8 @@ export class LocalDaemonGateway {
     }
     this.sseClients.clear();
     this.sseClientsByClientId.clear();
+
+    await this.closeLanServer();
 
     const srv = this.server;
     this.server = undefined;
@@ -1760,10 +1920,25 @@ export class LocalDaemonGateway {
             throw new OrchestratorValidationError('RPC parameter "enabled" must be a boolean.');
           }
           const deviceName = readRpcOptionalString(params, 'deviceName');
-          return cloud.setHostRelay({
+          await cloud.setHostRelay({
             enabled: params.enabled,
             ...(deviceName !== undefined ? { deviceName } : {})
           });
+          await this.syncLanListener();
+          return cloud.getStatus();
+        }
+      );
+
+      this.registerMethod(
+        'cloud.createPairToken',
+        async (): Promise<CloudCreatePairTokenRpcResult> => cloud.createPairToken()
+      );
+
+      this.registerMethod(
+        'cloud.revokeDevice',
+        async (params): Promise<CloudRevokeDeviceRpcResult> => {
+          const targetDeviceId = readRpcRequiredString(params, 'targetDeviceId');
+          return cloud.revokeDevice({ targetDeviceId });
         }
       );
 
@@ -2966,6 +3141,30 @@ export class LocalDaemonGateway {
     return { ok: true, origin };
   }
 
+  private isLoopbackRemoteSocket(req: IncomingMessage): boolean {
+    const remote = req.socket?.remoteAddress?.trim();
+    if (!remote) {
+      return true;
+    }
+    return (
+      remote === '127.0.0.1' ||
+      remote === '::1' ||
+      remote === '::ffff:127.0.0.1'
+    );
+  }
+
+  private isPermittedRemoteSocket(req: IncomingMessage): boolean {
+    if (this.isLoopbackRemoteSocket(req)) {
+      return true;
+    }
+    if (!this.isLanAccessAllowed()) {
+      return false;
+    }
+    const remote = req.socket?.remoteAddress?.trim() ?? '';
+    const ipv4 = remote.startsWith('::ffff:') ? remote.slice('::ffff:'.length) : remote;
+    return isPrivateLanIpv4(ipv4);
+  }
+
   private validateHostHeader(req: IncomingMessage): boolean {
     const rawHost = req.headers.host;
     if (!rawHost) {
@@ -2982,6 +3181,27 @@ export class LocalDaemonGateway {
     ) {
       return true;
     }
+
+    if (this.isLanAccessAllowed()) {
+      // Accept strictly IPv4 private LAN literals (never DNS domain names, preserving anti-DNS-rebinding).
+      const colonIdx = host.lastIndexOf(':');
+      const hostIp = colonIdx > 0 ? host.slice(0, colonIdx) : host;
+      const hostPortRaw = colonIdx > 0 ? host.slice(colonIdx + 1) : undefined;
+      if (isPrivateLanIpv4(hostIp)) {
+        if (hostPortRaw === undefined) {
+          return true;
+        }
+        const allowedPorts = new Set<string>();
+        if (this.boundPort !== undefined) {
+          allowedPorts.add(String(this.boundPort));
+        }
+        if (this.lanBoundPort !== undefined) {
+          allowedPorts.add(String(this.lanBoundPort));
+        }
+        return allowedPorts.has(hostPortRaw);
+      }
+    }
+
     return false;
   }
 
@@ -3004,6 +3224,15 @@ export class LocalDaemonGateway {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // 0. Source network interface check (loopback always allowed; private LAN IPv4 allowed only when LAN pairing is enabled)
+    if (!this.isPermittedRemoteSocket(req)) {
+      writeJson(res, 403, {
+        error: 'FORBIDDEN_LAN_DISABLED',
+        message: 'LAN remote access is not enabled on this desktop daemon.'
+      });
+      return;
+    }
+
     // 1. DNS rebinding host check
     if (!this.validateHostHeader(req)) {
       writeJson(res, 403, { error: 'FORBIDDEN_HOST', message: 'Invalid loopback Host header.' });
@@ -3185,6 +3414,9 @@ export class LocalDaemonGateway {
 
     try {
       const result = await handler(paramsObj);
+      if (SYNC_MUTATION_RPC_METHODS.has(rpcReq.method)) {
+        this.cloudConnector?.notifyLocalMutation();
+      }
       const response: JsonRpcResponse = makeRpcSuccess(rpcReq.id, result);
       writeJson(res, 200, response, corsHeaders);
     } catch (err) {

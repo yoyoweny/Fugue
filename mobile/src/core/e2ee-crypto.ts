@@ -40,10 +40,12 @@ export interface EncryptE2eeOptions {
   ivBytes?: Uint8Array;
   now?: number;
   iterations?: number;
+  cachedKey?: DerivedE2eeKeyMaterial;
 }
 
 export interface DecryptE2eeOptions {
   iterations?: number;
+  cachedKey?: DerivedE2eeKeyMaterial;
 }
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -261,11 +263,16 @@ export async function encryptE2eeEnvelope<T>(
 ): Promise<E2eeEncryptedEnvelope> {
   const webCrypto = getWebCrypto();
   const saltSource = options.saltBytes ?? options.kdfSaltBase64;
-  const keyMaterial = await deriveE2eeKeyMaterial(
-    options.passphrase,
-    saltSource,
-    options.iterations ?? E2EE_PBKDF2_ITERATIONS
-  );
+  const keyMaterial =
+    options.cachedKey &&
+    !options.saltBytes &&
+    (!options.kdfSaltBase64 || options.cachedKey.kdfSaltBase64 === options.kdfSaltBase64)
+      ? options.cachedKey
+      : await deriveE2eeKeyMaterial(
+          options.passphrase,
+          saltSource,
+          options.iterations ?? E2EE_PBKDF2_ITERATIONS
+        );
 
   const ivBytes = options.ivBytes
     ? new Uint8Array(options.ivBytes)
@@ -334,11 +341,14 @@ export async function decryptE2eeEnvelope<T>(
     throw new E2eeCryptoError('MALFORMED_ENVELOPE', 'Invalid AES-GCM authTag length in envelope');
   }
 
-  const keyMaterial = await deriveE2eeKeyMaterial(
-    passphrase,
-    envelope.kdfSaltBase64,
-    options?.iterations ?? E2EE_PBKDF2_ITERATIONS
-  );
+  const keyMaterial =
+    options?.cachedKey && options.cachedKey.kdfSaltBase64 === envelope.kdfSaltBase64
+      ? options.cachedKey
+      : await deriveE2eeKeyMaterial(
+          passphrase,
+          envelope.kdfSaltBase64,
+          options?.iterations ?? E2EE_PBKDF2_ITERATIONS
+        );
 
   const combined = new Uint8Array(ciphertextBytes.byteLength + authTagBytes.byteLength);
   combined.set(ciphertextBytes, 0);

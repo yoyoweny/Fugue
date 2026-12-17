@@ -1,11 +1,16 @@
 import type {
   CloudAuthProvider,
+  CloudDeltaPullResponse,
+  CloudDeltaPushRequest,
+  CloudDeltaPushResponse,
   CloudDeviceEngineCapability,
   CloudDevicePlatform,
   CloudDeviceSummary,
   CloudPushTokenRegistration,
   CloudRelayFrame,
   CloudSyncDomain,
+  CloudSyncEventRecord,
+  CloudSyncItemRecord,
   CloudSyncPullResponse,
   CloudSyncPushRequest,
   CloudSyncPushResponse,
@@ -112,6 +117,7 @@ export interface CloudServerConfig {
   maxJsonBodyBytes: number;
   maxWsPayloadBytes: number;
   wsHeartbeatIntervalMs: number;
+  maxDevicesPerUser: number;
   oauth: {
     github: GitHubOAuthConfig;
     google: GoogleOAuthConfig;
@@ -196,6 +202,7 @@ export interface UpsertDeviceInput {
   engines: CloudDeviceEngineCapability[];
   appVersion?: string;
   now: number;
+  maxDevicesPerUser?: number;
 }
 
 export interface StoredPushToken extends CloudPushTokenRegistration {
@@ -241,6 +248,7 @@ export interface CloudStore {
   }): RotateRefreshTokenResult;
   revokeRefreshToken(tokenHash: string, now: number): boolean;
   revokeAllUserRefreshTokens(userId: string, now: number): number;
+  revokeDeviceRefreshTokens(userId: string, deviceId: string, now: number): number;
 
   createOAuthState(record: StoredOAuthStateRecord): void;
   consumeOAuthState(state: string, provider: OAuthProvider, now: number): StoredOAuthStateRecord | null;
@@ -259,6 +267,20 @@ export interface CloudStore {
     request: CloudSyncPushRequest,
     now: number
   ): CloudSyncPushResponse & { storedEnvelope?: E2eeEncryptedEnvelope };
+
+  pushDelta(
+    userId: string,
+    request: CloudDeltaPushRequest,
+    serverTimeMs: number
+  ): {
+    response: CloudDeltaPushResponse;
+    appliedItems: CloudSyncItemRecord[];
+    newEvents: CloudSyncEventRecord[];
+  };
+  pullDelta(
+    userId: string,
+    options: { afterSeq?: number; limit?: number; serverTimeMs?: number }
+  ): CloudDeltaPullResponse;
 
   upsertPushToken(userId: string, registration: CloudPushTokenRegistration, now: number): StoredPushToken;
   deletePushTokens(

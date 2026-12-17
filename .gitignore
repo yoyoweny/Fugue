@@ -21,6 +21,7 @@ oauth*.json
 # 2. Private Remote Dev / Local Machine Configs (NEVER COMMIT)
 # ============================================================================
 .local/
+.impeccable/
 .dev-vps*
 *.local.json
 *.local.yaml

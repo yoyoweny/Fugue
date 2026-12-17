@@ -2029,6 +2029,8 @@ export function App() {
             onUnlockSync={({ passphrase }) => store.unlockCloudSync(passphrase)}
             onSyncNow={() => store.syncCloudNow()}
             onSetHostRelay={(params) => store.setCloudHostRelay(params)}
+            onRevokeDevice={(targetDeviceId) => store.revokeCloudDevice(targetDeviceId)}
+            onCreatePairToken={() => store.createCloudPairToken()}
           />
         </Suspense>
       )}

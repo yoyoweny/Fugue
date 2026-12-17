@@ -3,32 +3,47 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  ALL_CLOUD_DEVICE_PLATFORMS,
   ALL_CLOUD_SYNC_DOMAINS,
   type CloudAuthProvider,
+  type CloudDeltaPullResponse,
+  type CloudDeltaPushEventAck,
+  type CloudDeltaPushItemAck,
+  type CloudDeltaPushRequest,
+  type CloudDeltaPushResponse,
   type CloudDeviceEngineCapability,
   type CloudDevicePlatform,
   type CloudDeviceSummary,
   type CloudPushTokenRegistration,
+  type CloudSyncConversationEventType,
   type CloudSyncDomain,
+  type CloudSyncEventRecord,
+  type CloudSyncItemKind,
+  type CloudSyncItemRecord,
   type CloudSyncPullResponse,
   type CloudSyncPushRequest,
   type CloudSyncPushResponse,
   type CloudUserProfile,
   type E2eeEncryptedEnvelope
 } from '@fugue/protocol';
-import type {
-  CloudStore,
-  CreatePairingTokenInput,
-  CreateRefreshTokenInput,
-  OAuthProvider,
-  RedeemedPairingToken,
-  RotateRefreshTokenResult,
-  StoredEmailOtpRecord,
-  StoredOAuthStateRecord,
-  StoredPushToken,
-  StoredUserRecord,
-  UpsertDeviceInput
+import {
+  CloudHttpError,
+  type CloudStore,
+  type CreatePairingTokenInput,
+  type CreateRefreshTokenInput,
+  type OAuthProvider,
+  type RedeemedPairingToken,
+  type RotateRefreshTokenResult,
+  type StoredEmailOtpRecord,
+  type StoredOAuthStateRecord,
+  type StoredPushToken,
+  type StoredUserRecord,
+  type UpsertDeviceInput
 } from './types.js';
+
+const DEVICE_PLATFORM_SET = new Set<string>(ALL_CLOUD_DEVICE_PLATFORMS);
+const PUSH_PLATFORM_SET = new Set<string>(['ios', 'android', 'harmonyos']);
+const PUSH_PROVIDER_SET = new Set<string>(['apns', 'fcm', 'expo', 'pushkit']);
 
 type SqlRow = Record<string, unknown>;
 
@@ -114,18 +129,79 @@ function toUserProfile(row: SqlRow): CloudUserProfile {
   };
 }
 
+function parseDevicePlatform(value: unknown): CloudDevicePlatform {
+  const raw = asString(value, 'platform');
+  if (!DEVICE_PLATFORM_SET.has(raw)) {
+    throw new Error(`Unsupported device platform "${raw}"`);
+  }
+  return raw as CloudDevicePlatform;
+}
+
+function parsePushPlatform(
+  value: unknown
+): CloudPushTokenRegistration['platform'] {
+  const raw = asString(value, 'platform');
+  if (!PUSH_PLATFORM_SET.has(raw)) {
+    throw new Error(`Unsupported push platform "${raw}"`);
+  }
+  return raw as CloudPushTokenRegistration['platform'];
+}
+
+function parsePushProvider(
+  value: unknown
+): CloudPushTokenRegistration['pushProvider'] {
+  const raw = asString(value, 'push_provider');
+  if (!PUSH_PROVIDER_SET.has(raw)) {
+    throw new Error(`Unsupported push provider "${raw}"`);
+  }
+  return raw as CloudPushTokenRegistration['pushProvider'];
+}
+
+function parseEnvelopeJson(value: unknown): E2eeEncryptedEnvelope {
+  const raw = asString(value, 'envelope_json');
+  return JSON.parse(raw) as E2eeEncryptedEnvelope;
+}
+
 function toDeviceSummary(row: SqlRow): CloudDeviceSummary {
   const appVersion = asOptionalString(row.app_version);
   return {
     deviceId: asString(row.device_id, 'device_id'),
     name: asString(row.name, 'name'),
-    platform: asString(row.platform, 'platform') as CloudDevicePlatform,
+    platform: parseDevicePlatform(row.platform),
     isHostNode: asNumber(row.is_host_node, 'is_host_node') === 1,
     online: false,
     lastSeenAt: asNumber(row.last_seen_at, 'last_seen_at'),
     activeRunCount: asNumber(row.active_run_count, 'active_run_count'),
     engines: parseEnginesJson(row.engines_json),
     ...(appVersion !== undefined ? { appVersion } : {})
+  };
+}
+
+function toSyncItemRecord(row: SqlRow): CloudSyncItemRecord {
+  const deleted = asNumber(row.deleted, 'deleted') !== 0;
+  return {
+    itemKind: asString(row.item_kind, 'item_kind') as CloudSyncItemKind,
+    itemKey: asString(row.item_key, 'item_key'),
+    calibratedTsMs: asNumber(row.calibrated_ts_ms, 'calibrated_ts_ms'),
+    deviceId: asString(row.device_id, 'device_id'),
+    ...(deleted ? { deleted: true } : {}),
+    envelope: parseEnvelopeJson(row.envelope_json),
+    seq: asNumber(row.seq, 'seq')
+  };
+}
+
+function toSyncEventRecord(row: SqlRow): CloudSyncEventRecord {
+  return {
+    eventId: asString(row.event_id, 'event_id'),
+    conversationId: asString(row.conversation_id, 'conversation_id'),
+    eventType: asString(
+      row.event_type,
+      'event_type'
+    ) as CloudSyncConversationEventType,
+    calibratedTsMs: asNumber(row.calibrated_ts_ms, 'calibrated_ts_ms'),
+    deviceId: asString(row.device_id, 'device_id'),
+    envelope: parseEnvelopeJson(row.envelope_json),
+    seq: asNumber(row.seq, 'seq')
   };
 }
 
@@ -268,6 +344,37 @@ export class SqliteCloudStore implements CloudStore {
         PRIMARY KEY (user_id, device_id, push_provider)
       );
       CREATE INDEX IF NOT EXISTS idx_push_tokens_user ON push_tokens(user_id);
+
+      CREATE TABLE IF NOT EXISTS user_sync_cursors (
+        user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+        latest_seq INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS sync_items (
+        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        item_kind TEXT NOT NULL,
+        item_key TEXT NOT NULL,
+        calibrated_ts_ms INTEGER NOT NULL,
+        device_id TEXT NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        envelope_json TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        PRIMARY KEY (user_id, item_kind, item_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sync_items_user_seq ON sync_items(user_id, seq);
+
+      CREATE TABLE IF NOT EXISTS sync_events (
+        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        event_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        calibrated_ts_ms INTEGER NOT NULL,
+        device_id TEXT NOT NULL,
+        envelope_json TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        PRIMARY KEY (user_id, event_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sync_events_user_seq ON sync_events(user_id, seq);
     `);
   }
 
@@ -689,6 +796,15 @@ export class SqliteCloudStore implements CloudStore {
     return Number(result.changes);
   }
 
+  revokeDeviceRefreshTokens(userId: string, deviceId: string, now: number): number {
+    const result = this.db
+      .prepare(
+        'UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ? AND device_id = ? AND revoked_at IS NULL'
+      )
+      .run(now, userId, deviceId);
+    return Number(result.changes);
+  }
+
   createOAuthState(record: StoredOAuthStateRecord): void {
     this.db
       .prepare(
@@ -773,43 +889,74 @@ export class SqliteCloudStore implements CloudStore {
   }
 
   upsertDevice(input: UpsertDeviceInput): CloudDeviceSummary {
-    this.db
-      .prepare(
-        `INSERT INTO devices (
-           user_id, device_id, name, platform, is_host_node, active_run_count, engines_json, app_version, last_seen_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(user_id, device_id) DO UPDATE SET
-           name = excluded.name,
-           platform = excluded.platform,
-           is_host_node = excluded.is_host_node,
-           active_run_count = excluded.active_run_count,
-           engines_json = excluded.engines_json,
-           app_version = excluded.app_version,
-           last_seen_at = excluded.last_seen_at`
-      )
-      .run(
-        input.userId,
-        input.deviceId,
-        input.name,
-        input.platform,
-        input.isHostNode ? 1 : 0,
-        input.activeRunCount,
-        JSON.stringify(input.engines),
-        input.appVersion ?? null,
-        input.now
+    if (!DEVICE_PLATFORM_SET.has(input.platform)) {
+      throw new CloudHttpError(
+        400,
+        'invalid_platform',
+        `Unsupported device platform: ${input.platform}`
       );
+    }
 
-    return {
-      deviceId: input.deviceId,
-      name: input.name,
-      platform: input.platform,
-      isHostNode: input.isHostNode,
-      online: true,
-      lastSeenAt: input.now,
-      activeRunCount: input.activeRunCount,
-      engines: input.engines,
-      ...(input.appVersion !== undefined ? { appVersion: input.appVersion } : {})
-    };
+    return this.withTransaction(() => {
+      if (input.maxDevicesPerUser !== undefined && input.maxDevicesPerUser > 0) {
+        const existing = this.db
+          .prepare(
+            'SELECT 1 AS present FROM devices WHERE user_id = ? AND device_id = ?'
+          )
+          .get(input.userId, input.deviceId) as SqlRow | undefined;
+        if (!existing) {
+          const countRow = this.db
+            .prepare('SELECT COUNT(*) AS cnt FROM devices WHERE user_id = ?')
+            .get(input.userId) as SqlRow | undefined;
+          const cnt = countRow ? asNumber(countRow.cnt, 'cnt') : 0;
+          if (cnt >= input.maxDevicesPerUser) {
+            throw new CloudHttpError(
+              403,
+              'device_limit_reached',
+              'Maximum registered devices limit reached for this account'
+            );
+          }
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO devices (
+             user_id, device_id, name, platform, is_host_node, active_run_count, engines_json, app_version, last_seen_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(user_id, device_id) DO UPDATE SET
+             name = excluded.name,
+             platform = excluded.platform,
+             is_host_node = excluded.is_host_node,
+             active_run_count = excluded.active_run_count,
+             engines_json = excluded.engines_json,
+             app_version = excluded.app_version,
+             last_seen_at = excluded.last_seen_at`
+        )
+        .run(
+          input.userId,
+          input.deviceId,
+          input.name,
+          input.platform,
+          input.isHostNode ? 1 : 0,
+          input.activeRunCount,
+          JSON.stringify(input.engines),
+          input.appVersion ?? null,
+          input.now
+        );
+
+      return {
+        deviceId: input.deviceId,
+        name: input.name,
+        platform: input.platform,
+        isHostNode: input.isHostNode,
+        online: true,
+        lastSeenAt: input.now,
+        activeRunCount: input.activeRunCount,
+        engines: input.engines,
+        ...(input.appVersion !== undefined ? { appVersion: input.appVersion } : {})
+      };
+    });
   }
 
   touchDeviceLastSeen(userId: string, deviceId: string, now: number): void {
@@ -838,6 +985,7 @@ export class SqliteCloudStore implements CloudStore {
       this.db
         .prepare('DELETE FROM push_tokens WHERE user_id = ? AND device_id = ?')
         .run(userId, deviceId);
+      this.revokeDeviceRefreshTokens(userId, deviceId, Date.now());
       return Number(result.changes) > 0;
     });
   }
@@ -953,11 +1101,286 @@ export class SqliteCloudStore implements CloudStore {
     });
   }
 
+  private getLatestSeq(userId: string): number {
+    const row = this.db
+      .prepare('SELECT latest_seq FROM user_sync_cursors WHERE user_id = ?')
+      .get(userId) as SqlRow | undefined;
+    return row ? asNumber(row.latest_seq, 'latest_seq') : 0;
+  }
+
+  private allocateNextSeq(userId: string): number {
+    this.db
+      .prepare(
+        `INSERT INTO user_sync_cursors (user_id, latest_seq)
+         VALUES (?, 1)
+         ON CONFLICT(user_id) DO UPDATE SET latest_seq = user_sync_cursors.latest_seq + 1`
+      )
+      .run(userId);
+    return this.getLatestSeq(userId);
+  }
+
+  pushDelta(
+    userId: string,
+    request: CloudDeltaPushRequest,
+    serverTimeMs: number
+  ): {
+    response: CloudDeltaPushResponse;
+    appliedItems: CloudSyncItemRecord[];
+    newEvents: CloudSyncEventRecord[];
+  } {
+    return this.withTransaction(() => {
+      const itemAcks: CloudDeltaPushItemAck[] = [];
+      const eventAcks: CloudDeltaPushEventAck[] = [];
+      const appliedItems: CloudSyncItemRecord[] = [];
+      const newEvents: CloudSyncEventRecord[] = [];
+
+      const selectExistingItemStmt = this.db.prepare(
+        `SELECT calibrated_ts_ms, device_id, seq
+         FROM sync_items
+         WHERE user_id = ? AND item_kind = ? AND item_key = ?`
+      );
+      const upsertItemStmt = this.db.prepare(
+        `INSERT INTO sync_items (
+           user_id, item_kind, item_key, calibrated_ts_ms, device_id, deleted, envelope_json, seq
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, item_kind, item_key) DO UPDATE SET
+           calibrated_ts_ms = excluded.calibrated_ts_ms,
+           device_id = excluded.device_id,
+           deleted = excluded.deleted,
+           envelope_json = excluded.envelope_json,
+           seq = excluded.seq`
+      );
+
+      for (const item of request.items ?? []) {
+        const existingRow = selectExistingItemStmt.get(
+          userId,
+          item.itemKind,
+          item.itemKey
+        ) as SqlRow | undefined;
+
+        const existing = existingRow
+          ? {
+              calibratedTsMs: asNumber(
+                existingRow.calibrated_ts_ms,
+                'calibrated_ts_ms'
+              ),
+              deviceId: asString(existingRow.device_id, 'device_id'),
+              seq: asNumber(existingRow.seq, 'seq')
+            }
+          : undefined;
+
+        const shouldAccept =
+          !existing ||
+          item.calibratedTsMs > existing.calibratedTsMs ||
+          (item.calibratedTsMs === existing.calibratedTsMs &&
+            item.deviceId >= existing.deviceId);
+
+        if (shouldAccept) {
+          const nextSeq = this.allocateNextSeq(userId);
+          upsertItemStmt.run(
+            userId,
+            item.itemKind,
+            item.itemKey,
+            item.calibratedTsMs,
+            item.deviceId,
+            item.deleted ? 1 : 0,
+            JSON.stringify(item.envelope),
+            nextSeq
+          );
+          itemAcks.push({
+            itemKind: item.itemKind,
+            itemKey: item.itemKey,
+            applied: true,
+            seq: nextSeq,
+            winnerTsMs: item.calibratedTsMs,
+            winnerDeviceId: item.deviceId
+          });
+          appliedItems.push({
+            itemKind: item.itemKind,
+            itemKey: item.itemKey,
+            calibratedTsMs: item.calibratedTsMs,
+            deviceId: item.deviceId,
+            ...(item.deleted !== undefined
+              ? { deleted: Boolean(item.deleted) }
+              : {}),
+            envelope: item.envelope,
+            seq: nextSeq
+          });
+        } else {
+          itemAcks.push({
+            itemKind: item.itemKind,
+            itemKey: item.itemKey,
+            applied: false,
+            seq: existing.seq,
+            winnerTsMs: existing.calibratedTsMs,
+            winnerDeviceId: existing.deviceId
+          });
+        }
+      }
+
+      const selectExistingEventStmt = this.db.prepare(
+        `SELECT seq FROM sync_events WHERE user_id = ? AND event_id = ?`
+      );
+      const insertEventStmt = this.db.prepare(
+        `INSERT INTO sync_events (
+           user_id, event_id, conversation_id, event_type, calibrated_ts_ms, device_id, envelope_json, seq
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (const event of request.events ?? []) {
+        const existingRow = selectExistingEventStmt.get(
+          userId,
+          event.eventId
+        ) as SqlRow | undefined;
+        if (existingRow) {
+          const existingSeq = asNumber(existingRow.seq, 'seq');
+          eventAcks.push({
+            eventId: event.eventId,
+            accepted: true,
+            deduplicated: true,
+            seq: existingSeq
+          });
+        } else {
+          const nextSeq = this.allocateNextSeq(userId);
+          insertEventStmt.run(
+            userId,
+            event.eventId,
+            event.conversationId,
+            event.eventType,
+            event.calibratedTsMs,
+            event.deviceId,
+            JSON.stringify(event.envelope),
+            nextSeq
+          );
+          eventAcks.push({
+            eventId: event.eventId,
+            accepted: true,
+            deduplicated: false,
+            seq: nextSeq
+          });
+          newEvents.push({
+            eventId: event.eventId,
+            conversationId: event.conversationId,
+            eventType: event.eventType,
+            calibratedTsMs: event.calibratedTsMs,
+            deviceId: event.deviceId,
+            envelope: event.envelope,
+            seq: nextSeq
+          });
+        }
+      }
+
+      const latestSeq = this.getLatestSeq(userId);
+      return {
+        response: {
+          ok: true,
+          serverTimeMs,
+          latestSeq,
+          itemAcks,
+          eventAcks
+        },
+        appliedItems,
+        newEvents
+      };
+    });
+  }
+
+  pullDelta(
+    userId: string,
+    options: { afterSeq?: number; limit?: number; serverTimeMs?: number } = {}
+  ): CloudDeltaPullResponse {
+    const rawAfterSeq = options.afterSeq ?? 0;
+    const afterSeq = Number.isFinite(rawAfterSeq)
+      ? Math.max(0, Math.floor(rawAfterSeq))
+      : 0;
+    const rawLimit = options.limit ?? 200;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(1000, Math.max(1, Math.floor(rawLimit)))
+      : 200;
+    const serverTimeMs = options.serverTimeMs ?? Date.now();
+    const fetchLimit = limit + 1;
+
+    const itemRows = this.db
+      .prepare(
+        `SELECT item_kind, item_key, calibrated_ts_ms, device_id, deleted, envelope_json, seq
+         FROM sync_items
+         WHERE user_id = ? AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`
+      )
+      .all(userId, afterSeq, fetchLimit) as SqlRow[];
+
+    const eventRows = this.db
+      .prepare(
+        `SELECT event_id, conversation_id, event_type, calibrated_ts_ms, device_id, envelope_json, seq
+         FROM sync_events
+         WHERE user_id = ? AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`
+      )
+      .all(userId, afterSeq, fetchLimit) as SqlRow[];
+
+    type MergedDeltaEntry =
+      | { kind: 'item'; seq: number; record: CloudSyncItemRecord }
+      | { kind: 'event'; seq: number; record: CloudSyncEventRecord };
+
+    const merged: MergedDeltaEntry[] = [];
+    for (const row of itemRows) {
+      const record = toSyncItemRecord(row);
+      merged.push({ kind: 'item', seq: record.seq, record });
+    }
+    for (const row of eventRows) {
+      const record = toSyncEventRecord(row);
+      merged.push({ kind: 'event', seq: record.seq, record });
+    }
+    merged.sort((a, b) => a.seq - b.seq);
+
+    const hasMore = merged.length > limit;
+    const page = hasMore ? merged.slice(0, limit) : merged;
+
+    const items: CloudSyncItemRecord[] = [];
+    const events: CloudSyncEventRecord[] = [];
+    for (const entry of page) {
+      if (entry.kind === 'item') {
+        items.push(entry.record);
+      } else {
+        events.push(entry.record);
+      }
+    }
+
+    const lastEntry = page[page.length - 1];
+    const latestSeq = hasMore
+      ? (lastEntry ? lastEntry.seq : afterSeq)
+      : Math.max(this.getLatestSeq(userId), lastEntry ? lastEntry.seq : 0);
+
+    return {
+      serverTimeMs,
+      latestSeq,
+      hasMore,
+      items,
+      events
+    };
+  }
+
   upsertPushToken(
     userId: string,
     registration: CloudPushTokenRegistration,
     now: number
   ): StoredPushToken {
+    if (!PUSH_PLATFORM_SET.has(registration.platform)) {
+      throw new CloudHttpError(
+        400,
+        'invalid_platform',
+        `Unsupported push platform: ${registration.platform}`
+      );
+    }
+    if (!PUSH_PROVIDER_SET.has(registration.pushProvider)) {
+      throw new CloudHttpError(
+        400,
+        'invalid_push_provider',
+        `Unsupported pushProvider: ${registration.pushProvider}`
+      );
+    }
     this.db
       .prepare(
         `INSERT INTO push_tokens (user_id, device_id, platform, push_provider, token, updated_at)
@@ -1014,11 +1437,8 @@ export class SqliteCloudStore implements CloudStore {
     return rows.map((row) => ({
       userId: asString(row.user_id, 'user_id'),
       deviceId: asString(row.device_id, 'device_id'),
-      platform: asString(row.platform, 'platform') as 'ios' | 'android',
-      pushProvider: asString(
-        row.push_provider,
-        'push_provider'
-      ) as CloudPushTokenRegistration['pushProvider'],
+      platform: parsePushPlatform(row.platform),
+      pushProvider: parsePushProvider(row.push_provider),
       token: asString(row.token, 'token'),
       updatedAt: asNumber(row.updated_at, 'updated_at')
     }));

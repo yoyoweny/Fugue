@@ -1,74 +1,233 @@
-import React, { useEffect, useMemo, useSyncExternalStore, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from 'react';
 import {
+  AccessibilityInfo,
+  BackHandler,
+  Keyboard,
+  KeyboardAvoidingView,
   Linking,
   Modal,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View
 } from 'react-native';
 import * as Notifications from 'expo-notifications';
 import { StatusBar } from 'expo-status-bar';
-import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
-  BoltIcon,
+  Gesture,
+  GestureDetector,
+  GestureHandlerRootView
+} from 'react-native-gesture-handler';
+import Animated, {
+  Extrapolation,
+  interpolate,
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming
+} from 'react-native-reanimated';
+import {
+  SafeAreaProvider,
+  useSafeAreaInsets
+} from 'react-native-safe-area-context';
+import {
+  ConnectHostSheet,
+  type ConnectHostTabId
+} from './src/components/ConnectHostSheet';
+import { LeftDrawer } from './src/components/LeftDrawer';
+import { MobileActionSheet } from './src/components/MobileActionSheet';
+import { MobileComposer } from './src/components/MobileComposer';
+import {
+  ChevronRightIcon,
+  CloseIcon,
   LaptopHostIcon,
-  LockShieldIcon,
-  PlusIcon,
-  SlidersIcon,
+  SparkleEngineIcon,
   UserCircleIcon
 } from './src/components/MobileIcons';
+import { ModelEngineSheet } from './src/components/ModelEngineSheet';
+import { QuickProviderSheet } from './src/components/QuickProviderSheet';
+import { TopBar } from './src/components/TopBar';
 import {
-  formatEngineBadgeLabel,
   MobileStore,
-  POCKET_DIRECT_NODE_ID
+  POCKET_DIRECT_NODE_ID,
+  type DirectVendorSlotId
 } from './src/core';
-import { resolveMobileStrings } from './src/i18n/mobile-i18n';
-import { MobileAccountScreen } from './src/screens/MobileAccountScreen';
+import {
+  formatCompactModelShortName,
+  resolveMobileStrings
+} from './src/i18n/mobile-i18n';
 import { MobileChatScreen } from './src/screens/MobileChatScreen';
-import { MobileSettingsScreen } from './src/screens/MobileSettingsScreen';
-import { STUDIO_METRICS, useStudioTheme } from './src/theme/monochrome-studio';
+import {
+  SettingsNavigator,
+  type SettingsRouteId
+} from './src/screens/settings/SettingsNavigator';
+import {
+  resolveTypographyScale,
+  STUDIO_METRICS,
+  STUDIO_SPACING,
+  useStudioTheme
+} from './src/theme/monochrome-studio';
 import {
   createSecureMobileStorageAdapter,
   registerDevicePushTokenAsync,
-  triggerLightImpactHaptic,
-  triggerSelectionHaptic
+  triggerSelectionHaptic,
+  type VoiceSttCredentials
 } from './src/utils/native-bridge';
+
+function resolveDefaultMobileDeviceName(platform: 'ios' | 'android'): string {
+  if (platform === 'android') {
+    const model = (Platform.constants as { Model?: string } | undefined)?.Model?.trim();
+    return model ? `Android (${model})` : 'Fugue Go Android';
+  }
+  const idiom = (Platform.constants as { interfaceIdiom?: string } | undefined)
+    ?.interfaceIdiom;
+  if (idiom === 'pad') {
+    return 'iPad';
+  }
+  if (idiom) {
+    return 'iPhone';
+  }
+  return 'Fugue Go iPhone';
+}
 
 function createProductionMobileStore(): MobileStore {
   const platform = Platform.OS === 'android' ? 'android' : 'ios';
   return new MobileStore({
     platform,
-    deviceName: platform === 'ios' ? 'Fugue Go iPhone' : 'Fugue Go Android',
+    deviceName: resolveDefaultMobileDeviceName(platform),
     storage: createSecureMobileStorageAdapter()
   });
 }
 
 function FugueMobileShell({ store }: { store: MobileStore }) {
-  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-  const palette = useStudioTheme(snapshot.themePreference);
+  const snapshot = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot
+  );
+  const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+
+  const palette = useStudioTheme(snapshot.themePreference, snapshot.themeTint);
+  const typography = useMemo(
+    () => resolveTypographyScale(snapshot.fontScalePreset, snapshot.compactMode),
+    [snapshot.compactMode, snapshot.fontScalePreset]
+  );
   const { locale, t } = useMemo(
     () => resolveMobileStrings(snapshot.localePreference),
     [snapshot.localePreference]
   );
 
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [activeOverlay, setActiveOverlay] = useState<'none' | 'account' | 'settings'>('none');
+  const isSplitView = width >= STUDIO_METRICS.splitBreakpoint;
+  const drawerWidth = Math.min(Math.round(width * 0.82), 312);
 
-  // Hydrate persisted state on launch — ZERO forced login wall!
+  // Gesture Drawer & Reduce Motion state
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawerOpenRef = useRef(false);
+  const [reduceMotion, setReduceMotion] = useState(false);
+  const drawerTranslateX = useSharedValue(-drawerWidth);
+  const drawerDragStartX = useSharedValue(-drawerWidth);
+  const reduceMotionSv = useSharedValue(false);
+
+  // Bottom Sheets & Settings Navigator state
+  const [connectHostState, setConnectHostState] = useState<{
+    visible: boolean;
+    tab: ConnectHostTabId;
+  }>({ visible: false, tab: 'qr' });
+  const [modelSheetOpen, setModelSheetOpen] = useState(false);
+  const [quickProviderOpen, setQuickProviderOpen] = useState(false);
+  const [startSetupSheetOpen, setStartSetupSheetOpen] = useState(false);
+  const [settingsState, setSettingsState] = useState<{
+    visible: boolean;
+    route: SettingsRouteId;
+    providerSlot?: DirectVendorSlotId;
+  }>({ visible: false, route: 'home' });
+
+  // Coordination signals between Chrome & MobileChatScreen
+  const [chatScrolled, setChatScrolled] = useState(false);
+  const [scrollToBottomSeq, setScrollToBottomSeq] = useState(0);
+  const [swarmSheetRequest, setSwarmSheetRequest] = useState<{
+    seq: number;
+    tab: 'swarm' | 'diff';
+  } | null>(null);
+
+  // Hydrate persisted state on launch — direct frame-1 launch into main chat stage!
   useEffect(() => {
     void store.hydrateFromStorage();
   }, [store]);
 
-  // Register APNs / FCM push token whenever signed in
+  // Subscribe to system Reduce Motion preference
+  useEffect(() => {
+    let mounted = true;
+    void AccessibilityInfo.isReduceMotionEnabled()
+      .then((enabled) => {
+        if (mounted) {
+          setReduceMotion(enabled);
+          reduceMotionSv.value = enabled;
+        }
+      })
+      .catch(() => undefined);
+
+    const sub = AccessibilityInfo.addEventListener(
+      'reduceMotionChanged',
+      (enabled) => {
+        setReduceMotion(enabled);
+        reduceMotionSv.value = enabled;
+      }
+    );
+    return () => {
+      mounted = false;
+      sub.remove();
+    };
+  }, [reduceMotionSv]);
+
+  const animateDrawer = useCallback(
+    (open: boolean) => {
+      drawerOpenRef.current = open;
+      setDrawerOpen(open);
+      if (open) {
+        Keyboard.dismiss();
+      }
+      const target = open ? 0 : -drawerWidth;
+      drawerTranslateX.value = reduceMotion
+        ? withTiming(target, { duration: 180 })
+        : withSpring(target, STUDIO_METRICS.drawerSpring);
+    },
+    [drawerTranslateX, drawerWidth, reduceMotion]
+  );
+
+  // Sync drawer geometry ONLY when window width / split mode changes (never interrupt withSpring!)
+  useEffect(() => {
+    if (isSplitView) {
+      if (drawerOpenRef.current) {
+        drawerOpenRef.current = false;
+        setDrawerOpen(false);
+      }
+      drawerTranslateX.value = -drawerWidth;
+    } else if (!drawerOpenRef.current) {
+      drawerTranslateX.value = -drawerWidth;
+    } else {
+      drawerTranslateX.value = 0;
+    }
+  }, [drawerTranslateX, drawerWidth, isSplitView]);
+
+  // Register APNs / FCM push token whenever signed in (zero mount-time permission prompt!)
   useEffect(() => {
     const auth = snapshot.authSession;
     if (!auth) return;
     let cancelled = false;
     void (async () => {
-      const reg = await registerDevicePushTokenAsync();
+      const reg = await registerDevicePushTokenAsync({ requestPermission: false });
       if (!reg || cancelled) return;
       await store
         .getCloudApiClient()
@@ -85,11 +244,12 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     };
   }, [snapshot.authSession, snapshot.deviceId, store]);
 
-  // Handle OAuth / QR deep links (`fugue://pair?...` or `fugue://oauth?...`)
+  // Handle Deep Links (`fugue://lan?...`, `fugue://pair?...`, `fugue://oauth?...`)
   useEffect(() => {
     const handleUrl = (url: string) => {
       if (!url) return;
-      if (url.includes('pair')) {
+      const lower = url.toLowerCase();
+      if (lower.startsWith('fugue://lan') || lower.includes('pair')) {
         void store.pairWithDesktopQr(url).catch(() => undefined);
         return;
       }
@@ -99,7 +259,9 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
         const code = parsed.searchParams.get('code');
         const state = parsed.searchParams.get('state') ?? undefined;
         if (
-          (provider === 'github' || provider === 'google' || provider === 'apple') &&
+          (provider === 'github' ||
+            provider === 'google' ||
+            provider === 'apple') &&
           code
         ) {
           void store
@@ -118,358 +280,757 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     return () => sub.remove();
   }, [store]);
 
-  // Jump straight to target Host Node & Agent when tapping a lock-screen Tool Approval push!
+  // Jump straight to target Computer & Agent when tapping a lock-screen Tool Approval push
   useEffect(() => {
-    const sub = Notifications.addNotificationResponseReceivedListener((response) => {
-      const data = response.notification.request.content.data as
-        | { deviceId?: string; projectId?: string; agentId?: string }
-        | undefined;
-      if (data?.deviceId && data.projectId && data.agentId) {
-        void store.selectRemoteAgent(data.deviceId, data.projectId, data.agentId);
-      } else if (data?.deviceId) {
-        void store.selectNode(data.deviceId);
+    const sub = Notifications.addNotificationResponseReceivedListener(
+      (response) => {
+        const data = response.notification.request.content.data as
+          | { deviceId?: string; projectId?: string; agentId?: string }
+          | undefined;
+        if (data?.deviceId && data.projectId && data.agentId) {
+          void store.selectRemoteAgent(
+            data.deviceId,
+            data.projectId,
+            data.agentId
+          );
+        } else if (data?.deviceId) {
+          void store.selectNode(data.deviceId);
+        }
       }
-    });
+    );
     return () => sub.remove();
   }, [store]);
 
+  // Android `BackHandler` Closed Loop:
+  // Active sheets (Setup / QuickProvider / Connect / Switch / Model) -> SettingsNavigator -> LeftDrawer -> Exit
+  useEffect(() => {
+    if (Platform.OS !== 'android') {
+      return;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (startSetupSheetOpen) {
+        setStartSetupSheetOpen(false);
+        return true;
+      }
+      if (quickProviderOpen) {
+        setQuickProviderOpen(false);
+        return true;
+      }
+      if (connectHostState.visible) {
+        setConnectHostState((prev) => ({ ...prev, visible: false }));
+        return true;
+      }
+      if (modelSheetOpen) {
+        setModelSheetOpen(false);
+        return true;
+      }
+      if (settingsState.visible) {
+        // Defer to SettingsNavigator's LIFO BackHandler so sub-pages pop to 'home' before onClose().
+        return false;
+      }
+      if (!isSplitView && drawerOpen) {
+        animateDrawer(false);
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [
+    animateDrawer,
+    connectHostState.visible,
+    drawerOpen,
+    isSplitView,
+    modelSheetOpen,
+    quickProviderOpen,
+    settingsState.visible,
+    startSetupSheetOpen
+  ]);
+
+  const openConnectHost = useCallback((initialTab: ConnectHostTabId = 'qr') => {
+    setConnectHostState({ visible: true, tab: initialTab });
+  }, []);
+
+  const openSettings = useCallback(
+    (route: SettingsRouteId = 'home', providerSlot?: DirectVendorSlotId) => {
+      setSettingsState({
+        visible: true,
+        route,
+        ...(providerSlot ? { providerSlot } : {})
+      });
+    },
+    []
+  );
+
+  const syncDrawerOpenJs = useCallback((open: boolean) => {
+    drawerOpenRef.current = open;
+    setDrawerOpen(open);
+    if (open) {
+      Keyboard.dismiss();
+    }
+  }, []);
+
+  // Edge Pan Gesture on narrow safe left-edge strip (clears TopBar menu & Bottom Composer `+`!)
+  const edgeOpenGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .enabled(!isSplitView && !drawerOpen && !settingsState.visible)
+        .activeOffsetX(12)
+        .failOffsetX(-12)
+        .failOffsetY([-18, 18])
+        .onBegin(() => {
+          drawerDragStartX.value = drawerTranslateX.value;
+        })
+        .onUpdate((e) => {
+          const next = Math.max(
+            -drawerWidth,
+            Math.min(0, drawerDragStartX.value + e.translationX)
+          );
+          drawerTranslateX.value = next;
+        })
+        .onEnd((e) => {
+          const progress = (drawerWidth + drawerTranslateX.value) / drawerWidth;
+          const shouldOpen = progress > 0.4 || e.velocityX > 500;
+          const target = shouldOpen ? 0 : -drawerWidth;
+          drawerTranslateX.value = reduceMotionSv.value
+            ? withTiming(target, { duration: 180 })
+            : withSpring(target, STUDIO_METRICS.drawerSpring);
+          runOnJS(syncDrawerOpenJs)(shouldOpen);
+        }),
+    [
+      drawerDragStartX,
+      drawerOpen,
+      drawerTranslateX,
+      drawerWidth,
+      isSplitView,
+      reduceMotionSv,
+      settingsState.visible,
+      syncDrawerOpenJs
+    ]
+  );
+
+  // Factory for non-swipeable drawer close Pan gestures (scrim + drawer header/hosts/footer)
+  // so Section B's `<Swipeable>` conversation delete rows never fight a parent Pan gesture!
+  const buildDrawerClosePan = useCallback(
+    () =>
+      Gesture.Pan()
+        .enabled(!isSplitView && drawerOpen)
+        .activeOffsetX(-18)
+        .failOffsetX(14)
+        .failOffsetY([-16, 16])
+        .onBegin(() => {
+          drawerDragStartX.value = drawerTranslateX.value;
+        })
+        .onUpdate((e) => {
+          const next = Math.max(
+            -drawerWidth,
+            Math.min(0, drawerDragStartX.value + e.translationX)
+          );
+          drawerTranslateX.value = next;
+        })
+        .onEnd((e) => {
+          const progress = (drawerWidth + drawerTranslateX.value) / drawerWidth;
+          const shouldStayOpen = !(progress < 0.6 || e.velocityX < -500);
+          const target = shouldStayOpen ? 0 : -drawerWidth;
+          drawerTranslateX.value = reduceMotionSv.value
+            ? withTiming(target, { duration: 180 })
+            : withSpring(target, STUDIO_METRICS.drawerSpring);
+          runOnJS(syncDrawerOpenJs)(shouldStayOpen);
+        }),
+    [
+      drawerDragStartX,
+      drawerOpen,
+      drawerTranslateX,
+      drawerWidth,
+      isSplitView,
+      reduceMotionSv,
+      settingsState.visible,
+      syncDrawerOpenJs
+    ]
+  );
+
+  const scrimCloseGesture = useMemo(
+    () => buildDrawerClosePan(),
+    [buildDrawerClosePan]
+  );
+  const headerCloseGesture = useMemo(
+    () => buildDrawerClosePan(),
+    [buildDrawerClosePan]
+  );
+  const hostsCloseGesture = useMemo(
+    () => buildDrawerClosePan(),
+    [buildDrawerClosePan]
+  );
+  const footerCloseGesture = useMemo(
+    () => buildDrawerClosePan(),
+    [buildDrawerClosePan]
+  );
+
+  const animatedDrawerStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: drawerTranslateX.value }]
+  }));
+
+  const animatedScrimStyle = useAnimatedStyle(() => {
+    const opacity = interpolate(
+      drawerTranslateX.value,
+      [-drawerWidth, 0],
+      [0, 0.45],
+      Extrapolation.CLAMP
+    );
+    return {
+      opacity
+    };
+  });
+
+  // Active workspace context for TopBar, MobileActionSheet & MobileComposer
   const isPocket = snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID;
+  const activeStandalone = isPocket ? store.getActiveStandaloneSession() : undefined;
+  const hostDevice = !isPocket
+    ? snapshot.hostDevices.find((d) => d.deviceId === snapshot.selectedNodeId)
+    : undefined;
+  const lanHost = !isPocket
+    ? snapshot.lanHosts.find((h) => h.deviceId === snapshot.selectedNodeId)
+    : undefined;
   const hostCache = !isPocket
     ? snapshot.hostWorkspaces[snapshot.selectedNodeId]
     : undefined;
+  const activeProjectId = hostCache?.selectedProjectId;
+  const activeAgentId = hostCache?.selectedAgentId;
+  const activeRemoteAgent =
+    activeProjectId && activeAgentId
+      ? (hostCache?.agentsByProject[activeProjectId] ?? []).find(
+          (a) => a.agentId === activeAgentId
+        )
+      : undefined;
+
+  const activeMessages = isPocket
+    ? (activeStandalone?.messages ?? [])
+    : activeAgentId
+      ? (hostCache?.messagesByAgent[activeAgentId] ?? [])
+      : [];
+
+  const pendingApprovals =
+    !isPocket && activeAgentId
+      ? (hostCache?.pendingApprovalsByAgent[activeAgentId] ?? [])
+      : [];
+  const pendingChoices =
+    !isPocket && activeAgentId
+      ? (hostCache?.pendingChoicesByAgent[activeAgentId] ?? [])
+      : [];
+  const activeSwarm =
+    !isPocket && activeAgentId
+      ? hostCache?.activeSwarmByAgent[activeAgentId]
+      : undefined;
+
+  const isRunning = store.isTargetRunning();
+  const activeDraft = store.getActiveDraft();
+  const queuedPrompts = store.getActiveQueuedPrompts();
+
+  const hasAnyDirectKey = Object.values(snapshot.directCredentials).some((cred) =>
+    Boolean(cred?.apiKey?.trim())
+  );
+  const hasAnyPairedHost =
+    snapshot.hostDevices.length > 0 || snapshot.lanHosts.length > 0;
+  const isUnconfigured = isPocket && !hasAnyDirectKey && !hasAnyPairedHost;
+  const activeDirectModel = isPocket
+    ? snapshot.directModels.find((m) => m.modelId === activeStandalone?.modelId) ??
+      snapshot.directModels.find((m) => m.enabled) ??
+      snapshot.directModels[0]
+    : undefined;
+  const showComposerContextPill = !isUnconfigured || activeMessages.length > 0;
+  const composerContextLabel = showComposerContextPill
+    ? isPocket
+      ? activeDirectModel
+        ? formatCompactModelShortName(
+            activeDirectModel.displayName || activeDirectModel.modelId
+          )
+        : t.generalChat
+      : hostDevice?.name ?? lanHost?.name ?? snapshot.selectedNodeId
+    : undefined;
+  const composerContextOnlineDot = !isPocket
+    ? Boolean(hostDevice?.online ?? lanHost?.online)
+    : undefined;
+
+  const sttCredentials = useMemo<VoiceSttCredentials>(() => {
+    const out: VoiceSttCredentials = {};
+    const openAiCred = snapshot.directCredentials.openai;
+    if (openAiCred?.apiKey?.trim()) {
+      out.openAi = {
+        apiKey: openAiCred.apiKey,
+        ...(openAiCred.baseUrl ? { baseUrl: openAiCred.baseUrl } : {})
+      };
+    }
+    const geminiCred = snapshot.directCredentials.gemini;
+    if (geminiCred?.apiKey?.trim()) {
+      out.gemini = {
+        apiKey: geminiCred.apiKey,
+        ...(geminiCred.baseUrl ? { baseUrl: geminiCred.baseUrl } : {})
+      };
+    }
+    const customCred = snapshot.directCredentials.custom;
+    if (customCred?.apiKey?.trim()) {
+      out.custom = {
+        apiKey: customCred.apiKey,
+        ...(customCred.baseUrl ? { baseUrl: customCred.baseUrl } : {})
+      };
+    }
+    return out;
+  }, [snapshot.directCredentials]);
+
+  const handleNewChat = useCallback(() => {
+    if (isPocket) {
+      store.createStandaloneSession();
+      setChatScrolled(false);
+      return;
+    }
+    const projId = activeProjectId ?? hostCache?.projects[0]?.projectId;
+    if (!projId) {
+      return;
+    }
+    void store
+      .createRemoteAgentOnHost(snapshot.selectedNodeId, {
+        projectId: projId,
+        displayName: t.newSession,
+        engineType: activeRemoteAgent?.engineType ?? 'native',
+        modelId: activeRemoteAgent?.modelId ?? 'claude-sonnet-4-5',
+        isolationMode: 'shared_tree',
+        ...(activeRemoteAgent?.reasoningEffort
+          ? { reasoningEffort: activeRemoteAgent.reasoningEffort }
+          : {})
+      })
+      .then(() => {
+        setChatScrolled(false);
+      })
+      .catch(() => undefined);
+  }, [
+    activeProjectId,
+    activeRemoteAgent?.engineType,
+    activeRemoteAgent?.modelId,
+    activeRemoteAgent?.reasoningEffort,
+    hostCache?.projects,
+    isPocket,
+    snapshot.selectedNodeId,
+    store,
+    t.newSession
+  ]);
+
+  const mainStageContent = (
+    <View style={styles.flexOne}>
+      <TopBar
+        store={store}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+        topInset={insets.top}
+        isSplitView={isSplitView}
+        chatScrolled={chatScrolled}
+        onOpenDrawer={() => animateDrawer(true)}
+        onOpenModelSheet={() => setModelSheetOpen(true)}
+        onOpenUnconfiguredSetup={() => setStartSetupSheetOpen(true)}
+        onNewChat={handleNewChat}
+      />
+
+      <KeyboardAvoidingView
+        style={styles.flexOne}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        <View style={styles.flexOne}>
+          <MobileChatScreen
+            store={store}
+            snapshot={snapshot}
+            palette={palette}
+            typography={typography}
+            t={t}
+            locale={locale}
+            swarmSheetRequest={swarmSheetRequest}
+            scrollToBottomRequestSeq={scrollToBottomSeq}
+            onScrollElevatedChange={setChatScrolled}
+            onOpenConnectHost={openConnectHost}
+            onOpenModelSheet={() => setModelSheetOpen(true)}
+            onOpenQuickProvider={() => setQuickProviderOpen(true)}
+            onOpenSettings={openSettings}
+          />
+        </View>
+
+        {/* Centered BottomThumbDock (maxWidth 740pt in split/landscape view) */}
+        <View
+          style={[
+            styles.bottomDockColumn,
+            isSplitView ? styles.bottomDockCentered : null
+          ]}
+        >
+          <MobileComposer
+            palette={palette}
+            t={t}
+            locale={locale}
+            hapticsEnabled={snapshot.hapticsEnabled}
+            draftText={activeDraft}
+            isRunning={isRunning}
+            isPocketMode={isPocket}
+            activeHostName={
+              hostDevice?.name ?? lanHost?.name ?? snapshot.selectedNodeId
+            }
+            activeMessages={activeMessages}
+            activeSwarm={activeSwarm}
+            queuedPrompts={queuedPrompts}
+            pendingChoice={
+              pendingApprovals.length === 0 ? pendingChoices[0] : undefined
+            }
+            readonlySetupMode={false}
+            isUnconfigured={isUnconfigured}
+            contextPillLabel={composerContextLabel}
+            contextPillOnlineDot={composerContextOnlineDot}
+            sttCredentials={sttCredentials}
+            bottomInset={insets.bottom}
+            onOpenModelSheet={() => setModelSheetOpen(true)}
+            onOpenAddModel={() => setQuickProviderOpen(true)}
+            dockedTray={
+              <MobileActionSheet
+                palette={palette}
+                t={t}
+                hapticsEnabled={snapshot.hapticsEnabled}
+                pendingApprovals={pendingApprovals}
+                pendingChoices={pendingChoices}
+                onRespondApproval={(params) => {
+                  void store.respondToToolApproval(params).catch(() => undefined);
+                }}
+                onRespondChoice={(params) => {
+                  void store.respondToUserChoice(params).catch(() => undefined);
+                }}
+              />
+            }
+            onChangeDraft={(text) => store.setDraftForActiveTarget(text)}
+            onSend={(text, attachments, fileAttachments) => {
+              void store
+                .sendPrompt(text, {
+                  ...(attachments.length > 0 ? { attachments } : {}),
+                  ...(fileAttachments.length > 0 ? { fileAttachments } : {})
+                })
+                .then(() => {
+                  setScrollToBottomSeq((s) => s + 1);
+                })
+                .catch(() => undefined);
+            }}
+            onSubmitChoiceCustomAnswer={(choice, customText) => {
+              void store
+                .respondToUserChoice({
+                  choice,
+                  selectedOptionIds: [],
+                  customText
+                })
+                .catch(() => undefined);
+            }}
+            onStop={() => store.stopActiveRun()}
+            onSendQueuedNow={(queueId) => {
+              void store.sendQueuedPromptNow(queueId).catch(() => undefined);
+            }}
+            onConvertQueuedToSteer={(queueId) => {
+              void store.convertQueuedToSteer(queueId).catch(() => undefined);
+            }}
+            onRetractQueued={(queueId) => {
+              store.retractQueuedPrompt(queueId);
+            }}
+            onOpenSwarmBoard={() => {
+              setSwarmSheetRequest((prev) => ({
+                seq: (prev?.seq ?? 0) + 1,
+                tab: 'swarm'
+              }));
+            }}
+            onPressLiveActivity={() => {
+              setScrollToBottomSeq((s) => s + 1);
+            }}
+            onUnconfiguredSendAttempt={() => {
+              setStartSetupSheetOpen(true);
+            }}
+          />
+        </View>
+      </KeyboardAvoidingView>
+    </View>
+  );
 
   return (
     <View style={[styles.root, { backgroundColor: palette.canvas }]}>
       <StatusBar style={palette.isDark ? 'light' : 'dark'} />
 
-      <MobileChatScreen
-        store={store}
-        snapshot={snapshot}
-        palette={palette}
-        t={t}
-        locale={locale}
-        onOpenDrawer={() => setDrawerOpen(true)}
-        onOpenAccount={() => setActiveOverlay('account')}
-        onOpenSettings={() => setActiveOverlay('settings')}
-      />
-
-      {/* Slide-Over Workspace & Session Drawer (Zero Nested Cards, Bottom-Left Optional Account Entry) */}
-      <Modal
-        visible={drawerOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setDrawerOpen(false)}
-      >
-        <View style={styles.drawerOverlayRoot}>
+      {isSplitView ? (
+        /* AdaptiveSplitShell (`width >= 768`): Permanent 284pt LeftDrawer + Right Stage */
+        <View style={styles.splitShellRow}>
           <View
             style={[
-              styles.drawerPanel,
+              styles.permanentRail,
               {
+                width: STUDIO_METRICS.splitRailWidth,
                 backgroundColor: palette.rail,
                 borderRightColor: palette.hairline
               }
             ]}
           >
-            <SafeAreaView style={styles.drawerSafe}>
-              {/* Drawer Header */}
-              <View style={styles.drawerHeader}>
-                <View style={styles.brandRow}>
-                  <Text style={[styles.brandTitle, { color: palette.inkPrimary }]}>
-                    Fugue Go
-                  </Text>
-                  <Text style={[styles.brandVersion, { color: palette.inkMuted }]}>
-                    v0.7
-                  </Text>
-                </View>
-                <Pressable
-                  onPress={() => {
-                    triggerLightImpactHaptic(snapshot.hapticsEnabled);
-                    store.createStandaloneSession();
-                    setDrawerOpen(false);
-                  }}
-                  style={[styles.newSessionBtn, { backgroundColor: palette.elevated }]}
-                >
-                  <PlusIcon size={15} color={palette.inkPrimary} />
-                  <Text style={[styles.newSessionLabel, { color: palette.inkPrimary }]}>
-                    {t.newSession}
-                  </Text>
-                </Pressable>
-              </View>
-
-              <ScrollView
-                style={styles.drawerList}
-                contentContainerStyle={styles.drawerListContent}
-                showsVerticalScrollIndicator={false}
-              >
-                {/* Pocket Direct Standalone Sessions */}
-                <Text style={[styles.drawerSectionTitle, { color: palette.inkMuted }]}>
-                  {t.drawerSessions}
-                </Text>
-                {snapshot.standaloneSessions.map((sess) => {
-                  const active =
-                    isPocket && snapshot.activeStandaloneSessionId === sess.sessionId;
-                  return (
-                    <Pressable
-                      key={sess.sessionId}
-                      onPress={() => {
-                        triggerSelectionHaptic(snapshot.hapticsEnabled);
-                        store.selectStandaloneSession(sess.sessionId);
-                        setDrawerOpen(false);
-                      }}
-                      style={[
-                        styles.drawerItemRow,
-                        {
-                          backgroundColor: active ? palette.elevated : 'transparent'
-                        }
-                      ]}
-                    >
-                      <BoltIcon
-                        size={14}
-                        color={active ? palette.inkPrimary : palette.inkMuted}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.drawerItemTitle,
-                          {
-                            color: active ? palette.inkPrimary : palette.inkSecondary,
-                            fontWeight: active ? '600' : '400'
-                          }
-                        ]}
-                      >
-                        {sess.title}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-
-                {/* Online / Paired Host Computer Projects & Sessions */}
-                {snapshot.hostDevices.length > 0 ? (
-                  <>
-                    <View
-                      style={[styles.drawerHairline, { backgroundColor: palette.hairline }]}
-                    />
-                    <Text style={[styles.drawerSectionTitle, { color: palette.inkMuted }]}>
-                      {t.drawerProjects}
-                    </Text>
-                    {snapshot.hostDevices.map((host) => {
-                      const c = snapshot.hostWorkspaces[host.deviceId];
-                      const hostSelected = snapshot.selectedNodeId === host.deviceId;
-                      const projId = c?.selectedProjectId ?? c?.projects[0]?.projectId;
-                      const agents = projId ? c?.agentsByProject[projId] ?? [] : [];
-
-                      return (
-                        <View key={host.deviceId} style={styles.hostDrawerGroup}>
-                          <Pressable
-                            onPress={() => {
-                              triggerSelectionHaptic(snapshot.hapticsEnabled);
-                              void store.selectNode(host.deviceId);
-                              setDrawerOpen(false);
-                            }}
-                            style={[
-                              styles.drawerItemRow,
-                              {
-                                backgroundColor:
-                                  hostSelected && !hostCache?.selectedAgentId
-                                    ? palette.elevated
-                                    : 'transparent'
-                              }
-                            ]}
-                          >
-                            <View
-                              style={[
-                                styles.hostDot,
-                                {
-                                  backgroundColor: host.online
-                                    ? palette.emerald
-                                    : palette.inkMuted
-                                }
-                              ]}
-                            />
-                            <LaptopHostIcon size={15} color={palette.inkPrimary} />
-                            <Text
-                              numberOfLines={1}
-                              style={[styles.hostGroupTitle, { color: palette.inkPrimary }]}
-                            >
-                              {host.name}
-                            </Text>
-                          </Pressable>
-
-                          {projId
-                            ? agents.map((agt) => {
-                                const targetKey = `host:${host.deviceId}:${projId}:${agt.agentId}`;
-                                const unread = snapshot.unreadCountByTarget[targetKey] ?? 0;
-                                const isCurrent =
-                                  hostSelected && c?.selectedAgentId === agt.agentId;
-
-                                return (
-                                  <Pressable
-                                    key={agt.agentId}
-                                    onPress={() => {
-                                      triggerSelectionHaptic(snapshot.hapticsEnabled);
-                                      void store.selectRemoteAgent(
-                                        host.deviceId,
-                                        projId,
-                                        agt.agentId
-                                      );
-                                      setDrawerOpen(false);
-                                    }}
-                                    style={[
-                                      styles.drawerSubAgentRow,
-                                      {
-                                        backgroundColor: isCurrent
-                                          ? palette.elevated
-                                          : 'transparent'
-                                      }
-                                    ]}
-                                  >
-                                    <Text
-                                      numberOfLines={1}
-                                      style={[
-                                        styles.drawerItemTitle,
-                                        {
-                                          color: isCurrent
-                                            ? palette.inkPrimary
-                                            : palette.inkSecondary,
-                                          fontWeight: isCurrent ? '600' : '400'
-                                        }
-                                      ]}
-                                    >
-                                      {agt.displayName}
-                                    </Text>
-                                    <Text
-                                      style={[
-                                        styles.engineMicroLabel,
-                                        { color: palette.inkMuted }
-                                      ]}
-                                    >
-                                      {formatEngineBadgeLabel(agt.engineType)}
-                                    </Text>
-                                    {unread > 0 ? (
-                                      <View
-                                        style={[
-                                          styles.unreadCountPill,
-                                          { backgroundColor: palette.amber }
-                                        ]}
-                                      >
-                                        <Text style={styles.unreadCountText}>{unread}</Text>
-                                      </View>
-                                    ) : null}
-                                  </Pressable>
-                                );
-                              })
-                            : null}
-                        </View>
-                      );
-                    })}
-                  </>
-                ) : null}
-              </ScrollView>
-
-              {/* Bottom-Left Optional Account & Sync Footer + Settings Gear */}
-              <View
-                style={[
-                  styles.drawerFooter,
-                  { borderTopColor: palette.hairline }
-                ]}
-              >
-                <Pressable
-                  onPress={() => {
-                    triggerSelectionHaptic(snapshot.hapticsEnabled);
-                    setDrawerOpen(false);
-                    setActiveOverlay('account');
-                  }}
-                  style={styles.accountFooterBtn}
-                >
-                  {snapshot.authSession && snapshot.e2eeUnlocked ? (
-                    <LockShieldIcon size={18} color={palette.emerald} />
-                  ) : (
-                    <UserCircleIcon size={20} color={palette.inkPrimary} />
-                  )}
-                  <View style={styles.accountFooterTextCol}>
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.accountFooterTitle, { color: palette.inkPrimary }]}
-                    >
-                      {snapshot.authSession
-                        ? snapshot.authSession.user.displayName
-                        : t.drawerAccountGuest}
-                    </Text>
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.accountFooterSub,
-                        {
-                          color: snapshot.e2eeUnlocked
-                            ? palette.emerald
-                            : palette.inkMuted
-                        }
-                      ]}
-                    >
-                      {snapshot.authSession
-                        ? snapshot.e2eeUnlocked
-                          ? t.drawerE2eeActive
-                          : t.drawerE2eeLocked
-                        : t.drawerAccountGuestSub}
-                    </Text>
-                  </View>
-                </Pressable>
-
-                <Pressable
-                  onPress={() => {
-                    triggerSelectionHaptic(snapshot.hapticsEnabled);
-                    setDrawerOpen(false);
-                    setActiveOverlay('settings');
-                  }}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel={t.settingsTitle}
-                  style={styles.settingsFooterBtn}
-                >
-                  <SlidersIcon size={19} color={palette.inkSecondary} />
-                </Pressable>
-              </View>
-            </SafeAreaView>
+            <LeftDrawer
+              store={store}
+              snapshot={snapshot}
+              palette={palette}
+              t={t}
+              isSplitView
+              onRequestCloseDrawer={() => undefined}
+              onOpenConnectHost={openConnectHost}
+              onOpenSettings={openSettings}
+              onNewChat={handleNewChat}
+            />
           </View>
 
+          <View style={styles.stageColumn}>{mainStageContent}</View>
+        </View>
+      ) : (
+        /* GestureDrawerShell (`width < 768`): Safe 20dp Mid-Edge Spring Pan Drawer */
+        <View style={styles.root}>
+          <View style={styles.flexOne}>{mainStageContent}</View>
+
+          {!isSplitView && !drawerOpen && !settingsState.visible ? (
+            <GestureDetector gesture={edgeOpenGesture}>
+              <View
+                style={{
+                  position: 'absolute',
+                  left: 0,
+                  width: 20,
+                  top: insets.top + 60,
+                  bottom: insets.bottom + 84,
+                  zIndex: 10
+                }}
+              />
+            </GestureDetector>
+          ) : null}
+
+          {/* Animated Scrim (`opacity: 0 -> 0.45`, supports tap or drag-left to close) */}
+          <GestureDetector gesture={scrimCloseGesture}>
+            <Animated.View
+              pointerEvents={drawerOpen ? 'auto' : 'none'}
+              style={[styles.drawerScrimOverlay, animatedScrimStyle]}
+            >
+              <Pressable
+                style={StyleSheet.absoluteFill}
+                onPress={() => animateDrawer(false)}
+              />
+            </Animated.View>
+          </GestureDetector>
+
+          {/* Animated Spring Drawer Panel (close pan bound to non-swipeable areas so Swipeable rows never conflict!) */}
+          <Animated.View
+            style={[
+              styles.floatingDrawerPanel,
+              {
+                width: drawerWidth,
+                backgroundColor: palette.rail,
+                borderRightColor: palette.hairline
+              },
+              animatedDrawerStyle
+            ]}
+          >
+            <LeftDrawer
+              store={store}
+              snapshot={snapshot}
+              palette={palette}
+              t={t}
+              isSplitView={false}
+              headerCloseGesture={headerCloseGesture}
+              hostsCloseGesture={hostsCloseGesture}
+              footerCloseGesture={footerCloseGesture}
+              onRequestCloseDrawer={() => animateDrawer(false)}
+              onOpenConnectHost={openConnectHost}
+              onOpenSettings={openSettings}
+              onNewChat={handleNewChat}
+            />
+          </Animated.View>
+        </View>
+      )}
+
+      {/* Minimal Unconfigured Send Action Sheet (Spec §1.4 — keeps user draft 100% intact) */}
+      <Modal
+        visible={startSetupSheetOpen}
+        transparent
+        statusBarTranslucent={true}
+        animationType="slide"
+        onRequestClose={() => setStartSetupSheetOpen(false)}
+      >
+        <View style={styles.setupModalRoot}>
           <Pressable
-            style={[styles.drawerScrim, { backgroundColor: palette.scrim }]}
-            onPress={() => setDrawerOpen(false)}
+            style={[styles.setupScrim, { backgroundColor: palette.scrim }]}
+            onPress={() => setStartSetupSheetOpen(false)}
           />
+          <View
+            style={[
+              styles.setupSheet,
+              {
+                backgroundColor: palette.rail,
+                borderTopColor: palette.hairline,
+                paddingBottom: Math.max(
+                  STUDIO_SPACING.xl,
+                  insets.bottom + STUDIO_SPACING.md
+                )
+              }
+            ]}
+          >
+            <View style={styles.setupHandleRow}>
+              <View
+                style={[
+                  styles.setupDragHandle,
+                  { backgroundColor: palette.hairlineStrong }
+                ]}
+              />
+            </View>
+
+            <View style={styles.setupHeaderRow}>
+              <Text
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[styles.setupTitle, { color: palette.inkPrimary }]}
+              >
+                {locale === 'zh-CN' ? '开始前先配置' : 'Start chatting'}
+              </Text>
+              <Pressable
+                onPress={() => setStartSetupSheetOpen(false)}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={t.close}
+                style={styles.setupCloseBtn}
+              >
+                <CloseIcon size={18} color={palette.inkSecondary} />
+              </Pressable>
+            </View>
+
+            <View style={styles.setupActionsList}>
+              <Pressable
+                onPress={() => {
+                  triggerSelectionHaptic(snapshot.hapticsEnabled);
+                  setStartSetupSheetOpen(false);
+                  openConnectHost('qr');
+                }}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.setupActionRow,
+                  {
+                    backgroundColor: pressed ? palette.field : palette.elevated
+                  }
+                ]}
+              >
+                <LaptopHostIcon size={18} color={palette.inkPrimary} />
+                <Text
+                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                  style={[styles.setupActionLabel, { color: palette.inkPrimary }]}
+                >
+                  {t.emptyQuickConnectComputer}
+                </Text>
+                <ChevronRightIcon size={15} color={palette.inkMuted} />
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  triggerSelectionHaptic(snapshot.hapticsEnabled);
+                  setStartSetupSheetOpen(false);
+                  setQuickProviderOpen(true);
+                }}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.setupActionRow,
+                  {
+                    backgroundColor: pressed ? palette.field : palette.elevated
+                  }
+                ]}
+              >
+                <SparkleEngineIcon size={18} color={palette.inkPrimary} />
+                <Text
+                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                  style={[styles.setupActionLabel, { color: palette.inkPrimary }]}
+                >
+                  {t.emptyQuickAddModel}
+                </Text>
+                <ChevronRightIcon size={15} color={palette.inkMuted} />
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  triggerSelectionHaptic(snapshot.hapticsEnabled);
+                  setStartSetupSheetOpen(false);
+                  openSettings('account_sync');
+                }}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.setupActionRow,
+                  {
+                    backgroundColor: pressed ? palette.field : palette.elevated
+                  }
+                ]}
+              >
+                <UserCircleIcon size={18} color={palette.inkPrimary} />
+                <Text
+                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                  style={[styles.setupActionLabel, { color: palette.inkPrimary }]}
+                >
+                  {t.emptyQuickSignInSync}
+                </Text>
+                <ChevronRightIcon size={15} color={palette.inkMuted} />
+              </Pressable>
+            </View>
+          </View>
         </View>
       </Modal>
 
-      {/* Optional Account & Zero-Knowledge E2EE Screen */}
-      <Modal
-        visible={activeOverlay === 'account'}
-        animationType="slide"
-        presentationStyle="pageSheet"
-        onRequestClose={() => setActiveOverlay('none')}
-      >
-        <MobileAccountScreen
-          store={store}
-          snapshot={snapshot}
-          palette={palette}
-          t={t}
-          onClose={() => setActiveOverlay('none')}
-        />
-      </Modal>
+      {/* Lightweight Quick Provider Setup Modal */}
+      <QuickProviderSheet
+        visible={quickProviderOpen}
+        store={store}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+        locale={locale}
+        onClose={() => setQuickProviderOpen(false)}
+      />
 
-      {/* Settings & Pocket Direct Keys / Skills / Memory Screen */}
-      <Modal
-        visible={activeOverlay === 'settings'}
-        animationType="slide"
-        presentationStyle="pageSheet"
-        onRequestClose={() => setActiveOverlay('none')}
-      >
-        <MobileSettingsScreen
-          store={store}
-          snapshot={snapshot}
-          palette={palette}
-          t={t}
-          onClose={() => setActiveOverlay('none')}
-        />
-      </Modal>
+      {/* Bottom Sheets & Distilled Settings Navigator */}
+      <ModelEngineSheet
+        visible={modelSheetOpen}
+        store={store}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+        locale={locale}
+        onClose={() => setModelSheetOpen(false)}
+        onOpenConfigureProviders={(slot) => openSettings('providers', slot)}
+        onOpenQuickProvider={() => setQuickProviderOpen(true)}
+        onOpenConnectHost={(tab = 'qr') => openConnectHost(tab)}
+      />
+
+      <ConnectHostSheet
+        visible={connectHostState.visible}
+        initialTab={connectHostState.tab}
+        store={store}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+        locale={locale}
+        onClose={() =>
+          setConnectHostState((prev) => ({ ...prev, visible: false }))
+        }
+        onOpenAccountSignIn={() => {
+          setConnectHostState((prev) => ({ ...prev, visible: false }));
+          openSettings('account_sync');
+        }}
+      />
+
+      <SettingsNavigator
+        visible={settingsState.visible}
+        initialRoute={settingsState.route}
+        initialProviderSlot={settingsState.providerSlot}
+        store={store}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+        locale={locale}
+        onClose={() =>
+          setSettingsState((prev) => ({ ...prev, visible: false }))
+        }
+        onOpenConnectHost={(initialTab = 'qr') => {
+          setSettingsState((prev) => ({ ...prev, visible: false }));
+          openConnectHost(initialTab);
+        }}
+      />
     </View>
   );
 }
@@ -477,9 +1038,11 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
 export default function App() {
   const [store] = useState(createProductionMobileStore);
   return (
-    <SafeAreaProvider>
-      <FugueMobileShell store={store} />
-    </SafeAreaProvider>
+    <GestureHandlerRootView style={styles.root}>
+      <SafeAreaProvider>
+        <FugueMobileShell store={store} />
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 
@@ -487,157 +1050,94 @@ const styles = StyleSheet.create({
   root: {
     flex: 1
   },
-  drawerOverlayRoot: {
+  flexOne: {
+    flex: 1
+  },
+  splitShellRow: {
     flex: 1,
     flexDirection: 'row'
   },
-  drawerPanel: {
-    width: '82%',
-    maxWidth: 330,
+  permanentRail: {
     borderRightWidth: STUDIO_METRICS.hairlineWidth
   },
-  drawerScrim: {
-    flex: 1
-  },
-  drawerSafe: {
-    flex: 1
-  },
-  drawerHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 12
-  },
-  brandRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    gap: 6
-  },
-  brandTitle: {
-    fontSize: 18,
-    fontWeight: '700',
-    letterSpacing: -0.3
-  },
-  brandVersion: {
-    fontSize: 12,
-    fontWeight: '500'
-  },
-  newSessionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    height: 34,
-    paddingHorizontal: 11,
-    borderRadius: STUDIO_METRICS.radiusPill,
-    gap: 5
-  },
-  newSessionLabel: {
-    fontSize: 12.5,
-    fontWeight: '600'
-  },
-  drawerList: {
+  stageColumn: {
     flex: 1,
-    paddingHorizontal: 10
+    minWidth: 0
   },
-  drawerListContent: {
-    paddingBottom: 16,
-    gap: 3
+  bottomDockColumn: {
+    width: '100%'
   },
-  drawerSectionTitle: {
-    fontSize: 11.5,
-    fontWeight: '600',
-    textTransform: 'uppercase',
-    letterSpacing: 0.4,
-    paddingHorizontal: 10,
-    paddingVertical: 6
+  bottomDockCentered: {
+    maxWidth: STUDIO_METRICS.maxReadingWidth,
+    alignSelf: 'center'
   },
-  drawerItemRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 42,
-    paddingHorizontal: 10,
-    borderRadius: STUDIO_METRICS.radiusSm,
-    gap: 9
+  drawerScrimOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: '#000000',
+    zIndex: 30
   },
-  drawerSubAgentRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 40,
-    paddingLeft: 26,
-    paddingRight: 10,
-    borderRadius: STUDIO_METRICS.radiusSm,
-    gap: 8
+  floatingDrawerPanel: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    left: 0,
+    borderRightWidth: STUDIO_METRICS.hairlineWidth,
+    zIndex: 40
   },
-  drawerItemTitle: {
-    fontSize: 14,
-    flex: 1
+  setupModalRoot: {
+    flex: 1,
+    justifyContent: 'flex-end'
   },
-  drawerHairline: {
-    height: STUDIO_METRICS.hairlineWidth,
-    marginVertical: 10,
-    marginHorizontal: 8
+  setupScrim: {
+    ...StyleSheet.absoluteFillObject
   },
-  hostDrawerGroup: {
-    gap: 2
-  },
-  hostDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 3.5
-  },
-  hostGroupTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-    flex: 1
-  },
-  engineMicroLabel: {
-    fontSize: 11
-  },
-  unreadCountPill: {
-    minWidth: 18,
-    height: 18,
-    borderRadius: 9,
-    paddingHorizontal: 5,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  unreadCountText: {
-    color: '#121212',
-    fontSize: 11,
-    fontWeight: '700'
-  },
-  drawerFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+  setupSheet: {
+    borderTopLeftRadius: STUDIO_METRICS.radiusLg,
+    borderTopRightRadius: STUDIO_METRICS.radiusLg,
     borderTopWidth: STUDIO_METRICS.hairlineWidth,
-    gap: 8
+    paddingHorizontal: STUDIO_SPACING.xl,
+    paddingTop: STUDIO_SPACING.md,
+    gap: STUDIO_SPACING.md
   },
-  accountFooterBtn: {
-    flex: 1,
+  setupHandleRow: {
+    alignItems: 'center',
+    paddingVertical: STUDIO_SPACING.xs
+  },
+  setupDragHandle: {
+    width: 36,
+    height: 4,
+    borderRadius: 2
+  },
+  setupHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: STUDIO_METRICS.minTouchTarget,
-    gap: 10
+    justifyContent: 'space-between',
+    paddingBottom: STUDIO_SPACING.xs
   },
-  accountFooterTextCol: {
-    flex: 1,
-    gap: 2
-  },
-  accountFooterTitle: {
-    fontSize: 14,
+  setupTitle: {
+    fontSize: 17,
     fontWeight: '600'
   },
-  accountFooterSub: {
-    fontSize: 11.5
-  },
-  settingsFooterBtn: {
+  setupCloseBtn: {
     width: STUDIO_METRICS.minTouchTarget,
     height: STUDIO_METRICS.minTouchTarget,
     alignItems: 'center',
     justifyContent: 'center'
+  },
+  setupActionsList: {
+    gap: STUDIO_SPACING.sm
+  },
+  setupActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 50,
+    paddingHorizontal: STUDIO_SPACING.lg,
+    borderRadius: STUDIO_METRICS.radiusMd,
+    gap: STUDIO_SPACING.lg
+  },
+  setupActionLabel: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: '600'
   }
 });

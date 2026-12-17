@@ -2,20 +2,30 @@
   "expo": {
     "name": "Fugue Go",
     "slug": "fugue-go",
-    "version": "0.7.0",
+    "version": "0.8.0",
     "orientation": "default",
     "userInterfaceStyle": "automatic",
     "scheme": "fugue",
-    "newArchEnabled": true,
-    "backgroundColor": "#121212",
+    "newArchEnabled": false,
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/adaptive-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#FFFFFF"
+    },
+    "backgroundColor": "#111214",
     "ios": {
       "bundleIdentifier": "dev.fugue.go",
-      "buildNumber": "7",
+      "buildNumber": "8",
       "supportsTablet": true,
       "usesAppleSignIn": true,
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
-        "NSMicrophoneUsageDescription": "Fugue Go uses the microphone only while you hold the voice button to dictate prompts.",
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        },
+        "NSMicrophoneUsageDescription": "Fugue Go uses the microphone only when you tap voice dictation to convert speech into text.",
+        "NSSpeechRecognitionUsageDescription": "Fugue Go uses speech recognition to transcribe your voice into text in real time.",
         "NSPhotoLibraryUsageDescription": "Fugue Go lets you attach screenshots or reference images from your photo library to a conversation.",
         "NSCameraUsageDescription": "Fugue Go uses the camera to capture reference photos or scan a desktop pairing QR code.",
         "UIBackgroundModes": [
@@ -25,17 +35,19 @@
     },
     "android": {
       "package": "dev.fugue.go",
-      "versionCode": 7,
+      "versionCode": 8,
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
-        "backgroundColor": "#121212"
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#FFFFFF"
       },
       "permissions": [
         "android.permission.INTERNET",
         "android.permission.RECORD_AUDIO",
         "android.permission.CAMERA",
         "android.permission.VIBRATE",
-        "android.permission.POST_NOTIFICATIONS"
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.REQUEST_INSTALL_PACKAGES"
       ]
     },
     "plugins": [
@@ -44,7 +56,7 @@
       [
         "expo-notifications",
         {
-          "color": "#141414"
+          "color": "#141517"
         }
       ],
       [
@@ -64,6 +76,20 @@
         "expo-av",
         {
           "microphonePermission": "Allow Fugue Go to record hold-to-talk voice prompts."
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow Fugue Go to use the microphone for live voice-to-text dictation.",
+          "speechRecognitionPermission": "Allow Fugue Go to transcribe your speech into text in real time.",
+          "androidSpeechServicePackages": [
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.tts",
+            "com.google.android.as",
+            "com.samsung.android.bixby.agent",
+            "com.vivo.voicerecognition"
+          ]
         }
       ]
     ],

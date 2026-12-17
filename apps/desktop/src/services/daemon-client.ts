@@ -19,12 +19,15 @@ import type {
   BridgeStatusSummary,
   CloudCompleteOAuthRpcParams,
   CloudCompleteOAuthRpcResult,
+  CloudCreatePairTokenRpcResult,
   CloudGetStatusRpcResult,
   CloudLogoutRpcResult,
   CloudProxyRemoteRpcParams,
   CloudProxyRemoteRpcResult,
   CloudRequestEmailCodeRpcParams,
   CloudRequestEmailCodeRpcResult,
+  CloudRevokeDeviceRpcParams,
+  CloudRevokeDeviceRpcResult,
   CloudSetHostRelayRpcParams,
   CloudSetHostRelayRpcResult,
   CloudStartOAuthRpcParams,
@@ -1573,6 +1576,17 @@ export class DaemonGatewayClient {
     signal?: AbortSignal
   ): Promise<CloudSetHostRelayRpcResult> {
     return this.call('cloud.setHostRelay', params, signal);
+  }
+
+  revokeCloudDevice(
+    params: CloudRevokeDeviceRpcParams,
+    signal?: AbortSignal
+  ): Promise<CloudRevokeDeviceRpcResult> {
+    return this.call('cloud.revokeDevice', params, signal);
+  }
+
+  createCloudPairToken(signal?: AbortSignal): Promise<CloudCreatePairTokenRpcResult> {
+    return this.call('cloud.createPairToken', undefined, signal);
   }
 
   proxyRemoteRpc(

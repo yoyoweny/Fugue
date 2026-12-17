@@ -30,3 +30,9 @@
 * **单向分层依赖**：严格保持 `Layer 1（表现层）` → `Layer 2（工作区隔离与多 Agent 编排层）` → `Layer 3（运行时内核及 3A/3B/3C 从属子系统）` 单向调用，`packages/evals` 仅作为外部评测驱动器运行。
 * **多项目作用域校验**：所有文件读写、命令执行、数据库查询、锚点挂载与协同消息路由必须校验 `projectId` 隔离域及规范化工作区根路径边界。
 * **外部桥接合规底线**：`packages/bridges` 仅通过外部工具公开的服务或 CLI 协议委托任务，绝不读取第三方私密凭证文件或伪造客户端标识。
+
+---
+
+## 4. 全局 Agent Skills 同步指引
+
+Antigravity 环境中全局安装的设计与图表类 Skill 的上游 GitHub 地址、本地安装目录及同步更新命令，统一记录在 [AGENT-SKILLS.zh-CN.md](./AGENT-SKILLS.zh-CN.md)。

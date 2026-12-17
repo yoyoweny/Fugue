@@ -136,6 +136,13 @@ export interface StartLocalDaemonOverrides {
   cloudWebSocketFactory?: RelayWebSocketFactory;
   /** Optional callback receiving live `EventEnvelope`s forwarded from a remote Host Node over `/v1/relay`. */
   onRemoteRelayEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
+  /**
+   * Override whether zero-account LAN direct pairing (`fugue://lan?...` + Bearer-authenticated LAN access)
+   * is enabled out-of-the-box before `hostRelayEnabled` is toggled (default: `true` unless `FUGUE_DISABLE_LAN_PAIRING=1`).
+   */
+  allowLanPairing?: boolean;
+  /** Optional LAN IPv4 host override for deterministic LAN pairing tests. */
+  lanHostOverride?: string;
   /** Optional override for `provider.fetchModels` in offline tests. */
   fetchProviderModelsImpl?: typeof fetchProviderModels;
   /** Optional custom EmbeddingProvider for the temporal knowledge engine. */
@@ -1008,7 +1015,7 @@ export async function startLocalDaemonFromEnv(
     capabilities: { ...ACP_BRIDGE_CAPABILITIES }
   });
 
-  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.7.0';
+  const mcpClientVersion = env.FUGUE_APP_VERSION?.trim() || '0.8.0';
   const mcpManager = new McpToolManager({
     clientInfo: { name: 'fugue-daemon', version: mcpClientVersion }
   });
@@ -1351,7 +1358,10 @@ export async function startLocalDaemonFromEnv(
   });
   sessionHost.attachSwarmEngine(swarmEngine);
 
-  const defaultCloudUrl = overrides.cloudServerUrl?.trim() || safeDaemonEnv.FUGUE_CLOUD_URL?.trim();
+  const defaultCloudUrl =
+    overrides.cloudServerUrl?.trim() ||
+    safeDaemonEnv.FUGUE_CLOUD_SERVER_URL?.trim() ||
+    safeDaemonEnv.FUGUE_CLOUD_URL?.trim();
   const cloudConnector = new CloudConnector({
     dataDir,
     orchestrator,
@@ -1408,6 +1418,57 @@ export async function startLocalDaemonFromEnv(
       overrides.onRemoteRelayEvent?.(sourceDeviceId, envelope);
       gatewayRef?.broadcastExternalRelayEvent(envelope);
     },
+    onStandaloneSessionSynced: (agentId) => {
+      sessionHost.reloadAgentMessagesFromStore(agentId);
+    },
+    onModelConfigSynced: (item, deleted) => {
+      if (deleted) {
+        return;
+      }
+      const inferred = inferModelThinkingCapabilities(item.modelId, item.provider, item.dialect);
+      const thinkingSupport = item.thinkingSupport ?? inferred.thinkingSupport;
+      const providerId = inferProviderAccountId({
+        provider: item.provider,
+        providerId: item.providerId,
+        dialect: item.dialect,
+        baseUrl: item.baseUrl,
+        modelId: item.modelId
+      });
+      const profile: ModelProfile = {
+        id: item.modelId,
+        displayName: item.displayName,
+        provider: item.provider,
+        providerId,
+        dialect: item.dialect,
+        maxContextWindow: item.maxContextWindow,
+        effectiveContextLimit: item.effectiveContextLimit,
+        maxOutputTokens: item.maxOutputTokens,
+        capabilities: {
+          tools: true,
+          thinking: thinkingSupport !== 'none',
+          vision: item.provider === 'anthropic' || item.provider === 'gemini',
+          promptCaching: true,
+          thinkingSupport,
+          ...(item.supportedReasoningEfforts !== undefined
+            ? { supportedReasoningEfforts: [...item.supportedReasoningEfforts] }
+            : {}),
+          ...(item.defaultReasoningEffort !== undefined
+            ? { defaultReasoningEffort: item.defaultReasoningEffort }
+            : {})
+        },
+        trustDomain: item.trustDomain,
+        ...(item.baseUrl !== undefined ? { baseUrl: item.baseUrl } : {})
+      };
+      try {
+        if (item.providerId === 'custom' || item.baseUrl) {
+          modelRegistry.registerScoped(profile);
+        } else {
+          modelRegistry.register(profile);
+        }
+      } catch {
+        // Ignore invalid custom synced model specs
+      }
+    },
     ...(overrides.cloudFetchImpl !== undefined ? { fetchImpl: overrides.cloudFetchImpl } : {}),
     ...(overrides.cloudWebSocketFactory !== undefined
       ? { webSocketFactory: overrides.cloudWebSocketFactory }
@@ -1415,6 +1476,9 @@ export async function startLocalDaemonFromEnv(
     ...(overrides.now !== undefined ? { now: overrides.now } : {})
   });
   cloudConnectorRef = cloudConnector;
+
+  const defaultLanPairingEnabled =
+    overrides.allowLanPairing ?? safeDaemonEnv.FUGUE_DISABLE_LAN_PAIRING !== '1';
 
   const gateway = new LocalDaemonGateway(orchestrator, {
     ...(daemonToken !== undefined ? { daemonToken } : {}),
@@ -1429,6 +1493,10 @@ export async function startLocalDaemonFromEnv(
     configureBridge,
     acpController,
     cloudConnector,
+    allowLanAccess: () => defaultLanPairingEnabled || cloudConnector.isHostRelayEnabled(),
+    ...(overrides.lanHostOverride !== undefined
+      ? { lanHostOverride: overrides.lanHostOverride }
+      : {}),
     mcpController,
     generalWorkspaceRoot,
     worktreeManager,
@@ -1451,6 +1519,9 @@ export async function startLocalDaemonFromEnv(
   gatewayRef = gateway;
   cloudConnector.setLocalRpcDispatcher((method, params) =>
     gateway.invokeRpcMethod(method, params)
+  );
+  cloudConnector.setLanPairingInfoProvider((deviceName) =>
+    gateway.getLanPairingInfo(deviceName)
   );
 
   let started: StartedDaemonGateway;

@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  ALL_CLOUD_DEVICE_PLATFORMS,
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   createEventEnvelope,
   type AcpAgentDescriptor,
@@ -23,7 +24,8 @@ import {
   buildRemoteEngineKey,
   parseRemoteEngineKey
 } from './components/ChatStage';
-import { formatEngineLabel } from './i18n';
+import { formatEngineLabel, getMessages } from './i18n';
+import { QrCodeSvg, buildQrSvgPath, encodeQrMatrix } from './components/ui/QrCodeSvg';
 import {
   CommandPalette,
   buildCommandPaletteItems,
@@ -7738,5 +7740,196 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
     expect(formatEngineLabel('acp:dsh', 'en')).toBe('DeepSeek Harness');
     expect(formatEngineLabel('acp:opencode', 'zh-CN')).toBe('OpenCode');
     expect(formatEngineLabel('acp:custom:my-agent', 'en')).toBe('my-agent');
+  });
+
+  it('v0.8.0 dispatches cloud.revokeDevice, prunes remote targets, encodes pure-SVG LAN QR codes, and exposes full 8-platform i18n copy', async () => {
+    // 1. DaemonGatewayClient dispatches cloud.revokeDevice
+    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    const client = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55310',
+      daemonToken: 'r'.repeat(64),
+      fetchImpl: async (_input, init) => {
+        const req = JSON.parse(String(init?.body ?? '{}')) as {
+          id: number;
+          method: string;
+          params?: unknown;
+        };
+        rpcCalls.push({ method: req.method, params: req.params });
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: {
+              ok: true,
+              status: {
+                loggedIn: true,
+                serverUrl: 'https://cloud.fugue.dev',
+                deviceId: 'dev-self',
+                deviceName: 'Studio Mac',
+                hostRelayEnabled: true,
+                relayConnected: true,
+                e2eeUnlocked: true,
+                availableOAuthProviders: ['email', 'github', 'google', 'apple'],
+                devices: [],
+                syncCursorSeq: 42,
+                clockOffsetMs: 12,
+                pendingOutboxCount: 0
+              }
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    });
+
+    const revokedRes = await client.revokeCloudDevice({ targetDeviceId: 'dev-harmony-phone' });
+    expect(revokedRes.ok).toBe(true);
+    expect(rpcCalls).toEqual([
+      { method: 'cloud.revokeDevice', params: { targetDeviceId: 'dev-harmony-phone' } }
+    ]);
+
+    // 2. WorkbenchStore.revokeCloudDevice removes revoked device & cleans remoteTargetByKey
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const internalStore = store as unknown as {
+      setState: (
+        updater: (
+          prev: ReturnType<WorkbenchStore['getSnapshot']>
+        ) => ReturnType<WorkbenchStore['getSnapshot']>
+      ) => void;
+    };
+    const now = Date.now();
+    internalStore.setState((prev) => ({
+      ...prev,
+      cloudStatus: {
+        ...prev.cloudStatus,
+        loggedIn: true,
+        deviceId: 'dev-self',
+        deviceName: 'Work Mac',
+        e2eeUnlocked: true,
+        syncCursorSeq: 88,
+        pendingOutboxCount: 2,
+        devices: [
+          {
+            deviceId: 'dev-self',
+            name: 'Work Mac',
+            platform: 'macos',
+            isHostNode: true,
+            online: true,
+            lastSeenAt: now,
+            activeRunCount: 0,
+            engines: []
+          },
+          {
+            deviceId: 'dev-harmony-phone',
+            name: 'Mate 70',
+            platform: 'harmonyos',
+            isHostNode: false,
+            online: false,
+            lastSeenAt: now - 300_000,
+            activeRunCount: 0,
+            engines: []
+          }
+        ]
+      }
+    }));
+    store.setRemoteExecutionTarget('draft:standalone', {
+      deviceId: 'dev-harmony-phone',
+      deviceName: 'Mate 70',
+      engineType: 'acp:claude-code',
+      modelId: 'claude-sonnet-4-5',
+      displayName: 'Claude Code'
+    });
+
+    const afterRevoke = await store.revokeCloudDevice('dev-harmony-phone');
+    expect(afterRevoke.devices.map((d) => d.deviceId)).toEqual(['dev-self']);
+    expect(store.getSnapshot().remoteTargetByKey['draft:standalone']).toBeUndefined();
+    store.dispose();
+
+    // 3. Zero-dependency ISO/IEC 18004 pure-SVG QR encoder handles fugue://lan?... payloads
+    const lanPayload = `fugue://lan?host=203.0.113.10&port=55321&token=${'a'.repeat(64)}&name=Studio%20Mac`;
+    const matrix = encodeQrMatrix(lanPayload);
+    expect(matrix).not.toBeNull();
+    expect(matrix!.size).toBe(17 + matrix!.version * 4);
+    // Verify top-left, top-right, bottom-left 7x7 finder center modules & fixed dark module
+    const at = (r: number, c: number) => matrix!.modules[r * matrix!.size + c];
+    expect(at(0, 0)).toBe(1);
+    expect(at(3, 3)).toBe(1);
+    expect(at(1, 1)).toBe(0);
+    expect(at(3, matrix!.size - 4)).toBe(1);
+    expect(at(matrix!.size - 4, 3)).toBe(1);
+    expect(at(matrix!.size - 8, 8)).toBe(1);
+    // Timing pattern alternates starting dark at (6, 8)
+    expect(at(6, 8)).toBe(1);
+    expect(at(6, 9)).toBe(0);
+    expect(at(8, 6)).toBe(1);
+    expect(at(9, 6)).toBe(0);
+    expect(buildQrSvgPath(matrix!).length).toBeGreaterThan(200);
+
+    const svgMarkup = renderToStaticMarkup(
+      createElement(QrCodeSvg, { value: lanPayload, ariaLabel: 'LAN QR' })
+    );
+    expect(svgMarkup).toContain('data-testid="lan-pairing-qr-svg"');
+    expect(svgMarkup).toContain('fill="#ffffff"');
+    expect(svgMarkup).toContain('fill="#111111"');
+    // Oversized payloads return null cleanly instead of throwing
+    expect(encodeQrMatrix('x'.repeat(600))).toBeNull();
+
+    // 4. EN & zh-CN accountSync i18n covers all 8 platforms & delta sync labels
+    const zhSync = getMessages('zh-CN').accountSync;
+    const enSync = getMessages('en').accountSync;
+    for (const platform of ALL_CLOUD_DEVICE_PLATFORMS) {
+      expect(zhSync.platforms[platform]).toBeTruthy();
+      expect(enSync.platforms[platform]).toBeTruthy();
+    }
+    expect(zhSync.deltaLiveCursor(42)).toContain('#42');
+    expect(zhSync.deltaOutboxPending(3)).toContain('3');
+    expect(enSync.deltaLiveCursor(42)).toContain('#42');
+    expect(enSync.deltaOutboxPending(3)).toContain('3');
+    expect(zhSync.cloudQrPairingTitle).toBe('扫码关联移动设备');
+    expect(enSync.cloudQrPairingTitle).toBeTruthy();
+
+    // 5. cloud.createPairToken client RPC & WorkbenchStore demo fallback + QR encoding
+    const pairRpcCalls: string[] = [];
+    const pairClient = new DaemonGatewayClient({
+      baseUrl: 'http://127.0.0.1:55311',
+      daemonToken: 'q'.repeat(64),
+      fetchImpl: async (_input, init) => {
+        const req = JSON.parse(String(init?.body ?? '{}')) as { id: number; method: string };
+        pairRpcCalls.push(req.method);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: {
+              token: 'pair-tok-1',
+              qrPayload:
+                'fugue://pair?server=https%3A%2F%2Fcloud.fugue.app&token=pair-tok-1&deviceId=dev-self',
+              expiresAt: '2026-12-17T20:00:00.000Z'
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    });
+    const pairRes = await pairClient.createCloudPairToken();
+    expect(pairRpcCalls).toEqual(['cloud.createPairToken']);
+    expect(pairRes.token).toBe('pair-tok-1');
+    expect(pairRes.qrPayload).toContain('fugue://pair?');
+
+    const pairStore = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const demoPair = await pairStore.createCloudPairToken();
+    expect(demoPair.qrPayload).toContain('fugue://pair?');
+    expect(demoPair.token.length).toBeGreaterThan(0);
+    expect(encodeQrMatrix(demoPair.qrPayload)).not.toBeNull();
+    const cloudQrMarkup = renderToStaticMarkup(
+      createElement(QrCodeSvg, {
+        value: demoPair.qrPayload,
+        sizePx: 124,
+        ariaLabel: 'Cloud QR',
+        testId: 'cloud-pairing-qr-svg'
+      })
+    );
+    expect(cloudQrMarkup).toContain('data-testid="cloud-pairing-qr-svg"');
+    pairStore.dispose();
   });
 });

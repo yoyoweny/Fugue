@@ -277,7 +277,23 @@ export class DefaultPushGateway implements PushSender {
       if (target.pushProvider === 'fcm') {
         return await this.sendFcm(target, notification);
       }
-      return await this.sendExpo(target, notification);
+      if (target.pushProvider === 'pushkit') {
+        return {
+          ok: false,
+          provider: 'pushkit',
+          deviceId: target.deviceId,
+          error: 'PushKit push is not configured on this server'
+        };
+      }
+      if (target.pushProvider === 'expo') {
+        return await this.sendExpo(target, notification);
+      }
+      return {
+        ok: false,
+        provider: target.pushProvider,
+        deviceId: target.deviceId,
+        error: `Unsupported push provider: ${String(target.pushProvider)}`
+      };
     } catch (err) {
       return {
         ok: false,

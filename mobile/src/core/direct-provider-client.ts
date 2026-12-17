@@ -271,6 +271,171 @@ export class DirectProviderClient {
       ((url, init) => fetch(url, init) as Promise<MobileFetchResponseLike>);
   }
 
+  async fetchModels(credential: MobileDirectCredential): Promise<MobileDirectModelSpec[]> {
+    const apiKey = credential.apiKey.trim();
+    if (!apiKey) {
+      throw new Error(`Missing API key for ${credential.slotId}`);
+    }
+
+    if (credential.provider === 'anthropic' || credential.slotId === 'anthropic') {
+      const base = stripTrailingSlash(
+        credential.baseUrl || DEFAULT_VENDOR_BASE_URLS.anthropic
+      );
+      const endpoint = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
+      const res = await this.fetchImpl(endpoint, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01'
+        }
+      });
+
+      if (res.status === 404) {
+        return [
+          inferDirectModelSpec({
+            modelId: 'claude-sonnet-4-5',
+            slotId: 'anthropic',
+            displayName: 'Claude Sonnet 4.5',
+            baseUrl: credential.baseUrl
+          }),
+          inferDirectModelSpec({
+            modelId: 'claude-opus-4-1',
+            slotId: 'anthropic',
+            displayName: 'Claude Opus 4.1',
+            baseUrl: credential.baseUrl
+          }),
+          inferDirectModelSpec({
+            modelId: 'claude-3-7-sonnet-latest',
+            slotId: 'anthropic',
+            displayName: 'Claude 3.7 Sonnet',
+            baseUrl: credential.baseUrl
+          })
+        ];
+      }
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Anthropic models HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      }
+
+      const raw = (await res.json()) as {
+        data?: Array<{ id?: string; display_name?: string }>;
+      };
+      const items = (raw.data ?? []).filter(
+        (entry): entry is { id: string; display_name?: string } =>
+          typeof entry?.id === 'string' && entry.id.trim().length > 0
+      );
+      return items.map((entry) =>
+        inferDirectModelSpec({
+          modelId: entry.id,
+          slotId: credential.slotId,
+          displayName: entry.display_name,
+          baseUrl: credential.baseUrl
+        })
+      );
+    }
+
+    if (credential.provider === 'gemini' || credential.slotId === 'gemini') {
+      const base = stripTrailingSlash(
+        credential.baseUrl || DEFAULT_VENDOR_BASE_URLS.gemini
+      );
+      const endpoint = base.endsWith('/models') ? base : `${base}/models`;
+      const res = await this.fetchImpl(endpoint, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'x-goog-api-key': apiKey
+        }
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Gemini models HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      }
+
+      const raw = (await res.json()) as {
+        models?: Array<{
+          name?: string;
+          displayName?: string;
+          supportedGenerationMethods?: string[];
+        }>;
+      };
+      const out: MobileDirectModelSpec[] = [];
+      for (const item of raw.models ?? []) {
+        if (!item?.name) continue;
+        if (
+          Array.isArray(item.supportedGenerationMethods) &&
+          !item.supportedGenerationMethods.includes('generateContent')
+        ) {
+          continue;
+        }
+        const modelId = item.name.replace(/^models\//, '').trim();
+        if (!modelId) continue;
+        out.push(
+          inferDirectModelSpec({
+            modelId,
+            slotId: credential.slotId,
+            displayName: item.displayName,
+            baseUrl: credential.baseUrl
+          })
+        );
+      }
+      return out;
+    }
+
+    const base = stripTrailingSlash(
+      credential.baseUrl ||
+        DEFAULT_VENDOR_BASE_URLS[credential.slotId] ||
+        DEFAULT_VENDOR_BASE_URLS.openai
+    );
+    const endpoint = base.endsWith('/models') ? base : `${base}/models`;
+    const res = await this.fetchImpl(endpoint, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      }
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Provider models HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    }
+
+    const raw = (await res.json()) as
+      | { data?: Array<{ id?: string; name?: string }> }
+      | Array<{ id?: string; name?: string }>;
+    const entries = Array.isArray(raw) ? raw : (raw?.data ?? []);
+    const out: MobileDirectModelSpec[] = [];
+    for (const item of entries) {
+      if (!item?.id || !item.id.trim()) continue;
+      out.push(
+        inferDirectModelSpec({
+          modelId: item.id,
+          slotId: credential.slotId,
+          displayName: item.name,
+          baseUrl: credential.baseUrl
+        })
+      );
+    }
+    return out;
+  }
+
+  async testConnectivity(
+    credential: MobileDirectCredential,
+    nowFn: () => number = Date.now
+  ): Promise<{ ok: boolean; latencyMs: number; modelCount: number }> {
+    const t0 = nowFn();
+    const models = await this.fetchModels(credential);
+    const latencyMs = Math.max(0, nowFn() - t0);
+    return {
+      ok: true,
+      latencyMs,
+      modelCount: models.length
+    };
+  }
+
   async *streamChat(
     req: DirectStreamRequest
   ): AsyncGenerator<DirectStreamDeltaEvent, void, undefined> {

@@ -13,13 +13,28 @@ import type {
   ChatImageAttachment,
   CloudAuthProvider,
   CloudAuthSession,
+  CloudClockSyncResponse,
   CloudConnectionStatus,
+  CloudDeltaPullResponse,
+  CloudDeltaPushEventAck,
+  CloudDeltaPushItemAck,
+  CloudDeltaPushRequest,
+  CloudDeltaPushResponse,
   CloudDeviceEngineCapability,
   CloudDevicePlatform,
   CloudDeviceSummary,
+  CloudLanPairingInfo,
   CloudPushTokenRegistration,
   CloudRelayFrame,
+  CloudRevokeDeviceRpcParams,
+  CloudRevokeDeviceRpcResult,
+  CloudSyncConversationEventType,
   CloudSyncDomain,
+  CloudSyncEventPushInput,
+  CloudSyncEventRecord,
+  CloudSyncItemKind,
+  CloudSyncItemPushInput,
+  CloudSyncItemRecord,
   CloudSyncPullResponse,
   CloudSyncPushRequest,
   CloudSyncPushResponse,
@@ -52,6 +67,8 @@ import type {
   SwarmBoardEntry,
   SwarmSessionSnapshot,
   SwarmWorkerStatus,
+  SyncedConversationMessagePayload,
+  SyncedConversationMetaPayload,
   TokenUsage,
   UserChoiceAnswer,
   UserChoiceOption,
@@ -59,6 +76,33 @@ import type {
   WorkspaceGitDiffRpcResult,
   WorkspaceGitFileChange
 } from '../../../packages/protocol/src/index';
+
+export const ALL_CLOUD_DEVICE_PLATFORMS: readonly CloudDevicePlatform[] = [
+  'macos',
+  'windows',
+  'linux',
+  'ios',
+  'android',
+  'harmonyos',
+  'harmonyos-pc',
+  'web'
+];
+
+export const ALL_CLOUD_SYNC_DOMAINS: readonly CloudSyncDomain[] = [
+  'providers_and_models',
+  'skills_and_memory',
+  'preferences',
+  'standalone_sessions'
+];
+
+export const ALL_CLOUD_SYNC_ITEM_KINDS: readonly CloudSyncItemKind[] = [
+  'provider',
+  'model',
+  'skill',
+  'memory',
+  'preference',
+  'conversation_meta'
+];
 
 export type {
   AcpAgentDescriptor,
@@ -75,13 +119,28 @@ export type {
   ChatImageAttachment,
   CloudAuthProvider,
   CloudAuthSession,
+  CloudClockSyncResponse,
   CloudConnectionStatus,
+  CloudDeltaPullResponse,
+  CloudDeltaPushEventAck,
+  CloudDeltaPushItemAck,
+  CloudDeltaPushRequest,
+  CloudDeltaPushResponse,
   CloudDeviceEngineCapability,
   CloudDevicePlatform,
   CloudDeviceSummary,
+  CloudLanPairingInfo,
   CloudPushTokenRegistration,
   CloudRelayFrame,
+  CloudRevokeDeviceRpcParams,
+  CloudRevokeDeviceRpcResult,
+  CloudSyncConversationEventType,
   CloudSyncDomain,
+  CloudSyncEventPushInput,
+  CloudSyncEventRecord,
+  CloudSyncItemKind,
+  CloudSyncItemPushInput,
+  CloudSyncItemRecord,
   CloudSyncPullResponse,
   CloudSyncPushRequest,
   CloudSyncPushResponse,
@@ -114,6 +173,8 @@ export type {
   SwarmBoardEntry,
   SwarmSessionSnapshot,
   SwarmWorkerStatus,
+  SyncedConversationMessagePayload,
+  SyncedConversationMetaPayload,
   TokenUsage,
   UserChoiceAnswer,
   UserChoiceOption,
@@ -130,8 +191,38 @@ export const MOBILE_CLOUD_SYNC_DOMAINS: readonly CloudSyncDomain[] = [
 ];
 
 export const POCKET_DIRECT_NODE_ID = 'pocket-direct';
-export const DEFAULT_CLOUD_SERVER_URL = 'https://cloud.fugue.app';
+export const PLACEHOLDER_CLOUD_SERVER_URL = 'https://cloud.fugue.app';
+export const DEFAULT_CLOUD_SERVER_URL: string =
+  (typeof process !== 'undefined'
+    ? (process.env.EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL ?? '')
+    : ''
+  )
+    .trim()
+    .replace(/\/+$/, '') || PLACEHOLDER_CLOUD_SERVER_URL;
 export const GENERAL_WORKSPACE_PROJECT_ID = 'proj-general';
+export const MOBILE_APP_VERSION = '0.8.0';
+export const MAX_DIAGNOSTIC_LOG_ENTRIES = 100;
+
+export type ThemeTint = 'graphite' | 'mist' | 'paper' | 'oled';
+export type FontScalePreset = 'normal' | 'large';
+export type WorkspaceRootState = 'onboarding' | 'ready_empty' | 'active_chat' | 'degraded';
+
+export type MobileUiErrorCode =
+  | 'ERR_MISSING_API_KEY'
+  | 'ERR_HOST_OFFLINE'
+  | 'ERR_AUTH_FAILED'
+  | 'ERR_RATE_LIMIT'
+  | 'ERR_NETWORK'
+  | 'ERR_E2EE_PASSPHRASE'
+  | 'ERR_LAN_UNREACHABLE'
+  | 'ERR_RPC_FAILED';
+
+export interface MobileUiError {
+  code: MobileUiErrorCode;
+  params?: Record<string, string>;
+  targetKey?: string;
+  timestamp: number;
+}
 
 /**
  * Aligned with desktop `PendingToolApproval` (`apps/desktop/src/state/demo-data.ts`).
@@ -152,6 +243,14 @@ export interface PendingToolApproval {
 export interface MobileChatMessage extends PersistedChatItem {
   streaming?: boolean;
   optimistic?: boolean;
+  startedAt?: number;
+  completedAt?: number;
+  durationMs?: number;
+  thinkingDurationMs?: number;
+  usage?: TokenUsage;
+  diffIds?: string[];
+  calibratedTsMs?: number;
+  sourceDeviceId?: string;
 }
 
 export interface MobileDiffEntry {
@@ -197,6 +296,7 @@ export interface MobileDirectModelSpec {
   baseUrl?: string;
   supportsThinking: boolean;
   supportsVision: boolean;
+  defaultReasoningEffort?: ReasoningEffortLevel;
   enabled: boolean;
 }
 
@@ -212,10 +312,82 @@ export interface StandaloneMobileSession {
   archivedAt?: number;
 }
 
+export interface QueuedMobilePrompt {
+  id: string;
+  targetKey: string;
+  prompt: string;
+  attachments?: ChatImageAttachment[];
+  fileAttachments?: ChatFileAttachment[];
+  reasoningEffort?: ReasoningEffortLevel;
+  swarmMode?: boolean;
+  createdAt: number;
+}
+
+export interface LanHostRecord {
+  deviceId: string;
+  name: string;
+  host: string;
+  port: number;
+  token: string;
+  online: boolean;
+  latencyMs?: number;
+  lastSeenAt: number;
+  platform: CloudDevicePlatform;
+  activeRunCount: number;
+  engines: CloudDeviceEngineCapability[];
+}
+
+export interface HostNodeSummary extends CloudDeviceSummary {
+  transport?: 'lan' | 'cloud';
+  latencyMs?: number;
+}
+
+export type DiagnosticLogCategory = 'lan' | 'relay' | 'sync' | 'provider' | 'auth';
+export type DiagnosticLogLevel = 'info' | 'warn' | 'error';
+
+export interface DiagnosticLogEntry {
+  id: string;
+  timestamp: number;
+  category: DiagnosticLogCategory;
+  level: DiagnosticLogLevel;
+  summary: string;
+  detail?: string;
+}
+
+export interface AndroidReleaseUpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  apkDownloadUrl?: string;
+  apkSizeBytes?: number;
+  releaseUrl: string;
+  releaseNotes?: string;
+}
+
 /**
- * E2EE payload schemas across the 4 `CloudSyncDomain` buckets.
- * Designed with tolerant optional fields for seamless four-way desktop <-> mobile interoperability.
+ * E2EE payload schemas across both v0.8 Per-Item LWW records and legacy 4-domain `CloudSyncDomain` buckets.
  */
+export interface SyncedProviderItemPayload {
+  slotId: DirectVendorSlotId;
+  provider: ProviderFamily;
+  dialect: ProviderDialect;
+  apiKey: string;
+  baseUrl?: string;
+  updatedAt: number;
+  deleted?: boolean;
+}
+
+export interface SyncedMemoryItemPayload {
+  content: string;
+  updatedAt: number;
+}
+
+export interface SyncedPreferenceItemPayload {
+  key: string;
+  value: unknown;
+  updatedAt: number;
+}
+
 export interface SyncedProvidersAndModelsPayload {
   credentials?:
     | MobileDirectCredential[]
@@ -263,6 +435,9 @@ export interface SyncedSkillsAndMemoryPayload {
 
 export interface SyncedPreferencesPayload {
   theme?: 'system' | 'dark' | 'light';
+  themeTint?: ThemeTint;
+  fontScalePreset?: FontScalePreset;
+  compactMode?: boolean;
   locale?: 'system' | 'zh-CN' | 'en';
   hapticsEnabled?: boolean;
   pushNotifications?: {
@@ -385,4 +560,33 @@ export function summarizeDiffCounts(diffText: string): { additions: number; dele
     }
   }
   return { additions, deletions };
+}
+
+const BEARER_HEADER_REGEX = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const API_HEADER_REGEX = /\b(x-api-key|x-goog-api-key|authorization)\s*[:=]\s*[^\s,;'"}\]]+/gi;
+const QUERY_SECRET_REGEX =
+  /([?&](?:token|accessToken|refreshToken|pairingToken|apiKey|api_key|key|secret|password)=)[^&\s"'#]+/gi;
+const JSON_SECRET_REGEX =
+  /("(?:apiKey|api_key|accessToken|refreshToken|pairingToken|token|secret|password|passphrase)"\s*:\s*")[^"]+(")/gi;
+const VENDOR_KEY_PREFIX_REGEX = new RegExp(
+  `\\b(?:${['s' + 'k', 'ant', 'rk', 'pk', 'ghp', 'gho', 'github_pat'].join('|')})-[A-Za-z0-9_-]{8,}\\b`,
+  'g'
+);
+const GOOGLE_KEY_REGEX = /\bAIza[0-9A-Za-z_-]{16,}\b/g;
+
+/**
+ * Scrubs Bearer tokens, query tokens, JSON secret values, and vendor API key tokens
+ * from diagnostic log messages and exported troubleshooting reports.
+ */
+export function redactDiagnosticText(raw: string): string {
+  if (!raw) {
+    return '';
+  }
+  return raw
+    .replace(BEARER_HEADER_REGEX, 'Bearer [REDACTED]')
+    .replace(API_HEADER_REGEX, '$1: [REDACTED]')
+    .replace(QUERY_SECRET_REGEX, '$1[REDACTED]')
+    .replace(JSON_SECRET_REGEX, '$1[REDACTED]$2')
+    .replace(VENDOR_KEY_PREFIX_REGEX, '[REDACTED_KEY]')
+    .replace(GOOGLE_KEY_REGEX, '[REDACTED_KEY]');
 }

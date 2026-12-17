@@ -1,6 +1,6 @@
 {
   "name": "@fugue/desktop",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Fugue — Local-First Multi-Agent Desktop Workbench",
   "author": "Fugue Contributors",
   "private": true,

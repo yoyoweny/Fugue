@@ -134,6 +134,10 @@ export function loadCloudConfigFromEnv(
       env.CLOUD_WS_HEARTBEAT_INTERVAL_MS,
       25_000
     ),
+    maxDevicesPerUser: readPositiveInt(
+      readOptionalTrimmed(env.FUGUE_CLOUD_MAX_DEVICES) ?? env.CLOUD_MAX_DEVICES,
+      32
+    ),
     oauth: {
       github: {
         clientId: readOptionalTrimmed(env.GITHUB_CLIENT_ID),

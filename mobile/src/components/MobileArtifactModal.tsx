@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -8,13 +8,25 @@ import {
   Text,
   View
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import type { MobileArtifactItem } from '../core';
 import type { MobileStrings } from '../i18n/mobile-i18n';
-import { STUDIO_METRICS, type StudioPalette } from '../theme/monochrome-studio';
-import { triggerSelectionHaptic } from '../utils/native-bridge';
-import { CanvasSparkleIcon, CloseIcon } from './MobileIcons';
+import {
+  resolveSyntaxTokenColor,
+  STUDIO_METRICS,
+  STUDIO_SPACING,
+  type StudioPalette
+} from '../theme/monochrome-studio';
+import { copyTextToClipboard, triggerSelectionHaptic } from '../utils/native-bridge';
+import { tokenizeCodeLines } from '../utils/syntax-highlight';
+import {
+  CanvasSparkleIcon,
+  CheckIcon,
+  CloseIcon,
+  CopyIcon,
+  ShareIcon
+} from './MobileIcons';
 
 export interface MobileArtifactModalProps {
   visible: boolean;
@@ -52,7 +64,6 @@ function buildStandaloneCanvasHtml(artifact: MobileArtifactItem, palette: Studio
 </html>`;
   }
 
-  // Mermaid interactive render document
   const escapedMermaid = artifact.code
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -93,158 +104,296 @@ export function MobileArtifactModal({
   hapticsEnabled,
   onClose
 }: MobileArtifactModalProps) {
+  const insets = useSafeAreaInsets();
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (visible) {
+      setMode('preview');
+      setCopied(false);
+    }
+  }, [visible, artifact?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const htmlSource = useMemo(() => {
     if (!artifact) return '';
     return buildStandaloneCanvasHtml(artifact, palette);
   }, [artifact, palette]);
 
+  const sourceTokenLines = useMemo(() => {
+    if (!artifact || mode !== 'source') return [];
+    const syntaxHint = artifact.language === 'mermaid' ? 'plain' : 'html';
+    return tokenizeCodeLines(artifact.code, syntaxHint);
+  }, [artifact, mode]);
+
   if (!artifact) {
     return null;
   }
 
+  const handleCopy = () => {
+    triggerSelectionHaptic(hapticsEnabled);
+    void copyTextToClipboard(artifact.code).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        setCopied(false);
+      }, 1500);
+    });
+  };
+
+  const handleShare = () => {
+    triggerSelectionHaptic(hapticsEnabled);
+    void Share.share({
+      title: artifact.title,
+      message: artifact.code
+    }).catch(() => undefined);
+  };
+
   return (
     <Modal
       visible={visible}
+      statusBarTranslucent={true}
       animationType="slide"
       presentationStyle="fullScreen"
       onRequestClose={onClose}
     >
-      <SafeAreaView style={[styles.root, { backgroundColor: palette.canvas }]}>
+      <View style={[styles.modalRoot, { backgroundColor: palette.canvas }]}>
         <View
           style={[
             styles.topBar,
             {
               backgroundColor: palette.rail,
-              borderBottomColor: palette.hairline
+              borderBottomColor: palette.hairline,
+              paddingTop: Math.max(STUDIO_SPACING.md, insets.top + STUDIO_SPACING.sm)
             }
           ]}
         >
-          <View style={styles.titleRow}>
-            <CanvasSparkleIcon size={15} color={palette.inkPrimary} />
-            <Text
-              numberOfLines={1}
-              style={[styles.title, { color: palette.inkPrimary }]}
-            >
-              {artifact.title}
-            </Text>
-          </View>
+          {/* Row 1: Single-line Title + Copy / Share / Close Icon Buttons */}
+          <View style={styles.topHeaderRow}>
+            <View style={styles.titleRow}>
+              <CanvasSparkleIcon size={16} color={palette.inkPrimary} />
+              <Text
+                numberOfLines={1}
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[styles.title, { color: palette.inkPrimary }]}
+              >
+                {artifact.title}
+              </Text>
+            </View>
 
-          <View style={styles.controlsGroup}>
-            <View style={[styles.segmented, { backgroundColor: palette.elevated }]}>
+            <View style={styles.controlsGroup}>
+              {/* Silent Native Clipboard Copy */}
               <Pressable
-                onPress={() => {
-                  triggerSelectionHaptic(hapticsEnabled);
-                  setMode('preview');
-                }}
-                style={[
-                  styles.segItem,
-                  mode === 'preview' ? { backgroundColor: palette.field } : null
+                onPress={handleCopy}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={copied ? t.copied : t.copyCode}
+                style={({ pressed }) => [
+                  styles.iconActionBtn,
+                  {
+                    backgroundColor: pressed ? palette.field : palette.elevated,
+                    borderColor: palette.hairline
+                  }
                 ]}
               >
-                <Text
-                  style={[
-                    styles.segLabel,
-                    { color: mode === 'preview' ? palette.inkPrimary : palette.inkSecondary }
-                  ]}
-                >
-                  {t.artifactPreviewTab}
-                </Text>
+                {copied ? (
+                  <CheckIcon size={15} color={palette.emerald} />
+                ) : (
+                  <CopyIcon size={15} color={palette.inkPrimary} />
+                )}
               </Pressable>
+
+              {/* Explicit System Share */}
               <Pressable
-                onPress={() => {
-                  triggerSelectionHaptic(hapticsEnabled);
-                  setMode('source');
-                }}
-                style={[
-                  styles.segItem,
-                  mode === 'source' ? { backgroundColor: palette.field } : null
+                onPress={handleShare}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={t.turnShare}
+                style={({ pressed }) => [
+                  styles.iconActionBtn,
+                  {
+                    backgroundColor: pressed ? palette.field : palette.elevated,
+                    borderColor: palette.hairline
+                  }
                 ]}
               >
-                <Text
-                  style={[
-                    styles.segLabel,
-                    { color: mode === 'source' ? palette.inkPrimary : palette.inkSecondary }
-                  ]}
-                >
-                  {t.artifactSourceTab}
-                </Text>
+                <ShareIcon size={15} color={palette.inkPrimary} />
+              </Pressable>
+
+              {/* Close */}
+              <Pressable
+                onPress={onClose}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={t.close}
+                style={({ pressed }) => [
+                  styles.closeBtn,
+                  pressed ? { backgroundColor: palette.pressed } : null
+                ]}
+              >
+                <CloseIcon size={19} color={palette.inkPrimary} />
               </Pressable>
             </View>
+          </View>
+
+          {/* Row 2: Full-Width Preview | Source Segmented Control */}
+          <View style={[styles.segmented, { backgroundColor: palette.elevated }]}>
+            <Pressable
+              onPress={() => {
+                triggerSelectionHaptic(hapticsEnabled);
+                setMode('preview');
+              }}
+              hitSlop={4}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: mode === 'preview' }}
+              style={[
+                styles.segItem,
+                mode === 'preview' ? { backgroundColor: palette.field } : null
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[
+                  styles.segLabel,
+                  { color: mode === 'preview' ? palette.inkPrimary : palette.inkSecondary }
+                ]}
+              >
+                {t.artifactPreviewTab}
+              </Text>
+            </Pressable>
 
             <Pressable
               onPress={() => {
                 triggerSelectionHaptic(hapticsEnabled);
-                void Share.share({
-                  title: artifact.title,
-                  message: artifact.code
-                }).catch(() => undefined);
+                setMode('source');
               }}
-              hitSlop={8}
-              style={[styles.shareBtn, { backgroundColor: palette.elevated }]}
+              hitSlop={4}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: mode === 'source' }}
+              style={[
+                styles.segItem,
+                mode === 'source' ? { backgroundColor: palette.field } : null
+              ]}
             >
-              <Text style={[styles.shareLabel, { color: palette.inkPrimary }]}>
-                {t.copyCode}
+              <Text
+                numberOfLines={1}
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[
+                  styles.segLabel,
+                  { color: mode === 'source' ? palette.inkPrimary : palette.inkSecondary }
+                ]}
+              >
+                {t.artifactSourceTab}
               </Text>
-            </Pressable>
-
-            <Pressable onPress={onClose} hitSlop={10} style={styles.closeBtn}>
-              <CloseIcon size={19} color={palette.inkPrimary} />
             </Pressable>
           </View>
         </View>
 
         {mode === 'preview' ? (
-          <WebView
-            originWhitelist={['*']}
-            source={{ html: htmlSource }}
-            style={[styles.webview, { backgroundColor: palette.canvas }]}
-            javaScriptEnabled
-            domStorageEnabled
-          />
+          <View style={[styles.previewWrap, { paddingBottom: insets.bottom }]}>
+            <WebView
+              originWhitelist={['*']}
+              source={{ html: htmlSource }}
+              style={[styles.webview, { backgroundColor: palette.canvas }]}
+              javaScriptEnabled
+              domStorageEnabled
+            />
+          </View>
         ) : (
           <ScrollView
             style={[styles.sourceScroll, { backgroundColor: palette.codeSurface }]}
-            contentContainerStyle={styles.sourceContent}
+            contentContainerStyle={[
+              styles.sourceVerticalContent,
+              { paddingBottom: Math.max(STUDIO_SPACING.lg, insets.bottom) }
+            ]}
           >
-            <Text
-              selectable
-              style={[
-                styles.sourceCode,
-                {
-                  color: palette.inkPrimary,
-                  fontFamily: STUDIO_METRICS.monoFont
-                }
-              ]}
+            <ScrollView
+              horizontal
+              nestedScrollEnabled
+              showsHorizontalScrollIndicator
+              contentContainerStyle={styles.sourceHorizontalContent}
             >
-              {artifact.code}
-            </Text>
+              <View>
+                {sourceTokenLines.map((lineTokens, idx) => (
+                  <View key={idx} style={styles.sourceLineRow}>
+                    <Text
+                      style={[
+                        styles.sourceLineNo,
+                        {
+                          color: palette.inkMuted,
+                          fontFamily: STUDIO_METRICS.monoFont
+                        }
+                      ]}
+                    >
+                      {idx + 1}
+                    </Text>
+                    <Text
+                      selectable
+                      style={[
+                        styles.sourceCode,
+                        {
+                          color: palette.inkPrimary,
+                          fontFamily: STUDIO_METRICS.monoFont
+                        }
+                      ]}
+                    >
+                      {lineTokens.length === 0
+                        ? ' '
+                        : lineTokens.map((tok, tokIdx) => (
+                            <Text
+                              key={tokIdx}
+                              style={{ color: resolveSyntaxTokenColor(palette, tok.type) }}
+                            >
+                              {tok.text}
+                            </Text>
+                          ))}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            </ScrollView>
           </ScrollView>
         )}
-      </SafeAreaView>
+      </View>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {
+  modalRoot: {
     flex: 1
   },
   topBar: {
+    paddingHorizontal: STUDIO_SPACING.lg,
+    paddingVertical: STUDIO_SPACING.md,
+    borderBottomWidth: STUDIO_METRICS.hairlineWidth,
+    gap: STUDIO_SPACING.md
+  },
+  topHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: STUDIO_METRICS.hairlineWidth,
-    gap: 10
+    gap: STUDIO_SPACING.md
   },
   titleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    flex: 1
+    gap: STUDIO_SPACING.sm,
+    flex: 1,
+    minWidth: 0
   },
   title: {
     fontSize: 14.5,
@@ -254,40 +403,43 @@ const styles = StyleSheet.create({
   controlsGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8
+    gap: STUDIO_SPACING.md
   },
   segmented: {
+    width: '100%',
     flexDirection: 'row',
     borderRadius: STUDIO_METRICS.radiusSm,
-    padding: 2
+    padding: STUDIO_SPACING.xs
   },
   segItem: {
-    paddingHorizontal: 10,
-    height: 30,
-    borderRadius: 8,
+    flex: 1,
+    paddingHorizontal: STUDIO_SPACING.md,
+    height: 32,
+    borderRadius: STUDIO_METRICS.radiusXs,
     alignItems: 'center',
     justifyContent: 'center'
   },
   segLabel: {
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: '600'
   },
-  shareBtn: {
-    height: 32,
-    paddingHorizontal: 10,
-    borderRadius: 8,
+  iconActionBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: STUDIO_METRICS.radiusSm,
+    borderWidth: STUDIO_METRICS.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center'
-  },
-  shareLabel: {
-    fontSize: 12,
-    fontWeight: '500'
   },
   closeBtn: {
     width: 36,
     height: 36,
+    borderRadius: STUDIO_METRICS.radiusSm,
     alignItems: 'center',
     justifyContent: 'center'
+  },
+  previewWrap: {
+    flex: 1
   },
   webview: {
     flex: 1
@@ -295,8 +447,23 @@ const styles = StyleSheet.create({
   sourceScroll: {
     flex: 1
   },
-  sourceContent: {
-    padding: 16
+  sourceVerticalContent: {
+    paddingVertical: STUDIO_SPACING.xl
+  },
+  sourceHorizontalContent: {
+    paddingHorizontal: STUDIO_SPACING.xl
+  },
+  sourceLineRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start'
+  },
+  sourceLineNo: {
+    minWidth: 36,
+    paddingRight: STUDIO_SPACING.lg,
+    textAlign: 'right',
+    fontSize: 12,
+    lineHeight: 19,
+    fontVariant: ['tabular-nums']
   },
   sourceCode: {
     fontSize: 12.5,

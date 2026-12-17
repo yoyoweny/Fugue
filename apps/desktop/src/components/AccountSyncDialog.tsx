@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AppleLogo,
   ArrowClockwise,
   ArrowSquareOut,
-  CaretRight,
+  Check,
   CheckCircle,
+  Copy,
   Desktop,
   DeviceMobile,
   GithubLogo,
@@ -14,6 +15,7 @@ import {
   LockSimple,
   LockSimpleOpen,
   SignOut,
+  Trash,
   WarningCircle
 } from '@phosphor-icons/react';
 import type {
@@ -21,11 +23,13 @@ import type {
   CloudCompleteOAuthRpcParams,
   CloudCompleteOAuthRpcResult,
   CloudConnectionStatus,
+  CloudCreatePairTokenRpcResult,
   CloudDevicePlatform,
   CloudDeviceSummary,
   CloudLogoutRpcResult,
   CloudRequestEmailCodeRpcParams,
   CloudRequestEmailCodeRpcResult,
+  CloudRevokeDeviceRpcResult,
   CloudSetHostRelayRpcParams,
   CloudSetHostRelayRpcResult,
   CloudStartOAuthRpcParams,
@@ -36,10 +40,11 @@ import type {
   CloudVerifyEmailRpcParams,
   CloudVerifyEmailRpcResult
 } from '@fugue/protocol';
-import { getMessages, type EffectiveLocale } from '../i18n';
+import { getMessages, type EffectiveLocale, type Messages } from '../i18n';
 import { openExternalUrl } from '../services/desktop-bridge';
 import { INPUT_FIELD_CLASS } from './settings/shared';
 import { DialogShell } from './ui/DialogShell';
+import { QrCodeSvg } from './ui/QrCodeSvg';
 import { Switch } from './ui/Switch';
 
 type OAuthProviderId = Exclude<CloudAuthProvider, 'email'>;
@@ -67,6 +72,10 @@ export interface AccountSyncDialogProps {
   onSetHostRelay?: (
     params: CloudSetHostRelayRpcParams
   ) => Promise<CloudSetHostRelayRpcResult | CloudConnectionStatus | void>;
+  onRevokeDevice?: (
+    targetDeviceId: string
+  ) => Promise<CloudRevokeDeviceRpcResult | CloudConnectionStatus | void>;
+  onCreatePairToken?: () => Promise<CloudCreatePairTokenRpcResult>;
 }
 
 interface PendingOAuthState {
@@ -93,6 +102,32 @@ function isSafeHttpUrl(url: string | undefined): url is string {
   }
 }
 
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall back to execCommand below
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      document.execCommand('copy');
+    } catch {
+      // Ignore fallback failure
+    }
+    document.body.removeChild(textarea);
+  }
+}
+
 function renderOAuthIcon(provider: OAuthProviderId) {
   switch (provider) {
     case 'github':
@@ -107,22 +142,54 @@ function renderOAuthIcon(provider: OAuthProviderId) {
 function renderPlatformIcon(platform: CloudDevicePlatform) {
   switch (platform) {
     case 'macos':
-      return <Laptop size={15} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />;
+    case 'harmonyos-pc':
+      return (
+        <Laptop
+          size={15}
+          weight="regular"
+          className="shrink-0 text-[var(--ink-muted)]"
+          aria-hidden="true"
+        />
+      );
     case 'windows':
     case 'linux':
-      return <Desktop size={15} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />;
+      return (
+        <Desktop
+          size={15}
+          weight="regular"
+          className="shrink-0 text-[var(--ink-muted)]"
+          aria-hidden="true"
+        />
+      );
     case 'ios':
     case 'android':
+    case 'harmonyos':
       return (
-        <DeviceMobile size={15} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+        <DeviceMobile
+          size={15}
+          weight="regular"
+          className="shrink-0 text-[var(--ink-muted)]"
+          aria-hidden="true"
+        />
       );
     case 'web':
-      return <Globe size={15} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />;
+      return (
+        <Globe
+          size={15}
+          weight="regular"
+          className="shrink-0 text-[var(--ink-muted)]"
+          aria-hidden="true"
+        />
+      );
   }
 }
 
-function formatSyncTime(ts: number | undefined, locale: EffectiveLocale): string | null {
-  if (!ts || !Number.isFinite(ts)) {
+function formatClockTime(value: number | string | undefined, locale: EffectiveLocale): string | null {
+  if (value === undefined || value === null || value === '') {
+    return null;
+  }
+  const date = typeof value === 'number' ? new Date(value) : new Date(value);
+  if (Number.isNaN(date.getTime())) {
     return null;
   }
   try {
@@ -130,26 +197,54 @@ function formatSyncTime(ts: number | undefined, locale: EffectiveLocale): string
       hour: '2-digit',
       minute: '2-digit',
       second: '2-digit'
+    }).format(date);
+  } catch {
+    return null;
+  }
+}
+
+function formatLastActive(
+  ts: number | undefined,
+  copy: Messages['accountSync'],
+  locale: EffectiveLocale
+): string | null {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) {
+    return null;
+  }
+  const diffMs = Math.max(0, Date.now() - ts);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) {
+    return copy.lastActiveJustNow;
+  }
+  if (diffMin < 60) {
+    return copy.lastActiveMinutesAgo(diffMin);
+  }
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) {
+    return copy.lastActiveHoursAgo(diffHours);
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays <= 30) {
+    return copy.lastActiveDaysAgo(diffDays);
+  }
+  try {
+    return new Intl.DateTimeFormat(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
+      month: 'short',
+      day: 'numeric'
     }).format(new Date(ts));
   } catch {
     return null;
   }
 }
 
-function formatEngineSummary(device: CloudDeviceSummary, zh: boolean): string {
+function formatEngineSummary(device: CloudDeviceSummary, copy: Messages['accountSync']): string {
   const ready = device.engines.filter((engine) => engine.available);
   if (ready.length > 0) {
     const names = ready.slice(0, 3).map((engine) => engine.displayName);
     const suffix = ready.length > 3 ? ` +${ready.length - 3}` : '';
     return `${names.join(' · ')}${suffix}`;
   }
-  return device.isHostNode
-    ? zh
-      ? '托管节点'
-      : 'Host node'
-    : zh
-      ? '客户端设备'
-      : 'Client device';
+  return device.isHostNode ? copy.hostNodeFallback : copy.clientDeviceFallback;
 }
 
 export function AccountSyncDialog({
@@ -164,26 +259,31 @@ export function AccountSyncDialog({
   onLogout,
   onUnlockSync,
   onSyncNow,
-  onSetHostRelay
+  onSetHostRelay,
+  onRevokeDevice,
+  onCreatePairToken
 }: AccountSyncDialogProps) {
   const m = getMessages(locale);
-  const zh = locale === 'zh-CN';
+  const copy = m.accountSync;
 
   // Signed-out auth state
   const [email, setEmail] = useState('');
   const [authMode, setAuthMode] = useState<'code' | 'password'>('code');
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
-  const [serverUrlDraft, setServerUrlDraft] = useState('');
   const [devCodeHint, setDevCodeHint] = useState<string | null>(null);
   const [cooldownSec, setCooldownSec] = useState(0);
   const [pendingOAuth, setPendingOAuth] = useState<PendingOAuthState | null>(null);
   const [oauthCodeDraft, setOauthCodeDraft] = useState('');
 
-  // Signed-in sync & host-node state
+  // Signed-in sync, Cloud QR pairing & host-node state
   const [passphrase, setPassphrase] = useState('');
   const [deviceNameDraft, setDeviceNameDraft] = useState('');
   const [deviceNameDirty, setDeviceNameDirty] = useState(false);
+  const [pairQr, setPairQr] = useState<CloudCreatePairTokenRpcResult | null>(null);
+  const [loadingPairQr, setLoadingPairQr] = useState(false);
+  const [pairQrError, setPairQrError] = useState<string | null>(null);
+  const [copiedPairLink, setCopiedPairLink] = useState(false);
 
   // Busy & feedback states
   const [sendingCode, setSendingCode] = useState(false);
@@ -193,12 +293,28 @@ export function AccountSyncDialog({
   const [unlockingSync, setUnlockingSync] = useState(false);
   const [syncingNow, setSyncingNow] = useState(false);
   const [updatingHostRelay, setUpdatingHostRelay] = useState(false);
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const pairRequestSeqRef = useRef(0);
+
+  const isSignedIn = Boolean(status?.loggedIn && status.user);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) {
+      setPairQr(null);
+      setPairQrError(null);
+      setCopiedPairLink(false);
       return;
     }
     setErrorMessage(null);
@@ -207,10 +323,49 @@ export function AccountSyncDialog({
     setPendingOAuth(null);
     setOauthCodeDraft('');
     setDevCodeHint(null);
-    setServerUrlDraft(status?.serverUrl ?? '');
+    setCopiedPairLink(false);
     setDeviceNameDraft(status?.deviceName ?? '');
     setDeviceNameDirty(false);
-  }, [open, status?.loggedIn, status?.serverUrl, status?.deviceName]);
+  }, [open, status?.loggedIn, status?.deviceName]);
+
+  const fetchCloudPairQr = useCallback(async () => {
+    if (!onCreatePairToken) {
+      return;
+    }
+    const reqSeq = ++pairRequestSeqRef.current;
+    setLoadingPairQr(true);
+    setPairQrError(null);
+    try {
+      const result = await onCreatePairToken();
+      if (pairRequestSeqRef.current === reqSeq) {
+        setPairQr(result);
+      }
+    } catch (err) {
+      if (pairRequestSeqRef.current === reqSeq) {
+        setPairQrError(err instanceof Error ? err.message : copy.cloudQrPairingError);
+      }
+    } finally {
+      if (pairRequestSeqRef.current === reqSeq) {
+        setLoadingPairQr(false);
+      }
+    }
+  }, [onCreatePairToken, copy.cloudQrPairingError]);
+
+  useEffect(() => {
+    if (!open || !isSignedIn || !onCreatePairToken) {
+      if (!isSignedIn) {
+        pairRequestSeqRef.current += 1;
+        setPairQr(null);
+        setPairQrError(null);
+        setLoadingPairQr(false);
+      }
+      return;
+    }
+    void fetchCloudPairQr();
+    return () => {
+      pairRequestSeqRef.current += 1;
+    };
+  }, [open, isSignedIn, onCreatePairToken, fetchCloudPairQr]);
 
   useEffect(() => {
     if (cooldownSec <= 0) {
@@ -221,9 +376,6 @@ export function AccountSyncDialog({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [cooldownSec]);
-
-  const isSignedIn = Boolean(status?.loggedIn && status.user);
-  const effectiveServerUrl = serverUrlDraft.trim() || status?.serverUrl?.trim() || undefined;
 
   const sortedDevices = useMemo((): CloudDeviceSummary[] => {
     if (!status) {
@@ -239,6 +391,18 @@ export function AccountSyncDialog({
     return list;
   }, [status]);
 
+  const handleCopyPairLink = async (value: string) => {
+    await copyTextToClipboard(value);
+    setCopiedPairLink(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedPairLink(false);
+    }, 2000);
+  };
+
   const handleRequestEmailCode = async () => {
     const trimmedEmail = email.trim();
     if (!trimmedEmail || !onRequestEmailCode || sendingCode || cooldownSec > 0) {
@@ -248,10 +412,7 @@ export function AccountSyncDialog({
     setStatusNotice(null);
     setSendingCode(true);
     try {
-      const result = await onRequestEmailCode({
-        email: trimmedEmail,
-        ...(effectiveServerUrl ? { serverUrl: effectiveServerUrl } : {})
-      });
+      const result = await onRequestEmailCode({ email: trimmedEmail });
       setCooldownSec(Math.min(60, Math.max(15, Math.round(result.expiresInSec / 5) || 60)));
       if (result.devCodeHint) {
         setDevCodeHint(result.devCodeHint);
@@ -259,11 +420,7 @@ export function AccountSyncDialog({
       } else {
         setDevCodeHint(null);
       }
-      setStatusNotice(
-        zh
-          ? '验证码已发送，请查收邮箱（6 位数字）。'
-          : 'Verification code sent. Check your inbox for the 6-digit code.'
-      );
+      setStatusNotice(copy.codeSentNotice);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -289,7 +446,6 @@ export function AccountSyncDialog({
     try {
       await onVerifyEmail({
         email: trimmedEmail,
-        ...(effectiveServerUrl ? { serverUrl: effectiveServerUrl } : {}),
         ...(authMode === 'code' ? { code: code.trim() } : { password })
       });
       setCode('');
@@ -310,10 +466,7 @@ export function AccountSyncDialog({
     setStatusNotice(null);
     setStartingOAuthProvider(provider);
     try {
-      const res = await onStartOAuth({
-        provider,
-        ...(effectiveServerUrl ? { serverUrl: effectiveServerUrl } : {})
-      });
+      const res = await onStartOAuth({ provider });
       setPendingOAuth({
         provider,
         state: res.state,
@@ -340,8 +493,7 @@ export function AccountSyncDialog({
       await onCompleteOAuth({
         provider: pendingOAuth.provider,
         code: oauthCodeDraft.trim(),
-        state: pendingOAuth.state,
-        ...(effectiveServerUrl ? { serverUrl: effectiveServerUrl } : {})
+        state: pendingOAuth.state
       });
       setPendingOAuth(null);
       setOauthCodeDraft('');
@@ -363,9 +515,7 @@ export function AccountSyncDialog({
     try {
       await onUnlockSync({ passphrase });
       setPassphrase('');
-      setStatusNotice(
-        zh ? '端到端加密已解锁并完成同步。' : 'End-to-end encryption unlocked and synced.'
-      );
+      setStatusNotice(copy.unlockedNotice);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -382,7 +532,7 @@ export function AccountSyncDialog({
     setSyncingNow(true);
     try {
       await onSyncNow();
-      setStatusNotice(zh ? '已完成加密同步。' : 'Encrypted sync complete.');
+      setStatusNotice(copy.syncedNotice);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -430,6 +580,23 @@ export function AccountSyncDialog({
     }
   };
 
+  const handleRevokeDevice = async (device: CloudDeviceSummary) => {
+    if (!onRevokeDevice || revokingDeviceId) {
+      return;
+    }
+    setErrorMessage(null);
+    setStatusNotice(null);
+    setRevokingDeviceId(device.deviceId);
+    try {
+      await onRevokeDevice(device.deviceId);
+      setStatusNotice(copy.deviceRevokedNotice(device.name));
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRevokingDeviceId(null);
+    }
+  };
+
   const handleLogout = async () => {
     if (!onLogout || loggingOut) {
       return;
@@ -448,7 +615,9 @@ export function AccountSyncDialog({
 
   const user = status?.user;
   const userInitial = (user?.displayName || user?.email || '?').trim().charAt(0).toUpperCase();
-  const lastSyncedLabel = formatSyncTime(status?.lastSyncedAt, locale);
+  const lastSyncedLabel = formatClockTime(status?.lastSyncedAt, locale);
+  const pairExpiresLabel = formatClockTime(pairQr?.expiresAt, locale);
+  const pendingOutboxCount = status?.pendingOutboxCount ?? 0;
 
   return (
     <DialogShell
@@ -458,14 +627,8 @@ export function AccountSyncDialog({
           onClose();
         }
       }}
-      title={zh ? '多端账号与加密同步' : 'Account & Encrypted Sync'}
-      description={
-        isSignedIn
-          ? undefined
-          : zh
-            ? '完全可选：登录后在多台电脑与手机间零知识端到端同步配置、记忆与对话，并可远程操控本机智能体。'
-            : 'Optional: sign in for zero-knowledge end-to-end sync across devices and remote control of local agents.'
-      }
+      title={copy.title}
+      description={isSignedIn ? undefined : copy.optionalDescription}
       closeLabel={m.common.close}
       size="sm"
     >
@@ -511,7 +674,7 @@ export function AccountSyncDialog({
                         className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
                       >
                         {renderOAuthIcon(id)}
-                        <span>{busy ? (zh ? '打开中…' : 'Opening…') : label}</span>
+                        <span>{busy ? copy.oauthOpening : label}</span>
                       </button>
                     );
                   })}
@@ -523,17 +686,13 @@ export function AccountSyncDialog({
                     className="flex flex-col gap-2.5 border-t border-[var(--edge-whisper)] pt-3"
                   >
                     <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--ink-secondary)]">
-                      <span>
-                        {zh
-                          ? '已在浏览器打开授权页，完成后请粘贴授权码：'
-                          : 'Browser opened for authorization. Paste the callback code below:'}
-                      </span>
+                      <span>{copy.oauthPrompt}</span>
                       <button
                         type="button"
                         onClick={() => void openExternalUrl(pendingOAuth.authorizeUrl)}
                         className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:underline cursor-pointer"
                       >
-                        <span>{zh ? '重开' : 'Reopen'}</span>
+                        <span>{copy.oauthReopen}</span>
                         <ArrowSquareOut size={12} weight="regular" aria-hidden="true" />
                       </button>
                     </div>
@@ -543,7 +702,7 @@ export function AccountSyncDialog({
                         autoComplete="off"
                         value={oauthCodeDraft}
                         onChange={(e) => setOauthCodeDraft(e.target.value)}
-                        placeholder={zh ? '输入或粘贴 OAuth 授权码' : 'Paste OAuth authorization code'}
+                        placeholder={copy.oauthCodePlaceholder}
                         className={`min-w-0 flex-1 px-3 py-1.5 font-mono text-[12.5px] ${INPUT_FIELD_CLASS}`}
                       />
                       <button
@@ -551,13 +710,7 @@ export function AccountSyncDialog({
                         disabled={!oauthCodeDraft.trim() || completingOAuth}
                         className="shrink-0 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors cursor-pointer"
                       >
-                        {completingOAuth
-                          ? zh
-                            ? '验证中…'
-                            : 'Verifying…'
-                          : zh
-                            ? '完成登录'
-                            : 'Complete'}
+                        {completingOAuth ? copy.oauthVerifying : copy.oauthComplete}
                       </button>
                       <button
                         type="button"
@@ -578,9 +731,7 @@ export function AccountSyncDialog({
             {/* Hairline Divider */}
             <div className="flex items-center gap-3">
               <span className="h-px flex-1 bg-[var(--edge-whisper)]" aria-hidden="true" />
-              <span className="text-[11.5px] text-[var(--ink-muted)]">
-                {zh ? '或使用邮箱登录' : 'Or sign in with email'}
-              </span>
+              <span className="text-[11.5px] text-[var(--ink-muted)]">{copy.orEmailDivider}</span>
               <span className="h-px flex-1 bg-[var(--edge-whisper)]" aria-hidden="true" />
             </div>
 
@@ -588,7 +739,7 @@ export function AccountSyncDialog({
             <form onSubmit={(e) => void handleEmailSubmit(e)} className="flex flex-col gap-3">
               <div className="flex flex-col gap-1.5">
                 <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                  {zh ? '邮箱地址' : 'Email address'}
+                  {copy.emailLabel}
                 </label>
                 <input
                   type="email"
@@ -605,14 +756,14 @@ export function AccountSyncDialog({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                      {zh ? '6 位邮箱验证码' : '6-digit verification code'}
+                      {copy.emailCodeLabel}
                     </label>
                     <button
                       type="button"
                       onClick={() => setAuthMode('password')}
                       className="text-[11.5px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                     >
-                      {zh ? '改用密码登录' : 'Use password'}
+                      {copy.usePassword}
                     </button>
                   </div>
                   <div className="flex items-center gap-2">
@@ -627,24 +778,22 @@ export function AccountSyncDialog({
                     />
                     <button
                       type="button"
-                      disabled={!email.trim() || !onRequestEmailCode || sendingCode || cooldownSec > 0}
+                      disabled={
+                        !email.trim() || !onRequestEmailCode || sendingCode || cooldownSec > 0
+                      }
                       onClick={() => void handleRequestEmailCode()}
                       className="h-[38px] shrink-0 rounded-lg bg-[var(--surface-field)] px-3 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
                     >
                       {sendingCode
-                        ? zh
-                          ? '发送中…'
-                          : 'Sending…'
+                        ? copy.sendingCode
                         : cooldownSec > 0
                           ? `${cooldownSec}s`
-                          : zh
-                            ? '获取验证码'
-                            : 'Send code'}
+                          : copy.sendCode}
                     </button>
                   </div>
                   {devCodeHint && (
                     <p className="font-mono text-[11.5px] text-[var(--ink-muted)]">
-                      {zh ? `本地测试验证码：${devCodeHint}` : `Local dev code: ${devCodeHint}`}
+                      {copy.devCodeLabel(devCodeHint)}
                     </p>
                   )}
                 </div>
@@ -652,14 +801,14 @@ export function AccountSyncDialog({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                      {zh ? '登录密码' : 'Password'}
+                      {copy.passwordLabel}
                     </label>
                     <button
                       type="button"
                       onClick={() => setAuthMode('code')}
                       className="text-[11.5px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
                     >
-                      {zh ? '改用邮箱验证码' : 'Use email code'}
+                      {copy.useEmailCode}
                     </button>
                   </div>
                   <input
@@ -667,7 +816,7 @@ export function AccountSyncDialog({
                     autoComplete="current-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder={zh ? '输入账号密码' : 'Enter password'}
+                    placeholder={copy.passwordPlaceholder}
                     className={`w-full px-3 py-2 text-[13px] ${INPUT_FIELD_CLASS}`}
                   />
                 </div>
@@ -683,43 +832,9 @@ export function AccountSyncDialog({
                 }
                 className="mt-1 h-9 w-full rounded-lg bg-[var(--accent)] px-4 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
               >
-                {submittingAuth
-                  ? zh
-                    ? '登录中…'
-                    : 'Signing in…'
-                  : zh
-                    ? '登录 / 注册'
-                    : 'Sign in / Create account'}
+                {submittingAuth ? copy.signingIn : copy.signInOrCreate}
               </button>
             </form>
-
-            {/* Collapsed-by-default Self-Hosted Server URL */}
-            <details className="group border-t border-[var(--edge-whisper)] pt-3">
-              <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[12px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors select-none">
-                <CaretRight
-                  size={12}
-                  weight="bold"
-                  className="transition-transform group-open:rotate-90"
-                  aria-hidden="true"
-                />
-                <span>{zh ? '自托管服务器地址' : 'Self-hosted server URL'}</span>
-              </summary>
-              <div className="mt-3 flex flex-col gap-1.5">
-                <input
-                  type="url"
-                  autoComplete="off"
-                  value={serverUrlDraft}
-                  onChange={(e) => setServerUrlDraft(e.target.value)}
-                  placeholder="https://cloud.fugue.dev"
-                  className={`w-full px-3 py-1.5 font-mono text-[12px] ${INPUT_FIELD_CLASS}`}
-                />
-                <p className="text-[11.5px] leading-relaxed text-[var(--ink-muted)]">
-                  {zh
-                    ? '留空将使用默认官方同步服务；也可指向你自行部署的 Fugue Cloud 实例。'
-                    : 'Leave default for Fugue Cloud, or point to your own self-hosted Fugue Cloud instance.'}
-                </p>
-              </div>
-            </details>
           </>
         ) : (
           <>
@@ -757,26 +872,26 @@ export function AccountSyncDialog({
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] disabled:opacity-45 transition-colors cursor-pointer"
                 >
                   <SignOut size={14} weight="regular" aria-hidden="true" />
-                  <span>{loggingOut ? (zh ? '退出中…' : 'Signing out…') : zh ? '退出登录' : 'Sign out'}</span>
+                  <span>{loggingOut ? copy.signingOut : copy.signOut}</span>
                 </button>
               )}
             </section>
 
-            {/* Section 2: E2EE Sync Passphrase */}
+            {/* Section 2: E2EE Sync Passphrase & Real-Time Delta Sync Status */}
             <section className="flex flex-col gap-3 border-t border-[var(--edge-whisper)] pt-4">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
-                  {zh ? '端到端加密同步' : 'End-to-End Encrypted Sync'}
+                  {copy.e2eeTitle}
                 </h3>
                 {status?.e2eeUnlocked ? (
                   <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--tone-emerald)]">
                     <LockSimple size={13} weight="fill" aria-hidden="true" />
-                    <span>{zh ? '已就绪' : 'Ready'}</span>
+                    <span>{copy.e2eeReady}</span>
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--tone-amber)]">
                     <LockSimpleOpen size={13} weight="regular" aria-hidden="true" />
-                    <span>{zh ? '需解锁同步' : 'Locked'}</span>
+                    <span>{copy.e2eeLocked}</span>
                   </span>
                 )}
               </div>
@@ -784,9 +899,7 @@ export function AccountSyncDialog({
               {!status?.e2eeUnlocked ? (
                 <form onSubmit={(e) => void handleUnlockSync(e)} className="flex flex-col gap-2.5">
                   <p className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                    {zh
-                      ? '设置或输入同步口令以在本地派生 AES-256-GCM 密钥。服务器只保存密文，永不接触你的 API Key 或聊天内容。'
-                      : 'Enter your sync passphrase to derive an AES-256-GCM key locally. The server only stores ciphertext and never sees your API keys or chats.'}
+                    {copy.e2eePassphraseHint}
                   </p>
                   <div className="flex items-center gap-2">
                     <input
@@ -794,7 +907,7 @@ export function AccountSyncDialog({
                       autoComplete="off"
                       value={passphrase}
                       onChange={(e) => setPassphrase(e.target.value)}
-                      placeholder={zh ? '输入端到端同步口令' : 'Enter E2EE sync passphrase'}
+                      placeholder={copy.e2eePassphrasePlaceholder}
                       className={`min-w-0 flex-1 px-3 py-2 text-[12.5px] ${INPUT_FIELD_CLASS}`}
                     />
                     <button
@@ -802,32 +915,46 @@ export function AccountSyncDialog({
                       disabled={!onUnlockSync || !passphrase.trim() || unlockingSync}
                       className="h-[38px] shrink-0 rounded-lg bg-[var(--accent)] px-3.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors cursor-pointer"
                     >
-                      {unlockingSync
-                        ? zh
-                          ? '解锁中…'
-                          : 'Unlocking…'
-                        : zh
-                          ? '解锁并同步'
-                          : 'Unlock & sync'}
+                      {unlockingSync ? copy.unlocking : copy.unlockAndSync}
                     </button>
                   </div>
                 </form>
               ) : (
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex flex-col gap-0.5">
-                    <div className="flex items-center gap-2 text-[12.5px] text-[var(--ink-primary)]">
-                      <span>{zh ? '端到端加密已就绪' : 'End-to-end encryption active'}</span>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 flex flex-col gap-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] text-[var(--ink-primary)]">
+                      <span>{copy.e2eeActiveLabel}</span>
                       {status.keyFingerprint && (
                         <span className="font-mono text-[11px] text-[var(--ink-muted)]">
                           {status.keyFingerprint.slice(0, 12)}
                         </span>
                       )}
                     </div>
-                    {lastSyncedLabel && (
-                      <span className="text-[11.5px] text-[var(--ink-muted)] tabular-nums">
-                        {zh ? `上次同步 ${lastSyncedLabel}` : `Last synced ${lastSyncedLabel}`}
-                      </span>
-                    )}
+
+                    {/* Subtle Real-Time Delta Sync Status Line */}
+                    <div
+                      data-testid="sync-delta-status"
+                      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-[var(--ink-muted)] tabular-nums"
+                    >
+                      {status.syncCursorSeq !== undefined && (
+                        <span data-testid="sync-delta-cursor">
+                          {copy.deltaLiveCursor(status.syncCursorSeq)}
+                        </span>
+                      )}
+                      {pendingOutboxCount > 0 && (
+                        <span
+                          data-testid="sync-delta-outbox"
+                          className="font-medium text-[var(--tone-amber)]"
+                        >
+                          {copy.deltaOutboxPending(pendingOutboxCount)}
+                        </span>
+                      )}
+                      {lastSyncedLabel && <span>{copy.lastSyncedAt(lastSyncedLabel)}</span>}
+                      {status.clockOffsetMs !== undefined &&
+                        Math.abs(status.clockOffsetMs) >= 50 && (
+                          <span>{copy.clockOffsetLabel(Math.round(status.clockOffsetMs))}</span>
+                        )}
+                    </div>
                   </div>
                   {onSyncNow && (
                     <button
@@ -842,18 +969,132 @@ export function AccountSyncDialog({
                         className={syncingNow ? 'animate-spin' : ''}
                         aria-hidden="true"
                       />
-                      <span>{syncingNow ? (zh ? '同步中…' : 'Syncing…') : zh ? '立即同步' : 'Sync now'}</span>
+                      <span>{syncingNow ? copy.syncing : copy.syncNow}</span>
                     </button>
                   )}
                 </div>
               )}
             </section>
 
-            {/* Section 3: Online Devices & Host Node */}
+            {/* Section 3: Cloud QR Pairing for Mobile Devices */}
+            {onCreatePairToken && (
+              <section
+                data-testid="cloud-qr-pairing-section"
+                className="flex flex-col gap-3 border-t border-[var(--edge-whisper)] pt-4"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                    {copy.cloudQrPairingTitle}
+                  </h3>
+                  {pairExpiresLabel && !loadingPairQr && (
+                    <span className="shrink-0 text-[11px] text-[var(--ink-muted)] tabular-nums">
+                      {copy.cloudQrPairingExpiresAt(pairExpiresLabel)}
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                  {copy.cloudQrPairingSubtitle}
+                </p>
+
+                {loadingPairQr && !pairQr ? (
+                  <div className="flex items-center gap-2 py-2 text-[12px] text-[var(--ink-muted)]">
+                    <ArrowClockwise
+                      size={14}
+                      weight="regular"
+                      className="shrink-0 animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span>{copy.cloudQrPairingLoading}</span>
+                  </div>
+                ) : pairQr ? (
+                  <div className="flex items-start gap-4">
+                    <QrCodeSvg
+                      value={pairQr.qrPayload}
+                      sizePx={124}
+                      ariaLabel={copy.cloudQrPairingAlt}
+                      testId="cloud-pairing-qr-svg"
+                    />
+                    <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+                      <div className="min-w-0">
+                        <div className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                          {user?.displayName || user?.email}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11.5px] text-[var(--ink-muted)]">
+                          {user?.email}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          data-testid="cloud-pair-copy-link-btn"
+                          onClick={() => void handleCopyPairLink(pairQr.qrPayload)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                        >
+                          {copiedPairLink ? (
+                            <Check
+                              size={13}
+                              weight="bold"
+                              className="shrink-0 text-[var(--tone-emerald)]"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Copy
+                              size={13}
+                              weight="regular"
+                              className="shrink-0"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span>
+                            {copiedPairLink ? copy.cloudQrPairingCopied : copy.cloudQrPairingCopyLink}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={loadingPairQr}
+                          data-testid="cloud-pair-refresh-btn"
+                          onClick={() => void fetchCloudPairQr()}
+                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[12px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45 transition-colors cursor-pointer"
+                        >
+                          <ArrowClockwise
+                            size={12}
+                            weight="regular"
+                            className={loadingPairQr ? 'animate-spin' : ''}
+                            aria-hidden="true"
+                          />
+                          <span>{copy.cloudQrPairingRefresh}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[12px] text-[var(--tone-rose)]">
+                      {pairQrError ?? copy.cloudQrPairingError}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingPairQr}
+                      data-testid="cloud-pair-retry-btn"
+                      onClick={() => void fetchCloudPairQr()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-45 transition-colors cursor-pointer"
+                    >
+                      <ArrowClockwise size={13} weight="regular" aria-hidden="true" />
+                      <span>{copy.cloudQrPairingGenerate}</span>
+                    </button>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Section 4: Logged-In Devices & Host Node */}
             <section className="flex flex-col gap-3 border-t border-[var(--edge-whisper)] pt-4">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
-                  {zh ? '在线设备与本机托管节点' : 'Online Devices & Host Node'}
+                  {copy.devicesSectionTitle(sortedDevices.length)}
                 </h3>
                 <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--ink-muted)]">
                   <span
@@ -868,16 +1109,10 @@ export function AccountSyncDialog({
                   />
                   <span>
                     {status?.relayConnected
-                      ? zh
-                        ? '中继在线'
-                        : 'Relay connected'
+                      ? copy.relayConnected
                       : status?.hostRelayEnabled
-                        ? zh
-                          ? '正在连接中继'
-                          : 'Connecting relay'
-                        : zh
-                          ? '仅本地运行'
-                          : 'Local only'}
+                        ? copy.relayConnecting
+                        : copy.relayLocalOnly}
                   </span>
                 </span>
               </div>
@@ -885,7 +1120,7 @@ export function AccountSyncDialog({
               {/* Inline Device Name */}
               <div className="flex items-center gap-2">
                 <label className="shrink-0 text-[12px] text-[var(--ink-secondary)]">
-                  {zh ? '本机名称' : 'Device name'}
+                  {copy.deviceNameLabel}
                 </label>
                 <input
                   type="text"
@@ -918,40 +1153,41 @@ export function AccountSyncDialog({
               <div className="flex items-start justify-between gap-3 pt-0.5">
                 <div className="min-w-0 flex-1">
                   <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
-                    {zh
-                      ? '允许其他设备远程调用本机智能体'
-                      : 'Allow other devices to invoke local agents'}
+                    {copy.hostRelayToggleTitle}
                   </div>
                   <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--ink-muted)]">
-                    {zh
-                      ? '开启后，手机或其他电脑可通过加密中继直接调度本机工作区与订阅智能体。'
-                      : 'Lets your phone or other desktops invoke workspaces and native agents on this machine.'}
+                    {copy.hostRelayToggleDesc}
                   </p>
                 </div>
                 <Switch
                   checked={Boolean(status?.hostRelayEnabled)}
                   disabled={!onSetHostRelay || updatingHostRelay}
                   onCheckedChange={(checked) => void handleToggleHostRelay(checked)}
-                  ariaLabel={
-                    zh
-                      ? '允许其他设备远程调用本机智能体'
-                      : 'Allow other devices to invoke local agents'
-                  }
+                  ariaLabel={copy.hostRelayToggleTitle}
                 />
               </div>
 
-              {/* Connected Devices List */}
-              <div className="flex flex-col divide-y divide-[var(--edge-whisper)] border-t border-[var(--edge-whisper)] pt-1">
+              {/* Multi-Instance Logged-In Devices List (macOS/Windows/Linux/iOS/Android/HarmonyOS/Web) */}
+              <div
+                data-testid="logged-in-devices-list"
+                className="flex flex-col divide-y divide-[var(--edge-whisper)] border-t border-[var(--edge-whisper)] pt-1"
+              >
                 {sortedDevices.length === 0 ? (
                   <p className="py-2.5 text-[12px] text-[var(--ink-muted)]">
-                    {zh ? '当前仅本机已登录，在另一台设备登录即可实时互联。' : 'Only this device is connected so far. Sign in on another device to link them.'}
+                    {copy.noOtherDevices}
                   </p>
                 ) : (
                   sortedDevices.map((device) => {
                     const isSelf = device.deviceId === status?.deviceId;
+                    const platformLabel = copy.platforms[device.platform] ?? device.platform;
+                    const lastActiveLabel = !device.online
+                      ? formatLastActive(device.lastSeenAt, copy, locale)
+                      : null;
+                    const revoking = revokingDeviceId === device.deviceId;
                     return (
                       <div
                         key={device.deviceId}
+                        data-device-row={device.deviceId}
                         className="flex items-center justify-between gap-3 py-2.5"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -963,35 +1199,44 @@ export function AccountSyncDialog({
                               </span>
                               {isSelf && (
                                 <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">
-                                  {zh ? '(本机)' : '(This device)'}
+                                  {copy.thisDeviceTag}
                                 </span>
                               )}
                             </div>
                             <div className="truncate text-[11.5px] text-[var(--ink-muted)]">
-                              {formatEngineSummary(device, zh)}
+                              <span>{platformLabel}</span>
+                              <span> · {formatEngineSummary(device, copy)}</span>
+                              {lastActiveLabel && <span> · {lastActiveLabel}</span>}
                             </div>
                           </div>
                         </div>
 
-                        <span className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] text-[var(--ink-muted)]">
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              device.online
-                                ? 'bg-[var(--tone-emerald)]'
-                                : 'bg-[var(--ink-muted)] opacity-45'
-                            }`}
-                            aria-hidden="true"
-                          />
-                          <span>
-                            {device.online
-                              ? zh
-                                ? '在线'
-                                : 'Online'
-                              : zh
-                                ? '离线'
-                                : 'Offline'}
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--ink-muted)]">
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                device.online
+                                  ? 'bg-[var(--tone-emerald)]'
+                                  : 'bg-[var(--ink-muted)] opacity-45'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span>{device.online ? copy.online : copy.offline}</span>
                           </span>
-                        </span>
+
+                          {!isSelf && onRevokeDevice && (
+                            <button
+                              type="button"
+                              disabled={Boolean(revokingDeviceId)}
+                              data-testid={`revoke-device-${device.deviceId}`}
+                              onClick={() => void handleRevokeDevice(device)}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--ink-muted)] hover:bg-[var(--tone-rose-soft)] hover:text-[var(--tone-rose)] disabled:opacity-45 transition-colors cursor-pointer"
+                            >
+                              <Trash size={12} weight="regular" aria-hidden="true" />
+                              <span>{revoking ? copy.revokingDevice : copy.revokeDevice}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })

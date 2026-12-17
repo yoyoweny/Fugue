@@ -11,21 +11,35 @@ import { request as httpRequest } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  ALL_CLOUD_DEVICE_PLATFORMS,
   ALL_CLOUD_SYNC_DOMAINS,
   createEventEnvelope,
   type CloudAuthSession,
+  type CloudClockSyncResponse,
+  type CloudDeltaPullResponse,
+  type CloudDeltaPushRequest,
+  type CloudDeltaPushResponse,
+  type CloudDevicePlatform,
   type CloudDeviceSummary,
   type CloudRelayFrame,
   type CloudSyncDomain,
+  type CloudSyncEventPushInput,
+  type CloudSyncEventRecord,
+  type CloudSyncItemPushInput,
+  type CloudSyncItemRecord,
   type CloudSyncPullResponse,
   type CloudSyncPushResponse,
-  type E2eeEncryptedEnvelope
+  type E2eeEncryptedEnvelope,
+  type SyncedConversationMessagePayload,
+  type SyncedConversationMetaPayload
 } from '@fugue/protocol';
 import {
   buildApnsProviderToken,
   buildAppleClientAssertion,
+  DefaultPushGateway,
   encodeWebSocketFrame,
   FugueCloudServer,
+  loadCloudConfigFromEnv,
   signEs256Jwt,
   verifyAppleIdTokenWithJwks,
   verifyJwtWithJwk,
@@ -350,6 +364,50 @@ function decryptE2eeJson<T = unknown>(
   return JSON.parse(plaintext.toString('utf8')) as T;
 }
 
+function deriveTestE2eeKey(passphrase: string): { salt: Buffer; key: Buffer } {
+  const salt = randomBytes(16);
+  const key = scryptSync(passphrase, salt, 32, { N: 16_384, r: 8, p: 1 });
+  return { salt, key };
+}
+
+function encryptWithE2eeKey(params: {
+  salt: Buffer;
+  key: Buffer;
+  data: unknown;
+  revision: number;
+  deviceId: string;
+}): E2eeEncryptedEnvelope {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', params.key, iv);
+  const plaintext = Buffer.from(JSON.stringify(params.data), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return {
+    version: 1,
+    kdfSaltBase64: params.salt.toString('base64'),
+    ivBase64: iv.toString('base64'),
+    ciphertextBase64: ciphertext.toString('base64'),
+    authTagBase64: authTag.toString('base64'),
+    keyFingerprint: 'fp-test-v1',
+    revision: params.revision,
+    updatedAt: Date.now(),
+    updatedByDeviceId: params.deviceId
+  };
+}
+
+function decryptWithE2eeKey<T = unknown>(
+  key: Buffer,
+  envelope: E2eeEncryptedEnvelope
+): T {
+  const iv = Buffer.from(envelope.ivBase64, 'base64');
+  const ciphertext = Buffer.from(envelope.ciphertextBase64, 'base64');
+  const authTag = Buffer.from(envelope.authTagBase64, 'base64');
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(authTag);
+  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return JSON.parse(plaintext.toString('utf8')) as T;
+}
+
 class StubOAuthVerifier implements OAuthVerifier {
   readonly calls: OAuthVerifyInput[] = [];
   private readonly handlers = new Map<
@@ -428,6 +486,70 @@ describe('@fugue/cloud server', () => {
     servers.push(server);
     const info = await server.start();
     return { server, baseUrl: info.baseUrl };
+  }
+
+  async function loginWithEmailPassword(
+    baseUrl: string,
+    params: {
+      email: string;
+      password: string;
+      deviceId?: string;
+      deviceName?: string;
+      platform?: CloudDevicePlatform;
+    }
+  ): Promise<{ status: number; body: unknown }> {
+    const res = await fetch(`${baseUrl}/v1/auth/email/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+    return { status: res.status, body: await res.json() };
+  }
+
+  async function connectAndHelloWs(
+    wsUrl: string,
+    accessToken: string,
+    hello: Extract<CloudRelayFrame, { type: 'relay.hello' }>
+  ): Promise<TestWebSocketClient> {
+    const ws = await TestWebSocketClient.connect(wsUrl, {
+      bearerToken: accessToken
+    });
+    sockets.push(ws);
+    ws.sendJson(hello);
+    await ws.nextFrame(
+      (f) =>
+        f.type === 'relay.presence' &&
+        f.devices.some(
+          (d) =>
+            d.deviceId === hello.deviceId &&
+            d.online &&
+            d.name === hello.name
+        )
+    );
+    return ws;
+  }
+
+  async function drainSyncDeltasUntilPong(
+    ws: TestWebSocketClient,
+    barrierTs: number
+  ): Promise<Array<Extract<CloudRelayFrame, { type: 'sync.delta' }>>> {
+    type SyncDeltaOrPong =
+      | Extract<CloudRelayFrame, { type: 'sync.delta' }>
+      | Extract<CloudRelayFrame, { type: 'relay.pong' }>;
+
+    ws.sendJson({ type: 'relay.ping', ts: barrierTs });
+    const deltas: Array<Extract<CloudRelayFrame, { type: 'sync.delta' }>> = [];
+    while (true) {
+      const frame = await ws.nextFrame(
+        (f): f is SyncDeltaOrPong =>
+          f.type === 'sync.delta' ||
+          (f.type === 'relay.pong' && f.ts === barrierTs)
+      );
+      if (frame.type === 'relay.pong') {
+        return deltas;
+      }
+      deltas.push(frame);
+    }
   }
 
   it('dynamically advertises auth providers based on OAuth configuration', async () => {
@@ -1405,5 +1527,1132 @@ describe('@fugue/cloud server', () => {
     expect(pullRes.status).toBe(200);
     const pulled = (await pullRes.json()) as CloudSyncPullResponse;
     expect(pulled.items.preferences?.revision).toBe(1);
+  });
+
+  it('supports all 8 device platforms, HarmonyOS PushKit registration, and configurable per-user device seat limits', async () => {
+    expect(loadCloudConfigFromEnv({}).maxDevicesPerUser).toBe(32);
+    const limitedConfig = loadCloudConfigFromEnv({ FUGUE_CLOUD_MAX_DEVICES: '3' });
+    expect(limitedConfig.maxDevicesPerUser).toBe(3);
+
+    const pushSender = new RecordingPushSender();
+    const { baseUrl } = await startTestServer({ pushSender });
+    const wsUrl = baseUrl.replace('http://', 'ws://') + '/v1/relay';
+
+    const healthRes = await fetch(`${baseUrl}/healthz`);
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as { version: string };
+    expect(healthJson.version).toBe('0.8.0');
+
+    const loginRes = await loginWithEmailPassword(baseUrl, {
+      email: 'platforms@example.com',
+      password: 'PlatformsPassword123!'
+    });
+    expect(loginRes.status).toBe(200);
+    const session = loginRes.body as CloudAuthSession;
+
+    // Connect all 8 CloudDevicePlatform values via relay.hello
+    const connectedByPlatform = new Map<CloudDevicePlatform, TestWebSocketClient>();
+    for (const platform of ALL_CLOUD_DEVICE_PLATFORMS) {
+      const isHostNode =
+        platform === 'macos' ||
+        platform === 'windows' ||
+        platform === 'linux' ||
+        platform === 'harmonyos-pc';
+      const ws = await connectAndHelloWs(wsUrl, session.accessToken, {
+        type: 'relay.hello',
+        deviceId: `dev-${platform}`,
+        name: `Device ${platform}`,
+        platform,
+        isHostNode,
+        activeRunCount: 0,
+        engines: [],
+        appVersion: '0.8.0'
+      });
+      connectedByPlatform.set(platform, ws);
+    }
+
+    const devicesRes = await fetch(`${baseUrl}/v1/devices`, {
+      headers: { Authorization: `Bearer ${session.accessToken}` }
+    });
+    expect(devicesRes.status).toBe(200);
+    const devicesJson = (await devicesRes.json()) as { devices: CloudDeviceSummary[] };
+    expect(devicesJson.devices).toHaveLength(ALL_CLOUD_DEVICE_PLATFORMS.length);
+    for (const platform of ALL_CLOUD_DEVICE_PLATFORMS) {
+      const found = devicesJson.devices.find((d) => d.deviceId === `dev-${platform}`);
+      expect(found).toBeDefined();
+      expect(found?.platform).toBe(platform);
+      expect(found?.online).toBe(true);
+    }
+
+    // Register HarmonyOS PushKit token and verify offline push dispatch + DefaultPushGateway guard
+    const regPushKit = await fetch(`${baseUrl}/v1/push/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`
+      },
+      body: JSON.stringify({
+        deviceId: 'dev-harmonyos-offline',
+        platform: 'harmonyos',
+        pushProvider: 'pushkit',
+        token: 'pushkit-token-harmony-001'
+      })
+    });
+    expect(regPushKit.status).toBe(200);
+    const regPushKitJson = (await regPushKit.json()) as {
+      ok: boolean;
+      registration: { deviceId: string; platform: string; pushProvider: string; token: string };
+    };
+    expect(regPushKitJson).toEqual({
+      ok: true,
+      registration: {
+        deviceId: 'dev-harmonyos-offline',
+        platform: 'harmonyos',
+        pushProvider: 'pushkit',
+        token: 'pushkit-token-harmony-001'
+      }
+    });
+
+    const macWs = connectedByPlatform.get('macos');
+    expect(macWs).toBeDefined();
+    macWs?.sendJson({
+      type: 'relay.event',
+      sourceDeviceId: 'dev-macos',
+      envelope: createEventEnvelope({
+        projectId: 'proj-harmony',
+        agentId: 'agent-1',
+        runId: 'run-harmony-1',
+        seq: 1,
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: {
+            inputTokens: 10,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 5
+          }
+        }
+      })
+    });
+    await waitForCondition(() => pushSender.deliveries.length === 1);
+    expect(pushSender.deliveries[0]?.target.deviceId).toBe('dev-harmonyos-offline');
+    expect(pushSender.deliveries[0]?.target.platform).toBe('harmonyos');
+    expect(pushSender.deliveries[0]?.target.pushProvider).toBe('pushkit');
+
+    const defaultGateway = new DefaultPushGateway(loadCloudConfigFromEnv({}));
+    const gatewayPushKitRes = await defaultGateway.send(
+      {
+        userId: session.user.userId,
+        deviceId: 'dev-harmonyos-offline',
+        platform: 'harmonyos',
+        pushProvider: 'pushkit',
+        token: 'pushkit-token-harmony-001',
+        updatedAt: Date.now()
+      },
+      {
+        eventType: 'run.finished',
+        title: 'Fugue · Mac',
+        body: 'Agent run completed',
+        hostDeviceId: 'dev-macos',
+        hostDeviceName: 'Device macos',
+        projectId: 'proj-harmony',
+        agentId: 'agent-1',
+        runId: 'run-harmony-1',
+        data: { type: 'run.finished' }
+      }
+    );
+    expect(gatewayPushKitRes).toEqual({
+      ok: false,
+      provider: 'pushkit',
+      deviceId: 'dev-harmonyos-offline',
+      error: 'PushKit push is not configured on this server'
+    });
+
+    // Configurable per-user seat limit (maxDevicesPerUser: 3)
+    const { baseUrl: limitedUrl } = await startTestServer({
+      config: { maxDevicesPerUser: limitedConfig.maxDevicesPerUser }
+    });
+    const limitedWsUrl = limitedUrl.replace('http://', 'ws://') + '/v1/relay';
+
+    const seat1Res = await loginWithEmailPassword(limitedUrl, {
+      email: 'seats@example.com',
+      password: 'SeatPassword123!',
+      deviceId: 'seat-1',
+      deviceName: 'Seat 1 Mac',
+      platform: 'macos'
+    });
+    expect(seat1Res.status).toBe(200);
+    const seatSession = seat1Res.body as CloudAuthSession;
+
+    const seat2Res = await loginWithEmailPassword(limitedUrl, {
+      email: 'seats@example.com',
+      password: 'SeatPassword123!',
+      deviceId: 'seat-2',
+      deviceName: 'Seat 2 Harmony',
+      platform: 'harmonyos'
+    });
+    expect(seat2Res.status).toBe(200);
+
+    const seat3Ws = await connectAndHelloWs(limitedWsUrl, seatSession.accessToken, {
+      type: 'relay.hello',
+      deviceId: 'seat-3',
+      name: 'Seat 3 Harmony PC',
+      platform: 'harmonyos-pc',
+      isHostNode: true,
+      activeRunCount: 0,
+      engines: []
+    });
+
+    // Updating an existing deviceId succeeds over both HTTP and WS
+    const updateHttpRes = await loginWithEmailPassword(limitedUrl, {
+      email: 'seats@example.com',
+      password: 'SeatPassword123!',
+      deviceId: 'seat-1',
+      deviceName: 'Seat 1 Mac',
+      platform: 'macos'
+    });
+    expect(updateHttpRes.status).toBe(200);
+
+    seat3Ws.sendJson({
+      type: 'relay.hello',
+      deviceId: 'seat-3',
+      name: 'Seat 3 Harmony PC Renamed',
+      platform: 'harmonyos-pc',
+      isHostNode: true,
+      activeRunCount: 1,
+      engines: []
+    });
+    const renamedPresence = await seat3Ws.nextFrame(
+      (f): f is Extract<CloudRelayFrame, { type: 'relay.presence' }> =>
+        f.type === 'relay.presence' &&
+        f.devices.some(
+          (d) => d.deviceId === 'seat-3' && d.name === 'Seat 3 Harmony PC Renamed'
+        )
+    );
+    expect(renamedPresence.devices).toHaveLength(3);
+
+    // 4th distinct device fails cleanly: 403 over HTTP and close code 4008 over WS relay.hello
+    const seat4HttpRes = await loginWithEmailPassword(limitedUrl, {
+      email: 'seats@example.com',
+      password: 'SeatPassword123!',
+      deviceId: 'seat-4',
+      deviceName: 'Seat 4 Overflow',
+      platform: 'windows'
+    });
+    expect(seat4HttpRes.status).toBe(403);
+    expect((seat4HttpRes.body as { error: string }).error).toBe('device_limit_reached');
+
+    const seat4Ws = await TestWebSocketClient.connect(limitedWsUrl, {
+      bearerToken: seatSession.accessToken
+    });
+    sockets.push(seat4Ws);
+    const seat4ClosePromise = seat4Ws.waitForClose();
+    seat4Ws.sendJson({
+      type: 'relay.hello',
+      deviceId: 'seat-4-ws',
+      name: 'Seat 4 WS Overflow',
+      platform: 'linux',
+      isHostNode: false,
+      activeRunCount: 0,
+      engines: []
+    });
+    expect(await seat4ClosePromise).toBe(4008);
+
+    const limitedDevicesRes = await fetch(`${limitedUrl}/v1/devices`, {
+      headers: { Authorization: `Bearer ${seatSession.accessToken}` }
+    });
+    expect(limitedDevicesRes.status).toBe(200);
+    const limitedDevices = (await limitedDevicesRes.json()) as {
+      devices: CloudDeviceSummary[];
+    };
+    expect(limitedDevices.devices.map((d) => d.deviceId).sort()).toEqual([
+      'seat-1',
+      'seat-2',
+      'seat-3'
+    ]);
+  });
+
+  it('provides NTP-style clock calibration timestamps across /v1/time, relay.pong, /v1/delta/push, and /v1/delta/pull', async () => {
+    const { baseUrl } = await startTestServer();
+    const wsUrl = baseUrl.replace('http://', 'ws://') + '/v1/relay';
+
+    // GET /v1/time requires no authentication
+    const beforeTime = Date.now();
+    const timeRes = await fetch(`${baseUrl}/v1/time`);
+    const afterTime = Date.now();
+    expect(timeRes.status).toBe(200);
+    const timeBody = (await timeRes.json()) as CloudClockSyncResponse;
+    expect(typeof timeBody.serverTimeMs).toBe('number');
+    expect(Number.isFinite(timeBody.serverTimeMs)).toBe(true);
+    expect(timeBody.serverTimeMs).toBeGreaterThanOrEqual(beforeTime - 100);
+    expect(timeBody.serverTimeMs).toBeLessThanOrEqual(afterTime + 100);
+
+    const loginRes = await loginWithEmailPassword(baseUrl, {
+      email: 'clock@example.com',
+      password: 'ClockPassword123!'
+    });
+    expect(loginRes.status).toBe(200);
+    const session = loginRes.body as CloudAuthSession;
+
+    const ws = await connectAndHelloWs(wsUrl, session.accessToken, {
+      type: 'relay.hello',
+      deviceId: 'clock-mac-1',
+      name: 'Clock Mac',
+      platform: 'macos',
+      isHostNode: true,
+      activeRunCount: 0,
+      engines: []
+    });
+
+    const beforePong = Date.now();
+    ws.sendJson({ type: 'relay.ping', ts: 1_700_000_000_123 });
+    const pong = await ws.nextFrame(
+      (f): f is Extract<CloudRelayFrame, { type: 'relay.pong' }> =>
+        f.type === 'relay.pong'
+    );
+    const afterPong = Date.now();
+    expect(pong.ts).toBe(1_700_000_000_123);
+    expect(typeof pong.serverTimeMs).toBe('number');
+    expect(pong.serverTimeMs).toBeGreaterThanOrEqual(beforePong - 100);
+    expect(pong.serverTimeMs).toBeLessThanOrEqual(afterPong + 100);
+
+    const { salt, key } = deriveTestE2eeKey('clock-sync-passphrase');
+    const beforePush = Date.now();
+    const pushRes = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`
+      },
+      body: JSON.stringify({
+        deviceId: 'clock-mac-1',
+        clientSentAtMs: beforePush,
+        items: [
+          {
+            itemKind: 'preference',
+            itemKey: 'clock-calibration-pref',
+            calibratedTsMs: beforePush,
+            deviceId: 'clock-mac-1',
+            envelope: encryptWithE2eeKey({
+              salt,
+              key,
+              data: { offsetChecked: true },
+              revision: 1,
+              deviceId: 'clock-mac-1'
+            })
+          }
+        ]
+      } satisfies CloudDeltaPushRequest)
+    });
+    const afterPush = Date.now();
+    expect(pushRes.status).toBe(200);
+    const pushBody = (await pushRes.json()) as CloudDeltaPushResponse;
+    expect(pushBody.ok).toBe(true);
+    expect(typeof pushBody.serverTimeMs).toBe('number');
+    expect(pushBody.serverTimeMs).toBeGreaterThanOrEqual(beforePush - 100);
+    expect(pushBody.serverTimeMs).toBeLessThanOrEqual(afterPush + 100);
+
+    const beforePull = Date.now();
+    const pullRes = await fetch(`${baseUrl}/v1/delta/pull?afterSeq=0`, {
+      headers: { Authorization: `Bearer ${session.accessToken}` }
+    });
+    const afterPull = Date.now();
+    expect(pullRes.status).toBe(200);
+    const pullBody = (await pullRes.json()) as CloudDeltaPullResponse;
+    expect(typeof pullBody.serverTimeMs).toBe('number');
+    expect(pullBody.serverTimeMs).toBeGreaterThanOrEqual(beforePull - 100);
+    expect(pullBody.serverTimeMs).toBeLessThanOrEqual(afterPull + 100);
+
+    // Reject invalid pagination params cleanly
+    const badAfterSeq = await fetch(`${baseUrl}/v1/delta/pull?afterSeq=-1`, {
+      headers: { Authorization: `Bearer ${session.accessToken}` }
+    });
+    expect(badAfterSeq.status).toBe(400);
+
+    const badLimit = await fetch(`${baseUrl}/v1/delta/pull?afterSeq=0&limit=0`, {
+      headers: { Authorization: `Bearer ${session.accessToken}` }
+    });
+    expect(badLimit.status).toBe(400);
+  });
+
+  it('handles 12-device concurrent multi-model delta sync with lock-free acceptance, WS sync.delta fan-out, event deduplication, and paginated offline catch-up', async () => {
+    const { baseUrl } = await startTestServer();
+    const wsUrl = baseUrl.replace('http://', 'ws://') + '/v1/relay';
+    const e2eePassphrase = 'multi-device-zero-knowledge-passphrase';
+    const { salt, key } = deriveTestE2eeKey(e2eePassphrase);
+
+    // 11 online devices (3 Macs, 4 iPhones, 3 Androids, 1 HarmonyOS) + 1 offline HarmonyOS device = 12 devices
+    const onlineDeviceSpecs: Array<{
+      deviceId: string;
+      name: string;
+      platform: CloudDevicePlatform;
+      modelId: string;
+    }> = [
+      { deviceId: 'mac-1', name: 'Mac Studio 1', platform: 'macos', modelId: 'claude-sonnet-4-6' },
+      { deviceId: 'mac-2', name: 'MacBook Pro 2', platform: 'macos', modelId: 'gpt-5.4' },
+      { deviceId: 'mac-3', name: 'Mac mini 3', platform: 'macos', modelId: 'gemini-2.5-pro' },
+      { deviceId: 'iphone-1', name: 'iPhone 16 Pro 1', platform: 'ios', modelId: 'claude-sonnet-4-6' },
+      { deviceId: 'iphone-2', name: 'iPhone 16 2', platform: 'ios', modelId: 'gpt-5.4' },
+      { deviceId: 'iphone-3', name: 'iPhone 15 3', platform: 'ios', modelId: 'gemini-2.5-pro' },
+      { deviceId: 'iphone-4', name: 'iPhone Observer 4', platform: 'ios', modelId: 'claude-sonnet-4-6' },
+      { deviceId: 'android-1', name: 'Pixel 9 Pro 1', platform: 'android', modelId: 'deepseek-r1' },
+      { deviceId: 'android-2', name: 'Galaxy S25 2', platform: 'android', modelId: 'gpt-5.4' },
+      { deviceId: 'android-3', name: 'Xiaomi 15 3', platform: 'android', modelId: 'qwen-max' },
+      { deviceId: 'harmony-1', name: 'Mate 70 Pro 1', platform: 'harmonyos', modelId: 'qwen-max' }
+    ];
+
+    // Register 12th offline HarmonyOS device on the account (never connects WS until HTTP catch-up)
+    const offlineLogin = await loginWithEmailPassword(baseUrl, {
+      email: 'swarm12@example.com',
+      password: 'Swarm12Password!',
+      deviceId: 'harmony-2',
+      deviceName: 'MatePad Pro Offline 2',
+      platform: 'harmonyos'
+    });
+    expect(offlineLogin.status).toBe(200);
+    const offlineSession = offlineLogin.body as CloudAuthSession;
+
+    // Connect 11 devices live over /v1/relay + relay.hello
+    const wsByDevice = new Map<string, TestWebSocketClient>();
+    for (const spec of onlineDeviceSpecs) {
+      const ws = await connectAndHelloWs(wsUrl, offlineSession.accessToken, {
+        type: 'relay.hello',
+        deviceId: spec.deviceId,
+        name: spec.name,
+        platform: spec.platform,
+        isHostNode: spec.platform === 'macos',
+        activeRunCount: 0,
+        engines: []
+      });
+      wsByDevice.set(spec.deviceId, ws);
+    }
+
+    const listRes = await fetch(`${baseUrl}/v1/devices`, {
+      headers: { Authorization: `Bearer ${offlineSession.accessToken}` }
+    });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as { devices: CloudDeviceSummary[] };
+    expect(listJson.devices).toHaveLength(12);
+    expect(listJson.devices.filter((d) => d.online)).toHaveLength(11);
+    expect(
+      listJson.devices.find((d) => d.deviceId === 'harmony-2')?.online
+    ).toBe(false);
+
+    // 10 devices push concurrently into BOTH a shared conversation and separate conversations
+    const sharedConversationId = 'conv-shared-multi-model';
+    const sharedRoomPushers = new Set([
+      'mac-1',
+      'mac-2',
+      'iphone-1',
+      'android-1',
+      'harmony-1'
+    ]);
+    const pushingSpecs = onlineDeviceSpecs.filter((s) => s.deviceId !== 'iphone-4');
+
+    const expectedItems: CloudSyncItemPushInput[] = [];
+    const expectedEvents: CloudSyncEventPushInput[] = [];
+    const pushRequests: CloudDeltaPushRequest[] = [];
+
+    for (let idx = 0; idx < pushingSpecs.length; idx += 1) {
+      const spec = pushingSpecs[idx];
+      if (!spec) continue;
+      const convId = sharedRoomPushers.has(spec.deviceId)
+        ? sharedConversationId
+        : `conv-${spec.deviceId}`;
+      const baseTs = 1_750_000_000_000 + idx * 100;
+
+      const items: CloudSyncItemPushInput[] = [];
+      if (spec.deviceId === 'mac-1' || !sharedRoomPushers.has(spec.deviceId)) {
+        const metaPayload: SyncedConversationMetaPayload = {
+          conversationId: convId,
+          title: `Thread ${convId}`,
+          modelId: spec.modelId,
+          createdAtMs: baseTs,
+          updatedAtMs: baseTs + 50
+        };
+        items.push({
+          itemKind: 'conversation_meta',
+          itemKey: convId,
+          calibratedTsMs: baseTs,
+          deviceId: spec.deviceId,
+          envelope: encryptWithE2eeKey({
+            salt,
+            key,
+            data: metaPayload,
+            revision: 1,
+            deviceId: spec.deviceId
+          })
+        });
+      } else {
+        items.push({
+          itemKind: 'preference',
+          itemKey: `pref-${spec.deviceId}`,
+          calibratedTsMs: baseTs,
+          deviceId: spec.deviceId,
+          envelope: encryptWithE2eeKey({
+            salt,
+            key,
+            data: { defaultModel: spec.modelId, deviceId: spec.deviceId },
+            revision: 1,
+            deviceId: spec.deviceId
+          })
+        });
+      }
+
+      const events: CloudSyncEventPushInput[] = [
+        {
+          eventId: `ev-${spec.deviceId}-u1`,
+          conversationId: convId,
+          eventType: 'message.user',
+          calibratedTsMs: baseTs + 10,
+          deviceId: spec.deviceId,
+          envelope: encryptWithE2eeKey({
+            salt,
+            key,
+            data: {
+              messageId: `ev-${spec.deviceId}-u1`,
+              conversationId: convId,
+              role: 'user',
+              text: `Prompt from ${spec.deviceId}`,
+              modelId: spec.modelId,
+              calibratedTsMs: baseTs + 10,
+              sourceDeviceId: spec.deviceId
+            } satisfies SyncedConversationMessagePayload,
+            revision: 1,
+            deviceId: spec.deviceId
+          })
+        },
+        {
+          eventId: `ev-${spec.deviceId}-a1`,
+          conversationId: convId,
+          eventType: 'message.assistant_result',
+          calibratedTsMs: baseTs + 20,
+          deviceId: spec.deviceId,
+          envelope: encryptWithE2eeKey({
+            salt,
+            key,
+            data: {
+              messageId: `ev-${spec.deviceId}-a1`,
+              conversationId: convId,
+              role: 'assistant',
+              text: `Final answer from ${spec.modelId} on ${spec.deviceId}`,
+              modelId: spec.modelId,
+              calibratedTsMs: baseTs + 20,
+              sourceDeviceId: spec.deviceId
+            } satisfies SyncedConversationMessagePayload,
+            revision: 1,
+            deviceId: spec.deviceId
+          })
+        }
+      ];
+
+      if (idx < 4) {
+        events.push({
+          eventId: `ev-${spec.deviceId}-u2`,
+          conversationId: convId,
+          eventType: 'message.user',
+          calibratedTsMs: baseTs + 30,
+          deviceId: spec.deviceId,
+          envelope: encryptWithE2eeKey({
+            salt,
+            key,
+            data: {
+              messageId: `ev-${spec.deviceId}-u2`,
+              conversationId: convId,
+              role: 'user',
+              text: `Follow-up from ${spec.deviceId}`,
+              modelId: spec.modelId,
+              calibratedTsMs: baseTs + 30,
+              sourceDeviceId: spec.deviceId
+            } satisfies SyncedConversationMessagePayload,
+            revision: 1,
+            deviceId: spec.deviceId
+          })
+        });
+      }
+
+      expectedItems.push(...items);
+      expectedEvents.push(...events);
+      pushRequests.push({
+        deviceId: spec.deviceId,
+        clientSentAtMs: baseTs + 40,
+        items,
+        events
+      });
+    }
+
+    expect(expectedItems).toHaveLength(10);
+    expect(expectedEvents).toHaveLength(24);
+
+    // Execute all 10 multi-device pushes concurrently via Promise.all
+    const pushResponses = await Promise.all(
+      pushRequests.map(async (reqBody) => {
+        const res = await fetch(`${baseUrl}/v1/delta/push`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${offlineSession.accessToken}`
+          },
+          body: JSON.stringify(reqBody)
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as CloudDeltaPushResponse;
+      })
+    );
+
+    const allSeqs: number[] = [];
+    const eventSeqById = new Map<string, number>();
+    for (const body of pushResponses) {
+      expect(body.ok).toBe(true);
+      for (const itemAck of body.itemAcks) {
+        expect(itemAck.applied).toBe(true);
+        allSeqs.push(itemAck.seq);
+      }
+      for (const eventAck of body.eventAcks) {
+        expect(eventAck.accepted).toBe(true);
+        expect(eventAck.deduplicated).toBe(false);
+        allSeqs.push(eventAck.seq);
+        eventSeqById.set(eventAck.eventId, eventAck.seq);
+      }
+    }
+
+    const expectedTotalRecords = expectedItems.length + expectedEvents.length;
+    expect(allSeqs).toHaveLength(expectedTotalRecords);
+    expect(new Set(allSeqs).size).toBe(expectedTotalRecords);
+    expect(Math.min(...allSeqs)).toBe(1);
+    expect(Math.max(...allSeqs)).toBe(expectedTotalRecords);
+
+    // Verify real-time sync.delta fan-out across all 11 online WS devices (excluding sourceDeviceId)
+    for (let i = 0; i < onlineDeviceSpecs.length; i += 1) {
+      const spec = onlineDeviceSpecs[i];
+      if (!spec) continue;
+      const ws = wsByDevice.get(spec.deviceId);
+      expect(ws).toBeDefined();
+      if (!ws) continue;
+
+      const deltas = await drainSyncDeltasUntilPong(ws, 900_000 + i);
+      expect(deltas.some((d) => d.sourceDeviceId === spec.deviceId)).toBe(false);
+
+      if (spec.deviceId === 'iphone-4') {
+        expect(deltas).toHaveLength(pushRequests.length);
+        const fannedItems = deltas.flatMap((d) => d.items ?? []);
+        const fannedEvents = deltas.flatMap((d) => d.events ?? []);
+        expect(fannedItems).toHaveLength(expectedItems.length);
+        expect(fannedEvents).toHaveLength(expectedEvents.length);
+
+        const sampleEvent = fannedEvents.find(
+          (ev) => ev.conversationId === sharedConversationId
+        );
+        expect(sampleEvent).toBeDefined();
+        if (sampleEvent) {
+          const decrypted = decryptE2eeJson<SyncedConversationMessagePayload>(
+            e2eePassphrase,
+            sampleEvent.envelope
+          );
+          expect(decrypted.conversationId).toBe(sharedConversationId);
+          expect(decrypted.sourceDeviceId).toBe(sampleEvent.deviceId);
+        }
+      } else {
+        expect(deltas).toHaveLength(pushRequests.length - 1);
+      }
+    }
+
+    // Duplicate eventId retry returns deduplicated: true with original seq and emits no new sync.delta
+    const retrySourceEvent = expectedEvents[0];
+    expect(retrySourceEvent).toBeDefined();
+    if (retrySourceEvent) {
+      const originalSeq = eventSeqById.get(retrySourceEvent.eventId);
+      expect(originalSeq).toBeDefined();
+
+      const retryRes = await fetch(`${baseUrl}/v1/delta/push`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${offlineSession.accessToken}`
+        },
+        body: JSON.stringify({
+          deviceId: retrySourceEvent.deviceId,
+          clientSentAtMs: Date.now(),
+          events: [retrySourceEvent]
+        } satisfies CloudDeltaPushRequest)
+      });
+      expect(retryRes.status).toBe(200);
+      const retryBody = (await retryRes.json()) as CloudDeltaPushResponse;
+      expect(retryBody.latestSeq).toBe(expectedTotalRecords);
+      expect(retryBody.eventAcks).toEqual([
+        {
+          eventId: retrySourceEvent.eventId,
+          accepted: true,
+          deduplicated: true,
+          seq: originalSeq
+        }
+      ]);
+
+      const observerWs = wsByDevice.get('iphone-4');
+      if (observerWs) {
+        const postRetryDeltas = await drainSyncDeltasUntilPong(observerWs, 900_999);
+        expect(postRetryDeltas).toHaveLength(0);
+      }
+    }
+
+    // 12th offline device catches up 100% of items & events via paginated GET /v1/delta/pull?afterSeq=0&limit=5
+    const pulledItems: CloudSyncItemRecord[] = [];
+    const pulledEvents: CloudSyncEventRecord[] = [];
+    let afterSeq = 0;
+    let pageCount = 0;
+    let hasMore = true;
+
+    while (hasMore) {
+      const pullRes = await fetch(
+        `${baseUrl}/v1/delta/pull?afterSeq=${afterSeq}&limit=5`,
+        {
+          headers: { Authorization: `Bearer ${offlineSession.accessToken}` }
+        }
+      );
+      expect(pullRes.status).toBe(200);
+      const page = (await pullRes.json()) as CloudDeltaPullResponse;
+      pageCount += 1;
+
+      const pageRecordSeqs = [
+        ...page.items.map((item) => item.seq),
+        ...page.events.map((ev) => ev.seq)
+      ];
+      if (page.hasMore) {
+        expect(pageRecordSeqs).toHaveLength(5);
+        expect(page.latestSeq).toBe(Math.max(...pageRecordSeqs));
+      } else {
+        expect(pageRecordSeqs.length).toBeLessThanOrEqual(5);
+        expect(page.latestSeq).toBe(expectedTotalRecords);
+      }
+
+      pulledItems.push(...page.items);
+      pulledEvents.push(...page.events);
+      afterSeq = page.latestSeq;
+      hasMore = page.hasMore;
+    }
+
+    expect(pageCount).toBe(7);
+    expect(pulledItems).toHaveLength(expectedItems.length);
+    expect(pulledEvents).toHaveLength(expectedEvents.length);
+    expect(
+      new Set(pulledItems.map((item) => `${item.itemKind}:${item.itemKey}`))
+    ).toEqual(
+      new Set(expectedItems.map((item) => `${item.itemKind}:${item.itemKey}`))
+    );
+    expect(new Set(pulledEvents.map((ev) => ev.eventId))).toEqual(
+      new Set(expectedEvents.map((ev) => ev.eventId))
+    );
+
+    // Decrypt all pulled events on the offline device and verify shared & separate conversations
+    const decryptedMessages = pulledEvents.map((ev) =>
+      decryptWithE2eeKey<SyncedConversationMessagePayload>(key, ev.envelope)
+    );
+    const expectedSharedCount = expectedEvents.filter(
+      (ev) => ev.conversationId === sharedConversationId
+    ).length;
+    expect(expectedSharedCount).toBe(13);
+    expect(
+      decryptedMessages.filter((m) => m.conversationId === sharedConversationId)
+    ).toHaveLength(expectedSharedCount);
+    for (const expectedEv of expectedEvents) {
+      const found = decryptedMessages.find(
+        (m) => m.messageId === expectedEv.eventId
+      );
+      expect(found).toBeDefined();
+      expect(found?.sourceDeviceId).toBe(expectedEv.deviceId);
+      expect(found?.conversationId).toBe(expectedEv.conversationId);
+    }
+
+    const firstPulledItem = pulledItems[0];
+    expect(firstPulledItem).toBeDefined();
+    if (firstPulledItem) {
+      const verifiedWithScrypt = decryptE2eeJson(
+        e2eePassphrase,
+        firstPulledItem.envelope
+      );
+      expect(verifiedWithScrypt).toBeDefined();
+    }
+  });
+
+  it('protects newer calibrated-millisecond state against delayed high-speed-rail/subway packets with deterministic LWW tie-breaking', async () => {
+    const { baseUrl } = await startTestServer();
+    const wsUrl = baseUrl.replace('http://', 'ws://') + '/v1/relay';
+    const { salt, key } = deriveTestE2eeKey('lww-tunnel-passphrase');
+
+    const loginRes = await loginWithEmailPassword(baseUrl, {
+      email: 'rail@example.com',
+      password: 'RailPassword123!'
+    });
+    expect(loginRes.status).toBe(200);
+    const session = loginRes.body as CloudAuthSession;
+
+    const macWs = await connectAndHelloWs(wsUrl, session.accessToken, {
+      type: 'relay.hello',
+      deviceId: 'mac-1',
+      name: 'Mac Studio',
+      platform: 'macos',
+      isHostNode: true,
+      activeRunCount: 0,
+      engines: []
+    });
+
+    // 1. Newer calibrated timestamp (2000ms) from mac-1 applies cleanly
+    const push1Res = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`
+      },
+      body: JSON.stringify({
+        deviceId: 'mac-1',
+        clientSentAtMs: 2000,
+        items: [
+          {
+            itemKind: 'preference',
+            itemKey: 'theme',
+            calibratedTsMs: 2000,
+            deviceId: 'mac-1',
+            envelope: encryptWithE2eeKey({
+              salt,
+              key,
+              data: { theme: 'nord-dark', updatedAtMs: 2000 },
+              revision: 1,
+              deviceId: 'mac-1'
+            })
+          }
+        ]
+      } satisfies CloudDeltaPushRequest)
+    });
+    expect(push1Res.status).toBe(200);
+    const push1Body = (await push1Res.json()) as CloudDeltaPushResponse;
+    expect(push1Body.itemAcks).toEqual([
+      {
+        itemKind: 'preference',
+        itemKey: 'theme',
+        applied: true,
+        seq: 1,
+        winnerTsMs: 2000,
+        winnerDeviceId: 'mac-1'
+      }
+    ]);
+
+    // 2. Delayed offline tunnel packet (1000ms) from iphone-tunnel MUST be rejected by LWW
+    const stalePushRes = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`
+      },
+      body: JSON.stringify({
+        deviceId: 'iphone-tunnel',
+        clientSentAtMs: 2500,
+        items: [
+          {
+            itemKind: 'preference',
+            itemKey: 'theme',
+            calibratedTsMs: 1000,
+            deviceId: 'iphone-tunnel',
+            envelope: encryptWithE2eeKey({
+              salt,
+              key,
+              data: { theme: 'stale-light', updatedAtMs: 1000 },
+              revision: 1,
+              deviceId: 'iphone-tunnel'
+            })
+          }
+        ]
+      } satisfies CloudDeltaPushRequest)
+    });
+    expect(stalePushRes.status).toBe(200);
+    const staleBody = (await stalePushRes.json()) as CloudDeltaPushResponse;
+    expect(staleBody.itemAcks).toEqual([
+      {
+        itemKind: 'preference',
+        itemKey: 'theme',
+        applied: false,
+        seq: 1,
+        winnerTsMs: 2000,
+        winnerDeviceId: 'mac-1'
+      }
+    ]);
+
+    const pullAfterStaleRes = await fetch(`${baseUrl}/v1/delta/pull?afterSeq=0`, {
+      headers: { Authorization: `Bearer ${session.accessToken}` }
+    });
+    expect(pullAfterStaleRes.status).toBe(200);
+    const pullAfterStale = (await pullAfterStaleRes.json()) as CloudDeltaPullResponse;
+    expect(pullAfterStale.items).toHaveLength(1);
+    const currentItem = pullAfterStale.items[0];
+    expect(currentItem).toBeDefined();
+    expect(currentItem?.calibratedTsMs).toBe(2000);
+    expect(currentItem?.deviceId).toBe('mac-1');
+    if (currentItem) {
+      expect(decryptWithE2eeKey<{ theme: string }>(key, currentItem.envelope)).toEqual({
+        theme: 'nord-dark',
+        updatedAtMs: 2000
+      });
+    }
+
+    // 3. Equal-millisecond tie-breaker: smaller deviceId ('a-device' < 'mac-1') is rejected; greater ('z-device' > 'mac-1') wins
+    const lowerTieRes = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`
+      },
+      body: JSON.stringify({
+        deviceId: 'a-device',
+        clientSentAtMs: 2000,
+        items: [
+          {
+            itemKind: 'preference',
+            itemKey: 'theme',
+            calibratedTsMs: 2000,
+            deviceId: 'a-device',
+            envelope: encryptWithE2eeKey({
+              salt,
+              key,
+              data: { theme: 'a-device-lost', updatedAtMs: 2000 },
+              revision: 1,
+              deviceId: 'a-device'
+            })
+          }
+        ]
+      } satisfies CloudDeltaPushRequest)
+    });
+    expect(lowerTieRes.status).toBe(200);
+    const lowerTieBody = (await lowerTieRes.json()) as CloudDeltaPushResponse;
+    expect(lowerTieBody.itemAcks[0]?.applied).toBe(false);
+    expect(lowerTieBody.itemAcks[0]?.winnerDeviceId).toBe('mac-1');
+
+    const winnerTieRes = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`
+      },
+      body: JSON.stringify({
+        deviceId: 'z-device',
+        clientSentAtMs: 2000,
+        items: [
+          {
+            itemKind: 'preference',
+            itemKey: 'theme',
+            calibratedTsMs: 2000,
+            deviceId: 'z-device',
+            envelope: encryptWithE2eeKey({
+              salt,
+              key,
+              data: { theme: 'obsidian-z', updatedAtMs: 2000 },
+              revision: 2,
+              deviceId: 'z-device'
+            })
+          }
+        ]
+      } satisfies CloudDeltaPushRequest)
+    });
+    expect(winnerTieRes.status).toBe(200);
+    const winnerTieBody = (await winnerTieRes.json()) as CloudDeltaPushResponse;
+    expect(winnerTieBody.itemAcks).toEqual([
+      {
+        itemKind: 'preference',
+        itemKey: 'theme',
+        applied: true,
+        seq: 2,
+        winnerTsMs: 2000,
+        winnerDeviceId: 'z-device'
+      }
+    ]);
+
+    const pullAfterTieRes = await fetch(`${baseUrl}/v1/delta/pull?afterSeq=0`, {
+      headers: { Authorization: `Bearer ${session.accessToken}` }
+    });
+    expect(pullAfterTieRes.status).toBe(200);
+    const pullAfterTie = (await pullAfterTieRes.json()) as CloudDeltaPullResponse;
+    expect(pullAfterTie.items).toHaveLength(1);
+    const tieWinnerItem = pullAfterTie.items[0];
+    expect(tieWinnerItem?.deviceId).toBe('z-device');
+    expect(tieWinnerItem?.seq).toBe(2);
+    if (tieWinnerItem) {
+      expect(decryptWithE2eeKey<{ theme: string }>(key, tieWinnerItem.envelope)).toEqual({
+        theme: 'obsidian-z',
+        updatedAtMs: 2000
+      });
+    }
+
+    // Rejected stale pushes must NOT broadcast sync.delta; only z-device winner broadcasts to mac-1
+    const macDeltas = await drainSyncDeltasUntilPong(macWs, 888_001);
+    expect(macDeltas).toHaveLength(1);
+    expect(macDeltas[0]?.sourceDeviceId).toBe('z-device');
+  });
+
+  it('evicts a device via DELETE /v1/devices/:deviceId, revoking its refresh tokens, deleting its push tokens, and closing its live WebSocket', async () => {
+    const pushSender = new RecordingPushSender();
+    const { server, baseUrl } = await startTestServer({ pushSender });
+    const wsUrl = baseUrl.replace('http://', 'ws://') + '/v1/relay';
+
+    const keeperLogin = await loginWithEmailPassword(baseUrl, {
+      email: 'evict@example.com',
+      password: 'EvictPassword123!',
+      deviceId: 'mac-keeper',
+      deviceName: 'Mac Keeper',
+      platform: 'macos'
+    });
+    expect(keeperLogin.status).toBe(200);
+    const keeperSession = keeperLogin.body as CloudAuthSession;
+
+    const evictLogin = await loginWithEmailPassword(baseUrl, {
+      email: 'evict@example.com',
+      password: 'EvictPassword123!',
+      deviceId: 'iphone-evict',
+      deviceName: 'iPhone To Evict',
+      platform: 'ios'
+    });
+    expect(evictLogin.status).toBe(200);
+    const evictSession = evictLogin.body as CloudAuthSession;
+
+    const offlineSiblingLogin = await loginWithEmailPassword(baseUrl, {
+      email: 'evict@example.com',
+      password: 'EvictPassword123!',
+      deviceId: 'pixel-keeper',
+      deviceName: 'Pixel Keeper',
+      platform: 'android'
+    });
+    expect(offlineSiblingLogin.status).toBe(200);
+
+    // Register push tokens for both iphone-evict and pixel-keeper
+    const regEvictPush = await fetch(`${baseUrl}/v1/push/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${evictSession.accessToken}`
+      },
+      body: JSON.stringify({
+        deviceId: 'iphone-evict',
+        platform: 'ios',
+        pushProvider: 'apns',
+        token: 'apns-evict-token'
+      })
+    });
+    expect(regEvictPush.status).toBe(200);
+
+    const regPixelPush = await fetch(`${baseUrl}/v1/push/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${keeperSession.accessToken}`
+      },
+      body: JSON.stringify({
+        deviceId: 'pixel-keeper',
+        platform: 'android',
+        pushProvider: 'fcm',
+        token: 'fcm-keeper-token'
+      })
+    });
+    expect(regPixelPush.status).toBe(200);
+    expect(server.store.listPushTokens(keeperSession.user.userId)).toHaveLength(2);
+
+    const macWs = await connectAndHelloWs(wsUrl, keeperSession.accessToken, {
+      type: 'relay.hello',
+      deviceId: 'mac-keeper',
+      name: 'Mac Keeper',
+      platform: 'macos',
+      isHostNode: true,
+      activeRunCount: 0,
+      engines: []
+    });
+    const evictWs = await connectAndHelloWs(wsUrl, evictSession.accessToken, {
+      type: 'relay.hello',
+      deviceId: 'iphone-evict',
+      name: 'iPhone To Evict',
+      platform: 'ios',
+      isHostNode: false,
+      activeRunCount: 0,
+      engines: []
+    });
+
+    const evictClosePromise = evictWs.waitForClose();
+    const deleteRes = await fetch(`${baseUrl}/v1/devices/iphone-evict`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${keeperSession.accessToken}` }
+    });
+    expect(deleteRes.status).toBe(200);
+    expect(await deleteRes.json()).toEqual({ ok: true, deviceId: 'iphone-evict' });
+
+    // Live WebSocket of evicted device is actively closed
+    expect(await evictClosePromise).toBe(4001);
+
+    // Remaining online device sees updated presence without iphone-evict
+    const presenceAfterEvict = await macWs.nextFrame(
+      (f): f is Extract<CloudRelayFrame, { type: 'relay.presence' }> =>
+        f.type === 'relay.presence' &&
+        !f.devices.some((d) => d.deviceId === 'iphone-evict')
+    );
+    expect(presenceAfterEvict.devices.map((d) => d.deviceId).sort()).toEqual([
+      'mac-keeper',
+      'pixel-keeper'
+    ]);
+
+    // GET /v1/devices no longer includes evicted device
+    const listAfterRes = await fetch(`${baseUrl}/v1/devices`, {
+      headers: { Authorization: `Bearer ${keeperSession.accessToken}` }
+    });
+    expect(listAfterRes.status).toBe(200);
+    const listAfter = (await listAfterRes.json()) as { devices: CloudDeviceSummary[] };
+    expect(listAfter.devices.map((d) => d.deviceId).sort()).toEqual([
+      'mac-keeper',
+      'pixel-keeper'
+    ]);
+
+    // Evicted device's refresh token is revoked (401), while sibling keeper's refresh token remains valid (200)
+    const evictRefreshRes = await fetch(`${baseUrl}/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: evictSession.refreshToken })
+    });
+    expect(evictRefreshRes.status).toBe(401);
+
+    const keeperRefreshRes = await fetch(`${baseUrl}/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: keeperSession.refreshToken })
+    });
+    expect(keeperRefreshRes.status).toBe(200);
+
+    // Evicted device's push tokens are deleted while sibling push tokens remain intact
+    const remainingPushTokens = server.store.listPushTokens(keeperSession.user.userId);
+    expect(remainingPushTokens).toHaveLength(1);
+    expect(remainingPushTokens[0]?.deviceId).toBe('pixel-keeper');
+
+    macWs.sendJson({
+      type: 'relay.event',
+      sourceDeviceId: 'mac-keeper',
+      envelope: createEventEnvelope({
+        projectId: 'proj-evict',
+        agentId: 'agent-1',
+        runId: 'run-evict-1',
+        seq: 1,
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: {
+            inputTokens: 10,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 5
+          }
+        }
+      })
+    });
+    await waitForCondition(() => pushSender.deliveries.length === 1);
+    expect(pushSender.deliveries[0]?.target.deviceId).toBe('pixel-keeper');
+
+    // Deleting an already-evicted device returns 404
+    const deleteAgainRes = await fetch(`${baseUrl}/v1/devices/iphone-evict`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${keeperSession.accessToken}` }
+    });
+    expect(deleteAgainRes.status).toBe(404);
   });
 });

@@ -44,6 +44,11 @@ await esbuild.build({
   target: 'node22',
   format: 'esm',
   external: ['node:*'],
+  define: {
+    __FUGUE_BUILD_CLOUD_SERVER_URL__: JSON.stringify(
+      process.env.FUGUE_CLOUD_SERVER_URL?.trim() || ''
+    )
+  },
   treeShaking: true,
   sourcemap: false,
   logLevel: 'info',

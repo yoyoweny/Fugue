@@ -144,7 +144,8 @@ jobs:
             echo "No release APK found under mobile/android/app/build/outputs/apk/release/" >&2
             exit 1
           fi
-          cp "${APKS[0]}" /tmp/fugue-go-apk/Fugue-Go-v0.7.0-android.apk
+          APP_VER="$(node -p "require('./mobile/package.json').version")"
+          cp "${APKS[0]}" "/tmp/fugue-go-apk/Fugue-Go-v${APP_VER}-android.apk"
           ls -lh /tmp/fugue-go-apk/
 
       - name: Upload Android APK artifact

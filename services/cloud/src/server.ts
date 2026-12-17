@@ -8,11 +8,18 @@ import {
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 import {
+  ALL_CLOUD_DEVICE_PLATFORMS,
   ALL_CLOUD_SYNC_DOMAINS,
+  ALL_CLOUD_SYNC_ITEM_KINDS,
   type CloudAuthSession,
+  type CloudDeltaPushRequest,
   type CloudDevicePlatform,
   type CloudPushTokenRegistration,
+  type CloudSyncConversationEventType,
   type CloudSyncDomain,
+  type CloudSyncEventPushInput,
+  type CloudSyncItemKind,
+  type CloudSyncItemPushInput,
   type CloudSyncPushRequest,
   type CloudUserProfile,
   type E2eeEncryptedEnvelope
@@ -49,17 +56,16 @@ import { rejectUpgrade, upgradeToWebSocket } from './ws-server.js';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SYNC_DOMAIN_SET = new Set<string>(ALL_CLOUD_SYNC_DOMAINS);
-const OAUTH_PROVIDER_SET = new Set<string>(['github', 'google', 'apple']);
-const DEVICE_PLATFORM_SET = new Set<string>([
-  'macos',
-  'windows',
-  'linux',
-  'ios',
-  'android',
-  'web'
+const SYNC_ITEM_KIND_SET = new Set<string>(ALL_CLOUD_SYNC_ITEM_KINDS);
+const SYNC_EVENT_TYPE_SET = new Set<string>([
+  'message.user',
+  'message.assistant_result',
+  'conversation.deleted'
 ]);
-const PUSH_PLATFORM_SET = new Set<string>(['ios', 'android']);
-const PUSH_PROVIDER_SET = new Set<string>(['apns', 'fcm', 'expo']);
+const OAUTH_PROVIDER_SET = new Set<string>(['github', 'google', 'apple']);
+const DEVICE_PLATFORM_SET = new Set<string>(ALL_CLOUD_DEVICE_PLATFORMS);
+const PUSH_PLATFORM_SET = new Set<string>(['ios', 'android', 'harmonyos']);
+const PUSH_PROVIDER_SET = new Set<string>(['apns', 'fcm', 'expo', 'pushkit']);
 
 export type CloudServerConfigOverrides = Partial<
   Omit<CloudServerConfig, 'oauth' | 'email' | 'push'>
@@ -215,6 +221,171 @@ function validateEnvelope(raw: unknown): E2eeEncryptedEnvelope {
   };
 }
 
+function requireNonEmptyString(
+  value: unknown,
+  code: string,
+  message: string
+): string {
+  if (!isNonEmptyString(value)) {
+    throw new CloudHttpError(400, code, message);
+  }
+  return value.trim();
+}
+
+function requireFiniteNumber(
+  value: unknown,
+  code: string,
+  message: string
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new CloudHttpError(400, code, message);
+  }
+  return value;
+}
+
+function parseQueryInt(
+  raw: string | null,
+  fallback: number,
+  options: { min: number; code: string; message: string }
+): number {
+  if (raw === null) {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  const parsed = trimmed.length > 0 ? Number(trimmed) : Number.NaN;
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < options.min) {
+    throw new CloudHttpError(400, options.code, options.message);
+  }
+  return parsed;
+}
+
+function parseDeltaPushItem(raw: unknown): CloudSyncItemPushInput {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new CloudHttpError(
+      400,
+      'invalid_delta_item',
+      'Each delta sync item must be an object'
+    );
+  }
+  const item = raw as Record<string, unknown>;
+  if (typeof item.itemKind !== 'string' || !SYNC_ITEM_KIND_SET.has(item.itemKind)) {
+    throw new CloudHttpError(
+      400,
+      'invalid_delta_item',
+      'Delta sync item has an invalid or missing itemKind'
+    );
+  }
+  const itemKey = requireNonEmptyString(
+    item.itemKey,
+    'invalid_delta_item',
+    'Delta sync item requires a non-empty itemKey'
+  );
+  const calibratedTsMs = requireFiniteNumber(
+    item.calibratedTsMs,
+    'invalid_delta_item',
+    'Delta sync item requires a finite calibratedTsMs'
+  );
+  const deviceId = requireNonEmptyString(
+    item.deviceId,
+    'invalid_delta_item',
+    'Delta sync item requires a non-empty deviceId'
+  );
+  if (item.deleted !== undefined && typeof item.deleted !== 'boolean') {
+    throw new CloudHttpError(
+      400,
+      'invalid_delta_item',
+      'Delta sync item deleted flag must be a boolean'
+    );
+  }
+  return {
+    itemKind: item.itemKind as CloudSyncItemKind,
+    itemKey,
+    calibratedTsMs,
+    deviceId,
+    ...(typeof item.deleted === 'boolean' ? { deleted: item.deleted } : {}),
+    envelope: validateEnvelope(item.envelope)
+  };
+}
+
+function parseDeltaPushEvent(raw: unknown): CloudSyncEventPushInput {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new CloudHttpError(
+      400,
+      'invalid_delta_event',
+      'Each delta sync event must be an object'
+    );
+  }
+  const ev = raw as Record<string, unknown>;
+  const eventId = requireNonEmptyString(
+    ev.eventId,
+    'invalid_delta_event',
+    'Delta sync event requires a non-empty eventId'
+  );
+  const conversationId = requireNonEmptyString(
+    ev.conversationId,
+    'invalid_delta_event',
+    'Delta sync event requires a non-empty conversationId'
+  );
+  if (typeof ev.eventType !== 'string' || !SYNC_EVENT_TYPE_SET.has(ev.eventType)) {
+    throw new CloudHttpError(
+      400,
+      'invalid_delta_event',
+      'Delta sync event has an invalid or missing eventType'
+    );
+  }
+  const calibratedTsMs = requireFiniteNumber(
+    ev.calibratedTsMs,
+    'invalid_delta_event',
+    'Delta sync event requires a finite calibratedTsMs'
+  );
+  const deviceId = requireNonEmptyString(
+    ev.deviceId,
+    'invalid_delta_event',
+    'Delta sync event requires a non-empty deviceId'
+  );
+  return {
+    eventId,
+    conversationId,
+    eventType: ev.eventType as CloudSyncConversationEventType,
+    calibratedTsMs,
+    deviceId,
+    envelope: validateEnvelope(ev.envelope)
+  };
+}
+
+function parseDeltaPushRequest(raw: Record<string, unknown>): CloudDeltaPushRequest {
+  const deviceId = requireNonEmptyString(
+    raw.deviceId,
+    'invalid_delta_push',
+    'deviceId must be a non-empty string'
+  );
+  const clientSentAtMs = requireFiniteNumber(
+    raw.clientSentAtMs,
+    'invalid_delta_push',
+    'clientSentAtMs must be a finite number'
+  );
+  let items: CloudSyncItemPushInput[] | undefined;
+  if (raw.items !== undefined) {
+    if (!Array.isArray(raw.items)) {
+      throw new CloudHttpError(400, 'invalid_delta_push', 'items must be an array');
+    }
+    items = raw.items.map(parseDeltaPushItem);
+  }
+  let events: CloudSyncEventPushInput[] | undefined;
+  if (raw.events !== undefined) {
+    if (!Array.isArray(raw.events)) {
+      throw new CloudHttpError(400, 'invalid_delta_push', 'events must be an array');
+    }
+    events = raw.events.map(parseDeltaPushEvent);
+  }
+  return {
+    deviceId,
+    clientSentAtMs,
+    ...(items !== undefined ? { items } : {}),
+    ...(events !== undefined ? { events } : {})
+  };
+}
+
 export class FugueCloudServer {
   readonly config: CloudServerConfig;
   readonly store: CloudStore;
@@ -239,6 +410,7 @@ export class FugueCloudServer {
     this.pushSender = options.pushSender ?? new DefaultPushGateway(this.config);
     this.relayHub = new CloudRelayHub(this.store, this.pushSender, {
       heartbeatIntervalMs: this.config.wsHeartbeatIntervalMs,
+      maxDevicesPerUser: this.config.maxDevicesPerUser,
       ...(options.onPushError ? { onPushError: options.onPushError } : {})
     });
 
@@ -512,8 +684,15 @@ export class FugueCloudServer {
         this.sendJson(res, 200, {
           ok: true,
           service: '@fugue/cloud',
-          version: '0.7.0',
+          version: '0.8.0',
           providers: getEnabledAuthProviders(this.config)
+        });
+        return;
+      }
+
+      if (method === 'GET' && path === '/v1/time') {
+        this.sendJson(res, 200, {
+          serverTimeMs: Date.now()
         });
         return;
       }
@@ -610,6 +789,7 @@ export class FugueCloudServer {
         if (!deleted) {
           throw new CloudHttpError(404, 'device_not_found', 'Device not found');
         }
+        this.store.revokeDeviceRefreshTokens(user.userId, deviceId, Date.now());
         this.relayHub.disconnectDevice(user.userId, deviceId, 'Device deleted');
         this.sendJson(res, 200, { ok: true, deviceId });
         return;
@@ -627,6 +807,16 @@ export class FugueCloudServer {
 
       if (method === 'POST' && path === '/v1/sync') {
         await this.handleSyncPush(req, res, 200);
+        return;
+      }
+
+      if (method === 'POST' && path === '/v1/delta/push') {
+        await this.handleDeltaPush(req, res);
+        return;
+      }
+
+      if (method === 'GET' && path === '/v1/delta/pull') {
+        this.handleDeltaPull(url, req, res);
         return;
       }
 
@@ -955,6 +1145,7 @@ export class FugueCloudServer {
         params.platform === 'linux',
       activeRunCount: 0,
       engines: [],
+      maxDevicesPerUser: this.config.maxDevicesPerUser,
       now: params.now
     });
   }
@@ -1046,6 +1237,63 @@ export class FugueCloudServer {
       domain: result.domain,
       revision: result.revision
     });
+  }
+
+  private async handleDeltaPush(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    const user = this.authenticateRequest(req);
+    const body = await this.readJsonBody<Record<string, unknown>>(req);
+    const request = parseDeltaPushRequest(body);
+
+    const serverTimeMs = Date.now();
+    const { response, appliedItems, newEvents } = this.store.pushDelta(
+      user.userId,
+      request,
+      serverTimeMs
+    );
+
+    if (appliedItems.length > 0 || newEvents.length > 0) {
+      this.relayHub.broadcastSyncDelta(user.userId, {
+        type: 'sync.delta',
+        serverTimeMs: response.serverTimeMs,
+        latestSeq: response.latestSeq,
+        sourceDeviceId: request.deviceId,
+        ...(appliedItems.length > 0 ? { items: appliedItems } : {}),
+        ...(newEvents.length > 0 ? { events: newEvents } : {})
+      });
+    }
+
+    this.sendJson(res, 200, response);
+  }
+
+  private handleDeltaPull(
+    url: URL,
+    req: IncomingMessage,
+    res: ServerResponse
+  ): void {
+    const user = this.authenticateRequest(req);
+    const afterSeq = parseQueryInt(url.searchParams.get('afterSeq'), 0, {
+      min: 0,
+      code: 'invalid_after_seq',
+      message: 'afterSeq must be a non-negative integer'
+    });
+    const limit = Math.min(
+      1000,
+      parseQueryInt(url.searchParams.get('limit'), 200, {
+        min: 1,
+        code: 'invalid_limit',
+        message: 'limit must be a positive integer'
+      })
+    );
+
+    const result = this.store.pullDelta(user.userId, {
+      afterSeq,
+      limit,
+      serverTimeMs: Date.now()
+    });
+    this.sendJson(res, 200, result);
   }
 
   private assertOAuthProvider(raw: string): OAuthProvider {

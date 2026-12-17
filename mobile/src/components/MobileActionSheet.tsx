@@ -1,21 +1,32 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View
 } from 'react-native';
 import type { PendingToolApproval, UserChoiceRequest } from '../core';
 import type { MobileStrings } from '../i18n/mobile-i18n';
-import { STUDIO_METRICS, type StudioPalette } from '../theme/monochrome-studio';
+import {
+  STUDIO_METRICS,
+  STUDIO_SPACING,
+  type StudioPalette
+} from '../theme/monochrome-studio';
 import {
   triggerSelectionHaptic,
   triggerSuccessHaptic,
   triggerWarningHaptic
 } from '../utils/native-bridge';
-import { CheckIcon, ShieldAlertIcon } from './MobileIcons';
+import {
+  CheckboxCheckedIcon,
+  CheckboxUncheckedIcon,
+  EditPencilIcon,
+  ShieldAlertIcon
+} from './MobileIcons';
 
 export interface MobileActionSheetProps {
   palette: StudioPalette;
@@ -49,13 +60,18 @@ function formatToolArgsSummary(toolName: string, args: Record<string, unknown>):
   if (typeof args.filePath === 'string' && args.filePath.trim()) {
     return `${toolName} → ${args.filePath.trim()}`;
   }
+  if (typeof args.Path === 'string' && args.Path.trim()) {
+    return `${toolName} → ${args.Path.trim()}`;
+  }
   const compact = JSON.stringify(args);
-  return compact.length > 260 ? `${compact.slice(0, 260)}…` : compact;
+  return compact.length > 320 ? `${compact.slice(0, 320)}…` : compact;
 }
 
 /**
- * Thumb-zone "One-Tap Approve / Select" dock anchored cleanly above `MobileComposer`.
- * Never clips bottom buttons and never locks out the composer below.
+ * Layer C (`DockedApprovalOrChoiceTray`, §4.2):
+ * Anchored cleanly above `LiveActivityStrip` & `MobileComposer`.
+ * Strictly enforces `maxHeight: Math.min(screenHeight * 0.42, 320)`, internal scrolling
+ * for previews/options, fixed unclipped `>= 44pt` bottom action buttons, and NEVER locks composer.
  */
 export function MobileActionSheet({
   palette,
@@ -66,6 +82,7 @@ export function MobileActionSheet({
   onRespondApproval,
   onRespondChoice
 }: MobileActionSheetProps) {
+  const { height: screenHeight } = useWindowDimensions();
   const [selectedChoiceIds, setSelectedChoiceIds] = useState<string[]>([]);
   const [showRejectNote, setShowRejectNote] = useState(false);
   const [rejectFeedback, setRejectFeedback] = useState('');
@@ -74,9 +91,19 @@ export function MobileActionSheet({
   const activeChoice = !activeApproval ? pendingChoices[0] : undefined;
   const totalQueued = pendingApprovals.length + pendingChoices.length;
 
+  const activeCallKey = activeApproval?.callId ?? activeChoice?.callId ?? '';
+
+  useEffect(() => {
+    setSelectedChoiceIds([]);
+    setShowRejectNote(false);
+    setRejectFeedback('');
+  }, [activeCallKey]);
+
   if (!activeApproval && !activeChoice) {
     return null;
   }
+
+  const maxTrayHeight = Math.min(Math.round(screenHeight * 0.42), 320);
 
   if (activeApproval) {
     const commandPreview = formatToolArgsSummary(
@@ -87,42 +114,83 @@ export function MobileActionSheet({
     return (
       <View
         style={[
-          styles.dock,
+          styles.tray,
           {
+            maxHeight: maxTrayHeight,
             backgroundColor: palette.rail,
-            borderTopColor: palette.hairline
+            borderColor: palette.hairline
           }
         ]}
       >
+        {/* Fixed Header Row (with right-side rejection reason pencil toggle) */}
         <View style={styles.headerRow}>
           <View style={styles.titleGroup}>
             <ShieldAlertIcon size={16} color={palette.amber} />
-            <Text style={[styles.headerTitle, { color: palette.inkPrimary }]}>
-              {t.approvalRequired}
-            </Text>
             <Text
+              numberOfLines={1}
+              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+              style={[styles.headerTitle, { color: palette.inkPrimary }]}
+            >
+              {t.approvalTrayTitle}
+            </Text>
+            <View style={[styles.toolBadge, { backgroundColor: palette.amberSoft }]}>
+              <Text
+                numberOfLines={1}
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[
+                  styles.toolBadgeText,
+                  {
+                    color: palette.amber,
+                    fontFamily: STUDIO_METRICS.monoFont
+                  }
+                ]}
+              >
+                {activeApproval.toolName}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.headerRightControls}>
+            {totalQueued > 1 ? (
+              <Text
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[styles.queueCounter, { color: palette.inkMuted }]}
+              >
+                1/{totalQueued}
+              </Text>
+            ) : null}
+
+            <Pressable
+              onPress={() => {
+                triggerSelectionHaptic(hapticsEnabled);
+                setShowRejectNote((v) => !v);
+              }}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={t.rejectReasonPlaceholder}
               style={[
-                styles.toolBadge,
+                styles.headerNoteToggleBtn,
                 {
-                  color: palette.amber,
-                  backgroundColor: palette.amberSoft,
-                  fontFamily: STUDIO_METRICS.monoFont
+                  backgroundColor: showRejectNote
+                    ? palette.elevated
+                    : palette.field
                 }
               ]}
             >
-              {activeApproval.toolName}
-            </Text>
+              <EditPencilIcon
+                size={14}
+                color={showRejectNote ? palette.inkPrimary : palette.inkSecondary}
+              />
+            </Pressable>
           </View>
-          {totalQueued > 1 ? (
-            <Text style={[styles.queueCounter, { color: palette.inkMuted }]}>
-              1 / {totalQueued}
-            </Text>
-          ) : null}
         </View>
 
+        {/* Scrollable Command / Path Preview */}
         <ScrollView
-          style={[styles.commandBox, { backgroundColor: palette.codeSurface }]}
+          style={[styles.commandScroll, { backgroundColor: palette.codeSurface }]}
+          contentContainerStyle={styles.commandScrollContent}
           nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
         >
           <Text
             selectable
@@ -144,6 +212,7 @@ export function MobileActionSheet({
             onChangeText={setRejectFeedback}
             placeholder={t.rejectReasonPlaceholder}
             placeholderTextColor={palette.inkMuted}
+            maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
             style={[
               styles.rejectInput,
               {
@@ -154,7 +223,7 @@ export function MobileActionSheet({
           />
         ) : null}
 
-        {/* Large Thumb-Friendly Action Row (Never clipped!) */}
+        {/* Fixed Unclipped 3-Button Action Row (gap >= 8dp, minHeight 48 on Android / 44 on iOS) */}
         <View style={styles.actionsRow}>
           <Pressable
             onPress={() => {
@@ -167,10 +236,15 @@ export function MobileActionSheet({
                 rememberForSession: false
               });
             }}
+            accessibilityRole="button"
             style={[styles.primaryBtn, { backgroundColor: palette.ctaBg }]}
           >
-            <Text style={[styles.primaryBtnText, { color: palette.ctaFg }]}>
-              {t.approveOnce}
+            <Text
+              numberOfLines={1}
+              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+              style={[styles.primaryBtnText, { color: palette.ctaFg }]}
+            >
+              {t.approveOnceShort}
             </Text>
           </Pressable>
 
@@ -185,10 +259,15 @@ export function MobileActionSheet({
                 rememberForSession: true
               });
             }}
+            accessibilityRole="button"
             style={[styles.secondaryBtn, { backgroundColor: palette.elevated }]}
           >
-            <Text style={[styles.secondaryBtnText, { color: palette.inkPrimary }]}>
-              {t.approveSession}
+            <Text
+              numberOfLines={1}
+              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+              style={[styles.secondaryBtnText, { color: palette.inkPrimary }]}
+            >
+              {t.approveSessionShort}
             </Text>
           </Pressable>
 
@@ -204,11 +283,19 @@ export function MobileActionSheet({
                 ...(fb ? { feedback: fb } : {})
               });
             }}
-            onLongPress={() => setShowRejectNote((v) => !v)}
+            onLongPress={() => {
+              triggerSelectionHaptic(hapticsEnabled);
+              setShowRejectNote((v) => !v);
+            }}
+            accessibilityRole="button"
             style={[styles.rejectBtn, { backgroundColor: palette.roseSoft }]}
           >
-            <Text style={[styles.rejectBtnText, { color: palette.rose }]}>
-              {t.reject}
+            <Text
+              numberOfLines={1}
+              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+              style={[styles.rejectBtnText, { color: palette.rose }]}
+            >
+              {t.rejectShort}
             </Text>
           </Pressable>
         </View>
@@ -216,7 +303,7 @@ export function MobileActionSheet({
     );
   }
 
-  // Multiple-Choice / Clarification Request (`UserChoiceRequest`)
+  // Numbered 1..N Single / Multi Choice Tray (`UserChoiceRequest`)
   const choice = activeChoice!;
   const isMulti = Boolean(choice.allowMultiple);
 
@@ -241,26 +328,36 @@ export function MobileActionSheet({
   return (
     <View
       style={[
-        styles.dock,
+        styles.tray,
         {
+          maxHeight: maxTrayHeight,
           backgroundColor: palette.rail,
-          borderTopColor: palette.hairline
+          borderColor: palette.hairline
         }
       ]}
     >
+      {/* Fixed Question Header */}
       <View style={styles.headerRow}>
-        <Text style={[styles.headerTitle, { color: palette.inkPrimary }]}>
+        <Text
+          numberOfLines={2}
+          style={[styles.headerTitle, styles.flexOne, { color: palette.inkPrimary }]}
+        >
           {choice.question || t.choiceRequired}
         </Text>
         {totalQueued > 1 ? (
-          <Text style={[styles.queueCounter, { color: palette.inkMuted }]}>
-            1 / {totalQueued}
+          <Text
+            maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+            style={[styles.queueCounter, { color: palette.inkMuted }]}
+          >
+            1/{totalQueued}
           </Text>
         ) : null}
       </View>
 
+      {/* Scrollable Numbered 1..N Option Rows */}
       <ScrollView
         style={styles.optionsScroll}
+        contentContainerStyle={styles.optionsScrollContent}
         nestedScrollEnabled
         keyboardShouldPersistTaps="handled"
       >
@@ -270,14 +367,17 @@ export function MobileActionSheet({
             <Pressable
               key={opt.id}
               onPress={() => handleToggleOption(opt.id)}
+              accessibilityRole="button"
               style={({ pressed }) => [
                 styles.optionRow,
                 {
-                  backgroundColor: checked || pressed ? palette.elevated : palette.field
+                  backgroundColor:
+                    checked || pressed ? palette.elevated : palette.field
                 }
               ]}
             >
               <Text
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
                 style={[
                   styles.optionIndex,
                   {
@@ -293,71 +393,103 @@ export function MobileActionSheet({
                   {opt.label}
                 </Text>
                 {opt.description ? (
-                  <Text style={[styles.optionDesc, { color: palette.inkSecondary }]}>
+                  <Text
+                    numberOfLines={2}
+                    style={[styles.optionDesc, { color: palette.inkSecondary }]}
+                  >
                     {opt.description}
                   </Text>
                 ) : null}
               </View>
-              {isMulti && checked ? (
-                <CheckIcon size={16} color={palette.emerald} />
+              {isMulti ? (
+                checked ? (
+                  <CheckboxCheckedIcon size={17} color={palette.emerald} />
+                ) : (
+                  <CheckboxUncheckedIcon size={17} color={palette.inkMuted} />
+                )
               ) : null}
             </Pressable>
           );
         })}
       </ScrollView>
 
-      {isMulti ? (
-        <Pressable
-          disabled={selectedChoiceIds.length === 0}
-          onPress={() => {
-            triggerSuccessHaptic(hapticsEnabled);
-            const picked = [...selectedChoiceIds];
-            setSelectedChoiceIds([]);
-            onRespondChoice({
-              choice,
-              selectedOptionIds: picked
-            });
-          }}
-          style={[
-            styles.primaryBtn,
-            {
-              backgroundColor: palette.ctaBg,
-              opacity: selectedChoiceIds.length > 0 ? 1 : 0.45
-            }
-          ]}
+      {/* Fixed Unclipped Bottom Footer */}
+      <View style={styles.choiceFooter}>
+        {isMulti ? (
+          <Pressable
+            disabled={selectedChoiceIds.length === 0}
+            onPress={() => {
+              triggerSuccessHaptic(hapticsEnabled);
+              const picked = [...selectedChoiceIds];
+              setSelectedChoiceIds([]);
+              onRespondChoice({
+                choice,
+                selectedOptionIds: picked
+              });
+            }}
+            accessibilityRole="button"
+            style={[
+              styles.multiSubmitBtn,
+              {
+                backgroundColor:
+                  selectedChoiceIds.length > 0 ? palette.ctaBg : palette.field
+              }
+            ]}
+          >
+            <Text
+              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+              style={[
+                styles.primaryBtnText,
+                {
+                  color:
+                    selectedChoiceIds.length > 0
+                      ? palette.ctaFg
+                      : palette.inkMuted
+                }
+              ]}
+            >
+              {t.confirmMultiSelection(selectedChoiceIds.length)}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        <Text
+          numberOfLines={1}
+          maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+          style={[styles.customHint, { color: palette.inkMuted }]}
         >
-          <Text style={[styles.primaryBtnText, { color: palette.ctaFg }]}>
-            {t.submitSelection} ({selectedChoiceIds.length})
-          </Text>
-        </Pressable>
-      ) : (
-        <Text style={[styles.customHint, { color: palette.inkMuted }]}>
           {t.customAnswerHint}
         </Text>
-      )}
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  dock: {
-    borderTopWidth: STUDIO_METRICS.hairlineWidth,
-    paddingHorizontal: 14,
-    paddingTop: 12,
-    paddingBottom: 10,
-    gap: 10
+  tray: {
+    marginHorizontal: STUDIO_SPACING.lg,
+    marginBottom: STUDIO_SPACING.md,
+    borderRadius: STUDIO_METRICS.radiusMd,
+    borderWidth: STUDIO_METRICS.hairlineWidth,
+    paddingHorizontal: STUDIO_SPACING.lg,
+    paddingVertical: STUDIO_SPACING.lg,
+    gap: STUDIO_SPACING.md
   },
   headerRow: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8
+    gap: STUDIO_SPACING.md
   },
   titleGroup: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    flexShrink: 1
+    gap: STUDIO_SPACING.sm
+  },
+  flexOne: {
+    flex: 1
   },
   headerTitle: {
     fontSize: 14,
@@ -365,91 +497,115 @@ const styles = StyleSheet.create({
     flexShrink: 1
   },
   toolBadge: {
-    fontSize: 11.5,
-    fontWeight: '600',
-    paddingHorizontal: 7,
+    paddingHorizontal: STUDIO_SPACING.sm,
     paddingVertical: 2,
-    borderRadius: 6,
-    overflow: 'hidden'
+    borderRadius: STUDIO_METRICS.radiusXs,
+    maxWidth: 140
+  },
+  toolBadgeText: {
+    fontSize: 11.5,
+    fontWeight: '600'
+  },
+  headerRightControls: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: STUDIO_SPACING.md
+  },
+  headerNoteToggleBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center'
   },
   queueCounter: {
     fontSize: 12,
+    fontWeight: '500',
     fontVariant: ['tabular-nums']
   },
-  commandBox: {
+  commandScroll: {
+    flexShrink: 1,
     maxHeight: 96,
-    borderRadius: STUDIO_METRICS.radiusSm,
-    paddingHorizontal: 11,
-    paddingVertical: 9
+    borderRadius: STUDIO_METRICS.radiusSm
+  },
+  commandScrollContent: {
+    paddingHorizontal: STUDIO_SPACING.lg,
+    paddingVertical: STUDIO_SPACING.md
   },
   commandText: {
     fontSize: 12.5,
     lineHeight: 18
   },
   rejectInput: {
-    height: 38,
+    flexShrink: 0,
+    minHeight: 40,
     borderRadius: STUDIO_METRICS.radiusSm,
-    paddingHorizontal: 11,
+    paddingHorizontal: STUDIO_SPACING.lg,
     fontSize: 13
   },
   actionsRow: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8
+    gap: STUDIO_SPACING.md
   },
   primaryBtn: {
-    flex: 1.15,
-    minHeight: STUDIO_METRICS.minTouchTarget,
-    borderRadius: STUDIO_METRICS.radiusMd,
+    flex: 1.08,
+    minHeight: Platform.OS === 'android' ? 48 : 44,
+    borderRadius: STUDIO_METRICS.radiusSm,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 10
+    paddingHorizontal: STUDIO_SPACING.md
   },
   primaryBtnText: {
     fontSize: 13.5,
     fontWeight: '600'
   },
   secondaryBtn: {
-    flex: 1.25,
-    minHeight: STUDIO_METRICS.minTouchTarget,
-    borderRadius: STUDIO_METRICS.radiusMd,
+    flex: 1.15,
+    minHeight: Platform.OS === 'android' ? 48 : 44,
+    borderRadius: STUDIO_METRICS.radiusSm,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 10
+    paddingHorizontal: STUDIO_SPACING.md
   },
   secondaryBtnText: {
     fontSize: 13,
     fontWeight: '500'
   },
   rejectBtn: {
-    minWidth: 68,
-    minHeight: STUDIO_METRICS.minTouchTarget,
-    borderRadius: STUDIO_METRICS.radiusMd,
+    flex: 0.78,
+    minWidth: 64,
+    minHeight: Platform.OS === 'android' ? 48 : 44,
+    borderRadius: STUDIO_METRICS.radiusSm,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 12
+    paddingHorizontal: STUDIO_SPACING.md
   },
   rejectBtnText: {
     fontSize: 13.5,
     fontWeight: '600'
   },
   optionsScroll: {
-    maxHeight: 210
+    flexShrink: 1
+  },
+  optionsScrollContent: {
+    gap: STUDIO_SPACING.sm
   },
   optionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 46,
+    minHeight: STUDIO_METRICS.minTouchTarget,
     borderRadius: STUDIO_METRICS.radiusSm,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    marginBottom: 6,
-    gap: 10
+    paddingHorizontal: STUDIO_SPACING.lg,
+    paddingVertical: STUDIO_SPACING.md,
+    gap: STUDIO_SPACING.md
   },
   optionIndex: {
+    width: 18,
     fontSize: 12.5,
     fontWeight: '600',
-    width: 18
+    fontVariant: ['tabular-nums']
   },
   optionTextCol: {
     flex: 1,
@@ -462,6 +618,17 @@ const styles = StyleSheet.create({
   optionDesc: {
     fontSize: 12,
     lineHeight: 16
+  },
+  choiceFooter: {
+    flexShrink: 0,
+    gap: STUDIO_SPACING.sm
+  },
+  multiSubmitBtn: {
+    minHeight: Platform.OS === 'android' ? 48 : 44,
+    borderRadius: STUDIO_METRICS.radiusSm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: STUDIO_SPACING.lg
   },
   customHint: {
     fontSize: 12

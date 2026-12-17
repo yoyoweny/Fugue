@@ -1724,6 +1724,18 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     return cloneCanonicalMessages(this.orchestrator.store.listAgentMessages(agentId));
   }
 
+  /**
+   * Refreshes an idle in-memory session cache from SQLite `session_messages` after
+   * `CloudConnector` applies real-time `sync.delta` messages from another device (`v0.8.0`).
+   */
+  reloadAgentMessagesFromStore(agentId: string): void {
+    const session = this.sessions.get(agentId);
+    if (!session || session.activeRun) {
+      return;
+    }
+    session.messages = cloneCanonicalMessages(this.orchestrator.store.listAgentMessages(agentId));
+  }
+
   getAgentFileHashTracker(agentId: string): Map<string, string> {
     return this.getOrCreateSession(agentId).fileHashTracker;
   }

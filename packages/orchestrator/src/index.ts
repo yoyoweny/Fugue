@@ -158,13 +158,22 @@ export {
   DEFAULT_CLOUD_SERVER_URL,
   E2EE_KEY_BYTES,
   E2EE_PBKDF2_ITERATIONS,
+  LEGACY_PLACEHOLDER_CLOUD_SERVER_URL,
+  REMOTE_SYNC_EVENT_RUN_PREFIX,
+  compareLwwTimestamps,
   decryptE2eeEnvelope,
   deriveE2eeKey,
+  detectPrimaryLanIpv4,
   encryptE2eeEnvelope,
+  isPrivateLanIpv4,
+  resolveDefaultCloudServerUrl,
+  stripCanonicalMessagesForSync,
   type CloudConnectorOptions,
   type CloudFetchLike,
+  type LwwVersionStamp,
   type RelayWebSocketFactory,
-  type RelayWebSocketLike
+  type RelayWebSocketLike,
+  type StrippedSyncTranscriptEntry
 } from './cloud-connector.js';
 
 export {

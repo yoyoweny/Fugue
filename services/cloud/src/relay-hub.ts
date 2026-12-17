@@ -1,4 +1,5 @@
 import {
+  ALL_CLOUD_DEVICE_PLATFORMS,
   isValidAgentEngineType,
   type CloudDeviceEngineCapability,
   type CloudDevicePlatform,
@@ -9,18 +10,12 @@ import { buildPushNotificationForAgentEvent } from './push-gateway.js';
 import type {
   CloudStore,
   CloudSyncUpdatedFrame,
+  CloudWireFrame,
   PushSender
 } from './types.js';
 import type { NativeWebSocket } from './ws-server.js';
 
-const VALID_PLATFORMS = new Set<CloudDevicePlatform>([
-  'macos',
-  'windows',
-  'linux',
-  'ios',
-  'android',
-  'web'
-]);
+const VALID_PLATFORMS = new Set<CloudDevicePlatform>(ALL_CLOUD_DEVICE_PLATFORMS);
 
 interface ConnectedDeviceSession {
   userId: string;
@@ -39,6 +34,7 @@ interface ConnectedDeviceSession {
 export class CloudRelayHub {
   private readonly store: CloudStore;
   private readonly pushSender: PushSender;
+  private readonly maxDevicesPerUser: number;
   private readonly onPushError?: (err: unknown) => void;
   private readonly connectionsByUser = new Map<string, Set<ConnectedDeviceSession>>();
   private readonly heartbeatTimer: ReturnType<typeof setInterval>;
@@ -48,11 +44,13 @@ export class CloudRelayHub {
     pushSender: PushSender,
     options: {
       heartbeatIntervalMs?: number;
+      maxDevicesPerUser?: number;
       onPushError?: (err: unknown) => void;
     } = {}
   ) {
     this.store = store;
     this.pushSender = pushSender;
+    this.maxDevicesPerUser = options.maxDevicesPerUser ?? 32;
     if (options.onPushError) {
       this.onPushError = options.onPushError;
     }
@@ -63,7 +61,7 @@ export class CloudRelayHub {
       for (const userPool of this.connectionsByUser.values()) {
         for (const session of userPool) {
           if (session.ws.isOpen) {
-            session.ws.sendJson({ type: 'relay.ping', ts });
+            session.ws.sendJson({ type: 'relay.ping', ts, serverTimeMs: ts });
           }
         }
       }
@@ -168,8 +166,10 @@ export class CloudRelayHub {
     if (!pool) {
       return;
     }
+    let disconnected = false;
     for (const session of [...pool]) {
       if (session.deviceId === deviceId) {
+        disconnected = true;
         session.replaced = true;
         pool.delete(session);
         session.ws.close(4001, reason);
@@ -177,6 +177,9 @@ export class CloudRelayHub {
     }
     if (pool.size === 0) {
       this.connectionsByUser.delete(userId);
+    }
+    if (disconnected) {
+      this.store.touchDeviceLastSeen(userId, deviceId, Date.now());
     }
     this.broadcastPresence(userId);
   }
@@ -186,19 +189,28 @@ export class CloudRelayHub {
     if (!pool || pool.size === 0) {
       return;
     }
-    const frame: CloudRelayFrame = {
+    this.broadcastFrame(userId, {
       type: 'relay.presence',
       devices: this.listDevicesWithPresence(userId)
-    };
-    const serialized = JSON.stringify(frame);
-    for (const session of pool) {
-      if (session.ws.isOpen) {
-        session.ws.sendText(serialized);
-      }
-    }
+    });
   }
 
   broadcastSyncUpdated(userId: string, frame: CloudSyncUpdatedFrame): void {
+    this.broadcastFrame(userId, frame, frame.updatedByDeviceId);
+  }
+
+  broadcastSyncDelta(
+    userId: string,
+    frame: Extract<CloudRelayFrame, { type: 'sync.delta' }>
+  ): void {
+    this.broadcastFrame(userId, frame, frame.sourceDeviceId);
+  }
+
+  private broadcastFrame(
+    userId: string,
+    frame: CloudWireFrame,
+    excludeDeviceId?: string
+  ): void {
     const pool = this.connectionsByUser.get(userId);
     if (!pool || pool.size === 0) {
       return;
@@ -207,7 +219,7 @@ export class CloudRelayHub {
     for (const session of pool) {
       if (
         session.ws.isOpen &&
-        session.deviceId !== frame.updatedByDeviceId
+        (excludeDeviceId === undefined || session.deviceId !== excludeDeviceId)
       ) {
         session.ws.sendText(serialized);
       }
@@ -252,7 +264,8 @@ export class CloudRelayHub {
     if (frame.type === 'relay.ping') {
       session.ws.sendJson({
         type: 'relay.pong',
-        ts: typeof frame.ts === 'number' ? frame.ts : now
+        ts: typeof frame.ts === 'number' ? frame.ts : now,
+        serverTimeMs: now
       });
       return;
     }
@@ -406,10 +419,38 @@ export class CloudRelayHub {
       }
     }
 
+    try {
+      this.store.upsertDevice({
+        userId: session.userId,
+        deviceId,
+        name,
+        platform,
+        isHostNode,
+        activeRunCount,
+        engines,
+        ...(appVersion !== undefined ? { appVersion } : {}),
+        maxDevicesPerUser: this.maxDevicesPerUser,
+        now
+      });
+    } catch (err) {
+      const pool = this.connectionsByUser.get(session.userId);
+      if (pool) {
+        pool.delete(session);
+        if (pool.size === 0) {
+          this.connectionsByUser.delete(session.userId);
+        }
+      }
+      session.ws.close(
+        4008,
+        err instanceof Error ? err.message : 'Device limit reached'
+      );
+      return;
+    }
+
     // Replace any stale connection holding the same (userId, deviceId).
     const pool = this.connectionsByUser.get(session.userId);
     if (pool) {
-      for (const other of pool) {
+      for (const other of [...pool]) {
         if (other !== session && other.deviceId === deviceId) {
           other.replaced = true;
           pool.delete(other);
@@ -429,18 +470,6 @@ export class CloudRelayHub {
     } else {
       delete session.appVersion;
     }
-
-    this.store.upsertDevice({
-      userId: session.userId,
-      deviceId,
-      name,
-      platform,
-      isHostNode,
-      activeRunCount,
-      engines,
-      ...(appVersion !== undefined ? { appVersion } : {}),
-      now
-    });
 
     this.broadcastPresence(session.userId);
   }

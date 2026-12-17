@@ -30,3 +30,9 @@ To keep local development machines lightweight and free of multi-gigabyte `node_
 * **Unidirectional Layering**: `Layer 1 (Presentation)` → `Layer 2 (Workspace & Multi-Agent Orchestration)` → `Layer 3 (Runtime Kernel & Subordinate Subsystems 3A/3B/3C)`, with `packages/evals` operating strictly as an external benchmark driver.
 * **Multi-Project Scope Validation**: Every filesystem, shell, database, anchor, and message-bus operation must enforce `projectId` isolation and canonical workspace root checks.
 * **External Bridges Compliance**: Integrate external tools (`packages/bridges`) solely through public service/CLI protocols without reading third-party private credential files or spoofing client IDs.
+
+---
+
+## 4. Global Agent Skills
+
+Upstream GitHub sources, local global install paths (`~/.gemini/config/skills/`), and sync/update commands for Antigravity design and diagramming skills are documented in [AGENT-SKILLS.md](./AGENT-SKILLS.md).
