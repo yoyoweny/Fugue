@@ -15,6 +15,7 @@
     "test": "vitest run",
     "evals": "pnpm --filter @fugue/evals test",
     "security:scan": "bash scripts/check-hygiene.sh",
+    "check:structure": "node scripts/check-structure.mjs",
     "remote:sync": "bash scripts/remote-dev.sh sync",
     "remote:verify": "bash scripts/remote-dev.sh verify"
   },

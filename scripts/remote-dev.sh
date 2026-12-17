@@ -76,6 +76,7 @@ case "$ACTION" in
     ;;
   verify)
     bash "$ROOT_DIR/scripts/check-hygiene.sh"
+    node "$ROOT_DIR/scripts/check-structure.mjs"
     sync_sources
     run_remote "pnpm install && pnpm build && pnpm typecheck && pnpm test"
     pull_lockfile

@@ -20,6 +20,9 @@ jobs:
       - name: Open-source secret & privacy hygiene check
         run: bash scripts/check-hygiene.sh
 
+      - name: Structure & god-file ratchet gate
+        run: node scripts/check-structure.mjs
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
