@@ -74,23 +74,15 @@
     "packages/knowledge/src/knn-worker-pool.ts": 500,
     "packages/knowledge/src/store.ts": 1978,
     "packages/orchestrator/src/checkpoint-manager.ts": 582,
-    "packages/orchestrator/src/cloud-connector.ts": 3831,
     "packages/orchestrator/src/collab-tools.ts": 495,
     "packages/orchestrator/src/daemon-main.ts": 1703,
     "packages/orchestrator/src/fork-rewind-service.ts": 525,
-    "packages/orchestrator/src/gateway.ts": 3736,
     "packages/orchestrator/src/interaction-registry.ts": 543,
     "packages/orchestrator/src/legacy-migration.ts": 673,
-    "packages/orchestrator/src/orchestrator.ts": 1669,
     "packages/orchestrator/src/peer-tools.ts": 487,
     "packages/orchestrator/src/provider-vault.ts": 1524,
-    "packages/orchestrator/src/rpc/kb-rpc.ts": 572,
-    "packages/orchestrator/src/rpc/project-rpc.ts": 695,
     "packages/orchestrator/src/runtime-config.ts": 1485,
-    "packages/orchestrator/src/session-host.ts": 5266,
     "packages/orchestrator/src/skills-manager.ts": 1067,
-    "packages/orchestrator/src/store.ts": 3664,
-    "packages/orchestrator/src/swarm-engine.ts": 2013,
     "packages/orchestrator/src/workspace-inspector.ts": 1185,
     "packages/orchestrator/src/worktree-manager.ts": 874,
     "services/cloud/src/oauth-providers.ts": 657,
@@ -103,7 +95,6 @@
     "mobile/src/screens/settings/VoiceHapticsScreen.tsx"
   ],
   "knownLegacyDomainRefs": [
-    "apps/desktop/src/state/workbench-store.ts",
-    "packages/orchestrator/src/cloud-connector.ts"
+    "apps/desktop/src/state/workbench-store.ts"
   ]
 }

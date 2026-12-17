@@ -1,0 +1,257 @@
+import {
+  normalizeExecutionPermissionMode,
+  normalizeReasoningEffort,
+  type AgentInstanceSummary,
+  type AgentLifecycleState,
+  type AgentUpdateConfigRpcParams,
+  type ExecutionPermissionMode,
+  type ReasoningEffortLevel,
+  type WorkspaceIsolationMode
+} from '@fugue/protocol';
+import { asNumber, type DbConnection } from './db-connection.js';
+import { toAgentInstanceSummary } from './row-mappers.js';
+import type { InterruptedAgentClaim, SqlRow } from './types.js';
+
+export class AgentsRepo {
+  constructor(private readonly conn: DbConnection) {}
+
+  insertAgent(agent: AgentInstanceSummary): AgentInstanceSummary {
+    this.conn
+      .prepare(
+        `INSERT INTO agents (
+          agent_id, project_id, display_name, engine_type, model_id,
+          isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, archived_at, lifecycle_state, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        agent.agentId,
+        agent.projectId,
+        agent.displayName,
+        agent.engineType,
+        agent.modelId,
+        agent.isolationMode,
+        agent.baseBranch ?? null,
+        agent.worktreePath ?? null,
+        agent.worktreeBranch ?? null,
+        agent.reasoningEffort ?? null,
+        agent.permissionMode ?? null,
+        agent.archivedAt ?? null,
+        agent.lifecycleState,
+        agent.createdAt
+      );
+    return { ...agent };
+  }
+
+  getAgent(agentId: string): AgentInstanceSummary | undefined {
+    const row = this.conn
+      .prepare(
+        `SELECT agent_id, project_id, display_name, engine_type, model_id,
+                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, archived_at, lifecycle_state, created_at
+           FROM agents
+          WHERE agent_id = ?`
+      )
+      .get(agentId) as SqlRow | undefined;
+    return row ? toAgentInstanceSummary(row) : undefined;
+  }
+
+  listProjectAgents(projectId: string): AgentInstanceSummary[] {
+    const rows = this.conn
+      .prepare(
+        `SELECT agent_id, project_id, display_name, engine_type, model_id,
+                isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, archived_at, lifecycle_state, created_at
+           FROM agents
+          WHERE project_id = ?
+          ORDER BY created_at DESC, agent_id DESC`
+      )
+      .all(projectId) as SqlRow[];
+    return rows.map(toAgentInstanceSummary);
+  }
+
+  /**
+   * Resets any stale `WORKING` or `AWAITING_APPROVAL` rows left behind by an unclean
+   * daemon shutdown back to `WAITING` on startup.
+   */
+  resetStaleAgentStates(): number {
+    const res = this.conn
+      .prepare(
+        `UPDATE agents
+            SET lifecycle_state = 'WAITING'
+          WHERE lifecycle_state IN ('WORKING', 'AWAITING_APPROVAL')`
+      )
+      .run();
+    return Number(res.changes);
+  }
+
+  /**
+   * Atomically claims all agents left in `WORKING` or `AWAITING_APPROVAL` before an app update
+   * or daemon restart, transitions them to `WAITING` in SQLite, and returns their prior state
+   * and latest persisted activity timestamp so `AgentSessionHost` can seamlessly auto-resume
+   * eligible recent runs.
+   */
+  claimInterruptedAgents(): InterruptedAgentClaim[] {
+    return this.conn.withTransaction(() => {
+      const rows = this.conn
+        .prepare(
+          `SELECT a.*,
+                  (SELECT MAX(sm.created_at) FROM session_messages sm WHERE sm.agent_id = a.agent_id) AS latest_msg_at,
+                  (SELECT MAX(el.created_at) FROM event_log el WHERE el.project_id = a.project_id AND el.agent_id = a.agent_id) AS latest_event_at
+             FROM agents a
+            WHERE a.lifecycle_state IN ('WORKING', 'AWAITING_APPROVAL')
+            ORDER BY a.created_at ASC, a.agent_id ASC`
+        )
+        .all() as SqlRow[];
+
+      if (rows.length === 0) {
+        return [];
+      }
+
+      this.conn
+        .prepare(
+          `UPDATE agents
+              SET lifecycle_state = 'WAITING'
+            WHERE lifecycle_state IN ('WORKING', 'AWAITING_APPROVAL')`
+        )
+        .run();
+
+      return rows.map((row) => {
+        const previous = toAgentInstanceSummary(row);
+        const previousLifecycleState =
+          previous.lifecycleState === 'AWAITING_APPROVAL' ? 'AWAITING_APPROVAL' : 'WORKING';
+        const latestMsgAt =
+          row.latest_msg_at !== null && row.latest_msg_at !== undefined
+            ? asNumber(row.latest_msg_at, 'latest_msg_at')
+            : undefined;
+        const latestEventAt =
+          row.latest_event_at !== null && row.latest_event_at !== undefined
+            ? asNumber(row.latest_event_at, 'latest_event_at')
+            : undefined;
+        const latestMessageCreatedAt =
+          latestMsgAt !== undefined && latestEventAt !== undefined
+            ? Math.max(latestMsgAt, latestEventAt)
+            : (latestMsgAt ?? latestEventAt);
+        return {
+          agent: {
+            ...previous,
+            lifecycleState: 'WAITING'
+          },
+          previousLifecycleState,
+          ...(latestMessageCreatedAt !== undefined ? { latestMessageCreatedAt } : {})
+        };
+      });
+    });
+  }
+
+  updateAgentLifecycleState(
+    agentId: string,
+    lifecycleState: AgentLifecycleState
+  ): AgentInstanceSummary | undefined {
+    this.conn
+      .prepare('UPDATE agents SET lifecycle_state = ? WHERE agent_id = ?')
+      .run(lifecycleState, agentId);
+    return this.getAgent(agentId);
+  }
+
+  updateAgentWorktree(
+    agentId: string,
+    params: {
+      isolationMode: WorkspaceIsolationMode;
+      worktreePath?: string | null;
+      worktreeBranch?: string | null;
+    }
+  ): AgentInstanceSummary | undefined {
+    this.conn
+      .prepare(
+        `UPDATE agents
+            SET isolation_mode = ?,
+                worktree_path = ?,
+                worktree_branch = ?
+          WHERE agent_id = ?`
+      )
+      .run(
+        params.isolationMode,
+        params.worktreePath ?? null,
+        params.worktreeBranch ?? null,
+        agentId
+      );
+    return this.getAgent(agentId);
+  }
+
+  updateAgentConfig(
+    params: AgentUpdateConfigRpcParams,
+    now = Date.now()
+  ): AgentInstanceSummary | undefined {
+    const existing = this.getAgent(params.agentId);
+    if (!existing) {
+      return undefined;
+    }
+
+    const nextDisplayName = params.displayName ?? existing.displayName;
+    const nextEngineType = params.engineType ?? existing.engineType;
+    const nextModelId = params.modelId ?? existing.modelId;
+    const nextIsolationMode = params.isolationMode ?? existing.isolationMode;
+    const nextReasoningEffort: ReasoningEffortLevel | undefined =
+      params.reasoningEffort !== undefined
+        ? normalizeReasoningEffort(params.reasoningEffort)
+        : existing.reasoningEffort;
+    const nextPermissionMode: ExecutionPermissionMode | undefined =
+      params.permissionMode !== undefined
+        ? normalizeExecutionPermissionMode(params.permissionMode)
+        : existing.permissionMode;
+    const nextArchivedAt: number | null =
+      params.archived === true
+        ? (existing.archivedAt ?? now)
+        : params.archived === false
+          ? null
+          : (existing.archivedAt ?? null);
+
+    this.conn
+      .prepare(
+        `UPDATE agents
+            SET display_name = ?,
+                engine_type = ?,
+                model_id = ?,
+                isolation_mode = ?,
+                reasoning_effort = ?,
+                permission_mode = ?,
+                archived_at = ?
+          WHERE agent_id = ?`
+      )
+      .run(
+        nextDisplayName,
+        nextEngineType,
+        nextModelId,
+        nextIsolationMode,
+        nextReasoningEffort ?? null,
+        nextPermissionMode ?? null,
+        nextArchivedAt,
+        params.agentId
+      );
+
+    return this.getAgent(params.agentId);
+  }
+
+  deleteAgent(agentId: string): boolean {
+    return this.conn.withTransaction(() => {
+      if (!this.getAgent(agentId)) {
+        return false;
+      }
+      // Explicitly null/clean all referencing tables and purge agent event/message history.
+      this.conn
+        .prepare('UPDATE collab_groups SET lead_agent_id = NULL WHERE lead_agent_id = ?')
+        .run(agentId);
+      this.conn
+        .prepare('UPDATE blackboard_tasks SET assignee_agent_id = NULL WHERE assignee_agent_id = ?')
+        .run(agentId);
+      this.conn
+        .prepare('UPDATE board_messages SET author_agent_id = NULL WHERE author_agent_id = ?')
+        .run(agentId);
+      this.conn.prepare('DELETE FROM agent_board_cursors WHERE agent_id = ?').run(agentId);
+      this.conn.prepare('DELETE FROM collab_group_members WHERE agent_id = ?').run(agentId);
+      this.conn.prepare('DELETE FROM swarm_sessions WHERE coordinator_agent_id = ?').run(agentId);
+      this.conn.prepare('DELETE FROM session_messages WHERE agent_id = ?').run(agentId);
+      this.conn.prepare('DELETE FROM event_log WHERE agent_id = ?').run(agentId);
+      const res = this.conn.prepare('DELETE FROM agents WHERE agent_id = ?').run(agentId);
+      return Number(res.changes) > 0;
+    });
+  }
+}

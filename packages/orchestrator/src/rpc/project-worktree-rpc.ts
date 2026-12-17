@@ -1,0 +1,218 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  AgentInspectDeleteSafetyRpcResult,
+  AgentInstanceSummary,
+  ProjectWorkspace
+} from '@fugue/protocol';
+import type { ModelRegistry } from '@fugue/providers';
+import type { GatewaySessionController, RpcMethodHandler } from '../gateway.js';
+import {
+  OrchestratorValidationError,
+  type LocalWorkspaceOrchestrator
+} from '../orchestrator.js';
+import type { LocalProviderVault } from '../provider-vault.js';
+import type { RuntimeSettingsStore } from '../runtime-config.js';
+import { GitWorktreeManager, inspectGitRepository } from '../worktree-manager.js';
+
+export interface ProjectRpcRegistrationContext {
+  registerMethod: (method: string, handler: RpcMethodHandler) => void;
+  orchestrator: LocalWorkspaceOrchestrator;
+  worktreeManager: GitWorktreeManager;
+  sessionHost?: GatewaySessionController;
+  providerVault?: LocalProviderVault;
+  runtimeSettings?: RuntimeSettingsStore;
+  modelRegistry?: ModelRegistry;
+  generalWorkspaceRoot?: string;
+}
+
+export function summarizeWorktreeUnsafety(safety: AgentInspectDeleteSafetyRpcResult): string {
+  const parts: string[] = [];
+  if (safety.uninspectable) {
+    parts.push('worktree directory or Git metadata could not be inspected safely');
+  }
+  if (safety.dirtyFiles.length > 0) {
+    const preview = safety.dirtyFiles.slice(0, 5).join(', ');
+    const extra = safety.dirtyFiles.length > 5 ? ` (+${safety.dirtyFiles.length - 5} more)` : '';
+    parts.push(`${safety.dirtyFiles.length} modified/staged file(s): ${preview}${extra}`);
+  }
+  if (safety.untrackedFiles.length > 0) {
+    const preview = safety.untrackedFiles.slice(0, 5).join(', ');
+    const extra =
+      safety.untrackedFiles.length > 5 ? ` (+${safety.untrackedFiles.length - 5} more)` : '';
+    parts.push(`${safety.untrackedFiles.length} untracked file(s): ${preview}${extra}`);
+  }
+  if (safety.unmergedCommitCount > 0) {
+    parts.push(`${safety.unmergedCommitCount} unmerged commit(s)`);
+  }
+  return parts.length > 0 ? parts.join('; ') : 'uncommitted or unmerged local changes detected';
+}
+
+export async function inspectAgentWorktreeDeleteSafety(
+  orchestrator: LocalWorkspaceOrchestrator,
+  worktreeManager: GitWorktreeManager,
+  agent: AgentInstanceSummary
+): Promise<AgentInspectDeleteSafetyRpcResult> {
+  if (!agent.worktreePath || agent.worktreePath.trim().length === 0) {
+    return {
+      agentId: agent.agentId,
+      hasWorktree: false,
+      safeToDelete: true,
+      dirtyFiles: [],
+      untrackedFiles: [],
+      unmergedCommitCount: 0
+    };
+  }
+
+  const project = orchestrator.store.getProject(agent.projectId);
+  if (!project) {
+    return {
+      agentId: agent.agentId,
+      hasWorktree: true,
+      safeToDelete: false,
+      dirtyFiles: [],
+      untrackedFiles: [],
+      unmergedCommitCount: 0,
+      uninspectable: true,
+      worktreePath: agent.worktreePath,
+      ...(agent.worktreeBranch ? { branchName: agent.worktreeBranch } : {})
+    };
+  }
+
+  const safety = await worktreeManager.inspectWorktreeSafety({
+    workspaceRoot: project.workspaceRoot,
+    worktreePath: agent.worktreePath,
+    ...(agent.worktreeBranch ? { branchName: agent.worktreeBranch } : {}),
+    ...(agent.baseBranch ? { baseRef: agent.baseBranch } : {})
+  });
+
+  const safeToDelete =
+    !safety.hasUncommittedChanges &&
+    safety.trackedDirtyFiles.length === 0 &&
+    safety.untrackedFiles.length === 0 &&
+    safety.unmergedCommitCount === 0 &&
+    !safety.uninspectable;
+
+  return {
+    agentId: agent.agentId,
+    hasWorktree: true,
+    safeToDelete,
+    dirtyFiles: [...safety.trackedDirtyFiles],
+    untrackedFiles: [...safety.untrackedFiles],
+    unmergedCommitCount: safety.unmergedCommitCount,
+    ...(safety.uninspectable ? { uninspectable: true } : {}),
+    worktreePath: agent.worktreePath,
+    ...(agent.worktreeBranch ? { branchName: agent.worktreeBranch } : {})
+  };
+}
+
+export async function provisionAgentGitWorktree(params: {
+  worktreeManager: GitWorktreeManager;
+  providerVault?: LocalProviderVault;
+  project: ProjectWorkspace;
+  aliasPrefix: string;
+  baseRef?: string;
+  actionLabel: 'enable' | 'switch';
+  checkVaultOutsideWorkspace?: boolean;
+}): Promise<{ worktreePath: string; branchName: string; currentBranch?: string }> {
+  const gitInfo = await inspectGitRepository(params.project.workspaceRoot);
+  if (
+    !gitInfo.isGitRepo ||
+    gitInfo.worktreeSupported === false ||
+    gitInfo.branches.length === 0
+  ) {
+    const verb =
+      params.actionLabel === 'enable'
+        ? 'Cannot enable git_worktree isolation'
+        : 'Cannot switch agent to git_worktree isolation';
+    throw new OrchestratorValidationError(
+      `${verb}: workspace must be a Git repository root with at least one commit.`
+    );
+  }
+  const rawAlias = `${params.aliasPrefix}-${randomUUID().slice(0, 6)}`;
+  const safeAlias = /[a-zA-Z0-9]/.test(rawAlias)
+    ? rawAlias
+    : `agent-${randomUUID().slice(0, 8)}`;
+  try {
+    const wt = await params.worktreeManager.createWorktree({
+      projectId: params.project.projectId,
+      workspaceRoot: params.project.workspaceRoot,
+      alias: safeAlias,
+      baseRef: params.baseRef ?? gitInfo.currentBranch
+    });
+    if (params.checkVaultOutsideWorkspace) {
+      params.providerVault?.assertOutsideWorkspace(wt.worktreePath);
+    }
+    return {
+      worktreePath: wt.worktreePath,
+      branchName: wt.branchName,
+      ...(gitInfo.currentBranch ? { currentBranch: gitInfo.currentBranch } : {})
+    };
+  } catch (err) {
+    if (err instanceof OrchestratorValidationError) {
+      throw err;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new OrchestratorValidationError(
+      `Failed to provision git_worktree isolation: ${detail}`
+    );
+  }
+}
+
+export async function detachAgentWorktreeForSharedTree(params: {
+  worktreeManager: GitWorktreeManager;
+  project: ProjectWorkspace;
+  agent: AgentInstanceSummary;
+  forceWorktreeRemoval: boolean;
+}): Promise<void> {
+  const { worktreeManager, project, agent, forceWorktreeRemoval } = params;
+  if (!agent.worktreePath) {
+    return;
+  }
+  if (!forceWorktreeRemoval) {
+    const safety = await worktreeManager.inspectWorktreeSafety({
+      workspaceRoot: project.workspaceRoot,
+      worktreePath: agent.worktreePath,
+      ...(agent.worktreeBranch ? { branchName: agent.worktreeBranch } : {}),
+      ...(agent.baseBranch ? { baseRef: agent.baseBranch } : {})
+    });
+    if (safety.hasUncommittedChanges || safety.unmergedCommitCount > 0) {
+      const reasons: string[] = [];
+      if (safety.uninspectable) {
+        reasons.push('worktree directory could not be inspected cleanly');
+      }
+      if (safety.dirtyFiles.length > 0) {
+        const preview = safety.dirtyFiles.slice(0, 5).join(', ');
+        const extra =
+          safety.dirtyFiles.length > 5 ? ` (+${safety.dirtyFiles.length - 5} more)` : '';
+        reasons.push(`${safety.dirtyFiles.length} uncommitted file(s): ${preview}${extra}`);
+      }
+      if (safety.unmergedCommitCount > 0) {
+        const baseLabel = safety.baseRefUsed ?? agent.baseBranch ?? 'HEAD';
+        reasons.push(
+          `${safety.unmergedCommitCount} unmerged commit(s) ahead of "${baseLabel}"`
+        );
+      }
+      throw new OrchestratorValidationError(
+        `Refusing to remove dirty git worktree "${agent.worktreePath}" when switching to shared_tree (${reasons.join('; ')}). Commit, merge, or stash your changes first, or retry with forceWorktreeRemoval: true to discard them.`
+      );
+    }
+  }
+  try {
+    await worktreeManager.removeWorktree({
+      workspaceRoot: project.workspaceRoot,
+      worktreePath: agent.worktreePath,
+      ...(agent.worktreeBranch ? { branchName: agent.worktreeBranch } : {}),
+      force: forceWorktreeRemoval,
+      deleteBranch: true
+    });
+  } catch (err) {
+    if (!forceWorktreeRemoval) {
+      const detail = err instanceof Error ? err.message : String(err);
+      if (!/is not registered under project repo|not a Git repository/i.test(detail)) {
+        throw new OrchestratorValidationError(
+          `Failed to safely remove git worktree when switching to shared_tree: ${detail}`
+        );
+      }
+    }
+  }
+}

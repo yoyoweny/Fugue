@@ -1,0 +1,337 @@
+import type {
+  AgentInstanceSummary,
+  CanonicalMessage,
+  EventEnvelope,
+  ExecutionPermissionPolicy,
+  ReasoningEffortLevel,
+  Tier0AnchorStore,
+  TraceRecorder
+} from '@fugue/protocol';
+import type { InteractionRegistry } from '../interaction-registry.js';
+import {
+  OrchestratorNotFoundError,
+  OrchestratorValidationError,
+  type LocalWorkspaceOrchestrator
+} from '../orchestrator.js';
+import {
+  buildBridgeDispatchRequest,
+  classifyBridgeFailure,
+  finalizeBridgeSessionTranscript,
+  streamBridgePrompt
+} from './bridge-helpers.js';
+import type { SessionBridgeRegistry } from './bridge-registry.js';
+import { createSessionApprovalHandler } from './interaction-bridge.js';
+import { buildUserContentBlocksForHost, cloneCanonicalMessages } from './message-helpers.js';
+import type {
+  AgentRunSummary,
+  AgentSessionState,
+  BridgeFailure,
+  BridgedAgentEngineType,
+  NativeRun,
+  RunContext
+} from './types.js';
+
+export interface BridgeDispatcherDeps {
+  readonly orchestrator: LocalWorkspaceOrchestrator;
+  readonly bridges: SessionBridgeRegistry;
+  readonly anchors: Tier0AnchorStore;
+  readonly trace: TraceRecorder;
+  readonly interactions: InteractionRegistry;
+  readonly pendingDirectoryScopes: Map<string, string>;
+  readonly enableBridgeFallbackToNative: boolean;
+  readonly nowFn: () => number;
+  readonly getPermissionPolicy?: () => ExecutionPermissionPolicy;
+  readonly getOrCreateSession: (agentId: string) => AgentSessionState;
+  readonly resolveEffectiveReasoningEffort: (
+    agent: AgentInstanceSummary,
+    overrideEffort?: ReasoningEffortLevel
+  ) => ReasoningEffortLevel | undefined;
+  readonly prepareNativeRun: (
+    context: RunContext,
+    fallbackModelId?: string
+  ) => Promise<NativeRun>;
+  readonly executeNativeRun: (
+    context: RunContext,
+    nativeRun: NativeRun
+  ) => Promise<AgentRunSummary>;
+}
+
+async function prepareBridgeFallback(
+  deps: BridgeDispatcherDeps,
+  context: RunContext,
+  engine: BridgedAgentEngineType,
+  failure: BridgeFailure,
+  hasAssistantText: boolean
+): Promise<NativeRun | undefined> {
+  if (context.controller.signal.aborted || failure.reason === 'error') return undefined;
+  if (failure.reason === 'quota_exhausted') {
+    deps.bridges.markQuotaExhausted(engine);
+  }
+  if (!deps.enableBridgeFallbackToNative || hasAssistantText) return undefined;
+  try {
+    const preferredFallback = deps.bridges.resolveBridgeFallbackModelId(engine);
+    return await deps.prepareNativeRun(context, preferredFallback);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function executeBridgeRun(
+  deps: BridgeDispatcherDeps,
+  context: RunContext,
+  engineType: BridgedAgentEngineType
+): Promise<AgentRunSummary> {
+  const { project, agent, session, runId, controller, params, effectiveWorkspaceRoot, groupId } =
+    context;
+  const bridge = deps.bridges.get(engineType);
+  const scope = { projectId: project.projectId, agentId: agent.agentId, runId, groupId };
+  const recordedEvents: EventEnvelope[] = [];
+  const record = async (
+    payload: EventEnvelope['payload'],
+    timestamp?: number,
+    eventGroup = groupId
+  ) => {
+    const event = deps.orchestrator.recordEvent({
+      ...scope,
+      groupId: eventGroup,
+      payload,
+      timestamp
+    });
+    recordedEvents.push(event);
+    await deps.trace.appendEvent(event);
+  };
+
+  let endedPaused = false;
+  let nativeCompleted = false;
+  let finished = false;
+  let bridgeFinalStatus: 'completed' | 'aborted' | 'failed' = 'completed';
+  let bridgeTokensDelta = 0;
+  let assistantThinking = '';
+  let assistantText = '';
+  let retry: { native: NativeRun; failure: BridgeFailure } | undefined;
+  const emittedBridgeApprovalResolutions = new Set<string>();
+  const baseTurn =
+    context.priorCanonicalMessages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
+  const userMessageId =
+    context.prePersistedUserMessageId ||
+    params.clientMessageId?.trim() ||
+    `${runId}_msg_user_${baseTurn}`;
+  const userMessage: CanonicalMessage = {
+    id: userMessageId,
+    role: 'user',
+    turnIndex: baseTurn,
+    blocks: buildUserContentBlocksForHost(params.prompt, params.attachments, params.fileAttachments),
+    createdAt: deps.nowFn()
+  };
+
+  const ensureUserMessageRecorded = async (): Promise<void> => {
+    if (context.userMessageRecorded) return;
+    context.userMessageRecorded = true;
+    if (context.suppressUserMessageEvent) return;
+    await record({
+      type: 'message.user',
+      messageId: userMessage.id,
+      turn: baseTurn,
+      text: params.prompt,
+      source: context.userMessageSource === 'wakeup' ? 'wakeup' : 'user',
+      ...(params.attachments && params.attachments.length > 0
+        ? { attachments: params.attachments.map((a) => ({ ...a })) }
+        : {}),
+      ...(params.fileAttachments && params.fileAttachments.length > 0
+        ? { fileAttachments: params.fileAttachments.map((f) => ({ ...f })) }
+        : {})
+    });
+  };
+
+  await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+  try {
+    if (deps.enableBridgeFallbackToNative && !controller.signal.aborted) {
+      const failure = await deps.bridges.bridgePreflight(engineType, bridge, controller.signal);
+      if (failure) {
+        const native = await prepareBridgeFallback(deps, context, engineType, failure, false);
+        if (native) retry = { native, failure };
+      }
+    }
+
+    if (!retry && !controller.signal.aborted) {
+      if (!bridge) {
+        throw new OrchestratorValidationError(
+          `No ExternalRuntimeBridge registered for engineType "${engineType}" (agent "${agent.agentId}").`
+        );
+      }
+      session.messages.push(userMessage);
+      const bridgeApprovalHandler = createSessionApprovalHandler(
+        {
+          orchestrator: deps.orchestrator,
+          interactions: deps.interactions,
+          pendingDirectoryScopes: deps.pendingDirectoryScopes,
+          getOrCreateSession: deps.getOrCreateSession
+        },
+        controller.signal,
+        effectiveWorkspaceRoot
+      );
+      const bridgeParams = await buildBridgeDispatchRequest({
+        orchestrator: deps.orchestrator,
+        bridges: deps.bridges,
+        bridge,
+        engineType,
+        context,
+        scope,
+        effectiveReasoningEffort: deps.resolveEffectiveReasoningEffort(
+          agent,
+          params.reasoningEffort
+        ),
+        getPermissionPolicy: deps.getPermissionPolicy,
+        loadStateCard: (pId, aId) => deps.anchors.loadStateCard?.(pId, aId) ?? Promise.resolve(undefined),
+        approvalHandler: bridgeApprovalHandler
+      });
+
+      for await (const env of streamBridgePrompt(bridge, bridgeParams)) {
+        const abortedFrame =
+          !('error' in env) &&
+          env.payload.type === 'run.finished' &&
+          env.payload.status === 'aborted';
+        if (controller.signal.aborted && !abortedFrame) break;
+        const failure =
+          'error' in env
+            ? classifyBridgeFailure(
+                env.error instanceof Error ? env.error.message : String(env.error)
+              )
+            : env.payload.type === 'run.finished' && env.payload.status === 'failed'
+              ? classifyBridgeFailure(env.payload.error ?? '')
+              : undefined;
+        if (failure) {
+          const native = await prepareBridgeFallback(
+            deps,
+            context,
+            engineType,
+            failure,
+            !!(assistantText.trim() || assistantThinking.trim())
+          );
+          if (controller.signal.aborted) break;
+          if (native) {
+            retry = { native, failure };
+            break;
+          }
+        }
+        if ('error' in env) throw env.error;
+
+        const payload = env.payload;
+        if (payload.type !== 'run.started') {
+          await ensureUserMessageRecorded();
+        }
+
+        if (payload.type === 'message.delta') {
+          if (payload.channel === 'thinking') assistantThinking += payload.delta;
+          else if (payload.channel === 'text') assistantText += payload.delta;
+        } else if (payload.type === 'tool.approval_required') {
+          deps.interactions.ensurePendingApprovalEntry(
+            {
+              projectId: env.projectId,
+              agentId: env.agentId,
+              runId: env.runId,
+              callId: payload.callId,
+              toolName: payload.toolName,
+              args: payload.args
+            },
+            controller.signal
+          );
+          await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'AWAITING_APPROVAL');
+        } else if (payload.type === 'tool.approval_resolved') {
+          emittedBridgeApprovalResolutions.add(payload.callId);
+          await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+        } else if (payload.type === 'plan.updated') {
+          try {
+            deps.orchestrator.store.upsertAgentPlan(project.projectId, payload.plan);
+          } catch {
+            // Best-effort ACP plan persistence
+          }
+        } else if (payload.type === 'tool.started' || payload.type === 'turn.llm_request') {
+          await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+        } else if (payload.type === 'run.paused') {
+          endedPaused = true;
+          await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'PAUSED');
+        }
+        await record(payload, env.timestamp, env.groupId);
+        if (payload.type === 'run.finished') {
+          finished = true;
+          bridgeFinalStatus = payload.status;
+          bridgeTokensDelta =
+            payload.totalUsage.inputTokens +
+            payload.totalUsage.cacheReadTokens +
+            payload.totalUsage.cacheWriteTokens +
+            payload.totalUsage.outputTokens;
+          break;
+        }
+      }
+    }
+
+    if (!finished && controller.signal.aborted) {
+      retry = undefined;
+      endedPaused = false;
+      bridgeFinalStatus = 'aborted';
+      if (recordedEvents.length > 0) await ensureUserMessageRecorded();
+      await record({
+        type: 'run.finished',
+        status: 'aborted',
+        totalUsage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }
+      });
+    }
+    if (retry) {
+      const nativeRunId = recordedEvents.length ? `${runId}_fallback` : runId;
+      if (session.activeRun) session.activeRun.nativeRunId = nativeRunId;
+      await record({
+        type: 'bridge.fallback',
+        fromEngine: engineType,
+        toModelId: retry.native.model.id,
+        ...retry.failure
+      });
+      if (session.messages.at(-1) === userMessage) session.messages.pop();
+      const nativeContext: RunContext = { ...context, runId: nativeRunId };
+      try {
+        const result = await deps.executeNativeRun(nativeContext, retry.native);
+        nativeCompleted = true;
+        return { ...result, runId, events: [...recordedEvents, ...result.events] };
+      } finally {
+        if (nativeContext.userMessageRecorded) context.userMessageRecorded = true;
+      }
+    }
+  } finally {
+    await deps.interactions.cleanupPendingApprovalsForRun(
+      project.projectId,
+      agent.agentId,
+      runId,
+      groupId,
+      emittedBridgeApprovalResolutions
+    );
+    if (!retry) {
+      finalizeBridgeSessionTranscript({
+        orchestrator: deps.orchestrator,
+        context,
+        engineType,
+        baseTurn,
+        userMessage,
+        assistantThinking,
+        assistantText,
+        finished,
+        endedPaused,
+        nativeCompleted,
+        bridgeFinalStatus,
+        bridgeTokensDelta,
+        nowFn: deps.nowFn
+      });
+    }
+    if (!endedPaused && !nativeCompleted) {
+      await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((err) => {
+        if (!(err instanceof OrchestratorNotFoundError)) throw err;
+      });
+    }
+  }
+
+  return {
+    ...scope,
+    events: recordedEvents,
+    messages: cloneCanonicalMessages(session.messages),
+    finalLifecycleState: endedPaused ? 'PAUSED' : 'WAITING'
+  };
+}

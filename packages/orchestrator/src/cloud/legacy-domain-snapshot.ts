@@ -1,0 +1,256 @@
+import type {
+  AgentInstanceSummary,
+  CanonicalMessage,
+  CloudSyncDomain,
+  EmbeddingProviderConfig,
+  ExecutionPermissionPolicy,
+  GeneralUserPreferences,
+  ProviderModelConfigItem
+} from '@fugue/protocol';
+import {
+  GENERAL_WORKSPACE_PROJECT_ID,
+  type LocalWorkspaceOrchestrator
+} from '../orchestrator.js';
+import type { LocalProviderVault } from '../provider-vault.js';
+import type { RuntimeSettingsStore } from '../runtime-config.js';
+import type { SkillsManager } from '../skills-manager.js';
+import { stripCanonicalMessagesForSync } from './e2ee-helpers.js';
+import { isRecord, type StandaloneSyncedAgentRecord } from './types.js';
+
+export interface LegacyDomainSnapshotContext {
+  orchestrator: LocalWorkspaceOrchestrator;
+  providerVault: LocalProviderVault;
+  runtimeSettings?: RuntimeSettingsStore;
+  skillsManager?: SkillsManager;
+  onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
+  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
+}
+
+export async function captureDomainSnapshot(
+  ctx: LegacyDomainSnapshotContext,
+  domain: CloudSyncDomain
+): Promise<unknown> {
+  if (domain === 'providers_and_models') {
+    return {
+      credentials: ctx.providerVault.exportSyncCredentials(),
+      configuredModels: ctx.runtimeSettings?.listConfiguredModels() ?? [],
+      ...(ctx.runtimeSettings
+        ? { embeddingConfig: ctx.runtimeSettings.getEmbeddingConfig() }
+        : {})
+    };
+  }
+
+  if (domain === 'skills_and_memory') {
+    if (!ctx.skillsManager) {
+      return { skills: [], globalMemory: '' };
+    }
+    const listed = await ctx.skillsManager.listSkills({ scope: 'global' });
+    const detailedSkills = [];
+    for (const summary of listed.skills) {
+      const detail = await ctx.skillsManager
+        .getSkill({ id: summary.id })
+        .then((r) => r.skill)
+        .catch(() => undefined);
+      if (detail) {
+        detailedSkills.push({
+          slug: detail.slug,
+          name: detail.name,
+          description: detail.description,
+          enabled: detail.enabled,
+          content: detail.content
+        });
+      }
+    }
+    return {
+      skills: detailedSkills,
+      globalMemory: listed.globalMemory
+    };
+  }
+
+  if (domain === 'preferences') {
+    return {
+      generalPreferences: ctx.runtimeSettings?.getGeneralPreferences(),
+      permissionPolicy: ctx.runtimeSettings?.getPermissionPolicy()
+    };
+  }
+
+  // domain === 'standalone_sessions'
+  const standaloneAgents = ctx.orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
+  const sessions: StandaloneSyncedAgentRecord[] = standaloneAgents.map((agent) => {
+    const stripped = stripCanonicalMessagesForSync(
+      ctx.orchestrator.store.listAgentMessages(agent.agentId)
+    );
+    const cleanMessages: CanonicalMessage[] = stripped.map((entry, idx) => ({
+      id: entry.messageId,
+      role: entry.role,
+      turnIndex: idx,
+      blocks: [{ type: 'text', text: entry.text }],
+      createdAt: entry.createdAtMs
+    }));
+    return {
+      agent,
+      messages: cleanMessages
+    };
+  });
+  return { sessions };
+}
+
+export async function applyDomainSnapshot(
+  ctx: LegacyDomainSnapshotContext,
+  domain: CloudSyncDomain,
+  rawPayload: unknown
+): Promise<void> {
+  if (!isRecord(rawPayload)) {
+    return;
+  }
+
+  if (domain === 'providers_and_models') {
+    if (isRecord(rawPayload.credentials)) {
+      await ctx.providerVault.importSyncCredentials(
+        rawPayload.credentials as { accounts?: Record<string, unknown> }
+      );
+    }
+    if (ctx.runtimeSettings && Array.isArray(rawPayload.configuredModels)) {
+      for (const item of rawPayload.configuredModels) {
+        if (isRecord(item) && typeof item.modelId === 'string') {
+          const saved = await ctx.runtimeSettings
+            .upsertConfiguredModel(item as unknown as ProviderModelConfigItem)
+            .catch(() => undefined);
+          if (saved) {
+            ctx.onModelConfigSynced?.(saved, false);
+          }
+        }
+      }
+    }
+    if (ctx.runtimeSettings && isRecord(rawPayload.embeddingConfig)) {
+      const emb = rawPayload.embeddingConfig as unknown as EmbeddingProviderConfig;
+      if (typeof emb.mode === 'string') {
+        await ctx.runtimeSettings
+          .updateEmbeddingConfig({
+            mode: emb.mode,
+            ...(emb.baseUrl !== undefined ? { baseUrl: emb.baseUrl } : {}),
+            ...(emb.model !== undefined ? { model: emb.model } : {}),
+            ...(emb.credentialProviderId !== undefined
+              ? { credentialProviderId: emb.credentialProviderId }
+              : {}),
+            ...(emb.dimensions !== undefined ? { dimensions: emb.dimensions } : {})
+          })
+          .catch(() => undefined);
+      }
+    }
+    return;
+  }
+
+  if (domain === 'skills_and_memory') {
+    if (!ctx.skillsManager) {
+      return;
+    }
+    if (Array.isArray(rawPayload.skills)) {
+      for (const sk of rawPayload.skills) {
+        if (isRecord(sk) && typeof sk.name === 'string' && typeof sk.content === 'string') {
+          await ctx.skillsManager
+            .upsertSkill({
+              ...(typeof sk.slug === 'string' ? { slug: sk.slug } : {}),
+              name: sk.name,
+              ...(typeof sk.description === 'string' ? { description: sk.description } : {}),
+              scope: 'global',
+              ...(typeof sk.enabled === 'boolean' ? { enabled: sk.enabled } : {}),
+              content: sk.content
+            })
+            .catch(() => undefined);
+        }
+      }
+    }
+    if (typeof rawPayload.globalMemory === 'string' && rawPayload.globalMemory.trim().length > 0) {
+      const localMem = await ctx.skillsManager.readMemory('global');
+      if (localMem.trim().length === 0 || localMem !== rawPayload.globalMemory) {
+        await ctx.skillsManager
+          .updateMemory({
+            scope: 'global',
+            content: rawPayload.globalMemory
+          })
+          .catch(() => undefined);
+      }
+    }
+    return;
+  }
+
+  if (domain === 'preferences') {
+    if (ctx.runtimeSettings && isRecord(rawPayload.generalPreferences)) {
+      await ctx.runtimeSettings
+        .updateGeneralPreferences(
+          rawPayload.generalPreferences as Partial<GeneralUserPreferences>
+        )
+        .catch(() => undefined);
+    }
+    if (ctx.runtimeSettings && isRecord(rawPayload.permissionPolicy)) {
+      await ctx.runtimeSettings
+        .updatePermissionPolicy(
+          rawPayload.permissionPolicy as Partial<ExecutionPermissionPolicy>
+        )
+        .catch(() => undefined);
+    }
+    return;
+  }
+
+  // domain === 'standalone_sessions'
+  if (
+    Array.isArray(rawPayload.sessions) &&
+    ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)
+  ) {
+    for (const entry of rawPayload.sessions) {
+      if (!isRecord(entry) || !isRecord(entry.agent) || !Array.isArray(entry.messages)) {
+        continue;
+      }
+      const remoteAgent = entry.agent as unknown as AgentInstanceSummary;
+      const remoteMessages = entry.messages as CanonicalMessage[];
+      if (
+        typeof remoteAgent.agentId !== 'string' ||
+        !remoteAgent.agentId.trim() ||
+        typeof remoteAgent.displayName !== 'string' ||
+        typeof remoteAgent.modelId !== 'string'
+      ) {
+        continue;
+      }
+      const existing = ctx.orchestrator.store.getAgent(remoteAgent.agentId);
+      if (!existing) {
+        await ctx.orchestrator
+          .createAgent({
+            agentId: remoteAgent.agentId,
+            projectId: GENERAL_WORKSPACE_PROJECT_ID,
+            displayName: remoteAgent.displayName,
+            engineType: remoteAgent.engineType ?? 'native',
+            modelId: remoteAgent.modelId,
+            isolationMode: 'shared_tree',
+            lifecycleState: 'WAITING',
+            ...(remoteAgent.reasoningEffort !== undefined
+              ? { reasoningEffort: remoteAgent.reasoningEffort }
+              : {}),
+            ...(remoteAgent.permissionMode !== undefined
+              ? { permissionMode: remoteAgent.permissionMode }
+              : {})
+          })
+          .catch(() => undefined);
+        if (remoteAgent.archivedAt !== undefined) {
+          ctx.orchestrator.store.updateAgentConfig(
+            { agentId: remoteAgent.agentId, archived: true },
+            remoteAgent.archivedAt
+          );
+        }
+      }
+      const localMessages = ctx.orchestrator.store.listAgentMessages(remoteAgent.agentId);
+      if (
+        ctx.orchestrator.store.getAgent(remoteAgent.agentId) &&
+        remoteMessages.length > localMessages.length
+      ) {
+        ctx.orchestrator.store.replaceAgentMessages({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: remoteAgent.agentId,
+          messages: remoteMessages,
+          modelId: remoteAgent.modelId
+        });
+        ctx.onStandaloneSessionSynced?.(remoteAgent.agentId, remoteMessages);
+      }
+    }
+  }
+}

@@ -1,0 +1,260 @@
+import {
+  buildScopedModelKey,
+  type CloudSyncItemKind,
+  type SyncedConversationMessagePayload
+} from '@fugue/protocol';
+import {
+  GENERAL_WORKSPACE_PROJECT_ID,
+  type LocalWorkspaceOrchestrator
+} from '../orchestrator.js';
+import type { LocalProviderVault } from '../provider-vault.js';
+import type { RuntimeSettingsStore } from '../runtime-config.js';
+import type { SkillsManager } from '../skills-manager.js';
+import { captureConversationMetaPayload } from './delta-apply-events.js';
+import { compareLwwTimestamps, stripCanonicalMessagesForSync } from './e2ee-helpers.js';
+import type { CloudStateStore } from './state-store.js';
+import {
+  computePayloadDigest,
+  itemCompositeKey,
+  type LwwVersionStamp,
+  type PendingOutboxEventEntry,
+  type PendingOutboxItemEntry
+} from './types.js';
+
+export interface DeltaOutboxBuffers {
+  pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
+  pendingEventOutbox: PendingOutboxEventEntry[];
+  pendingOutboxEventIds: Set<string>;
+}
+
+export interface DeltaLocalDiffContext {
+  orchestrator: LocalWorkspaceOrchestrator;
+  providerVault: LocalProviderVault;
+  runtimeSettings?: RuntimeSettingsStore;
+  skillsManager?: SkillsManager;
+  stateStore: CloudStateStore;
+  outbox: DeltaOutboxBuffers;
+}
+
+export function stageItemIfChanged(
+  stateStore: CloudStateStore,
+  outbox: DeltaOutboxBuffers,
+  itemKind: CloudSyncItemKind,
+  itemKey: string,
+  payload: unknown,
+  options?: { deleted?: boolean; explicitTsMs?: number }
+): void {
+  const meta = stateStore.current;
+  const composite = itemCompositeKey(itemKind, itemKey);
+  const deleted = options?.deleted === true;
+  const digest = deleted ? '__deleted__' : computePayloadDigest(payload);
+  if (
+    !deleted &&
+    meta.itemDigests[composite] === digest &&
+    !outbox.pendingItemOutbox.has(composite)
+  ) {
+    return;
+  }
+  if (deleted && !(composite in meta.itemDigests) && !(composite in meta.itemVersions)) {
+    return;
+  }
+
+  const calibratedTsMs = options?.explicitTsMs ?? stateStore.nextCalibratedTimestampMs();
+  const stamp: LwwVersionStamp = {
+    calibratedTsMs,
+    deviceId: meta.deviceId
+  };
+  const existingStamp = meta.itemVersions[composite];
+  if (existingStamp && compareLwwTimestamps(stamp, existingStamp) <= 0) {
+    stamp.calibratedTsMs = existingStamp.calibratedTsMs + 1;
+    stateStore.bumpLastIssuedCalibratedTsMs(stamp.calibratedTsMs);
+  }
+
+  meta.itemVersions[composite] = stamp;
+  if (deleted) {
+    delete meta.itemDigests[composite];
+  } else {
+    meta.itemDigests[composite] = digest;
+  }
+
+  outbox.pendingItemOutbox.set(composite, {
+    itemKind,
+    itemKey,
+    calibratedTsMs: stamp.calibratedTsMs,
+    deviceId: meta.deviceId,
+    ...(deleted ? { deleted: true } : {}),
+    payload,
+    digest
+  });
+}
+
+export function stageConversationEvent(
+  stateStore: CloudStateStore,
+  outbox: DeltaOutboxBuffers,
+  entry: PendingOutboxEventEntry
+): void {
+  if (
+    stateStore.hasAppliedEventId(entry.eventId) ||
+    outbox.pendingOutboxEventIds.has(entry.eventId)
+  ) {
+    return;
+  }
+  outbox.pendingOutboxEventIds.add(entry.eventId);
+  outbox.pendingEventOutbox.push(entry);
+}
+
+export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promise<void> {
+  const { orchestrator, providerVault, runtimeSettings, skillsManager, stateStore, outbox } = ctx;
+  const meta = stateStore.current;
+
+  // 1. Providers
+  const exportedCreds = providerVault.exportSyncCredentials();
+  const currentProviderKeys = new Set<string>();
+  for (const [accountId, cred] of Object.entries(exportedCreds.accounts)) {
+    currentProviderKeys.add(accountId);
+    stageItemIfChanged(stateStore, outbox, 'provider', accountId, cred);
+  }
+  for (const composite of Object.keys(meta.itemDigests)) {
+    if (composite.startsWith('provider:')) {
+      const key = composite.slice('provider:'.length);
+      if (!currentProviderKeys.has(key)) {
+        stageItemIfChanged(stateStore, outbox, 'provider', key, { deleted: true }, { deleted: true });
+      }
+    }
+  }
+
+  // 2. Models & 3. Preferences
+  if (runtimeSettings) {
+    const currentModelKeys = new Set<string>();
+    for (const item of runtimeSettings.listConfiguredModels()) {
+      const key = buildScopedModelKey({
+        modelId: item.modelId,
+        providerId: item.providerId,
+        provider: item.provider,
+        dialect: item.dialect,
+        baseUrl: item.baseUrl
+      });
+      currentModelKeys.add(key);
+      stageItemIfChanged(stateStore, outbox, 'model', key, item);
+    }
+    for (const composite of Object.keys(meta.itemDigests)) {
+      if (composite.startsWith('model:')) {
+        const key = composite.slice('model:'.length);
+        if (!currentModelKeys.has(key)) {
+          stageItemIfChanged(stateStore, outbox, 'model', key, { modelId: key }, { deleted: true });
+        }
+      }
+    }
+
+    stageItemIfChanged(stateStore, outbox, 'preference', 'general', {
+      generalPreferences: runtimeSettings.getGeneralPreferences()
+    });
+    stageItemIfChanged(stateStore, outbox, 'preference', 'permissions', {
+      permissionPolicy: runtimeSettings.getPermissionPolicy()
+    });
+    stageItemIfChanged(stateStore, outbox, 'preference', 'embedding', {
+      embeddingConfig: runtimeSettings.getEmbeddingConfig()
+    });
+  }
+
+  // 4. Skills & Memory
+  if (skillsManager) {
+    const listed = await skillsManager.listSkills({ scope: 'global' });
+    const currentSkillKeys = new Set<string>();
+    for (const summary of listed.skills) {
+      const detail = await skillsManager
+        .getSkill({ id: summary.id })
+        .then((r) => r.skill)
+        .catch(() => undefined);
+      if (detail) {
+        currentSkillKeys.add(detail.slug);
+        stageItemIfChanged(stateStore, outbox, 'skill', detail.slug, {
+          slug: detail.slug,
+          name: detail.name,
+          description: detail.description,
+          enabled: detail.enabled,
+          content: detail.content
+        });
+      }
+    }
+    for (const composite of Object.keys(meta.itemDigests)) {
+      if (composite.startsWith('skill:')) {
+        const slug = composite.slice('skill:'.length);
+        if (!currentSkillKeys.has(slug)) {
+          stageItemIfChanged(stateStore, outbox, 'skill', slug, { slug }, { deleted: true });
+        }
+      }
+    }
+
+    stageItemIfChanged(stateStore, outbox, 'memory', 'global', {
+      content: listed.globalMemory
+    });
+  }
+
+  // 5. Standalone Conversations & Stripped Messages (`__general__`)
+  const standaloneAgents = orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
+  const activeConvIds = new Set<string>();
+  for (const agent of standaloneAgents) {
+    activeConvIds.add(agent.agentId);
+    if (!meta.syncedConversationIds.includes(agent.agentId)) {
+      meta.syncedConversationIds.push(agent.agentId);
+    }
+    const metaPayload = captureConversationMetaPayload(orchestrator, agent);
+    if (metaPayload) {
+      stageItemIfChanged(stateStore, outbox, 'conversation_meta', agent.agentId, metaPayload);
+    }
+
+    const stripped = stripCanonicalMessagesForSync(
+      orchestrator.store.listAgentMessages(agent.agentId)
+    );
+    for (const entry of stripped) {
+      if (stateStore.hasAppliedEventId(entry.messageId)) {
+        continue;
+      }
+      const calibratedTsMs =
+        Number.isFinite(entry.createdAtMs) && entry.createdAtMs > 0
+          ? entry.createdAtMs
+          : stateStore.nextCalibratedTimestampMs();
+      const msgPayload: SyncedConversationMessagePayload = {
+        messageId: entry.messageId,
+        conversationId: agent.agentId,
+        role: entry.role,
+        text: entry.text,
+        modelId: agent.modelId,
+        calibratedTsMs,
+        sourceDeviceId: meta.deviceId
+      };
+      stageConversationEvent(stateStore, outbox, {
+        eventId: entry.messageId,
+        conversationId: agent.agentId,
+        eventType: entry.role === 'user' ? 'message.user' : 'message.assistant_result',
+        calibratedTsMs,
+        deviceId: meta.deviceId,
+        payload: msgPayload
+      });
+    }
+  }
+
+  for (const prevConvId of [...meta.syncedConversationIds]) {
+    if (!activeConvIds.has(prevConvId)) {
+      meta.syncedConversationIds = meta.syncedConversationIds.filter((id) => id !== prevConvId);
+      const delTs = stateStore.nextCalibratedTimestampMs();
+      stageItemIfChanged(
+        stateStore,
+        outbox,
+        'conversation_meta',
+        prevConvId,
+        { conversationId: prevConvId, deleted: true },
+        { deleted: true, explicitTsMs: delTs }
+      );
+      stageConversationEvent(stateStore, outbox, {
+        eventId: `conv_del_${prevConvId}_${delTs}`,
+        conversationId: prevConvId,
+        eventType: 'conversation.deleted',
+        calibratedTsMs: delTs,
+        deviceId: meta.deviceId,
+        payload: { conversationId: prevConvId, calibratedTsMs: delTs }
+      });
+    }
+  }
+}

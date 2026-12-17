@@ -1,0 +1,335 @@
+import type { CloudDeviceSummary, CloudRelayFrame, EventEnvelope } from '@fugue/protocol';
+import { OrchestratorValidationError } from '../orchestrator.js';
+import { decryptE2eeEnvelope, encryptE2eeEnvelope } from './e2ee-helpers.js';
+import { normalizeRemoteDeviceSummary } from './http-client.js';
+import type { CloudStateStore } from './state-store.js';
+import {
+  BLOCKED_RELAY_RPC_METHODS,
+  BLOCKED_RELAY_RPC_PREFIXES,
+  isRecord,
+  type UnlockedE2eeState
+} from './types.js';
+
+export interface PendingRemoteRpcEntry {
+  resolve: (result: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export interface RelayFrameHandlerContext {
+  stateStore: CloudStateStore;
+  nowFn: () => number;
+  getUnlockedE2ee: () => UnlockedE2eeState | undefined;
+  sendRelayFrame: (frame: CloudRelayFrame) => void;
+  setRemoteDevices: (devices: CloudDeviceSummary[]) => void;
+  handleSyncDeltaFrame: (frame: Extract<CloudRelayFrame, { type: 'sync.delta' }>) => void;
+  pendingRemoteRpcs: Map<string, PendingRemoteRpcEntry>;
+  onRemoteRelayEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
+  getDispatchLocalRpc: () =>
+    | ((method: string, params: Record<string, unknown>) => Promise<unknown>)
+    | undefined;
+}
+
+export function buildOutboundRelayEventFrame(params: {
+  envelope: EventEnvelope;
+  deviceId: string;
+  unlocked?: UnlockedE2eeState;
+  calibratedNowMs: number;
+}): CloudRelayFrame {
+  if (params.unlocked) {
+    return {
+      type: 'relay.event',
+      sourceDeviceId: params.deviceId,
+      encryptedPayload: encryptE2eeEnvelope({
+        payload: params.envelope,
+        key: params.unlocked.key,
+        kdfSaltBase64: params.unlocked.kdfSaltBase64,
+        keyFingerprint: params.unlocked.keyFingerprint,
+        revision: 1,
+        deviceId: params.deviceId,
+        now: params.calibratedNowMs
+      })
+    };
+  }
+  return {
+    type: 'relay.event',
+    sourceDeviceId: params.deviceId,
+    envelope: params.envelope
+  };
+}
+
+export async function handleIncomingRelayFrame(
+  ctx: RelayFrameHandlerContext,
+  rawJson: string
+): Promise<void> {
+  let frame: CloudRelayFrame;
+  try {
+    frame = JSON.parse(rawJson) as CloudRelayFrame;
+  } catch {
+    return;
+  }
+  if (!isRecord(frame) || typeof frame.type !== 'string') {
+    return;
+  }
+
+  const deviceId = ctx.stateStore.getDeviceId();
+
+  if (frame.type === 'relay.ping') {
+    if (typeof frame.serverTimeMs === 'number') {
+      ctx.stateStore.updateClockOffsetFromServerTime(frame.serverTimeMs);
+    }
+    try {
+      ctx.sendRelayFrame({
+        type: 'relay.pong',
+        ts: frame.ts,
+        serverTimeMs: ctx.stateStore.calibratedNowMs()
+      });
+    } catch {
+      // Ignore
+    }
+    return;
+  }
+
+  if (frame.type === 'relay.pong') {
+    if (typeof frame.serverTimeMs === 'number') {
+      const now = ctx.nowFn();
+      const midpoint =
+        typeof frame.ts === 'number' && frame.ts > 0 && frame.ts <= now
+          ? frame.ts + (now - frame.ts) / 2
+          : now;
+      ctx.stateStore.updateClockOffsetFromServerTime(frame.serverTimeMs, midpoint);
+    }
+    return;
+  }
+
+  if (frame.type === 'relay.presence') {
+    if (Array.isArray(frame.devices)) {
+      ctx.setRemoteDevices(
+        frame.devices
+          .map(normalizeRemoteDeviceSummary)
+          .filter((d): d is CloudDeviceSummary => d !== undefined)
+      );
+    }
+    return;
+  }
+
+  if (frame.type === 'sync.delta') {
+    ctx.handleSyncDeltaFrame(frame);
+    return;
+  }
+
+  if (frame.type === 'relay.rpc_response') {
+    if (frame.targetDeviceId && frame.targetDeviceId !== deviceId) {
+      return;
+    }
+    const pending = ctx.pendingRemoteRpcs.get(frame.requestId);
+    if (!pending) {
+      return;
+    }
+    ctx.pendingRemoteRpcs.delete(frame.requestId);
+    clearTimeout(pending.timer);
+
+    const unlocked = ctx.getUnlockedE2ee();
+    if (frame.encryptedPayload) {
+      try {
+        const decrypted = await decryptE2eeEnvelope<{
+          ok: boolean;
+          result?: unknown;
+          error?: { code: number; message: string };
+        }>({
+          envelope: frame.encryptedPayload,
+          ...(unlocked
+            ? {
+                passphrase: unlocked.passphrase,
+                cachedKey: {
+                  key: unlocked.key,
+                  kdfSaltBase64: unlocked.kdfSaltBase64
+                }
+              }
+            : {})
+        });
+        if (!decrypted.payload.ok) {
+          pending.reject(
+            new OrchestratorValidationError(
+              decrypted.payload.error?.message ?? 'Remote Host Node RPC failed.'
+            )
+          );
+          return;
+        }
+        pending.resolve(decrypted.payload.result);
+      } catch (err) {
+        pending.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+      return;
+    }
+
+    if (!frame.ok) {
+      pending.reject(
+        new OrchestratorValidationError(frame.error?.message ?? 'Remote Host Node RPC failed.')
+      );
+      return;
+    }
+    pending.resolve(frame.result);
+    return;
+  }
+
+  if (frame.type === 'relay.event') {
+    if (frame.sourceDeviceId === deviceId) {
+      return;
+    }
+    if (frame.targetDeviceId && frame.targetDeviceId !== deviceId) {
+      return;
+    }
+    const unlocked = ctx.getUnlockedE2ee();
+    let envelope = frame.envelope;
+    if (!envelope && frame.encryptedPayload && unlocked) {
+      try {
+        const decrypted = await decryptE2eeEnvelope<
+          EventEnvelope | { envelope?: EventEnvelope }
+        >({
+          envelope: frame.encryptedPayload,
+          passphrase: unlocked.passphrase,
+          cachedKey: {
+            key: unlocked.key,
+            kdfSaltBase64: unlocked.kdfSaltBase64
+          }
+        });
+        const unwrapped = decrypted.payload;
+        envelope =
+          isRecord(unwrapped) && isRecord((unwrapped as { envelope?: unknown }).envelope)
+            ? (unwrapped as { envelope: EventEnvelope }).envelope
+            : (unwrapped as EventEnvelope);
+      } catch {
+        return;
+      }
+    }
+    if (envelope) {
+      ctx.onRemoteRelayEvent?.(frame.sourceDeviceId, envelope);
+    }
+    return;
+  }
+
+  if (frame.type === 'relay.rpc_request') {
+    if (frame.targetDeviceId !== deviceId) {
+      return;
+    }
+    const unlocked = ctx.getUnlockedE2ee();
+    const sendResponse = (payload: {
+      ok: boolean;
+      result?: unknown;
+      error?: { code: number; message: string };
+    }): void => {
+      try {
+        if (frame.encryptedPayload && unlocked) {
+          ctx.sendRelayFrame({
+            type: 'relay.rpc_response',
+            requestId: frame.requestId,
+            sourceDeviceId: deviceId,
+            targetDeviceId: frame.sourceDeviceId,
+            ok: payload.ok,
+            encryptedPayload: encryptE2eeEnvelope({
+              payload,
+              key: unlocked.key,
+              kdfSaltBase64: unlocked.kdfSaltBase64,
+              keyFingerprint: unlocked.keyFingerprint,
+              revision: 1,
+              deviceId,
+              now: ctx.stateStore.calibratedNowMs()
+            })
+          });
+          return;
+        }
+        ctx.sendRelayFrame({
+          type: 'relay.rpc_response',
+          requestId: frame.requestId,
+          sourceDeviceId: deviceId,
+          targetDeviceId: frame.sourceDeviceId,
+          ok: payload.ok,
+          ...(payload.result !== undefined ? { result: payload.result } : {}),
+          ...(payload.error !== undefined ? { error: payload.error } : {})
+        });
+      } catch {
+        // Ignore send errors on closed socket.
+      }
+    };
+
+    const dispatchLocalRpc = ctx.getDispatchLocalRpc();
+    if (!ctx.stateStore.isHostRelayEnabled() || !dispatchLocalRpc) {
+      sendResponse({
+        ok: false,
+        error: {
+          code: -32001,
+          message: 'Host Node remote relay is disabled on this desktop.'
+        }
+      });
+      return;
+    }
+
+    let method = frame.method;
+    let rpcParams: Record<string, unknown> = isRecord(frame.params) ? frame.params : {};
+
+    if (frame.encryptedPayload) {
+      if (!unlocked) {
+        sendResponse({
+          ok: false,
+          error: {
+            code: -32002,
+            message: 'E2EE_LOCKED: Target Host Node has not unlocked E2EE sync yet.'
+          }
+        });
+        return;
+      }
+      try {
+        const decrypted = await decryptE2eeEnvelope<{
+          method: string;
+          params?: unknown;
+        }>({
+          envelope: frame.encryptedPayload,
+          passphrase: unlocked.passphrase,
+          cachedKey: {
+            key: unlocked.key,
+            kdfSaltBase64: unlocked.kdfSaltBase64
+          }
+        });
+        method = decrypted.payload.method;
+        rpcParams = isRecord(decrypted.payload.params) ? decrypted.payload.params : {};
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: {
+            code: -32003,
+            message: err instanceof Error ? err.message : String(err)
+          }
+        });
+        return;
+      }
+    }
+
+    if (
+      BLOCKED_RELAY_RPC_METHODS.has(method) ||
+      BLOCKED_RELAY_RPC_PREFIXES.some((prefix) => method.startsWith(prefix))
+    ) {
+      sendResponse({
+        ok: false,
+        error: {
+          code: -32601,
+          message: `RPC method "${method}" is restricted from remote relay execution.`
+        }
+      });
+      return;
+    }
+
+    try {
+      const result = await dispatchLocalRpc(method, rpcParams);
+      sendResponse({ ok: true, result });
+    } catch (err) {
+      sendResponse({
+        ok: false,
+        error: {
+          code: -32000,
+          message: err instanceof Error ? err.message : String(err)
+        }
+      });
+    }
+  }
+}

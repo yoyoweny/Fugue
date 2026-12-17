@@ -1,0 +1,373 @@
+import path from 'node:path';
+import type {
+  CloudAuthProvider,
+  CloudCompleteOAuthRpcParams,
+  CloudCompleteOAuthRpcResult,
+  CloudConnectionStatus,
+  CloudCreatePairTokenRpcResult,
+  CloudDeviceSummary,
+  CloudGetStatusRpcResult,
+  CloudLanPairingInfo,
+  CloudLogoutRpcResult,
+  CloudProxyRemoteRpcParams,
+  CloudProxyRemoteRpcResult,
+  CloudRequestEmailCodeRpcParams,
+  CloudRequestEmailCodeRpcResult,
+  CloudRevokeDeviceRpcParams,
+  CloudRevokeDeviceRpcResult,
+  CloudSetHostRelayRpcParams,
+  CloudSetHostRelayRpcResult,
+  CloudStartOAuthRpcParams,
+  CloudStartOAuthRpcResult,
+  CloudSyncNowRpcResult,
+  CloudUnlockSyncRpcParams,
+  CloudUnlockSyncRpcResult,
+  CloudVerifyEmailRpcParams,
+  CloudVerifyEmailRpcResult
+} from '@fugue/protocol';
+import { CloudAuthClient } from './auth-client.js';
+import { CloudE2eeSyncEngine } from './e2ee-sync-engine.js';
+import { CloudHttpClient } from './http-client.js';
+import { CloudRelayTunnel } from './relay-tunnel.js';
+import { CloudStateStore } from './state-store.js';
+import {
+  DEFAULT_OAUTH_PROVIDERS,
+  detectHostPlatform,
+  normalizeServerUrl,
+  resolveDefaultCloudServerUrl,
+  type CloudConnectorOptions,
+  type RelayWebSocketLike
+} from './types.js';
+
+/**
+ * Local daemon Cloud Lock-Free Delta Sync, Zero-Knowledge E2EE & Host-Node Relay Connector (`v0.8.0`).
+ */
+export class CloudConnector {
+  private readonly appVersion: string;
+  private readonly getDeviceEnginesFn?: CloudConnectorOptions['getDeviceEngines'];
+  private readonly getActiveRunCountFn?: () => number;
+  private getLanPairingInfoFn?: (deviceName: string) => CloudLanPairingInfo | undefined;
+  private dispatchLocalRpcFn?: (
+    method: string,
+    params: Record<string, unknown>
+  ) => Promise<unknown>;
+
+  private readonly stateStore: CloudStateStore;
+  private readonly httpClient: CloudHttpClient;
+  private readonly syncEngine: CloudE2eeSyncEngine;
+  private readonly relayTunnel: CloudRelayTunnel;
+  private readonly authClient: CloudAuthClient;
+
+  private readonly availableOAuthProviders: CloudAuthProvider[] = [...DEFAULT_OAUTH_PROVIDERS];
+  private remoteDevices: CloudDeviceSummary[] = [];
+  private lastError?: string;
+  private closed = false;
+  private readonly unsubscribeOrchestratorEvents: () => void;
+
+  constructor(options: CloudConnectorOptions) {
+    const defaultUrl = normalizeServerUrl(
+      options.defaultServerUrl,
+      resolveDefaultCloudServerUrl()
+    );
+    const filePath = path.resolve(options.dataDir, 'cloud-state.json');
+    const nowFn = options.now ?? Date.now;
+    const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+    const webSocketFactory =
+      options.webSocketFactory ??
+      ((url) => {
+        const GlobalWs = (
+          globalThis as unknown as { WebSocket?: new (u: string) => RelayWebSocketLike }
+        ).WebSocket;
+        if (!GlobalWs) {
+          throw new Error('Global WebSocket runtime is unavailable in this Node.js process.');
+        }
+        return new GlobalWs(url);
+      });
+
+    this.appVersion = options.appVersion ?? '0.8.0';
+    this.getDeviceEnginesFn = options.getDeviceEngines;
+    this.getActiveRunCountFn = options.getActiveRunCount;
+    this.getLanPairingInfoFn = options.getLanPairingInfo;
+    this.dispatchLocalRpcFn = options.dispatchLocalRpc;
+
+    this.stateStore = new CloudStateStore(filePath, defaultUrl, nowFn);
+    this.httpClient = new CloudHttpClient({
+      providerVault: options.providerVault,
+      stateStore: this.stateStore,
+      fetchImpl,
+      nowFn
+    });
+
+    this.syncEngine = new CloudE2eeSyncEngine({
+      orchestrator: options.orchestrator,
+      providerVault: options.providerVault,
+      runtimeSettings: options.runtimeSettings,
+      skillsManager: options.skillsManager,
+      stateStore: this.stateStore,
+      httpClient: this.httpClient,
+      isClosed: () => this.closed,
+      setLastError: (err) => {
+        this.lastError = err;
+      },
+      ensureRelayConnected: () => this.relayTunnel.ensureRelayConnected(),
+      buildStatusSnapshot: () => this.buildStatusSnapshot(),
+      onStandaloneSessionSynced: options.onStandaloneSessionSynced,
+      onModelConfigSynced: options.onModelConfigSynced
+    });
+
+    this.relayTunnel = new CloudRelayTunnel({
+      stateStore: this.stateStore,
+      httpClient: this.httpClient,
+      webSocketFactory,
+      nowFn,
+      isClosed: () => this.closed,
+      getUnlockedE2ee: () => this.syncEngine.getUnlockedE2ee(),
+      setLastError: (err) => {
+        this.lastError = err;
+      },
+      buildSelfDeviceSummary: () => this.buildSelfDeviceSummary(),
+      setRemoteDevices: (devices) => {
+        this.remoteDevices = devices;
+      },
+      handleSyncDeltaFrame: (frame) => this.syncEngine.handleIncomingSyncDeltaFrame(frame),
+      onRemoteRelayEvent: options.onRemoteRelayEvent,
+      getDispatchLocalRpc: () => this.dispatchLocalRpcFn
+    });
+
+    this.authClient = new CloudAuthClient({
+      providerVault: options.providerVault,
+      stateStore: this.stateStore,
+      httpClient: this.httpClient,
+      setLastError: (err) => {
+        this.lastError = err;
+      },
+      resetDeltaSupport: () => this.syncEngine.resetDeltaSupport(),
+      refreshRemoteDevicesBestEffort: () => this.refreshRemoteDevicesBestEffort(),
+      removeRemoteDeviceLocally: (deviceId) => {
+        this.remoteDevices = this.remoteDevices.filter((dev) => dev.deviceId !== deviceId);
+      },
+      ensureRelayConnected: () => this.relayTunnel.ensureRelayConnected(),
+      onLogoutReset: () => {
+        this.relayTunnel.clearDemandAndDisconnect();
+        this.syncEngine.clearOnLogout();
+        this.remoteDevices = [];
+      },
+      buildStatusSnapshot: () => this.buildStatusSnapshot()
+    });
+
+    this.unsubscribeOrchestratorEvents = options.orchestrator.onEvent((envelope) => {
+      this.relayTunnel.forwardLiveEventOverRelay(envelope);
+      this.syncEngine.observeLocalEvent(envelope);
+    });
+
+    const existingSession = this.httpClient.safeGetCloudSession();
+    if (existingSession && this.stateStore.isHostRelayEnabled()) {
+      queueMicrotask(() => {
+        if (!this.closed) {
+          void this.relayTunnel.ensureRelayConnected().catch(() => undefined);
+        }
+      });
+    }
+  }
+
+  setLocalRpcDispatcher(
+    dispatcher: (method: string, params: Record<string, unknown>) => Promise<unknown>
+  ): void {
+    this.dispatchLocalRpcFn = dispatcher;
+  }
+
+  setLanPairingInfoProvider(
+    provider: (deviceName: string) => CloudLanPairingInfo | undefined
+  ): void {
+    this.getLanPairingInfoFn = provider;
+  }
+
+  getDeviceId(): string {
+    return this.stateStore.getDeviceId();
+  }
+
+  getDeviceName(): string {
+    return this.stateStore.getDeviceName();
+  }
+
+  isHostRelayEnabled(): boolean {
+    return this.stateStore.isHostRelayEnabled();
+  }
+
+  getClockOffsetMs(): number {
+    return this.stateStore.getClockOffsetMs();
+  }
+
+  calibratedNowMs(): number {
+    return this.stateStore.calibratedNowMs();
+  }
+
+  async calibrateClock(serverUrl?: string): Promise<number> {
+    return this.httpClient.calibrateClock(serverUrl);
+  }
+
+  getPendingOutboxCount(): number {
+    return this.syncEngine.getPendingOutboxCount();
+  }
+
+  private async buildSelfDeviceSummary(): Promise<CloudDeviceSummary> {
+    const engines = (await this.getDeviceEnginesFn?.()) ?? [];
+    const activeRunCount = this.getActiveRunCountFn?.() ?? 0;
+    return {
+      deviceId: this.stateStore.getDeviceId(),
+      name: this.stateStore.getDeviceName(),
+      platform: detectHostPlatform(),
+      isHostNode: this.stateStore.isHostRelayEnabled(),
+      online: true,
+      lastSeenAt: this.stateStore.calibratedNowMs(),
+      activeRunCount,
+      engines,
+      appVersion: this.appVersion
+    };
+  }
+
+  private async buildStatusSnapshot(): Promise<CloudConnectionStatus> {
+    const meta = this.stateStore.current;
+    const session = this.httpClient.safeGetCloudSession();
+    const serverUrl = session?.serverUrl ?? meta.serverUrl;
+    const selfDevice = await this.buildSelfDeviceSummary();
+    const mergedDevices: CloudDeviceSummary[] = [];
+    if (session) {
+      mergedDevices.push(selfDevice);
+      for (const dev of this.remoteDevices) {
+        if (dev.deviceId !== selfDevice.deviceId) {
+          mergedDevices.push(dev);
+        }
+      }
+    }
+
+    const unlocked = this.syncEngine.getUnlockedE2ee();
+    const keyFingerprint = unlocked?.keyFingerprint ?? meta.keyFingerprint;
+    const lanPairing = this.getLanPairingInfoFn?.(meta.deviceName);
+
+    return {
+      loggedIn: Boolean(session),
+      serverUrl,
+      ...(session ? { user: session.user } : {}),
+      deviceId: meta.deviceId,
+      deviceName: meta.deviceName,
+      hostRelayEnabled: meta.hostRelayEnabled,
+      relayConnected: this.relayTunnel.isConnected(),
+      e2eeUnlocked: Boolean(unlocked),
+      ...(keyFingerprint !== undefined ? { keyFingerprint } : {}),
+      ...(meta.lastSyncedAt !== undefined ? { lastSyncedAt: meta.lastSyncedAt } : {}),
+      availableOAuthProviders: [...this.availableOAuthProviders],
+      devices: mergedDevices,
+      syncCursorSeq: meta.syncCursorSeq,
+      clockOffsetMs: meta.clockOffsetMs,
+      pendingOutboxCount: this.getPendingOutboxCount(),
+      ...(lanPairing !== undefined ? { lanPairing } : {}),
+      ...(this.lastError !== undefined ? { error: this.lastError } : {})
+    };
+  }
+
+  private async refreshRemoteDevicesBestEffort(): Promise<void> {
+    const fetched = await this.httpClient.fetchRemoteDevicesBestEffort();
+    if (fetched) {
+      this.remoteDevices = fetched;
+    }
+  }
+
+  async getStatus(): Promise<CloudGetStatusRpcResult> {
+    if (this.httpClient.safeGetCloudSession() && !this.relayTunnel.isConnected()) {
+      await this.refreshRemoteDevicesBestEffort();
+    }
+    return {
+      status: await this.buildStatusSnapshot()
+    };
+  }
+
+  async requestEmailCode(
+    params: CloudRequestEmailCodeRpcParams
+  ): Promise<CloudRequestEmailCodeRpcResult> {
+    return this.authClient.requestEmailCode(params);
+  }
+
+  async verifyEmail(params: CloudVerifyEmailRpcParams): Promise<CloudVerifyEmailRpcResult> {
+    return this.authClient.verifyEmail(params);
+  }
+
+  async startOAuth(params: CloudStartOAuthRpcParams): Promise<CloudStartOAuthRpcResult> {
+    return this.authClient.startOAuth(params);
+  }
+
+  async completeOAuth(params: CloudCompleteOAuthRpcParams): Promise<CloudCompleteOAuthRpcResult> {
+    return this.authClient.completeOAuth(params);
+  }
+
+  async createPairToken(): Promise<CloudCreatePairTokenRpcResult> {
+    return this.authClient.createPairToken();
+  }
+
+  async revokeDevice(params: CloudRevokeDeviceRpcParams): Promise<CloudRevokeDeviceRpcResult> {
+    return this.authClient.revokeDevice(params);
+  }
+
+  async logout(): Promise<CloudLogoutRpcResult> {
+    return this.authClient.logout();
+  }
+
+  async unlockSync(params: CloudUnlockSyncRpcParams): Promise<CloudUnlockSyncRpcResult> {
+    return this.syncEngine.unlockSync(params);
+  }
+
+  async syncNow(): Promise<CloudSyncNowRpcResult> {
+    return this.syncEngine.syncNow();
+  }
+
+  notifyLocalMutation(): void {
+    this.syncEngine.notifyLocalMutation();
+  }
+
+  async setHostRelay(params: CloudSetHostRelayRpcParams): Promise<CloudSetHostRelayRpcResult> {
+    const trimmedName = params.deviceName?.trim();
+    await this.stateStore.persistMetadata((draft) => {
+      draft.hostRelayEnabled = Boolean(params.enabled);
+      if (trimmedName && trimmedName.length > 0) {
+        draft.deviceName = trimmedName.slice(0, 80);
+      }
+    });
+
+    const session = this.httpClient.safeGetCloudSession();
+    if (session) {
+      if (this.stateStore.isHostRelayEnabled()) {
+        await this.relayTunnel.ensureRelayConnected().catch((err) => {
+          this.lastError = err instanceof Error ? err.message : String(err);
+        });
+        await this.relayTunnel.sendRelayHello();
+      } else if (this.relayTunnel.isConnected()) {
+        if (this.relayTunnel.hasClientDemand() || this.syncEngine.isUnlocked()) {
+          await this.relayTunnel.sendRelayHello();
+        } else {
+          this.relayTunnel.disconnectRelay();
+        }
+      }
+    } else if (!this.stateStore.isHostRelayEnabled()) {
+      this.relayTunnel.disconnectRelay();
+    }
+
+    return {
+      status: await this.buildStatusSnapshot()
+    };
+  }
+
+  async notifyCapabilitiesChanged(): Promise<void> {
+    return this.relayTunnel.notifyCapabilitiesChanged();
+  }
+
+  async proxyRemoteRpc(params: CloudProxyRemoteRpcParams): Promise<CloudProxyRemoteRpcResult> {
+    return this.relayTunnel.proxyRemoteRpc(params);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.unsubscribeOrchestratorEvents();
+    this.relayTunnel.disconnectRelay();
+    this.syncEngine.clearUnlockedOnClose();
+  }
+}
