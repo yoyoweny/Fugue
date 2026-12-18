@@ -1,0 +1,376 @@
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import type {
+  AgentInstanceSummary,
+  ChatFileAttachment,
+  ChatImageAttachment,
+  SessionExtractFileAttachmentRpcParams,
+  SessionExtractFileAttachmentRpcResult
+} from '@fugue/protocol';
+import { pickChatAttachments } from '../../services/desktop-bridge';
+import { inferFormatFromFileName } from '../../state/store-helpers';
+import type { NewChatDraftState, PersistedUnsentAttachments } from '../../state/workbench-store';
+import {
+  MAX_FILE_ATTACHMENTS,
+  MAX_IMAGE_ATTACHMENTS,
+  MAX_TEXT_FILE_EXTRACT_CHARS,
+  SUPPORTED_IMAGE_MIME_TYPES
+} from '../chat/ChatComposer';
+
+export interface UseComposerDraftStateParams {
+  composerKey: string;
+  composerRef: RefObject<HTMLTextAreaElement | null>;
+  activeAgent: AgentInstanceSummary | null;
+  newChatDraft: NewChatDraftState | null;
+  isDraftMode: boolean;
+  persistedDraftsByKey?: Readonly<Record<string, string>>;
+  persistedAttachmentsByKey?: Readonly<Record<string, PersistedUnsentAttachments>>;
+  onPersistDraft?: (composerKey: string, text: string) => void;
+  onPersistAttachments?: (composerKey: string, next: PersistedUnsentAttachments) => void;
+  pendingComposerInsert?: {
+    agentId: string;
+    text: string;
+    nonce: number;
+    mode?: 'append' | 'replace';
+  } | null;
+  onConsumeComposerInsert?: () => void;
+  composerFocusNonce: number;
+  onExtractFileAttachment?: (
+    params: SessionExtractFileAttachmentRpcParams
+  ) => Promise<SessionExtractFileAttachmentRpcResult | null>;
+  setSubmitError: (next: string | null) => void;
+}
+
+export function useComposerDraftState({
+  composerKey,
+  composerRef,
+  activeAgent,
+  newChatDraft,
+  isDraftMode,
+  persistedDraftsByKey,
+  persistedAttachmentsByKey,
+  onPersistDraft,
+  onPersistAttachments,
+  pendingComposerInsert,
+  onConsumeComposerInsert,
+  composerFocusNonce,
+  onExtractFileAttachment,
+  setSubmitError
+}: UseComposerDraftStateParams) {
+  const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>(() => ({
+    ...(persistedDraftsByKey ?? {})
+  }));
+  const [attachmentsByKey, setAttachmentsByKey] = useState<Record<string, ChatImageAttachment[]>>(
+    () => {
+      const seed: Record<string, ChatImageAttachment[]> = {};
+      if (persistedAttachmentsByKey) {
+        for (const [k, v] of Object.entries(persistedAttachmentsByKey)) {
+          if (v.images && v.images.length > 0) {
+            seed[k] = v.images;
+          }
+        }
+      }
+      return seed;
+    }
+  );
+  const [fileAttachmentsByKey, setFileAttachmentsByKey] = useState<
+    Record<string, ChatFileAttachment[]>
+  >(() => {
+    const seed: Record<string, ChatFileAttachment[]> = {};
+    if (persistedAttachmentsByKey) {
+      for (const [k, v] of Object.entries(persistedAttachmentsByKey)) {
+        if (v.files && v.files.length > 0) {
+          seed[k] = v.files;
+        }
+      }
+    }
+    return seed;
+  });
+
+  const draft = draftsByKey[composerKey] ?? '';
+  const attachments = attachmentsByKey[composerKey] ?? [];
+  const fileAttachments = fileAttachmentsByKey[composerKey] ?? [];
+
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const attachmentsByKeyRef = useRef(attachmentsByKey);
+  attachmentsByKeyRef.current = attachmentsByKey;
+  const fileAttachmentsByKeyRef = useRef(fileAttachmentsByKey);
+  fileAttachmentsByKeyRef.current = fileAttachmentsByKey;
+
+  useEffect(() => {
+    if (!persistedDraftsByKey) {
+      return;
+    }
+    const persisted = persistedDraftsByKey[composerKey];
+    if (persisted && !(composerKey in draftsByKey)) {
+      setDraftsByKey((prev) =>
+        composerKey in prev ? prev : { ...prev, [composerKey]: persisted }
+      );
+    }
+  }, [composerKey, draftsByKey, persistedDraftsByKey]);
+
+  useEffect(() => {
+    if (!persistedAttachmentsByKey) {
+      return;
+    }
+    const persisted = persistedAttachmentsByKey[composerKey];
+    if (!persisted) {
+      return;
+    }
+    if (persisted.images && persisted.images.length > 0 && !(composerKey in attachmentsByKey)) {
+      setAttachmentsByKey((prev) =>
+        composerKey in prev ? prev : { ...prev, [composerKey]: persisted.images! }
+      );
+    }
+    if (persisted.files && persisted.files.length > 0 && !(composerKey in fileAttachmentsByKey)) {
+      setFileAttachmentsByKey((prev) =>
+        composerKey in prev ? prev : { ...prev, [composerKey]: persisted.files! }
+      );
+    }
+  }, [attachmentsByKey, composerKey, fileAttachmentsByKey, persistedAttachmentsByKey]);
+
+  const setDraftForKey = useCallback(
+    (targetKey: string, next: string | ((prev: string) => string)) => {
+      setDraftsByKey((prev) => {
+        const current = prev[targetKey] ?? '';
+        const resolved = typeof next === 'function' ? next(current) : next;
+        if (resolved === current) {
+          return prev;
+        }
+        onPersistDraft?.(targetKey, resolved);
+        if (resolved.length === 0) {
+          if (!(targetKey in prev)) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[targetKey];
+          return copy;
+        }
+        return { ...prev, [targetKey]: resolved };
+      });
+    },
+    [onPersistDraft]
+  );
+
+  const setDraft = useCallback(
+    (next: string | ((prev: string) => string)) => setDraftForKey(composerKey, next),
+    [composerKey, setDraftForKey]
+  );
+
+  const setAttachmentsForKey = useCallback(
+    (
+      targetKey: string,
+      next: ChatImageAttachment[] | ((prev: ChatImageAttachment[]) => ChatImageAttachment[])
+    ) => {
+      setAttachmentsByKey((prev) => {
+        const current = prev[targetKey] ?? [];
+        const resolved = typeof next === 'function' ? next(current) : next;
+        onPersistAttachments?.(targetKey, {
+          ...(resolved.length > 0 ? { images: resolved } : {}),
+          ...((fileAttachmentsByKeyRef.current[targetKey]?.length ?? 0) > 0
+            ? { files: fileAttachmentsByKeyRef.current[targetKey] }
+            : {})
+        });
+        if (resolved.length === 0) {
+          if (!(targetKey in prev)) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[targetKey];
+          return copy;
+        }
+        return { ...prev, [targetKey]: resolved };
+      });
+    },
+    [onPersistAttachments]
+  );
+
+  const setAttachments = useCallback(
+    (next: ChatImageAttachment[] | ((prev: ChatImageAttachment[]) => ChatImageAttachment[])) =>
+      setAttachmentsForKey(composerKey, next),
+    [composerKey, setAttachmentsForKey]
+  );
+
+  const setFileAttachmentsForKey = useCallback(
+    (
+      targetKey: string,
+      next: ChatFileAttachment[] | ((prev: ChatFileAttachment[]) => ChatFileAttachment[])
+    ) => {
+      setFileAttachmentsByKey((prev) => {
+        const current = prev[targetKey] ?? [];
+        const resolved = typeof next === 'function' ? next(current) : next;
+        onPersistAttachments?.(targetKey, {
+          ...((attachmentsByKeyRef.current[targetKey]?.length ?? 0) > 0
+            ? { images: attachmentsByKeyRef.current[targetKey] }
+            : {}),
+          ...(resolved.length > 0 ? { files: resolved } : {})
+        });
+        if (resolved.length === 0) {
+          if (!(targetKey in prev)) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[targetKey];
+          return copy;
+        }
+        return { ...prev, [targetKey]: resolved };
+      });
+    },
+    [onPersistAttachments]
+  );
+
+  const setFileAttachments = useCallback(
+    (next: ChatFileAttachment[] | ((prev: ChatFileAttachment[]) => ChatFileAttachment[])) =>
+      setFileAttachmentsForKey(composerKey, next),
+    [composerKey, setFileAttachmentsForKey]
+  );
+
+  const handlePickNativeAttachments = useCallback(async (): Promise<boolean> => {
+    const picked = await pickChatAttachments();
+    if (picked.length === 0) {
+      return (
+        typeof window !== 'undefined' &&
+        Boolean(
+          (window as { fugueDesktop?: { pickChatAttachments?: unknown } }).fugueDesktop
+            ?.pickChatAttachments
+        )
+      );
+    }
+
+    const acceptedImages: ChatImageAttachment[] = [];
+    const acceptedFiles: ChatFileAttachment[] = [];
+    for (const item of picked) {
+      if (
+        item.kind === 'image' &&
+        item.contentBase64 &&
+        SUPPORTED_IMAGE_MIME_TYPES.has(item.mimeType as ChatImageAttachment['mimeType'])
+      ) {
+        acceptedImages.push({
+          id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+          mimeType: item.mimeType as ChatImageAttachment['mimeType'],
+          dataBase64: item.contentBase64,
+          fileName: item.fileName
+        });
+        continue;
+      }
+      if (item.content !== undefined && !item.isBinary) {
+        const truncated = item.content.length > MAX_TEXT_FILE_EXTRACT_CHARS;
+        acceptedFiles.push({
+          id: `file-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+          fileName: item.fileName,
+          mimeType: item.mimeType,
+          format: inferFormatFromFileName(item.fileName),
+          textContent: truncated ? item.content.slice(0, MAX_TEXT_FILE_EXTRACT_CHARS) : item.content,
+          sizeBytes: item.sizeBytes,
+          ...(truncated ? { truncated: true } : {})
+        });
+      } else if (onExtractFileAttachment) {
+        try {
+          const extracted = await onExtractFileAttachment({
+            fileName: item.fileName,
+            mimeType: item.mimeType,
+            ...(item.path ? { filePath: item.path } : {}),
+            ...(item.contentBase64 ? { contentBase64: item.contentBase64 } : {})
+          });
+          if (extracted?.attachment) {
+            acceptedFiles.push(extracted.attachment);
+          }
+        } catch (err) {
+          setSubmitError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+
+    if (acceptedImages.length > 0) {
+      setAttachments((prev) => [...prev, ...acceptedImages].slice(0, MAX_IMAGE_ATTACHMENTS));
+    }
+    if (acceptedFiles.length > 0) {
+      setFileAttachments((prev) => [...prev, ...acceptedFiles].slice(0, MAX_FILE_ATTACHMENTS));
+    }
+    if (acceptedImages.length > 0 || acceptedFiles.length > 0) {
+      setSubmitError(null);
+    }
+    return true;
+  }, [onExtractFileAttachment, setAttachments, setFileAttachments, setSubmitError]);
+
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) {
+      return;
+    }
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
+  }, [draft, composerKey, composerRef]);
+
+  useEffect(() => {
+    if (isDraftMode) {
+      composerRef.current?.focus();
+    }
+  }, [isDraftMode, newChatDraft?.projectId, composerRef]);
+
+  const consumedInsertNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!pendingComposerInsert || !activeAgent) {
+      return;
+    }
+    if (pendingComposerInsert.agentId !== activeAgent.agentId) {
+      return;
+    }
+    if (consumedInsertNonceRef.current === pendingComposerInsert.nonce) {
+      return;
+    }
+    consumedInsertNonceRef.current = pendingComposerInsert.nonce;
+    const isReplace = pendingComposerInsert.mode === 'replace';
+    const snippet = isReplace ? pendingComposerInsert.text : pendingComposerInsert.text.trim();
+    if (isReplace || snippet) {
+      const targetKey = `agent:${pendingComposerInsert.agentId}`;
+      setDraftForKey(targetKey, (prev) => {
+        if (isReplace) {
+          return snippet;
+        }
+        const existing = prev.trim();
+        return existing ? `${prev.trimEnd()}\n\n${snippet}` : snippet;
+      });
+      setSubmitError(null);
+      window.requestAnimationFrame(() => {
+        const el = composerRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      });
+    }
+    onConsumeComposerInsert?.();
+  }, [pendingComposerInsert, activeAgent, composerRef, onConsumeComposerInsert, setDraftForKey, setSubmitError]);
+
+  const lastHandledFocusNonceRef = useRef(composerFocusNonce);
+  useEffect(() => {
+    if (composerFocusNonce <= 0 || composerFocusNonce === lastHandledFocusNonceRef.current) {
+      return;
+    }
+    lastHandledFocusNonceRef.current = composerFocusNonce;
+    window.requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  }, [composerFocusNonce, composerRef]);
+
+  return {
+    draft,
+    draftRef,
+    attachments,
+    fileAttachments,
+    setDraft,
+    setDraftForKey,
+    setAttachments,
+    setAttachmentsForKey,
+    setFileAttachments,
+    setFileAttachmentsForKey,
+    handlePickNativeAttachments
+  };
+}

@@ -1,0 +1,367 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import type { ChatFileAttachment, ChatImageAttachment } from '@fugue/protocol';
+import { getMessages } from '../../i18n';
+import type { ArtifactPreviewLanguage } from '../../state/workbench-types';
+import {
+  dedupeDiffCards,
+  extractUserTurnEntries,
+  mapResolvedChoicesToMessages,
+  resolveWorkingStatusLabel
+} from './thread-metrics';
+import type { ChatStageProps } from './types';
+
+export const BACK_TO_BOTTOM_THRESHOLD_PX = 120;
+
+export interface UseStageControllerParams {
+  props: ChatStageProps;
+  composerKey: string;
+  hasAnyActiveModel: boolean;
+  scrollContainerRef: RefObject<HTMLDivElement | null>;
+  scrollEndRef: RefObject<HTMLDivElement | null>;
+  draftRef: RefObject<string>;
+  clearDraftForKey: (targetKey: string) => void;
+  setSubmitError: (next: string | null) => void;
+  setRewindConfirmMsgId: (next: string | null) => void;
+  setLightboxImage: (next: { src: string; alt: string } | null) => void;
+}
+
+export function useStageController({
+  props,
+  composerKey,
+  hasAnyActiveModel,
+  scrollContainerRef,
+  scrollEndRef,
+  draftRef,
+  clearDraftForKey,
+  setSubmitError,
+  setRewindConfirmMsgId,
+  setLightboxImage
+}: UseStageControllerParams) {
+  const {
+    locale,
+    activeAgent,
+    messages,
+    activeActivity,
+    diffs,
+    approvals,
+    pendingChoices = [],
+    resolvedChoices = [],
+    initialScrollTop,
+    onScrollTopChange,
+    onCompactSession,
+    onSendPrompt,
+    onRetryFailedMessage,
+    onForkFromMessage,
+    onRewindToMessage,
+    onOpenCitation,
+    onPreviewArtifact,
+    onOpenSettings,
+    onNewStandaloneChat
+  } = props;
+
+  const m = getMessages(locale);
+  const [submittingByKey, setSubmittingByKey] = useState<Record<string, boolean>>({});
+  const [busyMsgActionId, setBusyMsgActionId] = useState<string | null>(null);
+  const busyMsgActionRef = useRef(false);
+  const [showBackToBottom, setShowBackToBottom] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const isNearBottomRef = useRef(true);
+
+  const callbacksRef = useRef({
+    onOpenCitation,
+    onPreviewArtifact,
+    onOpenSettings,
+    onRetryFailedMessage,
+    onSendPrompt,
+    onForkFromMessage,
+    onRewindToMessage
+  });
+  callbacksRef.current = {
+    onOpenCitation,
+    onPreviewArtifact,
+    onOpenSettings,
+    onRetryFailedMessage,
+    onSendPrompt,
+    onForkFromMessage,
+    onRewindToMessage
+  };
+
+  const stableOnOpenCitation = useCallback(
+    (docId: string, startLine: number, endLine: number) =>
+      callbacksRef.current.onOpenCitation(docId, startLine, endLine),
+    []
+  );
+  const stableOnPreviewArtifact = useCallback(
+    (lang: ArtifactPreviewLanguage, code: string) =>
+      callbacksRef.current.onPreviewArtifact?.(lang, code),
+    []
+  );
+  const stableOnOpenLightbox = useCallback(
+    (src: string, alt: string) => setLightboxImage({ src, alt }),
+    [setLightboxImage]
+  );
+  const stableOnOpenSettings = useCallback(() => callbacksRef.current.onOpenSettings(), []);
+  const stableOnRetryError = useCallback((errorMsgId: string, prompt: string) => {
+    if (callbacksRef.current.onRetryFailedMessage) {
+      void callbacksRef.current.onRetryFailedMessage(errorMsgId, prompt);
+    } else {
+      void callbacksRef.current.onSendPrompt(prompt);
+    }
+  }, []);
+  const stableOnForkFromMessage = useCallback(
+    (messageId: string, meta?: { lastMessageId?: string; runId?: string }) => {
+      const handler = callbacksRef.current.onForkFromMessage;
+      if (!handler || busyMsgActionRef.current) return;
+      busyMsgActionRef.current = true;
+      setBusyMsgActionId(messageId);
+      setSubmitError(null);
+      void Promise.resolve(handler(messageId, meta))
+        .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)))
+        .finally(() => {
+          busyMsgActionRef.current = false;
+          setBusyMsgActionId((prev) => (prev === messageId ? null : prev));
+        });
+    },
+    [setSubmitError]
+  );
+  const executeRewindToMessage = useCallback(
+    (messageId: string, restoreFiles?: boolean) => {
+      const handler = callbacksRef.current.onRewindToMessage;
+      if (!handler || busyMsgActionRef.current) return;
+      busyMsgActionRef.current = true;
+      setBusyMsgActionId(messageId);
+      setSubmitError(null);
+      void Promise.resolve(
+        handler(messageId, draftRef.current ?? '', restoreFiles ? { restoreFiles: true } : undefined)
+      )
+        .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)))
+        .finally(() => {
+          busyMsgActionRef.current = false;
+          setBusyMsgActionId((prev) => (prev === messageId ? null : prev));
+        });
+    },
+    [draftRef, setSubmitError]
+  );
+  const stableOnRewindToMessage = useCallback(
+    (messageId: string, hasCheckpoint?: boolean) => {
+      if (hasCheckpoint) {
+        setRewindConfirmMsgId(messageId);
+        return;
+      }
+      executeRewindToMessage(messageId, false);
+    },
+    [executeRewindToMessage, setRewindConfirmMsgId]
+  );
+
+  const pendingApprovals = useMemo(
+    () => approvals.filter((a) => a.status === 'pending'),
+    [approvals]
+  );
+  const activeAgentPendingApprovals = useMemo(
+    () => (activeAgent ? pendingApprovals.filter((a) => a.agentId === activeAgent.agentId) : []),
+    [activeAgent, pendingApprovals]
+  );
+  const isWorking = activeAgent?.lifecycleState === 'WORKING';
+  const isAwaitingApproval = activeAgent?.lifecycleState === 'AWAITING_APPROVAL';
+  const isSendBlocked = Boolean(submittingByKey[composerKey]);
+  const isComposerLocked = Boolean(isWorking || isSendBlocked);
+
+  useEffect(() => {
+    if (!isWorking) {
+      setElapsedSec(0);
+      return;
+    }
+    const baseStartedAt = activeActivity?.startedAt ?? Date.now();
+    const update = () =>
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - baseStartedAt) / 1000)));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [isWorking, activeActivity?.startedAt]);
+
+  const { dedupedDiffs, diffTotals } = useMemo(() => dedupeDiffCards(diffs), [diffs]);
+  const { resolvedChoicesByMsgId, orphanResolvedChoices } = useMemo(
+    () => mapResolvedChoicesToMessages(messages, resolvedChoices),
+    [messages, resolvedChoices]
+  );
+  const { userTurns, userTurnIndexByMsgId } = useMemo(
+    () => extractUserTurnEntries(messages),
+    [messages]
+  );
+
+  const lastMessage = messages[messages.length - 1];
+  const isStreamingLastMessage = Boolean(lastMessage?.role === 'assistant' && lastMessage.streaming);
+  const hasActiveStreamingText = Boolean(
+    lastMessage?.role === 'assistant' && lastMessage.streaming && lastMessage.text.trim().length > 0
+  );
+  const hasRunningToolStepInLastMessage = Boolean(
+    lastMessage?.role === 'assistant' &&
+      lastMessage.streaming &&
+      lastMessage.toolSteps?.some((step) => step.status === 'running')
+  );
+  const hasCompletedToolsInLastMessage = Boolean(
+    lastMessage?.role === 'assistant' &&
+      lastMessage.streaming &&
+      (lastMessage.toolSteps?.length ?? 0) > 0 &&
+      !hasRunningToolStepInLastMessage
+  );
+  const showWorkingStatusRow = Boolean(
+    isWorking &&
+      !hasRunningToolStepInLastMessage &&
+      (activeActivity?.phase === 'tool' || !hasActiveStreamingText) &&
+      activeAgentPendingApprovals.length === 0 &&
+      pendingChoices.length === 0
+  );
+  const workingLabel = resolveWorkingStatusLabel(activeActivity, hasCompletedToolsInLastMessage, m);
+  const lastUserPrompt = [...messages].reverse().find((item) => item.role === 'user')?.text;
+  const latestErrorMsgId = [...messages].reverse().find((item) => item.kind === 'error')?.id;
+
+  const handleMessagesScroll = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    isNearBottomRef.current = distanceFromBottom <= 80;
+    setShowBackToBottom(distanceFromBottom > BACK_TO_BOTTOM_THRESHOLD_PX);
+    if (activeAgent?.agentId) {
+      onScrollTopChange?.(activeAgent.agentId, container.scrollTop);
+    }
+  }, [activeAgent?.agentId, onScrollTopChange, scrollContainerRef]);
+
+  const scrollToBottom = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    isNearBottomRef.current = true;
+    setShowBackToBottom(false);
+    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+  }, [scrollContainerRef]);
+
+  const initialScrollTopRef = useRef(initialScrollTop);
+  initialScrollTopRef.current = initialScrollTop;
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) {
+      isNearBottomRef.current = true;
+      return;
+    }
+    const savedTop = initialScrollTopRef.current;
+    if (typeof savedTop === 'number' && savedTop > 0) {
+      container.scrollTop = savedTop;
+      const dist = container.scrollHeight - container.scrollTop - container.clientHeight;
+      isNearBottomRef.current = dist <= 80;
+      setShowBackToBottom(dist > BACK_TO_BOTTOM_THRESHOLD_PX);
+    } else {
+      isNearBottomRef.current = true;
+      setShowBackToBottom(false);
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [activeAgent?.agentId, scrollContainerRef]);
+
+  useEffect(() => {
+    if (!isNearBottomRef.current) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    if (isStreamingLastMessage) {
+      container.scrollTop = container.scrollHeight;
+    } else if (
+      messages.length > 0 ||
+      showWorkingStatusRow ||
+      activeAgentPendingApprovals.length > 0 ||
+      pendingChoices.length > 0
+    ) {
+      scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [
+    messages.length,
+    lastMessage?.text.length,
+    lastMessage?.thinking?.length,
+    isStreamingLastMessage,
+    showWorkingStatusRow,
+    activeAgentPendingApprovals.length,
+    pendingChoices.length,
+    scrollContainerRef,
+    scrollEndRef
+  ]);
+
+  const triggerPromptSend = async (
+    promptText: string,
+    clearDraft: boolean,
+    promptAttachments?: readonly ChatImageAttachment[],
+    promptFileAttachments?: readonly ChatFileAttachment[]
+  ) => {
+    const trimmed = promptText.trim();
+    const attached = promptAttachments ?? [];
+    const fileAttached = promptFileAttachments ?? [];
+    if ((!trimmed && attached.length === 0 && fileAttached.length === 0) || isSendBlocked) return;
+    const sendingKey = composerKey;
+    if ((trimmed === '/new' || trimmed === '/clear') && attached.length === 0 && fileAttached.length === 0) {
+      if (clearDraft) clearDraftForKey(sendingKey);
+      setSubmitError(null);
+      onNewStandaloneChat();
+      return;
+    }
+    if (/^\/compact(?:\s+|$)/i.test(trimmed) && attached.length === 0 && fileAttached.length === 0) {
+      const focus = trimmed.replace(/^\/compact/i, '').trim() || undefined;
+      if (clearDraft) clearDraftForKey(sendingKey);
+      setSubmitError(null);
+      if (onCompactSession) await onCompactSession(focus);
+      return;
+    }
+    if (!hasAnyActiveModel) {
+      onOpenSettings();
+      return;
+    }
+    setSubmitError(null);
+    setSubmittingByKey((prev) => ({ ...prev, [sendingKey]: true }));
+    try {
+      await onSendPrompt(
+        trimmed,
+        attached.length > 0 ? attached : undefined,
+        fileAttached.length > 0 ? fileAttached : undefined
+      );
+      if (clearDraft) clearDraftForKey(sendingKey);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmittingByKey((prev) => {
+        if (!(sendingKey in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sendingKey];
+        return copy;
+      });
+    }
+  };
+
+  return {
+    busyMsgActionId,
+    showBackToBottom,
+    elapsedSec,
+    pendingApprovals,
+    activeAgentPendingApprovals,
+    isWorking,
+    isAwaitingApproval,
+    isSendBlocked,
+    isComposerLocked,
+    dedupedDiffs,
+    diffTotals,
+    showWorkingStatusRow,
+    workingLabel,
+    resolvedChoicesByMsgId,
+    orphanResolvedChoices,
+    userTurns,
+    userTurnIndexByMsgId,
+    lastUserPrompt,
+    latestErrorMsgId,
+    handleMessagesScroll,
+    scrollToBottom,
+    triggerPromptSend,
+    executeRewindToMessage,
+    stableOnOpenCitation,
+    stableOnPreviewArtifact,
+    stableOnOpenLightbox,
+    stableOnOpenSettings,
+    stableOnRetryError,
+    stableOnForkFromMessage,
+    stableOnRewindToMessage
+  };
+}

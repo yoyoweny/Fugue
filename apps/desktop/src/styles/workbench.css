@@ -75,6 +75,7 @@
     --shadow-dialog-nested: 0 32px 84px var(--shadow-nested-ambient), 0 8px 24px var(--shadow-dialog-key), 0 0 0 1px var(--dialog-nested-rim);
     --shadow-popover: 0 14px 36px var(--shadow-popover-ambient), 0 2px 8px var(--shadow-composer-key), 0 0 0 1px var(--dialog-nested-rim);
     --scrollbar-thumb: rgba(0, 0, 0, 0.16);
+    --motion-drawer: 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
 
     accent-color: var(--accent);
     scrollbar-color: var(--scrollbar-thumb) transparent;
@@ -261,9 +262,9 @@
   -webkit-app-region: no-drag;
 }
 
-/* Shell Layout Transitions (Codex-style 220ms smooth slide + subtle inset rail background) */
+/* Shell Layout Transitions (200ms cubic-bezier(0.2, 0.8, 0.2, 1) damping + 248px rail) */
 .fg-shell-grid {
-  --sidebar-width: 256px;
+  --sidebar-width: 248px;
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr) 0px;
   block-size: 100dvh;
@@ -355,7 +356,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .fg-shell-grid {
-    transition: grid-template-columns 170ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: grid-template-columns var(--motion-drawer);
   }
 }
 
@@ -383,7 +384,21 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .fg-panel-reveal {
-    animation: fg-panel-reveal-in 170ms cubic-bezier(0.22, 1, 0.36, 1);
+    animation: fg-panel-reveal-in var(--motion-drawer);
+  }
+  .fg-overlay-motion {
+    animation: fg-popover-in var(--motion-drawer);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

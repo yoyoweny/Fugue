@@ -1,0 +1,104 @@
+import type { RefObject } from 'react';
+import type {
+  AgentInstanceSummary,
+  ChatFileAttachment,
+  ChatImageAttachment,
+  ExecutionMode,
+  ExecutionPermissionMode,
+  ExecutionPermissionPolicy,
+  ProjectInspectGitRpcResult,
+  ProjectWorkspace,
+  ReasoningEffortLevel,
+  SessionExtractFileAttachmentRpcParams,
+  SessionExtractFileAttachmentRpcResult,
+  WorkspaceIsolationMode,
+  WorkspaceTreeEntry
+} from '@fugue/protocol';
+import type { EffectiveLocale } from '../../../i18n';
+import type { SweetSpotGaugeMetrics } from '../../../state/inspector-metrics';
+import type {
+  NewChatDraftState,
+  ResolvedThinkingCapability,
+  SendShortcutPreference,
+  UpdateAgentConfigPatch
+} from '../../../state/workbench-store';
+import type { SelectMenuOption } from '../../ui/SelectMenu';
+
+export interface ChatComposerProps {
+  locale: EffectiveLocale;
+  composerRef: RefObject<HTMLTextAreaElement | null>;
+  draft: string;
+  onDraftChange: (next: string) => void;
+  attachments: readonly ChatImageAttachment[];
+  onAttachmentsChange: (
+    next:
+      | ChatImageAttachment[]
+      | ((prev: ChatImageAttachment[]) => ChatImageAttachment[])
+  ) => void;
+  fileAttachments?: readonly ChatFileAttachment[];
+  onFileAttachmentsChange?: (
+    next:
+      | ChatFileAttachment[]
+      | ((prev: ChatFileAttachment[]) => ChatFileAttachment[])
+  ) => void;
+  onExtractFileAttachment?: (
+    params: SessionExtractFileAttachmentRpcParams
+  ) => Promise<SessionExtractFileAttachmentRpcResult | null>;
+  onPickNativeAttachments?: () => Promise<boolean> | boolean;
+  onCompactSession?: () => void | Promise<void>;
+  peerAgents?: readonly AgentInstanceSummary[];
+  previousDraft?: string;
+  onRestorePreviousDraft?: () => void;
+  onDismissPreviousDraft?: () => void;
+  activeAgent: AgentInstanceSummary | null;
+  newChatDraft: NewChatDraftState | null;
+  isDraftMode: boolean;
+  isInProject: boolean;
+  hasAnyActiveModel: boolean;
+  activeModelVisionSupported?: boolean;
+  projects: readonly ProjectWorkspace[];
+  draftProjectGit?: ProjectInspectGitRpcResult;
+  draftProjectGitLoading: boolean;
+  workspaceTree?: readonly WorkspaceTreeEntry[];
+  onRequestWorkspaceTree?: () => void;
+  messagesCount: number;
+  sendShortcut: SendShortcutPreference;
+  isWorking: boolean;
+  isAwaitingApproval: boolean;
+  activeAgentPendingApprovalsCount: number;
+  pendingChoicesCount: number;
+  isSendBlocked: boolean;
+  showProjectionHint: boolean;
+  engineSwitchNotice?: string | null;
+  submitError: string | null;
+  onSubmitErrorChange: (next: string | null) => void;
+  latestGauge?: SweetSpotGaugeMetrics;
+  currentSelectorValue: string;
+  modelSelectorOptions: readonly SelectMenuOption<string>[];
+  thinkingCapability: ResolvedThinkingCapability;
+  validEffortValue: ReasoningEffortLevel;
+  availableEffortOptions: readonly ReasoningEffortLevel[];
+  effortSelectorOptions: readonly SelectMenuOption<ReasoningEffortLevel>[];
+  resolvedPolicy?: ExecutionPermissionPolicy;
+  effectivePermissionMode?: ExecutionPermissionMode;
+  executionMode?: ExecutionMode;
+  onChangeExecutionMode?: (mode: ExecutionMode) => void;
+  swarmMode: boolean;
+  labsSwarmEnabled?: boolean;
+  developerDiagnosticsEnabled?: boolean;
+  onToggleSwarmMode?: () => void;
+  onSubmit: () => void;
+  onAbortRun?: (agentId: string) => void;
+  onOpenSettings: () => void;
+  onOpenPermissionSettings?: () => void;
+  onOpenInspector: () => void;
+  onNewStandaloneChat: () => void;
+  onModelSelectionChange: (encoded: string) => void;
+  onEffortChange: (effort: ReasoningEffortLevel) => void;
+  onPermissionModeChange?: (mode: ExecutionPermissionMode) => void;
+  onUpdateAgentConfig?: (agentId: string, patch: UpdateAgentConfigPatch) => Promise<void>;
+  onDraftProjectChange?: (projectId: string | null) => void;
+  onDraftAddProject?: () => void;
+  onDraftBranchChange?: (branch: string | null) => void;
+  onDraftIsolationChange?: (mode: WorkspaceIsolationMode) => void;
+}

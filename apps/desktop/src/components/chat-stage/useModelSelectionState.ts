@@ -1,0 +1,301 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  DEFAULT_EXECUTION_PERMISSION_POLICY,
+  normalizeReasoningEffort,
+  type AgentEngineType,
+  type ExecutionPermissionMode,
+  type ReasoningEffortLevel
+} from '@fugue/protocol';
+import { formatEffortLabel, formatEngineLabel, getMessages } from '../../i18n';
+import { resolveActiveThinkingCapability } from '../../state/workbench-store';
+import type { SelectMenuOption } from '../ui/SelectMenu';
+import {
+  buildEngineModelKey,
+  buildGroupedModelSelectorOptions,
+  buildRemoteEngineKey,
+  parseRemoteEngineKey,
+  resolveAssistantDisplayName
+} from './model-selector-helpers';
+import type { ChatStageProps } from './types';
+
+export function useModelSelectionState(
+  props: ChatStageProps,
+  composerKey: string,
+  isDraftMode: boolean
+) {
+  const {
+    locale,
+    activeAgent,
+    newChatDraft = null,
+    enabledModels,
+    enabledBridges,
+    acpAgents = [],
+    acpHealthById,
+    cloudStatus,
+    activeRemoteTarget = null,
+    onRemoteTargetChange,
+    models,
+    reasoningEffort,
+    permissionPolicy,
+    permissionMode,
+    messages,
+    onUpdateAgentConfig,
+    onChangePermissionMode,
+    onDraftModelChange,
+    onDraftEffortChange
+  } = props;
+
+  const m = getMessages(locale);
+  const [engineSwitchNotice, setEngineSwitchNotice] = useState<string | null>(null);
+  const engineSwitchTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setEngineSwitchNotice(null);
+  }, [composerKey]);
+
+  useEffect(() => {
+    return () => {
+      if (engineSwitchTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(engineSwitchTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashEngineSwitchNotice = useCallback((text: string) => {
+    setEngineSwitchNotice(text);
+    if (typeof window !== 'undefined') {
+      if (engineSwitchTimerRef.current !== null) {
+        window.clearTimeout(engineSwitchTimerRef.current);
+      }
+      engineSwitchTimerRef.current = window.setTimeout(() => {
+        engineSwitchTimerRef.current = null;
+        setEngineSwitchNotice(null);
+      }, 3_500);
+    }
+  }, []);
+
+  const enabledAcpAgents = useMemo(
+    () => acpAgents.filter((agent) => agent.enabled && agent.available),
+    [acpAgents]
+  );
+  const hasOnlineRemoteHost = Boolean(
+    cloudStatus?.loggedIn &&
+      cloudStatus.devices.some(
+        (d) => d.online && d.isHostNode && d.deviceId !== cloudStatus.deviceId
+      )
+  );
+  const hasAnyActiveModel =
+    enabledModels.length > 0 ||
+    enabledAcpAgents.length > 0 ||
+    enabledBridges.length > 0 ||
+    hasOnlineRemoteHost;
+
+  const effectiveEngineType: AgentEngineType =
+    activeAgent?.engineType ?? newChatDraft?.engineType ?? 'native';
+  const effectiveModelId: string =
+    activeAgent?.modelId ??
+    newChatDraft?.modelId ??
+    enabledAcpAgents[0]?.defaultModel ??
+    enabledAcpAgents[0]?.id ??
+    enabledModels[0]?.modelId ??
+    enabledBridges[0]?.model ??
+    '';
+
+  const activeModelProfile = useMemo(
+    () => models.find((item) => item.id === effectiveModelId),
+    [effectiveModelId, models]
+  );
+  const activeModelVisionSupported =
+    effectiveEngineType === 'native' ? activeModelProfile?.capabilities.vision : undefined;
+
+  const thinkingCapability = resolveActiveThinkingCapability(
+    effectiveEngineType,
+    effectiveModelId,
+    models,
+    enabledModels
+  );
+  const normalizedEffort = normalizeReasoningEffort(reasoningEffort) ?? 'default';
+  const validEffortValue: ReasoningEffortLevel =
+    thinkingCapability.mode === 'effort_levels' &&
+    (normalizedEffort === 'default' || thinkingCapability.efforts.includes(normalizedEffort))
+      ? normalizedEffort
+      : 'default';
+  const availableEffortOptions: readonly ReasoningEffortLevel[] =
+    thinkingCapability.mode === 'effort_levels' ? ['default', ...thinkingCapability.efforts] : [];
+
+  const resolvedPolicy = permissionPolicy ?? DEFAULT_EXECUTION_PERMISSION_POLICY;
+  const effectivePermissionMode: ExecutionPermissionMode =
+    permissionMode ??
+    (isDraftMode ? newChatDraft?.permissionMode : activeAgent?.permissionMode) ??
+    resolvedPolicy.mode;
+
+  const currentSelectorValue = useMemo(() => {
+    if (activeRemoteTarget) {
+      return buildRemoteEngineKey(
+        activeRemoteTarget.deviceId,
+        activeRemoteTarget.engineType,
+        activeRemoteTarget.modelId
+      );
+    }
+    if (effectiveEngineType !== 'native') {
+      const matchingAcp = enabledAcpAgents.find((a) => a.engineType === effectiveEngineType);
+      if (matchingAcp) {
+        return buildEngineModelKey(
+          matchingAcp.engineType,
+          matchingAcp.defaultModel?.trim() || matchingAcp.id
+        );
+      }
+      const matchingBridge = enabledBridges.find((b) => b.engineType === effectiveEngineType);
+      if (matchingBridge) {
+        return buildEngineModelKey(
+          matchingBridge.engineType,
+          matchingBridge.model ?? enabledModels[0]?.modelId ?? 'gpt-4.1'
+        );
+      }
+    }
+    return buildEngineModelKey(effectiveEngineType, effectiveModelId);
+  }, [
+    activeRemoteTarget,
+    effectiveEngineType,
+    effectiveModelId,
+    enabledAcpAgents,
+    enabledBridges,
+    enabledModels
+  ]);
+
+  const modelSelectorOptions = useMemo<SelectMenuOption<string>[]>(
+    () =>
+      buildGroupedModelSelectorOptions({
+        locale,
+        acpAgents,
+        acpHealthById,
+        enabledBridges,
+        enabledModels,
+        models,
+        cloudStatus,
+        effectiveEngineType,
+        effectiveModelId,
+        activeRemoteTarget
+      }),
+    [
+      acpAgents,
+      acpHealthById,
+      activeRemoteTarget,
+      cloudStatus,
+      effectiveEngineType,
+      effectiveModelId,
+      enabledBridges,
+      enabledModels,
+      locale,
+      models
+    ]
+  );
+
+  const effortSelectorOptions = useMemo<SelectMenuOption<ReasoningEffortLevel>[]>(
+    () =>
+      availableEffortOptions.map((level) => ({
+        value: level,
+        label: `${m.composer.effortPrefix}: ${formatEffortLabel(
+          level,
+          locale,
+          level === 'default' ? thinkingCapability.defaultEffort : undefined
+        )}`
+      })),
+    [availableEffortOptions, locale, m.composer.effortPrefix, thinkingCapability.defaultEffort]
+  );
+
+  const handleModelSelectionChange = (encoded: string) => {
+    const parsedRemote = parseRemoteEngineKey(encoded);
+    if (parsedRemote) {
+      const device = cloudStatus?.devices.find((d) => d.deviceId === parsedRemote.deviceId);
+      const engineInfo = device?.engines.find(
+        (e) =>
+          e.engineType === parsedRemote.engineType &&
+          (e.modelId ?? e.engineType) === parsedRemote.modelId
+      );
+      const deviceName = device?.name ?? parsedRemote.deviceId;
+      const engineDisplay =
+        engineInfo?.displayName ?? formatEngineLabel(parsedRemote.engineType, locale);
+      onRemoteTargetChange?.(composerKey, {
+        deviceId: parsedRemote.deviceId,
+        deviceName,
+        engineType: parsedRemote.engineType,
+        modelId: parsedRemote.modelId,
+        displayName: engineDisplay
+      });
+      flashEngineSwitchNotice(m.composer.remoteDeviceStatus(`${deviceName} · ${engineDisplay}`));
+      return;
+    }
+
+    const wasRemote = Boolean(activeRemoteTarget);
+    if (wasRemote) {
+      onRemoteTargetChange?.(composerKey, null);
+    }
+    const sep = encoded.indexOf('::');
+    if (sep < 0) {
+      return;
+    }
+    const engineType = encoded.slice(0, sep) as AgentEngineType;
+    const modelId = encoded.slice(sep + 2);
+    if (isDraftMode) {
+      onDraftModelChange?.(engineType, modelId);
+      return;
+    }
+    if (activeAgent) {
+      const nextCap = resolveActiveThinkingCapability(engineType, modelId, models, enabledModels);
+      const nextEffort: ReasoningEffortLevel =
+        nextCap.mode === 'effort_levels' &&
+        (validEffortValue === 'default' || nextCap.efforts.includes(validEffortValue))
+          ? validEffortValue
+          : 'default';
+      const didSwitch =
+        wasRemote || engineType !== activeAgent.engineType || modelId !== activeAgent.modelId;
+      void onUpdateAgentConfig(activeAgent.agentId, {
+        engineType,
+        modelId,
+        reasoningEffort: nextEffort
+      });
+      if (messages.length > 0 && didSwitch) {
+        const acpMatch = acpAgents.find((a) => a.engineType === engineType);
+        const targetLabel =
+          engineType !== 'native'
+            ? (acpMatch?.displayName ?? formatEngineLabel(engineType, locale))
+            : resolveAssistantDisplayName(modelId, undefined, enabledModels, models, acpAgents);
+        flashEngineSwitchNotice(m.composer.engineHandoffStatus(targetLabel));
+      }
+    }
+  };
+
+  const handleEffortChange = (nextEffort: ReasoningEffortLevel) => {
+    if (isDraftMode) {
+      onDraftEffortChange?.(nextEffort);
+    } else if (activeAgent) {
+      void onUpdateAgentConfig(activeAgent.agentId, { reasoningEffort: nextEffort });
+    }
+  };
+
+  const handlePermissionModeChange = (nextMode: ExecutionPermissionMode) => {
+    if (onChangePermissionMode) {
+      onChangePermissionMode(nextMode);
+    } else if (!isDraftMode && activeAgent) {
+      void onUpdateAgentConfig(activeAgent.agentId, { permissionMode: nextMode });
+    }
+  };
+
+  return {
+    hasAnyActiveModel,
+    activeModelVisionSupported,
+    thinkingCapability,
+    validEffortValue,
+    availableEffortOptions,
+    resolvedPolicy,
+    effectivePermissionMode,
+    currentSelectorValue,
+    modelSelectorOptions,
+    effortSelectorOptions,
+    engineSwitchNotice,
+    handleModelSelectionChange,
+    handleEffortChange,
+    handlePermissionModeChange
+  };
+}

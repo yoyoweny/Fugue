@@ -1,0 +1,236 @@
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { Check, Copy, GitFork } from '@phosphor-icons/react';
+import { getMessages, type EffectiveLocale } from '../../i18n';
+import type {
+  ArtifactPreviewLanguage,
+  ChatTurnMessage,
+  ResolvedUserChoice
+} from '../../state/workbench-types';
+import { ResolvedChoicesStrip } from '../chat/ApprovalChoiceCards';
+import { ThinkingBlock, ToolTimelineBlock } from '../chat/ToolStepTimeline';
+import { MarkdownContent } from '../MarkdownContent';
+import {
+  SystemMessageRow,
+  copyTextToClipboard,
+  formatMessageClockTime
+} from './SystemMessageRows';
+import { UserMessageRow } from './UserMessageRow';
+
+export interface MessageBubbleRowProps {
+  msg: ChatTurnMessage;
+  locale: EffectiveLocale;
+  userTurnIndex?: number;
+  assistantModelLabel: string;
+  isLatestAssistant: boolean;
+  isActivelyThinking: boolean;
+  canFork: boolean;
+  canRewind: boolean;
+  isActionBusy: boolean;
+  defaultExpandThinking: boolean;
+  canRetryError: boolean;
+  retryPrompt?: string;
+  resolvedChoices?: readonly ResolvedUserChoice[];
+  onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
+  onPreviewArtifact?: (lang: ArtifactPreviewLanguage, code: string) => void;
+  onOpenLightbox?: (src: string, alt: string) => void;
+  onOpenSettings: () => void;
+  onRetryError: (errorMsgId: string, prompt: string) => void;
+  onForkFromMessage: (
+    messageId: string,
+    meta?: { lastMessageId?: string; runId?: string }
+  ) => void;
+  onRewindToMessage: (messageId: string, hasCheckpoint?: boolean) => void;
+}
+
+export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBubbleRowProps) {
+  const {
+    msg,
+    locale,
+    userTurnIndex,
+    assistantModelLabel,
+    isLatestAssistant,
+    isActivelyThinking,
+    canFork,
+    canRewind,
+    isActionBusy,
+    defaultExpandThinking,
+    canRetryError,
+    retryPrompt,
+    resolvedChoices,
+    onOpenCitation,
+    onPreviewArtifact,
+    onOpenLightbox,
+    onOpenSettings,
+    onRetryError,
+    onForkFromMessage,
+    onRewindToMessage
+  } = props;
+
+  const m = getMessages(locale);
+  const settledClass = msg.streaming ? '' : 'fg-msg-row-settled';
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyMessage = useCallback(async () => {
+    const ok = await copyTextToClipboard(msg.text);
+    if (!ok) {
+      return;
+    }
+    setCopied(true);
+    if (copiedTimerRef.current !== null) {
+      clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopied(false);
+    }, 1_800);
+  }, [msg.text]);
+
+  const timeLabel = formatMessageClockTime(msg.createdAt);
+
+  if (
+    msg.kind === 'error' ||
+    msg.kind === 'aborted' ||
+    msg.kind === 'bridge_fallback' ||
+    msg.fallbackNotice
+  ) {
+    return (
+      <SystemMessageRow
+        msg={msg}
+        locale={locale}
+        m={m}
+        settledClass={settledClass}
+        canRetryError={canRetryError}
+        retryPrompt={retryPrompt}
+        onOpenSettings={onOpenSettings}
+        onRetryError={onRetryError}
+      />
+    );
+  }
+
+  if (msg.role === 'user') {
+    return (
+      <UserMessageRow
+        msg={msg}
+        m={m}
+        userTurnIndex={userTurnIndex}
+        settledClass={settledClass}
+        timeLabel={timeLabel}
+        copied={copied}
+        canRewind={canRewind}
+        isActionBusy={isActionBusy}
+        onCopy={() => void handleCopyMessage()}
+        onOpenCitation={onOpenCitation}
+        onOpenLightbox={onOpenLightbox}
+        onRewindToMessage={onRewindToMessage}
+      />
+    );
+  }
+
+  const assistantCopyLabel = copied ? m.chat.copiedMessage : m.chat.copyMessage;
+
+  return (
+    <article className={`group/msg flex flex-col gap-2 ${settledClass}`}>
+      <div className="flex items-center gap-2.5 text-[12px] text-[var(--ink-muted)]">
+        <span className="font-medium text-[var(--ink-secondary)]">{assistantModelLabel}</span>
+        <span>{timeLabel}</span>
+        {msg.streaming && (
+          <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent-ink)]">
+            <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
+            <span>{m.chat.streaming}</span>
+          </span>
+        )}
+      </div>
+
+      {msg.thinking && (
+        <ThinkingBlock
+          thinking={msg.thinking}
+          hasText={msg.text.trim().length > 0}
+          streaming={Boolean(msg.streaming)}
+          hasToolSteps={Boolean(msg.toolSteps && msg.toolSteps.length > 0)}
+          isActivelyThinking={isActivelyThinking}
+          defaultExpanded={defaultExpandThinking}
+          locale={locale}
+        />
+      )}
+
+      {msg.toolSteps && msg.toolSteps.length > 0 && (
+        <ToolTimelineBlock
+          steps={msg.toolSteps}
+          locale={locale}
+          streaming={Boolean(msg.streaming)}
+        />
+      )}
+
+      {resolvedChoices && resolvedChoices.length > 0 && (
+        <ResolvedChoicesStrip locale={locale} choices={resolvedChoices} />
+      )}
+
+      {msg.text.length > 0 && (
+        <MarkdownContent
+          text={msg.text}
+          onOpenCitation={onOpenCitation}
+          onPreviewArtifact={onPreviewArtifact}
+          previewArtifactLabel={locale === 'zh-CN' ? '在画布中预览 ↗' : 'Preview in Canvas ↗'}
+          copyLabel={m.common.copy}
+          copiedLabel={m.common.copied}
+        />
+      )}
+
+      {!msg.streaming && (
+        <div
+          data-testid="assistant-msg-actions"
+          className={`mt-1.5 flex h-6 items-center gap-1 transition-opacity duration-150 ${
+            isLatestAssistant
+              ? 'opacity-75 hover:opacity-100 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
+              : 'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
+          }`}
+        >
+          {msg.text.length > 0 && (
+            <button
+              type="button"
+              aria-label={assistantCopyLabel}
+              title={assistantCopyLabel}
+              onClick={() => void handleCopyMessage()}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+            >
+              {copied ? (
+                <Check size={14} weight="bold" className="text-[var(--tone-emerald)]" aria-hidden="true" />
+              ) : (
+                <Copy size={14} weight="regular" aria-hidden="true" />
+              )}
+            </button>
+          )}
+          {canFork && (
+            <button
+              type="button"
+              disabled={isActionBusy}
+              aria-label={m.chat.forkFromHere}
+              title={m.chat.forkFromHere}
+              onClick={() =>
+                onForkFromMessage(msg.lastMessageId ?? msg.id, {
+                  lastMessageId: msg.lastMessageId,
+                  runId: msg.runId
+                })
+              }
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <GitFork size={14} weight="regular" aria-hidden="true" />
+            </button>
+          )}
+          <span className="ml-1 text-[11.5px] tabular-nums text-[var(--ink-muted)]">
+            {timeLabel}
+          </span>
+        </div>
+      )}
+    </article>
+  );
+});
