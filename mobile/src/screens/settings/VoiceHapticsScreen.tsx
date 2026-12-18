@@ -132,7 +132,8 @@ export function VoiceHapticsScreen({
             <Switch
               value={snapshot.hapticsEnabled}
               onValueChange={handleToggleHapticsMaster}
-              trackColor={{ false: palette.field, true: palette.accentTint }}
+              trackColor={{ false: palette.hairlineStrong, true: palette.emerald }}
+              thumbColor="#FFFFFF"
             />
           </View>
 
@@ -181,7 +182,8 @@ export function VoiceHapticsScreen({
               onValueChange={(val) =>
                 handleToggleNotification({ approvals: val }, val)
               }
-              trackColor={{ false: palette.field, true: palette.accentTint }}
+              trackColor={{ false: palette.hairlineStrong, true: palette.emerald }}
+              thumbColor="#FFFFFF"
             />
           </View>
 
@@ -204,7 +206,8 @@ export function VoiceHapticsScreen({
               onValueChange={(val) =>
                 handleToggleNotification({ runCompleted: val }, val)
               }
-              trackColor={{ false: palette.field, true: palette.accentTint }}
+              trackColor={{ false: palette.hairlineStrong, true: palette.emerald }}
+              thumbColor="#FFFFFF"
             />
           </View>
 
@@ -227,7 +230,8 @@ export function VoiceHapticsScreen({
               onValueChange={(val) =>
                 handleToggleNotification({ swarmAlerts: val }, val)
               }
-              trackColor={{ false: palette.field, true: palette.accentTint }}
+              trackColor={{ false: palette.hairlineStrong, true: palette.emerald }}
+              thumbColor="#FFFFFF"
             />
           </View>
         </SettingsGroupSurface>
@@ -243,7 +247,7 @@ const styles = StyleSheet.create({
   scrollContent: {
     paddingHorizontal: STUDIO_SPACING.xl,
     paddingTop: STUDIO_SPACING.xl,
-    paddingBottom: STUDIO_SPACING.section,
+    paddingBottom: STUDIO_SPACING.section + 24,
     gap: STUDIO_SPACING.xxl
   },
   switchRow: {
@@ -275,8 +279,7 @@ const styles = StyleSheet.create({
     lineHeight: 17
   },
   intensityBlock: {
-    paddingLeft: 52,
-    paddingRight: 16,
+    paddingHorizontal: 16,
     paddingVertical: 12,
     gap: 8
   },

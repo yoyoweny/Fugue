@@ -164,7 +164,7 @@ export function ApprovalDockCard({
       </View>
 
       <ScrollView
-        style={[styles.commandScroll, { backgroundColor: palette.codeSurface }]}
+        style={[styles.commandScroll, { borderLeftColor: palette.amber }]}
         contentContainerStyle={styles.commandScrollContent}
         nestedScrollEnabled
         keyboardShouldPersistTaps="handled"

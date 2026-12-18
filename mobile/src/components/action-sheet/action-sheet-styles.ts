@@ -43,10 +43,16 @@ export const actionSheetStyles = StyleSheet.create({
     justifyContent: 'center'
   },
   queueCounter: { fontSize: 12, fontWeight: '500', fontVariant: ['tabular-nums'] },
-  commandScroll: { flexShrink: 1, maxHeight: 88, borderRadius: STUDIO_METRICS.radiusSm },
+  commandScroll: {
+    flexShrink: 1,
+    maxHeight: 88,
+    backgroundColor: 'transparent',
+    borderLeftWidth: 2
+  },
   commandScrollContent: {
-    paddingHorizontal: STUDIO_SPACING.lg,
-    paddingVertical: STUDIO_SPACING.md
+    paddingLeft: 10,
+    paddingRight: STUDIO_SPACING.xs,
+    paddingVertical: STUDIO_SPACING.xs
   },
   commandText: { fontSize: 12.5, lineHeight: 18 },
   rejectInput: {

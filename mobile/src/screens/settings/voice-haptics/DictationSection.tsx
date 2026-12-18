@@ -370,7 +370,7 @@ const styles = StyleSheet.create({
     flexShrink: 1
   },
   controlIndent: {
-    paddingLeft: 36,
+    paddingLeft: 0,
     gap: 6
   },
   helperNote: {

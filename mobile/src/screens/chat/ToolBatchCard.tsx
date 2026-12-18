@@ -258,7 +258,7 @@ export function ToolBatchCard({
                   <Text
                     numberOfLines={1}
                     maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                    style={[styles.batchSummaryText, { color: palette.inkMuted }]}
+                    style={[styles.batchSummaryText, { color: palette.inkSecondary }]}
                   >
                     {group.summary}
                   </Text>
@@ -266,9 +266,9 @@ export function ToolBatchCard({
               )}
 
               {isExpanded ? (
-                <ChevronDownIcon size={13} color={palette.inkMuted} />
+                <ChevronDownIcon size={13} color={palette.inkSecondary} />
               ) : (
-                <ChevronRightIcon size={13} color={palette.inkMuted} />
+                <ChevronRightIcon size={13} color={palette.inkSecondary} />
               )}
             </Pressable>
 

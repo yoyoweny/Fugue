@@ -111,7 +111,7 @@ export function DiffFileSelector({
         <View style={styles.filePathWrap}>
           <Text
             numberOfLines={1}
-            selectable
+            ellipsizeMode="middle"
             style={[
               styles.fullPathText,
               {

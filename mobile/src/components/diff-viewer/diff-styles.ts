@@ -114,7 +114,7 @@ export const diffViewerStyles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: STUDIO_SPACING.xl,
-    paddingVertical: STUDIO_SPACING.xs,
+    paddingVertical: STUDIO_SPACING.sm,
     borderTopWidth: STUDIO_METRICS.hairlineWidth,
     borderBottomWidth: STUDIO_METRICS.hairlineWidth,
     gap: STUDIO_SPACING.sm
@@ -125,7 +125,8 @@ export const diffViewerStyles = StyleSheet.create({
     gap: 2
   },
   fullPathText: {
-    fontSize: 11.5
+    fontSize: 11.5,
+    lineHeight: 16
   },
   toolbarRightGroup: {
     flexDirection: 'row',

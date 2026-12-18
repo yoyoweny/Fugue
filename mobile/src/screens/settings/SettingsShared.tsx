@@ -254,7 +254,9 @@ export function SettingsSegmentedControl<T extends string>({
       style={[
         styles.segmentedTrack,
         {
-          backgroundColor: palette.field
+          backgroundColor: 'transparent',
+          borderWidth: STUDIO_METRICS.hairlineWidth,
+          borderColor: palette.hairline
         }
       ]}
     >
@@ -268,7 +270,7 @@ export function SettingsSegmentedControl<T extends string>({
               styles.segmentBtn,
               {
                 backgroundColor: active
-                  ? palette.settingsCardBg
+                  ? palette.ctaBg
                   : pressed
                     ? palette.pressed
                     : 'transparent'
@@ -281,7 +283,7 @@ export function SettingsSegmentedControl<T extends string>({
               style={[
                 styles.segmentLabel,
                 {
-                  color: active ? palette.inkPrimary : palette.inkSecondary,
+                  color: active ? palette.ctaFg : palette.inkSecondary,
                   fontWeight: active ? '600' : '500'
                 }
               ]}
@@ -371,7 +373,7 @@ const styles = StyleSheet.create({
   segmentedTrack: {
     flexDirection: 'row',
     borderRadius: STUDIO_METRICS.radiusMd,
-    padding: STUDIO_SPACING.xs,
+    padding: 3,
     gap: STUDIO_SPACING.xs
   },
   segmentBtn: {
