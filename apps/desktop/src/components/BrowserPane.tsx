@@ -162,7 +162,7 @@ export function BrowserPane({
         alt=""
         data-testid="browser-freeze-frame"
         data-browser-occlusion-snapshot="true"
-        className="pointer-events-none absolute inset-0 z-10 h-full w-full select-none object-cover object-top"
+        className="pointer-events-none absolute inset-0 z-10 h-full w-full select-none object-contain object-top"
       />
     ) : (
       <div

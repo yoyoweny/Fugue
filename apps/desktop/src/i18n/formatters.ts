@@ -19,6 +19,14 @@ export function resolveEffectiveLocale(preference: LocalePreference): EffectiveL
 }
 
 export function modKeyLabel(): string {
+  const desktopPlatform = (globalThis as { fugueDesktop?: { platform?: string } }).fugueDesktop
+    ?.platform;
+  if (desktopPlatform === 'darwin') {
+    return '⌘';
+  }
+  if (desktopPlatform) {
+    return 'Ctrl+';
+  }
   if (typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
     return '⌘';
   }

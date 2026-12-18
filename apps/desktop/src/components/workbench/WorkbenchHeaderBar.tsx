@@ -5,7 +5,6 @@ import {
   GitDiff,
   Globe,
   Plus,
-  SidebarSimple,
   Sparkle,
   Terminal,
   Trash,
@@ -300,7 +299,7 @@ export function WorkbenchHeaderBar({
             onClick={onCloseDrawer}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
           >
-            <SidebarSimple size={15} weight="regular" className="-scale-x-100" aria-hidden="true" />
+            <X size={15} weight="regular" aria-hidden="true" />
           </button>
         </div>
       </div>

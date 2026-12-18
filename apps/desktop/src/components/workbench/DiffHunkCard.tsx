@@ -128,8 +128,8 @@ export function DiffHunkCard({
 
       {/* Syntax-Highlighted Unified Diff Lines */}
       {!isCollapsed && (
-        <div className="overflow-x-auto bg-[var(--surface-code)] py-1 font-mono text-[12px] leading-[1.6]">
-          <div className="min-w-max">
+        <div className="fg-code-scroll overflow-x-auto bg-[var(--surface-code)] py-1 font-mono text-[12px] leading-[1.6]">
+          <div className="w-full">
             {hunk.lines.map((line, idx) => {
               if (line.kind === 'no_newline') {
                 return (
@@ -156,7 +156,7 @@ export function DiffHunkCard({
                   ? 'text-[var(--tone-emerald)]'
                   : line.kind === 'deletion'
                     ? 'text-[var(--tone-rose)]'
-                    : 'text-[var(--ink-muted)] opacity-45';
+                    : 'text-[var(--ink-muted)]';
               const displayLineNo = line.newLineNumber ?? line.oldLineNumber ?? null;
               const rowKey = `${hunk.id}::${idx}`;
               const isCommentingRow = commentTarget?.key === rowKey;
@@ -169,7 +169,7 @@ export function DiffHunkCard({
 
               return (
                 <div key={idx} className="flex flex-col">
-                  <div className={`group/diffline flex items-center px-2 ${rowBg}`}>
+                  <div className={`group/diffline flex items-start px-2 ${rowBg}`}>
                     <button
                       type="button"
                       data-action="add-diff-comment"
@@ -190,7 +190,7 @@ export function DiffHunkCard({
                           onChangeCommentDraft('');
                         }
                       }}
-                      className={`mr-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[var(--accent)] text-[var(--accent-contrast)] transition-opacity cursor-pointer ${
+                      className={`mt-[2px] mr-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[var(--accent)] text-[var(--accent-contrast)] transition-opacity cursor-pointer ${
                         isCommentingRow
                           ? 'opacity-100'
                           : 'opacity-0 group-hover/diffline:opacity-100 focus-visible:opacity-100'
@@ -200,7 +200,7 @@ export function DiffHunkCard({
                     </button>
                     <span
                       aria-hidden="true"
-                      className="inline-block w-8 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums text-[var(--ink-muted)] opacity-55"
+                      className="inline-block w-8 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums text-[var(--ink-muted)]"
                     >
                       {displayLineNo ?? ''}
                     </span>
@@ -210,7 +210,7 @@ export function DiffHunkCard({
                     >
                       {gutterSign}
                     </span>
-                    <span className="whitespace-pre pr-4">
+                    <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] pr-3">
                       {renderSyntaxTokens(line.text, fileLang)}
                     </span>
                   </div>

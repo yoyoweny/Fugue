@@ -730,11 +730,32 @@
 }
 .md-copy-btn:hover { background: var(--surface-hover); color: var(--ink-primary); }
 .md-code-pre {
-  padding: 4px 14px 14px;
+  padding: 4px 14px 12px;
   overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-size: 12.5px;
   line-height: 1.6;
   color: var(--ink-primary);
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge-medium) transparent;
+}
+.md-code-pre::-webkit-scrollbar,
+.fg-code-scroll::-webkit-scrollbar {
+  height: 6px;
+}
+.md-code-pre::-webkit-scrollbar-track,
+.fg-code-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.md-code-pre::-webkit-scrollbar-thumb,
+.fg-code-scroll::-webkit-scrollbar-thumb {
+  background: var(--edge-medium);
+  border-radius: 999px;
+}
+.fg-code-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge-medium) transparent;
 }
 .cite-badge {
   display: inline-flex;

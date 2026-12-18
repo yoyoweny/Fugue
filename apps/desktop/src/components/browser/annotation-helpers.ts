@@ -227,18 +227,18 @@ export async function cropImageDataUrlToPng(
     return buildFallbackCrop(sourceDataUrl, rect);
   }
 
-  // Match `object-cover object-top` projection used by the freeze-frame viewport.
-  const coverScale = Math.max(
+  // Match `object-contain object-top` projection used by the freeze-frame viewport.
+  const containScale = Math.min(
     viewport.width / img.naturalWidth,
     viewport.height / img.naturalHeight
   );
-  const renderedWidth = img.naturalWidth * coverScale;
-  const horizontalOffset = Math.max(0, (renderedWidth - viewport.width) / 2);
+  const renderedWidth = img.naturalWidth * containScale;
+  const horizontalInset = Math.max(0, (viewport.width - renderedWidth) / 2);
 
-  const srcX = clampNumber((rect.x + horizontalOffset) / coverScale, 0, img.naturalWidth - 1);
-  const srcY = clampNumber(rect.y / coverScale, 0, img.naturalHeight - 1);
-  const srcW = clampNumber(rect.width / coverScale, 1, img.naturalWidth - srcX);
-  const srcH = clampNumber(rect.height / coverScale, 1, img.naturalHeight - srcY);
+  const srcX = clampNumber((rect.x - horizontalInset) / containScale, 0, img.naturalWidth - 1);
+  const srcY = clampNumber(rect.y / containScale, 0, img.naturalHeight - 1);
+  const srcW = clampNumber(rect.width / containScale, 1, img.naturalWidth - srcX);
+  const srcH = clampNumber(rect.height / containScale, 1, img.naturalHeight - srcY);
 
   const downscale = Math.min(1, MAX_CROP_EDGE_PX / Math.max(srcW, srcH));
   const outWidth = Math.max(1, Math.round(srcW * downscale));

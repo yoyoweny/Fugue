@@ -106,7 +106,7 @@ export function useModelSelectionState(
     [effectiveModelId, models]
   );
   const activeModelVisionSupported =
-    effectiveEngineType === 'native' ? activeModelProfile?.capabilities.vision : undefined;
+    effectiveEngineType === 'native' ? activeModelProfile?.capabilities?.vision : undefined;
 
   const thinkingCapability = resolveActiveThinkingCapability(
     effectiveEngineType,

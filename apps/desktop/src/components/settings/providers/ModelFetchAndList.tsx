@@ -84,8 +84,12 @@ export function ModelFetchAndList({
                         {item.displayName}
                       </span>
                       <span className="truncate font-mono text-[11px] text-[var(--ink-muted)] tabular-nums">
-                        {item.modelId} · {formatCompactTokens(item.effectiveContextLimit)} /{' '}
-                        {formatCompactTokens(item.maxContextWindow)}
+                        {item.modelId}
+                        {(item.effectiveContextLimit ?? 0) > 0 && (item.maxContextWindow ?? 0) > 0
+                          ? ` · ${formatCompactTokens(item.effectiveContextLimit)} / ${formatCompactTokens(item.maxContextWindow)}`
+                          : (item.maxContextWindow ?? 0) > 0
+                            ? ` · ${formatCompactTokens(item.maxContextWindow)}`
+                            : ''}
                       </span>
                     </div>
 
@@ -148,7 +152,7 @@ export function ModelFetchAndList({
             type="button"
             disabled={!manualModelDraft.trim()}
             onClick={() => void onAddManualModel()}
-            className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="shrink-0 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:bg-[var(--surface-field)] disabled:text-[var(--ink-muted)] disabled:opacity-100 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             {m.settings.addManualModel}
           </button>

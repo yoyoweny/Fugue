@@ -168,7 +168,9 @@ export function TopBar({
             ) : (
               <span
                 data-testid="topbar-project-chip"
-                className="hidden sm:inline-flex max-w-[240px] shrink-0 items-center gap-1.5 rounded-md bg-[var(--surface-field)] px-2 py-0.5 text-[11.5px] text-[var(--ink-secondary)]"
+                className={`hidden sm:inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[var(--surface-field)] px-2 py-0.5 text-[11.5px] text-[var(--ink-secondary)] ${
+                  showRightWorkbench ? 'max-w-[260px]' : 'max-w-[380px]'
+                }`}
               >
                 <span className="truncate">{activeProject?.name}</span>
                 {activeBranch && (
@@ -177,7 +179,11 @@ export function TopBar({
                       ·
                     </span>
                     <GitBranch size={11} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
-                    <span className="max-w-[110px] truncate font-mono text-[11px]">
+                    <span
+                      className={`truncate font-mono text-[11px] ${
+                        showRightWorkbench ? 'max-w-[140px]' : 'max-w-[240px]'
+                      }`}
+                    >
                       {hasRealWorktree
                         ? m.chat.isolatedBranch(activeBranch)
                         : m.chat.branchBadge(activeBranch)}

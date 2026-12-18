@@ -73,19 +73,19 @@ export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
     displayName: 'Gemini CLI',
     defaultCommand: 'gemini',
     defaultArgs: ['--experimental-acp'],
-    descriptionZh: '直接连接本机 Gemini CLI 订阅与原厂搜索、代码编辑能力。',
+    descriptionZh: '直接连接本机 Gemini CLI 订阅与本地搜索、代码编辑能力。',
     descriptionEn:
       'Connects directly to your local Gemini CLI subscription and built-in workspace tools.'
   },
   {
     id: 'dsh',
     engineType: 'acp:dsh',
-    displayName: 'DeepSeek Harness',
+    displayName: 'DSH CLI',
     defaultCommand: 'dsh',
     defaultArgs: ['--profile', 'acp'],
-    descriptionZh: '直接调用本机 DeepSeek Harness 原厂智能体与工作区执行环境。',
+    descriptionZh: '直接调用本机 DSH 本地 CLI 引擎与工作区执行环境。',
     descriptionEn:
-      'Connects directly to your local DeepSeek Harness native agent and workspace runtime.'
+      'Connects directly to your local DSH CLI engine and workspace runtime.'
   },
   {
     id: 'opencode',

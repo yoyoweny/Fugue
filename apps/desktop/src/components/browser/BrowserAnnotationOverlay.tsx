@@ -169,68 +169,13 @@ export function BrowserAnnotationOverlay({
 
   return (
     <div
-      ref={stageRef}
       data-testid="browser-annotation-overlay"
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={finishDrag}
-      onPointerCancel={finishDrag}
-      className="relative h-full w-full cursor-crosshair select-none touch-none overflow-hidden bg-[var(--surface-panel,var(--surface-workbench))]"
+      className="flex h-full w-full flex-col overflow-hidden bg-[var(--surface-panel,var(--surface-workbench))]"
     >
-      {/* Frozen HD snapshot underneath interactive region selection */}
-      {snapshotDataUrl ? (
-        <img
-          src={snapshotDataUrl}
-          alt=""
-          draggable={false}
-          data-testid="browser-freeze-frame"
-          className="pointer-events-none h-full w-full select-none object-cover object-top"
-        />
-      ) : (
-        <div
-          data-testid="browser-annotation-fallback-backdrop"
-          className="pointer-events-none flex h-full w-full flex-col items-center justify-center gap-1.5 bg-[var(--surface-panel,var(--surface-workbench))] px-6 text-center"
-        >
-          <span className="max-w-full truncate font-mono text-[11.5px] text-[var(--ink-muted)]">
-            {url}
-          </span>
-        </div>
-      )}
-
-      {/* Subtle calm scrim before selection is drawn */}
-      {!selectionRect && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 bg-[var(--scrim-base)] opacity-35 transition-opacity"
-        />
-      )}
-
-      {/* Dragged selection spotlight rectangle */}
-      {selectionRect && (selectionRect.width > 0 || selectionRect.height > 0) && (
-        <div
-          data-testid="browser-annotation-selection"
-          style={{
-            left: `${selectionRect.x}px`,
-            top: `${selectionRect.y}px`,
-            width: `${selectionRect.width}px`,
-            height: `${selectionRect.height}px`,
-            boxShadow: '0 0 0 9999px rgba(18, 18, 18, 0.24)'
-          }}
-          className="pointer-events-none absolute rounded-[4px] outline-2 outline-[var(--accent-ink)]"
-        >
-          {hasSelection && (
-            <span className="absolute -top-6 left-0 rounded-md bg-[var(--surface-elevated)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-primary)] shadow-[var(--shadow-popover)]">
-              {selectionRect.width}×{selectionRect.height}
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* Top compact drag-hint pill */}
+      {/* Slim non-overlapping top instruction bar (keeps webpage header 100% visible) */}
       <div
         data-testid="browser-annotation-hint"
-        onPointerDown={(e) => e.stopPropagation()}
-        className="absolute top-3 left-1/2 z-20 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 rounded-full bg-[var(--surface-elevated)] px-3 py-1.5 text-[12px] text-[var(--ink-primary)] shadow-[var(--shadow-popover)]"
+        className="flex shrink-0 items-center gap-2 border-b border-[var(--edge-whisper)] bg-[var(--surface-panel,var(--surface-workbench))] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]"
       >
         <Crop
           size={13}
@@ -244,15 +189,72 @@ export function BrowserAnnotationOverlay({
         )}
       </div>
 
-      {/* Bottom single-layer floating annotation composer */}
-      <form
-        onSubmit={(e) => {
-          void handleSubmit(e);
-        }}
-        data-testid="browser-annotation-composer"
-        onPointerDown={(e) => e.stopPropagation()}
-        className="absolute right-3 bottom-3 left-3 z-20 mx-auto flex max-w-[560px] cursor-default items-center gap-2 rounded-xl bg-[var(--surface-elevated)] px-2.5 py-2 shadow-[var(--shadow-popover)]"
+      <div
+        ref={stageRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishDrag}
+        onPointerCancel={finishDrag}
+        className="relative min-h-0 flex-1 cursor-crosshair select-none touch-none overflow-hidden"
       >
+        {/* Frozen HD snapshot underneath interactive region selection */}
+        {snapshotDataUrl ? (
+          <img
+            src={snapshotDataUrl}
+            alt=""
+            draggable={false}
+            data-testid="browser-freeze-frame"
+            className="pointer-events-none h-full w-full select-none object-contain object-top"
+          />
+        ) : (
+          <div
+            data-testid="browser-annotation-fallback-backdrop"
+            className="pointer-events-none flex h-full w-full flex-col items-center justify-center gap-1.5 bg-[var(--surface-panel,var(--surface-workbench))] px-6 text-center"
+          >
+            <span className="max-w-full truncate font-mono text-[11.5px] text-[var(--ink-muted)]">
+              {url}
+            </span>
+          </div>
+        )}
+
+        {/* Subtle calm scrim before selection is drawn */}
+        {!selectionRect && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-[var(--scrim-base)] opacity-35 transition-opacity"
+          />
+        )}
+
+        {/* Dragged selection spotlight rectangle */}
+        {selectionRect && (selectionRect.width > 0 || selectionRect.height > 0) && (
+          <div
+            data-testid="browser-annotation-selection"
+            style={{
+              left: `${selectionRect.x}px`,
+              top: `${selectionRect.y}px`,
+              width: `${selectionRect.width}px`,
+              height: `${selectionRect.height}px`,
+              boxShadow: '0 0 0 9999px rgba(18, 18, 18, 0.24)'
+            }}
+            className="pointer-events-none absolute rounded-[4px] outline-2 outline-[var(--accent-ink)]"
+          >
+            {hasSelection && (
+              <span className="absolute -top-6 left-0 rounded-md bg-[var(--surface-elevated)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-primary)] shadow-[var(--shadow-popover)]">
+                {selectionRect.width}×{selectionRect.height}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Bottom single-layer floating annotation composer */}
+        <form
+          onSubmit={(e) => {
+            void handleSubmit(e);
+          }}
+          data-testid="browser-annotation-composer"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute right-3 bottom-3 left-3 z-20 mx-auto flex max-w-[560px] cursor-default items-center gap-2 rounded-xl bg-[var(--surface-elevated)] px-2.5 py-2 shadow-[var(--shadow-popover)]"
+        >
         <input
           ref={noteInputRef}
           type="text"
@@ -286,6 +288,7 @@ export function BrowserAnnotationOverlay({
           <span>{m.common.cancel}</span>
         </button>
       </form>
+      </div>
     </div>
   );
 }
