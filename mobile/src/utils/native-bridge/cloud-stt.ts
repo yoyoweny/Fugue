@@ -148,6 +148,7 @@ export async function startCloudAudioDictation(
             return { ok: false, errorCode: 'transcription_failed' };
           }
 
+          let deleteAudioOnFinally = true;
           try {
             if (credentials.openAi?.apiKey.trim()) {
               const out = await transcribeWithOpenAiWhisper(
@@ -185,13 +186,17 @@ export async function startCloudAudioDictation(
                   : { ok: false, errorCode: 'no_speech' };
               }
             }
+            deleteAudioOnFinally = false;
             return { ok: false, errorCode: 'transcription_failed' };
           } catch {
+            deleteAudioOnFinally = false;
             return { ok: false, errorCode: 'transcription_failed' };
           } finally {
-            await FileSystem.deleteAsync(uri, { idempotent: true }).catch(
-              () => undefined
-            );
+            if (deleteAudioOnFinally) {
+              await FileSystem.deleteAsync(uri, { idempotent: true }).catch(
+                () => undefined
+              );
+            }
           }
         },
         async cancel() {
@@ -204,6 +209,36 @@ export async function startCloudAudioDictation(
             await FileSystem.deleteAsync(uri, { idempotent: true }).catch(
               () => undefined
             );
+          }
+        },
+        async retryLastTranscribe(credentials, locale) {
+          const uri = recording.getURI();
+          if (!uri) return { ok: false, errorCode: 'transcription_failed' };
+          try {
+            if (credentials.openAi?.apiKey.trim()) {
+              const out = await transcribeWithOpenAiWhisper(uri, credentials.openAi, locale);
+              if (out !== null) {
+                await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
+                return out ? { ok: true, text: out } : { ok: false, errorCode: 'no_speech' };
+              }
+            }
+            if (credentials.gemini?.apiKey.trim()) {
+              const out = await transcribeWithGeminiAudio(uri, credentials.gemini, locale);
+              if (out !== null) {
+                await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
+                return out ? { ok: true, text: out } : { ok: false, errorCode: 'no_speech' };
+              }
+            }
+            if (credentials.custom?.apiKey.trim()) {
+              const out = await transcribeWithOpenAiWhisper(uri, credentials.custom, locale);
+              if (out !== null) {
+                await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
+                return out ? { ok: true, text: out } : { ok: false, errorCode: 'no_speech' };
+              }
+            }
+            return { ok: false, errorCode: 'transcription_failed' };
+          } catch {
+            return { ok: false, errorCode: 'transcription_failed' };
           }
         }
       }

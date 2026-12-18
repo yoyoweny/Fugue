@@ -663,6 +663,10 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             t={t}
             locale={locale}
             hapticsEnabled={snapshot.hapticsEnabled}
+            hapticsIntensity={snapshot.hapticsIntensity}
+            voiceEngine={snapshot.voiceEngine}
+            voiceLanguage={snapshot.voiceLanguage}
+            voiceTriggerMode={snapshot.voiceTriggerMode}
             draftText={activeDraft}
             isRunning={isRunning}
             isPocketMode={isPocket}

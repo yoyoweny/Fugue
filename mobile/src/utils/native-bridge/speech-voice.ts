@@ -45,6 +45,13 @@ export interface VoiceRecordingHandle {
     | { ok: true; text: string }
     | { ok: false; errorCode: VoiceDictationErrorCode }
   >;
+  retryLastTranscribe?: (
+    credentials: VoiceSttCredentials,
+    locale: 'zh-CN' | 'en'
+  ) => Promise<
+    | { ok: true; text: string }
+    | { ok: false; errorCode: VoiceDictationErrorCode }
+  >;
   cancel: () => Promise<void>;
 }
 

@@ -1,31 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View
-} from 'react-native';
+import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { PersistedToolStep } from '../core';
 import { translateToolActionVerb, type MobileStrings } from '../i18n/mobile-i18n';
 import {
-  resolveSyntaxTokenColor,
   STUDIO_METRICS,
-  STUDIO_SPACING,
   type StudioPalette,
   type StudioTypographyScale
 } from '../theme/monochrome-studio';
 import { copyTextToClipboard, triggerSelectionHaptic } from '../utils/native-bridge';
 import { tokenizeCodeLines } from '../utils/syntax-highlight';
-import {
-  CheckIcon,
-  CloseIcon,
-  CopyIcon,
-  ShieldAlertIcon,
-  TerminalIcon
-} from './MobileIcons';
+import { CheckIcon, CloseIcon, ShieldAlertIcon, TerminalIcon } from './MobileIcons';
+import { ToolDetailCodeSection } from './tool-detail/ToolCodeBlock';
+import { toolDetailStyles as styles } from './tool-detail/tool-detail-styles';
 
 export interface ToolDetailSheetProps {
   visible: boolean;
@@ -131,15 +118,11 @@ export function ToolDetailSheet({
         <View
           style={[
             styles.sheet,
-            {
-              backgroundColor: palette.rail,
-              borderTopColor: palette.hairline
-            }
+            { backgroundColor: palette.rail, borderTopColor: palette.hairline }
           ]}
         >
           <View style={[styles.grabber, { backgroundColor: palette.hairlineStrong }]} />
 
-          {/* Header: Human Action Verb + Status + Duration + Close */}
           <View style={styles.headerRow}>
             <View style={styles.headerMain}>
               <View style={styles.titleLine}>
@@ -157,9 +140,7 @@ export function ToolDetailSheet({
                 ) : step.status === 'failed' ? (
                   <ShieldAlertIcon size={15} color={palette.rose} />
                 ) : (
-                  <View
-                    style={[styles.runningDot, { backgroundColor: palette.emerald }]}
-                  />
+                  <View style={[styles.runningDot, { backgroundColor: palette.emerald }]} />
                 )}
 
                 {durationLabel ? (
@@ -177,10 +158,7 @@ export function ToolDetailSheet({
                 selectable
                 style={[
                   styles.rawToolMeta,
-                  {
-                    color: palette.inkSecondary,
-                    fontFamily: STUDIO_METRICS.monoFont
-                  }
+                  { color: palette.inkSecondary, fontFamily: STUDIO_METRICS.monoFont }
                 ]}
               >
                 {step.filePath ? `${step.toolName} · ${step.filePath}` : step.toolName}
@@ -202,207 +180,33 @@ export function ToolDetailSheet({
 
           <ScrollView
             style={styles.bodyScroll}
-            contentContainerStyle={[
-              styles.bodyContent,
-              { paddingBottom: safeBottomPadding }
-            ]}
+            contentContainerStyle={[styles.bodyContent, { paddingBottom: safeBottomPadding }]}
             showsVerticalScrollIndicator={false}
           >
-            {/* Section 1: Formatted JSON Arguments */}
-            <View style={styles.sectionBlock}>
-              <View style={styles.sectionHeader}>
-                <Text
-                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                  style={[styles.sectionLabel, { color: palette.inkSecondary }]}
-                >
-                  {t.toolDetailInputLabel}
-                </Text>
+            <ToolDetailCodeSection
+              label={t.toolDetailInputLabel}
+              copied={copiedTarget === 'args'}
+              t={t}
+              palette={palette}
+              codeFontSize={codeFontSize}
+              codeLineHeight={codeLineHeight}
+              tokenLines={argsTokenLines}
+              onCopy={() => handleCopy('args', formattedArgs)}
+            />
 
-                <Pressable
-                  onPress={() => handleCopy('args', formattedArgs)}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel={copiedTarget === 'args' ? t.copied : t.copyCode}
-                  style={({ pressed }) => [
-                    styles.copyBtn,
-                    pressed ? { backgroundColor: palette.pressed } : null
-                  ]}
-                >
-                  {copiedTarget === 'args' ? (
-                    <CheckIcon size={13} color={palette.emerald} />
-                  ) : (
-                    <CopyIcon size={13} color={palette.inkSecondary} />
-                  )}
-                  <Text
-                    maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                    style={[
-                      styles.copyLabel,
-                      {
-                        color:
-                          copiedTarget === 'args'
-                            ? palette.emerald
-                            : palette.inkSecondary
-                      }
-                    ]}
-                  >
-                    {copiedTarget === 'args' ? t.copied : t.copyCode}
-                  </Text>
-                </Pressable>
-              </View>
-
-              <View
-                style={[
-                  styles.codeSurface,
-                  {
-                    backgroundColor: palette.codeSurface,
-                    borderColor: palette.hairline
-                  }
-                ]}
-              >
-                <ScrollView
-                  horizontal
-                  nestedScrollEnabled
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={styles.codeScrollContent}
-                >
-                  <View>
-                    {argsTokenLines.map((tokens, lineIdx) => (
-                      <Text
-                        key={lineIdx}
-                        selectable
-                        style={{
-                          fontFamily: STUDIO_METRICS.monoFont,
-                          fontSize: codeFontSize,
-                          lineHeight: codeLineHeight,
-                          color: palette.inkPrimary
-                        }}
-                      >
-                        {tokens.length === 0
-                          ? ' '
-                          : tokens.map((tok, tokIdx) => (
-                              <Text
-                                key={tokIdx}
-                                style={{
-                                  color: resolveSyntaxTokenColor(palette, tok.type)
-                                }}
-                              >
-                                {tok.text}
-                              </Text>
-                            ))}
-                      </Text>
-                    ))}
-                  </View>
-                </ScrollView>
-              </View>
-            </View>
-
-            {/* Section 2: Execution Output / Diff Preview */}
             {outputText ? (
-              <View style={styles.sectionBlock}>
-                <View style={styles.sectionHeader}>
-                  <Text
-                    maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                    style={[styles.sectionLabel, { color: palette.inkSecondary }]}
-                  >
-                    {t.toolDetailOutputLabel}
-                  </Text>
-
-                  <Pressable
-                    onPress={() => handleCopy('output', outputText)}
-                    hitSlop={8}
-                    accessibilityRole="button"
-                    accessibilityLabel={copiedTarget === 'output' ? t.copied : t.copyCode}
-                    style={({ pressed }) => [
-                      styles.copyBtn,
-                      pressed ? { backgroundColor: palette.pressed } : null
-                    ]}
-                  >
-                    {copiedTarget === 'output' ? (
-                      <CheckIcon size={13} color={palette.emerald} />
-                    ) : (
-                      <CopyIcon size={13} color={palette.inkSecondary} />
-                    )}
-                    <Text
-                      maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                      style={[
-                        styles.copyLabel,
-                        {
-                          color:
-                            copiedTarget === 'output'
-                              ? palette.emerald
-                              : palette.inkSecondary
-                        }
-                      ]}
-                    >
-                      {copiedTarget === 'output' ? t.copied : t.copyCode}
-                    </Text>
-                  </Pressable>
-                </View>
-
-                <View
-                  style={[
-                    styles.codeSurface,
-                    {
-                      backgroundColor: palette.codeSurface,
-                      borderColor: palette.hairline
-                    }
-                  ]}
-                >
-                  <ScrollView
-                    horizontal
-                    nestedScrollEnabled
-                    showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={styles.codeScrollContent}
-                  >
-                    {isDiffOutput ? (
-                      <View>
-                        {outputText.split('\n').map((line, idx) => {
-                          const isAdd = line.startsWith('+') && !line.startsWith('+++');
-                          const isDel = line.startsWith('-') && !line.startsWith('---');
-                          return (
-                            <Text
-                              key={idx}
-                              selectable
-                              style={{
-                                fontFamily: STUDIO_METRICS.monoFont,
-                                fontSize: codeFontSize,
-                                lineHeight: codeLineHeight,
-                                color: isAdd
-                                  ? palette.emerald
-                                  : isDel
-                                    ? palette.rose
-                                    : palette.inkPrimary,
-                                backgroundColor: isAdd
-                                  ? palette.emeraldSoft
-                                  : isDel
-                                    ? palette.roseSoft
-                                    : 'transparent'
-                              }}
-                            >
-                              {line || ' '}
-                            </Text>
-                          );
-                        })}
-                      </View>
-                    ) : (
-                      <Text
-                        selectable
-                        style={{
-                          fontFamily: STUDIO_METRICS.monoFont,
-                          fontSize: codeFontSize,
-                          lineHeight: codeLineHeight,
-                          color:
-                            step.status === 'failed'
-                              ? palette.rose
-                              : palette.inkPrimary
-                        }}
-                      >
-                        {outputText}
-                      </Text>
-                    )}
-                  </ScrollView>
-                </View>
-              </View>
+              <ToolDetailCodeSection
+                label={t.toolDetailOutputLabel}
+                copied={copiedTarget === 'output'}
+                t={t}
+                palette={palette}
+                codeFontSize={codeFontSize}
+                codeLineHeight={codeLineHeight}
+                diffLines={isDiffOutput ? outputText.split('\n') : undefined}
+                plainText={isDiffOutput ? undefined : outputText}
+                isFailed={step.status === 'failed'}
+                onCopy={() => handleCopy('output', outputText)}
+              />
             ) : null}
           </ScrollView>
         </View>
@@ -410,113 +214,3 @@ export function ToolDetailSheet({
     </Modal>
   );
 }
-
-const styles = StyleSheet.create({
-  modalRoot: {
-    flex: 1,
-    justifyContent: 'flex-end'
-  },
-  backdrop: {
-    ...StyleSheet.absoluteFillObject
-  },
-  sheet: {
-    maxHeight: '84%',
-    borderTopLeftRadius: STUDIO_METRICS.radiusLg,
-    borderTopRightRadius: STUDIO_METRICS.radiusLg,
-    borderTopWidth: STUDIO_METRICS.hairlineWidth,
-    overflow: 'hidden'
-  },
-  grabber: {
-    alignSelf: 'center',
-    width: 36,
-    height: 4,
-    borderRadius: 2,
-    marginTop: STUDIO_SPACING.md
-  },
-  headerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: STUDIO_SPACING.xl,
-    paddingTop: STUDIO_SPACING.lg,
-    paddingBottom: STUDIO_SPACING.lg,
-    gap: STUDIO_SPACING.md
-  },
-  headerMain: {
-    flex: 1,
-    gap: STUDIO_SPACING.xs,
-    minWidth: 0
-  },
-  titleLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.md
-  },
-  titleText: {
-    fontSize: 16,
-    fontWeight: '600',
-    flexShrink: 1
-  },
-  runningDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3
-  },
-  durationText: {
-    fontSize: 12,
-    fontVariant: ['tabular-nums']
-  },
-  rawToolMeta: {
-    fontSize: 12
-  },
-  closeBtn: {
-    width: 40,
-    height: 40,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  divider: {
-    height: STUDIO_METRICS.hairlineWidth
-  },
-  bodyScroll: {
-    paddingHorizontal: STUDIO_SPACING.xl
-  },
-  bodyContent: {
-    paddingVertical: STUDIO_SPACING.xl,
-    paddingBottom: STUDIO_SPACING.section,
-    gap: STUDIO_SPACING.xl
-  },
-  sectionBlock: {
-    gap: STUDIO_SPACING.md
-  },
-  sectionHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between'
-  },
-  sectionLabel: {
-    fontSize: 12.5,
-    fontWeight: '600'
-  },
-  copyBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.xs,
-    paddingHorizontal: STUDIO_SPACING.md,
-    height: 28,
-    borderRadius: STUDIO_METRICS.radiusXs
-  },
-  copyLabel: {
-    fontSize: 12,
-    fontWeight: '500'
-  },
-  codeSurface: {
-    borderRadius: 12,
-    borderWidth: STUDIO_METRICS.hairlineWidth,
-    overflow: 'hidden'
-  },
-  codeScrollContent: {
-    paddingHorizontal: STUDIO_SPACING.lg,
-    paddingVertical: STUDIO_SPACING.lg
-  }
-});
