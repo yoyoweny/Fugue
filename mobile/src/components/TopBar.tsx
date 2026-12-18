@@ -340,13 +340,19 @@ export function TopBar({
                 !isCurrentChatEmpty && pressed
                   ? palette.pressed
                   : 'transparent',
-              opacity: isCurrentChatEmpty ? 0.68 : 1
+              opacity: isCurrentChatEmpty ? (palette.isDark ? 0.78 : 0.68) : 1
             }
           ]}
         >
           <NewChatIcon
             size={19}
-            color={isCurrentChatEmpty ? palette.inkMuted : palette.inkPrimary}
+            color={
+              isCurrentChatEmpty
+                ? palette.isDark
+                  ? palette.inkSecondary
+                  : palette.inkMuted
+                : palette.inkPrimary
+            }
           />
         </Pressable>
       </View>

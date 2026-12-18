@@ -1,13 +1,13 @@
 import React from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
   View
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from '../../../components/AndroidSafeModal';
 import { PlatformDeviceIcon, TrashIcon } from '../../../components/MobileIcons';
 import type { CloudDeviceSummary } from '../../../core';
 import {
@@ -44,7 +44,7 @@ export function DeviceRevokeSheet({
   const insets = useSafeAreaInsets();
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible={device !== null}
       transparent
       statusBarTranslucent={true}
@@ -199,7 +199,7 @@ export function DeviceRevokeSheet({
           </View>
         ) : null}
       </View>
-    </Modal>
+    </AndroidSafeModal>
   );
 }
 

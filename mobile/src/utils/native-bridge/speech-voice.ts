@@ -76,6 +76,27 @@ const CJK_OR_ZH_PUNCT_START_RE = /^[\u4e00-\u9fff\u3040-\u30ff\uff00-\uffef，�
  * Joins speech segments without inserting awkward spaces between Chinese characters
  * while preserving clean word spacing for English / Latin runs.
  */
+const DICTATION_PUNCT_TRIM_RE = /[\s，。！？、；：,.!?]+$/g;
+
+export function appendCommittedDictationSegment(
+  segments: readonly string[],
+  nextRaw: string
+): string[] {
+  const seg = nextRaw.trim();
+  if (!seg) return [...segments];
+  const normalize = (val: string) => val.trim().replace(DICTATION_PUNCT_TRIM_RE, '');
+  const nextNorm = normalize(seg);
+  const lastNorm = segments.length > 0 ? normalize(segments[segments.length - 1] ?? '') : '';
+  if (nextNorm && nextNorm === lastNorm) {
+    return [...segments];
+  }
+  const joinedNorm = normalize(joinDictationSegments(segments));
+  if (joinedNorm && nextNorm.startsWith(joinedNorm)) {
+    return [seg];
+  }
+  return [...segments, seg];
+}
+
 export function joinDictationSegments(segments: readonly string[]): string {
   let acc = '';
   for (const raw of segments) {
@@ -169,7 +190,7 @@ export async function startLiveSpeechDictation(options: {
       return { ok: false, errorCode: 'permission_denied' };
     }
 
-    const committedSegments: string[] = [];
+    let committedSegments: string[] = [];
     let closed = false;
     let explicitCancel = false;
     let resolveStop: (() => void) | null = null;
@@ -196,11 +217,8 @@ export async function startLiveSpeechDictation(options: {
         if (closed || explicitCancel) return;
         const segment = (event.results?.[0]?.transcript ?? '').trim();
         if (event.isFinal) {
-          if (
-            segment &&
-            committedSegments[committedSegments.length - 1] !== segment
-          ) {
-            committedSegments.push(segment);
+          if (segment) {
+            committedSegments = appendCommittedDictationSegment(committedSegments, segment);
           }
           options.onTranscript(joinDictationSegments(committedSegments), true);
         } else {

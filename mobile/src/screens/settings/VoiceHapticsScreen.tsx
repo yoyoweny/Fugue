@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
 import { ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   BellIcon,
   ShieldAlertIcon,
@@ -29,6 +30,7 @@ export function VoiceHapticsScreen({
   palette,
   locale
 }: SettingsSubScreenCommonProps) {
+  const insets = useSafeAreaInsets();
   const copy = useMemo(() => resolveVoiceHapticsCopy(locale), [locale]);
 
   const currentIntensity: HapticsIntensity = snapshot.hapticsEnabled
@@ -98,7 +100,10 @@ export function VoiceHapticsScreen({
   return (
     <ScrollView
       style={styles.scroll}
-      contentContainerStyle={styles.scrollContent}
+      contentContainerStyle={[
+        styles.scrollContent,
+        { paddingBottom: Math.max(STUDIO_SPACING.section, insets.bottom + 24) + 24 }
+      ]}
       showsVerticalScrollIndicator={false}
     >
       {/* 1. Voice Dictation */}

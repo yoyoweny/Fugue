@@ -39,7 +39,7 @@ export const EN_US_SYNC: MobileSyncStrings = {
   voiceDoneDictation: 'Done',
   voiceCancelDictation: 'Cancel',
   voicePermissionNeeded: 'Microphone & speech permission required',
-  voiceOpenSettingsCta: 'Settings',
+  voiceOpenSettingsCta: 'Open Settings',
   voiceNeedsProviderHint: 'System speech unavailable — add OpenAI or Gemini for cloud transcription',
   voiceAddModelCta: 'Add model',
   voiceTranscribeFailed: 'Could not transcribe audio — try again'

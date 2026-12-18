@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   Keyboard,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -10,6 +9,7 @@ import {
   View
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from './AndroidSafeModal';
 import type {
   DirectVendorSlotId,
   MobileStore,
@@ -183,7 +183,7 @@ export function QuickProviderSheet({
   };
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible={visible}
       transparent
       statusBarTranslucent={true}
@@ -263,7 +263,7 @@ export function QuickProviderSheet({
           />
         </View>
       </KeyboardAvoidingView>
-    </Modal>
+    </AndroidSafeModal>
   );
 }
 

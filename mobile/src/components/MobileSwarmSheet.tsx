@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from './AndroidSafeModal';
 import type { SwarmSessionSnapshot } from '../core';
 import type { MobileStrings } from '../i18n/mobile-i18n';
 import { STUDIO_METRICS, type StudioPalette } from '../theme/monochrome-studio';
@@ -50,7 +51,7 @@ export function MobileSwarmSheet({
   );
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible={visible}
       transparent
       statusBarTranslucent={true}
@@ -222,6 +223,6 @@ export function MobileSwarmSheet({
           </ScrollView>
         </View>
       </View>
-    </Modal>
+    </AndroidSafeModal>
   );
 }

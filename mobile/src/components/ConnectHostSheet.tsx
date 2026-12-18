@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Keyboard,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -12,6 +11,7 @@ import {
 } from 'react-native';
 import { useCameraPermissions } from 'expo-camera';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from './AndroidSafeModal';
 import type { MobileStore, MobileStoreSnapshot } from '../core';
 import {
   formatLocalizedErrorMessage,
@@ -142,7 +142,7 @@ export function ConnectHostSheet({
   );
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible={visible}
       transparent
       statusBarTranslucent={true}
@@ -297,7 +297,7 @@ export function ConnectHostSheet({
           </ScrollView>
         </View>
       </KeyboardAvoidingView>
-    </Modal>
+    </AndroidSafeModal>
   );
 }
 

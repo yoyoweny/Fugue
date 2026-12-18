@@ -1,6 +1,7 @@
 import React from 'react';
-import { Modal, Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import Animated from 'react-native-reanimated';
+import { AndroidSafeModal } from '../AndroidSafeModal';
 import type { QueuedMobilePrompt } from '../../core';
 import type { MobileStrings } from '../../i18n/mobile-i18n';
 import { STUDIO_METRICS, STUDIO_SPACING, type StudioPalette } from '../../theme/monochrome-studio';
@@ -242,7 +243,7 @@ export function ComposerPlusSheet({
 }) {
   const maxMult = STUDIO_METRICS.maxChromeFontMultiplier;
   return (
-    <Modal
+    <AndroidSafeModal
       visible={visible}
       transparent
       statusBarTranslucent={true}
@@ -375,6 +376,6 @@ export function ComposerPlusSheet({
           </View>
         </View>
       </View>
-    </Modal>
+    </AndroidSafeModal>
   );
 }

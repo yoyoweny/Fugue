@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from './AndroidSafeModal';
 import type { PersistedToolStep } from '../core';
 import { translateToolActionVerb, type MobileStrings } from '../i18n/mobile-i18n';
 import {
@@ -102,7 +103,7 @@ export function ToolDetailSheet({
   };
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible={visible}
       transparent
       statusBarTranslucent={true}
@@ -211,6 +212,6 @@ export function ToolDetailSheet({
           </ScrollView>
         </View>
       </View>
-    </Modal>
+    </AndroidSafeModal>
   );
 }

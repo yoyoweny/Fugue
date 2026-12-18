@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from '../AndroidSafeModal';
 import type { MobileStrings } from '../../i18n/mobile-i18n';
 import {
   STUDIO_METRICS,
@@ -179,7 +180,7 @@ export function MarkdownTableModal({
   };
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible
       statusBarTranslucent={true}
       animationType="slide"
@@ -282,6 +283,6 @@ export function MarkdownTableModal({
           </ScrollView>
         </ScrollView>
       </View>
-    </Modal>
+    </AndroidSafeModal>
   );
 }

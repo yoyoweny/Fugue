@@ -1,13 +1,13 @@
 import React from 'react';
 import {
   KeyboardAvoidingView,
-  Modal,
   Pressable,
   ScrollView,
   Text,
   View
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from './AndroidSafeModal';
 import type {
   DirectVendorSlotId,
   MobileStore,
@@ -91,7 +91,7 @@ export function ModelEngineSheet({
   });
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible={visible}
       transparent
       statusBarTranslucent={true}
@@ -280,6 +280,6 @@ export function ModelEngineSheet({
           </ScrollView>
         </View>
       </KeyboardAvoidingView>
-    </Modal>
+    </AndroidSafeModal>
   );
 }

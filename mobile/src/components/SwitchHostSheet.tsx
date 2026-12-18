@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
-  KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View
+  KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, Text, TextInput, View
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from './AndroidSafeModal';
 import {
   POCKET_DIRECT_NODE_ID, type HostNodeSummary, type MobileStore, type MobileStoreSnapshot
 } from '../core';
@@ -114,7 +115,7 @@ export function SwitchHostSheet({
   };
 
   return (
-    <Modal visible={visible} transparent statusBarTranslucent={true} animationType="slide" onRequestClose={onClose}>
+    <AndroidSafeModal visible={visible} transparent statusBarTranslucent={true} animationType="slide" onRequestClose={onClose}>
       <KeyboardAvoidingView style={styles.modalRoot} behavior="padding">
         <Pressable style={[styles.scrim, { backgroundColor: palette.scrim }]} onPress={onClose} />
 
@@ -311,7 +312,7 @@ export function SwitchHostSheet({
           </View>
         </View>
       </KeyboardAvoidingView>
-    </Modal>
+    </AndroidSafeModal>
   );
 }
 

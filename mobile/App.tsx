@@ -12,7 +12,6 @@ import {
   Keyboard,
   KeyboardAvoidingView,
   Linking,
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -40,6 +39,10 @@ import {
   SafeAreaProvider,
   useSafeAreaInsets
 } from 'react-native-safe-area-context';
+import {
+  AndroidSafeModal,
+  ModalPortalProvider
+} from './src/components/AndroidSafeModal';
 import {
   ConnectHostSheet,
   type ConnectHostTabId
@@ -847,7 +850,7 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
       )}
 
       {/* Minimal Unconfigured Send Action Sheet (Spec §1.4 — keeps user draft 100% intact) */}
-      <Modal
+      <AndroidSafeModal
         visible={startSetupSheetOpen}
         transparent
         statusBarTranslucent={true}
@@ -974,7 +977,7 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             </View>
           </View>
         </View>
-      </Modal>
+      </AndroidSafeModal>
 
       {/* Lightweight Quick Provider Setup Modal */}
       <QuickProviderSheet
@@ -1044,7 +1047,9 @@ export default function App() {
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
-        <FugueMobileShell store={store} />
+        <ModalPortalProvider>
+          <FugueMobileShell store={store} />
+        </ModalPortalProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );

@@ -1,7 +1,6 @@
 import React, { useRef } from 'react';
 import {
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   Text,
@@ -9,6 +8,7 @@ import {
   View
 } from 'react-native';
 import { Swipeable } from 'react-native-gesture-handler';
+import { AndroidSafeModal } from '../AndroidSafeModal';
 import type { StandaloneMobileSession } from '../../core';
 import type { MobileStrings } from '../../i18n/mobile-i18n';
 import { STUDIO_METRICS, type StudioPalette } from '../../theme/monochrome-studio';
@@ -173,7 +173,7 @@ export function DrawerRenameModal({
   const maxMult = STUDIO_METRICS.maxChromeFontMultiplier;
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible={renameTarget !== null}
       transparent
       statusBarTranslucent={true}
@@ -255,6 +255,6 @@ export function DrawerRenameModal({
           </View>
         </View>
       </KeyboardAvoidingView>
-    </Modal>
+    </AndroidSafeModal>
   );
 }

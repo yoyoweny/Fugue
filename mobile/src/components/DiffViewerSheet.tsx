@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from './AndroidSafeModal';
 import {
   DiffHunkStateMachine,
   type DiffHunkStateSnapshot,
@@ -261,7 +262,7 @@ export function DiffViewerSheet({
   };
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible={visible}
       transparent
       statusBarTranslucent={true}
@@ -364,6 +365,6 @@ export function DiffViewerSheet({
           )}
         </View>
       </View>
-    </Modal>
+    </AndroidSafeModal>
   );
 }

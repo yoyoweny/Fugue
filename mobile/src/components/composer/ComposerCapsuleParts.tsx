@@ -9,7 +9,12 @@ import {
   Text,
   View
 } from 'react-native';
-import type { ChatFileAttachment, ChatImageAttachment, PersistedToolStep } from '../../core';
+import type {
+  ChatFileAttachment,
+  ChatImageAttachment,
+  PersistedToolStep,
+  VoiceTriggerMode
+} from '../../core';
 import type { MobileStrings, ResolvedMobileLocale } from '../../i18n/mobile-i18n';
 import { STUDIO_METRICS, type StudioPalette } from '../../theme/monochrome-studio';
 import { triggerSelectionHaptic } from '../../utils/native-bridge';
@@ -156,7 +161,9 @@ export function ComposerAttachmentStrip({
 export function ComposerVoiceWaveformRow({
   isTranscribing,
   voiceMeter,
+  voiceMeterBars,
   voiceSeconds,
+  voiceTriggerMode = 'hold',
   slideCancelling,
   palette,
   t,
@@ -166,7 +173,9 @@ export function ComposerVoiceWaveformRow({
 }: {
   isTranscribing: boolean;
   voiceMeter: number;
+  voiceMeterBars?: readonly number[];
   voiceSeconds: number;
+  voiceTriggerMode?: VoiceTriggerMode;
   slideCancelling: boolean;
   palette: StudioPalette;
   t: MobileStrings;
@@ -199,18 +208,25 @@ export function ComposerVoiceWaveformRow({
       ) : (
         <>
           <View style={styles.waveformBarsGroup}>
-            {WAVEFORM_WEIGHTS.map((weight, idx) => (
-              <View
-                key={idx}
-                style={[
-                  styles.waveBar,
-                  {
-                    height: Math.max(6, Math.round(24 * Math.max(0.2, voiceMeter) * weight)),
-                    backgroundColor: slideCancelling ? palette.rose : palette.accentTint
-                  }
-                ]}
-              />
-            ))}
+            {WAVEFORM_WEIGHTS.map((weight, idx) => {
+              const sample = voiceMeterBars?.[idx];
+              const h =
+                sample !== undefined
+                  ? Math.round(6 + 18 * Math.max(0.12, Math.min(1, sample)))
+                  : Math.max(6, Math.round(24 * Math.max(0.2, voiceMeter) * weight));
+              return (
+                <View
+                  key={idx}
+                  style={[
+                    styles.waveBar,
+                    {
+                      height: h,
+                      backgroundColor: slideCancelling ? palette.rose : palette.accentTint
+                    }
+                  ]}
+                />
+              );
+            })}
           </View>
           <Text
             maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
@@ -219,7 +235,15 @@ export function ComposerVoiceWaveformRow({
             {formatVoiceElapsed(voiceSeconds)}
           </Text>
           <Text numberOfLines={1} maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier} style={[styles.voiceStatusText, { color: slideCancelling ? palette.rose : palette.inkSecondary }]}>
-            {slideCancelling ? (locale === 'zh-CN' ? '松开取消' : 'Release to cancel') : t.voiceRecordingCloud}
+            {slideCancelling
+              ? locale === 'zh-CN'
+                ? '松开取消'
+                : 'Release to cancel'
+              : voiceTriggerMode === 'hold'
+                ? locale === 'zh-CN'
+                  ? '上滑取消'
+                  : 'Slide up to cancel'
+                : t.voiceRecordingCloud}
           </Text>
         </>
       )}

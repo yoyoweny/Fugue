@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Modal, Pressable, ScrollView, Share, Text, View } from 'react-native';
+import { Pressable, ScrollView, Share, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from './AndroidSafeModal';
 import { WebView } from 'react-native-webview';
 import type { MobileArtifactItem } from '../core';
 import type { MobileStrings } from '../i18n/mobile-i18n';
@@ -99,7 +100,7 @@ export function MobileArtifactModal({
   };
 
   return (
-    <Modal
+    <AndroidSafeModal
       visible={visible}
       statusBarTranslucent={true}
       animationType="slide"
@@ -300,6 +301,6 @@ export function MobileArtifactModal({
           </ScrollView>
         )}
       </View>
-    </Modal>
+    </AndroidSafeModal>
   );
 }

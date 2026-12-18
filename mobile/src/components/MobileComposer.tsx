@@ -214,7 +214,9 @@ export function MobileComposer({
         voiceMode={voice.voiceMode}
         voiceNotice={voice.voiceNotice}
         voiceMeter={voice.voiceMeter}
+        voiceMeterBars={voice.voiceMeterBars}
         voiceSeconds={voice.voiceSeconds}
+        voiceTriggerMode={voiceTriggerMode}
         slideCancelling={voice.slideCancelling}
         pulseDotStyle={ui.pulseDotStyle}
         palette={palette}
@@ -255,17 +257,19 @@ export function MobileComposer({
         </Pressable>
       ) : (
         <View
+          onTouchMove={isVoiceActive ? voice.handleMicTouchMove : undefined}
+          onTouchEnd={isVoiceActive ? voice.handleMicPressOut : undefined}
           style={[
             styles.capsule,
             !palette.isDark ? STUDIO_METRICS.composerShadowLight : null,
             {
-              backgroundColor: palette.elevated,
-              borderColor:
-                voice.voiceMode === 'live_streaming'
-                  ? voice.slideCancelling
-                    ? palette.rose
-                    : palette.accentTint
-                  : palette.hairline,
+              backgroundColor:
+                isVoiceActive && voice.slideCancelling ? palette.roseSoft : palette.elevated,
+              borderColor: isVoiceActive
+                ? voice.slideCancelling
+                  ? palette.rose
+                  : palette.accentTint
+                : palette.hairline,
               borderRadius: isMultilineOrAttached ? 22 : STUDIO_METRICS.ctaPillRadius
             }
           ]}
@@ -286,7 +290,9 @@ export function MobileComposer({
               <ComposerVoiceWaveformRow
                 isTranscribing={voice.voiceMode === 'transcribing'}
                 voiceMeter={voice.voiceMeter}
+                voiceMeterBars={voice.voiceMeterBars}
                 voiceSeconds={voice.voiceSeconds}
+                voiceTriggerMode={voiceTriggerMode}
                 slideCancelling={voice.slideCancelling}
                 palette={palette}
                 t={t}

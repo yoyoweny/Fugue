@@ -1,6 +1,7 @@
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import Animated from 'react-native-reanimated';
+import type { VoiceTriggerMode } from '../../core';
 import type { MobileStrings, ResolvedMobileLocale } from '../../i18n/mobile-i18n';
 import { STUDIO_METRICS, type StudioPalette } from '../../theme/monochrome-studio';
 import { openSystemAppSettings } from '../../utils/native-bridge';
@@ -19,7 +20,9 @@ export interface VoiceOverlayBarProps {
   voiceMode: ComposerVoiceMode;
   voiceNotice: ComposerVoiceNotice;
   voiceMeter: number;
+  voiceMeterBars?: readonly number[];
   voiceSeconds: number;
+  voiceTriggerMode?: VoiceTriggerMode;
   slideCancelling: boolean;
   pulseDotStyle: { opacity: number };
   palette: StudioPalette;
@@ -35,7 +38,9 @@ export function VoiceOverlayBar({
   voiceMode,
   voiceNotice,
   voiceMeter,
+  voiceMeterBars,
   voiceSeconds,
+  voiceTriggerMode = 'hold',
   slideCancelling,
   pulseDotStyle,
   palette,
@@ -73,21 +78,27 @@ export function VoiceOverlayBar({
               ? isZh
                 ? '松开取消'
                 : 'Release to cancel'
-              : `${t.voiceListeningLive} · ${formatVoiceElapsed(voiceSeconds)}`}
+              : `${voiceTriggerMode === 'hold' ? (isZh ? '上滑取消' : 'Slide up to cancel') : t.voiceListeningLive} · ${formatVoiceElapsed(voiceSeconds)}`}
           </Text>
           <View style={styles.miniWaveRow}>
-            {MINI_WAVEFORM_WEIGHTS.map((weight, idx) => (
-              <View
-                key={idx}
-                style={[
-                  styles.miniWaveBar,
-                  {
-                    height: Math.max(4, Math.round(14 * Math.max(0.24, voiceMeter) * weight)),
-                    backgroundColor: activeColor
-                  }
-                ]}
-              />
-            ))}
+            {MINI_WAVEFORM_WEIGHTS.map((weight, idx) => {
+              const barSample = voiceMeterBars?.[idx + 1] ?? voiceMeterBars?.[idx];
+              const h = barSample !== undefined
+                ? Math.max(4, Math.round(4 + 11 * Math.max(0.16, Math.min(1, barSample))))
+                : Math.max(4, Math.round(14 * Math.max(0.24, voiceMeter) * weight));
+              return (
+                <View
+                  key={idx}
+                  style={[
+                    styles.miniWaveBar,
+                    {
+                      height: h,
+                      backgroundColor: activeColor
+                    }
+                  ]}
+                />
+              );
+            })}
           </View>
         </View>
 
@@ -141,7 +152,7 @@ export function VoiceOverlayBar({
             {isZh ? '重试转写' : 'Retry'}
           </Text>
         </Pressable>
-      ) : voiceNotice.kind === 'permission' && voiceNotice.canAskAgain === false ? (
+      ) : voiceNotice.kind === 'permission' ? (
         <Pressable
           onPress={() => {
             onDismissNotice();

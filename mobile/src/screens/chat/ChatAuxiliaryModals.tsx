@@ -1,6 +1,7 @@
 import React from 'react';
-import { Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AndroidSafeModal } from '../../components/AndroidSafeModal';
 import {
   CheckIcon,
   CloseIcon,
@@ -45,7 +46,7 @@ export function ChatAuxiliaryModals({
 
   return (
     <>
-      <Modal
+      <AndroidSafeModal
         visible={shareSheetMessage !== null}
         transparent
         statusBarTranslucent={true}
@@ -164,9 +165,9 @@ export function ChatAuxiliaryModals({
             </View>
           </View>
         </View>
-      </Modal>
+      </AndroidSafeModal>
 
-      <Modal
+      <AndroidSafeModal
         visible={fullscreenImage !== null}
         transparent
         statusBarTranslucent={true}
@@ -202,7 +203,7 @@ export function ChatAuxiliaryModals({
             </Pressable>
           ) : null}
         </View>
-      </Modal>
+      </AndroidSafeModal>
     </>
   );
 }

@@ -127,10 +127,18 @@ export async function startCloudAudioDictation(
     });
 
     recording.setOnRecordingStatusUpdate((status) => {
-      if (status.isRecording && typeof status.metering === 'number') {
-        const clamped = Math.max(0.12, Math.min(1, (status.metering + 55) / 55));
+      if (!status.isRecording) return;
+      if (
+        typeof status.metering === 'number' &&
+        Number.isFinite(status.metering) &&
+        status.metering > -159
+      ) {
+        const clamped = Math.max(0.16, Math.min(1, (status.metering + 50) / 40));
         onMeterLevel?.(clamped);
+        return;
       }
+      const gentleFloor = 0.26 + 0.36 * (0.5 + 0.5 * Math.sin(Date.now() / 160));
+      onMeterLevel?.(gentleFloor);
     });
     recording.setProgressUpdateInterval(90);
     await recording.startAsync();

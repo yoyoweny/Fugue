@@ -39,7 +39,7 @@ export const ZH_CN_SYNC: MobileSyncStrings = {
   voiceDoneDictation: '完成语音',
   voiceCancelDictation: '取消',
   voicePermissionNeeded: '需要麦克风与语音识别权限',
-  voiceOpenSettingsCta: '去设置',
+  voiceOpenSettingsCta: '前往设置',
   voiceNeedsProviderHint: '系统语音服务暂不可用，添加 OpenAI / Gemini 模型即可云端转文字',
   voiceAddModelCta: '添加模型',
   voiceTranscribeFailed: '未能识别到清晰语音，请重试'

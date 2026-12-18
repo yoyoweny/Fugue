@@ -30,6 +30,8 @@ export type ComposerVoiceNotice = {
 const MERGE_CJK_END_RE = /[\u4e00-\u9fff\u3040-\u30ff\uff00-\uffef，。！？、；：]$/;
 const MERGE_CJK_START_RE = /^[\u4e00-\u9fff\u3040-\u30ff\uff00-\uffef，。！？、；：,.!?]/;
 
+const DEFAULT_VOICE_METER_BARS = [0.34, 0.56, 0.82, 0.94, 0.72, 0.48, 0.36] as const;
+
 export function mergeDictatedText(baseDraft: string, spoken: string): string {
   const cleanSpoken = spoken.trim();
   if (!cleanSpoken) return baseDraft;
@@ -65,11 +67,17 @@ export function useComposerVoice({
   const [voiceMode, setVoiceMode] = useState<ComposerVoiceMode>('idle');
   const [voiceNotice, setVoiceNotice] = useState<ComposerVoiceNotice>(null);
   const [voiceMeter, setVoiceMeter] = useState(0.26);
+  const [voiceMeterBars, setVoiceMeterBars] = useState<number[]>(() => [...DEFAULT_VOICE_METER_BARS]);
   const [voiceSeconds, setVoiceSeconds] = useState(0);
   const [slideCancelling, setSlideCancelling] = useState(false);
 
   const voiceModeRef = useRef<ComposerVoiceMode>('idle');
   const voiceAttemptSeqRef = useRef<number>(0);
+  const activeSessionSeqRef = useRef<number>(0);
+  const committedSessionSeqRef = useRef<number>(-1);
+  const isFinishingRef = useRef<boolean>(false);
+  const latestMeterRef = useRef<number>(0.32);
+  const meterTickRef = useRef<number>(0);
   const liveSessionRef = useRef<LiveDictationSession | null>(null);
   const cloudHandleRef = useRef<VoiceRecordingHandle | null>(null);
   const retryHandleRef = useRef<VoiceRecordingHandle | null>(null);
@@ -94,6 +102,12 @@ export function useComposerVoice({
     setVoiceMode(next);
   };
 
+  const updateMeterSample = (level: number) => {
+    const safe = Math.max(0.16, Math.min(1, level));
+    latestMeterRef.current = safe;
+    setVoiceMeter(safe);
+  };
+
   useEffect(() => {
     return () => {
       if (voiceNoticeTimerRef.current) clearTimeout(voiceNoticeTimerRef.current);
@@ -106,13 +120,28 @@ export function useComposerVoice({
   useEffect(() => {
     if (voiceMode !== 'live_streaming' && voiceMode !== 'cloud_recording') {
       setVoiceSeconds(0);
+      setVoiceMeterBars([...DEFAULT_VOICE_METER_BARS]);
       return;
     }
     const started = Date.now();
     const timer = setInterval(() => {
       setVoiceSeconds(Math.floor((Date.now() - started) / 1_000));
     }, 250);
-    return () => clearInterval(timer);
+    const waveTimer = setInterval(() => {
+      meterTickRef.current += 1;
+      const tick = meterTickRef.current;
+      const amp = Math.max(0.22, latestMeterRef.current);
+      setVoiceMeterBars(
+        DEFAULT_VOICE_METER_BARS.map((weight, idx) => {
+          const harmonic = 0.72 + 0.28 * Math.sin(tick * 0.75 + idx * 1.05);
+          return Math.max(0.16, Math.min(1, amp * weight * harmonic));
+        })
+      );
+    }, 110);
+    return () => {
+      clearInterval(timer);
+      clearInterval(waveTimer);
+    };
   }, [voiceMode]);
 
   const showTimedVoiceNotice = (notice: NonNullable<ComposerVoiceNotice>, autoHideMs = 7_500) => {
@@ -145,9 +174,10 @@ export function useComposerVoice({
     void retryHandleRef.current?.cancel().catch(() => undefined);
     retryHandleRef.current = null;
     const attemptSeq = ++voiceAttemptSeqRef.current;
-    setVoiceMeter(0.28);
+    activeSessionSeqRef.current = attemptSeq;
+    updateMeterSample(0.28);
     setVoiceModeSynced('cloud_recording');
-    const cloudStart = await startCloudAudioDictation((level) => setVoiceMeter(level));
+    const cloudStart = await startCloudAudioDictation((level) => updateMeterSample(level));
     if (!cloudStart.ok) {
       if (attemptSeq === voiceAttemptSeqRef.current) setVoiceModeSynced('idle');
       if (cloudStart.errorCode === 'permission_denied') await reportPermissionDenied();
@@ -167,6 +197,7 @@ export function useComposerVoice({
     void retryHandleRef.current?.cancel().catch(() => undefined);
     retryHandleRef.current = null;
     const attemptSeq = ++voiceAttemptSeqRef.current;
+    activeSessionSeqRef.current = attemptSeq;
     setVoiceNotice(null);
     setSlideCancelling(false);
     slideCancellingRef.current = false;
@@ -179,7 +210,7 @@ export function useComposerVoice({
       return;
     }
 
-    setVoiceMeter(0.24);
+    updateMeterSample(0.24);
     setVoiceModeSynced('live_streaming');
 
     const res = await startLiveSpeechDictation({
@@ -189,7 +220,7 @@ export function useComposerVoice({
         if (fullText.trim()) hasReceivedLiveTextRef.current = true;
         onChangeDraft(mergeDictatedText(preDictationDraftRef.current, fullText));
       },
-      onMeterLevel: (level) => setVoiceMeter(level),
+      onMeterLevel: (level) => updateMeterSample(level),
       onEnd: () => {
         liveSessionRef.current = null;
         if (voiceModeRef.current === 'live_streaming') setVoiceModeSynced('idle');
@@ -233,41 +264,51 @@ export function useComposerVoice({
   };
 
   const handleFinishVoice = async () => {
-    voiceAttemptSeqRef.current += 1;
-    setSlideCancelling(false);
-    slideCancellingRef.current = false;
-    const mode = voiceModeRef.current;
-    if (mode === 'live_streaming') {
-      triggerSuccessHaptic(hapticsEnabled);
-      const sess = liveSessionRef.current;
-      liveSessionRef.current = null;
-      setVoiceModeSynced('idle');
-      await sess?.stop();
-      return;
-    }
-    if (mode === 'cloud_recording') {
-      triggerLightImpactHaptic(hapticsEnabled);
-      const handle = cloudHandleRef.current;
-      cloudHandleRef.current = null;
-      if (!handle) {
+    if (isFinishingRef.current) return;
+    isFinishingRef.current = true;
+    try {
+      voiceAttemptSeqRef.current += 1;
+      setSlideCancelling(false);
+      slideCancellingRef.current = false;
+      const mode = voiceModeRef.current;
+      if (mode === 'live_streaming') {
+        triggerSuccessHaptic(hapticsEnabled);
+        const sess = liveSessionRef.current;
+        liveSessionRef.current = null;
         setVoiceModeSynced('idle');
+        await sess?.stop();
         return;
       }
-      setVoiceModeSynced('transcribing');
-      const result = await handle.stopAndTranscribe(sttCredentials ?? {}, resolvedLocale);
-      setVoiceModeSynced('idle');
-      if (result.ok && result.text.trim()) {
-        triggerSuccessHaptic(hapticsEnabled);
-        onChangeDraft(mergeDictatedText(preDictationDraftRef.current, result.text));
-      } else {
-        triggerWarningHaptic(hapticsEnabled);
-        if (!result.ok && result.errorCode === 'transcription_failed' && handle.retryLastTranscribe) {
-          retryHandleRef.current = handle;
-          showTimedVoiceNotice({ kind: 'retry', text: t.voiceTranscribeFailed }, 0);
+      if (mode === 'cloud_recording') {
+        triggerLightImpactHaptic(hapticsEnabled);
+        const sessionSeq = activeSessionSeqRef.current;
+        const handle = cloudHandleRef.current;
+        cloudHandleRef.current = null;
+        if (!handle) {
+          setVoiceModeSynced('idle');
+          return;
+        }
+        setVoiceModeSynced('transcribing');
+        const result = await handle.stopAndTranscribe(sttCredentials ?? {}, resolvedLocale);
+        setVoiceModeSynced('idle');
+        if (result.ok && result.text.trim()) {
+          if (committedSessionSeqRef.current !== sessionSeq) {
+            committedSessionSeqRef.current = sessionSeq;
+            triggerSuccessHaptic(hapticsEnabled);
+            onChangeDraft(mergeDictatedText(preDictationDraftRef.current, result.text));
+          }
         } else {
-          showTimedVoiceNotice({ kind: 'error', text: t.voiceTranscribeFailed }, 4_000);
+          triggerWarningHaptic(hapticsEnabled);
+          if (!result.ok && result.errorCode === 'transcription_failed' && handle.retryLastTranscribe) {
+            retryHandleRef.current = handle;
+            showTimedVoiceNotice({ kind: 'retry', text: t.voiceTranscribeFailed }, 0);
+          } else {
+            showTimedVoiceNotice({ kind: 'error', text: t.voiceTranscribeFailed }, 4_000);
+          }
         }
       }
+    } finally {
+      isFinishingRef.current = false;
     }
   };
 
@@ -304,7 +345,7 @@ export function useComposerVoice({
     if (result.ok && result.text.trim()) {
       retryHandleRef.current = null;
       triggerSuccessHaptic(hapticsEnabled);
-      onChangeDraft(mergeDictatedText(draftText, result.text));
+      onChangeDraft(mergeDictatedText(preDictationDraftRef.current, result.text));
     } else {
       triggerWarningHaptic(hapticsEnabled);
       showTimedVoiceNotice({ kind: 'retry', text: t.voiceTranscribeFailed }, 0);
@@ -350,6 +391,7 @@ export function useComposerVoice({
     voiceMode,
     voiceNotice,
     voiceMeter,
+    voiceMeterBars,
     voiceSeconds,
     slideCancelling,
     dismissVoiceNotice: () => setVoiceNotice(null),
