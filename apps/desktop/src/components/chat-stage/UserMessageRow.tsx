@@ -87,9 +87,10 @@ export function UserMessageRow({
 
       {msg.text.length > 0 && (
         <article
+          data-testid="user-message-bubble"
           className={`${
             richUserContent ? 'max-w-[85%]' : 'max-w-[80%]'
-          } rounded-[16px] bg-[var(--surface-user)] px-4 py-2.5 text-[14px] text-[var(--ink-primary)]`}
+          } rounded-[16px] border-0 bg-[var(--surface-user)] px-4 py-2.5 text-[14px] text-[var(--ink-primary)]`}
         >
           {richUserContent ? (
             <MarkdownContent

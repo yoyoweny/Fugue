@@ -1,6 +1,6 @@
 [English](./ARCHITECTURE.md) | **简体中文**
 
-# Fugue（赋格）系统技术架构与底层工程规范 (v5.0 Deep-Dive)
+# Fugue（赋格）系统技术架构与底层工程规范 (v5.1 · `0.8.0`)
 
 > **文档定位**：本文不是功能梗概，而是面向系统架构师与核心开发者的**完整底层工程说明书**。阅读本文应当能够彻底看清：每一层进程如何通信、数据存在哪张表、流式状态机如何流转、不同大模型协议差异如何抹平、上下文如何精确计数与增量压缩、多项目多 Agent 如何并发防冲突，以及企业级时态 RAG 知识库从文档切片、向量化、双索引落盘到混合检索重排的每一步实现细节。  
 > **原创性与理念边界**：在长程上下文治理与多智能体工作区交互上，本系统吸收了 **Claude Code** 与 **Google Antigravity** 的高维工程思路启发，但**绝非照搬任何现成实现**；所有协议、存储模型、防漂移合并算法与时态混合检索引擎均为面向异构多模型场景**从零独立正向设计**。
@@ -56,12 +56,12 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    Host["跨平台宿主外壳: Electron 35+ Shell (Chromium 134 + 内置 Node.js 22 · macOS 公证 .dmg/.zip · Windows/Linux) · Web 预览端 · 无头 CLI"]
+    Host["跨平台 Layer 1 客户端: Electron 45 桌面端 (Chromium 156 + 内置 Node.js 24) · Fugue Go 移动端 (Expo React Native) · 无头 CLI · 共享 @fugue/client-core"]
 
     Host --> Boot["Sidecar 守护进程管理器 (ELECTRON_RUN_AS_NODE=1 · 随机端口 + 256-bit 令牌 + safeStorage AES-256-GCM 保险箱密钥)"]
-    Host --> NativeWB["嵌入式原生工作台 (WebContentsView 多标签 Chrome + DevTools · @lydell/node-pty + xterm.js · electron-updater)"]
-    Host --> StoreUI["前端状态同步引擎 (全局复用 SSE + seq 游标补齐 + 自适应流式合批缓冲 + GPU 零重排 Ghost 拖拽标尺)"]
-    StoreUI --> Views["核心工作视图: 多项目/Agent 导航树 · 会话与 Diff 审批台 · 四标签 Swarm 蜂巢驾驶舱 · 知识库配置台 · Harness 透视抽屉"]
+    Host --> NativeWB["嵌入式原生工作台 (4 主标签 变更/文件/终端/浏览器 · 零黑屏冻结帧与框选批注 · @lydell/node-pty + 按需加载 xterm.js · electron-updater)"]
+    Host --> StoreUI["前端状态同步引擎 (POST /rpc + 单连接多路复用 SSE GET /events?scope=all · MessagePart[] 投影器 · 60fps 虚拟列表 · 可选端到端加密云中继)"]
+    StoreUI --> Views["核心工作视图: 三态主画布 · 块级 Diff 保留/回滚 · 5 项精简设置 · 分级知识库 · 按需开启运行详情与 Swarm"]
 ```
 
 ### 2.2 关键技术实现细节
@@ -69,18 +69,22 @@ flowchart TB
 1. **Electron Sidecar 零前置依赖启动、OS 钥匙串保险箱与本地 HTTP/SSE 安全握手（防 CSRF / DNS 重绑定攻击）**：
    * 如果后台守护进程固定监听本机某个无鉴权端口（如 `localhost:3000`），用户浏览器里打开的任意恶意网页都可能通过跨站请求或 DNS 重绑定攻击连接本地 Agent 执行任意 Shell 命令。
    * **具体实现方案**：
-     1. Electron 35+ 主进程启动时生成随机 32 字节（256-bit）`daemonToken`，并通过 Electron `safeStorage`（macOS 钥匙串 / Windows DPAPI / Linux libsecret）生成或解密持久化的 256-bit 主密钥注入 `FUGUE_VAULT_KEY`，随后直接利用 Electron 内置的 Node.js 22 运行时（`process.execPath` + `ELECTRON_RUN_AS_NODE=1`，**桌面用户零外部 Node.js 依赖**）拉起打包好的无头守护进程 `daemon.mjs`，绑定至 `127.0.0.1:0`（操作系统分配空闲随机端口）。
+     1. Electron 45 主进程启动时生成随机 32 字节（256-bit）`daemonToken`，并通过 Electron `safeStorage`（macOS 钥匙串 / Windows DPAPI / Linux libsecret）生成或解密持久化的 256-bit 主密钥注入 `FUGUE_VAULT_KEY`，随后直接利用 Electron 内置的 Node.js 24 运行时（`process.execPath` + `ELECTRON_RUN_AS_NODE=1`，**桌面用户零外部 Node.js 依赖**）拉起打包好的无头守护进程 `daemon.mjs`，绑定至 `127.0.0.1:0`（操作系统分配空闲随机端口）。
      2. `LocalProviderVault` 使用 `FUGUE_VAULT_KEY` 将 `provider-credentials.json` 加密为带完整性校验的 AES-256-GCM 信封（`{ version: 2, algorithm: 'aes-256-gcm', iv, tag, ciphertext }`，原子 `0o600` 写入），并在首次升级启动时将旧版明文 v1 凭证无损自动迁移至 v2 密文。
      3. Sidecar 就绪后向 `stdout` 输出单行启动信标：`{"port": 54321, "status": "ready"}`。
-     4. 渲染进程运行在特权协议源 `fugue://app` 下（规避 `file://` 导致的 `Origin: null` 安全隐患），通过严格上下文隔离的 preload IPC（`window.fugueDesktop`）获取 `{ port, daemonToken }`，所有 `POST /rpc`（JSON-RPC 2.0）指令与 `GET /events?scope=all&clientId=<id>` Server-Sent Events（SSE）事件流均携带 `Authorization: Bearer <daemonToken>` 请求头，并在网关层强制校验 `Origin` 白名单与回环 `Host` 头（非法来源直接返回 `HTTP 403 Forbidden`）。
-2. **嵌入式 Chromium 浏览器、真实交互终端、就地自动更新与 120 FPS 交互工程**：
-   * **多标签内嵌浏览器（`WebContentsView`）**：提供隔离持久化会话分区（`persist:fugue-browser`）、严格 `http://`/`https://` 导航校验、前进/后退/刷新与内置 DevTools 调试能力。
-   * **交互式终端**：基于 `@lydell/node-pty` + `xterm.js` 实现多标签真实 PTY 终端并在退出时彻底回收子进程树。
-   * **就地无打扰自动更新（`electron-updater`）**：对接 GitHub Releases（`latest-mac.yml`），菜单栏点击“检查更新…”原地静默检查并自动下载（侧边栏左下角轻提示进度条，已是最新版时弹出右上角轻提示 Toast，绝不强制跳进设置页），安装重启前优雅等待守护进程 SQLite WAL 刷盘关闭。
-   * **自适应流式合批、GPU 零重排拖拽与高可靠全局复用 SSE**：内存级实时 `message.delta` 帧进入 `StreamDeltaBatcher` 按前景 24ms / 背景 96ms 合批，配合按 Agent 隔离的 `messagesByAgent` 引用稳定策略隔离后台流式渲染；右侧工作台拖拽改宽采用 GPU 合成层 `translate3d` Ghost 垂直标尺线（拖拽期间 0 次 CSS Grid 重排、0 次 `localStorage` 写入）。单一全局复用 SSE 长连接（`GET /events?scope=all&clientId=<id>`）配合 `clientId` 旧连接驱逐、15 秒 `: ping` 心跳、35 秒死流看门狗与 `session.getHistory` + `lastSeenSeq` 游标回放确保零丢消息。
-3. **Harness 运行时透视抽屉与四标签 Swarm 蜂巢驾驶舱**：
-   * **Harness Inspector** 直接订阅内核发出的 `turn.llm_request`（原始 JSON 快照与缓存断点）、`turn.llm_response`（精确 Token、缓存命中、TTFT 与只读美元成本估算）及 `context.compacted`（槽位 Diff），零前端猜测。
-   * **Native Swarm 驾驶舱**采用扁平无嵌套的四标签下划线布局（`概览 · 公告板 · 成员 · 蜂巢图`），其中**蜂巢图**通过响应式六边形 SVG 拓扑展示中心协调者与周边 Worker 状态环、带箭头的贝塞尔 `@mention` 消息弧线以及可逐条回放 `#1..#N` 公告板消息的时间轴滑块，点击任意 Worker 六边形可直接下钻只读对话轨迹。
+     4. 渲染进程运行在特权协议源 `fugue://app` 下（规避 `file://` 导致的 `Origin: null` 安全隐患），通过严格上下文隔离的 preload IPC（`window.fugueDesktop`）获取 `{ port, daemonToken }`，所有 `POST /rpc`（JSON-RPC 2.0）指令与单连接多路复用 SSE 事件流（`GET /events?scope=all&clientId=<id>`，彻底替代传统多连接 WebSocket）均携带 `Authorization: Bearer <daemonToken>` 请求头，并在网关层强制校验 `Origin` 白名单与回环 `Host` 头（非法来源直接返回 `HTTP 403 Forbidden`）。
+2. **跨端共享内核（`@fugue/client-core`）、统一 `MessagePart[]`、嵌入式工作台与 60fps 虚拟化交互**：
+   * **跨端共享内核（`packages/client-core`）与统一 `MessagePart[]`**：桌面端（`apps/desktop`）与移动端（`mobile/`，Expo React Native `Fugue Go`）共享同一套纯 TypeScript 逻辑，覆盖 Markdown AST 缓存与语法高亮、统一 Diff 解析与 `DiffHunkStateMachine`、端到端加密信封、SSE/RPC 传输、事件向 `MessagePart[]`（`TextPart` / `ReasoningPart` / `ToolPart` / `DiffPatchPart` / `PlanPart` / `ApprovalPart` / `ChoicePart` / `CitationPart`）的投影及 ACP 健康态派生。
+   * **常驻 4 主标签右侧工作台（`变更 · 文件 · 终端 · 浏览器`）**：`画布预览`、`蜂群`、`运行详情` 仅在产出对应内容或开启「设置 → 高级与实验室」后动态呈现：
+     * **块级 Diff（`变更`）**：基于 `parseUnifiedDiff` + `DiffHunkStateMachine`，支持单块 `保留 / 回滚`（`workspace.revertDiffHunk` + `4s` 可撤销轻提示）及悬停 `+` 行内批注直发 Agent。
+     * **零黑屏多标签浏览器（`WebContentsView`）**：隔离 `persist:fugue-browser` 分区，通过预热 `browser:capture-preview` 冻结帧（`object-contain object-top`）彻底消除弹窗遮挡与拖拽改宽时的黑屏闪烁，并支持矩形框选裁剪高清 PNG + URL + 批注直插底部输入框。
+     * **持久化多标签终端**：基于 `@lydell/node-pty` + 按需异步加载的 `@xterm/xterm`，切页与收起抽屉不断连保活，支持一键清屏及 `Cmd/Ctrl+Click` 点击报错 `path:line` 直跳 `文件` 高亮行。
+   * **左下角静默后台更新（`electron-updater`）**：对接 GitHub Releases（`latest.yml` / `latest-mac.yml`），后台静默检查与下载，绝不弹中断模态框或抢切设置页；仅在下载就绪后于扁平 2 项侧栏底栏上方展示可忽略的单行轻提示。
+   * **60fps 虚拟滚动与高可靠单连接复用 SSE**：`StreamDeltaBatcher`（前景 24ms / 背景 96ms 合批）结合按 Agent 引用稳定的 `messagesByAgentId` 与 `useWorkbenchSelector`/`useAgentMessages` 细粒度订阅，保障 `200+` 轮长对话 60fps 流畅滚动；单一全局复用 SSE（`GET /events?scope=all&clientId=<id>`）配合 `clientId` 旧连接驱逐、15 秒 `: ping` 心跳、35 秒死流看门狗与 `X-Fugue-Project-Cursors` + `session.getHistory` 补齐确保零丢消息。
+3. **按需运行详情、原生 `Plan → Build` 与可选端到端加密云中继（`services/cloud`）**：
+   * **运行详情（`HarnessInspectorDrawer`，默认收纳于「设置 → 高级与实验室」）**直接消费内核 `turn.llm_request` / `turn.llm_response` / `context.compacted` 事件，零前端猜测。
+   * **原生 `Plan → Build` 与目录级会话授权**：`executionMode: 'plan' | 'build'` 强制只读规划并在显式 `PlanActionBar` 确认后再切换写入执行；三键审批卡（`允许一次` / `本次会话放行该目录` / `拒绝`）持久化目录白名单（`allowDirectoryScope`），且全程保持底部输入框解锁可随时插话纠偏。
+   * **可选端到端加密云同步与宿主中继（`services/cloud`）**：工作区/会话同步数据在客户端完成端到端加密后再经云端中继，并支持移动端远程调用在线桌面宿主节点。
 
 ---
 
@@ -145,7 +149,7 @@ CREATE TABLE agents (
   agent_id            TEXT PRIMARY KEY,
   project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
   display_name        TEXT NOT NULL,          -- 用户界面可见名称/别名 (如 'Agent-1', '订单重构主控', '闲聊助手')，方便用户口头点名或 @ 引用
-  engine_type         TEXT NOT NULL,          -- 'native' | 'bridge:opencode' | 'bridge:codex'
+  engine_type         TEXT NOT NULL,          -- 'native' | 'acp:claude-code' | 'acp:codex' | 'acp:gemini' | 'acp:dsh' | 'acp:opencode' | 'acp:custom:*'
   model_id            TEXT NOT NULL,
   isolation_mode      TEXT NOT NULL DEFAULT 'shared_tree', -- 'shared_tree' | 'git_worktree'
   worktree_path       TEXT,
@@ -249,7 +253,7 @@ CREATE TABLE event_log (
 1. **跨项目软链接安全沙箱校验（Symlink-Safe Canonical Sandbox）**：拼接路径后强制调用系统级 `fs.realpath` 解析所有软链接，严格锁定在当前 `projectId` 的 `workspace_root` 之内，并硬拦截 `.git/hooks`、`.git/config` 等执行逃逸路径，确保不同项目间 100% 物理隔离。
 2. **同目录共享乐观锁（`File Lease + OCC`）**：每次 `read_file` 自动记录 `(agentId, path) -> lastReadSha256`；执行 `edit_file` 时获取毫秒级互斥租约并核对当前磁盘哈希。若两个后端 Agent 恰巧同时改到了同一个公共工具文件，后写入者不会静默覆盖前者的代码，而是收到 `STALE_FILE_STATE` 与最新行上下文，自动基于最新代码安全合入。
 3. **按需 `Git Worktree` 物理分支隔离与脏检查保护**：针对大型重度并行开发任务，负责人或用户可为指定成员开启 `git_worktree` 隔离模式，自动挂载独立工作树分支并行编译测试，完成后经 `git merge-tree` 内存冲突预检汇总合入；切回 `shared_tree` 前自动检查未提交变更与未合并提交，未显式强制时拒绝误删工作区。
-4. **持久化原生 Swarm 蜂巢会话**：将活跃 Swarm 拓扑、成员统计与 `#seq` 公告板记录持久化至 SQLite（`swarm_sessions`），守护进程重启后自动将中断中的会话安全收敛为 `stopped` 态并完整保留历史，支撑四标签蜂巢驾驶舱与时间轴回放。
+4. **持久化原生 Swarm 蜂巢会话与 O(1) SQLite 增量落盘**：将活跃 Swarm 拓扑、成员统计与 `#seq` 公告板记录持久化至 SQLite（`swarm_sessions`），守护进程重启后自动安全收敛中断会话。单 Agent 消息落盘采用 O(1) 增量 Upsert（零 `MAX(seq)` 全表扫描），`workspace.revertDiffHunk` 提供确定性单块 Diff 回滚与短时撤销令牌。
 
 ---
 
@@ -435,7 +439,7 @@ flowchart TB
         QIn["Agent 发起检索 (kb_search / kb_history / kb_read_section)"]
         ACL["1. 前置硬过滤 (作用域 Global+Project · Agent 密级白名单 · 时态版本 status='active' 或 asOfDate)"]
         Lex["2A. 词法精确召回: SQLite FTS5 (BM25 算法 · 精准命中条款号/专有名词/错误码 -> Top-30)"]
-        Vec["2B. 语义向量召回: InProcessBlobVectorIndex (缓存连续 Float32Array 向量矩阵 KNN · 命中同义异构表达 -> Top-30)"]
+        Vec["2B. 语义向量召回: InProcessBlobVectorIndex (单副本 Int8 LRU 缓存 + >=2,048 向量自动卸载 KnnWorkerPool 线程隔离 -> Top-30)"]
         Fusion["3. RRF 倒数秩融合算法 (+ 可选企业内网 Cross-Encoder Reranker 精排 -> Top-6)"]
         CiteOut["4. 章节树上下文拼装与强制溯源封装 (附文档名 / 版本号 / 生效期 / 章节路径 / 行号)"]
 
@@ -452,7 +456,7 @@ flowchart TB
 
 #### 2. 为什么绝不捆绑独立向量数据库？嵌入式单文件双索引存储模型与内存账本
 
-很多桌面 AI 软件卡顿的根源是在后台启动了 Chroma、Qdrant、Milvus Lite 或 Python `sentence-transformers` 进程，空载就要吃掉 `1.5 GB ~ 3 GB` 内存。本系统直接采用 **嵌入式 SQLite（WAL 模式）+ 内置 `FTS5` 全文检索引擎 + 零原生 C 依赖的 `InProcessBlobVectorIndex`**（在可插拔 `VectorIndexBackend` 接口下，将 Int8 量化或 Float32 向量持久化为 SQLite `BLOB`，并在查询侧通过**按作用域缓存的连续 `Float32Array` 矩阵 + `Float64Array` rowid 索引**执行高速点积扫描，写入/删除时按文档粒度增量失效）。同时内置纯 Node 文档解析器（`packages/knowledge/src/extractors.ts`），支持通过 `kb.ingestFile` 直接解析 `.pdf`（原生与 `FlateDecode` 流、`ToUnicode` CMap、UTF-16BE）、`.docx`（内置 `node:zlib` ZIP 与 OOXML 表格/标题转 Markdown）及 `.html`（最大 20 MiB），并通过 `kb.getEmbeddingConfig` / `kb.updateEmbeddingConfig` 实时热切换 `OpenAI 兼容`、`Google Gemini` 或 `本地轻量哈希` 向量模型（支持直接复用 OS 钥匙串保险箱中的 Provider 凭证）：
+很多桌面 AI 软件卡顿的根源是在后台启动了 Chroma、Qdrant、Milvus Lite、原生 C++ 向量扩展（如旧版 `sqlite-vec`）或 Python `sentence-transformers` 进程，空载就要吃掉 `1.5 GB ~ 3 GB` 内存。本系统直接采用 **嵌入式 SQLite（WAL 模式）+ 内置 `FTS5` 全文检索引擎 + 零原生 C 依赖的 `InProcessBlobVectorIndex`**——在可插拔 `VectorIndexBackend` 接口下将 Int8 量化或 Float32 向量持久化为 SQLite `BLOB`，查询侧配备**单副本 Int8 量化 LRU 缓存（默认 `64 MiB` 上限）**与 **`SharedArrayBuffer` 零拷贝 `node:worker_threads` 线程隔离池（`KnnWorkerPool`，当候选向量 `≥ 2,048` 时自动异步卸载至工作线程扫描）**，确保大规模知识库检索完全不阻塞守护进程 HTTP/SSE 事件循环。同时内置纯 Node 文档解析器（`packages/knowledge/src/extractors/`），支持通过 `kb.ingestFile` 直接解析 `.pdf`（原生与 `FlateDecode` 流、`ToUnicode` CMap、UTF-16BE）、`.docx`（内置 `node:zlib` ZIP 与 OOXML 表格/标题转 Markdown）及 `.html`（最大 20 MiB），并通过 `kb.getEmbeddingConfig` / `kb.updateEmbeddingConfig` 实时热切换 `auto`、`openai-compat`、`gemini` 或 `hash` 向量模式（复用系统钥匙串凭证）：
 
 * **真实资源占用测算（硬数据说话）**：
   * 假设一家企业或大型项目导入了 **5,000 篇制度与技术文档**，切分为 **100,000 个知识切片（Chunks）**，采用主流 `1024` 维 Embedding 模型：
@@ -550,7 +554,7 @@ CREATE TABLE IF NOT EXISTS kb_chunks_vec (
      * **版本演变对比模式（调用 `kb_history(lineageId)`）**：直接沿 `lineage_id` 拉取从 `v1.0 -> v2.0 -> v3.1` 的完整版本元数据链及变更章节做结构化 Diff。
 2. **第二步：词法 BM25 + 语义向量双路并行 Top-K 召回**  
    * **词法路（FTS5 BM25）**：取满足过滤条件的 `Top-30` 切片及排名 $\text{rank}_{\text{lex}}(c) \in \{1..30\}$（确保专有编码如 `ISO-27701`、内部系统代号、精确条款号 100% 召回）。
-   * **语义路（`InProcessBlobVectorIndex` 缓存连续 Float32Array 矩阵 KNN）**：使用当前活跃 Embedding 提供商（`OpenAI 兼容` / `Google Gemini` / `HashEmbeddingProvider`，带本地 LRU 查询向量缓存）编码查询，在按作用域缓存的 L2 归一化连续 `Float32Array` 矩阵上执行紧凑点积扫描召回 `Top-30` 切片及排名 $\text{rank}_{\text{vec}}(c) \in \{1..30\}$（写入或删除文档时按文档粒度增量失效缓存，彻底消除每次查询的 SQL BLOB 重复反序列化开销）。
+   * **语义路（`InProcessBlobVectorIndex` + `KnnWorkerPool` 线程隔离 KNN）**：使用当前活跃 Embedding 提供商（`auto` / `openai-compat` / `gemini` / `hash`，带本地 LRU 查询向量缓存）编码查询；小规模作用域（`< 2,048` 向量）在单副本 Int8 量化缓存切片上直接完成微秒级扫描，大规模作用域（`≥ 2,048` 向量）自动通过 `SharedArrayBuffer` 零拷贝移交 `KnnWorkerPool`（`node:worker_threads`）并发计算，在不阻塞守护进程主线程的前提下召回 `Top-30` 切片及排名 $\text{rank}_{\text{vec}}(c) \in \{1..30\}$。
 3. **第三步：倒数秩融合（Reciprocal Rank Fusion, RRF）与可选精排**  
    * BM25 的无界对数得分与向量余弦距离 `[0, 2]` 量纲完全不同，直接线性相加极不稳定。采用工业界最稳健的 **RRF 秩融合公式**（平滑常数 $k = 60$，默认词法权重 $w_{\text{lex}} = 1.0$、语义权重 $w_{\text{vec}} = 1.0$）：
      $$\text{Score}_{\text{RRF}}(c) = \frac{w_{\text{lex}}}{60 + \text{rank}_{\text{lex}}(c)} + \frac{w_{\text{vec}}}{60 + \text{rank}_{\text{vec}}(c)}$$
@@ -565,21 +569,24 @@ CREATE TABLE IF NOT EXISTS kb_chunks_vec (
 
 ---
 
-## 6. 同层并列运行时：外部引擎桥接包装器（`packages/bridges`）
+## 6. 同层并列运行时：通用本地 ACP CLI 引擎适配器（`packages/bridges`）
 
-* 将本机已安装且由用户自主完成官方登录授权的外部工具（**OpenCode 本地 Server / ACP 协议**、**Codex CLI 非交互 JSONL 流模式**）包装为与 `Native Runtime Kernel` 接口完全一致的 `AgentRuntime` 实例：
-  * **输入映射**：将项目绑定的 `workspaceRoot`（或分配的 `worktree_path`）及来自同伴 Agent 的协同消息映射为外部工具标准请求。
-  * **输出归一化**：实时解析外部工具的 SSE / stdout JSONL 事件流，转换为标准 `EventEnvelope` 写入 Layer 2 `event_log` 与 Layer 3C Trace。
-  * **安全与合规边界**：外部桥接实例无法绕过 Layer 2 的项目路径沙箱与知识库密级白名单；且桥接层仅走公开进程/HTTP 协议，严禁读取外部工具本地私密 Token 文件或伪造第三方 `client_id`。
+* 基于公开 Agent Client Protocol (ACP) 与非交互 JSONL 流协议，内置 **5 款本地 CLI 引擎预设**（**`Claude Code`**、**`Codex`**、**`Gemini CLI`**、**`DSH CLI`**、**`OpenCode`**）及自定义 ACP 配置，统一封装为与 `Native Runtime Kernel` 接口一致的 `AgentRuntime` 实例：
+  * **按需启用与结构化健康探测**：冷启动零静默扫描，按需输出明确健康态（`available` / `missing_binary` / `auth_required` / `timeout` / `disabled`）。
+  * **输入/输出归一化**：绑定项目 `workspaceRoot` / `worktree_path`，将外部流事件归一化为标准 `EventEnvelope` 与 `MessagePart[]` 写入 Layer 2 `event_log` 与 Layer 3C Trace。
+  * **安全与合规边界**：严格受制于 Layer 2 路径沙箱与知识库密级白名单，严禁读取第三方私密凭证文件或伪造外部身份。
 
 ---
 
-## 7. 独立外围模块：自动化评测基准套件（`packages/evals`）
+## 7. 独立外围模块：自动化离线评测基准套件（`packages/evals`）
 
-`packages/evals` 作为外部测试驱动器独立运行，通过编程接口拉起 Layer 2/3 并基于 `.jsonl` Trace 计算客观指标：
-1. **标准工程修复集**：给定沙箱仓库快照与失败单测，评测一次修复通过率、总推理耗时与有效缓存命中率。
-2. **长程跨压缩记忆保真集**：将测试模型的 `effectiveContextLimit` 临时压低至 `24K` 以在单次长任务中强制触发 4~6 次连续 `Tier 2` 状态卡增量合并，自动化校验第 1 轮植入的架构命名/禁止依赖等硬约束在最终产出中是否 100% 遵守。
-3. **时态知识库抗幻觉集**：构造同一企业制度的 `v1.0 (superseded)`、`v2.0 (superseded)`、`v3.0 (active)` 三版冲突规则导入知识库，自动化评测现行制度问答准确率、历史时间截面问答准确率与引用行号精确率。
+`packages/evals`（可通过 `pnpm evals` 运行）作为无需付费在线大模型的离线确定性基准套件，覆盖 4 组已落地测试集：
+1. **上下文投影与压缩保真（`eval-context-projection.ts`）**：校验 Token 动态校准、Tier-1 负载归档、Tier-2 七段式增量合并与受限上下文预算下的硬约束保留。
+2. **三阶段精准代码编辑（`eval-edit-file.ts`）**：校验精确子串匹配、缩进/换行归一化匹配与失败自愈诊断上下文。
+3. **沙箱与安全边界（`eval-security-boundaries.ts`）**：校验规范路径沙箱、`.git/hooks` 写入拦截、符号链接越狱防护与知识库密级隔离。
+4. **SQLite 读写延迟基准（`eval-sqlite-latency.ts`）**：压测 WAL 并发下 O(1) 增量消息写入与索引查询延迟。
+
+*（注：接入外部在线大模型的端到端多轮打分评测作为可选外围能力，不强绑定于离线 CI。）*
 
 ---
 
@@ -597,29 +604,37 @@ CREATE TABLE IF NOT EXISTS kb_chunks_vec (
 
 ---
 
-## 9. Monorepo 代码仓库目录映射
+## 9. Monorepo 代码仓库目录映射与结构治理（`v0.8.0` · 零结构债务）
+
+* **全仓零结构债务（`scripts/check-structure.mjs`）**：`packages/**`、`apps/desktop/**`、`mobile/**` 与 `services/cloud/**` 全部生产源码严格执行 `≤ 450L` 硬门禁（目标 `≤ 400L`），**豁免债务台账已清零至 `0` 条**（`scripts/structure-debt-allowlist.json`），强制执行单向三层依赖边界（`apps/desktop` 与 `mobile` 仅允许引用 `@fugue/protocol` 和 `@fugue/client-core`），且清零所有旧占位域名。
+* **开源防泄密与协作纪律（`AGENTS.zh-CN.md`、`scripts/check-hygiene.sh`）**：每次同步/验证前自动扫描密钥、内网 IP 与个人宿主路径；本地工作区保持纯源码（构建与单测通过 `scripts/remote-dev.sh` 与 `scripts/pve-release.sh` 卸载至构建机）；团队协作 AI 代理永久禁止调用 Antigravity `swarm` 工具（区别于 Fugue 产品内置 `/swarm` 协同功能）。
+* **双端打包与签名状态（`0.8.0`）**：Electron 45.7.0 安装包已通过 Windows x64（`Fugue-0.8.0-x64-setup.exe` + `.blockmap`，ASAR 内实测 `node:sqlite` 与 `@lydell/node-pty` 通过；未配置 `CSC_LINK` 时默认产出未签名包）与 macOS arm64（`Fugue-0.8.0-arm64.dmg`/`.zip` + `.blockmap`；已接入 Apple Developer ID 签名与 `notarytool` 公证流水线，非交互 SSH 钥匙串锁定态下自动产出未签名预览包）真实构建验货。
 
 ```text
 Fugue/
 ├── README.md / README.zh-CN.md             # 项目总览 (默认英文 / 可切换简体中文)
 ├── ARCHITECTURE.md / ARCHITECTURE.zh-CN.md # 系统技术架构与底层工程规范 (中英双语)
 ├── ROADMAP.md / ROADMAP.zh-CN.md           # 分阶段研发演进路线图 (中英双语)
-├── AGENTS.md / AGENTS.zh-CN.md             # 极简全局工程边界与按需文档索引 (中英双语)
+├── AGENTS.md / AGENTS.zh-CN.md             # 全局工程边界、防泄密与协作规范 (中英双语)
+├── docs/DESIGN.md (.zh-CN.md)              # 桌面端 v1.0 扁平温润中性设计系统 (中英双语)
+├── docs/design/desktop-v1-spec*.md         # 桌面端冻结交互视觉红线与终审门禁 (中英双语)
 ├── docs/CONTRIBUTING.md (.zh-CN.md)        # 远程构建、开源脱敏与签名公证细则 (中英双语)
-├── .gitignore                              # 密钥、证书、私有环境、数据库与编译产物拦截规则
-├── package.json & pnpm-workspace.yaml
-├── .github/workflows/                      # CI 校验、密钥扫描与 macOS(公证.dmg)/Windows 发布流水线
+├── scripts/                                # check-structure.mjs、check-hygiene.sh、remote-dev.sh、pve-release.sh
 ├── apps/
-│   └── desktop/                            # [Layer 1] Electron 35+ + React 桌面外壳 (内置 Node 22 Sidecar / WebContentsView / node-pty / safeStorage 钥匙串与 120fps 流式/拖拽)
+│   └── desktop/                            # [Layer 1] Electron 45 + React 19 桌面端 (内置 Node 24 Sidecar、60fps 虚拟列表、4 主标签工作台、5 项设置)
+├── mobile/                                 # [Layer 1] Fugue Go Expo React Native 移动端 (局域网渐进 SSE + 云端加密中继、共享 @fugue/client-core)
+├── services/
+│   └── cloud/                              # [可选云同步] 端到端加密同步库、OAuth/邮箱认证与宿主节点中继服务
 └── packages/
-    ├── cli/                                # [Layer 1] 无头终端交互与自动化脚本客户端
-    ├── protocol/                           # [公共契约] JSON-RPC 帧 / EventEnvelope / AnchoredStateCard / KB 类型定义
-    ├── orchestrator/                       # [Layer 2] 安全守护网关 / 多项目沙箱与 SQLite WAL 存储 / 消息总线 / File Lease & Worktree
-    ├── core/                               # [Layer 3 Kernel] 流式状态机 / Doom Loop 检测 / 动态校准四层上下文引擎 / 权限护栏
+    ├── protocol/                           # [公共契约] JSON-RPC 帧 / EventEnvelope / MessagePart[] / ExecutionMode / KB 类型定义
+    ├── client-core/                        # [跨端共享内核] Markdown AST 与高亮 / 统一 Diff + HunkStateMachine / E2EE 加密 / 传输 / 投影 / ACP 健康态
+    ├── orchestrator/                       # [Layer 2] 鉴权守护网关 (POST /rpc + 复用 SSE) / O(1) SQLite WAL / 邮箱 / 租约与 Worktree / 单块 Diff 回滚
+    ├── core/                               # [Layer 3 Kernel] 流式状态机 / Plan->Build / Doom Loop / 动态校准四层上下文引擎
     ├── providers/                          # [Layer 3 子系统 3A] Model Registry / 思考签名无损往返适配器 / Schema 确定性清洗器
-    ├── tools/                              # [Layer 3 子系统 3B] 三级匹配 edit_file + 快照回滚 / 进程组隔离 run_shell / MCP Client
+    ├── tools/                              # [Layer 3 子系统 3B] 三级匹配 edit_file + 快照回滚 / 目录级会话放行 / 进程组隔离 run_shell / MCP Client
     ├── trace/                              # [Layer 3 子系统 3C] Tier-0 三锚点磁盘库 & 全链路脱敏 JSONL Trace 引擎
-    ├── knowledge/                          # [Layer 3 子系统 3D] 结构化切块 / 语境头注入 / SQLite FTS5 + InProcessBlobVectorIndex + RRF 时态混合知识库
-    ├── bridges/                            # [Layer 3 并列运行时] OpenCode Bridge / Codex Bridge 公开协议归一化包装器
-    └── evals/                              # [独立外围模块] 工程修复、跨压缩保真与时态知识库抗幻觉自动化评测套件
+    ├── knowledge/                          # [Layer 3 子系统 3D] 结构化切块 / SQLite FTS5 + InProcessBlobVectorIndex + KnnWorkerPool (worker_threads) + RRF 时态知识库
+    ├── bridges/                            # [Layer 3 并列运行时] 5 预设通用本地 ACP CLI 引擎适配器与健康探针
+    ├── cli/                                # [Layer 1] 无头终端交互与自动化脚本客户端
+    └── evals/                              # [独立外围模块] 离线确定性基准套件 (上下文投影、edit_file、安全边界、SQLite 延迟)
 ```

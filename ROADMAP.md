@@ -1,91 +1,57 @@
 **English** | [简体中文](./ROADMAP.zh-CN.md)
 
-# Fugue Engineering Roadmap (v5.0)
+# Fugue Engineering Roadmap (v5.1 · `0.8.0`)
 
-> **Architectural Baseline**: Milestones follow the 3-Layer Core + Subordinate Subsystems architecture defined in [ARCHITECTURE.md](./ARCHITECTURE.md).  
-> **Engineering & Security Rules**: All implementation, secret hygiene, and remote build workflows strictly follow [AGENTS.md](./AGENTS.md).
+> **Architectural Baseline**: Milestones follow the 3-Layer Core + Subordinate Subsystems + Cross-Client Shared Core architecture defined in [ARCHITECTURE.md](./ARCHITECTURE.md).  
+> **Engineering & Security Rules**: All implementation, secret hygiene, zero-debt structure gates, remote builds, and the contributor Swarm ban strictly follow [AGENTS.md](./AGENTS.md).
 
 ---
 
 ## Stage 0: Monorepo Scaffold, Open-Source Hygiene & Remote CI Pipeline
 
-### Objective
-Initialize package boundaries aligned with the 3-layer architecture, enforce secret/privacy safeguards, and verify remote Linux execution plus GitHub Actions CI.
-
-### Deliverables
-- [x] Initialize `pnpm workspaces` Monorepo layout (matching Section 9 of `ARCHITECTURE.md`) with strict TypeScript configs and `.env.example` templates.
-- [x] Implement `packages/protocol` shared contracts (multi-dimensional `EventEnvelope` with `{ projectId, agentId, runId }`, canonical messages, tool schemas, and collaboration events).
-- [x] Set up sanitized remote sync scripts (driven via untracked `.env.local`) and `.github/workflows/ci.yml` (typecheck, unit tests, and automated secret scanning).
+- [x] Initialize `pnpm workspaces` Monorepo layout with strict TypeScript configs and `.env.example` templates.
+- [x] Implement `packages/protocol` shared contracts (`EventEnvelope`, canonical `MessagePart[]`, JSON-RPC schemas, `ExecutionMode`, and collaboration contracts).
+- [x] Enforce sanitized remote sync (`scripts/remote-dev.sh`), secret/PII hygiene (`scripts/check-hygiene.sh`), and automated structural ratchet & layer boundary checks (`scripts/check-structure.mjs`).
 
 ---
 
-## Stage 1: Layer 3 Runtime Kernel MVP & Subordinate Subsystems
+## Stage 1: Layer 3 Runtime Kernel & Subordinate Subsystems
 
-### Objective
-Build a zero-black-box single-agent execution loop wiring the **Layer 3 Runtime Kernel** to its three subordinate subsystems (`3A Providers`, `3B Tools`, `3C Trace`).
-
-### Deliverables
-- [x] **Subordinate 3A (`packages/providers`)**: Implement `Model Registry` (with user-configurable `effectiveContextLimit` sweet spots) and `OpenAICompatAdapter` (streaming text, reasoning blocks, native tool calling, and token usage accounting).
-- [x] **Runtime Kernel (`packages/core`)**: Implement the uncapped infinite-turn state machine and `Doom Loop Detector` recovery logic.
-- [x] **Subordinate 3B (`packages/tools`)**: Implement `read_file`, surgical search-and-replace `edit_file`, `search_files`, `run_shell`, and workspace root boundary enforcement.
-- [x] **Subordinate 3C & Headless CLI (`packages/trace`, `packages/cli`)**: Record full raw LLM request/response payloads to `.jsonl` traces and complete end-to-end coding tasks via CLI.
+- [x] **Subordinate 3A (`packages/providers`)**: `Model Registry` (per-model `effectiveContextLimit`), `OpenAICompatAdapter`, `AnthropicAdapter`, and `GeminiAdapter` with lossless reasoning/thinking signature round-tripping and deterministic tool schema sanitization.
+- [x] **Runtime Kernel (`packages/core`)**: Uncapped streaming state machine, `Doom Loop Detector`, read-parallel / write-serial tool dispatching, and native `Plan → Build` execution gating.
+- [x] **Subordinate 3B (`packages/tools`)**: 3-stage fault-tolerant `edit_file` with rollback snapshots, process-group isolated `run_shell`, directory-scoped session grants, and standard MCP client integration.
+- [x] **Subordinate 3C & Headless CLI (`packages/trace`, `packages/cli`)**: Redacted `.jsonl` trace writer, `Tier 0` disk anchors, and CLI entry.
 
 ---
 
-## Stage 2: 4-Tier Anti-Drift Context Engine & Permission Guardrails
+## Stage 2: 4-Tier Anti-Drift Context Engine & Temporal Hybrid Knowledge Base
 
-### Objective
-Elevate the Layer 3 Runtime Kernel to sustain hundreds of turns and dozens of compactions with high attention SNR and zero goal drift.
-
-### Deliverables
-- [x] **`Tier 0` Triple-Anchor Disk Store**: Persist and auto-remount repository rules, verbatim session goal/constraint anchors, and structured progress plans.
-- [x] **`Tier 1` Sliding-Window Payload Archiver**: Offload stale large tool outputs to `.trace/artifacts/` and substitute compact line-indexed stubs at zero inference cost.
-- [x] **`Tier 2` 7-Slot Incremental State-Card Merger**: Trigger precisely at `effectiveContextLimit - outputReserve`, incrementally merging newly overflowed turns without nested summary decay, plus manual `/compact`.
-- [x] **`Tier 3` Tokenizer-Drift Self-Healing**: Automatically catch `413 / context_length_exceeded`, archive/merge, and transparently retry.
-- [x] **Prefix-Cache Aligned Context Assembly** + **`AnthropicAdapter`** & **`GeminiAdapter`**.
-- [x] **3-Tier Permission Guardrails** (`auto_allow` / `ask_user` / `deny`), pre-edit file snapshots for instant rollback, and deterministic post-tool verification hooks.
+- [x] **4-Tier Context Governance**: `Tier 0` disk anchors, `Tier 1` zero-inference sliding payload archiving, `Tier 2` 7-slot incremental state-card merging (with Segment 2 / Segment 4 collaboration cache separation), and `Tier 3` HTTP `413`/overflow self-healing.
+- [x] **Scoped & Temporal Knowledge Base (`packages/knowledge`)**: Embedded `SQLite (WAL) + FTS5 + InProcessBlobVectorIndex` with single-copy Int8 LRU cache (`64 MiB`) and `SharedArrayBuffer` `node:worker_threads` KNN offload (`KnnWorkerPool` at `>= 2,048` vectors), pure-Node `.pdf` / `.docx` / `.html` / `.md` / `.txt` ingestion (`kb.ingestFile`), live hot-swappable Embedding providers (`auto` / `openai-compat` / `gemini` / `hash`), clearance ACLs, and deterministic temporal lineage.
 
 ---
 
-## Stage 3: Layer 2 Multi-Project Isolation & Intra-Project Multi-Agent Orchestration
+## Stage 3: Layer 2 Multi-Project Orchestration, ACP Bridges & Cloud E2EE Relay
 
-### Objective
-Deliver the Layer 2 Daemon Gateway and orchestration backbone enabling strict inter-project isolation and concurrent intra-project multi-agent collaboration.
-
-### Deliverables
-- [x] **Daemon Gateway & Multi-Project Registry (`packages/orchestrator`)**: Manage multiple concurrent `Project Workspaces` with isolated sandbox roots, SQLite partitions, and anchor namespaces.
-- [x] **Standalone-by-Default & Intent-Driven Ad-Hoc Collaboration Groups (`CollabGroups`)**: All project agents start as clean, independent peers; when instructed in free-form natural language (e.g., grouping 8 out of 10 agents into a squad with 1 lead, 1 designer, 2 frontends, and 4 backends while leaving 2 untouched for casual chat), agents use lightweight primitives (`workspace_list_agents`, `collab_form_or_update_group`) to form scoped collaboration groups and anchor natural-language role directives in `Tier 0` without rigid role enums or hardcoded write handcuffs.
-- [x] **Group-Scoped Contracts & Auto-Unblocking Task DAG**: Share design/API contracts and self-contained task briefs strictly within the `CollabGroup`, automatically unblocking downstream tasks on dependency completion.
-- [x] **Group Collaboration Board, Targeted `@mention` Wakeups & Stall Watchdog**: Deliver reactive `@mention` wakeups strictly within the group (zero noise or token overhead for standalone peers and unmentioned members) plus deterministic group stall recovery.
-- [x] **Concurrency Coordinator**: Implement `File Lease` optimistic locking for shared-tree edits and automated `Git Worktree` branch provisioning for heavy parallel work.
-- [x] **Scoped & Temporal Knowledge Base (`packages/knowledge` — Subsystem 3D & Layer 2 ACL)**:
-  * Embedded `SQLite (WAL) + FTS5 + Cached Contiguous Float32Array Vector` hybrid index with sub-10ms lazy startup, hot-swappable Embedding providers (`OpenAI-compatible` / `Google Gemini` / `local hash`), pure-Node `.pdf` / `.docx` / `.html` / `.md` / `.txt` ingestion (`kb.ingestFile`), and background low-priority `SHA-256` incremental ingestion worker.
-  * Global (Enterprise) vs. Project-scoped mounting, classification clearance ACL (`public` / `internal` / `confidential`), and deterministic temporal version lineage (`active` vs. `superseded` history, UI revision mode & `asOfDate` queries) with mandatory section citations.
+- [x] **Authenticated Daemon Gateway (`packages/orchestrator`)**: `POST /rpc` (JSON-RPC 2.0) + single-connection multiplexed SSE (`GET /events?scope=all&clientId=<id>`) with O(1) SQLite message upserts, zero `MAX(seq)` scans, `File Lease` locks, dirty-checked `Git Worktree` isolation, `workspace.revertDiffHunk` single-hunk revert/undo, persistent Native Swarm recovery, and intent-driven `CollabGroups`.
+- [x] **Universal Local ACP CLI Engines (`packages/bridges`)**: 5 structured presets (`Claude Code`, `Codex`, `Gemini CLI`, `DSH CLI`, `OpenCode`) with non-intrusive opt-in probing and deterministic health diagnostics.
+- [x] **Optional E2EE Cloud Sync & Host-Node Relay (`services/cloud`)**: End-to-end encrypted cross-device sync, OAuth + email verification, device pairing, and Host-Node relay for remote mobile execution.
 
 ---
 
-## Stage 4: Layer 1 Cross-Platform Desktop Client, Inspector & External Bridges
+## Stage 4: Layer 1 Cross-Platform Clients (Desktop `v0.8.0` & Mobile `Fugue Go`)
 
-### Objective
-Ship the Electron 45 desktop workbench with live runtime inspection, heterogeneous external engine bridging, and automated multi-arch signed/notarized installers.
-
-### Deliverables
+- [x] **Shared Client Core (`packages/client-core`)**: Unified Markdown AST & syntax highlighting, unified Diff parser + `DiffHunkStateMachine`, E2EE envelope crypto, SSE/RPC transport, event projector, and ACP health derivation.
 - [x] **Electron 45 + React 19 Desktop App (`apps/desktop`)**:
-  * Zero-prerequisite Chromium 156 + built-in Node 24 (`ELECTRON_RUN_AS_NODE=1` sidecar), persistent `@lydell/node-pty` + `xterm.js` terminal sessions with ANSI ring-buffer re-attach, permission-hardened multi-tab `WebContentsView` browser with popover occlusion snapshots, and fail-closed OS Keychain (`safeStorage`) AES-256-GCM credential vault.
-  * Multi-project workspace switcher, intra-project multi-agent collaboration topology & Native Swarm Hive Graph, dirty-checked `Git Worktree` safe deletion guards, multimodal image attachments, conversation search/filtering, and Global/Project Knowledge Base management with temporal revision lineage and clickable version-citation cards.
-  * **Harness Runtime Inspector Drawer**: Live sweet-spot fill gauge, cache hit metrics, read-only USD cost estimates, lazy-serialized raw per-turn JSON payload viewer, and compaction diff inspector.
-- [x] **Peer External Bridges & MCP (`packages/bridges`, `packages/tools`)**:
-  * `OpenCode Bridge` and `Codex Bridge` via public service/CLI protocols with explicit capability flags, enabling hybrid collaboration alongside Native Kernel agents within the same project.
-  * Standard MCP Client integration.
-- [x] **Cloud Multi-Arch Release Pipeline (`.github/workflows/release.yml`)**: Automated Apple `Developer ID` signing + notarization with unified multi-arch `latest-mac.yml` manifest assembly producing macOS (`arm64` + `x64`) `.dmg`/`.zip` and Windows `.exe` releases.
+  * Zero-prerequisite Chromium 156 + built-in Node 24 (`ELECTRON_RUN_AS_NODE=1` sidecar, `daemon.mjs` bundle), `safeStorage` AES-256-GCM vault, quiet background `electron-updater` updates.
+  * Clean Flat Neutral UI (`docs/design/desktop-v1-spec.md`): 3-state main canvas, 60fps virtualized chat over `MessagePart[]`, auto-collapsed `ThinkingBlock` & grouped `ToolTimelineBlock`, unlocked single-layer `Plan / Build` Composer, 3-button directory approval dock, strictly 5-tab Settings, and 4-primary-tab Right Workbench (`Changes · Files · Terminal · Browser`) with block-level Diff `Keep / Revert` + `4s` undo + inline comments, zero-blackout browser freeze-frame + drag-region annotation, and persistent multi-tab PTY terminal with `path:line` jump.
+- [x] **Mobile Companion (`mobile/`, Expo React Native `Fugue Go`)**: Direct LAN progressive SSE + Cloud E2EE Relay client sharing `@fugue/client-core`, mobile approval/diff/voice composer UX, and zero structure debt.
 
 ---
 
-## Stage 5: External Automated Eval Suite & Open-Source Release Polish
+## Stage 5: Zero-Debt Architecture Polish, High-Load Endurance & Release Readiness
 
-### Objective
-Quantitatively benchmark anti-drift fidelity and multi-agent coordination, delivering a high-signal open-source reference project.
-
-### Deliverables
-- [x] **External Eval Suite (`packages/evals`, runnable via `pnpm evals`)**: Deterministic benchmarks covering multi-file engineering, multi-compaction constraint retention, temporal KB anti-hallucination, and intra-project multi-agent collaboration with automated JSON/Markdown scoring reports.
-- [ ] Bilingual architecture walkthroughs, interactive Inspector demos, and data-backed Harness tuning case studies.
+- [x] **Monorepo Structural Refactoring (Phases 0–5)**: Eliminated 100% of tracked oversized monoliths across `packages/**`, `apps/desktop/**`, `mobile/**`, and `services/cloud/**` (**`0` entries** in `scripts/structure-debt-allowlist.json`, all production files strictly `≤ 450L`).
+- [x] **Offline Deterministic Eval Suite (`packages/evals`, `pnpm evals`)**: Verifies 4 offline suites (context projection & compaction, 3-stage `edit_file` accuracy, sandbox/security boundaries, and SQLite write/query latency). *(Live external LLM benchmark grading remains optional/external.)*
+- [x] **High-Load Endurance & Packaging Verification**: Automated 200+ turns / 4 concurrent agents / 20,000 knowledge chunks endurance verification, dual-theme visual verification, and Windows x64 (`.exe` + ASAR native verify) & macOS arm64 (`.dmg`/`.zip`) packaging verification.
+- [ ] **Production Release Signing & Public Distribution**: Unlock macOS Apple Developer ID keychain / notarization credentials and Windows code-signing certificate for final public `v0.8.0` / `v1.0` GitHub Release publication, plus interactive architecture walkthroughs.

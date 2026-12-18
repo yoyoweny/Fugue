@@ -114,7 +114,7 @@ export function WorkerTranscriptView({
               if (msg.role === 'user') {
                 return (
                   <div key={msg.id} className="flex justify-end">
-                    <div className="max-w-[90%] rounded-xl rounded-br-sm bg-[var(--surface-user)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--ink-primary)]">
+                    <div className="max-w-[90%] rounded-xl rounded-br-sm border-0 bg-[var(--surface-user)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--ink-primary)]">
                       {hasRichMarkdownOrMath(msg.text) ? (
                         <MarkdownContent
                           compact

@@ -1,46 +1,50 @@
 **English** | [简体中文](./DESIGN.zh-CN.md)
 
-# Fugue Desktop Design System (v0.2.6 — Studio Standard)
+# Fugue Desktop Design System (v1.0 — Clean Flat Neutral Standard)
 
-Fugue（赋格）is a transparent, zero-black-box multi-project, multi-agent desktop workbench. Its visual architecture adopts **Studio Standard (Operate Mode)**—sitting naturally alongside Antigravity, Codex, Grok Build, Claude Desktop, and Linear with zero learning curve, honest state representation, and borderless tonal craft.
+Fugue Desktop (`apps/desktop`, `v0.8.0`) adopts a restrained, high-craft **Clean Flat Neutral** design system—aligned with [desktop-v1-spec.md](./design/desktop-v1-spec.md). Regions separate via calm warm-neutral luminance steps, generous whitespace, and minimal `1px` hairlines—never cards nested inside cards (bordered container nesting depth strictly `≤ 1`).
+
+---
 
 ## 1. Core Design Principles
 
-1. **Trust Before Convenience**: Zero unsolicited scanning of local CLIs or apps on cold start. Local bridges (`Codex CLI`, `OpenCode`) stay disabled until explicitly enabled and probed by the user in Settings → Model Providers.
-2. **State Honesty (Strict 3-State Main Canvas)**:
-   - **Unconfigured (`!hasAnyActiveModel && !activeAgent`)**: Borderless typographic arrival with a single CTA (`Configure Model Providers`) landing directly on Settings → Model Providers. **No chat composer.**
-   - **Ready & Idle (`hasAnyActiveModel && !activeAgent && !newChatDraft`)**: Quiet open canvas with understated inline triggers (`New Chat`, `Add Local Project`). **No disembodied composer.**
-   - **New-Chat Draft (`Boolean(newChatDraft)`)**: Lightweight borderless context strip directly above the floating composer (`Project: No project ▾`, dynamically revealing local `Branch ▾` + `Worktree` toggle only when the chosen project directory is a verified Git repository via on-demand `project.inspectGit`). No empty conversation is persisted until the first message is sent.
-   - **Active Agent (`Boolean(activeAgent)`)**: Full conversation or team topology stage with borderless elevated bottom composer, locked project/branch badge in the `40px` header, and contextual `⌘I` Harness Inspector drawer.
-3. **Universal Multi-Provider Reasoning Discovery (Zero Ambiguity)**: Never display an ambiguous `Auto` effort mode or fake sliders. Across all current and future providers (Anthropic `capabilities.effort`, DeepSeek `effort`, OpenRouter `reasoning` & `supported_parameters`, Google Gemini `thinking`, xAI/Ollama `capabilities`, and OpenAI-compatible gateways), Fugue parses live `/models` capability & context-window metadata directly (automatically backfilling already-saved models on refresh), falls back to curated family profiles when omitted, and wires native modern protocols (`output_config.effort` on Claude 4.7+/5.x, `thinkingConfig.thinkingLevel` on Gemini 3+/4+, `reasoning_effort` on OpenAI/DeepSeek/Grok/GLM/Kimi, and Codex CLI).
-4. **Silent-When-Healthy Status**: Never show a green "Engine ready" badge for local daemon IPC. The sidebar footer displays only `Settings` when healthy and ready; subtle inline status appears exclusively when zero models are configured (`No model configured`, clickable to Model Providers) or when local service connectivity degrades.
-5. **Borderless Tonal Hierarchy**: Eliminate nested rounded-border card cages. Separate regions via calibrated luminance steps (`--surface-canvas`, `--surface-rail`, `--surface-elevated`, `--surface-field`), generous whitespace, optical alignment, and crisp typography.
-6. **Native macOS Overlay Fusion**: Full-height seamless sidebar extending directly underneath native macOS traffic lights (`titleBarStyle: "Overlay"`, `hiddenTitle: true`, `core:window:allow-start-dragging`) with a unified `40px` top chrome band centered on the traffic lights and a fixed, non-teleporting top-left toolbar (`SidebarSimple` toggle + collapsed `NotePencil` quick chat).
+1. **Zero Box-in-Box Nesting & Plain Language**: All UI chrome uses `@phosphor-icons/react` linear glyphs (zero emoji structural icons) and natural user-facing copy (no raw internal terms such as `Daemon`, `Harness`, `Sweet Spot`, `Worktree`, or `Bridge` in primary flows).
+2. **Strict 3-State Main Canvas (Zero Blocking Welcome Wall)**:
+   - **Cold Empty (`!hasAnyActiveModel && !activeAgent`)**: Centered `40px` `FugueMark` + `Connect a model to start` + at most 2 CTAs (`Configure Model or Local Engine`, `Sign In to Sync`). No blocking onboarding wizard or multi-column feature cards.
+   - **Ready Draft (`hasAnyActiveModel && !activeAgent`)**: Centered `32px` `FugueMark` + `How can I help?` + at most 3 soft borderless suggestion pills + focused single-layer bottom composer. When bound to a project, the `40px` header shows a single light `Project · Branch` chip.
+   - **Active Thread (`Boolean(activeAgent)`)**: `740px` centered reading column with true variable-height virtualization (`60fps` at `200+` turns), borderless tonal User bubbles (matching Light and Dark with `border: 0; box-shadow: none`), full-width document-style AI responses, auto-collapsed `ThinkingBlock`, grouped `ToolTimelineBlock` (`≥ 2` steps collapsed; failures auto-expanded), and hover-revealed `TurnMinimap` (`≥ 8` turns only).
+3. **Never-Locked Composer & Plan → Build Flow**:
+   - Single-layer floating composer (`max-w-[740px]`, `rounded-[18px]`, `≤ 5` bottom controls: `+ Attach`, `Plan / Build` mode pill, Model/Local CLI selector, optional Thinking effort, Voice + Send/Stop). Standalone Swarm toggle is removed by default.
+   - Explicit `PlanActionBar` docks above the composer when a plan awaits confirmation (`Confirm Plan & Start Building` / `Request Revisions`).
+   - 3-button Approval Cards (`Allow Once` / `Allow Directory for Session` / `Decline`) dock `8px` above the composer; the textarea remains **editable during streaming and pending approvals** for live mid-run steering.
+4. **4-Primary-Tab Right Workbench (`360px`–`60%` resizable)**:
+   - Persistent top tabs strictly **`Changes · Files · Terminal · Browser`** (`Artifact`, `Swarm`, and `Run Details` appear dynamically only when produced or enabled in `Settings → Advanced & Labs`).
+   - **Changes**: Powered by `@fugue/client-core` (`parseUnifiedDiff` + `DiffHunkStateMachine`), per-hunk `Keep / Revert` with `4s` undo toast, and hover `+` inline comments sent straight to the Agent.
+   - **Terminal**: Persistent multi-tab `@lydell/node-pty` + lazy-loaded `@xterm/xterm`, one-click Clear, and `Cmd/Ctrl+Click` `path:line` navigation into `Files`.
+   - **Browser**: Zero-blackout freeze-frame (`object-contain object-top`) during modal occlusion or splitter drag, plus `Annotate Region` overlay cropping HD PNGs + URL + notes directly into the bottom composer.
+5. **Strictly 5-Tab Settings & Quiet Background Updates**:
+   - `192px` left rail: **`General · Models & Engines · Permissions · Skills & Knowledge · Advanced & Labs`** (no placeholder "Coming soon" tabs; unified API providers + 5 Local ACP CLI engines with structured health status).
+   - Background updates never pop interrupting modals or steal navigation; ready updates appear only as a quiet single-line bottom-left chip (`vX.Y.Z Ready · Restart to Update`) inside the flat 2-item sidebar footer.
+6. **Native Dual-OS Window Chrome**: Electron 45 `40px` unified titlebar — macOS reserves a `76px` traffic-light safe area; Windows 11 renders frameless native-metric (`46×32`) minimize/maximize/close controls with Snap layout support. Motion uses `180–220ms cubic-bezier(0.2, 0.8, 0.2, 1)` and globally respects `prefers-reduced-motion`.
 
-## 2. Three-Layer Token Architecture
+---
 
-Defined in [apps/desktop/src/styles/workbench.css](../apps/desktop/src/styles/workbench.css) using Tailwind CSS v4 (`@tailwindcss/vite`) and native `light-dark()` with explicit `data-theme` override (`system` default):
+## 2. Calibrated Warm-Neutral Surface & Ink Tokens
+
+Defined in [apps/desktop/src/styles/workbench.css](../apps/desktop/src/styles/workbench.css) (Tailwind CSS v4, `system` default with explicit `data-theme="light" | "dark"` override):
 
 | Token | Light Mode | Dark Mode | Role |
-|---|---|---|---|
-| `--surface-canvas` | `#FAFAFB` | `#0E0F12` | Primary workspace stage |
-| `--surface-rail` | `#F1F2F5` | `#141519` | Full-height sidebar, Inspector drawer, Settings nav rail |
-| `--surface-elevated` | `#FFFFFF` | `#191B22` | Floating composer, base dialogs, approval surfaces |
-| `--surface-modal-nested` | `#FFFFFF` | `#20232D` | Nested dialogs (`ModelConfigModal`, `CitationDialog`) & popovers |
-| `--surface-field` | `#EBEDF2` | `#20232C` | Recessed inputs, selects, inline chips on base surfaces |
-| `--surface-field-nested` | `#F2F3F7` | `#171921` | Recessed inputs, segmented tracks, and menus inside nested modals |
-| `--surface-code` | `#F3F4F7` | `#12141A` | Code blocks and unified diff views |
-| `--ink-primary` | `#111318` | `#F2F3F6` | Primary text (>15:1 contrast) |
-| `--ink-secondary` | `#4A5160` | `#9EA4B2` | Supporting text (>6.5:1 contrast) |
-| `--ink-muted` | `#646B7B` | `#7D8496` | Metadata & labels (>=4.6:1 WCAG AA) |
-| `--accent` | `#4F5BD5` | `#7281FF` | Primary CTA, active focus rings, context horizon |
+| :--- | :--- | :--- | :--- |
+| `--surface-canvas` | `#FFFFFF` | `#121212` | Primary conversation stage |
+| `--surface-rail` | `#F5F5F4` | `#181818` | `248px` sidebar rail & `192px` Settings nav |
+| `--surface-workbench` | `#FAFAFA` | `#171717` | Right Workbench drawer (`Changes / Files / Terminal / Browser`) |
+| `--surface-elevated` | `#FFFFFF` | `#1E1E1E` | Single-layer floating composer, dialogs, approval dock |
+| `--surface-user` | `#F0F0EE` | `#1F1F1F` | Borderless tonal user message bubbles (`border: 0`) |
+| `--surface-code` | `#F7F7F7` | `#141414` | Soft-wrapped code blocks and unified Diff hunks |
+| `--ink-primary` | `#141414` | `#EDEDED` | Primary headings & prose (`> 14:1` contrast) |
+| `--ink-secondary` | `#525252` | `#A3A3A3` | Supporting copy (`> 6.5:1` contrast) |
+| `--ink-muted` | `#6B6B6B` | `#8A8A8A` | Line numbers, metadata & labels (`≥ 4.5:1` WCAG AA) |
+| `--accent` | `#141414` | `#F2F2F2` | Matte high-contrast neutral primary CTA |
+| `--accent-ink` | `#3B49C8` | `#8EA2FF` | Focus rings, active indicators & text links |
 
-Semantic tones (`--tone-emerald`, `--tone-amber`, `--tone-rose`) are reserved exclusively for real operational state (running agents, tool approval gates, compaction thresholds, errors).
-
-## 3. Component & Iconography Standards
-
-- **Icons**: `@phosphor-icons/react` across all UI chrome (consistent optical stroke weight, `aria-hidden="true"` on decorative glyphs); custom SVG reserved solely for the 3-voice `FugueMark` brand glyph.
-- **Accessible Overlays & Bespoke Controls**: `@radix-ui/react-dialog` (`DialogShell` with `base` and `nested` z-index/backdrop elevation layers and calibrated rim+shadow separation), `@radix-ui/react-switch` (`Switch`), `@radix-ui/react-tabs` (Harness Inspector), bespoke `SegmentedControl` and `SelectMenu` popovers (replacing raw OS `<select>` chevrons), custom `.fg-range` sliders, and collapsible Advanced Limits in `ModelConfigModal`.
-- **Typography**: System native sans stack (`SF Pro Text`, `Inter`, `PingFang SC`) paired with `SF Mono` / `JetBrains Mono` (`tabular-nums`) for token budgets, cache hit rates, and file paths.
-- **Live Run Feedback, Isolated Provider Slots & Direct Error-to-Provider Routing**: From millisecond 0 after sending a prompt, `ChatStage` renders a live pulsing activity status row (`Connecting to model…` / `Thinking…` / `Running <tool>…` + elapsed timer), auto-expands streaming thinking traces, swaps the send button into a `Stop` abort control while active, and surfaces every pre-flight or runtime error as an inline error card with one-click `Configure API Key` and `Retry` actions. Each provider account slot (`OpenAI`, `DeepSeek`, `Anthropic Claude`, `Google Gemini`, `Custom`) maintains strictly isolated credentials, base URLs, and fetched model lists so OpenAI-compatible vendors never overwrite each other; clicking `Configure API Key` on an error card routes directly to the active model's provider tab (and opening Model Providers defaults to the active enabled model's preset). Successful remote `/models` fetches with a newly entered API key auto-save that verified credential to that provider's isolated vault slot.
-- **Defaults & Shortcuts**: Theme `system`, Language `system` (`zh-CN` / `en`), Send `Enter` (with CJK IME composition guard, `Shift+Enter` newline); `⌘B` sidebar, `⌘N` new standalone chat, `⌘I` active-agent inspector, `⌘,` settings.
+Semantic tones (`--tone-emerald`, `--tone-amber`, `--tone-rose`) indicate real operational state only (additions/synced, pending approvals/warnings, deletions/errors).

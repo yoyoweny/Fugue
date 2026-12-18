@@ -1,45 +1,50 @@
 [English](./DESIGN.md) | **简体中文**
 
-# Fugue（赋格）桌面端设计系统（v0.2.6 · Studio Standard）
+# Fugue（赋格）桌面端设计系统（v1.0 · Clean Flat Neutral 规范）
 
-Fugue（赋格）是一款透明、零黑盒的多项目多 Agent 桌面工作台。`v0.2.0` 视觉与交互体系全面采用 **Studio Standard（Operate 模式）**——对标 Antigravity、Codex、Grok Build、Claude Desktop 与 Linear 的当代无框 macOS 桌面端水准，实现零学习成本、诚实状态反馈与克制明净的色调层级。
+Fugue 桌面端（`apps/desktop`，`v0.8.0`）采用克制、高工艺的 **Clean Flat Neutral（扁平温润中性）** 设计体系，严格对齐 [desktop-v1-spec.zh-CN.md](./design/desktop-v1-spec.zh-CN.md)。界面以三阶中性面差、舒展留白与极简 `1px` 细线区隔层级，严禁卡片套卡片（带边框容器嵌套深度严格 `≤ 1`）。
+
+---
 
 ## 1. 核心设计原则
 
-1. **信任优先、冷启动零探测**：首次启动绝不在后台静默扫描本机 CLI 或软件。本地桥接（`Codex CLI`、`OpenCode`）默认保持关闭，仅当用户在「设置 → 模型提供商」主动点击启用并检测后才会探测与挂载。
-2. **主画布严格三态（诚实状态机）**：
-   - **未接入模型态（`!hasAnyActiveModel && !activeAgent`）**：居中无框极简引导，提供唯一主操作「配置模型提供商」并直达模型提供商页，**绝不显示聊天输入框**。
-   - **有模型未选中态（`hasAnyActiveModel && !activeAgent && !newChatDraft`）**：安静开放留白，提供轻量内联入口（`新建对话`、`添加本地项目`），**绝不悬浮无主输入框**。
-   - **新建对话草稿态（`Boolean(newChatDraft)`）**：在悬浮输入框正上方提供无边框单行上下文条（`归属项目：无项目 ▾`，仅当所选项目目录通过按需 `project.inspectGit` 确认为真实 Git 仓库时自动展开本地 `分支 ▾` 与 `分支隔离` 开关；普通目录自动隐藏假分支项）。发出第一条消息前绝不在侧栏残留空白会话。
-   - **活跃 Agent 态（`Boolean(activeAgent)`）**：呈现无缝 `40px` 顶栏（锁定展示归属项目与分支徽章）、阅读宽度对话流、无边框悬浮底部输入框（顶沿内嵌 2px 甜品区上下文色带），以及按需呼出的 `⌘I` 透视抽屉。
-3. **全供应商通用思考能力发现与现代协议适配（消除「自动」歧义）**：彻底移除含糊的「自动」选项与无效控件。面向全部现有及未来模型供应商（Anthropic `capabilities.effort`、DeepSeek `effort`、OpenRouter `reasoning` 与 `supported_parameters`、Google Gemini `thinking`、xAI/Ollama `capabilities` 及各类 OpenAI 兼容中转），统一优先直读 `/models` 实时返回的思考档位与上下文上限（重新拉取时自动回填已保存配置），无远端字段时按模型家族兜底并支持在模型参数弹窗手动校准；发送层同步适配 Claude 4.7+/5.x `output_config.effort`、Gemini 3+/4+ `thinkingConfig.thinkingLevel`、OpenAI/DeepSeek/Grok/GLM/Kimi `reasoning_effort` 与 Codex CLI。
-4. **静默即健康（消除假绿灯）**：彻底移除面向工程师的底层进程「引擎已就绪」绿点。服务与模型均就绪时侧栏底部保持静默（仅保留左下角 `⚙ 设置`）；仅在未接入模型（可点击直达设置）或本地服务连接异常时呈现轻提示。
-5. **无边框色调层级**：彻底废除卡片套卡片与 1px 边框围栏，纯靠明暗面差（`--surface-canvas` / `--surface-rail` / `--surface-elevated` / `--surface-field`）、呼吸留白与字阶立起结构。
-6. **macOS 原生 Overlay 融合窗口**：侧栏全高无缝延伸至 macOS 红黄绿窗口按钮下方（`titleBarStyle: "Overlay"`、`hiddenTitle: true`、`core:window:allow-start-dragging`），统一 `40px` 顶栏高度与红黄绿三点垂直居中对齐，并固定左上角工具组位置（侧栏展开/收起零位移，收起态自动配对新建对话入口）。
+1. **零框叠框与自然语言文案**：全端统一 `@phosphor-icons/react` 线性图标（严禁 Emoji 充当结构图标）；主流程彻底清零底层工程黑话（如 `Daemon`、`Harness`、`Sweet Spot`、`Worktree`、`Bridge` 等），统一自然语言表达。
+2. **主舞台严格三态（零阻塞欢迎墙）**：
+   - **未配置模型（Cold Empty）**：居中 `40px` `FugueMark` + 「连接模型即可开始」+ 至多 2 枚行动按钮（`配置模型或本地引擎`、`登录账号同步配置`），无全屏遮罩向导与多列功能介绍卡片。
+   - **已就绪草稿（Ready Draft）**：居中 `32px` `FugueMark` + 「有什么可以帮你？」+ 至多 3 枚无框建议胶囊 + 自动聚焦的单层底部输入框；绑定项目时顶栏仅展示单行轻芯片 `项目名 · 当前分支`。
+   - **活跃对话（Active Thread）**：`740px` 居中阅读栏配合真变高虚拟滚动（`200+` 轮锁定 `60fps`）、浅/深色完全一致的纯色无框用户气泡（`border: 0; box-shadow: none`）、全宽文档流 AI 回复、思考完成自动折叠（`ThinkingBlock`）、连续 `≥ 2` 次工具调用默认聚合折叠（失败自动展开），以及仅长对话 `≥ 8` 轮悬停显现的 `TurnMinimap`。
+3. **永不锁死的输入框与 `Plan → Build` 流程**：
+   - 单层浮起输入框（最大宽 `740px`，圆角 `18px`，底栏严格 `≤ 5` 项控件：`+ 附件`、`Plan / Build` 模式胶囊、模型/本地 CLI 选择器、按需思考深度、语音与发送/停止），默认撤下独立蜂群开关。
+   - 显式 `PlanActionBar` 停靠于输入框上方，呈现编号步骤与「确认方案并开始执行（切至 Build）」/「补充修改意见」。
+   - 三键审批卡（`允许一次` / `本次会话放行该目录` / `拒绝`）停靠于输入框正上方 `8px`；流式生成与待审批期间**输入框永不锁死**，随时可插话纠偏。
+4. **常驻 4 主标签右侧工作台（`360px`–`60%` 自由拖拽）**：
+   - 常驻标签严格为 **`变更 · 文件 · 终端 · 浏览器`**（`画布预览 Artifact`、`蜂群`、`运行详情` 仅在产出对应内容或开启「设置 → 高级与实验室」后动态浮现）。
+   - **变更**：直接复用 `@fugue/client-core`（`parseUnifiedDiff` + `DiffHunkStateMachine`），支持单块 `保留 / 回滚`（底角 `4s` 可撤销轻提示）、代码软换行与悬停 `+` 行内批注直传 Agent。
+   - **终端**：持久化多标签 `@lydell/node-pty` + 按需异步加载 `@xterm/xterm`，支持一键清屏及报错 `path:line` `Cmd/Ctrl+Click` 直跳文件高亮行。
+   - **浏览器**：弹窗遮挡或拖拽分割线时以 `object-contain object-top` 冻结帧占位彻底消灭黑屏与裁切；「框选批注」支持拖拽矩形并裁剪高清 PNG + 来源 URL + 批注直插底部输入框。
+5. **严格 5 项设置与静默后台更新**：
+   - `192px` 左导览严格 5 项：**`通用与外观 · 模型与引擎 · 权限与安全 · 技能与知识库 · 高级与实验室`**（零“即将支持”占位 Tab，统一管理 API 供应商与 5 款本地 ACP CLI 引擎健康态）。
+   - 后台更新绝不弹中断模态框或抢切设置页；下载就绪仅在扁平 2 项侧栏底栏（账号与云同步、设置）上方呈现单行轻提示 `新版本 vX.Y.Z 已就绪 · 重启更新`。
+6. **双端原生窗口框架**：Electron 45 统一 `40px` 顶栏拖动区——macOS 预留 `76px` 交通灯安全区；Windows 11 无边框自绘原生热区（`46×32`）最小化/最大化/关闭按钮并支持 Snap 布局。动效统一 `180–220ms cubic-bezier(0.2, 0.8, 0.2, 1)`，全局遵循 `prefers-reduced-motion`。
 
-## 2. 三层 Design Token 体系
+---
 
-定义于 [apps/desktop/src/styles/workbench.css](../apps/desktop/src/styles/workbench.css)，基于 Tailwind CSS v4（`@tailwindcss/vite`）与原生 `light-dark()`（默认跟随系统外观，支持显式 `data-theme` 切换）：
+## 2. 温润中性色与文字对比度 Token 体系
+
+定义于 [apps/desktop/src/styles/workbench.css](../apps/desktop/src/styles/workbench.css)（Tailwind CSS v4，默认跟随系统并支持 `data-theme="light" | "dark"` 显式覆盖）：
 
 | 语义 Token | 浅色模式 | 深色模式 | 用途 |
-|---|---|---|---|
-| `--surface-canvas` | `#FAFAFB` | `#0E0F12` | 主画布底面 |
-| `--surface-rail` | `#F1F2F5` | `#141519` | 全高侧栏、透视抽屉、设置左栏 |
-| `--surface-elevated` | `#FFFFFF` | `#191B22` | 悬浮输入框、基础弹窗主体、审批面板 |
-| `--surface-modal-nested` | `#FFFFFF` | `#20232D` | 嵌套二级弹窗（`ModelConfigModal`、`CitationDialog`）与浮层菜单 |
-| `--surface-field` | `#EBEDF2` | `#20232C` | 基础面板内的输入框、选择器、轻量标签 |
-| `--surface-field-nested` | `#F2F3F7` | `#171921` | 嵌套弹窗内的内凹输入框、分段控件槽与下拉触发器 |
-| `--surface-code` | `#F3F4F7` | `#12141A` | 代码块与统一 Diff 审阅区 |
-| `--ink-primary` | `#111318` | `#F2F3F6` | 主正文与标题（对比度 >15:1） |
-| `--ink-secondary` | `#4A5160` | `#9EA4B2` | 辅助说明文本（对比度 >6.5:1） |
-| `--ink-muted` | `#646B7B` | `#7D8496` | 元数据与标签（满足 WCAG AA ≥4.6:1） |
-| `--accent` | `#4F5BD5` | `#7281FF` | 主按钮、聚焦环与上下文水位强调色 |
+| :--- | :--- | :--- | :--- |
+| `--surface-canvas` | `#FFFFFF` | `#121212` | 主对话舞台画布 |
+| `--surface-rail` | `#F5F5F4` | `#181818` | `248px` 左侧导航与 `192px` 设置左栏 |
+| `--surface-workbench` | `#FAFAFA` | `#171717` | 右侧工作台抽屉（`变更 / 文件 / 终端 / 浏览器`） |
+| `--surface-elevated` | `#FFFFFF` | `#1E1E1E` | 单层浮起输入框、弹窗与审批停靠卡 |
+| `--surface-user` | `#F0F0EE` | `#1F1F1F` | 纯色无边框用户消息气泡（`border: 0`） |
+| `--surface-code` | `#F7F7F7` | `#141414` | 软换行代码块与块级 Diff 审查区 |
+| `--ink-primary` | `#141414` | `#EDEDED` | 主标题与正文（对比度 `> 14:1`） |
+| `--ink-secondary` | `#525252` | `#A3A3A3` | 辅助说明文本（对比度 `> 6.5:1`） |
+| `--ink-muted` | `#6B6B6B` | `#8A8A8A` | 代码行号、元数据与标签（满足 WCAG AA `≥ 4.5:1`） |
+| `--accent` | `#141414` | `#F2F2F2` | 哑光高对比中性主按钮 |
+| `--accent-ink` | `#3B49C8` | `#8EA2FF` | 焦点环、选中态指示与文本链接 |
 
-语义色（`--tone-emerald`、`--tone-amber`、`--tone-rose`）严格限定于真实运行态（执行中、待审批、压缩阈值、错误告警），绝不作装饰用途。
-
-## 3. 组件原语与图标规范
-
-- **统一图标库**：全面采用 `@phosphor-icons/react`（笔画粗细统一，装饰性图标标注 `aria-hidden="true"`）；手写矢量仅保留三声部对位品牌徽标 `FugueMark`。
-- **无障碍原语与定制控件**：使用 `@radix-ui/react-dialog`（`DialogShell`，区分 `base` 与 `nested` 双层遮罩/阴影/亮阶，彻底避免二级弹窗与底栏融合）、`@radix-ui/react-switch`（`Switch`）、`@radix-ui/react-tabs`（Agent 透视抽屉），并全面采用定制 `SegmentedControl` 分段控件、`SelectMenu` 浮层菜单（替代生硬的原生 `<select>`）、定制 `.fg-range` 滑块，以及模型参数弹窗中默认折叠的「高级参数」（上下文窗口与单次最大输出上限）。
-- **排版与交互默认**：无衬线系统字体栈 + `tabular-nums` 等宽数字；默认跟随系统主题与语言（`zh-CN` / `en`）、`Enter` 发送（内置中文输入法选词保护，`Shift+Enter` 换行）；全局快捷键 `⌘B` 侧栏、`⌘N` 新对话、`⌘I` 透视、`⌘,` 设置。
-- **全链路即时状态反馈、按供应商严格隔离的密钥槽与报错直达路由**：发出消息瞬间即呈现脉动状态行（`正在连接模型…` / `正在深度思考…` / `正在执行工具…` + 耗时计时）、流式思考过程自动展开、运行态底部按钮切换为「停止生成」中断键；任何前置校验或远端接口报错均在对话流中以行内错误卡明确展示，并提供「前往配置密钥」与「重试」一键操作。`OpenAI`、`DeepSeek`、`Anthropic Claude`、`Google Gemini` 与自定义 OpenAI 兼容端点均拥有严格隔离的凭据槽位、Base URL 与拉取模型列表，彻底杜绝跨供应商串键与模型污染；点击行内报错卡的「前往配置密钥」会直达当前报错模型对应的供应商配置页（直接进入模型提供商页时亦优先定位至已启用模型所属预设）；输入新密钥并成功拉取远端模型列表时自动保存至该供应商的独立隔离槽位。
+语义色（`--tone-emerald`、`--tone-amber`、`--tone-rose`）仅用于真实运行态（新增/已同步、待审批/警告、删除/报错），不作装饰用途。

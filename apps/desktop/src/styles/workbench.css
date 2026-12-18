@@ -95,7 +95,7 @@
       --surface-field: #222222;
       --surface-field-nested: #191919;
       --surface-code: #141414;
-      --surface-user: #222222;
+      --surface-user: #1f1f1f;
 
       --surface-hover: rgba(255, 255, 255, 0.055);
       --surface-active: rgba(255, 255, 255, 0.095);
@@ -160,7 +160,7 @@
     --surface-field: #222222;
     --surface-field-nested: #191919;
     --surface-code: #141414;
-    --surface-user: #222222;
+    --surface-user: #1f1f1f;
 
     --surface-hover: rgba(255, 255, 255, 0.055);
     --surface-active: rgba(255, 255, 255, 0.095);

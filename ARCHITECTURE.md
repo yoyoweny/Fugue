@@ -1,6 +1,6 @@
 **English** | [简体中文](./ARCHITECTURE.zh-CN.md)
 
-# Fugue System Architecture & Low-Level Engineering Specification (v5.0 Deep-Dive)
+# Fugue System Architecture & Low-Level Engineering Specification (v5.1 · `0.8.0`)
 
 > **Scope of This Document**: Rather than a high-level feature summary, this document serves as a **complete low-level systems engineering specification**. It details exact IPC handshakes, SQLite schemas, streaming state-machine transitions, cross-vendor LLM protocol normalizations, token calibration and incremental state-card compaction algorithms, multi-project concurrency locks, and the full end-to-end RAG pipeline (structure-aware chunking, embedding queuing, embedded dual indexing, temporal version lineage routing, and Reciprocal Rank Fusion).  
 > **Originality & Conceptual Lineage**: Fugue draws high-level conceptual inspiration from **Claude Code** and **Google Antigravity** for long-horizon context governance and multi-agent workspace ergonomics, while **never copying or porting any existing implementation**. Every protocol, database schema, compaction merger, and temporal hybrid retrieval engine is **engineered independently from first principles** for heterogeneous multi-vendor models.
@@ -56,12 +56,12 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    Host["Cross-Platform Host Container: Electron 35+ Shell (Chromium 134 + Built-in Node.js 22 · Notarized macOS .dmg/.zip · Windows/Linux) · Web Preview · Headless CLI"]
+    Host["Cross-Platform Layer 1 Clients: Electron 45 Desktop (Chromium 156 + Built-in Node.js 24) · Fugue Go Mobile (Expo React Native) · Headless CLI · Shared @fugue/client-core"]
 
     Host --> Boot["Sidecar Daemon Supervisor (ELECTRON_RUN_AS_NODE=1 · Ephemeral Port + 256-bit Bearer Token + safeStorage AES-256-GCM Vault Key)"]
-    Host --> NativeWB["Embedded Native Workbench (WebContentsView Multi-Tab Chrome + DevTools · @lydell/node-pty + xterm.js · electron-updater)"]
-    Host --> StoreUI["Frontend State Sync Engine (Global SSE + seq-Cursor Catch-Up + Adaptive Stream Batcher + GPU Ghost Resize Guide)"]
-    StoreUI --> Views["Core Workviews: Multi-Project/Agent Tree · Chat & Diff Review · 4-Tab Swarm Hive Cockpit · Scoped KB Manager · Harness Inspector"]
+    Host --> NativeWB["Embedded Native Workbench (4-Tab Changes/Files/Terminal/Browser · Zero-Blackout Freeze-Frame + Region Annotation · @lydell/node-pty + Lazy xterm.js · electron-updater)"]
+    Host --> StoreUI["Frontend State Sync Engine (POST /rpc + Multiplexed SSE GET /events?scope=all · MessagePart[] Projector · 60fps Virtualized Chat · Optional Cloud E2EE Relay)"]
+    StoreUI --> Views["Core Workviews: 3-State Main Canvas · Block Diff Keep/Revert · 5-Tab Settings · Scoped KB Manager · Opt-In Run Details & Native Swarm"]
 ```
 
 ### 2.2 Low-Level Implementation Details
@@ -69,18 +69,22 @@ flowchart TB
 1. **Electron Sidecar Daemon Bootstrap, OS-Keychain Vault & Local HTTP/SSE Security (Anti-CSRF / Anti-DNS-Rebinding)**:
    * Listening on a static unauthenticated localhost port exposes local coding agents to cross-origin request forgery or DNS rebinding attacks from malicious browser tabs.
    * **Zero-Prerequisite Handshake & Transport Protocol**:
-     1. On launch, the Electron 35+ main process generates a cryptographic 32-byte (256-bit) `daemonToken`, provisions/loads a persistent 256-bit master key via Electron `safeStorage` (macOS Keychain / Windows DPAPI / Linux libsecret) as `FUGUE_VAULT_KEY`, and spawns the bundled `daemon.mjs` sidecar using Electron's built-in Node.js 22 runtime (`process.execPath` with `ELECTRON_RUN_AS_NODE=1` — zero external Node.js installation required) bound strictly to `127.0.0.1:0` (OS-assigned ephemeral port).
+     1. On launch, the Electron 45 main process generates a cryptographic 32-byte (256-bit) `daemonToken`, provisions/loads a persistent 256-bit master key via Electron `safeStorage` (macOS Keychain / Windows DPAPI / Linux libsecret) as `FUGUE_VAULT_KEY`, and spawns the bundled `daemon.mjs` sidecar using Electron's built-in Node.js 24 runtime (`process.execPath` with `ELECTRON_RUN_AS_NODE=1` — zero external Node.js installation required) bound strictly to `127.0.0.1:0` (OS-assigned ephemeral port).
      2. `LocalProviderVault` encrypts `provider-credentials.json` at rest as an authenticated AES-256-GCM envelope (`{ version: 2, algorithm: 'aes-256-gcm', iv, tag, ciphertext }`, atomic `0o600` writes) and seamlessly migrates existing v1 plain-text vaults on startup.
      3. The sidecar prints a single readiness beacon `{ "port": 54321, "status": "ready" }` to `stdout`.
-     4. The renderer loads from the privileged `fugue://app` origin (avoiding `file://` opaque origin pitfalls), retrieves `{ port, daemonToken }` through context-isolated preload IPC (`window.fugueDesktop`), and authenticates every `POST /rpc` (JSON-RPC 2.0) command and `GET /events?scope=all&clientId=<id>` Server-Sent Events (SSE) stream using `Authorization: Bearer <daemonToken>` plus strict `Origin` and loopback `Host` allowlist validation (`403 Forbidden` on mismatch).
-2. **Embedded Chromium Browser, Interactive PTY, Auto-Update & 120 FPS UI Ergonomics**:
-   * **Multi-Tab Browser (`WebContentsView`)**: Renders real isolated Chromium tabs (`persist:fugue-browser` session partition, strict `http://`/`https://` navigation validation, back/forward/reload and live DevTools inspector).
-   * **Interactive Terminal**: Backed by `@lydell/node-pty` + `xterm.js` with multi-tab shells and clean process teardown on exit.
-   * **In-Place Auto-Update (`electron-updater`)**: Native GitHub Releases update pipeline (`latest-mac.yml`) with in-place menu bar checking (quiet Sidebar progress pill + non-disruptive floating toast on `up-to-date`, never forcing navigation to Settings) and graceful daemon shutdown before restart.
-   * **Adaptive Batched Stream Rendering, 120 FPS Ghost Resize & Resilient Multiplexed SSE**: Ephemeral in-memory `message.delta` frames accumulate inside `StreamDeltaBatcher` (24ms foreground / 96ms background flush cadence) with per-agent `messagesByAgent` array isolation so background streaming never triggers foreground re-renders; right-workbench resizing renders a GPU-composited `translate3d` ghost vertical hairline guide with zero CSS Grid layout reflows during drag. A single multiplexed SSE connection (`GET /events?scope=all&clientId=<id>`) delivers events across all projects with `clientId` socket eviction, 15-second `: ping` heartbeats, 35-second stale-stream watchdog, and `session.getHistory` + `lastSeenSeq` catch-up replay.
-3. **Harness Runtime Inspector & 4-Tab Swarm Hive Cockpit**:
-   * **Harness Inspector** consumes exact kernel telemetry events (`turn.llm_request` with raw JSON payload and cache breakpoints, `turn.llm_response` with `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `ttftMs`, read-only estimated USD turn/session cost, and `context.compacted` slot diffs) without client-side guesswork.
-   * **Native Swarm Cockpit** presents a flat 4-tab underline interface (`Overview · Board · Members · Graph`) featuring a responsive hexagonal SVG **Swarm Hive Graph** (central Coordinator + surrounding worker hex tiles, semantic status rings, curved directed `@mention` edges, and an interactive timeline scrubber stepping through `#1..#N` board messages or drilling directly into worker transcripts).
+     4. The renderer loads from the privileged `fugue://app` origin (avoiding `file://` opaque origin pitfalls), retrieves `{ port, daemonToken }` through context-isolated preload IPC (`window.fugueDesktop`), and authenticates every `POST /rpc` (JSON-RPC 2.0) command and single-connection multiplexed SSE stream (`GET /events?scope=all&clientId=<id>` — replacing legacy per-project WebSockets) using `Authorization: Bearer <daemonToken>` plus strict `Origin` and loopback `Host` allowlist validation (`403 Forbidden` on mismatch).
+2. **Shared Cross-Client Core (`@fugue/client-core`), Canonical `MessagePart[]`, Embedded Workbench & 60fps Virtualized UI**:
+   * **Cross-Client Shared Core (`packages/client-core`) & Canonical `MessagePart[]`**: Desktop (`apps/desktop`) and Mobile (`mobile/`, Expo React Native `Fugue Go`) share a single pure-TypeScript core for Markdown AST caching & syntax highlighting, unified Diff parsing & `DiffHunkStateMachine`, E2EE envelope crypto, SSE/RPC transport, event projection into `MessagePart[]` (`TextPart`, `ReasoningPart`, `ToolPart`, `DiffPatchPart`, `PlanPart`, `ApprovalPart`, `ChoicePart`, `CitationPart`), and ACP health derivation.
+   * **4-Primary-Tab Right Workbench (`Changes · Files · Terminal · Browser`)**: `Artifact`, `Swarm`, and `Run Details` render dynamically only when produced or enabled in `Settings → Advanced & Labs`.
+     * **Block-Level Diff (`Changes`)**: Powered by `parseUnifiedDiff` + `DiffHunkStateMachine` with per-hunk `Keep / Revert` (`workspace.revertDiffHunk` + `4s` undo toast) and hover `+` inline comments sent directly to the Agent.
+     * **Zero-Blackout Multi-Tab Browser (`WebContentsView`)**: Isolated `persist:fugue-browser` partition with proactive `browser:capture-preview` freeze-frame (`object-contain object-top`) preventing blackout flashes during modal occlusion or splitter drags, plus drag-region UI annotation cropping HD PNG + URL + note directly into the Composer.
+     * **Persistent Multi-Tab Terminal**: Backed by `@lydell/node-pty` + lazy-loaded `@xterm/xterm` keeping sessions alive across tab switches and drawer collapses, with one-click Clear and `Cmd/Ctrl+Click` `path:line` navigation into `Files`.
+   * **Quiet Background Auto-Update (`electron-updater`)**: Native GitHub Releases pipeline (`latest.yml` / `latest-mac.yml`) checks and downloads silently in the background without interrupting modals or forcing navigation to Settings—surfacing ready updates only as a quiet single-line bottom-left chip inside the flat 2-item sidebar footer.
+   * **60fps Virtualized Streaming & Resilient Multiplexed SSE**: `StreamDeltaBatcher` (24ms foreground / 96ms background flush) paired with per-agent `messagesByAgentId` referential isolation and `useWorkbenchSelector`/`useAgentMessages` keeps long `200+`-turn threads at 60fps; single multiplexed SSE (`GET /events?scope=all&clientId=<id>`) enforces `clientId` socket eviction, 15s `: ping` heartbeats, 35s stale-stream watchdog, and `X-Fugue-Project-Cursors` + `session.getHistory` catch-up replay.
+3. **Opt-In Run Details Inspector, Native `Plan → Build` & Optional Cloud E2EE Sync (`services/cloud`)**:
+   * **Run Details (`HarnessInspectorDrawer`, opt-in under `Settings → Advanced & Labs`)** consumes exact kernel telemetry (`turn.llm_request`, `turn.llm_response`, `context.compacted`) without client-side guesswork.
+   * **Native `Plan → Build` & Directory Grants**: `executionMode: 'plan' | 'build'` enforces read-only planning with explicit `PlanActionBar` confirmation before write execution; 3-button approval cards (`Allow Once` / `Allow Directory for Session` / `Decline`) persist directory-scoped grants (`allowDirectoryScope`) while keeping the bottom Composer unlocked for live steering.
+   * **Optional Cloud E2EE Sync & Host-Node Relay (`services/cloud`)**: Encrypts synced workspaces/threads client-side before transit (`@fugue/client-core/crypto`) and relays remote RPC/SSE traffic between mobile clients and online desktop Host Nodes.
 
 ---
 
@@ -145,7 +149,7 @@ CREATE TABLE agents (
   agent_id            TEXT PRIMARY KEY,
   project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
   display_name        TEXT NOT NULL,          -- Human-friendly label/name (e.g. 'Agent-1', 'Auth Chat') for natural reference or @-picker
-  engine_type         TEXT NOT NULL,          -- 'native' | 'bridge:opencode' | 'bridge:codex'
+  engine_type         TEXT NOT NULL,          -- 'native' | 'acp:claude-code' | 'acp:codex' | 'acp:gemini' | 'acp:dsh' | 'acp:opencode' | 'acp:custom:*'
   model_id            TEXT NOT NULL,
   isolation_mode      TEXT NOT NULL DEFAULT 'shared_tree', -- 'shared_tree' | 'git_worktree'
   worktree_path       TEXT,
@@ -246,7 +250,7 @@ Underneath flexible collaboration (whether two agents belong to the same `Collab
 1. **Symlink-Safe Canonical Sandbox Validation**: Resolves `fs.realpath` on every target path, guaranteeing strict containment within `projectId`'s `workspace_root` and blocking `.git/hooks` / `.git/config` escape vectors.
 2. **Same-Tree Optimistic Concurrency (`File Lease + OCC`)**: Tracks `(agentId, path) -> lastReadSha256` on `read_file` and validates current disk hashes inside an atomic in-process `Lease(projectId, path)` mutex on `edit_file`, returning `STALE_FILE_STATE` with fresh surrounding lines if two agents touch the same shared file concurrently.
 3. **On-Demand `Git Worktree` Branch Isolation with Dirty-Check Safety**: Allows heavy parallel tasks to mount isolated `git worktree` branches (`ca/<proj>/<alias>`) with `git merge-tree` conflict dry-runs prior to unified Diff review, and inspects uncommitted changes and unmerged commits before switching back to `shared_tree` (refusing unsafe removal unless explicitly forced).
-4. **Persistent Native Swarm Sessions**: Persists active Swarm topologies, worker telemetry, and sequential `#seq` board histories in SQLite (`swarm_sessions`), cleanly reconciling interrupted sessions across daemon restarts while keeping the 4-tab Swarm Cockpit (`Overview · Board · Members · Graph`) and hexagonal Hive Graph replayable.
+4. **Persistent Native Swarm Sessions & O(1) SQLite Persistence**: Persists active Swarm topologies, worker telemetry, and sequential `#seq` board histories in SQLite (`swarm_sessions`), cleanly reconciling interrupted sessions across daemon restarts. Per-agent message upserts run in O(1) incremental writes with zero `MAX(seq)` full-table scans, while `workspace.revertDiffHunk` provides deterministic single-hunk rollback with short-lived undo tokens.
 
 ---
 
@@ -416,7 +420,7 @@ flowchart TB
         QIn["Agent Tool Invocation (kb_search / kb_history / kb_read_section)"]
         ACL["1. Hard SQL Pre-Filter (Global+Project Scope · Agent Clearance Tier · status='active' or asOfDate)"]
         Lex["2A. Lexical Recall: SQLite FTS5 (BM25 · Exact Policy IDs, Acronyms & Clauses -> Top-30)"]
-        Vec["2B. Semantic Vector Recall: InProcessBlobVectorIndex (Cached Contiguous Float32Array Matrix KNN · Paraphrased Intent -> Top-30)"]
+        Vec["2B. Semantic Vector Recall: InProcessBlobVectorIndex (Int8 Quantized LRU Cache + KnnWorkerPool worker_threads Isolation at >= 2,048 Vectors -> Top-30)"]
         Fusion["3. Reciprocal Rank Fusion (RRF) (+ Optional Enterprise Cross-Encoder Reranker -> Top-6)"]
         CiteOut["4. Section Context Assembly & Mandatory Citation Envelope (Title / Version / Effective Date / Lines)"]
 
@@ -433,7 +437,7 @@ flowchart TB
 
 #### 2. Storage Engine & Exact Memory Footprint Budget (Why App Launch Never Lags)
 
-Desktop AI clients lag when they bundle standalone vector databases (Chroma, Qdrant, Milvus) or local Python PyTorch processes consuming `1.5 GB – 3 GB` RAM idle. Fugue unifies relational metadata, lexical inverted search, and vector KNN inside a **single embedded SQLite (WAL) file using built-in `FTS5` + `InProcessBlobVectorIndex`** (a zero-native-dependency vector backend persisting Int8/Float32 SQLite `BLOB` vectors and serving queries from a **cached per-scope contiguous `Float32Array` matrix + `Float64Array` rowid index** with incremental invalidation on upsert/delete). Pure-Node document extractors (`packages/knowledge/src/extractors.ts`) parse `.pdf` (raw & `FlateDecode` streams, `ToUnicode` CMaps, UTF-16BE), `.docx` (built-in `node:zlib` ZIP + OOXML tables/headings), and `.html` cleanly up to 20 MiB via `kb.ingestFile`, while `kb.getEmbeddingConfig` / `kb.updateEmbeddingConfig` hot-swap between `OpenAI-compatible`, `Google Gemini`, and `local hash` embedding providers reusing OS-keychain vault credentials:
+Desktop AI clients lag when they bundle standalone vector databases (Chroma, Qdrant, Milvus), native C++ vector extensions (`sqlite-vec`), or local Python PyTorch processes consuming `1.5 GB – 3 GB` RAM idle. Fugue unifies relational metadata, lexical inverted search, and vector KNN inside a **single embedded SQLite (WAL) file using built-in `FTS5` + `InProcessBlobVectorIndex`**—a zero-native-dependency vector backend persisting Int8/Float32 SQLite `BLOB` vectors with a **single-copy Int8 quantized LRU cache (`64 MiB` default)** and **`SharedArrayBuffer` zero-copy `node:worker_threads` KNN offload (`KnnWorkerPool`, triggered automatically at `>= 2,048` vectors)** so high-volume semantic scans never block the Daemon HTTP/SSE event loop. Pure-Node document extractors (`packages/knowledge/src/extractors/`) parse `.pdf` (raw & `FlateDecode` streams, `ToUnicode` CMaps, UTF-16BE), `.docx` (built-in `node:zlib` ZIP + OOXML tables/headings), and `.html` cleanly up to 20 MiB via `kb.ingestFile`, while `kb.getEmbeddingConfig` / `kb.updateEmbeddingConfig` hot-swap between `auto`, `openai-compat`, `gemini`, and `hash` embedding providers reusing OS-keychain vault credentials:
 
 * **Concrete Resource Footprint Calculation**:
   * For a large enterprise corpus of **5,000 policy/spec documents** (~**100,000 chunks**) indexed at `1024` dimensions:
@@ -523,7 +527,7 @@ Naive fixed-character splitting shatters tables and strips subject context (e.g.
      * *Lineage Evolution Mode (`kb_history(lineageId)`)*: Walks `supersedes_doc_id` links to return the complete version timeline (`v1.0 -> v2.0 -> v3.1`) and clause diffs.
 2. **Step 2 — Dual-Path Top-K Recall**:
    * **Lexical Path (FTS5 BM25)**: Retrieves `Top-30` filtered chunks ranked $\text{rank}_{\text{lex}}(c) \in \{1..30\}$ (guaranteeing exact hits on policy numbers like `SEC-2026-04`, acronyms, and error codes).
-   * **Vector Path (`InProcessBlobVectorIndex` Cached Contiguous Float32Array KNN)**: Embeds the query using the active live Embedding provider (`OpenAI-compatible`, `Google Gemini`, or `HashEmbeddingProvider`, backed by an LRU query-embedding cache) and runs a tight dot-product scan over the cached L2-normalized contiguous `Float32Array` matrix for the SQL pre-filtered candidate documents (incrementally invalidated on document upsert/delete) to retrieve `Top-30` chunks ranked $\text{rank}_{\text{vec}}(c) \in \{1..30\}$.
+   * **Vector Path (`InProcessBlobVectorIndex` + `KnnWorkerPool` Worker Isolation)**: Embeds the query using the active live Embedding provider (`auto`, `openai-compat`, `gemini`, or `hash`, backed by an LRU query-embedding cache). For small scopes (`< 2,048` vectors), runs a fast in-thread dot-product scan over cached Int8 quantized slices; for large scopes (`>= 2,048` vectors), offloads zero-copy `SharedArrayBuffer` slices to `KnnWorkerPool` (`node:worker_threads`) to keep the Daemon event loop non-blocking, returning `Top-30` chunks ranked $\text{rank}_{\text{vec}}(c) \in \{1..30\}$.
 3. **Step 3 — Reciprocal Rank Fusion (RRF) & Optional Cross-Encoder Reranking**:
    * Because unbounded BM25 scores and `[0, 2]` cosine distances are incommensurable, results merge via scale-invariant **Reciprocal Rank Fusion** ($k = 60$, configurable weights $w_{\text{lex}} = 1.0, w_{\text{vec}} = 1.0$):
      $$\text{Score}_{\text{RRF}}(c) = \frac{w_{\text{lex}}}{60 + \text{rank}_{\text{lex}}(c)} + \frac{w_{\text{vec}}}{60 + \text{rank}_{\text{vec}}(c)}$$
@@ -537,18 +541,22 @@ Naive fixed-character splitting shatters tables and strips subject context (e.g.
 
 ---
 
-## 6. Peer Layer 3 Runtime: External Engine Bridges (`packages/bridges`)
+## 6. Peer Layer 3 Runtime: Universal Local ACP CLI Engines (`packages/bridges`)
 
-* Wraps user-authenticated external runtimes (**OpenCode local Server / ACP**, **Codex CLI non-interactive JSONL stream**) behind the identical `AgentRuntime` contract, binding `workspaceRoot` / `worktree_path`, translating SSE/JSONL output into `EventEnvelope` streams, enforcing Layer 2 sandbox and KB clearance filters, and operating strictly over public protocols without touching third-party credential files.
+* Wraps user-authenticated local CLI coding engines behind the identical `AgentRuntime` contract via the public Agent Client Protocol (ACP) / JSONL streams with **5 built-in presets** (**`Claude Code`**, **`Codex`**, **`Gemini CLI`**, **`DSH CLI`**, **`OpenCode`**) plus custom ACP definitions.
+* Strictly opt-in (zero unsolicited local scanning on cold start), exposes structured health diagnostics (`available` / `missing_binary` / `auth_required` / `timeout` / `disabled`), binds `workspaceRoot` / `worktree_path`, translates output into canonical `EventEnvelope` & `MessagePart[]` streams, and never reads third-party private credential files.
 
 ---
 
 ## 7. Standalone External Module: Automated Eval Suite (`packages/evals`)
 
-Drives Layer 2/3 externally and grades `.jsonl` traces across three benchmark suites:
-1. **Multi-File Engineering Suite**: Sandbox bug-fix/refactoring pass rate, wall-clock time, and prefix-cache hit efficiency.
-2. **Multi-Compaction Fidelity Suite**: Temporarily lowers `effectiveContextLimit` to `24K` to force 4–6 consecutive `Tier 2` state-card merges within one task, programmatically verifying 100% compliance with turn-1 architectural constraints.
-3. **Temporal KB Anti-Hallucination Suite**: Loads conflicting `v1.0 (superseded)`, `v2.0 (superseded)`, and `v3.0 (active)` enterprise policies and measures active-rule precision, `asOfDate` historical recall accuracy, and citation line accuracy.
+`packages/evals` (`pnpm evals`) provides an offline deterministic benchmark harness grading Layer 2/3 components without requiring live paid LLM calls:
+1. **Context Projection & Compaction (`eval-context-projection.ts`)**: Verifies token calibration, Tier-1 payload archiving, Tier-2 7-slot incremental merging, and constraint retention under constrained `effectiveContextLimit`.
+2. **3-Stage Surgical Edit Accuracy (`eval-edit-file.ts`)**: Benchmarks exact match, whitespace/CRLF-normalized matching, and failure recovery diagnostics.
+3. **Security & Sandbox Boundaries (`eval-security-boundaries.ts`)**: Validates canonical path containment, `.git/hooks` write blocking, symlink escapes, and clearance ACL isolation.
+4. **SQLite Storage Latency (`eval-sqlite-latency.ts`)**: Measures O(1) incremental message upserts and indexed event query latencies under WAL concurrency.
+
+*(Note: Live online multi-turn LLM grading remains optional/external rather than hardcoded in CI.)*
 
 ---
 
@@ -566,29 +574,37 @@ Drives Layer 2/3 externally and grades `.jsonl` traces across three benchmark su
 
 ---
 
-## 9. Monorepo Directory Mapping
+## 9. Monorepo Directory Mapping & Structural Governance (`v0.8.0` · Zero Debt)
+
+* **Zero Structure Debt (`scripts/check-structure.mjs`)**: Every production file across `packages/**`, `apps/desktop/**`, `mobile/**`, and `services/cloud/**` enforces the `≤ 450L` hard limit (target `≤ 400L`) with **`0` allowlisted debt entries** (`scripts/structure-debt-allowlist.json`), strict unidirectional layer import rules (`apps/desktop` & `mobile` import only `@fugue/protocol` and `@fugue/client-core`), and zero legacy placeholder domains.
+* **Hygiene & Contributor Discipline (`AGENTS.md`, `scripts/check-hygiene.sh`)**: Automated pre-sync scanning blocks secrets, private IPs, and personal host paths; local workspaces stay pure source (builds/tests run via `scripts/remote-dev.sh` and `scripts/pve-release.sh`); contributor AI agents are strictly forbidden from using Antigravity `swarm` workers (distinct from Fugue's in-product `/swarm` feature).
+* **Packaging & Signing Status (`0.8.0`)**: Electron 45.7.0 installers build cleanly for Windows x64 (`Fugue-0.8.0-x64-setup.exe` + `.blockmap`, ASAR `node:sqlite` + `@lydell/node-pty` verified; unsigned unless `CSC_LINK` configured) and macOS arm64 (`Fugue-0.8.0-arm64.dmg`/`.zip` + `.blockmap`; Apple Developer ID signing & `notarytool` notarization wired, falling back to unsigned preview in locked SSH sessions).
 
 ```text
 Fugue/
 ├── README.md / README.zh-CN.md             # Project Overview (English default / Switchable Chinese)
 ├── ARCHITECTURE.md / ARCHITECTURE.zh-CN.md # Deep-Dive System Architecture Spec (Bilingual)
 ├── ROADMAP.md / ROADMAP.zh-CN.md           # Phased Engineering Roadmap (Bilingual)
-├── AGENTS.md / AGENTS.zh-CN.md             # Concise Global Guardrails & On-Demand Doc Index (Bilingual)
+├── AGENTS.md / AGENTS.zh-CN.md             # Global Guardrails, Hygiene & Contributor Rules (Bilingual)
+├── docs/DESIGN.md (.zh-CN.md)              # Desktop v1.0 Clean Flat Neutral Design System (Bilingual)
+├── docs/design/desktop-v1-spec*.md         # Frozen Desktop UX Spec & Visual Veto Gates (Bilingual)
 ├── docs/CONTRIBUTING.md (.zh-CN.md)        # Remote Build, Secret Hygiene & Notarization Details (Bilingual)
-├── .gitignore                              # Secret, Certificate, Private Host, DB & Build Artifact Filters
-├── package.json & pnpm-workspace.yaml
-├── .github/workflows/                      # CI Verification, Secret Scanning & Signed/Notarized Release Pipelines
+├── scripts/                                # check-structure.mjs, check-hygiene.sh, remote-dev.sh, pve-release.sh
 ├── apps/
-│   └── desktop/                            # [Layer 1] Electron 35+ + React Desktop Shell (Built-in Node 22 Sidecar, WebContentsView, node-pty, safeStorage Keychain & 120fps Stream/Resize)
+│   └── desktop/                            # [Layer 1] Electron 45 + React 19 Desktop Shell (Built-in Node 24 Sidecar, 60fps Virtual Chat, 4-Tab Workbench, 5-Tab Settings)
+├── mobile/                                 # [Layer 1] Fugue Go Expo React Native App (LAN Progressive SSE + Cloud E2EE Relay, Shared @fugue/client-core)
+├── services/
+│   └── cloud/                              # [Optional Cloud Sync] E2EE Sync Vault, OAuth/Email Auth & Host-Node Relay Service
 └── packages/
-    ├── cli/                                # [Layer 1] Headless Terminal Client & Automation Entry
-    ├── protocol/                           # [Shared Contract] JSON-RPC / EventEnvelope / AnchoredStateCard / KB Schemas
-    ├── orchestrator/                       # [Layer 2] Authenticated Gateway / Multi-Project SQLite WAL / Mailbox / File Lease & Worktree
-    ├── core/                               # [Layer 3 Kernel] Streaming State Machine / Doom Loop / Self-Calibrating 4-Tier Context Engine
+    ├── protocol/                           # [Shared Contract] JSON-RPC / EventEnvelope / MessagePart[] / ExecutionMode / KB Schemas
+    ├── client-core/                        # [Shared Client Core] Markdown AST & Highlight, Unified Diff + HunkStateMachine, E2EE Crypto, Transport, Projector, ACP Health
+    ├── orchestrator/                       # [Layer 2] Authenticated Gateway (POST /rpc + Multiplexed SSE) / O(1) SQLite WAL / Mailbox / File Lease & Worktree / Diff Hunk Revert
+    ├── core/                               # [Layer 3 Kernel] Streaming State Machine / Plan->Build / Doom Loop / 4-Tier Context Engine
     ├── providers/                          # [Layer 3 Subsystem 3A] Model Registry / Thinking-Signature Round-Trip Adapters / Schema Sanitizer
-    ├── tools/                              # [Layer 3 Subsystem 3B] 3-Stage edit_file + Snapshots / Process-Group run_shell / MCP Client
+    ├── tools/                              # [Layer 3 Subsystem 3B] 3-Stage edit_file + Snapshots / Directory Grants / Process-Group run_shell / MCP Client
     ├── trace/                              # [Layer 3 Subsystem 3C] Tier-0 Disk Anchor Store & Redacted Append-Only JSONL Trace Engine
-    ├── knowledge/                          # [Layer 3 Subsystem 3D] AST Chunker / Contextual Headers / SQLite FTS5 + InProcessBlobVectorIndex + RRF Temporal KB
-    ├── bridges/                            # [Layer 3 Peer Runtime] OpenCode Bridge / Codex Bridge Public-Protocol Wrappers
-    └── evals/                              # [External Module] Engineering, Multi-Compaction & Temporal KB Anti-Hallucination Benchmarks
+    ├── knowledge/                          # [Layer 3 Subsystem 3D] AST Chunker / SQLite FTS5 + InProcessBlobVectorIndex + KnnWorkerPool (worker_threads) + RRF Temporal KB
+    ├── bridges/                            # [Layer 3 Peer Runtime] 5-Preset Universal Local ACP CLI Engine Adapters & Health Probes
+    ├── cli/                                # [Layer 1] Headless Terminal Client & Automation Entry
+    └── evals/                              # [External Module] Offline Deterministic Benchmarks (Context Projection, edit_file, Security, SQLite Latency)
 ```
