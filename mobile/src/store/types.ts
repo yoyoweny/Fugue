@@ -1,0 +1,296 @@
+import type { DerivedE2eeKeyMaterial } from '@fugue/client-core';
+import type {
+  AgentInstanceSummary,
+  AgentPlanSnapshot,
+  ChatFileAttachment,
+  ChatImageAttachment,
+  CloudAuthSession,
+  CloudDevicePlatform,
+  CloudDeviceSummary,
+  CloudSyncConversationEventType,
+  CloudSyncDomain,
+  CloudSyncItemKind,
+  ProjectWorkspace,
+  ReasoningEffortLevel,
+  SwarmSessionSnapshot,
+  SyncedConversationMetaPayload,
+  UserChoiceRequest
+} from '@fugue/protocol';
+import type { DirectProviderClient } from '../core/direct';
+import type {
+  AndroidReleaseUpdateInfo,
+  DiagnosticLogCategory,
+  DiagnosticLogEntry,
+  DiagnosticLogLevel,
+  DirectVendorSlotId,
+  FontScalePreset,
+  HapticsIntensity,
+  HostNodeSummary,
+  LanHostRecord,
+  MobileArtifactItem,
+  MobileChatMessage,
+  MobileDiffEntry,
+  MobileDirectCredential,
+  MobileDirectModelSpec,
+  MobileUiError,
+  MobileUiErrorCode,
+  PendingToolApproval,
+  QueuedMobilePrompt,
+  StandaloneMobileSession,
+  SyncedSkillEntry,
+  ThemeTint,
+  VoiceEngineMode,
+  VoiceLanguageMode,
+  VoiceTriggerMode
+} from '../core/mobile-types';
+import type {
+  CloudApiClient,
+  HostRelayClient,
+  LanDirectClient,
+  LanEndpointTarget,
+  MobileFetchLike,
+  RelayConnectionState,
+  WebSocketFactory
+} from '../core/relay';
+
+export interface MobileStorageAdapter {
+  getItem(key: string): Promise<string | null> | string | null;
+  setItem(key: string, value: string): Promise<void> | void;
+  removeItem(key: string): Promise<void> | void;
+}
+
+export class InMemoryMobileStorage implements MobileStorageAdapter {
+  private readonly map = new Map<string, string>();
+
+  getItem(key: string): string | null {
+    return this.map.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.map.set(key, value);
+  }
+
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+}
+
+export interface HostNodeWorkspaceCache {
+  deviceId: string;
+  projects: ProjectWorkspace[];
+  agentsByProject: Record<string, AgentInstanceSummary[]>;
+  selectedProjectId?: string;
+  selectedAgentId?: string;
+  messagesByAgent: Record<string, MobileChatMessage[]>;
+  pendingApprovalsByAgent: Record<string, PendingToolApproval[]>;
+  pendingChoicesByAgent: Record<string, UserChoiceRequest[]>;
+  activePlanByAgent: Record<string, AgentPlanSnapshot | undefined>;
+  activeSwarmByAgent: Record<string, SwarmSessionSnapshot | null | undefined>;
+  diffsByAgent: Record<string, MobileDiffEntry[]>;
+  artifactsByAgent: Record<string, MobileArtifactItem[]>;
+}
+
+export interface MobileNotificationPreferences {
+  approvals: boolean;
+  runCompleted: boolean;
+  swarmAlerts: boolean;
+}
+
+export interface LwwItemTimestampEntry {
+  ts: number;
+  deviceId: string;
+}
+
+export interface RemoteGeneratingIndicator {
+  deviceId: string;
+  sinceMs: number;
+}
+
+export interface MobileStoreSnapshot {
+  deviceId: string;
+  deviceName: string;
+  platform: Extract<CloudDevicePlatform, 'ios' | 'android' | 'harmonyos'>;
+  onboardingDismissed: boolean;
+  themePreference: 'system' | 'dark' | 'light';
+  themeTint: ThemeTint;
+  fontScalePreset: FontScalePreset;
+  compactMode: boolean;
+  localePreference: 'system' | 'zh-CN' | 'en';
+  hapticsEnabled: boolean;
+  hapticsIntensity: HapticsIntensity;
+  voiceEngine: VoiceEngineMode;
+  voiceLanguage: VoiceLanguageMode;
+  voiceTriggerMode: VoiceTriggerMode;
+  pushNotifications: MobileNotificationPreferences;
+
+  serverUrl: string;
+  authSession: CloudAuthSession | null;
+  relayState: RelayConnectionState;
+  relayError?: string;
+  e2eeUnlocked: boolean;
+  keyFingerprint?: string;
+  kdfSaltBase64?: string;
+  lastSyncedAt?: number;
+  syncInFlight: boolean;
+  domainRevisions: Partial<Record<CloudSyncDomain, number>>;
+  clockOffsetMs: number;
+  syncCursorSeq: number;
+  pendingOutboxCount: number;
+  itemTimestamps: Record<string, LwwItemTimestampEntry>;
+  accountDevices: CloudDeviceSummary[];
+
+  selectedNodeId: string;
+  hostDevices: HostNodeSummary[];
+  lanHosts: LanHostRecord[];
+  hostWorkspaces: Record<string, HostNodeWorkspaceCache>;
+
+  directCredentials: Partial<Record<DirectVendorSlotId, MobileDirectCredential>>;
+  directModels: MobileDirectModelSpec[];
+  standaloneSessions: StandaloneMobileSession[];
+  activeStandaloneSessionId: string;
+  activeDirectStreaming: boolean;
+  remoteGeneratingBySessionId: Record<string, RemoteGeneratingIndicator>;
+
+  globalSkills: SyncedSkillEntry[];
+  globalMemory: string;
+  globalMemoryUpdatedAt: number;
+
+  queuedPromptsByTarget: Record<string, QueuedMobilePrompt[]>;
+  draftsByTargetKey: Record<string, string>;
+  unreadCountByTarget: Record<string, number>;
+  totalUnreadCount: number;
+
+  diagnosticLogs: DiagnosticLogEntry[];
+  latestUpdateInfo?: AndroidReleaseUpdateInfo;
+  lastUiError?: MobileUiError;
+  lastBannerError?: string;
+}
+
+export interface MobileStoreOptions {
+  deviceId?: string;
+  deviceName?: string;
+  platform?: Extract<CloudDevicePlatform, 'ios' | 'android' | 'harmonyos'>;
+  serverUrl?: string;
+  storage?: MobileStorageAdapter;
+  fetchImpl?: MobileFetchLike;
+  webSocketFactory?: WebSocketFactory;
+  encryptRelayRpc?: boolean;
+  autoReconnectRelay?: boolean;
+  now?: () => number;
+}
+
+export interface SendPromptOptions {
+  attachments?: readonly ChatImageAttachment[];
+  fileAttachments?: readonly ChatFileAttachment[];
+  reasoningEffort?: ReasoningEffortLevel;
+  swarmMode?: boolean;
+  forceImmediate?: boolean;
+  steerLive?: boolean;
+}
+
+export interface SendPromptResult {
+  mode: 'host-relay' | 'pocket-direct';
+  queued?: boolean;
+  enqueued?: boolean;
+  queueId?: string;
+}
+
+export interface PendingOutboxItemIntent {
+  itemKind: CloudSyncItemKind;
+  itemKey: string;
+  calibratedTsMs: number;
+  deviceId: string;
+  deleted?: boolean;
+  payload: unknown;
+}
+
+export interface PendingOutboxEventIntent {
+  eventId: string;
+  conversationId: string;
+  eventType: CloudSyncConversationEventType;
+  calibratedTsMs: number;
+  deviceId: string;
+  payload: unknown;
+}
+
+export interface MobilePreferencesPatch {
+  themePreference?: 'system' | 'dark' | 'light';
+  themeTint?: ThemeTint;
+  fontScalePreset?: FontScalePreset;
+  compactMode?: boolean;
+  localePreference?: 'system' | 'zh-CN' | 'en';
+  hapticsEnabled?: boolean;
+  hapticsIntensity?: HapticsIntensity;
+  voiceEngine?: VoiceEngineMode;
+  voiceLanguage?: VoiceLanguageMode;
+  voiceTriggerMode?: VoiceTriggerMode;
+  pushNotifications?: Partial<MobileNotificationPreferences>;
+}
+
+export interface MobileStoreInternals {
+  snapshot: MobileStoreSnapshot;
+  readonly defaultServerUrl: string;
+  readonly storage: MobileStorageAdapter;
+  readonly fetchImpl: MobileFetchLike | undefined;
+  readonly cloudApi: CloudApiClient;
+  readonly relayClient: HostRelayClient;
+  readonly lanClient: LanDirectClient;
+  readonly directClient: DirectProviderClient;
+  readonly nowFn: () => number;
+
+  e2eePassphrase: string | undefined;
+  readonly derivedKeyCache: Map<string, DerivedE2eeKeyMaterial>;
+  activeDirectAbortController: AbortController | null;
+  cloudRelayDevices: CloudDeviceSummary[];
+  readonly lanSubscriptions: Map<string, { close: () => void }>;
+  readonly outboxItems: Map<string, PendingOutboxItemIntent>;
+  readonly outboxEvents: PendingOutboxEventIntent[];
+  readonly seenSyncEventIds: Set<string>;
+  readonly syncedLocalMessageIds: Set<string>;
+  deltaPushInFlight: Promise<void> | null;
+
+  computeOutboxCount(): number;
+  updateSnapshot(patch: Partial<MobileStoreSnapshot>, persist?: boolean): void;
+  persistToStorage(): Promise<void>;
+  calibratedNowMs(): number;
+  applyServerTimeSample(serverTimeMs: number, midpointLocalMs?: number): void;
+
+  clearUiError(): void;
+  raiseUiError(code: MobileUiErrorCode, params?: Record<string, string>, targetKey?: string): MobileUiError;
+  classifyErrorCode(err: unknown, fallback: MobileUiErrorCode): MobileUiErrorCode;
+  resolveEffectiveLocale(): 'zh-CN' | 'en';
+  resolveHostDisplayName(deviceId: string): string;
+  buildHostErrorParams(deviceId: string, extra?: Record<string, string>): Record<string, string>;
+  recordLog(category: DiagnosticLogCategory, level: DiagnosticLogLevel, summary: string, detail?: string): void;
+
+  getActiveTargetKey(): string;
+  setDraftForActiveTarget(draftText: string): void;
+  restoreDraft(targetKey: string, text: string): void;
+  clearUnreadForTargetKey(targetKey: string): Record<string, number>;
+  getActiveStandaloneSession(): StandaloneMobileSession | undefined;
+  updateStandaloneSession(sessionId: string, updater: (session: StandaloneMobileSession) => StandaloneMobileSession): void;
+  selectStandaloneSession(sessionId: string): void;
+  isTargetRunning(targetKey?: string): boolean;
+  enqueuePrompt(rawPrompt: string, options?: SendPromptOptions, targetKey?: string): QueuedMobilePrompt;
+  tryAutoDequeueForTarget(targetKey: string): void;
+  stopActiveRun(): void;
+  sendPrompt(rawPrompt: string, options?: SendPromptOptions): Promise<SendPromptResult>;
+
+  isLanNode(deviceId: string): boolean;
+  getLanEndpoint(deviceId: string): LanEndpointTarget | null;
+  isHostReachable(deviceId: string): boolean;
+  buildCombinedHostDevices(cloudDevices: readonly CloudDeviceSummary[], lanHosts: readonly LanHostRecord[]): HostNodeSummary[];
+  closeLanSubscriptionsForDevice(deviceId: string): void;
+  connectLanHost(input: { host: string; port: number; token: string; name?: string; deviceId?: string; selectImmediately?: boolean }): Promise<LanHostRecord>;
+  selectNode(nodeId: string): Promise<void>;
+  setServerUrl(serverUrl: string): void;
+
+  recordLocalLwwAndEnqueue(params: { itemKind: CloudSyncItemKind; itemKey: string; payload: unknown; deleted?: boolean; calibratedTsMs?: number }): LwwItemTimestampEntry;
+  enqueueConversationEvent(params: { eventId: string; conversationId: string; eventType: CloudSyncConversationEventType; payload: unknown; calibratedTsMs?: number }): void;
+  buildConversationMetaPayload(session: StandaloneMobileSession, updatedAtMs: number): SyncedConversationMetaPayload;
+  getOrDeriveKeyMaterial(passphrase: string, kdfSaltBase64?: string): Promise<DerivedE2eeKeyMaterial>;
+  pushOutboxDeltas(): Promise<void>;
+  pullRemoteDeltas(): Promise<{ latestSeq: number; appliedItems: number; appliedEvents: number; canonicalSaltBase64?: string; canonicalFingerprint?: string }>;
+  syncAllDomains(initialSaltBase64?: string, initialFingerprint?: string): Promise<CloudSyncDomain[]>;
+  flushAndPullDeltasBestEffort(): Promise<void>;
+}

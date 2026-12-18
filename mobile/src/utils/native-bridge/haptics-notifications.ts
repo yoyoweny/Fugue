@@ -1,0 +1,159 @@
+import { Platform } from 'react-native';
+import * as DocumentPicker from 'expo-document-picker';
+import * as Haptics from 'expo-haptics';
+import * as ImagePicker from 'expo-image-picker';
+import * as Notifications from 'expo-notifications';
+import type {
+  ChatFileAttachment,
+  ChatImageAttachment
+} from '../../core';
+
+export function triggerSelectionHaptic(enabled = true): void {
+  if (!enabled) return;
+  void Haptics.selectionAsync().catch(() => undefined);
+}
+
+export function triggerLightImpactHaptic(enabled = true): void {
+  if (!enabled) return;
+  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+}
+
+export function triggerMediumImpactHaptic(enabled = true): void {
+  if (!enabled) return;
+  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+}
+
+export function triggerSuccessHaptic(enabled = true): void {
+  if (!enabled) return;
+  void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+}
+
+export function triggerWarningHaptic(enabled = true): void {
+  if (!enabled) return;
+  void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => undefined);
+}
+
+export function triggerIntensityHaptic(
+  intensity: 'off' | 'light' | 'medium' | 'strong'
+): void {
+  if (intensity === 'off') return;
+  const style =
+    intensity === 'light'
+      ? Haptics.ImpactFeedbackStyle.Light
+      : intensity === 'medium'
+        ? Haptics.ImpactFeedbackStyle.Medium
+        : Haptics.ImpactFeedbackStyle.Heavy;
+  void Haptics.impactAsync(style).catch(() => undefined);
+}
+
+export async function pickImageFromLibrary(): Promise<ChatImageAttachment | null> {
+  const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+  if (!perm.granted) {
+    return null;
+  }
+  const result = await ImagePicker.launchImageLibraryAsync({
+    mediaTypes: ['images'],
+    base64: true,
+    quality: 0.82
+  });
+  const asset = result.assets?.[0];
+  if (result.canceled || !asset || !asset.base64) {
+    return null;
+  }
+  const rawMime = asset.mimeType ?? 'image/jpeg';
+  const mimeType =
+    rawMime === 'image/png' ||
+    rawMime === 'image/jpeg' ||
+    rawMime === 'image/webp' ||
+    rawMime === 'image/gif'
+      ? rawMime
+      : 'image/jpeg';
+  return {
+    id: `img_${Date.now()}`,
+    mimeType,
+    dataBase64: asset.base64,
+    fileName: asset.fileName ?? 'photo.jpg',
+    width: asset.width,
+    height: asset.height
+  };
+}
+
+export async function capturePhotoWithCamera(): Promise<ChatImageAttachment | null> {
+  const perm = await ImagePicker.requestCameraPermissionsAsync();
+  if (!perm.granted) {
+    return null;
+  }
+  const result = await ImagePicker.launchCameraAsync({
+    base64: true,
+    quality: 0.8
+  });
+  const asset = result.assets?.[0];
+  if (result.canceled || !asset || !asset.base64) {
+    return null;
+  }
+  return {
+    id: `cam_${Date.now()}`,
+    mimeType: 'image/jpeg',
+    dataBase64: asset.base64,
+    fileName: asset.fileName ?? 'camera.jpg',
+    width: asset.width,
+    height: asset.height
+  };
+}
+
+export async function pickTextOrCodeDocument(): Promise<ChatFileAttachment | null> {
+  const result = await DocumentPicker.getDocumentAsync({
+    type: ['text/*', 'application/json', 'application/javascript', 'application/xml', '*/*'],
+    copyToCacheDirectory: true
+  });
+  const asset = result.assets?.[0];
+  if (result.canceled || !asset) {
+    return null;
+  }
+  let textContent = '';
+  try {
+    const res = await fetch(asset.uri);
+    textContent = await res.text();
+  } catch {
+    textContent = `[Attached file: ${asset.name}]`;
+  }
+  const truncated = textContent.length > 64_000;
+  return {
+    id: `file_${Date.now()}`,
+    fileName: asset.name,
+    ...(asset.mimeType ? { mimeType: asset.mimeType } : {}),
+    format: asset.name.endsWith('.md') ? 'markdown' : 'text',
+    textContent: truncated ? textContent.slice(0, 64_000) : textContent,
+    ...(typeof asset.size === 'number' ? { sizeBytes: asset.size } : {}),
+    truncated
+  };
+}
+
+export async function registerDevicePushTokenAsync(options?: {
+  requestPermission?: boolean;
+}): Promise<{
+  platform: 'ios' | 'android';
+  pushProvider: 'apns' | 'fcm' | 'expo';
+  token: string;
+} | null> {
+  try {
+    const existing = await Notifications.getPermissionsAsync();
+    let finalStatus = existing.status;
+    if (finalStatus !== 'granted' && options?.requestPermission === true) {
+      const requested = await Notifications.requestPermissionsAsync();
+      finalStatus = requested.status;
+    }
+    if (finalStatus !== 'granted') {
+      return null;
+    }
+    const nativeToken = await Notifications.getDevicePushTokenAsync();
+    const platform = Platform.OS === 'android' ? 'android' : 'ios';
+    return {
+      platform,
+      pushProvider: platform === 'ios' ? 'apns' : 'fcm',
+      token: String(nativeToken.data)
+    };
+  } catch {
+    return null;
+  }
+}

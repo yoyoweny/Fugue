@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,11 +13,8 @@ import {
   ChevronRightIcon,
   CloseIcon,
   LaptopHostIcon,
-  PlatformDeviceIcon,
   QrCodeIcon,
-  RefreshIcon,
   SearchIcon,
-  TrashIcon,
   UserCircleIcon
 } from '../../components/MobileIcons';
 import type { HostNodeSummary } from '../../core';
@@ -32,9 +28,9 @@ import {
   triggerSuccessHaptic,
   triggerWarningHaptic
 } from '../../utils/native-bridge';
+import { HostDeviceRow } from './hosts/HostDeviceRow';
 import {
   SettingsGroupSurface,
-  SettingsHairline,
   SettingsSectionHeader,
   type SettingsSubScreenCommonProps
 } from './SettingsShared';
@@ -59,29 +55,15 @@ export function HostsSettingsScreen({
   const [probingHostId, setProbingHostId] = useState<string | null>(null);
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
   const [errorFeedback, setErrorFeedback] = useState<string | null>(null);
-
-  const totalHostCount = snapshot.hostDevices.length;
   const [offlineExpanded, setOfflineExpanded] = useState(false);
 
-  const lanById = useMemo(() => {
-    const map = new Map<string, (typeof snapshot.lanHosts)[number]>();
-    for (const item of snapshot.lanHosts) {
-      map.set(item.deviceId, item);
-    }
-    return map;
-  }, [snapshot.lanHosts]);
+  const totalHostCount = snapshot.hostDevices.length;
 
   const filteredHosts = useMemo(() => {
     const query = filterText.trim().toLowerCase();
-    if (!query) {
-      return snapshot.hostDevices;
-    }
+    if (!query) return snapshot.hostDevices;
     return snapshot.hostDevices.filter((host) => {
-      const lanRecord = lanById.get(host.deviceId);
-      const platformLabel = formatDevicePlatformLabel(
-        host.platform,
-        t
-      ).toLowerCase();
+      const platformLabel = formatDevicePlatformLabel(host.platform, t).toLowerCase();
       const projects = snapshot.hostWorkspaces[host.deviceId]?.projects ?? [];
       const projectMatch = projects.some((p) =>
         p.name.toLowerCase().includes(query)
@@ -90,15 +72,10 @@ export function HostsSettingsScreen({
         host.name.toLowerCase().includes(query) ||
         host.platform.toLowerCase().includes(query) ||
         platformLabel.includes(query) ||
-        (lanRecord
-          ? `${lanRecord.host}:${lanRecord.port}`
-              .toLowerCase()
-              .includes(query)
-          : false) ||
         projectMatch
       );
     });
-  }, [filterText, lanById, snapshot.hostDevices, snapshot.hostWorkspaces, t]);
+  }, [filterText, snapshot.hostDevices, snapshot.hostWorkspaces, t]);
 
   const onlineHosts = useMemo(
     () => filteredHosts.filter((h) => h.online),
@@ -118,9 +95,7 @@ export function HostsSettingsScreen({
       if (store.isLanNode(host.deviceId)) {
         const rec = await store.reconnectLanHost(host.deviceId);
         triggerSuccessHaptic(snapshot.hapticsEnabled);
-        setStatusFeedback(
-          `${rec.name} · ${t.connectLanConnectedLatency(rec.latencyMs ?? 0)}`
-        );
+        setStatusFeedback(`${rec.name} · ${t.hostOnline}`);
       } else {
         await store.refreshAccountDevices();
         await store.refreshHostWorkspace(host.deviceId);
@@ -145,138 +120,6 @@ export function HostsSettingsScreen({
     onClose();
   };
 
-  const renderHostRow = (host: HostNodeSummary, index: number) => {
-    const isLan = host.transport === 'lan' || store.isLanNode(host.deviceId);
-    const lanRecord = lanById.get(host.deviceId);
-    const isSelected = snapshot.selectedNodeId === host.deviceId;
-    const isProbing = probingHostId === host.deviceId;
-
-    const transportLabel = isLan
-      ? t.switchHostTransportLan(host.latencyMs ?? lanRecord?.latencyMs)
-      : t.switchHostTransportCloud;
-    const endpointPart = lanRecord
-      ? ` · ${lanRecord.host}:${lanRecord.port}`
-      : '';
-    const activeTasksPart =
-      host.activeRunCount > 0
-        ? ` · ${t.runningTasks(host.activeRunCount)}`
-        : '';
-
-    return (
-      <React.Fragment key={host.deviceId}>
-        {index > 0 ? <SettingsHairline palette={palette} insetLeft={52} /> : null}
-        <View style={styles.hostRow}>
-          <Pressable
-            onPress={() => void handleSelectHost(host)}
-            style={({ pressed }) => [
-              styles.hostSelectArea,
-              { opacity: pressed ? 0.76 : 1 }
-            ]}
-          >
-            <View style={styles.hostIconSlot}>
-              <PlatformDeviceIcon
-                platform={host.platform}
-                size={19}
-                color={host.online ? palette.inkPrimary : palette.inkMuted}
-              />
-              {host.online ? (
-                <View
-                  style={[
-                    styles.onlineCornerDot,
-                    {
-                      backgroundColor: palette.emerald,
-                      borderColor: palette.settingsCardBg
-                    }
-                  ]}
-                />
-              ) : null}
-            </View>
-
-            <View style={styles.hostTextCol}>
-              <View style={styles.hostTitleLine}>
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.hostName,
-                    {
-                      color: host.online
-                        ? palette.inkPrimary
-                        : palette.inkSecondary
-                    }
-                  ]}
-                >
-                  {host.name}
-                </Text>
-                {isSelected ? (
-                  <CheckIcon size={15} color={palette.emerald} />
-                ) : null}
-              </View>
-
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.hostMeta,
-                  {
-                    color: palette.inkMuted,
-                    fontFamily: STUDIO_METRICS.monoFont
-                  }
-                ]}
-              >
-                {formatDevicePlatformLabel(host.platform, t)} · {transportLabel}
-                {endpointPart}
-                {activeTasksPart}
-              </Text>
-            </View>
-          </Pressable>
-
-          <View style={styles.hostActionsCluster}>
-            <Pressable
-              disabled={isProbing}
-              onPress={() => void handleProbeHost(host)}
-              hitSlop={4}
-              style={({ pressed }) => [
-                styles.iconActionBtn,
-                {
-                  backgroundColor: pressed ? palette.pressed : 'transparent'
-                }
-              ]}
-              accessibilityLabel={
-                locale === 'zh-CN' ? '重新连接电脑' : 'Reconnect computer'
-              }
-            >
-              {isProbing ? (
-                <ActivityIndicator size="small" color={palette.inkSecondary} />
-              ) : (
-                <RefreshIcon size={17} color={palette.inkSecondary} />
-              )}
-            </Pressable>
-
-            {isLan ? (
-              <Pressable
-                onPress={() => {
-                  triggerWarningHaptic(snapshot.hapticsEnabled);
-                  store.removeLanHost(host.deviceId);
-                }}
-                hitSlop={4}
-                style={({ pressed }) => [
-                  styles.iconActionBtn,
-                  {
-                    backgroundColor: pressed ? palette.roseSoft : 'transparent'
-                  }
-                ]}
-                accessibilityLabel={
-                  locale === 'zh-CN' ? '移除电脑' : 'Remove computer'
-                }
-              >
-                <TrashIcon size={17} color={palette.rose} />
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
-      </React.Fragment>
-    );
-  };
-
   return (
     <ScrollView
       style={styles.scroll}
@@ -284,7 +127,6 @@ export function HostsSettingsScreen({
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}
     >
-      {/* Top Connect Computer Actions */}
       <View style={styles.connectActionsStack}>
         <Pressable
           onPress={() => {
@@ -294,10 +136,7 @@ export function HostsSettingsScreen({
           }}
           style={({ pressed }) => [
             styles.primaryConnectBtn,
-            {
-              backgroundColor: palette.ctaBg,
-              opacity: pressed ? 0.86 : 1
-            }
+            { backgroundColor: palette.ctaBg, opacity: pressed ? 0.86 : 1 }
           ]}
         >
           <QrCodeIcon size={17} color={palette.ctaFg} />
@@ -319,8 +158,6 @@ export function HostsSettingsScreen({
               styles.secondaryAccountBtn,
               {
                 backgroundColor: palette.settingsCardBg,
-                borderWidth: STUDIO_METRICS.hairlineWidth,
-                borderColor: palette.hairlineStrong,
                 opacity: pressed ? 0.82 : 1
               }
             ]}
@@ -337,12 +174,7 @@ export function HostsSettingsScreen({
       </View>
 
       {statusFeedback ? (
-        <View
-          style={[
-            styles.feedbackStrip,
-            { backgroundColor: palette.emeraldSoft }
-          ]}
-        >
+        <View style={[styles.feedbackStrip, { backgroundColor: palette.emeraldSoft }]}>
           <CheckIcon size={15} color={palette.emerald} />
           <Text style={[styles.feedbackText, { color: palette.emerald }]}>
             {statusFeedback}
@@ -351,25 +183,15 @@ export function HostsSettingsScreen({
       ) : null}
 
       {errorFeedback ? (
-        <View
-          style={[styles.feedbackStrip, { backgroundColor: palette.roseSoft }]}
-        >
+        <View style={[styles.feedbackStrip, { backgroundColor: palette.roseSoft }]}>
           <Text style={[styles.feedbackText, { color: palette.rose }]}>
             {errorFeedback}
           </Text>
         </View>
       ) : null}
 
-      {/* Filter Input when >= 5 computers */}
       {totalHostCount >= 5 ? (
-        <View
-          style={[
-            styles.filterBar,
-            {
-              backgroundColor: palette.settingsCardBg
-            }
-          ]}
-        >
+        <View style={[styles.filterBar, { backgroundColor: palette.settingsCardBg }]}>
           <SearchIcon size={16} color={palette.inkMuted} />
           <TextInput
             value={filterText}
@@ -383,7 +205,7 @@ export function HostsSettingsScreen({
           {filterText.length > 0 ? (
             <Pressable
               onPress={() => setFilterText('')}
-              hitSlop={8}
+              hitSlop={10}
               style={styles.clearFilterBtn}
             >
               <CloseIcon size={15} color={palette.inkMuted} />
@@ -404,7 +226,6 @@ export function HostsSettingsScreen({
         </View>
       ) : (
         <>
-          {/* Online Computers Pinned at Top */}
           {onlineHosts.length > 0 ? (
             <View>
               <SettingsSectionHeader
@@ -412,12 +233,29 @@ export function HostsSettingsScreen({
                 palette={palette}
               />
               <SettingsGroupSurface palette={palette}>
-                {onlineHosts.map((host, idx) => renderHostRow(host, idx))}
+                {onlineHosts.map((host, idx) => (
+                  <HostDeviceRow
+                    key={host.deviceId}
+                    host={host}
+                    index={idx}
+                    isSelected={snapshot.selectedNodeId === host.deviceId}
+                    isProbing={probingHostId === host.deviceId}
+                    canRemove={store.isLanNode(host.deviceId)}
+                    palette={palette}
+                    t={t}
+                    locale={locale}
+                    onSelect={(h) => void handleSelectHost(h)}
+                    onProbe={(h) => void handleProbeHost(h)}
+                    onRemove={(h) => {
+                      triggerWarningHaptic(snapshot.hapticsEnabled);
+                      store.removeLanHost(h.deviceId);
+                    }}
+                  />
+                ))}
               </SettingsGroupSurface>
             </View>
           ) : null}
 
-          {/* Offline Computers Section (Unconditionally Collapsed by Default) */}
           {offlineHosts.length > 0 ? (
             <View>
               <Pressable
@@ -442,7 +280,25 @@ export function HostsSettingsScreen({
 
               {offlineExpanded || filterText.trim().length > 0 ? (
                 <SettingsGroupSurface palette={palette}>
-                  {offlineHosts.map((host, idx) => renderHostRow(host, idx))}
+                  {offlineHosts.map((host, idx) => (
+                    <HostDeviceRow
+                      key={host.deviceId}
+                      host={host}
+                      index={idx}
+                      isSelected={snapshot.selectedNodeId === host.deviceId}
+                      isProbing={probingHostId === host.deviceId}
+                      canRemove={store.isLanNode(host.deviceId)}
+                      palette={palette}
+                      t={t}
+                      locale={locale}
+                      onSelect={(h) => void handleSelectHost(h)}
+                      onProbe={(h) => void handleProbeHost(h)}
+                      onRemove={(h) => {
+                        triggerWarningHaptic(snapshot.hapticsEnabled);
+                        store.removeLanHost(h.deviceId);
+                      }}
+                    />
+                  ))}
                 </SettingsGroupSurface>
               ) : null}
             </View>
@@ -454,18 +310,14 @@ export function HostsSettingsScreen({
 }
 
 const styles = StyleSheet.create({
-  scroll: {
-    flex: 1
-  },
+  scroll: { flex: 1 },
   scrollContent: {
     paddingHorizontal: STUDIO_SPACING.xl,
     paddingTop: STUDIO_SPACING.xl,
     paddingBottom: STUDIO_SPACING.section,
     gap: STUDIO_SPACING.xxl
   },
-  connectActionsStack: {
-    gap: 10
-  },
+  connectActionsStack: { gap: 10 },
   primaryConnectBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -475,10 +327,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: STUDIO_SPACING.lg,
     gap: STUDIO_SPACING.md
   },
-  primaryConnectText: {
-    fontSize: 15,
-    fontWeight: '600'
-  },
+  primaryConnectText: { fontSize: 15, fontWeight: '600' },
   secondaryAccountBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -488,10 +337,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: STUDIO_SPACING.lg,
     gap: STUDIO_SPACING.md
   },
-  secondaryAccountText: {
-    fontSize: 14.5,
-    fontWeight: '600'
-  },
+  secondaryAccountText: { fontSize: 14.5, fontWeight: '600' },
   feedbackStrip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -500,12 +346,7 @@ const styles = StyleSheet.create({
     borderRadius: STUDIO_METRICS.radiusSm,
     gap: STUDIO_SPACING.md
   },
-  feedbackText: {
-    flex: 1,
-    fontSize: 13,
-    fontWeight: '500',
-    lineHeight: 18
-  },
+  feedbackText: { flex: 1, fontSize: 13, fontWeight: '500', lineHeight: 18 },
   filterBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -514,76 +355,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: STUDIO_SPACING.lg,
     gap: STUDIO_SPACING.md
   },
-  filterInput: {
-    flex: 1,
-    fontSize: 14.5,
-    paddingVertical: STUDIO_SPACING.md
-  },
+  filterInput: { flex: 1, fontSize: 14.5, paddingVertical: STUDIO_SPACING.md },
   clearFilterBtn: {
-    width: 28,
-    height: 28,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  hostRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 54,
-    paddingLeft: 16,
-    paddingRight: STUDIO_SPACING.md,
-    paddingVertical: STUDIO_SPACING.md,
-    gap: STUDIO_SPACING.md
-  },
-  hostSelectArea: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: STUDIO_METRICS.platformTouchTarget
-  },
-  hostIconSlot: {
-    width: 24,
-    height: 24,
-    marginRight: 12,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  onlineCornerDot: {
-    position: 'absolute',
-    right: -2,
-    bottom: -2,
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    borderWidth: 1.5
-  },
-  hostTextCol: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2
-  },
-  hostTitleLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.sm
-  },
-  hostName: {
-    fontSize: 15,
-    fontWeight: '600',
-    flexShrink: 1
-  },
-  hostMeta: {
-    fontSize: 12,
-    fontVariant: ['tabular-nums']
-  },
-  hostActionsCluster: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.xs
-  },
-  iconActionBtn: {
     width: STUDIO_METRICS.platformTouchTarget,
     height: STUDIO_METRICS.platformTouchTarget,
-    borderRadius: STUDIO_METRICS.radiusSm,
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -594,24 +369,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: STUDIO_SPACING.xs,
     gap: STUDIO_SPACING.sm
   },
-  offlineToggleText: {
-    fontSize: 12.5,
-    fontWeight: '600'
-  },
+  offlineToggleText: { fontSize: 12.5, fontWeight: '600' },
   emptyBlock: {
     alignItems: 'center',
     paddingVertical: STUDIO_SPACING.section,
     paddingHorizontal: STUDIO_SPACING.xl,
     gap: STUDIO_SPACING.md
   },
-  emptyTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    textAlign: 'center'
-  },
-  emptyDesc: {
-    fontSize: 13.5,
-    lineHeight: 20,
-    textAlign: 'center'
-  }
+  emptyTitle: { fontSize: 16, fontWeight: '600', textAlign: 'center' },
+  emptyDesc: { fontSize: 13.5, lineHeight: 20, textAlign: 'center' }
 });

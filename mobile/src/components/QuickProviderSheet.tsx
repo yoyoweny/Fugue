@@ -5,10 +5,8 @@ import {
   Modal,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -33,7 +31,11 @@ import {
   triggerSuccessHaptic,
   triggerWarningHaptic
 } from '../utils/native-bridge';
-import { CloseIcon, EyeIcon, EyeOffIcon } from './MobileIcons';
+import { CloseIcon } from './MobileIcons';
+import {
+  QuickProviderForm,
+  type VendorPillOption
+} from './quick-provider/QuickProviderForm';
 
 export interface QuickProviderSheetProps {
   visible: boolean;
@@ -44,12 +46,6 @@ export interface QuickProviderSheetProps {
   locale: ResolvedMobileLocale;
   onClose: () => void;
   onConfigured?: () => void;
-}
-
-interface VendorPillOption {
-  slotId: DirectVendorSlotId;
-  label: string;
-  defaultModelId: string;
 }
 
 export function QuickProviderSheet({
@@ -63,7 +59,8 @@ export function QuickProviderSheet({
   onConfigured
 }: QuickProviderSheetProps) {
   const insets = useSafeAreaInsets();
-  const [selectedSlot, setSelectedSlot] = useState<DirectVendorSlotId>('deepseek');
+  const [selectedSlot, setSelectedSlot] =
+    useState<DirectVendorSlotId>('deepseek');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [baseUrlInput, setBaseUrlInput] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
@@ -78,12 +75,8 @@ export function QuickProviderSheet({
     }
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
     const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const showSub = Keyboard.addListener(showEvent, () => {
-      setKeyboardVisible(true);
-    });
-    const hideSub = Keyboard.addListener(hideEvent, () => {
-      setKeyboardVisible(false);
-    });
+    const showSub = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
+    const hideSub = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
     return () => {
       showSub.remove();
       hideSub.remove();
@@ -119,9 +112,7 @@ export function QuickProviderSheet({
 
   const handleVerifyAndStart = async () => {
     const trimmedKey = apiKeyInput.trim();
-    if (!trimmedKey || verifying) {
-      return;
-    }
+    if (!trimmedKey || verifying) return;
     const trimmedBaseUrl =
       selectedSlot === 'custom' && baseUrlInput.trim()
         ? baseUrlInput.trim()
@@ -130,6 +121,7 @@ export function QuickProviderSheet({
     setVerifying(true);
     setVerifyError(null);
 
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
       store.setDirectCredential(selectedSlot, trimmedKey, trimmedBaseUrl);
 
@@ -138,15 +130,16 @@ export function QuickProviderSheet({
         const fetched = await Promise.race([
           store.fetchModelsForProvider(selectedSlot),
           new Promise<never>((_, reject) => {
-            setTimeout(() => reject(new Error('timeout')), 4_500);
+            timeoutHandle = setTimeout(() => reject(new Error('timeout')), 4_500);
           })
         ]);
         if (Array.isArray(fetched) && fetched.length > 0) {
           activatedModelId = fetched[0]?.modelId;
         }
       } catch {
-        // Keep saved key and fall back to built-in model when gateway omits /models.
         store.clearUiError();
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
       }
 
       if (!activatedModelId) {
@@ -184,11 +177,10 @@ export function QuickProviderSheet({
       triggerWarningHaptic(snapshot.hapticsEnabled);
       setVerifyError(formatLocalizedErrorMessage(err, locale));
     } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
       setVerifying(false);
     }
   };
-
-  const canSubmit = Boolean(apiKeyInput.trim()) && !verifying;
 
   return (
     <Modal
@@ -198,10 +190,7 @@ export function QuickProviderSheet({
       animationType="slide"
       onRequestClose={handleClose}
     >
-      <KeyboardAvoidingView
-        style={styles.sheetModalRoot}
-        behavior="padding"
-      >
+      <KeyboardAvoidingView style={styles.sheetModalRoot} behavior="padding">
         <Pressable
           style={[styles.sheetScrim, { backgroundColor: palette.scrim }]}
           onPress={handleClose}
@@ -245,150 +234,33 @@ export function QuickProviderSheet({
             </Pressable>
           </View>
 
-          {/* Horizontal Vendor Pills */}
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={styles.vendorPillsRow}
-          >
-            {vendorOptions.map((vendor) => {
-              const active = selectedSlot === vendor.slotId;
-              return (
-                <Pressable
-                  key={vendor.slotId}
-                  onPress={() => {
-                    triggerSelectionHaptic(snapshot.hapticsEnabled);
-                    setSelectedSlot(vendor.slotId);
-                    setVerifyError(null);
-                  }}
-                  style={[
-                    styles.vendorPill,
-                    {
-                      backgroundColor: active ? palette.ctaBg : palette.field
-                    }
-                  ]}
-                >
-                  <Text
-                    maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                    style={[
-                      styles.vendorPillText,
-                      { color: active ? palette.ctaFg : palette.inkSecondary }
-                    ]}
-                  >
-                    {vendor.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-
-          {/* Custom Base URL Row (only when Custom is selected) */}
-          {selectedSlot === 'custom' ? (
-            <View style={styles.fieldGroup}>
-              <Text
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[styles.fieldLabel, { color: palette.inkSecondary }]}
-              >
-                {t.quickProviderBaseUrlLabel}
-              </Text>
-              <TextInput
-                value={baseUrlInput}
-                onChangeText={setBaseUrlInput}
-                placeholder={t.quickProviderBaseUrlPlaceholder}
-                placeholderTextColor={palette.inkMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="url"
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[
-                  styles.baseUrlInput,
-                  {
-                    backgroundColor: palette.field,
-                    color: palette.inkPrimary,
-                    fontFamily: STUDIO_METRICS.monoFont
-                  }
-                ]}
-              />
-            </View>
-          ) : null}
-
-          {/* Single API Key Input + Show/Hide + Paste */}
-          <View style={[styles.keyInputBar, { backgroundColor: palette.field }]}>
-            <TextInput
-              value={apiKeyInput}
-              onChangeText={(val) => {
-                setApiKeyInput(val);
-                if (verifyError) setVerifyError(null);
-              }}
-              placeholder={t.apiKeyPlaceholder}
-              placeholderTextColor={palette.inkMuted}
-              secureTextEntry={!showApiKey}
-              autoCapitalize="none"
-              autoCorrect={false}
-              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-              style={[styles.keyTextInput, { color: palette.inkPrimary }]}
-            />
-
-            <Pressable
-              onPress={() => {
-                triggerSelectionHaptic(snapshot.hapticsEnabled);
-                setShowApiKey((v) => !v);
-              }}
-              hitSlop={6}
-              accessibilityRole="button"
-              style={styles.inlineIconBtn}
-            >
-              {showApiKey ? (
-                <EyeOffIcon size={17} color={palette.inkSecondary} />
-              ) : (
-                <EyeIcon size={17} color={palette.inkSecondary} />
-              )}
-            </Pressable>
-
-            <Pressable
-              onPress={() => void handlePasteKey()}
-              hitSlop={6}
-              accessibilityRole="button"
-              style={[styles.pasteBtn, { backgroundColor: palette.elevated }]}
-            >
-              <Text
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[styles.pasteBtnText, { color: palette.inkPrimary }]}
-              >
-                {t.providerPasteKey}
-              </Text>
-            </Pressable>
-          </View>
-
-          {verifyError ? (
-            <Text style={[styles.errorText, { color: palette.rose }]}>
-              {verifyError}
-            </Text>
-          ) : null}
-
-          {/* Primary Save & Start CTA (disabled uses palette.field + palette.inkMuted, opacity 1) */}
-          <Pressable
-            disabled={!canSubmit}
-            onPress={() => void handleVerifyAndStart()}
-            accessibilityRole="button"
-            style={[
-              styles.verifyCtaBtn,
-              {
-                backgroundColor: canSubmit ? palette.ctaBg : palette.field
-              }
-            ]}
-          >
-            <Text
-              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-              style={[
-                styles.verifyCtaText,
-                { color: canSubmit ? palette.ctaFg : palette.inkMuted }
-              ]}
-            >
-              {verifying ? t.quickProviderVerifying : t.quickProviderVerifyAndStart}
-            </Text>
-          </Pressable>
+          <QuickProviderForm
+            vendorOptions={vendorOptions}
+            selectedSlot={selectedSlot}
+            apiKeyInput={apiKeyInput}
+            baseUrlInput={baseUrlInput}
+            showApiKey={showApiKey}
+            verifying={verifying}
+            verifyError={verifyError}
+            palette={palette}
+            t={t}
+            onSelectSlot={(slotId) => {
+              triggerSelectionHaptic(snapshot.hapticsEnabled);
+              setSelectedSlot(slotId);
+              setVerifyError(null);
+            }}
+            onChangeApiKey={(val) => {
+              setApiKeyInput(val);
+              if (verifyError) setVerifyError(null);
+            }}
+            onChangeBaseUrl={setBaseUrlInput}
+            onToggleShowKey={() => {
+              triggerSelectionHaptic(snapshot.hapticsEnabled);
+              setShowApiKey((v) => !v);
+            }}
+            onPasteKey={() => void handlePasteKey()}
+            onSubmit={() => void handleVerifyAndStart()}
+          />
         </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -396,13 +268,8 @@ export function QuickProviderSheet({
 }
 
 const styles = StyleSheet.create({
-  sheetModalRoot: {
-    flex: 1,
-    justifyContent: 'flex-end'
-  },
-  sheetScrim: {
-    ...StyleSheet.absoluteFillObject
-  },
+  sheetModalRoot: { flex: 1, justifyContent: 'flex-end' },
+  sheetScrim: { ...StyleSheet.absoluteFillObject },
   quickSheet: {
     borderTopLeftRadius: STUDIO_METRICS.radiusLg,
     borderTopRightRadius: STUDIO_METRICS.radiusLg,
@@ -411,102 +278,18 @@ const styles = StyleSheet.create({
     paddingTop: STUDIO_SPACING.md,
     gap: STUDIO_SPACING.xl
   },
-  handleRow: {
-    alignItems: 'center',
-    paddingVertical: STUDIO_SPACING.xs
-  },
-  dragHandle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2
-  },
+  handleRow: { alignItems: 'center', paddingVertical: STUDIO_SPACING.xs },
+  dragHandle: { width: 36, height: 4, borderRadius: 2 },
   sheetHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between'
   },
-  sheetTitle: {
-    fontSize: 17,
-    fontWeight: '600'
-  },
+  sheetTitle: { fontSize: 17, fontWeight: '600' },
   sheetCloseBtn: {
-    width: 36,
-    height: 36,
+    width: STUDIO_METRICS.platformTouchTarget,
+    height: STUDIO_METRICS.platformTouchTarget,
     alignItems: 'center',
     justifyContent: 'center'
-  },
-  vendorPillsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.md
-  },
-  vendorPill: {
-    minHeight: 38,
-    paddingHorizontal: STUDIO_SPACING.xl,
-    borderRadius: STUDIO_METRICS.radiusPill,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  vendorPillText: {
-    fontSize: 13.5,
-    fontWeight: '600'
-  },
-  fieldGroup: {
-    gap: STUDIO_SPACING.sm
-  },
-  fieldLabel: {
-    fontSize: 12.5,
-    fontWeight: '500'
-  },
-  baseUrlInput: {
-    minHeight: 46,
-    borderRadius: STUDIO_METRICS.radiusMd,
-    paddingHorizontal: STUDIO_SPACING.lg,
-    fontSize: 13.5
-  },
-  keyInputBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 48,
-    borderRadius: STUDIO_METRICS.radiusMd,
-    paddingLeft: STUDIO_SPACING.lg,
-    paddingRight: STUDIO_SPACING.md,
-    gap: STUDIO_SPACING.xs
-  },
-  keyTextInput: {
-    flex: 1,
-    minHeight: 48,
-    fontSize: 14.5
-  },
-  inlineIconBtn: {
-    width: 40,
-    height: STUDIO_METRICS.minTouchTarget,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  pasteBtn: {
-    minHeight: 32,
-    paddingHorizontal: STUDIO_SPACING.lg,
-    borderRadius: STUDIO_METRICS.radiusSm,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  pasteBtnText: {
-    fontSize: 12.5,
-    fontWeight: '600'
-  },
-  errorText: {
-    fontSize: 12.5,
-    lineHeight: 18
-  },
-  verifyCtaBtn: {
-    minHeight: 48,
-    borderRadius: STUDIO_METRICS.radiusMd,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  verifyCtaText: {
-    fontSize: 15,
-    fontWeight: '600'
   }
 });

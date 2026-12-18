@@ -8,10 +8,9 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View
 } from 'react-native';
-import { CameraView, useCameraPermissions } from 'expo-camera';
+import { useCameraPermissions } from 'expo-camera';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { MobileStore, MobileStoreSnapshot } from '../core';
 import {
@@ -26,23 +25,14 @@ import {
   type StudioPalette
 } from '../theme/monochrome-studio';
 import {
-  openSystemAppSettings,
-  readTextFromClipboard,
   triggerLightImpactHaptic,
   triggerSelectionHaptic,
   triggerSuccessHaptic,
   triggerWarningHaptic
 } from '../utils/native-bridge';
-import {
-  CheckIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
-  CloseIcon,
-  FlashlightIcon,
-  PlatformDeviceIcon,
-  QrCodeIcon,
-  UserCircleIcon
-} from './MobileIcons';
+import { QrPairingSection } from './connect-host/QrPairingSection';
+import { SyncedComputersList } from './connect-host/SyncedComputersList';
+import { CloseIcon, UserCircleIcon } from './MobileIcons';
 
 export type ConnectHostTabId = 'qr' | 'lan' | 'cloud';
 
@@ -73,7 +63,6 @@ export function ConnectHostSheet({
     locale ?? resolveMobileStrings(snapshot.localePreference).locale;
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
 
-  // QR Scanner & Paste Pairing Link state (zero mount-time permission prompts)
   const [torchOn, setTorchOn] = useState(false);
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [pasteLinkInput, setPasteLinkInput] = useState('');
@@ -81,6 +70,13 @@ export function ConnectHostSheet({
   const [errorNote, setErrorNote] = useState<string | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const scanLockRef = useRef(false);
+  const unlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (unlockTimerRef.current) clearTimeout(unlockTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (visible) {
@@ -99,12 +95,8 @@ export function ConnectHostSheet({
     }
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
     const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const showSub = Keyboard.addListener(showEvent, () => {
-      setKeyboardVisible(true);
-    });
-    const hideSub = Keyboard.addListener(hideEvent, () => {
-      setKeyboardVisible(false);
-    });
+    const showSub = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
+    const hideSub = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
     return () => {
       showSub.remove();
       hideSub.remove();
@@ -113,9 +105,7 @@ export function ConnectHostSheet({
 
   const orderedSyncedHosts = useMemo(
     () =>
-      [...snapshot.hostDevices].sort(
-        (a, b) => Number(b.online) - Number(a.online)
-      ),
+      [...snapshot.hostDevices].sort((a, b) => Number(b.online) - Number(a.online)),
     [snapshot.hostDevices]
   );
 
@@ -134,7 +124,8 @@ export function ConnectHostSheet({
     } catch (err) {
       triggerWarningHaptic(snapshot.hapticsEnabled);
       setErrorNote(formatLocalizedErrorMessage(err, effectiveLocale));
-      setTimeout(() => {
+      if (unlockTimerRef.current) clearTimeout(unlockTimerRef.current);
+      unlockTimerRef.current = setTimeout(() => {
         scanLockRef.current = false;
       }, 1_200);
     } finally {
@@ -145,245 +136,9 @@ export function ConnectHostSheet({
   const isSignedIn = Boolean(snapshot.authSession);
   const cameraGranted = Boolean(cameraPermission?.granted);
   const cameraPermanentlyDenied = Boolean(
-    cameraPermission && !cameraPermission.granted && cameraPermission.canAskAgain === false
-  );
-  const canSubmitPaste = Boolean(pasteLinkInput.trim()) && !busyQr;
-
-  const renderQrScannerAndPasteSection = (placeholderHeight: number) => (
-    <View style={styles.qrSectionBlock}>
-      {cameraGranted ? (
-        <View
-          style={[
-            styles.qrActiveViewfinder,
-            isSignedIn ? styles.qrActiveViewfinderCompact : null,
-            {
-              backgroundColor: palette.codeSurface,
-              borderColor: palette.hairline
-            }
-          ]}
-        >
-          <CameraView
-            style={StyleSheet.absoluteFill}
-            facing="back"
-            enableTorch={torchOn}
-            barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-            onBarcodeScanned={(res) => {
-              if (res.data) {
-                void handlePairQrPayload(res.data);
-              }
-            }}
-          />
-          <View
-            pointerEvents="none"
-            style={[styles.cornerTL, { borderColor: '#FFFFFF' }]}
-          />
-          <View
-            pointerEvents="none"
-            style={[styles.cornerTR, { borderColor: '#FFFFFF' }]}
-          />
-          <View
-            pointerEvents="none"
-            style={[styles.cornerBL, { borderColor: '#FFFFFF' }]}
-          />
-          <View
-            pointerEvents="none"
-            style={[styles.cornerBR, { borderColor: '#FFFFFF' }]}
-          />
-
-          <Pressable
-            onPress={() => {
-              triggerSelectionHaptic(snapshot.hapticsEnabled);
-              setTorchOn((v) => !v);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={t.connectQrFlashlight}
-            style={[
-              styles.torchBtn,
-              {
-                backgroundColor: torchOn
-                  ? 'rgba(255,255,255,0.92)'
-                  : 'rgba(17,18,20,0.62)'
-              }
-            ]}
-          >
-            <FlashlightIcon
-              size={18}
-              color={torchOn ? '#111214' : '#FFFFFF'}
-            />
-          </Pressable>
-        </View>
-      ) : (
-        <View
-          style={[
-            styles.qrPermissionPlaceholder,
-            {
-              height: placeholderHeight,
-              backgroundColor: palette.field
-            }
-          ]}
-        >
-          <QrCodeIcon size={28} color={palette.inkMuted} />
-          {cameraPermanentlyDenied ? (
-            <>
-              <Text
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[
-                  styles.permissionStatusTitle,
-                  { color: palette.inkSecondary }
-                ]}
-              >
-                {effectiveLocale === 'zh-CN'
-                  ? '相机权限未开启'
-                  : 'Camera access is turned off'}
-              </Text>
-              <Pressable
-                onPress={() => {
-                  triggerSelectionHaptic(snapshot.hapticsEnabled);
-                  void openSystemAppSettings();
-                }}
-                accessibilityRole="button"
-                style={[
-                  styles.permissionSingleBtn,
-                  { backgroundColor: palette.elevated }
-                ]}
-              >
-                <Text
-                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                  style={[
-                    styles.permissionSingleBtnText,
-                    { color: palette.inkPrimary }
-                  ]}
-                >
-                  {t.connectQrOpenCameraSettings}
-                </Text>
-              </Pressable>
-            </>
-          ) : (
-            <Pressable
-              onPress={() => {
-                triggerSelectionHaptic(snapshot.hapticsEnabled);
-                void requestCameraPermission();
-              }}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.permissionSingleBtn,
-                {
-                  backgroundColor: palette.ctaBg,
-                  opacity: pressed ? 0.85 : 1
-                }
-              ]}
-            >
-              <Text
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[
-                  styles.permissionSingleBtnText,
-                  { color: palette.ctaFg }
-                ]}
-              >
-                {t.connectQrEnableCameraCta}
-              </Text>
-            </Pressable>
-          )}
-        </View>
-      )}
-
-      <View style={styles.qrFooterMeta}>
-        <Text
-          numberOfLines={1}
-          style={[styles.qrGuideText, { color: palette.inkSecondary }]}
-        >
-          {t.connectQrGuide}
-        </Text>
-
-        <Pressable
-          onPress={() => {
-            triggerSelectionHaptic(snapshot.hapticsEnabled);
-            setShowPasteBox((v) => !v);
-          }}
-          hitSlop={6}
-          accessibilityRole="button"
-          style={({ pressed }) => [
-            styles.pasteToggleRow,
-            { opacity: pressed ? 0.72 : 1 }
-          ]}
-        >
-          <Text
-            maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-            style={[styles.pasteToggleLabel, { color: palette.inkSecondary }]}
-          >
-            {t.connectQrPasteToggle}
-          </Text>
-          {showPasteBox ? (
-            <ChevronDownIcon size={13} color={palette.inkMuted} />
-          ) : (
-            <ChevronRightIcon size={13} color={palette.inkMuted} />
-          )}
-        </Pressable>
-      </View>
-
-      {showPasteBox ? (
-        <View style={styles.inlineRow}>
-          <View
-            style={[
-              styles.inputBar,
-              styles.flexOne,
-              { backgroundColor: palette.field }
-            ]}
-          >
-            <TextInput
-              value={pasteLinkInput}
-              onChangeText={setPasteLinkInput}
-              placeholder={t.connectQrPastePlaceholder}
-              placeholderTextColor={palette.inkMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={[styles.textInput, { color: palette.inkPrimary }]}
-            />
-            <Pressable
-              onPress={async () => {
-                triggerSelectionHaptic(snapshot.hapticsEnabled);
-                const clip = await readTextFromClipboard();
-                if (clip.trim()) setPasteLinkInput(clip.trim());
-              }}
-              style={[
-                styles.smallChipBtn,
-                { backgroundColor: palette.elevated }
-              ]}
-            >
-              <Text
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[styles.smallChipText, { color: palette.inkPrimary }]}
-              >
-                {t.providerPasteKey}
-              </Text>
-            </Pressable>
-          </View>
-
-          <Pressable
-            disabled={!canSubmitPaste}
-            onPress={() => void handlePairQrPayload(pasteLinkInput)}
-            style={[
-              styles.inlineSubmitBtn,
-              {
-                backgroundColor: canSubmitPaste ? palette.ctaBg : palette.field
-              }
-            ]}
-          >
-            <Text
-              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-              style={[
-                styles.inlineSubmitText,
-                {
-                  color: canSubmitPaste ? palette.ctaFg : palette.inkMuted
-                }
-              ]}
-            >
-              {t.connectQrButton}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-    </View>
+    cameraPermission &&
+      !cameraPermission.granted &&
+      cameraPermission.canAskAgain === false
   );
 
   return (
@@ -414,7 +169,10 @@ export function ConnectHostSheet({
         >
           <View style={styles.handleRow}>
             <View
-              style={[styles.dragHandle, { backgroundColor: palette.hairlineStrong }]}
+              style={[
+                styles.dragHandle,
+                { backgroundColor: palette.hairlineStrong }
+              ]}
             />
           </View>
 
@@ -451,13 +209,28 @@ export function ConnectHostSheet({
             ) : null}
 
             {!isSignedIn ? (
-              /* Case A — Signed Out: Single-page QR Pairing + Sign in with Account CTA (Spec §4.2) */
               <View style={styles.contentStack}>
-                {renderQrScannerAndPasteSection(220)}
-
-                <View
-                  style={[styles.hairline, { backgroundColor: palette.hairline }]}
+                <QrPairingSection
+                  cameraGranted={cameraGranted}
+                  cameraPermanentlyDenied={cameraPermanentlyDenied}
+                  compactViewfinder={false}
+                  placeholderHeight={220}
+                  torchOn={torchOn}
+                  showPasteBox={showPasteBox}
+                  pasteLinkInput={pasteLinkInput}
+                  busyQr={busyQr}
+                  hapticsEnabled={snapshot.hapticsEnabled}
+                  palette={palette}
+                  t={t}
+                  locale={effectiveLocale}
+                  onRequestCameraPermission={() => void requestCameraPermission()}
+                  onToggleTorch={() => setTorchOn((v) => !v)}
+                  onTogglePasteBox={() => setShowPasteBox((v) => !v)}
+                  onChangePasteLink={setPasteLinkInput}
+                  onPairPayload={(raw) => void handlePairQrPayload(raw)}
                 />
+
+                <View style={[styles.hairline, { backgroundColor: palette.hairline }]} />
 
                 <Pressable
                   onPress={() => {
@@ -468,147 +241,57 @@ export function ConnectHostSheet({
                   accessibilityRole="button"
                   style={({ pressed }) => [
                     styles.accountSignInBtn,
-                    {
-                      backgroundColor: palette.ctaBg,
-                      opacity: pressed ? 0.86 : 1
-                    }
+                    { backgroundColor: palette.ctaBg, opacity: pressed ? 0.86 : 1 }
                   ]}
                 >
                   <UserCircleIcon size={18} color={palette.ctaFg} />
                   <Text
                     maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                    style={[
-                      styles.accountSignInBtnText,
-                      { color: palette.ctaFg }
-                    ]}
+                    style={[styles.accountSignInBtnText, { color: palette.ctaFg }]}
                   >
                     {t.connectSignInWithAccountCta}
                   </Text>
                 </Pressable>
               </View>
             ) : (
-              /* Case B — Signed In: Synced Computers + Reassuring Auto-Sync Hint + Compact QR */
               <View style={styles.contentStack}>
-                {orderedSyncedHosts.length > 0 ? (
-                  <View style={styles.syncedGroupBlock}>
-                    <Text
-                      maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                      style={[styles.sectionCaption, { color: palette.inkMuted }]}
-                    >
-                      {t.connectSyncedComputersSection}
-                    </Text>
+                <SyncedComputersList
+                  hosts={orderedSyncedHosts}
+                  selectedNodeId={snapshot.selectedNodeId}
+                  palette={palette}
+                  t={t}
+                  onSelectHost={(hostId) => {
+                    triggerLightImpactHaptic(snapshot.hapticsEnabled);
+                    void store.selectNode(hostId);
+                    onClose();
+                  }}
+                />
 
-                    <View
-                      style={[
-                        styles.syncedListSurface,
-                        { backgroundColor: palette.elevated }
-                      ]}
-                    >
-                      {orderedSyncedHosts.map((host, idx) => {
-                        const isSelected =
-                          snapshot.selectedNodeId === host.deviceId;
-                        return (
-                          <View key={host.deviceId}>
-                            {idx > 0 ? (
-                              <View
-                                style={[
-                                  styles.rowInsetDivider,
-                                  { backgroundColor: palette.hairline }
-                                ]}
-                              />
-                            ) : null}
-                            <Pressable
-                              onPress={() => {
-                                triggerLightImpactHaptic(snapshot.hapticsEnabled);
-                                void store.selectNode(host.deviceId);
-                                onClose();
-                              }}
-                              accessibilityRole="button"
-                              style={({ pressed }) => [
-                                styles.syncedHostRow,
-                                {
-                                  backgroundColor: pressed
-                                    ? palette.field
-                                    : 'transparent'
-                                }
-                              ]}
-                            >
-                              <PlatformDeviceIcon
-                                platform={host.platform}
-                                size={18}
-                                color={
-                                  host.online
-                                    ? palette.inkPrimary
-                                    : palette.inkSecondary
-                                }
-                              />
-                              <Text
-                                numberOfLines={1}
-                                style={[
-                                  styles.syncedHostName,
-                                  {
-                                    color: host.online
-                                      ? palette.inkPrimary
-                                      : palette.inkSecondary
-                                  }
-                                ]}
-                              >
-                                {host.name}
-                              </Text>
-
-                              <View style={styles.syncedStatusWrap}>
-                                <View
-                                  style={[
-                                    styles.statusDot,
-                                    {
-                                      backgroundColor: host.online
-                                        ? palette.emerald
-                                        : palette.inkMuted
-                                    }
-                                  ]}
-                                />
-                                <Text
-                                  maxFontSizeMultiplier={
-                                    STUDIO_METRICS.maxChromeFontMultiplier
-                                  }
-                                  style={[
-                                    styles.syncedStatusLabel,
-                                    {
-                                      color: host.online
-                                        ? palette.emerald
-                                        : palette.inkMuted
-                                    }
-                                  ]}
-                                >
-                                  {host.online ? t.hostOnline : t.hostOffline}
-                                </Text>
-                              </View>
-
-                              {isSelected ? (
-                                <CheckIcon size={16} color={palette.emerald} />
-                              ) : null}
-                            </Pressable>
-                          </View>
-                        );
-                      })}
-                    </View>
-                  </View>
-                ) : null}
-
-                <Text
-                  style={[
-                    styles.signedInAutoSyncHint,
-                    { color: palette.inkSecondary }
-                  ]}
-                >
+                <Text style={[styles.signedInAutoSyncHint, { color: palette.inkSecondary }]}>
                   {t.connectSignedInAutoSyncHint}
                 </Text>
 
-                <View
-                  style={[styles.hairline, { backgroundColor: palette.hairline }]}
-                />
+                <View style={[styles.hairline, { backgroundColor: palette.hairline }]} />
 
-                {renderQrScannerAndPasteSection(208)}
+                <QrPairingSection
+                  cameraGranted={cameraGranted}
+                  cameraPermanentlyDenied={cameraPermanentlyDenied}
+                  compactViewfinder={true}
+                  placeholderHeight={208}
+                  torchOn={torchOn}
+                  showPasteBox={showPasteBox}
+                  pasteLinkInput={pasteLinkInput}
+                  busyQr={busyQr}
+                  hapticsEnabled={snapshot.hapticsEnabled}
+                  palette={palette}
+                  t={t}
+                  locale={effectiveLocale}
+                  onRequestCameraPermission={() => void requestCameraPermission()}
+                  onToggleTorch={() => setTorchOn((v) => !v)}
+                  onTogglePasteBox={() => setShowPasteBox((v) => !v)}
+                  onChangePasteLink={setPasteLinkInput}
+                  onPairPayload={(raw) => void handlePairQrPayload(raw)}
+                />
               </View>
             )}
           </ScrollView>
@@ -619,13 +302,8 @@ export function ConnectHostSheet({
 }
 
 const styles = StyleSheet.create({
-  modalRoot: {
-    flex: 1,
-    justifyContent: 'flex-end'
-  },
-  scrim: {
-    ...StyleSheet.absoluteFillObject
-  },
+  modalRoot: { flex: 1, justifyContent: 'flex-end' },
+  scrim: { ...StyleSheet.absoluteFillObject },
   sheet: {
     maxHeight: '86%',
     borderTopLeftRadius: STUDIO_METRICS.sheetRadius,
@@ -633,15 +311,8 @@ const styles = StyleSheet.create({
     borderTopWidth: STUDIO_METRICS.hairlineWidth,
     paddingTop: STUDIO_SPACING.md
   },
-  handleRow: {
-    alignItems: 'center',
-    paddingVertical: STUDIO_SPACING.xs
-  },
-  dragHandle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2
-  },
+  handleRow: { alignItems: 'center', paddingVertical: STUDIO_SPACING.xs },
+  dragHandle: { width: 36, height: 4, borderRadius: 2 },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -649,19 +320,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: STUDIO_SPACING.xl,
     paddingBottom: STUDIO_SPACING.md
   },
-  sheetTitle: {
-    fontSize: 17,
-    fontWeight: '600'
-  },
+  sheetTitle: { fontSize: 17, fontWeight: '600' },
   closeBtn: {
-    width: STUDIO_METRICS.minTouchTarget,
-    height: STUDIO_METRICS.minTouchTarget,
+    width: STUDIO_METRICS.platformTouchTarget,
+    height: STUDIO_METRICS.platformTouchTarget,
     alignItems: 'center',
     justifyContent: 'center'
   },
-  scroll: {
-    flexShrink: 1
-  },
+  scroll: { flexShrink: 1 },
   scrollContent: {
     paddingHorizontal: STUDIO_SPACING.xl,
     paddingBottom: STUDIO_SPACING.lg,
@@ -672,175 +338,9 @@ const styles = StyleSheet.create({
     paddingVertical: STUDIO_SPACING.md,
     borderRadius: STUDIO_METRICS.radiusSm
   },
-  feedbackText: {
-    fontSize: 13,
-    lineHeight: 18,
-    fontWeight: '500'
-  },
-  contentStack: {
-    gap: STUDIO_SPACING.lg
-  },
-  qrSectionBlock: {
-    gap: STUDIO_SPACING.md
-  },
-  qrActiveViewfinder: {
-    width: '100%',
-    maxWidth: 280,
-    maxHeight: 280,
-    aspectRatio: 1,
-    alignSelf: 'center',
-    borderRadius: 20,
-    borderWidth: STUDIO_METRICS.hairlineWidth,
-    overflow: 'hidden',
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  qrActiveViewfinderCompact: {
-    maxWidth: 256,
-    maxHeight: 256
-  },
-  qrPermissionPlaceholder: {
-    width: '100%',
-    borderRadius: 20,
-    paddingHorizontal: STUDIO_SPACING.xl,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: STUDIO_SPACING.md
-  },
-  permissionStatusTitle: {
-    fontSize: 14,
-    fontWeight: '500',
-    textAlign: 'center'
-  },
-  permissionSingleBtn: {
-    minHeight: 44,
-    paddingHorizontal: STUDIO_SPACING.xl,
-    borderRadius: STUDIO_METRICS.radiusMd,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: STUDIO_SPACING.xs
-  },
-  permissionSingleBtnText: {
-    fontSize: 14,
-    fontWeight: '600'
-  },
-  cornerTL: {
-    position: 'absolute',
-    top: STUDIO_SPACING.xl,
-    left: STUDIO_SPACING.xl,
-    width: 24,
-    height: 24,
-    borderTopWidth: 2.5,
-    borderLeftWidth: 2.5,
-    borderTopLeftRadius: 6
-  },
-  cornerTR: {
-    position: 'absolute',
-    top: STUDIO_SPACING.xl,
-    right: STUDIO_SPACING.xl,
-    width: 24,
-    height: 24,
-    borderTopWidth: 2.5,
-    borderRightWidth: 2.5,
-    borderTopRightRadius: 6
-  },
-  cornerBL: {
-    position: 'absolute',
-    bottom: STUDIO_SPACING.xl,
-    left: STUDIO_SPACING.xl,
-    width: 24,
-    height: 24,
-    borderBottomWidth: 2.5,
-    borderLeftWidth: 2.5,
-    borderBottomLeftRadius: 6
-  },
-  cornerBR: {
-    position: 'absolute',
-    bottom: STUDIO_SPACING.xl,
-    right: STUDIO_SPACING.xl,
-    width: 24,
-    height: 24,
-    borderBottomWidth: 2.5,
-    borderRightWidth: 2.5,
-    borderBottomRightRadius: 6
-  },
-  torchBtn: {
-    position: 'absolute',
-    right: STUDIO_SPACING.lg,
-    bottom: STUDIO_SPACING.lg,
-    width: STUDIO_METRICS.minTouchTarget,
-    height: STUDIO_METRICS.minTouchTarget,
-    borderRadius: 22,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  qrFooterMeta: {
-    alignItems: 'center',
-    gap: STUDIO_SPACING.xs
-  },
-  qrGuideText: {
-    fontSize: 13,
-    lineHeight: 19,
-    textAlign: 'center'
-  },
-  pasteToggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 44,
-    paddingHorizontal: STUDIO_SPACING.md,
-    gap: STUDIO_SPACING.xs
-  },
-  pasteToggleLabel: {
-    fontSize: 13,
-    fontWeight: '500'
-  },
-  inlineRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.md
-  },
-  flexOne: {
-    flex: 1
-  },
-  inputBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 48,
-    borderRadius: STUDIO_METRICS.radiusMd,
-    paddingLeft: STUDIO_SPACING.lg,
-    paddingRight: STUDIO_SPACING.md,
-    gap: STUDIO_SPACING.xs
-  },
-  textInput: {
-    flex: 1,
-    minHeight: 48,
-    fontSize: 14
-  },
-  smallChipBtn: {
-    minHeight: 32,
-    paddingHorizontal: STUDIO_SPACING.lg,
-    borderRadius: STUDIO_METRICS.radiusSm,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  smallChipText: {
-    fontSize: 12.5,
-    fontWeight: '600'
-  },
-  inlineSubmitBtn: {
-    minHeight: 48,
-    paddingHorizontal: STUDIO_SPACING.xl,
-    borderRadius: STUDIO_METRICS.radiusMd,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  inlineSubmitText: {
-    fontSize: 14,
-    fontWeight: '600'
-  },
-  hairline: {
-    height: STUDIO_METRICS.hairlineWidth
-  },
+  feedbackText: { fontSize: 13, lineHeight: 18, fontWeight: '500' },
+  contentStack: { gap: STUDIO_SPACING.lg },
+  hairline: { height: STUDIO_METRICS.hairlineWidth },
   accountSignInBtn: {
     minHeight: 50,
     borderRadius: STUDIO_METRICS.ctaPillRadius,
@@ -850,53 +350,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: STUDIO_SPACING.xl,
     gap: STUDIO_SPACING.md
   },
-  accountSignInBtnText: {
-    fontSize: 15,
-    fontWeight: '600'
-  },
-  syncedGroupBlock: {
-    gap: STUDIO_SPACING.sm
-  },
-  sectionCaption: {
-    fontSize: 12,
-    fontWeight: '600',
-    letterSpacing: 0.3,
-    paddingHorizontal: STUDIO_SPACING.xs
-  },
-  syncedListSurface: {
-    borderRadius: 14,
-    overflow: 'hidden'
-  },
-  rowInsetDivider: {
-    height: STUDIO_METRICS.hairlineWidth,
-    marginLeft: 46
-  },
-  syncedHostRow: {
-    minHeight: 50,
-    paddingHorizontal: STUDIO_SPACING.lg,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.md
-  },
-  syncedHostName: {
-    flex: 1,
-    fontSize: 14.5,
-    fontWeight: '600'
-  },
-  syncedStatusWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.xs
-  },
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3
-  },
-  syncedStatusLabel: {
-    fontSize: 12,
-    fontWeight: '500'
-  },
+  accountSignInBtnText: { fontSize: 15, fontWeight: '600' },
   signedInAutoSyncHint: {
     fontSize: 13,
     lineHeight: 19,

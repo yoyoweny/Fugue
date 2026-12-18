@@ -1,0 +1,324 @@
+import type {
+  CloudAuthProvider,
+  CloudAuthSession,
+  CloudClockSyncResponse,
+  CloudDeltaPullResponse,
+  CloudDeltaPushRequest,
+  CloudDeltaPushResponse,
+  CloudDevicePlatform,
+  CloudDeviceSummary,
+  CloudPushTokenRegistration,
+  CloudSyncPullResponse,
+  CloudSyncPushRequest,
+  CloudSyncPushResponse
+} from '@fugue/protocol';
+import { MOBILE_APP_VERSION, type AndroidReleaseUpdateInfo } from '../mobile-types';
+import type { CloudApiClientOptions, MobileFetchLike, MobileFetchResponseLike } from './types';
+import { normalizeCloudServerUrl } from './url-pairing';
+
+const GITHUB_LATEST_RELEASE_URL = 'https://api.github.com/repos/yoyoweny/Fugue/releases/latest';
+
+export class CloudApiClient {
+  private serverUrl: string;
+  private readonly fetchImpl: MobileFetchLike;
+
+  constructor(options?: CloudApiClientOptions) {
+    this.serverUrl = normalizeCloudServerUrl(options?.serverUrl);
+    this.fetchImpl =
+      options?.fetchImpl ?? ((url, init) => fetch(url, init) as Promise<MobileFetchResponseLike>);
+  }
+
+  getServerUrl(): string {
+    return this.serverUrl;
+  }
+
+  setServerUrl(serverUrl: string): void {
+    this.serverUrl = normalizeCloudServerUrl(serverUrl);
+  }
+
+  private async requestJson<T>(
+    path: string,
+    options: {
+      method?: 'GET' | 'POST' | 'DELETE';
+      accessToken?: string;
+      body?: unknown;
+    } = {}
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json'
+    };
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (options.accessToken) {
+      headers.Authorization = `Bearer ${options.accessToken}`;
+    }
+
+    const res = await this.fetchImpl(`${this.serverUrl}${path}`, {
+      method: options.method ?? 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+    });
+
+    if (!res.ok) {
+      let detail = `${res.status}`;
+      try {
+        const errBody = await res.text();
+        if (errBody) {
+          detail = `${res.status}: ${errBody.slice(0, 240)}`;
+        }
+      } catch {
+        // Ignore secondary text read errors.
+      }
+      throw new Error(`Cloud request ${path} failed (${detail})`);
+    }
+    return (await res.json()) as T;
+  }
+
+  async getServerTime(
+    nowFn: () => number = Date.now
+  ): Promise<{ serverTimeMs: number; rttMs: number; midpointLocalMs: number }> {
+    const t0 = nowFn();
+    const res = await this.requestJson<CloudClockSyncResponse>('/v1/time', { method: 'GET' });
+    const t1 = nowFn();
+    const rttMs = Math.max(0, t1 - t0);
+    return {
+      serverTimeMs: res.serverTimeMs,
+      rttMs,
+      midpointLocalMs: t0 + rttMs / 2
+    };
+  }
+
+  async pushDelta(
+    accessToken: string,
+    request: CloudDeltaPushRequest
+  ): Promise<CloudDeltaPushResponse> {
+    return this.requestJson<CloudDeltaPushResponse>('/v1/delta/push', {
+      method: 'POST',
+      accessToken,
+      body: request
+    });
+  }
+
+  async pullDelta(
+    accessToken: string,
+    afterSeq: number,
+    limit = 200
+  ): Promise<CloudDeltaPullResponse> {
+    const safeAfter = Math.max(0, Math.floor(afterSeq));
+    const safeLimit = Math.max(1, Math.min(1000, Math.floor(limit)));
+    return this.requestJson<CloudDeltaPullResponse>(
+      `/v1/delta/pull?afterSeq=${safeAfter}&limit=${safeLimit}`,
+      { method: 'GET', accessToken }
+    );
+  }
+
+  async revokeDevice(
+    accessToken: string,
+    targetDeviceId: string
+  ): Promise<{ ok: boolean; deviceId?: string }> {
+    return this.requestJson<{ ok: boolean; deviceId?: string }>(
+      `/v1/devices/${encodeURIComponent(targetDeviceId.trim())}`,
+      { method: 'DELETE', accessToken }
+    );
+  }
+
+  async requestEmailCode(
+    email: string
+  ): Promise<{ ok: boolean; expiresInSec: number; devCodeHint?: string }> {
+    return this.requestJson('/v1/auth/email/request-code', {
+      method: 'POST',
+      body: { email: email.trim() }
+    });
+  }
+
+  async verifyEmailLogin(params: {
+    email: string;
+    code?: string;
+    password?: string;
+    displayName?: string;
+    deviceId?: string;
+    deviceName?: string;
+    platform?: CloudDevicePlatform;
+  }): Promise<CloudAuthSession> {
+    const raw = await this.requestJson<CloudAuthSession | { session: CloudAuthSession }>(
+      '/v1/auth/email/verify',
+      {
+        method: 'POST',
+        body: {
+          email: params.email.trim().toLowerCase(),
+          ...(params.code?.trim() ? { code: params.code.trim() } : {}),
+          ...(params.password ? { password: params.password } : {}),
+          ...(params.displayName?.trim() ? { displayName: params.displayName.trim() } : {}),
+          ...(params.deviceId ? { deviceId: params.deviceId } : {}),
+          ...(params.deviceName ? { deviceName: params.deviceName } : {}),
+          ...(params.platform ? { platform: params.platform } : {})
+        }
+      }
+    );
+    const session = 'session' in raw ? raw.session : raw;
+    return { ...session, serverUrl: session.serverUrl || this.serverUrl };
+  }
+
+  async startOAuth(
+    provider: Exclude<CloudAuthProvider, 'email'>
+  ): Promise<{ authorizeUrl: string; state: string }> {
+    return this.requestJson('/v1/auth/oauth/start', {
+      method: 'POST',
+      body: { provider }
+    });
+  }
+
+  async completeOAuth(params: {
+    provider: Exclude<CloudAuthProvider, 'email'>;
+    code: string;
+    state?: string;
+    idToken?: string;
+    displayName?: string;
+    deviceId?: string;
+    deviceName?: string;
+    platform?: CloudDevicePlatform;
+  }): Promise<CloudAuthSession> {
+    const raw = await this.requestJson<CloudAuthSession | { session: CloudAuthSession }>(
+      '/v1/auth/oauth/complete',
+      { method: 'POST', body: params }
+    );
+    const session = 'session' in raw ? raw.session : raw;
+    return { ...session, serverUrl: session.serverUrl || this.serverUrl };
+  }
+
+  async refreshSession(refreshToken: string): Promise<CloudAuthSession> {
+    const raw = await this.requestJson<CloudAuthSession | { session: CloudAuthSession }>(
+      '/v1/auth/refresh',
+      { method: 'POST', body: { refreshToken } }
+    );
+    const session = 'session' in raw ? raw.session : raw;
+    return { ...session, serverUrl: session.serverUrl || this.serverUrl };
+  }
+
+  async logout(accessToken: string, deviceId?: string): Promise<void> {
+    await this.requestJson('/v1/auth/logout', {
+      method: 'POST',
+      accessToken,
+      body: deviceId ? { deviceId } : {}
+    });
+  }
+
+  async listDevices(accessToken: string): Promise<CloudDeviceSummary[]> {
+    const raw = await this.requestJson<CloudDeviceSummary[] | { devices: CloudDeviceSummary[] }>(
+      '/v1/devices',
+      { method: 'GET', accessToken }
+    );
+    return Array.isArray(raw) ? raw : (raw?.devices ?? []);
+  }
+
+  async redeemPairingToken(pairingToken: string, deviceName: string): Promise<CloudAuthSession> {
+    const raw = await this.requestJson<CloudAuthSession | { session: CloudAuthSession }>(
+      '/v1/auth/pair/redeem',
+      { method: 'POST', body: { pairingToken, deviceName } }
+    );
+    const session = 'session' in raw ? raw.session : raw;
+    return { ...session, serverUrl: session.serverUrl || this.serverUrl };
+  }
+
+  async pullSyncEnvelopes(accessToken: string): Promise<CloudSyncPullResponse> {
+    return this.requestJson<CloudSyncPullResponse>('/v1/sync', { method: 'GET', accessToken });
+  }
+
+  async pushSyncEnvelope(
+    accessToken: string,
+    payload: CloudSyncPushRequest
+  ): Promise<CloudSyncPushResponse> {
+    return this.requestJson<CloudSyncPushResponse>('/v1/sync', {
+      method: 'POST',
+      accessToken,
+      body: payload
+    });
+  }
+
+  async registerPushToken(
+    accessToken: string,
+    registration: CloudPushTokenRegistration
+  ): Promise<{ ok: boolean }> {
+    return this.requestJson<{ ok: boolean }>('/v1/push/register', {
+      method: 'POST',
+      accessToken,
+      body: registration
+    });
+  }
+}
+
+function normalizeSemverTuple(raw: string): [number, number, number] {
+  const cleaned = raw.trim().replace(/^v/i, '').split('-')[0] ?? '0.0.0';
+  const parts = cleaned.split('.');
+  const major = Number.parseInt(parts[0] ?? '0', 10);
+  const minor = Number.parseInt(parts[1] ?? '0', 10);
+  const patch = Number.parseInt(parts[2] ?? '0', 10);
+  return [
+    Number.isFinite(major) ? major : 0,
+    Number.isFinite(minor) ? minor : 0,
+    Number.isFinite(patch) ? patch : 0
+  ];
+}
+
+export function compareSemverVersions(a: string, b: string): number {
+  const [aMaj, aMin, aPat] = normalizeSemverTuple(a);
+  const [bMaj, bMin, bPat] = normalizeSemverTuple(b);
+  if (aMaj !== bMaj) return aMaj > bMaj ? 1 : -1;
+  if (aMin !== bMin) return aMin > bMin ? 1 : -1;
+  if (aPat !== bPat) return aPat > bPat ? 1 : -1;
+  return 0;
+}
+
+export async function checkGitHubAndroidRelease(
+  currentVersion: string = MOBILE_APP_VERSION,
+  fetchImpl?: MobileFetchLike
+): Promise<AndroidReleaseUpdateInfo> {
+  const fetcher: MobileFetchLike =
+    fetchImpl ?? ((url, init) => fetch(url, init) as Promise<MobileFetchResponseLike>);
+  const cleanCurrent = currentVersion.trim().replace(/^v/i, '') || MOBILE_APP_VERSION;
+
+  const res = await fetcher(GITHUB_LATEST_RELEASE_URL, {
+    method: 'GET',
+    headers: { Accept: 'application/vnd.github+json' }
+  });
+
+  if (!res.ok) {
+    throw new Error(`GitHub release check failed (${res.status})`);
+  }
+
+  const data = (await res.json()) as {
+    tag_name?: string;
+    html_url?: string;
+    body?: string;
+    assets?: Array<{
+      name?: string;
+      browser_download_url?: string;
+      size?: number;
+      content_type?: string;
+    }>;
+  };
+
+  const latestRaw = (data.tag_name ?? cleanCurrent).trim().replace(/^v/i, '');
+  const hasUpdate = compareSemverVersions(latestRaw, cleanCurrent) > 0;
+  const apkAsset = (data.assets ?? []).find(
+    (asset) =>
+      Boolean(asset.browser_download_url) &&
+      ((asset.name ?? '').toLowerCase().endsWith('.apk') ||
+        asset.content_type === 'application/vnd.android.package-archive')
+  );
+
+  return {
+    hasUpdate,
+    currentVersion: cleanCurrent,
+    latestVersion: latestRaw,
+    ...(apkAsset?.browser_download_url ? { apkDownloadUrl: apkAsset.browser_download_url } : {}),
+    ...(typeof apkAsset?.size === 'number' && Number.isFinite(apkAsset.size)
+      ? { apkSizeBytes: apkAsset.size }
+      : {}),
+    releaseUrl: data.html_url || 'https://github.com/yoyoweny/Fugue/releases',
+    ...(typeof data.body === 'string' && data.body.trim()
+      ? { releaseNotes: data.body.trim() }
+      : {})
+  };
+}

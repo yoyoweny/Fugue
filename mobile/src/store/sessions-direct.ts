@@ -1,0 +1,341 @@
+import type {
+  SyncedConversationMessagePayload,
+  TokenUsage
+} from '@fugue/protocol';
+import { BUILTIN_DIRECT_MODELS } from '../core/direct';
+import { extractArtifactsFromMarkdown, redactDiagnosticText } from '../core/mobile-helpers';
+import {
+  GENERAL_WORKSPACE_PROJECT_ID,
+  type MobileChatMessage,
+  type StandaloneMobileSession
+} from '../core/mobile-types';
+import { generateShortId } from './selectors';
+import type { MobileStoreInternals, SendPromptOptions } from './types';
+
+function buildPocketSystemInstruction(
+  store: MobileStoreInternals,
+  extraDirective?: string
+): string {
+  const parts: string[] = [
+    'You are Fugue Go, a concise, high-precision mobile engineering & creative assistant.'
+  ];
+  if (store.snapshot.globalMemory.trim()) {
+    parts.push(`<global_memory>\n${store.snapshot.globalMemory.trim()}\n</global_memory>`);
+  }
+  const enabledSkills = store.snapshot.globalSkills.filter((s) => s.enabled);
+  if (enabledSkills.length > 0) {
+    const skillBlock = enabledSkills.map((s) => `### ${s.name}\n${s.content.trim()}`).join('\n\n');
+    parts.push(`<enabled_skills>\n${skillBlock}\n</enabled_skills>`);
+  }
+  if (extraDirective) {
+    parts.push(extraDirective);
+  }
+  return parts.join('\n\n');
+}
+
+export async function sendStorePocketDirectPrompt(
+  store: MobileStoreInternals,
+  prompt: string,
+  options: SendPromptOptions | undefined,
+  savedTargetKey: string
+): Promise<void> {
+  const session = store.getActiveStandaloneSession();
+  if (!session) {
+    throw new Error('No active standalone session');
+  }
+
+  if (prompt.startsWith('/compact')) {
+    const now = store.calibratedNowMs();
+    const kept = session.messages.slice(-4);
+    const isZh = store.resolveEffectiveLocale() === 'zh-CN';
+    const compactSummary = isZh
+      ? `上下文已压缩（保留最近 ${kept.length} 轮对话）`
+      : `Context compacted (kept recent ${kept.length} turns).`;
+    const summaryNote: MobileChatMessage = {
+      id: generateShortId('sys'),
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      agentId: session.sessionId,
+      runId: generateShortId('compact'),
+      role: 'system',
+      turn: kept.length + 1,
+      text: compactSummary,
+      createdAt: now,
+      calibratedTsMs: now
+    };
+    store.updateStandaloneSession(session.sessionId, (s) => ({
+      ...s,
+      messages: [...kept, summaryNote],
+      updatedAt: now
+    }));
+    return;
+  }
+
+  const modelSpec =
+    store.snapshot.directModels.find((m) => m.modelId === session.modelId) ??
+    BUILTIN_DIRECT_MODELS[0]!;
+  const credential = store.snapshot.directCredentials[modelSpec.slotId];
+
+  if (!credential || !credential.apiKey.trim()) {
+    store.restoreDraft(savedTargetKey, prompt);
+    store.raiseUiError(
+      'ERR_MISSING_API_KEY',
+      { provider: modelSpec.slotId, modelName: modelSpec.displayName },
+      savedTargetKey
+    );
+    throw new Error(`Missing API key for ${modelSpec.displayName}`);
+  }
+
+  if (store.activeDirectAbortController) {
+    store.activeDirectAbortController.abort();
+    store.activeDirectAbortController = null;
+  }
+
+  const userTs = store.calibratedNowMs();
+  const wallStart = store.nowFn();
+  const runId = generateShortId('drun');
+  const nextTurn = session.messages.length + 1;
+  const isPlanSlash = /^\/plan(?:\s+|$)/i.test(prompt);
+  const cleanedUserPrompt = isPlanSlash
+    ? prompt.replace(/^\/plan\s*/i, '').trim() || prompt
+    : prompt;
+
+  const userMsg: MobileChatMessage = {
+    id: generateShortId('umsg'),
+    projectId: GENERAL_WORKSPACE_PROJECT_ID,
+    agentId: session.sessionId,
+    runId,
+    role: 'user',
+    turn: nextTurn,
+    text: prompt,
+    ...(options?.attachments ? { attachments: [...options.attachments] } : {}),
+    ...(options?.fileAttachments ? { fileAttachments: [...options.fileAttachments] } : {}),
+    modelId: modelSpec.modelId,
+    createdAt: userTs,
+    calibratedTsMs: userTs,
+    sourceDeviceId: store.snapshot.deviceId
+  };
+
+  const assistantMsgId = generateShortId('amsg');
+  const assistantPlaceholder: MobileChatMessage = {
+    id: assistantMsgId,
+    projectId: GENERAL_WORKSPACE_PROJECT_ID,
+    agentId: session.sessionId,
+    runId,
+    role: 'assistant',
+    turn: nextTurn,
+    text: '',
+    thinking: '',
+    streaming: true,
+    startedAt: wallStart,
+    modelId: modelSpec.modelId,
+    createdAt: userTs + 1,
+    calibratedTsMs: userTs + 1,
+    sourceDeviceId: store.snapshot.deviceId
+  };
+
+  const nextTitle =
+    session.messages.length === 0 && cleanedUserPrompt
+      ? cleanedUserPrompt.slice(0, 40)
+      : session.title;
+
+  const updatedSessionAfterUser: StandaloneMobileSession = {
+    ...session,
+    title: nextTitle,
+    messages: [...session.messages, userMsg, assistantPlaceholder],
+    updatedAt: userTs
+  };
+
+  store.updateStandaloneSession(session.sessionId, () => updatedSessionAfterUser);
+  store.updateSnapshot({ activeDirectStreaming: true }, false);
+
+  store.syncedLocalMessageIds.add(userMsg.id);
+  store.recordLocalLwwAndEnqueue({
+    itemKind: 'conversation_meta',
+    itemKey: session.sessionId,
+    payload: store.buildConversationMetaPayload(updatedSessionAfterUser, userTs),
+    calibratedTsMs: userTs
+  });
+  const attachmentsMeta = [
+    ...(options?.attachments ?? []).map((img, i) => ({
+      id: img.id ?? `img_${i}`,
+      ...(img.fileName ? { fileName: img.fileName } : {}),
+      mimeType: img.mimeType
+    })),
+    ...(options?.fileAttachments ?? []).map((f) => ({
+      id: f.id,
+      fileName: f.fileName,
+      ...(f.mimeType ? { mimeType: f.mimeType } : {})
+    }))
+  ];
+  store.enqueueConversationEvent({
+    eventId: userMsg.id,
+    conversationId: session.sessionId,
+    eventType: 'message.user',
+    calibratedTsMs: userTs,
+    payload: {
+      messageId: userMsg.id,
+      conversationId: session.sessionId,
+      role: 'user',
+      text: prompt,
+      modelId: modelSpec.modelId,
+      calibratedTsMs: userTs,
+      sourceDeviceId: store.snapshot.deviceId,
+      ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
+    } satisfies SyncedConversationMessagePayload
+  });
+
+  const abortController = new AbortController();
+  store.activeDirectAbortController = abortController;
+
+  const historyForLlm = [...session.messages, { ...userMsg, text: cleanedUserPrompt }].map((m) => ({
+    role: m.role,
+    text: m.text,
+    thinking: m.thinking,
+    attachments: m.attachments,
+    fileAttachments: m.fileAttachments
+  }));
+
+  const planDirective = isPlanSlash
+    ? 'The user invoked /plan. First present a clear, structured step-by-step plan with concise trade-offs before implementation.'
+    : undefined;
+
+  let completedNaturally = false;
+
+  try {
+    let accText = '';
+    let accThinking = '';
+    let thinkingStartedAt: number | undefined;
+    let thinkingEndedAt: number | undefined;
+    let latestUsage: TokenUsage | undefined;
+
+    for await (const chunk of store.directClient.streamChat({
+      model: modelSpec,
+      credential,
+      messages: historyForLlm,
+      systemInstruction: buildPocketSystemInstruction(store, planDirective),
+      reasoningEffort: options?.reasoningEffort ?? session.reasoningEffort,
+      signal: abortController.signal
+    })) {
+      if (abortController.signal.aborted) break;
+      if (chunk.type === 'delta') {
+        if (chunk.channel === 'thinking') {
+          if (thinkingStartedAt === undefined) thinkingStartedAt = store.nowFn();
+          accThinking += chunk.delta;
+        } else {
+          if (thinkingStartedAt !== undefined && thinkingEndedAt === undefined) {
+            thinkingEndedAt = store.nowFn();
+          }
+          accText += chunk.delta;
+        }
+        const extracted = extractArtifactsFromMarkdown(accText, assistantMsgId, store.nowFn());
+        store.updateStandaloneSession(session.sessionId, (s) => {
+          const otherArtifacts = s.artifacts.filter((a) => a.messageId !== assistantMsgId);
+          return {
+            ...s,
+            messages: s.messages.map((m) =>
+              m.id === assistantMsgId
+                ? { ...m, text: accText, ...(accThinking ? { thinking: accThinking } : {}) }
+                : m
+            ),
+            artifacts: [...otherArtifacts, ...extracted],
+            updatedAt: store.nowFn()
+          };
+        });
+      } else if (chunk.type === 'usage') {
+        latestUsage = chunk.usage;
+      }
+    }
+
+    if (!abortController.signal.aborted) {
+      completedNaturally = true;
+      const wallEnd = store.nowFn();
+      const doneCalibratedTs = Math.max(userTs + 1, store.calibratedNowMs());
+      const durationMs = Math.max(0, wallEnd - wallStart);
+      const thinkingDurationMs =
+        thinkingStartedAt !== undefined
+          ? Math.max(0, (thinkingEndedAt ?? wallEnd) - thinkingStartedAt)
+          : undefined;
+      const finalArtifacts = extractArtifactsFromMarkdown(accText, assistantMsgId, wallEnd);
+
+      store.updateStandaloneSession(session.sessionId, (s) => {
+        const otherArtifacts = s.artifacts.filter((a) => a.messageId !== assistantMsgId);
+        return {
+          ...s,
+          messages: s.messages.map((m) =>
+            m.id === assistantMsgId
+              ? {
+                  ...m,
+                  streaming: false,
+                  completedAt: wallEnd,
+                  durationMs,
+                  ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+                  ...(latestUsage ? { usage: latestUsage } : {}),
+                  calibratedTsMs: doneCalibratedTs
+                }
+              : m
+          ),
+          artifacts: [...otherArtifacts, ...finalArtifacts],
+          updatedAt: doneCalibratedTs
+        };
+      });
+
+      store.syncedLocalMessageIds.add(assistantMsgId);
+      const latestSession = store.getActiveStandaloneSession();
+      if (latestSession) {
+        store.recordLocalLwwAndEnqueue({
+          itemKind: 'conversation_meta',
+          itemKey: session.sessionId,
+          payload: store.buildConversationMetaPayload(latestSession, doneCalibratedTs),
+          calibratedTsMs: doneCalibratedTs
+        });
+      }
+      store.enqueueConversationEvent({
+        eventId: assistantMsgId,
+        conversationId: session.sessionId,
+        eventType: 'message.assistant_result',
+        calibratedTsMs: doneCalibratedTs,
+        payload: {
+          messageId: assistantMsgId,
+          conversationId: session.sessionId,
+          role: 'assistant',
+          text: accText,
+          modelId: modelSpec.modelId,
+          calibratedTsMs: doneCalibratedTs,
+          sourceDeviceId: store.snapshot.deviceId
+        } satisfies SyncedConversationMessagePayload
+      });
+    }
+  } catch (err) {
+    if (abortController.signal.aborted) return;
+    const rawDetail = err instanceof Error ? err.message : String(err);
+    const errDetail = redactDiagnosticText(rawDetail);
+    const code = store.classifyErrorCode(err, 'ERR_NETWORK');
+    store.recordLog('provider', 'error', `Direct stream failed (${modelSpec.modelId})`, errDetail);
+    store.updateStandaloneSession(session.sessionId, (s) => ({
+      ...s,
+      messages: s.messages.map((m) =>
+        m.id === assistantMsgId
+          ? { ...m, streaming: false, kind: 'error', errorDetail: errDetail, text: m.text }
+          : m
+      ),
+      updatedAt: store.nowFn()
+    }));
+    store.raiseUiError(
+      code,
+      {
+        provider: modelSpec.slotId,
+        modelName: modelSpec.displayName,
+        redactedDetail: errDetail
+      },
+      savedTargetKey
+    );
+  } finally {
+    if (store.activeDirectAbortController === abortController) {
+      store.activeDirectAbortController = null;
+      store.updateSnapshot({ activeDirectStreaming: false }, false);
+      if (completedNaturally) {
+        store.tryAutoDequeueForTarget(savedTargetKey);
+      }
+    }
+  }
+}

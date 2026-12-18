@@ -1,7 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,7 +10,6 @@ import {
   View
 } from 'react-native';
 import {
-  CheckIcon,
   CloseIcon,
   FileDocIcon,
   PlusIcon,
@@ -26,21 +24,16 @@ import {
 import {
   SettingsGroupSurface,
   SettingsHairline,
-  SettingsSectionHeader,
   SettingsSegmentedControl,
   type SettingsSubScreenCommonProps
 } from './SettingsShared';
+import { GlobalMemoryEditor } from './skills-memory/GlobalMemoryEditor';
+import {
+  SkillDraftEditor,
+  type SkillDraftState
+} from './skills-memory/SkillDraftEditor';
 
 type SkillsMemorySegment = 'skills' | 'memory';
-
-interface SkillDraftState {
-  id?: string;
-  slug?: string;
-  name: string;
-  description: string;
-  enabled: boolean;
-  content: string;
-}
 
 export function SkillsMemoryScreen({
   store,
@@ -58,6 +51,16 @@ export function SkillsMemoryScreen({
   const [memoryDirty, setMemoryDirty] = useState(false);
   const [memorySavedFlash, setMemorySavedFlash] = useState(false);
 
+  const skillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const memoryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (skillTimerRef.current) clearTimeout(skillTimerRef.current);
+      if (memoryTimerRef.current) clearTimeout(memoryTimerRef.current);
+    };
+  }, []);
+
   useEffect(() => {
     if (!memoryDirty) {
       setMemoryDraft(snapshot.globalMemory);
@@ -66,9 +69,7 @@ export function SkillsMemoryScreen({
 
   const filteredSkills = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) {
-      return snapshot.globalSkills;
-    }
+    if (!q) return snapshot.globalSkills;
     return snapshot.globalSkills.filter(
       (sk) =>
         sk.name.toLowerCase().includes(q) ||
@@ -102,9 +103,7 @@ export function SkillsMemoryScreen({
   };
 
   const handleSaveSkillDraft = () => {
-    if (!skillEditor || !skillEditor.name.trim()) {
-      return;
-    }
+    if (!skillEditor || !skillEditor.name.trim()) return;
     store.upsertGlobalSkill({
       ...(skillEditor.id ? { id: skillEditor.id } : {}),
       ...(skillEditor.slug ? { slug: skillEditor.slug } : {}),
@@ -115,7 +114,8 @@ export function SkillsMemoryScreen({
     });
     triggerSuccessHaptic(snapshot.hapticsEnabled);
     setSkillSavedFlash(true);
-    setTimeout(() => {
+    if (skillTimerRef.current) clearTimeout(skillTimerRef.current);
+    skillTimerRef.current = setTimeout(() => {
       setSkillSavedFlash(false);
       setSkillEditor(null);
     }, 600);
@@ -126,16 +126,12 @@ export function SkillsMemoryScreen({
     setMemoryDirty(false);
     setMemorySavedFlash(true);
     triggerSuccessHaptic(snapshot.hapticsEnabled);
-    setTimeout(() => setMemorySavedFlash(false), 1800);
+    if (memoryTimerRef.current) clearTimeout(memoryTimerRef.current);
+    memoryTimerRef.current = setTimeout(() => setMemorySavedFlash(false), 1800);
   };
 
-  const canSaveSkill = Boolean(skillEditor?.name.trim());
-
   return (
-    <KeyboardAvoidingView
-      style={styles.flexOne}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    >
+    <KeyboardAvoidingView style={styles.flexOne} behavior="padding">
       <View style={styles.topSegmentWrap}>
         <SettingsSegmentedControl<SkillsMemorySegment>
           options={[
@@ -159,122 +155,18 @@ export function SkillsMemoryScreen({
           showsVerticalScrollIndicator={false}
         >
           {skillEditor ? (
-            /* Flat SKILL.md Inspector & Creator */
-            <View style={styles.editorBlock}>
-              <View style={styles.editorHeaderRow}>
-                <Text
-                  style={[styles.editorHeading, { color: palette.inkPrimary }]}
-                >
-                  {skillEditor.id ? `${skillEditor.slug}/SKILL.md` : 'SKILL.md'}
-                </Text>
-                <Pressable
-                  onPress={() => setSkillEditor(null)}
-                  hitSlop={8}
-                  style={styles.cancelLinkBtn}
-                >
-                  <Text
-                    style={[
-                      styles.cancelLinkText,
-                      { color: palette.inkSecondary }
-                    ]}
-                  >
-                    {t.cancel}
-                  </Text>
-                </Pressable>
-              </View>
-
-              <TextInput
-                value={skillEditor.name}
-                onChangeText={(name) =>
-                  setSkillEditor((prev) => (prev ? { ...prev, name } : null))
-                }
-                placeholder={
-                  locale === 'zh-CN' ? '技能名称（必填）' : 'Skill name (required)'
-                }
-                placeholderTextColor={palette.inkMuted}
-                autoCapitalize="none"
-                style={[
-                  styles.singleLineInput,
-                  {
-                    backgroundColor: palette.settingsCardBg,
-                    color: palette.inkPrimary
-                  }
-                ]}
-              />
-
-              <TextInput
-                value={skillEditor.description}
-                onChangeText={(description) =>
-                  setSkillEditor((prev) =>
-                    prev ? { ...prev, description } : null
-                  )
-                }
-                placeholder={
-                  locale === 'zh-CN'
-                    ? '一句话描述用途（可选）'
-                    : 'Brief summary (optional)'
-                }
-                placeholderTextColor={palette.inkMuted}
-                style={[
-                  styles.singleLineInput,
-                  {
-                    backgroundColor: palette.settingsCardBg,
-                    color: palette.inkPrimary
-                  }
-                ]}
-              />
-
-              <TextInput
-                value={skillEditor.content}
-                onChangeText={(content) =>
-                  setSkillEditor((prev) => (prev ? { ...prev, content } : null))
-                }
-                placeholder="# SKILL.md"
-                placeholderTextColor={palette.inkMuted}
-                multiline
-                textAlignVertical="top"
-                style={[
-                  styles.markdownEditorInput,
-                  {
-                    backgroundColor: palette.settingsCardBg,
-                    color: palette.inkPrimary,
-                    fontFamily: STUDIO_METRICS.monoFont
-                  }
-                ]}
-              />
-
-              <Pressable
-                disabled={!canSaveSkill}
-                onPress={handleSaveSkillDraft}
-                style={({ pressed }) => [
-                  styles.primarySaveBtn,
-                  {
-                    backgroundColor: canSaveSkill
-                      ? palette.ctaBg
-                      : palette.field,
-                    opacity: canSaveSkill && pressed ? 0.86 : 1
-                  }
-                ]}
-              >
-                {skillSavedFlash && canSaveSkill ? (
-                  <CheckIcon size={16} color={palette.ctaFg} />
-                ) : null}
-                <Text
-                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                  style={[
-                    styles.primarySaveText,
-                    {
-                      color: canSaveSkill ? palette.ctaFg : palette.inkMuted
-                    }
-                  ]}
-                >
-                  {t.saveKey}
-                </Text>
-              </Pressable>
-            </View>
+            <SkillDraftEditor
+              draft={skillEditor}
+              savedFlash={skillSavedFlash}
+              palette={palette}
+              t={t}
+              locale={locale}
+              onChange={setSkillEditor}
+              onCancel={() => setSkillEditor(null)}
+              onSave={handleSaveSkillDraft}
+            />
           ) : (
             <>
-              {/* Search Filter + Create New SKILL.md Button */}
               <View style={styles.searchToolbar}>
                 <View
                   style={[
@@ -290,15 +182,12 @@ export function SkillsMemoryScreen({
                     placeholderTextColor={palette.inkMuted}
                     autoCapitalize="none"
                     autoCorrect={false}
-                    style={[
-                      styles.searchInput,
-                      { color: palette.inkPrimary }
-                    ]}
+                    style={[styles.searchInput, { color: palette.inkPrimary }]}
                   />
                   {searchQuery.length > 0 ? (
                     <Pressable
                       onPress={() => setSearchQuery('')}
-                      hitSlop={8}
+                      hitSlop={10}
                       style={styles.clearQueryBtn}
                     >
                       <CloseIcon size={15} color={palette.inkMuted} />
@@ -407,109 +296,31 @@ export function SkillsMemoryScreen({
           )}
         </ScrollView>
       ) : (
-        /* Segment 2: Distraction-Free MEMORY.md Editor */
-        <ScrollView
-          style={styles.scroll}
-          contentContainerStyle={styles.scrollContent}
-          keyboardShouldPersistTaps="handled"
-          showsVerticalScrollIndicator={false}
-        >
-          <SettingsSectionHeader
-            title={t.globalMemoryLabel}
-            palette={palette}
-            rightAccessory={
-              <Pressable
-                onPress={handleSaveGlobalMemory}
-                hitSlop={8}
-                style={({ pressed }) => [
-                  styles.topSaveChip,
-                  {
-                    backgroundColor: memorySavedFlash
-                      ? palette.emeraldSoft
-                      : palette.settingsCardBg,
-                    opacity: pressed ? 0.82 : 1
-                  }
-                ]}
-              >
-                {memorySavedFlash ? (
-                  <CheckIcon size={13} color={palette.emerald} />
-                ) : null}
-                <Text
-                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                  style={[
-                    styles.topSaveChipText,
-                    {
-                      color: memorySavedFlash
-                        ? palette.emerald
-                        : palette.inkPrimary
-                    }
-                  ]}
-                >
-                  {t.saveMemory}
-                </Text>
-              </Pressable>
-            }
-          />
-
-          <TextInput
-            value={memoryDraft}
-            onChangeText={(txt) => {
-              setMemoryDraft(txt);
-              setMemoryDirty(true);
-              setMemorySavedFlash(false);
-            }}
-            placeholder={t.globalMemoryPlaceholder}
-            placeholderTextColor={palette.inkMuted}
-            multiline
-            textAlignVertical="top"
-            style={[
-              styles.memoryEditor,
-              {
-                backgroundColor: palette.settingsCardBg,
-                color: palette.inkPrimary,
-                fontFamily: STUDIO_METRICS.monoFont
-              }
-            ]}
-          />
-
-          <Pressable
-            onPress={handleSaveGlobalMemory}
-            style={({ pressed }) => [
-              styles.primarySaveBtn,
-              {
-                backgroundColor: palette.ctaBg,
-                opacity: pressed ? 0.86 : 1
-              }
-            ]}
-          >
-            {memorySavedFlash ? (
-              <CheckIcon size={16} color={palette.ctaFg} />
-            ) : null}
-            <Text
-              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-              style={[styles.primarySaveText, { color: palette.ctaFg }]}
-            >
-              {t.saveMemory}
-            </Text>
-          </Pressable>
-        </ScrollView>
+        <GlobalMemoryEditor
+          draft={memoryDraft}
+          savedFlash={memorySavedFlash}
+          palette={palette}
+          t={t}
+          onChange={(txt) => {
+            setMemoryDraft(txt);
+            setMemoryDirty(true);
+            setMemorySavedFlash(false);
+          }}
+          onSave={handleSaveGlobalMemory}
+        />
       )}
     </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  flexOne: {
-    flex: 1
-  },
+  flexOne: { flex: 1 },
   topSegmentWrap: {
     paddingHorizontal: STUDIO_SPACING.xl,
     paddingTop: STUDIO_SPACING.lg,
     paddingBottom: STUDIO_SPACING.xs
   },
-  scroll: {
-    flex: 1
-  },
+  scroll: { flex: 1 },
   scrollContent: {
     paddingHorizontal: STUDIO_SPACING.xl,
     paddingTop: STUDIO_SPACING.lg,
@@ -530,14 +341,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: STUDIO_SPACING.lg,
     gap: STUDIO_SPACING.md
   },
-  searchInput: {
-    flex: 1,
-    fontSize: 14.5,
-    paddingVertical: STUDIO_SPACING.md
-  },
+  searchInput: { flex: 1, fontSize: 14.5, paddingVertical: STUDIO_SPACING.md },
   clearQueryBtn: {
-    width: 28,
-    height: 28,
+    width: STUDIO_METRICS.platformTouchTarget,
+    height: STUDIO_METRICS.platformTouchTarget,
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -557,28 +364,15 @@ const styles = StyleSheet.create({
     paddingVertical: STUDIO_SPACING.lg,
     gap: STUDIO_SPACING.lg
   },
-  skillTapCol: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2
-  },
-  skillTitle: {
-    fontSize: 15,
-    fontWeight: '600'
-  },
-  skillSubtitle: {
-    fontSize: 12.5,
-    lineHeight: 17
-  },
+  skillTapCol: { flex: 1, minWidth: 0, gap: 2 },
+  skillTitle: { fontSize: 15, fontWeight: '600' },
+  skillSubtitle: { fontSize: 12.5, lineHeight: 17 },
   emptySkillsBlock: {
     alignItems: 'center',
     paddingVertical: STUDIO_SPACING.section,
     gap: STUDIO_SPACING.lg
   },
-  emptySkillsText: {
-    fontSize: 14,
-    textAlign: 'center'
-  },
+  emptySkillsText: { fontSize: 14, textAlign: 'center' },
   createEmptyCta: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -588,76 +382,5 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     gap: STUDIO_SPACING.md
   },
-  createEmptyCtaText: {
-    fontSize: 14,
-    fontWeight: '600'
-  },
-  editorBlock: {
-    gap: STUDIO_SPACING.lg
-  },
-  editorHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    minHeight: 36
-  },
-  editorHeading: {
-    fontSize: 15,
-    fontWeight: '600'
-  },
-  cancelLinkBtn: {
-    minHeight: 36,
-    justifyContent: 'center',
-    paddingHorizontal: STUDIO_SPACING.md
-  },
-  cancelLinkText: {
-    fontSize: 14,
-    fontWeight: '500'
-  },
-  singleLineInput: {
-    minHeight: Math.max(46, STUDIO_METRICS.platformTouchTarget),
-    borderRadius: 14,
-    paddingHorizontal: STUDIO_SPACING.lg,
-    fontSize: 14.5
-  },
-  markdownEditorInput: {
-    minHeight: 240,
-    borderRadius: 14,
-    paddingHorizontal: STUDIO_SPACING.xl,
-    paddingVertical: STUDIO_SPACING.lg,
-    fontSize: 13.5,
-    lineHeight: 21
-  },
-  topSaveChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 32,
-    paddingHorizontal: STUDIO_SPACING.lg,
-    borderRadius: STUDIO_METRICS.radiusPill,
-    gap: STUDIO_SPACING.xs
-  },
-  topSaveChipText: {
-    fontSize: 12.5,
-    fontWeight: '600'
-  },
-  memoryEditor: {
-    minHeight: 300,
-    borderRadius: 14,
-    paddingHorizontal: STUDIO_SPACING.xl,
-    paddingVertical: STUDIO_SPACING.xl,
-    fontSize: 14,
-    lineHeight: 22
-  },
-  primarySaveBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: Math.max(48, STUDIO_METRICS.platformTouchTarget),
-    borderRadius: 14,
-    gap: STUDIO_SPACING.md
-  },
-  primarySaveText: {
-    fontSize: 15,
-    fontWeight: '600'
-  }
+  createEmptyCtaText: { fontSize: 14, fontWeight: '600' }
 });

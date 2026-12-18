@@ -1,8 +1,7 @@
 {
   "maxLineLimit": 450,
-  "generatedAt": "2026-12-17",
+  "generatedAt": "2026-12-18",
   "maxLines": {
-    "mobile/src/components/ConnectHostSheet.tsx": 906,
     "mobile/src/components/DiffViewerSheet.tsx": 652,
     "mobile/src/components/LeftDrawer.tsx": 1451,
     "mobile/src/components/MobileActionSheet.tsx": 636,
@@ -11,34 +10,15 @@
     "mobile/src/components/MobileIcons.tsx": 1136,
     "mobile/src/components/MobileSwarmSheet.tsx": 657,
     "mobile/src/components/ModelEngineSheet.tsx": 1841,
-    "mobile/src/components/QuickProviderSheet.tsx": 512,
     "mobile/src/components/RichMarkdown.tsx": 1223,
-    "mobile/src/components/SwitchHostSheet.tsx": 1045,
     "mobile/src/components/ToolDetailSheet.tsx": 522,
-    "mobile/src/core/direct-provider-client.ts": 917,
-    "mobile/src/core/mobile-store.ts": 5259,
-    "mobile/src/core/protocol-contracts.ts": 592,
-    "mobile/src/core/relay-client.ts": 1663,
-    "mobile/src/i18n/mobile-i18n.ts": 1913,
     "mobile/src/screens/MobileChatScreen.tsx": 3133,
-    "mobile/src/screens/settings/AccountSyncScreen.tsx": 2557,
-    "mobile/src/screens/settings/DiagnosticsAboutScreen.tsx": 1034,
-    "mobile/src/screens/settings/HostsSettingsScreen.tsx": 617,
-    "mobile/src/screens/settings/LoggedInDevicesScreen.tsx": 944,
-    "mobile/src/screens/settings/ProviderDetailScreen.tsx": 895,
-    "mobile/src/screens/settings/SettingsNavigator.tsx": 933,
-    "mobile/src/screens/settings/SettingsShared.tsx": 502,
-    "mobile/src/screens/settings/SkillsMemoryScreen.tsx": 663,
-    "mobile/src/theme/monochrome-studio.ts": 649,
-    "mobile/src/utils/native-bridge.ts": 1000,
     "services/cloud/src/oauth-providers.ts": 657,
     "services/cloud/src/push-gateway.ts": 481,
     "services/cloud/src/relay-hub.ts": 505,
     "services/cloud/src/server.ts": 1856,
     "services/cloud/src/store.ts": 1450
   },
-  "knownStubs": [
-    "mobile/src/screens/settings/VoiceHapticsScreen.tsx"
-  ],
+  "knownStubs": [],
   "knownLegacyDomainRefs": []
 }
