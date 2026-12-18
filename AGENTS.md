@@ -10,7 +10,7 @@ Global project boundaries (keep engineering reasoning and implementation autonom
 - **Architecture Alignment**: Respect the 3-layer core boundary and native harness design (no black-box agent frameworks). Align cross-layer protocol changes first.
 - **Team Ownership & Release Gate**: Lead aligns cross-layer contracts, delegates domain implementation to standing owners (see untracked `.local/team-roster.md` when present), and verifies the real end-to-end user flow before shipping installers.
 - **Clean Flat UI Discipline**: Never nest boxes inside boxes or cards inside cards; separate areas with calm surface tone shifts, whitespace, and minimal hairlines so every view reads clean, airy, and contemporary.
-- **Compute & Swarm Economy**: Keep at most one active Swarm (2–4 workers on-demand), kill workers immediately on milestone completion, and never run high-tier polling monitors. Match model tier to task complexity (`flash`/`flash_lite` for verification, logs, and device checks), `/compact` at ~150K context or milestone end, offload screenshot review to disposable subagents, and lock UX specs before UI coding.
+- **Compute Economy & No Swarm**: Swarm is strictly banned for all agents and team members (do not spawn or use Swarm workers; standing leads execute directly). Match model tier to task complexity (`flash`/`flash_lite` for verification, logs, and device checks), `/compact` at ~150K context or milestone end, offload screenshot review to disposable subagents, and lock UX specs before UI coding.
 
 ## On-Demand References (Read Only When Needed)
 - System architecture & layer specs: [ARCHITECTURE.md](./ARCHITECTURE.md)
