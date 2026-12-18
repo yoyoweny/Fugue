@@ -59,7 +59,8 @@ export function RightWorkbenchHost({
       sideChatBusy: Boolean(s.sideChatBusyByAgent[agentId]),
       inspectorTurns: s.inspectorTurns,
       selectedInspectorTurnId: s.selectedInspectorTurnId,
-      compactions: s.compactions
+      compactions: s.compactions,
+      diffUndoToast: s.diffUndoToast
     }),
     shallowEqualObject
   );
@@ -143,9 +144,20 @@ export function RightWorkbenchHost({
           store.loadSwarmWorkerMessages(workerAgentId, projectId)
         }
         gitDiff={drawerSlice.gitDiff}
+        diffUndoToast={drawerSlice.diffUndoToast}
         onRefreshDiff={async () => {
           await store.refreshWorkspaceDiff(agentId);
         }}
+        onRevertDiffHunk={(filePath, hunk) =>
+          store.revertDiffHunk({
+            agentId,
+            ...(activeProject?.projectId ? { projectId: activeProject.projectId } : {}),
+            filePath,
+            hunk
+          })
+        }
+        onUndoLastDiffRevert={() => store.undoLastDiffRevert()}
+        onDismissDiffUndoToast={() => store.dismissDiffUndoToast()}
         onDiscardGitFile={async (filePath) => {
           await store.gitDiscardWorkspace(agentId, undefined, filePath);
         }}
@@ -157,6 +169,11 @@ export function RightWorkbenchHost({
         }
         onSendDiffCommentsToAgent={onSendPrompt}
         onRequestArtifactTweak={onSendPrompt}
+        onAttachBrowserAnnotation={(payload) => {
+          store.insertIntoComposer(agentId, payload.formattedText, 'append', [payload.image]);
+        }}
+        developerDiagnosticsEnabled={developerDiagnosticsEnabled}
+        labsSwarmEnabled={labsSwarmEnabled}
         fileTree={drawerSlice.fileTree}
         onLoadFileTree={async (subPath) => {
           await store.loadWorkspaceTree(agentId, subPath);

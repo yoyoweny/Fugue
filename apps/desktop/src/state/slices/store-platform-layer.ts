@@ -4,6 +4,7 @@ import type {
   AgentInstanceSummary,
   BridgeConfigureRpcParams,
   BridgeStatusSummary,
+  ChatImageAttachment,
   CloudCompleteOAuthRpcParams,
   CloudConnectionStatus,
   CloudCreatePairTokenRpcResult,
@@ -338,8 +339,13 @@ export class WorkbenchStorePlatformLayer extends WorkbenchStoreWorkspaceLayer {
   toggleAgentUnread(agentId: string): boolean {
     return uiSlice.toggleAgentUnread(this.ctx, agentId);
   }
-  insertIntoComposer(agentId: string, text: string, mode: 'append' | 'replace' = 'append'): void {
-    uiSlice.insertIntoComposer(this.ctx, agentId, text, mode);
+  insertIntoComposer(
+    agentId: string,
+    text: string,
+    mode: 'append' | 'replace' = 'append',
+    images?: readonly ChatImageAttachment[]
+  ): void {
+    uiSlice.insertIntoComposer(this.ctx, agentId, text, mode, images);
   }
   setComposerDraft(key: string, text: string): void {
     uiSlice.setComposerDraft(this.ctx, key, text);

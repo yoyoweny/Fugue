@@ -31,6 +31,7 @@ export interface UseComposerDraftStateParams {
     text: string;
     nonce: number;
     mode?: 'append' | 'replace';
+    images?: ChatImageAttachment[];
   } | null;
   onConsumeComposerInsert?: () => void;
   composerFocusNonce: number;
@@ -322,15 +323,23 @@ export function useComposerDraftState({
     consumedInsertNonceRef.current = pendingComposerInsert.nonce;
     const isReplace = pendingComposerInsert.mode === 'replace';
     const snippet = isReplace ? pendingComposerInsert.text : pendingComposerInsert.text.trim();
-    if (isReplace || snippet) {
-      const targetKey = `agent:${pendingComposerInsert.agentId}`;
-      setDraftForKey(targetKey, (prev) => {
-        if (isReplace) {
-          return snippet;
-        }
-        const existing = prev.trim();
-        return existing ? `${prev.trimEnd()}\n\n${snippet}` : snippet;
-      });
+    const insertedImages = pendingComposerInsert.images ?? [];
+    const targetKey = `agent:${pendingComposerInsert.agentId}`;
+    if (insertedImages.length > 0) {
+      setAttachmentsForKey(targetKey, (prev) =>
+        [...prev, ...insertedImages].slice(0, MAX_IMAGE_ATTACHMENTS)
+      );
+    }
+    if (isReplace || snippet || insertedImages.length > 0) {
+      if (isReplace || snippet) {
+        setDraftForKey(targetKey, (prev) => {
+          if (isReplace) {
+            return snippet;
+          }
+          const existing = prev.trim();
+          return existing ? `${prev.trimEnd()}\n\n${snippet}` : snippet;
+        });
+      }
       setSubmitError(null);
       window.requestAnimationFrame(() => {
         const el = composerRef.current;
@@ -342,7 +351,7 @@ export function useComposerDraftState({
       });
     }
     onConsumeComposerInsert?.();
-  }, [pendingComposerInsert, activeAgent, composerRef, onConsumeComposerInsert, setDraftForKey, setSubmitError]);
+  }, [pendingComposerInsert, activeAgent, composerRef, onConsumeComposerInsert, setAttachmentsForKey, setDraftForKey, setSubmitError]);
 
   const lastHandledFocusNonceRef = useRef(composerFocusNonce);
   useEffect(() => {

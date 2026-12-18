@@ -100,6 +100,7 @@ export interface ChatStageProps {
     text: string;
     nonce: number;
     mode?: 'append' | 'replace';
+    images?: ChatImageAttachment[];
   } | null;
   onConsumeComposerInsert?: () => void;
   previousDraft?: string;

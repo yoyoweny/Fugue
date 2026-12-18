@@ -1,4 +1,4 @@
-import type { AgentInstanceSummary } from '@fugue/protocol';
+import type { AgentInstanceSummary, ChatImageAttachment } from '@fugue/protocol';
 import {
   omitRecordKey,
   sortAgentsWithPinnedFirst,
@@ -154,10 +154,12 @@ export function insertIntoComposer(
   ctx: WorkbenchStoreContext,
   agentId: string,
   text: string,
-  mode: 'append' | 'replace' = 'append'
+  mode: 'append' | 'replace' = 'append',
+  images?: readonly ChatImageAttachment[]
 ): void {
   const trimmed = mode === 'replace' ? text : text.trim();
-  if (!agentId || (!trimmed && mode !== 'replace')) {
+  const validImages = images && images.length > 0 ? [...images] : undefined;
+  if (!agentId || (!trimmed && mode !== 'replace' && !validImages)) {
     return;
   }
   const nonce = ctx.nextComposerInsertNonce();
@@ -176,7 +178,8 @@ export function insertIntoComposer(
       agentId,
       text: trimmed,
       nonce,
-      mode
+      mode,
+      ...(validImages ? { images: validImages } : {})
     }
   }));
 }

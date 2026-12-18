@@ -205,6 +205,7 @@ export interface WorkbenchState extends WorkbenchDataset {
     text: string;
     nonce: number;
     mode?: 'append' | 'replace';
+    images?: ChatImageAttachment[];
   } | null;
   draftsByKey: Record<string, string>;
   /** Unsent image & file attachments per composer key (`agent:<id>` / `draft:*`), persisted across restarts. */
