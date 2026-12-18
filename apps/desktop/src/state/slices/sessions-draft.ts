@@ -1,0 +1,197 @@
+import {
+  normalizeExecutionPermissionMode,
+  normalizeReasoningEffort,
+  type AgentEngineType,
+  type ExecutionPermissionMode,
+  type ReasoningEffortLevel,
+  type WorkspaceIsolationMode
+} from '@fugue/protocol';
+import { resolveActiveThinkingCapability } from '../helpers/model-capabilities';
+import type { WorkbenchStoreContext } from './context';
+import { GENERAL_PROJECT_ID } from './types';
+
+export { submitDraftPrompt } from './sessions-draft-submit';
+
+export function startNewChatDraft(
+  ctx: WorkbenchStoreContext,
+  projectId?: string | null
+): void {
+  const defaults = ctx.resolveDefaultAgentSpec();
+  const targetProjectId =
+    projectId && projectId.trim().length > 0 && projectId !== GENERAL_PROJECT_ID
+      ? projectId.trim()
+      : null;
+  const cachedGit = targetProjectId ? ctx.getState().projectGitById[targetProjectId] : undefined;
+
+  ctx.setState((prev) => ({
+    ...prev,
+    activeAgentId: '',
+    activeProjectId: targetProjectId ?? '',
+    activeMainView: 'chat',
+    activeTab: 'chat',
+    inspectorOpen: false,
+    newChatDraft: {
+      projectId: targetProjectId,
+      baseBranch: cachedGit?.isGitRepo
+        ? (cachedGit.currentBranch ?? cachedGit.branches[0] ?? null)
+        : null,
+      isolationMode: 'shared_tree',
+      engineType: defaults.engineType,
+      modelId: defaults.modelId,
+      reasoningEffort: 'default'
+    }
+  }));
+
+  if (targetProjectId) {
+    void ctx.inspectProjectGit(targetProjectId, true);
+  }
+}
+
+export function setDraftProject(ctx: WorkbenchStoreContext, projectId: string | null): void {
+  const targetProjectId =
+    projectId && projectId.trim().length > 0 && projectId !== GENERAL_PROJECT_ID
+      ? projectId.trim()
+      : null;
+  const cachedGit = targetProjectId ? ctx.getState().projectGitById[targetProjectId] : undefined;
+
+  ctx.setState((prev) => {
+    if (!prev.newChatDraft) {
+      return prev;
+    }
+    return {
+      ...prev,
+      activeAgentId: '',
+      activeProjectId: targetProjectId ?? '',
+      activeMainView: 'chat',
+      activeTab: 'chat',
+      inspectorOpen: false,
+      newChatDraft: {
+        ...prev.newChatDraft,
+        projectId: targetProjectId,
+        baseBranch: cachedGit?.isGitRepo
+          ? (cachedGit.currentBranch ?? cachedGit.branches[0] ?? null)
+          : null,
+        isolationMode: targetProjectId ? prev.newChatDraft.isolationMode : 'shared_tree'
+      }
+    };
+  });
+
+  if (targetProjectId) {
+    void ctx.inspectProjectGit(targetProjectId, true);
+  }
+}
+
+export function setDraftBranch(ctx: WorkbenchStoreContext, branch: string | null): void {
+  ctx.setState((prev) => {
+    if (!prev.newChatDraft) {
+      return prev;
+    }
+    return {
+      ...prev,
+      newChatDraft: {
+        ...prev.newChatDraft,
+        baseBranch: branch && branch.trim().length > 0 ? branch.trim() : null
+      }
+    };
+  });
+}
+
+export function setDraftIsolationMode(
+  ctx: WorkbenchStoreContext,
+  isolationMode: WorkspaceIsolationMode
+): void {
+  ctx.setState((prev) => {
+    if (!prev.newChatDraft) {
+      return prev;
+    }
+    return {
+      ...prev,
+      newChatDraft: {
+        ...prev.newChatDraft,
+        isolationMode
+      }
+    };
+  });
+}
+
+export function setDraftModel(
+  ctx: WorkbenchStoreContext,
+  engineType: AgentEngineType,
+  modelId: string
+): void {
+  const cleanModelId = modelId.trim();
+  if (!cleanModelId) {
+    return;
+  }
+  ctx.setState((prev) => {
+    if (!prev.newChatDraft) {
+      return prev;
+    }
+    const cap = resolveActiveThinkingCapability(
+      engineType,
+      cleanModelId,
+      prev.models,
+      prev.configuredModels
+    );
+    const currentEffort = prev.newChatDraft.reasoningEffort;
+    const nextEffort: ReasoningEffortLevel =
+      cap.mode === 'effort_levels' &&
+      (currentEffort === 'default' || cap.efforts.includes(currentEffort))
+        ? currentEffort
+        : 'default';
+    return {
+      ...prev,
+      newChatDraft: {
+        ...prev.newChatDraft,
+        engineType,
+        modelId: cleanModelId,
+        reasoningEffort: nextEffort
+      }
+    };
+  });
+}
+
+export function setDraftReasoningEffort(
+  ctx: WorkbenchStoreContext,
+  effort: ReasoningEffortLevel
+): void {
+  const normalized = normalizeReasoningEffort(effort) ?? 'default';
+  ctx.setState((prev) => {
+    if (!prev.newChatDraft) {
+      return prev;
+    }
+    return {
+      ...prev,
+      newChatDraft: {
+        ...prev.newChatDraft,
+        reasoningEffort: normalized
+      }
+    };
+  });
+}
+
+export function setDraftPermissionMode(
+  ctx: WorkbenchStoreContext,
+  mode?: ExecutionPermissionMode
+): void {
+  const normalized = mode !== undefined ? normalizeExecutionPermissionMode(mode) : undefined;
+  ctx.setState((prev) => {
+    if (!prev.newChatDraft) {
+      return prev;
+    }
+    return {
+      ...prev,
+      newChatDraft: {
+        ...prev.newChatDraft,
+        ...(normalized !== undefined ? { permissionMode: normalized } : { permissionMode: undefined })
+      }
+    };
+  });
+}
+
+export function cancelNewChatDraft(ctx: WorkbenchStoreContext): void {
+  ctx.setState((prev) => ({
+    ...prev,
+    newChatDraft: null
+  }));
+}

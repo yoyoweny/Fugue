@@ -1,0 +1,231 @@
+import {
+  normalizeExecutionPermissionMode,
+  normalizeReasoningEffort,
+  type AgentInstanceSummary,
+  type ChatFileAttachment,
+  type ChatImageAttachment,
+  type ReasoningEffortLevel,
+  type WorkspaceIsolationMode
+} from '@fugue/protocol';
+import {
+  cloneAttachments,
+  cloneFileAttachments,
+  deriveAgentTitleFromPrompt
+} from '../helpers/interaction-and-utils';
+import { omitRecordKey, STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
+import type { WorkbenchTabId } from '../workbench-types';
+import type { WorkbenchStoreContext } from './context';
+import { GENERAL_PROJECT_ID, type ActiveMainView } from './types';
+
+export async function submitDraftPrompt(
+  ctx: WorkbenchStoreContext,
+  text: string,
+  options?: {
+    attachments?: readonly ChatImageAttachment[];
+    fileAttachments?: readonly ChatFileAttachment[];
+  }
+): Promise<void> {
+  const prompt = text.trim();
+  const clonedAttachments = cloneAttachments(options?.attachments);
+  const clonedFileAttachments = cloneFileAttachments(options?.fileAttachments);
+  if (
+    !prompt &&
+    (!clonedAttachments || clonedAttachments.length === 0) &&
+    (!clonedFileAttachments || clonedFileAttachments.length === 0)
+  ) {
+    return;
+  }
+  const draft = ctx.getState().newChatDraft;
+  if (!draft) {
+    await ctx.sendPrompt(prompt, {
+      ...(clonedAttachments ? { attachments: clonedAttachments } : {}),
+      ...(clonedFileAttachments ? { fileAttachments: clonedFileAttachments } : {})
+    });
+    return;
+  }
+
+  // P1-07: Atomically snapshot the submitted draft parameters BEFORE any async `await`
+  // so switching projects/chats mid-flight NEVER hijacks the target project or drops
+  // the user's newly selected draft.
+  const draftIdentity = draft;
+  const draftSnapshot = {
+    projectId: draft.projectId,
+    baseBranch: draft.baseBranch,
+    isolationMode: draft.isolationMode,
+    engineType: draft.engineType,
+    modelId: draft.modelId,
+    reasoningEffort: normalizeReasoningEffort(draft.reasoningEffort) ?? 'default',
+    permissionMode: normalizeExecutionPermissionMode(draft.permissionMode),
+    swarmMode: Boolean(draft.swarmMode)
+  };
+
+  let gitInfo = draftSnapshot.projectId
+    ? ctx.getState().projectGitById[draftSnapshot.projectId]
+    : undefined;
+  if (draftSnapshot.projectId && !gitInfo) {
+    gitInfo = await ctx.inspectProjectGit(draftSnapshot.projectId);
+  }
+
+  const title =
+    deriveAgentTitleFromPrompt(
+      prompt ||
+        (clonedAttachments?.length
+          ? clonedAttachments[0]?.fileName ?? 'Image'
+          : clonedFileAttachments?.length
+            ? clonedFileAttachments[0]?.fileName ?? 'File'
+            : ''),
+      24
+    ) || ctx.getDefaultChatTitle();
+  const isGitRepo = Boolean(gitInfo?.isGitRepo);
+  const canUseWorktree = isGitRepo && gitInfo?.worktreeSupported !== false;
+  const resolvedBaseBranch = isGitRepo
+    ? draftSnapshot.baseBranch && gitInfo?.branches.includes(draftSnapshot.baseBranch)
+      ? draftSnapshot.baseBranch
+      : (draftSnapshot.baseBranch ?? gitInfo?.currentBranch ?? gitInfo?.branches[0] ?? undefined)
+    : undefined;
+
+  const currentState = ctx.getState();
+  const client = ctx.getClient();
+  const defaults = ctx.resolveDefaultAgentSpec();
+  const engineType = draftSnapshot.engineType ?? defaults.engineType;
+  const modelId = draftSnapshot.modelId.trim() || defaults.modelId;
+
+  let created: AgentInstanceSummary;
+  if (!draftSnapshot.projectId) {
+    if (currentState.connectionMode === 'live' && client) {
+      created = await client.createStandaloneChat({
+        displayName: title,
+        engineType,
+        modelId,
+        reasoningEffort: draftSnapshot.reasoningEffort,
+        ...(draftSnapshot.permissionMode !== undefined
+          ? { permissionMode: draftSnapshot.permissionMode }
+          : {})
+      });
+    } else {
+      created = {
+        agentId: `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        projectId: GENERAL_PROJECT_ID,
+        displayName: title,
+        engineType,
+        modelId,
+        isolationMode: 'shared_tree',
+        ...(draftSnapshot.permissionMode !== undefined
+          ? { permissionMode: draftSnapshot.permissionMode }
+          : {}),
+        lifecycleState: 'WAITING',
+        createdAt: Date.now()
+      };
+    }
+  } else {
+    const targetProjectId = draftSnapshot.projectId;
+    const effectiveIsolation: WorkspaceIsolationMode = canUseWorktree
+      ? draftSnapshot.isolationMode
+      : 'shared_tree';
+    if (currentState.connectionMode === 'live' && client) {
+      created = await client.createAgent({
+        projectId: targetProjectId,
+        displayName: title,
+        engineType,
+        modelId,
+        isolationMode: effectiveIsolation,
+        ...(resolvedBaseBranch ? { baseBranch: resolvedBaseBranch } : {}),
+        reasoningEffort: draftSnapshot.reasoningEffort,
+        ...(draftSnapshot.permissionMode !== undefined
+          ? { permissionMode: draftSnapshot.permissionMode }
+          : {})
+      });
+    } else {
+      const slug =
+        title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 18) || 'agent';
+      created = {
+        agentId: `agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        projectId: targetProjectId,
+        displayName: title,
+        engineType,
+        modelId,
+        isolationMode: effectiveIsolation,
+        ...(resolvedBaseBranch ? { baseBranch: resolvedBaseBranch } : {}),
+        ...(effectiveIsolation === 'git_worktree'
+          ? { worktreeBranch: `ca/${targetProjectId.replace(/^proj[-_]?/, '').slice(0, 10)}/${slug}` }
+          : {}),
+        reasoningEffort: draftSnapshot.reasoningEffort,
+        ...(draftSnapshot.permissionMode !== undefined
+          ? { permissionMode: draftSnapshot.permissionMode }
+          : {}),
+        lifecycleState: 'WAITING',
+        createdAt: Date.now()
+      };
+    }
+  }
+
+  const nextEffortMap: Record<string, ReasoningEffortLevel> = {
+    ...ctx.getState().reasoningEffortByAgent,
+    [created.agentId]: draftSnapshot.reasoningEffort
+  };
+  writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
+
+  ctx.setState((prev) => {
+    const stillOnSubmittedDraft =
+      prev.newChatDraft === draftIdentity ||
+      (prev.newChatDraft !== null &&
+        prev.newChatDraft.projectId === draftSnapshot.projectId &&
+        prev.activeAgentId === '');
+    return {
+      ...prev,
+      agents: [...prev.agents.filter((a) => a.agentId !== created.agentId), created],
+      projects: prev.projects.filter((p) => p.projectId !== GENERAL_PROJECT_ID),
+      reasoningEffortByAgent: nextEffortMap,
+      ...(draftSnapshot.swarmMode
+        ? {
+            swarmModeByAgent: {
+              ...prev.swarmModeByAgent,
+              [created.agentId]: true
+            }
+          }
+        : {}),
+      ...(stillOnSubmittedDraft
+        ? {
+            activeProjectId: created.projectId === GENERAL_PROJECT_ID ? '' : created.projectId,
+            activeAgentId: created.agentId,
+            newChatDraft: null,
+            activeMainView: 'chat' as ActiveMainView,
+            activeTab: 'chat' as WorkbenchTabId,
+            selectedInspectorTurnId: undefined
+          }
+        : {})
+    };
+  });
+
+  if (ctx.getState().connectionMode === 'live' && ctx.getClient()) {
+    ctx.connectProjectStream(created.projectId);
+  }
+
+  const draftComposerKey = draftSnapshot.projectId
+    ? `draft:project:${draftSnapshot.projectId}`
+    : 'draft:standalone';
+  const inheritedRemoteTarget = ctx.getState().remoteTargetByKey[draftComposerKey];
+  ctx.setState((prev) => ({
+    ...prev,
+    draftsByKey: omitRecordKey(prev.draftsByKey, draftComposerKey),
+    unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, draftComposerKey),
+    remoteTargetByKey: inheritedRemoteTarget
+      ? {
+          ...omitRecordKey(prev.remoteTargetByKey, draftComposerKey),
+          [`agent:${created.agentId}`]: inheritedRemoteTarget
+        }
+      : omitRecordKey(prev.remoteTargetByKey, draftComposerKey)
+  }));
+
+  await ctx.sendPrompt(prompt, {
+    agentId: created.agentId,
+    projectId: created.projectId,
+    swarmMode: draftSnapshot.swarmMode,
+    ...(clonedAttachments ? { attachments: clonedAttachments } : {}),
+    ...(clonedFileAttachments ? { fileAttachments: clonedFileAttachments } : {})
+  });
+}

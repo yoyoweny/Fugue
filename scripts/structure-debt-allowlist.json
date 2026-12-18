@@ -25,16 +25,6 @@
     "apps/desktop/src/components/SwarmHiveGraph.tsx": 1000,
     "apps/desktop/src/components/TerminalPane.tsx": 480,
     "apps/desktop/src/components/ui/QrCodeSvg.tsx": 589,
-    "apps/desktop/src/i18n/index.ts": 2798,
-    "apps/desktop/src/services/daemon-client.ts": 1775,
-    "apps/desktop/src/services/desktop-bridge.ts": 484,
-    "apps/desktop/src/services/native-workbench-client.ts": 790,
-    "apps/desktop/src/services/updater-client.ts": 539,
-    "apps/desktop/src/state/demo-data.ts": 1504,
-    "apps/desktop/src/state/inspector-metrics.ts": 643,
-    "apps/desktop/src/state/store-helpers.ts": 1349,
-    "apps/desktop/src/state/workbench-store.ts": 9139,
-    "apps/desktop/src/state/workspace-snapshot.ts": 665,
     "mobile/src/components/ConnectHostSheet.tsx": 906,
     "mobile/src/components/DiffViewerSheet.tsx": 652,
     "mobile/src/components/LeftDrawer.tsx": 1451,
@@ -73,7 +63,5 @@
   "knownStubs": [
     "mobile/src/screens/settings/VoiceHapticsScreen.tsx"
   ],
-  "knownLegacyDomainRefs": [
-    "apps/desktop/src/state/workbench-store.ts"
-  ]
+  "knownLegacyDomainRefs": []
 }

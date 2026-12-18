@@ -1,0 +1,292 @@
+import {
+  normalizeReasoningEffort,
+  type ChatFileAttachment,
+  type ChatImageAttachment,
+  type ExecutionMode,
+  type ReasoningEffortLevel
+} from '@fugue/protocol';
+import {
+  classifyRunError,
+  cloneAttachments,
+  cloneFileAttachments,
+  deriveAgentTitleFromPrompt,
+  generateClientId,
+  hasSwarmSlashPrefix,
+  isGenericAgentTitle,
+  resolveInteractionScopedKey
+} from '../helpers/interaction-and-utils';
+import { clampEffortForCapability } from '../helpers/model-capabilities';
+import { omitRecordKey } from '../helpers/preferences-storage';
+import type { ChatTurnMessage } from '../workbench-types';
+import type { WorkbenchStoreContext } from './context';
+import { GENERAL_PROJECT_ID, type SendPromptOptions } from './types';
+
+export async function sendPrompt(
+  ctx: WorkbenchStoreContext,
+  text: string,
+  options?: SendPromptOptions
+): Promise<void> {
+  const prompt = text.trim();
+  const clonedAttachments = cloneAttachments(options?.attachments);
+  const clonedFileAttachments = cloneFileAttachments(options?.fileAttachments);
+  if (
+    !prompt &&
+    (!clonedAttachments || clonedAttachments.length === 0) &&
+    (!clonedFileAttachments || clonedFileAttachments.length === 0)
+  ) {
+    return;
+  }
+
+  let targetAgentId = options?.agentId?.trim() || ctx.getState().activeAgentId;
+  if (!targetAgentId) {
+    await ctx.createStandaloneChat();
+    targetAgentId = ctx.getState().activeAgentId;
+  }
+
+  const state = ctx.getState();
+  const { connectionMode } = state;
+  if (!targetAgentId) {
+    return;
+  }
+
+  const activeAgent = state.agents.find((a) => a.agentId === targetAgentId);
+  const activeChoices = state.pendingChoicesByAgent[targetAgentId] ?? [];
+  const hasAnyAttachments =
+    (clonedAttachments && clonedAttachments.length > 0) ||
+    (clonedFileAttachments && clonedFileAttachments.length > 0);
+  if (activeChoices.length > 0 && prompt.length > 0 && !hasAnyAttachments) {
+    await ctx.submitUserChoice(targetAgentId, resolveInteractionScopedKey(activeChoices[0]!), {
+      selectedOptionIds: [],
+      customText: prompt
+    });
+    ctx.setState((prev) => ({
+      ...prev,
+      draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${targetAgentId}`),
+      previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, targetAgentId)
+    }));
+    return;
+  }
+
+  const isAwaitingApprovalSteer =
+    activeAgent?.lifecycleState === 'AWAITING_APPROVAL' ||
+    state.approvals.some((a) => a.agentId === targetAgentId && a.status === 'pending');
+  const isMidRunSteer = activeAgent?.lifecycleState === 'WORKING' || isAwaitingApprovalSteer;
+
+  const targetProjectId =
+    options?.projectId?.trim() ||
+    activeAgent?.projectId ||
+    state.activeProjectId ||
+    GENERAL_PROJECT_ID;
+  const swarmMode =
+    options?.swarmMode === true ||
+    hasSwarmSlashPrefix(prompt) ||
+    Boolean(state.swarmModeByAgent[targetAgentId]);
+  const executionMode: ExecutionMode =
+    options?.executionMode ?? state.executionModeByAgent[targetAgentId] ?? 'build';
+
+  if (activeAgent && isGenericAgentTitle(activeAgent.displayName)) {
+    const autoTitle = deriveAgentTitleFromPrompt(
+      prompt ||
+        (clonedAttachments?.length
+          ? clonedAttachments[0]?.fileName ?? 'Image'
+          : clonedFileAttachments?.length
+            ? clonedFileAttachments[0]?.fileName ?? 'File'
+            : ''),
+      24
+    );
+    if (autoTitle.length > 0) {
+      void ctx.renameAgent(targetAgentId, autoTitle).catch(() => undefined);
+    }
+  }
+
+  const agentMessages = state.messages.filter((m) => m.agentId === targetAgentId);
+  const nextTurn = agentMessages.reduce((max, item) => Math.max(max, item.turn), 0) + 1;
+  const rawEffort: ReasoningEffortLevel =
+    normalizeReasoningEffort(
+      state.reasoningEffortByAgent[targetAgentId] ?? activeAgent?.reasoningEffort
+    ) ?? 'default';
+  const reasoningEffort = activeAgent
+    ? clampEffortForCapability(
+        activeAgent.engineType,
+        activeAgent.modelId,
+        rawEffort,
+        state.models,
+        state.configuredModels
+      )
+    : rawEffort;
+
+  const runId = generateClientId('run');
+  const clientMessageId = generateClientId('user');
+  if (!isMidRunSteer) {
+    ctx.promptByRunId.set(runId, prompt);
+  }
+
+  const startedAt = Date.now();
+  const userMsg: ChatTurnMessage = {
+    id: clientMessageId,
+    projectId: targetProjectId,
+    agentId: targetAgentId,
+    runId,
+    role: 'user',
+    kind: 'chat',
+    turn: nextTurn,
+    text: prompt,
+    ...(clonedAttachments && clonedAttachments.length > 0
+      ? { attachments: clonedAttachments }
+      : {}),
+    ...(clonedFileAttachments && clonedFileAttachments.length > 0
+      ? { fileAttachments: clonedFileAttachments }
+      : {}),
+    createdAt: startedAt
+  };
+
+  ctx.setState((prev) => ({
+    ...prev,
+    messages: [...prev.messages, userMsg],
+    draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${targetAgentId}`),
+    unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, `agent:${targetAgentId}`),
+    previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, targetAgentId),
+    agents: prev.agents.map((a) =>
+      a.agentId === targetAgentId ? { ...a, lifecycleState: 'WORKING' } : a
+    ),
+    ...(isAwaitingApprovalSteer
+      ? {
+          approvals: prev.approvals.map((a) =>
+            a.agentId === targetAgentId && a.status === 'pending'
+              ? {
+                  ...a,
+                  status: 'rejected',
+                  feedback: `Superseded by new user instruction: ${prompt}`
+                }
+              : a
+          )
+        }
+      : {}),
+    agentActivityById: isMidRunSteer
+      ? {
+          ...prev.agentActivityById,
+          [targetAgentId]: prev.agentActivityById[targetAgentId] ?? {
+            phase: 'connecting',
+            startedAt
+          }
+        }
+      : {
+          ...prev.agentActivityById,
+          [targetAgentId]: { phase: 'connecting', startedAt }
+        }
+  }));
+
+  const client = ctx.getClient();
+  if (connectionMode === 'live' && client) {
+    const activeRemoteTarget = ctx.getState().remoteTargetByKey[`agent:${targetAgentId}`];
+    if (activeRemoteTarget) {
+      await ctx.dispatchPromptViaRemoteHost({
+        target: activeRemoteTarget,
+        localProjectId: targetProjectId,
+        localAgentId: targetAgentId,
+        prompt,
+        runId,
+        nextTurn
+      });
+      return;
+    }
+    ctx.connectProjectStream(targetProjectId);
+    try {
+      const sendResult = await client.sendSessionPrompt({
+        projectId: targetProjectId,
+        agentId: targetAgentId,
+        prompt,
+        runId,
+        clientMessageId,
+        reasoningEffort,
+        executionMode,
+        ...(activeAgent?.permissionMode !== undefined
+          ? { permissionMode: activeAgent.permissionMode }
+          : {}),
+        ...(swarmMode ? { swarmMode: true } : {}),
+        ...(clonedAttachments && clonedAttachments.length > 0
+          ? { attachments: clonedAttachments }
+          : {}),
+        ...(clonedFileAttachments && clonedFileAttachments.length > 0
+          ? { fileAttachments: clonedFileAttachments }
+          : {})
+      });
+      if (sendResult && !sendResult.accepted) {
+        ctx.promptByRunId.delete(runId);
+        const detail = 'A previous turn is still running for this conversation.';
+        ctx.setState((prev) => ({
+          ...prev,
+          messages: prev.messages.filter((m) => m.id !== clientMessageId),
+          statusBanner: detail
+        }));
+      } else if (sendResult?.accepted && sendResult.runId && sendResult.runId !== runId) {
+        const serverRunId = sendResult.runId;
+        ctx.setState((prev) => ({
+          ...prev,
+          messages: prev.messages.map((m) =>
+            m.id === clientMessageId ? { ...m, runId: serverRunId } : m
+          )
+        }));
+      }
+    } catch (err) {
+      ctx.promptByRunId.delete(runId);
+      const detail = err instanceof Error ? err.message : String(err);
+      const classified = classifyRunError(detail);
+      if (isMidRunSteer) {
+        ctx.setState((prev) => ({
+          ...prev,
+          messages: prev.messages.filter((m) => m.id !== clientMessageId),
+          statusBanner: `Failed to steer active run: ${detail}`
+        }));
+      } else {
+        ctx.setState((prev) => ({
+          ...prev,
+          agents: prev.agents.map((a) =>
+            a.agentId === targetAgentId ? { ...a, lifecycleState: 'WAITING' } : a
+          ),
+          agentActivityById: omitRecordKey(prev.agentActivityById, targetAgentId),
+          messages: [
+            ...prev.messages,
+            {
+              id: generateClientId('err'),
+              projectId: targetProjectId,
+              agentId: targetAgentId,
+              runId,
+              role: 'system',
+              kind: 'error',
+              turn: nextTurn,
+              text: detail,
+              errorDetail: detail,
+              isCredentialError: classified.isCredentialError,
+              errorCode: classified.errorCode,
+              failedPrompt: prompt,
+              createdAt: Date.now()
+            }
+          ],
+          statusBanner: `Failed to send prompt: ${detail}`
+        }));
+        if (classified.errorCode === 'auth_rejected') {
+          void ctx.refreshRuntimeSettings();
+        }
+      }
+    }
+    return;
+  }
+
+  if (!isMidRunSteer) {
+    ctx.simulateDemoStreamingTurn(targetProjectId, targetAgentId, nextTurn, prompt, runId);
+  }
+}
+
+export async function sendChatMessage(
+  ctx: WorkbenchStoreContext,
+  promptText: string,
+  options?: {
+    swarmMode?: boolean;
+    executionMode?: ExecutionMode;
+    attachments?: readonly ChatImageAttachment[];
+    fileAttachments?: readonly ChatFileAttachment[];
+  }
+): Promise<void> {
+  return sendPrompt(ctx, promptText, options);
+}
