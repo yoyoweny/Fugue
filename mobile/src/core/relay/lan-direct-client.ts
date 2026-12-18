@@ -19,7 +19,11 @@ import type {
   SwarmSessionSnapshot,
   WorkspaceGitDiffRpcResult
 } from '@fugue/protocol';
-import { readUniversalSseEvents } from '../direct/sse-parser';
+import {
+  openProgressiveXhrSse,
+  readUniversalSseEvents,
+  type ParsedSseEvent
+} from '../direct/sse-parser';
 import type { LanHostRecord } from '../mobile-types';
 import type {
   LanDirectClientOptions,
@@ -30,10 +34,12 @@ import type {
 
 export class LanDirectClient {
   private readonly fetchImpl: MobileFetchLike;
+  private readonly hasCustomFetch: boolean;
   private readonly nowFn: () => number;
   private rpcCounter = 0;
 
   constructor(options?: LanDirectClientOptions) {
+    this.hasCustomFetch = Boolean(options?.fetchImpl);
     this.fetchImpl =
       options?.fetchImpl ?? ((url, init) => fetch(url, init) as Promise<MobileFetchResponseLike>);
     this.nowFn = options?.now ?? Date.now;
@@ -266,10 +272,24 @@ export class LanDirectClient {
     const controller = new AbortController();
     let closed = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let xhrHandle: { close: () => void } | null = null;
     let cursorSeq = Math.max(0, params.lastSeenSeq ?? 0);
 
+    const handleSseFrame = (frame: ParsedSseEvent): void => {
+      if (!frame.data || frame.data === '[DONE]') return;
+      try {
+        const parsed = JSON.parse(frame.data) as EventEnvelope;
+        if (parsed && typeof parsed === 'object' && typeof parsed.seq === 'number') {
+          if (parsed.seq > cursorSeq) cursorSeq = parsed.seq;
+          onEvent(parsed);
+        }
+      } catch {
+        // Skip keepalive or non-envelope frames.
+      }
+    };
+
     const startRpcFallback = (): void => {
-      if (closed) return;
+      if (closed || pollTimer !== null) return;
       const pollOnce = async (): Promise<void> => {
         if (closed) return;
         try {
@@ -308,28 +328,38 @@ export class LanDirectClient {
       if (endpoint.token.trim()) {
         headers.Authorization = `Bearer ${endpoint.token.trim()}`;
       }
+      const eventsUrl = `${baseUrl}/events?${query.toString()}`;
+
+      if (!this.hasCustomFetch && typeof XMLHttpRequest !== 'undefined') {
+        xhrHandle = openProgressiveXhrSse(eventsUrl, {
+          headers,
+          signal: controller.signal,
+          onEvent: (frame) => {
+            if (!closed) handleSseFrame(frame);
+          },
+          onError: () => {
+            if (!closed && !controller.signal.aborted) startRpcFallback();
+          },
+          onClose: () => {
+            if (!closed && !controller.signal.aborted) startRpcFallback();
+          }
+        });
+        return;
+      }
+
       try {
-        const res = await this.fetchImpl(`${baseUrl}/events?${query.toString()}`, {
+        const res = await this.fetchImpl(eventsUrl, {
           method: 'GET',
           headers,
           signal: controller.signal
         });
-        if (!res.ok) {
+        if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
           startRpcFallback();
           return;
         }
         for await (const frame of readUniversalSseEvents(res, controller.signal)) {
           if (closed) break;
-          if (!frame.data || frame.data === '[DONE]') continue;
-          try {
-            const parsed = JSON.parse(frame.data) as EventEnvelope;
-            if (parsed && typeof parsed === 'object' && typeof parsed.seq === 'number') {
-              if (parsed.seq > cursorSeq) cursorSeq = parsed.seq;
-              onEvent(parsed);
-            }
-          } catch {
-            // Skip keepalive or non-envelope frames.
-          }
+          handleSseFrame(frame);
         }
       } catch {
         if (!closed && !controller.signal.aborted) {
@@ -343,6 +373,8 @@ export class LanDirectClient {
     return {
       close: () => {
         closed = true;
+        xhrHandle?.close();
+        xhrHandle = null;
         if (pollTimer !== null) {
           clearTimeout(pollTimer);
           pollTimer = null;

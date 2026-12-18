@@ -1995,5 +1995,55 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
         'wss://custom-sync.example.org/v1/relay?deviceId=mob_custom_1&token=jwt_custom'
       );
     });
+
+    it('streams split LAN SSE chunks progressively via openProgressiveXhrSse while readyState=3 before EOF', async () => {
+      const { openProgressiveXhrSse } = await import('./direct/sse-parser');
+      type XhrMock = import('./direct/sse-parser').ProgressiveXhrLike;
+      const frames: Array<{ event?: string; data: string }> = [];
+      let aborted = false;
+      const holder: { xhr?: XhrMock } = {};
+
+      const handle = openProgressiveXhrSse('http://127.0.0.1:19877/events', {
+        headers: { Authorization: 'Bearer lan_tok' },
+        xhrFactory: () => {
+          const mock: XhrMock = {
+            readyState: 0,
+            status: 0,
+            responseText: '',
+            onreadystatechange: null,
+            onprogress: null,
+            onerror: null,
+            open() {
+              this.readyState = 1;
+            },
+            setRequestHeader() {},
+            send() {},
+            abort() {
+              aborted = true;
+            }
+          };
+          holder.xhr = mock;
+          return mock;
+        },
+        onEvent: (ev) => frames.push(ev)
+      });
+
+      expect(holder.xhr).toBeDefined();
+      const xhr = holder.xhr!;
+      xhr.readyState = 3;
+      xhr.status = 200;
+      xhr.responseText = 'data: {"seq":1,"type":"plan.updated"}\n\ndata: {"seq":2';
+      xhr.onprogress?.();
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.data).toBe('{"seq":1,"type":"plan.updated"}');
+
+      xhr.responseText += ',"type":"tool.approval_required"}\n\n';
+      xhr.onprogress?.();
+      expect(frames).toHaveLength(2);
+      expect(frames[1]?.data).toBe('{"seq":2,"type":"tool.approval_required"}');
+
+      handle.close();
+      expect(aborted).toBe(true);
+    });
   });
 });
