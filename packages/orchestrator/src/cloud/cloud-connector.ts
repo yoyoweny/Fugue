@@ -109,7 +109,10 @@ export class CloudConnector {
       setLastError: (err) => {
         this.lastError = err;
       },
-      ensureRelayConnected: () => this.relayTunnel.ensureRelayConnected(),
+      ensureRelayConnected: async () => {
+        await this.relayTunnel.ensureRelayConnected();
+        await this.relayTunnel.notifyCapabilitiesChanged();
+      },
       buildStatusSnapshot: () => this.buildStatusSnapshot(),
       onStandaloneSessionSynced: options.onStandaloneSessionSynced,
       onModelConfigSynced: options.onModelConfigSynced
@@ -222,7 +225,8 @@ export class CloudConnector {
       lastSeenAt: this.stateStore.calibratedNowMs(),
       activeRunCount,
       engines,
-      appVersion: this.appVersion
+      appVersion: this.appVersion,
+      e2eeEnabled: this.syncEngine.isUnlocked()
     };
   }
 

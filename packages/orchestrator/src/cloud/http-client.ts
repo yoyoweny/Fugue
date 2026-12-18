@@ -93,7 +93,8 @@ export function normalizeRemoteDeviceSummary(raw: unknown): CloudDeviceSummary |
     engines: Array.isArray(raw.engines) ? (raw.engines as CloudDeviceEngineCapability[]) : [],
     ...(typeof raw.appVersion === 'string' && raw.appVersion.trim()
       ? { appVersion: raw.appVersion.trim() }
-      : {})
+      : {}),
+    ...(typeof raw.e2eeEnabled === 'boolean' ? { e2eeEnabled: raw.e2eeEnabled } : {})
   };
 }
 

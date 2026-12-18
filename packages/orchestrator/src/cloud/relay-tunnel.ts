@@ -351,7 +351,8 @@ export class CloudRelayTunnel {
       isHostNode: self.isHostNode,
       activeRunCount: self.activeRunCount,
       engines: self.engines,
-      ...(self.appVersion !== undefined ? { appVersion: self.appVersion } : {})
+      ...(self.appVersion !== undefined ? { appVersion: self.appVersion } : {}),
+      ...(self.e2eeEnabled !== undefined ? { e2eeEnabled: self.e2eeEnabled } : {})
     });
   }
 

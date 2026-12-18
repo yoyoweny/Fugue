@@ -58,6 +58,7 @@ export interface CloudDeviceSummary {
   activeRunCount: number;
   engines: CloudDeviceEngineCapability[];
   appVersion?: string;
+  e2eeEnabled?: boolean;
 }
 
 export interface E2eeEncryptedEnvelope {
@@ -112,6 +113,7 @@ export type CloudRelayFrame =
       activeRunCount: number;
       engines: CloudDeviceEngineCapability[];
       appVersion?: string;
+      e2eeEnabled?: boolean;
     }
   | {
       type: 'relay.presence';
@@ -135,6 +137,7 @@ export type CloudRelayFrame =
       result?: unknown;
       error?: { code: number; message: string };
       encryptedPayload?: E2eeEncryptedEnvelope;
+      e2eeEnabled?: boolean;
     }
   | {
       type: 'relay.event';

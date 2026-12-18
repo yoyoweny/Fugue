@@ -227,6 +227,7 @@ export async function handleIncomingRelayFrame(
             sourceDeviceId: deviceId,
             targetDeviceId: frame.sourceDeviceId,
             ok: payload.ok,
+            e2eeEnabled: true,
             encryptedPayload: encryptE2eeEnvelope({
               payload,
               key: unlocked.key,
@@ -245,6 +246,7 @@ export async function handleIncomingRelayFrame(
           sourceDeviceId: deviceId,
           targetDeviceId: frame.sourceDeviceId,
           ok: payload.ok,
+          e2eeEnabled: Boolean(unlocked),
           ...(payload.result !== undefined ? { result: payload.result } : {}),
           ...(payload.error !== undefined ? { error: payload.error } : {})
         });
