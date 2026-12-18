@@ -130,7 +130,11 @@ export async function pairStoreWithDesktopQr(
   if (parsed.pairingToken) {
     const session = await store.cloudApi.redeemPairingToken(
       parsed.pairingToken,
-      store.snapshot.deviceName
+      store.snapshot.deviceName,
+      {
+        deviceId: store.snapshot.deviceId,
+        platform: store.snapshot.platform
+      }
     );
     applyAuthSession(store, session);
     if (parsed.targetDeviceId) {
@@ -238,6 +242,7 @@ export async function logoutStore(store: MobileStoreInternals): Promise<void> {
   store.updateSnapshot({
     authSession: null,
     e2eeUnlocked: false,
+    hostE2eeLockedByDeviceId: {},
     relayState: 'disconnected',
     accountDevices: [],
     hostDevices: nextHosts,

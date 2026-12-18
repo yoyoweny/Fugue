@@ -1,3 +1,4 @@
+import type { DerivedE2eeKeyMaterial } from '@fugue/client-core';
 import type {
   CloudDevicePlatform,
   CloudDeviceSummary,
@@ -73,10 +74,17 @@ export interface HostRelayClientOptions {
   baseReconnectMs?: number;
   maxReconnectMs?: number;
   getE2eePassphrase?: () => string | undefined;
+  resolveE2eeKey?: (passphrase: string, kdfSaltBase64: string) => Promise<DerivedE2eeKeyMaterial>;
   encryptOutboundRpc?: boolean;
   onStateChange?: (state: RelayConnectionState, error?: string) => void;
   onPresenceUpdate?: (devices: CloudDeviceSummary[]) => void;
   onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
+  onHostE2eeState?: (sourceDeviceId: string, e2eeEnabled: boolean) => void;
+  onEncryptedEventError?: (
+    sourceDeviceId: string,
+    reason: 'locked' | 'decrypt_failed',
+    error?: Error
+  ) => void;
   onSyncDelta?: (frame: Extract<CloudRelayFrame, { type: 'sync.delta' }>) => void;
   onServerTimeSample?: (serverTimeMs: number) => void;
   onSyncUpdated?: (frame: {

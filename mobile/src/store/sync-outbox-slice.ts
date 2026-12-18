@@ -7,7 +7,7 @@ import type {
   CloudSyncItemPushInput,
   CloudSyncItemRecord
 } from '@fugue/protocol';
-import { MOBILE_CLOUD_SYNC_DOMAINS } from '../core/mobile-types';
+import { MOBILE_CLOUD_SYNC_DOMAINS, POCKET_DIRECT_NODE_ID } from '../core/mobile-types';
 import {
   applyDecryptedConversationEventToStore,
   applyDecryptedLwwItemToStore
@@ -233,6 +233,14 @@ export async function flushAndPullStoreDeltasBestEffort(store: MobileStoreIntern
   }
 }
 
+function triggerPostUnlockRefreshAndFlush(store: MobileStoreInternals): void {
+  const nodeId = store.snapshot.selectedNodeId;
+  if (nodeId !== POCKET_DIRECT_NODE_ID && store.isHostReachable(nodeId)) {
+    void store.refreshHostWorkspace(nodeId, { silent: true }).catch(() => undefined);
+  }
+  void store.flushAndPullDeltasBestEffort().catch(() => undefined);
+}
+
 export async function unlockStoreE2eeAndSync(
   store: MobileStoreInternals,
   passphrase: string
@@ -243,10 +251,13 @@ export async function unlockStoreE2eeAndSync(
   }
 
   store.derivedKeyCache.clear();
-  const initialDerived = await getOrDeriveStoreKeyMaterial(store, passphrase, store.snapshot.kdfSaltBase64);
-  store.e2eePassphrase = passphrase;
 
   try {
+    if (!passphrase || passphrase.length === 0) {
+      throw new E2eeCryptoError('EMPTY_PASSPHRASE', 'Sync master passphrase cannot be empty');
+    }
+    store.e2eePassphrase = passphrase;
+
     await calibrateStoreClockWithServer(store).catch(() => undefined);
 
     let usedDeltaPipeline = false;
@@ -255,7 +266,7 @@ export async function unlockStoreE2eeAndSync(
       const pulled = await pullStoreRemoteDeltas(store);
       usedDeltaPipeline = true;
 
-      const activeSalt = pulled.canonicalSaltBase64 ?? initialDerived.kdfSaltBase64;
+      const activeSalt = pulled.canonicalSaltBase64 ?? store.snapshot.kdfSaltBase64;
       const activeKeyMat = await getOrDeriveStoreKeyMaterial(store, passphrase, activeSalt);
       store.updateSnapshot(
         { kdfSaltBase64: activeKeyMat.kdfSaltBase64, keyFingerprint: activeKeyMat.keyFingerprint },
@@ -268,6 +279,7 @@ export async function unlockStoreE2eeAndSync(
       store.recordLog('sync', 'info', `Unlocked E2EE v0.8 delta sync (seq=${store.snapshot.syncCursorSeq})`);
       store.updateSnapshot({
         e2eeUnlocked: true,
+        hostE2eeLockedByDeviceId: {},
         kdfSaltBase64: activeKeyMat.kdfSaltBase64,
         keyFingerprint: activeKeyMat.keyFingerprint,
         lastSyncedAt: store.calibratedNowMs(),
@@ -275,18 +287,22 @@ export async function unlockStoreE2eeAndSync(
         lastUiError: undefined,
         lastBannerError: undefined
       });
+      triggerPostUnlockRefreshAndFlush(store);
 
       return { keyFingerprint: activeKeyMat.keyFingerprint, syncedDomains: [...MOBILE_CLOUD_SYNC_DOMAINS] };
     } catch (deltaErr) {
       if (deltaErr instanceof E2eeCryptoError || usedDeltaPipeline) throw deltaErr;
       store.outboxItems.clear();
       store.outboxEvents.length = 0;
+      const fallbackMat = await getOrDeriveStoreKeyMaterial(store, passphrase, store.snapshot.kdfSaltBase64);
       const syncedDomains = await store.syncAllDomains(
-        initialDerived.kdfSaltBase64,
-        initialDerived.keyFingerprint
+        fallbackMat.kdfSaltBase64,
+        fallbackMat.keyFingerprint
       );
+      store.updateSnapshot({ hostE2eeLockedByDeviceId: {} });
+      triggerPostUnlockRefreshAndFlush(store);
       return {
-        keyFingerprint: store.snapshot.keyFingerprint ?? initialDerived.keyFingerprint,
+        keyFingerprint: store.snapshot.keyFingerprint ?? fallbackMat.keyFingerprint,
         syncedDomains
       };
     }

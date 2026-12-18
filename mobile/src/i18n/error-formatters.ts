@@ -28,7 +28,29 @@ export function formatLocalizedErrorMessage(
 
   const redacted = redactInlineSecrets(raw).trim();
   const lower = redacted.toLowerCase();
+  const errCode =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code ?? '').toUpperCase()
+      : '';
   const isZh = locale === 'zh-CN';
+
+  if (
+    errCode === 'WEBCRYPTO_UNAVAILABLE' ||
+    lower.includes('webcrypto') ||
+    lower.includes('csprng') ||
+    lower.includes('getrandomvalues') ||
+    lower.includes('random byte generator')
+  ) {
+    return isZh
+      ? '当前设备缺少安全加密随机数能力，端到端同步暂不可用，请更新客户端后重试'
+      : 'Secure cryptographic random generator is unavailable on this device. Please update the app and try again.';
+  }
+
+  if (errCode === 'MALFORMED_ENVELOPE' || errCode === 'UNSUPPORTED_ENVELOPE_VERSION') {
+    return isZh
+      ? '云端加密数据格式不受支持或已损坏，请检查客户端版本'
+      : 'Encrypted sync payload format is unsupported or corrupted.';
+  }
 
   if (!redacted) {
     return isZh
@@ -64,9 +86,13 @@ export function formatLocalizedErrorMessage(
   }
 
   if (
+    errCode === 'DECRYPTION_FAILED' ||
+    errCode === 'EMPTY_PASSPHRASE' ||
+    errCode === 'INVALID_PASSPHRASE_OR_TAMPERED' ||
     lower.includes('unable to decrypt') ||
     lower.includes('decrypt') ||
     lower.includes('passphrase') ||
+    lower.includes('e2ee') ||
     lower.includes('aes-gcm') ||
     lower.includes('operationerror') ||
     lower.includes('tag mismatch')

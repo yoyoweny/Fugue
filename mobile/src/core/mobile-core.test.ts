@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { formatLocalizedErrorMessage } from '../i18n/error-formatters';
 import { parseMarkdownAst, prettifyLatexMath } from '../utils/markdown-ast';
 import { detectSyntaxLanguage, tokenizeCodeBlock } from '../utils/syntax-highlight';
 import {
@@ -16,6 +17,7 @@ import {
   extractArtifactsFromMarkdown,
   formatEngineBadgeLabel,
   InMemoryMobileStorage,
+  installMobileE2eeCsprng,
   MobileStore,
   normalizeCloudServerUrl,
   parseDesktopPairingQr,
@@ -24,6 +26,7 @@ import {
   POCKET_DIRECT_NODE_ID,
   redactDiagnosticText,
   resolveHydratedCloudServerUrl,
+  setE2eeRandomBytesProvider,
   toRelayWebSocketUrl,
   type CloudAuthSession,
   type CloudDeltaPullResponse,
@@ -2044,6 +2047,147 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
 
       handle.close();
       expect(aborted).toBe(true);
+    });
+
+    it('wires installMobileE2eeCsprng and formats E2EE errors honestly without generic fallbacks', async () => {
+      expect(installMobileE2eeCsprng(null)).toBe(false);
+      let calls = 0;
+      const installed = installMobileE2eeCsprng({
+        getRandomBytes: (len) => {
+          calls += 1;
+          return new Uint8Array(randomBytes(len));
+        }
+      });
+      expect(installed).toBe(true);
+      try {
+        const env = await encryptE2eeEnvelope({ ok: true }, { passphrase: 'hermes-test-passphrase', deviceId: 'mob_1' });
+        expect(calls).toBeGreaterThan(0);
+        expect(await decryptE2eeEnvelope<{ ok: boolean }>(env, 'hermes-test-passphrase')).toEqual({ ok: true });
+      } finally {
+        setE2eeRandomBytesProvider(null);
+      }
+
+      const zhWebCrypto = formatLocalizedErrorMessage(
+        new E2eeCryptoError('WEBCRYPTO_UNAVAILABLE', 'crypto missing'),
+        'zh-CN'
+      );
+      expect(zhWebCrypto).toContain('随机数能力');
+      expect(zhWebCrypto).not.toContain('检查网络或配置');
+
+      const zhWrongPass = formatLocalizedErrorMessage(
+        new E2eeCryptoError('DECRYPTION_FAILED', 'bad key'),
+        'zh-CN'
+      );
+      expect(zhWrongPass).toContain('同步密码不正确');
+    });
+
+    it('sends deviceId+platform on QR redeem, auto-refreshes host on connect/reconnect, and surfaces locked E2EE banner state', async () => {
+      let redeemBody: Record<string, unknown> | undefined;
+      const sockets: MockRelayWebSocket[] = [];
+      let historyMsgText = 'Initial host reply';
+
+      const store = new MobileStore({
+        deviceId: 'mob_android_5c',
+        deviceName: 'vivo V2055A',
+        platform: 'android',
+        autoReconnectRelay: false,
+        fetchImpl: async (url, init) => {
+          if (url.endsWith('/v1/auth/pair/redeem')) {
+            redeemBody = JSON.parse(init?.body ?? '{}') as Record<string, unknown>;
+            return createJsonResponse({
+              accessToken: 'jwt_5c',
+              refreshToken: 'ref_5c',
+              expiresAt: Date.now() + 3_600_000,
+              serverUrl: 'https://cloud.fugue.app',
+              user: { userId: 'u_5c', email: '5c@fugue.test', displayName: '5C', providers: ['email'], createdAt: 1 }
+            });
+          }
+          if (url.includes('/v1/sync')) {
+            return createJsonResponse({ items: [], events: [], latestSeq: 0, hasMore: false });
+          }
+          return createJsonResponse({ ok: true });
+        },
+        webSocketFactory: () => {
+          const ws = new MockRelayWebSocket();
+          sockets.push(ws);
+          return ws;
+        }
+      });
+
+      const respondPendingRpcs = async (): Promise<string[]> => {
+        const methods: string[] = [];
+        for (let round = 0; round < 5; round += 1) {
+          await new Promise((r) => setTimeout(r, 0));
+          const ws = sockets[sockets.length - 1];
+          if (!ws) break;
+          for (const frame of [...ws.sentFrames]) {
+            if (frame.type !== 'relay.rpc_request') continue;
+            if ((ws as unknown as { __seen?: Set<string> }).__seen?.has(frame.requestId)) continue;
+            const seen = ((ws as unknown as { __seen?: Set<string> }).__seen ??= new Set<string>());
+            seen.add(frame.requestId);
+            methods.push(frame.method);
+            const result =
+              frame.method === 'project.list'
+                ? [{ projectId: 'p_1', name: 'Repo', workspaceRoot: '/repo', createdAt: 1 }]
+                : frame.method === 'agent.list'
+                  ? [{ agentId: 'a_1', projectId: 'p_1', displayName: 'Main', engineType: 'native', modelId: 'm1', isolationMode: 'shared_tree', lifecycleState: 'WAITING', createdAt: 1 }]
+                  : frame.method === 'session.getHistory'
+                    ? { projectId: 'p_1', agentId: 'a_1', latestSeq: 1, pendingApprovals: [], messages: [{ id: 'm1', projectId: 'p_1', agentId: 'a_1', runId: 'r1', role: 'assistant', kind: 'chat', turn: 1, text: historyMsgText, createdAt: 1 }] }
+                    : null;
+            ws.pushServerFrame({
+              type: 'relay.rpc_response',
+              requestId: frame.requestId,
+              sourceDeviceId: 'host_5c',
+              targetDeviceId: 'mob_android_5c',
+              ok: true,
+              e2eeEnabled: true,
+              result
+            });
+          }
+        }
+        return methods;
+      };
+
+      await store.pairWithDesktopQr('fugue://pair?server=https%3A%2F%2Fcloud.fugue.app&token=tok_5c&deviceId=host_5c');
+      expect(redeemBody?.deviceId).toBe('mob_android_5c');
+      expect(redeemBody?.platform).toBe('android');
+
+      const ws1 = sockets[0]!;
+      ws1.openServerSide();
+      expect(ws1.sentFrames[0]).toMatchObject({ type: 'relay.hello', e2eeEnabled: false });
+      ws1.pushServerFrame({
+        type: 'relay.presence',
+        devices: [{ deviceId: 'host_5c', name: 'Linux', platform: 'linux', isHostNode: true, online: true, lastSeenAt: 1, activeRunCount: 0, engines: [], e2eeEnabled: true }]
+      });
+
+      const coldMethods = await respondPendingRpcs();
+      expect(coldMethods).toContain('session.getHistory');
+      expect(store.getSnapshot().hostWorkspaces.host_5c?.selectedAgentId).toBe('a_1');
+      expect(store.getSnapshot().hostE2eeLockedByDeviceId.host_5c).toBe('locked');
+
+      const enc = await encryptE2eeEnvelope<EventEnvelope>(
+        { projectId: 'p_1', agentId: 'a_1', runId: 'r2', seq: 2, timestamp: 2, payload: { type: 'run.started', modelId: 'm1', workspaceRoot: '/repo' } },
+        { passphrase: 'unlock-5c', deviceId: 'host_5c' }
+      );
+      ws1.pushServerFrame({ type: 'relay.event', sourceDeviceId: 'host_5c', encryptedPayload: enc });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(store.getSnapshot().hostE2eeLockedByDeviceId.host_5c).toBe('locked');
+
+      await store.unlockE2eeAndSync('unlock-5c');
+      expect(store.getSnapshot().hostE2eeLockedByDeviceId).toEqual({});
+
+      historyMsgText = 'Reconnected catchup reply';
+      ws1.dropServerSide('drop');
+      store.getRelayClient().connect('https://cloud.fugue.app', 'jwt_5c');
+      const ws2 = sockets[1]!;
+      ws2.openServerSide();
+      ws2.pushServerFrame({
+        type: 'relay.presence',
+        devices: [{ deviceId: 'host_5c', name: 'Linux', platform: 'linux', isHostNode: true, online: true, lastSeenAt: 2, activeRunCount: 0, engines: [], e2eeEnabled: true }]
+      });
+      await respondPendingRpcs();
+      const msgs = store.getSnapshot().hostWorkspaces.host_5c?.messagesByAgent.a_1 ?? [];
+      expect(msgs.some((m) => m.text === 'Reconnected catchup reply')).toBe(true);
     });
   });
 });

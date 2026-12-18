@@ -150,5 +150,8 @@ export const EN_US_CHAT: MobileChatStrings = {
   errorLanUnreachableSecondary: 'Edit Address',
   errorRpcFailedTitle: 'Computer did not respond',
   errorRpcFailedDetail: 'The request timed out. Please try again.',
-  errorRpcFailedPrimary: 'Retry'
+  errorRpcFailedPrimary: 'Retry',
+  hostE2eeLockedBanner: 'This computer uses E2EE · Tap to enter sync passphrase',
+  hostE2eeMismatchBanner: 'Sync passphrase mismatch · Tap to re-enter',
+  hostE2eeUnlockAction: 'Unlock'
 };

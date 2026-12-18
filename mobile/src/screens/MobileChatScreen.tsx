@@ -97,6 +97,18 @@ export function MobileChatScreen({
     />
   ) : null;
 
+  const activeHostDevice = !ctrl.isPocket
+    ? snapshot.hostDevices.find((d) => d.deviceId === snapshot.selectedNodeId)
+    : undefined;
+  const hostE2eeLockReason: 'locked' | 'decrypt_failed' | undefined = !ctrl.isPocket
+    ? !snapshot.e2eeUnlocked
+      ? (snapshot.hostE2eeLockedByDeviceId[snapshot.selectedNodeId] ??
+        (activeHostDevice?.e2eeEnabled ? 'locked' : undefined))
+      : snapshot.hostE2eeLockedByDeviceId[snapshot.selectedNodeId] === 'decrypt_failed'
+        ? 'decrypt_failed'
+        : undefined
+    : undefined;
+
   return (
     <View style={styles.screen}>
       {ctrl.isHostOfflineOrReconnecting ? (
@@ -141,6 +153,51 @@ export function MobileChatScreen({
             </Pressable>
           </View>
         </View>
+      ) : null}
+
+      {!ctrl.isHostOfflineOrReconnecting && hostE2eeLockReason ? (
+        <Pressable
+          onPress={() => {
+            triggerSelectionHaptic(snapshot.hapticsEnabled);
+            onOpenSettings('account_sync');
+          }}
+          accessibilityRole="button"
+          style={({ pressed }) => [
+            styles.offlineBarOuter,
+            {
+              backgroundColor: pressed ? palette.field : palette.amberSoft,
+              borderBottomColor: palette.hairline
+            }
+          ]}
+        >
+          <View style={styles.offlineBarInner}>
+            <View style={styles.offlineLeftGroup}>
+              <View style={[styles.offlineDot, { backgroundColor: palette.amber }]} />
+              <Text
+                numberOfLines={1}
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[styles.offlineText, { color: palette.amber }]}
+              >
+                {hostE2eeLockReason === 'decrypt_failed'
+                  ? t.hostE2eeMismatchBanner
+                  : t.hostE2eeLockedBanner}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.offlineSwitchBtn,
+                { backgroundColor: palette.elevated, borderColor: palette.hairline }
+              ]}
+            >
+              <Text
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[styles.offlineSwitchText, { color: palette.inkPrimary }]}
+              >
+                {t.hostE2eeUnlockAction}
+              </Text>
+            </View>
+          </View>
+        </Pressable>
       ) : null}
 
       <PlanProgressStrip

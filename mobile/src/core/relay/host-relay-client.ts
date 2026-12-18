@@ -119,7 +119,6 @@ export class HostRelayClient {
     ws.onopen = () => {
       if (this.socket !== ws) return;
       this.reconnectAttempt = 0;
-      this.setState('connected');
       this.sendFrame({
         type: 'relay.hello',
         deviceId: this.options.deviceId,
@@ -128,8 +127,10 @@ export class HostRelayClient {
         isHostNode: false,
         activeRunCount: 0,
         engines: [],
-        appVersion: this.options.appVersion ?? MOBILE_APP_VERSION
+        appVersion: this.options.appVersion ?? MOBILE_APP_VERSION,
+        e2eeEnabled: Boolean(this.options.getE2eePassphrase?.())
       });
+      this.setState('connected');
     };
 
     ws.onmessage = (event) => {
@@ -219,6 +220,9 @@ export class HostRelayClient {
       }
       case 'relay.rpc_response': {
         if (frame.targetDeviceId && frame.targetDeviceId !== this.options.deviceId) return;
+        if (typeof frame.e2eeEnabled === 'boolean' && frame.sourceDeviceId) {
+          this.options.onHostE2eeState?.(frame.sourceDeviceId, frame.e2eeEnabled);
+        }
         const pending = this.pendingRpcs.get(frame.requestId);
         if (!pending) return;
         this.pendingRpcs.delete(frame.requestId);
@@ -228,7 +232,8 @@ export class HostRelayClient {
             frame,
             frame.encryptedPayload,
             pending,
-            this.options.getE2eePassphrase
+            this.options.getE2eePassphrase,
+            this.options.resolveE2eeKey
           );
           return;
         }
@@ -251,7 +256,9 @@ export class HostRelayClient {
             frame.sourceDeviceId,
             frame.encryptedPayload,
             this.options.getE2eePassphrase,
-            this.options.onRemoteEvent
+            this.options.onRemoteEvent,
+            this.options.onEncryptedEventError,
+            this.options.resolveE2eeKey
           );
         }
         return;

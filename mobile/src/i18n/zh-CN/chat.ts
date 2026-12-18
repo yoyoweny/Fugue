@@ -149,5 +149,8 @@ export const ZH_CN_CHAT: MobileChatStrings = {
   errorLanUnreachableSecondary: '修改地址',
   errorRpcFailedTitle: '电脑未响应操作',
   errorRpcFailedDetail: '连接超时或中断，请重试。',
-  errorRpcFailedPrimary: '重试'
+  errorRpcFailedPrimary: '重试',
+  hostE2eeLockedBanner: '该电脑已开启端到端加密 · 点击输入同步口令解锁',
+  hostE2eeMismatchBanner: '同步口令与该电脑不一致 · 点击重新输入解锁',
+  hostE2eeUnlockAction: '去解锁'
 };

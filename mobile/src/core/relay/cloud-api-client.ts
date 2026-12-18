@@ -212,10 +212,22 @@ export class CloudApiClient {
     return Array.isArray(raw) ? raw : (raw?.devices ?? []);
   }
 
-  async redeemPairingToken(pairingToken: string, deviceName: string): Promise<CloudAuthSession> {
+  async redeemPairingToken(
+    pairingToken: string,
+    deviceName: string,
+    options?: { deviceId?: string; platform?: CloudDevicePlatform }
+  ): Promise<CloudAuthSession> {
     const raw = await this.requestJson<CloudAuthSession | { session: CloudAuthSession }>(
       '/v1/auth/pair/redeem',
-      { method: 'POST', body: { pairingToken, deviceName } }
+      {
+        method: 'POST',
+        body: {
+          pairingToken,
+          deviceName,
+          ...(options?.deviceId ? { deviceId: options.deviceId } : {}),
+          ...(options?.platform ? { platform: options.platform } : {})
+        }
+      }
     );
     const session = 'session' in raw ? raw.session : raw;
     return { ...session, serverUrl: session.serverUrl || this.serverUrl };

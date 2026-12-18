@@ -15,6 +15,7 @@ import {
 } from '../core/mobile-types';
 import { CloudApiClient, HostRelayClient, LanDirectClient, normalizeCloudServerUrl, type LanEndpointTarget, type MobileFetchLike } from '../core/relay';
 import { applyAuthSession, checkStoreAndroidAppUpdate, loginStoreWithEmail, loginStoreWithOAuth, logoutStore, pairStoreWithDesktopQr, refreshStoreAccountDevices, revokeStoreAccountDevice } from './auth-slice';
+import { handleStoreEncryptedEventError, handleStoreHostE2eeState, maybeAutoRefreshSelectedCloudHost, resetInFlightRefreshesForDisconnect, runDedupedHostRefresh } from './host-refresh-guard';
 import { buildCombinedHostDevicesList, connectStoreLanHost, createStoreRemoteAgentOnHost, getStoreHostWorkspaceGitDiff, handleStorePresenceUpdate, listStoreHostAcpAgents, reconnectStoreLanHost, refreshStoreHostWorkspace, removeStoreLanHost, selectStoreNode, selectStoreRemoteAgent, stopStoreAllSwarmOnHost } from './hosts-slice';
 import { appendStoreDiagnosticLog, applyStorePreferences, createRedactedDiagnosticEntry, exportStoreDiagnosticsReport, resolveMobileWorkspaceRootState, updateStoreServerUrl } from './preferences-slice';
 import { clearStoreDirectCredential, fetchStoreModelsForProvider, setStoreDirectCredential, testStoreProviderConnection, toggleStoreDirectModelEnabled, toggleStoreGlobalSkill, updateStoreGlobalMemory, upsertStoreDirectModel, upsertStoreGlobalSkill } from './providers-slice';
@@ -70,7 +71,7 @@ export class MobileStore implements MobileStoreInternals {
       compactMode: false, localePreference: 'system', hapticsEnabled: true,
       hapticsIntensity: 'medium', voiceEngine: 'auto', voiceLanguage: 'system', voiceTriggerMode: 'hold',
       pushNotifications: { approvals: true, runCompleted: true, swarmAlerts: true },
-      serverUrl, authSession: null, relayState: 'disconnected', e2eeUnlocked: false, syncInFlight: false,
+      serverUrl, authSession: null, relayState: 'disconnected', e2eeUnlocked: false, hostE2eeLockedByDeviceId: {}, syncInFlight: false,
       domainRevisions: {}, clockOffsetMs: 0, syncCursorSeq: 0, pendingOutboxCount: 0, itemTimestamps: {},
       accountDevices: [], selectedNodeId: POCKET_DIRECT_NODE_ID, hostDevices: [], lanHosts: [],
       hostWorkspaces: {}, directCredentials: {}, directModels: [...BUILTIN_DIRECT_MODELS],
@@ -86,15 +87,21 @@ export class MobileStore implements MobileStoreInternals {
       autoReconnect: options?.autoReconnectRelay ?? true,
       encryptOutboundRpc: options?.encryptRelayRpc ?? false,
       getE2eePassphrase: () => this.e2eePassphrase,
+      resolveE2eeKey: (pass, salt) => this.getOrDeriveKeyMaterial(pass, salt),
       onStateChange: (state, error) => {
         this.updateSnapshot({ relayState: state, relayError: error });
         this.recordLog('relay', state === 'connected' ? 'info' : error ? 'warn' : 'info', `Relay ${state}`, error);
-        if (state === 'connected' && this.snapshot.authSession && this.e2eePassphrase) {
-          void this.flushAndPullDeltasBestEffort();
+        if (state === 'connected') {
+          maybeAutoRefreshSelectedCloudHost(this);
+          if (this.snapshot.authSession && this.e2eePassphrase) void this.flushAndPullDeltasBestEffort();
+        } else if (state === 'disconnected' || state === 'reconnecting') {
+          resetInFlightRefreshesForDisconnect(this);
         }
       },
       onPresenceUpdate: (devices) => handleStorePresenceUpdate(this, devices),
       onRemoteEvent: (src, env) => this.ingestRemoteEvent(src, env),
+      onHostE2eeState: (src, enabled) => handleStoreHostE2eeState(this, src, enabled),
+      onEncryptedEventError: (src, reason, err) => handleStoreEncryptedEventError(this, src, reason, err),
       onServerTimeSample: (ts) => this.applyServerTimeSample(ts),
       onSyncDelta: (frame) => { void this.ingestSyncDeltaFrame(frame).catch(() => undefined); },
       onSyncUpdated: () => {
@@ -257,8 +264,10 @@ export class MobileStore implements MobileStoreInternals {
     return getStoreHostWorkspaceGitDiff(this, deviceId, params);
   }
   selectNode(nodeId: string): Promise<void> { return selectStoreNode(this, nodeId); }
-  refreshHostWorkspace(deviceId: string): Promise<void> {
-    return refreshStoreHostWorkspace(this, deviceId, (src, env) => this.ingestRemoteEvent(src, env));
+  refreshHostWorkspace(deviceId: string, options?: { silent?: boolean }): Promise<void> {
+    return runDedupedHostRefresh(this, deviceId, () =>
+      refreshStoreHostWorkspace(this, deviceId, (src, env) => this.ingestRemoteEvent(src, env), options)
+    );
   }
   selectRemoteAgent(deviceId: string, projectId: string, agentId: string): Promise<void> {
     return selectStoreRemoteAgent(this, deviceId, projectId, agentId, (src, env) => this.ingestRemoteEvent(src, env));

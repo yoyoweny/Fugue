@@ -128,6 +128,7 @@ export interface MobileStoreSnapshot {
   relayState: RelayConnectionState;
   relayError?: string;
   e2eeUnlocked: boolean;
+  hostE2eeLockedByDeviceId: Record<string, 'locked' | 'decrypt_failed'>;
   keyFingerprint?: string;
   kdfSaltBase64?: string;
   lastSyncedAt?: number;
@@ -283,6 +284,7 @@ export interface MobileStoreInternals {
   closeLanSubscriptionsForDevice(deviceId: string): void;
   connectLanHost(input: { host: string; port: number; token: string; name?: string; deviceId?: string; selectImmediately?: boolean }): Promise<LanHostRecord>;
   selectNode(nodeId: string): Promise<void>;
+  refreshHostWorkspace(deviceId: string, options?: { silent?: boolean }): Promise<void>;
   setServerUrl(serverUrl: string): void;
 
   recordLocalLwwAndEnqueue(params: { itemKind: CloudSyncItemKind; itemKey: string; payload: unknown; deleted?: boolean; calibratedTsMs?: number }): LwwItemTimestampEntry;

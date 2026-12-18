@@ -8,6 +8,7 @@ import {
   type MobileArtifactItem, type MobileDiffEntry, type PendingToolApproval
 } from '../core/mobile-types';
 import { createEmptyHostCache, sortDevicesOnlineFirst } from './selectors';
+import { attachFetchedSwarmToHostAgent, reconcileHostE2eeLocksFromPresence } from './host-refresh-guard';
 import type { MobileStoreInternals } from './types';
 
 export function buildCombinedHostDevicesList(
@@ -42,6 +43,7 @@ export function buildCombinedHostDevicesList(
 }
 
 export function handleStorePresenceUpdate(store: MobileStoreInternals, devices: CloudDeviceSummary[]): void {
+  const prevSelectedOnline = store.snapshot.hostDevices.find((d) => d.deviceId === store.snapshot.selectedNodeId)?.online ?? false;
   store.cloudRelayDevices = devices;
   const sortedAccountDevices = sortDevicesOnlineFirst(devices);
   const combinedHosts = store.buildCombinedHostDevices(devices, store.snapshot.lanHosts);
@@ -49,7 +51,11 @@ export function handleStorePresenceUpdate(store: MobileStoreInternals, devices: 
   for (const host of combinedHosts) {
     if (!nextWorkspaces[host.deviceId]) nextWorkspaces[host.deviceId] = createEmptyHostCache(host.deviceId);
   }
-  store.updateSnapshot({ accountDevices: sortedAccountDevices, hostDevices: combinedHosts, hostWorkspaces: nextWorkspaces });
+  const { nextLockedByDeviceId, shouldAutoRefreshSelected } = reconcileHostE2eeLocksFromPresence(store, devices, prevSelectedOnline);
+  store.updateSnapshot({ accountDevices: sortedAccountDevices, hostDevices: combinedHosts, hostWorkspaces: nextWorkspaces, hostE2eeLockedByDeviceId: nextLockedByDeviceId });
+  if (shouldAutoRefreshSelected) {
+    void store.refreshHostWorkspace(store.snapshot.selectedNodeId, { silent: true }).catch(() => undefined);
+  }
 }
 
 export async function connectStoreLanHost(
@@ -206,7 +212,8 @@ export async function selectStoreNode(store: MobileStoreInternals, nodeId: strin
 export async function refreshStoreHostWorkspace(
   store: MobileStoreInternals,
   deviceId: string,
-  onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void
+  onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void,
+  options?: { silent?: boolean }
 ): Promise<void> {
   try {
     const lan = store.getLanEndpoint(deviceId);
@@ -242,9 +249,10 @@ export async function refreshStoreHostWorkspace(
     });
 
     if (selectedProjectId && selectedAgentId) {
-      await selectStoreRemoteAgent(store, deviceId, selectedProjectId, selectedAgentId, onRemoteEvent);
+      await selectStoreRemoteAgent(store, deviceId, selectedProjectId, selectedAgentId, onRemoteEvent, options);
     }
   } catch (err) {
+    if (options?.silent) return;
     const code = store.classifyErrorCode(
       err,
       store.isLanNode(deviceId) ? 'ERR_LAN_UNREACHABLE' : 'ERR_RPC_FAILED'
@@ -258,7 +266,8 @@ export async function selectStoreRemoteAgent(
   deviceId: string,
   projectId: string,
   agentId: string,
-  onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void
+  onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void,
+  options?: { silent?: boolean }
 ): Promise<void> {
   const currentCache = store.snapshot.hostWorkspaces[deviceId] ?? createEmptyHostCache(deviceId);
   const targetKey = `host:${deviceId}:${projectId}:${agentId}`;
@@ -348,18 +357,10 @@ export async function selectStoreRemoteAgent(
       ? store.lanClient.getSwarmSession(lan, { projectId, agentId })
       : store.relayClient.getSwarmSession(deviceId, { projectId, agentId });
     void swarmPromise
-      .then((swarm) => {
-        const c = store.snapshot.hostWorkspaces[deviceId];
-        if (!c) return;
-        store.updateSnapshot({
-          hostWorkspaces: {
-            ...store.snapshot.hostWorkspaces,
-            [deviceId]: { ...c, activeSwarmByAgent: { ...c.activeSwarmByAgent, [agentId]: swarm } }
-          }
-        });
-      })
+      .then((swarm) => attachFetchedSwarmToHostAgent(store, deviceId, agentId, swarm))
       .catch(() => undefined);
   } catch (err) {
+    if (options?.silent) return;
     const code = store.classifyErrorCode(
       err,
       store.isLanNode(deviceId) ? 'ERR_LAN_UNREACHABLE' : 'ERR_RPC_FAILED'

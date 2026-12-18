@@ -146,4 +146,7 @@ export interface MobileChatStrings {
   errorRpcFailedTitle: string;
   errorRpcFailedDetail: string;
   errorRpcFailedPrimary: string;
+  hostE2eeLockedBanner: string;
+  hostE2eeMismatchBanner: string;
+  hostE2eeUnlockAction: string;
 }

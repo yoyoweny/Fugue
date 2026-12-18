@@ -107,6 +107,8 @@ export function buildStoreConversationMetaPayload(
   };
 }
 
+const inFlightKeyMaterialByStore = new WeakMap<MobileStoreInternals, Map<string, Promise<DerivedE2eeKeyMaterial>>>();
+
 export async function getOrDeriveStoreKeyMaterial(
   store: MobileStoreInternals,
   passphrase: string,
@@ -115,6 +117,24 @@ export async function getOrDeriveStoreKeyMaterial(
   if (kdfSaltBase64) {
     const cached = store.derivedKeyCache.get(kdfSaltBase64);
     if (cached) return cached;
+    let map = inFlightKeyMaterialByStore.get(store);
+    if (!map) {
+      map = new Map<string, Promise<DerivedE2eeKeyMaterial>>();
+      inFlightKeyMaterialByStore.set(store, map);
+    }
+    const flightKey = `${passphrase}\0${kdfSaltBase64}`;
+    const existing = map.get(flightKey);
+    if (existing) return existing;
+    const promise = deriveE2eeKeyMaterial(passphrase, kdfSaltBase64)
+      .then((derived) => {
+        store.derivedKeyCache.set(derived.kdfSaltBase64, derived);
+        return derived;
+      })
+      .finally(() => {
+        if (map?.get(flightKey) === promise) map.delete(flightKey);
+      });
+    map.set(flightKey, promise);
+    return promise;
   }
   const derived = await deriveE2eeKeyMaterial(passphrase, kdfSaltBase64);
   store.derivedKeyCache.set(derived.kdfSaltBase64, derived);

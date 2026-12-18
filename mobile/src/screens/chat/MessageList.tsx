@@ -235,8 +235,8 @@ export function MessageList({
         onScroll={onScroll}
         scrollEventThrottle={16}
         onContentSizeChange={() => {
-          if (isRunning && nearBottomRef.current) {
-            listRef.current?.scrollToEnd({ animated: true });
+          if (nearBottomRef.current) {
+            listRef.current?.scrollToEnd({ animated: isRunning });
           }
         }}
         ListFooterComponent={
