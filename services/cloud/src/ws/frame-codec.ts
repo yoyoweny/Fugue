@@ -1,0 +1,166 @@
+import { createHash } from 'node:crypto';
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+export interface DecodedWebSocketFrame {
+  fin: boolean;
+  opcode: number;
+  payload: Buffer;
+  consumedBytes: number;
+}
+
+export type DecodeFrameResult =
+  | { status: 'incomplete' }
+  | { status: 'error'; closeCode: number; reason: string }
+  | { status: 'frame'; frame: DecodedWebSocketFrame };
+
+export function computeWebSocketAcceptKey(secWebSocketKey: string): string {
+  return createHash('sha1')
+    .update(secWebSocketKey.trim() + WS_GUID, 'utf8')
+    .digest('base64');
+}
+
+export function encodeWebSocketFrame(
+  opcode: number,
+  payload: Buffer,
+  options: { fin?: boolean; mask?: boolean; maskKey?: Buffer } = {}
+): Buffer {
+  const fin = options.fin ?? true;
+  const mask = options.mask ?? false;
+  const len = payload.length;
+
+  let extHeaderLen = 0;
+  if (len >= 126 && len <= 0xffff) {
+    extHeaderLen = 2;
+  } else if (len > 0xffff) {
+    extHeaderLen = 8;
+  }
+
+  const maskLen = mask ? 4 : 0;
+  const header = Buffer.allocUnsafe(2 + extHeaderLen + maskLen);
+  header[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+
+  const maskBit = mask ? 0x80 : 0x00;
+  if (len < 126) {
+    header[1] = maskBit | len;
+  } else if (len <= 0xffff) {
+    header[1] = maskBit | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header[1] = maskBit | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+
+  if (!mask) {
+    return Buffer.concat([header, payload]);
+  }
+
+  const key = options.maskKey ?? Buffer.from([0x12, 0x34, 0x56, 0x78]);
+  key.copy(header, 2 + extHeaderLen, 0, 4);
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i += 1) {
+    masked[i] = (payload[i] ?? 0) ^ (key[i & 3] ?? 0);
+  }
+  return Buffer.concat([header, masked]);
+}
+
+export function tryDecodeWebSocketFrame(
+  buffer: Buffer,
+  options: { maxPayloadBytes: number; requireClientMask: boolean }
+): DecodeFrameResult {
+  if (buffer.length < 2) {
+    return { status: 'incomplete' };
+  }
+
+  const byte0 = buffer[0] ?? 0;
+  const byte1 = buffer[1] ?? 0;
+  const fin = (byte0 & 0x80) !== 0;
+  const rsv = byte0 & 0x70;
+  const opcode = byte0 & 0x0f;
+  const masked = (byte1 & 0x80) !== 0;
+  const lenByte = byte1 & 0x7f;
+
+  if (rsv !== 0) {
+    return {
+      status: 'error',
+      closeCode: 1002,
+      reason: 'Non-zero RSV bits are not supported'
+    };
+  }
+  if (options.requireClientMask && !masked) {
+    return {
+      status: 'error',
+      closeCode: 1002,
+      reason: 'Client WebSocket frames must be masked'
+    };
+  }
+
+  let offset = 2;
+  let payloadLen = lenByte;
+  if (lenByte === 126) {
+    if (buffer.length < 4) {
+      return { status: 'incomplete' };
+    }
+    payloadLen = buffer.readUInt16BE(2);
+    offset = 4;
+  } else if (lenByte === 127) {
+    if (buffer.length < 10) {
+      return { status: 'incomplete' };
+    }
+    const bigLen = buffer.readBigUInt64BE(2);
+    if (bigLen > BigInt(options.maxPayloadBytes)) {
+      return {
+        status: 'error',
+        closeCode: 1009,
+        reason: 'WebSocket frame exceeds max payload limit'
+      };
+    }
+    payloadLen = Number(bigLen);
+    offset = 10;
+  }
+
+  if (payloadLen > options.maxPayloadBytes) {
+    return {
+      status: 'error',
+      closeCode: 1009,
+      reason: 'WebSocket frame exceeds max payload limit'
+    };
+  }
+
+  const isControlFrame = opcode >= 0x8;
+  if (isControlFrame && (!fin || payloadLen > 125)) {
+    return {
+      status: 'error',
+      closeCode: 1002,
+      reason: 'Invalid WebSocket control frame'
+    };
+  }
+
+  const maskLen = masked ? 4 : 0;
+  const totalFrameLen = offset + maskLen + payloadLen;
+  if (buffer.length < totalFrameLen) {
+    return { status: 'incomplete' };
+  }
+
+  let payload: Buffer;
+  if (masked) {
+    const maskKey = buffer.subarray(offset, offset + 4);
+    const rawPayload = buffer.subarray(offset + 4, totalFrameLen);
+    payload = Buffer.allocUnsafe(payloadLen);
+    for (let i = 0; i < payloadLen; i += 1) {
+      payload[i] = (rawPayload[i] ?? 0) ^ (maskKey[i & 3] ?? 0);
+    }
+  } else {
+    payload = Buffer.from(buffer.subarray(offset, totalFrameLen));
+  }
+
+  return {
+    status: 'frame',
+    frame: {
+      fin,
+      opcode,
+      payload,
+      consumedBytes: totalFrameLen
+    }
+  };
+}

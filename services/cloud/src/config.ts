@@ -98,10 +98,23 @@ export function loadCloudConfigFromEnv(
     ? false
     : readBoolean(env.CLOUD_DEV_CODE_HINT, !hasExternalEmailGateway);
 
+  const tlsCertPem = normalizePrivateKeyPem(env.CLOUD_TLS_CERT, env.CLOUD_TLS_CERT_PATH);
+  const tlsKeyPem = normalizePrivateKeyPem(env.CLOUD_TLS_KEY, env.CLOUD_TLS_KEY_PATH);
+  const tlsCaPem = normalizePrivateKeyPem(env.CLOUD_TLS_CA, env.CLOUD_TLS_CA_PATH);
+  const wsHeartbeatIntervalMs = readPositiveInt(
+    env.CLOUD_WS_HEARTBEAT_INTERVAL_MS,
+    25_000
+  );
+  const wsHeartbeatTimeoutMs = readPositiveInt(
+    env.CLOUD_WS_HEARTBEAT_TIMEOUT_MS,
+    Math.max(wsHeartbeatIntervalMs * 3, 75_000)
+  );
+
   return {
     host: readOptionalTrimmed(env.CLOUD_HOST) ?? '0.0.0.0',
     port: readPositiveInt(env.CLOUD_PORT ?? env.PORT, 8787),
     ...(publicBaseUrl !== undefined ? { publicBaseUrl } : {}),
+    trustProxy: readBoolean(env.CLOUD_TRUST_PROXY, true),
     dbPath: readOptionalTrimmed(env.CLOUD_DB_PATH) ?? './data/fugue-cloud.sqlite',
     nodeEnv,
     corsOrigin: readOptionalTrimmed(env.CLOUD_CORS_ORIGIN) ?? '*',
@@ -130,14 +143,21 @@ export function loadCloudConfigFromEnv(
       env.CLOUD_MAX_WS_PAYLOAD_BYTES,
       8 * 1024 * 1024
     ),
-    wsHeartbeatIntervalMs: readPositiveInt(
-      env.CLOUD_WS_HEARTBEAT_INTERVAL_MS,
-      25_000
-    ),
+    wsHeartbeatIntervalMs,
+    wsHeartbeatTimeoutMs,
     maxDevicesPerUser: readPositiveInt(
       readOptionalTrimmed(env.FUGUE_CLOUD_MAX_DEVICES) ?? env.CLOUD_MAX_DEVICES,
       32
     ),
+    ...(tlsCertPem && tlsKeyPem
+      ? {
+          tls: {
+            certPem: tlsCertPem,
+            keyPem: tlsKeyPem,
+            ...(tlsCaPem ? { caPem: tlsCaPem } : {})
+          }
+        }
+      : {}),
     oauth: {
       github: {
         clientId: readOptionalTrimmed(env.GITHUB_CLIENT_ID),

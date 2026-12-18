@@ -36,6 +36,7 @@ export {
   type ApnsTransport
 } from './push-gateway.js';
 export { CloudRelayHub } from './relay-hub.js';
+export { type CloudRelayHubOptions, type CloudRelayStats } from './relay/types.js';
 export {
   FugueCloudServer,
   type CloudServerConfigOverrides,
@@ -53,6 +54,7 @@ export {
   type CloudServerConfig,
   type CloudStore,
   type CloudSyncUpdatedFrame,
+  type CloudTlsConfig,
   type CloudWireFrame,
   type CreatePairingTokenInput,
   type CreateRefreshTokenInput,

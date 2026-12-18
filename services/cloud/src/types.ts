@@ -99,10 +99,17 @@ export interface ExpoPushConfig {
   accessToken?: string;
 }
 
+export interface CloudTlsConfig {
+  certPem?: string;
+  keyPem?: string;
+  caPem?: string;
+}
+
 export interface CloudServerConfig {
   host: string;
   port: number;
   publicBaseUrl?: string;
+  trustProxy: boolean;
   dbPath: string;
   nodeEnv: string;
   corsOrigin: string;
@@ -117,7 +124,9 @@ export interface CloudServerConfig {
   maxJsonBodyBytes: number;
   maxWsPayloadBytes: number;
   wsHeartbeatIntervalMs: number;
+  wsHeartbeatTimeoutMs?: number;
   maxDevicesPerUser: number;
+  tls?: CloudTlsConfig;
   oauth: {
     github: GitHubOAuthConfig;
     google: GoogleOAuthConfig;
@@ -290,6 +299,8 @@ export interface CloudStore {
   ): number;
   listPushTokens(userId: string): StoredPushToken[];
 
+  ping?(): boolean;
+  pruneExpired?(now: number): number;
   close(): void;
 }
 

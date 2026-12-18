@@ -1,13 +1,7 @@
 {
   "maxLineLimit": 450,
   "generatedAt": "2026-12-18",
-  "maxLines": {
-    "services/cloud/src/oauth-providers.ts": 657,
-    "services/cloud/src/push-gateway.ts": 481,
-    "services/cloud/src/relay-hub.ts": 505,
-    "services/cloud/src/server.ts": 1856,
-    "services/cloud/src/store.ts": 1450
-  },
+  "maxLines": {},
   "knownStubs": [],
   "knownLegacyDomainRefs": []
 }

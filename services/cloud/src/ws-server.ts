@@ -1,63 +1,17 @@
-import { createHash } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
+import {
+  computeWebSocketAcceptKey,
+  encodeWebSocketFrame,
+  tryDecodeWebSocketFrame
+} from './ws/frame-codec.js';
 
-const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+export { computeWebSocketAcceptKey, encodeWebSocketFrame };
 
 export type WsMessageHandler = (data: string | Buffer, isBinary: boolean) => void;
 export type WsCloseHandler = (code: number, reason: string) => void;
 export type WsPongHandler = (payload: Buffer) => void;
 export type WsErrorHandler = (err: Error) => void;
-
-export function computeWebSocketAcceptKey(secWebSocketKey: string): string {
-  return createHash('sha1')
-    .update(secWebSocketKey.trim() + WS_GUID, 'utf8')
-    .digest('base64');
-}
-
-export function encodeWebSocketFrame(
-  opcode: number,
-  payload: Buffer,
-  options: { fin?: boolean; mask?: boolean; maskKey?: Buffer } = {}
-): Buffer {
-  const fin = options.fin ?? true;
-  const mask = options.mask ?? false;
-  const len = payload.length;
-
-  let extHeaderLen = 0;
-  if (len >= 126 && len <= 0xffff) {
-    extHeaderLen = 2;
-  } else if (len > 0xffff) {
-    extHeaderLen = 8;
-  }
-
-  const maskLen = mask ? 4 : 0;
-  const header = Buffer.allocUnsafe(2 + extHeaderLen + maskLen);
-  header[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
-
-  const maskBit = mask ? 0x80 : 0x00;
-  if (len < 126) {
-    header[1] = maskBit | len;
-  } else if (len <= 0xffff) {
-    header[1] = maskBit | 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header[1] = maskBit | 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
-  }
-
-  if (!mask) {
-    return Buffer.concat([header, payload]);
-  }
-
-  const key = options.maskKey ?? Buffer.from([0x12, 0x34, 0x56, 0x78]);
-  key.copy(header, 2 + extHeaderLen, 0, 4);
-  const masked = Buffer.allocUnsafe(len);
-  for (let i = 0; i < len; i += 1) {
-    masked[i] = (payload[i] ?? 0) ^ (key[i & 3] ?? 0);
-  }
-  return Buffer.concat([header, masked]);
-}
 
 export class NativeWebSocket {
   private readonly socket: Duplex;
@@ -184,7 +138,7 @@ export class NativeWebSocket {
       return false;
     }
     const clipped = payload.length > 125 ? payload.subarray(0, 125) : payload;
-    const frame = encodeWebSocketFrame(0xA, clipped, {
+    const frame = encodeWebSocketFrame(0xa, clipped, {
       mask: !this.requireClientMask
     });
     return this.writeRaw(frame);
@@ -240,108 +194,61 @@ export class NativeWebSocket {
     }
   }
 
+  private handleControlFrame(opcode: number, payload: Buffer): boolean {
+    if (opcode === 0x8) {
+      const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+      const reason =
+        payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
+      if (!this.closeSent && !this.socket.destroyed) {
+        this.closeSent = true;
+        this.writeRaw(
+          encodeWebSocketFrame(
+            0x8,
+            payload.length >= 2 ? payload.subarray(0, 2) : Buffer.alloc(0),
+            { mask: !this.requireClientMask }
+          )
+        );
+        this.socket.end();
+      }
+      this.finalizeClose(code, reason);
+      return false;
+    }
+    if (opcode === 0x9) {
+      this.sendPong(payload);
+      return true;
+    }
+    if (opcode === 0xa) {
+      for (const handler of this.pongHandlers) {
+        handler(payload);
+      }
+      return true;
+    }
+    this.failProtocol(1002, 'Unknown control opcode');
+    return false;
+  }
+
   private drainFrames(): void {
     while (!this.closed && this.buffer.length >= 2) {
-      const byte0 = this.buffer[0] ?? 0;
-      const byte1 = this.buffer[1] ?? 0;
-      const fin = (byte0 & 0x80) !== 0;
-      const rsv = byte0 & 0x70;
-      const opcode = byte0 & 0x0f;
-      const masked = (byte1 & 0x80) !== 0;
-      const lenByte = byte1 & 0x7f;
-
-      if (rsv !== 0) {
-        this.failProtocol(1002, 'Non-zero RSV bits are not supported');
+      const decoded = tryDecodeWebSocketFrame(this.buffer, {
+        maxPayloadBytes: this.maxPayloadBytes,
+        requireClientMask: this.requireClientMask
+      });
+      if (decoded.status === 'incomplete') {
         return;
       }
-      if (this.requireClientMask && !masked) {
-        this.failProtocol(1002, 'Client WebSocket frames must be masked');
+      if (decoded.status === 'error') {
+        this.failProtocol(decoded.closeCode, decoded.reason);
         return;
       }
 
-      let offset = 2;
-      let payloadLen = lenByte;
-      if (lenByte === 126) {
-        if (this.buffer.length < 4) {
+      const { fin, opcode, payload, consumedBytes } = decoded.frame;
+      this.buffer = this.buffer.subarray(consumedBytes);
+
+      if (opcode >= 0x8) {
+        if (!this.handleControlFrame(opcode, payload)) {
           return;
         }
-        payloadLen = this.buffer.readUInt16BE(2);
-        offset = 4;
-      } else if (lenByte === 127) {
-        if (this.buffer.length < 10) {
-          return;
-        }
-        const bigLen = this.buffer.readBigUInt64BE(2);
-        if (bigLen > BigInt(this.maxPayloadBytes)) {
-          this.failProtocol(1009, 'WebSocket frame exceeds max payload limit');
-          return;
-        }
-        payloadLen = Number(bigLen);
-        offset = 10;
-      }
-
-      if (payloadLen > this.maxPayloadBytes) {
-        this.failProtocol(1009, 'WebSocket frame exceeds max payload limit');
-        return;
-      }
-
-      const isControlFrame = opcode >= 0x8;
-      if (isControlFrame && (!fin || payloadLen > 125)) {
-        this.failProtocol(1002, 'Invalid WebSocket control frame');
-        return;
-      }
-
-      const maskLen = masked ? 4 : 0;
-      const totalFrameLen = offset + maskLen + payloadLen;
-      if (this.buffer.length < totalFrameLen) {
-        return;
-      }
-
-      let payload: Buffer;
-      if (masked) {
-        const maskKey = this.buffer.subarray(offset, offset + 4);
-        const rawPayload = this.buffer.subarray(offset + 4, totalFrameLen);
-        payload = Buffer.allocUnsafe(payloadLen);
-        for (let i = 0; i < payloadLen; i += 1) {
-          payload[i] = (rawPayload[i] ?? 0) ^ (maskKey[i & 3] ?? 0);
-        }
-      } else {
-        payload = Buffer.from(this.buffer.subarray(offset, totalFrameLen));
-      }
-
-      this.buffer = this.buffer.subarray(totalFrameLen);
-
-      if (isControlFrame) {
-        if (opcode === 0x8) {
-          const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
-          const reason =
-            payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
-          if (!this.closeSent && !this.socket.destroyed) {
-            this.closeSent = true;
-            this.writeRaw(
-              encodeWebSocketFrame(
-                0x8,
-                payload.length >= 2 ? payload.subarray(0, 2) : Buffer.alloc(0),
-                { mask: !this.requireClientMask }
-              )
-            );
-            this.socket.end();
-          }
-          this.finalizeClose(code, reason);
-          return;
-        }
-        if (opcode === 0x9) {
-          this.sendPong(payload);
-          continue;
-        }
-        if (opcode === 0xA) {
-          for (const handler of this.pongHandlers) {
-            handler(payload);
-          }
-          continue;
-        }
-        this.failProtocol(1002, 'Unknown control opcode');
-        return;
+        continue;
       }
 
       if (opcode === 0x1 || opcode === 0x2) {
