@@ -5,6 +5,7 @@ import {
   type ExecutionMode,
   type ReasoningEffortLevel
 } from '@fugue/protocol';
+import { trackPromptSubmitted } from '../../services/desktop-diagnostics';
 import {
   classifyRunError,
   cloneAttachments,
@@ -122,6 +123,7 @@ export async function sendPrompt(
   }
 
   const startedAt = Date.now();
+  trackPromptSubmitted(targetAgentId, activeAgent?.engineType, executionMode);
   const userMsg: ChatTurnMessage = {
     id: clientMessageId,
     projectId: targetProjectId,

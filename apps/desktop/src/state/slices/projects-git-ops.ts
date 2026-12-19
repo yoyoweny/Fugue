@@ -5,6 +5,7 @@ import type {
   WorkspaceRevertDiffHunkRpcParams,
   WorkspaceRevertDiffHunkRpcResult
 } from '@fugue/protocol';
+import { trackDiffHunkAction } from '../../services/desktop-diagnostics';
 import { generateClientId } from '../helpers/interaction-and-utils';
 import type { WorkbenchStoreContext } from './context';
 import {
@@ -168,6 +169,7 @@ export async function revertDiffHunk(
   }
 
   if (result.ok) {
+    trackDiffHunkAction('revert');
     clearDiffUndoTimer(ctx);
     const createdAt = Date.now();
     const expiresAt = createdAt + DIFF_UNDO_TOAST_DURATION_MS;

@@ -1,4 +1,6 @@
 import type {
+  DiagnosticsExportBundleRpcParams,
+  DiagnosticsExportBundleRpcResult,
   KbCreateCollectionRpcParams,
   KbDeleteDocumentRpcParams,
   KbGetEmbeddingConfigRpcResult,
@@ -60,6 +62,13 @@ export function createKbSettingsApi(call: DaemonRpcCaller) {
       signal?: AbortSignal
     ): Promise<PreferencesUpdateRpcResult> {
       return call('preferences.update', params, signal);
+    },
+
+    exportDiagnosticsBundle(
+      params: DiagnosticsExportBundleRpcParams = {},
+      signal?: AbortSignal
+    ): Promise<DiagnosticsExportBundleRpcResult> {
+      return call('diagnostics.exportBundle', params, signal);
     },
 
     listKbCollections(

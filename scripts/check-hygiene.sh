@@ -38,6 +38,9 @@ SECRET_PATTERNS=(
   '/Users/[A-Za-z0-9._-]+/'
   '192\.168\.[0-9]{1,3}\.[0-9]{1,3}'
   '10\.254\.[0-9]{1,3}\.[0-9]{1,3}'
+  'FUGUE_TELEMETRY_ADMIN_TOKEN'
+  "FUGUE_TELEMETRY_(INGEST_KEY|ENDPOINT)[[:space:]]*[:=][[:space:]]*['\"]?[A-Za-z0-9_/:.-]{3,}"
+  'private-telemetry'
 )
 
 for pattern in "${SECRET_PATTERNS[@]}"; do

@@ -18,6 +18,7 @@ import type {
   CloudSyncNowRpcResult,
   CloudUnlockSyncRpcResult,
   CloudVerifyEmailRpcParams,
+  DiagnosticsExportBundleRpcResult,
   KbGetEmbeddingConfigRpcResult,
   KbIngestFileRpcResult,
   KbUpdateEmbeddingConfigRpcParams,
@@ -93,6 +94,9 @@ export class WorkbenchStorePlatformLayer extends WorkbenchStoreWorkspaceLayer {
   }
   updateGeneralPreferences(patch: PreferencesUpdateRpcParams): Promise<void> {
     return providersSlice.updateGeneralPreferences(this.ctx, patch);
+  }
+  exportRedactedDiagnosticsBundle(note?: string): Promise<DiagnosticsExportBundleRpcResult> {
+    return providersSlice.exportRedactedDiagnosticsBundle(this.ctx, note);
   }
   upsertMcpServer(server: McpUpsertServerRpcParams): Promise<McpServerConfigItem> {
     return providersSlice.upsertMcpServer(this.ctx, server);

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
+import { DIAGNOSTIC_EVENTS, emitRuntimeEvent } from '@fugue/client-core';
 import {
   deriveStableLineageId,
   extractDocumentTextFromBuffer,
@@ -329,6 +330,12 @@ export function registerKbIngestRpcMethods(ctx: KbRpcRegistrationContext): void 
       sourceUri,
       content: extracted.text,
       ...(changeSummary !== undefined ? { changeSummary } : {})
+    });
+
+    const extension = extname(fileName).toLowerCase().replace(/^\./, '') || 'none';
+    emitRuntimeEvent(DIAGNOSTIC_EVENTS.KB_FILE_IMPORTED, {
+      extension,
+      format: extracted.format
     });
 
     return {

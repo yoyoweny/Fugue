@@ -23,7 +23,8 @@ export const STORAGE_KEYS = {
   reasoningEffortByAgent: 'fugue.pref.reasoningEffortByAgent',
   autoDownloadUpdates: 'fugue.pref.autoDownloadUpdates',
   rightPanelWidth: 'fugue.pref.rightPanelWidth',
-  pinnedAgentIds: 'fugue.pref.pinnedAgentIds'
+  pinnedAgentIds: 'fugue.pref.pinnedAgentIds',
+  anonymousDiagnosticsEnabled: 'fugue.pref.anonymousDiagnosticsEnabled'
 } as const;
 
 export const VALID_THEMES: ReadonlySet<string> = new Set<ThemePreference>(['system', 'dark', 'light']);
@@ -69,6 +70,12 @@ export function cloneGeneralPreferences(
             DEFAULT_SWARM_MAX_WORKERS
           )
         }
+      : {}),
+    ...(prefs?.updateChannel === 'stable' || prefs?.updateChannel === 'beta'
+      ? { updateChannel: prefs.updateChannel }
+      : {}),
+    ...(typeof prefs?.anonymousDiagnosticsEnabled === 'boolean'
+      ? { anonymousDiagnosticsEnabled: prefs.anonymousDiagnosticsEnabled }
       : {})
   };
 }

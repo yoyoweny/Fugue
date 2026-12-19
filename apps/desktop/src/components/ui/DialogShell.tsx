@@ -14,6 +14,7 @@ export interface DialogShellProps {
   /** Hide default header when the dialog renders its own integrated two-pane chrome (e.g. Settings). */
   hideHeader?: boolean;
   headerExtra?: ReactNode;
+  contentClassName?: string;
   children: ReactNode;
 }
 
@@ -37,6 +38,7 @@ export function DialogShell({
   layer = 'base',
   hideHeader = false,
   headerExtra,
+  contentClassName,
   children
 }: DialogShellProps) {
   const hasVisibleDescription = Boolean(description && !hideHeader);
@@ -46,7 +48,7 @@ export function DialogShell({
       <Dialog.Portal>
         <Dialog.Overlay className="fg-radix-overlay" data-layer={layer} />
         <Dialog.Content
-          className={`fg-radix-content ${SIZE_CLASSES[size]}`}
+          className={`fg-radix-content ${contentClassName ?? SIZE_CLASSES[size]}`}
           data-layer={layer}
           {...(hasVisibleDescription ? {} : { 'aria-describedby': undefined })}
           onPointerDownOutside={(event) => {

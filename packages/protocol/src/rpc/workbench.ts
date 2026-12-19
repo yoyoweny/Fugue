@@ -46,6 +46,8 @@ export interface GeneralUserPreferences {
   swarmMaxWorkers?: number;
   /** Auto-update release channel (`'stable'` by default; `'beta'` opts into prerelease builds). */
   updateChannel?: UpdateChannel;
+  /** Enables anonymous usage & redacted crash diagnostics when a build-time overlay is attached. */
+  anonymousDiagnosticsEnabled?: boolean;
 }
 
 export const DEFAULT_GENERAL_USER_PREFERENCES: Readonly<GeneralUserPreferences> = {
@@ -53,6 +55,64 @@ export const DEFAULT_GENERAL_USER_PREFERENCES: Readonly<GeneralUserPreferences> 
   defaultExpandThinking: false,
   desktopNotifications: true
 };
+
+export interface DiagnosticsExportBundleRpcParams {
+  runtime?: 'desktop' | 'daemon' | 'mobile' | 'unknown';
+  note?: string;
+  clientEvents?: Array<{
+    kind: 'event' | 'metric';
+    name: string;
+    ts: number;
+    value?: number;
+    props?: Record<string, string | number | boolean>;
+  }>;
+  clientErrors?: Array<{
+    ts: number;
+    name: string;
+    code?: string;
+    stage?: string;
+    message: string;
+    fingerprint: string;
+    stackFrames?: string[];
+    props?: Record<string, string | number | boolean>;
+  }>;
+}
+
+export interface DiagnosticsExportBundleRpcResult {
+  bundle: {
+    schemaVersion: 1;
+    generatedAt: string;
+    appVersion: string;
+    runtime: 'desktop' | 'daemon' | 'mobile' | 'unknown';
+    platform: string;
+    arch: string;
+    activeProviderCategories: string[];
+    activeAcpCategories: string[];
+    featureFlags?: Record<string, string | number | boolean>;
+    recentEvents: Array<{
+      kind: 'event' | 'metric';
+      name: string;
+      ts: number;
+      value?: number;
+      props?: Record<string, string | number | boolean>;
+    }>;
+    recentErrors: Array<{
+      ts: number;
+      name: string;
+      code?: string;
+      stage?: string;
+      message: string;
+      fingerprint: string;
+      stackFrames?: string[];
+      props?: Record<string, string | number | boolean>;
+    }>;
+    note?: string;
+  };
+  json: string;
+  summary: string;
+  externalObserverAttached: boolean;
+  anonymousDiagnosticsEnabled: boolean;
+}
 
 export interface PreferencesGetRpcResult {
   preferences: GeneralUserPreferences;

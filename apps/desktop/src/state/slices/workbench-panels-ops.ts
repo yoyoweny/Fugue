@@ -1,3 +1,4 @@
+import { trackWorkbenchTabOpened } from '../../services/desktop-diagnostics';
 import { STORAGE_KEYS, omitRecordKey, writeStoredValue } from '../helpers/preferences-storage';
 import {
   clampRightPanelWidth,
@@ -82,6 +83,7 @@ export function openRightPanel(ctx: WorkbenchStoreContext, tab: RightPanelTabId)
     inspectorOpen: true,
     rightPanelTab: resolvedTab
   }));
+  trackWorkbenchTabOpened(resolvedTab);
 }
 
 export function toggleRightPanelTab(ctx: WorkbenchStoreContext, tab: RightPanelTabId): void {

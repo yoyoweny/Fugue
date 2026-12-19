@@ -43,6 +43,7 @@ export function SettingsSectionContent({
         onChangeLocale={dialogProps.onChangeLocale}
         onChangeSendShortcut={dialogProps.onChangeSendShortcut}
         onUpdateGeneralPreferences={dialogProps.onUpdateGeneralPreferences}
+        onExportDiagnosticsBundle={dialogProps.onExportDiagnosticsBundle}
         onError={onError}
       />
     );

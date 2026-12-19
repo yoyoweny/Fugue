@@ -1,3 +1,9 @@
+import {
+  DIAGNOSTIC_EVENTS,
+  DIAGNOSTIC_METRICS,
+  emitRuntimeEvent,
+  emitRuntimeMetric
+} from '@fugue/client-core';
 import type {
   CloudAuthProvider,
   CloudCompleteOAuthRpcResult,
@@ -104,7 +110,15 @@ export function registerCloudRpcMethods(ctx: {
 
   registerMethod('cloud.unlockSync', async (params): Promise<CloudUnlockSyncRpcResult> => {
     const passphrase = readRpcRequiredString(params, 'passphrase');
-    return cloud.unlockSync({ passphrase });
+    const startedAt = Date.now();
+    const res = await cloud.unlockSync({ passphrase });
+    emitRuntimeEvent(DIAGNOSTIC_EVENTS.SYNC_UNLOCKED, {
+      syncedDomains: res.syncedDomains.length
+    });
+    emitRuntimeMetric(DIAGNOSTIC_METRICS.PERF_E2EE_UNLOCK_MS, Date.now() - startedAt, {
+      runtime: 'daemon'
+    });
+    return res;
   });
 
   registerMethod('cloud.syncNow', async (): Promise<CloudSyncNowRpcResult> => cloud.syncNow());
@@ -122,10 +136,11 @@ export function registerCloudRpcMethods(ctx: {
     return cloud.getStatus();
   });
 
-  registerMethod(
-    'cloud.createPairToken',
-    async (): Promise<CloudCreatePairTokenRpcResult> => cloud.createPairToken()
-  );
+  registerMethod('cloud.createPairToken', async (): Promise<CloudCreatePairTokenRpcResult> => {
+    const res = await cloud.createPairToken();
+    emitRuntimeEvent(DIAGNOSTIC_EVENTS.SYNC_PAIRED, { runtime: 'daemon' });
+    return res;
+  });
 
   registerMethod('cloud.revokeDevice', async (params): Promise<CloudRevokeDeviceRpcResult> => {
     const targetDeviceId = readRpcRequiredString(params, 'targetDeviceId');

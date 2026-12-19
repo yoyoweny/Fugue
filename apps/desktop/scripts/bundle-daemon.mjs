@@ -9,8 +9,22 @@ const desktopDir = path.resolve(scriptDir, '..');
 const repoRoot = path.resolve(desktopDir, '..', '..');
 
 const entryPoint = path.resolve(repoRoot, 'packages/orchestrator/src/daemon-main.ts');
+const noopOverlayEntry = path.resolve(repoRoot, 'packages/orchestrator/src/noop-overlay.ts');
 const outDir = path.resolve(desktopDir, 'resources');
 const outFile = path.resolve(outDir, 'daemon.mjs');
+
+function resolveDaemonOverlay() {
+  const rawDir = process.env.FUGUE_BUILD_OVERLAY_DIR?.trim();
+  if (rawDir) {
+    const candidate = path.join(path.resolve(rawDir), 'daemon.ts');
+    if (existsSync(candidate)) {
+      return { filePath: candidate, external: true };
+    }
+  }
+  return { filePath: noopOverlayEntry, external: false };
+}
+
+const resolvedOverlay = resolveDaemonOverlay();
 
 if (!existsSync(entryPoint)) {
   throw new Error(`Daemon entrypoint not found: ${entryPoint}`);
@@ -20,11 +34,20 @@ await mkdir(outDir, { recursive: true });
 
 /**
  * Resolves internal `@fugue/*` workspace imports directly to their TypeScript sources
- * so bundling succeeds cleanly regardless of pnpm hoisting or prior dist build order.
+ * and optionally binds `@fugue/build-overlay` / `noop-overlay` to an external build overlay.
  */
 const workspaceSourcePlugin = {
   name: 'fugue-workspace-source',
   setup(build) {
+    build.onResolve({ filter: /^@fugue\/build-overlay$/ }, () => ({
+      path: resolvedOverlay.filePath
+    }));
+    build.onResolve({ filter: /noop-overlay(?:\.js|\.ts)?$/ }, (args) => {
+      if (resolvedOverlay.external && args.importer.includes('packages/orchestrator/src')) {
+        return { path: resolvedOverlay.filePath };
+      }
+      return undefined;
+    });
     build.onResolve({ filter: /^@fugue\/[a-z0-9-]+$/ }, (args) => {
       const pkgName = args.path.slice('@fugue/'.length);
       const srcIndex = path.resolve(repoRoot, 'packages', pkgName, 'src', 'index.ts');
@@ -47,6 +70,12 @@ await esbuild.build({
   define: {
     __FUGUE_BUILD_CLOUD_SERVER_URL__: JSON.stringify(
       process.env.FUGUE_CLOUD_SERVER_URL?.trim() || ''
+    ),
+    __FUGUE_BUILD_OVERLAY_ENDPOINT__: JSON.stringify(
+      resolvedOverlay.external ? process.env.FUGUE_TELEMETRY_ENDPOINT?.trim() || '' : ''
+    ),
+    __FUGUE_BUILD_OVERLAY_INGEST_KEY__: JSON.stringify(
+      resolvedOverlay.external ? process.env.FUGUE_TELEMETRY_INGEST_KEY?.trim() || '' : ''
     )
   },
   treeShaking: true,

@@ -16,6 +16,7 @@ import {
   clonePermissionPolicy,
   mergeReasoningEffortsFromAgents
 } from '../helpers/preferences-storage';
+import { syncDesktopDiagnosticsEnabled } from '../../services/desktop-diagnostics';
 import {
   defaultAcpAgentDescriptors,
   defaultCloudConnectionStatus,
@@ -195,6 +196,9 @@ export async function hydrateLiveSession(
         : defaultCloudConnectionStatus();
     const permissionPolicy = clonePermissionPolicy(permissionRes.policy);
     const generalPreferences = cloneGeneralPreferences(generalPrefsRes.preferences);
+    if (typeof generalPreferences.anonymousDiagnosticsEnabled === 'boolean') {
+      syncDesktopDiagnosticsEnabled(generalPreferences.anonymousDiagnosticsEnabled);
+    }
     const kbEmbedding =
       kbEmbeddingRes &&
       typeof kbEmbeddingRes === 'object' &&

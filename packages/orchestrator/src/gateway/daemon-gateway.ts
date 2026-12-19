@@ -12,6 +12,7 @@ import { registerWorkspaceRpcMethods } from '../rpc/workspace-rpc.js';
 import { GitWorktreeManager } from '../worktree-manager.js';
 import { DEFAULT_ALLOWED_ORIGINS } from './auth-guard.js';
 import { registerCollabAndSwarmRpcMethods } from './collab-swarm-rpc.js';
+import { registerDiagnosticsRpcMethods } from './diagnostics-rpc.js';
 import { GatewayHttpServer } from './http-server.js';
 import { registerProviderAndBridgeRpcMethods } from './provider-bridge-rpc.js';
 import { GatewayRpcRouter } from './router.js';
@@ -166,6 +167,14 @@ export class LocalDaemonGateway {
       skillsManager: options.skillsManager,
       cloudConnector: options.cloudConnector,
       syncLanListener: () => this.syncLanListener()
+    });
+
+    registerDiagnosticsRpcMethods({
+      registerMethod,
+      appVersion: options.appVersion,
+      providerVault: options.providerVault,
+      runtimeSettings: options.runtimeSettings,
+      acpController: options.acpController
     });
 
     registerProjectAndAgentRpcMethods({

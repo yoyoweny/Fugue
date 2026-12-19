@@ -1,4 +1,5 @@
 import type { ExecutionMode, SessionCompactRpcResult } from '@fugue/protocol';
+import { trackModeSwitched } from '../../services/desktop-diagnostics';
 import {
   resolveInteractionScopedKey,
   sortInspectorTurnsDesc
@@ -65,6 +66,7 @@ export function setAgentExecutionMode(
     if (prev.executionModeByAgent[cleanId] === normalized) {
       return prev;
     }
+    trackModeSwitched(normalized);
     return {
       ...prev,
       executionModeByAgent: {

@@ -1,3 +1,4 @@
+import { DIAGNOSTIC_EVENTS, emitRuntimeEvent } from '@fugue/client-core';
 import type {
   ExecutionMode,
   PersistedPendingApproval,
@@ -308,7 +309,12 @@ export function registerSessionRpcMethods(ctx: SessionRpcRegistrationContext): v
         ...(rememberForSession !== undefined ? { rememberForSession } : {}),
         ...(allowDirectoryScope !== undefined ? { allowDirectoryScope } : {})
       };
-      return sessionHost.resolveToolApproval(approveParams);
+      const result = await sessionHost.resolveToolApproval(approveParams);
+      emitRuntimeEvent(DIAGNOSTIC_EVENTS.APPROVAL_DECISION, {
+        decision: params.approved ? 'approved' : 'denied',
+        rememberForSession: Boolean(rememberForSession)
+      });
+      return result;
     }
   );
 

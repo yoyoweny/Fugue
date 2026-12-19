@@ -1,5 +1,12 @@
 import {
+  buildRedactedDiagnosticBundle,
+  getRecentDiagnosticErrors,
+  getRecentDiagnosticEvents,
+  hasExternalRuntimeObserver
+} from '@fugue/client-core';
+import {
   normalizeExecutionPermissionMode,
+  type DiagnosticsExportBundleRpcResult,
   type ExecutionPermissionPolicy,
   type McpServerConfigItem,
   type McpServerRuntimeStatus,
@@ -9,6 +16,9 @@ import {
   type PermissionsUpdatePolicyRpcParams,
   type PreferencesUpdateRpcParams
 } from '@fugue/protocol';
+import {
+  syncDesktopDiagnosticsEnabled
+} from '../../services/desktop-diagnostics';
 import { generateClientId } from '../helpers/interaction-and-utils';
 import {
   cloneGeneralPreferences,
@@ -68,23 +78,98 @@ export async function updateGeneralPreferences(
   patch: PreferencesUpdateRpcParams
 ): Promise<void> {
   const state = ctx.getState();
+  const previous = state.generalPreferences;
   const optimistic = cloneGeneralPreferences({
-    ...state.generalPreferences,
+    ...previous,
     ...patch
   });
   ctx.setState((prev) => ({
     ...prev,
     generalPreferences: optimistic
   }));
+  if (typeof patch.anonymousDiagnosticsEnabled === 'boolean') {
+    syncDesktopDiagnosticsEnabled(patch.anonymousDiagnosticsEnabled);
+  }
 
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
-    const res = await client.updateGeneralPreferences(patch);
-    ctx.setState((prev) => ({
-      ...prev,
-      generalPreferences: cloneGeneralPreferences(res.preferences)
-    }));
+    try {
+      const res = await client.updateGeneralPreferences(patch);
+      const persisted = cloneGeneralPreferences(res.preferences);
+      ctx.setState((prev) => ({
+        ...prev,
+        generalPreferences: persisted
+      }));
+      if (typeof persisted.anonymousDiagnosticsEnabled === 'boolean') {
+        syncDesktopDiagnosticsEnabled(persisted.anonymousDiagnosticsEnabled);
+      }
+    } catch (err) {
+      ctx.setState((prev) => ({
+        ...prev,
+        generalPreferences: previous
+      }));
+      if (typeof previous.anonymousDiagnosticsEnabled === 'boolean') {
+        syncDesktopDiagnosticsEnabled(previous.anonymousDiagnosticsEnabled);
+      }
+      throw err;
+    }
   }
+}
+
+export async function exportRedactedDiagnosticsBundle(
+  ctx: WorkbenchStoreContext,
+  note?: string
+): Promise<DiagnosticsExportBundleRpcResult> {
+  const state = ctx.getState();
+  const client = ctx.getClient();
+  const clientEvents = getRecentDiagnosticEvents();
+  const clientErrors = getRecentDiagnosticErrors();
+
+  if (state.connectionMode === 'live' && client) {
+    try {
+      const res = await client.exportDiagnosticsBundle({
+        runtime: 'desktop',
+        clientEvents,
+        clientErrors,
+        ...(note ? { note } : {})
+      });
+      return {
+        ...res,
+        externalObserverAttached: res.externalObserverAttached || hasExternalRuntimeObserver()
+      };
+    } catch {
+      // Fall back to local renderer diagnostics bundle if daemon is unavailable.
+    }
+  }
+
+  const activeProviderCategories = state.providerCredentials
+    .filter((c) => c.configured)
+    .map((c) => c.provider);
+  const activeAcpCategories = state.acpAgents
+    .filter((a) => a.enabled)
+    .map((a) => a.presetId ?? a.id);
+  const enabled = state.generalPreferences.anonymousDiagnosticsEnabled ?? true;
+
+  const built = buildRedactedDiagnosticBundle({
+    appVersion: state.updateState.currentVersion || '0.8.0',
+    runtime: 'desktop',
+    platform: typeof navigator !== 'undefined' ? navigator.platform || 'unknown' : 'unknown',
+    arch: 'unknown',
+    activeProviderCategories,
+    activeAcpCategories,
+    featureFlags: {
+      externalObserverAttached: hasExternalRuntimeObserver(),
+      anonymousDiagnosticsEnabled: enabled
+    },
+    ...(note ? { note } : {})
+  });
+  return {
+    bundle: built.bundle,
+    json: built.json,
+    summary: built.summary,
+    externalObserverAttached: hasExternalRuntimeObserver(),
+    anonymousDiagnosticsEnabled: enabled
+  };
 }
 
 export async function upsertMcpServer(

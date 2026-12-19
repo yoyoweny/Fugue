@@ -153,12 +153,25 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
       }
       updateChannel = rawUpdateChannel;
     }
+    let anonymousDiagnosticsEnabled: boolean | undefined;
+    if (
+      params.anonymousDiagnosticsEnabled !== undefined &&
+      params.anonymousDiagnosticsEnabled !== null
+    ) {
+      if (typeof params.anonymousDiagnosticsEnabled !== 'boolean') {
+        throw new OrchestratorValidationError(
+          'RPC parameter "anonymousDiagnosticsEnabled" must be a boolean.'
+        );
+      }
+      anonymousDiagnosticsEnabled = params.anonymousDiagnosticsEnabled;
+    }
     const patch: PreferencesUpdateRpcParams = {
       ...(customInstructions !== undefined ? { customInstructions } : {}),
       ...(defaultExpandThinking !== undefined ? { defaultExpandThinking } : {}),
       ...(desktopNotifications !== undefined ? { desktopNotifications } : {}),
       ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {}),
-      ...(updateChannel !== undefined ? { updateChannel } : {})
+      ...(updateChannel !== undefined ? { updateChannel } : {}),
+      ...(anonymousDiagnosticsEnabled !== undefined ? { anonymousDiagnosticsEnabled } : {})
     };
     const preferences = await runtimeSettings.updateGeneralPreferences(patch);
     return { preferences };

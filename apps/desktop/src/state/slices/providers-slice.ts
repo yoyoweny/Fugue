@@ -30,6 +30,7 @@ export {
 } from './providers-kb';
 export { updateModelConfig } from './providers-model-config';
 export {
+  exportRedactedDiagnosticsBundle,
   removeMcpServer,
   testMcpServer,
   updateGeneralPreferences,

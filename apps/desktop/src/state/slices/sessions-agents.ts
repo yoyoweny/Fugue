@@ -5,6 +5,7 @@ import {
   type AgentUpdateConfigRpcParams,
   type ReasoningEffortLevel
 } from '@fugue/protocol';
+import { trackEngineSelected } from '../../services/desktop-diagnostics';
 import { STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
 import type { WorkbenchStoreContext } from './context';
 import {
@@ -252,6 +253,10 @@ export async function updateAgentConfig(
       ? { archivedAt: patch.archived ? (existing.archivedAt ?? Date.now()) : undefined }
       : {})
   };
+
+  if (patch.engineType !== undefined && patch.engineType !== existing.engineType) {
+    trackEngineSelected(patch.engineType);
+  }
 
   ctx.setState((prev) => ({
     ...prev,

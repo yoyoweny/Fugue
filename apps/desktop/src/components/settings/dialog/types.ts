@@ -5,6 +5,7 @@ import {
   type AcpConfigureAgentRpcResult,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
+  type DiagnosticsExportBundleRpcResult,
   type EmbeddingProviderConfig,
   type ExecutionPermissionPolicy,
   type GeneralUserPreferences,
@@ -180,6 +181,7 @@ export interface SettingsDialogProps {
   onRemoveCustomAcpAgent?: (id: string) => Promise<boolean | void>;
   onUpdatePermissionPolicy?: (patch: PermissionsUpdatePolicyRpcParams) => Promise<void>;
   onUpdateGeneralPreferences?: (patch: PreferencesUpdateRpcParams) => Promise<void>;
+  onExportDiagnosticsBundle?: () => Promise<DiagnosticsExportBundleRpcResult>;
   onUpsertMcpServer?: (server: McpUpsertServerRpcParams) => Promise<void>;
   onRemoveMcpServer?: (id: string) => Promise<void>;
   onTestMcpServer?: (id: string) => Promise<void | McpServerRuntimeStatus | undefined>;

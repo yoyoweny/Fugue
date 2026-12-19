@@ -10,7 +10,40 @@ const repoRoot = path.resolve(desktopDir, '..', '..');
 
 const mainEntry = path.resolve(desktopDir, 'electron/main.ts');
 const preloadEntry = path.resolve(desktopDir, 'electron/preload.ts');
+const noopOverlayEntry = path.resolve(desktopDir, 'src/services/noop-overlay.ts');
 const outDir = path.resolve(desktopDir, 'dist-electron');
+
+function resolveElectronOverlay() {
+  const rawDir = process.env.FUGUE_BUILD_OVERLAY_DIR?.trim();
+  if (rawDir) {
+    const resolvedDir = path.resolve(rawDir);
+    for (const fileName of ['electron.ts', 'daemon.ts']) {
+      const candidate = path.join(resolvedDir, fileName);
+      if (existsSync(candidate)) {
+        return { filePath: candidate, external: true };
+      }
+    }
+  }
+  return { filePath: noopOverlayEntry, external: false };
+}
+
+const resolvedOverlay = resolveElectronOverlay();
+const buildOverlayPlugin = {
+  name: 'fugue-build-overlay',
+  setup(build) {
+    build.onResolve({ filter: /^@fugue\/build-overlay$/ }, () => ({
+      path: resolvedOverlay.filePath
+    }));
+    build.onResolve({ filter: /^@fugue\/(client-core|protocol)$/ }, (args) => {
+      const pkgName = args.path.slice('@fugue/'.length);
+      const srcIndex = path.resolve(repoRoot, 'packages', pkgName, 'src', 'index.ts');
+      if (existsSync(srcIndex)) {
+        return { path: srcIndex };
+      }
+      return undefined;
+    });
+  }
+};
 
 if (!existsSync(mainEntry)) {
   throw new Error(`Electron main entrypoint not found: ${mainEntry}`);
@@ -30,6 +63,15 @@ await Promise.all([
     target: 'node22',
     format: 'cjs',
     external: ['electron', 'electron-updater', '@lydell/node-pty', 'node:*'],
+    define: {
+      __FUGUE_BUILD_OVERLAY_ENDPOINT__: JSON.stringify(
+        resolvedOverlay.external ? process.env.FUGUE_TELEMETRY_ENDPOINT?.trim() || '' : ''
+      ),
+      __FUGUE_BUILD_OVERLAY_INGEST_KEY__: JSON.stringify(
+        resolvedOverlay.external ? process.env.FUGUE_TELEMETRY_INGEST_KEY?.trim() || '' : ''
+      )
+    },
+    plugins: [buildOverlayPlugin],
     treeShaking: true,
     sourcemap: false,
     logLevel: 'info'

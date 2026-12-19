@@ -1,4 +1,5 @@
 import type { EventEnvelope } from '@fugue/protocol';
+import { trackFirstTokenIfPending } from '../../services/desktop-diagnostics';
 import {
   resolveInteractionScopedKey,
   sortInspectorTurnsDesc,
@@ -199,6 +200,8 @@ export function applyStreamBatches(
         }
       }
       const batchTs = batch.timestamp ?? Date.now();
+      const matchedAgent = prev.agents.find((a) => a.agentId === batch.agentId);
+      trackFirstTokenIfPending(batch.agentId, matchedAgent?.engineType);
       nextActivity[batch.agentId] = {
         phase: batch.channel === 'thinking' ? 'thinking' : 'responding',
         startedAt: nextActivity[batch.agentId]?.startedAt ?? batchTs

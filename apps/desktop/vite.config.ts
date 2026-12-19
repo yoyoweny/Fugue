@@ -1,16 +1,56 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+
+const desktopDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(desktopDir, '..', '..');
+const noopOverlayPath = path.resolve(desktopDir, 'src/services/noop-overlay.ts');
+
+function resolveDesktopBuildOverlay(): { filePath: string; externalDir?: string } {
+  const rawDir = process.env.FUGUE_BUILD_OVERLAY_DIR?.trim();
+  if (rawDir) {
+    const resolvedDir = path.resolve(rawDir);
+    const candidate = path.join(resolvedDir, 'desktop.ts');
+    if (existsSync(candidate)) {
+      return { filePath: candidate, externalDir: resolvedDir };
+    }
+  }
+  return { filePath: noopOverlayPath };
+}
+
+const buildOverlay = resolveDesktopBuildOverlay();
+const hasExternalOverlay = Boolean(buildOverlay.externalDir);
 
 export default defineConfig({
   base: './',
   plugins: [tailwindcss(), react()],
   clearScreen: false,
   envPrefix: ['VITE_'],
+  resolve: {
+    alias: {
+      '@fugue/build-overlay': buildOverlay.filePath,
+      '@fugue/client-core': path.resolve(repoRoot, 'packages/client-core/src/index.ts'),
+      '@fugue/protocol': path.resolve(repoRoot, 'packages/protocol/src/index.ts')
+    }
+  },
+  define: {
+    __FUGUE_BUILD_OVERLAY_ENDPOINT__: JSON.stringify(
+      hasExternalOverlay ? process.env.FUGUE_TELEMETRY_ENDPOINT?.trim() || '' : ''
+    ),
+    __FUGUE_BUILD_OVERLAY_INGEST_KEY__: JSON.stringify(
+      hasExternalOverlay ? process.env.FUGUE_TELEMETRY_INGEST_KEY?.trim() || '' : ''
+    )
+  },
   server: {
     host: '127.0.0.1',
     port: 1420,
-    strictPort: true
+    strictPort: true,
+    ...(buildOverlay.externalDir
+      ? { fs: { allow: [repoRoot, buildOverlay.externalDir] } }
+      : {})
   },
   preview: {
     host: '127.0.0.1',

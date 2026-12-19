@@ -134,6 +134,67 @@ sync_to_win() {
   "
 }
 
+resolve_local_overlay_dir() {
+  local raw="${FUGUE_BUILD_OVERLAY_DIR:-}"
+  if [[ -z "$raw" ]]; then
+    return 1
+  fi
+  local candidate="$raw"
+  if [[ "$candidate" != /* ]]; then
+    candidate="${ROOT_DIR}/${candidate}"
+  fi
+  if [[ -d "$candidate" ]]; then
+    echo "$candidate"
+    return 0
+  fi
+  return 1
+}
+
+sync_overlay_to_mac() {
+  local host="$1"
+  local local_dir
+  if local_dir="$(resolve_local_overlay_dir)"; then
+    echo "[pve-mac] Syncing optional private build overlay to ${MAC_BUILD_USER}@${host}:~/.fugue-build-overlay ..."
+    ssh "${SSH_OPTS[@]}" "${MAC_BUILD_USER}@${host}" "rm -rf \"\$HOME/.fugue-build-overlay\" && mkdir -p \"\$HOME/.fugue-build-overlay\""
+    rsync -az --delete \
+      -e "ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3" \
+      --exclude '.DS_Store' \
+      "${local_dir}/" "${MAC_BUILD_USER}@${host}:.fugue-build-overlay/"
+    echo "1"
+  else
+    ssh "${SSH_OPTS[@]}" "${MAC_BUILD_USER}@${host}" "rm -rf \"\$HOME/.fugue-build-overlay\""
+    echo "0"
+  fi
+}
+
+sync_overlay_to_win() {
+  local host="$1"
+  local local_dir
+  if local_dir="$(resolve_local_overlay_dir)"; then
+    echo "[pve-win] Syncing optional private build overlay to ${WIN_BUILD_USER}@${host} ..." >&2
+    local tmp_tar="/tmp/fugue-overlay-sync-$$.tar.gz"
+    COPYFILE_DISABLE=1 tar -czf "$tmp_tar" --exclude='.DS_Store' -C "$local_dir" .
+    scp -O -q -o BatchMode=yes "$tmp_tar" "${WIN_BUILD_USER}@${host}:fugue-overlay-sync.tar.gz"
+    rm -f "$tmp_tar"
+    run_win_ps "$host" "
+      \$ErrorActionPreference = 'Stop'
+      \$ovDir = Join-Path \$env:TEMP 'fugue-build-overlay'
+      if (Test-Path \$ovDir) { Remove-Item -Recurse -Force \$ovDir }
+      New-Item -ItemType Directory -Force -Path \$ovDir | Out-Null
+      \$tarFile = Join-Path \$HOME 'fugue-overlay-sync.tar.gz'
+      & tar.exe -xzf \$tarFile -C \$ovDir
+      Remove-Item -Force \$tarFile
+    " >/dev/null
+    echo "1"
+  else
+    run_win_ps "$host" "
+      \$ovDir = Join-Path \$env:TEMP 'fugue-build-overlay'
+      if (Test-Path \$ovDir) { Remove-Item -Recurse -Force \$ovDir }
+    " >/dev/null
+    echo "0"
+  fi
+}
+
 cmd_status() {
   echo "=== [1/2] PVE macOS Build VPS (macOS + iOS) ==="
   local mac_host
@@ -164,9 +225,10 @@ cmd_status() {
 }
 
 cmd_build_win() {
-  local win_host
+  local win_host has_overlay
   win_host="$(resolve_host "$WIN_BUILD_HOST" "${WIN_BUILD_FALLBACK_HOST:-}" "$WIN_BUILD_USER")"
   sync_to_win "$win_host"
+  has_overlay="$(sync_overlay_to_win "$win_host")"
   echo "[pve-win] Building Windows x64 Electron installer + differential .exe.blockmap ..."
 
   local copy_nm_b64 verify_b64 yml_b64
@@ -236,11 +298,22 @@ EOF
     Set-Location \$dir
     \$env:ELECTRON_SKIP_BINARY_DOWNLOAD = '1'
     \$env:FUGUE_CLOUD_SERVER_URL = '${FUGUE_CLOUD_SERVER_URL:-}'
+    if ('${has_overlay}' -eq '1') {
+      \$env:FUGUE_BUILD_OVERLAY_DIR = Join-Path \$env:TEMP 'fugue-build-overlay'
+      \$env:FUGUE_TELEMETRY_ENDPOINT = '${FUGUE_TELEMETRY_ENDPOINT:-}'
+      \$env:FUGUE_TELEMETRY_INGEST_KEY = '${FUGUE_TELEMETRY_INGEST_KEY:-}'
+    } else {
+      Remove-Item Env:\FUGUE_BUILD_OVERLAY_DIR -ErrorAction SilentlyContinue
+      Remove-Item Env:\FUGUE_TELEMETRY_ENDPOINT -ErrorAction SilentlyContinue
+      Remove-Item Env:\FUGUE_TELEMETRY_INGEST_KEY -ErrorAction SilentlyContinue
+    }
     \$env:ELECTRON_MIRROR = '${ELECTRON_MIRROR:-https://npmmirror.com/mirrors/electron/}'
     \$env:ELECTRON_BUILDER_BINARIES_MIRROR = '${ELECTRON_BUILDER_BINARIES_MIRROR:-https://npmmirror.com/mirrors/electron-builder-binaries/}'
     & pnpm install --frozen-lockfile --config.node-linker=hoisted; Check-Exit 'pnpm install'
     & pnpm build; Check-Exit 'pnpm build'
     & pnpm --filter @fugue/desktop bundle:daemon; Check-Exit 'bundle:daemon'
+    \$ovCleanup = Join-Path \$env:TEMP 'fugue-build-overlay'
+    if (Test-Path \$ovCleanup) { Remove-Item -Recurse -Force \$ovCleanup }
 
     \$ver = (& node -p \"require('./apps/desktop/package.json').version\").Trim(); Check-Exit 'read version'
     \$elecVer = (& node -p \"require('./node_modules/electron/package.json').version\").Trim(); Check-Exit 'read electronVersion'
@@ -521,9 +594,10 @@ S(("127.0.0.1", 18999), H).serve_forever()
 
 cmd_build_mac() {
   local target_arch="${1:-arm64}"
-  local mac_host
+  local mac_host has_overlay
   mac_host="$(resolve_host "$MAC_BUILD_HOST" "${MAC_BUILD_FALLBACK_HOST:-}" "$MAC_BUILD_USER")"
   sync_to_mac "$mac_host"
+  has_overlay="$(sync_overlay_to_mac "$mac_host" | tail -n 1)"
   echo "[pve-mac] Building macOS (${target_arch}) Electron installer + .zip.blockmap ..."
   ssh "${SSH_OPTS[@]}" "${MAC_BUILD_USER}@${mac_host}" "
     set -euo pipefail
@@ -535,11 +609,19 @@ cmd_build_mac() {
     fi
     cd '${MAC_BUILD_DIR}'
     export FUGUE_CLOUD_SERVER_URL='${FUGUE_CLOUD_SERVER_URL:-}'
+    if [[ '${has_overlay}' == '1' ]]; then
+      export FUGUE_BUILD_OVERLAY_DIR=\"\$HOME/.fugue-build-overlay\"
+      export FUGUE_TELEMETRY_ENDPOINT='${FUGUE_TELEMETRY_ENDPOINT:-}'
+      export FUGUE_TELEMETRY_INGEST_KEY='${FUGUE_TELEMETRY_INGEST_KEY:-}'
+    else
+      unset FUGUE_BUILD_OVERLAY_DIR FUGUE_TELEMETRY_ENDPOINT FUGUE_TELEMETRY_INGEST_KEY
+    fi
     export ELECTRON_MIRROR='${ELECTRON_MIRROR:-https://npmmirror.com/mirrors/electron/}'
     export ELECTRON_BUILDER_BINARIES_MIRROR='${ELECTRON_BUILDER_BINARIES_MIRROR:-https://npmmirror.com/mirrors/electron-builder-binaries/}'
     ELECTRON_SKIP_BINARY_DOWNLOAD=1 pnpm install --frozen-lockfile --config.node-linker=hoisted
     pnpm build
     pnpm --filter @fugue/desktop bundle:daemon
+    rm -rf \"\$HOME/.fugue-build-overlay\"
 
     PKG_VERSION=\"\$(node -p \"require('./apps/desktop/package.json').version\")\"
     ELECTRON_VERSION=\"\$(node -p \"require('./node_modules/electron/package.json').version\")\"

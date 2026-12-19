@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   DEFAULT_GENERAL_USER_PREFERENCES,
+  type DiagnosticsExportBundleRpcResult,
   type GeneralUserPreferences,
   type PreferencesUpdateRpcParams,
   type UpdateChannel
@@ -10,6 +11,7 @@ import type { AppUpdateState } from '../../services/updater-client';
 import type { SendShortcutPreference, ThemePreference } from '../../state/workbench-store';
 import { AppearanceSection } from './general/AppearanceSection';
 import { ConversationSection } from './general/ConversationSection';
+import { DiagnosticsSection } from './general/DiagnosticsSection';
 
 export interface GeneralSettingsPanelProps {
   locale: EffectiveLocale;
@@ -25,6 +27,7 @@ export interface GeneralSettingsPanelProps {
   onChangeLocale: (pref: LocalePreference) => void;
   onChangeSendShortcut: (pref: SendShortcutPreference) => void;
   onUpdateGeneralPreferences?: (patch: PreferencesUpdateRpcParams) => Promise<void>;
+  onExportDiagnosticsBundle?: () => Promise<DiagnosticsExportBundleRpcResult>;
   onRevealDataDir?: () => Promise<void>;
   onCheckForUpdate?: () => Promise<void>;
   onDownloadUpdate?: () => Promise<void>;
@@ -45,6 +48,7 @@ export function GeneralSettingsPanel({
   onChangeLocale,
   onChangeSendShortcut,
   onUpdateGeneralPreferences,
+  onExportDiagnosticsBundle,
   onError
 }: GeneralSettingsPanelProps) {
   const effectiveGeneralPrefs: GeneralUserPreferences =
@@ -89,6 +93,16 @@ export function GeneralSettingsPanel({
         busyPreferences={busyPreferences}
         canUpdate={Boolean(onUpdateGeneralPreferences)}
         onPatchPreferences={applyGeneralPreferencesPatch}
+      />
+
+      <DiagnosticsSection
+        locale={locale}
+        preferences={effectiveGeneralPrefs}
+        busyPreferences={busyPreferences}
+        canUpdate={Boolean(onUpdateGeneralPreferences)}
+        onPatchPreferences={applyGeneralPreferencesPatch}
+        onExportDiagnosticsBundle={onExportDiagnosticsBundle}
+        onError={onError}
       />
     </div>
   );

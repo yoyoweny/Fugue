@@ -35,6 +35,7 @@ sync_sources() {
   rsync -az --delete \
     -e "$SSH_CMD" \
     --exclude '.git/' \
+    --exclude '.local/' \
     --exclude '.env' \
     --exclude '.env.*' \
     --exclude '!.env.example' \

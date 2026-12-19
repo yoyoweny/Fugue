@@ -193,6 +193,8 @@ export interface LocalDaemonGatewayOptions {
   allowLanAccess?: boolean | (() => boolean);
   /** Optional LAN IPv4 host override used for deterministic LAN pairing tests. */
   lanHostOverride?: string;
+  /** Optional app version string reported in redacted diagnostics bundles. */
+  appVersion?: string;
 }
 
 export interface StartedDaemonGateway {

@@ -185,6 +185,7 @@ export function SettingsDialogHost({
         onChangeSendShortcut={(pref) => store.setSendShortcut(pref)}
         onUpdatePermissionPolicy={(patch) => store.updatePermissionPolicy(patch)}
         onUpdateGeneralPreferences={(patch) => store.updateGeneralPreferences(patch)}
+        onExportDiagnosticsBundle={() => store.exportRedactedDiagnosticsBundle()}
         onUpsertMcpServer={async (server) => {
           await store.upsertMcpServer(server);
         }}

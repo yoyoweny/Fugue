@@ -8,7 +8,10 @@
     "composite": false,
     "noEmit": true,
     "declaration": false,
-    "declarationMap": false
+    "declarationMap": false,
+    "paths": {
+      "@fugue/build-overlay": ["./src/services/noop-overlay.ts"]
+    }
   },
   "references": [
     { "path": "../../packages/protocol" },

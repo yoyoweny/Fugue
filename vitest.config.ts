@@ -5,7 +5,8 @@ export default defineConfig({
   resolve: {
     alias: {
       '@fugue/client-core': path.resolve(__dirname, 'packages/client-core/src/index.ts'),
-      '@fugue/protocol': path.resolve(__dirname, 'packages/protocol/src/index.ts')
+      '@fugue/protocol': path.resolve(__dirname, 'packages/protocol/src/index.ts'),
+      '@fugue/build-overlay': path.resolve(__dirname, 'apps/desktop/src/services/noop-overlay.ts')
     }
   },
   test: {

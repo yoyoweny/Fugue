@@ -1,4 +1,5 @@
 import { computeTriggerThreshold, type EventEnvelope } from '@fugue/protocol';
+import { trackTurnCompleted } from '../../services/desktop-diagnostics';
 import {
   classifyRunError,
   cloneAttachments,
@@ -119,6 +120,10 @@ export function handleRunAndTurnEnvelope(
     }
     case 'run.finished': {
       ctx.batcher.flushNow();
+      const agentForTelemetry = ctx
+        .getState()
+        .agents.find((a) => a.agentId === envelope.agentId);
+      trackTurnCompleted(envelope.agentId, payload.status, agentForTelemetry?.engineType);
       const trackedPrompt = ctx.promptByRunId.get(envelope.runId);
       ctx.promptByRunId.delete(envelope.runId);
       const runStartedAt = ctx.runStartedAtByRunId.get(envelope.runId);

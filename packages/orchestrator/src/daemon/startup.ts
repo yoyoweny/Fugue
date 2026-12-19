@@ -1,6 +1,12 @@
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import {
+  DIAGNOSTIC_EVENTS,
+  emitRuntimeError,
+  emitRuntimeEvent,
+  setRuntimeObserverEnabled
+} from '@fugue/client-core';
 import { inferProviderAccountId } from '@fugue/protocol';
 import { ModelRegistry } from '@fugue/providers';
 import { createCoreToolSet, createGeneralPurposeTools } from '@fugue/tools';
@@ -8,6 +14,7 @@ import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
 import { WorkspaceCheckpointManager } from '../checkpoint-manager.js';
 import type { CloudConnector } from '../cloud-connector.js';
 import { LocalDaemonGateway, type StartedDaemonGateway } from '../gateway.js';
+import { initBuildOverlay } from '../noop-overlay.js';
 import { LocalWorkspaceOrchestrator, StallWatchdog } from '../orchestrator.js';
 import { LocalProviderVault } from '../provider-vault.js';
 import { AdaptiveResourceGovernor } from '../resource-governor.js';
@@ -87,6 +94,10 @@ export async function startLocalDaemonFromEnv(
     ...(capturedVaultKey !== undefined ? { encryptionKeyHex: capturedVaultKey } : {})
   });
   const runtimeSettings = new RuntimeSettingsStore({ dataDir });
+  const diagnosticsEnabled =
+    runtimeSettings.getGeneralPreferences().anonymousDiagnosticsEnabled ?? true;
+  initBuildOverlay({ appVersion, dataDir, enabled: diagnosticsEnabled });
+  setRuntimeObserverEnabled(diagnosticsEnabled);
   const store = new OrchestratorStore(path.join(dataDir, 'orchestrator.sqlite'));
   const orchestrator = new LocalWorkspaceOrchestrator({
     store,
@@ -248,6 +259,7 @@ export async function startLocalDaemonFromEnv(
   const activeEmbedder = kbRuntime.getActiveEmbedder();
 
   const gateway = new LocalDaemonGateway(orchestrator, {
+    appVersion,
     ...(daemonToken !== undefined ? { daemonToken } : {}),
     port,
     allowedOrigins,
@@ -294,7 +306,13 @@ export async function startLocalDaemonFromEnv(
   let started: StartedDaemonGateway;
   try {
     started = await gateway.start();
+    emitRuntimeEvent(DIAGNOSTIC_EVENTS.APP_BOOT, {
+      runtime: 'daemon',
+      platform: process.platform,
+      arch: process.arch
+    });
   } catch (err) {
+    emitRuntimeError(err, { stage: 'daemon_startup' });
     cloudConnector.close();
     ipcBrowser?.dispose();
     mcpRuntime.beginShutdown();

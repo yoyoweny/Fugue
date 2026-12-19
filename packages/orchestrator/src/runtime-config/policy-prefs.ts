@@ -109,6 +109,9 @@ export function cloneGeneralPreferences(prefs: GeneralUserPreferences): GeneralU
       : {}),
     ...(prefs.updateChannel === 'stable' || prefs.updateChannel === 'beta'
       ? { updateChannel: prefs.updateChannel }
+      : {}),
+    ...(typeof prefs.anonymousDiagnosticsEnabled === 'boolean'
+      ? { anonymousDiagnosticsEnabled: prefs.anonymousDiagnosticsEnabled }
       : {})
   };
 }
@@ -146,12 +149,17 @@ export function normalizeGeneralPreferences(raw: unknown): GeneralUserPreference
     obj.updateChannel === 'stable' || obj.updateChannel === 'beta'
       ? obj.updateChannel
       : undefined;
+  const anonymousDiagnosticsEnabled =
+    typeof obj.anonymousDiagnosticsEnabled === 'boolean'
+      ? obj.anonymousDiagnosticsEnabled
+      : undefined;
   return {
     customInstructions,
     defaultExpandThinking,
     desktopNotifications,
     ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {}),
-    ...(updateChannel !== undefined ? { updateChannel } : {})
+    ...(updateChannel !== undefined ? { updateChannel } : {}),
+    ...(anonymousDiagnosticsEnabled !== undefined ? { anonymousDiagnosticsEnabled } : {})
   };
 }
 
@@ -201,6 +209,10 @@ export function applyGeneralPreferencesPatch(
     patch.updateChannel === 'stable' || patch.updateChannel === 'beta'
       ? patch.updateChannel
       : current.updateChannel;
+  const nextAnonymousDiagnosticsEnabled =
+    typeof patch.anonymousDiagnosticsEnabled === 'boolean'
+      ? patch.anonymousDiagnosticsEnabled
+      : current.anonymousDiagnosticsEnabled;
   return {
     customInstructions:
       typeof patch.customInstructions === 'string'
@@ -215,6 +227,9 @@ export function applyGeneralPreferencesPatch(
         ? patch.desktopNotifications
         : current.desktopNotifications,
     ...(nextSwarmMaxWorkers !== undefined ? { swarmMaxWorkers: nextSwarmMaxWorkers } : {}),
-    ...(nextUpdateChannel !== undefined ? { updateChannel: nextUpdateChannel } : {})
+    ...(nextUpdateChannel !== undefined ? { updateChannel: nextUpdateChannel } : {}),
+    ...(nextAnonymousDiagnosticsEnabled !== undefined
+      ? { anonymousDiagnosticsEnabled: nextAnonymousDiagnosticsEnabled }
+      : {})
   };
 }

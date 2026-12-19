@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getAcpPresetSpec } from '@fugue/bridges';
+import { setRuntimeObserverEnabled } from '@fugue/client-core';
 import type {
   AcpConfigureAgentRpcParams,
   AgentEngineType,
@@ -70,6 +71,7 @@ export class RuntimeSettingsStore {
     }
     this.filePath = path.resolve(options.dataDir, options.filePath ?? 'runtime-settings.json');
     this.settings = loadSettings(this.filePath);
+    setRuntimeObserverEnabled(this.settings.generalPreferences.anonymousDiagnosticsEnabled ?? true);
   }
 
   getBridgeConfig(engineType: StoredBridgeEngineType): StoredBridgeConfig {
@@ -261,7 +263,9 @@ export class RuntimeSettingsStore {
     await this.mutate((draft) => {
       draft.generalPreferences = applyGeneralPreferencesPatch(draft.generalPreferences, patch);
     });
-    return this.getGeneralPreferences();
+    const next = this.getGeneralPreferences();
+    setRuntimeObserverEnabled(next.anonymousDiagnosticsEnabled ?? true);
+    return next;
   }
 
   listMcpServers(): McpServerConfigItem[] {

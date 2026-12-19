@@ -1,3 +1,4 @@
+import { DIAGNOSTIC_EVENTS, emitRuntimeEvent } from '@fugue/client-core';
 import {
   inferProviderAccountId,
   type ProviderCredentialStatus,
@@ -91,6 +92,9 @@ export function registerProviderCredentialsRpcMethods(ctx: ProviderCredentialsRp
           ...(providerId ? { providerId } : {}),
           apiKey,
           ...(baseUrl !== undefined ? { baseUrl } : {})
+        });
+        emitRuntimeEvent(DIAGNOSTIC_EVENTS.ONBOARDING_MODEL_CONFIGURED, {
+          providerCategory: provider
         });
       }
 
