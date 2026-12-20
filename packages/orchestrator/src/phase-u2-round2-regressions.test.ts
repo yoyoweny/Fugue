@@ -2,7 +2,12 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AcpBridge, AcpProcessPool } from '@fugue/bridges';
+import {
+  AcpBridge,
+  AcpProcessPool,
+  type BridgeDispatchParams,
+  type ExternalRuntimeBridge
+} from '@fugue/bridges';
 import { DEFAULT_GENERAL_USER_PREFERENCES } from '@fugue/protocol';
 import {
   applyIncomingConversationEvent,
@@ -61,13 +66,15 @@ const initDelayMs = Number(process.env.MOCK_INIT_DELAY_MS || '0');
 const cancelMode = process.env.MOCK_CANCEL_MODE || 'none';
 const emitForeignSessionUpdate = process.env.MOCK_FOREIGN_UPDATE === '1';
 const stderrNoise = process.env.MOCK_STDERR_NOISE === '1';
+const budgetOptMode = process.env.MOCK_BUDGET_OPT === '1';
+const overflowStdout = process.env.MOCK_STDOUT_OVERFLOW === '1';
 
 let sessionSeq = 0;
 let currentModelId = engineName + '-default';
 let currentModeId = 'build';
 let configOptions = [
   {
-    id: 'thought_level',
+    id: budgetOptMode ? 'thinking_budget' : 'thought_level',
     name: 'Reasoning',
     category: 'thought_level',
     currentValue: 'medium',
@@ -216,6 +223,19 @@ rl.on('line', (line) => {
       pendingPromptId = null;
       if (cancelMode === 'graceful_silent') {
         send({ jsonrpc: '2.0', id: replyId, result: { stopReason: 'cancelled' } });
+      } else if (cancelMode === 'chunk_during_cancel') {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'LATE_POST_ABORT_CHUNK' }
+            }
+          }
+        });
+        send({ jsonrpc: '2.0', id: replyId, result: { stopReason: 'cancelled' } });
       } else if (cancelMode === 'race_end_turn') {
         send({ jsonrpc: '2.0', id: replyId, result: { stopReason: 'end_turn' } });
       }
@@ -227,6 +247,13 @@ rl.on('line', (line) => {
     if (stderrNoise) {
       process.stderr.write('noise-per-turn\\n');
     }
+    if (overflowStdout) {
+      const chunk = 'X'.repeat(1024 * 1024);
+      for (let i = 0; i < 18; i += 1) {
+        process.stdout.write(chunk);
+      }
+      return;
+    }
     if (failPrompt) {
       send({ jsonrpc: '2.0', id, error: { code: -32050, message: 'Simulated upstream prompt failure' } });
       return;
@@ -234,7 +261,12 @@ rl.on('line', (line) => {
     const promptText = Array.isArray(params?.prompt)
       ? params.prompt.map((p) => p.text || '').join('')
       : '';
-    if ((cancelMode === 'graceful_silent' || cancelMode === 'race_end_turn') && promptText.includes('HOLD_NOW')) {
+    if (
+      (cancelMode === 'graceful_silent' ||
+        cancelMode === 'chunk_during_cancel' ||
+        cancelMode === 'race_end_turn') &&
+      promptText.includes('HOLD_NOW')
+    ) {
       pendingPromptId = id;
       return;
     }
@@ -601,6 +633,9 @@ describe('Phase U2 Blind-Audit Round 2 Regressions (P0-1..P0-3, P1-4..P1-9, P2-1
       const preLogs = await readLog(preAbortLog);
       expect(preLogs.some((l) => l.method === 'session/cancel')).toBe(false);
       expect(preLogs.some((l) => l.method === 'session/prompt')).toBe(false);
+      // P1-3: Pre-prompt abort after cold session/new MUST evict warm process AND clear SQLite handle
+      expect(pool.hasWarm(aPre.agentId, 'acp:claude-code')).toBe(false);
+      expect(store.getEngineHandle(aPre.agentId, 'acp:claude-code')?.acpSessionId).toBeUndefined();
 
       // (b) Zero-delta post-prompt cancel -> MUST evict warm session to prevent child/SQLite split-brain
       host.registerBridge(
@@ -1116,6 +1151,397 @@ describe('Phase U2 Blind-Audit Round 2 Regressions (P0-1..P0-3, P1-4..P1-9, P2-1
       expect(entryAfter.transport.child.stdout?.listenerCount('data')).toBe(initialStdoutListeners);
       expect(entryAfter.transport.child.stderr?.listenerCount('data')).toBe(initialStderrListeners);
       expect(entryAfter.transport.getStderr().trim()).toBe('noise-per-turn');
+    } finally {
+      host.close();
+      await host.disposeBridgePool();
+      store.close();
+    }
+  });
+
+  it('Round 3 (P0-1 Path A/B, P1-2, P1-4, P1-5, P2-7): prevents warm cancel/queue-drain split-brain, preserves CODEX_NON_INTERACTIVE_ENV, aborts fallback loops on eviction, syncs thinking_budget category, caps stdout buffer, guards active-run isolation switch, and evicts on removeCustomAgent', async () => {
+    const root = await makeTempDir('fugue-u2-r3-');
+    const workspace = path.join(root, 'repo');
+    await mkdir(workspace, { recursive: true });
+    const scriptPath = path.join(root, 'mock-acp.mjs');
+    await writeFile(scriptPath, AUDIT_MOCK_ACP_SCRIPT, 'utf8');
+
+    const pool = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
+    const store = new OrchestratorStore(':memory:');
+    const orchestrator = new LocalWorkspaceOrchestrator({ store });
+    const host = new AgentSessionHost({
+      orchestrator,
+      acpProcessPool: pool,
+      enableBridgeFallbackToNative: false
+    });
+    const runtimeSettings = new RuntimeSettingsStore({ dataDir: root });
+    const acpController = createDaemonAcpController({
+      runtimeSettings,
+      sessionHost: host,
+      acpBridgeFactory: (cfg) =>
+        new AcpBridge({
+          engineType: cfg.engineType,
+          presetId: cfg.presetId,
+          command: cfg.command,
+          args: cfg.args,
+          ...(cfg.env ? { env: cfg.env } : {}),
+          processPool: pool
+        }),
+      onCapabilitiesChanged: () => {}
+    });
+    const gateway = new LocalDaemonGateway(orchestrator, {
+      sessionHost: host,
+      acpController,
+      emitBeaconToStdout: false
+    });
+
+    try {
+      const project = await orchestrator.registerProject('Round3Proj', workspace);
+
+      // P0-1 Path A: Warm Turn 2 emits chunk AFTER abort during session/cancel before stopReason='cancelled'
+      const pathALog = path.join(root, 'path-a.jsonl');
+      host.registerBridge(
+        makeBridge({
+          engineType: 'acp:claude-code',
+          scriptPath,
+          logFile: pathALog,
+          engineName: 'claude',
+          pool,
+          env: { MOCK_CANCEL_MODE: 'chunk_during_cancel' }
+        })
+      );
+      const aPathA = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'PathA',
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code'
+      });
+      await host.runAgent({ projectId: project.projectId, agentId: aPathA.agentId, prompt: 'Warm Turn 1' });
+      expect(pool.hasWarm(aPathA.agentId, 'acp:claude-code', workspace)).toBe(true);
+      const sentA = await host.sendPrompt({
+        projectId: project.projectId,
+        agentId: aPathA.agentId,
+        prompt: 'HOLD_NOW Path A Turn 2'
+      });
+      await waitFor(
+        async () => (await readLog(pathALog)).filter((l) => l.method === 'session/prompt').length >= 2
+      );
+      await host.abortAgent({ projectId: project.projectId, agentId: aPathA.agentId, runId: sentA.runId });
+      await host.waitForAgentIdle(aPathA.agentId);
+      expect(pool.hasWarm(aPathA.agentId, 'acp:claude-code')).toBe(false);
+      expect(store.getEngineHandle(aPathA.agentId, 'acp:claude-code')?.acpSessionId).toBeUndefined();
+      expect(store.getEngineHandle(aPathA.agentId, 'acp:claude-code')?.lastSyncedTurn).toBe(0);
+
+      // P0-1 Path B: Warm Turn 2 completes (end_turn + warm release) while abort races before queue drain
+      const pathBLog = path.join(root, 'path-b.jsonl');
+      const innerBridgeB = makeBridge({
+        engineType: 'acp:codex',
+        scriptPath,
+        logFile: pathBLog,
+        engineName: 'codex',
+        pool
+      });
+      let pathBRunCount = 0;
+      const racingBridgeB: ExternalRuntimeBridge = {
+        engineType: 'acp:codex',
+        capabilities: innerBridgeB.capabilities,
+        isAvailable: () => innerBridgeB.isAvailable(),
+        hasWarmSession: (id, cwd) => innerBridgeB.hasWarmSession(id, cwd),
+        evictSession: (id) => innerBridgeB.evictSession(id),
+        dispose: () => innerBridgeB.dispose(),
+        async *dispatchPrompt(params: BridgeDispatchParams) {
+          pathBRunCount += 1;
+          if (pathBRunCount !== 2) {
+            yield* innerBridgeB.dispatchPrompt(params);
+            return;
+          }
+          // Let innerBridgeB finish Turn 2 (end_turn + warm pool release) BEFORE yielding frames to dispatcher
+          const buffered = [];
+          for await (const env of innerBridgeB.dispatchPrompt(params)) {
+            buffered.push(env);
+          }
+          expect(pool.hasWarm(params.agentId, 'acp:codex', workspace)).toBe(true);
+          for (const env of buffered) {
+            yield env;
+            if (env.payload.type === 'run.started') {
+              await host.abortAgent({ projectId: params.projectId, agentId: params.agentId, runId: params.runId });
+            }
+          }
+        }
+      };
+      host.registerBridge(racingBridgeB);
+      const aPathB = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'PathB',
+        engineType: 'acp:codex',
+        modelId: 'acp:codex'
+      });
+      await host.runAgent({ projectId: project.projectId, agentId: aPathB.agentId, prompt: 'Warm Turn 1' });
+      expect(pool.hasWarm(aPathB.agentId, 'acp:codex', workspace)).toBe(true);
+      await host.runAgent({ projectId: project.projectId, agentId: aPathB.agentId, prompt: 'Racing Turn 2' });
+      expect(pool.hasWarm(aPathB.agentId, 'acp:codex')).toBe(false);
+      expect(store.getEngineHandle(aPathB.agentId, 'acp:codex')?.acpSessionId).toBeUndefined();
+      expect(store.getEngineHandle(aPathB.agentId, 'acp:codex')?.lastSyncedTurn).toBe(0);
+
+      // P1-2: AcpBridge.buildChildEnv preserves CODEX_NON_INTERACTIVE_ENV when options.env is omitted & scrubs FUGUE_*/ELECTRON_*
+      const envDumpScript = path.join(root, 'env-dump-acp.mjs');
+      const envOut1 = path.join(root, 'env1.json');
+      const envOut2 = path.join(root, 'env2.json');
+      await writeFile(
+        envDumpScript,
+        `import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const outFile = process.argv[2];
+writeFileSync(outFile, JSON.stringify(process.env));
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  else if (msg.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's_env' } }) + '\\n');
+  else if (msg.method === 'session/prompt') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+});`,
+        'utf8'
+      );
+      const prevForceColor = process.env.FORCE_COLOR;
+      const prevGitPrompt = process.env.GIT_TERMINAL_PROMPT;
+      process.env.FORCE_COLOR = '1';
+      process.env.GIT_TERMINAL_PROMPT = '1';
+      try {
+        const noEnvBridge = new AcpBridge({
+          engineType: 'acp:claude-code',
+          presetId: 'claude-code',
+          command: process.execPath,
+          args: [envDumpScript, envOut1],
+          processPool: pool
+        });
+        for await (const _ of noEnvBridge.dispatchPrompt({
+          projectId: project.projectId,
+          agentId: 'env_check_1',
+          runId: 'r_env_1',
+          workspaceRoot: workspace,
+          prompt: 'hi'
+        })) {
+          /* drain */
+        }
+        const dumped1 = JSON.parse(await readFile(envOut1, 'utf8')) as Record<string, string>;
+        expect(dumped1.FORCE_COLOR).toBe('0');
+        expect(dumped1.GIT_TERMINAL_PROMPT).toBe('0');
+
+        const secretEnvBridge = new AcpBridge({
+          engineType: 'acp:codex',
+          presetId: 'codex',
+          command: process.execPath,
+          args: [envDumpScript, envOut2],
+          env: { FUGUE_VAULT_KEY: 'secret_leak', ELECTRON_RUN_AS_NODE: '1', SAFE_FLAG: 'yes' },
+          processPool: pool
+        });
+        for await (const _ of secretEnvBridge.dispatchPrompt({
+          projectId: project.projectId,
+          agentId: 'env_check_2',
+          runId: 'r_env_2',
+          workspaceRoot: workspace,
+          prompt: 'hi'
+        })) {
+          /* drain */
+        }
+        const dumped2 = JSON.parse(await readFile(envOut2, 'utf8')) as Record<string, string>;
+        expect(dumped2.FUGUE_VAULT_KEY).toBeUndefined();
+        expect(dumped2.ELECTRON_RUN_AS_NODE).toBeUndefined();
+        expect(dumped2.SAFE_FLAG).toBe('yes');
+      } finally {
+        if (prevForceColor === undefined) delete process.env.FORCE_COLOR;
+        else process.env.FORCE_COLOR = prevForceColor;
+        if (prevGitPrompt === undefined) delete process.env.GIT_TERMINAL_PROMPT;
+        else process.env.GIT_TERMINAL_PROMPT = prevGitPrompt;
+        await pool.evict('env_check_1');
+        await pool.evict('env_check_2');
+      }
+
+      // P1-4: Spawn fallback loop aborts on pool.evictEngine() without spawning launcher #2 or codex fallback, AND await host.unregisterBridge kills child
+      const slowFailLauncher1 = path.join(root, 'slow-fail-1.mjs');
+      const launcher2Marker = path.join(root, 'launcher2.hit');
+      await writeFile(
+        slowFailLauncher1,
+        `setTimeout(() => { process.stderr.write('unexpected argument --acp\\n'); process.exit(2); }, 120);`,
+        'utf8'
+      );
+      const launcher2Script = path.join(root, 'launcher2.mjs');
+      await writeFile(launcher2Script, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(launcher2Marker)}, 'hit');`, 'utf8');
+      let codexFallbackCalled = false;
+      const fallbackBridge = new AcpBridge({
+        engineType: 'acp:codex',
+        presetId: 'codex',
+        command: process.execPath,
+        args: [slowFailLauncher1],
+        fallbackLaunchers: [{ command: process.execPath, args: [launcher2Script] }],
+        fallbackToCodexExec: true,
+        codexFallbackBridge: {
+          engineType: 'bridge:codex',
+          capabilities: { supportsInteractiveApproval: false, supportsSessionHistory: false, supportsMidRunModelSwitch: false, supportsTokenUsage: true },
+          isAvailable: async () => true,
+          async *dispatchPrompt() {
+            codexFallbackCalled = true;
+          }
+        },
+        processPool: pool
+      });
+      const eventsFallback: string[] = [];
+      const fallbackIter = (async () => {
+        for await (const env of fallbackBridge.dispatchPrompt({
+          projectId: project.projectId,
+          agentId: 'evict_fallback_agent',
+          runId: 'r_fb',
+          workspaceRoot: workspace,
+          prompt: 'hello'
+        })) {
+          if (env.payload.type === 'run.finished') eventsFallback.push(env.payload.status);
+        }
+      })();
+      await new Promise((r) => setTimeout(r, 35));
+      await pool.evictEngine('acp:codex');
+      await fallbackIter;
+      expect(eventsFallback).toEqual(['aborted']);
+      expect(codexFallbackCalled).toBe(false);
+      await expect(readFile(launcher2Marker, 'utf8')).rejects.toThrow();
+
+      // P1-4b + P2-7: await host.unregisterBridge & acp.removeCustomAgent guarantee child ESRCH
+      const unregLog = path.join(root, 'unreg.jsonl');
+      host.registerBridge(
+        makeBridge({ engineType: 'acp:claude-code', scriptPath, logFile: unregLog, engineName: 'claude', pool })
+      );
+      const aUnreg = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'UnregAgent',
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code'
+      });
+      await host.runAgent({ projectId: project.projectId, agentId: aUnreg.agentId, prompt: 'Warm before unreg' });
+      const unregPid = (await readLog(unregLog)).filter((l) => l.event === 'spawn').at(-1)!.pid;
+      expect(isPidAlive(unregPid)).toBe(true);
+      await host.unregisterBridge('acp:claude-code');
+      expect(isPidAlive(unregPid)).toBe(false);
+
+      const customLog = path.join(root, 'custom.jsonl');
+      const customDesc = await acpController.configureAgent({
+        id: 'my-custom',
+        presetId: 'custom',
+        displayName: 'My Custom',
+        enabled: true,
+        command: process.execPath,
+        args: [scriptPath],
+        env: { MOCK_LOG_FILE: customLog, MOCK_ENGINE_NAME: 'custom' },
+        probeNow: false
+      });
+      const aCustom = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'CustomAgent',
+        engineType: customDesc.engineType,
+        modelId: customDesc.engineType
+      });
+      await host.runAgent({ projectId: project.projectId, agentId: aCustom.agentId, prompt: 'Warm custom' });
+      const customPid = (await readLog(customLog)).filter((l) => l.event === 'spawn').at(-1)!.pid;
+      expect(isPidAlive(customPid)).toBe(true);
+      await acpController.removeCustomAgent('my-custom');
+      expect(isPidAlive(customPid)).toBe(false);
+
+      // P1-5: category='thought_level' option named 'thinking_budget' overrides prior reasoningEffort='high'
+      const budgetLog = path.join(root, 'budget.jsonl');
+      host.registerBridge(
+        makeBridge({
+          engineType: 'acp:claude-code',
+          scriptPath,
+          logFile: budgetLog,
+          engineName: 'claude',
+          pool,
+          env: { MOCK_BUDGET_OPT: '1' }
+        })
+      );
+      const aBudget = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'BudgetAgent',
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code',
+        reasoningEffort: 'high'
+      });
+      await host.runAgent({ projectId: project.projectId, agentId: aBudget.agentId, prompt: 'Turn 1 high' });
+      await gateway.invokeRpcMethod('agent.updateConfig', {
+        agentId: aBudget.agentId,
+        acpConfigOptions: { thinking_budget: 'low' }
+      });
+      await host.runAgent({ projectId: project.projectId, agentId: aBudget.agentId, prompt: 'Turn 2 low budget' });
+      const budgetLogs = await readLog(budgetLog);
+      expect(
+        budgetLogs.some(
+          (l) =>
+            l.method === 'session/set_config_option' &&
+            l.params?.configId === 'thinking_budget' &&
+            l.params?.value === 'low'
+        )
+      ).toBe(true);
+
+      // P2-7: agent.updateConfig rejects isolationMode switch while agent has an active run
+      const activeLog = path.join(root, 'active-iso.jsonl');
+      host.registerBridge(
+        makeBridge({
+          engineType: 'acp:claude-code',
+          scriptPath,
+          logFile: activeLog,
+          engineName: 'claude',
+          pool,
+          env: { MOCK_CANCEL_MODE: 'graceful_silent' }
+        })
+      );
+      const aBusy = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'BusyIso',
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code'
+      });
+      const sentBusy = await host.sendPrompt({
+        projectId: project.projectId,
+        agentId: aBusy.agentId,
+        prompt: 'HOLD_NOW busy'
+      });
+      await waitFor(async () => (await readLog(activeLog)).some((l) => l.method === 'session/prompt'));
+      await expect(
+        gateway.invokeRpcMethod('agent.updateConfig', {
+          agentId: aBusy.agentId,
+          isolationMode: 'git_worktree'
+        })
+      ).rejects.toThrow(/Cannot change isolationMode/i);
+      await host.abortAgent({ projectId: project.projectId, agentId: aBusy.agentId, runId: sentBusy.runId });
+      await host.waitForAgentIdle(aBusy.agentId);
+
+      // P2-7: MAX_ACP_STDOUT_BUFFER_BYTES safety limit kills runaway child cleanly without OOM
+      const overflowLog = path.join(root, 'overflow.jsonl');
+      host.registerBridge(
+        makeBridge({
+          engineType: 'acp:codex',
+          scriptPath,
+          logFile: overflowLog,
+          engineName: 'codex',
+          pool,
+          env: { MOCK_STDOUT_OVERFLOW: '1' }
+        })
+      );
+      const aOverflow = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'OverflowAgent',
+        engineType: 'acp:codex',
+        modelId: 'acp:codex'
+      });
+      const overflowRun = await host.runAgent({
+        projectId: project.projectId,
+        agentId: aOverflow.agentId,
+        prompt: 'Trigger stdout overflow'
+      });
+      const finishedOverflow = overflowRun.events.find((e) => e.payload.type === 'run.finished');
+      expect(finishedOverflow?.payload.type === 'run.finished' && finishedOverflow.payload.status).toBe('failed');
+      expect(finishedOverflow?.payload.type === 'run.finished' ? finishedOverflow.payload.error : '').toContain(
+        'safety limit'
+      );
+      const overflowPid = (await readLog(overflowLog)).filter((l) => l.event === 'spawn').at(-1)!.pid;
+      expect(isPidAlive(overflowPid)).toBe(false);
     } finally {
       host.close();
       await host.disposeBridgePool();

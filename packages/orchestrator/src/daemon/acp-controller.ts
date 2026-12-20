@@ -59,8 +59,7 @@ export function createDaemonAcpController(deps: {
     configureAgent: async (params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> => {
       const saved = await deps.runtimeSettings.upsertStoredAcpAgent(params);
       if (!saved.enabled) {
-        await deps.sessionHost.evictBridgeEngine(saved.engineType);
-        deps.sessionHost.unregisterBridge(saved.engineType);
+        await deps.sessionHost.unregisterBridge(saved.engineType);
         deps.sessionHost.setBridgeFallbackModelId(saved.engineType, null);
         const descriptor = await toAcpAgentDescriptor(saved, false);
         deps.onCapabilitiesChanged();
@@ -78,8 +77,7 @@ export function createDaemonAcpController(deps: {
     removeCustomAgent: async (id: string): Promise<AcpRemoveCustomAgentRpcResult> => {
       const removed = await deps.runtimeSettings.removeCustomAcpAgent(id);
       if (removed.engineType) {
-        await deps.sessionHost.evictBridgeEngine(removed.engineType);
-        deps.sessionHost.unregisterBridge(removed.engineType);
+        await deps.sessionHost.unregisterBridge(removed.engineType);
         deps.sessionHost.setBridgeFallbackModelId(removed.engineType, null);
       }
       deps.onCapabilitiesChanged();

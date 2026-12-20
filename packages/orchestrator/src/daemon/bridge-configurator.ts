@@ -149,7 +149,7 @@ export function createLegacyBridgeConfigurator(deps: {
         ...existing,
         enabled: false
       });
-      deps.sessionHost.unregisterBridge(legacyEngine);
+      await deps.sessionHost.unregisterBridge(legacyEngine);
       return {
         engineType: legacyEngine,
         enabled: false,

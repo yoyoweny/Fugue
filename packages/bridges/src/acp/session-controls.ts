@@ -268,6 +268,7 @@ export function notifyAcpSessionSnapshot(
   extra: {
     effectiveHandoffMode?: CrossEngineHandoffMode;
     effectiveHandoff?: CrossEngineContextHandoff;
+    promptDispatched?: boolean;
     warm?: boolean;
   },
   onDiscoveredMetadata?: (meta: AcpBridgeDiscoveredMetadata) => void
@@ -294,6 +295,7 @@ export function notifyAcpSessionSnapshot(
       ? { effectiveHandoffMode: extra.effectiveHandoffMode }
       : {}),
     ...(extra.effectiveHandoff !== undefined ? { effectiveHandoff: extra.effectiveHandoff } : {}),
+    ...(extra.promptDispatched !== undefined ? { promptDispatched: extra.promptDispatched } : {}),
     ...(extra.warm !== undefined ? { warm: extra.warm } : {})
   });
 }

@@ -197,7 +197,11 @@ export function createSessionHostCoordinator(
             getOrCreateSession,
             resolveEffectiveReasoningEffort: resolveEffort,
             prepareNativeRun: (c, fb) => prepareNativeRun(nativeDeps, c, fb),
-            executeNativeRun: (c, nr) => executeNativeRun(nativeDeps, c, nr)
+            executeNativeRun: (c, nr) => executeNativeRun(nativeDeps, c, nr),
+            evictBridgeSessions: async (agentId, targetEngine) => {
+              await state.acpProcessPool.evict(agentId, targetEngine).catch(() => undefined);
+              await state.bridgeRegistry.evictAgentSessions(agentId, targetEngine);
+            }
           },
           ctx,
           engine

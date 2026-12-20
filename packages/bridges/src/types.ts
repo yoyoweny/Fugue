@@ -55,6 +55,7 @@ export interface AcpBridgeSessionStateUpdate {
   capabilities?: AcpAgentCapabilities;
   effectiveHandoffMode?: CrossEngineHandoffMode;
   effectiveHandoff?: CrossEngineContextHandoff;
+  promptDispatched?: boolean;
   warm?: boolean;
 }
 

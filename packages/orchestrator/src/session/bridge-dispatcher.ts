@@ -67,6 +67,10 @@ export interface BridgeDispatcherDeps {
     context: RunContext,
     nativeRun: NativeRun
   ) => Promise<AgentRunSummary>;
+  readonly evictBridgeSessions?: (
+    agentId: string,
+    engineType?: BridgedAgentEngineType
+  ) => Promise<void>;
 }
 
 async function prepareBridgeFallback(
@@ -120,6 +124,7 @@ export async function executeBridgeRun(
   let bridgeFinalStatus: 'completed' | 'aborted' | 'failed' = 'completed';
   let bridgeTokensDelta = 0;
   let transcriptFinalized = false;
+  let shouldEvictWarmSession = false;
   let finalizedPreviousEngine: AgentEngineType | undefined;
   let plannedDispatch: PlannedBridgeDispatch | undefined;
   const transcript = createBridgeTranscriptAccumulator();
@@ -173,10 +178,11 @@ export async function executeBridgeRun(
     });
     finalizedPreviousEngine = finalized.previousEngineType;
     if (plannedDispatch && !nativeCompleted) {
-      persistBridgeTurnHandleState({
+      const persistedHandle = persistBridgeTurnHandleState({
         orchestrator: deps.orchestrator, context, engineType, baseTurn,
         planned: plannedDispatch, terminalStatus, transcriptPersisted: finalized.persisted, nowFn: deps.nowFn
       });
+      if (persistedHandle.invalidatedHandle) shouldEvictWarmSession = true;
     }
   };
 
@@ -233,17 +239,10 @@ export async function executeBridgeRun(
               : undefined;
         if (failure) {
           const native = await prepareBridgeFallback(
-            deps,
-            context,
-            engineType,
-            failure,
-            hasSubstantiveBridgeAssistantOutput(transcript)
+            deps, context, engineType, failure, hasSubstantiveBridgeAssistantOutput(transcript)
           );
           if (controller.signal.aborted) break;
-          if (native) {
-            retry = { native, failure };
-            break;
-          }
+          if (native) { retry = { native, failure }; break; }
         }
         if ('error' in env) throw env.error;
 
@@ -350,11 +349,7 @@ export async function executeBridgeRun(
     }
   } finally {
     await deps.interactions.cleanupPendingApprovalsForRun(
-      project.projectId,
-      agent.agentId,
-      runId,
-      groupId,
-      emittedBridgeApprovalResolutions
+      project.projectId, agent.agentId, runId, groupId, emittedBridgeApprovalResolutions
     );
     if (!retry) {
       const effectiveTerminalStatus: BridgeTerminalStatus = endedPaused
@@ -365,15 +360,16 @@ export async function executeBridgeRun(
             ? 'aborted'
             : 'failed';
       finalizeTranscriptOnce(effectiveTerminalStatus);
+      if (shouldEvictWarmSession) {
+        await deps.evictBridgeSessions?.(agent.agentId, engineType).catch(() => {});
+        await bridge?.evictSession?.(agent.agentId).catch(() => {});
+      }
       if (effectiveTerminalStatus === 'completed' && session.messages.length > 0) {
         const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
         const stateCardModelId = plannedDispatch?.observedState.currentModelId ?? agent.modelId;
         await updateDeterministicStateCard({
-          projectId: project.projectId,
-          agentId: agent.agentId,
-          workspaceRoot: effectiveWorkspaceRoot,
-          messages: session.messages,
-          anchors: deps.anchors,
+          projectId: project.projectId, agentId: agent.agentId, workspaceRoot: effectiveWorkspaceRoot,
+          messages: session.messages, anchors: deps.anchors,
           ...(activePlan !== undefined ? { activePlan } : {}),
           currentEngineType: engineType,
           ...(finalizedPreviousEngine !== undefined ? { previousEngineType: finalizedPreviousEngine } : {}),

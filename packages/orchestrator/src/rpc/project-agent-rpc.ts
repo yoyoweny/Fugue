@@ -129,7 +129,8 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
     let provisionedWorktree: { worktreePath: string; branchName: string } | undefined;
     let shouldClearWorktree = false;
     const isChangingIsolation =
-      rawIsolationMode !== undefined && rawIsolationMode !== existing.isolationMode;
+      (rawIsolationMode !== undefined && rawIsolationMode !== existing.isolationMode) ||
+      (rawIsolationMode === 'shared_tree' && Boolean(existing.worktreePath));
     if (isChangingIsolation && ctx.sessionHost?.isAgentRunning?.(agentId)) {
       throw new OrchestratorValidationError(
         `Cannot change isolationMode while agent "${agentId}" has an active run.`
@@ -166,7 +167,16 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
       shouldClearWorktree = true;
     }
 
-    const effectiveEffortPatch = resolveEffortSyncFromAcpOptions(reasoningEffort, acpConfigOptions);
+    const targetEngineForHandle = (rawEngineType as AgentEngineType | undefined) ?? existing.engineType;
+    const existingHandleForEffort =
+      targetEngineForHandle !== 'native'
+        ? ctx.orchestrator.store.getEngineHandle(agentId, targetEngineForHandle)
+        : undefined;
+    const effectiveEffortPatch = resolveEffortSyncFromAcpOptions(
+      reasoningEffort,
+      acpConfigOptions,
+      existingHandleForEffort?.configOptions
+    );
 
     let updated = ctx.orchestrator.updateAgentConfig({
       agentId,

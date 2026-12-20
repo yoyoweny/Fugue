@@ -185,7 +185,7 @@ export class AcpBridge implements ExternalRuntimeBridge {
     return {
       ...sanitizeBridgeChildEnv(process.env),
       ...CODEX_NON_INTERACTIVE_ENV,
-      ...sanitizeBridgeChildEnv(this.extraEnv)
+      ...(this.extraEnv !== undefined ? sanitizeBridgeChildEnv(this.extraEnv) : {})
     };
   }
 

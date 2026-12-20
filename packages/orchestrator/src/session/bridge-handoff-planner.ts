@@ -49,6 +49,7 @@ export interface ObservedAcpTurnState {
   capabilities?: AcpBridgeSessionStateUpdate['capabilities'];
   effectiveHandoffMode?: CrossEngineHandoffMode;
   effectiveHandoff?: CrossEngineContextHandoff;
+  promptDispatched?: boolean;
   warm?: boolean;
 }
 
@@ -116,6 +117,7 @@ function applyObservedUpdate(
     }
   }
   if (update.effectiveHandoff !== undefined) observed.effectiveHandoff = update.effectiveHandoff;
+  if (update.promptDispatched !== undefined) observed.promptDispatched = update.promptDispatched;
   if (update.warm !== undefined) observed.warm = update.warm;
 }
 
@@ -319,7 +321,7 @@ export function persistBridgeTurnHandleState(params: {
   terminalStatus: BridgeTerminalStatus;
   transcriptPersisted: boolean;
   nowFn: () => number;
-}): void {
+}): { invalidatedHandle: boolean } {
   const { orchestrator, context, engineType, baseTurn, planned, terminalStatus, transcriptPersisted, nowFn } = params;
   const { agent, session, effectiveWorkspaceRoot } = context;
   const observed = planned.observedState;
@@ -349,11 +351,13 @@ export function persistBridgeTurnHandleState(params: {
   const warmAlignedAbort =
     terminalStatus === 'aborted' &&
     observed.warm === true &&
+    (transcriptPersisted || !observed.promptDispatched) &&
     (isSameSession || (existing?.acpSessionId === undefined && (existing?.lastSyncedTurn ?? 0) === 0));
   const shouldAdvanceSync = (terminalStatus === 'completed' || warmAlignedAbort) && transcriptPersisted;
   const mustInvalidateAcpHandle =
     effectiveTransportKind === 'acp' &&
     ((terminalStatus !== 'completed' && !warmAlignedAbort) ||
+      (observed.promptDispatched === true && !transcriptPersisted && terminalStatus !== 'completed') ||
       (observed.warm === false && terminalStatus !== 'completed') ||
       (candidateSessionId !== (existing?.acpSessionId ?? null) && !shouldAdvanceSync));
 
@@ -385,4 +389,5 @@ export function persistBridgeTurnHandleState(params: {
   } catch {
     // Best-effort persistence if agent was concurrently deleted.
   }
+  return { invalidatedHandle: mustInvalidateAcpHandle };
 }

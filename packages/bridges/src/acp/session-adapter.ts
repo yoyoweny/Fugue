@@ -59,20 +59,9 @@ export async function* streamAcpInitializedSession(options: {
   onDiscoveredMetadata?: (meta: AcpBridgeDiscoveredMetadata) => void;
 }): AsyncIterable<EventEnvelope> {
   const {
-    engineType,
-    pool,
-    entry,
-    isWarmReuse,
-    params,
-    sequencer,
-    totalUsage,
-    timeoutMs,
-    initializeTimeoutMs,
-    cancelGraceMs,
-    approvalHandler,
-    classifyAndTrackFailure,
-    onRunCompleted,
-    onDiscoveredMetadata
+    engineType, pool, entry, isWarmReuse, params, sequencer, totalUsage, timeoutMs,
+    initializeTimeoutMs, cancelGraceMs, approvalHandler, classifyAndTrackFailure,
+    onRunCompleted, onDiscoveredMetadata
   } = options;
 
   const session = entry.transport;
@@ -91,8 +80,8 @@ export async function* streamAcpInitializedSession(options: {
   let aborted = false;
   let timedOut = false;
   let cancelEscalated = false;
-  let keepWarm = false;
   let released = false;
+  let lastKeptWarm = false;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
 
   const clearCancelTimer = (): void => {
@@ -102,11 +91,12 @@ export async function* streamAcpInitializedSession(options: {
     }
   };
 
-  const releaseOnce = async (alive: boolean): Promise<void> => {
-    if (released) return;
+  const releaseOnce = async (alive: boolean): Promise<boolean> => {
+    if (released) return lastKeptWarm;
     released = true;
-    await pool.release(entry, { keepAlive: alive });
-    if (!alive) params.acpSession?.onSessionStateChanged?.({ warm: false });
+    lastKeptWarm = await pool.release(entry, { keepAlive: alive });
+    if (!lastKeptWarm) params.acpSession?.onSessionStateChanged?.({ warm: false });
+    return lastKeptWarm;
   };
 
   const emitFinished = async (
@@ -114,9 +104,8 @@ export async function* streamAcpInitializedSession(options: {
     alive: boolean,
     error?: string
   ): Promise<void> => {
-    keepWarm = alive;
-    notifyAcpSessionSnapshot(entry, params, { warm: alive }, onDiscoveredMetadata);
-    await releaseOnce(alive);
+    const keptWarm = await releaseOnce(alive);
+    notifyAcpSessionSnapshot(entry, params, { warm: keptWarm }, onDiscoveredMetadata);
     queue.push(
       sequencer.next({
         type: 'run.finished',
@@ -131,28 +120,22 @@ export async function* streamAcpInitializedSession(options: {
     if (aborted) return;
     aborted = true;
     if (timedOut) {
-      keepWarm = false;
       session.terminateGracefully(true);
       return;
     }
     if (!promptInFlight || activeSessionId === undefined) {
-      if (activeSessionId === undefined) {
-        keepWarm = false;
-        session.terminateGracefully(true);
-      }
+      if (activeSessionId === undefined) session.terminateGracefully(true);
       return;
     }
     try {
       session.sendNotification('session/cancel', { sessionId: activeSessionId });
     } catch {
-      keepWarm = false;
       session.terminateGracefully(true);
       return;
     }
     clearCancelTimer();
     cancelGraceTimer = setTimeout(() => {
       cancelEscalated = true;
-      keepWarm = false;
       session.terminateGracefully(true);
     }, cancelGraceMs);
     cancelGraceTimer.unref?.();
@@ -165,7 +148,6 @@ export async function* streamAcpInitializedSession(options: {
 
   const runTimer = setTimeout(() => {
     timedOut = true;
-    keepWarm = false;
     session.terminateGracefully(true);
   }, timeoutMs);
 
@@ -190,9 +172,11 @@ export async function* streamAcpInitializedSession(options: {
         return;
       }
       if (isRecord(notif.update)) {
-        if (!promptActive) {
-          const metaPatch = extractAcpSessionMetaPatch(notif.update);
-          if (metaPatch) applyMetaPatch(metaPatch);
+        if (!promptActive || aborted) {
+          if (!aborted) {
+            const metaPatch = extractAcpSessionMetaPatch(notif.update);
+            if (metaPatch) applyMetaPatch(metaPatch);
+          }
           return;
         }
         handleAcpSessionUpdate(notif.update, params.agentId, metrics, sequencer, queue, applyMetaPatch);
@@ -264,8 +248,16 @@ export async function* streamAcpInitializedSession(options: {
         onDiscoveredMetadata
       );
 
+      const canPreservePrePromptWarm = (): boolean =>
+        (isWarmReuse ||
+          (hint?.persistedSessionId !== undefined &&
+            resolved.sessionId === hint.persistedSessionId)) &&
+        !timedOut &&
+        !cancelEscalated &&
+        !session.isExited();
+
       if (aborted || params.signal?.aborted) {
-        await emitFinished('aborted', !timedOut && !cancelEscalated && !session.isExited());
+        await emitFinished('aborted', canPreservePrePromptWarm());
         return;
       }
 
@@ -286,7 +278,7 @@ export async function* streamAcpInitializedSession(options: {
       }
 
       if (aborted || params.signal?.aborted) {
-        await emitFinished('aborted', !timedOut && !cancelEscalated && !session.isExited());
+        await emitFinished('aborted', canPreservePrePromptWarm());
         return;
       }
 
@@ -301,6 +293,7 @@ export async function* streamAcpInitializedSession(options: {
         resolved.effectiveHandoff
       );
 
+      notifyAcpSessionSnapshot(entry, params, { promptDispatched: true, warm: true }, onDiscoveredMetadata);
       promptActive = true;
       promptInFlight = true;
       const promptRes = await session.sendRequest<AcpSessionPromptResult>(

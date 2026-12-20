@@ -89,6 +89,13 @@ export async function acquireOrSpawnPooledAcpEntry(options: {
   let shouldTryCodexExecFallback = false;
 
   for (const launcher of launchers) {
+    if (
+      params.signal?.aborted ||
+      processPool.isDisposed() ||
+      processPool.isSpawnEpochStale(params.agentId, engineType, spawnEpoch)
+    ) {
+      return { kind: 'aborted' };
+    }
     const attempt = await spawnAndInitializeAcpTransport({
       launcher,
       workspaceRoot: params.workspaceRoot,
@@ -104,7 +111,11 @@ export async function acquireOrSpawnPooledAcpEntry(options: {
     }
 
     lastInitError = attempt.error;
-    if (params.signal?.aborted) {
+    if (
+      params.signal?.aborted ||
+      processPool.isDisposed() ||
+      processPool.isSpawnEpochStale(params.agentId, engineType, spawnEpoch)
+    ) {
       return { kind: 'aborted' };
     }
     if (fallbackToCodexExec && isUnsupportedAcpLauncherError(attempt.error)) {
@@ -131,6 +142,13 @@ export async function acquireOrSpawnPooledAcpEntry(options: {
     return { kind: 'ready', entry, isWarmReuse: false };
   }
 
+  if (
+    params.signal?.aborted ||
+    processPool.isDisposed() ||
+    processPool.isSpawnEpochStale(params.agentId, engineType, spawnEpoch)
+  ) {
+    return { kind: 'aborted' };
+  }
   if (shouldTryCodexExecFallback && fallbackToCodexExec) {
     return { kind: 'codex_exec_fallback' };
   }

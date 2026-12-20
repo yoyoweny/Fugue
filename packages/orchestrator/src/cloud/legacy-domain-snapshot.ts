@@ -277,6 +277,7 @@ export async function applyDomainSnapshot(
           messages: normalizedRemote,
           modelId: remoteAgent.modelId
         });
+        ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(remoteAgent.agentId, 0, Date.now());
         ctx.onStandaloneSessionSynced?.(remoteAgent.agentId, normalizedRemote);
       }
     }

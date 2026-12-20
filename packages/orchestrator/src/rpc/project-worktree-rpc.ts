@@ -224,12 +224,16 @@ export async function detachAgentWorktreeForSharedTree(params: {
 
 export function resolveEffortSyncFromAcpOptions(
   reasoningEffort: ReasoningEffortLevel | undefined,
-  acpConfigOptions: Readonly<Record<string, string>> | undefined
+  acpConfigOptions: Readonly<Record<string, string>> | undefined,
+  existingOptions?: readonly AcpSessionConfigOption[]
 ): ReasoningEffortLevel | undefined {
   if (reasoningEffort !== undefined) return reasoningEffort;
   if (!acpConfigOptions) return undefined;
   for (const [key, value] of Object.entries(acpConfigOptions)) {
-    if (/thought|reason|effort/i.test(key)) {
+    const isThoughtCategory = existingOptions?.some(
+      (opt) => opt.id === key && opt.category === 'thought_level'
+    );
+    if (isThoughtCategory || /thought|reason|effort/i.test(key)) {
       return normalizeReasoningEffort(value) ?? 'default';
     }
   }
