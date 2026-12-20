@@ -8,6 +8,7 @@ import {
 } from 'react';
 import type {
   AcpAgentDescriptor,
+  AgentEngineType,
   ModelProfile,
   ProviderModelConfigItem
 } from '@fugue/protocol';
@@ -17,6 +18,7 @@ import type {
   ChatTurnMessage,
   ResolvedUserChoice
 } from '../../state/workbench-types';
+import { computeThreadHandoffDisplay } from './handoff-display';
 import { MessageBubbleRow } from './MessageBubbleRow';
 import { resolveAssistantDisplayName } from './model-selector-helpers';
 import {
@@ -43,6 +45,7 @@ export interface VirtualMessageListProps {
   messages: readonly ChatTurnMessage[];
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   locale: EffectiveLocale;
+  activeAgentEngineType?: AgentEngineType;
   activeAgentModelId?: string;
   enabledModels: readonly ProviderModelConfigItem[];
   models: readonly ModelProfile[];
@@ -74,6 +77,7 @@ export function VirtualMessageList({
   messages,
   scrollContainerRef,
   locale,
+  activeAgentEngineType,
   activeAgentModelId,
   enabledModels,
   models,
@@ -208,6 +212,20 @@ export function VirtualMessageList({
     return undefined;
   }, [messages]);
 
+  const handoffDisplay = useMemo(
+    () =>
+      computeThreadHandoffDisplay({
+        messages,
+        locale,
+        activeAgentEngineType,
+        activeAgentModelId,
+        enabledModels,
+        models,
+        acpAgents
+      }),
+    [acpAgents, activeAgentEngineType, activeAgentModelId, enabledModels, locale, messages, models]
+  );
+
   if (messages.length === 0 || range.endIndex < range.startIndex) {
     return null;
   }
@@ -244,16 +262,20 @@ export function VirtualMessageList({
               !isComposerLocked &&
               (msg.failedPrompt !== undefined || msg.id === latestErrorMsgId)
           );
+          const divider = handoffDisplay.dividerBeforeMsgId.get(msg.id);
           const assistantModelLabel =
             msg.role === 'assistant' && !msg.kind && !msg.fallbackNotice
-              ? resolveAssistantDisplayName(
+              ? (handoffDisplay.attributionLabelByMsgId.get(msg.id) ??
+                resolveAssistantDisplayName(
                   msg.modelId,
                   activeAgentModelId,
                   enabledModels,
                   models,
                   acpAgents
-                )
+                ))
               : '';
+          const showAttributionHeader =
+            handoffDisplay.showAttributionByMsgId.get(msg.id) ?? true;
 
           return (
             <div
@@ -262,11 +284,26 @@ export function VirtualMessageList({
               data-message-row-id={msg.id}
               ref={(node) => measureRowRef(msg.id, node)}
             >
+              {divider && (
+                <div
+                  role="separator"
+                  data-testid="inline-handoff-divider"
+                  data-handoff-kind={divider.kind}
+                  className="mb-5 flex items-center gap-3 select-none"
+                >
+                  <span aria-hidden="true" className="h-px flex-1 bg-[var(--edge-whisper)]" />
+                  <span className="shrink-0 text-[11.5px] text-[var(--ink-muted)]">
+                    {divider.label}
+                  </span>
+                  <span aria-hidden="true" className="h-px flex-1 bg-[var(--edge-whisper)]" />
+                </div>
+              )}
               <MessageBubbleRow
                 msg={msg}
                 locale={locale}
                 userTurnIndex={userTurnIndexByMsgId.get(msg.id)}
                 assistantModelLabel={assistantModelLabel}
+                showAttributionHeader={showAttributionHeader}
                 isLatestAssistant={msg.id === latestCompletedAssistantMsgId}
                 isActivelyThinking={Boolean(msg.streaming && isActivelyThinking)}
                 canFork={canForkAny}

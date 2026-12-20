@@ -8,6 +8,9 @@ import type {
 import type {
   AcpAgentDescriptor,
   AcpConfigureAgentRpcParams,
+  AcpListAgentsRpcParams,
+  AcpProbeAgentsRpcParams,
+  AcpProbeAgentsRpcResult,
   AcpRemoveCustomAgentRpcResult,
   AgentForkRpcParams,
   AgentInstanceSummary,
@@ -134,7 +137,8 @@ export interface GatewayKnowledgeEmbeddingController {
 }
 
 export interface GatewayAcpController {
-  listAgents(): Promise<AcpAgentDescriptor[]>;
+  listAgents(params?: AcpListAgentsRpcParams): Promise<AcpAgentDescriptor[]>;
+  probeAgents?(params?: AcpProbeAgentsRpcParams): Promise<AcpProbeAgentsRpcResult>;
   configureAgent(params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor>;
   removeCustomAgent(id: string): Promise<AcpRemoveCustomAgentRpcResult>;
 }

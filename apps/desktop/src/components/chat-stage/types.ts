@@ -1,5 +1,6 @@
 import type {
   AcpAgentDescriptor,
+  AcpSessionHandleState,
   AgentEngineType,
   AgentInstanceSummary,
   AgentPlanSnapshot,
@@ -33,6 +34,7 @@ import type {
 } from '../../state/workbench-types';
 import type {
   AcpPresetHealthView,
+  AcpScanSummary,
   AgentRunActivity,
   NewChatDraftState,
   PersistedUnsentAttachments,
@@ -80,6 +82,11 @@ export interface ChatStageProps {
   enabledBridges: readonly BridgeStatusSummary[];
   acpAgents?: readonly AcpAgentDescriptor[];
   acpHealthById?: Readonly<Record<string, AcpPresetHealthView>>;
+  acpHandleState?: AcpSessionHandleState;
+  acpScanning?: boolean;
+  acpScanSummary?: AcpScanSummary | null;
+  onScanLocalAgents?: () => void;
+  onConfigureAcpAgent?: (id: string) => void;
   cloudStatus?: CloudConnectionStatus;
   activeRemoteTarget?: RemoteExecutionTarget | null;
   onRemoteTargetChange?: (composerKey: string, target: RemoteExecutionTarget | null) => void;

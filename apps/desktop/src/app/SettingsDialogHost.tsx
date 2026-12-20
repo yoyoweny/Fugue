@@ -89,6 +89,7 @@ export function SettingsDialogHost({
       bridgeStatuses: state.bridgeStatuses,
       acpAgents: state.acpAgents,
       acpHealthById: state.acpHealthById,
+      acpScanning: state.acpScanning,
       models: state.models,
       configuredModels: state.configuredModels,
       fetchedModelsByProvider: state.fetchedModelsByProvider,
@@ -165,6 +166,10 @@ export function SettingsDialogHost({
         bridges={s.bridgeStatuses}
         acpAgents={s.acpAgents}
         acpHealthById={s.acpHealthById}
+        acpScanning={s.acpScanning}
+        onScanLocalAcpAgents={async () => {
+          await store.scanLocalAcpAgents();
+        }}
         developerDiagnosticsEnabled={developerDiagnosticsEnabled}
         onToggleDeveloperDiagnostics={onToggleDeveloperDiagnostics}
         labsSwarmEnabled={labsSwarmEnabled}

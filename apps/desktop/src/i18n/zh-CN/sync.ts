@@ -69,7 +69,7 @@ export const ZH_CN_SYNC: SyncDomainMessages = {
     relayLocalOnly: '仅本地运行',
     deviceNameLabel: '本机名称',
     hostRelayToggleTitle: '允许其他设备远程调用本机引擎',
-    hostRelayToggleDesc: '开启后，手机或其他电脑可通过加密中继直接调度本机工作区与本地 CLI 引擎。',
+    hostRelayToggleDesc: '开启后，手机或其他电脑可通过加密中继直接调度本机工作区与本机智能体。',
     noOtherDevices: '当前仅本机已登录，在另一台设备登录即可实时互联。',
     thisDeviceTag: '(本机)',
     online: '在线',

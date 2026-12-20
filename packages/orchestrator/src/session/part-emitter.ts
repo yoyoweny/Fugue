@@ -29,6 +29,34 @@ export function createIncrementalMessageUpdater(params: {
   let incrementalTailCursor = priorLen;
   let lastPersistedTotal = priorLen + (context.prePersistedUserMessageId ? 1 : 0);
   let prefixReplacedByCompaction = false;
+  let attachedNativeHandoff = false;
+
+  const priorAssistant = [...priorCanonicalMessages]
+    .reverse()
+    .find((msg) => msg.role === 'assistant');
+  const priorTurnCount = priorCanonicalMessages.reduce(
+    (max, msg) => Math.max(max, msg.turnIndex),
+    0
+  );
+  const priorEngine = priorAssistant?.originEngineType;
+  const nativeHandoffSummary =
+    priorAssistant && priorEngine && priorEngine !== 'native' && priorEngine !== 'direct'
+      ? {
+          syncedTurnCount: Math.max(0, priorTurnCount),
+          fromEngineType: priorEngine,
+          ...(priorAssistant.originModelId ? { fromModelId: priorAssistant.originModelId } : {}),
+          handoffMode: 'full_projection' as const
+        }
+      : priorAssistant &&
+          priorAssistant.originModelId &&
+          priorAssistant.originModelId !== model.id
+        ? {
+            syncedTurnCount: Math.max(0, priorTurnCount),
+            fromEngineType: priorEngine ?? ('native' as const),
+            fromModelId: priorAssistant.originModelId,
+            handoffMode: 'reuse_warm' as const
+          }
+        : undefined;
 
   return (updatedMessages) => {
     if (
@@ -60,11 +88,23 @@ export function createIncrementalMessageUpdater(params: {
     for (let i = startIdx; i < updatedMessages.length; i += 1) {
       const m = updatedMessages[i];
       if (m) {
+        const attachHandoff =
+          m.role === 'assistant' &&
+          !attachedNativeHandoff &&
+          m.handoffSummary === undefined &&
+          nativeHandoffSummary !== undefined;
+        if (attachHandoff) {
+          attachedNativeHandoff = true;
+        }
         dirtyTail.push({
           ...m,
           ...(m.role === 'assistant' && m.originEngineType === undefined
             ? { originEngineType: 'native' as const }
             : {}),
+          ...(m.role === 'assistant' && m.originModelId === undefined
+            ? { originModelId: model.id }
+            : {}),
+          ...(attachHandoff ? { handoffSummary: nativeHandoffSummary } : {}),
           blocks: m.blocks.map(cloneCanonicalBlock)
         });
       }

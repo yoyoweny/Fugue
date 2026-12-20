@@ -1,3 +1,4 @@
+import { pickDefaultReadyEngine } from '@fugue/client-core';
 import {
   DEFAULT_EMBEDDING_PROVIDER_CONFIG,
   inferProviderAccountId,
@@ -172,6 +173,12 @@ export function buildInitialWorkbenchState(
     mcpStatuses: [],
     acpAgents,
     acpHealthById: deriveAcpHealthMap(acpAgents),
+    acpHandleStateByAgent: {},
+    acpScanning: false,
+    acpScanSummary: null,
+    ...(initialSnapshot?.lastSelectedEngine !== undefined
+      ? { lastSelectedEngine: initialSnapshot.lastSelectedEngine }
+      : {}),
     cloudStatus: defaultCloudConnectionStatus(),
     remoteTargetByKey: {},
     workspaceGitDiffByAgent: {},
@@ -226,13 +233,41 @@ export function getDefaultChatTitleFromState(state: WorkbenchState): string {
 export function resolveDefaultAgentSpecFromState(
   state: WorkbenchState
 ): { engineType: AgentEngineType; modelId: string } {
-  const activeAcp = state.acpAgents.find(
-    (agent) => agent.enabled && agent.available && !agent.quotaExhausted
-  );
-  if (activeAcp) {
+  const configuredDirectModels = state.configuredModels.filter((item) => item.enabled);
+  const picked = pickDefaultReadyEngine({
+    acpAgents: state.acpAgents.map((agent) => ({
+      engineType: agent.engineType,
+      displayName: agent.displayName,
+      enabled: agent.enabled,
+      available: agent.available,
+      quotaExhausted: agent.quotaExhausted,
+      ...(agent.defaultModel !== undefined ? { defaultModel: agent.defaultModel } : {})
+    })),
+    directModels: configuredDirectModels.map((item) => {
+      const accountId = inferProviderAccountId({
+        providerId: item.providerId,
+        provider: item.provider,
+        dialect: item.dialect,
+        baseUrl: item.baseUrl
+      });
+      const acct = state.providerAccounts.find((a) => a.providerId === accountId);
+      const cred = state.providerCredentials.find((c) => c.provider === item.provider);
+      const providerConfigured = Boolean(acct?.configured || cred?.configured);
+      return {
+        modelId: item.modelId,
+        displayName: item.displayName,
+        enabled: item.enabled,
+        providerConfigured
+      };
+    }),
+    ...(state.lastSelectedEngine !== undefined
+      ? { preferredEngine: state.lastSelectedEngine }
+      : {})
+  });
+  if (picked && (picked.engineType !== 'native' || state.lastSelectedEngine?.engineType === 'native')) {
     return {
-      engineType: activeAcp.engineType,
-      modelId: activeAcp.defaultModel?.trim() || activeAcp.id
+      engineType: picked.engineType,
+      modelId: picked.modelId?.trim() || picked.engineType
     };
   }
 
@@ -247,6 +282,13 @@ export function resolveDefaultAgentSpecFromState(
     return {
       engineType: 'bridge:codex',
       modelId: codexBridge.model?.trim() || 'gpt-6.3-astra'
+    };
+  }
+
+  if (picked) {
+    return {
+      engineType: picked.engineType,
+      modelId: picked.modelId?.trim() || picked.engineType
     };
   }
 

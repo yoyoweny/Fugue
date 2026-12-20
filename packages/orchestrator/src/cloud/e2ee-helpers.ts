@@ -76,7 +76,8 @@ export function stripCanonicalMessagesForSync(
         ...(chosen.originEngineType !== undefined
           ? { originEngineType: chosen.originEngineType }
           : {}),
-        ...(chosen.originModelId !== undefined ? { originModelId: chosen.originModelId } : {})
+        ...(chosen.originModelId !== undefined ? { originModelId: chosen.originModelId } : {}),
+        ...(chosen.handoffSummary !== undefined ? { handoffSummary: chosen.handoffSummary } : {})
       });
     }
   };

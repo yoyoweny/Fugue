@@ -21,6 +21,7 @@ export interface MessageBubbleRowProps {
   locale: EffectiveLocale;
   userTurnIndex?: number;
   assistantModelLabel: string;
+  showAttributionHeader?: boolean;
   isLatestAssistant: boolean;
   isActivelyThinking: boolean;
   canFork: boolean;
@@ -48,6 +49,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
     locale,
     userTurnIndex,
     assistantModelLabel,
+    showAttributionHeader = true,
     isLatestAssistant,
     isActivelyThinking,
     canFork,
@@ -139,16 +141,22 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
 
   return (
     <article className={`group/msg flex flex-col gap-2 ${settledClass}`}>
-      <div className="flex items-center gap-2.5 text-[12px] text-[var(--ink-muted)]">
-        <span className="font-medium text-[var(--ink-secondary)]">{assistantModelLabel}</span>
-        <span>{timeLabel}</span>
-        {msg.streaming && (
-          <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent-ink)]">
-            <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
-            <span>{m.chat.streaming}</span>
-          </span>
-        )}
-      </div>
+      {(showAttributionHeader || msg.streaming) && (
+        <div
+          data-testid={showAttributionHeader ? 'assistant-attribution-header' : undefined}
+          className="flex items-center gap-2 text-[11.5px] text-[var(--ink-muted)]"
+        >
+          {showAttributionHeader && (
+            <span className="font-medium text-[var(--ink-muted)]">{assistantModelLabel}</span>
+          )}
+          {msg.streaming && (
+            <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent-ink)]">
+              <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
+              <span>{m.chat.streaming}</span>
+            </span>
+          )}
+        </div>
+      )}
 
       {msg.thinking && (
         <ThinkingBlock

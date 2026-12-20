@@ -219,9 +219,9 @@ export async function startLocalDaemonFromEnv(
   });
 
   const acpController = createDaemonAcpController({
-    runtimeSettings,
-    sessionHost,
-    acpBridgeFactory,
+    runtimeSettings, sessionHost, acpBridgeFactory,
+    ...(overrides.acpDiagnoseHealthImpl ? { diagnoseHealth: overrides.acpDiagnoseHealthImpl } : {}),
+    ...(overrides.now ? { now: overrides.now } : {}),
     onCapabilitiesChanged: notifyCapabilitiesChanged
   });
 

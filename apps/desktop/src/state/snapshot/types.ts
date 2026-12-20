@@ -1,4 +1,4 @@
-import type { ChatImageAttachment, ExtractedDocumentFormat } from '@fugue/protocol';
+import type { AgentEngineType, ChatImageAttachment, ExtractedDocumentFormat } from '@fugue/protocol';
 import type {
   ArtifactPreviewLanguage,
   RightPanelTabId,
@@ -33,6 +33,11 @@ export interface PersistedUnsentAttachments {
   files?: SnapshotFileAttachment[];
 }
 
+export interface PersistedEngineSelection {
+  engineType: AgentEngineType;
+  modelId?: string;
+}
+
 export interface WorkspaceSnapshotV1 {
   version: 1;
   savedAt: number;
@@ -40,6 +45,7 @@ export interface WorkspaceSnapshotV1 {
   activeAgentId: string;
   activeMainView: ActiveMainView;
   newChatDraft: NewChatDraftState | null;
+  lastSelectedEngine?: PersistedEngineSelection;
   sidebarOpen: boolean;
   collapsedProjects: string[];
   pinnedProjectIds: string[];
@@ -58,6 +64,7 @@ export interface RestoredSessionTarget {
   activeAgentId: string;
   activeMainView: ActiveMainView;
   newChatDraft: NewChatDraftState | null;
+  lastSelectedEngine?: PersistedEngineSelection;
   sidebarOpen: boolean;
   collapsedProjects: string[];
   pinnedProjectIds: string[];

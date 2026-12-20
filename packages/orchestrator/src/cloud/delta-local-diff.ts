@@ -11,11 +11,13 @@ import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import { captureConversationMetaPayload } from './delta-apply-events.js';
+import { sanitizePlanForCloudSync, sanitizeStateCardForCloudSync } from './delta-state-plan.js';
 import { compareLwwTimestamps, stripCanonicalMessagesForSync } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
 import {
   computePayloadDigest,
   itemCompositeKey,
+  type CloudStateCardAnchorAccess,
   type LwwVersionStamp,
   type PendingOutboxEventEntry,
   type PendingOutboxItemEntry
@@ -32,6 +34,7 @@ export interface DeltaLocalDiffContext {
   providerVault: LocalProviderVault;
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
+  anchors?: CloudStateCardAnchorAccess;
   stateStore: CloudStateStore;
   outbox: DeltaOutboxBuffers;
 }
@@ -191,7 +194,8 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
     });
   }
 
-  // 5. Standalone Conversations & Stripped Messages (`__general__`)
+  // 5. Standalone Conversations, StateCards, Plans & Stripped Messages (`__general__`)
+  const generalWorkspaceRoot = orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)?.workspaceRoot;
   const standaloneAgents = orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
   const activeConvIds = new Set<string>();
   for (const agent of standaloneAgents) {
@@ -202,6 +206,28 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
     const metaPayload = captureConversationMetaPayload(orchestrator, agent);
     if (metaPayload) {
       stageItemIfChanged(stateStore, outbox, 'conversation_meta', agent.agentId, metaPayload);
+    }
+
+    if (ctx.anchors?.loadStateCard) {
+      const rawCard = await ctx.anchors
+        .loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId)
+        .catch(() => undefined);
+      if (rawCard) {
+        const sanitizedCard = sanitizeStateCardForCloudSync(rawCard, generalWorkspaceRoot);
+        stageItemIfChanged(stateStore, outbox, 'conversation_state', `card:${agent.agentId}`, {
+          conversationId: agent.agentId,
+          card: sanitizedCard
+        });
+      }
+    }
+
+    const rawPlan = orchestrator.store.getAgentPlan(agent.agentId);
+    if (rawPlan && rawPlan.steps.length > 0) {
+      const sanitizedPlan = sanitizePlanForCloudSync(rawPlan, generalWorkspaceRoot);
+      stageItemIfChanged(stateStore, outbox, 'conversation_plan', `plan:${agent.agentId}`, {
+        conversationId: agent.agentId,
+        plan: sanitizedPlan
+      });
     }
 
     const stripped = stripCanonicalMessagesForSync(
@@ -227,6 +253,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         modelId: originModelId ?? agent.modelId,
         ...(originEngineType !== undefined ? { originEngineType } : {}),
         ...(originModelId !== undefined ? { originModelId } : {}),
+        ...(entry.handoffSummary !== undefined ? { handoffSummary: entry.handoffSummary } : {}),
         calibratedTsMs,
         sourceDeviceId: meta.deviceId
       };
@@ -250,6 +277,22 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         outbox,
         'conversation_meta',
         prevConvId,
+        { conversationId: prevConvId, deleted: true },
+        { deleted: true, explicitTsMs: delTs }
+      );
+      stageItemIfChanged(
+        stateStore,
+        outbox,
+        'conversation_state',
+        `card:${prevConvId}`,
+        { conversationId: prevConvId, deleted: true },
+        { deleted: true, explicitTsMs: delTs }
+      );
+      stageItemIfChanged(
+        stateStore,
+        outbox,
+        'conversation_plan',
+        `plan:${prevConvId}`,
         { conversationId: prevConvId, deleted: true },
         { deleted: true, explicitTsMs: delTs }
       );

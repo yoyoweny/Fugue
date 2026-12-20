@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import type {
+  GeneralUserPreferences,
   MemoryUpdateRpcParams,
   MemoryUpdateRpcResult,
+  PreferencesUpdateRpcParams,
   SkillDetail,
   SkillScope,
   SkillSummary,
@@ -12,7 +14,8 @@ import type {
   SkillsToggleRpcParams,
   SkillsUpsertRpcParams
 } from '@fugue/protocol';
-import type { EffectiveLocale } from '../../i18n';
+import { getMessages, type EffectiveLocale } from '../../i18n';
+import { Switch } from '../ui/Switch';
 import { MemoryEditorSection } from './skills/MemoryEditorSection';
 import { SkillInlineEditor } from './skills/SkillInlineEditor';
 import { SkillListSection } from './skills/SkillListSection';
@@ -34,6 +37,8 @@ export interface SkillsSettingsPanelProps {
   globalMemoryPath?: string;
   projectMemoryPath?: string;
   loading?: boolean;
+  generalPreferences?: GeneralUserPreferences;
+  onUpdateGeneralPreferences?: (patch: PreferencesUpdateRpcParams) => Promise<void>;
   onRefreshSkills?: (projectId?: string) => Promise<SkillsListRpcResult | void>;
   onGetSkill?: (id: string, projectId?: string) => Promise<SkillDetail | null>;
   onUpsertSkill?: (params: SkillsUpsertRpcParams) => Promise<SkillDetail | void>;
@@ -57,6 +62,8 @@ export function SkillsSettingsPanel({
   globalMemoryPath,
   projectMemoryPath,
   loading = false,
+  generalPreferences,
+  onUpdateGeneralPreferences,
   onRefreshSkills,
   onGetSkill,
   onUpsertSkill,
@@ -282,8 +289,35 @@ export function SkillsSettingsPanel({
     );
   }
 
+  const m = getMessages(locale);
+  const shareCrossEngineMemory = generalPreferences?.shareCrossEngineMemory !== false;
+
   return (
     <div className="flex flex-col gap-9" data-testid="skills-settings-panel">
+      {/* Single-row flat switch per desktop-v1-spec §3.3 (zero nested cards) */}
+      <div
+        data-testid="cross-engine-memory-setting"
+        className="flex items-center justify-between gap-4 border-b border-[var(--edge-whisper)] pb-4"
+      >
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-medium text-[var(--ink-primary)]">
+            {m.settings.shareCrossEngineMemoryLabel}
+          </div>
+          <p className="mt-0.5 text-[12px] text-[var(--ink-muted)]">
+            {m.settings.shareCrossEngineMemoryDesc}
+          </p>
+        </div>
+        <Switch
+          testId="toggle-share-cross-engine-memory"
+          checked={shareCrossEngineMemory}
+          disabled={!onUpdateGeneralPreferences}
+          onCheckedChange={(checked) => {
+            void onUpdateGeneralPreferences?.({ shareCrossEngineMemory: checked });
+          }}
+          ariaLabel={m.settings.shareCrossEngineMemoryLabel}
+        />
+      </div>
+
       <SkillListSection
         locale={locale}
         scope={scope}

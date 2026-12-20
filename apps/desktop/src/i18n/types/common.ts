@@ -102,6 +102,11 @@ export interface StageMessages {
   standaloneDraftBreadcrumb: string;
   sidebarDraftAgent: string;
   connectModelToStart: string;
+  scanLocalAgents: string;
+  scanningLocalAgents: string;
+  addApiKeyOrSignIn: string;
+  scanNoneFoundHint: string;
+  scanAuthRequiredHint: (agents: string) => string;
   configureModelOrEngine: string;
   signInToSyncConfig: string;
   howCanIHelp: string;

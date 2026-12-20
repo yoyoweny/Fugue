@@ -1,8 +1,11 @@
 import type {
   AcpConfigureAgentRpcParams,
   AcpConfigureAgentRpcResult,
+  AcpListAgentsRpcParams,
   AcpListAgentsRpcResult,
   AcpPresetId,
+  AcpProbeAgentsRpcParams,
+  AcpProbeAgentsRpcResult,
   AcpRemoveCustomAgentRpcResult,
   BridgeConfigureRpcParams,
   BridgeListStatusRpcResult,
@@ -166,9 +169,46 @@ export function registerBridgeAcpMcpRpcMethods(ctx: BridgeAcpMcpRpcContext): voi
   }
 
   if (acpController) {
-    registerMethod('acp.listAgents', async (): Promise<AcpListAgentsRpcResult> => ({
-      agents: await acpController.listAgents()
-    }));
+    registerMethod(
+      'acp.listAgents',
+      async (params): Promise<AcpListAgentsRpcResult> => {
+        const probeNow = readRpcOptionalBoolean(params, 'probeNow');
+        const listParams: AcpListAgentsRpcParams =
+          probeNow !== undefined ? { probeNow } : {};
+        return {
+          agents: await acpController.listAgents(listParams)
+        };
+      }
+    );
+
+    if (acpController.probeAgents) {
+      registerMethod(
+        'acp.probeAgents',
+        async (params): Promise<AcpProbeAgentsRpcResult> => {
+          const rawPresetIds = readRpcOptionalStringArray(params, 'presetIds');
+          let presetIds: AcpPresetId[] | undefined;
+          if (rawPresetIds !== undefined) {
+            presetIds = [];
+            for (const item of rawPresetIds) {
+              if (!VALID_ACP_PRESETS.has(item as AcpPresetId | 'custom') || item === 'custom') {
+                throw new OrchestratorValidationError(
+                  `RPC parameter "presetIds" contains invalid preset "${item}".`
+                );
+              }
+              presetIds.push(item as AcpPresetId);
+            }
+          }
+          const enableReady = readRpcOptionalBoolean(params, 'enableReady');
+          const persistAutoProbe = readRpcOptionalBoolean(params, 'persistAutoProbe');
+          const probeParams: AcpProbeAgentsRpcParams = {
+            ...(presetIds !== undefined ? { presetIds } : {}),
+            ...(enableReady !== undefined ? { enableReady } : {}),
+            ...(persistAutoProbe !== undefined ? { persistAutoProbe } : {})
+          };
+          return acpController.probeAgents!(probeParams);
+        }
+      );
+    }
 
     registerMethod(
       'acp.configureAgent',

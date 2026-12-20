@@ -361,8 +361,8 @@ describe('Phase 3B Shell & Sidebar UI discipline', () => {
     );
     expect(coldHtml).toContain('data-testid="stage-cold-empty"');
     expect(coldHtml).toContain(m.stage.connectModelToStart);
+    expect(coldHtml).toContain('data-testid="cold-empty-scan-btn"');
     expect(coldHtml).toContain('data-testid="cold-empty-configure-btn"');
-    expect(coldHtml).toContain('data-testid="cold-empty-sync-btn"');
 
     const sampleTabs: WorkbenchPaneTab[] = [
       { id: 't-diff', kind: 'diff', title: 'Diff', createdAt: 1 },

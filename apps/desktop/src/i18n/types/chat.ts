@@ -92,6 +92,9 @@ export interface ComposerMessages {
   quotaFallbackBadge: string;
   quotaSwitchedModelBadge: string;
   engineHandoffStatus: (engineLabel: string) => string;
+  handoffSwitchedEngine: (engineLabel: string, turns: number) => string;
+  handoffSwitchedModel: (modelLabel: string) => string;
+  summaryHandoffStrip: (turns: number, engineLabel: string) => string;
   remoteDeviceStatus: (deviceLabel: string) => string;
   planMode: string;
   buildMode: string;

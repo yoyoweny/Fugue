@@ -1,13 +1,20 @@
 import type { RefObject } from 'react';
 import type {
+  AcpAgentDescriptor,
+  AcpSessionHandleState,
+  AgentEngineType,
   AgentInstanceSummary,
+  BridgeStatusSummary,
   ChatFileAttachment,
   ChatImageAttachment,
+  CloudConnectionStatus,
   ExecutionMode,
   ExecutionPermissionMode,
   ExecutionPermissionPolicy,
+  ModelProfile,
   ProjectInspectGitRpcResult,
   ProjectWorkspace,
+  ProviderModelConfigItem,
   ReasoningEffortLevel,
   SessionExtractFileAttachmentRpcParams,
   SessionExtractFileAttachmentRpcResult,
@@ -17,7 +24,9 @@ import type {
 import type { EffectiveLocale } from '../../../i18n';
 import type { SweetSpotGaugeMetrics } from '../../../state/inspector-metrics';
 import type {
+  AcpPresetHealthView,
   NewChatDraftState,
+  RemoteExecutionTarget,
   ResolvedThinkingCapability,
   SendShortcutPreference,
   UpdateAgentConfigPatch
@@ -69,10 +78,22 @@ export interface ChatComposerProps {
   pendingChoicesCount: number;
   isSendBlocked: boolean;
   showProjectionHint: boolean;
+  summaryHandoffNotice?: { id: string; text: string } | null;
+  onDismissSummaryHandoffNotice?: (id: string) => void;
   engineSwitchNotice?: string | null;
   submitError: string | null;
   onSubmitErrorChange: (next: string | null) => void;
   latestGauge?: SweetSpotGaugeMetrics;
+  effectiveEngineType: AgentEngineType;
+  effectiveModelId: string;
+  acpAgents: readonly AcpAgentDescriptor[];
+  acpHealthById?: Readonly<Record<string, AcpPresetHealthView>>;
+  acpHandleState?: AcpSessionHandleState;
+  enabledBridges: readonly BridgeStatusSummary[];
+  enabledModels: readonly ProviderModelConfigItem[];
+  models: readonly ModelProfile[];
+  cloudStatus?: CloudConnectionStatus;
+  activeRemoteTarget?: RemoteExecutionTarget | null;
   currentSelectorValue: string;
   modelSelectorOptions: readonly SelectMenuOption<string>[];
   thinkingCapability: ResolvedThinkingCapability;
@@ -94,6 +115,13 @@ export interface ChatComposerProps {
   onOpenInspector: () => void;
   onNewStandaloneChat: () => void;
   onModelSelectionChange: (encoded: string) => void;
+  onSelectEngineModel: (engineType: AgentEngineType, modelId: string) => void;
+  onSelectAcpConfigOption?: (
+    engineType: AgentEngineType,
+    configId: string,
+    value: string,
+    category?: string
+  ) => void;
   onEffortChange: (effort: ReasoningEffortLevel) => void;
   onPermissionModeChange?: (mode: ExecutionPermissionMode) => void;
   onUpdateAgentConfig?: (agentId: string, patch: UpdateAgentConfigPatch) => Promise<void>;

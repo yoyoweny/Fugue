@@ -159,6 +159,11 @@ export interface SettingsMessages {
   bridgeFallbackNone: string;
   clearFallback: string;
   bridgeSaveConfig: string;
+  autoProbeOnBootLabel: string;
+  autoProbeOnBootDesc: string;
+  scanLocalAgentsNow: string;
+  shareCrossEngineMemoryLabel: string;
+  shareCrossEngineMemoryDesc: string;
   configured: string;
   notConfigured: string;
   verified: string;

@@ -1,5 +1,6 @@
 import type {
   AcpAgentDescriptor,
+  AcpSessionHandleState,
   AgentEngineType,
   AgentPlanSnapshot,
   ChatFileAttachment,
@@ -32,7 +33,11 @@ import type {
   SendShortcutPreference,
   ThemePreference
 } from '../helpers/preferences-storage';
-import type { PersistedUnsentAttachments, StorageLike } from '../snapshot/types';
+import type {
+  PersistedEngineSelection,
+  PersistedUnsentAttachments,
+  StorageLike
+} from '../snapshot/types';
 import type {
   ChatTurnMessage,
   PendingUserChoice,
@@ -132,6 +137,14 @@ export interface AcpPresetHealthView {
   detail: string;
   guidance?: string;
   quotaExhausted: boolean;
+}
+
+export interface AcpScanSummary {
+  probedAt: number;
+  readyCount: number;
+  authRequiredAgents: Array<{ id: string; displayName: string; command: string }>;
+  selectedEngineType?: AgentEngineType;
+  selectedDisplayName?: string;
 }
 
 export interface SendPromptOptions {
@@ -236,6 +249,14 @@ export interface WorkbenchState extends WorkbenchDataset {
   acpAgents: AcpAgentDescriptor[];
   /** Structured ACP preset health view derived deterministically from `acpAgents`. */
   acpHealthById: Record<string, AcpPresetHealthView>;
+  /** Live ACP handle metadata (models, configOptions, warm state) keyed by agentId. */
+  acpHandleStateByAgent: Record<string, AcpSessionHandleState>;
+  /** True while user-initiated `一键扫描本机智能体` scan is in progress. */
+  acpScanning: boolean;
+  /** Latest non-blocking summary from user-initiated local CLI scan. */
+  acpScanSummary: AcpScanSummary | null;
+  /** Last user-selected engine & model persisted across desktop restarts. */
+  lastSelectedEngine?: PersistedEngineSelection;
   /** Optional multi-device Cloud E2EE Sync & Host-Node Relay connection status. */
   cloudStatus: CloudConnectionStatus;
   /** Optional active remote Host-Node execution target keyed by composer key (`agent:<id>` or `draft:*`). */
@@ -296,6 +317,7 @@ export interface UpdateAgentConfigPatch {
   reasoningEffort?: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
   isolationMode?: WorkspaceIsolationMode;
+  acpConfigOptions?: Record<string, string>;
   archived?: boolean;
 }
 

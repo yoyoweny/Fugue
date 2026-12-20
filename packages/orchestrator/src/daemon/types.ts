@@ -1,3 +1,4 @@
+import type { diagnoseAcpAgentHealth } from '@fugue/bridges';
 import type {
   EmbeddingProvider,
   FetchLike,
@@ -70,6 +71,8 @@ export interface StartLocalDaemonOverrides {
   bridgeFactory?: DaemonBridgeFactory;
   /** Optional factory invoked when a Universal ACP agent is enabled via persisted settings or `acp.configureAgent`. */
   acpBridgeFactory?: DaemonAcpBridgeFactory;
+  /** Optional diagnostic probe override for deterministic offline `acp.probeAgents` tests. */
+  acpDiagnoseHealthImpl?: typeof diagnoseAcpAgentHealth;
   /** Optional default Fugue Cloud base URL override for `CloudConnector` (`v0.7.0`). */
   cloudServerUrl?: string;
   /** Optional HTTP fetch implementation override for offline `cloud.*` unit/E2E tests. */

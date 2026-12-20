@@ -1,6 +1,7 @@
-import { GearSix, UserCircle } from '@phosphor-icons/react';
+import { ArrowsClockwise, Key, MagnifyingGlass } from '@phosphor-icons/react';
 import type { ProjectInspectGitRpcResult, ProjectWorkspace } from '@fugue/protocol';
 import type { Messages } from '../../i18n';
+import type { AcpScanSummary } from '../../state/workbench-store';
 import { FugueMark } from '../ui/FugueMark';
 import { ChatStageHeader } from './ChatStageHeader';
 import type { StageViewState } from './types';
@@ -13,6 +14,9 @@ export interface EmptyAndDraftStageProps {
   draftProjectGit?: ProjectInspectGitRpcResult;
   draftProjectGitLoading: boolean;
   isComposerLocked: boolean;
+  acpScanning?: boolean;
+  acpScanSummary?: AcpScanSummary | null;
+  onScanLocalAgents?: () => void;
   onOpenSettings: () => void;
   onOpenAccountSync?: () => void;
   onInstantStarter: (prompt: string) => void;
@@ -20,8 +24,8 @@ export interface EmptyAndDraftStageProps {
 }
 
 /**
- * Strict State 1 (Cold Empty) and State 2 (Ready Draft) main stage per `desktop-v1-spec.zh-CN.md` §3.2:
- * - State 1: centered 40px FugueMark + "连接模型即可开始" + ONLY 2 buttons (zero wizard wall)
+ * Strict State 1 (Cold Empty · Option A) and State 2 (Ready Draft) main stage per `desktop-v1-spec.zh-CN.md` §3.2:
+ * - State 1: centered 40px FugueMark + "连接本机智能体或模型" + ONLY 2 buttons (一键扫描本机智能体 / 添加 API 密钥或登录账号)
  * - State 2: centered 32px FugueMark + "有什么可以帮你？" + at most 3 soft borderless suggestion pills
  */
 export function EmptyAndDraftStage({
@@ -32,19 +36,24 @@ export function EmptyAndDraftStage({
   draftProjectGit,
   draftProjectGitLoading,
   isComposerLocked,
+  acpScanning = false,
+  acpScanSummary = null,
+  onScanLocalAgents,
   onOpenSettings,
   onOpenAccountSync,
   onInstantStarter,
   onPrefillStarter
 }: EmptyAndDraftStageProps) {
   if (stageState === 'cold-empty') {
+    const showEmptyScanResult = Boolean(!acpScanning && acpScanSummary && acpScanSummary.readyCount === 0);
+    const authNeededNames = acpScanSummary?.authRequiredAgents.map((a) => a.displayName).join(' / ');
     return (
       <section
         data-testid="cold-empty-stage"
         data-stage-state="cold-empty"
         className="flex h-full min-h-[300px] flex-col items-center justify-center px-6 pb-10 text-center"
       >
-        <div className="flex max-w-[420px] flex-col items-center">
+        <div className="flex max-w-[460px] flex-col items-center">
           <div className="text-[var(--ink-primary)]">
             <FugueMark size={40} />
           </div>
@@ -57,23 +66,49 @@ export function EmptyAndDraftStage({
           >
             <button
               type="button"
-              data-testid="cold-empty-configure-btn"
-              onClick={onOpenSettings}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+              data-testid="cold-empty-scan-btn"
+              disabled={acpScanning}
+              onClick={onScanLocalAgents ?? onOpenSettings}
+              className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors cursor-pointer"
             >
-              <GearSix size={15} weight="regular" aria-hidden="true" />
-              <span>{m.stage.configureModelOrEngine}</span>
+              {acpScanning ? (
+                <ArrowsClockwise size={14} weight="regular" className="animate-spin" aria-hidden="true" />
+              ) : (
+                <MagnifyingGlass size={14} weight="bold" aria-hidden="true" />
+              )}
+              <span>{acpScanning ? m.stage.scanningLocalAgents : m.stage.scanLocalAgents}</span>
             </button>
             <button
               type="button"
-              data-testid="cold-empty-sync-btn"
-              onClick={onOpenAccountSync ?? onOpenSettings}
+              data-testid="cold-empty-configure-btn"
+              onClick={onOpenSettings}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-4 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
             >
-              <UserCircle size={15} weight="regular" aria-hidden="true" />
-              <span>{m.stage.signInToSyncConfig}</span>
+              <Key size={14} weight="regular" aria-hidden="true" />
+              <span>{m.stage.addApiKeyOrSignIn}</span>
             </button>
           </div>
+          {showEmptyScanResult && (
+            <p
+              role="status"
+              data-testid="cold-empty-scan-result"
+              className="mt-4 max-w-[400px] text-[12.5px] leading-relaxed text-[var(--ink-secondary)]"
+            >
+              {authNeededNames
+                ? m.stage.scanAuthRequiredHint(authNeededNames)
+                : m.stage.scanNoneFoundHint}{' '}
+              {onOpenAccountSync && (
+                <button
+                  type="button"
+                  data-testid="cold-empty-inline-signin-link"
+                  onClick={onOpenAccountSync}
+                  className="font-medium text-[var(--accent-ink)] hover:underline cursor-pointer"
+                >
+                  {m.stage.signInToSyncConfig}
+                </button>
+              )}
+            </p>
+          )}
         </div>
       </section>
     );

@@ -120,6 +120,14 @@ export async function hydrateAgentHistory(
               }
             }
           : {}),
+        ...(history.acpHandleState
+          ? {
+              acpHandleStateByAgent: {
+                ...prev.acpHandleStateByAgent,
+                [agentId]: history.acpHandleState
+              }
+            }
+          : {}),
         selectedInspectorTurnId: nextSelectedTurnId
       };
     });

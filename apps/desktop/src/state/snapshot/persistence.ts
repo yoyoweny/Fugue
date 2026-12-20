@@ -6,6 +6,7 @@ import {
   normalizeStringArray,
   normalizeStringMap,
   sanitizeDraftState,
+  sanitizeEngineSelection,
   sanitizeUnsentAttachmentsMap,
   sanitizeWorkbenchTabsMap
 } from './sanitizers';
@@ -50,6 +51,9 @@ export function readWorkspaceSnapshot(
       activeAgentId: typeof parsed.activeAgentId === 'string' ? parsed.activeAgentId : '',
       activeMainView,
       newChatDraft: sanitizeDraftState(parsed.newChatDraft),
+      ...(sanitizeEngineSelection(parsed.lastSelectedEngine) !== undefined
+        ? { lastSelectedEngine: sanitizeEngineSelection(parsed.lastSelectedEngine) }
+        : {}),
       sidebarOpen: typeof parsed.sidebarOpen === 'boolean' ? parsed.sidebarOpen : true,
       collapsedProjects: normalizeStringArray(parsed.collapsedProjects),
       pinnedProjectIds: normalizeStringArray(parsed.pinnedProjectIds),

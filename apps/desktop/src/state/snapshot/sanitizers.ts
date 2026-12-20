@@ -14,10 +14,26 @@ import {
   MAX_FILE_ATTACHMENT_SNAPSHOT_CHARS,
   VALID_ARTIFACT_LANGS,
   VALID_TAB_KINDS,
+  type PersistedEngineSelection,
   type PersistedUnsentAttachments,
   type SnapshotFileAttachment,
   type StorageLike
 } from './types';
+
+export function sanitizeEngineSelection(raw: unknown): PersistedEngineSelection | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.engineType !== 'string' || !isValidAgentEngineType(rec.engineType)) {
+    return undefined;
+  }
+  const modelId = typeof rec.modelId === 'string' && rec.modelId.trim() ? rec.modelId.trim() : undefined;
+  return {
+    engineType: rec.engineType,
+    ...(modelId !== undefined ? { modelId } : {})
+  };
+}
 
 export function getDefaultStorage(): StorageLike | undefined {
   if (typeof window === 'undefined') {

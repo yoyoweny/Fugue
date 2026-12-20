@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getMessages } from '../i18n';
 import { GENERAL_PROJECT_ID } from '../state/workbench-store';
 import { ChatComposer } from './chat/ChatComposer';
+import { computeThreadHandoffDisplay } from './chat-stage/handoff-display';
 import { StageActionDock } from './chat-stage/StageActionDock';
 import { StageOverlays } from './chat-stage/StageOverlays';
 import { StageViewport } from './chat-stage/StageViewport';
@@ -49,6 +50,7 @@ export function ChatStage(props: ChatStageProps) {
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [changesExpanded, setChangesExpanded] = useState(false);
+  const [dismissedSummaryId, setDismissedSummaryId] = useState<string | null>(null);
 
   const stageWrapperRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -132,6 +134,33 @@ export function ChatStage(props: ChatStageProps) {
   const resolvedDefaultDirScope =
     props.defaultDirectoryScope ?? activeAgent?.worktreePath ?? boundProject?.workspaceRoot;
 
+  const latestSummaryNotice = useMemo(() => {
+    if (isDraftMode || messages.length === 0) return null;
+    const notice = computeThreadHandoffDisplay({
+      messages,
+      locale,
+      activeAgentEngineType: activeAgent?.engineType,
+      activeAgentModelId: activeAgent?.modelId,
+      enabledModels: props.enabledModels,
+      models: props.models,
+      acpAgents: props.acpAgents
+    }).latestSummaryNotice;
+    if (!notice || notice.id === dismissedSummaryId) {
+      return null;
+    }
+    return notice;
+  }, [
+    activeAgent?.engineType,
+    activeAgent?.modelId,
+    dismissedSummaryId,
+    isDraftMode,
+    locale,
+    messages,
+    props.acpAgents,
+    props.enabledModels,
+    props.models
+  ]);
+
   return (
     <>
       <StageViewport
@@ -148,6 +177,9 @@ export function ChatStage(props: ChatStageProps) {
         enabledModels={props.enabledModels}
         models={props.models}
         acpAgents={props.acpAgents}
+        acpScanning={props.acpScanning}
+        acpScanSummary={props.acpScanSummary}
+        onScanLocalAgents={props.onScanLocalAgents}
         messages={messages}
         activeActivity={props.activeActivity}
         defaultExpandThinking={props.defaultExpandThinking ?? false}
@@ -270,10 +302,22 @@ export function ChatStage(props: ChatStageProps) {
           pendingChoicesCount={pendingChoices.length}
           isSendBlocked={ctrl.isSendBlocked}
           showProjectionHint={props.showProjectionHint ?? false}
+          summaryHandoffNotice={latestSummaryNotice}
+          onDismissSummaryHandoffNotice={(id) => setDismissedSummaryId(id)}
           engineSwitchNotice={modelState.engineSwitchNotice}
           submitError={submitError}
           onSubmitErrorChange={setSubmitError}
           latestGauge={props.latestGauge}
+          effectiveEngineType={modelState.effectiveEngineType}
+          effectiveModelId={modelState.effectiveModelId}
+          acpAgents={props.acpAgents ?? []}
+          acpHealthById={props.acpHealthById}
+          acpHandleState={props.acpHandleState}
+          enabledBridges={props.enabledBridges}
+          enabledModels={props.enabledModels}
+          models={props.models}
+          cloudStatus={props.cloudStatus}
+          activeRemoteTarget={props.activeRemoteTarget}
           currentSelectorValue={modelState.currentSelectorValue}
           modelSelectorOptions={modelState.modelSelectorOptions}
           thinkingCapability={modelState.thinkingCapability}
@@ -302,6 +346,8 @@ export function ChatStage(props: ChatStageProps) {
           onOpenInspector={props.onOpenInspector}
           onNewStandaloneChat={props.onNewStandaloneChat}
           onModelSelectionChange={modelState.handleModelSelectionChange}
+          onSelectEngineModel={modelState.handleSelectEngineModel}
+          onSelectAcpConfigOption={modelState.handleSelectAcpConfigOption}
           onEffortChange={modelState.handleEffortChange}
           onPermissionModeChange={modelState.handlePermissionModeChange}
           onUpdateAgentConfig={props.onUpdateAgentConfig}

@@ -174,6 +174,8 @@ export function ChatComposer(props: ChatComposerProps) {
           onRestorePreviousDraft={props.onRestorePreviousDraft}
           onDismissPreviousDraft={props.onDismissPreviousDraft}
           engineSwitchNotice={props.engineSwitchNotice}
+          summaryHandoffNotice={props.summaryHandoffNotice}
+          onDismissSummaryHandoffNotice={props.onDismissSummaryHandoffNotice}
           showProjectionHint={props.showProjectionHint}
           submitError={submitError}
           onDraftProjectChange={props.onDraftProjectChange}
@@ -219,7 +221,7 @@ export function ChatComposer(props: ChatComposerProps) {
               onDragOver={ingest.handleDragOver}
               onDragLeave={ingest.handleDragLeave}
               onDrop={ingest.handleDrop}
-              className={`relative overflow-hidden rounded-[18px] bg-[var(--surface-elevated)] pb-2.5 ring-1 ring-inset shadow-[var(--shadow-composer)] transition-shadow ${
+              className={`relative rounded-[18px] bg-[var(--surface-elevated)] pb-2.5 ring-1 ring-inset shadow-[var(--shadow-composer)] transition-shadow ${
                 ingest.isDraggingImage
                   ? 'ring-[var(--accent-focus-ring)]'
                   : 'ring-[var(--edge-whisper)] focus-within:ring-[var(--edge-subtle)]'
@@ -228,7 +230,7 @@ export function ChatComposer(props: ChatComposerProps) {
               {latestGauge && (
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-[var(--surface-hover)]"
+                  className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden rounded-t-[18px] bg-[var(--surface-hover)]"
                 >
                   <div
                     className="h-full transition-[width] duration-200"
@@ -332,9 +334,22 @@ export function ChatComposer(props: ChatComposerProps) {
                       fileInputRef.current?.click();
                     }
                   }}
+                  effectiveEngineType={props.effectiveEngineType}
+                  effectiveModelId={props.effectiveModelId}
+                  acpAgents={props.acpAgents}
+                  acpHealthById={props.acpHealthById}
+                  acpHandleState={props.acpHandleState}
+                  enabledBridges={props.enabledBridges}
+                  enabledModels={props.enabledModels}
+                  models={props.models}
+                  cloudStatus={props.cloudStatus}
+                  activeRemoteTarget={props.activeRemoteTarget}
                   currentSelectorValue={props.currentSelectorValue}
                   modelSelectorOptions={props.modelSelectorOptions}
                   onModelSelectionChange={props.onModelSelectionChange}
+                  onSelectEngineModel={props.onSelectEngineModel}
+                  onSelectAcpConfigOption={props.onSelectAcpConfigOption}
+                  onOpenSettings={props.onOpenSettings}
                   thinkingCapability={props.thinkingCapability}
                   validEffortValue={props.validEffortValue}
                   availableEffortOptions={props.availableEffortOptions}

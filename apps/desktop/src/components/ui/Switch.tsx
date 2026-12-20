@@ -5,11 +5,13 @@ export interface SwitchProps {
   onCheckedChange: (checked: boolean) => void;
   ariaLabel: string;
   disabled?: boolean;
+  testId?: string;
 }
 
-export function Switch({ checked, onCheckedChange, ariaLabel, disabled }: SwitchProps) {
+export function Switch({ checked, onCheckedChange, ariaLabel, disabled, testId }: SwitchProps) {
   return (
     <RadixSwitch.Root
+      data-testid={testId}
       checked={checked}
       onCheckedChange={onCheckedChange}
       disabled={disabled}

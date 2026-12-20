@@ -64,6 +64,10 @@ export function SettingsSectionContent({
         bridges={dialogProps.bridges}
         acpAgents={dialogProps.acpAgents}
         acpHealthById={dialogProps.acpHealthById}
+        acpScanning={dialogProps.acpScanning}
+        onScanLocalAcpAgents={dialogProps.onScanLocalAcpAgents}
+        generalPreferences={dialogProps.generalPreferences}
+        onUpdateGeneralPreferences={dialogProps.onUpdateGeneralPreferences}
         models={dialogProps.models}
         configuredModels={dialogProps.configuredModels}
         fetchedModelsByProvider={dialogProps.fetchedModelsByProvider}
@@ -112,6 +116,8 @@ export function SettingsSectionContent({
         globalMemoryPath={dialogProps.globalMemoryPath}
         projectMemoryPath={dialogProps.projectMemoryPath}
         skillsLoading={dialogProps.skillsLoading}
+        generalPreferences={dialogProps.generalPreferences}
+        onUpdateGeneralPreferences={dialogProps.onUpdateGeneralPreferences}
         collections={dialogProps.collections}
         documents={dialogProps.documents}
         kbEmbeddingConfig={dialogProps.kbEmbeddingConfig}

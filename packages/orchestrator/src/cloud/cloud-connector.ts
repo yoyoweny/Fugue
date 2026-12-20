@@ -103,6 +103,7 @@ export class CloudConnector {
       providerVault: options.providerVault,
       runtimeSettings: options.runtimeSettings,
       skillsManager: options.skillsManager,
+      anchors: options.anchors,
       stateStore: this.stateStore,
       httpClient: this.httpClient,
       isClosed: () => this.closed,

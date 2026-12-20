@@ -48,58 +48,8 @@ export function ProviderListSidebar({
 
   return (
     <div className="flex flex-col gap-5" data-testid="provider-directory">
-      {/* Group 1: API Providers */}
-      <div className="flex flex-col gap-0.5">
-        <div className="px-2 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
-          {m.settings.providersGroupApi}
-        </div>
-        {API_PRESETS.map((preset) => {
-          const cred = resolveCredentialForPreset(preset, providerAccounts, credentials);
-          const visualState = resolveCredentialVisualState(cred);
-          const display = preset.id === 'custom' ? m.settings.providerCustomName : preset.label;
-          const selected = selectedProvider === preset.id;
-          return (
-            <button
-              key={preset.id}
-              type="button"
-              aria-selected={selected}
-              onClick={() => onSelectProvider(preset.id)}
-              className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
-                selected
-                  ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
-                  : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-              }`}
-            >
-              <span className="truncate">{display}</span>
-              {visualState !== 'none' && (
-                <span
-                  className="fg-dot shrink-0"
-                  data-state={
-                    visualState === 'verified'
-                      ? 'WORKING'
-                      : visualState === 'invalid'
-                        ? 'PAUSED'
-                        : 'AWAITING_APPROVAL'
-                  }
-                  title={
-                    visualState === 'verified'
-                      ? m.settings.verified
-                      : visualState === 'invalid'
-                        ? m.settings.invalid
-                        : cred?.source === 'env'
-                          ? m.settings.fromEnv
-                          : m.settings.unverified
-                  }
-                  aria-hidden="true"
-                />
-              )}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Group 2: Local CLI Engines (ACP) */}
-      <div className="flex flex-col gap-0.5">
+      {/* Group 1 (Pinned First · ACP-First §3.3): Local CLI Agents (No API Key) */}
+      <div className="flex flex-col gap-0.5" data-testid="provider-group-local-agents">
         <div className="px-2 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
           {m.settings.providersGroupCli}
         </div>
@@ -142,12 +92,16 @@ export function ProviderListSidebar({
             {BUILT_IN_ACP_PRESETS.map((preset) => {
               const descriptor = acpAgentByEngine.get(preset.engineType);
               const selected = selectedProvider === preset.engineType;
+              const displayLabel =
+                preset.id === 'dsh'
+                  ? 'DSH'
+                  : descriptor?.displayName || preset.displayName;
               const health = resolveAcpHealth({
                 acpHealthById,
                 id: descriptor?.id ?? preset.id,
                 presetId: preset.id,
                 engineType: preset.engineType,
-                displayName: descriptor?.displayName || preset.displayName,
+                displayName: displayLabel,
                 command: descriptor?.command || preset.defaultCommand,
                 descriptor
               });
@@ -170,9 +124,7 @@ export function ProviderListSidebar({
                       : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                   }`}
                 >
-                  <span className="min-w-0 truncate">
-                    {descriptor?.displayName || preset.displayName}
-                  </span>
+                  <span className="min-w-0 truncate">{displayLabel}</span>
                   {showBadge && (
                     <span
                       className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none ${badge.pillClass}`}
@@ -236,12 +188,62 @@ export function ProviderListSidebar({
               >
                 <Plus size={12} weight="bold" className="shrink-0" aria-hidden="true" />
                 <span className="truncate">
-                  {zh ? '添加自定义引擎' : 'Add custom CLI engine'}
+                  {zh ? '添加自定义智能体' : 'Add custom CLI agent'}
                 </span>
               </button>
             )}
           </>
         )}
+      </div>
+
+      {/* Group 2: API Providers */}
+      <div className="flex flex-col gap-0.5" data-testid="provider-group-api">
+        <div className="px-2 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
+          {m.settings.providersGroupApi}
+        </div>
+        {API_PRESETS.map((preset) => {
+          const cred = resolveCredentialForPreset(preset, providerAccounts, credentials);
+          const visualState = resolveCredentialVisualState(cred);
+          const display = preset.id === 'custom' ? m.settings.providerCustomName : preset.label;
+          const selected = selectedProvider === preset.id;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              aria-selected={selected}
+              onClick={() => onSelectProvider(preset.id)}
+              className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                selected
+                  ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                  : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              <span className="truncate">{display}</span>
+              {visualState !== 'none' && (
+                <span
+                  className="fg-dot shrink-0"
+                  data-state={
+                    visualState === 'verified'
+                      ? 'WORKING'
+                      : visualState === 'invalid'
+                        ? 'PAUSED'
+                        : 'AWAITING_APPROVAL'
+                  }
+                  title={
+                    visualState === 'verified'
+                      ? m.settings.verified
+                      : visualState === 'invalid'
+                        ? m.settings.invalid
+                        : cred?.source === 'env'
+                          ? m.settings.fromEnv
+                          : m.settings.unverified
+                  }
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+          );
+        })}
       </div>
     </div>
   );

@@ -1,6 +1,9 @@
+import { useState } from 'react';
 import {
   ArrowClockwise,
+  Check,
   CheckCircle,
+  Copy,
   Key,
   MinusCircle,
   Terminal,
@@ -80,16 +83,19 @@ export function AcpEngineDetail({
   const m = getMessages(locale);
   const zh = locale === 'zh-CN';
   const isCustom = !preset;
+  const [copiedLoginCmd, setCopiedLoginCmd] = useState(false);
   const agentId = descriptor?.id ?? preset?.id ?? '';
-  const displayName = descriptor?.displayName ?? preset?.displayName ?? agentId;
+  const displayName =
+    preset?.id === 'dsh' ? 'DSH' : (descriptor?.displayName ?? preset?.displayName ?? agentId);
+  const defaultCommand = preset?.defaultCommand ?? descriptor?.command ?? '';
+  const defaultArgs = preset?.defaultArgs ?? descriptor?.args ?? [];
+  const loginCommand = `${defaultCommand || descriptor?.command || agentId} login`;
   const description = preset
     ? getPresetNaturalDescription(preset.id, locale)
     : descriptor?.description ||
       (zh
         ? '本机自定义命令行引擎，可在对话与多智能体任务中统一调度。'
         : 'Custom local CLI engine available across chat and multi-agent tasks.');
-  const defaultCommand = preset?.defaultCommand ?? descriptor?.command ?? '';
-  const defaultArgs = preset?.defaultArgs ?? descriptor?.args ?? [];
   const enabled = Boolean(descriptor?.enabled) || health.status !== 'disabled';
   const badge = getAcpHealthBadgeMeta(health, locale);
   const actionableHint = getActionableAcpHint(health, locale);
@@ -157,6 +163,36 @@ export function AcpEngineDetail({
           {actionableHint && <span className="font-medium">{actionableHint}</span>}
           {health.detail && (
             <span className="font-mono text-[11.5px] opacity-90">{health.detail}</span>
+          )}
+          {health.status === 'auth_required' && (
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <code className="rounded bg-[var(--surface-canvas)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--ink-primary)]">
+                {loginCommand}
+              </code>
+              <button
+                type="button"
+                data-testid="acp-copy-login-cmd-btn"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(loginCommand).catch(() => undefined);
+                  setCopiedLoginCmd(true);
+                  window.setTimeout(() => setCopiedLoginCmd(false), 1_800);
+                }}
+                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:underline cursor-pointer"
+              >
+                {copiedLoginCmd ? (
+                  <Check size={12} weight="bold" aria-hidden="true" />
+                ) : (
+                  <Copy size={12} weight="regular" aria-hidden="true" />
+                )}
+                <span>
+                  {copiedLoginCmd
+                    ? m.common.copied
+                    : zh
+                      ? '复制登录命令'
+                      : 'Copy login command'}
+                </span>
+              </button>
+            </div>
           )}
         </div>
       )}

@@ -107,6 +107,9 @@ export function resolveRestoredSessionTarget(
   }
 
   const sharedRestored = {
+    ...(snapshot.lastSelectedEngine !== undefined
+      ? { lastSelectedEngine: snapshot.lastSelectedEngine }
+      : {}),
     sidebarOpen: snapshot.sidebarOpen,
     collapsedProjects,
     pinnedProjectIds,

@@ -1,3 +1,4 @@
+import { DEFAULT_ACP_ENGINE_PRIORITY } from '@fugue/client-core';
 import {
   inferProviderAccountId,
   type AcpAgentDescriptor,
@@ -120,6 +121,8 @@ export interface SettingsDialogProps {
   bridges: BridgeStatusSummary[];
   acpAgents?: readonly AcpAgentDescriptor[];
   acpHealthById?: Readonly<Record<string, AcpPresetHealthView>>;
+  acpScanning?: boolean;
+  onScanLocalAcpAgents?: () => Promise<void> | void;
   developerDiagnosticsEnabled?: boolean;
   onToggleDeveloperDiagnostics?: (enabled: boolean) => void;
   labsSwarmEnabled?: boolean;
@@ -242,7 +245,24 @@ export function resolveInitialProviderSelection(options: {
   }
 
   if (initialSection !== 'models') {
-    return 'openai';
+    return useNativeAgents ? 'acp:dsh' : 'openai';
+  }
+
+  // ACP-First selection priority: ready local agents (`DSH -> Claude Code -> Codex -> Gemini -> OpenCode`),
+  // then configured/verified API providers, then DSH preset on fresh ACP-first setups.
+  if (useNativeAgents && acpAgents && acpAgents.length > 0) {
+    for (const priorityEngine of DEFAULT_ACP_ENGINE_PRIORITY) {
+      const readyMatch = acpAgents.find(
+        (a) => a.engineType === priorityEngine && a.enabled && a.available
+      );
+      if (readyMatch && isProviderSelectionId(readyMatch.engineType)) {
+        return readyMatch.engineType;
+      }
+    }
+    const anyReadyAcp = acpAgents.find((a) => a.enabled && a.available);
+    if (anyReadyAcp && isProviderSelectionId(anyReadyAcp.engineType)) {
+      return anyReadyAcp.engineType;
+    }
   }
 
   for (const preset of API_PRESETS) {
@@ -286,7 +306,7 @@ export function resolveInitialProviderSelection(options: {
     return enabledBridge.engineType;
   }
 
-  return 'openai';
+  return useNativeAgents ? 'acp:dsh' : 'openai';
 }
 
 export function resolveModelProviderLabel(

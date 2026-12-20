@@ -11,6 +11,7 @@ import {
   defaultCloudConnectionStatus,
   deriveAccountsFromFamilyCredentials
 } from '../helpers/provider-defaults';
+import { deriveAcpHealthMap } from './acp-slice';
 import type { WorkbenchStoreContext } from './context';
 
 export {
@@ -268,7 +269,7 @@ export async function refreshRuntimeSettings(ctx: WorkbenchStoreContext): Promis
   ] = await Promise.all([
     client.listProviderCredentials().catch(() => undefined),
     client.listBridgeStatus().catch(() => undefined),
-    client.listAcpAgents().catch(() => undefined),
+    client.listAcpAgents({ probeNow: false }).catch(() => undefined),
     client.getCloudStatus().catch(() => undefined),
     client.listModelProfiles().catch(() => undefined),
     client.listConfiguredModels().catch(() => undefined),
@@ -291,6 +292,8 @@ export async function refreshRuntimeSettings(ctx: WorkbenchStoreContext): Promis
         'ready')
       : prev.vaultState;
     const vaultError = credRes ? credRes.vaultError : prev.vaultError;
+    const nextAcpAgents =
+      Array.isArray(acpRes?.agents) && acpRes.agents.length > 0 ? acpRes.agents : prev.acpAgents;
     return {
       ...prev,
       providerCredentials,
@@ -299,8 +302,8 @@ export async function refreshRuntimeSettings(ctx: WorkbenchStoreContext): Promis
       vaultError,
       bridgeStatuses:
         bridgeRes && bridgeRes.bridges.length > 0 ? bridgeRes.bridges : prev.bridgeStatuses,
-      acpAgents:
-        Array.isArray(acpRes?.agents) && acpRes.agents.length > 0 ? acpRes.agents : prev.acpAgents,
+      acpAgents: nextAcpAgents,
+      acpHealthById: deriveAcpHealthMap(nextAcpAgents),
       cloudStatus:
         cloudRes?.status && typeof cloudRes.status === 'object'
           ? {

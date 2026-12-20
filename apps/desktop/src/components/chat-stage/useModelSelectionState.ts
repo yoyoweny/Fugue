@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { pickDefaultReadyEngine } from '@fugue/client-core';
 import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   normalizeReasoningEffort,
@@ -13,8 +14,7 @@ import {
   buildEngineModelKey,
   buildGroupedModelSelectorOptions,
   buildRemoteEngineKey,
-  parseRemoteEngineKey,
-  resolveAssistantDisplayName
+  parseRemoteEngineKey
 } from './model-selector-helpers';
 import type { ChatStageProps } from './types';
 
@@ -38,7 +38,6 @@ export function useModelSelectionState(
     reasoningEffort,
     permissionPolicy,
     permissionMode,
-    messages,
     onUpdateAgentConfig,
     onChangePermissionMode,
     onDraftModelChange,
@@ -90,11 +89,34 @@ export function useModelSelectionState(
     enabledBridges.length > 0 ||
     hasOnlineRemoteHost;
 
+  const defaultPicked = useMemo(
+    () =>
+      pickDefaultReadyEngine({
+        acpAgents: acpAgents.map((a) => ({
+          engineType: a.engineType,
+          displayName: a.displayName,
+          enabled: a.enabled,
+          available: a.available,
+          quotaExhausted: a.quotaExhausted,
+          ...(a.defaultModel !== undefined ? { defaultModel: a.defaultModel } : {})
+        })),
+        directModels: enabledModels.map((item) => ({
+          modelId: item.modelId,
+          displayName: item.displayName,
+          enabled: item.enabled,
+          providerConfigured: true
+        }))
+      }),
+    [acpAgents, enabledModels]
+  );
+
   const effectiveEngineType: AgentEngineType =
-    activeAgent?.engineType ?? newChatDraft?.engineType ?? 'native';
+    activeAgent?.engineType ?? newChatDraft?.engineType ?? defaultPicked?.engineType ?? 'native';
   const effectiveModelId: string =
     activeAgent?.modelId ??
     newChatDraft?.modelId ??
+    defaultPicked?.modelId ??
+    defaultPicked?.engineType ??
     enabledAcpAgents[0]?.defaultModel ??
     enabledAcpAgents[0]?.id ??
     enabledModels[0]?.modelId ??
@@ -237,6 +259,13 @@ export function useModelSelectionState(
     }
     const engineType = encoded.slice(0, sep) as AgentEngineType;
     const modelId = encoded.slice(sep + 2);
+    handleSelectEngineModel(engineType, modelId);
+  };
+
+  const handleSelectEngineModel = (engineType: AgentEngineType, modelId: string) => {
+    if (activeRemoteTarget) {
+      onRemoteTargetChange?.(composerKey, null);
+    }
     if (isDraftMode) {
       onDraftModelChange?.(engineType, modelId);
       return;
@@ -248,21 +277,43 @@ export function useModelSelectionState(
         (validEffortValue === 'default' || nextCap.efforts.includes(validEffortValue))
           ? validEffortValue
           : 'default';
-      const didSwitch =
-        wasRemote || engineType !== activeAgent.engineType || modelId !== activeAgent.modelId;
+      // Per desktop-v1-spec §4: quiet mid-thread switch — no toast, no fake bubble;
+      // the inline 1px handoff divider renders on the next turn from persisted backend metadata.
       void onUpdateAgentConfig(activeAgent.agentId, {
         engineType,
         modelId,
         reasoningEffort: nextEffort
       });
-      if (messages.length > 0 && didSwitch) {
-        const acpMatch = acpAgents.find((a) => a.engineType === engineType);
-        const targetLabel =
-          engineType !== 'native'
-            ? (acpMatch?.displayName ?? formatEngineLabel(engineType, locale))
-            : resolveAssistantDisplayName(modelId, undefined, enabledModels, models, acpAgents);
-        flashEngineSwitchNotice(m.composer.engineHandoffStatus(targetLabel));
+    }
+  };
+
+  const handleSelectAcpConfigOption = (
+    engineType: AgentEngineType,
+    configId: string,
+    value: string,
+    category?: string
+  ) => {
+    if (activeRemoteTarget) {
+      onRemoteTargetChange?.(composerKey, null);
+    }
+    const maybeEffort =
+      category === 'thought_level' || /thought|reason|effort/i.test(configId)
+        ? normalizeReasoningEffort(value)
+        : undefined;
+    if (isDraftMode) {
+      if (maybeEffort) {
+        onDraftEffortChange?.(maybeEffort);
       }
+      return;
+    }
+    if (activeAgent) {
+      void onUpdateAgentConfig(activeAgent.agentId, {
+        engineType,
+        acpConfigOptions: {
+          [configId]: value
+        },
+        ...(maybeEffort ? { reasoningEffort: maybeEffort } : {})
+      });
     }
   };
 
@@ -284,6 +335,8 @@ export function useModelSelectionState(
 
   return {
     hasAnyActiveModel,
+    effectiveEngineType,
+    effectiveModelId,
     activeModelVisionSupported,
     thinkingCapability,
     validEffortValue,
@@ -295,6 +348,8 @@ export function useModelSelectionState(
     effortSelectorOptions,
     engineSwitchNotice,
     handleModelSelectionChange,
+    handleSelectEngineModel,
+    handleSelectAcpConfigOption,
     handleEffortChange,
     handlePermissionModeChange
   };

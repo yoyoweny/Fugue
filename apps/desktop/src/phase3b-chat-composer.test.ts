@@ -147,9 +147,9 @@ describe('Phase 3B Chat Stage, Virtualization, Folding, Composer & Directory App
         )
       );
       expect(coldHtml).toContain('data-testid="cold-empty-stage"');
-      expect(coldHtml).toContain('连接模型即可开始');
-      expect(coldHtml).toContain('配置模型或本地引擎');
-      expect(coldHtml).toContain('登录账号同步配置');
+      expect(coldHtml).toContain('连接本机智能体或模型');
+      expect(coldHtml).toContain('一键扫描本机智能体');
+      expect(coldHtml).toContain('添加 API 密钥或登录账号');
       const coldButtons = coldHtml.match(/<button\b/g) ?? [];
       expect(coldButtons.length).toBeLessThanOrEqual(2);
       expect(coldHtml).not.toContain('<textarea');

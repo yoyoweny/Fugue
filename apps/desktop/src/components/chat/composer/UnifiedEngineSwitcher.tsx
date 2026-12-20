@@ -1,0 +1,388 @@
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { CaretDown, CaretRight, Laptop } from '@phosphor-icons/react';
+import type {
+  AcpAgentDescriptor,
+  AcpSessionHandleState,
+  AgentEngineType,
+  BridgeStatusSummary,
+  CloudConnectionStatus,
+  ModelProfile,
+  ProviderModelConfigItem,
+  ReasoningEffortLevel
+} from '@fugue/protocol';
+import type { EffectiveLocale, Messages } from '../../../i18n';
+import type {
+  AcpPresetHealthView,
+  RemoteExecutionTarget,
+  ResolvedThinkingCapability
+} from '../../../state/workbench-store';
+import {
+  buildOrderedLocalAgentItems,
+  buildRemoteEngineItems,
+  formatUnifiedSwitcherTriggerLabel,
+  groupDirectModelsByProvider
+} from './engine-switcher-model';
+import { EngineSwitcherRightPane } from './EngineSwitcherRightPane';
+
+export interface UnifiedEngineSwitcherProps {
+  locale: EffectiveLocale;
+  m: Messages;
+  effectiveEngineType: AgentEngineType;
+  effectiveModelId: string;
+  acpAgents: readonly AcpAgentDescriptor[];
+  acpHealthById?: Readonly<Record<string, AcpPresetHealthView>>;
+  acpHandleState?: AcpSessionHandleState;
+  activeAcpConfigOptions?: Readonly<Record<string, string>>;
+  enabledBridges: readonly BridgeStatusSummary[];
+  enabledModels: readonly ProviderModelConfigItem[];
+  models: readonly ModelProfile[];
+  cloudStatus?: CloudConnectionStatus;
+  activeRemoteTarget?: RemoteExecutionTarget | null;
+  thinkingCapability: ResolvedThinkingCapability;
+  validEffortValue: ReasoningEffortLevel;
+  availableEffortOptions: readonly ReasoningEffortLevel[];
+  onSelectEngineModel: (engineType: AgentEngineType, modelId: string) => void;
+  onSelectRemoteTarget?: (encodedRemoteKey: string) => void;
+  onSelectAcpConfigOption?: (
+    engineType: AgentEngineType,
+    configId: string,
+    value: string,
+    category?: string
+  ) => void;
+  onEffortChange?: (effort: ReasoningEffortLevel) => void;
+  onOpenSettings: () => void;
+}
+
+type LeftHoverKey = Exclude<AgentEngineType, 'native'> | 'native' | 'remote';
+
+/** Single unified `引擎 · 模型` pill trigger + 2-column flat cascading popover (`desktop-v1-spec` §6). */
+export function UnifiedEngineSwitcher({
+  locale,
+  m,
+  effectiveEngineType,
+  effectiveModelId,
+  acpAgents,
+  acpHealthById,
+  acpHandleState,
+  activeAcpConfigOptions,
+  enabledBridges,
+  enabledModels,
+  models,
+  cloudStatus,
+  activeRemoteTarget,
+  thinkingCapability,
+  validEffortValue,
+  availableEffortOptions,
+  onSelectEngineModel,
+  onSelectRemoteTarget,
+  onSelectAcpConfigOption,
+  onEffortChange,
+  onOpenSettings
+}: UnifiedEngineSwitcherProps) {
+  const zh = locale === 'zh-CN';
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const rightColRef = useRef<HTMLDivElement | null>(null);
+  const popoverId = useId();
+
+  const localAgents = useMemo(
+    () =>
+      buildOrderedLocalAgentItems({
+        locale,
+        acpAgents,
+        acpHealthById,
+        enabledBridges,
+        acpHandleState,
+        activeEngineType: effectiveEngineType,
+        activeModelId: effectiveModelId
+      }),
+    [acpAgents, acpHandleState, acpHealthById, effectiveEngineType, effectiveModelId, enabledBridges, locale]
+  );
+
+  const directGroups = useMemo(
+    () => groupDirectModelsByProvider(enabledModels, locale),
+    [enabledModels, locale]
+  );
+
+  const remoteItems = useMemo(
+    () => buildRemoteEngineItems(cloudStatus, locale),
+    [cloudStatus, locale]
+  );
+
+  const initialHoverKey: LeftHoverKey = activeRemoteTarget
+    ? 'remote'
+    : effectiveEngineType !== 'native'
+      ? effectiveEngineType
+      : 'native';
+  const [hoveredKey, setHoveredKey] = useState<LeftHoverKey>(initialHoverKey);
+
+  useEffect(() => {
+    if (open) {
+      setHoveredKey(initialHoverKey);
+    }
+  }, [open, initialHoverKey]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const triggerMeta = useMemo(
+    () =>
+      formatUnifiedSwitcherTriggerLabel({
+        locale,
+        effectiveEngineType,
+        effectiveModelId,
+        localAgents,
+        enabledModels,
+        models,
+        acpAgents,
+        activeRemoteTarget
+      }),
+    [
+      acpAgents,
+      activeRemoteTarget,
+      effectiveEngineType,
+      effectiveModelId,
+      enabledModels,
+      localAgents,
+      locale,
+      models
+    ]
+  );
+
+  const previewLocalAgent =
+    hoveredKey !== 'native' && hoveredKey !== 'remote'
+      ? localAgents.find((item) => item.key === hoveredKey)
+      : undefined;
+
+  const handleLeftKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(
+      ev.currentTarget.querySelectorAll<HTMLButtonElement>('button[data-left-row="true"]')
+    );
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (ev.key === 'ArrowDown' && items.length > 0) {
+      ev.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (ev.key === 'ArrowUp' && items.length > 0) {
+      ev.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      rightColRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+    }
+  };
+
+  const handleRightKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
+    if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      rootRef.current
+        ?.querySelector<HTMLButtonElement>(`button[data-left-key="${hoveredKey}"]`)
+        ?.focus();
+    }
+  };
+
+  return (
+    <div ref={rootRef} className="relative inline-flex items-center">
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid="unified-engine-switcher-trigger"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={popoverId}
+        aria-label={m.composer.modelAndEffort}
+        onClick={() => setOpen((prev) => !prev)}
+        className={`inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
+          open
+            ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
+            : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+        }`}
+      >
+        {triggerMeta.isLocalReady && (
+          <span
+            aria-hidden="true"
+            className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+              triggerMeta.quotaExhausted ? 'bg-[var(--tone-amber)]' : 'bg-[var(--tone-emerald)]'
+            }`}
+          />
+        )}
+        <span className="truncate">{triggerMeta.label}</span>
+        <CaretDown size={11} weight="bold" className="shrink-0 opacity-70" aria-hidden="true" />
+      </button>
+
+      {open && (
+        <div
+          id={popoverId}
+          role="dialog"
+          aria-label={m.composer.modelAndEffort}
+          data-testid="unified-engine-switcher-popover"
+          className="fg-popover-menu absolute bottom-[calc(100%+8px)] left-0 z-40 grid w-[388px] grid-cols-[168px_220px] overflow-hidden rounded-[12px] bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]"
+        >
+          {/* Left Column (168px): Pinned Local CLI Agents + Direct Models below */}
+          <div
+            data-testid="engine-switcher-left-col"
+            onKeyDown={handleLeftKeyDown}
+            className="flex max-h-[340px] flex-col overflow-y-auto border-r border-[var(--edge-whisper)] p-1.5"
+          >
+            <div className="px-2 pt-1 pb-1 text-[10.5px] font-medium text-[var(--ink-muted)] select-none">
+              {m.composer.engineGroupLocalAcp}
+            </div>
+            {localAgents.map((agent) => {
+              const isSelected = !activeRemoteTarget && effectiveEngineType === agent.key;
+              const isPreviewed = hoveredKey === agent.key;
+              return (
+                <button
+                  key={agent.key}
+                  type="button"
+                  data-left-row="true"
+                  data-left-key={agent.key}
+                  data-testid={`switcher-engine-${agent.id}`}
+                  aria-current={isSelected ? 'true' : undefined}
+                  onMouseEnter={() => setHoveredKey(agent.key)}
+                  onFocus={() => setHoveredKey(agent.key)}
+                  onClick={() => {
+                    if (agent.ready) {
+                      const nextModel =
+                        (isSelected && effectiveModelId) ||
+                        agent.models[0]?.modelId ||
+                        agent.defaultModel ||
+                        agent.id;
+                      onSelectEngineModel(agent.key, nextModel);
+                      setOpen(false);
+                    } else {
+                      setHoveredKey(agent.key);
+                    }
+                  }}
+                  className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[7px] px-2 text-left text-[12px] transition-colors cursor-pointer ${
+                    isPreviewed || isSelected
+                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                      : agent.ready
+                        ? 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                        : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)]'
+                  }`}
+                >
+                  <span className="min-w-0 truncate">{agent.displayName}</span>
+                  <span className="flex shrink-0 items-center gap-1">
+                    {agent.ready ? (
+                      <span
+                        aria-hidden="true"
+                        className={`inline-block h-1.5 w-1.5 rounded-full ${
+                          agent.quotaExhausted ? 'bg-[var(--tone-amber)]' : 'bg-[var(--tone-emerald)]'
+                        }`}
+                      />
+                    ) : agent.status === 'auth_required' ? (
+                      <span className="text-[10.5px] font-medium text-[var(--tone-amber)]">
+                        {zh ? '需登录' : 'Sign in'}
+                      </span>
+                    ) : null}
+                    <CaretRight size={10} weight="bold" className="opacity-45" aria-hidden="true" />
+                  </span>
+                </button>
+              );
+            })}
+
+            <hr aria-hidden="true" className="my-1.5 border-0 border-t border-[var(--edge-whisper)]" />
+
+            <button
+              type="button"
+              data-left-row="true"
+              data-left-key="native"
+              data-testid="switcher-engine-native"
+              aria-current={!activeRemoteTarget && effectiveEngineType === 'native' ? 'true' : undefined}
+              onMouseEnter={() => setHoveredKey('native')}
+              onFocus={() => setHoveredKey('native')}
+              onClick={() => {
+                setHoveredKey('native');
+                const firstDirect = enabledModels[0];
+                if (firstDirect && effectiveEngineType !== 'native') {
+                  onSelectEngineModel('native', firstDirect.modelId);
+                  setOpen(false);
+                }
+              }}
+              className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[7px] px-2 text-left text-[12px] transition-colors cursor-pointer ${
+                hoveredKey === 'native' || (!activeRemoteTarget && effectiveEngineType === 'native')
+                  ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                  : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              <span className="min-w-0 truncate">{m.composer.engineGroupDirectApi}</span>
+              <span className="flex shrink-0 items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+                {enabledModels.length > 0 && <span>{enabledModels.length}</span>}
+                <CaretRight size={10} weight="bold" className="opacity-45" aria-hidden="true" />
+              </span>
+            </button>
+
+            {remoteItems.length > 0 && (
+              <>
+                <hr aria-hidden="true" className="my-1.5 border-0 border-t border-[var(--edge-whisper)]" />
+                <button
+                  type="button"
+                  data-left-row="true"
+                  data-left-key="remote"
+                  data-testid="switcher-engine-remote"
+                  onMouseEnter={() => setHoveredKey('remote')}
+                  onFocus={() => setHoveredKey('remote')}
+                  onClick={() => setHoveredKey('remote')}
+                  className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[7px] px-2 text-left text-[12px] transition-colors cursor-pointer ${
+                    hoveredKey === 'remote' || Boolean(activeRemoteTarget)
+                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                      : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                    <Laptop size={12} weight="regular" className="shrink-0" aria-hidden="true" />
+                    <span className="truncate">{m.composer.engineGroupRemoteDevices}</span>
+                  </span>
+                  <CaretRight size={10} weight="bold" className="shrink-0 opacity-45" aria-hidden="true" />
+                </button>
+              </>
+            )}
+          </div>
+
+          <EngineSwitcherRightPane
+            paneRef={rightColRef}
+            locale={locale}
+            m={m}
+            hoveredKey={hoveredKey}
+            effectiveEngineType={effectiveEngineType}
+            effectiveModelId={effectiveModelId}
+            previewLocalAgent={previewLocalAgent}
+            activeAcpConfigOptions={activeAcpConfigOptions}
+            directGroups={directGroups}
+            remoteItems={remoteItems}
+            activeRemoteTarget={activeRemoteTarget}
+            thinkingCapability={thinkingCapability}
+            validEffortValue={validEffortValue}
+            availableEffortOptions={availableEffortOptions}
+            onKeyDown={handleRightKeyDown}
+            onSelectEngineModel={onSelectEngineModel}
+            onSelectRemoteTarget={onSelectRemoteTarget}
+            onSelectAcpConfigOption={onSelectAcpConfigOption}
+            onEffortChange={onEffortChange}
+            onOpenSettings={onOpenSettings}
+            onClose={() => setOpen(false)}
+          />
+        </div>
+      )}
+    </div>
+  );
+}

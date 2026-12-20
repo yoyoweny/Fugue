@@ -195,8 +195,8 @@ export function getPresetNaturalDescription(
         : 'Connects directly to your local Gemini CLI subscription and built-in workspace tools.';
     case 'dsh':
       return zh
-        ? '直接调用本机 dsh 本地 CLI 引擎与工作区执行环境。'
-        : 'Connects directly to your local dsh CLI engine and workspace runtime.';
+        ? '直接复用本机 DSH 智能体与工作区执行环境，免配置 API 密钥。'
+        : 'Reuses your local DSH agent and workspace tools with no API key required.';
     case 'opencode':
       return zh
         ? '直接复用本机 OpenCode 多模型命令行引擎与本地工作区工具。'

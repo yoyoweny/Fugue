@@ -94,14 +94,21 @@ export const EN_CHAT: ChatDomainMessages = {
       'Swarm mode: Coordinator can spawn parallel workers for complex tasks (increases token usage)',
     choiceBlockedPlaceholder:
       'Type your answer or instruction directly here, or pick an option above…',
-    engineGroupLocalAcp: 'Local CLI Engines · Subscription',
-    engineGroupLocalCli: 'Local CLI Engines · Subscription',
+    engineGroupLocalAcp: 'Local CLI Agents',
+    engineGroupLocalCli: 'Local CLI Agents',
     engineGroupRemoteDevices: 'Other Online Devices',
-    engineGroupDirectApi: 'API Models',
+    engineGroupDirectApi: 'Direct Models',
     subscriptionBadge: 'Plan',
     quotaFallbackBadge: 'Quota full · Switched Model',
     quotaSwitchedModelBadge: 'Quota full · Switched Model',
-    engineHandoffStatus: (engineLabel: string) => `Seamlessly handed off context to ${engineLabel}`,
+    engineHandoffStatus: (engineLabel: string) => `Switched to ${engineLabel}`,
+    handoffSwitchedEngine: (engineLabel: string, turns: number) =>
+      turns > 0
+        ? `Switched to ${engineLabel} · Continuing ${turns} ${turns === 1 ? 'turn' : 'turns'}`
+        : `Switched to ${engineLabel}`,
+    handoffSwitchedModel: (modelLabel: string) => `Switched model to ${modelLabel}`,
+    summaryHandoffStrip: (turns: number, engineLabel: string) =>
+      `Summarized ${turns} earlier ${turns === 1 ? 'turn' : 'turns'} for ${engineLabel} (full history preserved)`,
     remoteDeviceStatus: (deviceLabel: string) => `Switched to remote device: ${deviceLabel}`,
     planMode: 'Plan',
     buildMode: 'Build',

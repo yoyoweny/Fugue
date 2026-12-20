@@ -56,7 +56,7 @@ export function CustomAcpForm({
         <div className="flex items-center gap-2">
           <Plus size={15} weight="bold" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
           <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
-            {zh ? '添加自定义本地 CLI 引擎' : 'Add Custom Local CLI Engine'}
+            {zh ? '添加自定义本机智能体' : 'Add Custom Local Agent'}
           </h3>
         </div>
         <p className="text-[12.5px] leading-relaxed text-[var(--ink-muted)]">
@@ -178,7 +178,7 @@ export function CustomAcpModal({ open, onCancel, locale, ...formProps }: CustomA
           onCancel();
         }
       }}
-      title={zh ? '添加自定义本地 CLI 引擎' : 'Add Custom Local CLI Engine'}
+      title={zh ? '添加自定义本机智能体' : 'Add Custom Local Agent'}
       closeLabel={m.common.close}
       size="sm"
       layer="nested"

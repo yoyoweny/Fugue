@@ -9,15 +9,27 @@ import {
   Wrench
 } from '@phosphor-icons/react';
 import type {
+  AcpAgentDescriptor,
+  AcpSessionHandleState,
+  AgentEngineType,
   AgentInstanceSummary,
+  BridgeStatusSummary,
+  CloudConnectionStatus,
   ExecutionMode,
+  ModelProfile,
+  ProviderModelConfigItem,
   ReasoningEffortLevel
 } from '@fugue/protocol';
 import type { EffectiveLocale, Messages } from '../../../i18n';
 import type { SweetSpotGaugeMetrics } from '../../../state/inspector-metrics';
-import type { ResolvedThinkingCapability } from '../../../state/workbench-store';
+import type {
+  AcpPresetHealthView,
+  RemoteExecutionTarget,
+  ResolvedThinkingCapability
+} from '../../../state/workbench-store';
 import { SelectMenu, type SelectMenuOption } from '../../ui/SelectMenu';
 import { MAX_IMAGE_ATTACHMENTS } from './constants';
+import { UnifiedEngineSwitcher } from './UnifiedEngineSwitcher';
 
 export interface ComposerToolbarProps {
   locale: EffectiveLocale;
@@ -28,9 +40,27 @@ export interface ComposerToolbarProps {
   onChangeExecutionMode?: (mode: ExecutionMode) => void;
   isAttachmentLimitReached: boolean;
   onTriggerAttach: () => void;
+  effectiveEngineType: AgentEngineType;
+  effectiveModelId: string;
+  acpAgents: readonly AcpAgentDescriptor[];
+  acpHealthById?: Readonly<Record<string, AcpPresetHealthView>>;
+  acpHandleState?: AcpSessionHandleState;
+  enabledBridges: readonly BridgeStatusSummary[];
+  enabledModels: readonly ProviderModelConfigItem[];
+  models: readonly ModelProfile[];
+  cloudStatus?: CloudConnectionStatus;
+  activeRemoteTarget?: RemoteExecutionTarget | null;
   currentSelectorValue: string;
   modelSelectorOptions: readonly SelectMenuOption<string>[];
   onModelSelectionChange: (encoded: string) => void;
+  onSelectEngineModel: (engineType: AgentEngineType, modelId: string) => void;
+  onSelectAcpConfigOption?: (
+    engineType: AgentEngineType,
+    configId: string,
+    value: string,
+    category?: string
+  ) => void;
+  onOpenSettings: () => void;
   thinkingCapability: ResolvedThinkingCapability;
   validEffortValue: ReasoningEffortLevel;
   availableEffortOptions: readonly ReasoningEffortLevel[];
@@ -65,9 +95,20 @@ export function ComposerToolbar({
   onChangeExecutionMode,
   isAttachmentLimitReached,
   onTriggerAttach,
-  currentSelectorValue,
-  modelSelectorOptions,
+  effectiveEngineType,
+  effectiveModelId,
+  acpAgents,
+  acpHealthById,
+  acpHandleState,
+  enabledBridges,
+  enabledModels,
+  models,
+  cloudStatus,
+  activeRemoteTarget,
   onModelSelectionChange,
+  onSelectEngineModel,
+  onSelectAcpConfigOption,
+  onOpenSettings,
   thinkingCapability,
   validEffortValue,
   availableEffortOptions,
@@ -146,17 +187,38 @@ export function ComposerToolbar({
           <span>{isPlanMode ? m.composer.planMode : m.composer.buildMode}</span>
         </button>
 
-        {/* 3. Model / Local CLI Engine selector */}
-        <div className="max-w-[230px]">
-          <SelectMenu
-            compact
-            variant="ghost"
-            ariaLabel={m.composer.modelAndEffort}
-            value={currentSelectorValue}
-            options={modelSelectorOptions as SelectMenuOption<string>[]}
-            onChange={onModelSelectionChange}
-          />
-        </div>
+        {/* 3. Single Unified Engine · Model Cascading Pill Switcher (zero dual dropdowns) */}
+        <UnifiedEngineSwitcher
+          locale={locale}
+          m={m}
+          effectiveEngineType={effectiveEngineType}
+          effectiveModelId={effectiveModelId}
+          acpAgents={acpAgents}
+          acpHealthById={acpHealthById}
+          acpHandleState={acpHandleState}
+          activeAcpConfigOptions={
+            acpHandleState?.configOptions
+              ? Object.fromEntries(
+                  acpHandleState.configOptions
+                    .filter((opt) => Boolean(opt.currentValue))
+                    .map((opt) => [opt.id, opt.currentValue!])
+                )
+              : undefined
+          }
+          enabledBridges={enabledBridges}
+          enabledModels={enabledModels}
+          models={models}
+          cloudStatus={cloudStatus}
+          activeRemoteTarget={activeRemoteTarget}
+          thinkingCapability={thinkingCapability}
+          validEffortValue={validEffortValue}
+          availableEffortOptions={availableEffortOptions}
+          onSelectEngineModel={onSelectEngineModel}
+          onSelectRemoteTarget={onModelSelectionChange}
+          onSelectAcpConfigOption={onSelectAcpConfigOption}
+          onEffortChange={onEffortChange}
+          onOpenSettings={onOpenSettings}
+        />
 
         {/* 4. Reasoning effort (shown ONLY when active model supports reasoning) */}
         {thinkingCapability.mode === 'always_on' && (

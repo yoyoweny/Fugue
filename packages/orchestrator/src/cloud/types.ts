@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   ALL_CLOUD_DEVICE_PLATFORMS,
   type AgentInstanceSummary,
+  type AnchoredStateCard,
   type CanonicalMessage,
   type CloudAuthProvider,
   type CloudDeviceEngineCapability,
@@ -12,6 +13,7 @@ import {
   type CloudSyncItemKind,
   type EventEnvelope,
   type MessageOriginEngineType,
+  type PersistedHandoffSummary,
   type ProviderModelConfigItem
 } from '@fugue/protocol';
 import {
@@ -73,6 +75,11 @@ export interface LwwVersionStamp {
   deviceId: string;
 }
 
+export interface CloudStateCardAnchorAccess {
+  loadStateCard?(projectId: string, agentId: string): Promise<AnchoredStateCard | undefined>;
+  saveStateCard?(projectId: string, agentId: string, card: AnchoredStateCard): Promise<void>;
+}
+
 export interface StrippedSyncTranscriptEntry {
   messageId: string;
   role: 'user' | 'assistant';
@@ -80,6 +87,7 @@ export interface StrippedSyncTranscriptEntry {
   createdAtMs: number;
   originEngineType?: MessageOriginEngineType;
   originModelId?: string;
+  handoffSummary?: PersistedHandoffSummary;
 }
 
 export interface RelayWebSocketLike {
@@ -175,6 +183,7 @@ export interface CloudConnectorOptions {
   providerVault: LocalProviderVault;
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
+  anchors?: CloudStateCardAnchorAccess;
   appVersion?: string;
   defaultServerUrl?: string;
   /** Supplies live engine capabilities advertised in `relay.hello` (`acp:*`, `native`, etc.). */

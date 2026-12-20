@@ -315,6 +315,13 @@ export async function applyIncomingConversationEvent(
         ? modelId
         : undefined;
 
+  const handoffSummary =
+    isRecord(msgPayload.handoffSummary) &&
+    typeof msgPayload.handoffSummary.syncedTurnCount === 'number' &&
+    typeof msgPayload.handoffSummary.handoffMode === 'string'
+      ? msgPayload.handoffSummary
+      : undefined;
+
   const newCanonical: CanonicalMessage = {
     id: messageId,
     role,
@@ -322,7 +329,8 @@ export async function applyIncomingConversationEvent(
     blocks: [{ type: 'text', text }],
     createdAt: tsMs,
     ...(originEngineType !== undefined ? { originEngineType } : {}),
-    ...(originModelId !== undefined ? { originModelId } : {})
+    ...(originModelId !== undefined ? { originModelId } : {}),
+    ...(handoffSummary !== undefined ? { handoffSummary } : {})
   };
 
   const merged = mergeConversationMessageSorted(currentMessages, newCanonical);

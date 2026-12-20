@@ -127,7 +127,10 @@ export function ChatStageHost({
       initialScrollTop: activeAgent ? s.scrollTopByAgent[activeAgent.agentId] : undefined,
       draftsByKey: s.draftsByKey,
       unsentAttachmentsByKey: s.unsentAttachmentsByKey,
-      inspectorTurns: s.inspectorTurns
+      inspectorTurns: s.inspectorTurns,
+      acpHandleState: activeAgent ? s.acpHandleStateByAgent[activeAgent.agentId] : undefined,
+      acpScanning: s.acpScanning,
+      acpScanSummary: s.acpScanSummary
     }),
     shallowEqualObject
   );
@@ -201,6 +204,12 @@ export function ChatStageHost({
       enabledBridges={enabledBridges}
       acpAgents={acpAgents}
       acpHealthById={acpHealthById}
+      acpHandleState={stageSlice.acpHandleState}
+      acpScanning={stageSlice.acpScanning}
+      acpScanSummary={stageSlice.acpScanSummary}
+      onScanLocalAgents={() => {
+        void store.scanLocalAcpAgents().catch(() => undefined);
+      }}
       cloudStatus={cloudStatus}
       activeRemoteTarget={stageSlice.activeRemoteTarget}
       onRemoteTargetChange={(key, target) => store.setRemoteExecutionTarget(key, target)}

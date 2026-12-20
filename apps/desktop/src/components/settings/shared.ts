@@ -48,6 +48,16 @@ export interface NativeAgentPreset {
 
 export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
   {
+    id: 'dsh',
+    engineType: 'acp:dsh',
+    displayName: 'DSH',
+    defaultCommand: 'dsh',
+    defaultArgs: ['--profile', 'acp'],
+    descriptionZh: '直接复用本机 DSH 智能体与工作区执行环境，免配置 API 密钥。',
+    descriptionEn:
+      'Connects directly to your local DSH agent and workspace runtime with no API key.'
+  },
+  {
     id: 'claude-code',
     engineType: 'acp:claude-code',
     displayName: 'Claude Code',
@@ -63,9 +73,9 @@ export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
     displayName: 'Codex',
     defaultCommand: 'codex',
     defaultArgs: ['--acp'],
-    descriptionZh: '直接复用本机 ChatGPT / Codex 订阅与原厂工作区能力，配额不足时可自动回退。',
+    descriptionZh: '直接复用本机 ChatGPT / Codex 订阅与原厂工作区能力，配额不足时可自动切换模型。',
     descriptionEn:
-      'Reuses your local ChatGPT / Codex subscription and native workspace tools, with automatic fallback.'
+      'Reuses your local ChatGPT / Codex subscription and native workspace tools, with automatic backup model switching.'
   },
   {
     id: 'gemini',
@@ -76,16 +86,6 @@ export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
     descriptionZh: '直接连接本机 Gemini CLI 订阅与本地搜索、代码编辑能力。',
     descriptionEn:
       'Connects directly to your local Gemini CLI subscription and built-in workspace tools.'
-  },
-  {
-    id: 'dsh',
-    engineType: 'acp:dsh',
-    displayName: 'DSH CLI',
-    defaultCommand: 'dsh',
-    defaultArgs: ['--profile', 'acp'],
-    descriptionZh: '直接调用本机 DSH 本地 CLI 引擎与工作区执行环境。',
-    descriptionEn:
-      'Connects directly to your local DSH CLI engine and workspace runtime.'
   },
   {
     id: 'opencode',

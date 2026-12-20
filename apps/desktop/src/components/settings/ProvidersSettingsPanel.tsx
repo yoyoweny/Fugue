@@ -1,5 +1,8 @@
 import { useMemo, useState } from 'react';
+import { ArrowsClockwise } from '@phosphor-icons/react';
 import type { AcpAgentDescriptor, ProviderVaultState } from '@fugue/protocol';
+import { getMessages } from '../../i18n';
+import { Switch } from '../ui/Switch';
 import { AcpEngineDetail } from './providers/AcpEngineDetail';
 import { resolveAcpHealth } from './providers/acp-health';
 import { ApiProviderDetail } from './providers/ApiProviderDetail';
@@ -33,6 +36,10 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
     bridges,
     acpAgents,
     acpHealthById,
+    acpScanning = false,
+    onScanLocalAcpAgents,
+    generalPreferences,
+    onUpdateGeneralPreferences,
     models,
     configuredModels,
     fetchedModelsByProvider,
@@ -185,6 +192,9 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
       })
     : undefined;
 
+  const m = getMessages(locale);
+  const autoProbeOnBoot = generalPreferences?.autoProbeLocalAcpOnBoot === true;
+
   return (
     <div className="flex flex-col gap-5" data-testid="providers-settings-panel">
       {effectiveVaultState && (
@@ -196,6 +206,49 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
           onRestartDaemon={onRestartDaemon ? handleRestartDaemonClick : undefined}
         />
       )}
+
+      {/* Flat Option B Auto-Refresh Toggle + Instant Local Scan Strip (zero nested cards) */}
+      <div
+        data-testid="acp-auto-probe-bar"
+        className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--edge-whisper)] pb-4"
+      >
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-medium text-[var(--ink-primary)]">
+            {m.settings.autoProbeOnBootLabel}
+          </div>
+          <p className="mt-0.5 text-[12px] text-[var(--ink-muted)]">
+            {m.settings.autoProbeOnBootDesc}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-3">
+          {onScanLocalAcpAgents && (
+            <button
+              type="button"
+              data-testid="settings-scan-local-agents-btn"
+              disabled={acpScanning}
+              onClick={() => void onScanLocalAcpAgents()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              <ArrowsClockwise
+                size={13}
+                weight="regular"
+                className={acpScanning ? 'animate-spin' : ''}
+                aria-hidden="true"
+              />
+              <span>{acpScanning ? m.settings.detecting : m.settings.scanLocalAgentsNow}</span>
+            </button>
+          )}
+          <Switch
+            testId="toggle-auto-probe-acp-boot"
+            checked={autoProbeOnBoot}
+            disabled={!onUpdateGeneralPreferences}
+            onCheckedChange={(checked) => {
+              void onUpdateGeneralPreferences?.({ autoProbeLocalAcpOnBoot: checked });
+            }}
+            ariaLabel={m.settings.autoProbeOnBootLabel}
+          />
+        </div>
+      </div>
 
       <div className="grid grid-cols-[192px_minmax(0,1fr)] items-start gap-6">
         <ProviderListSidebar

@@ -27,6 +27,9 @@ import {
 } from '../helpers/provider-defaults';
 import { readWorkspaceSnapshot } from '../snapshot/persistence';
 import { resolveRestoredSessionTarget } from '../snapshot/reconcile';
+import { runPostBootstrapConvergence } from './acp-scan-ops';
+import { deriveAcpHealthMap } from './acp-slice';
+import { syncCloudNow } from './cloud-sync-slice';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID } from './types';
 
@@ -148,7 +151,8 @@ export async function hydrateLiveSession(
           accounts: defaultProviderAccounts()
         })),
       client.listBridgeStatus().catch(() => ({ bridges: defaultDisabledBridgeStatuses() })),
-      client.listAcpAgents().catch(() => ({ agents: defaultAcpAgentDescriptors() })),
+      // Option A zero-unsolicited-probe: never spawn local CLI probes on initial boot hydration.
+      client.listAcpAgents({ probeNow: false }).catch(() => ({ agents: defaultAcpAgentDescriptors() })),
       client.getCloudStatus().catch(() => ({ status: defaultCloudConnectionStatus() })),
       client.listKbCollections({ scope: 'global' }).catch(() => []),
       client
@@ -324,6 +328,13 @@ export async function hydrateLiveSession(
       vaultError: resolvedVaultError,
       bridgeStatuses,
       acpAgents,
+      acpHealthById: deriveAcpHealthMap(acpAgents),
+      acpHandleStateByAgent: {},
+      acpScanning: false,
+      acpScanSummary: null,
+      ...(restored.lastSelectedEngine !== undefined
+        ? { lastSelectedEngine: restored.lastSelectedEngine }
+        : {}),
       cloudStatus,
       permissionPolicy,
       generalPreferences,
@@ -357,6 +368,11 @@ export async function hydrateLiveSession(
       }
     }
     ctx.connectProjectStream(initialStreamProjectId);
+    runPostBootstrapConvergence(ctx, {
+      autoProbeLocalAcpOnBoot: generalPreferences.autoProbeLocalAcpOnBoot === true,
+      cloudAutoSync: Boolean(cloudStatus.loggedIn && cloudStatus.e2eeUnlocked),
+      syncNow: () => syncCloudNow(ctx)
+    });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     ctx.setClient(undefined);

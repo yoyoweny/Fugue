@@ -9,7 +9,11 @@ import type {
   ProviderModelConfigItem
 } from '@fugue/protocol';
 import type { EffectiveLocale, Messages } from '../../i18n';
-import type { AgentRunActivity, NewChatDraftState } from '../../state/workbench-store';
+import type {
+  AcpScanSummary,
+  AgentRunActivity,
+  NewChatDraftState
+} from '../../state/workbench-store';
 import type {
   ArtifactPreviewLanguage,
   ChatTurnMessage,
@@ -39,6 +43,9 @@ export interface StageViewportProps {
   enabledModels: readonly ProviderModelConfigItem[];
   models: readonly ModelProfile[];
   acpAgents?: readonly AcpAgentDescriptor[];
+  acpScanning?: boolean;
+  acpScanSummary?: AcpScanSummary | null;
+  onScanLocalAgents?: () => void;
   messages: readonly ChatTurnMessage[];
   activeActivity?: AgentRunActivity;
   defaultExpandThinking: boolean;
@@ -144,6 +151,9 @@ export function StageViewport(props: StageViewportProps) {
               draftProjectGit={draftProjectGit}
               draftProjectGitLoading={draftProjectGitLoading}
               isComposerLocked={props.isComposerLocked}
+              acpScanning={props.acpScanning}
+              acpScanSummary={props.acpScanSummary}
+              onScanLocalAgents={props.onScanLocalAgents}
               onOpenSettings={props.onOpenSettings}
               onOpenAccountSync={props.onOpenAccountSync}
               onInstantStarter={props.onInstantStarter}
@@ -158,6 +168,7 @@ export function StageViewport(props: StageViewportProps) {
               messages={messages}
               scrollContainerRef={scrollContainerRef}
               locale={locale}
+              activeAgentEngineType={activeAgent?.engineType}
               activeAgentModelId={activeAgent?.modelId}
               enabledModels={props.enabledModels}
               models={props.models}

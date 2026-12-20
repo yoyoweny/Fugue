@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Books, Sparkle } from '@phosphor-icons/react';
 import type {
   EmbeddingProviderConfig,
+  GeneralUserPreferences,
   KbEmbeddingActiveStatus,
   KbIngestFileRpcResult,
   KbUpdateEmbeddingConfigRpcParams,
@@ -10,6 +11,7 @@ import type {
   KnowledgeDocumentMeta,
   MemoryUpdateRpcParams,
   MemoryUpdateRpcResult,
+  PreferencesUpdateRpcParams,
   ProviderCredentialStatus,
   SkillDetail,
   SkillSummary,
@@ -41,6 +43,8 @@ export interface SkillsAndKnowledgePanelProps {
   globalMemoryPath?: string;
   projectMemoryPath?: string;
   skillsLoading?: boolean;
+  generalPreferences?: GeneralUserPreferences;
+  onUpdateGeneralPreferences?: (patch: PreferencesUpdateRpcParams) => Promise<void>;
   collections: KnowledgeCollection[];
   documents: KnowledgeDocumentMeta[];
   kbEmbeddingConfig?: EmbeddingProviderConfig;
@@ -78,6 +82,8 @@ export function SkillsAndKnowledgePanel({
   globalMemoryPath,
   projectMemoryPath,
   skillsLoading,
+  generalPreferences,
+  onUpdateGeneralPreferences,
   collections,
   documents,
   kbEmbeddingConfig,
@@ -156,6 +162,8 @@ export function SkillsAndKnowledgePanel({
           globalMemoryPath={globalMemoryPath}
           projectMemoryPath={projectMemoryPath}
           loading={skillsLoading}
+          generalPreferences={generalPreferences}
+          onUpdateGeneralPreferences={onUpdateGeneralPreferences}
           onRefreshSkills={onRefreshSkills}
           onGetSkill={onGetSkill}
           onUpsertSkill={onUpsertSkill}

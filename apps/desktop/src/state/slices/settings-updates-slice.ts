@@ -170,6 +170,7 @@ export function flushWorkspaceSnapshot(ctx: WorkbenchStoreContext): boolean {
     activeAgentId: s.activeAgentId,
     activeMainView: s.activeMainView,
     newChatDraft: s.newChatDraft,
+    ...(s.lastSelectedEngine !== undefined ? { lastSelectedEngine: s.lastSelectedEngine } : {}),
     sidebarOpen: s.sidebarOpen,
     collapsedProjects: s.collapsedProjectIds,
     pinnedProjectIds: s.pinnedProjectIds,

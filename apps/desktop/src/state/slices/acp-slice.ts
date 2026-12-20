@@ -2,6 +2,7 @@ import {
   normalizeReasoningEffort,
   type AcpAgentDescriptor,
   type AcpConfigureAgentRpcParams,
+  type AcpListAgentsRpcParams,
   type AgentEngineType,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary
@@ -24,7 +25,7 @@ function buildMissingBinaryGuidance(agent: AcpAgentDescriptor): string {
     case 'gemini':
       return 'Install Gemini CLI (`npm i -g @google/gemini-cli`) and verify `gemini` is on PATH.';
     case 'dsh':
-      return 'Install DeepSeek Harness (`dsh`) and ensure the binary is available on PATH.';
+      return 'Install DSH (`dsh`) and ensure the binary is available on PATH.';
     case 'opencode':
       return 'Install OpenCode CLI and verify `opencode` is available on PATH.';
     default:
@@ -53,12 +54,30 @@ export function deriveAcpAgentHealth(agent: AcpAgentDescriptor): AcpPresetHealth
   };
 
   if (!agent.enabled) {
+    if (AUTH_REQUIRED_REGEX.test(detail)) {
+      return {
+        ...base,
+        status: 'auth_required',
+        ready: false,
+        detail,
+        guidance: buildAuthGuidance(agent)
+      };
+    }
+    if (MISSING_BINARY_REGEX.test(detail)) {
+      return {
+        ...base,
+        status: 'missing_binary',
+        ready: false,
+        detail,
+        guidance: buildMissingBinaryGuidance(agent)
+      };
+    }
     return {
       ...base,
       status: 'disabled',
       ready: false,
-      detail: detail || 'Disabled by default (strict opt-in local CLI engine).',
-      guidance: 'Enable this local CLI engine to probe and connect over ACP.'
+      detail: detail || 'Disabled by default (strict opt-in local agent).',
+      guidance: 'Scan or enable this local agent to connect.'
     };
   }
 
@@ -129,18 +148,22 @@ export function getAcpAgentHealth(
   return Object.values(state.acpHealthById).find((item) => item.engineType === clean);
 }
 
-export async function refreshAcpAgents(ctx: WorkbenchStoreContext): Promise<AcpAgentDescriptor[]> {
+export async function refreshAcpAgents(
+  ctx: WorkbenchStoreContext,
+  params?: AcpListAgentsRpcParams
+): Promise<AcpAgentDescriptor[]> {
   const state = ctx.getState();
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
-    const res = await client.listAcpAgents();
+    const res = await client.listAcpAgents(params);
     const next =
       Array.isArray(res?.agents) && res.agents.length > 0
         ? res.agents
         : defaultAcpAgentDescriptors();
     ctx.setState((prev) => ({
       ...prev,
-      acpAgents: next
+      acpAgents: next,
+      acpHealthById: deriveAcpHealthMap(next)
     }));
     return next;
   }

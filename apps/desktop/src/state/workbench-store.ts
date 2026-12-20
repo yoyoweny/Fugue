@@ -32,6 +32,7 @@ export {
   WORKSPACE_DIFF_DEBOUNCE_MS,
   type AcpPresetHealthStatus,
   type AcpPresetHealthView,
+  type AcpScanSummary,
   type ActiveCitationModal,
   type ActiveMainView,
   type AgentContextProjectionStatus,

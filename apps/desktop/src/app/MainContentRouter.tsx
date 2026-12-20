@@ -100,7 +100,9 @@ export function MainContentRouter(props: MainContentRouterProps) {
     store,
     (s: WorkbenchState) => ({
       permissionPolicy: s.permissionPolicy,
-      boardMessages: s.boardMessages
+      boardMessages: s.boardMessages,
+      acpScanning: s.acpScanning,
+      acpScanSummary: s.acpScanSummary
     }),
     shallowEqualObject
   );
@@ -115,6 +117,11 @@ export function MainContentRouter(props: MainContentRouterProps) {
         !hasAnyActiveModel ? (
           <ColdEmptyStage
             m={m}
+            scanning={routerSlice.acpScanning}
+            scanSummary={routerSlice.acpScanSummary}
+            onScanLocalAgents={() => {
+              void store.scanLocalAcpAgents().catch(() => undefined);
+            }}
             onConfigureModel={onOpenProviders}
             onOpenAccountSync={onOpenAccountSync}
           />

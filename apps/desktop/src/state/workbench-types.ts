@@ -13,7 +13,9 @@ import type {
   ExecutionPermissionPolicy,
   KnowledgeCollection,
   KnowledgeDocumentMeta,
+  MessageOriginEngineType,
   ModelProfile,
+  PersistedHandoffSummary,
   PersistedToolStep,
   ProjectWorkspace,
   ProviderCredentialStatus,
@@ -128,6 +130,10 @@ export interface ChatTurnMessage {
   projectId: string;
   runId?: string;
   modelId?: string;
+  /** Engine that produced this reply (`acp:dsh`, `acp:codex`, `native`, etc.). */
+  originEngineType?: MessageOriginEngineType;
+  /** Persisted cross-engine/model handoff metadata for inline dividers & summary strips. */
+  handoffSummary?: PersistedHandoffSummary;
   role: 'user' | 'assistant' | 'system';
   kind?: 'chat' | 'bridge_fallback' | 'error' | 'aborted';
   turn: number;

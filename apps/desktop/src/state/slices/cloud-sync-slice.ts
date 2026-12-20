@@ -13,6 +13,7 @@ import type {
 } from '@fugue/protocol';
 import { generateClientId } from '../helpers/interaction-and-utils';
 import { defaultCloudConnectionStatus } from '../helpers/provider-defaults';
+import { convergeStandaloneAgentsAfterCloudSync } from './acp-scan-ops';
 import type { WorkbenchStoreContext } from './context';
 
 export {
@@ -186,10 +187,11 @@ export async function unlockCloudSync(
   }
   ctx.setState((prev) => ({
     ...prev,
-    cloudStatus: result.status
+    ...(result?.status ? { cloudStatus: result.status } : {})
   }));
   if (ctx.getState().connectionMode === 'live' && ctx.getClient()) {
     void ctx.refreshRuntimeSettings().catch(() => undefined);
+    void convergeStandaloneAgentsAfterCloudSync(ctx).catch(() => undefined);
   }
   return result;
 }
@@ -212,10 +214,11 @@ export async function syncCloudNow(ctx: WorkbenchStoreContext): Promise<CloudSyn
   }
   ctx.setState((prev) => ({
     ...prev,
-    cloudStatus: result.status
+    ...(result?.status ? { cloudStatus: result.status } : {})
   }));
   if (ctx.getState().connectionMode === 'live' && ctx.getClient()) {
     void ctx.refreshRuntimeSettings().catch(() => undefined);
+    await convergeStandaloneAgentsAfterCloudSync(ctx).catch(() => undefined);
   }
   return result;
 }

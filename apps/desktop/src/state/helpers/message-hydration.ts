@@ -152,6 +152,8 @@ export function persistedItemsToChatMessages(items: readonly PersistedChatItem[]
       agentId: item.agentId,
       runId: item.runId,
       ...(item.modelId !== undefined ? { modelId: item.modelId } : {}),
+      ...(item.originEngineType !== undefined ? { originEngineType: item.originEngineType } : {}),
+      ...(item.handoffSummary !== undefined ? { handoffSummary: item.handoffSummary } : {}),
       role: item.role,
       ...(item.kind !== undefined ? { kind: item.kind } : {}),
       turn: item.turn,
@@ -231,6 +233,12 @@ export function persistedItemsToChatMessages(items: readonly PersistedChatItem[]
         lastMessageId: base.id,
         turn: Math.max(prevBubble.turn, base.turn),
         ...(base.modelId ? { modelId: base.modelId } : {}),
+        ...(base.originEngineType ?? prevBubble.originEngineType
+          ? { originEngineType: base.originEngineType ?? prevBubble.originEngineType }
+          : {}),
+        ...(prevBubble.handoffSummary ?? base.handoffSummary
+          ? { handoffSummary: prevBubble.handoffSummary ?? base.handoffSummary }
+          : {}),
         ...(mergedThinking !== undefined ? { thinking: mergedThinking } : {}),
         text: base.text,
         ...(mergedSteps && mergedSteps.length > 0 ? { toolSteps: mergedSteps } : {})

@@ -7703,15 +7703,15 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
 
     // Exact 3-bucket ordering with legacy codex deduplicated, self/offline devices excluded
     expect(opts.map((o) => o.group)).toEqual([
-      '原厂智能体 · 本机订阅',
-      '原厂智能体 · 本机订阅',
+      '本机智能体',
+      '本机智能体',
       '我的其他在线设备',
-      'API 直连模型'
+      '直连模型'
     ]);
     expect(opts[0]?.value).toBe(buildEngineModelKey('acp:claude-code', 'claude-sonnet-4-5'));
     expect(opts[0]?.badge).toBe('订阅');
     expect(opts[1]?.value).toBe(buildEngineModelKey('acp:codex', 'gpt-5.3-codex'));
-    expect(opts[1]?.badge).toBe('配额已满 · 已回退');
+    expect(opts[1]?.badge).toBe('配额已满 · 已自动切换模型');
     expect(opts[1]?.badgeTone).toBe('amber');
     expect(opts[2]?.value).toBe(
       buildRemoteEngineKey('dev-home-mac', 'acp:claude-code', 'claude-sonnet-4-5')
@@ -7737,7 +7737,7 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
     expect(formatEngineLabel('acp:claude-code', 'zh-CN')).toBe('Claude Code');
     expect(formatEngineLabel('acp:codex', 'en')).toBe('Codex');
     expect(formatEngineLabel('acp:gemini', 'zh-CN')).toBe('Gemini CLI');
-    expect(formatEngineLabel('acp:dsh', 'en')).toBe('DeepSeek Harness');
+    expect(formatEngineLabel('acp:dsh', 'en')).toBe('DSH');
     expect(formatEngineLabel('acp:opencode', 'zh-CN')).toBe('OpenCode');
     expect(formatEngineLabel('acp:custom:my-agent', 'en')).toBe('my-agent');
   });

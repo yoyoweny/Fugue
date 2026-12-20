@@ -1,7 +1,10 @@
 import type {
   AcpConfigureAgentRpcParams,
   AcpConfigureAgentRpcResult,
+  AcpListAgentsRpcParams,
   AcpListAgentsRpcResult,
+  AcpProbeAgentsRpcParams,
+  AcpProbeAgentsRpcResult,
   AcpRemoveCustomAgentRpcParams,
   AcpRemoveCustomAgentRpcResult,
   BridgeConfigureRpcParams,
@@ -123,8 +126,22 @@ export function createProviderApi(call: DaemonRpcCaller) {
       return call('mcp.testServer', params, signal);
     },
 
-    listAcpAgents(signal?: AbortSignal): Promise<AcpListAgentsRpcResult> {
-      return call('acp.listAgents', undefined, signal);
+    listAcpAgents(
+      params?: AcpListAgentsRpcParams | AbortSignal,
+      signal?: AbortSignal
+    ): Promise<AcpListAgentsRpcResult> {
+      const isAbort =
+        typeof AbortSignal !== 'undefined' && params instanceof AbortSignal;
+      const rpcParams = isAbort ? undefined : (params as AcpListAgentsRpcParams | undefined);
+      const effectiveSignal = isAbort ? (params as AbortSignal) : signal;
+      return call('acp.listAgents', rpcParams, effectiveSignal);
+    },
+
+    probeAcpAgents(
+      params?: AcpProbeAgentsRpcParams,
+      signal?: AbortSignal
+    ): Promise<AcpProbeAgentsRpcResult> {
+      return call('acp.probeAgents', params, signal, 45_000);
     },
 
     configureAcpAgent(

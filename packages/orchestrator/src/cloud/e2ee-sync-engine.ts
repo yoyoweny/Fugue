@@ -26,13 +26,18 @@ import { deriveE2eeKey } from './e2ee-helpers.js';
 import type { CloudHttpClient } from './http-client.js';
 import { runLegacyDomainSync } from './legacy-domain-sync.js';
 import type { CloudStateStore } from './state-store.js';
-import { CloudHttpStatusError, type UnlockedE2eeState } from './types.js';
+import {
+  CloudHttpStatusError,
+  type CloudStateCardAnchorAccess,
+  type UnlockedE2eeState
+} from './types.js';
 
 export interface CloudE2eeSyncEngineDeps {
   orchestrator: LocalWorkspaceOrchestrator;
   providerVault: LocalProviderVault;
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
+  anchors?: CloudStateCardAnchorAccess;
   stateStore: CloudStateStore;
   httpClient: CloudHttpClient;
   isClosed: () => boolean;
@@ -194,6 +199,7 @@ export class CloudE2eeSyncEngine {
       providerVault: this.deps.providerVault,
       runtimeSettings: this.deps.runtimeSettings,
       skillsManager: this.deps.skillsManager,
+      anchors: this.deps.anchors,
       stateStore: this.deps.stateStore,
       outbox: this.outbox
     };
@@ -259,6 +265,7 @@ export class CloudE2eeSyncEngine {
           providerVault: this.deps.providerVault,
           runtimeSettings: this.deps.runtimeSettings,
           skillsManager: this.deps.skillsManager,
+          anchors: this.deps.anchors,
           stateStore: this.deps.stateStore,
           pendingItemOutbox: this.outbox.pendingItemOutbox,
           onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,

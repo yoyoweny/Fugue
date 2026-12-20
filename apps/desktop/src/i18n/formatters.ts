@@ -64,7 +64,7 @@ export function formatEngineLabel(engine: AgentEngineType, locale: EffectiveLoca
   if (engine === 'acp:claude-code') return 'Claude Code';
   if (engine === 'acp:codex') return 'Codex';
   if (engine === 'acp:gemini') return 'Gemini CLI';
-  if (engine === 'acp:dsh') return 'DeepSeek Harness';
+  if (engine === 'acp:dsh') return 'DSH';
   if (engine === 'acp:opencode') return 'OpenCode';
   if (engine.startsWith('acp:custom:')) {
     const customId = engine.slice('acp:custom:'.length).trim();
@@ -141,8 +141,8 @@ export function formatTrustDomainOption(
         };
       case 'external_bridge':
         return {
-          label: '本地 CLI 引擎',
-          description: '通过本地 CLI 引擎执行，默认屏蔽机密文档'
+          label: '本机智能体',
+          description: '通过本机智能体执行，默认屏蔽机密文档'
         };
       case 'public_cloud':
       default:

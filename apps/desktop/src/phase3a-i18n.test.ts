@@ -59,6 +59,7 @@ const FUNCTION_SAMPLE_INVOCATIONS: Record<string, ReadonlyArray<ReadonlyArray<un
   'sidebar.dirtyWorktreeDeleteDesc': [['feat/ui-refresh'], [undefined]],
   'sidebar.dirtyWorktreeFilesSummary': [[2, 1, 1]],
   'stage.projectDraftHeading': [['Fugue']],
+  'stage.scanAuthRequiredHint': [['Codex']],
   'citation.titleFallback': [['doc-1']],
   'citation.versionLineage': [[3]],
   'updater.currentVersion': [['1.0.0']],
@@ -83,6 +84,9 @@ const FUNCTION_SAMPLE_INVOCATIONS: Record<string, ReadonlyArray<ReadonlyArray<un
   'composer.maxAttachmentsHint': [[4]],
   'composer.contextRingTitle': [[62, '42K', '128K']],
   'composer.engineHandoffStatus': [['Codex']],
+  'composer.handoffSwitchedEngine': [['Codex', 12], ['DSH', 0]],
+  'composer.handoffSwitchedModel': [['Opus 4.6']],
+  'composer.summaryHandoffStrip': [[12, 'Codex']],
   'composer.remoteDeviceStatus': [['Studio Mac']],
   'approval.requestedBy': [['Reviewer']],
   'approval.directoryGrantedHint': [['/workspace/project']],
@@ -270,9 +274,9 @@ describe('Phase 3A desktop i18n decomposition, terminology audit & new copy cove
     }
 
     expect(findForbiddenJargonHits(formatterOutputs)).toEqual([]);
-    // Upstream CLI product name preserved for acp:dsh (asserted in desktop.test.ts)
-    expect(formatEngineLabel('acp:dsh', 'en')).toBe('DeepSeek Harness');
-    expect(formatEngineLabel('acp:dsh', 'zh-CN')).toBe('DeepSeek Harness');
+    // Phase U4 v1.1: never expose raw `Harness` engineering term for acp:dsh
+    expect(formatEngineLabel('acp:dsh', 'en')).toBe('DSH');
+    expect(formatEngineLabel('acp:dsh', 'zh-CN')).toBe('DSH');
   });
 
   it('exposes all Phase 3B/3C natural-language keys in both zh-CN and en', () => {
@@ -337,8 +341,8 @@ describe('Phase 3A desktop i18n decomposition, terminology audit & new copy cove
     const en = getMessages('en');
 
     expect(zh.accountSync.cloudQrPairingTitle).toBe('扫码关联移动设备');
-    expect(zh.composer.engineGroupLocalAcp).toBe('原厂智能体 · 本机订阅');
-    expect(zh.composer.quotaFallbackBadge).toBe('配额已满 · 已回退');
+    expect(zh.composer.engineGroupLocalAcp).toBe('本机智能体');
+    expect(zh.composer.quotaFallbackBadge).toBe('配额已满 · 已自动切换模型');
     expect(zh.approval.composerBlockedPlaceholder).toBe('直接输入新指令可插话改向，或处理上方确认…');
     expect(en.approval.composerBlockedPlaceholder).toBe(
       'Type a new instruction to steer directly, or resolve the confirmation above…'
@@ -357,7 +361,7 @@ describe('Phase 3A desktop i18n decomposition, terminology audit & new copy cove
     expect(en.settings.mcpTitle).toBe('Extensions (MCP)');
     expect(zh.rightPanel.swarm.worktreeBadge).toBe('独立分支工作区');
     expect(en.rightPanel.swarm.worktreeBadge).toBe('Isolated Branch');
-    expect(formatTrustDomainOption('external_bridge', 'zh-CN').label).toBe('本地 CLI 引擎');
+    expect(formatTrustDomainOption('external_bridge', 'zh-CN').label).toBe('本机智能体');
     expect(formatTrustDomainOption('external_bridge', 'en').label).toBe('Local CLI Engine');
   });
 });

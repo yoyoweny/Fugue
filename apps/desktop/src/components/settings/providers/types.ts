@@ -4,8 +4,10 @@ import type {
   AcpConfigureAgentRpcResult,
   BridgeConfigureRpcParams,
   BridgeStatusSummary,
+  GeneralUserPreferences,
   ModelProfile,
   ModelUpdateConfigRpcParams,
+  PreferencesUpdateRpcParams,
   ProviderCredentialStatus,
   ProviderFamily,
   ProviderFetchedModelItem,
@@ -30,6 +32,10 @@ export interface ProvidersSettingsPanelProps {
   bridges: BridgeStatusSummary[];
   acpAgents?: readonly AcpAgentDescriptor[];
   acpHealthById?: Readonly<Record<string, AcpPresetHealthView>>;
+  acpScanning?: boolean;
+  onScanLocalAcpAgents?: () => Promise<void> | void;
+  generalPreferences?: GeneralUserPreferences;
+  onUpdateGeneralPreferences?: (patch: PreferencesUpdateRpcParams) => Promise<void>;
   models?: ModelProfile[];
   configuredModels: ProviderModelConfigItem[];
   fetchedModelsByProvider: Partial<Record<ProviderFamily, ProviderFetchedModelItem[]>>;

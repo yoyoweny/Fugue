@@ -1,6 +1,8 @@
 import type {
   AcpAgentDescriptor,
   AcpConfigureAgentRpcParams,
+  AcpListAgentsRpcParams,
+  AcpProbeAgentsRpcParams,
   AgentInstanceSummary,
   BridgeConfigureRpcParams,
   BridgeStatusSummary,
@@ -67,6 +69,7 @@ import type {
   KnowledgeDocumentExcerpt,
   WorkbenchTabId
 } from '../workbench-types';
+import * as acpScanOps from './acp-scan-ops';
 import * as acpSlice from './acp-slice';
 import * as cloudSlice from './cloud-sync-slice';
 import * as providersSlice from './providers-slice';
@@ -75,6 +78,7 @@ import { WorkbenchStoreWorkspaceLayer } from './store-workspace-layer';
 import * as swarmSlice from './swarm-slice';
 import type {
   AcpPresetHealthView,
+  AcpScanSummary,
   ActiveMainView,
   AgentContextProjectionStatus,
   RemoteExecutionTarget,
@@ -199,8 +203,11 @@ export class WorkbenchStorePlatformLayer extends WorkbenchStoreWorkspaceLayer {
   configureBridge(params: BridgeConfigureRpcParams): Promise<BridgeStatusSummary> {
     return acpSlice.configureBridge(this.ctx, params);
   }
-  refreshAcpAgents(): Promise<AcpAgentDescriptor[]> {
-    return acpSlice.refreshAcpAgents(this.ctx);
+  refreshAcpAgents(params?: AcpListAgentsRpcParams): Promise<AcpAgentDescriptor[]> {
+    return acpSlice.refreshAcpAgents(this.ctx, params);
+  }
+  scanLocalAcpAgents(params?: AcpProbeAgentsRpcParams): Promise<AcpScanSummary> {
+    return acpScanOps.scanLocalAcpAgents(this.ctx, params);
   }
   configureAcpAgent(params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> {
     return acpSlice.configureAcpAgent(this.ctx, params);

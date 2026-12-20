@@ -76,6 +76,12 @@ export function cloneGeneralPreferences(
       : {}),
     ...(typeof prefs?.anonymousDiagnosticsEnabled === 'boolean'
       ? { anonymousDiagnosticsEnabled: prefs.anonymousDiagnosticsEnabled }
+      : {}),
+    ...(typeof prefs?.shareCrossEngineMemory === 'boolean'
+      ? { shareCrossEngineMemory: prefs.shareCrossEngineMemory }
+      : {}),
+    ...(typeof prefs?.autoProbeLocalAcpOnBoot === 'boolean'
+      ? { autoProbeLocalAcpOnBoot: prefs.autoProbeLocalAcpOnBoot }
       : {})
   };
 }

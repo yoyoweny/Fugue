@@ -358,9 +358,14 @@ export interface CrossEngineContextHandoff {
   stateCardRevision?: number;
 }
 
-export interface AcpListAgentsRpcResult {
-  agents: AcpAgentDescriptor[];
+export interface AcpListAgentsRpcParams { probeNow?: boolean; }
+export interface AcpListAgentsRpcResult { agents: AcpAgentDescriptor[]; }
+export interface AcpProbeAgentsRpcParams {
+  presetIds?: AcpPresetId[];
+  enableReady?: boolean;
+  persistAutoProbe?: boolean;
 }
+export interface AcpProbeAgentsRpcResult { agents: AcpAgentDescriptor[]; probedAt: number; }
 
 export interface AcpConfigureAgentRpcParams {
   id: string;

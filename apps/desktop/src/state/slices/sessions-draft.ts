@@ -141,6 +141,7 @@ export function setDraftModel(
         : 'default';
     return {
       ...prev,
+      lastSelectedEngine: { engineType, modelId: cleanModelId },
       newChatDraft: {
         ...prev.newChatDraft,
         engineType,
@@ -149,6 +150,7 @@ export function setDraftModel(
       }
     };
   });
+  ctx.scheduleWorkspaceSnapshotPersist();
 }
 
 export function setDraftReasoningEffort(

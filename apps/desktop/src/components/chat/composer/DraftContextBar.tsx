@@ -24,6 +24,8 @@ export interface DraftContextBarProps {
   onRestorePreviousDraft?: () => void;
   onDismissPreviousDraft?: () => void;
   engineSwitchNotice?: string | null;
+  summaryHandoffNotice?: { id: string; text: string } | null;
+  onDismissSummaryHandoffNotice?: (id: string) => void;
   showProjectionHint: boolean;
   submitError: string | null;
   onDraftProjectChange?: (projectId: string | null) => void;
@@ -45,6 +47,8 @@ export function DraftContextBar({
   onRestorePreviousDraft,
   onDismissPreviousDraft,
   engineSwitchNotice,
+  summaryHandoffNotice,
+  onDismissSummaryHandoffNotice,
   showProjectionHint,
   submitError,
   onDraftProjectChange,
@@ -181,7 +185,31 @@ export function DraftContextBar({
         </div>
       )}
 
-      {showProjectionHint && !isDraftMode && hasAnyActiveModel && (
+      {summaryHandoffNotice && !isDraftMode && hasAnyActiveModel && (
+        <div
+          role="status"
+          data-testid="summary-handoff-strip"
+          className="mb-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-rail)] px-3 py-1.5 text-[12px] text-[var(--ink-secondary)]"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Sparkle size={13} weight="regular" className="shrink-0 text-[var(--accent-ink)]" aria-hidden="true" />
+            <span className="truncate">{summaryHandoffNotice.text}</span>
+          </div>
+          {onDismissSummaryHandoffNotice && (
+            <button
+              type="button"
+              data-testid="dismiss-summary-handoff-btn"
+              aria-label={m.common.close}
+              onClick={() => onDismissSummaryHandoffNotice(summaryHandoffNotice.id)}
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+            >
+              <X size={11} weight="bold" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {!summaryHandoffNotice && showProjectionHint && !isDraftMode && hasAnyActiveModel && (
         <div
           role="status"
           className="mb-2 flex items-center gap-2 rounded-xl bg-[var(--surface-rail)] px-3 py-1.5 text-[12px] text-[var(--ink-secondary)]"

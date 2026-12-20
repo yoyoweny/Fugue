@@ -258,11 +258,60 @@ export async function updateAgentConfig(
     trackEngineSelected(patch.engineType);
   }
 
-  ctx.setState((prev) => ({
-    ...prev,
-    agents: prev.agents.map((agent) => (agent.agentId === agentId ? optimistic : agent)),
-    reasoningEffortByAgent: nextEffortMap
-  }));
+  const nextLastEngine =
+    patch.engineType !== undefined || cleanModelId
+      ? {
+          engineType: patch.engineType ?? existing.engineType,
+          modelId: cleanModelId ?? existing.modelId
+        }
+      : undefined;
+
+  ctx.setState((prev) => {
+    let nextHandleStateByAgent = prev.acpHandleStateByAgent;
+    if (patch.acpConfigOptions !== undefined && optimistic.engineType !== 'native') {
+      const currentHandle = prev.acpHandleStateByAgent[agentId];
+      const existingOpts = currentHandle?.configOptions ?? [];
+      const mergedOpts = existingOpts.map((opt) =>
+        patch.acpConfigOptions?.[opt.id] !== undefined
+          ? { ...opt, currentValue: patch.acpConfigOptions[opt.id]! }
+          : opt
+      );
+      const seenIds = new Set(mergedOpts.map((opt) => opt.id));
+      for (const [configId, value] of Object.entries(patch.acpConfigOptions)) {
+        if (!seenIds.has(configId)) {
+          mergedOpts.push({
+            id: configId,
+            name: configId,
+            currentValue: value,
+            options: [{ value, name: value }]
+          });
+        }
+      }
+      nextHandleStateByAgent = {
+        ...prev.acpHandleStateByAgent,
+        [agentId]: {
+          ...currentHandle,
+          engineType: optimistic.engineType,
+          warm: currentHandle?.warm ?? false,
+          ...(currentHandle?.currentModelId ? { currentModelId: currentHandle.currentModelId } : {}),
+          ...(currentHandle?.availableModels
+            ? { availableModels: currentHandle.availableModels }
+            : {}),
+          configOptions: mergedOpts
+        }
+      };
+    }
+    return {
+      ...prev,
+      agents: prev.agents.map((agent) => (agent.agentId === agentId ? optimistic : agent)),
+      acpHandleStateByAgent: nextHandleStateByAgent,
+      reasoningEffortByAgent: nextEffortMap,
+      ...(nextLastEngine !== undefined ? { lastSelectedEngine: nextLastEngine } : {})
+    };
+  });
+  if (nextLastEngine !== undefined) {
+    ctx.scheduleWorkspaceSnapshotPersist();
+  }
 
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
@@ -274,6 +323,7 @@ export async function updateAgentConfig(
       ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {}),
       ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
       ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
+      ...(patch.acpConfigOptions !== undefined ? { acpConfigOptions: patch.acpConfigOptions } : {}),
       ...(patch.archived !== undefined ? { archived: patch.archived } : {})
     };
     const updated = await client.updateAgentConfig(rpcParams);

@@ -37,12 +37,13 @@ export function createDaemonCloudConnector(params: {
     providerVault: params.providerVault,
     runtimeSettings: params.runtimeSettings,
     skillsManager: params.skillsManager,
+    anchors: params.sessionHost.anchors,
     appVersion: params.appVersion,
     ...(defaultCloudUrl ? { defaultServerUrl: defaultCloudUrl } : {}),
     getActiveRunCount: () => params.resourceGovernor.getStatus().activeRuns,
     getDeviceEngines: async (): Promise<CloudDeviceEngineCapability[]> => {
       const capabilities: CloudDeviceEngineCapability[] = [];
-      const acpAgents = await params.acpController.listAgents();
+      const acpAgents = await params.acpController.listAgents({ probeNow: false });
       for (const acp of acpAgents) {
         if (acp.enabled) {
           capabilities.push({

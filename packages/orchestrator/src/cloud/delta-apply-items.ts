@@ -14,12 +14,19 @@ import {
   applyRemoteConversationMetaItem,
   captureConversationMetaPayload
 } from './delta-apply-events.js';
+import {
+  applyRemoteConversationPlanItem,
+  applyRemoteConversationStateItem,
+  isValidRemoteConversationPlanPayload,
+  isValidRemoteConversationStatePayload
+} from './delta-state-plan.js';
 import { compareLwwTimestamps } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
 import {
   computePayloadDigest,
   isRecord,
   itemCompositeKey,
+  type CloudStateCardAnchorAccess,
   type LwwVersionStamp,
   type PendingOutboxItemEntry
 } from './types.js';
@@ -29,6 +36,7 @@ export interface DeltaApplyItemsContext {
   providerVault: LocalProviderVault;
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
+  anchors?: CloudStateCardAnchorAccess;
   stateStore: CloudStateStore;
   pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
@@ -41,7 +49,9 @@ const IMPLEMENTED_REMOTE_ITEM_KINDS = new Set<CloudSyncItemKind>([
   'skill',
   'memory',
   'preference',
-  'conversation_meta'
+  'conversation_meta',
+  'conversation_state',
+  'conversation_plan'
 ]);
 
 export async function applyIncomingLwwItem(
@@ -50,6 +60,19 @@ export async function applyIncomingLwwItem(
   payload: unknown
 ): Promise<void> {
   if (!IMPLEMENTED_REMOTE_ITEM_KINDS.has(record.itemKind)) {
+    return;
+  }
+  if (
+    record.itemKind === 'conversation_state' &&
+    (!ctx.anchors?.saveStateCard ||
+      !isValidRemoteConversationStatePayload(record.itemKey, payload, Boolean(record.deleted)))
+  ) {
+    return;
+  }
+  if (
+    record.itemKind === 'conversation_plan' &&
+    !isValidRemoteConversationPlanPayload(record.itemKey, payload, Boolean(record.deleted))
+  ) {
     return;
   }
   const meta = ctx.stateStore.current;
@@ -115,6 +138,14 @@ export async function applyIncomingLwwItem(
         meta.itemDigests[composite] = computePayloadDigest(refreshed);
       }
     }
+    return;
+  }
+  if (record.itemKind === 'conversation_state') {
+    await applyRemoteConversationStateItem(ctx, record.itemKey, payload, Boolean(record.deleted));
+    return;
+  }
+  if (record.itemKind === 'conversation_plan') {
+    await applyRemoteConversationPlanItem(ctx, record.itemKey, payload, Boolean(record.deleted));
   }
 }
 
