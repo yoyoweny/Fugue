@@ -54,7 +54,7 @@ export const ACP_PRESETS: Readonly<Record<AcpPresetId, AcpPresetSpec>> = {
     id: 'claude-code',
     displayName: 'Claude Code',
     description:
-      'Anthropic Claude Code CLI via Agent Client Protocol (uses your existing Claude subscription).',
+      'Anthropic Claude Code local CLI agent (uses your existing Claude subscription).',
     command: 'claude',
     args: ['--acp'],
     fallbackLaunchers: [{ command: 'npx', args: ['-y', '@zed-industries/claude-code-acp'] }],
@@ -66,7 +66,7 @@ export const ACP_PRESETS: Readonly<Record<AcpPresetId, AcpPresetSpec>> = {
     engineType: 'acp:codex',
     id: 'codex',
     displayName: 'Codex',
-    description: 'OpenAI Codex CLI via ACP (with seamless compatibility mode for older Codex CLI builds).',
+    description: 'OpenAI Codex local CLI agent (with automatic compatibility for older Codex CLI builds).',
     command: 'codex',
     args: ['--acp'],
     fallbackToCodexExec: true,
@@ -79,7 +79,7 @@ export const ACP_PRESETS: Readonly<Record<AcpPresetId, AcpPresetSpec>> = {
     id: 'gemini',
     displayName: 'Gemini CLI',
     description:
-      'Google Gemini CLI via Agent Client Protocol (uses your Google account / Gemini subscription).',
+      'Google Gemini local CLI agent (uses your Google account / Gemini subscription).',
     command: 'gemini',
     args: ['--experimental-acp'],
     fallbackLaunchers: [{ command: 'gemini', args: ['--acp'] }],
@@ -91,7 +91,7 @@ export const ACP_PRESETS: Readonly<Record<AcpPresetId, AcpPresetSpec>> = {
     engineType: 'acp:dsh',
     id: 'dsh',
     displayName: 'DSH',
-    description: 'DSH local CLI agent via ACP (`dsh --profile acp`).',
+    description: 'DSH local CLI agent (`dsh --profile acp`).',
     command: 'dsh',
     args: ['--profile', 'acp'],
     installHint: 'Install DSH CLI (dsh) and ensure "dsh" is on PATH',
@@ -102,7 +102,7 @@ export const ACP_PRESETS: Readonly<Record<AcpPresetId, AcpPresetSpec>> = {
     engineType: 'acp:opencode',
     id: 'opencode',
     displayName: 'OpenCode',
-    description: 'OpenCode native ACP stdio server (`opencode acp`).',
+    description: 'OpenCode local CLI agent (`opencode acp`).',
     command: 'opencode',
     args: ['acp'],
     installHint: 'npm i -g opencode-ai',
@@ -124,7 +124,7 @@ export function getAcpPresetSpec(engineOrPresetId: string): AcpPresetSpec | unde
   const normalized = engineOrPresetId.startsWith('acp:')
     ? engineOrPresetId.slice('acp:'.length)
     : engineOrPresetId;
-  if (normalized in ACP_PRESETS) {
+  if (Object.hasOwn(ACP_PRESETS, normalized)) {
     return ACP_PRESETS[normalized as AcpPresetId];
   }
   return undefined;

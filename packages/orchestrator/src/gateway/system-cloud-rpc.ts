@@ -65,7 +65,7 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
     async (params): Promise<PermissionsUpdatePolicyRpcResult> => {
       if (!runtimeSettings) {
         throw new OrchestratorValidationError(
-          'Runtime settings store is not enabled on this daemon gateway.'
+          'Runtime settings store is not enabled on this local engine.'
         );
       }
       const mode = readRpcOptionalPermissionMode(params, 'mode');
@@ -120,7 +120,7 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
   registerMethod('preferences.update', async (params): Promise<PreferencesUpdateRpcResult> => {
     if (!runtimeSettings) {
       throw new OrchestratorValidationError(
-        'Runtime settings store is not enabled on this daemon gateway.'
+        'Runtime settings store is not enabled on this local engine.'
       );
     }
     const customInstructions = readRpcOptionalString(params, 'customInstructions');

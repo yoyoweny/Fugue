@@ -385,6 +385,7 @@ export async function scanLocalAcpAgents(
       acpScanning: false,
       statusBanner: err instanceof Error ? err.message : String(err)
     }));
+    flushPendingConvergentAcpRefresh(ctx);
     throw err;
   }
 }

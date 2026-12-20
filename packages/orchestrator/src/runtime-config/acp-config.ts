@@ -196,7 +196,7 @@ export function listMergedAcpAgents(
 
   for (const preset of listAcpPresetSpecs()) {
     seenIds.add(preset.id);
-    const saved = storedMap[preset.id];
+    const saved = Object.hasOwn(storedMap, preset.id) ? storedMap[preset.id] : undefined;
     if (saved) {
       out.push(cloneAcpAgentConfig(saved));
     } else {

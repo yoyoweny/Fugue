@@ -3021,5 +3021,63 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     await fifoInternal.ctx.hydrateAgentHistory(GENERAL_PROJECT_ID, 'ag-r17-stale');
     expect(fifoStore.getSnapshot().acpHandleStateByAgent['ag-r17-stale']).toBeUndefined();
     fifoStore.dispose();
+
+    // 15. R18 P1-1: Third concurrent mutation returning `{ ok: false }` (`removeCustomAcpAgent('missing')`) OR throwing (`configureAcpAgent`) still flushes `pendingConvergentAcpRefresh` so M1 converges cleanly!
+    for (const m3Kind of ['remove_not_found', 'configure_throws'] as const) {
+      const r18Store = new WorkbenchStore();
+      const r18Internal = r18Store as unknown as {
+        setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+        client: unknown;
+      };
+      let resolveM1!: (v: { ok: boolean; id: string }) => void;
+      const m1P = new Promise<{ ok: boolean; id: string }>((res) => { resolveM1 = res; });
+      let resolveM2!: (v: { agent: AcpAgentDescriptor }) => void;
+      const m2P = new Promise<{ agent: AcpAgentDescriptor }>((res) => { resolveM2 = res; });
+      let resolveStaleList!: (v: { agents: AcpAgentDescriptor[] }) => void;
+      const staleListP = new Promise<{ agents: AcpAgentDescriptor[] }>((res) => { resolveStaleList = res; });
+      const r18ListSpy = vi.fn(async () => ({ agents: [...makeAcpAgents(), fifoCustomB] }))
+        .mockImplementationOnce(async () => staleListP);
+
+      r18Internal.setState((prev) => ({
+        ...prev,
+        connectionMode: 'live',
+        acpAgents: [...makeAcpAgents(), fifoCustomA]
+      }));
+      r18Internal.client = {
+        removeCustomAcpAgent: vi.fn(async ({ id }: { id: string }) =>
+          id === 'custom-a' ? m1P : { ok: false, id }
+        ),
+        configureAcpAgent: vi.fn(async (params: { id: string }) => {
+          if (params.id === 'bad-fail') throw new Error('EPERM: failed third mutation');
+          return m2P;
+        }),
+        listAcpAgents: r18ListSpy
+      };
+
+      const m1Call = r18Store.removeCustomAcpAgent('custom-a');
+      const m2Call = r18Store.configureAcpAgent({ id: 'custom-b', presetId: 'custom', command: 'custom-b-cli', enabled: true });
+      resolveM1({ ok: true, id: 'custom-a' });
+      expect(await m1Call).toBe(true);
+      expect(r18ListSpy).toHaveBeenCalledTimes(1);
+
+      if (m3Kind === 'remove_not_found') {
+        expect(await r18Store.removeCustomAcpAgent('missing')).toBe(false);
+      } else {
+        await expect(
+          r18Store.configureAcpAgent({ id: 'bad-fail', presetId: 'custom', command: 'bad-cli', enabled: true })
+        ).rejects.toThrow(/EPERM/);
+      }
+      // M3 bumped epoch (invalidating staleListP) and flushed pendingConvergentAcpRefresh -> refresh #2 launched
+      expect(r18ListSpy).toHaveBeenCalledTimes(2);
+      resolveStaleList({ agents: [...makeAcpAgents(), fifoCustomA] });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(r18Store.getSnapshot().acpAgents.some((a) => a.id === 'custom-a')).toBe(false);
+      expect(r18Store.getSnapshot().acpAgents.some((a) => a.id === 'custom-b')).toBe(true);
+      resolveM2({ agent: fifoCustomB });
+      await m2Call;
+      r18Store.dispose();
+    }
   });
 });

@@ -291,7 +291,7 @@ export class GatewayHttpServer {
     if (!this.authGuard.isPermittedRemoteSocket(req)) {
       writeJson(res, 403, {
         error: 'FORBIDDEN_LAN_DISABLED',
-        message: 'LAN remote access is not enabled on this desktop daemon.'
+        message: 'LAN remote access is not enabled on this local engine.'
       });
       return;
     }
@@ -305,7 +305,7 @@ export class GatewayHttpServer {
     if (!originCheck.ok) {
       writeJson(res, 403, {
         error: 'FORBIDDEN_ORIGIN',
-        message: 'Origin is not permitted by local daemon gateway.'
+        message: 'Origin is not permitted by local engine.'
       });
       return;
     }
@@ -330,7 +330,7 @@ export class GatewayHttpServer {
         403,
         {
           error: 'FORBIDDEN_TOKEN',
-          message: 'Missing or invalid daemon Bearer token.'
+          message: 'Missing or invalid local engine Bearer token.'
         },
         corsHeaders
       );

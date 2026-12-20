@@ -7,6 +7,7 @@ import {
   AcpProcessPool,
   CodexBridge,
   diagnoseAcpAgentHealth,
+  getAcpPresetSpec,
   type BridgeDispatchParams
 } from '@fugue/bridges';
 import { MAX_STATE_CARD_UTF8_BYTES, utf8ByteLength } from '@fugue/client-core';
@@ -59,7 +60,10 @@ import {
   createKnowledgeEmbeddingRuntime,
   resolveConfiguredEmbeddingProvider
 } from './daemon/embedding-resolver.js';
-import { createDefaultProviderResolver } from './daemon/model-restorer.js';
+import {
+  createDefaultProviderResolver,
+  restorePersistedModelsIntoRegistry
+} from './daemon/model-restorer.js';
 import { resolveAgentMemoryClearanceTiers } from './mcp-memory/host-binding.js';
 import { executeMcpMemoryTool } from './mcp-memory/tool-handlers.js';
 import { SkillsManager } from './skills-manager.js';
@@ -7412,6 +7416,170 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       } finally {
         p25Host.close();
         p25Orch.close();
+      }
+
+      // 40. R18 P0-1 + P0-2 + P1-2: `ModelRegistry.register()` preserves lowest trust domain (including `restorePersistedModelsIntoRegistry`), prototype keys (`constructor`/`toString`/`__proto__`) never crash or corrupt ACP/model stores, and `agentModelOverrides` with `trustDomain: undefined` fails closed to `['public', 'internal']`!
+      // 40a. P0-1: `register(privateLocal)` after `registerScoped(publicCloud)` & `restorePersistedModelsIntoRegistry` keep `public_cloud`
+      const regR18 = new ModelRegistry();
+      regR18.registerScoped({
+        id: 'r18-dual-model',
+        displayName: 'Custom Cloud Proxy',
+        provider: 'openai-compat',
+        providerId: 'custom',
+        baseUrl: 'https://cloud-proxy.example/v1',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'public_cloud'
+      });
+      regR18.register({
+        id: 'r18-dual-model',
+        displayName: 'Local Ollama Same ID',
+        provider: 'openai-compat',
+        providerId: 'ollama',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'private_local'
+      });
+      expect(regR18.get('r18-dual-model')?.trustDomain).toBe('public_cloud');
+
+      const r18RestoreSettings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r18-restore-order.json' });
+      await r18RestoreSettings.upsertConfiguredModel({
+        modelId: 'r18-restored',
+        displayName: 'Custom Cloud First',
+        provider: 'openai-compat',
+        providerId: 'custom',
+        baseUrl: 'https://cloud.example/v1',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        trustDomain: 'public_cloud',
+        enabled: true
+      });
+      await r18RestoreSettings.upsertConfiguredModel({
+        modelId: 'r18-restored',
+        displayName: 'Ollama Local Second',
+        provider: 'openai-compat',
+        providerId: 'ollama',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        trustDomain: 'private_local',
+        enabled: true
+      });
+      const regR18Restored = new ModelRegistry();
+      restorePersistedModelsIntoRegistry(r18RestoreSettings, regR18Restored);
+      expect(regR18Restored.get('r18-restored')?.trustDomain).toBe('public_cloud');
+
+      // 40b. P0-2: Prototype keys (`constructor`, `toString`, `__proto__`) on `getAcpPresetSpec`, `acp.configureAgent`, `acp.removeCustomAgent`, and `upsertConfiguredModel`
+      for (const protoKey of ['constructor', 'toString', '__proto__'] as const) {
+        expect(getAcpPresetSpec(protoKey)).toBeUndefined();
+        expect(getAcpPresetSpec(`acp:${protoKey}`)).toBeUndefined();
+      }
+      const r18ProtoSettings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r18-proto-keys.json' });
+      const r18ProtoCtrl = createDaemonAcpController({
+        runtimeSettings: r18ProtoSettings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {}
+      });
+      expect(await r18ProtoCtrl.removeCustomAgent('constructor')).toEqual({ ok: false, id: 'constructor' });
+      expect(await r18ProtoCtrl.removeCustomAgent('toString')).toEqual({ ok: false, id: 'tostring' });
+      await expect(
+        r18ProtoCtrl.configureAgent({ id: '__proto__', presetId: 'custom', command: 'echo', enabled: false, probeNow: false })
+      ).rejects.toThrow(/Invalid custom ACP agent id/i);
+      const ctorDesc = await r18ProtoCtrl.configureAgent({
+        id: 'constructor',
+        presetId: 'custom',
+        command: 'echo',
+        enabled: false,
+        probeNow: false
+      });
+      expect(ctorDesc.id).toBe('constructor');
+      expect(ctorDesc.engineType).toBe('acp:custom:constructor');
+      expect(Object.hasOwn(r18ProtoSettings.getSnapshot().acpAgents ?? {}, 'undefined')).toBe(false);
+      expect(await r18ProtoCtrl.removeCustomAgent('constructor')).toEqual({ ok: true, id: 'constructor' });
+      for (const protoModelId of ['constructor', 'toString', '__proto__'] as const) {
+        expect(r18ProtoSettings.getConfiguredModel(protoModelId)).toBeUndefined();
+        const savedProtoModel = await r18ProtoSettings.upsertConfiguredModel({
+          modelId: protoModelId,
+          displayName: `Proto ${protoModelId}`,
+          provider: 'openai-compat',
+          providerId: 'openai',
+          dialect: 'openai-standard',
+          maxContextWindow: 128_000,
+          effectiveContextLimit: 64_000,
+          maxOutputTokens: 4_096,
+          trustDomain: 'public_cloud',
+          enabled: true
+        });
+        expect(savedProtoModel.modelId).toBe(protoModelId);
+        expect(r18ProtoSettings.getConfiguredModel(protoModelId)?.modelId).toBe(protoModelId);
+        expect(await r18ProtoSettings.removeConfiguredModel(protoModelId)).toBe(true);
+      }
+
+      // 40c. P1-2: `agentModelOverrides` with `trustDomain: undefined` fails closed to `['public', 'internal']` even when `modelRegistry` holds `private_local`
+      const r18OvrOrch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      await r18OvrOrch.ensureGeneralWorkspace(join(root, 'r18-p12-ws'));
+      const r18OvrReg = new ModelRegistry();
+      r18OvrReg.register({
+        id: 'ovr-local-id',
+        displayName: 'Registry Private Local',
+        provider: 'openai-compat',
+        providerId: 'ollama',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'private_local'
+      });
+      const r18OvrHost = new AgentSessionHost({
+        orchestrator: r18OvrOrch,
+        enableBridgeFallbackToNative: false,
+        modelRegistry: r18OvrReg
+      });
+      try {
+        const r18OvrAgent = await r18OvrOrch.createAgent({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          displayName: 'R18 Override Fail-Closed',
+          engineType: 'native',
+          modelId: 'ovr-local-id',
+          isolationMode: 'shared_tree'
+        });
+        const r18HostState = (r18OvrHost as unknown as {
+          state: Parameters<typeof resolveAgentMemoryClearanceTiers>[0] & {
+            agentModelOverrides: Map<string, ModelProfile>;
+          };
+        }).state;
+        r18HostState.agentModelOverrides.set(r18OvrAgent.agentId, {
+          id: 'ovr-local-id',
+          displayName: 'Override Missing TrustDomain',
+          provider: 'openai-compat',
+          dialect: 'openai-standard',
+          maxContextWindow: 128_000,
+          effectiveContextLimit: 64_000,
+          maxOutputTokens: 4_096,
+          capabilities: { tools: true, thinking: false, vision: false, promptCaching: false }
+        } as ModelProfile);
+        expect(
+          resolveAgentMemoryClearanceTiers(
+            r18HostState,
+            GENERAL_WORKSPACE_PROJECT_ID,
+            r18OvrAgent.agentId,
+            'native'
+          )
+        ).toEqual(['public', 'internal']);
+      } finally {
+        r18OvrHost.close();
+        r18OvrOrch.close();
       }
     } finally {
       host.close();

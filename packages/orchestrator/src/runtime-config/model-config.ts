@@ -168,7 +168,7 @@ export function findConfiguredModel(
       dialect: scope.dialect,
       baseUrl: scope.baseUrl
     });
-    const exact = configuredModels[exactKey];
+    const exact = Object.hasOwn(configuredModels, exactKey) ? configuredModels[exactKey] : undefined;
     if (exact) {
       return cloneModelConfig(exact);
     }
@@ -189,7 +189,7 @@ export function findConfiguredModel(
     }
   }
 
-  const direct = configuredModels[trimmedId];
+  const direct = Object.hasOwn(configuredModels, trimmedId) ? configuredModels[trimmedId] : undefined;
   if (direct) {
     return cloneModelConfig(direct);
   }

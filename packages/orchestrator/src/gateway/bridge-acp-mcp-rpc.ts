@@ -299,7 +299,7 @@ export function registerBridgeAcpMcpRpcMethods(ctx: BridgeAcpMcpRpcContext): voi
   registerMethod('mcp.upsertServer', async (params): Promise<McpUpsertServerRpcResult> => {
     if (!runtimeSettings) {
       throw new OrchestratorValidationError(
-        'Runtime settings store is not enabled on this daemon gateway.'
+        'Runtime settings store is not enabled on this local engine.'
       );
     }
     const input = parseRpcMcpUpsertParams(params);
@@ -314,7 +314,7 @@ export function registerBridgeAcpMcpRpcMethods(ctx: BridgeAcpMcpRpcContext): voi
   registerMethod('mcp.removeServer', async (params): Promise<McpRemoveServerRpcResult> => {
     if (!runtimeSettings) {
       throw new OrchestratorValidationError(
-        'Runtime settings store is not enabled on this daemon gateway.'
+        'Runtime settings store is not enabled on this local engine.'
       );
     }
     const id = readRpcRequiredString(params, 'id').trim();
@@ -328,7 +328,7 @@ export function registerBridgeAcpMcpRpcMethods(ctx: BridgeAcpMcpRpcContext): voi
   registerMethod('mcp.testServer', async (params): Promise<McpTestServerRpcResult> => {
     if (!mcpController) {
       throw new OrchestratorValidationError(
-        'MCP runtime controller is not enabled on this daemon gateway.'
+        'Extension (MCP) controller is not enabled on this local engine.'
       );
     }
     const rawServer = params.server;
@@ -344,7 +344,7 @@ export function registerBridgeAcpMcpRpcMethods(ctx: BridgeAcpMcpRpcContext): voi
       const id = readRpcRequiredString(params, 'id').trim();
       const found = runtimeSettings?.getMcpServer(id);
       if (!found) {
-        throw new OrchestratorNotFoundError(`MCP server not found: ${id}`);
+        throw new OrchestratorNotFoundError(`Extension (MCP) not found: ${id}`);
       }
       target = found;
       persisted = true;

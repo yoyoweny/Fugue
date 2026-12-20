@@ -188,8 +188,7 @@ export class ModelRegistry {
 
     const remaining = [...this.scopedProfiles.values()].filter((p) => p.id === trimmed);
     if (remaining.length > 0) {
-      remaining.sort((a, b) => trustDomainRank(a.trustDomain) - trustDomainRank(b.trustDomain));
-      this.profiles.set(trimmed, remaining[0]!);
+      this.syncUnscopedProfileForId(trimmed);
     } else {
       const builtin = this.builtinDefaults.get(trimmed);
       if (builtin) {
@@ -199,6 +198,16 @@ export class ModelRegistry {
       }
     }
     return removed;
+  }
+
+  private syncUnscopedProfileForId(modelId: string, fallback?: ModelProfile): void {
+    const sameId = [...this.scopedProfiles.values()].filter((p) => p.id === modelId);
+    if (sameId.length > 0) {
+      sameId.sort((a, b) => trustDomainRank(a.trustDomain) - trustDomainRank(b.trustDomain));
+      this.profiles.set(modelId, sameId[0]!);
+    } else if (fallback) {
+      this.profiles.set(modelId, fallback);
+    }
   }
 
   register(profile: ModelProfile): ModelProfile {
@@ -214,8 +223,8 @@ export class ModelRegistry {
       dialect: stored.dialect,
       baseUrl: stored.baseUrl
     });
-    this.profiles.set(stored.id, stored);
     this.scopedProfiles.set(scopedKey, stored);
+    this.syncUnscopedProfileForId(stored.id, stored);
     return cloneModelProfile(stored);
   }
 
@@ -237,11 +246,7 @@ export class ModelRegistry {
       baseUrl: stored.baseUrl
     });
     this.scopedProfiles.set(scopedKey, stored);
-    // P2-4: Scan all scoped entries sharing `stored.id` so unscoped `profiles` always
-    // upholds the lowest-trust-domain invariant (matching `remove()`).
-    const sameId = [...this.scopedProfiles.values()].filter((p) => p.id === stored.id);
-    sameId.sort((a, b) => trustDomainRank(a.trustDomain) - trustDomainRank(b.trustDomain));
-    this.profiles.set(stored.id, sameId[0] ?? stored);
+    this.syncUnscopedProfileForId(stored.id, stored);
     return cloneModelProfile(stored);
   }
 

@@ -147,7 +147,7 @@ export class RuntimeSettingsStore {
     let removedEngine: Exclude<AgentEngineType, 'native'> | undefined;
     await this.mutate((draft) => {
       const map = draft.acpAgents ?? {};
-      const found = map[id];
+      const found = Object.hasOwn(map, id) ? map[id] : undefined;
       if (found && found.presetId === 'custom') {
         removedEngine = found.engineType;
         delete map[id];
@@ -171,7 +171,7 @@ export class RuntimeSettingsStore {
     await this.mutate((draft) => {
       for (const updated of updates) {
         const scopedKey = buildConfiguredModelStoreKey(updated);
-        const current = draft.configuredModels[scopedKey] ?? draft.configuredModels[updated.modelId];
+        const current = (Object.hasOwn(draft.configuredModels, scopedKey) ? draft.configuredModels[scopedKey] : undefined) ?? (Object.hasOwn(draft.configuredModels, updated.modelId) ? draft.configuredModels[updated.modelId] : undefined);
         if (
           current &&
           current.effectiveContextLimitCustomized !== true &&
@@ -202,7 +202,7 @@ export class RuntimeSettingsStore {
     const cloned = cloneModelConfig(item);
     const scopedKey = buildConfiguredModelStoreKey(cloned);
     await this.mutate((draft) => {
-      if (cloned.modelId in draft.configuredModels) {
+      if (Object.hasOwn(draft.configuredModels, cloned.modelId)) {
         const legacy = draft.configuredModels[cloned.modelId];
         if (legacy && buildConfiguredModelStoreKey(legacy) === scopedKey) {
           delete draft.configuredModels[cloned.modelId];
@@ -234,7 +234,7 @@ export class RuntimeSettingsStore {
           dialect: scope.dialect,
           baseUrl: scope.baseUrl
         });
-        if (exactKey in draft.configuredModels) {
+        if (Object.hasOwn(draft.configuredModels, exactKey)) {
           existed = true;
           delete draft.configuredModels[exactKey];
         }

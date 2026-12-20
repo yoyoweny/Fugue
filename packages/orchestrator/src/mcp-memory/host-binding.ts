@@ -82,8 +82,9 @@ export function resolveAgentMemoryClearanceTiers(
     candidateAgentModel && (!agent || candidateAgentModel.id === agent.modelId)
       ? candidateAgentModel
       : undefined;
-  const effectiveTrustDomain =
-    matchedAgentModel?.trustDomain ?? resolveLowestTrustDomainForModelId(state, modelId);
+  const effectiveTrustDomain = matchedAgentModel
+    ? (matchedAgentModel.trustDomain ?? 'public_cloud')
+    : resolveLowestTrustDomainForModelId(state, modelId);
   const profileTiers = resolveAllowedClearanceTiers(effectiveTrustDomain);
   if (engineType !== 'native') {
     const bridgeCap = new Set<AccessClearanceTier>(resolveAllowedClearanceTiers('external_bridge'));

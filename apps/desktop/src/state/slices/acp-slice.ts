@@ -157,6 +157,7 @@ export async function configureAcpAgent(
           }
         };
       }
+      flushPendingConvergentAcpRefresh(ctx);
       throw err;
     }
     if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== myEpoch) {
@@ -275,8 +276,17 @@ export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: strin
   const isLive = state.connectionMode === 'live' && Boolean(client);
   let resolvedId = normId || cleanId;
   if (isLive && client) {
-    const res = await client.removeCustomAcpAgent({ id: cleanId });
-    if (!res.ok) return false;
+    let res: { ok: boolean; id?: string };
+    try {
+      res = await client.removeCustomAcpAgent({ id: cleanId });
+    } catch (err) {
+      flushPendingConvergentAcpRefresh(ctx);
+      throw err;
+    }
+    if (!res.ok) {
+      flushPendingConvergentAcpRefresh(ctx);
+      return false;
+    }
     if (typeof res.id === 'string' && res.id.trim().length > 0) resolvedId = res.id.trim();
     if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== myEpoch) {
       if (!ctx.isDisposed()) scheduleConvergentAcpRefresh(ctx);

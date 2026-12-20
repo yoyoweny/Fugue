@@ -63,12 +63,12 @@ export function stageItemIfChanged(
   const digest = deleted ? '__deleted__' : computePayloadDigest(payload);
   if (
     !deleted &&
-    meta.itemDigests[composite] === digest &&
+    (Object.hasOwn(meta.itemDigests, composite) ? meta.itemDigests[composite] : undefined) === digest &&
     !outbox.pendingItemOutbox.has(composite)
   ) {
     return;
   }
-  if (deleted && !(composite in meta.itemDigests) && !(composite in meta.itemVersions)) {
+  if (deleted && !Object.hasOwn(meta.itemDigests, composite) && !Object.hasOwn(meta.itemVersions, composite)) {
     return;
   }
 
@@ -77,7 +77,7 @@ export function stageItemIfChanged(
     calibratedTsMs,
     deviceId: meta.deviceId
   };
-  const existingStamp = meta.itemVersions[composite];
+  const existingStamp = Object.hasOwn(meta.itemVersions, composite) ? meta.itemVersions[composite] : undefined;
   if (existingStamp && compareLwwTimestamps(stamp, existingStamp) <= 0) {
     stamp.calibratedTsMs = existingStamp.calibratedTsMs + 1;
     stateStore.bumpLastIssuedCalibratedTsMs(stamp.calibratedTsMs);
