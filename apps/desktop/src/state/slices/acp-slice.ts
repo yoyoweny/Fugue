@@ -66,6 +66,8 @@ export async function refreshAcpAgents(
       Array.isArray(res?.agents) && res.agents.length > 0
         ? res.agents
         : defaultAcpAgentDescriptors();
+    lastConvergentRefreshEpoch.set(ctx, startEpoch);
+    pendingConvergentAcpRefresh.delete(ctx);
     ctx.setState((prev) => ({
       ...prev,
       acpAgents: next,
@@ -76,35 +78,34 @@ export async function refreshAcpAgents(
   return state.acpAgents;
 }
 
-function scheduleConvergentAcpRefresh(ctx: WorkbenchStoreContext): void {
+const pendingConvergentAcpRefresh = new WeakSet<WorkbenchStoreContext>();
+const lastConvergentRefreshEpoch = new WeakMap<WorkbenchStoreContext, number>();
+
+export function scheduleConvergentAcpRefresh(ctx: WorkbenchStoreContext): void {
+  if (ctx.isDisposed()) { pendingConvergentAcpRefresh.delete(ctx); return; }
+  pendingConvergentAcpRefresh.add(ctx);
   const client = ctx.getClient();
-  if (
-    !client ||
-    typeof client.listAcpAgents !== 'function' ||
-    ctx.isDisposed() ||
-    ctx.getState().connectionMode !== 'live'
-  ) {
-    return;
-  }
+  if (!client || typeof client.listAcpAgents !== 'function' || ctx.getState().connectionMode !== 'live') return;
   const refreshEpoch = ctx.getAcpMutationEpoch();
   void client
     .listAcpAgents({ probeNow: false })
     .then((refreshed) => {
-      if (
-        ctx.isDisposed() ||
-        ctx.getAcpMutationEpoch() !== refreshEpoch ||
-        !Array.isArray(refreshed?.agents) ||
-        refreshed.agents.length === 0
-      ) {
+      if (ctx.isDisposed()) { pendingConvergentAcpRefresh.delete(ctx); return; }
+      const currentEpoch = ctx.getAcpMutationEpoch();
+      if (currentEpoch !== refreshEpoch) {
+        if ((lastConvergentRefreshEpoch.get(ctx) ?? -1) < currentEpoch) pendingConvergentAcpRefresh.add(ctx);
         return;
       }
-      ctx.setState((prev) => ({
-        ...prev,
-        acpAgents: refreshed.agents,
-        acpHealthById: deriveAcpHealthMap(refreshed.agents)
-      }));
+      if (!Array.isArray(refreshed?.agents) || refreshed.agents.length === 0) return;
+      lastConvergentRefreshEpoch.set(ctx, refreshEpoch);
+      pendingConvergentAcpRefresh.delete(ctx);
+      ctx.setState((prev) => ({ ...prev, acpAgents: refreshed.agents, acpHealthById: deriveAcpHealthMap(refreshed.agents) }));
     })
     .catch(() => undefined);
+}
+
+export function flushPendingConvergentAcpRefresh(ctx: WorkbenchStoreContext): void {
+  if (pendingConvergentAcpRefresh.has(ctx)) scheduleConvergentAcpRefresh(ctx);
 }
 
 export async function configureAcpAgent(
@@ -259,6 +260,7 @@ export async function configureAcpAgent(
         : `Disabled ${updated.displayName}.`
     };
   });
+  flushPendingConvergentAcpRefresh(ctx);
 
   return updated;
 }
@@ -291,6 +293,7 @@ export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: strin
     removed = nextAcpAgents.length !== prev.acpAgents.length;
     return removed ? { ...prev, acpAgents: nextAcpAgents, acpHealthById: deriveAcpHealthMap(nextAcpAgents) } : prev;
   });
+  flushPendingConvergentAcpRefresh(ctx);
   return isLive ? true : removed;
 }
 

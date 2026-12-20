@@ -237,25 +237,11 @@ export class ModelRegistry {
       baseUrl: stored.baseUrl
     });
     this.scopedProfiles.set(scopedKey, stored);
-    const legacy = this.profiles.get(stored.id);
-    const legacyKey = legacy
-      ? buildScopedModelKey({
-          modelId: legacy.id,
-          providerId: legacy.providerId,
-          provider: legacy.provider,
-          dialect: legacy.dialect,
-          baseUrl: legacy.baseUrl
-        })
-      : undefined;
-    // P1-3: Never leave a stale higher-trust profile in unscoped `profiles` when a scoped entry
-    // for the same `modelId` updates or downgrades its `trustDomain`.
-    if (
-      !legacy ||
-      legacyKey === scopedKey ||
-      trustDomainRank(stored.trustDomain) < trustDomainRank(legacy.trustDomain)
-    ) {
-      this.profiles.set(stored.id, stored);
-    }
+    // P2-4: Scan all scoped entries sharing `stored.id` so unscoped `profiles` always
+    // upholds the lowest-trust-domain invariant (matching `remove()`).
+    const sameId = [...this.scopedProfiles.values()].filter((p) => p.id === stored.id);
+    sameId.sort((a, b) => trustDomainRank(a.trustDomain) - trustDomainRank(b.trustDomain));
+    this.profiles.set(stored.id, sameId[0] ?? stored);
     return cloneModelProfile(stored);
   }
 

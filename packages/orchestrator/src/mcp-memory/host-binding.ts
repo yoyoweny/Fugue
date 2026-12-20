@@ -48,12 +48,17 @@ function resolveLowestTrustDomainForModelId(
     ...(state.externalModelRegistry?.get(modelId) ? [state.externalModelRegistry.get(modelId)!] : [])
   ];
   if (candidates.length === 0) return 'public_cloud';
+  let lowest: ModelTrustDomain = 'private_local';
   for (const profile of candidates) {
-    if (profile.trustDomain === 'public_cloud' || profile.trustDomain === 'external_bridge') {
-      return profile.trustDomain;
+    const td = profile.trustDomain ?? 'public_cloud';
+    if (td === 'public_cloud' || td === 'external_bridge') {
+      return td;
+    }
+    if (td === 'enterprise_lan') {
+      lowest = 'enterprise_lan';
     }
   }
-  return candidates[0]!.trustDomain ?? 'public_cloud';
+  return lowest;
 }
 
 export function resolveAgentMemoryClearanceTiers(

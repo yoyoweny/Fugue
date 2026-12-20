@@ -2809,7 +2809,7 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
         .mockImplementationOnce(async () => cfgAPromise)
         .mockImplementationOnce(async () => netErrPromise)
         .mockImplementationOnce(async () => concRmPromise),
-      removeCustomAcpAgent: vi.fn(async (id: string) => ({ ok: true, id })),
+      removeCustomAcpAgent: vi.fn(async ({ id }: { id: string }) => ({ ok: true, id })),
       listAcpAgents: convListAcpSpy
     };
 
@@ -2930,5 +2930,96 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       'thought_level',
       'claude-opus-4-1'
     );
+
+    // 14. R17 P1-1 + P2-2 + P2-3: FIFO concurrent completion converges without zombie `custom-a`, superseded `scanLocalAcpAgents` preserves `acpScanSummary`, and `hydrateAgentHistory` clears stale `acpHandleStateByAgent` when absent!
+    const fifoStore = new WorkbenchStore();
+    const fifoInternal = fifoStore as unknown as {
+      setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      client: unknown;
+      ctx: { hydrateAgentHistory: (projectId: string, agentId: string) => Promise<void> };
+    };
+    const fifoCustomA: AcpAgentDescriptor = { ...freshCustomDesc, id: 'custom-a', engineType: 'acp:custom:custom-a', displayName: 'Custom A' };
+    const fifoCustomB: AcpAgentDescriptor = { ...freshCustomDesc, id: 'custom-b', engineType: 'acp:custom:custom-b', displayName: 'Custom B' };
+    let resolveRmA!: (v: { ok: boolean; id: string }) => void;
+    const rmAPromise = new Promise<{ ok: boolean; id: string }>((res) => { resolveRmA = res; });
+    let resolveCfgB!: (v: { agent: AcpAgentDescriptor }) => void;
+    const cfgBPromise = new Promise<{ agent: AcpAgentDescriptor }>((res) => { resolveCfgB = res; });
+    let resolveList1!: (v: { agents: AcpAgentDescriptor[] }) => void;
+    const list1Promise = new Promise<{ agents: AcpAgentDescriptor[] }>((res) => { resolveList1 = res; });
+    const fifoListSpy = vi.fn()
+      .mockImplementationOnce(async () => list1Promise)
+      .mockImplementationOnce(async () => ({ agents: [...makeAcpAgents(), fifoCustomB] }));
+
+    fifoInternal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpAgents: [...makeAcpAgents(), fifoCustomA]
+    }));
+    fifoInternal.client = {
+      removeCustomAcpAgent: vi.fn(async () => rmAPromise),
+      configureAcpAgent: vi.fn(async () => cfgBPromise),
+      listAcpAgents: fifoListSpy
+    };
+    // 14a. FIFO completion: M1 (remove custom-a) finishes FIRST -> triggers refresh #1 -> M2 (configure custom-b) finishes SECOND & commits -> pending convergent refresh re-triggers refresh #2 -> final state is `[builtin, custom-b]` with ZERO zombie `custom-a`!
+    const m1RemoveA = fifoStore.removeCustomAcpAgent('custom-a');
+    const m2CfgB = fifoStore.configureAcpAgent({ id: 'custom-b', presetId: 'custom', command: 'custom-b-cli', enabled: true });
+    resolveRmA({ ok: true, id: 'custom-a' });
+    expect(await m1RemoveA).toBe(true);
+    expect(fifoListSpy).toHaveBeenCalledTimes(1);
+    resolveCfgB({ agent: fifoCustomB });
+    await m2CfgB;
+    expect(fifoListSpy).toHaveBeenCalledTimes(2);
+    resolveList1({ agents: [...makeAcpAgents(), fifoCustomA] });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fifoStore.getSnapshot().acpAgents.some((a) => a.id === 'custom-b')).toBe(true);
+    expect(fifoStore.getSnapshot().acpAgents.some((a) => a.id === 'custom-a')).toBe(false);
+
+    // 14b. P2-2: Superseded `scanLocalAcpAgents` does NOT overwrite `acpScanSummary`
+    let resolveScanR17!: (v: { agents: AcpAgentDescriptor[]; probedAt: number }) => void;
+    const scanR17Promise = new Promise<{ agents: AcpAgentDescriptor[]; probedAt: number }>((res) => { resolveScanR17 = res; });
+    fifoInternal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpScanning: false,
+      acpScanSummary: { probedAt: 111, readyCount: 1, authRequiredAgents: [] }
+    }));
+    fifoInternal.client = {
+      probeAcpAgents: vi.fn(async () => scanR17Promise),
+      configureAcpAgent: vi.fn(async () => ({ agent: fifoCustomB })),
+      listAcpAgents: vi.fn(async () => ({ agents: [...makeAcpAgents(), fifoCustomB] }))
+    };
+    const r17ScanP = fifoStore.scanLocalAcpAgents();
+    await fifoStore.configureAcpAgent({ id: 'custom-b', presetId: 'custom', command: 'custom-b-cli', enabled: true });
+    resolveScanR17({ agents: makeAcpAgents(), probedAt: 999 });
+    await r17ScanP;
+    expect(fifoStore.getSnapshot().acpScanSummary?.probedAt).toBe(111);
+
+    // 14c. P2-3: `hydrateAgentHistory` clears stale `acpHandleStateByAgent[agentId]` when `history.acpHandleState` is absent
+    fifoInternal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpHandleStateByAgent: {
+        ...prev.acpHandleStateByAgent,
+        'ag-r17-stale': {
+          engineType: 'acp:dsh',
+          warm: true,
+          availableModels: [{ modelId: 'deepseek-v3.2', name: 'DeepSeek V3.2' }],
+          configOptions: []
+        }
+      }
+    }));
+    fifoInternal.client = {
+      getSessionHistory: vi.fn(async () => ({
+        messages: [],
+        inspectorTurns: [],
+        pendingApprovals: [],
+        latestSeq: 12
+      }))
+    };
+    await fifoInternal.ctx.hydrateAgentHistory(GENERAL_PROJECT_ID, 'ag-r17-stale');
+    expect(fifoStore.getSnapshot().acpHandleStateByAgent['ag-r17-stale']).toBeUndefined();
+    fifoStore.dispose();
   });
 });

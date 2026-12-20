@@ -6,7 +6,12 @@ import {
   type AcpSessionHandleState,
   type AgentEngineType
 } from '@fugue/protocol';
-import { deriveAcpAgentHealth, deriveAcpHealthMap } from './acp-slice';
+import {
+  deriveAcpAgentHealth,
+  deriveAcpHealthMap,
+  flushPendingConvergentAcpRefresh,
+  scheduleConvergentAcpRefresh
+} from './acp-slice';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID, type AcpScanSummary } from './types';
 
@@ -354,10 +359,10 @@ export async function scanLocalAcpAgents(
           ? {}
           : {
               acpAgents: nextAgents,
-              acpHealthById: healthMap
+              acpHealthById: healthMap,
+              acpScanSummary: summary
             }),
         acpScanning: false,
-        acpScanSummary: summary,
         generalPreferences: nextGeneralPrefs,
         ...(!superseded && picked && pickedModelId
           ? { lastSelectedEngine: { engineType: picked.engineType, modelId: pickedModelId } }
@@ -366,12 +371,10 @@ export async function scanLocalAcpAgents(
       };
     });
 
-    if (superseded && prevState.connectionMode === 'live' && client && !ctx.isDisposed()) {
-      const refreshEpoch = ctx.getAcpMutationEpoch();
-      void client.listAcpAgents({ probeNow: false }).then((refreshed) => {
-        if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== refreshEpoch || !Array.isArray(refreshed?.agents) || refreshed.agents.length === 0) return;
-        ctx.setState((prev) => ({ ...prev, acpAgents: refreshed.agents, acpHealthById: deriveAcpHealthMap(refreshed.agents) }));
-      }).catch(() => undefined);
+    if (superseded) {
+      scheduleConvergentAcpRefresh(ctx);
+    } else {
+      flushPendingConvergentAcpRefresh(ctx);
     }
 
     ctx.scheduleWorkspaceSnapshotPersist();

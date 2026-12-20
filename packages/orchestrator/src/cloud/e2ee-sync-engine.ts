@@ -303,12 +303,7 @@ export class CloudE2eeSyncEngine {
   }
 
   notifyLocalMutation(): void {
-    if (
-      this.deps.isClosed() ||
-      !this.unlockedE2ee ||
-      !this.deps.httpClient.safeGetCloudSession() ||
-      this.deltaEndpointSupported === false
-    ) {
+    if (this.deps.isClosed() || !this.unlockedE2ee || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) {
       return;
     }
     void this.runSerializedSync(async () => {
@@ -338,12 +333,7 @@ export class CloudE2eeSyncEngine {
   }
 
   private flushRealtimeOutboxIfUnlocked(): void {
-    if (
-      this.deps.isClosed() ||
-      !this.unlockedE2ee ||
-      !this.deps.httpClient.safeGetCloudSession() ||
-      this.deltaEndpointSupported === false
-    ) {
+    if (this.deps.isClosed() || !this.unlockedE2ee || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) {
       return;
     }
     void this.runSerializedSync(async () => {
@@ -376,18 +366,22 @@ export class CloudE2eeSyncEngine {
       const minSeq = uniqueSeqs[0];
       const maxSeq = uniqueSeqs[uniqueSeqs.length - 1];
       const hasInternalGap = uniqueSeqs.some((seq, i) => i > 0 && seq > uniqueSeqs[i - 1]! + 1);
+      const hasLeadingOrInternalGap = (minSeq !== undefined && minSeq > meta.syncCursorSeq + 1) || hasInternalGap;
+      const isEmptyHigherSeq = uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq;
+      if (hasLeadingOrInternalGap || isEmptyHigherSeq) {
+        await this.pullAndApplyDeltasInternal().catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
+        await this.persistDeltaSyncMetadata();
+        return;
+      }
       const { hasRetryableFailure } = await this.applyBatch(items, events);
       if (hasRetryableFailure) {
         this.deps.setLastError('CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED');
         await this.persistDeltaSyncMetadata();
         return;
       }
-      const hasGap =
-        (minSeq !== undefined && minSeq > meta.syncCursorSeq + 1) ||
-        hasInternalGap ||
-        (maxSeq !== undefined && typeof frame.latestSeq === 'number' && maxSeq < frame.latestSeq) ||
-        (uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq);
-      if (hasGap) {
+      if (maxSeq !== undefined && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq && maxSeq < frame.latestSeq) {
+        if (maxSeq > meta.syncCursorSeq) meta.syncCursorSeq = maxSeq;
+        await this.persistDeltaSyncMetadata();
         await this.pullAndApplyDeltasInternal().catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
       } else if (typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq) {
         meta.syncCursorSeq = frame.latestSeq;

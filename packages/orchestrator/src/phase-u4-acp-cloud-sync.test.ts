@@ -6761,6 +6761,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         if (failR15Once) { failR15Once = false; throw new Error('VAULT_LOCKED: live frame fail'); }
         return origR15Import(snap);
       };
+      r15State.current.syncCursorSeq = 8;
       r15SyncEngine.handleIncomingSyncDeltaFrame({
         type: 'sync.delta',
         sourceDeviceId: 'dev-remote-r15',
@@ -6770,7 +6771,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         events: []
       });
       await (r15SyncEngine as unknown as { syncQueue: Promise<void> }).syncQueue;
-      expect(r15State.current.syncCursorSeq).toBe(0);
+      expect(r15State.current.syncCursorSeq).toBe(8);
       expect(r15LastErr).toBe('CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED');
       await r15SyncEngine.syncNow();
       expect(r15State.current.syncCursorSeq).toBe(9);
@@ -7004,16 +7005,19 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         const gVault = new LocalProviderVault({ dataDir: gDir });
         const gState = new CloudStateStore(join(gDir, 'cloud.json'), 'https://cloud.example.test', () => 940_000);
         let pullCalls = 0;
+        const observedAfterSeqs: number[] = [];
         const gHttp = {
           safeGetCloudSession: () => ({ userId: 'u1', accessToken: 'tok', email: 'u@example.test', provider: 'email' as const, expiresAt: Date.now() + 60_000 }),
           calibrateClock: async () => 0,
           requestJson: async <T,>(req: { path: string }): Promise<T> => {
             if (req.path.startsWith('/v1/delta/pull')) {
               pullCalls += 1;
+              const afterSeq = Number(new URL(`https://cloud.example.test${req.path}`).searchParams.get('afterSeq') ?? '0');
+              observedAfterSeqs.push(afterSeq);
               return {
                 latestSeq: 3,
                 hasMore: false,
-                items: [gapItem1, gapItem2, gapItem3],
+                items: [gapItem1, gapItem2, gapItem3].filter((it) => it.seq > afterSeq),
                 events: []
               } as unknown as T;
             }
@@ -7049,23 +7053,157 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           events: []
         });
         await (gEngine as unknown as { syncQueue: Promise<void> }).syncQueue;
-        return { pullCalls, cursor: gState.current.syncCursorSeq, accounts: gVault.exportSyncCredentials().accounts };
+        return { pullCalls, observedAfterSeqs, cursor: gState.current.syncCursorSeq, accounts: gVault.exportSyncCredentials().accounts };
       };
-      // 36a: Trailing gap (seq 1 received, latestSeq 3) -> triggers pull & backfills seq 2 + seq 3
+      // 36a: Trailing gap (seq 1 received, latestSeq 3) -> persists cursor=1, pulls afterSeq=1 & backfills seq 2 + seq 3
       const trailRes = await runGapCase('trailing', [gapItem1], 3);
       expect(trailRes.pullCalls).toBe(1);
+      expect(trailRes.observedAfterSeqs).toEqual([1]);
       expect(trailRes.cursor).toBe(3);
       expect(trailRes.accounts['gap-p2']?.apiKey).toBe('sk-r16-gap-2');
       expect(trailRes.accounts['gap-p3']?.apiKey).toBe('sk-r16-gap-3');
-      // 36b: Internal gap (seq 1 & seq 3 received, seq 2 missing) -> triggers pull & backfills seq 2
+      // 36b: Internal gap (seq 1 & seq 3 received, seq 2 missing) -> skips pre-apply, pulls afterSeq=0 & backfills seq 2
       const internalRes = await runGapCase('internal', [gapItem1, gapItem3], 3);
       expect(internalRes.pullCalls).toBe(1);
+      expect(internalRes.observedAfterSeqs).toEqual([0]);
       expect(internalRes.cursor).toBe(3);
       expect(internalRes.accounts['gap-p2']?.apiKey).toBe('sk-r16-gap-2');
       // 36c: Contiguous frame (seq 1 & seq 2, latestSeq 2) -> skips pull and advances cursor
       const contigRes = await runGapCase('contiguous', [gapItem1, gapItem2], 2);
       expect(contigRes.pullCalls).toBe(0);
       expect(contigRes.cursor).toBe(2);
+
+      // 36d. R17 P1-2: Leading gap & internal gap frames containing `message.user` + `conversation.deleted` + `conversation_meta (deleted:true)` NEVER resurrect deleted conversations or re-push them via `enqueueLocalStateDiffs`!
+      for (const mode of ['leading', 'internal'] as const) {
+        const dDir = join(root, `r17-del-gap-${mode}`);
+        await mkdir(dDir, { recursive: true });
+        const dOrch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+        await dOrch.ensureGeneralWorkspace(join(dDir, 'ws'));
+        const dVault = new LocalProviderVault({ dataDir: dDir });
+        const dSettings = new RuntimeSettingsStore({ dataDir: dDir, filePath: 'runtime-settings.json' });
+        const dSkills = new SkillsManager({ dataDir: dDir, resolveProjectWorkspaceRoot: () => dDir });
+        const dState = new CloudStateStore(join(dDir, 'cloud.json'), 'https://cloud.example.test', () => 941_000);
+        const convId = `conv-r17-del-${mode}`;
+        const seq1MsgEv = {
+          seq: 1,
+          eventId: `ev-r17-msg-${mode}`,
+          conversationId: convId,
+          eventType: 'message.user' as const,
+          calibratedTsMs: 941_001,
+          deviceId: 'dev-remote-r17',
+          envelope: encryptE2eeEnvelope({
+            payload: { conversationId: convId, messageId: `m-r17-${mode}`, role: 'user', text: 'before delete', calibratedTsMs: 941_001 },
+            key: r15Key.key,
+            kdfSaltBase64: r15Key.kdfSaltBase64,
+            keyFingerprint: r15Key.keyFingerprint,
+            revision: 1,
+            deviceId: 'dev-remote-r17',
+            now: 941_001
+          })
+        };
+        const seq2DelEv = {
+          seq: 2,
+          eventId: `ev-r17-del-${mode}`,
+          conversationId: convId,
+          eventType: 'conversation.deleted' as const,
+          calibratedTsMs: 941_002,
+          deviceId: 'dev-remote-r17',
+          envelope: encryptE2eeEnvelope({
+            payload: { conversationId: convId, deletedAtMs: 941_002 },
+            key: r15Key.key,
+            kdfSaltBase64: r15Key.kdfSaltBase64,
+            keyFingerprint: r15Key.keyFingerprint,
+            revision: 1,
+            deviceId: 'dev-remote-r17',
+            now: 941_002
+          })
+        };
+        const seq3DelMeta = {
+          seq: 3,
+          itemKind: 'conversation_meta' as const,
+          itemKey: convId,
+          deleted: true,
+          calibratedTsMs: 941_003,
+          deviceId: 'dev-remote-r17',
+          envelope: encryptE2eeEnvelope({
+            payload: { conversationId: convId, deleted: true, updatedAtMs: 941_003 },
+            key: r15Key.key,
+            kdfSaltBase64: r15Key.kdfSaltBase64,
+            keyFingerprint: r15Key.keyFingerprint,
+            revision: 1,
+            deviceId: 'dev-remote-r17',
+            now: 941_003
+          })
+        };
+        let delPullCalls = 0;
+        const dHttp = {
+          safeGetCloudSession: () => ({ userId: 'u1', accessToken: 'tok', email: 'u@example.test', provider: 'email' as const, expiresAt: Date.now() + 60_000 }),
+          calibrateClock: async () => 0,
+          requestJson: async <T,>(req: { path: string }): Promise<T> => {
+            if (req.path.startsWith('/v1/delta/pull')) {
+              delPullCalls += 1;
+              const afterSeq = Number(new URL(`https://cloud.example.test${req.path}`).searchParams.get('afterSeq') ?? '0');
+              return {
+                latestSeq: 3,
+                hasMore: false,
+                items: [seq3DelMeta].filter((i) => i.seq > afterSeq),
+                events: [seq1MsgEv, seq2DelEv].filter((e) => e.seq > afterSeq)
+              } as unknown as T;
+            }
+            throw new Error(`Unexpected del-gap path: ${req.path}`);
+          }
+        } as unknown as CloudHttpClient;
+        const dEngine = new CloudE2eeSyncEngine({
+          orchestrator: dOrch,
+          providerVault: dVault,
+          runtimeSettings: dSettings,
+          skillsManager: dSkills,
+          stateStore: dState,
+          httpClient: dHttp,
+          isClosed: () => false,
+          setLastError: () => {},
+          ensureRelayConnected: async () => {},
+          buildStatusSnapshot: async () => ({
+            connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: true, hostRelayEnabled: false, onlineDevices: []
+          }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+        });
+        (dEngine as unknown as { unlockedE2ee: unknown }).unlockedE2ee = {
+          passphrase: 'r15-frame-pass',
+          key: r15Key.key,
+          kdfSaltBase64: r15Key.kdfSaltBase64,
+          keyFingerprint: r15Key.keyFingerprint
+        };
+        try {
+          dEngine.handleIncomingSyncDeltaFrame({
+            type: 'sync.delta',
+            sourceDeviceId: 'dev-remote-r17',
+            latestSeq: 3,
+            serverTimeMs: 941_010,
+            items: [seq3DelMeta],
+            events: mode === 'leading' ? [seq2DelEv] : [seq1MsgEv]
+          });
+          await (dEngine as unknown as { syncQueue: Promise<void> }).syncQueue;
+          expect(delPullCalls).toBe(1);
+          expect(dState.current.syncCursorSeq).toBe(3);
+          expect(dOrch.store.getAgent(convId)).toBeUndefined();
+          const outboxCheck: DeltaOutboxBuffers = {
+            pendingItemOutbox: new Map(),
+            pendingEventOutbox: [],
+            pendingOutboxEventIds: new Set()
+          };
+          await enqueueLocalStateDiffs({
+            orchestrator: dOrch,
+            providerVault: dVault,
+            runtimeSettings: dSettings,
+            skillsManager: dSkills,
+            stateStore: dState,
+            outbox: outboxCheck
+          });
+          expect(outboxCheck.pendingItemOutbox.has(`conversation_meta:${convId}`)).toBe(false);
+        } finally {
+          dOrch.close();
+        }
+      }
 
       // 37. R16 P2-3: Disk reload rejects non-string `id` and non-string `engineType` entries in `runtime-settings.json`
       await writeFile(
@@ -7127,6 +7265,154 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       releaseDesc();
       await expect(midDescP).rejects.toThrow(/concurrently removed/i);
       expect(r16DescSettings.getStoredAcpAgent('mid-desc')).toBeUndefined();
+
+      // 39. R17 P2-1 + P2-4 + P2-5: Concurrent non-deletion edit during `toAcpAgentDescriptor` returns newer descriptor (not stale), `ModelRegistry.registerScoped` maintains lowest-trust invariant across all same-ID scoped entries, and `resolveAgentMemoryClearanceTiers` treats `undefined` `trustDomain` as `'public_cloud'`!
+      let markInEditDesc!: () => void;
+      const inEditDescP = new Promise<void>((r) => { markInEditDesc = r; });
+      let releaseEditDesc!: () => void;
+      const editDescGate = new Promise<void>((r) => { releaseEditDesc = r; });
+      let pausedFirstEdit = false;
+      const r17EditHostProxy = new Proxy(host, {
+        get(target, prop, receiver) {
+          if (prop === 'probeBridgeStatus') {
+            return async (engineType: string, probeNow?: boolean) => {
+              if (engineType === 'acp:custom:edit-race' && !pausedFirstEdit) {
+                pausedFirstEdit = true;
+                markInEditDesc();
+                await editDescGate;
+              }
+              return origProbeBridge(engineType as Parameters<typeof origProbeBridge>[0], probeNow);
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        }
+      });
+      const r17EditCtrl = createDaemonAcpController({
+        runtimeSettings: r16DescSettings,
+        sessionHost: r17EditHostProxy,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {}
+      });
+      const oldEditP = r17EditCtrl.configureAgent({
+        id: 'edit-race',
+        presetId: 'custom',
+        displayName: 'Edit Race',
+        enabled: true,
+        command: 'edit-cli',
+        defaultModel: 'old-model',
+        probeNow: false
+      });
+      await inEditDescP;
+      const newEditRes = await r17EditCtrl.configureAgent({
+        id: 'edit-race',
+        presetId: 'custom',
+        displayName: 'Edit Race',
+        enabled: true,
+        command: 'edit-cli',
+        defaultModel: 'new-model',
+        probeNow: false
+      });
+      releaseEditDesc();
+      const oldEditRes = await oldEditP;
+      expect(newEditRes.defaultModel).toBe('new-model');
+      expect(oldEditRes.defaultModel).toBe('new-model');
+
+      // P2-4: `registerScoped` upgrading one scoped entry to `private_local` keeps unscoped `get()` at `public_cloud` while another same-ID scoped entry remains `public_cloud`
+      const regR17 = new ModelRegistry();
+      regR17.registerScoped({
+        id: 'shared-r17',
+        displayName: 'Account A Public',
+        provider: 'openai-compat',
+        providerId: 'acct-a',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'public_cloud'
+      });
+      regR17.registerScoped({
+        id: 'shared-r17',
+        displayName: 'Account B Public',
+        provider: 'openai-compat',
+        providerId: 'acct-b',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'public_cloud'
+      });
+      regR17.registerScoped({
+        id: 'shared-r17',
+        displayName: 'Account A Upgraded Local',
+        provider: 'openai-compat',
+        providerId: 'acct-a',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'private_local'
+      });
+      expect(regR17.get('shared-r17')?.trustDomain).toBe('public_cloud');
+
+      // P2-5: `resolveAgentMemoryClearanceTiers` treats candidate with `trustDomain: undefined` as `'public_cloud'` (fail-closed)
+      const p25Orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      await p25Orch.ensureGeneralWorkspace(join(root, 'r17-p25-ws'));
+      const p25Host = new AgentSessionHost({
+        orchestrator: p25Orch,
+        enableBridgeFallbackToNative: false,
+        modelRegistry: {
+          get: () => undefined,
+          listById: (id: string) =>
+            id === 'undef-td-model'
+              ? ([
+                  {
+                    id: 'undef-td-model',
+                    displayName: 'Local Entry',
+                    provider: 'openai-compat',
+                    dialect: 'openai-standard',
+                    maxContextWindow: 128_000,
+                    effectiveContextLimit: 64_000,
+                    maxOutputTokens: 4_096,
+                    capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+                    trustDomain: 'private_local'
+                  },
+                  {
+                    id: 'undef-td-model',
+                    displayName: 'Missing TrustDomain Entry',
+                    provider: 'openai-compat',
+                    dialect: 'openai-standard',
+                    maxContextWindow: 128_000,
+                    effectiveContextLimit: 64_000,
+                    maxOutputTokens: 4_096,
+                    capabilities: { tools: true, thinking: false, vision: false, promptCaching: false }
+                  }
+                ] as ModelProfile[])
+              : []
+        }
+      });
+      try {
+        const p25Agent = await p25Orch.createAgent({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          displayName: 'P25 Fail-Closed',
+          engineType: 'native',
+          modelId: 'undef-td-model',
+          isolationMode: 'shared_tree'
+        });
+        const p25Tiers = resolveAgentMemoryClearanceTiers(
+          (p25Host as unknown as { state: Parameters<typeof resolveAgentMemoryClearanceTiers>[0] }).state,
+          GENERAL_WORKSPACE_PROJECT_ID,
+          p25Agent.agentId,
+          'native'
+        );
+        expect(p25Tiers).toEqual(['public', 'internal']);
+      } finally {
+        p25Host.close();
+        p25Orch.close();
+      }
     } finally {
       host.close();
       orch.close();

@@ -108,6 +108,19 @@ export async function hydrateAgentHistory(
             : latestTurn?.id
           : prev.selectedInspectorTurnId;
 
+      const canSyncHandleState =
+        !startedDuringConfigMutation &&
+        !hasInFlightAgentConfigMutation(agentId) &&
+        getAgentConfigMutationEpoch(agentId) === startConfigEpoch;
+      const matchedAgent = prev.agents.find((a) => a.agentId === agentId);
+      const nextAcpHandleStateByAgent = !canSyncHandleState
+        ? prev.acpHandleStateByAgent
+        : history.acpHandleState
+          ? !matchedAgent || matchedAgent.engineType === history.acpHandleState.engineType
+            ? { ...prev.acpHandleStateByAgent, [agentId]: history.acpHandleState }
+            : prev.acpHandleStateByAgent
+          : omitRecordKey(prev.acpHandleStateByAgent, agentId);
+
       return {
         ...prev,
         lastSeenSeqByProject: {
@@ -126,20 +139,7 @@ export async function hydrateAgentHistory(
               }
             }
           : {}),
-        ...(history.acpHandleState &&
-        !startedDuringConfigMutation &&
-        !hasInFlightAgentConfigMutation(agentId) &&
-        getAgentConfigMutationEpoch(agentId) === startConfigEpoch &&
-        (!prev.agents.some((a) => a.agentId === agentId) ||
-          prev.agents.find((a) => a.agentId === agentId)?.engineType ===
-            history.acpHandleState.engineType)
-          ? {
-              acpHandleStateByAgent: {
-                ...prev.acpHandleStateByAgent,
-                [agentId]: history.acpHandleState
-              }
-            }
-          : {}),
+        acpHandleStateByAgent: nextAcpHandleStateByAgent,
         selectedInspectorTurnId: nextSelectedTurnId
       };
     });

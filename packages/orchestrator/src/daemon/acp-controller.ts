@@ -313,12 +313,6 @@ export function createDaemonAcpController(deps: {
         throw err;
       }
       if (saved.id !== validated.id) configGen = bumpProbeGen(saved.id);
-      const throwIfRemoved = (): void => {
-        if (isRemovingAgent(saved.id) || !deps.runtimeSettings.getStoredAcpAgent(saved.id)) {
-          deps.onCapabilitiesChanged();
-          throw new OrchestratorValidationError(`ACP agent "${saved.id}" was concurrently removed.`);
-        }
-      };
       const abortIfStale = async (): Promise<AcpAgentDescriptor | undefined> => {
         if (!isProbeStale(saved.id, configGen)) return undefined;
         const latest = await resolveStaleDescriptor(saved.id);
@@ -333,9 +327,9 @@ export function createDaemonAcpController(deps: {
         await deps.sessionHost.unregisterBridge(saved.engineType);
         const staleAfterUnreg = await abortIfStale();
         if (staleAfterUnreg) return staleAfterUnreg;
-        throwIfRemoved();
         const descriptor = await toAcpAgentDescriptor(saved, false);
-        throwIfRemoved();
+        const staleAfterDesc = await abortIfStale();
+        if (staleAfterDesc) return staleAfterDesc;
         deps.onCapabilitiesChanged();
         return descriptor;
       }
@@ -351,15 +345,17 @@ export function createDaemonAcpController(deps: {
         if (probed) { deps.onCapabilitiesChanged(); return probed; }
         const staleAfterProbe = await abortIfStale();
         if (staleAfterProbe) return staleAfterProbe;
-        throwIfRemoved();
         const descriptor = await toAcpAgentDescriptor(saved, false);
-        throwIfRemoved();
+        const staleAfterDesc = await abortIfStale();
+        if (staleAfterDesc) return staleAfterDesc;
         deps.onCapabilitiesChanged();
         return descriptor;
       }
-      throwIfRemoved();
+      const staleBeforeDesc = await abortIfStale();
+      if (staleBeforeDesc) return staleBeforeDesc;
       const descriptor = await toAcpAgentDescriptor(saved, false);
-      throwIfRemoved();
+      const staleAfterDesc = await abortIfStale();
+      if (staleAfterDesc) return staleAfterDesc;
       deps.onCapabilitiesChanged();
       return descriptor;
     },

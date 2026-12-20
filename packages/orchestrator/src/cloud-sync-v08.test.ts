@@ -166,10 +166,15 @@ function createInMemoryV08DeltaCloudHub(options?: { serverTimeFn?: () => number 
     if (items.length === 0 && events.length === 0) {
       return;
     }
+    const frameLatestSeq = Math.max(
+      latestSeq,
+      ...items.map((i) => i.seq),
+      ...events.map((e) => e.seq)
+    );
     const frame = JSON.stringify({
       type: 'sync.delta',
       serverTimeMs: serverNow(),
-      latestSeq,
+      latestSeq: frameLatestSeq,
       sourceDeviceId,
       ...(items.length > 0 ? { items } : {}),
       ...(events.length > 0 ? { events } : {})
@@ -700,8 +705,9 @@ describe('Fugue v0.8.0 Lock-Free Calibrated-Millisecond Delta Sync & Zero-Accoun
         prefRecordOnHub.envelope.kdfSaltBase64
       );
       const staleTs = authoritativeServerClockMs - 20_000;
+      const nextSeqBase = Math.max(statusA.status.syncCursorSeq ?? 0, prefRecordOnHub.seq);
       const staleItem: CloudSyncItemRecord = {
-        seq: 999,
+        seq: nextSeqBase + 1,
         itemKind: 'preference',
         itemKey: 'general',
         calibratedTsMs: staleTs,
@@ -735,7 +741,7 @@ describe('Fugue v0.8.0 Lock-Free Calibrated-Millisecond Delta Sync & Zero-Accoun
       // A genuinely newer packet (T + 30s) DOES win LWW in real time!
       const newerTs = authoritativeServerClockMs + 30_000;
       const newerItem: CloudSyncItemRecord = {
-        seq: 1000,
+        seq: nextSeqBase + 2,
         itemKind: 'preference',
         itemKey: 'general',
         calibratedTsMs: newerTs,
