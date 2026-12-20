@@ -138,6 +138,7 @@ export interface GatewayKnowledgeEmbeddingController {
   updateConfig(
     params: KbUpdateEmbeddingConfigRpcParams
   ): Promise<KbUpdateEmbeddingConfigRpcResult>;
+  refresh?(): KbGetEmbeddingConfigRpcResult;
   getActiveEmbedder(): EmbeddingProvider;
 }
 

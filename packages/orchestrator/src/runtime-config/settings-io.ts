@@ -96,8 +96,8 @@ export function loadSettings(filePath: string): PersistedRuntimeSettings {
   if (obj.acpAgents && typeof obj.acpAgents === 'object' && !Array.isArray(obj.acpAgents)) {
     const rawAcp = obj.acpAgents as Record<string, unknown>;
     const normalizedAcp: Record<string, StoredAcpAgentConfig> = {};
-    for (const entry of Object.values(rawAcp)) {
-      const normalized = normalizeStoredAcpAgent(entry);
+    for (const [entryKey, entry] of Object.entries(rawAcp)) {
+      const normalized = normalizeStoredAcpAgent(entry, entryKey);
       if (normalized) {
         normalizedAcp[normalized.id] = normalized;
       }

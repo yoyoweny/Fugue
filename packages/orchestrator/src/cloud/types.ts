@@ -15,8 +15,16 @@ import {
   type EventEnvelope,
   type MessageOriginEngineType,
   type PersistedHandoffSummary,
-  type ProviderModelConfigItem
+  type ProviderModelConfigItem,
+  type ReasoningEffortLevel
 } from '@fugue/protocol';
+
+export interface StandaloneAgentConfigSyncEvent {
+  agentId: string;
+  prevModelId: string;
+  nextModelId: string;
+  reasoningEffort?: ReasoningEffortLevel;
+}
 import {
   OrchestratorValidationError,
   type LocalWorkspaceOrchestrator
@@ -212,8 +220,12 @@ export interface CloudConnectorOptions {
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
   /** Optional callback invoked BEFORE deleting a remotely-deleted standalone agent (evicts warm ACP processes). */
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
+  /** Optional callback invoked when remote `conversation_meta` changes a standalone agent's model or reasoning effort. */
+  onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
   /** Optional callback invoked when remote `sync.delta` upserts or removes a configured model profile. */
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
+  /** Optional callback invoked when remote sync updates or deletes a provider credential. */
+  onProviderCredentialSynced?: (accountId: string, deleted: boolean) => void;
   /** Optional HTTP fetch override for deterministic offline unit/E2E tests. */
   fetchImpl?: CloudFetchLike;
   /** Optional WebSocket factory override for deterministic offline unit/E2E tests. */

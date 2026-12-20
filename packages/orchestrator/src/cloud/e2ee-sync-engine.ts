@@ -33,6 +33,7 @@ import {
   CloudHttpStatusError,
   type CloudKnowledgeClearanceReader,
   type CloudStateCardAnchorAccess,
+  type StandaloneAgentConfigSyncEvent,
   type UnlockedE2eeState
 } from './types.js';
 
@@ -52,7 +53,9 @@ export interface CloudE2eeSyncEngineDeps {
   buildStatusSnapshot: () => Promise<CloudConnectionStatus>;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
+  onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
+  onProviderCredentialSynced?: (accountId: string, deleted: boolean) => void;
 }
 
 export class CloudE2eeSyncEngine {
@@ -178,13 +181,12 @@ export class CloudE2eeSyncEngine {
           activeStandaloneRunText: this.activeStandaloneRunText,
           isAgentRunActive: this.deps.isAgentRunActive,
           onStandaloneSessionSynced: this.deps.onStandaloneSessionSynced,
-          onModelConfigSynced: this.deps.onModelConfigSynced
+          onModelConfigSynced: this.deps.onModelConfigSynced,
+          onProviderCredentialSynced: this.deps.onProviderCredentialSynced
         },
         outbox: this.outbox,
         getUnlockedE2ee: () => this.unlockedE2ee,
-        setUnlockedE2ee: (state) => {
-          this.unlockedE2ee = state;
-        },
+        setUnlockedE2ee: (state) => { this.unlockedE2ee = state; },
         setLastError: this.deps.setLastError,
         buildStatusSnapshot: this.deps.buildStatusSnapshot
       });
@@ -240,27 +242,29 @@ export class CloudE2eeSyncEngine {
       const items = Array.isArray(pullRes.items) ? pullRes.items : [];
       const events = Array.isArray(pullRes.events) ? pullRes.events : [];
 
-      await this.applyBatch(items, events);
+      const { hasRetryableFailure } = await this.applyBatch(items, events);
+      if (hasRetryableFailure) {
+        await this.persistDeltaSyncMetadata({ includeKeyMeta: true }).catch(() => undefined);
+        const msg = 'CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED: Provider vault could not persist synced credential; sync cursor held for retry.';
+        this.deps.setLastError(msg);
+        throw new Error(msg);
+      }
 
       if (typeof pullRes.latestSeq === 'number' && pullRes.latestSeq > meta.syncCursorSeq) {
         meta.syncCursorSeq = pullRes.latestSeq;
       }
-      if (!pullRes.hasMore || (items.length === 0 && events.length === 0)) {
-        break;
-      }
+      if (!pullRes.hasMore || (items.length === 0 && events.length === 0)) break;
     }
   }
 
   private async applyBatch(
     items: readonly CloudSyncItemRecord[],
     events: readonly CloudSyncEventRecord[]
-  ): Promise<void> {
-    await decryptAndApplyDeltaBatch(
+  ): Promise<{ hasRetryableFailure: boolean }> {
+    return decryptAndApplyDeltaBatch(
       {
         getUnlockedE2ee: () => this.unlockedE2ee,
-        setUnlockedE2ee: (state) => {
-          this.unlockedE2ee = state;
-        },
+        setUnlockedE2ee: (state) => { this.unlockedE2ee = state; },
         applyItemsCtx: {
           orchestrator: this.deps.orchestrator,
           providerVault: this.deps.providerVault,
@@ -271,13 +275,16 @@ export class CloudE2eeSyncEngine {
           stateStore: this.deps.stateStore,
           pendingItemOutbox: this.outbox.pendingItemOutbox,
           onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,
-          onModelConfigSynced: this.deps.onModelConfigSynced
+          onStandaloneAgentConfigSynced: this.deps.onStandaloneAgentConfigSynced,
+          onModelConfigSynced: this.deps.onModelConfigSynced,
+          onProviderCredentialSynced: this.deps.onProviderCredentialSynced
         },
         applyEventsCtx: {
           orchestrator: this.deps.orchestrator,
           stateStore: this.deps.stateStore,
           onStandaloneSessionSynced: this.deps.onStandaloneSessionSynced,
-          onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted
+          onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,
+          onStandaloneAgentConfigSynced: this.deps.onStandaloneAgentConfigSynced
         }
       },
       items,

@@ -59,6 +59,7 @@ export class WorkbenchStoreBase {
   protected liveSessionBootstrappedAt = 0;
   protected composerInsertNonce = 0;
   protected updateNoticeNonce = 0;
+  protected acpMutationEpoch = 0;
   protected updaterClient: UpdaterClient;
   protected initialUpdateCheckTimer: ReturnType<typeof setTimeout> | undefined;
   protected periodicUpdateCheckTimer: ReturnType<typeof setInterval> | undefined;
@@ -109,6 +110,8 @@ export class WorkbenchStoreBase {
       },
       nextComposerInsertNonce: () => ++this.composerInsertNonce,
       nextUpdateNoticeNonce: () => ++this.updateNoticeNonce,
+      getAcpMutationEpoch: () => this.acpMutationEpoch,
+      bumpAcpMutationEpoch: () => ++this.acpMutationEpoch,
       isStaleHistoricalEnvelope: (envelope, prevSeq) =>
         this.isStaleHistoricalEnvelope(envelope, prevSeq),
       batcher: this.batcher,

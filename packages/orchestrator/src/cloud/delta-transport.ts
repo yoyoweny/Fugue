@@ -32,10 +32,10 @@ export async function decryptAndApplyDeltaBatch(
   ctx: DeltaBatchContext,
   items: readonly CloudSyncItemRecord[],
   events: readonly CloudSyncEventRecord[]
-): Promise<void> {
+): Promise<{ hasRetryableFailure: boolean }> {
   let unlocked = ctx.getUnlockedE2ee();
   if (!unlocked || (items.length === 0 && events.length === 0)) {
-    return;
+    return { hasRetryableFailure: false };
   }
 
   // Pass 1: Decrypt & authenticate every envelope BEFORE mutating local state so an
@@ -103,8 +103,17 @@ export async function decryptAndApplyDeltaBatch(
     ({ record }) => record.itemKind === 'conversation_plan'
   );
 
+  let hasRetryableFailure = false;
+  const trackedItemsCtx: DeltaApplyItemsContext = {
+    ...ctx.applyItemsCtx,
+    onRetryableFailure: (itemKind, itemKey) => {
+      hasRetryableFailure = true;
+      ctx.applyItemsCtx.onRetryableFailure?.(itemKind, itemKey);
+    }
+  };
+
   for (const { record, payload } of preEventItems) {
-    await applyIncomingLwwItem(ctx.applyItemsCtx, record, payload);
+    await applyIncomingLwwItem(trackedItemsCtx, record, payload);
   }
 
   // Pass 3: Sort conversation events by locale-independent `(calibratedTsMs, deviceId, seq)` and apply idempotently.
@@ -121,11 +130,12 @@ export async function decryptAndApplyDeltaBatch(
 
   // Pass 4: Apply `conversation_state` and `conversation_plan` after `conversation_meta` & events.
   for (const { record, payload } of postEventStateItems) {
-    await applyIncomingLwwItem(ctx.applyItemsCtx, record, payload);
+    await applyIncomingLwwItem(trackedItemsCtx, record, payload);
   }
   for (const { record, payload } of postEventPlanItems) {
-    await applyIncomingLwwItem(ctx.applyItemsCtx, record, payload);
+    await applyIncomingLwwItem(trackedItemsCtx, record, payload);
   }
+  return { hasRetryableFailure };
 }
 
 export interface DeltaOutboxFlushContext {

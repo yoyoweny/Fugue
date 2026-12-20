@@ -43,6 +43,7 @@ export interface LegacyDomainSnapshotContext {
   isAgentRunActive?: (agentId: string) => boolean;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
+  onProviderCredentialSynced?: (accountId: string, deleted: boolean) => void;
 }
 
 const VALID_MESSAGE_ROLES = new Set<CanonicalMessage['role']>(['system', 'user', 'assistant', 'tool']);
@@ -226,9 +227,8 @@ export async function applyDomainSnapshot(
 
   if (domain === 'providers_and_models') {
     if (isRecord(rawPayload.credentials)) {
-      await ctx.providerVault.importSyncCredentials(
-        rawPayload.credentials as { accounts?: Record<string, unknown> }
-      );
+      await ctx.providerVault.importSyncCredentials(rawPayload.credentials as { accounts?: Record<string, unknown> });
+      ctx.onProviderCredentialSynced?.('*', false);
     }
     if (ctx.runtimeSettings && Array.isArray(rawPayload.configuredModels)) {
       for (const item of rawPayload.configuredModels) {

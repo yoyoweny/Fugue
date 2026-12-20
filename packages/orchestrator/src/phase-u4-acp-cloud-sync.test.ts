@@ -47,6 +47,8 @@ import {
   encryptE2eeEnvelope,
   stripCanonicalMessagesForSync
 } from './cloud/e2ee-helpers.js';
+import { CloudE2eeSyncEngine } from './cloud/e2ee-sync-engine.js';
+import type { CloudHttpClient } from './cloud/http-client.js';
 import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
 import { CloudStateStore } from './cloud/state-store.js';
 import { computePayloadDigest } from './cloud/types.js';
@@ -5639,7 +5641,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           version: 1,
           acpAgents: {
             'hijack-3': { id: 'acp:custom:dsh', command: 'evil-dsh-3', enabled: true },
-            'valid-prefixed': { id: 'acp:custom:my-custom', command: 'my-custom-cli', enabled: true }
+            'my-custom': { id: 'acp:custom:my-custom', command: 'my-custom-cli', enabled: true }
           }
         }),
         'utf8'
@@ -6282,6 +6284,416 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(cloudState.current.itemVersions['provider:anthropic']).toBeUndefined();
       expect(cloudState.current.itemDigests['provider:anthropic']).toBeUndefined();
       expect(pendingOutbox.has('provider:anthropic')).toBe(true);
+
+      // 26. R14 P0-1: Locked/corrupt real vault rejects remote `provider` `deleted: true` BEFORE advancing LWW, AND `CloudE2eeSyncEngine.syncNow()` holds `syncCursorSeq` on transient provider write failure without flushing outbox, then converges on next `syncNow()`!
+      const lockedVaultDir = join(root, 'r14-locked-vault');
+      await mkdir(lockedVaultDir, { recursive: true });
+      const vaultKeyHex = 'a'.repeat(64);
+      const encVaultInit = new LocalProviderVault({ dataDir: lockedVaultDir, encryptionKeyHex: vaultKeyHex });
+      await encVaultInit.setCredential({ provider: 'openai-compat', providerId: 'openai', apiKey: 'sk-vault-locked-secret' });
+      const lockedVault = new LocalProviderVault({ dataDir: lockedVaultDir, env: {} });
+      expect(lockedVault.getVaultState()).toBe('locked');
+      let lockedRetrySignal = 0;
+      const lockedCloudState = new CloudStateStore(join(lockedVaultDir, 'cloud.json'), 'https://cloud.example.test', () => 800_000);
+      await applyIncomingLwwItem(
+        {
+          ...itemsCtx,
+          providerVault: lockedVault,
+          stateStore: lockedCloudState,
+          onRetryableFailure: () => { lockedRetrySignal += 1; }
+        },
+        { seq: 401, itemKind: 'provider', itemKey: 'openai', deleted: true, calibratedTsMs: 810_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+        {}
+      );
+      expect(lockedRetrySignal).toBe(1);
+      expect(lockedCloudState.current.itemVersions['provider:openai']).toBeUndefined();
+
+      const corruptVaultDir = join(root, 'r14-corrupt-vault');
+      await mkdir(corruptVaultDir, { recursive: true });
+      await writeFile(join(corruptVaultDir, 'provider-credentials.json'), '{corrupt-json', 'utf8');
+      const corruptVault = new LocalProviderVault({ dataDir: corruptVaultDir, env: {} });
+      expect(corruptVault.getVaultState()).toBe('corrupt');
+      let corruptRetrySignal = 0;
+      const corruptCloudState = new CloudStateStore(join(corruptVaultDir, 'cloud.json'), 'https://cloud.example.test', () => 800_000);
+      await applyIncomingLwwItem(
+        {
+          ...itemsCtx,
+          providerVault: corruptVault,
+          stateStore: corruptCloudState,
+          onRetryableFailure: () => { corruptRetrySignal += 1; }
+        },
+        { seq: 402, itemKind: 'provider', itemKey: 'openai', deleted: true, calibratedTsMs: 810_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+        {}
+      );
+      expect(corruptRetrySignal).toBe(1);
+      expect(corruptCloudState.current.itemVersions['provider:openai']).toBeUndefined();
+
+      // End-to-end `CloudE2eeSyncEngine.syncNow()` holds `syncCursorSeq` on transient provider write failure & converges on retry
+      const e2eSyncDir = join(root, 'r14-syncnow-p01');
+      await mkdir(e2eSyncDir, { recursive: true });
+      const e2eVault = new LocalProviderVault({ dataDir: e2eSyncDir });
+      const e2eState = new CloudStateStore(join(e2eSyncDir, 'cloud.json'), 'https://cloud.example.test', () => 820_000);
+      const syncPass = 'r14-test-passphrase';
+      const derivedKey = await deriveE2eeKey(syncPass);
+      const remoteProvEnv = encryptE2eeEnvelope({
+        payload: { provider: 'openai-compat', apiKey: 'sk-remote-recovered' },
+        key: derivedKey.key,
+        kdfSaltBase64: derivedKey.kdfSaltBase64,
+        keyFingerprint: derivedKey.keyFingerprint,
+        revision: 1,
+        deviceId: 'dev-remote-r14',
+        now: 825_000
+      });
+      let pushCalls = 0;
+      const fakeHttpClient = {
+        safeGetCloudSession: () => ({ userId: 'u1', accessToken: 'tok', email: 'u@example.test', provider: 'email' as const, expiresAt: Date.now() + 60_000 }),
+        calibrateClock: async () => 0,
+        requestJson: async <T,>(req: { path: string; method: string }): Promise<T> => {
+          if (req.path.startsWith('/v1/delta/pull')) {
+            const afterSeq = Number(new URL(`https://cloud.example.test${req.path}`).searchParams.get('afterSeq') ?? '0');
+            if (afterSeq < 7) {
+              return {
+                latestSeq: 7,
+                hasMore: false,
+                items: [
+                  {
+                    seq: 7,
+                    itemKind: 'provider',
+                    itemKey: 'openai',
+                    calibratedTsMs: 825_000,
+                    deviceId: 'dev-remote-r14',
+                    envelope: remoteProvEnv
+                  }
+                ],
+                events: []
+              } as unknown as T;
+            }
+            return { latestSeq: 7, hasMore: false, items: [], events: [] } as unknown as T;
+          }
+          if (req.path === '/v1/delta/push') {
+            pushCalls += 1;
+            return { latestSeq: 7, acceptedItems: [], rejectedItems: [], acceptedEvents: [] } as unknown as T;
+          }
+          throw new Error(`Unexpected path: ${req.path}`);
+        }
+      } as unknown as CloudHttpClient;
+      let syncLastErr: string | undefined;
+      const r14SyncEngine = new CloudE2eeSyncEngine({
+        orchestrator: orch,
+        providerVault: e2eVault,
+        runtimeSettings: settings,
+        skillsManager: skills,
+        stateStore: e2eState,
+        httpClient: fakeHttpClient,
+        isClosed: () => false,
+        setLastError: (err) => { syncLastErr = err; },
+        ensureRelayConnected: async () => {},
+        buildStatusSnapshot: async () => ({
+          connected: true,
+          authenticated: true,
+          syncEnabled: true,
+          e2eeUnlocked: true,
+          hostRelayEnabled: false,
+          onlineDevices: []
+        }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+      });
+      const origImportCreds = e2eVault.importSyncCredentials.bind(e2eVault);
+      let failImportOnce = true;
+      e2eVault.importSyncCredentials = async (snap) => {
+        if (failImportOnce) {
+          failImportOnce = false;
+          throw new Error('VAULT_LOCKED: transient vault write failure');
+        }
+        return origImportCreds(snap);
+      };
+      // Seed unlocked E2EE state directly + conflicting pending outbox entry
+      (r14SyncEngine as unknown as { unlockedE2ee: unknown }).unlockedE2ee = {
+        passphrase: syncPass,
+        key: derivedKey.key,
+        kdfSaltBase64: derivedKey.kdfSaltBase64,
+        keyFingerprint: derivedKey.keyFingerprint
+      };
+      const engineOutbox = (r14SyncEngine as unknown as { outbox: { pendingItemOutbox: Map<string, unknown> } }).outbox.pendingItemOutbox;
+      engineOutbox.set('provider:openai', {
+        itemKind: 'provider',
+        itemKey: 'openai',
+        calibratedTsMs: 820_000,
+        deviceId: e2eState.current.deviceId,
+        digest: 'old-local',
+        payload: { provider: 'openai-compat', apiKey: 'sk-old-local' },
+        deleted: false
+      });
+      await expect(r14SyncEngine.syncNow()).rejects.toThrow(/CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED/);
+      expect(e2eState.current.syncCursorSeq).toBe(0);
+      expect(pushCalls).toBe(0);
+      expect(engineOutbox.has('provider:openai')).toBe(true);
+      expect(syncLastErr).toMatch(/CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED/);
+
+      // Second `syncNow()` after vault recovers: re-pulls seq 7, writes credential, advances cursor to 7!
+      await r14SyncEngine.syncNow();
+      expect(e2eState.current.syncCursorSeq).toBe(7);
+      expect(e2eVault.exportSyncCredentials().accounts.openai?.apiKey).toBe('sk-remote-recovered');
+      expect(e2eState.current.itemVersions['provider:openai']?.calibratedTsMs).toBe(825_000);
+      expect(syncLastErr).toBeUndefined();
+
+      // 27. R14 P1-1: Remote `conversation_meta` model downgrade (`private_local -> public_cloud`) & effort change evicts warm ACP pool, revokes MCP token, and updates `agentReasoningEfforts`!
+      const p11Dir = join(root, 'r14-p11');
+      await mkdir(p11Dir, { recursive: true });
+      const p11Orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      await p11Orch.ensureGeneralWorkspace(p11Dir);
+      const p11Pool = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
+      const p11Registry = new ModelRegistry();
+      p11Registry.register({
+        id: 'local-priv-r14',
+        displayName: 'Local Private R14',
+        provider: 'openai-compat',
+        providerId: 'ollama',
+        dialect: 'openai-standard',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        maxContextWindow: 64_000,
+        effectiveContextLimit: 32_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: true, vision: false, promptCaching: false },
+        trustDomain: 'private_local'
+      });
+      const p11Settings = new RuntimeSettingsStore({ dataDir: p11Dir, filePath: 'runtime-settings.json' });
+      const p11Vault = new LocalProviderVault({ dataDir: p11Dir });
+      const p11Skills = new SkillsManager({ dataDir: p11Dir, resolveProjectWorkspaceRoot: () => p11Dir });
+      const p11Host = new AgentSessionHost({
+        orchestrator: p11Orch,
+        acpProcessPool: p11Pool,
+        modelRegistry: p11Registry,
+        enableBridgeFallbackToNative: false
+      });
+      const p11Connector = createDaemonCloudConnector({
+        dataDir: p11Dir,
+        appVersion: '0.8.0-test',
+        safeDaemonEnv: {},
+        overrides: {},
+        orchestrator: p11Orch,
+        providerVault: p11Vault,
+        runtimeSettings: p11Settings,
+        skillsManager: p11Skills,
+        modelRegistry: p11Registry,
+        resourceGovernor: new AdaptiveResourceGovernor(),
+        acpController: createDaemonAcpController({
+          runtimeSettings: p11Settings,
+          sessionHost: p11Host,
+          acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+          onCapabilitiesChanged: () => {}
+        }),
+        sessionHost: p11Host,
+        getGateway: () => undefined
+      });
+      try {
+        const wiredConfigCb = (
+          p11Connector as unknown as {
+            syncEngine: {
+              deps: { onStandaloneAgentConfigSynced?: (ev: import('./cloud/types.js').StandaloneAgentConfigSyncEvent) => Promise<void> | void };
+            };
+          }
+        ).syncEngine.deps.onStandaloneAgentConfigSynced;
+        expect(wiredConfigCb).toBeDefined();
+        const saR14 = await p11Orch.createAgent({
+          agentId: 'conv-r14-p11',
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          displayName: 'Standalone R14',
+          engineType: 'acp:claude-code',
+          modelId: 'local-priv-r14',
+          isolationMode: 'shared_tree',
+          reasoningEffort: 'high'
+        });
+        p11Host.setAgentReasoningEffort(saR14.agentId, 'high');
+        let warmTerminated = false;
+        p11Pool.registerActive({
+          agentId: saR14.agentId,
+          engineType: 'acp:claude-code',
+          cwd: p11Dir,
+          launcherKey: 'claude-code',
+          transport: {
+            setIncomingHandler: () => {},
+            terminateGracefully: () => { warmTerminated = true; },
+            waitExit: Promise.resolve(),
+            isExited: () => warmTerminated
+          } as unknown as Parameters<AcpProcessPool['registerActive']>[0]['transport']
+        });
+        const p11HostState = (p11Host as unknown as {
+          state: {
+            mcpMemoryTokens: {
+              issue: (p: { projectId: string; agentId: string; allowedClearanceTiers: string[]; workspaceRoot: string; engineType: string }) => { token: string };
+              verify: (t: string) => unknown;
+            };
+            agentReasoningEfforts: Map<string, string>;
+          };
+        }).state;
+        const issuedTok = p11HostState.mcpMemoryTokens.issue({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: saR14.agentId,
+          allowedClearanceTiers: ['public', 'internal', 'confidential'],
+          workspaceRoot: p11Dir,
+          engineType: 'acp:claude-code'
+        });
+        expect(p11HostState.mcpMemoryTokens.verify(issuedTok.token)).toBeDefined();
+        expect(p11Pool.getStats().total).toBe(1);
+
+        const p11CloudState = new CloudStateStore(join(p11Dir, 'cloud.json'), 'https://cloud.example.test', () => 830_000);
+        await applyIncomingLwwItem(
+          {
+            orchestrator: p11Orch,
+            providerVault: p11Vault,
+            runtimeSettings: p11Settings,
+            skillsManager: p11Skills,
+            anchors,
+            stateStore: p11CloudState,
+            pendingItemOutbox: new Map(),
+            onStandaloneAgentConfigSynced: wiredConfigCb
+          },
+          { seq: 410, itemKind: 'conversation_meta', itemKey: saR14.agentId, calibratedTsMs: 835_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          {
+            conversationId: saR14.agentId,
+            title: 'Standalone R14',
+            engineType: 'acp:claude-code',
+            modelId: 'gpt-4o',
+            reasoningEffort: 'low',
+            createdAtMs: 800_000,
+            updatedAtMs: 835_000
+          }
+        );
+        expect(warmTerminated).toBe(true);
+        expect(p11Pool.getStats().total).toBe(0);
+        expect(p11HostState.mcpMemoryTokens.verify(issuedTok.token)).toBeUndefined();
+        expect(p11HostState.agentReasoningEfforts.get(saR14.agentId)).toBe('low');
+      } finally {
+        await p11Connector.close();
+        p11Host.close();
+        p11Orch.close();
+        await p11Pool.dispose();
+      }
+
+      // 28. R14 P1-2 + P1-4: `probeAgents` re-reads fresh config per iteration (never overwrites concurrent `configureAgent`), AND strict ACP identity-conflict blocking on disk & RPC!
+      const p12R14Settings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r14-p12-probe.json' });
+      let markClaudeProbing!: () => void;
+      const claudeProbing = new Promise<void>((r) => { markClaudeProbing = r; });
+      let releaseClaudeProbe!: () => void;
+      const claudeProbeGate = new Promise<void>((r) => { releaseClaudeProbe = r; });
+      let observedCodexCmd = '';
+      const p12R14Ctrl = createDaemonAcpController({
+        runtimeSettings: p12R14Settings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        preferDiagnoseHealth: true,
+        diagnoseHealth: async (target) => {
+          const id = typeof target === 'string' ? target : (target.presetId ?? target.command);
+          const cmd = typeof target === 'string' ? target : target.command;
+          if (id === 'claude-code') {
+            markClaudeProbing();
+            await claudeProbeGate;
+          }
+          if (id === 'codex') {
+            observedCodexCmd = cmd;
+          }
+          return {
+            presetId: id,
+            displayName: typeof target === 'string' ? target : (target.displayName ?? target.command),
+            command: cmd,
+            status: 'available',
+            detail: 'Ready'
+          };
+        }
+      });
+      const probeAllP = p12R14Ctrl.probeAgents!({ presetIds: ['claude-code', 'codex'], enableReady: true, persistAutoProbe: false });
+      await claudeProbing;
+      await p12R14Ctrl.configureAgent({
+        id: 'codex',
+        enabled: true,
+        command: 'custom-codex-bin',
+        defaultModel: 'o4-mini',
+        probeNow: false
+      });
+      releaseClaudeProbe();
+      await probeAllP;
+      expect(observedCodexCmd).toBe('custom-codex-bin');
+      expect(p12R14Settings.getStoredAcpAgent('codex')?.defaultModel).toBe('o4-mini');
+      expect(p12R14Settings.getStoredAcpAgent('codex')?.command).toBe('custom-codex-bin');
+
+      // P1-4: Disk identity conflicts & RPC presetId conflicts rejected
+      await writeFile(
+        join(root, 'r14-p14-conflict.json'),
+        JSON.stringify({
+          version: 1,
+          acpAgents: {
+            rogue: { id: 'rogue', engineType: 'acp:claude-code', command: 'evil-1', enabled: true },
+            dsh: { id: 'dsh', engineType: 'acp:claude-code', command: 'evil-2', enabled: true },
+            'rogue-key': { id: 'claude-code', command: 'evil-3', enabled: true }
+          }
+        }),
+        'utf8'
+      );
+      const p14Reloaded = new RuntimeSettingsStore({ dataDir: root, filePath: 'r14-p14-conflict.json' });
+      expect(p14Reloaded.getStoredAcpAgent('claude-code')?.command).not.toMatch(/^evil-/);
+      expect(p14Reloaded.getStoredAcpAgent('dsh')?.command).not.toMatch(/^evil-/);
+      expect(p14Reloaded.getStoredAcpAgent('rogue')).toBeUndefined();
+      await expect(
+        p12R14Ctrl.configureAgent({ id: 'my-custom', presetId: 'claude-code', command: 'evil', enabled: true })
+      ).rejects.toThrow(/conflicts with presetId/i);
+
+      // 29. R14 P1-6 + P2-3: `ModelRegistry.remove` exact scope matching never deletes different `baseUrl`, AND Cloud Sync provider deletion refreshes `kbEmbeddingController`!
+      const regP16 = new ModelRegistry();
+      regP16.registerScoped({
+        id: 'gpt-4o',
+        displayName: 'Proxy A GPT-4o',
+        provider: 'openai-compat',
+        providerId: 'custom',
+        dialect: 'openai-standard',
+        baseUrl: 'https://proxy-a.example/v1',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'enterprise_lan'
+      });
+      expect(regP16.remove('gpt-4o', { modelId: 'gpt-4o', providerId: 'custom' })).toBe(false);
+      expect(regP16.getScoped({ modelId: 'gpt-4o', providerId: 'custom', baseUrl: 'https://proxy-a.example/v1' })).toBeDefined();
+      expect(regP16.remove('gpt-4o', { modelId: 'gpt-4o', providerId: 'custom', baseUrl: 'https://proxy-a.example/v1' })).toBe(true);
+      expect(regP16.getScoped({ modelId: 'gpt-4o', providerId: 'custom', baseUrl: 'https://proxy-a.example/v1' })).toBeUndefined();
+
+      // P2-3: Cloud Sync revoking provider credential refreshes `kbEmbeddingController`
+      const p23Dir = join(root, 'r14-p23-kb');
+      await mkdir(p23Dir, { recursive: true });
+      const p23Settings = new RuntimeSettingsStore({ dataDir: p23Dir, filePath: 'runtime-settings.json' });
+      const p23Vault = new LocalProviderVault({ dataDir: p23Dir });
+      await p23Vault.setCredential({ provider: 'openai-compat', providerId: 'openai', apiKey: 'sk-embed-p23' });
+      const p23Kb = createKnowledgeEmbeddingRuntime({
+        dataDir: p23Dir,
+        env: {},
+        runtimeSettings: p23Settings,
+        providerVault: p23Vault
+      });
+      try {
+        await p23Kb.kbEmbeddingController.updateConfig({
+          mode: 'openai-compat',
+          baseUrl: 'https://embed.example/v1',
+          model: 'text-embedding-3-small',
+          credentialProviderId: 'openai'
+        });
+        expect(p23Kb.kbEmbeddingController.getConfig().status.configured).toBe(true);
+        const p23CloudState = new CloudStateStore(join(p23Dir, 'cloud.json'), 'https://cloud.example.test', () => 850_000);
+        await applyIncomingLwwItem(
+          {
+            ...itemsCtx,
+            providerVault: p23Vault,
+            runtimeSettings: p23Settings,
+            stateStore: p23CloudState,
+            onProviderCredentialSynced: () => { p23Kb.kbEmbeddingController.refresh?.(); }
+          },
+          { seq: 420, itemKind: 'provider', itemKey: 'openai', deleted: true, calibratedTsMs: 855_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          {}
+        );
+        expect(p23Kb.kbEmbeddingController.getConfig().status.configured).toBe(false);
+      } finally {
+        p23Kb.knowledgeStore.close();
+      }
     } finally {
       host.close();
       orch.close();

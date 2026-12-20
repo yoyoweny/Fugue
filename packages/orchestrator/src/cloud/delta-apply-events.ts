@@ -19,7 +19,11 @@ import {
 import { sanitizeRemoteHandoffSummary } from './delta-clearance.js';
 import { isSafeCloudPathSegment } from './delta-state-plan-validation.js';
 import type { CloudStateStore } from './state-store.js';
-import { isRecord, REMOTE_SYNC_EVENT_RUN_PREFIX } from './types.js';
+import {
+  isRecord,
+  REMOTE_SYNC_EVENT_RUN_PREFIX,
+  type StandaloneAgentConfigSyncEvent
+} from './types.js';
 
 const MESSAGE_ROLE_SORT_RANK: Record<CanonicalMessage['role'], number> = {
   system: 0,
@@ -110,6 +114,7 @@ export interface DeltaApplyEventsContext {
   stateStore: CloudStateStore;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
+  onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
 }
 
 async function deleteSyncedStandaloneAgent(
@@ -166,7 +171,10 @@ export function canApplyConversationMetaRecord(
 }
 
 export async function applyRemoteConversationMetaItem(
-  ctx: Pick<DeltaApplyEventsContext, 'orchestrator' | 'stateStore' | 'onStandaloneAgentDeleted'>,
+  ctx: Pick<
+    DeltaApplyEventsContext,
+    'orchestrator' | 'stateStore' | 'onStandaloneAgentDeleted' | 'onStandaloneAgentConfigSynced'
+  >,
   itemKey: string,
   payload: unknown,
   deleted: boolean
@@ -221,6 +229,7 @@ export async function applyRemoteConversationMetaItem(
       );
     }
   } else if (existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
+    const prevModelId = existing.modelId;
     const alignedEngine =
       validIncomingEngine ??
       (existing.engineType !== 'native' && modelId !== existing.modelId
@@ -239,6 +248,14 @@ export async function applyRemoteConversationMetaItem(
         ? convMeta.updatedAtMs
         : ctx.stateStore.calibratedNowMs()
     );
+    if (prevModelId !== modelId || existing.engineType !== alignedEngine || normalizedEffort !== existing.reasoningEffort) {
+      await ctx.onStandaloneAgentConfigSynced?.({
+        agentId: conversationId,
+        prevModelId,
+        nextModelId: modelId,
+        ...(normalizedEffort !== undefined ? { reasoningEffort: normalizedEffort } : {})
+      });
+    }
   }
 
   if (!stateMeta.syncedConversationIds.includes(conversationId)) {
@@ -262,27 +279,17 @@ export async function applyIncomingConversationEvent(
   const conversationId = record.conversationId.trim();
   if (!isSafeCloudPathSegment(conversationId)) return;
   if (isRecord(rawPayload) && 'conversationId' in rawPayload && rawPayload.conversationId !== undefined) {
-    if (typeof rawPayload.conversationId !== 'string' || rawPayload.conversationId.trim() !== conversationId) {
-      return;
-    }
+    if (typeof rawPayload.conversationId !== 'string' || rawPayload.conversationId.trim() !== conversationId) return;
   }
   if (record.eventType === 'conversation.deleted') {
     if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
     await deleteSyncedStandaloneAgent(ctx, conversationId);
     return;
   }
-  if (
-    (record.eventType !== 'message.user' && record.eventType !== 'message.assistant_result') ||
-    !isRecord(rawPayload)
-  ) {
-    return;
-  }
+  if ((record.eventType !== 'message.user' && record.eventType !== 'message.assistant_result') || !isRecord(rawPayload)) return;
   if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
   const msgPayload = rawPayload as unknown as SyncedConversationMessagePayload;
-  const messageId =
-    typeof msgPayload.messageId === 'string' && msgPayload.messageId.trim()
-      ? msgPayload.messageId.trim()
-      : record.eventId;
+  const messageId = typeof msgPayload.messageId === 'string' && msgPayload.messageId.trim() ? msgPayload.messageId.trim() : record.eventId;
   const role: 'user' | 'assistant' = record.eventType === 'message.user' ? 'user' : 'assistant';
   const text = typeof msgPayload.text === 'string' ? msgPayload.text : '';
   const tsMs =
@@ -291,37 +298,21 @@ export async function applyIncomingConversationEvent(
       : typeof record.calibratedTsMs === 'number' && Number.isFinite(record.calibratedTsMs)
         ? record.calibratedTsMs
         : ctx.stateStore.calibratedNowMs();
-  const modelId =
-    typeof msgPayload.modelId === 'string' && msgPayload.modelId.trim()
-      ? msgPayload.modelId.trim()
-      : 'gpt-4.1';
+  const modelId = typeof msgPayload.modelId === 'string' && msgPayload.modelId.trim() ? msgPayload.modelId.trim() : 'gpt-4.1';
 
   let agent = ctx.orchestrator.store.getAgent(conversationId);
   if (!agent) {
     const fallbackTitle = text.trim().slice(0, 36) || 'Synced Chat';
-    agent = await ctx.orchestrator
-      .createAgent({
-        agentId: conversationId,
-        projectId: GENERAL_WORKSPACE_PROJECT_ID,
-        displayName: fallbackTitle,
-        engineType: 'native',
-        modelId,
-        isolationMode: 'shared_tree',
-        lifecycleState: 'WAITING'
-      })
-      .catch(() => undefined);
+    agent = await ctx.orchestrator.createAgent({
+      agentId: conversationId, projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: fallbackTitle,
+      engineType: 'native', modelId, isolationMode: 'shared_tree', lifecycleState: 'WAITING'
+    }).catch(() => undefined);
   }
-  if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
-    return;
-  }
-  if (!meta.syncedConversationIds.includes(conversationId)) {
-    meta.syncedConversationIds.push(conversationId);
-  }
+  if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
+  if (!meta.syncedConversationIds.includes(conversationId)) meta.syncedConversationIds.push(conversationId);
 
   const currentMessages = ctx.orchestrator.store.listAgentMessages(conversationId);
-  if (currentMessages.some((m) => m.id === messageId)) {
-    return;
-  }
+  if (currentMessages.some((m) => m.id === messageId)) return;
 
   const rawOriginEngine =
     typeof msgPayload.originEngineType === 'string' ? msgPayload.originEngineType.trim() : undefined;

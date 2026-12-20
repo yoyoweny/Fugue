@@ -2,7 +2,11 @@ import type { CloudDeviceEngineCapability, EventEnvelope } from '@fugue/protocol
 import type { ModelRegistry } from '@fugue/providers';
 import { CloudConnector } from '../cloud-connector.js';
 import type { CloudKnowledgeClearanceReader } from '../cloud/types.js';
-import type { GatewayAcpController, LocalDaemonGateway } from '../gateway.js';
+import type {
+  GatewayAcpController,
+  GatewayKnowledgeEmbeddingController,
+  LocalDaemonGateway
+} from '../gateway.js';
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { LocalProviderVault } from '../provider-vault.js';
 import type { AdaptiveResourceGovernor } from '../resource-governor.js';
@@ -26,6 +30,7 @@ export function createDaemonCloudConnector(params: {
   acpController: GatewayAcpController;
   sessionHost: AgentSessionHost;
   knowledge?: CloudKnowledgeClearanceReader;
+  kbEmbeddingController?: GatewayKnowledgeEmbeddingController;
   getGateway: () => LocalDaemonGateway | undefined;
 }): CloudConnector {
   const defaultCloudUrl =
@@ -98,6 +103,15 @@ export function createDaemonCloudConnector(params: {
     onStandaloneAgentDeleted: async (agentId: string) => {
       await params.sessionHost.cleanupAgentSession(agentId);
     },
+    onStandaloneAgentConfigSynced: async ({ agentId, prevModelId, nextModelId, reasoningEffort }) => {
+      if (prevModelId !== nextModelId) {
+        params.sessionHost.clearAgentModelProfile(agentId);
+        await params.sessionHost.onAgentModelChanged(agentId, prevModelId, nextModelId);
+      }
+      if (reasoningEffort !== undefined) {
+        params.sessionHost.setAgentReasoningEffort(agentId, reasoningEffort);
+      }
+    },
     onModelConfigSynced: async (item, deleted) => {
       if (deleted) {
         const cleanBaseUrl = typeof item.baseUrl === 'string' ? item.baseUrl.trim() : '';
@@ -121,6 +135,9 @@ export function createDaemonCloudConnector(params: {
       }
       registerSyncedModelConfigInRegistry(params.modelRegistry, item);
       await params.sessionHost.invalidateModelClearance(item.modelId);
+    },
+    onProviderCredentialSynced: () => {
+      params.kbEmbeddingController?.refresh?.();
     },
     ...(params.overrides.cloudFetchImpl !== undefined
       ? { fetchImpl: params.overrides.cloudFetchImpl }

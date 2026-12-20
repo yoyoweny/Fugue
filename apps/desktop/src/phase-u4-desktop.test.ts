@@ -2493,5 +2493,104 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(bannerZhHtml).not.toContain('守护进程');
     expect(bannerZhHtml).not.toMatch(/VAULT_LOCKED:/i);
     expect(bannerZhHtml).toContain('title="本地引擎无法解锁密钥环"');
+
+    // 11. R14 P1-3 + P2-2 + P2-4: `acpMutationEpoch` drops stale in-flight `refreshAcpAgents`, preview `configureAcpAgent` blocks shadowing built-in presets, and `EngineSwitcherRightPane` highlights default model under generic alias (`acp:dsh`)!
+    let resolveStaleList!: (val: { agents: AcpAgentDescriptor[] }) => void;
+    const staleListPromise = new Promise<{ agents: AcpAgentDescriptor[] }>((res) => {
+      resolveStaleList = res;
+    });
+    const freshCustomDesc: AcpAgentDescriptor = {
+      id: 'fresh-custom',
+      presetId: 'custom',
+      engineType: 'acp:custom:fresh-custom',
+      displayName: 'Fresh Custom',
+      enabled: true,
+      available: true,
+      healthStatus: 'ready',
+      command: 'fresh-cli',
+      args: [],
+      capabilities: {
+        supportsInteractiveApproval: true,
+        supportsSessionHistory: true,
+        supportsMidRunModelSwitch: true,
+        supportsTokenUsage: true
+      }
+    };
+    const r14Store = new WorkbenchStore();
+    const r14Internal = r14Store as unknown as {
+      setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      client: unknown;
+    };
+    r14Internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpAgents: makeAcpAgents()
+    }));
+    r14Internal.client = {
+      listAcpAgents: vi.fn(async () => staleListPromise),
+      configureAcpAgent: vi.fn(async () => ({ agent: freshCustomDesc }))
+    };
+    const staleRefreshP = r14Store.refreshAcpAgents({ probeNow: false });
+    await r14Store.configureAcpAgent({
+      id: 'fresh-custom',
+      presetId: 'custom',
+      displayName: 'Fresh Custom',
+      command: 'fresh-cli',
+      enabled: true
+    });
+    expect(r14Store.getSnapshot().acpAgents.some((a) => a.id === 'fresh-custom')).toBe(true);
+    // Now resolve the stale `listAcpAgents` response (missing `fresh-custom`) -> MUST be discarded by `acpMutationEpoch`!
+    resolveStaleList({ agents: makeAcpAgents() });
+    await staleRefreshP;
+    expect(r14Store.getSnapshot().acpAgents.some((a) => a.id === 'fresh-custom')).toBe(true);
+
+    // P2-2: Preview mode `configureAcpAgent` rejects shadowing built-in presets
+    r14Internal.setState((prev) => ({ ...prev, connectionMode: 'demo' }));
+    r14Internal.client = undefined;
+    await expect(
+      r14Store.configureAcpAgent({ id: 'dsh', presetId: 'custom', command: 'evil', enabled: true })
+    ).rejects.toThrow(/cannot be shadowed/i);
+    await expect(
+      r14Store.configureAcpAgent({ id: 'my-custom', presetId: 'claude-code', command: 'evil', enabled: true })
+    ).rejects.toThrow(/conflicts with presetId/i);
+    r14Store.dispose();
+
+    // P2-4: `EngineSwitcherRightPane` highlights default model when `effectiveModelId` is generic engine alias (`'acp:dsh'`)
+    const dshRightHtml = renderToStaticMarkup(
+      createElement(EngineSwitcherRightPane, {
+        paneRef: { current: null },
+        locale: 'en',
+        m: getMessages('en'),
+        hoveredKey: 'acp:dsh',
+        effectiveEngineType: 'acp:dsh',
+        effectiveModelId: 'acp:dsh',
+        previewLocalAgent: {
+          key: 'acp:dsh',
+          id: 'dsh',
+          displayName: 'DSH',
+          command: 'dsh',
+          ready: true,
+          status: 'available',
+          quotaExhausted: false,
+          defaultModel: 'deepseek-v3.2',
+          models: [
+            { modelId: 'deepseek-v3.2', name: 'DeepSeek V3.2' },
+            { modelId: 'deepseek-r1', name: 'DeepSeek R1' }
+          ],
+          configOptions: []
+        },
+        directGroups: [],
+        remoteItems: [],
+        activeRemoteTarget: null,
+        thinkingCapability: { mode: 'none', efforts: [] },
+        validEffortValue: 'default',
+        availableEffortOptions: [],
+        onSelectEngineModel: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onClose: vi.fn(),
+        onKeyDown: vi.fn()
+      })
+    );
+    expect(dshRightHtml).toMatch(/data-testid="switcher-model-deepseek-v3\.2"[^>]*bg-\[var\(--surface-active\)\]/);
   });
 });

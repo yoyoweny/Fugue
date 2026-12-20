@@ -319,6 +319,16 @@ export function createKnowledgeEmbeddingRuntime(params: {
         status: { ...activeStatus }
       };
     },
+    refresh: (): KbGetEmbeddingConfigRpcResult => {
+      const savedConfig = params.runtimeSettings.getEmbeddingConfig();
+      if (!params.overrideEmbedder) {
+        applyResolvedConfig(savedConfig);
+      }
+      return {
+        config: savedConfig,
+        status: { ...activeStatus }
+      };
+    },
     getActiveEmbedder: () => activeEmbedder
   };
 

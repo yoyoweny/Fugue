@@ -72,44 +72,57 @@ export function resolveCanonicalAcpAgentId(rawId?: string, presetId?: string): s
   }
 }
 
-export function normalizeStoredAcpAgent(raw: unknown): StoredAcpAgentConfig | undefined {
+export function normalizeStoredAcpAgent(
+  raw: unknown,
+  expectedKey?: string
+): StoredAcpAgentConfig | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return undefined;
   }
   const obj = raw as Record<string, unknown>;
   const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
   const rawEngine = typeof obj.engineType === 'string' ? obj.engineType.trim() : '';
+  const rawPresetId = typeof obj.presetId === 'string' ? obj.presetId.trim() : '';
+  const rawKey = typeof expectedKey === 'string' ? expectedKey.trim() : '';
+  if (obj.presetId !== undefined && typeof obj.presetId !== 'string') return undefined;
+  if (rawPresetId && rawPresetId !== 'custom' && !getAcpPresetSpec(rawPresetId)) return undefined;
+
   const isExplicitCustom =
-    obj.presetId === 'custom' || /^acp:custom:/i.test(rawId) || /^acp:custom:/i.test(rawEngine);
-  let sanitizedId: string | undefined;
-  if (rawId) {
+    rawPresetId === 'custom' ||
+    /^acp:custom:/i.test(rawId) ||
+    /^acp:custom:/i.test(rawEngine) ||
+    /^acp:custom:/i.test(rawKey);
+
+  const resolveTokenId = (token: string): string | undefined => {
+    const direct = getAcpPresetSpec(token);
+    if (direct) return direct.id;
     try {
-      sanitizedId = sanitizeAcpCustomId(rawId);
+      const sanitized = sanitizeAcpCustomId(token);
+      return getAcpPresetSpec(sanitized)?.id ?? sanitized;
     } catch {
       return undefined;
     }
+  };
+
+  const identityCandidates: string[] = [];
+  for (const token of [rawId, rawEngine, rawPresetId !== 'custom' ? rawPresetId : '', rawKey]) {
+    if (!token) continue;
+    const resolved = resolveTokenId(token);
+    if (!resolved) return undefined;
+    identityCandidates.push(resolved);
   }
-  let sanitizedEngineId: string | undefined;
-  if (rawEngine) {
-    try {
-      sanitizedEngineId = sanitizeAcpCustomId(rawEngine);
-    } catch {
-      return undefined;
-    }
+  if (identityCandidates.length === 0) return undefined;
+  const canonicalId = identityCandidates[0]!;
+  if (identityCandidates.some((cid) => cid !== canonicalId)) {
+    return undefined;
   }
-  const preset =
-    getAcpPresetSpec(rawEngine) ??
-    getAcpPresetSpec(rawId) ??
-    (sanitizedId ? getAcpPresetSpec(sanitizedId) : undefined) ??
-    (sanitizedEngineId ? getAcpPresetSpec(sanitizedEngineId) : undefined);
+
+  const preset = getAcpPresetSpec(canonicalId);
   if (isExplicitCustom && preset) {
     return undefined;
   }
 
-  const id = preset ? preset.id : (sanitizedId ?? '');
-  if (!id) {
-    return undefined;
-  }
+  const id = preset ? preset.id : canonicalId;
   const engineType: Exclude<AgentEngineType, 'native'> = preset
     ? preset.engineType
     : (`acp:custom:${id}` as Exclude<AgentEngineType, 'native'>);
@@ -216,22 +229,28 @@ export function buildUpsertedAcpAgent(
     throw new OrchestratorValidationError('ACP agent "id" must be non-empty.');
   }
   const isExplicitCustom = params.presetId === 'custom' || /^acp:custom:/i.test(rawId);
-  const directPreset =
-    (params.presetId && params.presetId !== 'custom'
-      ? getAcpPresetSpec(params.presetId)
-      : undefined) ?? getAcpPresetSpec(rawId);
-  if (isExplicitCustom) {
-    const sanitized = sanitizeAcpCustomId(rawId);
-    if (directPreset || getAcpPresetSpec(sanitized)) {
+  const idDirectPreset = getAcpPresetSpec(rawId);
+  const sanitizedRawId = idDirectPreset ? idDirectPreset.id : sanitizeAcpCustomId(rawId);
+  const idPreset = idDirectPreset ?? getAcpPresetSpec(sanitizedRawId);
+
+  if (params.presetId !== undefined && params.presetId !== 'custom') {
+    const paramPreset = getAcpPresetSpec(params.presetId);
+    if (!paramPreset) {
+      throw new OrchestratorValidationError(`Unknown built-in ACP preset "${params.presetId}".`);
+    }
+    if (paramPreset.id !== sanitizedRawId) {
       throw new OrchestratorValidationError(
-        `Built-in ACP preset "${sanitized}" cannot be shadowed as a custom agent.`
+        `ACP agent id "${rawId}" conflicts with presetId "${params.presetId}".`
       );
     }
   }
-  const sanitizedFallback = directPreset ? undefined : sanitizeAcpCustomId(rawId);
-  const preset =
-    directPreset ?? (sanitizedFallback ? getAcpPresetSpec(sanitizedFallback) : undefined);
-  const id = preset ? preset.id : sanitizedFallback!;
+  if (isExplicitCustom && idPreset) {
+    throw new OrchestratorValidationError(
+      `Built-in ACP preset "${idPreset.id}" cannot be shadowed as a custom agent.`
+    );
+  }
+  const preset = idPreset;
+  const id = preset ? preset.id : sanitizedRawId;
   const existing = existingLookup(id);
   const engineType: Exclude<AgentEngineType, 'native'> = preset
     ? preset.engineType

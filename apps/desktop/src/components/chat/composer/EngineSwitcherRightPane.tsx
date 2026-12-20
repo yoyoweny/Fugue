@@ -1,4 +1,5 @@
 import type { KeyboardEvent, RefObject } from 'react';
+import { isGenericEngineModelAlias } from '@fugue/client-core';
 import { Check } from '@phosphor-icons/react';
 import type { AgentEngineType, ReasoningEffortLevel } from '@fugue/protocol';
 import { formatEffortLabel, type EffectiveLocale, type Messages } from '../../../i18n';
@@ -132,7 +133,8 @@ export function EngineSwitcherRightPane({
                       !activeRemoteTarget &&
                       effectiveEngineType === previewLocalAgent.key &&
                       (effectiveModelId === modelItem.modelId ||
-                        (!effectiveModelId && previewLocalAgent.defaultModel === modelItem.modelId));
+                        ((!effectiveModelId || isGenericEngineModelAlias(previewLocalAgent.key, effectiveModelId)) &&
+                          previewLocalAgent.defaultModel === modelItem.modelId));
                     return (
                       <button
                         key={modelItem.modelId}

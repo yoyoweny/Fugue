@@ -166,11 +166,15 @@ export class ModelRegistry {
         removed = true;
       } else {
         const normUrl = normalizeProviderBaseUrl(scope.baseUrl);
+        const scopeAccount = (scope.accountId ?? scope.providerId ?? '').trim().toLowerCase();
         for (const [key, entry] of [...this.scopedProfiles.entries()]) {
           if (entry.id !== trimmed) continue;
           if (scope.provider && entry.provider !== scope.provider) continue;
-          if (scope.providerId && entry.providerId !== scope.providerId) continue;
-          if (normUrl && normalizeProviderBaseUrl(entry.baseUrl) !== normUrl) continue;
+          if (scopeAccount) {
+            const entryAccount = key.slice(0, key.indexOf('::'));
+            if (entryAccount !== scopeAccount) continue;
+          }
+          if (normalizeProviderBaseUrl(entry.baseUrl) !== normUrl) continue;
           this.scopedProfiles.delete(key);
           removed = true;
         }

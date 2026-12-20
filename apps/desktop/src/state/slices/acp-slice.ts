@@ -8,160 +8,29 @@ import {
   type BridgeStatusSummary
 } from '@fugue/protocol';
 import { defaultAcpAgentDescriptors } from '../helpers/provider-defaults';
+import { deriveAcpAgentHealth, deriveAcpHealthMap } from './acp-health';
 import type { WorkbenchStoreContext } from './context';
 import type { AcpPresetHealthView } from './types';
 
-const MISSING_BINARY_REGEX =
-  /not found|enoent|no such file|missing.*binary|command not found|not installed|cannot find|executable.*not/i;
-const AUTH_REQUIRED_REGEX =
-  /\b(auth[_ -]?required|not logged in|logged out|unauthenticated|unauthorized|sign in|please\s+log\s*in|login required|not authenticated|requires authentication|authentication\s+(?:required|failed|error))\b|(?:http|status|error)\s*:?\s*(?:401|403)\b|run\s+`?(?:claude|codex|gemini|opencode|dsh)\s+(?:auth|login)\b`?|api[\s_-]?key\s+(?:is\s+)?(?:not\s+set|missing|required|invalid)|(?:missing|invalid|expired)\s+(?:api[\s_-]?key|credential|token)|token\s+expired|未登录|需要登录|请先登录|认证失败/i;
+export { deriveAcpAgentHealth, deriveAcpHealthMap };
+
+const BUILTIN_ACP_PRESET_IDS = new Set(['dsh', 'claude-code', 'codex', 'gemini', 'opencode']);
+
+function normalizePreviewAcpId(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^acp:custom:/i, '')
+    .replace(/^acp:/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
 
 function formatBridgeDisplayName(engineType: string): string {
   if (engineType === 'bridge:codex') return 'Codex';
   if (engineType === 'bridge:opencode') return 'OpenCode';
   return engineType;
-}
-
-function buildMissingBinaryGuidance(agent: AcpAgentDescriptor): string {
-  switch (agent.presetId) {
-    case 'claude-code':
-      return 'Install Claude Code CLI (`npm i -g @anthropic-ai/claude-code`) and verify `claude` is on PATH.';
-    case 'codex':
-      return 'Install OpenAI Codex CLI (`npm i -g @openai/codex`) and verify `codex` is on PATH.';
-    case 'gemini':
-      return 'Install Gemini CLI (`npm i -g @google/gemini-cli`) and verify `gemini` is on PATH.';
-    case 'dsh':
-      return 'Install DSH (`dsh`) and ensure the binary is available on PATH.';
-    case 'opencode':
-      return 'Install OpenCode CLI and verify `opencode` is available on PATH.';
-    default:
-      return `Install "${agent.command}" and ensure it is on PATH or specify an absolute command path.`;
-  }
-}
-
-function buildAuthGuidance(agent: AcpAgentDescriptor): string {
-  const authCmd =
-    agent.presetId === 'gemini'
-      ? 'gemini auth'
-      : agent.presetId === 'opencode'
-        ? 'opencode auth login'
-        : `${agent.command} login`;
-  return `Authenticate "${agent.command}" in your terminal (e.g. run \`${authCmd}\`) and re-probe.`;
-}
-
-/**
- * Derives a structured health status & actionable guidance record from an `AcpAgentDescriptor`
- * so Settings UI can render unified API + Local CLI Engine diagnostics cleanly.
- */
-export function deriveAcpAgentHealth(agent: AcpAgentDescriptor): AcpPresetHealthView {
-  const detail = agent.detail?.trim() ?? '';
-  const quotaExhausted = Boolean(agent.quotaExhausted);
-  const base = {
-    id: agent.id,
-    presetId: agent.presetId,
-    engineType: agent.engineType,
-    displayName: agent.displayName,
-    command: agent.command,
-    quotaExhausted
-  };
-
-  if (agent.healthStatus === 'auth_required') {
-    return { ...base, status: 'auth_required', ready: false, detail: detail || 'Authentication required.', guidance: buildAuthGuidance(agent) };
-  }
-  if (agent.healthStatus === 'missing_binary') {
-    return { ...base, status: 'missing_binary', ready: false, detail: detail || `${agent.displayName} binary not found.`, guidance: buildMissingBinaryGuidance(agent) };
-  }
-  if (agent.healthStatus === 'disabled' && !agent.enabled) {
-    return { ...base, status: 'disabled', ready: false, detail: detail || 'Disabled by default (strict opt-in local agent).', guidance: 'Scan or enable this local agent to connect.' };
-  }
-  if (agent.healthStatus === 'ready' && agent.enabled && agent.available) {
-    return {
-      ...base, status: 'available', ready: true, detail: detail || `${agent.displayName} detected and ready.`,
-      ...(quotaExhausted ? { guidance: 'Subscription quota reached; backup model will be used until reset.' } : {})
-    };
-  }
-  if (agent.healthStatus === 'error' && agent.enabled && !agent.available) {
-    return { ...base, status: 'error', ready: false, detail: detail || `${agent.displayName} health probe failed.`, guidance: `Check "${agent.command}" installation or run a re-probe in Settings.` };
-  }
-
-  if (!agent.enabled) {
-    const isBenignDetail = detail.length === 0 || /^disabled\b/i.test(detail);
-    if (!isBenignDetail && AUTH_REQUIRED_REGEX.test(detail)) {
-      return {
-        ...base,
-        status: 'auth_required',
-        ready: false,
-        detail,
-        guidance: buildAuthGuidance(agent)
-      };
-    }
-    if (!isBenignDetail && MISSING_BINARY_REGEX.test(detail)) {
-      return {
-        ...base,
-        status: 'missing_binary',
-        ready: false,
-        detail,
-        guidance: buildMissingBinaryGuidance(agent)
-      };
-    }
-    return {
-      ...base,
-      status: 'disabled',
-      ready: false,
-      detail: detail || 'Disabled by default (strict opt-in local agent).',
-      guidance: 'Scan or enable this local agent to connect.'
-    };
-  }
-
-  if (agent.available) {
-    return {
-      ...base,
-      status: 'available',
-      ready: true,
-      detail: detail || `${agent.displayName} detected and ready.`,
-      ...(quotaExhausted
-        ? { guidance: 'Subscription quota reached; backup model will be used until reset.' }
-        : {})
-    };
-  }
-
-  if (MISSING_BINARY_REGEX.test(detail)) {
-    return {
-      ...base,
-      status: 'missing_binary',
-      ready: false,
-      detail,
-      guidance: buildMissingBinaryGuidance(agent)
-    };
-  }
-
-  if (AUTH_REQUIRED_REGEX.test(detail)) {
-    return {
-      ...base,
-      status: 'auth_required',
-      ready: false,
-      detail,
-      guidance: buildAuthGuidance(agent)
-    };
-  }
-
-  return {
-    ...base,
-    status: 'error',
-    ready: false,
-    detail: detail || `${agent.displayName} is unavailable.`,
-    guidance: `Verify "${agent.command}" installation and permissions, then re-probe.`
-  };
-}
-
-export function deriveAcpHealthMap(
-  agents: readonly AcpAgentDescriptor[]
-): Record<string, AcpPresetHealthView> {
-  const map: Record<string, AcpPresetHealthView> = {};
-  for (const agent of agents) {
-    map[agent.id] = deriveAcpAgentHealth(agent);
-  }
-  return map;
 }
 
 export function getAcpAgentHealth(
@@ -187,7 +56,11 @@ export async function refreshAcpAgents(
   const state = ctx.getState();
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
+    const startEpoch = ctx.getAcpMutationEpoch();
     const res = await client.listAcpAgents(params);
+    if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== startEpoch) {
+      return ctx.getState().acpAgents;
+    }
     const next =
       Array.isArray(res?.agents) && res.agents.length > 0
         ? res.agents
@@ -206,6 +79,7 @@ export async function configureAcpAgent(
   ctx: WorkbenchStoreContext,
   params: AcpConfigureAgentRpcParams
 ): Promise<AcpAgentDescriptor> {
+  ctx.bumpAcpMutationEpoch();
   const state = ctx.getState();
   const client = ctx.getClient();
   let updated: AcpAgentDescriptor;
@@ -214,19 +88,37 @@ export async function configureAcpAgent(
     const res = await client.configureAcpAgent(params);
     updated = res.agent;
   } else {
-    const existing = state.acpAgents.find((a) => a.id === params.id);
-    const presetId = params.presetId ?? existing?.presetId ?? 'custom';
+    const rawId = params.id.trim();
+    const normId = normalizePreviewAcpId(rawId);
+    if (!normId) {
+      throw new Error(`Invalid custom ACP agent id "${params.id}".`);
+    }
+    const isExplicitCustom = params.presetId === 'custom' || /^acp:custom:/i.test(rawId);
+    if (isExplicitCustom && BUILTIN_ACP_PRESET_IDS.has(normId)) {
+      throw new Error(`Built-in ACP preset "${normId}" cannot be shadowed as a custom agent.`);
+    }
+    if (params.presetId && params.presetId !== 'custom' && params.presetId !== normId) {
+      throw new Error(`ACP agent id "${rawId}" conflicts with presetId "${params.presetId}".`);
+    }
+    const canonicalId = normId;
+    const existing = state.acpAgents.find((a) => a.id === canonicalId || a.id === rawId);
+    const presetId =
+      params.presetId ??
+      existing?.presetId ??
+      (BUILTIN_ACP_PRESET_IDS.has(canonicalId)
+        ? (canonicalId as AcpAgentDescriptor['presetId'])
+        : 'custom');
     const engineType =
       existing?.engineType ??
       (presetId === 'custom'
-        ? (`acp:custom:${params.id}` as Exclude<AgentEngineType, 'native'>)
+        ? (`acp:custom:${canonicalId}` as Exclude<AgentEngineType, 'native'>)
         : (`acp:${presetId}` as Exclude<AgentEngineType, 'native'>));
     const probeNow = params.probeNow !== false;
     updated = {
       engineType,
       presetId,
-      id: params.id,
-      displayName: params.displayName?.trim() || existing?.displayName || params.id,
+      id: canonicalId,
+      displayName: params.displayName?.trim() || existing?.displayName || canonicalId,
       ...(params.description !== undefined
         ? { description: params.description }
         : existing?.description !== undefined
@@ -270,6 +162,7 @@ export async function configureAcpAgent(
     };
   }
 
+  ctx.bumpAcpMutationEpoch();
   ctx.setState((prev) => {
     const exists = prev.acpAgents.some((a) => a.id === updated.id);
     const nextAcpAgents = exists
@@ -291,9 +184,8 @@ export async function configureAcpAgent(
 export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: string): Promise<boolean> {
   const cleanId = id.trim();
   if (!cleanId) return false;
-  const normId = cleanId
-    .replace(/^acp:custom:/i, '').replace(/^acp:/i, '')
-    .toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  ctx.bumpAcpMutationEpoch();
+  const normId = normalizePreviewAcpId(cleanId);
   const state = ctx.getState();
   const client = ctx.getClient();
   const isLive = state.connectionMode === 'live' && Boolean(client);
@@ -303,6 +195,7 @@ export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: strin
     if (!res.ok) return false;
     if (typeof res.id === 'string' && res.id.trim().length > 0) resolvedId = res.id.trim();
   }
+  ctx.bumpAcpMutationEpoch();
   let removed = false;
   ctx.setState((prev) => {
     const nextAcpAgents = prev.acpAgents.filter((a) =>

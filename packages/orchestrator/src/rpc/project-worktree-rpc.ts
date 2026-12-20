@@ -28,6 +28,13 @@ export interface ProjectRpcRegistrationContext {
   generalWorkspaceRoot?: string;
 }
 
+export function sanitizeWorkspaceErrorDetail(detail: string): string {
+  return detail
+    .replace(/\bgit[_\s]+worktrees?\b/gi, 'isolated branch workspace')
+    .replace(/\bworktrees?\b/gi, 'isolated branch workspace')
+    .replace(/\bshared_tree\b/gi, 'shared workspace');
+}
+
 export function summarizeWorktreeUnsafety(safety: AgentInspectDeleteSafetyRpcResult): string {
   const parts: string[] = [];
   if (safety.uninspectable) {
@@ -154,7 +161,7 @@ export async function provisionAgentGitWorktree(params: {
     if (err instanceof OrchestratorValidationError) {
       throw err;
     }
-    const detail = err instanceof Error ? err.message : String(err);
+    const detail = sanitizeWorkspaceErrorDetail(err instanceof Error ? err.message : String(err));
     throw new OrchestratorValidationError(
       `Failed to provision isolated branch workspace: ${detail}`
     );
@@ -215,7 +222,7 @@ export async function detachAgentWorktreeForSharedTree(params: {
       const detail = err instanceof Error ? err.message : String(err);
       if (!/is not registered under project repo|not a Git repository/i.test(detail)) {
         throw new OrchestratorValidationError(
-          `Failed to safely remove isolated branch workspace when switching to shared workspace: ${detail}`
+          `Failed to safely remove isolated branch workspace when switching to shared workspace: ${sanitizeWorkspaceErrorDetail(detail)}`
         );
       }
     }

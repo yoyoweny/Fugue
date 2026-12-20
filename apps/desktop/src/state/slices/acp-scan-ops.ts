@@ -173,10 +173,16 @@ export function runPostBootstrapConvergence(
     return;
   }
   if (opts.autoProbeLocalAcpOnBoot) {
+    const startEpoch = ctx.getAcpMutationEpoch();
     void client
       .listAcpAgents({ probeNow: true })
       .then((refreshed) => {
-        if (ctx.isDisposed() || !Array.isArray(refreshed?.agents) || refreshed.agents.length === 0) {
+        if (
+          ctx.isDisposed() ||
+          ctx.getAcpMutationEpoch() !== startEpoch ||
+          !Array.isArray(refreshed?.agents) ||
+          refreshed.agents.length === 0
+        ) {
           return;
         }
         ctx.setState((prev) => ({
@@ -214,6 +220,7 @@ export async function scanLocalAcpAgents(
     );
   }
 
+  ctx.bumpAcpMutationEpoch();
   ctx.setState((prev) => ({
     ...prev,
     acpScanning: true
@@ -295,6 +302,7 @@ export async function scanLocalAcpAgents(
         : {})
     };
 
+    ctx.bumpAcpMutationEpoch();
     ctx.setState((prev) => {
       const nextGeneralPrefs = persistAutoProbe
         ? { ...prev.generalPreferences, autoProbeLocalAcpOnBoot: true }

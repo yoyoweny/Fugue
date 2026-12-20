@@ -247,19 +247,10 @@ export async function startLocalDaemonFromEnv(
   sessionHost.attachSwarmEngine(swarmEngine);
 
   const cloudConnector = createDaemonCloudConnector({
-    dataDir,
-    appVersion,
-    safeDaemonEnv,
-    overrides,
-    orchestrator,
-    providerVault,
-    runtimeSettings,
-    skillsManager,
-    modelRegistry,
-    resourceGovernor,
-    acpController,
-    sessionHost,
+    dataDir, appVersion, safeDaemonEnv, overrides, orchestrator, providerVault,
+    runtimeSettings, skillsManager, modelRegistry, resourceGovernor, acpController, sessionHost,
     knowledge: kbRuntime.knowledgeEngine,
+    kbEmbeddingController: kbRuntime.kbEmbeddingController,
     getGateway: () => gatewayRef
   });
   cloudConnectorRef = cloudConnector;

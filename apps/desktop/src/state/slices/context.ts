@@ -48,6 +48,8 @@ export interface WorkbenchStoreContext {
   setLiveSessionBootstrappedAt(ts: number): void;
   nextComposerInsertNonce(): number;
   nextUpdateNoticeNonce(): number;
+  getAcpMutationEpoch(): number;
+  bumpAcpMutationEpoch(): number;
   preferChineseLocale(): boolean;
   getDefaultChatTitle(): string;
   resolveDefaultAgentSpec(): { engineType: AgentEngineType; modelId: string };

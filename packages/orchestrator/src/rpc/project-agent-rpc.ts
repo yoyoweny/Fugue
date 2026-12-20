@@ -19,6 +19,7 @@ import {
   persistAgentAcpConfigOptions,
   provisionAgentGitWorktree,
   resolveEffortSyncFromAcpOptions,
+  sanitizeWorkspaceErrorDetail,
   summarizeWorktreeUnsafety,
   type ProjectRpcRegistrationContext
 } from './project-worktree-rpc.js';
@@ -289,10 +290,8 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
               deleteBranch: true
             });
           } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new OrchestratorValidationError(
-              `WORKTREE_DIRTY:${JSON.stringify({ ...safety, safeToDelete: false, uninspectable: true })} — Refusing to force-delete isolated branch workspace "${existingAgent.worktreePath}": ${detail}`
-            );
+            const detail = sanitizeWorkspaceErrorDetail(err instanceof Error ? err.message : String(err));
+            throw new OrchestratorValidationError(`WORKTREE_DIRTY:${JSON.stringify({ ...safety, safeToDelete: false, uninspectable: true })} — Refusing to force-delete isolated branch workspace "${existingAgent.worktreePath}": ${detail}`);
           }
         }
       } else if (worktreeAction === 'keep') {

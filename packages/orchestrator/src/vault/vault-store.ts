@@ -66,7 +66,7 @@ export class LocalProviderVault {
 
   constructor(options: LocalProviderVaultOptions) {
     if (!options.dataDir.trim()) {
-      throw new OrchestratorValidationError('Provider vault requires a daemon data directory.');
+      throw new OrchestratorValidationError('Provider vault requires a local engine data directory.');
     }
     this.filePath = path.resolve(options.dataDir, options.filePath ?? 'provider-credentials.json');
     this.env = options.env ?? process.env;

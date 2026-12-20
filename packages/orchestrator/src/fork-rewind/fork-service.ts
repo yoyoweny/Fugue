@@ -193,10 +193,16 @@ export async function executeForkAgent(
   let worktreeBranch: string | undefined;
   let baseBranch = source.baseBranch;
 
+  const sanitizeWorkspaceDetail = (detail: string): string =>
+    detail
+      .replace(/\bgit[_\s]+worktrees?\b/gi, 'isolated branch workspace')
+      .replace(/\bworktrees?\b/gi, 'isolated branch workspace')
+      .replace(/\bshared_tree\b/gi, 'shared workspace');
+
   if (targetIsolationMode === 'git_worktree') {
     if (source.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
       throw new OrchestratorValidationError(
-        'Standalone chats cannot use git_worktree isolation on fork.'
+        'Standalone chats cannot use an isolated branch workspace on fork.'
       );
     }
     const worktreeManager = deps.getWorktreeManager();
@@ -211,7 +217,7 @@ export async function executeForkAgent(
       try {
         baseRef = await worktreeManager.resolveWorktreeHeadCommit(source.worktreePath);
       } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
+        const detail = sanitizeWorkspaceDetail(err instanceof Error ? err.message : String(err));
         throw new OrchestratorValidationError(
           `Cannot fork isolated branch workspace from "${source.worktreePath}" (${detail}). Switch to the shared workspace if you want to continue without branch isolation.`
         );
@@ -229,9 +235,9 @@ export async function executeForkAgent(
       worktreeBranch = wt.branchName;
       baseBranch = source.baseBranch ?? source.worktreeBranch ?? baseRef;
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
+      const detail = sanitizeWorkspaceDetail(err instanceof Error ? err.message : String(err));
       throw new OrchestratorValidationError(
-        `Failed to provision sibling git_worktree for forked agent (${detail}). Pass isolationMode="shared_tree" explicitly to share the workspace instead.`
+        `Failed to provision isolated branch workspace for forked agent (${detail}). Switch to the shared workspace instead.`
       );
     }
   }

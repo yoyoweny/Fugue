@@ -228,8 +228,9 @@ export function createDaemonAcpController(deps: {
         if (latest) descriptors.push(latest);
       };
 
-      for (const cfg of stored) {
-        if (isRemovingAgent(cfg.id) || !deps.runtimeSettings.getStoredAcpAgent(cfg.id)) continue;
+      for (const snapshot of stored) {
+        const cfg = isRemovingAgent(snapshot.id) ? undefined : deps.runtimeSettings.getStoredAcpAgent(snapshot.id);
+        if (!cfg) continue;
         if (filterSet && !filterSet.has(cfg.presetId) && !filterSet.has(cfg.id)) {
           const skippedDesc = await toAcpAgentDescriptor(cfg, false);
           if (!isRemovingAgent(cfg.id) && deps.runtimeSettings.getStoredAcpAgent(cfg.id)) {

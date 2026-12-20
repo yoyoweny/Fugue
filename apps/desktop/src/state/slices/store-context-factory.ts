@@ -50,6 +50,8 @@ export interface StoreRuntimeHost {
   setLiveSessionBootstrappedAt: (ts: number) => void;
   nextComposerInsertNonce: () => number;
   nextUpdateNoticeNonce: () => number;
+  getAcpMutationEpoch: () => number;
+  bumpAcpMutationEpoch: () => number;
   isStaleHistoricalEnvelope: (envelope: EventEnvelope, prevSeq: number) => boolean;
   batcher: StreamDeltaBatcher;
   demoStreamTimers: Set<ReturnType<typeof setTimeout>>;

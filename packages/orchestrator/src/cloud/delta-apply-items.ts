@@ -33,7 +33,8 @@ import {
   type CloudKnowledgeClearanceReader,
   type CloudStateCardAnchorAccess,
   type LwwVersionStamp,
-  type PendingOutboxItemEntry
+  type PendingOutboxItemEntry,
+  type StandaloneAgentConfigSyncEvent
 } from './types.js';
 
 export interface DeltaApplyItemsContext {
@@ -46,7 +47,10 @@ export interface DeltaApplyItemsContext {
   stateStore: CloudStateStore;
   pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
   onStandaloneAgentDeleted?: (agentId: string) => void | Promise<void>;
+  onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
+  onProviderCredentialSynced?: (accountId: string, deleted: boolean) => void;
+  onRetryableFailure?: (itemKind: CloudSyncItemKind, itemKey: string) => void;
 }
 
 const IMPLEMENTED_REMOTE_ITEM_KINDS = new Set<CloudSyncItemKind>([
@@ -143,7 +147,10 @@ export async function applyIncomingLwwItem(
   // For remote `provider` writes/deletes, persist to vault BEFORE advancing LWW clock or draining outbox.
   if (record.itemKind === 'provider' && record.deviceId !== meta.deviceId) {
     const applied = await applyRemoteProviderItem(ctx, normalizedItemKey, payload, deleted);
-    if (!applied) return;
+    if (!applied) {
+      ctx.onRetryableFailure?.('provider', normalizedItemKey);
+      return;
+    }
     if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
     meta.itemVersions[composite] = incomingStamp;
     if (deleted) {
@@ -152,6 +159,7 @@ export async function applyIncomingLwwItem(
       const exported = ctx.providerVault.exportSyncCredentials().accounts[normalizedItemKey];
       meta.itemDigests[composite] = computePayloadDigest(exported ?? payload);
     }
+    ctx.onProviderCredentialSynced?.(normalizedItemKey, deleted);
     return;
   }
 
@@ -204,6 +212,8 @@ async function applyRemoteProviderItem(
   payload: unknown,
   deleted: boolean
 ): Promise<boolean> {
+  const vaultState = ctx.providerVault.getVaultState();
+  if (vaultState === 'locked' || vaultState === 'corrupt') return false;
   const accountId = normalizeProviderId(itemKey);
   if (!accountId) return false;
   if (deleted) {
