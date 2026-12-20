@@ -171,18 +171,20 @@ export async function buildToolsForAgent(
   };
   const isSessionVisibleArtifactAllowed = (artifactId: string, stem: string): boolean => {
     const visibleMessages = getVisibleRecallMessages();
-    const allowedIds = new Set<string>();
+    const allowedExactNames = new Set<string>();
+    const allowedStems = new Set<string>();
     for (const msg of visibleMessages) {
       for (const block of msg.blocks) {
         if (block.type === 'tool_result' && block.archivedArtifactPath) {
           const base = path.basename(block.archivedArtifactPath);
           const baseStem = base.replace(/\.(txt|log)$/i, '');
-          if (base) allowedIds.add(base);
-          if (baseStem) allowedIds.add(baseStem);
+          if (base) allowedExactNames.add(base);
+          if (baseStem) allowedStems.add(baseStem);
         }
       }
     }
-    return allowedIds.has(artifactId) || allowedIds.has(stem);
+    const hasExplicitExt = /\.(txt|log)$/i.test(artifactId);
+    return hasExplicitExt ? allowedExactNames.has(artifactId) : allowedStems.has(stem);
   };
   const includeRecallTool =
     !isGeneralChat ||

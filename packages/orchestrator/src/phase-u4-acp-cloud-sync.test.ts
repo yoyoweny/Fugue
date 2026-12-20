@@ -48,6 +48,7 @@ import {
 } from './cloud/e2ee-helpers.js';
 import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
 import { CloudStateStore } from './cloud/state-store.js';
+import { createDaemonAcpController } from './daemon/acp-controller.js';
 import { resolveConfiguredEmbeddingProvider } from './daemon/embedding-resolver.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
 import { persistAgentAcpConfigOptions } from './rpc/project-worktree-rpc.js';
@@ -64,6 +65,7 @@ import type { AgentSessionState, RunContext } from './session/types.js';
 import {
   AgentSessionHost,
   GENERAL_WORKSPACE_PROJECT_ID,
+  LocalDaemonGateway,
   LocalWorkspaceOrchestrator,
   OrchestratorStore,
   startLocalDaemonFromEnv,
@@ -3704,6 +3706,614 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(cloudState.current.itemVersions[`conversation_plan:${prePersistConv.agentId}`]).toBeUndefined();
     } finally {
       hostEvict.close();
+      orch.close();
+    }
+  });
+
+  it('R6 P0-1/P0-2 + P1-1..P1-3 + P2-1/P2-3/P2-4/P2-5: guards malformed archivedAt, eliminates bridge.fallback activeStandaloneRunText zombies, closes concurrent ACP removeCustomAgent TOCTOU, uses real AcpProcessPool + preferences.update without killing busy processes on unrelated edits while bumping poolEpoch on true->false, removes ExternalRuntimeBridge copy, normalizes unprefixed conversation_state LWW keys, and enforces UTF-16 safe & extension-strict recall', async () => {
+    const root = await makeTempDir('fugue-u4-r6-all-');
+    const generalWs = join(root, 'general');
+    await mkdir(generalWs, { recursive: true });
+    const orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+    const vault = new LocalProviderVault({ dataDir: root });
+    const anchors = new InMemoryTier0AnchorStore();
+    const cloudState = new CloudStateStore(join(root, 'cloud.json'), 'https://cloud.example.test', () => 200_000);
+    await orch.ensureGeneralWorkspace(generalWs);
+
+    // 1. P0-1: `applyDomainSnapshot('standalone_sessions')` tolerates malformed `archivedAt` (`{}`, `"bad"`, `null`) without throwing or poisoning SQLite
+    await expect(
+      applyDomainSnapshot(
+        { orchestrator: orch, providerVault: vault },
+        'standalone_sessions',
+        {
+          sessions: [
+            {
+              agent: {
+                agentId: 'r6-arch-obj',
+                projectId: GENERAL_WORKSPACE_PROJECT_ID,
+                displayName: 'Obj Archive',
+                engineType: 'native',
+                modelId: 'gpt-4.1',
+                archivedAt: {} as unknown as number
+              },
+              messages: [{ id: 'm-obj', role: 'user', turnIndex: 1, createdAt: 100, blocks: [{ type: 'text', text: 'hi' }] }]
+            },
+            {
+              agent: {
+                agentId: 'r6-arch-str',
+                projectId: GENERAL_WORKSPACE_PROJECT_ID,
+                displayName: 'Str Archive',
+                engineType: 'native',
+                modelId: 'gpt-4.1',
+                archivedAt: 'bad' as unknown as number
+              },
+              messages: [{ id: 'm-str', role: 'user', turnIndex: 1, createdAt: 100, blocks: [{ type: 'text', text: 'hi' }] }]
+            },
+            {
+              agent: {
+                agentId: 'r6-arch-null',
+                projectId: GENERAL_WORKSPACE_PROJECT_ID,
+                displayName: 'Null Archive',
+                engineType: 'native',
+                modelId: 'gpt-4.1',
+                archivedAt: null as unknown as number
+              },
+              messages: [{ id: 'm-null', role: 'user', turnIndex: 1, createdAt: 100, blocks: [{ type: 'text', text: 'hi' }] }]
+            },
+            {
+              agent: {
+                agentId: 'r6-arch-valid',
+                projectId: GENERAL_WORKSPACE_PROJECT_ID,
+                displayName: 'Valid Archive',
+                engineType: 'native',
+                modelId: 'gpt-4.1',
+                archivedAt: 1_700_000_000_000
+              },
+              messages: [{ id: 'm-val', role: 'user', turnIndex: 1, createdAt: 100, blocks: [{ type: 'text', text: 'hi' }] }]
+            }
+          ]
+        }
+      )
+    ).resolves.toBeUndefined();
+    expect(orch.store.getAgent('r6-arch-obj')?.archivedAt).toBeUndefined();
+    expect(orch.store.getAgent('r6-arch-str')?.archivedAt).toBeUndefined();
+    expect(orch.store.getAgent('r6-arch-null')?.archivedAt).toBeUndefined();
+    expect(orch.store.getAgent('r6-arch-valid')?.archivedAt).toBe(1_700_000_000_000);
+
+    // 2. P0-2: Real `bridge.fallback` (`${runId}_fallback`) leaves ZERO zombie entries in `activeStandaloneRunText` and unblocks Turn 2 + `plan.updated`
+    const fbAgent = await orch.createAgent({
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      displayName: 'Fallback Cloud Sync',
+      engineType: 'acp:codex',
+      modelId: 'gpt-5-codex'
+    });
+    const activeRunMap = new Map<string, { agentId: string; text: string; deferredUsers?: Array<{ messageId: string; text: string; attachmentsMeta?: Array<{ id: string; fileName?: string; mimeType?: string }> }> }>();
+    const fbOutbox: DeltaOutboxBuffers = {
+      pendingItemOutbox: new Map(),
+      pendingEventOutbox: [],
+      pendingOutboxEventIds: new Set()
+    };
+    let fbRunActive = true;
+    const obsCtx = {
+      isClosed: () => false,
+      orchestrator: orch,
+      anchors,
+      stateStore: cloudState,
+      outbox: fbOutbox,
+      activeStandaloneRunText: activeRunMap,
+      isAgentRunActive: (id: string) => id === fbAgent.agentId && fbRunActive,
+      flushRealtimeOutboxIfUnlocked: () => {}
+    };
+    const mkEnv = (seq: number, runId: string, payload: EventEnvelope['payload']): EventEnvelope => ({
+      seq,
+      timestamp: 200_000 + seq,
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      agentId: fbAgent.agentId,
+      runId,
+      payload
+    });
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(1, 'run-fb-1', { type: 'run.started', modelId: 'gpt-5-codex', workspaceRoot: generalWs }));
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(2, 'run-fb-1', {
+      type: 'message.user',
+      turn: 1,
+      messageId: 'msg-fb-u1',
+      text: 'Turn 1 with file',
+      fileAttachments: [{ id: 'f1', fileName: 'spec.md', format: 'markdown', textContent: '# hi' }]
+    }));
+    expect(activeRunMap.has('run-fb-1')).toBe(true);
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(3, 'run-fb-1', {
+      type: 'bridge.fallback',
+      fromEngine: 'acp:codex',
+      toModelId: 'gpt-4.1',
+      reason: 'rate_limited',
+      detail: 'Rate limited'
+    }));
+    expect(activeRunMap.has('run-fb-1')).toBe(false);
+    expect(activeRunMap.has('run-fb-1_fallback')).toBe(true);
+    expect(activeRunMap.get('run-fb-1_fallback')?.deferredUsers?.[0]?.attachmentsMeta?.[0]?.fileName).toBe('spec.md');
+
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(4, 'run-fb-1_fallback', { type: 'run.started', modelId: 'gpt-4.1', workspaceRoot: generalWs }));
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(5, 'run-fb-1_fallback', {
+      type: 'message.delta',
+      turn: 1,
+      channel: 'text',
+      delta: 'Native fallback reply'
+    }));
+    orch.store.replaceAgentMessages({
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      agentId: fbAgent.agentId,
+      runId: 'run-fb-1_fallback',
+      messages: [
+        { id: 'msg-fb-u1', role: 'user', turnIndex: 1, createdAt: 200_002, blocks: [{ type: 'text', text: 'Turn 1 with file' }] },
+        { id: 'msg-fb-a1', role: 'assistant', turnIndex: 1, createdAt: 200_005, originEngineType: 'native', originModelId: 'gpt-4.1', blocks: [{ type: 'text', text: 'Native fallback reply' }] }
+      ],
+      modelId: 'gpt-4.1'
+    });
+    fbRunActive = false;
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(6, 'run-fb-1_fallback', {
+      type: 'run.finished',
+      status: 'completed',
+      totalUsage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 }
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(activeRunMap.size).toBe(0);
+    expect(fbOutbox.pendingEventOutbox.some((e) => e.eventId === 'msg-fb-u1')).toBe(true);
+    expect(fbOutbox.pendingEventOutbox.some((e) => e.eventId === 'msg-fb-a1')).toBe(true);
+
+    // Subsequent Turn 2 prompt + `plan.updated` MUST NOT be blocked by any zombie entry
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(7, 'run-fb-2', {
+      type: 'message.user',
+      turn: 2,
+      messageId: 'msg-fb-u2',
+      text: 'Turn 2 clean'
+    }));
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(8, 'run-fb-2', {
+      type: 'plan.updated',
+      plan: { agentId: fbAgent.agentId, updatedAt: 200_008, steps: [{ id: 's1', title: 'Turn 2 step', status: 'in_progress' }] }
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fbOutbox.pendingEventOutbox.some((e) => e.eventId === 'msg-fb-u2')).toBe(true);
+    expect(fbOutbox.pendingItemOutbox.has(`conversation_plan:plan:${fbAgent.agentId}`)).toBe(true);
+
+    // Failed fallback run also sweeps any stale companion run entry completely
+    fbRunActive = true;
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(9, 'run-fb-fail', { type: 'run.started', modelId: 'gpt-5-codex', workspaceRoot: generalWs }));
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(10, 'run-fb-fail', {
+      type: 'bridge.fallback',
+      fromEngine: 'acp:codex',
+      toModelId: 'gpt-4.1',
+      reason: 'rate_limited',
+      detail: 'Rate limited'
+    }));
+    fbRunActive = false;
+    observeLocalStandaloneConversationEvent(obsCtx, mkEnv(11, 'run-fb-fail_fallback', {
+      type: 'run.finished',
+      status: 'failed',
+      totalUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      error: 'Upstream failed'
+    }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(activeRunMap.size).toBe(0);
+
+    // 3. P1-1 + P2-4: True concurrent mid-await `removeCustomAgent` racing slow `probeAgents` & `listAgents` never resurrects deleted custom agent
+    let markCustomProbeEntered!: () => void;
+    const customProbeEntered = new Promise<void>((r) => { markCustomProbeEntered = r; });
+    let releaseCustomProbe!: () => void;
+    const customProbeGate = new Promise<void>((r) => { releaseCustomProbe = r; });
+    let customProbeEnteredCount = 0;
+
+    const dirRace = await makeTempDir('fugue-u4-r6-acp-race-');
+    const daemonRace = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dirRace, FUGUE_DISABLE_LAN_PAIRING: '1' },
+      {
+        emitBeaconToStdout: false,
+        acpDiagnoseHealthImpl: async (agent) => {
+          const id = typeof agent === 'string' ? agent : (agent.command ?? agent.presetId ?? 'custom');
+          if (id === 'race-custom-cli') {
+            customProbeEnteredCount += 1;
+            if (customProbeEnteredCount === 1) markCustomProbeEntered();
+            await customProbeGate;
+            return { presetId: 'custom', displayName: 'Race Custom', command: 'race-custom-cli', status: 'available', detail: 'recovered late' };
+          }
+          if (id === 'gemini') {
+            return { presetId: 'gemini', displayName: 'Gemini CLI', command: 'gemini', status: 'error', detail: 'transient non-auth error' };
+          }
+          return { presetId: id, displayName: id, command: id, status: 'missing_binary', detail: 'not installed' };
+        },
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {})
+      }
+    );
+    daemonsToShutdown.push(daemonRace);
+    const rpcRace = makeRpcCaller(daemonRace);
+    await rpcRace('acp.configureAgent', {
+      id: 'race-custom',
+      presetId: 'custom',
+      displayName: 'Race Custom',
+      enabled: true,
+      command: 'race-custom-cli',
+      probeNow: false
+    });
+    const probeRacePromise = rpcRace<AcpProbeAgentsRpcResult>('acp.probeAgents', {
+      enableReady: true,
+      persistAutoProbe: false
+    });
+    const listRacePromise = rpcRace<{ agents: AcpAgentDescriptor[] }>('acp.listAgents', { probeNow: true });
+    await customProbeEntered;
+    // Wait until both probes have entered `diagnoseHealth` and delete `race-custom` while probes remain suspended mid-await
+    const removedRes = await rpcRace<{ ok: boolean; id: string }>('acp.removeCustomAgent', { id: 'race-custom' });
+    releaseCustomProbe();
+    const [probeRaceRes, listRaceRes] = await Promise.all([probeRacePromise, listRacePromise]);
+    expect(removedRes.ok).toBe(true);
+    expect(probeRaceRes.agents.some((a) => a.id === 'race-custom')).toBe(false);
+    expect(listRaceRes.agents.some((a) => a.id === 'race-custom')).toBe(false);
+    const afterRaceList = await rpcRace<{ agents: AcpAgentDescriptor[] }>('acp.listAgents', { probeNow: false });
+    expect(afterRaceList.agents.some((a) => a.id === 'race-custom')).toBe(false);
+
+    // Same-tick synchronous TOCTOU test via direct `createDaemonAcpController`: release `diagnoseHealth`
+    // on the EXACT same tick right after `removeCustomAgent` starts (before `removeCustomAcpAgent` finishes awaiting disk!)
+    const directSettings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r6-toctou-settings.json' });
+    const directHost = new AgentSessionHost({ orchestrator: orch, enableBridgeFallbackToNative: false });
+    await directSettings.upsertStoredAcpAgent({
+      id: 'race-custom-2',
+      presetId: 'custom',
+      displayName: 'Race Custom 2',
+      enabled: false,
+      command: 'race-custom-2-cli'
+    });
+    let markDirectEntered!: () => void;
+    const directEntered = new Promise<void>((r) => { markDirectEntered = r; });
+    let releaseDirectGate!: () => void;
+    const directGate = new Promise<void>((r) => { releaseDirectGate = r; });
+    const directCtrl = createDaemonAcpController({
+      runtimeSettings: directSettings,
+      sessionHost: directHost,
+      acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+      onCapabilitiesChanged: () => {},
+      diagnoseHealth: async (agent) => {
+        const cmd = typeof agent === 'string' ? agent : (agent.command ?? '');
+        if (cmd === 'race-custom-2-cli') {
+          markDirectEntered();
+          await directGate;
+          return { presetId: 'custom', displayName: 'Race Custom 2', command: cmd, status: 'available', detail: 'late' };
+        }
+        return { presetId: 'custom', displayName: 'other', command: cmd, status: 'missing_binary', detail: 'no' };
+      }
+    });
+    const directProbeP = directCtrl.probeAgents!({
+      enableReady: true,
+      persistAutoProbe: false
+    });
+    await directEntered;
+    const directRemoveP = directCtrl.removeCustomAgent('race-custom-2');
+    releaseDirectGate(); // Same synchronous tick while `removeCustomAcpAgent` is still awaiting disk!
+    const [directRemRes, directProbeRes] = await Promise.all([directRemoveP, directProbeP]);
+    expect(directRemRes.ok).toBe(true);
+    expect(directProbeRes.agents.some((a) => a.id === 'race-custom-2')).toBe(false);
+    expect(directSettings.getStoredAcpAgent('race-custom-2')).toBeUndefined();
+    expect(
+      (await directHost.probeBridgeStatus('acp:race-custom-2' as Parameters<typeof directHost.probeBridgeStatus>[0], false)).enabled
+    ).toBe(false);
+    directHost.close();
+
+    // P2-4: `probeAgents({ enableReady: false })` classifies disabled agent with generic error as `disabled` (matching passive `listAgents`)
+    const disabledProbeRes = await rpcRace<AcpProbeAgentsRpcResult>('acp.probeAgents', {
+      presetIds: ['gemini'],
+      enableReady: false,
+      persistAutoProbe: false
+    });
+    const probedGemini = disabledProbeRes.agents.find((a) => a.id === 'gemini');
+    expect(probedGemini?.enabled).toBe(false);
+    expect(probedGemini?.healthStatus).toBe('disabled');
+    const passiveAfterGemini = await rpcRace<{ agents: AcpAgentDescriptor[] }>('acp.listAgents', { probeNow: false });
+    expect(passiveAfterGemini.agents.find((a) => a.id === 'gemini')?.healthStatus).toBe('disabled');
+
+    // 4. P1-2: Real `AcpProcessPool` + real `LocalDaemonGateway` `preferences.update` (ZERO monkey-patching of `evictWhere`)
+    const poolReal = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
+    const settingsReal = new RuntimeSettingsStore({ dataDir: root, filePath: 'r6-real-settings.json' });
+    await settingsReal.updateGeneralPreferences({ shareCrossEngineMemory: false });
+    const hostReal = new AgentSessionHost({
+      orchestrator: orch,
+      acpProcessPool: poolReal,
+      getGeneralPreferences: () => settingsReal.getGeneralPreferences(),
+      enableBridgeFallbackToNative: false
+    });
+    const gwReal = new LocalDaemonGateway(orch, {
+      sessionHost: hostReal,
+      runtimeSettings: settingsReal
+    });
+    const startedGw = await gwReal.start();
+    const callGwRpc = async <T,>(method: string, params?: Record<string, unknown>): Promise<T> => {
+      const res = await fetch(`${startedGw.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${startedGw.token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      const json = (await res.json()) as JsonRpcResponse<T>;
+      if ('error' in json && json.error) throw new Error(json.error.message);
+      return 'result' in json ? (json.result as T) : (undefined as T);
+    };
+    type PoolTransport = Parameters<AcpProcessPool['registerActive']>[0]['transport'];
+    const mkFakeTransport = () => {
+      let exited = false;
+      let terminateCalls = 0;
+      let resolveExit!: () => void;
+      const waitExit = new Promise<void>((r) => { resolveExit = r; });
+      const transport = {
+        initializeResult: { protocolVersion: 1 },
+        setIncomingHandler: () => {},
+        isExited: () => exited,
+        getStderr: () => '',
+        resetStderr: () => {},
+        terminateGracefully: () => {
+          terminateCalls += 1;
+          exited = true;
+          resolveExit();
+        },
+        waitExit
+      } as unknown as PoolTransport;
+      return { transport, getTerminateCalls: () => terminateCalls };
+    };
+    try {
+      // Register a real `busy` ACP process in `poolReal` while `shareCrossEngineMemory` is ALREADY `false`
+      const busyProc = mkFakeTransport();
+      const registeredBusy = poolReal.registerActive({
+        agentId: 'ag-busy-r6',
+        engineType: 'acp:codex',
+        cwd: generalWs,
+        launcherKey: 'codex-launcher',
+        transport: busyProc.transport
+      });
+      expect(registeredBusy?.status).toBe('busy');
+
+      // Updating unrelated preferences MUST NOT kill the running `busy` ACP process!
+      await callGwRpc('preferences.update', { defaultExpandThinking: true, desktopNotifications: false });
+      expect(poolReal.getEntry('ag-busy-r6', 'acp:codex')).toBeDefined();
+      expect(busyProc.getTerminateCalls()).toBe(0);
+
+      // Flip `false -> true` (still must NOT kill) and capture an in-flight spawn epoch
+      await callGwRpc('preferences.update', { shareCrossEngineMemory: true });
+      expect(poolReal.getEntry('ag-busy-r6', 'acp:codex')).toBeDefined();
+      const inFlightEpoch = poolReal.captureSpawnEpoch('ag-inflight-r6', 'acp:claude-code');
+
+      // Now flip `true -> false`: MUST evict ALL existing processes AND bump `poolEpoch` so in-flight spawn is rejected!
+      await callGwRpc('preferences.update', { shareCrossEngineMemory: false });
+      expect(poolReal.getStats().total).toBe(0);
+      expect(busyProc.getTerminateCalls()).toBe(1);
+      expect(poolReal.isSpawnEpochStale('ag-inflight-r6', 'acp:claude-code', inFlightEpoch)).toBe(true);
+      const racingProc = mkFakeTransport();
+      const racingRegistered = poolReal.registerActive({
+        agentId: 'ag-inflight-r6',
+        engineType: 'acp:claude-code',
+        cwd: generalWs,
+        launcherKey: 'claude-launcher',
+        transport: racingProc.transport,
+        expectedEpoch: inFlightEpoch
+      });
+      expect(racingRegistered).toBeUndefined();
+      expect(racingProc.getTerminateCalls()).toBe(1);
+
+      // 5. P1-3: Unregistered bridge engine produces calm user-facing error with zero `ExternalRuntimeBridge` / `bridge` jargon
+      const unregAgent = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Unregistered Gemini',
+        engineType: 'acp:gemini',
+        modelId: 'acp:gemini'
+      });
+      await expect(
+        hostReal.runAgent({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: unregAgent.agentId,
+          prompt: 'hello'
+        })
+      ).rejects.toThrow(/not enabled on this device/i);
+      const caughtMsg = await hostReal
+        .runAgent({ projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: unregAgent.agentId, prompt: 'hello' })
+        .catch((err: unknown) => (err instanceof Error ? err.message : String(err)));
+      expect(caughtMsg).not.toMatch(/ExternalRuntimeBridge|bridge/i);
+
+      // 6. P2-1: `history-events.ts` strips `[BRIDGE_FALLBACK:...]` from failed run history cards
+      const histFailAgent = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'History Fallback Strip',
+        engineType: 'acp:codex',
+        modelId: 'gpt-5-codex'
+      });
+      orch.recordEvent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: histFailAgent.agentId,
+        runId: 'run-hist-fail-1',
+        payload: {
+          type: 'run.finished',
+          status: 'failed',
+          totalUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          error: '[BRIDGE_FALLBACK:quota_exhausted] Codex CLI weekly quota reached'
+        }
+      });
+      const histRes = orch.store.getAgentHistory(
+        GENERAL_WORKSPACE_PROJECT_ID,
+        histFailAgent.agentId
+      );
+      const errCard = histRes.messages.find((it) => it.kind === 'error');
+      expect(errCard?.text).toBe('Codex CLI weekly quota reached');
+      expect(errCard?.text).not.toContain('BRIDGE_FALLBACK');
+      // Also exercise canonical-message path (`history-events.ts` appendTerminalFailureAndAbortedCards)
+      orch.store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: histFailAgent.agentId,
+        messages: [
+          { id: 'u-hf-1', role: 'user', turnIndex: 1, createdAt: 100, blocks: [{ type: 'text', text: 'prior' }] },
+          { id: 'a-hf-1', role: 'assistant', turnIndex: 1, createdAt: 101, blocks: [{ type: 'text', text: 'ok' }] }
+        ],
+        modelId: 'gpt-5-codex'
+      });
+      const histCanonicalRes = orch.store.getAgentHistory(
+        GENERAL_WORKSPACE_PROJECT_ID,
+        histFailAgent.agentId
+      );
+      const errCardCanonical = histCanonicalRes.messages.find((it) => it.kind === 'error');
+      expect(errCardCanonical?.text).toBe('Codex CLI weekly quota reached');
+      expect(errCardCanonical?.text).not.toContain('BRIDGE_FALLBACK');
+
+      // 7. P2-3: Unprefixed `conversation_state` item key normalizes to `conversation_state:card:<convId>` for LWW & pendingItemOutbox lookup
+      const stateNormAgent = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'State Key Norm',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      const dummyEnvR6 = {
+        version: 1 as const,
+        kdfSaltBase64: 'a',
+        ivBase64: 'b',
+        ciphertextBase64: 'c',
+        authTagBase64: 'd',
+        keyFingerprint: 'fp',
+        revision: 1,
+        updatedAt: 205_000,
+        updatedByDeviceId: 'dev-remote'
+      };
+      const statePendingOutbox = new Map([
+        [
+          `conversation_state:card:${stateNormAgent.agentId}`,
+          {
+            itemKind: 'conversation_state' as const,
+            itemKey: `card:${stateNormAgent.agentId}`,
+            calibratedTsMs: 210_000,
+            deviceId: cloudState.current.deviceId,
+            digest: 'local-digest-r6',
+            payload: { conversationId: stateNormAgent.agentId, card: { goal: 'newer local' } },
+            deleted: false
+          }
+        ]
+      ]);
+      await applyIncomingLwwItem(
+        {
+          orchestrator: orch,
+          providerVault: vault,
+          anchors,
+          stateStore: cloudState,
+          pendingItemOutbox: statePendingOutbox
+        },
+        {
+          seq: 80,
+          itemKind: 'conversation_state',
+          itemKey: stateNormAgent.agentId, // unprefixed!
+          calibratedTsMs: 205_000, // older than pending local 210_000!
+          deviceId: 'dev-remote',
+          envelope: dummyEnvR6
+        },
+        {
+          conversationId: stateNormAgent.agentId,
+          card: {
+            version: 1,
+            projectId: GENERAL_WORKSPACE_PROJECT_ID,
+            agentId: stateNormAgent.agentId,
+            goal: 'stale remote overwrite attempt',
+            confirmedFacts: [],
+            decisions: [],
+            modifiedFiles: [],
+            openQuestions: [],
+            ruledOut: [],
+            updatedAt: 205_000
+          }
+        }
+      );
+      expect(await anchors.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, stateNormAgent.agentId)).toBeUndefined();
+      expect(statePendingOutbox.has(`conversation_state:card:${stateNormAgent.agentId}`)).toBe(true);
+
+      // 8. P2-5: UTF-16 surrogate-safe truncation at 12,000 units AND strict `.txt` vs `.log` extension check on recall
+      const recallDir = join(root, 'r6-recall-artifacts');
+      await mkdir(recallDir, { recursive: true });
+      const emojiPair = '\u{1F680}'; // 2 UTF-16 code units
+      // Place high surrogate at index 11,999 and low surrogate at index 12,000
+      const surrogateContent = `${'a'.repeat(11_999)}${emojiPair}TAIL_AFTER_12K`;
+      const txtPath = join(recallDir, 'art_r6_strict.txt');
+      const logPath = join(recallDir, 'art_r6_strict.log');
+      await writeFile(txtPath, surrogateContent, 'utf8');
+      await writeFile(logPath, 'SENSITIVE_OTHER_LOG_CONTENT', 'utf8');
+
+      const recallSession = {
+        messages: [
+          { id: 'r6-u1', role: 'user' as const, turnIndex: 1, createdAt: 1, blocks: [{ type: 'text' as const, text: 'read' }] },
+          {
+            id: 'r6-t1',
+            role: 'user' as const,
+            turnIndex: 1,
+            createdAt: 2,
+            blocks: [{ type: 'tool_result' as const, callId: 'c1', toolName: 'read_file', content: '[Tool Clue | artifact=art_r6_strict]', isError: false, archivedArtifactPath: txtPath }]
+          }
+        ],
+        inbox: [],
+        fileHashTracker: { recordRead: () => {}, isStale: () => false } as unknown as AgentSessionState['fileHashTracker'],
+        sessionAllowRules: new Set<string>(),
+        projectionCache: { hasAny: () => true } as unknown as AgentSessionState['projectionCache'],
+        observedDocClearance: new Map(),
+        observedLineageClearance: new Map()
+      } as unknown as AgentSessionState;
+      const r6Model: ModelProfile = {
+        id: 'gpt-4.1',
+        displayName: 'GPT-4.1',
+        provider: 'openai-compat',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'public_cloud'
+      };
+      const toolsR6 = await buildToolsForAgent(
+        {
+          orchestrator: orch,
+          peerBridge: {
+            listPeerAgents: () => [],
+            readPeerContext: () => ({ messages: [] }),
+            sendPeerMessage: async () => ({ queued: true })
+          } as unknown as Parameters<typeof buildToolsForAgent>[0]['peerBridge'],
+          resourceGovernor: new AdaptiveResourceGovernor(),
+          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+          nowFn: () => Date.now(),
+          kernelOptions: { artifactDir: recallDir },
+          getSwarmEngine: () => undefined,
+          getSkillsManager: () => undefined,
+          getBrowserDriver: () => undefined,
+          getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: false }),
+          getOrCreateSession: () => recallSession
+        },
+        orch.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)!,
+        stateNormAgent,
+        r6Model,
+        ['public']
+      );
+      const recallToolR6 = toolsR6.find((t) => t.definition.name === 'recall_session_history')!;
+      expect(recallToolR6).toBeDefined();
+      const tCtxR6 = {
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: stateNormAgent.agentId,
+        runId: 'run-r6-recall',
+        workspaceRoot: generalWs,
+        artifactDir: recallDir,
+        snapshotDir: root
+      };
+
+      // Explicit `.log` query MUST be rejected when only `.txt` was archived!
+      const wrongExtRes = await recallToolR6.execute({ artifactId: 'art_r6_strict.log' }, tCtxR6);
+      expect(wrongExtRes.ok).toBe(false);
+      expect(wrongExtRes.output).not.toContain('SENSITIVE_OTHER_LOG_CONTENT');
+
+      // Explicit `.txt` and extensionless stem both succeed and never emit a lone high surrogate at truncation boundary
+      const exactExtRes = await recallToolR6.execute({ artifactId: 'art_r6_strict.txt' }, tCtxR6);
+      expect(exactExtRes.ok).toBe(true);
+      const markerIdx = exactExtRes.output.indexOf('\n... [artifact output truncated at 12,000 chars]');
+      expect(markerIdx).toBeGreaterThan(0);
+      const lastBodyCode = exactExtRes.output.charCodeAt(markerIdx - 1);
+      expect(lastBodyCode >= 0xd800 && lastBodyCode <= 0xdbff).toBe(false);
+
+      const stemRes = await recallToolR6.execute({ artifactId: 'art_r6_strict' }, tCtxR6);
+      expect(stemRes.ok).toBe(true);
+    } finally {
+      await gwReal.stop().catch(() => undefined);
+      hostReal.close();
+      await poolReal.dispose().catch(() => undefined);
       orch.close();
     }
   });

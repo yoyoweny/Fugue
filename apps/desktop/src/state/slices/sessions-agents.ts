@@ -319,10 +319,20 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
     try {
       const updated = await client.updateAgentConfig(rpcParams);
       if (updateConfigSeqByAgent.get(agentId) !== reqSeq || ctx.isDisposed()) return;
-      ctx.setState((prev) => ({
-        ...prev,
-        agents: prev.agents.map((agent) => (agent.agentId === agentId ? updated : agent))
-      }));
+      let syncedEffortMap: Record<string, ReasoningEffortLevel> | undefined;
+      ctx.setState((prev) => {
+        let nextEffort = prev.reasoningEffortByAgent;
+        if (updated.reasoningEffort !== undefined && nextEffort[agentId] !== updated.reasoningEffort) {
+          nextEffort = { ...nextEffort, [agentId]: updated.reasoningEffort };
+          syncedEffortMap = nextEffort;
+        } else if (updated.reasoningEffort === undefined && nextEffort[agentId] !== undefined && (patch.reasoningEffort !== undefined || switchedEngine)) {
+          const { [agentId]: _removed, ...restEffort } = nextEffort;
+          nextEffort = restEffort;
+          syncedEffortMap = nextEffort;
+        }
+        return { ...prev, agents: prev.agents.map((a) => (a.agentId === agentId ? updated : a)), reasoningEffortByAgent: nextEffort };
+      });
+      if (syncedEffortMap !== undefined) writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(syncedEffortMap));
       if (switchedEngine && updated.engineType !== 'native') shouldHydrateAfterSwitch = updated;
     } catch (err) {
       if (updateConfigSeqByAgent.get(agentId) === reqSeq && !ctx.isDisposed()) {
@@ -365,13 +375,9 @@ export async function archiveAgent(ctx: WorkbenchStoreContext, agentId: string, 
     ctx.setState((prev) => {
       const nextUnread = prev.unreadAgentIds.filter((id) => id !== cleanId);
       if (prev.activeAgentId !== cleanId) {
-        return nextUnread.length === prev.unreadAgentIds.length
-          ? prev
-          : { ...prev, unreadAgentIds: nextUnread };
+        return nextUnread.length === prev.unreadAgentIds.length ? prev : { ...prev, unreadAgentIds: nextUnread };
       }
-      const replacement = prev.agents.find(
-        (a) => a.agentId !== cleanId && a.archivedAt === undefined
-      );
+      const replacement = prev.agents.find((a) => a.agentId !== cleanId && a.archivedAt === undefined);
       return {
         ...prev,
         unreadAgentIds: nextUnread,

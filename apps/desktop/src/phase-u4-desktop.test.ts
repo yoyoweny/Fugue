@@ -1904,4 +1904,167 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(readFileSync(resolve(srcRoot, '../../../packages/bridges/src/codex/bridge.ts'), 'utf8')).not.toContain('Codex bridge timed out');
     expect(readFileSync(resolve(srcRoot, '../../../packages/bridges/src/opencode/bridge.ts'), 'utf8')).not.toContain('OpenCode bridge');
   });
+
+  it('R6 P2-1/P2-2/P2-6: strips [BRIDGE_FALLBACK:...] in OS notifications & hydrated history, syncs reasoningEffortByAgent from updateAgentConfig response, and preserves same-turn multi-bubble full_projection summary notice', async () => {
+    // 1. P2-1: persistedItemsToChatMessages strips `[BRIDGE_FALLBACK:...]` from historical error cards
+    const hydrated = persistedItemsToChatMessages([
+      {
+        id: 'hist-err-1',
+        projectId: GENERAL_PROJECT_ID,
+        agentId: 'ag-r6-err',
+        runId: 'run-r6-err',
+        role: 'system',
+        kind: 'error',
+        turn: 1,
+        text: '[BRIDGE_FALLBACK:rate_limited] Claude CLI hit usage cap',
+        errorDetail: '[BRIDGE_FALLBACK:rate_limited] Claude CLI hit usage cap',
+        createdAt: 1_000
+      }
+    ]);
+    expect(hydrated).toHaveLength(1);
+    expect(hydrated[0]?.text).toBe('Claude CLI hit usage cap');
+    expect(hydrated[0]?.errorDetail).toBe('Claude CLI hit usage cap');
+    expect(hydrated[0]?.text).not.toContain('BRIDGE_FALLBACK');
+
+    // 2. P2-1: stream-run-handlers strips `[BRIDGE_FALLBACK:...]` from background OS notification body
+    const notifications: Array<{ title: string; body: string }> = [];
+    const store = new WorkbenchStore();
+    const internal = store as unknown as {
+      setState: (
+        updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>
+      ) => void;
+      ingestEnvelope: (envelope: unknown) => void;
+      ctx: { notifyInBackground: (title: string, body: string) => void };
+      client: { updateAgentConfig: (params: Record<string, unknown>) => Promise<AgentInstanceSummary> } | null;
+    };
+    internal.ctx.notifyInBackground = (title: string, body: string) => {
+      notifications.push({ title, body });
+    };
+    const r6Agent: AgentInstanceSummary = {
+      agentId: 'ag-r6-live',
+      projectId: GENERAL_PROJECT_ID,
+      displayName: 'R6 Agent',
+      engineType: 'acp:codex',
+      modelId: 'gpt-5-codex',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WORKING',
+      createdAt: 100
+    };
+    internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      agents: [r6Agent],
+      activeAgentId: r6Agent.agentId
+    }));
+    const tStart = Date.now() + 1_000;
+    // Trigger run.started followed by run.finished > LONG_RUN_NOTIFICATION_THRESHOLD_MS later
+    internal.ingestEnvelope({
+      seq: 1,
+      timestamp: tStart,
+      projectId: GENERAL_PROJECT_ID,
+      agentId: r6Agent.agentId,
+      runId: 'run-r6-long',
+      payload: { type: 'run.started', modelId: 'gpt-5-codex', workspaceRoot: '/tmp/ws' }
+    });
+    internal.ingestEnvelope({
+      seq: 2,
+      timestamp: tStart + 60_000,
+      projectId: GENERAL_PROJECT_ID,
+      agentId: r6Agent.agentId,
+      runId: 'run-r6-long',
+      payload: {
+        type: 'run.finished',
+        status: 'failed',
+        totalUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        error: '[BRIDGE_FALLBACK:quota_exhausted] Codex CLI quota reached'
+      }
+    });
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]?.body).toBe('Codex CLI quota reached');
+    expect(notifications[0]?.body).not.toContain('BRIDGE_FALLBACK');
+
+    // 3. P2-2: updateAgentConfig refreshes `reasoningEffortByAgent[agentId]` from server-returned `updated.reasoningEffort`
+    internal.client = {
+      updateAgentConfig: vi.fn().mockResolvedValue({
+        ...r6Agent,
+        lifecycleState: 'WAITING',
+        reasoningEffort: 'xhigh'
+      })
+    };
+    await store.updateAgentConfig(r6Agent.agentId, { displayName: 'R6 Renamed' });
+    expect(store.getSnapshot().reasoningEffortByAgent[r6Agent.agentId]).toBe('xhigh');
+    store.dispose();
+
+    // 4. P2-6: computeThreadHandoffDisplay preserves `latestSummaryNotice` across same-turn multi-bubble reply
+    const baseMsg = (partial: Partial<ChatTurnMessage>): ChatTurnMessage => ({
+      id: 'm',
+      projectId: GENERAL_PROJECT_ID,
+      agentId: 'ag-h',
+      runId: 'r1',
+      role: 'assistant',
+      turn: 1,
+      text: 'ok',
+      streaming: false,
+      createdAt: 100,
+      ...partial
+    });
+    const sameTurnDisplay = computeThreadHandoffDisplay({
+      locale: 'en',
+      activeAgentEngineType: 'native',
+      activeAgentModelId: 'gpt-4.1',
+      enabledModels: [],
+      models: [],
+      messages: [
+        baseMsg({ id: 'u1', role: 'user', turn: 1, text: 'q1' }),
+        baseMsg({ id: 'a1', role: 'assistant', turn: 1, originEngineType: 'acp:codex', modelId: 'gpt-5-codex', text: 'ans1' }),
+        baseMsg({ id: 'u2', role: 'user', turn: 2, text: 'q2' }),
+        baseMsg({
+          id: 'a2-tool',
+          role: 'assistant',
+          turn: 2,
+          originEngineType: 'native',
+          modelId: 'gpt-4.1',
+          handoffSummary: { syncedTurnCount: 1, fromEngineType: 'acp:codex', handoffMode: 'full_projection' },
+          text: 'Calling tool...'
+        }),
+        baseMsg({
+          id: 'a2-final',
+          role: 'assistant',
+          turn: 2,
+          originEngineType: 'native',
+          modelId: 'gpt-4.1',
+          text: 'Final answer in same turn'
+        })
+      ]
+    });
+    expect(sameTurnDisplay.latestSummaryNotice).not.toBeNull();
+    expect(sameTurnDisplay.latestSummaryNotice?.id).toBe('a2-tool');
+
+    // Once Turn 3 (new user turn) settles without full_projection, the stale notice clears
+    const nextTurnDisplay = computeThreadHandoffDisplay({
+      locale: 'en',
+      activeAgentEngineType: 'native',
+      activeAgentModelId: 'gpt-4.1',
+      enabledModels: [],
+      models: [],
+      messages: [
+        baseMsg({ id: 'u1', role: 'user', turn: 1, text: 'q1' }),
+        baseMsg({ id: 'a1', role: 'assistant', turn: 1, originEngineType: 'acp:codex', modelId: 'gpt-5-codex', text: 'ans1' }),
+        baseMsg({ id: 'u2', role: 'user', turn: 2, text: 'q2' }),
+        baseMsg({
+          id: 'a2-tool',
+          role: 'assistant',
+          turn: 2,
+          originEngineType: 'native',
+          modelId: 'gpt-4.1',
+          handoffSummary: { syncedTurnCount: 1, fromEngineType: 'acp:codex', handoffMode: 'full_projection' },
+          text: 'Calling tool...'
+        }),
+        baseMsg({ id: 'a2-final', role: 'assistant', turn: 2, originEngineType: 'native', modelId: 'gpt-4.1', text: 'Final' }),
+        baseMsg({ id: 'u3', role: 'user', turn: 3, text: 'q3' }),
+        baseMsg({ id: 'a3', role: 'assistant', turn: 3, originEngineType: 'native', modelId: 'gpt-4.1', text: 'Turn 3 settled' })
+      ]
+    });
+    expect(nextTurnDisplay.latestSummaryNotice).toBeNull();
+  });
 });

@@ -161,9 +161,7 @@ export function sanitizeHandoffFallback(params: {
 
 export async function revokeAndEvictForShareMemoryDisabled(state: SessionHostState): Promise<void> {
   state.mcpMemoryTokens.revokeAll();
-  await state.acpProcessPool
-    .evictWhere(() => true)
-    .catch(() => undefined);
+  await state.acpProcessPool.evictAll().catch(() => undefined);
 }
 
 export async function revokeAndEvictForProject(

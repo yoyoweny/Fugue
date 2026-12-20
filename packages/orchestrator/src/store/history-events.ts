@@ -230,7 +230,8 @@ export function appendTrailingFailedOrAbortedRun(
     : 1;
   if (latestFinish.payload.status === 'failed') {
     const detail =
-      latestFinish.payload.error?.trim() || 'Model request failed with an unknown error.';
+      latestFinish.payload.error?.replace(/^\[BRIDGE_FALLBACK:[^\]]+\]\s*/i, '').trim() ||
+      'Model request failed with an unknown error.';
     chatItems.push({
       id: `run-err-${latestFinish.runId}-${latestFinish.seq}`,
       projectId,

@@ -183,7 +183,11 @@ export function persistedItemsToChatMessages(items: readonly PersistedChatItem[]
     };
 
     if (item.kind === 'error') {
-      const detail = item.errorDetail ?? item.text;
+      const detail =
+        (item.errorDetail ?? item.text).replace(/^\[BRIDGE_FALLBACK:[^\]]+\]\s*/i, '').trim() ||
+        'Model request failed with an unknown error.';
+      base.text = detail;
+      base.errorDetail = detail;
       const classified = classifyRunError(detail);
       let failedPrompt: string | undefined;
       for (let j = i - 1; j >= 0; j -= 1) {

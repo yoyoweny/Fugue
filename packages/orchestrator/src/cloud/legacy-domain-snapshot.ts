@@ -353,11 +353,10 @@ export async function applyDomainSnapshot(
               : {})
           })
           .catch(() => undefined);
-        if (remoteAgent.archivedAt !== undefined) {
-          ctx.orchestrator.store.updateAgentConfig(
-            { agentId: cleanAgentId, archived: true },
-            remoteAgent.archivedAt
-          );
+        if (typeof remoteAgent.archivedAt === 'number' && Number.isFinite(remoteAgent.archivedAt)) {
+          try {
+            ctx.orchestrator.store.updateAgentConfig({ agentId: cleanAgentId, archived: true }, remoteAgent.archivedAt);
+          } catch { /* Ignore invalid archivedAt update from malformed legacy snapshot. */ }
         }
       }
       const sanitizedRemote = sanitizeRemoteLegacyMessages(remoteMessages);

@@ -113,6 +113,8 @@ export function computeThreadHandoffDisplay(params: {
   const showAttributionByMsgId = new Map<string, boolean>();
   const attributionLabelByMsgId = new Map<string, string>();
   let latestSummaryNotice: SummaryHandoffNotice | null = null;
+  let latestSummaryTurn: number | undefined;
+  let latestSummaryUserCount: number | undefined;
 
   let prevEngine: AgentEngineType | undefined;
   let prevModel: string | undefined;
@@ -214,10 +216,19 @@ export function computeThreadHandoffDisplay(params: {
           targetEngineLabel
         )
       };
+      latestSummaryTurn = msg.turn;
+      latestSummaryUserCount = userTurnsSeen;
     } else if (engineChanged || !isFirstAssistant) {
-      // Clear stale summary notice once subsequent turns settle without summary projection
-      if (msg.handoffSummary?.handoffMode !== 'full_projection') {
+      // Preserve same-turn multi-bubble summary notice until the next user turn or engine switch settles.
+      const sameSummaryTurn =
+        !engineChanged &&
+        latestSummaryNotice !== null &&
+        latestSummaryUserCount === userTurnsSeen &&
+        (latestSummaryTurn === undefined || msg.turn === latestSummaryTurn);
+      if (!sameSummaryTurn && msg.handoffSummary?.handoffMode !== 'full_projection') {
         latestSummaryNotice = null;
+        latestSummaryTurn = undefined;
+        latestSummaryUserCount = undefined;
       }
     }
 

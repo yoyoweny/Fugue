@@ -89,8 +89,8 @@ export class LocalDaemonGateway {
     }
 
     if (options.runtimeSettings && options.sessionHost?.invalidateShareCrossEngineMemory) {
-      this.unsubscribePreferencesChanged = options.runtimeSettings.onPreferencesChanged((next) => {
-        if (next.shareCrossEngineMemory === false) {
+      this.unsubscribePreferencesChanged = options.runtimeSettings.onPreferencesChanged((next, prev) => {
+        if (prev.shareCrossEngineMemory !== false && next.shareCrossEngineMemory === false) {
           void options.sessionHost?.invalidateShareCrossEngineMemory?.();
         }
       });

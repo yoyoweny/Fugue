@@ -211,7 +211,7 @@ export async function executeBridgeRun(
     if (!retry && !controller.signal.aborted) {
       if (!bridge) {
         throw new OrchestratorValidationError(
-          `No ExternalRuntimeBridge registered for engineType "${engineType}" (agent "${agent.agentId}").`
+          `Local engine "${engineType}" is not enabled on this device. Enable it in Settings or switch to another engine.`
         );
       }
       session.messages.push(userMessage);

@@ -1,6 +1,16 @@
 import { readArtifactById } from '@fugue/core';
 import type { AccessClearanceTier, CanonicalMessage, SandboxedTool } from '@fugue/protocol';
 
+function truncateUtf16Safe(input: string, maxUnits: number): string {
+  if (input.length <= maxUnits) return input;
+  let end = maxUnits;
+  const lastCode = input.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return input.slice(0, end);
+}
+
 function formatMessageForRecall(msg: CanonicalMessage, maxChars = 1_500): string {
   const parts: string[] = [];
   for (const block of msg.blocks) {
@@ -104,7 +114,7 @@ export function createRecallSessionHistoryTool(deps: {
           };
         }
         const truncated = artifact.content.length > 12_000;
-        const displayContent = truncated ? artifact.content.slice(0, 12_000) : artifact.content;
+        const displayContent = truncated ? truncateUtf16Safe(artifact.content, 12_000) : artifact.content;
         const suffix = truncated ? '\n... [artifact output truncated at 12,000 chars]' : '';
         return {
           ok: true,

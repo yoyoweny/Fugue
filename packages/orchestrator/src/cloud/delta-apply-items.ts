@@ -21,6 +21,7 @@ import {
   canApplyConversationPlanRecord,
   canApplyConversationStateRecord,
   parseConversationPlanItemKey,
+  parseConversationStateItemKey,
   shouldAcceptConversationStateTimestamp
 } from './delta-state-plan.js';
 import { compareLwwTimestamps } from './e2ee-helpers.js';
@@ -67,55 +68,23 @@ export async function applyIncomingLwwItem(
   if (!IMPLEMENTED_REMOTE_ITEM_KINDS.has(record.itemKind)) {
     return;
   }
-  if (
-    record.itemKind === 'conversation_meta' &&
-    !canApplyConversationMetaRecord(ctx.orchestrator, record.itemKey, payload, Boolean(record.deleted))
-  ) {
-    return;
-  }
-  if (
-    record.itemKind === 'conversation_state' &&
-    !canApplyConversationStateRecord(
-      ctx.orchestrator,
-      ctx.anchors,
-      record.itemKey,
-      payload,
-      Boolean(record.deleted)
-    )
-  ) {
-    return;
-  }
-  if (
-    record.itemKind === 'conversation_plan' &&
-    !canApplyConversationPlanRecord(
-      ctx.orchestrator,
-      record.itemKey,
-      payload,
-      Boolean(record.deleted)
-    )
-  ) {
-    return;
-  }
+  if (record.itemKind === 'conversation_meta' && !canApplyConversationMetaRecord(ctx.orchestrator, record.itemKey, payload, Boolean(record.deleted))) return;
+  if (record.itemKind === 'conversation_state' && !canApplyConversationStateRecord(ctx.orchestrator, ctx.anchors, record.itemKey, payload, Boolean(record.deleted))) return;
+  if (record.itemKind === 'conversation_plan' && !canApplyConversationPlanRecord(ctx.orchestrator, record.itemKey, payload, Boolean(record.deleted))) return;
   const meta = ctx.stateStore.current;
-  const normalizedItemKey =
-    record.itemKind === 'conversation_plan'
-      ? (() => {
-          const parsedConv = parseConversationPlanItemKey(record.itemKey);
-          return parsedConv ? `plan:${parsedConv}` : record.itemKey;
-        })()
-      : record.itemKey;
-  const composite = itemCompositeKey(record.itemKind, normalizedItemKey);
-  const incomingStamp: LwwVersionStamp = {
-    calibratedTsMs: record.calibratedTsMs,
-    deviceId: record.deviceId
-  };
-
-  if (
-    record.itemKind === 'conversation_state' &&
-    !shouldAcceptConversationStateTimestamp(ctx.stateStore, record.itemKey, incomingStamp)
-  ) {
-    return;
+  let normalizedItemKey = record.itemKey;
+  if (record.itemKind === 'conversation_plan') {
+    const parsedConv = parseConversationPlanItemKey(record.itemKey);
+    if (parsedConv) normalizedItemKey = `plan:${parsedConv}`;
+  } else if (record.itemKind === 'conversation_state') {
+    const parsedState = parseConversationStateItemKey(record.itemKey);
+    if (parsedState) {
+      normalizedItemKey = parsedState.section ? `card:${parsedState.conversationId}:${parsedState.section}` : `card:${parsedState.conversationId}`;
+    }
   }
+  const composite = itemCompositeKey(record.itemKind, normalizedItemKey);
+  const incomingStamp: LwwVersionStamp = { calibratedTsMs: record.calibratedTsMs, deviceId: record.deviceId };
+  if (record.itemKind === 'conversation_state' && !shouldAcceptConversationStateTimestamp(ctx.stateStore, record.itemKey, incomingStamp)) return;
 
   const localStamp = meta.itemVersions[composite];
   if (localStamp && compareLwwTimestamps(incomingStamp, localStamp) <= 0) {

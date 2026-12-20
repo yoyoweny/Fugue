@@ -355,6 +355,11 @@ export class AcpProcessPool {
     return this.evictWhere((entry) => entry.engineType === engineType);
   }
 
+  async evictAll(): Promise<number> {
+    this.poolEpoch += 1;
+    return this.evictWhere(() => true);
+  }
+
   async evictWhere(predicate: (entry: PooledAcpProcessEntry) => boolean): Promise<number> {
     const targets: PooledAcpProcessEntry[] = [];
     for (const [key, entry] of [...this.entries.entries()]) {

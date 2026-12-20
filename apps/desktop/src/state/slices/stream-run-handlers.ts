@@ -323,7 +323,7 @@ export function handleRunAndTurnEnvelope(
             ? `${agentName} · Run failed`
             : `${agentName} · Response ready`,
           payload.status === 'failed'
-            ? payload.error?.trim().slice(0, 140) || 'Model request failed.'
+            ? payload.error?.replace(/^\[BRIDGE_FALLBACK:[^\]]+\]\s*/i, '').trim().slice(0, 140) || 'Model request failed.'
             : 'Your task finished running in the background.'
         );
       }

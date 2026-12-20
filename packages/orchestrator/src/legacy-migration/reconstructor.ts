@@ -173,7 +173,7 @@ export function reconstructLegacyChatItemsFromEvents(params: {
     if (isLastRun && bucket.finishEvent && bucket.finishEvent.payload.type === 'run.finished') {
       if (bucket.finishEvent.payload.status === 'failed') {
         const detail =
-          bucket.finishEvent.payload.error?.trim() ||
+          bucket.finishEvent.payload.error?.replace(/^\[BRIDGE_FALLBACK:[^\]]+\]\s*/i, '').trim() ||
           'Model request failed with an unknown error.';
         chatItems.push({
           id: `run-err-${bucket.finishEvent.runId}-${bucket.finishEvent.seq}`,
