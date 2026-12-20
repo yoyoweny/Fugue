@@ -18,6 +18,7 @@ import {
   inspectAgentWorktreeDeleteSafety,
   persistAgentAcpConfigOptions,
   provisionAgentGitWorktree,
+  resolveEffortSyncFromAcpOptions,
   summarizeWorktreeUnsafety,
   type ProjectRpcRegistrationContext
 } from './project-worktree-rpc.js';
@@ -127,12 +128,20 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
 
     let provisionedWorktree: { worktreePath: string; branchName: string } | undefined;
     let shouldClearWorktree = false;
+    const isChangingIsolation =
+      rawIsolationMode !== undefined && rawIsolationMode !== existing.isolationMode;
+    if (isChangingIsolation && ctx.sessionHost?.isAgentRunning?.(agentId)) {
+      throw new OrchestratorValidationError(
+        `Cannot change isolationMode while agent "${agentId}" has an active run.`
+      );
+    }
 
     if (rawIsolationMode === 'git_worktree' && !existing.worktreePath) {
       const project = ctx.orchestrator.store.getProject(existing.projectId);
       if (!project) {
         throw new OrchestratorNotFoundError(`Project not found: ${existing.projectId}`);
       }
+      await ctx.sessionHost?.evictBridgeSessions?.(agentId);
       const provisioned = await provisionAgentGitWorktree({
         worktreeManager: ctx.worktreeManager,
         providerVault: ctx.providerVault,
@@ -150,24 +159,22 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
       const project = ctx.orchestrator.store.getProject(existing.projectId);
       if (project) {
         await detachAgentWorktreeForSharedTree({
-          worktreeManager: ctx.worktreeManager,
-          project,
-          agent: existing,
-          forceWorktreeRemoval
+          worktreeManager: ctx.worktreeManager, project, agent: existing, forceWorktreeRemoval,
+          beforeRemove: async () => { await ctx.sessionHost?.evictBridgeSessions?.(agentId); }
         });
       }
       shouldClearWorktree = true;
     }
+
+    const effectiveEffortPatch = resolveEffortSyncFromAcpOptions(reasoningEffort, acpConfigOptions);
 
     let updated = ctx.orchestrator.updateAgentConfig({
       agentId,
       ...(displayName !== undefined ? { displayName } : {}),
       ...(rawEngineType !== undefined ? { engineType: rawEngineType as AgentEngineType } : {}),
       ...(modelId !== undefined ? { modelId } : {}),
-      ...(rawIsolationMode !== undefined
-        ? { isolationMode: rawIsolationMode as WorkspaceIsolationMode }
-        : {}),
-      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(rawIsolationMode !== undefined ? { isolationMode: rawIsolationMode as WorkspaceIsolationMode } : {}),
+      ...(effectiveEffortPatch !== undefined ? { reasoningEffort: effectiveEffortPatch } : {}),
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       ...(archived !== undefined ? { archived } : {})
     });
@@ -203,8 +210,8 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
     if (modelId !== undefined) {
       ctx.sessionHost?.clearAgentModelProfile?.(updated.agentId);
     }
-    if (reasoningEffort !== undefined) {
-      ctx.sessionHost?.setAgentReasoningEffort?.(updated.agentId, reasoningEffort);
+    if (effectiveEffortPatch !== undefined) {
+      ctx.sessionHost?.setAgentReasoningEffort?.(updated.agentId, effectiveEffortPatch);
     }
     return updated;
   });

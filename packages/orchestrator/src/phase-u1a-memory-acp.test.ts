@@ -185,10 +185,13 @@ describe('Phase U1A — Unified Cross-Agent Memory, Structured ACP Transcripts &
         expect(store.markEngineHandleCloudSeqInjected('a1', 'acp:dsh', 80)).toBe(true);
         expect(store.getEngineHandle('a1', 'acp:dsh')?.lastInjectedCloudSeq).toBe(120);
 
-        // History returns both originEngineType and active acpHandleState
+        // History returns both originEngineType and active acpHandleState (warm defaults to false without live pool overlay)
         const history = store.getAgentHistory('p1', 'a1');
         expect(history.messages[1]?.originEngineType).toBe('acp:dsh');
-        expect(history.acpHandleState?.warm).toBe(true);
+        expect(history.acpHandleState?.warm).toBe(false);
+        expect(
+          store.getAgentHistory('p1', 'a1', { liveAcpHandle: { warm: true } }).acpHandleState?.warm
+        ).toBe(true);
         expect(history.acpHandleState?.acpSessionId).toBe('dsh_sess_42');
         expect(history.acpHandleState?.configOptions?.[0]?.currentValue).toBe('high');
 

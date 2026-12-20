@@ -138,12 +138,17 @@ export async function applyAcpDynamicControls(params: {
   executionMode?: ExecutionMode;
   reasoningEffort?: ReasoningEffortLevel;
   desiredConfigOptions?: Readonly<Record<string, string>>;
+  signal?: AbortSignal;
   timeoutMs: number;
 }): Promise<ApplyAcpDynamicControlsResult> {
-  const { entry, sessionId, timeoutMs } = params;
+  const { entry, sessionId, timeoutMs, signal } = params;
   const controlTimeoutMs = Math.min(timeoutMs, 3_000);
   let changed = false;
   let planModeAppliedNatively = false;
+
+  if (signal?.aborted) {
+    return { planModeAppliedNatively, changed };
+  }
 
   // 1. Dynamic model switching (`session/set_model`) — only when server advertises selectable models
   const targetModel = params.requestedModel?.trim();
@@ -165,6 +170,10 @@ export async function applyAcpDynamicControls(params: {
         // Older ACP CLIs without `session/set_model` continue cleanly with session default.
       }
     }
+  }
+
+  if (signal?.aborted) {
+    return { planModeAppliedNatively, changed };
   }
 
   // 2. Dynamic mode switching (`session/set_mode`)
@@ -190,19 +199,12 @@ export async function applyAcpDynamicControls(params: {
     }
   }
 
+  if (signal?.aborted) {
+    return { planModeAppliedNatively, changed };
+  }
+
   // 3. Dynamic config options (`session/set_config_option`)
   const desiredPairs = new Map<string, string>();
-  if (params.reasoningEffort && entry.configOptions) {
-    const thoughtOpt = entry.configOptions.find(
-      (opt) => opt.category === 'thought_level' || /thought|reason|effort/i.test(opt.id)
-    );
-    if (thoughtOpt) {
-      const mappedVal = resolveThoughtLevelValue(thoughtOpt, params.reasoningEffort);
-      if (mappedVal !== undefined) {
-        desiredPairs.set(thoughtOpt.id, mappedVal);
-      }
-    }
-  }
   if (params.desiredConfigOptions) {
     for (const [configId, value] of Object.entries(params.desiredConfigOptions)) {
       const id = configId.trim();
@@ -210,8 +212,20 @@ export async function applyAcpDynamicControls(params: {
       if (id && val) desiredPairs.set(id, val);
     }
   }
+  if (params.reasoningEffort && entry.configOptions) {
+    const thoughtOpt = entry.configOptions.find(
+      (opt) => opt.category === 'thought_level' || /thought|reason|effort/i.test(opt.id)
+    );
+    if (thoughtOpt && !desiredPairs.has(thoughtOpt.id)) {
+      const mappedVal = resolveThoughtLevelValue(thoughtOpt, params.reasoningEffort);
+      if (mappedVal !== undefined) {
+        desiredPairs.set(thoughtOpt.id, mappedVal);
+      }
+    }
+  }
 
   for (const [configId, value] of desiredPairs.entries()) {
+    if (signal?.aborted) break;
     const currentOpt = entry.configOptions?.find((opt) => opt.id === configId);
     if (currentOpt && currentOpt.currentValue === value) {
       continue;

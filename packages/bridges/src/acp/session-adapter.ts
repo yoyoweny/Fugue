@@ -32,6 +32,7 @@ import {
 } from './session-controls.js';
 import {
   AsyncEventQueue,
+  extractAcpSessionMetaPatch,
   handleAcpSessionUpdate,
   type AcpSessionStreamMetrics
 } from './update-mapper.js';
@@ -80,14 +81,18 @@ export async function* streamAcpInitializedSession(options: {
   const metrics: AcpSessionStreamMetrics = {
     firstTokenMs: undefined,
     sawContentDelta: false,
+    sawToolCall: false,
     activeToolStartTimes: new Map()
   };
 
   let activeSessionId: string | undefined = isWarmReuse ? entry.sessionId : undefined;
+  let promptActive = false;
+  let promptInFlight = false;
   let aborted = false;
   let timedOut = false;
   let cancelEscalated = false;
   let keepWarm = false;
+  let released = false;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
 
   const clearCancelTimer = (): void => {
@@ -97,12 +102,44 @@ export async function* streamAcpInitializedSession(options: {
     }
   };
 
+  const releaseOnce = async (alive: boolean): Promise<void> => {
+    if (released) return;
+    released = true;
+    await pool.release(entry, { keepAlive: alive });
+    if (!alive) params.acpSession?.onSessionStateChanged?.({ warm: false });
+  };
+
+  const emitFinished = async (
+    status: 'completed' | 'aborted' | 'failed',
+    alive: boolean,
+    error?: string
+  ): Promise<void> => {
+    keepWarm = alive;
+    notifyAcpSessionSnapshot(entry, params, { warm: alive }, onDiscoveredMetadata);
+    await releaseOnce(alive);
+    queue.push(
+      sequencer.next({
+        type: 'run.finished',
+        status,
+        totalUsage: { ...totalUsage },
+        ...(error !== undefined ? { error } : {})
+      })
+    );
+  };
+
   const handleAbort = (): void => {
     if (aborted) return;
     aborted = true;
-    if (timedOut || activeSessionId === undefined) {
+    if (timedOut) {
       keepWarm = false;
       session.terminateGracefully(true);
+      return;
+    }
+    if (!promptInFlight || activeSessionId === undefined) {
+      if (activeSessionId === undefined) {
+        keepWarm = false;
+        session.terminateGracefully(true);
+      }
       return;
     }
     try {
@@ -112,7 +149,6 @@ export async function* streamAcpInitializedSession(options: {
       session.terminateGracefully(true);
       return;
     }
-    // Graceful cancel convergence: preserve warm session if child returns `cancelled` within `cancelGraceMs`.
     clearCancelTimer();
     cancelGraceTimer = setTimeout(() => {
       cancelEscalated = true;
@@ -133,6 +169,12 @@ export async function* streamAcpInitializedSession(options: {
     session.terminateGracefully(true);
   }, timeoutMs);
 
+  const applyMetaPatch = (patch: { currentModeId?: string; configOptions?: typeof entry.configOptions }): void => {
+    if (patch.currentModeId !== undefined) entry.currentModeId = patch.currentModeId;
+    if (patch.configOptions !== undefined) entry.configOptions = patch.configOptions;
+    notifyAcpSessionSnapshot(entry, params, { warm: true }, onDiscoveredMetadata);
+  };
+
   session.setIncomingHandler(async (msg) => {
     const method = typeof msg['method'] === 'string' ? msg['method'] : undefined;
     const msgId =
@@ -140,12 +182,20 @@ export async function* streamAcpInitializedSession(options: {
 
     if (method === 'session/update' && isRecord(msg['params'])) {
       const notif = msg['params'] as unknown as AcpSessionUpdateNotification;
+      if (
+        typeof notif.sessionId === 'string' &&
+        activeSessionId !== undefined &&
+        notif.sessionId !== activeSessionId
+      ) {
+        return;
+      }
       if (isRecord(notif.update)) {
-        handleAcpSessionUpdate(notif.update, params.agentId, metrics, sequencer, queue, (patch) => {
-          if (patch.currentModeId !== undefined) entry.currentModeId = patch.currentModeId;
-          if (patch.configOptions !== undefined) entry.configOptions = patch.configOptions;
-          notifyAcpSessionSnapshot(entry, params, { warm: true }, onDiscoveredMetadata);
-        });
+        if (!promptActive) {
+          const metaPatch = extractAcpSessionMetaPatch(notif.update);
+          if (metaPatch) applyMetaPatch(metaPatch);
+          return;
+        }
+        handleAcpSessionUpdate(notif.update, params.agentId, metrics, sequencer, queue, applyMetaPatch);
       }
       return;
     }
@@ -215,15 +265,7 @@ export async function* streamAcpInitializedSession(options: {
       );
 
       if (aborted || params.signal?.aborted) {
-        keepWarm = !timedOut && !cancelEscalated && !session.isExited();
-        notifyAcpSessionSnapshot(entry, params, { warm: keepWarm }, onDiscoveredMetadata);
-        queue.push(
-          sequencer.next({
-            type: 'run.finished',
-            status: 'aborted',
-            totalUsage: { ...totalUsage }
-          })
-        );
+        await emitFinished('aborted', !timedOut && !cancelEscalated && !session.isExited());
         return;
       }
 
@@ -236,10 +278,16 @@ export async function* streamAcpInitializedSession(options: {
         ...(hint?.desiredConfigOptions !== undefined
           ? { desiredConfigOptions: hint.desiredConfigOptions }
           : {}),
+        ...(params.signal !== undefined ? { signal: params.signal } : {}),
         timeoutMs: initializeTimeoutMs
       });
       if (controls.changed) {
         notifyAcpSessionSnapshot(entry, params, { warm: true }, onDiscoveredMetadata);
+      }
+
+      if (aborted || params.signal?.aborted) {
+        await emitFinished('aborted', !timedOut && !cancelEscalated && !session.isExited());
+        return;
       }
 
       const promptWithPlan =
@@ -253,6 +301,8 @@ export async function* streamAcpInitializedSession(options: {
         resolved.effectiveHandoff
       );
 
+      promptActive = true;
+      promptInFlight = true;
       const promptRes = await session.sendRequest<AcpSessionPromptResult>(
         'session/prompt',
         {
@@ -261,34 +311,26 @@ export async function* streamAcpInitializedSession(options: {
         },
         timeoutMs
       );
+      promptInFlight = false;
+      promptActive = false;
       clearCancelTimer();
 
       const parsedUsage = parseUsageObject(promptRes?.usage);
       if (parsedUsage) addUsage(totalUsage, parsedUsage);
 
       if (timedOut) {
-        keepWarm = false;
-        queue.push(
-          sequencer.next({
-            type: 'run.finished',
-            status: 'failed',
-            totalUsage: { ...totalUsage },
-            error: `ACP bridge (${engineType}) timed out after ${timeoutMs}ms`
-          })
-        );
+        await emitFinished('failed', false, `ACP bridge (${engineType}) timed out after ${timeoutMs}ms`);
         return;
       }
 
       if (aborted || params.signal?.aborted || promptRes?.stopReason === 'cancelled') {
-        keepWarm = !timedOut && !cancelEscalated && !session.isExited();
-        notifyAcpSessionSnapshot(entry, params, { warm: keepWarm }, onDiscoveredMetadata);
-        queue.push(
-          sequencer.next({
-            type: 'run.finished',
-            status: 'aborted',
-            totalUsage: { ...totalUsage }
-          })
-        );
+        const alignedCancel =
+          promptRes?.stopReason === 'cancelled' &&
+          !timedOut &&
+          !cancelEscalated &&
+          !session.isExited() &&
+          (metrics.sawContentDelta || metrics.sawToolCall);
+        await emitFinished('aborted', alignedCancel);
         return;
       }
 
@@ -311,53 +353,28 @@ export async function* streamAcpInitializedSession(options: {
         );
       }
 
-      keepWarm = !session.isExited();
       onRunCompleted();
-      queue.push(
-        sequencer.next({
-          type: 'run.finished',
-          status: 'completed',
-          totalUsage: { ...totalUsage }
-        })
-      );
+      await emitFinished('completed', !session.isExited());
     } catch (err) {
+      promptInFlight = false;
+      promptActive = false;
       clearCancelTimer();
-      keepWarm = false;
-      notifyAcpSessionSnapshot(entry, params, { warm: false }, onDiscoveredMetadata);
       if (timedOut) {
-        queue.push(
-          sequencer.next({
-            type: 'run.finished',
-            status: 'failed',
-            totalUsage: { ...totalUsage },
-            error: `ACP bridge (${engineType}) timed out after ${timeoutMs}ms`
-          })
-        );
+        await emitFinished('failed', false, `ACP bridge (${engineType}) timed out after ${timeoutMs}ms`);
         return;
       }
       if (aborted || params.signal?.aborted) {
-        queue.push(
-          sequencer.next({
-            type: 'run.finished',
-            status: 'aborted',
-            totalUsage: { ...totalUsage }
-          })
-        );
+        await emitFinished('aborted', false);
         return;
       }
       const { formattedError } = classifyAndTrackFailure(
         formatErrorMessage(err),
         session.getStderr()
       );
-      queue.push(
-        sequencer.next({
-          type: 'run.finished',
-          status: 'failed',
-          totalUsage: { ...totalUsage },
-          error: formattedError
-        })
-      );
+      await emitFinished('failed', false, formattedError);
     } finally {
+      promptInFlight = false;
+      promptActive = false;
       queue.close();
     }
   })();
@@ -373,9 +390,6 @@ export async function* streamAcpInitializedSession(options: {
     if (params.signal) {
       params.signal.removeEventListener('abort', handleAbort);
     }
-    await pool.release(entry, { keepAlive: keepWarm });
-    if (!keepWarm) {
-      params.acpSession?.onSessionStateChanged?.({ warm: false });
-    }
+    await releaseOnce(false);
   }
 }

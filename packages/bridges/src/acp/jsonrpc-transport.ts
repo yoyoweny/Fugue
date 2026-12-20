@@ -12,6 +12,7 @@ export const DEFAULT_ACP_TIMEOUT_MS = 600_000;
 export const DEFAULT_ACP_INITIALIZE_TIMEOUT_MS = 15_000;
 export const DEFAULT_ACP_AVAILABILITY_TIMEOUT_MS = 5_000;
 export const MAX_ACP_STDERR_CHARS = 4_096;
+export const MAX_ACP_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
 
 interface PendingRpcCall {
   resolve: (value: unknown) => void;
@@ -254,6 +255,14 @@ export async function spawnAndInitializeAcpTransport(options: {
 
   const onStdoutData = (chunk: Buffer | string): void => {
     stdoutBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    if (stdoutBuffer.length > MAX_ACP_STDOUT_BUFFER_BYTES) {
+      stdoutBuffer = '';
+      rejectAllPending(
+        `ACP stdout frame exceeded ${MAX_ACP_STDOUT_BUFFER_BYTES} byte safety limit.`
+      );
+      terminateGracefully(true);
+      return;
+    }
     let nlIdx = stdoutBuffer.indexOf('\n');
     while (nlIdx !== -1) {
       const line = stdoutBuffer.slice(0, nlIdx);

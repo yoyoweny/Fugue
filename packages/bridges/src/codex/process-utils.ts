@@ -128,10 +128,12 @@ export function killBridgeProcessGroup(pid: number | undefined): void {
 
   if (process.platform === 'win32') {
     try {
-      spawn('taskkill', ['/pid', String(pid), '/t', '/f'], {
+      const killer = spawn('taskkill', ['/pid', String(pid), '/t', '/f'], {
         stdio: 'ignore',
         windowsHide: true
       });
+      killer.on('error', () => {});
+      killer.unref?.();
     } catch {
       // Ignore cleanup failures if process already exited.
     }

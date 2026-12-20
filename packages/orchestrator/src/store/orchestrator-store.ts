@@ -127,6 +127,14 @@ export class OrchestratorStore extends OrchestratorStoreBase {
     return this.eventsRepo.getLatestEventSeq(projectId);
   }
 
+  getLatestAgentEventSeqByRunPrefix(
+    projectId: string,
+    agentId: string,
+    runIdPrefix: string
+  ): number {
+    return this.eventsRepo.getLatestAgentEventSeqByRunPrefix(projectId, agentId, runIdPrefix);
+  }
+
   getProjectLastEventSeq(projectId: string): number {
     return this.eventsRepo.getProjectLastEventSeq(projectId);
   }

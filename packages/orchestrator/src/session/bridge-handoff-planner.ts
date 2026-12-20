@@ -12,6 +12,7 @@ import {
   normalizeExecutionPermissionMode,
   type AgentEngineType,
   type AnchoredStateCard,
+  type CanonicalMessage,
   type CrossEngineContextHandoff,
   type CrossEngineHandoffMode,
   type EngineHandleTransportKind,
@@ -19,6 +20,7 @@ import {
   type GeneralUserPreferences,
   type PersistedHandoffSummary
 } from '@fugue/protocol';
+import { REMOTE_SYNC_EVENT_RUN_PREFIX } from '../cloud/types.js';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
 import type { BridgeTerminalStatus } from './bridge-transcript.js';
@@ -35,8 +37,6 @@ export const BRIDGE_PLAN_MODE_PREFIX = [
   'You are strictly in read-only Plan mode. Do NOT edit, create, or delete files, and do NOT execute mutating shell commands.',
   'Inspect relevant context read-only, present a clear step-by-step plan, and wait for the user to confirm switching to Build mode before applying changes.'
 ].join('\n');
-
-const REMOTE_CLOUD_SYNC_RUN_PREFIX = 'cloud_sync_';
 
 export interface ObservedAcpTurnState {
   transportKind?: EngineHandleTransportKind;
@@ -62,41 +62,39 @@ export interface PlannedBridgeDispatch {
   readonly priorHandleSyncTurn: number;
 }
 
-function findLatestRemoteCloudEventSeq(
-  orchestrator: LocalWorkspaceOrchestrator,
-  projectId: string,
-  agentId: string
-): number {
-  if (projectId !== GENERAL_WORKSPACE_PROJECT_ID) return 0;
-  let maxSeq = 0;
-  for (const env of orchestrator.store.listAgentEvents(projectId, agentId, { excludeDeltas: true })) {
-    if (env.runId.startsWith(REMOTE_CLOUD_SYNC_RUN_PREFIX) && env.seq > maxSeq) maxSeq = env.seq;
+function filterSameEngineProjectionMessages(
+  messages: readonly CanonicalMessage[],
+  targetEngine: BridgedAgentEngineType
+): CanonicalMessage[] {
+  const allowedTurns = new Set<number>();
+  for (const msg of messages) {
+    if (msg.role === 'assistant' && msg.originEngineType === targetEngine) {
+      allowedTurns.add(msg.turnIndex);
+    }
   }
-  return maxSeq;
+  if (allowedTurns.size === 0) return [];
+  return messages.filter(
+    (msg) =>
+      allowedTurns.has(msg.turnIndex) &&
+      (msg.role === 'user' || msg.originEngineType === targetEngine)
+  );
 }
 
 function extractDesiredConfigOptions(
   configOptions: readonly { id: string; category?: string; currentValue: string }[] | undefined,
-  explicitTurnEffortOverride: boolean
+  hasEffectiveEffortOverride: boolean
 ): Record<string, string> | undefined {
-  if (!configOptions || configOptions.length === 0) return undefined;
+  if (!configOptions?.length) return undefined;
   const out: Record<string, string> = {};
-  let count = 0;
   for (const opt of configOptions) {
-    if (
-      explicitTurnEffortOverride &&
-      (opt.category === 'thought_level' || /thought|reason|effort/i.test(opt.id))
-    ) {
+    if (hasEffectiveEffortOverride && (opt.category === 'thought_level' || /thought|reason|effort/i.test(opt.id))) {
       continue;
     }
     const id = opt.id.trim();
     const val = opt.currentValue.trim();
-    if (id && val) {
-      out[id] = val;
-      count += 1;
-    }
+    if (id && val) out[id] = val;
   }
-  return count > 0 ? out : undefined;
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function applyObservedUpdate(
@@ -157,28 +155,33 @@ export async function planBridgeHandoffAndSessionHint(params: {
   const fromModelId = lastPriorAssistant?.originModelId;
 
   const shareCrossEngineMemory = getGeneralPreferences?.().shareCrossEngineMemory ?? true;
-  const latestRemoteCloudSeq = findLatestRemoteCloudEventSeq(orchestrator, project.projectId, agent.agentId);
+  const latestRemoteCloudSeq =
+    project.projectId === GENERAL_WORKSPACE_PROJECT_ID
+      ? orchestrator.store.getLatestAgentEventSeqByRunPrefix(project.projectId, agent.agentId, REMOTE_SYNC_EVENT_RUN_PREFIX)
+      : 0;
   const hasUninjectedCloudDelta = handle !== undefined && latestRemoteCloudSeq > handle.lastInjectedCloudSeq;
+  const projectionMessages = shareCrossEngineMemory
+    ? priorCanonicalMessages
+    : filterSameEngineProjectionMessages(priorCanonicalMessages, engineType);
 
   let cachedFullProjection: Promise<CrossEngineContextHandoff | undefined> | undefined;
   const buildFullProjectionFallback: (() => Promise<CrossEngineContextHandoff | undefined>) | undefined =
-    shareCrossEngineMemory && priorCanonicalMessages.length > 0
-      ? () => {
-          if (!cachedFullProjection) {
-            cachedFullProjection = (async () => {
-              const stateCard = await loadStateCard(project.projectId, agent.agentId).catch(() => undefined);
-              const built = buildFullProjectionHandoff({
-                messages: priorCanonicalMessages,
-                targetEngine: engineType,
-                ...(fromEngine !== undefined ? { fromEngine } : {}),
-                ...(stateCard !== undefined ? { stateCard } : {}),
-                workspaceRoot: effectiveWorkspaceRoot
-              });
-              return built.summaryMarkdown.length > 0 ? built : undefined;
-            })();
-          }
-          return cachedFullProjection;
-        }
+    projectionMessages.length > 0
+      ? () =>
+          (cachedFullProjection ??= (async () => {
+            const stateCard = shareCrossEngineMemory
+              ? await loadStateCard(project.projectId, agent.agentId).catch(() => undefined)
+              : undefined;
+            const effectiveFromEngine = shareCrossEngineMemory ? fromEngine : engineType;
+            const built = buildFullProjectionHandoff({
+              messages: projectionMessages,
+              targetEngine: engineType,
+              ...(effectiveFromEngine !== undefined ? { fromEngine: effectiveFromEngine } : {}),
+              ...(stateCard !== undefined ? { stateCard } : {}),
+              workspaceRoot: effectiveWorkspaceRoot
+            });
+            return built.summaryMarkdown.length > 0 ? built : undefined;
+          })())
       : undefined;
 
   let plannedHandoffMode: CrossEngineHandoffMode = 'full_projection';
@@ -229,8 +232,7 @@ export async function planBridgeHandoffAndSessionHint(params: {
       contextHandoff = await buildFullProjectionFallback?.();
     }
   } else if (
-    shareCrossEngineMemory &&
-    priorCanonicalMessages.length > 0 &&
+    projectionMessages.length > 0 &&
     (engineType === 'bridge:codex' ||
       session.lastEngineType !== engineType ||
       bridge.capabilities?.supportsSessionHistory !== true)
@@ -243,10 +245,10 @@ export async function planBridgeHandoffAndSessionHint(params: {
     effectiveHandoffMode: plannedHandoffMode,
     ...(contextHandoff !== undefined ? { effectiveHandoff: contextHandoff } : {})
   };
-  const explicitTurnEffortOverride =
-    context.params.reasoningEffort !== undefined && context.params.reasoningEffort !== 'default';
+  const hasEffectiveEffortOverride =
+    effectiveReasoningEffort !== undefined && effectiveReasoningEffort !== 'default';
   const desiredConfigOptions = isAcpEngine
-    ? extractDesiredConfigOptions(handle?.configOptions, explicitTurnEffortOverride)
+    ? extractDesiredConfigOptions(handle?.configOptions, hasEffectiveEffortOverride)
     : undefined;
 
   const acpSession: AcpBridgeSessionDispatchHint | undefined = isAcpEngine
@@ -334,25 +336,43 @@ export function persistBridgeTurnHandleState(params: {
   });
 
   const existing = orchestrator.store.getEngineHandle(agent.agentId, engineType);
-  const resolvedSessionId =
+  const candidateSessionId =
     effectiveTransportKind !== 'acp'
       ? null
       : observed.acpSessionId !== undefined
         ? observed.acpSessionId
-        : undefined;
-  const shouldAdvanceSync =
-    (terminalStatus === 'completed' ||
-      (terminalStatus === 'aborted' && observed.warm === true)) &&
-    transcriptPersisted;
+        : (existing?.acpSessionId ?? null);
+  const isSameSession =
+    candidateSessionId !== null &&
+    existing?.acpSessionId !== undefined &&
+    candidateSessionId === existing.acpSessionId;
+  const warmAlignedAbort =
+    terminalStatus === 'aborted' &&
+    observed.warm === true &&
+    (isSameSession || (existing?.acpSessionId === undefined && (existing?.lastSyncedTurn ?? 0) === 0));
+  const shouldAdvanceSync = (terminalStatus === 'completed' || warmAlignedAbort) && transcriptPersisted;
+  const mustInvalidateAcpHandle =
+    effectiveTransportKind === 'acp' &&
+    ((terminalStatus !== 'completed' && !warmAlignedAbort) ||
+      (observed.warm === false && terminalStatus !== 'completed') ||
+      (candidateSessionId !== (existing?.acpSessionId ?? null) && !shouldAdvanceSync));
+
+  const persistedSessionId =
+    effectiveTransportKind !== 'acp' || mustInvalidateAcpHandle ? null : candidateSessionId;
+  const persistedSyncTurn = mustInvalidateAcpHandle
+    ? 0
+    : shouldAdvanceSync
+      ? baseTurn
+      : effectiveTransportKind !== 'acp' ? 0 : undefined;
 
   try {
     orchestrator.store.upsertEngineHandle({
       agentId: agent.agentId,
       engineType,
       transportKind: effectiveTransportKind,
-      ...(resolvedSessionId !== undefined ? { acpSessionId: resolvedSessionId } : {}),
+      acpSessionId: persistedSessionId,
       cwd: observed.cwd ?? effectiveWorkspaceRoot,
-      ...(shouldAdvanceSync ? { lastSyncedTurn: baseTurn } : {}),
+      ...(persistedSyncTurn !== undefined ? { lastSyncedTurn: persistedSyncTurn } : {}),
       ...(shouldAdvanceSync
         ? { lastInjectedCloudSeq: Math.max(existing?.lastInjectedCloudSeq ?? 0, planned.latestRemoteCloudSeq) }
         : {}),

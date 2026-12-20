@@ -104,6 +104,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   private readonly coord: SessionHostCoordinator;
   private readonly forkRewind: ForkRewindService;
   private readonly unsubscribeWakeup: () => void;
+  private readonly unsubscribeWorkspaceChanged: () => void;
 
   constructor(options: AgentSessionHostOptions) {
     this.state = createSessionHostState(options);
@@ -132,12 +133,16 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     this.unsubscribeWakeup = this.orchestrator.onWakeup((event) => {
       handleOrchestratorWakeup(this.coord.inboxDeps(), event);
     });
+    this.unsubscribeWorkspaceChanged = this.orchestrator.onAgentWorkspaceChanged((agentId) =>
+      this.evictBridgeSessions(agentId)
+    );
   }
 
   close(): void {
     if (this.state.closed) return;
     this.state.closed = true;
     this.unsubscribeWakeup();
+    this.unsubscribeWorkspaceChanged();
     for (const session of this.state.sessions.values()) {
       session.activeRun?.controller.abort(new Error('AgentSessionHost closed'));
     }
@@ -157,6 +162,17 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     await Promise.all([
       this.state.acpProcessPool.evict(agentId, engineType).catch(() => undefined),
       this.state.bridgeRegistry.evictAgentSessions(agentId, engineType).catch(() => undefined)
+    ]);
+  }
+
+  async evictBridgeEngine(
+    engineType: BridgedAgentEngineType,
+    replacedBridge?: SessionBridge
+  ): Promise<void> {
+    const targetBridge = replacedBridge ?? this.state.bridgeRegistry.get(engineType);
+    await Promise.all([
+      this.state.acpProcessPool.evictEngine(engineType).catch(() => undefined),
+      targetBridge?.dispose?.().catch(() => undefined)
     ]);
   }
 
@@ -193,10 +209,13 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   }
   registerModelProfile(profile: ModelProfile): void { this.state.modelRegistry.set(profile.id, profile); }
   getTokenEstimatorForModel(modelId: string): DynamicTokenEstimator { return this.coord.getTokenEstimatorForModel(modelId); }
-  registerBridge(bridge: SessionBridge, metadata?: BridgeRegistrationMetadata): void { this.state.bridgeRegistry.registerBridge(bridge, metadata); }
+  registerBridge(bridge: SessionBridge, metadata?: BridgeRegistrationMetadata): void {
+    const prev = this.state.bridgeRegistry.registerBridge(bridge, metadata);
+    if (prev) void this.evictBridgeEngine(bridge.engineType, prev);
+  }
   unregisterBridge(engineType: BridgedAgentEngineType): void {
-    this.state.bridgeRegistry.unregisterBridge(engineType);
-    void this.state.acpProcessPool.evictEngine(engineType).catch(() => undefined);
+    const prev = this.state.bridgeRegistry.unregisterBridge(engineType);
+    void this.evictBridgeEngine(engineType, prev);
   }
   setFallbackModelId(modelId: string | undefined): void { this.state.bridgeRegistry.setFallbackModelId(modelId); }
   setBridgeFallbackModelId(engineType: BridgedAgentEngineType, modelId: string | null | undefined): void { this.state.bridgeRegistry.setBridgeFallbackModelId(engineType, modelId); }

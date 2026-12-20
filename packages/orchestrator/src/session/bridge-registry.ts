@@ -69,7 +69,10 @@ export class SessionBridgeRegistry {
     this.fallbackModelId = trimmed && trimmed.length > 0 ? trimmed : undefined;
   }
 
-  registerBridge(bridge: SessionBridge, metadata?: BridgeRegistrationMetadata): void {
+  registerBridge(
+    bridge: SessionBridge,
+    metadata?: BridgeRegistrationMetadata
+  ): SessionBridge | undefined {
     const prevBridge = this.bridges.get(bridge.engineType);
     const prevMeta = this.bridgeMetadata.get(bridge.engineType);
     const prevEndpoint =
@@ -91,13 +94,16 @@ export class SessionBridgeRegistry {
     } else {
       this.bridgeMetadata.delete(bridge.engineType);
     }
+    return prevBridge && prevBridge !== bridge ? prevBridge : undefined;
   }
 
-  unregisterBridge(engineType: BridgedAgentEngineType): void {
+  unregisterBridge(engineType: BridgedAgentEngineType): SessionBridge | undefined {
+    const prevBridge = this.bridges.get(engineType);
     this.cooldownUntil.delete(engineType);
     this.bridges.delete(engineType);
     this.bridgeMetadata.delete(engineType);
     this.lastKnownBridgeAvailability.delete(engineType);
+    return prevBridge;
   }
 
   setBridgeFallbackModelId(

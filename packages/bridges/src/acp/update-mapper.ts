@@ -94,12 +94,42 @@ export interface ActiveAcpToolState {
 export interface AcpSessionStreamMetrics {
   firstTokenMs: number | undefined;
   sawContentDelta: boolean;
+  sawToolCall: boolean;
   activeToolStartTimes: Map<string, ActiveAcpToolState>;
 }
 
 export interface AcpSessionMetaUpdatePatch {
   currentModeId?: string;
   configOptions?: AcpSessionConfigOption[];
+}
+
+export function extractAcpSessionMetaPatch(
+  update: Record<string, unknown>
+): AcpSessionMetaUpdatePatch | undefined {
+  const updateKind = update['sessionUpdate'];
+  if (updateKind === 'current_mode_update' && typeof update['currentModeId'] === 'string') {
+    const modeId = update['currentModeId'].trim();
+    return modeId.length > 0 ? { currentModeId: modeId } : undefined;
+  }
+  if (updateKind === 'config_option_update' && Array.isArray(update['configOptions'])) {
+    const configOptions = update['configOptions'].filter(
+      (opt): opt is AcpSessionConfigOption =>
+        isRecord(opt) &&
+        typeof opt['id'] === 'string' &&
+        typeof opt['name'] === 'string' &&
+        typeof opt['currentValue'] === 'string' &&
+        Array.isArray(opt['options'])
+    );
+    if (configOptions.length > 0) {
+      return {
+        configOptions: configOptions.map((opt) => ({
+          ...opt,
+          options: opt.options.map((choice) => ({ ...choice }))
+        }))
+      };
+    }
+  }
+  return undefined;
 }
 
 export function handleAcpSessionUpdate(
@@ -150,6 +180,7 @@ export function handleAcpSessionUpdate(
   }
 
   if (updateKind === 'tool_call' || updateKind === 'tool_call_update') {
+    metrics.sawToolCall = true;
     const callId =
       typeof update['toolCallId'] === 'string' && update['toolCallId'].length > 0
         ? update['toolCallId']
@@ -223,30 +254,8 @@ export function handleAcpSessionUpdate(
     return;
   }
 
-  if (updateKind === 'current_mode_update' && typeof update['currentModeId'] === 'string') {
-    const modeId = update['currentModeId'].trim();
-    if (modeId.length > 0) {
-      onSessionMetaUpdate?.({ currentModeId: modeId });
-    }
-    return;
-  }
-
-  if (updateKind === 'config_option_update' && Array.isArray(update['configOptions'])) {
-    const configOptions = update['configOptions'].filter(
-      (opt): opt is AcpSessionConfigOption =>
-        isRecord(opt) &&
-        typeof opt['id'] === 'string' &&
-        typeof opt['name'] === 'string' &&
-        typeof opt['currentValue'] === 'string' &&
-        Array.isArray(opt['options'])
-    );
-    if (configOptions.length > 0) {
-      onSessionMetaUpdate?.({
-        configOptions: configOptions.map((opt) => ({
-          ...opt,
-          options: opt.options.map((choice) => ({ ...choice }))
-        }))
-      });
-    }
+  const metaPatch = extractAcpSessionMetaPatch(update);
+  if (metaPatch) {
+    onSessionMetaUpdate?.(metaPatch);
   }
 }

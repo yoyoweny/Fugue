@@ -115,6 +115,7 @@ export class CloudConnector {
       },
       buildStatusSnapshot: () => this.buildStatusSnapshot(),
       onStandaloneSessionSynced: options.onStandaloneSessionSynced,
+      onStandaloneAgentDeleted: options.onStandaloneAgentDeleted,
       onModelConfigSynced: options.onModelConfigSynced
     });
 

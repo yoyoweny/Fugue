@@ -185,7 +185,7 @@ export class AcpBridge implements ExternalRuntimeBridge {
     return {
       ...sanitizeBridgeChildEnv(process.env),
       ...CODEX_NON_INTERACTIVE_ENV,
-      ...(this.extraEnv ?? {})
+      ...sanitizeBridgeChildEnv(this.extraEnv)
     };
   }
 
@@ -319,6 +319,7 @@ export class AcpBridge implements ExternalRuntimeBridge {
       launchers,
       params,
       env: this.buildChildEnv(),
+      ...(this.extraEnv !== undefined ? { extraEnv: this.extraEnv } : {}),
       initializeTimeoutMs: this.initializeTimeoutMs,
       fallbackToCodexExec: this.fallbackToCodexExec,
       processPool: this.processPool,

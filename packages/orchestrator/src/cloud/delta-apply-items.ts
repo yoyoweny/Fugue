@@ -31,6 +31,7 @@ export interface DeltaApplyItemsContext {
   skillsManager?: SkillsManager;
   stateStore: CloudStateStore;
   pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
+  onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
 }
 

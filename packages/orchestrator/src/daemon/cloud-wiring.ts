@@ -90,6 +90,9 @@ export function createDaemonCloudConnector(params: {
     onStandaloneSessionSynced: (agentId: string) => {
       params.sessionHost.reloadAgentMessagesFromStore(agentId);
     },
+    onStandaloneAgentDeleted: async (agentId: string) => {
+      await params.sessionHost.cleanupAgentSession(agentId);
+    },
     onModelConfigSynced: (item, deleted) => {
       if (deleted) {
         return;

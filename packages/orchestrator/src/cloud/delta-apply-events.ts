@@ -112,6 +112,20 @@ export interface DeltaApplyEventsContext {
   orchestrator: LocalWorkspaceOrchestrator;
   stateStore: CloudStateStore;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
+  onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
+}
+
+async function deleteSyncedStandaloneAgent(
+  ctx: Pick<DeltaApplyEventsContext, 'orchestrator' | 'stateStore' | 'onStandaloneAgentDeleted'>,
+  conversationId: string
+): Promise<void> {
+  const existing = ctx.orchestrator.store.getAgent(conversationId);
+  if (existing && existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
+    await Promise.resolve(ctx.onStandaloneAgentDeleted?.(conversationId)).catch(() => undefined);
+    ctx.orchestrator.store.deleteAgent(conversationId);
+  }
+  ctx.stateStore.current.syncedConversationIds =
+    ctx.stateStore.current.syncedConversationIds.filter((id) => id !== conversationId);
 }
 
 export function captureConversationMetaPayload(
@@ -137,31 +151,21 @@ export function captureConversationMetaPayload(
 }
 
 export async function applyRemoteConversationMetaItem(
-  ctx: Pick<DeltaApplyEventsContext, 'orchestrator' | 'stateStore'>,
+  ctx: Pick<DeltaApplyEventsContext, 'orchestrator' | 'stateStore' | 'onStandaloneAgentDeleted'>,
   itemKey: string,
   payload: unknown,
   deleted: boolean
 ): Promise<void> {
-  if (!ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) {
-    return;
-  }
+  if (!ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) return;
   const conversationId =
     isRecord(payload) && typeof payload.conversationId === 'string'
       ? payload.conversationId.trim()
       : itemKey.trim();
-  if (!conversationId) {
-    return;
-  }
+  if (!conversationId) return;
 
   const stateMeta = ctx.stateStore.current;
   if (deleted) {
-    const existing = ctx.orchestrator.store.getAgent(conversationId);
-    if (existing && existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
-      ctx.orchestrator.store.deleteAgent(conversationId);
-    }
-    stateMeta.syncedConversationIds = stateMeta.syncedConversationIds.filter(
-      (id) => id !== conversationId
-    );
+    await deleteSyncedStandaloneAgent(ctx, conversationId);
     return;
   }
 
@@ -244,13 +248,7 @@ export async function applyIncomingConversationEvent(
   }
 
   if (record.eventType === 'conversation.deleted') {
-    const existing = ctx.orchestrator.store.getAgent(conversationId);
-    if (existing && existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
-      ctx.orchestrator.store.deleteAgent(conversationId);
-    }
-    meta.syncedConversationIds = meta.syncedConversationIds.filter(
-      (id) => id !== conversationId
-    );
+    await deleteSyncedStandaloneAgent(ctx, conversationId);
     return;
   }
 
@@ -328,6 +326,15 @@ export async function applyIncomingConversationEvent(
   };
 
   const merged = mergeConversationMessageSorted(currentMessages, newCanonical);
+  const insertedTurn = merged.find((m) => m.id === messageId)?.turnIndex ?? merged.length;
+  const existingHandles = ctx.orchestrator.store.listAgentEngineHandles(conversationId);
+  if (existingHandles.some((h) => h.lastSyncedTurn > 0 && insertedTurn <= h.lastSyncedTurn)) {
+    ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(
+      conversationId,
+      0,
+      ctx.stateStore.calibratedNowMs()
+    );
+  }
 
   ctx.orchestrator.store.replaceAgentMessages({
     projectId: GENERAL_WORKSPACE_PROJECT_ID,
@@ -341,56 +348,23 @@ export async function applyIncomingConversationEvent(
   const turnNumber = merged.length;
   if (role === 'user') {
     ctx.orchestrator.recordEvent({
-      projectId: GENERAL_WORKSPACE_PROJECT_ID,
-      agentId: conversationId,
-      runId: remoteRunId,
-      timestamp: tsMs,
-      payload: {
-        type: 'message.user',
-        turn: turnNumber,
-        messageId,
-        text,
-        source: 'user'
-      }
+      projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: conversationId, runId: remoteRunId, timestamp: tsMs,
+      payload: { type: 'message.user', turn: turnNumber, messageId, text, source: 'user' }
     });
   } else {
     ctx.orchestrator.recordEvent({
-      projectId: GENERAL_WORKSPACE_PROJECT_ID,
-      agentId: conversationId,
-      runId: remoteRunId,
-      timestamp: tsMs,
-      payload: {
-        type: 'run.started',
-        modelId: msgPayload.modelId ?? agent.modelId,
-        workspaceRoot: generalProject.workspaceRoot
-      }
+      projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: conversationId, runId: remoteRunId, timestamp: tsMs,
+      payload: { type: 'run.started', modelId: msgPayload.modelId ?? agent.modelId, workspaceRoot: generalProject.workspaceRoot }
     });
     ctx.orchestrator.recordEvent({
-      projectId: GENERAL_WORKSPACE_PROJECT_ID,
-      agentId: conversationId,
-      runId: remoteRunId,
-      timestamp: tsMs,
-      payload: {
-        type: 'message.delta',
-        turn: turnNumber,
-        channel: 'text',
-        delta: text
-      }
+      projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: conversationId, runId: remoteRunId, timestamp: tsMs,
+      payload: { type: 'message.delta', turn: turnNumber, channel: 'text', delta: text }
     });
     ctx.orchestrator.recordEvent({
-      projectId: GENERAL_WORKSPACE_PROJECT_ID,
-      agentId: conversationId,
-      runId: remoteRunId,
-      timestamp: tsMs,
+      projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: conversationId, runId: remoteRunId, timestamp: tsMs,
       payload: {
-        type: 'run.finished',
-        status: 'completed',
-        totalUsage: {
-          inputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          outputTokens: 0
-        }
+        type: 'run.finished', status: 'completed',
+        totalUsage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }
       }
     });
   }

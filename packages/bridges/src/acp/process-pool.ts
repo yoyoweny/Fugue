@@ -41,6 +41,13 @@ export interface AcpProcessPoolOptions {
   now?: () => number;
 }
 
+export interface AcpPoolSpawnEpoch {
+  readonly poolEpoch: number;
+  readonly agentEpoch: number;
+  readonly engineEpoch: number;
+  readonly keyEpoch: number;
+}
+
 export interface AcpProcessPoolStats {
   total: number;
   idle: number;
@@ -60,9 +67,7 @@ export function computeDefaultAcpPoolMaxProcesses(totalMemBytes: number = totalm
   return 4;
 }
 
-export function buildAcpPoolKey(agentId: string, engineType: ExternalBridgeEngineType): string {
-  return `${agentId}\0${engineType}`;
-}
+export function buildAcpPoolKey(agentId: string, engineType: ExternalBridgeEngineType): string { return `${agentId}\0${engineType}`; }
 
 async function terminateAndWaitBounded(transport: AcpTransportSession): Promise<void> {
   transport.terminateGracefully(true);
@@ -93,6 +98,11 @@ export class AcpProcessPool {
   private readonly nowFn: () => number;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private disposed = false;
+  private disposePromise: Promise<void> | undefined;
+  private poolEpoch = 0;
+  private readonly agentEpochs = new Map<string, number>();
+  private readonly engineEpochs = new Map<ExternalBridgeEngineType, number>();
+  private readonly keyEpochs = new Map<string, number>();
 
   constructor(options: AcpProcessPoolOptions = {}) {
     this.nowFn = options.now ?? Date.now;
@@ -124,16 +134,33 @@ export class AcpProcessPool {
     }
   }
 
-  get cancelGraceMs(): number {
-    return this.cancelGraceMsValue;
+  get cancelGraceMs(): number { return this.cancelGraceMsValue; }
+  isDisposed(): boolean { return this.disposed; }
+  getMaxWarmProcesses(): number { return this.getMaxWarmFn(); }
+
+  captureSpawnEpoch(agentId: string, engineType: ExternalBridgeEngineType): AcpPoolSpawnEpoch {
+    const key = buildAcpPoolKey(agentId, engineType);
+    return {
+      poolEpoch: this.poolEpoch,
+      agentEpoch: this.agentEpochs.get(agentId) ?? 0,
+      engineEpoch: this.engineEpochs.get(engineType) ?? 0,
+      keyEpoch: this.keyEpochs.get(key) ?? 0
+    };
   }
 
-  isDisposed(): boolean {
-    return this.disposed;
-  }
-
-  getMaxWarmProcesses(): number {
-    return this.getMaxWarmFn();
+  private isEpochStale(
+    agentId: string,
+    engineType: ExternalBridgeEngineType,
+    epoch: AcpPoolSpawnEpoch
+  ): boolean {
+    const key = buildAcpPoolKey(agentId, engineType);
+    return (
+      this.disposed ||
+      this.poolEpoch !== epoch.poolEpoch ||
+      (this.agentEpochs.get(agentId) ?? 0) !== epoch.agentEpoch ||
+      (this.engineEpochs.get(engineType) ?? 0) !== epoch.engineEpoch ||
+      (this.keyEpochs.get(key) ?? 0) !== epoch.keyEpoch
+    );
   }
 
   private touchLru(entry: PooledAcpProcessEntry): void {
@@ -164,9 +191,7 @@ export class AcpProcessPool {
       if (entry.transport.isExited()) {
         this.entries.delete(key);
         evicted += 1;
-        continue;
-      }
-      if (entry.status === 'idle' && now - entry.lastUsedAt >= this.idleTtlMs) {
+      } else if (entry.status === 'idle' && now - entry.lastUsedAt >= this.idleTtlMs) {
         this.entries.delete(key);
         entry.transport.setIncomingHandler(undefined);
         entry.transport.terminateGracefully(true);
@@ -180,8 +205,7 @@ export class AcpProcessPool {
     if (this.disposed) return false;
     this.evictExpiredIdle();
     const entry = this.entries.get(buildAcpPoolKey(agentId, engineType));
-    if (!entry || entry.transport.isExited()) return false;
-    return cwd === undefined || entry.cwd === cwd;
+    return Boolean(entry && !entry.transport.isExited() && (cwd === undefined || entry.cwd === cwd));
   }
 
   getEntry(agentId: string, engineType: ExternalBridgeEngineType): PooledAcpProcessEntry | undefined {
@@ -226,21 +250,28 @@ export class AcpProcessPool {
     cwd: string;
     launcherKey: string;
     transport: AcpTransportSession;
-  }): PooledAcpProcessEntry {
+    expectedEpoch?: AcpPoolSpawnEpoch;
+  }): PooledAcpProcessEntry | undefined {
+    if (
+      this.disposed ||
+      (params.expectedEpoch && this.isEpochStale(params.agentId, params.engineType, params.expectedEpoch))
+    ) {
+      params.transport.setIncomingHandler(undefined);
+      params.transport.terminateGracefully(true);
+      return undefined;
+    }
     const now = this.nowFn();
     const key = buildAcpPoolKey(params.agentId, params.engineType);
-    if (!this.disposed) {
-      this.evictExpiredIdle();
-      const prev = this.entries.get(key);
-      if (prev && prev.status === 'idle') {
-        this.entries.delete(key);
-        prev.transport.setIncomingHandler(undefined);
-        prev.transport.terminateGracefully(true);
-      }
-      const cap = this.getMaxWarmFn();
-      if (cap > 0 && this.entries.size >= cap) {
-        this.evictIdleLruToLimit(Math.max(0, cap - 1), key);
-      }
+    this.evictExpiredIdle();
+    const prev = this.entries.get(key);
+    if (prev && prev.status === 'idle') {
+      this.entries.delete(key);
+      prev.transport.setIncomingHandler(undefined);
+      prev.transport.terminateGracefully(true);
+    }
+    const cap = this.getMaxWarmFn();
+    if (cap > 0 && this.entries.size >= cap) {
+      this.evictIdleLruToLimit(Math.max(0, cap - 1), key);
     }
 
     const entry: PooledAcpProcessEntry = {
@@ -255,12 +286,10 @@ export class AcpProcessPool {
       lastUsedAt: now,
       createdAt: now
     };
-    if (!this.disposed) {
-      this.entries.set(key, entry);
-      void params.transport.waitExit.then(() => {
-        if (this.entries.get(key) === entry) this.entries.delete(key);
-      });
-    }
+    this.entries.set(key, entry);
+    void params.transport.waitExit.then(() => {
+      if (this.entries.get(key) === entry) this.entries.delete(key);
+    });
     return entry;
   }
 
@@ -293,16 +322,27 @@ export class AcpProcessPool {
     }
   }
 
+  private async terminateEntries(entries: readonly PooledAcpProcessEntry[]): Promise<void> {
+    await Promise.all(
+      entries.map(async (entry) => {
+        entry.transport.setIncomingHandler(undefined);
+        await terminateAndWaitBounded(entry.transport);
+      })
+    );
+  }
+
   async evict(agentId: string, engineType?: ExternalBridgeEngineType): Promise<number> {
     const targets: PooledAcpProcessEntry[] = [];
     if (engineType !== undefined) {
       const key = buildAcpPoolKey(agentId, engineType);
+      this.keyEpochs.set(key, (this.keyEpochs.get(key) ?? 0) + 1);
       const entry = this.entries.get(key);
       if (entry) {
         this.entries.delete(key);
         targets.push(entry);
       }
     } else {
+      this.agentEpochs.set(agentId, (this.agentEpochs.get(agentId) ?? 0) + 1);
       for (const [key, entry] of [...this.entries.entries()]) {
         if (entry.agentId === agentId) {
           this.entries.delete(key);
@@ -310,16 +350,12 @@ export class AcpProcessPool {
         }
       }
     }
-    await Promise.all(
-      targets.map(async (entry) => {
-        entry.transport.setIncomingHandler(undefined);
-        await terminateAndWaitBounded(entry.transport);
-      })
-    );
+    await this.terminateEntries(targets);
     return targets.length;
   }
 
   async evictEngine(engineType: ExternalBridgeEngineType): Promise<number> {
+    this.engineEpochs.set(engineType, (this.engineEpochs.get(engineType) ?? 0) + 1);
     const targets: PooledAcpProcessEntry[] = [];
     for (const [key, entry] of [...this.entries.entries()]) {
       if (entry.engineType === engineType) {
@@ -327,12 +363,7 @@ export class AcpProcessPool {
         targets.push(entry);
       }
     }
-    await Promise.all(
-      targets.map(async (entry) => {
-        entry.transport.setIncomingHandler(undefined);
-        await terminateAndWaitBounded(entry.transport);
-      })
-    );
+    await this.terminateEntries(targets);
     return targets.length;
   }
 
@@ -344,29 +375,20 @@ export class AcpProcessPool {
       if (entry.status === 'idle') idle += 1;
       else busy += 1;
     }
-    return {
-      total: this.entries.size,
-      idle,
-      busy,
-      maxWarmProcesses: this.getMaxWarmFn(),
-      idleTtlMs: this.idleTtlMs
-    };
+    return { total: this.entries.size, idle, busy, maxWarmProcesses: this.getMaxWarmFn(), idleTtlMs: this.idleTtlMs };
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
+    this.poolEpoch += 1;
     if (this.sweepTimer !== undefined) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;
     }
     const all = [...this.entries.values()];
     this.entries.clear();
-    await Promise.all(
-      all.map(async (entry) => {
-        entry.transport.setIncomingHandler(undefined);
-        await terminateAndWaitBounded(entry.transport);
-      })
-    );
+    this.disposePromise = this.terminateEntries(all);
+    return this.disposePromise;
   }
 }

@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  AcpSessionConfigOption,
-  AgentInspectDeleteSafetyRpcResult,
-  AgentInstanceSummary,
-  ProjectWorkspace
+import {
+  normalizeReasoningEffort,
+  type AcpSessionConfigOption,
+  type AgentInspectDeleteSafetyRpcResult,
+  type AgentInstanceSummary,
+  type ProjectWorkspace,
+  type ReasoningEffortLevel
 } from '@fugue/protocol';
 import type { ModelRegistry } from '@fugue/providers';
 import type { GatewaySessionController, RpcMethodHandler } from '../gateway.js';
@@ -164,6 +166,7 @@ export async function detachAgentWorktreeForSharedTree(params: {
   project: ProjectWorkspace;
   agent: AgentInstanceSummary;
   forceWorktreeRemoval: boolean;
+  beforeRemove?: () => Promise<void>;
 }): Promise<void> {
   const { worktreeManager, project, agent, forceWorktreeRemoval } = params;
   if (!agent.worktreePath) {
@@ -198,6 +201,7 @@ export async function detachAgentWorktreeForSharedTree(params: {
       );
     }
   }
+  await params.beforeRemove?.();
   try {
     await worktreeManager.removeWorktree({
       workspaceRoot: project.workspaceRoot,
@@ -216,6 +220,20 @@ export async function detachAgentWorktreeForSharedTree(params: {
       }
     }
   }
+}
+
+export function resolveEffortSyncFromAcpOptions(
+  reasoningEffort: ReasoningEffortLevel | undefined,
+  acpConfigOptions: Readonly<Record<string, string>> | undefined
+): ReasoningEffortLevel | undefined {
+  if (reasoningEffort !== undefined) return reasoningEffort;
+  if (!acpConfigOptions) return undefined;
+  for (const [key, value] of Object.entries(acpConfigOptions)) {
+    if (/thought|reason|effort/i.test(key)) {
+      return normalizeReasoningEffort(value) ?? 'default';
+    }
+  }
+  return undefined;
 }
 
 export function persistAgentAcpConfigOptions(

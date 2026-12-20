@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { EventEnvelope } from '@fugue/protocol';
 import type { ProcessGroupKiller, SpawnLike } from '../codex/index.js';
 import type {
@@ -19,11 +20,19 @@ export type AcquirePooledAcpOutcome =
   | { kind: 'codex_exec_fallback' }
   | { kind: 'failed'; error: string };
 
+function computeExtraEnvDigest(extraEnv: Readonly<Record<string, string>> | undefined): string {
+  if (!extraEnv) return '';
+  const pairs = Object.entries(extraEnv).sort(([a], [b]) => (a === b ? 0 : a > b ? 1 : -1));
+  if (pairs.length === 0) return '';
+  return createHash('sha256').update(JSON.stringify(pairs)).digest('hex').slice(0, 16);
+}
+
 export async function acquireOrSpawnPooledAcpEntry(options: {
   engineType: ExternalBridgeEngineType;
   launchers: readonly AcpLauncherCommand[];
   params: BridgeDispatchParams;
   env: NodeJS.ProcessEnv;
+  extraEnv?: Readonly<Record<string, string>>;
   initializeTimeoutMs: number;
   fallbackToCodexExec: boolean;
   processPool: AcpProcessPool;
@@ -35,6 +44,7 @@ export async function acquireOrSpawnPooledAcpEntry(options: {
     launchers,
     params,
     env,
+    extraEnv,
     initializeTimeoutMs,
     fallbackToCodexExec,
     processPool,
@@ -42,13 +52,18 @@ export async function acquireOrSpawnPooledAcpEntry(options: {
     killProcessGroupImpl
   } = options;
 
+  if (processPool.isDisposed()) {
+    return { kind: 'aborted' };
+  }
+
   const plannedMode =
     params.acpSession?.preferredHandoffMode ??
     params.contextHandoff?.handoffMode ??
     'full_projection';
-  const poolLauncherKey = JSON.stringify(
-    launchers.map((launcher) => ({ cmd: launcher.command, args: launcher.args }))
-  );
+  const poolLauncherKey = JSON.stringify({
+    launchers: launchers.map((launcher) => ({ cmd: launcher.command, args: launcher.args })),
+    envHash: computeExtraEnvDigest(extraEnv)
+  });
 
   if (plannedMode === 'full_projection') {
     await processPool.evict(params.agentId, engineType);
@@ -63,6 +78,11 @@ export async function acquireOrSpawnPooledAcpEntry(options: {
       return { kind: 'ready', entry: warm, isWarmReuse: true };
     }
   }
+
+  if (processPool.isDisposed() || params.signal?.aborted) {
+    return { kind: 'aborted' };
+  }
+  const spawnEpoch = processPool.captureSpawnEpoch(params.agentId, engineType);
 
   let initializedSession: AcpTransportSession | undefined;
   let lastInitError = '';
@@ -101,8 +121,13 @@ export async function acquireOrSpawnPooledAcpEntry(options: {
       engineType,
       cwd: params.workspaceRoot,
       launcherKey: poolLauncherKey,
-      transport: initializedSession
+      transport: initializedSession,
+      expectedEpoch: spawnEpoch
     });
+    if (!entry) {
+      await initializedSession.waitExit.catch(() => undefined);
+      return { kind: 'aborted' };
+    }
     return { kind: 'ready', entry, isWarmReuse: false };
   }
 

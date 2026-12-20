@@ -210,6 +210,24 @@ export class EventsRepo {
     return projectLastSeq;
   }
 
+  getLatestAgentEventSeqByRunPrefix(
+    projectId: string,
+    agentId: string,
+    runIdPrefix: string
+  ): number {
+    const escaped = runIdPrefix.replace(/[\\%_]/g, '\\$&');
+    const row = this.conn
+      .prepare(
+        `SELECT COALESCE(MAX(seq), 0) AS max_seq
+           FROM event_log
+          WHERE project_id = ?
+            AND agent_id = ?
+            AND run_id LIKE ? ESCAPE '\\'`
+      )
+      .get(projectId, agentId, `${escaped}%`) as SqlRow | undefined;
+    return row ? asNumber(row.max_seq, 'max_seq') : 0;
+  }
+
   getProjectLastEventSeq(projectId: string): number {
     return this.getLatestEventSeq(projectId);
   }

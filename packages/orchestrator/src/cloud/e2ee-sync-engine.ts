@@ -40,6 +40,7 @@ export interface CloudE2eeSyncEngineDeps {
   ensureRelayConnected: () => Promise<void>;
   buildStatusSnapshot: () => Promise<CloudConnectionStatus>;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
+  onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
 }
 
@@ -260,12 +261,14 @@ export class CloudE2eeSyncEngine {
           skillsManager: this.deps.skillsManager,
           stateStore: this.deps.stateStore,
           pendingItemOutbox: this.outbox.pendingItemOutbox,
+          onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,
           onModelConfigSynced: this.deps.onModelConfigSynced
         },
         applyEventsCtx: {
           orchestrator: this.deps.orchestrator,
           stateStore: this.deps.stateStore,
-          onStandaloneSessionSynced: this.deps.onStandaloneSessionSynced
+          onStandaloneSessionSynced: this.deps.onStandaloneSessionSynced,
+          onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted
         }
       },
       items,

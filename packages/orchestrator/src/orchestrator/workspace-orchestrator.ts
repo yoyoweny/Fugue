@@ -101,6 +101,7 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
   private readonly nowFn: () => number;
   private readonly wakeupHandlers = new Set<AgentWakeupHandler>();
   private readonly eventListeners = new Set<EventEnvelopeListener>();
+  private readonly workspaceChangedListeners = new Set<(agentId: string) => void | Promise<void>>();
   private readonly serviceDeps: OrchestratorServiceDeps;
 
   constructor(options: LocalWorkspaceOrchestratorOptions = {}) {
@@ -136,6 +137,18 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
   onEvent(listener: EventEnvelopeListener): () => void {
     this.eventListeners.add(listener);
     return () => { this.eventListeners.delete(listener); };
+  }
+
+  onAgentWorkspaceChanged(listener: (agentId: string) => void | Promise<void>): () => void {
+    this.workspaceChangedListeners.add(listener);
+    return () => { this.workspaceChangedListeners.delete(listener); };
+  }
+
+  private notifyAgentWorkspaceChanged(agentId: string): Promise<void> {
+    if (this.workspaceChangedListeners.size === 0) return Promise.resolve();
+    return Promise.all(
+      [...this.workspaceChangedListeners].map((fn) => Promise.resolve(fn(agentId)).catch(() => undefined))
+    ).then(() => undefined);
   }
 
   private emitEvent(envelope: EventEnvelope): void {
@@ -194,10 +207,20 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       worktreeBranch?: string | null;
     }
   ): Promise<AgentInstanceSummary> {
-    return updateWorkspaceAgentWorktree(this.serviceDeps, agentId, params);
+    const updated = updateWorkspaceAgentWorktree(this.serviceDeps, agentId, params);
+    await this.notifyAgentWorkspaceChanged(updated.agentId);
+    return updated;
   }
   updateAgentConfig(params: AgentUpdateConfigRpcParams): AgentInstanceSummary {
-    return updateWorkspaceAgentConfig(this.serviceDeps, params);
+    const prev = this.store.getAgent(params.agentId.trim());
+    const updated = updateWorkspaceAgentConfig(this.serviceDeps, params);
+    if (
+      prev &&
+      (prev.isolationMode !== updated.isolationMode || prev.worktreePath !== updated.worktreePath)
+    ) {
+      void this.notifyAgentWorkspaceChanged(updated.agentId);
+    }
+    return updated;
   }
   resetStaleAgentStates(): number { return resetStaleWorkspaceAgents(this.serviceDeps); }
   claimInterruptedAgents(): InterruptedAgentClaim[] { return claimInterruptedWorkspaceAgents(this.serviceDeps); }

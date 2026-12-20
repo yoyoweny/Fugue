@@ -189,6 +189,8 @@ export interface CloudConnectorOptions {
   onRemoteRelayEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
   /** Optional callback invoked when remote `sync.delta` updates a standalone session's canonical messages. */
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
+  /** Optional callback invoked BEFORE deleting a remotely-deleted standalone agent (evicts warm ACP processes). */
+  onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
   /** Optional callback invoked when remote `sync.delta` upserts or removes a configured model profile. */
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
   /** Optional HTTP fetch override for deterministic offline unit/E2E tests. */
