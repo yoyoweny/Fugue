@@ -65,7 +65,8 @@ export async function deleteAgent(
     }
   }
 
-  const nativeResources = collectAgentNativeResources(state.workbenchTabsByAgent, [agentId]);
+  const liveState = ctx.getState();
+  const nativeResources = collectAgentNativeResources(liveState.workbenchTabsByAgent, [agentId]);
   const ptyPrefixes = [`pty-${agentId}-`];
   void ctx
     .cleanupNativeResourcesImpl({
@@ -77,21 +78,18 @@ export async function deleteAgent(
   ctx.hydratedAgents.delete(agentId);
   ctx.clearPendingDiffRefresh(agentId);
 
-  const nextEffortMap: Record<string, ReasoningEffortLevel> = {
-    ...state.reasoningEffortByAgent
-  };
-  delete nextEffortMap[agentId];
-  writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
-
-  const nextPinned = state.pinnedAgentIds.filter((id) => id !== agentId);
-  if (nextPinned.length !== state.pinnedAgentIds.length) {
-    writeStoredValue(STORAGE_KEYS.pinnedAgentIds, JSON.stringify(nextPinned));
-  }
-
   let nextFocusedAgent: AgentInstanceSummary | undefined;
   let nextStreamProjectId = GENERAL_PROJECT_ID;
+  let persistedEffortMap: Record<string, ReasoningEffortLevel> | undefined;
+  let persistedPinned: string[] | undefined;
 
   ctx.setState((prev) => {
+    const nextEffortMap = omitRecordKey(prev.reasoningEffortByAgent, agentId);
+    persistedEffortMap = nextEffortMap;
+    const nextPinned = prev.pinnedAgentIds.filter((id) => id !== agentId);
+    if (nextPinned.length !== prev.pinnedAgentIds.length) {
+      persistedPinned = nextPinned;
+    }
     const remainingAgents = prev.agents.filter((agent) => agent.agentId !== agentId);
     const preferredBucketProjectId =
       target.projectId === GENERAL_PROJECT_ID ? GENERAL_PROJECT_ID : prev.activeProjectId;
@@ -154,6 +152,12 @@ export async function deleteAgent(
       statusBanner: `Deleted agent "${target.displayName}".`
     };
   });
+  if (persistedEffortMap !== undefined) {
+    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(persistedEffortMap));
+  }
+  if (persistedPinned !== undefined) {
+    writeStoredValue(STORAGE_KEYS.pinnedAgentIds, JSON.stringify(persistedPinned));
+  }
 
   if (ctx.getClient() && ctx.getState().connectionMode === 'live') {
     const activeClient = ctx.getClient();

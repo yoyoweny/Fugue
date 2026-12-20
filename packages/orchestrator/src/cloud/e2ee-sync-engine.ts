@@ -80,14 +80,13 @@ export class CloudE2eeSyncEngine {
   }
 
   private async persistDeltaSyncMetadata(): Promise<void> {
+    if (this.deps.isClosed() || !this.unlockedE2ee) return;
     const meta = this.deps.stateStore.current;
     const syncedAt = this.deps.stateStore.calibratedNowMs();
     const activeE2ee = this.unlockedE2ee;
     await this.deps.stateStore.persistMetadata((draft) => {
-      if (activeE2ee) {
-        draft.kdfSaltBase64 = activeE2ee.kdfSaltBase64;
-        draft.keyFingerprint = activeE2ee.keyFingerprint;
-      }
+      draft.kdfSaltBase64 = activeE2ee.kdfSaltBase64;
+      draft.keyFingerprint = activeE2ee.keyFingerprint;
       draft.lastSyncedAt = syncedAt;
       draft.clockOffsetMs = meta.clockOffsetMs;
       draft.syncCursorSeq = meta.syncCursorSeq;
@@ -104,6 +103,11 @@ export class CloudE2eeSyncEngine {
       this.pendingUnlock = false;
       throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud sync engine is closed.');
     }
+  }
+
+  private assertActiveSync(): void {
+    this.assertNotClosed();
+    if (!this.unlockedE2ee) throw new OrchestratorValidationError('E2EE_LOCKED: Cloud sync locked.');
   }
 
   private clearUnlockedOnPassphraseMismatch(err: unknown): boolean {
@@ -183,7 +187,7 @@ export class CloudE2eeSyncEngine {
       }
 
       return await runLegacyDomainSync({
-        stateStore: this.deps.stateStore, httpClient: this.deps.httpClient,
+        isClosed: this.deps.isClosed, stateStore: this.deps.stateStore, httpClient: this.deps.httpClient,
         snapshotCtx: {
           orchestrator: this.deps.orchestrator, providerVault: this.deps.providerVault,
           runtimeSettings: this.deps.runtimeSettings, skillsManager: this.deps.skillsManager,
@@ -213,23 +217,25 @@ export class CloudE2eeSyncEngine {
   }
 
   private async syncNowViaDeltaEngine(): Promise<CloudSyncNowRpcResult> {
+    this.assertActiveSync();
     await this.pullAndApplyDeltasInternal();
+    this.assertActiveSync();
     await enqueueLocalStateDiffs(this.buildLocalDiffContext());
+    this.assertActiveSync();
     await this.flushOutboxInternal();
+    this.assertActiveSync();
     await this.pullAndApplyDeltasInternal();
-
+    this.assertActiveSync();
     this.deltaEndpointSupported = true;
-    this.assertNotClosed();
     await this.persistDeltaSyncMetadata();
-    this.assertNotClosed();
+    this.assertActiveSync();
     this.pendingUnlock = false;
     this.deps.setLastError(undefined);
-
     return { status: await this.deps.buildStatusSnapshot(), syncedDomains: [...ALL_CLOUD_SYNC_DOMAINS] };
   }
 
   private async pullAndApplyDeltasInternal(): Promise<void> {
-    if (!this.unlockedE2ee) return;
+    this.assertActiveSync();
     const meta = this.deps.stateStore.current;
     let safetyPages = 0;
     while (safetyPages < 50) {
@@ -237,18 +243,18 @@ export class CloudE2eeSyncEngine {
       const pullRes = await this.deps.httpClient.requestJson<CloudDeltaPullResponse>({
         path: `/v1/delta/pull?afterSeq=${meta.syncCursorSeq}`, method: 'GET', authenticated: true
       });
+      this.assertActiveSync();
       this.deltaEndpointSupported = true;
       const items = Array.isArray(pullRes.items) ? pullRes.items : [];
       const events = Array.isArray(pullRes.events) ? pullRes.events : [];
-
       const { hasRetryableFailure } = await this.applyBatch(items, events);
+      this.assertActiveSync();
       if (hasRetryableFailure) {
         await this.persistDeltaSyncMetadata().catch(() => undefined);
         const msg = 'CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED: Provider vault could not persist synced credential; sync cursor held for retry.';
         this.deps.setLastError(msg);
         throw new Error(msg);
       }
-
       if (typeof pullRes.latestSeq === 'number' && pullRes.latestSeq > meta.syncCursorSeq) {
         meta.syncCursorSeq = pullRes.latestSeq;
       }
@@ -256,86 +262,72 @@ export class CloudE2eeSyncEngine {
     }
   }
 
-  private async applyBatch(
-    items: readonly CloudSyncItemRecord[],
-    events: readonly CloudSyncEventRecord[]
-  ): Promise<{ hasRetryableFailure: boolean }> {
-    return decryptAndApplyDeltaBatch(
-      {
-        getUnlockedE2ee: () => this.unlockedE2ee,
-        setUnlockedE2ee: (state) => { if (!this.deps.isClosed() && this.unlockedE2ee) this.unlockedE2ee = state; },
-        applyItemsCtx: {
-          orchestrator: this.deps.orchestrator, providerVault: this.deps.providerVault,
-          runtimeSettings: this.deps.runtimeSettings, skillsManager: this.deps.skillsManager,
-          anchors: this.deps.anchors, knowledge: this.deps.knowledge,
-          stateStore: this.deps.stateStore, pendingItemOutbox: this.outbox.pendingItemOutbox,
-          onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,
-          onStandaloneAgentConfigSynced: this.deps.onStandaloneAgentConfigSynced,
-          onModelConfigSynced: this.deps.onModelConfigSynced,
-          onProviderCredentialSynced: this.deps.onProviderCredentialSynced
-        },
-        applyEventsCtx: {
-          orchestrator: this.deps.orchestrator, stateStore: this.deps.stateStore,
-          onStandaloneSessionSynced: this.deps.onStandaloneSessionSynced,
-          onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,
-          onStandaloneAgentConfigSynced: this.deps.onStandaloneAgentConfigSynced
-        }
+  private async applyBatch(items: readonly CloudSyncItemRecord[], events: readonly CloudSyncEventRecord[]): Promise<{ hasRetryableFailure: boolean }> {
+    return decryptAndApplyDeltaBatch({
+      isClosed: this.deps.isClosed,
+      getUnlockedE2ee: () => this.unlockedE2ee,
+      setUnlockedE2ee: (state) => { if (!this.deps.isClosed() && this.unlockedE2ee) this.unlockedE2ee = state; },
+      applyItemsCtx: {
+        orchestrator: this.deps.orchestrator, providerVault: this.deps.providerVault,
+        runtimeSettings: this.deps.runtimeSettings, skillsManager: this.deps.skillsManager,
+        anchors: this.deps.anchors, knowledge: this.deps.knowledge,
+        stateStore: this.deps.stateStore, pendingItemOutbox: this.outbox.pendingItemOutbox,
+        onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,
+        onStandaloneAgentConfigSynced: this.deps.onStandaloneAgentConfigSynced,
+        onModelConfigSynced: this.deps.onModelConfigSynced,
+        onProviderCredentialSynced: this.deps.onProviderCredentialSynced
       },
-      items,
-      events
-    );
+      applyEventsCtx: {
+        orchestrator: this.deps.orchestrator, stateStore: this.deps.stateStore,
+        onStandaloneSessionSynced: this.deps.onStandaloneSessionSynced,
+        onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,
+        onStandaloneAgentConfigSynced: this.deps.onStandaloneAgentConfigSynced
+      }
+    }, items, events);
   }
 
   private async flushOutboxInternal(): Promise<void> {
+    this.assertActiveSync();
     const { sawLwwRejection } = await flushDeltaOutboxBatch({
-      stateStore: this.deps.stateStore,
-      httpClient: this.deps.httpClient,
-      outbox: this.outbox,
-      getUnlockedE2ee: () => this.unlockedE2ee,
-      markDeltaSupported: () => {
-        this.deltaEndpointSupported = true;
-      }
+      isClosed: this.deps.isClosed, stateStore: this.deps.stateStore, httpClient: this.deps.httpClient,
+      outbox: this.outbox, getUnlockedE2ee: () => this.unlockedE2ee,
+      markDeltaSupported: () => { this.deltaEndpointSupported = true; }
     });
-    if (sawLwwRejection) {
-      await this.pullAndApplyDeltasInternal();
-    }
+    this.assertActiveSync();
+    if (sawLwwRejection) await this.pullAndApplyDeltasInternal();
   }
 
   notifyLocalMutation(): void {
-    if (this.deps.isClosed() || !this.isUnlocked() || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) {
-      return;
-    }
+    if (this.deps.isClosed() || !this.isUnlocked() || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) return;
     void this.runSerializedSync(async () => {
       if (this.deps.isClosed() || !this.isUnlocked() || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) return;
       await enqueueLocalStateDiffs(this.buildLocalDiffContext());
+      if (this.deps.isClosed() || !this.unlockedE2ee) return;
       await this.flushOutboxInternal();
+      if (this.deps.isClosed() || !this.unlockedE2ee) return;
       await this.persistDeltaSyncMetadata();
     }).catch((err) => {
       this.clearUnlockedOnPassphraseMismatch(err);
-      this.deps.setLastError(err instanceof Error ? err.message : String(err));
+      if (!this.deps.isClosed()) this.deps.setLastError(err instanceof Error ? err.message : String(err));
     });
   }
 
   observeLocalEvent(envelope: EventEnvelope): void {
-    observeLocalStandaloneConversationEvent(
-      {
-        isClosed: this.deps.isClosed, orchestrator: this.deps.orchestrator, anchors: this.deps.anchors,
-        knowledge: this.deps.knowledge, stateStore: this.deps.stateStore, outbox: this.outbox,
-        activeStandaloneRunText: this.activeStandaloneRunText, isAgentRunActive: this.deps.isAgentRunActive,
-        flushRealtimeOutboxIfUnlocked: () => this.flushRealtimeOutboxIfUnlocked()
-      },
-      envelope
-    );
+    observeLocalStandaloneConversationEvent({
+      isClosed: this.deps.isClosed, orchestrator: this.deps.orchestrator, anchors: this.deps.anchors,
+      knowledge: this.deps.knowledge, stateStore: this.deps.stateStore, outbox: this.outbox,
+      activeStandaloneRunText: this.activeStandaloneRunText, isAgentRunActive: this.deps.isAgentRunActive,
+      flushRealtimeOutboxIfUnlocked: () => this.flushRealtimeOutboxIfUnlocked()
+    }, envelope);
   }
 
   private flushRealtimeOutboxIfUnlocked(): void {
-    if (this.deps.isClosed() || !this.isUnlocked() || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) {
-      return;
-    }
+    if (this.deps.isClosed() || !this.isUnlocked() || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) return;
     void this.runSerializedSync(async () => {
       if (this.deps.isClosed() || !this.isUnlocked() || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) return;
       try {
         await this.flushOutboxInternal();
+        if (this.deps.isClosed() || !this.unlockedE2ee) return;
         await this.persistDeltaSyncMetadata();
       } catch (err) {
         if (err instanceof CloudHttpStatusError && err.status === 404) { this.deltaEndpointSupported = false; return; }
@@ -343,21 +335,20 @@ export class CloudE2eeSyncEngine {
       }
     }).catch((err) => {
       this.clearUnlockedOnPassphraseMismatch(err);
-      this.deps.setLastError(err instanceof Error ? err.message : String(err));
+      if (!this.deps.isClosed()) this.deps.setLastError(err instanceof Error ? err.message : String(err));
     });
   }
 
   handleIncomingSyncDeltaFrame(frame: Extract<CloudRelayFrame, { type: 'sync.delta' }>): void {
+    if (this.deps.isClosed()) return;
     if (typeof frame.serverTimeMs === 'number') this.deps.stateStore.updateClockOffsetFromServerTime(frame.serverTimeMs);
     if (!this.isUnlocked()) return;
     void this.runSerializedSync(async () => {
-      if (!this.isUnlocked()) return;
+      if (this.deps.isClosed() || !this.isUnlocked()) return;
       const meta = this.deps.stateStore.current;
       const items = Array.isArray(frame.items) ? frame.items : [];
       const events = Array.isArray(frame.events) ? frame.events : [];
-      const allSeqs = [...items.map((i) => i.seq), ...events.map((e) => e.seq)].filter(
-        (s): s is number => typeof s === 'number' && Number.isSafeInteger(s)
-      );
+      const allSeqs = [...items.map((i) => i.seq), ...events.map((e) => e.seq)].filter((s): s is number => typeof s === 'number' && Number.isSafeInteger(s));
       const uniqueSeqs = [...new Set(allSeqs)].sort((a, b) => a - b);
       const minSeq = uniqueSeqs[0];
       const maxSeq = uniqueSeqs[uniqueSeqs.length - 1];
@@ -366,10 +357,12 @@ export class CloudE2eeSyncEngine {
       const isEmptyHigherSeq = uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq;
       if (hasLeadingOrInternalGap || isEmptyHigherSeq) {
         await this.pullAndApplyDeltasInternal();
+        if (this.deps.isClosed() || !this.unlockedE2ee) return;
         await this.persistDeltaSyncMetadata();
         return;
       }
       const { hasRetryableFailure } = await this.applyBatch(items, events);
+      if (this.deps.isClosed() || !this.unlockedE2ee) return;
       if (hasRetryableFailure) {
         this.deps.setLastError('CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED');
         await this.persistDeltaSyncMetadata();
@@ -378,14 +371,16 @@ export class CloudE2eeSyncEngine {
       if (maxSeq !== undefined && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq && maxSeq < frame.latestSeq) {
         if (maxSeq > meta.syncCursorSeq) meta.syncCursorSeq = maxSeq;
         await this.persistDeltaSyncMetadata();
+        if (this.deps.isClosed() || !this.unlockedE2ee) return;
         await this.pullAndApplyDeltasInternal();
       } else if (typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq) {
         meta.syncCursorSeq = frame.latestSeq;
       }
+      if (this.deps.isClosed() || !this.unlockedE2ee) return;
       await this.persistDeltaSyncMetadata();
     }).catch((err) => {
       this.clearUnlockedOnPassphraseMismatch(err);
-      this.deps.setLastError(err instanceof Error ? err.message : String(err));
+      if (!this.deps.isClosed()) this.deps.setLastError(err instanceof Error ? err.message : String(err));
     });
   }
 }

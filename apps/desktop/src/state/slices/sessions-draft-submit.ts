@@ -178,12 +178,6 @@ export async function submitDraftPrompt(
     return;
   }
 
-  const nextEffortMap: Record<string, ReasoningEffortLevel> = {
-    ...ctx.getState().reasoningEffortByAgent,
-    [created.agentId]: draftSnapshot.reasoningEffort
-  };
-  writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
-
   if (
     draftSnapshot.acpConfigOptions &&
     Object.keys(draftSnapshot.acpConfigOptions).length > 0 &&
@@ -203,7 +197,14 @@ export async function submitDraftPrompt(
     }
   }
 
+  let persistedEffortMap: Record<string, ReasoningEffortLevel> | undefined;
   ctx.setState((prev) => {
+    const nextEffortMap = withOwnRecordValue(
+      prev.reasoningEffortByAgent,
+      created.agentId,
+      draftSnapshot.reasoningEffort
+    );
+    persistedEffortMap = nextEffortMap;
     const stillOnSubmittedDraft =
       prev.newChatDraft === draftIdentity ||
       (prev.newChatDraft !== null &&
@@ -247,6 +248,9 @@ export async function submitDraftPrompt(
         : {})
     };
   });
+  if (persistedEffortMap !== undefined) {
+    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(persistedEffortMap));
+  }
 
   if (ctx.getState().connectionMode === 'live' && ctx.getClient()) {
     ctx.connectProjectStream(created.projectId);

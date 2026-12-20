@@ -20,6 +20,7 @@ export interface PendingRemoteRpcEntry {
 }
 
 export interface RelayFrameHandlerContext {
+  isClosed?: () => boolean;
   stateStore: CloudStateStore;
   nowFn: () => number;
   getUnlockedE2ee: () => UnlockedE2eeState | undefined;
@@ -208,6 +209,9 @@ export async function handleIncomingRelayFrame(
             kdfSaltBase64: unlocked.kdfSaltBase64
           }
         });
+        if (ctx.isClosed?.()) {
+          return;
+        }
         const unwrapped = decrypted.payload;
         envelope =
           isRecord(unwrapped) && isRecord((unwrapped as { envelope?: unknown }).envelope)
@@ -221,7 +225,7 @@ export async function handleIncomingRelayFrame(
     } else {
       return;
     }
-    if (envelope) {
+    if (envelope && !ctx.isClosed?.()) {
       ctx.onRemoteRelayEvent?.(frame.sourceDeviceId, envelope);
     }
     return;
@@ -311,9 +315,15 @@ export async function handleIncomingRelayFrame(
             kdfSaltBase64: unlocked.kdfSaltBase64
           }
         });
+        if (ctx.isClosed?.()) {
+          return;
+        }
         method = decrypted.payload?.method;
         rpcParams = isRecord(decrypted.payload?.params) ? decrypted.payload.params : {};
       } catch (err) {
+        if (ctx.isClosed?.()) {
+          return;
+        }
         sendResponse({
           ok: false,
           error: {
@@ -362,10 +372,19 @@ export async function handleIncomingRelayFrame(
       return;
     }
 
+    if (ctx.isClosed?.()) {
+      return;
+    }
     try {
       const result = await dispatchLocalRpc(cleanMethod, rpcParams);
+      if (ctx.isClosed?.()) {
+        return;
+      }
       sendResponse({ ok: true, result });
     } catch (err) {
+      if (ctx.isClosed?.()) {
+        return;
+      }
       sendResponse({
         ok: false,
         error: {

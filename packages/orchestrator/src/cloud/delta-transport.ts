@@ -6,6 +6,7 @@ import type {
   CloudSyncItemPushInput,
   CloudSyncItemRecord
 } from '@fugue/protocol';
+import { OrchestratorValidationError } from '../orchestrator.js';
 import {
   applyIncomingConversationEvent,
   type DeltaApplyEventsContext
@@ -22,6 +23,7 @@ import type { CloudStateStore } from './state-store.js';
 import { itemCompositeKey, type UnlockedE2eeState } from './types.js';
 
 export interface DeltaBatchContext {
+  isClosed?: () => boolean;
   getUnlockedE2ee: () => UnlockedE2eeState | undefined;
   setUnlockedE2ee: (state: UnlockedE2eeState) => void;
   applyItemsCtx: DeltaApplyItemsContext;
@@ -33,15 +35,35 @@ export async function decryptAndApplyDeltaBatch(
   items: readonly CloudSyncItemRecord[],
   events: readonly CloudSyncEventRecord[]
 ): Promise<{ hasRetryableFailure: boolean }> {
+  const hasWork = items.length > 0 || events.length > 0;
+  if (ctx.isClosed?.()) {
+    throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud sync engine is closed.');
+  }
   let unlocked = ctx.getUnlockedE2ee();
-  if (!unlocked || (items.length === 0 && events.length === 0)) {
+  if (!unlocked) {
+    if (hasWork) {
+      throw new OrchestratorValidationError('E2EE_LOCKED: Cloud sync locked during delta apply.');
+    }
     return { hasRetryableFailure: false };
   }
+  if (!hasWork) {
+    return { hasRetryableFailure: false };
+  }
+
+  const assertActive = (): void => {
+    if (ctx.isClosed?.()) {
+      throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud sync engine is closed.');
+    }
+    if (!ctx.getUnlockedE2ee()) {
+      throw new OrchestratorValidationError('E2EE_LOCKED: Cloud sync locked during delta apply.');
+    }
+  };
 
   // Pass 1: Decrypt & authenticate every envelope BEFORE mutating local state so an
   // incorrect passphrase throws `E2EE_PASSPHRASE_MISMATCH` atomically without partial writes.
   const decryptedItems: Array<{ record: CloudSyncItemRecord; payload: unknown }> = [];
   for (const record of items) {
+    assertActive();
     const dec: {
       payload: unknown;
       key: Buffer;
@@ -55,6 +77,7 @@ export async function decryptAndApplyDeltaBatch(
         kdfSaltBase64: unlocked.kdfSaltBase64
       }
     });
+    assertActive();
     unlocked = {
       passphrase: unlocked.passphrase,
       key: dec.key,
@@ -67,6 +90,7 @@ export async function decryptAndApplyDeltaBatch(
 
   const decryptedEvents: Array<{ record: CloudSyncEventRecord; payload: unknown }> = [];
   for (const record of events) {
+    assertActive();
     const dec: {
       payload: unknown;
       key: Buffer;
@@ -80,6 +104,7 @@ export async function decryptAndApplyDeltaBatch(
         kdfSaltBase64: unlocked.kdfSaltBase64
       }
     });
+    assertActive();
     unlocked = {
       passphrase: unlocked.passphrase,
       key: dec.key,
@@ -89,6 +114,8 @@ export async function decryptAndApplyDeltaBatch(
     ctx.setUnlockedE2ee(unlocked);
     decryptedEvents.push({ record, payload: dec.payload });
   }
+
+  assertActive();
 
   // Pass 2: Apply non-conversation & `conversation_meta` items first so standalone threads exist
   // before events, `conversation_state`, and `conversation_plan` arrive in out-of-order batches.
@@ -139,6 +166,7 @@ export async function decryptAndApplyDeltaBatch(
 }
 
 export interface DeltaOutboxFlushContext {
+  isClosed?: () => boolean;
   stateStore: CloudStateStore;
   httpClient: CloudHttpClient;
   outbox: DeltaOutboxBuffers;
@@ -149,6 +177,9 @@ export interface DeltaOutboxFlushContext {
 export async function flushDeltaOutboxBatch(
   ctx: DeltaOutboxFlushContext
 ): Promise<{ sawLwwRejection: boolean }> {
+  if (ctx.isClosed?.()) {
+    throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud sync engine is closed.');
+  }
   const activeE2ee = ctx.getUnlockedE2ee();
   if (!activeE2ee || !ctx.httpClient.safeGetCloudSession()) {
     return { sawLwwRejection: false };
@@ -209,6 +240,12 @@ export async function flushDeltaOutboxBatch(
     body: reqBody,
     authenticated: true
   });
+  if (ctx.isClosed?.()) {
+    throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud sync engine is closed.');
+  }
+  if (!ctx.getUnlockedE2ee()) {
+    throw new OrchestratorValidationError('E2EE_LOCKED: Cloud sync locked during delta push.');
+  }
   ctx.markDeltaSupported();
 
   const ackedItemKeys = new Set<string>();

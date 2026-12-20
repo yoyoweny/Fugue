@@ -21,6 +21,7 @@ import type { CloudStateStore } from './state-store.js';
 import { isRecord, type UnlockedE2eeState } from './types.js';
 
 export interface LegacyDomainSyncContext {
+  isClosed?: () => boolean;
   stateStore: CloudStateStore;
   httpClient: CloudHttpClient;
   snapshotCtx: LegacyDomainSnapshotContext;
@@ -34,18 +35,26 @@ export interface LegacyDomainSyncContext {
 export async function runLegacyDomainSync(
   ctx: LegacyDomainSyncContext
 ): Promise<CloudSyncNowRpcResult> {
-  let unlocked = ctx.getUnlockedE2ee();
-  if (!unlocked) {
-    throw new OrchestratorValidationError(
-      'E2EE_LOCKED: Unlock E2EE sync with your passphrase first.'
-    );
-  }
+  const assertActive = (): UnlockedE2eeState => {
+    if (ctx.isClosed?.()) {
+      throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud sync engine is closed.');
+    }
+    const current = ctx.getUnlockedE2ee();
+    if (!current) {
+      throw new OrchestratorValidationError(
+        'E2EE_LOCKED: Unlock E2EE sync with your passphrase first.'
+      );
+    }
+    return current;
+  };
+  let unlocked = assertActive();
 
   const pullRes = await ctx.httpClient.requestJson<CloudSyncPullResponse>({
     path: '/v1/sync',
     method: 'GET',
     authenticated: true
   });
+  assertActive();
   const remoteItems = isRecord(pullRes?.items) ? pullRes.items : {};
 
   const decryptedByDomain = new Map<
@@ -71,6 +80,7 @@ export async function runLegacyDomainSync(
         kdfSaltBase64: unlocked.kdfSaltBase64
       }
     });
+    assertActive();
     unlocked = {
       passphrase: unlocked.passphrase,
       key: decrypted.key,
@@ -91,6 +101,7 @@ export async function runLegacyDomainSync(
   };
 
   for (const domain of ALL_CLOUD_SYNC_DOMAINS) {
+    assertActive();
     if (domain === 'providers_and_models') {
       const vaultState = ctx.snapshotCtx.providerVault.getVaultState();
       if (vaultState === 'locked' || vaultState === 'corrupt') {
@@ -120,6 +131,7 @@ export async function runLegacyDomainSync(
     }
 
     const localPayload = await captureDomainSnapshot(ctx.snapshotCtx, domain);
+    assertActive();
     const nextRevision = baseRevision + 1;
     const outboundEnvelope = encryptE2eeEnvelope({
       payload: localPayload,
@@ -142,6 +154,7 @@ export async function runLegacyDomainSync(
       body: pushReq,
       authenticated: true
     });
+    assertActive();
 
     if (!pushRes.ok && pushRes.conflictEnvelope) {
       const conflictDecrypted: {
@@ -157,6 +170,7 @@ export async function runLegacyDomainSync(
           kdfSaltBase64: unlocked.kdfSaltBase64
         }
       });
+      assertActive();
       unlocked = {
         passphrase: unlocked.passphrase,
         key: conflictDecrypted.key,
@@ -165,7 +179,9 @@ export async function runLegacyDomainSync(
       };
       ctx.setUnlockedE2ee(unlocked);
       await applyDomainSnapshot(ctx.snapshotCtx, domain, conflictDecrypted.payload);
+      assertActive();
       const mergedPayload = await captureDomainSnapshot(ctx.snapshotCtx, domain);
+      assertActive();
       const retryRev = pushRes.conflictEnvelope.revision + 1;
       const retryEnv = encryptE2eeEnvelope({
         payload: mergedPayload,
@@ -186,6 +202,7 @@ export async function runLegacyDomainSync(
         },
         authenticated: true
       });
+      assertActive();
       if (retryRes.ok) {
         nextRevisions[domain] = retryRes.revision ?? retryRev;
         syncedDomains.push(domain);
@@ -196,6 +213,7 @@ export async function runLegacyDomainSync(
     }
   }
 
+  assertActive();
   ctx.outbox.pendingItemOutbox.clear();
   ctx.outbox.pendingEventOutbox.length = 0;
   ctx.outbox.pendingOutboxEventIds.clear();
@@ -208,6 +226,7 @@ export async function runLegacyDomainSync(
     draft.lastSyncedAt = syncedAt;
     draft.domainRevisions = nextRevisions;
   });
+  assertActive();
   ctx.setLastError(undefined);
 
   return {

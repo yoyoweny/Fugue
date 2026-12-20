@@ -1,28 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  CloudDeviceSummary,
-  CloudProxyRemoteRpcParams,
-  CloudProxyRemoteRpcResult,
-  CloudRelayFrame,
-  EventEnvelope
-} from '@fugue/protocol';
+import type { CloudDeviceSummary, CloudProxyRemoteRpcParams, CloudProxyRemoteRpcResult, CloudRelayFrame, EventEnvelope } from '@fugue/protocol';
 import { OrchestratorValidationError } from '../orchestrator.js';
 import { encryptE2eeEnvelope } from './e2ee-helpers.js';
 import type { CloudHttpClient } from './http-client.js';
-import {
-  buildOutboundRelayEventFrame,
-  handleIncomingRelayFrame,
-  type PendingRemoteRpcEntry
-} from './relay-frame-handler.js';
+import { buildOutboundRelayEventFrame, handleIncomingRelayFrame, type PendingRemoteRpcEntry } from './relay-frame-handler.js';
 import type { CloudStateStore } from './state-store.js';
 import {
-  DEFAULT_REMOTE_RPC_TIMEOUT_MS,
-  isRecord,
-  REMOTE_SYNC_EVENT_RUN_PREFIX,
-  toRelayWebSocketUrl,
-  type RelayWebSocketFactory,
-  type RelayWebSocketLike,
-  type UnlockedE2eeState
+  DEFAULT_REMOTE_RPC_TIMEOUT_MS, isRecord, REMOTE_SYNC_EVENT_RUN_PREFIX, toRelayWebSocketUrl,
+  type RelayWebSocketFactory, type RelayWebSocketLike, type UnlockedE2eeState
 } from './types.js';
 
 export interface CloudRelayTunnelDeps {
@@ -47,6 +32,7 @@ export class CloudRelayTunnel {
   private relaySocket: RelayWebSocketLike | undefined;
   private relayConnected = false;
   private relayConnectPromise: Promise<void> | undefined;
+  private relayConnectEpoch = 0;
   private clientRelayDemand = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private reconnectAttempts = 0;
@@ -162,12 +148,12 @@ export class CloudRelayTunnel {
     return { result };
   }
 
-  async ensureRelayConnected(): Promise<void> {
+  ensureRelayConnected(): Promise<void> {
     if (this.deps.isClosed()) {
-      throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.');
+      return Promise.reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.'));
     }
     if (this.relayConnected && this.relaySocket?.readyState === 1) {
-      return;
+      return Promise.resolve();
     }
     if (this.relayConnectPromise) {
       return this.relayConnectPromise;
@@ -175,137 +161,143 @@ export class CloudRelayTunnel {
 
     const session = this.deps.httpClient.safeGetCloudSession();
     if (!session) {
-      throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Not signed in.');
+      return Promise.reject(new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Not signed in.'));
     }
 
-    const activeSession =
-      this.deps.nowFn() >= session.expiresAt - 60_000 && session.refreshToken
-        ? await this.deps.httpClient.tryRefreshSession(session)
-        : session;
-    if (this.deps.isClosed()) {
-      throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.');
-    }
-
-    const wsUrl = toRelayWebSocketUrl(
-      activeSession.serverUrl,
-      activeSession.accessToken,
-      this.deps.stateStore.getDeviceId()
-    );
-
-    this.relayConnectPromise = new Promise<void>((resolve, reject) => {
-      let settled = false;
-      let ws: RelayWebSocketLike;
-      try {
-        ws = this.deps.webSocketFactory(wsUrl, {
-          Authorization: `Bearer ${activeSession.accessToken}`
-        });
-      } catch (err) {
-        this.relayConnectPromise = undefined;
-        reject(err instanceof Error ? err : new Error(String(err)));
+    const connectEpoch = ++this.relayConnectEpoch;
+    const connectPromise: Promise<void> = (async () => {
+      const activeSession =
+        this.deps.nowFn() >= session.expiresAt - 60_000 && session.refreshToken
+          ? await this.deps.httpClient.tryRefreshSession(session)
+          : session;
+      if (
+        this.deps.isClosed() ||
+        this.relayConnectEpoch !== connectEpoch ||
+        !this.deps.httpClient.safeGetCloudSession()
+      ) {
+        throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.');
+      }
+      if (this.relayConnected && this.relaySocket?.readyState === 1) {
         return;
       }
 
-      this.relaySocket = ws;
-      const connectTimeout = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        this.relayConnectPromise = undefined;
-        try {
-          ws.close();
-        } catch {
-          // Ignore close errors
-        }
-        reject(new Error('Timed out connecting to Fugue Cloud /v1/relay WebSocket.'));
-      }, 10_000);
-      connectTimeout.unref?.();
+      const wsUrl = toRelayWebSocketUrl(
+        activeSession.serverUrl,
+        activeSession.accessToken,
+        this.deps.stateStore.getDeviceId()
+      );
 
-      const handleOpen = (): void => {
-        if (this.deps.isClosed() || this.relaySocket !== ws) {
-          if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
-          try { ws.close(1000, 'Relay closed'); } catch { /* ignore */ }
-          if (!settled) {
-            settled = true; clearTimeout(connectTimeout); this.relayConnectPromise = undefined;
-            reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.'));
-          }
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let ws: RelayWebSocketLike;
+        try {
+          ws = this.deps.webSocketFactory(wsUrl, {
+            Authorization: `Bearer ${activeSession.accessToken}`
+          });
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
           return;
         }
-        this.relayConnected = true;
-        this.reconnectAttempts = 0;
-        this.deps.setLastError(undefined);
-        if (this.reconnectTimer) {
-          clearTimeout(this.reconnectTimer);
-          this.reconnectTimer = undefined;
+
+        const prevSocket = this.relaySocket;
+        if (prevSocket && prevSocket !== ws) {
+          try { prevSocket.close(1000, 'Replaced by new relay socket'); } catch { /* ignore */ }
         }
-        void this.sendRelayHello()
-          .catch(() => undefined)
-          .finally(() => {
-            if (settled) return;
+        this.relaySocket = ws;
+        const connectTimeout = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { ws.close(); } catch { /* ignore */ }
+          reject(new Error('Timed out connecting to Fugue Cloud /v1/relay WebSocket.'));
+        }, 10_000);
+        connectTimeout.unref?.();
+
+        const handleOpen = (): void => {
+          if (this.deps.isClosed() || this.relaySocket !== ws) {
+            if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
+            try { ws.close(1000, 'Relay closed'); } catch { /* ignore */ }
+            if (!settled) {
+              settled = true; clearTimeout(connectTimeout);
+              reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.'));
+            }
+            return;
+          }
+          this.relayConnected = true;
+          this.reconnectAttempts = 0;
+          this.deps.setLastError(undefined);
+          if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }
+          void this.sendRelayHello()
+            .catch(() => undefined)
+            .finally(() => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(connectTimeout);
+              if (this.deps.isClosed() || this.relaySocket !== ws) {
+                if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
+                try { ws.close(1000, 'Relay closed'); } catch { /* ignore */ }
+                reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.'));
+                return;
+              }
+              resolve();
+            });
+        };
+
+        const handleMessage = (ev: { data?: unknown }): void => {
+          if (this.deps.isClosed() || this.relaySocket !== ws) return;
+          const rawText =
+            typeof ev.data === 'string'
+              ? ev.data
+              : Buffer.isBuffer(ev.data)
+                ? ev.data.toString('utf8')
+                : undefined;
+          if (!rawText) return;
+          void handleIncomingRelayFrame(
+            {
+              isClosed: this.deps.isClosed,
+              stateStore: this.deps.stateStore,
+              nowFn: this.deps.nowFn,
+              getUnlockedE2ee: this.deps.getUnlockedE2ee,
+              sendRelayFrame: (frame) => this.sendRelayFrame(frame),
+              setRemoteDevices: this.deps.setRemoteDevices,
+              handleSyncDeltaFrame: this.deps.handleSyncDeltaFrame,
+              pendingRemoteRpcs: this.pendingRemoteRpcs,
+              onRemoteRelayEvent: this.deps.onRemoteRelayEvent,
+              getDispatchLocalRpc: this.deps.getDispatchLocalRpc
+            },
+            rawText
+          );
+        };
+
+        const handleCloseOrError = (): void => {
+          if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
+          if (!settled) {
             settled = true;
             clearTimeout(connectTimeout);
-            this.relayConnectPromise = undefined;
-            if (this.deps.isClosed() || this.relaySocket !== ws) {
-              if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
-              try { ws.close(1000, 'Relay closed'); } catch { /* ignore */ }
-              reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.'));
-              return;
-            }
-            resolve();
-          });
-      };
+            reject(new Error('Cloud WebSocket relay connection failed or closed during handshake.'));
+          }
+          this.scheduleRelayReconnect();
+        };
 
-      const handleMessage = (ev: { data?: unknown }): void => {
-        if (this.deps.isClosed() || this.relaySocket !== ws) return;
-        const rawText =
-          typeof ev.data === 'string'
-            ? ev.data
-            : Buffer.isBuffer(ev.data)
-              ? ev.data.toString('utf8')
-              : undefined;
-        if (!rawText) return;
-        void handleIncomingRelayFrame(
-          {
-            stateStore: this.deps.stateStore,
-            nowFn: this.deps.nowFn,
-            getUnlockedE2ee: this.deps.getUnlockedE2ee,
-            sendRelayFrame: (frame) => this.sendRelayFrame(frame),
-            setRemoteDevices: this.deps.setRemoteDevices,
-            handleSyncDeltaFrame: this.deps.handleSyncDeltaFrame,
-            pendingRemoteRpcs: this.pendingRemoteRpcs,
-            onRemoteRelayEvent: this.deps.onRemoteRelayEvent,
-            getDispatchLocalRpc: this.deps.getDispatchLocalRpc
-          },
-          rawText
-        );
-      };
-
-      const handleCloseOrError = (): void => {
-        if (this.relaySocket === ws) {
-          this.relaySocket = undefined;
-          this.relayConnected = false;
+        if (typeof ws.addEventListener === 'function') {
+          ws.addEventListener('open', handleOpen);
+          ws.addEventListener('message', handleMessage);
+          ws.addEventListener('close', handleCloseOrError);
+          ws.addEventListener('error', handleCloseOrError);
+        } else {
+          ws.onopen = handleOpen;
+          ws.onmessage = handleMessage;
+          ws.onclose = handleCloseOrError;
+          ws.onerror = handleCloseOrError;
         }
-        if (!settled) {
-          settled = true;
-          clearTimeout(connectTimeout);
-          this.relayConnectPromise = undefined;
-          reject(new Error('Cloud WebSocket relay connection failed or closed during handshake.'));
-        }
-        this.scheduleRelayReconnect();
-      };
-
-      if (typeof ws.addEventListener === 'function') {
-        ws.addEventListener('open', handleOpen);
-        ws.addEventListener('message', handleMessage);
-        ws.addEventListener('close', handleCloseOrError);
-        ws.addEventListener('error', handleCloseOrError);
-      } else {
-        ws.onopen = handleOpen;
-        ws.onmessage = handleMessage;
-        ws.onclose = handleCloseOrError;
-        ws.onerror = handleCloseOrError;
+      });
+    })().finally(() => {
+      if (this.relayConnectEpoch === connectEpoch) {
+        this.relayConnectPromise = undefined;
       }
     });
 
-    return this.relayConnectPromise;
+    this.relayConnectPromise = connectPromise;
+    return connectPromise;
   }
 
   private scheduleRelayReconnect(): void {
@@ -328,6 +320,7 @@ export class CloudRelayTunnel {
   }
 
   disconnectRelay(): void {
+    this.relayConnectEpoch += 1;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;

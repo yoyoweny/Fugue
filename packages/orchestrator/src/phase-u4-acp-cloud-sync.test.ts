@@ -9947,6 +9947,331 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       await expect(openRaceP).rejects.toThrow(/CLOUD_CLOSED/);
       expect(r27WsClosed).toBe(1);
       expect(r27Tunnel.isConnected()).toBe(false);
+
+      // 49. R28 P0-1 + P1-1 + P1-2: `/v1/delta/pull`, `decryptAndApplyDeltaBatch`, `runLegacyDomainSync`, and `handleIncomingRelayFrame` abort cleanly on mid-flight `close()` / `logout()` with 0 cursor advancement, 0 disk persistence, and 0 local state/RPC mutation; concurrent `ensureRelayConnected()` spanning `tryRefreshSession` opens ONLY 1 WebSocket!
+      // 49a (P0-1 + P1-1): `/v1/delta/pull` close/logout race never advances or persists `syncCursorSeq`
+      const r28Dir = join(root, 'r28-pull-close-cursor');
+      await mkdir(r28Dir, { recursive: true });
+      const r28StatePath = join(r28Dir, 'cloud-state.json');
+      const r28Vault = new LocalProviderVault({ dataDir: r28Dir });
+      const r28Settings = new RuntimeSettingsStore({ dataDir: r28Dir, filePath: 'settings.json' });
+      const r28Skills = new SkillsManager({ dataDir: r28Dir, resolveProjectWorkspaceRoot: () => generalWs });
+      const r28State = new CloudStateStore(r28StatePath, 'https://cloud.example.test', () => 1_330_000);
+      const r28PassKey = await deriveE2eeKey('r28-sync-pass');
+      const r28RemoteItemEnv = encryptE2eeEnvelope({
+        payload: { customInstructions: 'SHOULD_NEVER_APPLY_AFTER_CLOSE' },
+        key: r28PassKey.key,
+        kdfSaltBase64: r28PassKey.kdfSaltBase64,
+        keyFingerprint: r28PassKey.keyFingerprint,
+        revision: 1,
+        deviceId: 'dev-remote-r28',
+        now: 1_330_100
+      });
+      let r28Closed = false;
+      let r28PullAction: 'empty' | 'closeOnPull' | 'logoutOnPull' = 'empty';
+      const r28Http = {
+        safeGetCloudSession: () => ({
+          userId: 'u-r28', accessToken: 'tok-r28', email: 'r28@example.test',
+          provider: 'email' as const, expiresAt: Date.now() + 60_000
+        }),
+        calibrateClock: async () => 0,
+        requestJson: async <T,>(req: { path: string; method: string }): Promise<T> => {
+          if (req.path === '/v1/delta/push') {
+            return { latestSeq: 1, itemAcks: [], eventAcks: [] } as unknown as T;
+          }
+          if (req.path.startsWith('/v1/delta/pull')) {
+            if (r28PullAction === 'empty') {
+              return { latestSeq: 1, hasMore: false, items: [], events: [] } as unknown as T;
+            }
+            if (r28PullAction === 'closeOnPull') {
+              r28Closed = true;
+              return {
+                latestSeq: 42,
+                hasMore: false,
+                items: [{ seq: 42, itemKind: 'preference', itemKey: 'general', calibratedTsMs: 1_330_100, deviceId: 'dev-remote-r28', envelope: r28RemoteItemEnv }],
+                events: []
+              } as unknown as T;
+            }
+            // logoutOnPull
+            r28Engine.clearOnLogout();
+            await r28State.persistMetadata((d) => { d.syncCursorSeq = 0; });
+            return {
+              latestSeq: 55,
+              hasMore: false,
+              items: [{ seq: 55, itemKind: 'preference', itemKey: 'general', calibratedTsMs: 1_330_200, deviceId: 'dev-remote-r28', envelope: r28RemoteItemEnv }],
+              events: []
+            } as unknown as T;
+          }
+          throw new Error(`Unexpected R28 path: ${req.path}`);
+        }
+      } as unknown as CloudHttpClient;
+      const r28Engine: CloudE2eeSyncEngine = new CloudE2eeSyncEngine({
+        orchestrator: orch,
+        providerVault: r28Vault,
+        runtimeSettings: r28Settings,
+        skillsManager: r28Skills,
+        stateStore: r28State,
+        httpClient: r28Http,
+        isClosed: () => r28Closed,
+        setLastError: () => {},
+        ensureRelayConnected: async () => {},
+        buildStatusSnapshot: async (): Promise<import('@fugue/protocol').CloudConnectionStatus> =>
+          ({ connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: r28Engine.isUnlocked(), hostRelayEnabled: false, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+      });
+      await r28Engine.unlockSync({ passphrase: 'r28-sync-pass' });
+      expect(r28State.current.syncCursorSeq).toBe(1);
+
+      // Mid-pull `close()` -> rejects `CLOUD_CLOSED`, cursor stays 1 in memory AND on disk, local preferences untouched
+      r28PullAction = 'closeOnPull';
+      await expect(r28Engine.syncNow()).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r28State.current.syncCursorSeq).toBe(1);
+      expect(JSON.parse(await readFile(r28StatePath, 'utf8')).syncCursorSeq).toBe(1);
+      expect(r28Settings.getGeneralPreferences().customInstructions).not.toBe('SHOULD_NEVER_APPLY_AFTER_CLOSE');
+
+      // Re-open & re-unlock -> mid-pull `logout()` (`clearOnLogout()` + cursor reset to 0) rejects `E2EE_LOCKED` & keeps cursor 0
+      r28Closed = false;
+      r28PullAction = 'empty';
+      await r28Engine.unlockSync({ passphrase: 'r28-sync-pass' });
+      r28PullAction = 'logoutOnPull';
+      await expect(r28Engine.syncNow()).rejects.toThrow(/E2EE_LOCKED/);
+      expect(r28State.current.syncCursorSeq).toBe(0);
+      expect(JSON.parse(await readFile(r28StatePath, 'utf8')).syncCursorSeq).toBe(0);
+      expect(r28Settings.getGeneralPreferences().customInstructions).not.toBe('SHOULD_NEVER_APPLY_AFTER_CLOSE');
+
+      // `decryptAndApplyDeltaBatch` rejects `E2EE_LOCKED` when locked with non-empty items, and `CLOUD_CLOSED` when closed during decrypt
+      const r28DummyItem = {
+        seq: 70,
+        itemKind: 'preference' as const,
+        itemKey: 'general',
+        calibratedTsMs: 1_330_300,
+        deviceId: 'dev-remote-r28',
+        envelope: r28RemoteItemEnv
+      };
+      await expect(
+        decryptAndApplyDeltaBatch(
+          {
+            isClosed: () => false,
+            getUnlockedE2ee: () => undefined,
+            setUnlockedE2ee: () => {},
+            applyItemsCtx: { orchestrator: orch, providerVault: r28Vault, runtimeSettings: r28Settings, stateStore: r28State, pendingItemOutbox: new Map() },
+            applyEventsCtx: { orchestrator: orch, stateStore: r28State }
+          },
+          [r28DummyItem],
+          []
+        )
+      ).rejects.toThrow(/E2EE_LOCKED/);
+
+      let r28DecClosed = false;
+      const r28AltKey = await deriveE2eeKey('r28-sync-pass'); // distinct random salt -> forces async PBKDF2 yield!
+      const r28SlowDecryptItem = {
+        ...r28DummyItem,
+        envelope: encryptE2eeEnvelope({
+          payload: { customInstructions: 'NEVER_APPLY_ON_MID_DECRYPT_CLOSE' },
+          key: r28AltKey.key,
+          kdfSaltBase64: r28AltKey.kdfSaltBase64,
+          keyFingerprint: r28AltKey.keyFingerprint,
+          revision: 1,
+          deviceId: 'dev-remote-r28',
+          now: 1_330_350
+        })
+      };
+      const midDecryptBatchP = decryptAndApplyDeltaBatch(
+        {
+          isClosed: () => r28DecClosed,
+          getUnlockedE2ee: () => ({
+            passphrase: 'r28-sync-pass',
+            key: r28PassKey.key,
+            kdfSaltBase64: r28PassKey.kdfSaltBase64,
+            keyFingerprint: r28PassKey.keyFingerprint
+          }),
+          setUnlockedE2ee: () => {},
+          applyItemsCtx: { orchestrator: orch, providerVault: r28Vault, runtimeSettings: r28Settings, stateStore: r28State, pendingItemOutbox: new Map() },
+          applyEventsCtx: { orchestrator: orch, stateStore: r28State }
+        },
+        [r28SlowDecryptItem],
+        []
+      );
+      r28DecClosed = true;
+      await expect(midDecryptBatchP).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r28Settings.getGeneralPreferences().customInstructions).not.toBe('NEVER_APPLY_ON_MID_DECRYPT_CLOSE');
+
+      // 49b (P1-1): `runLegacyDomainSync` mid-`GET /v1/sync` close -> 0 POSTs, 0 local writes; `handleIncomingRelayFrame` mid-decrypt close -> 0 events & 0 RPCs
+      let r28LegacyClosed = false;
+      let r28LegacyPostCalls = 0;
+      const r28LegacyState = new CloudStateStore(join(r28Dir, 'legacy-state.json'), 'https://cloud.example.test', () => 1_330_400);
+      await expect(
+        runLegacyDomainSync({
+          isClosed: () => r28LegacyClosed,
+          stateStore: r28LegacyState,
+          httpClient: {
+            requestJson: async <T,>(req: { path: string; method: string }): Promise<T> => {
+              if (req.method === 'GET' && req.path === '/v1/sync') {
+                r28LegacyClosed = true;
+                return { items: { general_preferences: r28RemoteItemEnv } } as unknown as T;
+              }
+              r28LegacyPostCalls += 1;
+              return { ok: true, revision: 2 } as unknown as T;
+            }
+          } as unknown as CloudHttpClient,
+          snapshotCtx: {
+            orchestrator: orch,
+            providerVault: r28Vault,
+            runtimeSettings: r28Settings,
+            skillsManager: r28Skills,
+            activeStandaloneRunText: new Map()
+          },
+          outbox: { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() },
+          getUnlockedE2ee: () => ({
+            passphrase: 'r28-sync-pass',
+            key: r28PassKey.key,
+            kdfSaltBase64: r28PassKey.kdfSaltBase64,
+            keyFingerprint: r28PassKey.keyFingerprint
+          }),
+          setUnlockedE2ee: () => {},
+          setLastError: () => {},
+          buildStatusSnapshot: async () =>
+            ({ connected: false, authenticated: true, syncEnabled: true, e2eeUnlocked: false, hostRelayEnabled: false, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+        })
+      ).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r28LegacyPostCalls).toBe(0);
+      expect(r28LegacyState.current.lastSyncedAt).toBeUndefined();
+
+      let r28FrameClosed = false;
+      const r28ClosedEvents: EventEnvelope[] = [];
+      const r28ClosedRpcCalls: string[] = [];
+      const r28ClosedReplies: Array<import('@fugue/protocol').CloudRelayFrame> = [];
+      const r28FrameCtx = {
+        isClosed: () => r28FrameClosed,
+        stateStore: r26RelayState,
+        nowFn: () => 1_330_500,
+        getUnlockedE2ee: () => ({
+          passphrase: 'r28-sync-pass',
+          key: r28PassKey.key,
+          kdfSaltBase64: r28PassKey.kdfSaltBase64,
+          keyFingerprint: r28PassKey.keyFingerprint
+        }),
+        sendRelayFrame: (f: import('@fugue/protocol').CloudRelayFrame) => { r28ClosedReplies.push(f); },
+        setRemoteDevices: () => {},
+        handleSyncDeltaFrame: () => {},
+        pendingRemoteRpcs: new Map(),
+        onRemoteRelayEvent: (_src: string, env: EventEnvelope) => { r28ClosedEvents.push(env); },
+        getDispatchLocalRpc: () => async (method: string) => {
+          r28ClosedRpcCalls.push(method);
+          return { ok: true };
+        }
+      };
+      const slowEncEventP = handleIncomingRelayFrame(
+        r28FrameCtx,
+        JSON.stringify({
+          type: 'relay.event',
+          sourceDeviceId: 'peer-r28',
+          encryptedPayload: encryptE2eeEnvelope({
+            payload: authenticEvent,
+            key: r28AltKey.key,
+            kdfSaltBase64: r28AltKey.kdfSaltBase64,
+            keyFingerprint: r28AltKey.keyFingerprint,
+            revision: 1,
+            deviceId: 'peer-r28',
+            now: 1_330_500
+          })
+        })
+      );
+      const slowEncRpcP = handleIncomingRelayFrame(
+        r28FrameCtx,
+        JSON.stringify({
+          type: 'relay.rpc_request',
+          requestId: 'req-r28-closed-decrypt',
+          sourceDeviceId: 'peer-r28',
+          targetDeviceId: relayHostId,
+          method: 'e2ee.encrypted',
+          encryptedPayload: encryptE2eeEnvelope({
+            payload: { method: 'session.send', params: { prompt: 'must not run' } },
+            key: r28AltKey.key,
+            kdfSaltBase64: r28AltKey.kdfSaltBase64,
+            keyFingerprint: r28AltKey.keyFingerprint,
+            revision: 1,
+            deviceId: 'peer-r28',
+            now: 1_330_501
+          })
+        })
+      );
+      r28FrameClosed = true;
+      await Promise.all([slowEncEventP, slowEncRpcP]);
+      expect(r28ClosedEvents).toHaveLength(0);
+      expect(r28ClosedRpcCalls).toHaveLength(0);
+      expect(r28ClosedReplies).toHaveLength(0);
+
+      // 49c (P1-2): Two concurrent `ensureRelayConnected()` calls spanning async `tryRefreshSession` open ONLY 1 WebSocket (0 zombie sockets)
+      let resolveR28Refresh!: (sess: Record<string, unknown>) => void;
+      const r28RefreshP = new Promise<Record<string, unknown>>((res) => { resolveR28Refresh = res; });
+      let r28RefreshCalls = 0;
+      let r28ConcurrentWsCount = 0;
+      let r28ConcurrentTriggerOpen: (() => void) | undefined;
+      const r28ConcurrentTunnel = new CloudRelayTunnel({
+        stateStore: r26RelayState,
+        httpClient: {
+          safeGetCloudSession: () => ({
+            userId: 'u-r28',
+            accessToken: 'tok-old',
+            refreshToken: 'ref-r28',
+            serverUrl: 'https://cloud.example.test',
+            email: 'r28@example.test',
+            provider: 'email' as const,
+            expiresAt: 1_000
+          }),
+          tryRefreshSession: () => {
+            r28RefreshCalls += 1;
+            return r28RefreshP;
+          }
+        } as unknown as CloudHttpClient,
+        webSocketFactory: () => {
+          r28ConcurrentWsCount += 1;
+          return {
+            readyState: 1,
+            send: () => {},
+            close: () => {},
+            addEventListener: (ev: 'open' | 'message' | 'close' | 'error', fn: (event: { data?: unknown }) => void) => {
+              if (ev === 'open') r28ConcurrentTriggerOpen = () => fn({});
+            }
+          };
+        },
+        nowFn: () => 5_000,
+        isClosed: () => false,
+        getUnlockedE2ee: () => undefined,
+        setLastError: () => {},
+        buildSelfDeviceSummary: async () => ({
+          deviceId: relayHostId,
+          name: 'Host',
+          platform: 'macos',
+          isHostNode: true,
+          online: true,
+          lastSeenAt: 5_000,
+          activeRunCount: 0,
+          engines: []
+        }),
+        setRemoteDevices: () => {},
+        handleSyncDeltaFrame: () => {},
+        getDispatchLocalRpc: () => undefined
+      });
+      const conc1 = r28ConcurrentTunnel.ensureRelayConnected();
+      const conc2 = r28ConcurrentTunnel.ensureRelayConnected();
+      resolveR28Refresh({
+        userId: 'u-r28',
+        accessToken: 'tok-fresh',
+        refreshToken: 'ref-r28',
+        serverUrl: 'https://cloud.example.test',
+        email: 'r28@example.test',
+        provider: 'email',
+        expiresAt: 9_999_999
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(r28RefreshCalls).toBe(1);
+      expect(r28ConcurrentWsCount).toBe(1);
+      r28ConcurrentTriggerOpen?.();
+      await Promise.all([conc1, conc2]);
+      expect(r28ConcurrentTunnel.isConnected()).toBe(true);
+      r28ConcurrentTunnel.disconnectRelay();
     } finally {
       host.close();
       orch.close();

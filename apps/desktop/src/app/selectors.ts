@@ -29,7 +29,7 @@ export function shallowEqualObject<T extends object>(a: T, b: T): boolean {
     return false;
   }
   for (const key of keysA) {
-    if (!Object.is(recA[key], recB[key])) {
+    if (!Object.hasOwn(recB, key) || !Object.is(recA[key], recB[key])) {
       return false;
     }
   }

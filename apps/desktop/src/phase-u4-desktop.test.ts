@@ -18,7 +18,7 @@ import {
 } from '@fugue/protocol';
 import { ColdEmptyStage } from './app/EmptyStageViews';
 import { DaemonErrorView } from './app/DaemonErrorView';
-import { useShellChromeSlice } from './app/selectors';
+import { shallowEqualObject, useShellChromeSlice } from './app/selectors';
 import { computeThreadHandoffDisplay } from './components/chat-stage/handoff-display';
 import { buildGroupedModelSelectorOptions } from './components/chat-stage/model-selector-helpers';
 import { StageOverlays } from './components/chat-stage/StageOverlays';
@@ -4698,6 +4698,232 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       expect(bannerStore.getSnapshot().statusBanner).toContain('Codex');
       expect(bannerStore.getSnapshot().statusBanner).not.toContain('acp:codex');
       bannerStore.dispose();
+
+      // 25. R28 P1-3 + P2-1 + P2-2: `deleteAgent`, `deleteProject`, and `submitDraftPrompt` preserve concurrent surviving-agent pin/effort mutations across `await`; `stream-run-handlers` drops stale `listAcpAgents` after `client` change; `resetConnectionTransport` clears `demoStreamTimers`; `shallowEqualObject` enforces `Object.hasOwn`!
+      // 25a: `deleteAgent` across `await` preserves surviving agent's concurrent pin & effort updates
+      let resolveDelAgent!: () => void;
+      const delAgentP = new Promise<void>((res) => { resolveDelAgent = res; });
+      const delStore = new WorkbenchStore();
+      const delInternal = delStore as unknown as {
+        setState: (u: (p: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+        client: unknown;
+      };
+      const agDel: AgentInstanceSummary = {
+        agentId: 'ag-r28-del',
+        projectId: GENERAL_PROJECT_ID,
+        displayName: 'Delete Me',
+        engineType: 'native',
+        modelId: 'gpt-4.1',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: 100
+      };
+      const agKeep: AgentInstanceSummary = {
+        agentId: 'ag-r28-keep',
+        projectId: GENERAL_PROJECT_ID,
+        displayName: 'Keep Me',
+        engineType: 'native',
+        modelId: 'gpt-4.1',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: 101
+      };
+      delInternal.setState((prev) => ({
+        ...prev,
+        connectionMode: 'live',
+        agents: [agDel, agKeep],
+        activeAgentId: agDel.agentId,
+        pinnedAgentIds: [agDel.agentId],
+        reasoningEffortByAgent: { [agDel.agentId]: 'low', [agKeep.agentId]: 'low' }
+      }));
+      delInternal.client = {
+        deleteAgent: vi.fn(() => delAgentP),
+        getSessionHistory: vi.fn(async () => ({ messages: [] })),
+        subscribeAllEvents: vi.fn(() => ({ close: vi.fn() }))
+      };
+      const inFlightDelAgent = delStore.deleteAgent(agDel.agentId);
+      // Concurrently pin `agKeep` and bump its reasoningEffort while `deleteAgent` is in flight
+      delInternal.setState((prev) => ({
+        ...prev,
+        pinnedAgentIds: [agDel.agentId, agKeep.agentId],
+        reasoningEffortByAgent: { ...prev.reasoningEffortByAgent, [agKeep.agentId]: 'xhigh' }
+      }));
+      resolveDelAgent();
+      await inFlightDelAgent;
+      expect(delStore.getSnapshot().pinnedAgentIds).toEqual([agKeep.agentId]);
+      expect(delStore.getSnapshot().reasoningEffortByAgent).toEqual({ [agKeep.agentId]: 'xhigh' });
+      expect(JSON.parse(memStorage.get('fugue.pref.pinnedAgentIds') ?? '[]')).toEqual([agKeep.agentId]);
+      expect(JSON.parse(memStorage.get('fugue.pref.reasoningEffortByAgent') ?? '{}')).toEqual({ [agKeep.agentId]: 'xhigh' });
+      delStore.dispose();
+
+      // 25b: `deleteProject` across `await` cleans up concurrently added project agent tabs AND preserves surviving agent pin/effort
+      let resolveDelProj!: () => void;
+      const delProjP = new Promise<void>((res) => { resolveDelProj = res; });
+      const cleanedResources: Array<{ browserTabIds: string[]; ptySessionIds: string[]; ptyPrefixes?: string[] }> = [];
+      const dpStore = new WorkbenchStore(undefined, {
+        cleanupNativeResources: async (res) => { cleanedResources.push(res); }
+      });
+      const dpInternal = dpStore as unknown as {
+        setState: (u: (p: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+        client: unknown;
+      };
+      const agProj1: AgentInstanceSummary = { ...agDel, agentId: 'ag-pdel-1', projectId: 'proj-r28-del' };
+      const agProj2Late: AgentInstanceSummary = { ...agDel, agentId: 'ag-pdel-2', projectId: 'proj-r28-del' };
+      const agOtherKeep: AgentInstanceSummary = { ...agKeep, agentId: 'ag-pkeep-1', projectId: 'proj-r28-keep' };
+      dpInternal.setState((prev) => ({
+        ...prev,
+        connectionMode: 'live',
+        projects: [
+          { projectId: 'proj-r28-del', name: 'Del Proj', workspaceRoot: '/tmp/del', createdAt: 1 },
+          { projectId: 'proj-r28-keep', name: 'Keep Proj', workspaceRoot: '/tmp/keep', createdAt: 2 }
+        ],
+        agents: [agProj1, agOtherKeep],
+        activeProjectId: 'proj-r28-del',
+        activeAgentId: agProj1.agentId,
+        pinnedAgentIds: [agProj1.agentId],
+        reasoningEffortByAgent: { [agProj1.agentId]: 'low', [agOtherKeep.agentId]: 'low' }
+      }));
+      dpInternal.client = {
+        deleteProject: vi.fn(() => delProjP),
+        getSessionHistory: vi.fn(async () => ({ messages: [] })),
+        subscribeAllEvents: vi.fn(() => ({ close: vi.fn() }))
+      };
+      const inFlightDelProj = dpStore.deleteProject('proj-r28-del');
+      dpInternal.setState((prev) => ({
+        ...prev,
+        agents: [...prev.agents, agProj2Late],
+        workbenchTabsByAgent: {
+          ...prev.workbenchTabsByAgent,
+          [agProj2Late.agentId]: [{ id: 'btab-late-r28', kind: 'browser' as const, title: 'Preview', url: 'http://localhost:3000', createdAt: 102 }]
+        },
+        pinnedAgentIds: [agProj1.agentId, agOtherKeep.agentId],
+        reasoningEffortByAgent: { ...prev.reasoningEffortByAgent, [agOtherKeep.agentId]: 'high' }
+      }));
+      resolveDelProj();
+      await inFlightDelProj;
+      expect(dpStore.getSnapshot().pinnedAgentIds).toEqual([agOtherKeep.agentId]);
+      expect(dpStore.getSnapshot().reasoningEffortByAgent).toEqual({ [agOtherKeep.agentId]: 'high' });
+      expect(cleanedResources[0]?.browserTabIds).toContain('btab-late-r28');
+      expect(cleanedResources[0]?.ptyPrefixes).toContain(`pty-${agProj2Late.agentId}-`);
+      dpStore.dispose();
+
+      // 25c: `submitDraftPrompt` across `await client.updateAgentConfig` preserves concurrent effort edit on another agent
+      let resolveDraftAcpCfg!: (v: AgentInstanceSummary) => void;
+      const draftAcpCfgP = new Promise<AgentInstanceSummary>((res) => { resolveDraftAcpCfg = res; });
+      const dsStore = new WorkbenchStore();
+      const dsInternal = dsStore as unknown as {
+        setState: (u: (p: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+        client: unknown;
+      };
+      const dsCreated: AgentInstanceSummary = {
+        agentId: 'chat-r28-draft',
+        projectId: GENERAL_PROJECT_ID,
+        displayName: 'Draft Chat',
+        engineType: 'acp:codex',
+        modelId: 'gpt-5-codex',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: 200
+      };
+      dsInternal.setState((prev) => ({
+        ...prev,
+        connectionMode: 'live',
+        agents: [agKeep],
+        reasoningEffortByAgent: { [agKeep.agentId]: 'low' },
+        newChatDraft: {
+          projectId: null,
+          baseBranch: null,
+          isolationMode: 'shared_tree',
+          engineType: 'acp:codex',
+          modelId: 'gpt-5-codex',
+          reasoningEffort: 'high',
+          acpConfigOptions: { mode: 'code' }
+        }
+      }));
+      dsInternal.client = {
+        createStandaloneChat: vi.fn(async () => dsCreated),
+        updateAgentConfig: vi.fn(() => draftAcpCfgP),
+        sendSessionPrompt: vi.fn(async () => ({ accepted: true, runId: 'run-r28-ds' })),
+        subscribeAllEvents: vi.fn(() => ({ close: vi.fn() }))
+      };
+      const inFlightSubmit = dsStore.submitDraftPrompt('Run verification');
+      await Promise.resolve();
+      await Promise.resolve();
+      // Mutate surviving agent's effort while `updateAgentConfig` is awaiting
+      dsInternal.setState((prev) => ({
+        ...prev,
+        reasoningEffortByAgent: { ...prev.reasoningEffortByAgent, [agKeep.agentId]: 'xhigh' }
+      }));
+      resolveDraftAcpCfg(dsCreated);
+      await inFlightSubmit;
+      expect(dsStore.getSnapshot().reasoningEffortByAgent[agKeep.agentId]).toBe('xhigh');
+      expect(dsStore.getSnapshot().reasoningEffortByAgent[dsCreated.agentId]).toBe('high');
+      expect(JSON.parse(memStorage.get('fugue.pref.reasoningEffortByAgent') ?? '{}')).toMatchObject({
+        [agKeep.agentId]: 'xhigh',
+        [dsCreated.agentId]: 'high'
+      });
+      dsStore.dispose();
+
+      // 25d: `stream-run-handlers` drops stale `listAcpAgents` after `client` becomes `undefined` (even without epoch bump)
+      let resolveStaleAcpList!: (v: { agents: AcpAgentDescriptor[] }) => void;
+      const staleAcpListP = new Promise<{ agents: AcpAgentDescriptor[] }>((res) => { resolveStaleAcpList = res; });
+      const srhStore = new WorkbenchStore();
+      const srhInternal = srhStore as unknown as {
+        setState: (u: (p: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+        client: unknown;
+        demoStreamTimers: Set<ReturnType<typeof setTimeout>>;
+        resetConnectionTransport: () => void;
+      };
+      const srhAgent: AgentInstanceSummary = {
+        agentId: 'ag-srh-r28',
+        projectId: GENERAL_PROJECT_ID,
+        displayName: 'Codex Run',
+        engineType: 'acp:codex',
+        modelId: 'gpt-5-codex',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WORKING',
+        createdAt: 100
+      };
+      srhInternal.setState((prev) => ({
+        ...prev,
+        connectionMode: 'live',
+        agents: [srhAgent],
+        acpAgents: [postRestartDesc]
+      }));
+      srhInternal.client = {
+        listAcpAgents: vi.fn(() => staleAcpListP),
+        getSessionHistory: vi.fn(async () => ({ messages: [] }))
+      };
+      srhStore.ingestEnvelope({
+        seq: 1,
+        timestamp: Date.now() + 1_000,
+        projectId: GENERAL_PROJECT_ID,
+        agentId: srhAgent.agentId,
+        runId: 'run-srh-r28',
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }
+        }
+      });
+      // Swap/clear client without touching `acpMutationEpoch`
+      srhInternal.client = undefined;
+      resolveStaleAcpList({ agents: [stalePreRestartDesc] });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(srhStore.getSnapshot().acpAgents.some((a) => a.id === 'post-restart-fresh')).toBe(true);
+      expect(srhStore.getSnapshot().acpAgents.some((a) => a.id === 'stale-pre-restart')).toBe(false);
+
+      // 25e (P2-1 & P2-2): `resetConnectionTransport()` clears `demoStreamTimers` and `shallowEqualObject` enforces `Object.hasOwn`
+      const dummyTimer = setTimeout(() => {}, 60_000);
+      dummyTimer.unref?.();
+      srhInternal.demoStreamTimers.add(dummyTimer);
+      srhInternal.resetConnectionTransport();
+      expect(srhInternal.demoStreamTimers.size).toBe(0);
+      srhStore.dispose();
+
+      expect(shallowEqualObject({ a: undefined } as Record<string, unknown>, { b: undefined } as Record<string, unknown>)).toBe(false);
+      expect(shallowEqualObject({ a: 1 }, { a: 1 })).toBe(true);
     } finally {
       if (prevStorageDesc) {
         Object.defineProperty(globalThis, 'localStorage', prevStorageDesc);

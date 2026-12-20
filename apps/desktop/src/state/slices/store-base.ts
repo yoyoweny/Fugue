@@ -265,6 +265,10 @@ export class WorkbenchStoreBase {
     this.promptByRunId.clear();
     this.runStartedAtByRunId.clear();
     this.latestSeqByProject.clear();
+    for (const timer of this.demoStreamTimers) {
+      clearTimeout(timer);
+    }
+    this.demoStreamTimers.clear();
   }
 
   protected isStaleHistoricalEnvelope(envelope: EventEnvelope, prevLastSeenSeq: number): boolean {

@@ -61,10 +61,11 @@ export async function deleteProject(
     }
   }
 
+  const liveState = ctx.getState();
   const removedAgentIds = new Set(
-    state.agents.filter((a) => a.projectId === cleanProjectId).map((a) => a.agentId)
+    liveState.agents.filter((a) => a.projectId === cleanProjectId).map((a) => a.agentId)
   );
-  const nativeResources = collectAgentNativeResources(state.workbenchTabsByAgent, removedAgentIds);
+  const nativeResources = collectAgentNativeResources(liveState.workbenchTabsByAgent, removedAgentIds);
   const ptyPrefixes = Array.from(removedAgentIds).map((id) => `pty-${id}-`);
   if (
     nativeResources.browserTabIds.length > 0 ||
@@ -79,37 +80,41 @@ export async function deleteProject(
       .catch(() => undefined);
   }
   const removedGroupIds = new Set(
-    state.collabGroups.filter((g) => g.projectId === cleanProjectId).map((g) => g.groupId)
+    liveState.collabGroups.filter((g) => g.projectId === cleanProjectId).map((g) => g.groupId)
   );
   const removedCollectionIds = new Set(
-    state.kbCollections
+    liveState.kbCollections
       .filter((c) => c.scope === 'project' && c.projectId === cleanProjectId)
       .map((c) => c.collectionId)
   );
   const removedDocIds = new Set(
-    state.kbDocuments
+    liveState.kbDocuments
       .filter((d) => removedCollectionIds.has(d.collectionId))
       .map((d) => d.docId)
   );
 
-  const nextEffortMap: Record<string, ReasoningEffortLevel> = {
-    ...state.reasoningEffortByAgent
-  };
   for (const agentId of removedAgentIds) {
-    delete nextEffortMap[agentId];
     ctx.hydratedAgents.delete(agentId);
     ctx.clearPendingDiffRefresh(agentId);
-  }
-  writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
-  const nextPinned = state.pinnedAgentIds.filter((id) => !removedAgentIds.has(id));
-  if (nextPinned.length !== state.pinnedAgentIds.length) {
-    writeStoredValue(STORAGE_KEYS.pinnedAgentIds, JSON.stringify(nextPinned));
   }
 
   let nextFocusAgent: AgentInstanceSummary | undefined;
   let nextStreamProjectId = GENERAL_PROJECT_ID;
+  let persistedEffortMap: Record<string, ReasoningEffortLevel> | undefined;
+  let persistedPinned: string[] | undefined;
 
   ctx.setState((prev) => {
+    const nextEffortMap: Record<string, ReasoningEffortLevel> = {
+      ...prev.reasoningEffortByAgent
+    };
+    for (const agentId of removedAgentIds) {
+      delete nextEffortMap[agentId];
+    }
+    persistedEffortMap = nextEffortMap;
+    const nextPinned = prev.pinnedAgentIds.filter((id) => !removedAgentIds.has(id));
+    if (nextPinned.length !== prev.pinnedAgentIds.length) {
+      persistedPinned = nextPinned;
+    }
     const remainingProjects = prev.projects.filter((p) => p.projectId !== cleanProjectId);
     const remainingAgents = prev.agents.filter((a) => a.projectId !== cleanProjectId);
     const activeWasRemoved =
@@ -225,6 +230,12 @@ export async function deleteProject(
       statusBanner: `Removed project "${target.name}" from workspace.`
     };
   });
+  if (persistedEffortMap !== undefined) {
+    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(persistedEffortMap));
+  }
+  if (persistedPinned !== undefined) {
+    writeStoredValue(STORAGE_KEYS.pinnedAgentIds, JSON.stringify(persistedPinned));
+  }
 
   if (ctx.getClient() && ctx.getState().connectionMode === 'live') {
     const activeClient = ctx.getClient();

@@ -297,7 +297,7 @@ export function handleRunAndTurnEnvelope(
           if (liveClient && ctx.getState().connectionMode === 'live') {
             const startAcpEpoch = ctx.getAcpMutationEpoch();
             void liveClient.listAcpAgents({ probeNow: false }).then((res) => {
-              if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== startAcpEpoch || !Array.isArray(res?.agents) || res.agents.length === 0) return;
+              if (ctx.isDisposed() || ctx.getClient() !== liveClient || ctx.getAcpMutationEpoch() !== startAcpEpoch || !Array.isArray(res?.agents) || res.agents.length === 0) return;
               ctx.setState((prev) => ({ ...prev, acpAgents: res.agents, acpHealthById: deriveAcpHealthMap(res.agents) }));
             }).catch(() => undefined);
           }
