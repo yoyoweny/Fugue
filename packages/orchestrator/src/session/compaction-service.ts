@@ -123,9 +123,22 @@ export async function compactAgentSession(
 
   if (!resolvedModel || !resolvedProvider) {
     const estimator = deps.getTokenEstimatorForModel(agent.modelId || 'deterministic');
-    const fallbackTiers: AccessClearanceTier[] = resolvedModel
-      ? deps.resolveAllowedTiers(project.projectId, agent.agentId, resolvedModel)
-      : ['public', 'internal'];
+    const fallbackModelProfile: ModelProfile = resolvedModel ?? {
+      id: agent.modelId || 'deterministic',
+      displayName: agent.modelId || 'Deterministic',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 64_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: false, thinking: false, vision: false, promptCaching: false },
+      trustDomain: 'public_cloud'
+    };
+    const fallbackTiers: AccessClearanceTier[] = deps.resolveAllowedTiers(
+      project.projectId,
+      agent.agentId,
+      fallbackModelProfile
+    );
     const rawCanonical = cloneCanonicalMessages(session.messages);
     const originFiltered = shareCrossEngineMemory
       ? rawCanonical

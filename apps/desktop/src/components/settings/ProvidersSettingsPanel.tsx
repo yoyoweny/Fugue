@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { ArrowsClockwise } from '@phosphor-icons/react';
 import type { AcpAgentDescriptor, ProviderVaultState } from '@fugue/protocol';
 import { getMessages } from '../../i18n';
+import { ownRecordGet } from '../../state/helpers/preferences-storage';
 import { Switch } from '../ui/Switch';
 import { AcpEngineDetail } from './providers/AcpEngineDetail';
 import { resolveAcpHealth } from './providers/acp-health';
@@ -306,32 +307,32 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
               health={activeAcpHealth}
               enabledNativeModels={enabledNativeModels}
               nameValue={
-                acpCtrl.acpNameDrafts[normalizedSelected] ??
+                ownRecordGet(acpCtrl.acpNameDrafts, normalizedSelected) ??
                 activeAcpDescriptor?.displayName ??
                 activeAcpPreset?.displayName ??
                 ''
               }
               commandValue={
-                acpCtrl.acpCommandDrafts[normalizedSelected] ??
+                ownRecordGet(acpCtrl.acpCommandDrafts, normalizedSelected) ??
                 activeAcpDescriptor?.command ??
                 activeAcpPreset?.defaultCommand ??
                 ''
               }
               argsValue={
-                acpCtrl.acpArgsDrafts[normalizedSelected] ??
+                ownRecordGet(acpCtrl.acpArgsDrafts, normalizedSelected) ??
                 (activeAcpDescriptor?.args ?? activeAcpPreset?.defaultArgs ?? []).join(' ')
               }
               modelValue={
-                acpCtrl.acpModelDrafts[normalizedSelected] ??
+                ownRecordGet(acpCtrl.acpModelDrafts, normalizedSelected) ??
                 activeAcpDescriptor?.defaultModel ??
                 ''
               }
               fallbackValue={
-                acpCtrl.acpFallbackDrafts[normalizedSelected] ??
+                ownRecordGet(acpCtrl.acpFallbackDrafts, normalizedSelected) ??
                 activeAcpDescriptor?.fallbackModelId ??
                 ''
               }
-              advancedOpen={acpCtrl.acpAdvancedOpen[normalizedSelected] ?? !activeAcpPreset}
+              advancedOpen={ownRecordGet(acpCtrl.acpAdvancedOpen, normalizedSelected) ?? !activeAcpPreset}
               busy={acpCtrl.busyAcpId === normalizedSelected}
               removing={Boolean(
                 activeAcpDescriptor && acpCtrl.removingAcpId === activeAcpDescriptor.id
@@ -376,11 +377,11 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
               bridgeType={activeBridgeType}
               bridge={activeBridge}
               enabledNativeModels={enabledNativeModels}
-              binaryPathDraft={acpCtrl.bridgeBinaryPathDrafts[activeBridgeType]}
-              endpointDraft={acpCtrl.bridgeEndpointDrafts[activeBridgeType]}
-              modelDraft={acpCtrl.bridgeModelDrafts[activeBridgeType]}
-              effortDraft={acpCtrl.bridgeEffortDrafts[activeBridgeType]}
-              backupModelDraft={acpCtrl.bridgeFallbackDrafts[activeBridgeType]}
+              binaryPathDraft={ownRecordGet(acpCtrl.bridgeBinaryPathDrafts, activeBridgeType)}
+              endpointDraft={ownRecordGet(acpCtrl.bridgeEndpointDrafts, activeBridgeType)}
+              modelDraft={ownRecordGet(acpCtrl.bridgeModelDrafts, activeBridgeType)}
+              effortDraft={ownRecordGet(acpCtrl.bridgeEffortDrafts, activeBridgeType)}
+              backupModelDraft={ownRecordGet(acpCtrl.bridgeFallbackDrafts, activeBridgeType)}
               busy={acpCtrl.busyBridge}
               onChangeBinaryPath={(val) => acpCtrl.setBridgeBinaryPathDraft(activeBridgeType, val)}
               onChangeEndpoint={(val) => acpCtrl.setBridgeEndpointDraft(activeBridgeType, val)}

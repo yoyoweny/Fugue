@@ -8414,7 +8414,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           )
         ).toBeUndefined();
 
-        // R22 P2-2: With `disableSharedStateCard: true`, kernel does NOT fall back to `options.projectionCache`, writes 0 shared anchors, and writes 0 entries to `ovfCache`
+        // R22 P2-2 + R23 P2-4: With `disableSharedStateCard: true`, kernel does NOT fall back to `options.projectionCache`, writes 0 shared anchors, writes 0 entries to `ovfCache`, AND bypasses reading already-warm `ovfCache` entries!
         ovfSavedCards = 0;
         const ovfIsoEvents: EventEnvelope[] = [];
         for await (const ev of ovfKernel.runTurnLoop({
@@ -8435,6 +8435,47 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         expect(ovfIsoEvents.some((e) => e.payload.type === 'context.healed')).toBe(true);
         expect(ovfSavedCards).toBe(0);
         expect(ovfCache.hasAny('sess-ovf-r22-iso')).toBe(false);
+
+        // R23 P2-4: Re-run on the ALREADY-WARMED `'sess-ovf-r21'` session with `disableSharedStateCard: true` -> MUST NOT read the warm cached `'Ovf focus'` StateCard from `ovfCache`!
+        const readBypassPrompts: string[] = [];
+        const ovfReadBypassKernel = new NativeRuntimeKernel(
+          {
+            provider: {
+              family: 'openai-compat',
+              async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+                readBypassPrompts.push(req.systemPrompt ?? '');
+                yield { type: 'text_delta', delta: 'Read bypass ok' };
+                yield { type: 'done', stopReason: 'end_turn' };
+              }
+            },
+            tools: [],
+            trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+            anchors: {
+              loadGoalAnchor: async () => undefined,
+              saveGoalAnchor: async () => {},
+              loadStateCard: async () => undefined,
+              saveStateCard: async () => {}
+            }
+          },
+          { projectionCache: ovfCache }
+        );
+        for await (const _ev of ovfReadBypassKernel.runTurnLoop({
+          projectId: 'p-ovf',
+          agentId: 'ag-ovf',
+          runId: 'run-ovf-read-bypass',
+          sessionId: 'sess-ovf-r21',
+          workspaceRoot: r21WsDir,
+          model: r20PrivateModel,
+          userPrompt: 'Check warm cache read bypass',
+          initialMessages: ovfPrior,
+          knowledgeAllowedTiers: ['public', 'internal', 'confidential'],
+          projectionCache: ovfCache,
+          disableSharedStateCard: true
+        })) {
+          // consume events
+        }
+        expect(readBypassPrompts.length).toBeGreaterThan(0);
+        expect(readBypassPrompts.join('\n')).not.toContain('Ovf focus');
 
         // 43f (P1-5): Deterministic zero-LLM `/compact` suppresses `activePlan` on tainted sessions (even with `shareCrossEngineMemory: true`)
         r20Orch.store.upsertAgentPlan(r20Proj.projectId, paraphrasedPlan);
@@ -8694,9 +8735,61 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           const acpCompactJson = JSON.stringify(acpCompactEv?.payload ?? {});
           expect(acpCompactJson).toContain('CLAUDE_OWN_TURN_R22');
           expect(acpCompactJson).not.toContain('NATIVE_ISOLATED_TURN_R22');
+
+          // 44a (R23 P0-1): Deterministic `/compact` MUST honor `setProjectClearanceOverride(..., ['public'])` even when `resolvedModel` is undefined (ACP + `shareCrossEngineMemory: false`), blocking `'internal'` KB outputs and `activePlan`!
+          r22AcpIsoHost.setProjectClearanceOverride(r20Proj.projectId, ['public']);
+          acpSess.observedDocClearance.set('doc-r23-internal', 'internal');
+          acpSess.messages.push(
+            { id: 'iso-cl-u3', role: 'user', turnIndex: 3, createdAt: 30, originEngineType: 'acp:claude-code', blocks: [{ type: 'text', text: 'Inspect doc-r23-internal' }] },
+            { id: 'iso-cl-a3', role: 'assistant', turnIndex: 3, createdAt: 31, originEngineType: 'acp:claude-code', blocks: [{ type: 'text', text: 'INTERNAL_ONLY_SECRET_R23 from doc-r23-internal' }] },
+            { id: 'iso-cl-u4', role: 'user', turnIndex: 4, createdAt: 40, originEngineType: 'acp:claude-code', blocks: [{ type: 'text', text: 'PUBLIC_SAFE_R23_PROMPT' }] },
+            { id: 'iso-cl-a4', role: 'assistant', turnIndex: 4, createdAt: 41, originEngineType: 'acp:claude-code', blocks: [{ type: 'text', text: 'INTERNAL_PARAPHRASED_R23_REPLY' }] }
+          );
+          r20Orch.store.upsertAgentPlan(r20Proj.projectId, {
+            agentId: acpIsoAgent.agentId,
+            title: 'INTERNAL_PLAN_SECRET_R23',
+            steps: [{ id: 's1', title: 'INTERNAL_STEP_R23', status: 'in_progress' }],
+            updatedAt: 500
+          });
+          const overrideCompact = await r22AcpIsoHost.compactSession({
+            projectId: r20Proj.projectId,
+            agentId: acpIsoAgent.agentId
+          });
+          expect(overrideCompact.compacted).toBe(true);
+          expect(acpIsoReqs).toHaveLength(0);
+          const ovCompactEv = [...r20Orch.store.listAgentEvents(r20Proj.projectId, acpIsoAgent.agentId)]
+            .reverse()
+            .find((e) => e.payload.type === 'context.compacted');
+          const ovCompactJson = JSON.stringify(ovCompactEv?.payload ?? {});
+          expect(ovCompactJson).toContain('PUBLIC_SAFE_R23_PROMPT');
+          expect(ovCompactJson).not.toContain('INTERNAL_ONLY_SECRET_R23');
+          expect(ovCompactJson).not.toContain('INTERNAL_PARAPHRASED_R23_REPLY');
+          expect(ovCompactJson).not.toContain('INTERNAL_PLAN_SECRET_R23');
         } finally {
           r22AcpIsoHost.close();
         }
+
+        // 44b (R23 P1-3): `/btw` `runAgentSideChat` sanitizes `params.history` (both direct confidential refs AND monotonic paraphrased assistant turns) when switching from `private_local` to `public_cloud`!
+        r20ShareCrossEngine = true;
+        r20ActiveModel = r20PublicModel;
+        capturedR20Reqs.length = 0;
+        await r20Host.runSideChat({
+          projectId: r20Proj.projectId,
+          parentAgentId: r20Agent.agentId,
+          prompt: 'Follow-up public side question',
+          history: [
+            { role: 'user', text: 'Explain doc-r20-secret details' },
+            { role: 'assistant', text: 'SIDE_SECRET_DIRECT_R23 from doc-r20-secret' },
+            { role: 'user', text: 'Summarize cleanly for public audience' },
+            { role: 'assistant', text: 'SIDE_PARAPHRASED_R23 without doc id' }
+          ]
+        });
+        expect(capturedR20Reqs).toHaveLength(1);
+        const sideWire = JSON.stringify(capturedR20Reqs[0]!.messages);
+        expect(sideWire).toContain('Summarize cleanly for public audience');
+        expect(sideWire).toContain('Follow-up public side question');
+        expect(sideWire).not.toContain('SIDE_SECRET_DIRECT_R23');
+        expect(sideWire).not.toContain('SIDE_PARAPHRASED_R23');
       } finally {
         r20Host.close();
         r20Orch.close();

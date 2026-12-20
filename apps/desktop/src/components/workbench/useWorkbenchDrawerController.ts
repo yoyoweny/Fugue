@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getMessages } from '../../i18n';
 import { browserTabClose, ptyKill } from '../../services/native-workbench-client';
+import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import type {
   OpenWorkbenchTabSpec,
   WorkbenchPaneTab,
@@ -55,7 +56,7 @@ export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
   const activeKind: WorkbenchPaneTabKind = activeTab?.kind ?? 'new-tab';
   const activeFilePath = activeTab?.kind === 'files' ? (activeTab.filePath ?? null) : null;
   const activeFileCacheKey = activeFilePath ? `${agentId}::${activeFilePath}` : null;
-  const activeFileEntry = activeFileCacheKey ? fileCache[activeFileCacheKey] : undefined;
+  const activeFileEntry = activeFileCacheKey ? ownRecordGet(fileCache, activeFileCacheKey) : undefined;
 
   useEffect(() => {
     setOmniboxQuery('');
@@ -106,18 +107,17 @@ export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
   const loadFileIntoCache = useCallback(
     async (relPath: string, forceReload = false) => {
       const cacheKey = `${agentId}::${relPath}`;
-      const existing = fileCache[cacheKey];
+      const existing = ownRecordGet(fileCache, cacheKey);
       if (!forceReload && (existing?.data || existing?.loading)) return;
-      setFileCache((prev) => ({
-        ...prev,
-        [cacheKey]: { ...prev[cacheKey], loading: true, error: undefined }
-      }));
+      setFileCache((prev) =>
+        withOwnRecordValue(prev, cacheKey, { ...ownRecordGet(prev, cacheKey), loading: true, error: undefined })
+      );
       try {
         const res = await onReadFile(relPath);
-        setFileCache((prev) => ({ ...prev, [cacheKey]: { data: res, loading: false } }));
+        setFileCache((prev) => withOwnRecordValue(prev, cacheKey, { data: res, loading: false }));
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        setFileCache((prev) => ({ ...prev, [cacheKey]: { loading: false, error: message } }));
+        setFileCache((prev) => withOwnRecordValue(prev, cacheKey, { loading: false, error: message }));
       }
     },
     [agentId, fileCache, onReadFile]

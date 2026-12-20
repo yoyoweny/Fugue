@@ -1,6 +1,7 @@
 import { Trash } from '@phosphor-icons/react';
 import type { CloudConnectionStatus, CloudDeviceSummary } from '@fugue/protocol';
 import type { EffectiveLocale, Messages } from '../../i18n';
+import { ownRecordGet } from '../../state/helpers/preferences-storage';
 import { INPUT_FIELD_CLASS } from '../settings/shared';
 import { Switch } from '../ui/Switch';
 import { formatEngineSummary, formatLastActive } from './helpers';
@@ -125,7 +126,7 @@ export function DevicesSection({
         ) : (
           sortedDevices.map((device) => {
             const isSelf = device.deviceId === status.deviceId;
-            const platformLabel = copy.platforms[device.platform] ?? device.platform;
+            const platformLabel = ownRecordGet(copy.platforms, device.platform) ?? device.platform;
             const lastActiveLabel = !device.online
               ? formatLastActive(device.lastSeenAt, copy, locale)
               : null;

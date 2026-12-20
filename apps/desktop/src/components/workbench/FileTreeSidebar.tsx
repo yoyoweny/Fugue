@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { CaretDown, CaretRight, CircleNotch, FolderSimple, MagnifyingGlass, X } from '@phosphor-icons/react';
 import type { WorkspaceGitDiffRpcResult, WorkspaceTreeEntry } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
+import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import { renderFileGlyph } from './FileGlyph';
 import { filterTreeEntries, pathBasename, statusLetterMeta } from './workbench-utils';
 
@@ -40,17 +41,16 @@ export function FileTreeSidebar({
         {nodes.map((entry) => {
           const padLeft = 8 + depth * 12;
           if (entry.type === 'directory') {
-            const isOpen = isFiltering || Boolean(expandedDirs[entry.path]);
+            const isOpen = isFiltering || Boolean(ownRecordGet(expandedDirs, entry.path));
             return (
               <li key={entry.path} className="flex flex-col">
                 <button
                   type="button"
                   aria-expanded={isOpen}
                   onClick={() =>
-                    setExpandedDirs((prev) => ({
-                      ...prev,
-                      [entry.path]: !prev[entry.path]
-                    }))
+                    setExpandedDirs((prev) =>
+                      withOwnRecordValue(prev, entry.path, !ownRecordGet(prev, entry.path))
+                    )
                   }
                   style={{ paddingLeft: `${padLeft}px` }}
                   className="flex h-7 items-center gap-1.5 rounded-md pr-2 text-left text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"

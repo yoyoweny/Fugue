@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentInstanceSummary, ProjectWorkspace } from '@fugue/protocol';
+import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import {
   CONTEXT_MENU_EDGE_MARGIN,
   CONTEXT_MENU_ESTIMATED_HEIGHT,
@@ -123,7 +124,9 @@ export function useSidebarController(props: SidebarProps) {
   useEffect(() => {
     if (!draftProjectId) return;
     setCollapsedProjects((prev) =>
-      prev[draftProjectId] === false ? prev : { ...prev, [draftProjectId]: false }
+      ownRecordGet(prev, draftProjectId) === false
+        ? prev
+        : withOwnRecordValue(prev, draftProjectId, false)
     );
   }, [draftProjectId]);
 

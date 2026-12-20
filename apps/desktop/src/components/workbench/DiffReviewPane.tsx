@@ -8,7 +8,7 @@ import type {
   WorkspaceRevertDiffHunkRpcResult
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
-import { ownRecordGet } from '../../state/helpers/preferences-storage';
+import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import type { DiffUndoToastState } from '../../state/slices/types';
 import { DiffChangedFilesSidebar } from './DiffChangedFilesSidebar';
 import { DiffFileSection } from './DiffFileSection';
@@ -50,7 +50,7 @@ export function DiffReviewPane(props: DiffReviewPaneProps) {
   const m = getMessages(locale);
 
   const [diffTreeUserPref, setDiffTreeUserPref] = useState<boolean | null>(null);
-  const diffSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const diffSectionRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
 
   const state = useDiffReviewState(props);
   const diffTotals = useMemo(() => computeDiffTotals(gitDiff), [gitDiff]);
@@ -145,7 +145,7 @@ export function DiffReviewPane(props: DiffReviewPaneProps) {
           <div className="fg-scroll-contain min-w-0 flex-1 overflow-y-auto divide-y divide-[var(--edge-whisper)]">
             {state.visibleEntries.map((entry) => {
               const isLargeDiff = entry.totalLines > 250;
-              const isExpanded = !isLargeDiff || Boolean(state.expandedLargeDiffs[entry.file.path]);
+              const isExpanded = !isLargeDiff || Boolean(ownRecordGet(state.expandedLargeDiffs, entry.file.path));
               return (
                 <DiffFileSection
                   key={entry.file.path}
@@ -162,10 +162,11 @@ export function DiffReviewPane(props: DiffReviewPaneProps) {
                   commentTarget={state.commentTarget}
                   commentDraft={state.commentDraft}
                   sectionRef={(el) => {
-                    diffSectionRefs.current[entry.file.path] = el;
+                    if (el) diffSectionRefs.current.set(entry.file.path, el);
+                    else diffSectionRefs.current.delete(entry.file.path);
                   }}
                   onSetExpanded={(expanded) =>
-                    state.setExpandedLargeDiffs((prev) => ({ ...prev, [entry.file.path]: expanded }))
+                    state.setExpandedLargeDiffs((prev) => withOwnRecordValue(prev, entry.file.path, expanded))
                   }
                   onRequestDiscard={() => state.setConfirmDiscardPath(entry.file.path)}
                   onCancelDiscard={() => state.setConfirmDiscardPath(null)}
@@ -190,7 +191,7 @@ export function DiffReviewPane(props: DiffReviewPaneProps) {
               activePath={state.selectedFileFilter === '__all__' ? null : state.selectedFileFilter}
               onSelectFile={(filePath) => {
                 state.setSelectedFileFilter('__all__');
-                diffSectionRefs.current[filePath]?.scrollIntoView({
+                diffSectionRefs.current.get(filePath)?.scrollIntoView({
                   behavior: 'smooth',
                   block: 'start'
                 });

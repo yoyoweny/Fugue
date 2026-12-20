@@ -16,6 +16,7 @@ import type {
   ProjectWorkspace
 } from '@fugue/protocol';
 import type { EffectiveLocale, Messages } from '../../i18n';
+import { ownRecordGet } from '../../state/helpers/preferences-storage';
 
 export interface ProjectTreeSectionProps {
   locale: EffectiveLocale;
@@ -98,7 +99,7 @@ export function ProjectTreeSection({
             const isActiveProject =
               hasProjectDraft ||
               (!isStandaloneDraft && !draftProjectId && project.projectId === activeProjectId);
-            const isCollapsed = collapsedProjects[project.projectId] ?? !isActiveProject;
+            const isCollapsed = ownRecordGet(collapsedProjects, project.projectId) ?? !isActiveProject;
             const isProjectPinned = pinnedProjectSet.has(project.projectId);
             const allProjectAgents = getProjectAgents(project.projectId).filter(
               (a) => !a.archivedAt

@@ -9,6 +9,7 @@ import type {
   ProviderModelConfigItem
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../../i18n';
+import { ownRecordGet } from '../../../state/helpers/preferences-storage';
 import {
   resolveCredentialForPreset,
   resolveCredentialVisualState,
@@ -99,9 +100,11 @@ export function useApiProviderController({
     : undefined;
   const activeVisualState = resolveCredentialVisualState(activeCredential);
   const activeBaseUrlValue = activePreset
-    ? (urlDrafts[activePreset.id] ?? activeCredential?.baseUrl ?? activePreset.defaultBaseUrl)
+    ? (ownRecordGet(urlDrafts, activePreset.id) ??
+        activeCredential?.baseUrl ??
+        activePreset.defaultBaseUrl)
     : '';
-  const activeKeyDraft = activePreset ? (keyDrafts[activePreset.id] ?? '') : '';
+  const activeKeyDraft = activePreset ? (ownRecordGet(keyDrafts, activePreset.id) ?? '') : '';
 
   const hasSavedVaultCredential = Boolean(
     activeCredential?.configured && activeCredential.source === 'vault'
@@ -109,7 +112,7 @@ export function useApiProviderController({
   const baseUrlDirty = Boolean(
     activePreset &&
       hasSavedVaultCredential &&
-      urlDrafts[activePreset.id] !== undefined &&
+      ownRecordGet(urlDrafts, activePreset.id) !== undefined &&
       activeBaseUrlValue.trim() !== (activeCredential?.baseUrl ?? '').trim()
   );
   const canUpdateBaseUrlOnly = Boolean(!activeKeyDraft.trim() && baseUrlDirty && onUpdateBaseUrl);

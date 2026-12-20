@@ -8,6 +8,7 @@ import {
   WarningCircle
 } from '@phosphor-icons/react';
 import { getMessages, type EffectiveLocale } from '../../i18n';
+import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import { MarkdownContent, hasRichMarkdownOrMath } from '../MarkdownContent';
 import type { RightWorkbenchSideChatTurn } from './types';
 
@@ -98,7 +99,7 @@ export function WorkbenchSubChatPane({
                   </div>
                 );
               }
-              const thinkingOpen = Boolean(openSideThinking[msg.id]);
+              const thinkingOpen = Boolean(ownRecordGet(openSideThinking, msg.id));
               return (
                 <article key={msg.id} className="flex flex-col gap-1.5">
                   {msg.thinking && (
@@ -111,10 +112,9 @@ export function WorkbenchSubChatPane({
                         type="button"
                         aria-expanded={thinkingOpen}
                         onClick={() =>
-                          setOpenSideThinking((prev) => ({
-                            ...prev,
-                            [msg.id]: !prev[msg.id]
-                          }))
+                          setOpenSideThinking((prev) =>
+                            withOwnRecordValue(prev, msg.id, !ownRecordGet(prev, msg.id))
+                          )
                         }
                         className="inline-flex items-center gap-1 text-[11.5px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)] cursor-pointer"
                       >

@@ -9,6 +9,7 @@ import {
   type BridgeStatusSummary,
   type ReasoningEffortLevel
 } from '@fugue/protocol';
+import { ownRecordGet, withOwnRecordValue } from '../../../state/helpers/preferences-storage';
 import {
   BUILT_IN_ACP_PRESETS,
   splitCommandArgs,
@@ -101,11 +102,11 @@ export function useAcpEnginesController({
           defaultArgs: activeAcpPreset?.defaultArgs ?? activeAcpDescriptor?.args ?? [],
           descriptor: activeAcpDescriptor,
           drafts: {
-            nameDraft: acpNameDrafts[engineKey],
-            commandDraft: acpCommandDrafts[engineKey],
-            argsDraft: acpArgsDrafts[engineKey],
-            modelDraft: acpModelDrafts[engineKey],
-            fallbackDraft: acpFallbackDrafts[engineKey]
+            nameDraft: ownRecordGet(acpNameDrafts, engineKey),
+            commandDraft: ownRecordGet(acpCommandDrafts, engineKey),
+            argsDraft: ownRecordGet(acpArgsDrafts, engineKey),
+            modelDraft: ownRecordGet(acpModelDrafts, engineKey),
+            fallbackDraft: ownRecordGet(acpFallbackDrafts, engineKey)
           },
           enabled: nextEnabled,
           probeNow,
@@ -198,21 +199,23 @@ export function useAcpEnginesController({
     onError(null);
     setBusyBridge(true);
     try {
-      const hasModelDraft = bridgeModelDrafts[activeBridgeType] !== undefined;
-      const modelDraft = hasModelDraft ? bridgeModelDrafts[activeBridgeType] : activeBridge?.model;
+      const hasModelDraft = ownRecordGet(bridgeModelDrafts, activeBridgeType) !== undefined;
+      const modelDraft = hasModelDraft
+        ? ownRecordGet(bridgeModelDrafts, activeBridgeType)
+        : activeBridge?.model;
       const effortDraft =
-        bridgeEffortDrafts[activeBridgeType] ??
+        ownRecordGet(bridgeEffortDrafts, activeBridgeType) ??
         normalizeReasoningEffort(activeBridge?.reasoningEffort) ??
         'default';
       const fallbackDraft =
-        bridgeFallbackDrafts[activeBridgeType] ?? activeBridge?.fallbackModelId ?? '';
+        ownRecordGet(bridgeFallbackDrafts, activeBridgeType) ?? activeBridge?.fallbackModelId ?? '';
       const binaryPath =
         activeBridgeType === 'bridge:codex'
-          ? (bridgeBinaryPathDrafts[activeBridgeType] ?? activeBridge?.binaryOrEndpoint)
+          ? (ownRecordGet(bridgeBinaryPathDrafts, activeBridgeType) ?? activeBridge?.binaryOrEndpoint)
           : undefined;
       const endpointUrl =
         activeBridgeType === 'bridge:opencode'
-          ? (bridgeEndpointDrafts[activeBridgeType] ?? activeBridge?.binaryOrEndpoint)
+          ? (ownRecordGet(bridgeEndpointDrafts, activeBridgeType) ?? activeBridge?.binaryOrEndpoint)
           : undefined;
 
       await onConfigureBridge({
@@ -267,7 +270,9 @@ export function useAcpEnginesController({
     setAcpFallbackDraft: (key: string, val: string) =>
       setAcpFallbackDrafts((prev) => ({ ...prev, [key]: val })),
     setAcpAdvancedOpenState: (key: string, open: boolean) =>
-      setAcpAdvancedOpen((prev) => (prev[key] === open ? prev : { ...prev, [key]: open })),
+      setAcpAdvancedOpen((prev) =>
+        ownRecordGet(prev, key) === open ? prev : withOwnRecordValue(prev, key, open)
+      ),
     setNewAcpName,
     setNewAcpCommand,
     setNewAcpArgs,

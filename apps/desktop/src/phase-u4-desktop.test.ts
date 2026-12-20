@@ -31,6 +31,8 @@ import {
 } from './components/chat/composer/engine-switcher-model';
 import { EngineSwitcherRightPane } from './components/chat/composer/EngineSwitcherRightPane';
 import { UnifiedEngineSwitcher } from './components/chat/composer/UnifiedEngineSwitcher';
+import { ApprovalCardsList } from './components/chat/ApprovalChoiceCards';
+import { DevicesSection } from './components/account-sync/DevicesSection';
 import { ChatStage } from './components/ChatStage';
 import { CitationDialog } from './components/CitationDialog';
 import { EmbeddingConfigSection } from './components/knowledge/EmbeddingConfigSection';
@@ -38,12 +40,17 @@ import { AcpEngineDetail } from './components/settings/providers/AcpEngineDetail
 import { getActionableAcpHint } from './components/settings/providers/acp-health';
 import { mergeProviderModelsList } from './components/settings/providers/model-helpers';
 import { ProvidersSettingsPanel } from './components/settings/ProvidersSettingsPanel';
+import { ProjectTreeSection } from './components/sidebar/ProjectTreeSection';
 import { SwarmCockpit } from './components/SwarmCockpit';
+import { DiffReviewPane } from './components/workbench/DiffReviewPane';
+import { FileExplorerPane } from './components/workbench/FileExplorerPane';
+import { FileTreeSidebar } from './components/workbench/FileTreeSidebar';
+import { WorkbenchSubChatPane } from './components/workbench/WorkbenchSubChatPane';
 import { VaultStatusBanner } from './components/settings/providers/VaultStatusBanner';
 import { SettingsDialog } from './components/SettingsDialog';
 import { BUILT_IN_ACP_PRESETS } from './components/settings/shared';
 import { SkillsSettingsPanel } from './components/settings/SkillsSettingsPanel';
-import { getMessages } from './i18n';
+import { formatTrustDomainOption, getMessages } from './i18n';
 import { DaemonGatewayClient } from './services/daemon-client';
 import { createDemoWorkbenchSnapshot } from './state/demo-fixtures';
 import { defaultAcpAgentDescriptors } from './state/helpers/provider-defaults';
@@ -3686,45 +3693,318 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     });
     expect(r22Store.getSnapshot().configuredModels.some((m) => m.modelId === 'ctor-model')).toBe(true);
 
-    // 19d. P1-2: `SwarmCockpit` & `loadSwarmWorkerMessages` with `workerAgentId = 'constructor'` / `'toString'`
+    // 19d. P1-2 (non-hollow R23 P1-5): `SwarmCockpit` ACTUALLY enters `selectedWorker` branch (`SwarmCockpit.tsx:82-94`) for `worker.agentId = 'constructor'` with empty `workerMessagesByAgent: {}` and passes `messages: []` (NOT `Object.prototype.constructor`)!
     expect(await r22Store.loadSwarmWorkerMessages('constructor')).toEqual([]);
     expect(await r22Store.loadSwarmWorkerMessages('toString')).toEqual([]);
-    const swarmCtorHtml = renderToStaticMarkup(
-      createElement(SwarmCockpit, {
-        locale: 'en',
-        swarmSession: {
-          swarmId: 'sw-ctor',
-          groupId: 'grp-ctor',
+    const createHookHarness = <P,>(Comp: (props: P) => ReactNode, props: P) => {
+      const states: unknown[] = [];
+      const refs: Array<{ current: unknown }> = [];
+      const memos: Array<{ value: unknown; deps: readonly unknown[] | undefined }> = [];
+      const render = (): ReactNode => {
+        let sIdx = 0;
+        let rIdx = 0;
+        let mIdx = 0;
+        let idIdx = 0;
+        const prevH = reactInternals!.H;
+        reactInternals!.H = {
+          useState: (init: unknown) => {
+            const idx = sIdx++;
+            if (!(idx in states)) states[idx] = typeof init === 'function' ? (init as () => unknown)() : init;
+            const set = (next: unknown) => {
+              states[idx] = typeof next === 'function' ? (next as (p: unknown) => unknown)(states[idx]) : next;
+            };
+            return [states[idx], set];
+          },
+          useRef: (init: unknown) => {
+            const idx = rIdx++;
+            if (!(idx in refs)) refs[idx] = { current: init };
+            return refs[idx];
+          },
+          useId: () => `:r23-id-${idIdx++}:`,
+          useMemo: (factory: () => unknown, deps: readonly unknown[] | undefined) => {
+            const idx = mIdx++;
+            const prev = memos[idx];
+            const same =
+              prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, i) => Object.is(d, prev.deps![i]));
+            if (same) return prev.value;
+            const val = factory();
+            memos[idx] = { value: val, deps };
+            return val;
+          },
+          useCallback: (fn: unknown) => fn,
+          useEffect: () => {}
+        };
+        try {
+          return Comp(props);
+        } finally {
+          reactInternals!.H = prevH;
+        }
+      };
+      return { render, states };
+    };
+    const findElement = (
+      node: ReactNode,
+      pred: (el: ReactElement<ElementProps>) => boolean
+    ): ReactElement<ElementProps> | undefined => {
+      if (!node || typeof node === 'boolean' || typeof node === 'string' || typeof node === 'number') return undefined;
+      if (Array.isArray(node)) {
+        for (const c of node) {
+          const hit = findElement(c, pred);
+          if (hit) return hit;
+        }
+        return undefined;
+      }
+      if (isValidElement<ElementProps>(node)) {
+        if (pred(node)) return node;
+        return findElement(node.props.children, pred);
+      }
+      return undefined;
+    };
+
+    const swarmWorker: import('@fugue/protocol').SwarmWorkerStatus = {
+      agentId: 'constructor',
+      name: 'CtorWorker',
+      roleDirective: 'Verify',
+      modelId: 'gpt-5',
+      state: 'working',
+      workspaceMode: 'inherit',
+      tokensUsed: 0,
+      turnsCompleted: 0
+    };
+    const swarmHarness = createHookHarness(SwarmCockpit, {
+      locale: 'en' as const,
+      swarmSession: {
+        swarmId: 'sw-ctor',
+        groupId: 'grp-ctor',
+        projectId: GENERAL_PROJECT_ID,
+        coordinatorAgentId: 'constructor',
+        title: 'Ctor Swarm',
+        goal: 'Check worker lookup',
+        status: 'active' as const,
+        maxWorkers: 2,
+        workers: [swarmWorker],
+        boardMessages: [],
+        createdAt: 1,
+        updatedAt: 2
+      },
+      workerMessagesByAgent: {},
+      onRefreshSwarm: vi.fn().mockResolvedValue(undefined),
+      onStopSwarm: vi.fn().mockResolvedValue(undefined),
+      onLoadWorkerMessages: vi.fn().mockResolvedValue([]),
+      onOpenCitation: vi.fn()
+    });
+    const swarmTree1 = swarmHarness.render();
+    const membersTabBtn = findElement(swarmTree1, (el) => el.type === 'button' && JSON.stringify(el.props.children).includes('Members'));
+    expect(membersTabBtn).toBeDefined();
+    (membersTabBtn!.props['onClick'] as () => void)();
+    const swarmTree2 = swarmHarness.render();
+    const membersComp = findElement(swarmTree2, (el) => typeof el.props['onSelectWorker'] === 'function');
+    expect(membersComp).toBeDefined();
+    await (membersComp!.props['onSelectWorker'] as (w: typeof swarmWorker) => Promise<void>)(swarmWorker);
+    const swarmTree3 = swarmHarness.render();
+    expect(isValidElement<ElementProps>(swarmTree3)).toBe(true);
+    expect((swarmTree3 as ReactElement<ElementProps>).props['messages']).toEqual([]);
+    r22Store.dispose();
+
+    // 20. R23 P0-2, P1-1, P1-2, P1-4, P2-2, P2-3: Real interactive component regressions for DiffReviewPane, ApprovalCardsList, FileTreeSidebar, ProjectTreeSection, FileExplorerPane, DevicesSection, WorkbenchSubChatPane, enterprise_lan i18n, and undefined activeAgentEngineType handoff
+    // 20a. P0-2 (`DiffReviewPane`): files `'constructor'` & `'__proto__'` with >250 lines start collapsed (NOT truthy from Object.prototype.constructor), expand cleanly, and `diffSectionRefs` Map scrolls without polluting `Object.prototype`!
+    const largePatch = ['@@ -1,1 +1,260 @@', ...Array.from({ length: 260 }, (_, i) => `+line ${i + 1}`)].join('\n');
+    const diffHarness = createHookHarness(DiffReviewPane, {
+      locale: 'en' as const,
+      agentId: 'ag-diff-r23',
+      width: 720,
+      gitDiff: {
+        isGitRepo: true,
+        branch: 'main',
+        files: [
+          { path: 'constructor', status: 'modified', staged: false, additions: 260, deletions: 0, diff: largePatch },
+          { path: '__proto__', status: 'modified', staged: false, additions: 260, deletions: 0, diff: largePatch }
+        ]
+      },
+      diffLoading: false,
+      onRefreshDiff: vi.fn().mockResolvedValue(undefined),
+      onInsertToMain: vi.fn()
+    });
+    const diffTree1 = diffHarness.render();
+    const ctorDiffSec = findElement(diffTree1, (el) => (el.props['entry'] as { file?: { path?: string } } | undefined)?.file?.path === 'constructor');
+    const protoDiffSec = findElement(diffTree1, (el) => (el.props['entry'] as { file?: { path?: string } } | undefined)?.file?.path === '__proto__');
+    expect(ctorDiffSec?.props['isExpanded']).toBe(false);
+    expect(protoDiffSec?.props['isExpanded']).toBe(false);
+    const scrollIntoViewSpy = vi.fn();
+    (protoDiffSec!.props['sectionRef'] as (el: unknown) => void)({ scrollIntoView: scrollIntoViewSpy });
+    expect(({} as Record<string, unknown>)['scrollIntoView']).toBeUndefined();
+    const changedSidebar = findElement(diffTree1, (el) => typeof el.props['onSelectFile'] === 'function');
+    (changedSidebar!.props['onSelectFile'] as (p: string) => void)('__proto__');
+    expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1);
+    (ctorDiffSec!.props['onSetExpanded'] as (v: boolean) => void)(true);
+    const diffTree2 = diffHarness.render();
+    const ctorDiffSec2 = findElement(diffTree2, (el) => (el.props['entry'] as { file?: { path?: string } } | undefined)?.file?.path === 'constructor');
+    expect(ctorDiffSec2?.props['isExpanded']).toBe(true);
+
+    // 20b. P1-1 (`ApprovalCardsList`): `scopedKey = 'constructor'` starts collapsed (`aria-expanded={false}`) and expands on FIRST click for both Args and Note!
+    const approvalHarness = createHookHarness(ApprovalCardsList, {
+      locale: 'en' as const,
+      approvals: [
+        {
+          callId: 'c1',
+          scopedKey: 'constructor',
           projectId: GENERAL_PROJECT_ID,
-          coordinatorAgentId: 'constructor',
-          title: 'Ctor Swarm',
-          goal: 'Check worker lookup',
-          status: 'active',
-          maxWorkers: 2,
-          workers: [
-            {
-              agentId: 'constructor',
-              name: 'Worker',
-              roleDirective: 'Verify',
-              modelId: 'gpt-5',
-              state: 'working',
-              workspaceMode: 'inherit',
-              tokensUsed: 0,
-              turnsCompleted: 0
-            }
-          ],
-          boardMessages: [],
-          createdAt: 1,
-          updatedAt: 2
-        },
-        workerMessagesByAgent: {},
-        onRefreshSwarm: vi.fn().mockResolvedValue(undefined),
-        onStopSwarm: vi.fn().mockResolvedValue(undefined),
-        onLoadWorkerMessages: vi.fn().mockResolvedValue([]),
-        onOpenCitation: vi.fn()
+          agentId: 'ag-1',
+          runId: 'run-1',
+          toolName: 'run_shell',
+          args: { command: 'ls' },
+          status: 'pending' as const,
+          requestedAt: 100
+        }
+      ],
+      activeAgent: null,
+      resolvedPolicy: DEFAULT_EXECUTION_PERMISSION_POLICY,
+      onSelectAgent: vi.fn(),
+      onResolveApproval: vi.fn()
+    });
+    const mEnApproval = getMessages('en').approval;
+    const appTree1 = approvalHarness.render();
+    const argsBtn1 = findElement(appTree1, (el) => el.type === 'button' && el.props['aria-expanded'] !== undefined && JSON.stringify(el.props.children).includes(mEnApproval.argsToggle));
+    const noteBtn1 = findElement(appTree1, (el) => el.type === 'button' && el.props['aria-expanded'] !== undefined && JSON.stringify(el.props.children).includes(mEnApproval.addNote));
+    expect(argsBtn1?.props['aria-expanded']).toBe(false);
+    expect(noteBtn1?.props['aria-expanded']).toBe(false);
+    (argsBtn1!.props['onClick'] as () => void)();
+    (noteBtn1!.props['onClick'] as () => void)();
+    const appTree2 = approvalHarness.render();
+    const argsBtn2 = findElement(appTree2, (el) => el.type === 'button' && el.props['aria-expanded'] !== undefined && JSON.stringify(el.props.children).includes(mEnApproval.argsToggle));
+    const noteBtn2 = findElement(appTree2, (el) => el.type === 'button' && el.props['aria-expanded'] !== undefined && JSON.stringify(el.props.children).includes(mEnApproval.hideNote));
+    expect(argsBtn2?.props['aria-expanded']).toBe(true);
+    expect(noteBtn2?.props['aria-expanded']).toBe(true);
+
+    // 20c. P1-2 (`FileTreeSidebar`, `ProjectTreeSection`, `FileExplorerPane`, `DevicesSection`, `WorkbenchSubChatPane`): prototype-key dirs/projects/files/platforms/msgIds render & toggle cleanly
+    const treeHarness = createHookHarness(FileTreeSidebar, {
+      locale: 'en' as const,
+      fileTree: [{ name: 'constructor', path: 'constructor', type: 'directory' as const, children: [] }],
+      treeLoading: false,
+      activeFilePath: null,
+      onOpenFile: vi.fn()
+    });
+    const dirBtn1 = findElement(treeHarness.render(), (el) => el.type === 'button' && el.props['aria-expanded'] !== undefined && JSON.stringify(el.props.children).includes('constructor'));
+    expect(dirBtn1?.props['aria-expanded']).toBe(false);
+    (dirBtn1!.props['onClick'] as () => void)();
+    const dirBtn2 = findElement(treeHarness.render(), (el) => el.type === 'button' && el.props['aria-expanded'] !== undefined && JSON.stringify(el.props.children).includes('constructor'));
+    expect(dirBtn2?.props['aria-expanded']).toBe(true);
+
+    const projTreeHtml = renderToStaticMarkup(
+      createElement(ProjectTreeSection, {
+        locale: 'en',
+        m: getMessages('en'),
+        projects: [{ projectId: 'constructor', name: 'CtorProj', workspaceRoot: '/ws/ctor', createdAt: 1 }],
+        pinnedProjectSet: new Set<string>(),
+        pinnedAgentSet: new Set<string>(),
+        collapsedProjects: {},
+        activeProjectId: 'constructor',
+        draftProjectId: null,
+        isStandaloneDraft: false,
+        collabGroups: [],
+        collabMembers: [],
+        getProjectAgents: () => [],
+        onAddProject: vi.fn(),
+        onSelectProject: vi.fn(),
+        onToggleCollapseProject: vi.fn(),
+        onCreateProjectAgent: vi.fn(),
+        onOpenProjectSettings: vi.fn(),
+        onOpenCollab: vi.fn(),
+        renderThreadRow: () => null
       })
     );
-    expect(swarmCtorHtml).toContain('Ctor Swarm');
-    r22Store.dispose();
+    expect(projTreeHtml).toContain('aria-expanded="true"');
+
+    const explorerHarness = createHookHarness(FileExplorerPane, {
+      locale: 'en' as const,
+      width: 720,
+      activeFilePath: 'constructor',
+      treeLoading: false,
+      copiedKey: null,
+      onCopyWithFeedback: vi.fn(),
+      onReloadFile: vi.fn(),
+      onRefreshTree: vi.fn(),
+      onOpenFileFromTree: vi.fn(),
+      onSaveScrollLine: vi.fn(),
+      onOpenCitation: vi.fn()
+    });
+    expect(isValidElement(explorerHarness.render())).toBe(true);
+
+    const devicesHtml = renderToStaticMarkup(
+      createElement(DevicesSection, {
+        locale: 'en',
+        m: getMessages('en'),
+        status: {
+          connected: true,
+          authenticated: true,
+          syncEnabled: true,
+          e2eeUnlocked: true,
+          hostRelayEnabled: false,
+          deviceId: 'dev-1',
+          onlineDevices: []
+        } as unknown as CloudConnectionStatus,
+        sortedDevices: [
+          {
+            deviceId: 'dev-1',
+            name: 'Weird Host',
+            platform: 'constructor' as unknown as 'macos',
+            online: true,
+            isHostNode: false,
+            activeRunCount: 0,
+            engines: [],
+            lastSeenAt: 100
+          }
+        ],
+        deviceNameDraft: 'Weird Host',
+        deviceNameDirty: false,
+        updatingHostRelay: false,
+        revokingDeviceId: null,
+        hasSetHostRelay: false,
+        hasRevokeDevice: false,
+        onDeviceNameChange: vi.fn(),
+        onSaveDeviceName: vi.fn(),
+        onToggleHostRelay: vi.fn(),
+        onRevokeDevice: vi.fn()
+      })
+    );
+    expect(devicesHtml).toContain('constructor');
+    expect(devicesHtml).not.toContain('function Object');
+
+    const subChatHarness = createHookHarness(WorkbenchSubChatPane, {
+      locale: 'en' as const,
+      agentId: 'ag-1',
+      messages: [
+        { id: 'constructor', role: 'assistant' as const, text: 'Answer', thinking: 'Secret reasoning', createdAt: 1 }
+      ],
+      busy: false,
+      onSendSideChat: vi.fn().mockResolvedValue(undefined),
+      onInsertToMain: vi.fn(),
+      onOpenCitation: vi.fn()
+    });
+    const thinkBtn1 = findElement(subChatHarness.render(), (el) => el.type === 'button' && el.props['aria-expanded'] !== undefined);
+    expect(thinkBtn1?.props['aria-expanded']).toBe(false);
+    (thinkBtn1!.props['onClick'] as () => void)();
+    const thinkBtn2 = findElement(subChatHarness.render(), (el) => el.type === 'button' && el.props['aria-expanded'] !== undefined);
+    expect(thinkBtn2?.props['aria-expanded']).toBe(true);
+
+    // 20d. P1-4 (`formatTrustDomainOption`): `enterprise_lan` description matches protocol (`['public', 'internal', 'confidential']`)
+    expect(formatTrustDomainOption('enterprise_lan', 'zh-CN').description).toContain('机密');
+    expect(formatTrustDomainOption('enterprise_lan', 'zh-CN').description).not.toContain('屏蔽');
+    expect(formatTrustDomainOption('enterprise_lan', 'en').description.toLowerCase()).toContain('confidential knowledge allowed');
+    expect(formatTrustDomainOption('enterprise_lan', 'en').description.toLowerCase()).not.toContain('blocked');
+
+    // 20e. P2-2 (`computeThreadHandoffDisplay`): When `activeAgentEngineType` is `undefined`, ACP history without `modelId` does NOT borrow `activeAgentModelId`!
+    const undefEngineHandoff = computeThreadHandoffDisplay({
+      messages: [
+        { id: 'ue-u1', projectId: 'p1', agentId: 'a1', role: 'user', kind: 'chat', turn: 1, text: 'q1', createdAt: 10 },
+        { id: 'ue-a1', projectId: 'p1', agentId: 'a1', role: 'assistant', kind: 'chat', turn: 1, text: 'a1', originEngineType: 'acp:codex', createdAt: 11 }
+      ],
+      locale: 'en',
+      activeAgentEngineType: undefined,
+      activeAgentModelId: 'gpt-5',
+      enabledModels: directModels,
+      models: []
+    });
+    expect(undefEngineHandoff.attributionLabelByMsgId.get('ue-a1')).toBe('Codex');
   });
 });

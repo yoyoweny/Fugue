@@ -12,6 +12,7 @@ import {
 } from '@phosphor-icons/react';
 import type { WorkspaceGitDiffRpcResult, WorkspaceTreeEntry } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
+import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import { MarkdownContent } from '../MarkdownContent';
 import { FileCodeViewer } from './FileCodeViewer';
 import { FileTreeSidebar } from './FileTreeSidebar';
@@ -66,7 +67,7 @@ export function FileExplorerPane({
     filesTreeUserPref !== null ? filesTreeUserPref : !activeFilePath || width >= 520;
   const activeIsMarkdown = isMarkdownFile(activeFilePath ?? undefined);
   const showMarkdownSource = activeFilePath
-    ? Boolean(markdownSourceModeByPath[activeFilePath])
+    ? Boolean(ownRecordGet(markdownSourceModeByPath, activeFilePath))
     : false;
   const activeBreadcrumbParts = activeFilePath ? activeFilePath.split('/') : [];
 
@@ -103,10 +104,9 @@ export function FileExplorerPane({
             <button
               type="button"
               onClick={() =>
-                setMarkdownSourceModeByPath((prev) => ({
-                  ...prev,
-                  [activeFilePath]: !prev[activeFilePath]
-                }))
+                setMarkdownSourceModeByPath((prev) =>
+                  withOwnRecordValue(prev, activeFilePath, !ownRecordGet(prev, activeFilePath))
+                )
               }
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
             >

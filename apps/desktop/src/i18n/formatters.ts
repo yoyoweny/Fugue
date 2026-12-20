@@ -137,7 +137,7 @@ export function formatTrustDomainOption(
       case 'enterprise_lan':
         return {
           label: '内网私有部署',
-          description: '允许访问内部与公开文档，自动屏蔽机密文档'
+          description: '企业内网部署，允许访问含机密在内的全部知识库文档'
         };
       case 'external_bridge':
         return {
@@ -161,7 +161,7 @@ export function formatTrustDomainOption(
     case 'enterprise_lan':
       return {
         label: 'Private LAN',
-        description: 'Internal and public knowledge allowed; confidential blocked'
+        description: 'Private LAN deployment — confidential knowledge allowed'
       };
     case 'external_bridge':
       return {

@@ -7,7 +7,7 @@ import type {
   SessionExtractFileAttachmentRpcResult
 } from '@fugue/protocol';
 import { pickChatAttachments } from '../../services/desktop-bridge';
-import { ownRecordGet, setOwnRecordValue } from '../../state/helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, setOwnRecordValue, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import { inferFormatFromFileName } from '../../state/store-helpers';
 import type { NewChatDraftState, PersistedUnsentAttachments } from '../../state/workbench-store';
 import {
@@ -67,7 +67,7 @@ export function useComposerDraftState({
       if (persistedAttachmentsByKey) {
         for (const [k, v] of Object.entries(persistedAttachmentsByKey)) {
           if (v.images && v.images.length > 0) {
-            seed[k] = v.images;
+            setOwnRecordValue(seed, k, v.images);
           }
         }
       }
@@ -134,21 +134,16 @@ export function useComposerDraftState({
   const setDraftForKey = useCallback(
     (targetKey: string, next: string | ((prev: string) => string)) => {
       setDraftsByKey((prev) => {
-        const current = prev[targetKey] ?? '';
+        const current = ownRecordGet(prev, targetKey) ?? '';
         const resolved = typeof next === 'function' ? next(current) : next;
         if (resolved === current) {
           return prev;
         }
         onPersistDraft?.(targetKey, resolved);
         if (resolved.length === 0) {
-          if (!(targetKey in prev)) {
-            return prev;
-          }
-          const copy = { ...prev };
-          delete copy[targetKey];
-          return copy;
+          return omitRecordKey(prev, targetKey);
         }
-        return { ...prev, [targetKey]: resolved };
+        return withOwnRecordValue(prev, targetKey, resolved);
       });
     },
     [onPersistDraft]
@@ -165,23 +160,17 @@ export function useComposerDraftState({
       next: ChatImageAttachment[] | ((prev: ChatImageAttachment[]) => ChatImageAttachment[])
     ) => {
       setAttachmentsByKey((prev) => {
-        const current = prev[targetKey] ?? [];
+        const current = ownRecordGet(prev, targetKey) ?? [];
         const resolved = typeof next === 'function' ? next(current) : next;
+        const currentFiles = ownRecordGet(fileAttachmentsByKeyRef.current, targetKey);
         onPersistAttachments?.(targetKey, {
           ...(resolved.length > 0 ? { images: resolved } : {}),
-          ...((fileAttachmentsByKeyRef.current[targetKey]?.length ?? 0) > 0
-            ? { files: fileAttachmentsByKeyRef.current[targetKey] }
-            : {})
+          ...(currentFiles && currentFiles.length > 0 ? { files: currentFiles } : {})
         });
         if (resolved.length === 0) {
-          if (!(targetKey in prev)) {
-            return prev;
-          }
-          const copy = { ...prev };
-          delete copy[targetKey];
-          return copy;
+          return omitRecordKey(prev, targetKey);
         }
-        return { ...prev, [targetKey]: resolved };
+        return withOwnRecordValue(prev, targetKey, resolved);
       });
     },
     [onPersistAttachments]
@@ -199,23 +188,17 @@ export function useComposerDraftState({
       next: ChatFileAttachment[] | ((prev: ChatFileAttachment[]) => ChatFileAttachment[])
     ) => {
       setFileAttachmentsByKey((prev) => {
-        const current = prev[targetKey] ?? [];
+        const current = ownRecordGet(prev, targetKey) ?? [];
         const resolved = typeof next === 'function' ? next(current) : next;
+        const currentImages = ownRecordGet(attachmentsByKeyRef.current, targetKey);
         onPersistAttachments?.(targetKey, {
-          ...((attachmentsByKeyRef.current[targetKey]?.length ?? 0) > 0
-            ? { images: attachmentsByKeyRef.current[targetKey] }
-            : {}),
+          ...(currentImages && currentImages.length > 0 ? { images: currentImages } : {}),
           ...(resolved.length > 0 ? { files: resolved } : {})
         });
         if (resolved.length === 0) {
-          if (!(targetKey in prev)) {
-            return prev;
-          }
-          const copy = { ...prev };
-          delete copy[targetKey];
-          return copy;
+          return omitRecordKey(prev, targetKey);
         }
-        return { ...prev, [targetKey]: resolved };
+        return withOwnRecordValue(prev, targetKey, resolved);
       });
     },
     [onPersistAttachments]

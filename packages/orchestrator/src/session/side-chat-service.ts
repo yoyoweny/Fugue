@@ -74,13 +74,29 @@ export async function runAgentSideChat(
     ? existingSession.messages
     : filterMessagesByEngineOrigin(existingSession.messages, 'native');
   const sideAllowedTiers = deps.resolveAllowedTiers(project.projectId, agent.agentId, model);
-  const sanitizedParent = sanitizeMessagesForModelClearance({
-    messages: eligibleParentMessages,
+  const now = deps.nowFn();
+  const maxParentTurn = eligibleParentMessages.reduce((max, m) => Math.max(max, m.turnIndex), 0);
+  const rawHistoryMessages: CanonicalMessage[] = [];
+  for (const item of params.history ?? []) {
+    const text = item.text.trim();
+    if (text.length === 0) continue;
+    rawHistoryMessages.push({
+      id: `side_${rawHistoryMessages.length + 1}`,
+      role: item.role,
+      turnIndex: maxParentTurn + rawHistoryMessages.length + 1,
+      blocks: [{ type: 'text', text }],
+      createdAt: now
+    });
+  }
+  const combinedSanitized = sanitizeMessagesForModelClearance({
+    messages: [...eligibleParentMessages, ...rawHistoryMessages],
     allowedTiers: sideAllowedTiers,
     activeModelId: model.id,
     docClearances: existingSession.observedDocClearance,
     lineageClearances: existingSession.observedLineageClearance
   }).messages;
+  const sanitizedParent = combinedSanitized.slice(0, eligibleParentMessages.length);
+  const sanitizedHistory = combinedSanitized.slice(eligibleParentMessages.length);
   const recentParentTurns = sanitizedParent.slice(-8);
 
   const snapshotLines: string[] = [];
@@ -125,24 +141,11 @@ export async function runAgentSideChat(
     );
   }
 
-  const now = deps.nowFn();
-  const canonicalMessages: CanonicalMessage[] = [];
-  let turnIndex = 0;
-
-  for (const item of params.history ?? []) {
-    const text = item.text.trim();
-    if (text.length === 0) continue;
-    turnIndex += 1;
-    canonicalMessages.push({
-      id: `side_${turnIndex}`,
-      role: item.role,
-      turnIndex,
-      blocks: [{ type: 'text', text }],
-      createdAt: now
-    });
-  }
-
-  turnIndex += 1;
+  const canonicalMessages: CanonicalMessage[] = sanitizedHistory.map((msg, idx) => ({
+    ...msg,
+    turnIndex: idx + 1
+  }));
+  const turnIndex = canonicalMessages.length + 1;
   canonicalMessages.push({
     id: `side_${turnIndex}`,
     role: 'user',

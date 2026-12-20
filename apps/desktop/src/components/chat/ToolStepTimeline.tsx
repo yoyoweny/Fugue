@@ -3,6 +3,7 @@ import { CaretDown, CaretRight, Check, CircleNotch, XCircle } from '@phosphor-ic
 import { groupToolItems } from '@fugue/client-core';
 import type { PersistedToolStep, ToolGroupPart } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale, type Messages } from '../../i18n';
+import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import {
   MAX_COLLAPSED_TOOL_OUTPUT_LINES,
   countDiffChanges,
@@ -188,7 +189,7 @@ function ToolGroupView({ group, groupSteps, locale, m }: ToolGroupViewProps) {
   }, [defaultOpen]);
 
   const toggleStep = (key: string) => {
-    setExpandedSteps((prev) => ({ ...prev, [key]: !prev[key] }));
+    setExpandedSteps((prev) => withOwnRecordValue(prev, key, !ownRecordGet(prev, key)));
   };
 
   if (groupSteps.length === 1 && !group.collapsedByDefault) {
@@ -207,7 +208,7 @@ function ToolGroupView({ group, groupSteps, locale, m }: ToolGroupViewProps) {
           stepKey={onlyKey}
           locale={locale}
           m={m}
-          isStepOpen={Boolean(expandedSteps[onlyKey])}
+          isStepOpen={Boolean(ownRecordGet(expandedSteps, onlyKey))}
           onToggle={toggleStep}
         />
       </ul>
@@ -262,7 +263,7 @@ function ToolGroupView({ group, groupSteps, locale, m }: ToolGroupViewProps) {
                 stepKey={stepKey}
                 locale={locale}
                 m={m}
-                isStepOpen={Boolean(expandedSteps[stepKey])}
+                isStepOpen={Boolean(ownRecordGet(expandedSteps, stepKey))}
                 onToggle={toggleStep}
               />
             );

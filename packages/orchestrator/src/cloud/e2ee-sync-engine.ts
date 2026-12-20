@@ -370,23 +370,23 @@ export class CloudE2eeSyncEngine {
       const isEmptyHigherSeq = uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq;
       if (hasLeadingOrInternalGap || isEmptyHigherSeq) {
         await this.pullAndApplyDeltasInternal().catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
-        await this.persistDeltaSyncMetadata();
+        await this.persistDeltaSyncMetadata({ includeKeyMeta: true });
         return;
       }
       const { hasRetryableFailure } = await this.applyBatch(items, events);
       if (hasRetryableFailure) {
         this.deps.setLastError('CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED');
-        await this.persistDeltaSyncMetadata();
+        await this.persistDeltaSyncMetadata({ includeKeyMeta: true });
         return;
       }
       if (maxSeq !== undefined && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq && maxSeq < frame.latestSeq) {
         if (maxSeq > meta.syncCursorSeq) meta.syncCursorSeq = maxSeq;
-        await this.persistDeltaSyncMetadata();
+        await this.persistDeltaSyncMetadata({ includeKeyMeta: true });
         await this.pullAndApplyDeltasInternal().catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
       } else if (typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq) {
         meta.syncCursorSeq = frame.latestSeq;
       }
-      await this.persistDeltaSyncMetadata();
+      await this.persistDeltaSyncMetadata({ includeKeyMeta: true });
     }).catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
   }
 }

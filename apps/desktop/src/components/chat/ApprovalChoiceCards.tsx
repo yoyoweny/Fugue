@@ -14,7 +14,7 @@ import type {
   ProjectWorkspace
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
-import { ownRecordGet } from '../../state/helpers/preferences-storage';
+import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import type { PendingToolApproval } from '../../state/workbench-types';
 import { resolveInteractionScopedKey } from '../../state/store-helpers';
 import {
@@ -225,7 +225,9 @@ export function ApprovalCardsList({
             <button
               type="button"
               aria-expanded={argsOpen}
-              onClick={() => setArgsOpenByKey((prev) => ({ ...prev, [key]: !prev[key] }))}
+              onClick={() =>
+                setArgsOpenByKey((prev) => withOwnRecordValue(prev, key, !ownRecordGet(prev, key)))
+              }
               className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
             >
               {argsOpen ? (
@@ -331,7 +333,9 @@ export function ApprovalCardsList({
             <button
               type="button"
               aria-expanded={noteOpen}
-              onClick={() => setNoteOpenByKey((prev) => ({ ...prev, [key]: !prev[key] }))}
+              onClick={() =>
+                setNoteOpenByKey((prev) => withOwnRecordValue(prev, key, !ownRecordGet(prev, key)))
+              }
               className="rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
             >
               {noteOpen ? m.approval.hideNote : m.approval.addNote}
@@ -350,7 +354,9 @@ export function ApprovalCardsList({
               aria-label={m.approval.notePlaceholder}
               placeholder={m.approval.notePlaceholder}
               value={feedbackValue}
-              onChange={(e) => setFeedbackByKey((prev) => ({ ...prev, [key]: e.target.value }))}
+              onChange={(e) =>
+                setFeedbackByKey((prev) => withOwnRecordValue(prev, key, e.target.value))
+              }
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
