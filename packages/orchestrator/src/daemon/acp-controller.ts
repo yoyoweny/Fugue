@@ -17,6 +17,22 @@ import type { AgentSessionHost } from '../session-host.js';
 import { toAcpBridgeMetadata } from './bridge-configurator.js';
 import type { DaemonAcpBridgeFactory } from './types.js';
 
+function mergeProcessEnv(overrides?: Record<string, string>): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...process.env };
+  if (!overrides) return merged;
+  for (const [k, v] of Object.entries(overrides)) {
+    if (k.toLowerCase() === 'path') {
+      for (const existingKey of Object.keys(merged)) {
+        if (existingKey.toLowerCase() === 'path' && existingKey !== k) {
+          delete merged[existingKey];
+        }
+      }
+    }
+    merged[k] = v;
+  }
+  return merged;
+}
+
 export function createDaemonAcpController(deps: {
   runtimeSettings: RuntimeSettingsStore;
   sessionHost: AgentSessionHost;
@@ -43,8 +59,9 @@ export function createDaemonAcpController(deps: {
           (!probeNow ? cfg.lastKnownDetail : undefined) ??
           status.detail ??
           cfg.lastKnownDetail);
-    const knownBlocked =
-      cachedDiag !== undefined
+    const knownBlocked = probeNow
+      ? cachedDiag !== undefined && cachedDiag.status !== 'available'
+      : cachedDiag !== undefined
         ? cachedDiag.status !== 'available'
         : cfg.lastKnownStatus !== undefined && cfg.lastKnownStatus !== 'ready';
     const effectiveAvailable = effectiveEnabled
@@ -117,7 +134,7 @@ export function createDaemonAcpController(deps: {
           },
           {
             probe: true,
-            ...(cfg.env ? { env: { ...process.env, ...cfg.env } } : {})
+            ...(cfg.env ? { env: mergeProcessEnv(cfg.env) } : {})
           }
         );
         cachedDiagnostics.set(cfg.engineType, diag);
@@ -206,14 +223,43 @@ export function createDaemonAcpController(deps: {
       const bridgeInstance = deps.acpBridgeFactory(saved);
       deps.sessionHost.registerBridge(bridgeInstance, toAcpBridgeMetadata(saved));
       deps.sessionHost.setBridgeFallbackModelId(saved.engineType, saved.fallbackModelId ?? null);
-      const descriptor = await toAcpAgentDescriptor(saved, params.probeNow !== false);
       if (params.probeNow !== false) {
-        await deps.runtimeSettings.recordStoredAcpAgentProbe(
-          saved.id,
-          descriptor.available ? 'ready' : 'error',
-          descriptor.detail
-        );
+        const liveBridge = await deps.sessionHost.probeBridgeStatus(saved.engineType, true);
+        const shouldDiagnose =
+          deps.diagnoseHealth !== undefined ||
+          !liveBridge.available ||
+          saved.lastKnownStatus === 'auth_required';
+        if (shouldDiagnose) {
+          const diag = await diagnoseHealth(
+            { presetId: saved.presetId, displayName: saved.displayName, command: saved.command },
+            { probe: true, ...(saved.env ? { env: mergeProcessEnv(saved.env) } : {}) }
+          );
+          cachedDiagnostics.set(saved.engineType, diag);
+          const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
+          const isReady = diag.status === 'available';
+          await deps.runtimeSettings.recordStoredAcpAgentProbe(saved.id, persistedStatus, diag.detail);
+          deps.sessionHost.setBridgeKnownAvailability(saved.engineType, isReady);
+          const refreshedCfg: StoredAcpAgentConfig = {
+            ...saved,
+            lastKnownStatus: persistedStatus,
+            ...(diag.detail !== undefined ? { lastKnownDetail: diag.detail } : {})
+          };
+          const descriptor = await toAcpAgentDescriptor(refreshedCfg, false);
+          deps.onCapabilitiesChanged();
+          return { ...descriptor, available: isReady, ...(diag.detail ? { detail: diag.detail } : {}) };
+        }
+        await deps.runtimeSettings.recordStoredAcpAgentProbe(saved.id, 'ready', liveBridge.detail);
+        deps.sessionHost.setBridgeKnownAvailability(saved.engineType, true);
+        const refreshedCfg: StoredAcpAgentConfig = {
+          ...saved,
+          lastKnownStatus: 'ready',
+          ...(liveBridge.detail !== undefined ? { lastKnownDetail: liveBridge.detail } : {})
+        };
+        const descriptor = await toAcpAgentDescriptor(refreshedCfg, false);
+        deps.onCapabilitiesChanged();
+        return descriptor;
       }
+      const descriptor = await toAcpAgentDescriptor(saved, false);
       deps.onCapabilitiesChanged();
       return descriptor;
     },

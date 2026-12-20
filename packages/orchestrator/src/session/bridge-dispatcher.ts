@@ -182,6 +182,22 @@ export async function executeBridgeRun(
       if (persistedHandle.invalidatedHandle) shouldEvictWarmSession = true;
     }
   };
+  let bridgeStateCardPersisted = false;
+  const persistBridgeStateCardOnce = async (): Promise<void> => {
+    if (bridgeStateCardPersisted || session.messages.length === 0) return;
+    bridgeStateCardPersisted = true;
+    const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
+    const stateCardModelId = plannedDispatch?.observedState.currentModelId ?? agent.modelId;
+    await updateDeterministicStateCard({
+      projectId: project.projectId, agentId: agent.agentId, workspaceRoot: effectiveWorkspaceRoot,
+      messages: session.messages, anchors: deps.anchors,
+      ...(activePlan !== undefined ? { activePlan } : {}),
+      currentEngineType: engineType,
+      ...(finalizedPreviousEngine !== undefined ? { previousEngineType: finalizedPreviousEngine } : {}),
+      ...(stateCardModelId ? { currentModelId: stateCardModelId } : {}),
+      now: deps.nowFn()
+    }).catch(() => {});
+  };
 
   try {
     if (deps.enableBridgeFallbackToNative && !controller.signal.aborted) {
@@ -232,9 +248,7 @@ export async function executeBridgeRun(
         }
         const failure =
           'error' in env
-            ? classifyBridgeFailure(
-                env.error instanceof Error ? env.error.message : String(env.error)
-              )
+            ? classifyBridgeFailure(env.error instanceof Error ? env.error.message : String(env.error))
             : env.payload.type === 'run.finished' && env.payload.status === 'failed'
               ? classifyBridgeFailure(env.payload.error ?? '')
               : undefined;
@@ -287,8 +301,9 @@ export async function executeBridgeRun(
           bridgeTokensDelta =
             payload.totalUsage.inputTokens + payload.totalUsage.cacheReadTokens +
             payload.totalUsage.cacheWriteTokens + payload.totalUsage.outputTokens;
-          // Persist canonical transcript BEFORE emitting `run.finished` so observers never race.
+          // Persist canonical transcript & StateCard BEFORE emitting `run.finished` so Cloud Sync observers never race.
           finalizeTranscriptOnce(payload.status);
+          if (payload.status === 'completed') await persistBridgeStateCardOnce();
         }
         await record(persistedPayload, env.timestamp, env.groupId);
         if (payload.type === 'run.finished') break;
@@ -315,7 +330,7 @@ export async function executeBridgeRun(
         type: 'run.finished',
         status: 'failed',
         totalUsage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
-        error: `Bridge (${engineType}) stream ended unexpectedly without a terminal run.finished event.`
+        error: `Local CLI agent (${engineType}) stream ended unexpectedly without a terminal completion event.`
       });
     }
     if (retry) {
@@ -364,18 +379,8 @@ export async function executeBridgeRun(
         await deps.evictBridgeSessions?.(agent.agentId, engineType).catch(() => {});
         await bridge?.evictSession?.(agent.agentId).catch(() => {});
       }
-      if (effectiveTerminalStatus === 'completed' && session.messages.length > 0) {
-        const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
-        const stateCardModelId = plannedDispatch?.observedState.currentModelId ?? agent.modelId;
-        await updateDeterministicStateCard({
-          projectId: project.projectId, agentId: agent.agentId, workspaceRoot: effectiveWorkspaceRoot,
-          messages: session.messages, anchors: deps.anchors,
-          ...(activePlan !== undefined ? { activePlan } : {}),
-          currentEngineType: engineType,
-          ...(finalizedPreviousEngine !== undefined ? { previousEngineType: finalizedPreviousEngine } : {}),
-          ...(stateCardModelId ? { currentModelId: stateCardModelId } : {}),
-          now: deps.nowFn()
-        }).catch(() => {});
+      if (effectiveTerminalStatus === 'completed') {
+        await persistBridgeStateCardOnce();
       }
     }
     if (!endedPaused && !nativeCompleted) {

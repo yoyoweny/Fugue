@@ -49,6 +49,10 @@ export interface PlannedBridgeDispatch {
   readonly dispatchParams: ExtendedBridgeDispatchParams;
   readonly observedState: ObservedAcpTurnState;
   readonly fromModelId?: string;
+  readonly fromEngine?: AgentEngineType;
+  readonly targetEngine: BridgedAgentEngineType;
+  readonly targetModelId?: string;
+  readonly shareCrossEngineMemory: boolean;
   readonly latestRemoteCloudSeq: number;
   readonly plannedHandoffMode: CrossEngineHandoffMode;
   readonly plannedHandoff?: CrossEngineContextHandoff;
@@ -90,10 +94,7 @@ function extractDesiredConfigOptions(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function applyObservedUpdate(
-  observed: ObservedAcpTurnState,
-  update: AcpBridgeSessionStateUpdate
-): void {
+function applyObservedUpdate(observed: ObservedAcpTurnState, update: AcpBridgeSessionStateUpdate): void {
   if (update.transportKind !== undefined) observed.transportKind = update.transportKind;
   if (update.acpSessionId !== undefined) observed.acpSessionId = update.acpSessionId;
   if (update.cwd !== undefined) observed.cwd = update.cwd;
@@ -104,9 +105,7 @@ function applyObservedUpdate(
   if (update.capabilities !== undefined) observed.capabilities = update.capabilities;
   if (update.effectiveHandoffMode !== undefined) {
     observed.effectiveHandoffMode = update.effectiveHandoffMode;
-    if (update.effectiveHandoffMode === 'reuse_warm' && update.effectiveHandoff === undefined) {
-      observed.effectiveHandoff = undefined;
-    }
+    if (update.effectiveHandoffMode === 'reuse_warm' && update.effectiveHandoff === undefined) observed.effectiveHandoff = undefined;
   }
   if (update.effectiveHandoff !== undefined) observed.effectiveHandoff = update.effectiveHandoff;
   if (update.promptDispatched !== undefined) observed.promptDispatched = update.promptDispatched;
@@ -115,11 +114,8 @@ function applyObservedUpdate(
 }
 
 export async function planBridgeHandoffAndSessionHint(params: {
-  orchestrator: LocalWorkspaceOrchestrator;
-  bridges: SessionBridgeRegistry;
-  bridge: SessionBridge;
-  engineType: BridgedAgentEngineType;
-  context: RunContext;
+  orchestrator: LocalWorkspaceOrchestrator; bridges: SessionBridgeRegistry; bridge: SessionBridge;
+  engineType: BridgedAgentEngineType; context: RunContext;
   scope: { projectId: string; agentId: string; runId: string; groupId?: string };
   effectiveReasoningEffort?: ExtendedBridgeDispatchParams['reasoningEffort'];
   getPermissionPolicy?: () => ExecutionPermissionPolicy;
@@ -151,14 +147,21 @@ export async function planBridgeHandoffAndSessionHint(params: {
 
   const isAcpEngine = engineType.startsWith('acp:');
   const handle = orchestrator.store.getEngineHandle(agent.agentId, engineType);
-  const latestPriorTurn = priorCanonicalMessages.reduce((m, msg) => Math.max(m, msg.turnIndex), 0);
-  const lastPriorAssistant = [...priorCanonicalMessages].reverse().find((m) => m.role === 'assistant');
-  const fromEngine: AgentEngineType | undefined =
-    session.lastEngineType ??
-    (lastPriorAssistant?.originEngineType === 'direct' ? 'native' : lastPriorAssistant?.originEngineType);
+  const shareCrossEngineMemory = getGeneralPreferences?.().shareCrossEngineMemory ?? true;
+  const projectionMessages = shareCrossEngineMemory
+    ? priorCanonicalMessages
+    : filterSameEngineProjectionMessages(priorCanonicalMessages, engineType);
+  const effectivePriorMessages = shareCrossEngineMemory ? priorCanonicalMessages : projectionMessages;
+  const latestPriorTurn = effectivePriorMessages.reduce((m, msg) => Math.max(m, msg.turnIndex), 0);
+  const lastPriorAssistant = [...effectivePriorMessages].reverse().find((m) => m.role === 'assistant');
+  const fromEngine: AgentEngineType | undefined = shareCrossEngineMemory
+    ? (session.lastEngineType ??
+      (lastPriorAssistant?.originEngineType === 'direct' ? 'native' : lastPriorAssistant?.originEngineType))
+    : lastPriorAssistant
+      ? engineType
+      : undefined;
   const fromModelId = lastPriorAssistant?.originModelId;
 
-  const shareCrossEngineMemory = getGeneralPreferences?.().shareCrossEngineMemory ?? true;
   const memoryMount: AcpMemoryMountPlan =
     isAcpEngine && planMemoryMcpMount
       ? await planMemoryMcpMount({
@@ -170,10 +173,8 @@ export async function planBridgeHandoffAndSessionHint(params: {
     project.projectId === GENERAL_WORKSPACE_PROJECT_ID
       ? orchestrator.store.getLatestAgentEventSeqByRunPrefix(project.projectId, agent.agentId, REMOTE_SYNC_EVENT_RUN_PREFIX)
       : 0;
-  const hasUninjectedCloudDelta = handle !== undefined && latestRemoteCloudSeq > handle.lastInjectedCloudSeq;
-  const projectionMessages = shareCrossEngineMemory
-    ? priorCanonicalMessages
-    : filterSameEngineProjectionMessages(priorCanonicalMessages, engineType);
+  const hasUninjectedCloudDelta =
+    shareCrossEngineMemory && handle !== undefined && latestRemoteCloudSeq > handle.lastInjectedCloudSeq;
 
   const sanitizeForTarget = (msgs: readonly CanonicalMessage[], card?: AnchoredStateCard) =>
     sanitizeHandoffInputs
@@ -212,28 +213,20 @@ export async function planBridgeHandoffAndSessionHint(params: {
   let contextHandoff: CrossEngineContextHandoff | undefined;
 
   if (isAcpEngine) {
-    const isWarm = bridge.hasWarmSession?.(agent.agentId, effectiveWorkspaceRoot) === true;
-    const handleMatchesWorkspace =
-      handle !== undefined &&
-      handle.cwd === effectiveWorkspaceRoot &&
-      handle.transportKind === 'acp' &&
-      Boolean(handle.acpSessionId);
-    const canReuseOrLoad = isWarm || handle?.capabilities?.loadSession === true;
+  const isWarm = bridge.hasWarmSession?.(agent.agentId, effectiveWorkspaceRoot) === true;
+  const handleMatchesWorkspace =
+    handle !== undefined && handle.cwd === effectiveWorkspaceRoot &&
+    handle.transportKind === 'acp' && Boolean(handle.acpSessionId);
+  const canReuseOrLoad = isWarm || handle?.capabilities?.loadSession === true;
 
     if (
-      handleMatchesWorkspace &&
-      !hasUninjectedCloudDelta &&
-      handle.lastSyncedTurn === latestPriorTurn &&
-      (isWarm || (handle.lastSyncedTurn > 0 && handle.capabilities?.loadSession === true))
+      handleMatchesWorkspace && !hasUninjectedCloudDelta && handle.lastSyncedTurn === latestPriorTurn &&
+      (isWarm || (shareCrossEngineMemory && handle.lastSyncedTurn > 0 && handle.capabilities?.loadSession === true))
     ) {
       plannedHandoffMode = 'reuse_warm';
     } else if (
-      shareCrossEngineMemory &&
-      priorCanonicalMessages.length > 0 &&
-      handleMatchesWorkspace &&
-      handle.lastSyncedTurn > 0 &&
-      (handle.lastSyncedTurn < latestPriorTurn || hasUninjectedCloudDelta) &&
-      canReuseOrLoad
+      shareCrossEngineMemory && priorCanonicalMessages.length > 0 && handleMatchesWorkspace &&
+      handle.lastSyncedTurn > 0 && (handle.lastSyncedTurn < latestPriorTurn || hasUninjectedCloudDelta) && canReuseOrLoad
     ) {
       const rawDeltaCard = await loadStateCard(project.projectId, agent.agentId).catch(() => undefined);
       const safeDelta = await sanitizeForTarget(priorCanonicalMessages, rawDeltaCard);
@@ -314,7 +307,12 @@ export async function planBridgeHandoffAndSessionHint(params: {
       ...(contextHandoff !== undefined ? { contextHandoff } : {}),
       ...(acpSession !== undefined ? { acpSession } : {})
     },
-    observedState, ...(fromModelId !== undefined ? { fromModelId } : {}),
+    observedState,
+    ...(fromModelId !== undefined ? { fromModelId } : {}),
+    ...(fromEngine !== undefined ? { fromEngine } : {}),
+    targetEngine: engineType,
+    ...(dispatchModel !== undefined ? { targetModelId: dispatchModel } : {}),
+    shareCrossEngineMemory,
     latestRemoteCloudSeq, plannedHandoffMode,
     ...(contextHandoff !== undefined ? { plannedHandoff: contextHandoff } : {}),
     priorHandleSyncTurn: handle?.lastSyncedTurn ?? 0
@@ -325,7 +323,14 @@ export function resolveBridgeHandoffSummary(
   planned: PlannedBridgeDispatch
 ): PersistedHandoffSummary | undefined {
   const effectiveMode = planned.observedState.effectiveHandoffMode ?? planned.plannedHandoffMode;
-  if (effectiveMode === 'reuse_warm') return undefined;
+  if (effectiveMode === 'reuse_warm' || !planned.shareCrossEngineMemory) return undefined;
+  const activeTargetModel = planned.observedState.currentModelId ?? planned.targetModelId;
+  if (
+    planned.fromEngine === planned.targetEngine &&
+    (!planned.fromModelId || !activeTargetModel || planned.fromModelId === activeTargetModel)
+  ) {
+    return undefined;
+  }
   const effectiveHandoff = planned.observedState.effectiveHandoff ?? planned.plannedHandoff;
   return effectiveHandoff ? buildPersistedHandoffSummary(effectiveHandoff, planned.fromModelId) : undefined;
 }

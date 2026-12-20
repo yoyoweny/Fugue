@@ -1,3 +1,4 @@
+import { isGenericEngineModelAlias } from '@fugue/client-core';
 import {
   normalizeReasoningEffort,
   resolveModelThinkingSupport,
@@ -20,23 +21,6 @@ export const ALL_BRIDGED_ENGINES: readonly BridgedAgentEngineType[] = [
   'bridge:opencode'
 ];
 
-const GENERIC_BRIDGE_MODEL_ALIASES = new Set<string>([
-  'codex-default',
-  'codex-cli',
-  'codex',
-  'dsh',
-  'gemini',
-  'opencode',
-  'opencode-default',
-  'opencode/default',
-  'claude-code',
-  'acp:claude-code',
-  'acp:codex',
-  'acp:gemini',
-  'acp:dsh',
-  'acp:opencode'
-]);
-
 const REASONING_EFFORT_RANK_ORDER: readonly Exclude<ExplicitReasoningEffort, 'none'>[] = [
   'minimal',
   'low',
@@ -53,24 +37,16 @@ export function isModelProfileLookup(
 }
 
 export function resolveBridgeDispatchModel(
-  _engineType: BridgedAgentEngineType,
+  engineType: BridgedAgentEngineType,
   modelId: string,
   configuredModel?: string
 ): string | undefined {
   const trimmed = modelId.trim();
-  if (
-    trimmed &&
-    !GENERIC_BRIDGE_MODEL_ALIASES.has(trimmed.toLowerCase()) &&
-    !trimmed.toLowerCase().startsWith('acp:custom:')
-  ) {
+  if (trimmed && !isGenericEngineModelAlias(engineType, trimmed)) {
     return trimmed;
   }
   const fallback = configuredModel?.trim();
-  if (
-    fallback &&
-    !GENERIC_BRIDGE_MODEL_ALIASES.has(fallback.toLowerCase()) &&
-    !fallback.toLowerCase().startsWith('acp:custom:')
-  ) {
+  if (fallback && !isGenericEngineModelAlias(engineType, fallback)) {
     return fallback;
   }
   return undefined;

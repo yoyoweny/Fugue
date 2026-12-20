@@ -1,3 +1,4 @@
+import { isGenericEngineModelAlias } from '@fugue/client-core';
 import type {
   AcpAgentDescriptor,
   AgentEngineType,
@@ -69,7 +70,7 @@ function formatDiffAttributionLabel(params: {
   const compactModel = discoveredName || formatCompactModelLabel(cleanModel);
   const isRedundant =
     !compactModel ||
-    cleanModel === engine ||
+    isGenericEngineModelAlias(engine, cleanModel) ||
     cleanModel === acpDesc?.id ||
     compactModel.toLowerCase() === engineName.toLowerCase();
   return isRedundant ? engineName : `${engineName} · ${compactModel}`;

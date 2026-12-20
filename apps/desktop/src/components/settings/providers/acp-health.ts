@@ -116,6 +116,23 @@ export function getAcpHealthBadgeMeta(
   }
 }
 
+function resolveAuthCommand(presetId: AcpPresetId | 'custom', command: string): string {
+  switch (presetId) {
+    case 'gemini':
+      return 'gemini auth';
+    case 'opencode':
+      return 'opencode auth login';
+    case 'claude-code':
+      return 'claude login';
+    case 'codex':
+      return 'codex login';
+    case 'dsh':
+      return 'dsh login';
+    default:
+      return `${command} login`;
+  }
+}
+
 export function getActionableAcpHint(
   health: AcpPresetHealthView,
   locale: EffectiveLocale
@@ -147,12 +164,13 @@ export function getActionableAcpHint(
   }
 
   if (health.status === 'auth_required') {
+    const authCmd = resolveAuthCommand(health.presetId, health.command);
     if (zh) {
-      return `登录提示：请在终端运行 \`${health.command} login\` 完成账号登录后，返回此处点击「重新检测」。`;
+      return `登录提示：请在终端运行 \`${authCmd}\` 完成账号登录后，返回此处点击「重新检测」。`;
     }
     return (
       customGuidance ||
-      `Run \`${health.command} login\` in your terminal to authenticate, then click Re-check.`
+      `Run \`${authCmd}\` in your terminal to authenticate, then click Re-check.`
     );
   }
 

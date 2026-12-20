@@ -17,20 +17,13 @@ import type { ProviderAuthErrorContext, RunContext } from './types.js';
  * full prefix replacement during Tier-2 history compaction.
  */
 export function createIncrementalMessageUpdater(params: {
-  orchestrator: LocalWorkspaceOrchestrator;
-  context: RunContext;
-  model: ModelProfile;
-  outboundPriorMessages: readonly CanonicalMessage[];
-  shareCrossEngineMemory?: boolean;
-  isolatedForeignHistory?: boolean;
+  orchestrator: LocalWorkspaceOrchestrator; context: RunContext; model: ModelProfile;
+  outboundPriorMessages: readonly CanonicalMessage[]; shareCrossEngineMemory?: boolean;
+  isolatedForeignHistory?: boolean; compactionState?: { compacted: boolean; coveredThroughTurn?: number };
 }): (updatedMessages: readonly CanonicalMessage[]) => void {
   const {
-    orchestrator,
-    context,
-    model,
-    outboundPriorMessages,
-    shareCrossEngineMemory = true,
-    isolatedForeignHistory = false
+    orchestrator, context, model, outboundPriorMessages,
+    shareCrossEngineMemory = true, isolatedForeignHistory = false, compactionState
   } = params;
   const { project, agent, session, runId, priorCanonicalMessages } = context;
   const priorLen = priorCanonicalMessages.length;
@@ -40,7 +33,8 @@ export function createIncrementalMessageUpdater(params: {
   let isolatedRunTailCursor = outboundBaseLen;
   let lastPersistedTotal = priorLen + (context.prePersistedUserMessageId ? 1 : 0);
   let prefixReplacedByCompaction = false;
-  let attachedNativeHandoff = false;
+  let attachedHandoffMsgId: string | undefined;
+  let upgradedCompactedHandoff = false;
 
   const relevantPrior = shareCrossEngineMemory ? priorCanonicalMessages : outboundPriorMessages;
   const priorAssistant = [...relevantPrior]
@@ -62,72 +56,98 @@ export function createIncrementalMessageUpdater(params: {
       priorAssistant.originModelId !== model.id
   );
 
-  const buildHandoffSummary = (compacted: boolean) =>
-    isCrossEngineSwitch
-      ? {
-          syncedTurnCount: Math.max(0, priorTurnCount),
-          fromEngineType: priorEngine,
-          ...(priorAssistant?.originModelId ? { fromModelId: priorAssistant.originModelId } : {}),
-          handoffMode: compacted ? ('full_projection' as const) : ('delta_catchup' as const)
-        }
-      : isSameEngineModelSwitch
-        ? {
-            syncedTurnCount: Math.max(0, priorTurnCount),
-            fromEngineType: priorEngine ?? ('native' as const),
-            fromModelId: priorAssistant!.originModelId,
-            handoffMode: 'reuse_warm' as const
-          }
-        : undefined;
+  const buildHandoffSummary = (compacted: boolean) => {
+    const didCompact = compacted || Boolean(compactionState?.compacted);
+    const turns = Math.max(0, compactionState?.coveredThroughTurn ?? priorTurnCount, priorTurnCount);
+    if (isCrossEngineSwitch) {
+      return {
+        syncedTurnCount: turns,
+        fromEngineType: priorEngine,
+        ...(priorAssistant?.originModelId ? { fromModelId: priorAssistant.originModelId } : {}),
+        handoffMode: didCompact ? ('full_projection' as const) : ('delta_catchup' as const)
+      };
+    }
+    if (isSameEngineModelSwitch) {
+      return {
+        syncedTurnCount: turns,
+        fromEngineType: priorEngine ?? ('native' as const),
+        fromModelId: priorAssistant!.originModelId,
+        handoffMode: didCompact ? ('full_projection' as const) : ('reuse_warm' as const)
+      };
+    }
+    return undefined;
+  };
+
+  const maybeUpgradeExistingHandoff = (): void => {
+    if (!compactionState?.compacted || upgradedCompactedHandoff || !attachedHandoffMsgId) return;
+    const idx = session.messages.findIndex((msg) => msg.id === attachedHandoffMsgId);
+    if (idx < 0) return;
+    const target = session.messages[idx];
+    if (!target?.handoffSummary || target.handoffSummary.handoffMode === 'full_projection') {
+      upgradedCompactedHandoff = true;
+      return;
+    }
+    const upgraded: CanonicalMessage = {
+      ...target,
+      handoffSummary: {
+        ...target.handoffSummary,
+        syncedTurnCount: Math.max(target.handoffSummary.syncedTurnCount, compactionState.coveredThroughTurn ?? 0),
+        handoffMode: 'full_projection'
+      }
+    };
+    session.messages[idx] = upgraded;
+    upgradedCompactedHandoff = true;
+    try {
+      orchestrator.store.appendOrUpdateAgentMessages({
+        projectId: project.projectId, agentId: agent.agentId, startIndex: idx,
+        messages: [upgraded], runId, modelId: model.id
+      });
+    } catch { /* best-effort */ }
+  };
 
   const annotateMessage = (m: CanonicalMessage, compacted: boolean): CanonicalMessage => {
     const summary = buildHandoffSummary(compacted);
     const attachHandoff =
-      m.role === 'assistant' &&
-      !attachedNativeHandoff &&
-      m.handoffSummary === undefined &&
-      summary !== undefined;
+      m.role === 'assistant' && !attachedHandoffMsgId && m.handoffSummary === undefined && summary !== undefined;
     if (attachHandoff) {
-      attachedNativeHandoff = true;
+      attachedHandoffMsgId = m.id;
+      if (summary.handoffMode === 'full_projection') upgradedCompactedHandoff = true;
     }
     return {
       ...m,
-      ...(m.role === 'assistant' && m.originEngineType === undefined
-        ? { originEngineType: 'native' as const }
-        : {}),
-      ...(m.role === 'assistant' && m.originModelId === undefined
-        ? { originModelId: model.id }
-        : {}),
+      ...(m.role === 'assistant' && m.originEngineType === undefined ? { originEngineType: 'native' as const } : {}),
+      ...(m.role === 'assistant' && m.originModelId === undefined ? { originModelId: model.id } : {}),
       ...(attachHandoff ? { handoffSummary: summary } : {}),
       blocks: m.blocks.map(cloneCanonicalBlock)
     };
   };
 
   return (updatedMessages) => {
+    maybeUpgradeExistingHandoff();
     // Isolated cross-engine history (`shareCrossEngineMemory: false`): append ONLY the newly
-    // produced Native run messages at `priorLen` so untouched foreign-engine history stays intact.
+    // produced Native run messages at `priorLen` and truncate cleanly on error/abort rollback.
     if (isolatedForeignHistory) {
-      const newFromRun = updatedMessages.slice(Math.max(outboundBaseLen, isolatedRunTailCursor));
-      if (newFromRun.length === 0) return;
+      const runDelta = Math.max(0, updatedMessages.length - outboundBaseLen);
+      const targetTotal = priorLen + runDelta;
+      const startOffset = Math.min(isolatedRunTailCursor, outboundBaseLen + runDelta);
+      const newFromRun = updatedMessages.slice(Math.max(outboundBaseLen, startOffset));
+      const appendAt = priorLen + Math.max(0, startOffset - outboundBaseLen);
+      if (session.messages.length > appendAt) session.messages.length = appendAt;
       const dirtyTail = newFromRun.map((m) => annotateMessage(m, false));
-      const appendAt = priorLen + (isolatedRunTailCursor - outboundBaseLen);
-      if (session.messages.length > appendAt) {
-        session.messages.length = appendAt;
-      }
-      session.messages.push(...dirtyTail);
+      if (dirtyTail.length > 0) session.messages.push(...dirtyTail);
       try {
-        orchestrator.store.appendOrUpdateAgentMessages({
-          projectId: project.projectId,
-          agentId: agent.agentId,
-          startIndex: appendAt,
-          messages: dirtyTail,
-          runId,
-          modelId: model.id
-        });
-      } catch {
-        // Best-effort persistence if agent/project was concurrently deleted.
-      }
+        if (dirtyTail.length > 0) {
+          orchestrator.store.appendOrUpdateAgentMessages({
+            projectId: project.projectId, agentId: agent.agentId, startIndex: appendAt,
+            messages: dirtyTail, runId, modelId: model.id
+          });
+        }
+        if (targetTotal < lastPersistedTotal) {
+          orchestrator.store.truncateAgentMessagesAfter({ agentId: agent.agentId, keepCount: targetTotal });
+        }
+      } catch { /* best-effort */ }
       isolatedRunTailCursor = Math.max(outboundBaseLen, updatedMessages.length - 1);
-      lastPersistedTotal = Math.max(lastPersistedTotal, priorLen + (updatedMessages.length - outboundBaseLen));
+      lastPersistedTotal = targetTotal;
       return;
     }
 
@@ -221,22 +241,15 @@ export interface NativeEventConsumptionResult {
  * provider auth errors, and records every event onto the orchestrator event log.
  */
 export async function consumeNativeRuntimeEvents(params: {
-  orchestrator: LocalWorkspaceOrchestrator;
-  interactions: InteractionRegistry;
-  preRegisteredApprovals?: Map<string, Promise<ApprovalDecision>>;
-  context: RunContext;
-  model: ModelProfile;
-  stream: AsyncIterable<EventEnvelope>;
+  orchestrator: LocalWorkspaceOrchestrator; interactions: InteractionRegistry;
+  preRegisteredApprovals?: Map<string, Promise<ApprovalDecision>>; context: RunContext;
+  model: ModelProfile; stream: AsyncIterable<EventEnvelope>;
   onProviderAuthError?: (context: ProviderAuthErrorContext) => void | Promise<void>;
+  beforeRecordRunFinished?: (status: 'completed' | 'aborted' | 'failed') => Promise<void>;
 }): Promise<NativeEventConsumptionResult> {
   const {
-    orchestrator,
-    interactions,
-    preRegisteredApprovals,
-    context,
-    model,
-    stream,
-    onProviderAuthError
+    orchestrator, interactions, preRegisteredApprovals, context,
+    model, stream, onProviderAuthError, beforeRecordRunFinished
   } = params;
   const { project, agent, runId, controller, groupId } = context;
 
@@ -313,6 +326,7 @@ export async function consumeNativeRuntimeEvents(params: {
         env.payload.totalUsage.cacheReadTokens +
         env.payload.totalUsage.cacheWriteTokens +
         env.payload.totalUsage.outputTokens;
+      await beforeRecordRunFinished?.(env.payload.status).catch(() => {});
     }
 
     if (

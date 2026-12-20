@@ -319,7 +319,7 @@ export async function* streamAcpInitializedSession(options: {
       if (parsedUsage) addUsage(totalUsage, parsedUsage);
 
       if (timedOut) {
-        await emitFinished('failed', false, `ACP bridge (${engineType}) timed out after ${timeoutMs}ms`);
+        await emitFinished('failed', false, `Local CLI agent (${engineType}) timed out after ${timeoutMs}ms`);
         return;
       }
 
@@ -361,7 +361,7 @@ export async function* streamAcpInitializedSession(options: {
       promptActive = false;
       clearCancelTimer();
       if (timedOut) {
-        await emitFinished('failed', false, `ACP bridge (${engineType}) timed out after ${timeoutMs}ms`);
+        await emitFinished('failed', false, `Local CLI agent (${engineType}) timed out after ${timeoutMs}ms`);
         return;
       }
       if (aborted || params.signal?.aborted) {

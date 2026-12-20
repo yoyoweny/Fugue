@@ -37,7 +37,9 @@ export function DaemonErrorView({
               role="alert"
               className="max-h-[200px] w-full overflow-auto rounded-xl bg-[var(--surface-code)] p-3.5 text-left font-mono text-[11.5px] leading-relaxed text-[var(--ink-secondary)] whitespace-pre-wrap break-words"
             >
-              {connectionNote}
+              {connectionNote.replace(/\bdaemon\b/gi, (match) =>
+                match[0] === 'D' ? 'Local engine' : 'local engine'
+              )}
             </pre>
           )}
           <button

@@ -193,6 +193,19 @@ export function sanitizeDraftState(raw: unknown): NewChatDraftState | null {
       ? rec.permissionMode
       : undefined;
 
+  let acpConfigOptions: Record<string, string> | undefined;
+  if (rec.acpConfigOptions && typeof rec.acpConfigOptions === 'object' && !Array.isArray(rec.acpConfigOptions)) {
+    const cleanOpts: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rec.acpConfigOptions as Record<string, unknown>)) {
+      if (k.trim() && typeof v === 'string' && v.trim()) {
+        cleanOpts[k.trim()] = v.trim();
+      }
+    }
+    if (Object.keys(cleanOpts).length > 0) {
+      acpConfigOptions = cleanOpts;
+    }
+  }
+
   return {
     projectId: typeof rec.projectId === 'string' && rec.projectId.trim() ? rec.projectId.trim() : null,
     baseBranch:
@@ -202,6 +215,7 @@ export function sanitizeDraftState(raw: unknown): NewChatDraftState | null {
     modelId,
     reasoningEffort,
     ...(permissionMode ? { permissionMode } : {}),
+    ...(acpConfigOptions ? { acpConfigOptions } : {}),
     ...(typeof rec.swarmMode === 'boolean' ? { swarmMode: rec.swarmMode } : {})
   };
 }

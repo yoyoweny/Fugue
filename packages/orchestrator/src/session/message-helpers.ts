@@ -69,6 +69,10 @@ export class InMemoryTier0AnchorStore implements Tier0AnchorStore {
   async clearStateCard(projectId: string, sessionId: string): Promise<void> {
     this.cards.delete(`${projectId}\0${sessionId}`);
   }
+
+  async deleteStateCard(projectId: string, sessionId: string): Promise<void> {
+    this.cards.delete(`${projectId}\0${sessionId}`);
+  }
 }
 
 export const NOOP_TRACE_RECORDER: TraceRecorder = {

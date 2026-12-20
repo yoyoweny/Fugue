@@ -83,6 +83,63 @@ export function getEngineDisplayName(engineType?: MessageOriginEngineType): stri
   return engineType;
 }
 
+const GENERIC_ENGINE_MODEL_ALIASES = new Set<string>([
+  'dsh',
+  'codex',
+  'claude-code',
+  'gemini',
+  'opencode',
+  'codex-default',
+  'codex-cli',
+  'opencode-default',
+  'opencode/default',
+  'acp:dsh',
+  'acp:claude-code',
+  'acp:codex',
+  'acp:gemini',
+  'acp:opencode',
+  'bridge:codex',
+  'bridge:opencode'
+]);
+
+/**
+ * Returns true when `modelId` is an empty or synthetic engine placeholder alias (e.g. `dsh`,
+ * `codex-default`, `acp:dsh`, `bridge:codex`) rather than a concrete upstream model ID.
+ */
+export function isGenericEngineModelAlias(
+  engineType?: MessageOriginEngineType,
+  modelId?: string
+): boolean {
+  const trimmed = modelId?.trim().toLowerCase() ?? '';
+  if (!trimmed) {
+    return true;
+  }
+  if (
+    GENERIC_ENGINE_MODEL_ALIASES.has(trimmed) ||
+    trimmed.startsWith('acp:') ||
+    trimmed.startsWith('bridge:')
+  ) {
+    return true;
+  }
+  if (engineType) {
+    const normEngine = engineType.toLowerCase();
+    if (trimmed === normEngine) {
+      return true;
+    }
+    if (normEngine.startsWith('acp:custom:')) {
+      const customId = normEngine.slice('acp:custom:'.length).trim();
+      if (customId && trimmed === customId) {
+        return true;
+      }
+    }
+    const display = getEngineDisplayName(engineType).trim().toLowerCase();
+    if (display && trimmed === display) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Formats a compact attribution label combining engine name and optional concrete model ID.
  */
@@ -98,7 +155,7 @@ export function formatEngineAttribution(
   if (!originEngineType || originEngineType === 'native' || originEngineType === 'direct') {
     return trimmedModel;
   }
-  if (trimmedModel.toLowerCase() === engineLabel.toLowerCase()) {
+  if (isGenericEngineModelAlias(originEngineType, trimmedModel)) {
     return engineLabel;
   }
   return `${engineLabel} · ${trimmedModel}`;

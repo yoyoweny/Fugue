@@ -280,11 +280,13 @@ export function useModelSelectionState(
           : 'default';
       // Per desktop-v1-spec §4: quiet mid-thread switch — no toast, no fake bubble;
       // the inline 1px handoff divider renders on the next turn from persisted backend metadata.
-      void onUpdateAgentConfig(activeAgent.agentId, {
-        engineType,
-        modelId,
-        reasoningEffort: nextEffort
-      });
+      void Promise.resolve(
+        onUpdateAgentConfig(activeAgent.agentId, {
+          engineType,
+          modelId,
+          reasoningEffort: nextEffort
+        })
+      ).catch(() => undefined);
     }
   };
 
@@ -317,14 +319,16 @@ export function useModelSelectionState(
     }
     if (activeAgent) {
       const switched = activeAgent.engineType !== engineType;
-      void onUpdateAgentConfig(activeAgent.agentId, {
-        engineType,
-        ...(switched ? { modelId: targetModelId?.trim() || engineType } : {}),
-        acpConfigOptions: {
-          [configId]: value
-        },
-        ...(maybeEffort ? { reasoningEffort: maybeEffort } : {})
-      });
+      void Promise.resolve(
+        onUpdateAgentConfig(activeAgent.agentId, {
+          engineType,
+          ...(switched ? { modelId: targetModelId?.trim() || engineType } : {}),
+          acpConfigOptions: {
+            [configId]: value
+          },
+          ...(maybeEffort ? { reasoningEffort: maybeEffort } : {})
+        })
+      ).catch(() => undefined);
     }
   };
 
@@ -332,7 +336,9 @@ export function useModelSelectionState(
     if (isDraftMode) {
       onDraftEffortChange?.(nextEffort);
     } else if (activeAgent) {
-      void onUpdateAgentConfig(activeAgent.agentId, { reasoningEffort: nextEffort });
+      void Promise.resolve(
+        onUpdateAgentConfig(activeAgent.agentId, { reasoningEffort: nextEffort })
+      ).catch(() => undefined);
     }
   };
 
@@ -340,7 +346,9 @@ export function useModelSelectionState(
     if (onChangePermissionMode) {
       onChangePermissionMode(nextMode);
     } else if (!isDraftMode && activeAgent) {
-      void onUpdateAgentConfig(activeAgent.agentId, { permissionMode: nextMode });
+      void Promise.resolve(
+        onUpdateAgentConfig(activeAgent.agentId, { permissionMode: nextMode })
+      ).catch(() => undefined);
     }
   };
 

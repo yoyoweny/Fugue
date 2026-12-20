@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { isGenericEngineModelAlias } from '@fugue/client-core';
 import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   DEFAULT_GENERAL_USER_PREFERENCES,
@@ -12,7 +13,10 @@ import {
   type ProviderModelConfigItem
 } from '@fugue/protocol';
 import { ColdEmptyStage } from './app/EmptyStageViews';
+import { DaemonErrorView } from './app/DaemonErrorView';
 import { computeThreadHandoffDisplay } from './components/chat-stage/handoff-display';
+import { StageOverlays } from './components/chat-stage/StageOverlays';
+import { ProjectSettingsDialog } from './components/ProjectSettingsDialog';
 import {
   buildOrderedLocalAgentItems,
   formatUnifiedSwitcherTriggerLabel,
@@ -23,6 +27,7 @@ import { UnifiedEngineSwitcher } from './components/chat/composer/UnifiedEngineS
 import { ChatStage } from './components/ChatStage';
 import { EmbeddingConfigSection } from './components/knowledge/EmbeddingConfigSection';
 import { AcpEngineDetail } from './components/settings/providers/AcpEngineDetail';
+import { getActionableAcpHint } from './components/settings/providers/acp-health';
 import { ProvidersSettingsPanel } from './components/settings/ProvidersSettingsPanel';
 import { SettingsDialog } from './components/SettingsDialog';
 import { BUILT_IN_ACP_PRESETS } from './components/settings/shared';
@@ -31,6 +36,8 @@ import { getMessages } from './i18n';
 import { DaemonGatewayClient } from './services/daemon-client';
 import { createDemoWorkbenchSnapshot } from './state/demo-fixtures';
 import { defaultAcpAgentDescriptors } from './state/helpers/provider-defaults';
+import { deriveAcpAgentHealth } from './state/slices/acp-slice';
+import { sanitizeDraftState } from './state/snapshot/sanitizers';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
 import type { ChatTurnMessage } from './state/workbench-types';
 import {
@@ -177,7 +184,11 @@ const FORBIDDEN_VISIBLE_TERMS = [
   'context window',
   'projection',
   '甜蜜点',
+  'Sweet Spot',
   'Bridge',
+  'PBKDF2',
+  'Fallback',
+  '回退',
   '零知识加密',
   '即将支持',
   'Demo',
@@ -1092,5 +1103,217 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     );
     expect(embedZhHtml).not.toContain('本地哈希回退');
     expect(embedEnHtml).not.toContain('Local Hash Fallback');
+  });
+
+  it('R2 P1-2 + P1-3 + P1-5 + P1-6 + P2-1: filters generic engine aliases, attaches originEngineType on tool-first live streams, preserves draft acpConfigOptions, uses preset authHints, and passes full forbidden-term sweep', () => {
+    // 1. P1-2: Generic engine model aliases never leak as fake model options or attribution suffixes
+    for (const bad of ['dsh', 'codex', 'claude-code', 'codex-default', 'acp:dsh', 'bridge:codex']) {
+      expect(isGenericEngineModelAlias('acp:dsh', bad)).toBe(true);
+    }
+    expect(isGenericEngineModelAlias('acp:dsh', 'deepseek-v3.2')).toBe(false);
+
+    const acpWithAlias = makeAcpAgents({
+      dsh: { enabled: true, available: true, defaultModel: 'dsh', discoveredModels: [{ modelId: 'acp:dsh', name: 'acp:dsh' }] },
+      codex: { enabled: true, available: true, defaultModel: 'codex-default', discoveredModels: [] }
+    });
+    const ordered = buildOrderedLocalAgentItems({
+      locale: 'zh-CN',
+      acpAgents: acpWithAlias,
+      enabledBridges: [],
+      activeEngineType: 'acp:codex',
+      activeModelId: 'codex-default'
+    });
+    expect(ordered.find((a) => a.key === 'acp:dsh')?.models).toEqual([]);
+    expect(ordered.find((a) => a.key === 'acp:codex')?.models).toEqual([]);
+    const triggerCodex = formatUnifiedSwitcherTriggerLabel({
+      locale: 'zh-CN',
+      effectiveEngineType: 'acp:codex',
+      effectiveModelId: 'codex-default',
+      localAgents: ordered,
+      acpAgents: acpWithAlias,
+      enabledModels: [],
+      models: []
+    });
+    expect(triggerCodex.label).toBe('Codex');
+
+    const handoffAliasDisplay = computeThreadHandoffDisplay({
+      messages: [
+        {
+          id: 'u-alias',
+          projectId: GENERAL_PROJECT_ID,
+          agentId: 'ag-alias',
+          role: 'user',
+          kind: 'chat',
+          turn: 1,
+          text: 'hi',
+          createdAt: 1000
+        },
+        {
+          id: 'a-alias',
+          projectId: GENERAL_PROJECT_ID,
+          agentId: 'ag-alias',
+          role: 'assistant',
+          kind: 'chat',
+          turn: 1,
+          text: 'hello',
+          originEngineType: 'acp:codex',
+          modelId: 'codex-default',
+          createdAt: 1001
+        }
+      ],
+      locale: 'zh-CN',
+      enabledModels: [],
+      models: [],
+      acpAgents: acpWithAlias
+    });
+    expect(handoffAliasDisplay.attributionLabelByMsgId.get('a-alias')).toBe('Codex');
+
+    // 2. P1-3: sanitizeDraftState preserves acpConfigOptions across restart
+    const sanitizedDraft = sanitizeDraftState({
+      projectId: null,
+      baseBranch: null,
+      isolationMode: 'shared_tree',
+      engineType: 'acp:dsh',
+      modelId: 'deepseek-v3.2',
+      reasoningEffort: 'high',
+      acpConfigOptions: { thought_level: 'high', mode: 'plan' }
+    });
+    expect(sanitizedDraft?.acpConfigOptions).toEqual({ thought_level: 'high', mode: 'plan' });
+
+    // 3. P1-5: Tool-first live streaming turn on acp:dsh injects originEngineType immediately (no false native divider!)
+    const store = new WorkbenchStore(createDemoWorkbenchSnapshot());
+    const internal = store as unknown as {
+      setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      ingestEnvelope: (env: unknown) => void;
+    };
+    const dshAgent: AgentInstanceSummary = {
+      agentId: 'ag-stream-dsh',
+      projectId: GENERAL_PROJECT_ID,
+      displayName: 'DSH Tool First',
+      engineType: 'acp:dsh',
+      modelId: 'deepseek-v3.2',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WORKING',
+      createdAt: 1000
+    };
+    internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      agents: [dshAgent],
+      activeAgentId: dshAgent.agentId,
+      messages: [
+        {
+          id: 'u-prev',
+          projectId: GENERAL_PROJECT_ID,
+          agentId: dshAgent.agentId,
+          role: 'user',
+          kind: 'chat',
+          turn: 1,
+          text: 'turn 1',
+          createdAt: 1000
+        },
+        {
+          id: 'a-prev',
+          projectId: GENERAL_PROJECT_ID,
+          agentId: dshAgent.agentId,
+          role: 'assistant',
+          kind: 'chat',
+          turn: 1,
+          text: 'done 1',
+          originEngineType: 'acp:dsh',
+          modelId: 'deepseek-v3.2',
+          createdAt: 1001
+        },
+        {
+          id: 'u-live-2',
+          projectId: GENERAL_PROJECT_ID,
+          agentId: dshAgent.agentId,
+          role: 'user',
+          kind: 'chat',
+          turn: 2,
+          text: 'run tool first',
+          createdAt: 2000
+        }
+      ]
+    }));
+    internal.ingestEnvelope({
+      seq: 1,
+      timestamp: 2001,
+      projectId: GENERAL_PROJECT_ID,
+      agentId: dshAgent.agentId,
+      runId: 'run-tool-first',
+      payload: { type: 'tool.started', callId: 'c1', toolName: 'read_file', args: { path: 'a.ts' } }
+    });
+    const streamMsg = store.getSnapshot().messages.find((m) => m.runId === 'run-tool-first');
+    expect(streamMsg?.originEngineType).toBe('acp:dsh');
+    const liveHandoff = computeThreadHandoffDisplay({
+      messages: store.getSnapshot().messages,
+      locale: 'zh-CN',
+      activeAgentEngineType: 'acp:dsh',
+      activeAgentModelId: 'deepseek-v3.2',
+      enabledModels: [],
+      models: [],
+      acpAgents: acpWithAlias
+    });
+    expect(liveHandoff.dividerBeforeMsgId.size).toBe(0);
+    store.dispose();
+
+    // 4. P2-1: Preset authHints (`gemini auth`, `opencode auth login`) used in AcpEngineDetail, acp-health & acp-slice
+    const geminiDesc = makeAcpAgents({
+      gemini: { enabled: true, available: false, detail: '401 unauthorized' }
+    }).find((a) => a.id === 'gemini')!;
+    const opencodeDesc = makeAcpAgents({
+      opencode: { enabled: true, available: false, detail: '401 unauthorized' }
+    }).find((a) => a.id === 'opencode')!;
+    expect(deriveAcpAgentHealth(geminiDesc).guidance).toContain('gemini auth');
+    expect(deriveAcpAgentHealth(opencodeDesc).guidance).toContain('opencode auth login');
+    expect(getActionableAcpHint(deriveAcpAgentHealth(geminiDesc), 'zh-CN')).toContain('gemini auth');
+    expect(getActionableAcpHint(deriveAcpAgentHealth(opencodeDesc), 'en')).toContain('opencode auth login');
+
+    // 5. P1-6: Full §2.3 forbidden-term sweep across ProjectSettingsDialog, DaemonErrorView, StageOverlays
+    const mZh = getMessages('zh-CN');
+    const mEn = getMessages('en');
+    const surfaces = [
+      renderToStaticMarkup(
+        createElement(DaemonErrorView, {
+          locale: 'zh-CN',
+          m: mZh,
+          connectionNote: 'Local daemon failed to start',
+          restarting: false,
+          onRestart: vi.fn()
+        })
+      ),
+      renderToStaticMarkup(
+        createElement(StageOverlays, {
+          locale: 'zh-CN',
+          m: mZh,
+          rewindConfirmMsgId: 'm-1',
+          onCancelRewind: vi.fn(),
+          onConfirmRewind: vi.fn(),
+          lightboxImage: null,
+          onCloseLightbox: vi.fn()
+        })
+      ),
+      renderToStaticMarkup(
+        createElement(ProjectSettingsDialog, {
+          locale: 'en',
+          project: { projectId: 'p1', name: 'WorkspaceOne', workspaceRoot: '/ws', createdAt: 1, lastEventSeq: 0 },
+          collections: [],
+          documents: [],
+          onClose: vi.fn(),
+          onInspectDocument: vi.fn(),
+          onRenameProject: vi.fn().mockResolvedValue(undefined),
+          onDeleteProject: vi.fn().mockResolvedValue(undefined)
+        })
+      )
+    ];
+    for (const html of surfaces) {
+      for (const term of FORBIDDEN_VISIBLE_TERMS) {
+        if (term === 'Demo' && html.includes('DemoProj')) continue;
+        expect(html).not.toContain(term);
+      }
+    }
+    expect(surfaces[1]).toContain('撤回到此消息');
+    expect(mEn.daemon.daemonErrorTitle).not.toContain('Daemon');
   });
 });

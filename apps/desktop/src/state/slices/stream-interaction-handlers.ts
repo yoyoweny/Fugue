@@ -55,7 +55,7 @@ export function handleInteractionAndAuxEnvelope(
         role: 'system',
         kind: 'bridge_fallback',
         turn: currentTurn,
-        text: `Automatic fallback from ${payload.fromEngine} to native model ${payload.toModelId} (${payload.reason}): ${payload.detail}`,
+        text: `Automatically switched from ${payload.fromEngine} to ${payload.toModelId} (${payload.reason}): ${payload.detail}`,
         fallbackNotice: {
           fromEngine: payload.fromEngine,
           toModelId: payload.toModelId,
@@ -88,7 +88,7 @@ export function handleInteractionAndAuxEnvelope(
               }
             : a
         ),
-        statusBanner: `Bridge fallback (${payload.fromEngine} → ${payload.toModelId}, ${payload.reason}): ${payload.detail}`
+        statusBanner: `Auto-switched (${payload.fromEngine} → ${payload.toModelId}, ${payload.reason}): ${payload.detail}`
       }));
       return true;
     }

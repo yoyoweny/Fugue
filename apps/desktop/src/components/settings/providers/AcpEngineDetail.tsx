@@ -89,7 +89,7 @@ export function AcpEngineDetail({
     preset?.id === 'dsh' ? 'DSH' : (descriptor?.displayName ?? preset?.displayName ?? agentId);
   const defaultCommand = preset?.defaultCommand ?? descriptor?.command ?? '';
   const defaultArgs = preset?.defaultArgs ?? descriptor?.args ?? [];
-  const loginCommand = `${defaultCommand || descriptor?.command || agentId} login`;
+  const loginCommand = preset?.authHint ?? `${defaultCommand || descriptor?.command || agentId} login`;
   const description = preset
     ? getPresetNaturalDescription(preset.id, locale)
     : descriptor?.description ||

@@ -1,5 +1,6 @@
 import {
   isValidAgentEngineType,
+  normalizeReasoningEffort,
   type AgentInstanceSummary,
   type CanonicalMessage,
   type CloudSyncEventRecord,
@@ -184,8 +185,12 @@ export async function applyRemoteConversationMetaItem(
       : 'gpt-4.1';
   const rawEngine = typeof convMeta.engineType === 'string' ? convMeta.engineType.trim() : '';
   const validIncomingEngine =
-    rawEngine === 'native' || rawEngine.startsWith('acp:') || rawEngine.startsWith('bridge:')
+    rawEngine.length > 0 && isValidAgentEngineType(rawEngine)
       ? (rawEngine as AgentInstanceSummary['engineType'])
+      : undefined;
+  const normalizedEffort =
+    typeof convMeta.reasoningEffort === 'string'
+      ? normalizeReasoningEffort(convMeta.reasoningEffort)
       : undefined;
 
   const existing = ctx.orchestrator.store.getAgent(conversationId);
@@ -199,9 +204,7 @@ export async function applyRemoteConversationMetaItem(
         modelId,
         isolationMode: 'shared_tree',
         lifecycleState: 'WAITING',
-        ...(typeof convMeta.reasoningEffort === 'string'
-          ? { reasoningEffort: convMeta.reasoningEffort as ReasoningEffortLevel }
-          : {})
+        ...(normalizedEffort !== undefined ? { reasoningEffort: normalizedEffort } : {})
       })
       .catch(() => undefined);
     if (convMeta.archived === true) {
@@ -224,6 +227,7 @@ export async function applyRemoteConversationMetaItem(
         displayName: title,
         engineType: alignedEngine,
         modelId,
+        ...(normalizedEffort !== undefined ? { reasoningEffort: normalizedEffort } : {}),
         ...(typeof convMeta.archived === 'boolean' ? { archived: convMeta.archived } : {})
       },
       typeof convMeta.updatedAtMs === 'number' && Number.isFinite(convMeta.updatedAtMs)

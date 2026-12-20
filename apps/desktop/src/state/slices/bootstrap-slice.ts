@@ -39,7 +39,7 @@ export async function bootstrap(ctx: WorkbenchStoreContext): Promise<void> {
   ctx.setState((prev) => ({
     ...prev,
     connectionMode: 'connecting',
-    connectionNote: 'Checking local Fugue daemon IPC handshake...'
+    connectionNote: 'Checking local Fugue engine connection...'
   }));
 
   const updaterInitPromise = ctx.initUpdaterOnBootstrap();
@@ -82,7 +82,7 @@ export async function restartDaemon(ctx: WorkbenchStoreContext): Promise<void> {
   ctx.setState((prev) => ({
     ...prev,
     connectionMode: 'connecting',
-    connectionNote: 'Restarting local Fugue daemon...'
+    connectionNote: 'Restarting local Fugue engine...'
   }));
 
   const resolved = await restartDaemonConnection();
@@ -288,8 +288,8 @@ export async function hydrateLiveSession(
       daemonInfo: connection,
       connectionNote:
         projects.length === 0
-          ? `Connected to local daemon on 127.0.0.1:${connection.port}`
-          : `Live daemon authenticated on 127.0.0.1:${connection.port}`,
+          ? `Connected to local engine on 127.0.0.1:${connection.port}`
+          : `Local engine authenticated on 127.0.0.1:${connection.port}`,
       lastSeenSeqByProject: { ...prev.lastSeenSeqByProject, ...seededProjectCursors },
       projects,
       agents: allAgents,
@@ -380,14 +380,14 @@ export async function hydrateLiveSession(
       ctx.setState((prev) => ({
         ...prev,
         connectionMode: 'error',
-        connectionNote: detail || 'Failed to connect to local Fugue daemon.',
+        connectionNote: detail || 'Failed to connect to local Fugue engine.',
         streamStatus: 'error'
       }));
     } else {
       ctx.setState((prev) => ({
         ...prev,
         connectionMode: 'demo',
-        connectionNote: `Live daemon connection failed (${detail}); switched to Interactive Demo Mode.`
+        connectionNote: `Local engine connection failed (${detail}); switched to local preview mode.`
       }));
     }
   }

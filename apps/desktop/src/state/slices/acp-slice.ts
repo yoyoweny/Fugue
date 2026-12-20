@@ -34,7 +34,13 @@ function buildMissingBinaryGuidance(agent: AcpAgentDescriptor): string {
 }
 
 function buildAuthGuidance(agent: AcpAgentDescriptor): string {
-  return `Authenticate "${agent.command}" in your terminal (e.g. run \`${agent.command} login\`) and re-probe.`;
+  const authCmd =
+    agent.presetId === 'gemini'
+      ? 'gemini auth'
+      : agent.presetId === 'opencode'
+        ? 'opencode auth login'
+        : `${agent.command} login`;
+  return `Authenticate "${agent.command}" in your terminal (e.g. run \`${authCmd}\`) and re-probe.`;
 }
 
 /**
@@ -88,7 +94,7 @@ export function deriveAcpAgentHealth(agent: AcpAgentDescriptor): AcpPresetHealth
       ready: true,
       detail: detail || `${agent.displayName} detected and ready.`,
       ...(quotaExhausted
-        ? { guidance: 'Subscription quota exhausted; fallback model will be used until reset.' }
+        ? { guidance: 'Subscription quota reached; backup model will be used until reset.' }
         : {})
     };
   }

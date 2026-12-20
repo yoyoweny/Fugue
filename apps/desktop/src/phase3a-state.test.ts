@@ -592,7 +592,7 @@ describe('Phase 3A WorkbenchStore slices & capabilities', () => {
       status: 'auth_required',
       ready: false
     });
-    expect(deriveAcpAgentHealth(descriptors[2]!).guidance).toContain('login');
+    expect(deriveAcpAgentHealth(descriptors[2]!).guidance).toContain('gemini auth');
 
     expect(deriveAcpAgentHealth(descriptors[3]!)).toMatchObject({
       id: 'dsh',

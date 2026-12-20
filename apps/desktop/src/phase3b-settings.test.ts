@@ -376,7 +376,7 @@ describe('Phase 3B Settings IA, Providers, Permissions Grants, Advanced & ModelC
       })
     );
     expect(authRequiredHtml).toContain('data-testid="acp-health-badge" data-acp-health="auth_required"');
-    expect(authRequiredHtml).toContain('gemini login');
+    expect(authRequiredHtml).toContain('gemini auth');
   });
 
   it('renders directory-scoped grants whitelist in permissions tab and Labs/MCP/updates in advanced tab', () => {

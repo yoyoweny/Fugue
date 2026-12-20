@@ -337,7 +337,9 @@ export function ChatStageHost({
       onChangePermissionMode={(mode) => {
         if (newChatDraft) store.setDraftPermissionMode(mode);
         else if (activeAgent) {
-          void store.updateAgentConfig(activeAgent.agentId, { permissionMode: mode });
+          void Promise.resolve(
+            store.updateAgentConfig(activeAgent.agentId, { permissionMode: mode })
+          ).catch(() => undefined);
         }
       }}
       onDraftProjectChange={(projectId) => store.setDraftProject(projectId)}

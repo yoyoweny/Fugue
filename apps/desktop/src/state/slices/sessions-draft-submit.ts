@@ -14,6 +14,7 @@ import {
 } from '../helpers/interaction-and-utils';
 import { omitRecordKey, STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
 import type { WorkbenchTabId } from '../workbench-types';
+import { mergeOptimisticAcpConfigOptions } from './acp-scan-ops';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID, type ActiveMainView } from './types';
 
@@ -192,9 +193,22 @@ export async function submitDraftPrompt(
       (prev.newChatDraft !== null &&
         prev.newChatDraft.projectId === draftSnapshot.projectId &&
         prev.activeAgentId === '');
+    const nextHandleStateByAgent =
+      draftSnapshot.acpConfigOptions &&
+      Object.keys(draftSnapshot.acpConfigOptions).length > 0 &&
+      created.engineType !== 'native'
+        ? mergeOptimisticAcpConfigOptions({
+            prevHandles: prev.acpHandleStateByAgent,
+            acpAgents: prev.acpAgents,
+            agentId: created.agentId,
+            engineType: created.engineType,
+            patchOptions: draftSnapshot.acpConfigOptions
+          })
+        : prev.acpHandleStateByAgent;
     return {
       ...prev,
       agents: [...prev.agents.filter((a) => a.agentId !== created.agentId), created],
+      acpHandleStateByAgent: nextHandleStateByAgent,
       projects: prev.projects.filter((p) => p.projectId !== GENERAL_PROJECT_ID),
       reasoningEffortByAgent: nextEffortMap,
       ...(draftSnapshot.swarmMode

@@ -42,6 +42,7 @@ export interface NativeAgentPreset {
   displayName: string;
   defaultCommand: string;
   defaultArgs: readonly string[];
+  authHint: string;
   descriptionZh: string;
   descriptionEn: string;
 }
@@ -53,6 +54,7 @@ export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
     displayName: 'DSH',
     defaultCommand: 'dsh',
     defaultArgs: ['--profile', 'acp'],
+    authHint: 'dsh login',
     descriptionZh: '直接复用本机 DSH 智能体与工作区执行环境，免配置 API 密钥。',
     descriptionEn:
       'Connects directly to your local DSH agent and workspace runtime with no API key.'
@@ -63,6 +65,7 @@ export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
     displayName: 'Claude Code',
     defaultCommand: 'claude',
     defaultArgs: ['--acp'],
+    authHint: 'claude login',
     descriptionZh: '直接复用本机 Claude 订阅与原厂代码工具，无需额外配置 API Key。',
     descriptionEn:
       'Reuses your local Claude subscription and native coding tools with no separate API key.'
@@ -73,6 +76,7 @@ export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
     displayName: 'Codex',
     defaultCommand: 'codex',
     defaultArgs: ['--acp'],
+    authHint: 'codex login',
     descriptionZh: '直接复用本机 ChatGPT / Codex 订阅与原厂工作区能力，配额不足时可自动切换模型。',
     descriptionEn:
       'Reuses your local ChatGPT / Codex subscription and native workspace tools, with automatic backup model switching.'
@@ -83,6 +87,7 @@ export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
     displayName: 'Gemini CLI',
     defaultCommand: 'gemini',
     defaultArgs: ['--experimental-acp'],
+    authHint: 'gemini auth',
     descriptionZh: '直接连接本机 Gemini CLI 订阅与本地搜索、代码编辑能力。',
     descriptionEn:
       'Connects directly to your local Gemini CLI subscription and built-in workspace tools.'
@@ -93,6 +98,7 @@ export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
     displayName: 'OpenCode',
     defaultCommand: 'opencode',
     defaultArgs: ['acp'],
+    authHint: 'opencode auth login',
     descriptionZh: '直接复用本机 OpenCode 多模型智能体与本地工作区工具。',
     descriptionEn: 'Reuses your local OpenCode agent setup and native workspace tools.'
   }

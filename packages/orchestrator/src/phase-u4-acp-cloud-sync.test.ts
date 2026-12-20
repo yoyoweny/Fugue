@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MAX_STATE_CARD_UTF8_BYTES, utf8ByteLength } from '@fugue/client-core';
+import { cloneMessagesSnapshot } from '@fugue/core';
 import type {
   AcpAgentDescriptor,
   AcpProbeAgentsRpcResult,
@@ -20,11 +21,18 @@ import type {
 } from '@fugue/protocol';
 import { FileTier0AnchorStore } from '@fugue/trace';
 import { applyIncomingLwwItem } from './cloud/delta-apply-items.js';
+import { applyRemoteConversationMetaItem } from './cloud/delta-apply-events.js';
 import { observeLocalStandaloneConversationEvent } from './cloud/delta-event-observer.js';
 import { enqueueLocalStateDiffs, type DeltaOutboxBuffers } from './cloud/delta-local-diff.js';
 import { decryptAndApplyDeltaBatch } from './cloud/delta-transport.js';
 import { deriveE2eeKey, encryptE2eeEnvelope } from './cloud/e2ee-helpers.js';
 import { CloudStateStore } from './cloud/state-store.js';
+import {
+  planBridgeHandoffAndSessionHint,
+  resolveBridgeHandoffSummary
+} from './session/bridge-handoff-planner.js';
+import { SessionBridgeRegistry } from './session/bridge-registry.js';
+import { InMemoryTier0AnchorStore } from './session/message-helpers.js';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
   LocalWorkspaceOrchestrator,
@@ -1228,6 +1236,608 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         originEngineType: 'acp:codex',
         handoffSummary: { syncedTurnCount: 4, fromEngineType: 'acp:dsh', handoffMode: 'delta_catchup' }
       });
+    } finally {
+      storeA.close();
+      storeB.close();
+    }
+  });
+
+  it('R2 P0-1 + P1-9 + P1-4: prevents turnIndex collision, self-amnesia, GoalAnchor leak, and ACP warm-handoff bleed under shareCrossEngineMemory=false', async () => {
+    const dataDir = await makeTempDir('fugue-u4-r2-p01-');
+    const capturedRequests: InferenceRequest[] = [];
+    const modelA: ModelProfile = {
+      id: 'deepseek-chat',
+      displayName: 'DeepSeek V3.2',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 100_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false }
+    };
+
+    let replyIndex = 0;
+    const daemon = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dataDir, FUGUE_DISABLE_LAN_PAIRING: '1' },
+      {
+        emitBeaconToStdout: false,
+        provider: {
+          family: 'openai-compat',
+          async *streamInference(request): AsyncIterable<ProviderStreamChunk> {
+            capturedRequests.push(request);
+            replyIndex += 1;
+            yield { type: 'text_delta', delta: `Native isolated answer #${replyIndex}` };
+            yield {
+              type: 'usage',
+              usage: { inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 }
+            };
+            yield { type: 'done', stopReason: 'end_turn' };
+          }
+        }
+      }
+    );
+    daemonsToShutdown.push(daemon);
+    daemon.modelRegistry.register(modelA);
+    const rpc = makeRpcCaller(daemon);
+
+    await rpc('preferences.update', { shareCrossEngineMemory: false });
+    const agent = await rpc<AgentInstanceSummary>('chat.createStandalone', {
+      displayName: 'Roundtrip Isolation',
+      engineType: 'native',
+      modelId: modelA.id
+    });
+
+    // Seed Codex Turn 1 + SessionGoalAnchor + warm Codex engine handle
+    daemon.orchestrator.store.appendOrUpdateAgentMessages({
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      agentId: agent.agentId,
+      startIndex: 0,
+      messages: [
+        {
+          id: 'codex-u1',
+          role: 'user',
+          turnIndex: 1,
+          createdAt: 1_000,
+          blocks: [{ type: 'text', text: 'CODEX_SECRET_TURN1_PROMPT' }]
+        },
+        {
+          id: 'codex-a1',
+          role: 'assistant',
+          turnIndex: 1,
+          createdAt: 1_001,
+          originEngineType: 'acp:codex',
+          originModelId: 'gpt-5.3-codex',
+          blocks: [{ type: 'text', text: 'CODEX_SECRET_TURN1_REPLY' }]
+        }
+      ]
+    });
+    const generalProj = daemon.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)!;
+    daemon.orchestrator.store.upsertEngineHandle({
+      agentId: agent.agentId,
+      engineType: 'acp:codex',
+      transportKind: 'acp',
+      acpSessionId: 'codex-sess-1',
+      cwd: generalProj.workspaceRoot,
+      lastSyncedTurn: 1,
+      capabilities: { loadSession: true }
+    });
+    await daemon.anchors.saveGoalAnchor(GENERAL_WORKSPACE_PROJECT_ID, {
+      sessionId: agent.agentId,
+      initialObjectiveVerbatim: 'CODEX_GOAL_ANCHOR_SECRET',
+      hardConstraintsVerbatim: ['CODEX_HARD_CONSTRAINT_SECRET'],
+      updatedAt: 1_002
+    });
+
+    // Native Turn 2 (must receive turnIndex === 2, NOT colliding with Codex Turn 1!)
+    await rpc('session.send', {
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      agentId: agent.agentId,
+      prompt: 'NATIVE_PRIVATE_TURN2_PROMPT'
+    });
+    const waitCount = async (targetAssistantCount: number) => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const msgs = daemon.orchestrator.store.listAgentMessages(agent.agentId);
+        if (msgs.filter((m) => m.role === 'assistant' && m.originEngineType === 'native').length >= targetAssistantCount) {
+          return msgs;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return daemon.orchestrator.store.listAgentMessages(agent.agentId);
+    };
+
+    const afterTurn2 = await waitCount(1);
+    const nativeMsg2 = afterTurn2.find((m) => m.role === 'assistant' && m.originEngineType === 'native');
+    expect(nativeMsg2?.turnIndex).toBe(2);
+    expect(JSON.stringify(capturedRequests[0])).not.toContain('CODEX_SECRET_TURN1_PROMPT');
+    expect(JSON.stringify(capturedRequests[0])).not.toContain('CODEX_GOAL_ANCHOR_SECRET');
+    expect(JSON.stringify(capturedRequests[0])).not.toContain('CODEX_HARD_CONSTRAINT_SECRET');
+
+    // Native Turn 3 MUST retain Native Turn 2 context (no self-amnesia!)
+    await rpc('session.send', {
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      agentId: agent.agentId,
+      prompt: 'NATIVE_PRIVATE_TURN3_FOLLOWUP'
+    });
+    const afterTurn3 = await waitCount(2);
+    const nativeMsg3 = afterTurn3.filter((m) => m.role === 'assistant' && m.originEngineType === 'native')[1];
+    expect(nativeMsg3?.turnIndex).toBe(3);
+    expect(JSON.stringify(capturedRequests[1])).toContain('NATIVE_PRIVATE_TURN2_PROMPT');
+    expect(JSON.stringify(capturedRequests[1])).toContain('Native isolated answer #1');
+    expect(JSON.stringify(capturedRequests[1])).not.toContain('CODEX_SECRET_TURN1_PROMPT');
+
+    // Switch back to Codex (Turn 4 planning): warm session stays reuse_warm with ZERO handoffSummary and ZERO Native leak!
+    const registry = new SessionBridgeRegistry({ bridgeCooldownMs: 60_000, nowFn: () => Date.now() });
+    const warmBridge: SessionBridge = {
+      engineType: 'acp:codex',
+      capabilities: {
+        supportsInteractiveApproval: true,
+        supportsSessionHistory: false,
+        supportsMidRunModelSwitch: true,
+        supportsTokenUsage: true
+      },
+      async isAvailable() {
+        return true;
+      },
+      hasWarmSession: () => true,
+      async *dispatchPrompt(): AsyncIterable<EventEnvelope> {
+        // unused
+      }
+    };
+    const plannedWarm = await planBridgeHandoffAndSessionHint({
+      orchestrator: daemon.orchestrator,
+      bridges: registry,
+      bridge: warmBridge,
+      engineType: 'acp:codex',
+      context: {
+        project: generalProj,
+        agent: { ...agent, engineType: 'acp:codex', modelId: 'gpt-5.3-codex' },
+        session: {
+          messages: afterTurn3,
+          fileHashTracker: new Map(),
+          inbox: [],
+          sessionAllowRules: new Set(),
+          peerAccessGrants: new Set(),
+          observedDocClearance: new Map(),
+          observedLineageClearance: new Map(),
+          projectionCache: { get: () => undefined, set: () => {}, invalidate: () => {}, clear: () => {} } as never,
+          liveAcpMetaByEngine: new Map(),
+          lastEngineType: 'native',
+          pendingSteeringFollowup: false
+        },
+        runId: 'run-codex-back',
+        controller: new AbortController(),
+        params: {
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: agent.agentId,
+          prompt: 'Back to Codex'
+        },
+        effectiveWorkspaceRoot: generalProj.workspaceRoot,
+        priorCanonicalMessages: afterTurn3,
+        userMessageRecorded: false,
+        suppressUserMessageEvent: false,
+        swarmMode: false,
+        userMessageSource: 'user'
+      },
+      scope: { projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: agent.agentId, runId: 'run-codex-back' },
+      getGeneralPreferences: () => ({
+        customInstructions: '',
+        defaultExpandThinking: false,
+        desktopNotifications: false,
+        anonymousDiagnosticsEnabled: false,
+        autoProbeLocalAcpOnBoot: false,
+        shareCrossEngineMemory: false
+      }),
+      loadStateCard: async () => undefined,
+      approvalHandler: async () => ({ approved: true })
+    });
+    expect(plannedWarm.plannedHandoffMode).toBe('reuse_warm');
+    expect(resolveBridgeHandoffSummary(plannedWarm)).toBeUndefined();
+    const coldFallback = await plannedWarm.dispatchParams.acpSession?.buildFullProjectionFallback?.(false);
+    expect(coldFallback?.summaryMarkdown).toContain('CODEX_SECRET_TURN1_PROMPT');
+    expect(coldFallback?.summaryMarkdown).not.toContain('NATIVE_PRIVATE_TURN2_PROMPT');
+    expect(coldFallback?.summaryMarkdown).not.toContain('NATIVE_PRIVATE_TURN3_FOLLOWUP');
+
+    // P1-4: cloneMessagesSnapshot preserves handoffSummary
+    const cloned = cloneMessagesSnapshot([
+      {
+        id: 'm-clone',
+        role: 'assistant',
+        turnIndex: 2,
+        createdAt: 2_000,
+        originEngineType: 'native',
+        handoffSummary: { syncedTurnCount: 5, fromEngineType: 'acp:dsh', handoffMode: 'full_projection' },
+        blocks: [{ type: 'text', text: 'ok' }]
+      }
+    ]);
+    expect(cloned[0]?.handoffSummary).toEqual({
+      syncedTurnCount: 5,
+      fromEngineType: 'acp:dsh',
+      handoffMode: 'full_projection'
+    });
+  });
+
+  it('R2 P0-2 + P0-3 + P1-1 + P1-7 + P1-8 + P2-4/5/6: blocks private_local paraphrased KB leaks across all Cloud Sync surfaces, enforces cross-granularity LWW tombstones, recovers ACP auth_required, and rejects malformed engineType', async () => {
+    const dirA = await makeTempDir('fugue-u4-r2-cloud-a-');
+    const dirB = await makeTempDir('fugue-u4-r2-cloud-b-');
+    const storeA = new OrchestratorStore(':memory:');
+    const storeB = new OrchestratorStore(':memory:');
+    const orchA = new LocalWorkspaceOrchestrator({ store: storeA });
+    const orchB = new LocalWorkspaceOrchestrator({ store: storeB });
+    const anchorsA = new FileTier0AnchorStore(join(dirA, 'anchors'));
+    const anchorsB = new FileTier0AnchorStore(join(dirB, 'anchors'));
+    const memAnchors = new InMemoryTier0AnchorStore();
+    const vaultA = new LocalProviderVault({ dataDir: join(dirA, 'vault') });
+    const vaultB = new LocalProviderVault({ dataDir: join(dirB, 'vault') });
+    const cloudStateA = new CloudStateStore(join(dirA, 'cloud-state.json'), 'https://cloud.fugue.dev', () => Date.now());
+    const cloudStateB = new CloudStateStore(join(dirB, 'cloud-state.json'), 'https://cloud.fugue.dev', () => Date.now());
+
+    try {
+      await orchA.ensureGeneralWorkspace(join(dirA, 'general'));
+      await orchB.ensureGeneralWorkspace(join(dirB, 'general'));
+      cloudStateA.current.deviceId = 'dev-mac-a';
+      cloudStateB.current.deviceId = 'dev-win-b';
+
+      // P2-6: InMemoryTier0AnchorStore.deleteStateCard parity
+      await memAnchors.saveStateCard(GENERAL_WORKSPACE_PROJECT_ID, 's-mem', {
+        compactionGeneration: 1,
+        slot1_goalAndHardConstraintsRef: [],
+        slot2_architecturalConsensus: [],
+        slot3_modifiedFilesLedger: [],
+        slot4_ruledOutHypothesesAndFixes: [],
+        slot5_keyUserDirectivesVerbatim: [],
+        slot6_currentActiveFocus: 'temp',
+        slot7_pendingNextSteps: []
+      });
+      await memAnchors.deleteStateCard(GENERAL_WORKSPACE_PROJECT_ID, 's-mem');
+      expect(await memAnchors.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, 's-mem')).toBeUndefined();
+
+      // P0-2: private_local reads confidential KB doc-secret-atlas in Turn 1, paraphrases WITHOUT literal docId in Turn 1 & Turn 2, StateCard, and Plan
+      const convTainted = await orchA.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Private Local Paraphrase Audit',
+        engineType: 'native',
+        modelId: 'ollama-llama3-local'
+      });
+      storeA.appendOrUpdateAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: convTainted.agentId,
+        runId: 'run-taint-1',
+        startIndex: 0,
+        messages: [
+          {
+            id: 't-u1',
+            role: 'user',
+            turnIndex: 1,
+            createdAt: 1_000,
+            blocks: [{ type: 'text', text: 'Read confidential memo' }]
+          },
+          {
+            id: 't-tool-1',
+            role: 'tool',
+            turnIndex: 1,
+            createdAt: 1_001,
+            blocks: [
+              {
+                type: 'tool_result',
+                callId: 'c-kb-1',
+                toolName: 'kb_read',
+                content: 'Result from doc-secret-atlas: Acquisition target is Project Atlas at $420M.',
+                isError: false
+              }
+            ]
+          },
+          {
+            id: 'run-taint-1_msg_a1',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 1_002,
+            originEngineType: 'native',
+            originModelId: 'ollama-llama3-local',
+            // Paraphrased reply with ZERO literal docId or [KB:confidential] tag!
+            blocks: [{ type: 'text', text: 'The board plans to acquire Project Atlas for $420M.' }]
+          },
+          {
+            id: 't-u2',
+            role: 'user',
+            turnIndex: 2,
+            createdAt: 2_000,
+            blocks: [{ type: 'text', text: 'Summarize the timeline' }]
+          },
+          {
+            id: 't-a2',
+            role: 'assistant',
+            turnIndex: 2,
+            createdAt: 2_001,
+            originEngineType: 'native',
+            originModelId: 'ollama-llama3-local',
+            blocks: [{ type: 'text', text: 'Atlas acquisition closes in Q4 at $420M.' }]
+          }
+        ]
+      });
+      await anchorsA.saveStateCard(GENERAL_WORKSPACE_PROJECT_ID, convTainted.agentId, {
+        compactionGeneration: 1,
+        coveredThroughTurn: 2,
+        slot1_goalAndHardConstraintsRef: ['Track Project Atlas acquisition'],
+        slot2_architecturalConsensus: ['Project Atlas price is $420M'],
+        slot3_modifiedFilesLedger: [],
+        slot4_ruledOutHypothesesAndFixes: [],
+        slot5_keyUserDirectivesVerbatim: [],
+        slot6_currentActiveFocus: 'Closing Project Atlas deal in Q4',
+        slot7_pendingNextSteps: ['Wire $420M for Project Atlas']
+      });
+      storeA.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, {
+        agentId: convTainted.agentId,
+        title: 'Project Atlas Acquisition Plan',
+        steps: [{ id: 'p1', title: 'Finalize $420M wire for Project Atlas', status: 'pending' }],
+        updatedAt: 2_100
+      });
+
+      const mockKnowledge = {
+        listCollections: async () => [{ collectionId: 'col-sec' }],
+        listDocuments: async () => [
+          { docId: 'doc-secret-atlas', lineageId: 'lin-atlas', accessTier: 'confidential' as const }
+        ]
+      };
+      const outboxTaint: DeltaOutboxBuffers = {
+        pendingItemOutbox: new Map(),
+        pendingEventOutbox: [],
+        pendingOutboxEventIds: new Set()
+      };
+      await enqueueLocalStateDiffs({
+        orchestrator: orchA,
+        providerVault: vaultA,
+        anchors: anchorsA,
+        knowledge: mockKnowledge,
+        stateStore: cloudStateA,
+        outbox: outboxTaint
+      });
+
+      const outboxJson = JSON.stringify({
+        items: [...outboxTaint.pendingItemOutbox.values()],
+        events: outboxTaint.pendingEventOutbox
+      });
+      expect(outboxJson).not.toContain('Project Atlas');
+      expect(outboxJson).not.toContain('420M');
+      expect(outboxJson).toContain('[REDACTED:');
+
+      // Also verify live observer on run.finished + plan.updated redacts paraphrased content
+      const liveTaintOutbox: DeltaOutboxBuffers = {
+        pendingItemOutbox: new Map(),
+        pendingEventOutbox: [],
+        pendingOutboxEventIds: new Set()
+      };
+      const freshStateA = new CloudStateStore(join(dirA, 'cloud-live-taint.json'), 'https://cloud.fugue.dev', () => Date.now());
+      freshStateA.current.deviceId = 'dev-mac-a';
+      observeLocalStandaloneConversationEvent(
+        {
+          isClosed: () => false,
+          orchestrator: orchA,
+          anchors: anchorsA,
+          knowledge: mockKnowledge,
+          stateStore: freshStateA,
+          outbox: liveTaintOutbox,
+          activeStandaloneRunText: new Map([['run-taint-1', { agentId: convTainted.agentId, text: 'Project Atlas $420M' }]]),
+          flushRealtimeOutboxIfUnlocked: () => {}
+        },
+        {
+          seq: 1,
+          timestamp: 2_200,
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: convTainted.agentId,
+          runId: 'run-taint-1',
+          payload: {
+            type: 'run.finished',
+            status: 'completed',
+            totalUsage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 }
+          }
+        }
+      );
+      observeLocalStandaloneConversationEvent(
+        {
+          isClosed: () => false,
+          orchestrator: orchA,
+          anchors: anchorsA,
+          knowledge: mockKnowledge,
+          stateStore: freshStateA,
+          outbox: liveTaintOutbox,
+          activeStandaloneRunText: new Map(),
+          flushRealtimeOutboxIfUnlocked: () => {}
+        },
+        {
+          seq: 2,
+          timestamp: 2_201,
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: convTainted.agentId,
+          runId: 'run-taint-1',
+          payload: {
+            type: 'plan.updated',
+            plan: {
+              agentId: convTainted.agentId,
+              title: 'Project Atlas Live Plan',
+              steps: [{ id: 's1', title: 'Secret $420M wire', status: 'in_progress' }],
+              updatedAt: 2_201
+            }
+          }
+        }
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      const liveJson = JSON.stringify({
+        items: [...liveTaintOutbox.pendingItemOutbox.values()],
+        events: liveTaintOutbox.pendingEventOutbox
+      });
+      expect(liveTaintOutbox.pendingItemOutbox.has(`conversation_state:card:${convTainted.agentId}`)).toBe(true);
+      expect(liveTaintOutbox.pendingItemOutbox.has(`conversation_plan:plan:${convTainted.agentId}`)).toBe(true);
+      expect(liveJson).not.toContain('Project Atlas');
+      expect(liveJson).not.toContain('420M');
+
+      // P0-3: Cross-granularity LWW ordering, stale whole-card delete tombstone vs newer focus section, and topicCue protection
+      const convLww = await orchB.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'LWW Tombstone Audit',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      const dummyEnv = {
+        version: 1 as const,
+        kdfSaltBase64: 'a',
+        ivBase64: 'b',
+        ciphertextBase64: 'c',
+        authTagBase64: 'd',
+        keyFingerprint: 'fp',
+        revision: 1,
+        updatedAt: 10_000,
+        updatedByDeviceId: 'dev-mac-a'
+      };
+      const itemsCtx = {
+        orchestrator: orchB,
+        providerVault: vaultB,
+        anchors: anchorsB,
+        stateStore: cloudStateB,
+        pendingItemOutbox: new Map()
+      };
+      // 1. Whole card at T=10_000 (with topicCue)
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 1, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}`, calibratedTsMs: 10_000, deviceId: 'dev-mac-a', envelope: dummyEnv },
+        {
+          conversationId: convLww.agentId,
+          card: {
+            compactionGeneration: 1,
+            topicCue: 'Newer Topic Cue',
+            slot1_goalAndHardConstraintsRef: ['Goal T10'],
+            slot2_architecturalConsensus: ['Consensus T10'],
+            slot3_modifiedFilesLedger: [],
+            slot4_ruledOutHypothesesAndFixes: [],
+            slot5_keyUserDirectivesVerbatim: [],
+            slot6_currentActiveFocus: 'Focus T10',
+            slot7_pendingNextSteps: []
+          }
+        }
+      );
+      // 2. Newer focus section at T=12_000
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 2, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}:focus`, calibratedTsMs: 12_000, deviceId: 'dev-mac-a', envelope: dummyEnv },
+        { conversationId: convLww.agentId, value: 'Fresh Focus T12' }
+      );
+      // 3. Stale whole-card DELETE tombstone at T=10_500 -> MUST keep Focus T12 & clock 12_000, clear older Goal/Consensus, keep state-card.json on disk!
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 3, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}`, calibratedTsMs: 10_500, deviceId: 'dev-mac-a', deleted: true, envelope: dummyEnv },
+        { conversationId: convLww.agentId, deleted: true }
+      );
+      const afterStaleDel = await anchorsB.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, convLww.agentId);
+      expect(afterStaleDel).toBeDefined();
+      expect(afterStaleDel?.slot6_currentActiveFocus).toBe('Fresh Focus T12');
+      expect(afterStaleDel?.slot1_goalAndHardConstraintsRef).toEqual([]);
+      expect(cloudStateB.current.itemVersions[`conversation_state:card:${convLww.agentId}:focus`]?.calibratedTsMs).toBe(12_000);
+      // 4. Stale section patch at T=9_000 (< whole T=10_500) -> MUST NOT poison itemVersions or itemDigests!
+      const goalVerBefore = cloudStateB.current.itemVersions[`conversation_state:card:${convLww.agentId}:goal`];
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 4, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}:goal`, calibratedTsMs: 9_000, deviceId: 'dev-stale', envelope: dummyEnv },
+        { conversationId: convLww.agentId, value: ['STALE_GOAL_T9'] }
+      );
+      expect(cloudStateB.current.itemVersions[`conversation_state:card:${convLww.agentId}:goal`]).toEqual(goalVerBefore);
+      expect(cloudStateB.current.itemDigests[`conversation_state:card:${convLww.agentId}:goal`]).toBeUndefined();
+      // 5. Older whole-card at T=11_000 (< focus T=12_000) MUST NOT overwrite topicCue!
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 5, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}`, calibratedTsMs: 11_000, deviceId: 'dev-mac-a', envelope: dummyEnv },
+        {
+          conversationId: convLww.agentId,
+          card: {
+            compactionGeneration: 2,
+            topicCue: 'STALE_TOPIC_CUE_T11',
+            slot1_goalAndHardConstraintsRef: ['Goal T11'],
+            slot2_architecturalConsensus: [],
+            slot3_modifiedFilesLedger: [],
+            slot4_ruledOutHypothesesAndFixes: [],
+            slot5_keyUserDirectivesVerbatim: [],
+            slot6_currentActiveFocus: 'STALE_FOCUS_T11',
+            slot7_pendingNextSteps: []
+          }
+        }
+      );
+      const afterOldWhole = await anchorsB.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, convLww.agentId);
+      expect(afterOldWhole?.topicCue).not.toBe('STALE_TOPIC_CUE_T11');
+      expect(afterOldWhole?.slot6_currentActiveFocus).toBe('Fresh Focus T12');
+
+      // P1-8 + P2-5: Remote conversation_meta rejects malformed engineType (`acp:../evil`) and syncs reasoningEffort
+      await applyRemoteConversationMetaItem(
+        { orchestrator: orchB, stateStore: cloudStateB },
+        'conv-bad-engine',
+        {
+          conversationId: 'conv-bad-engine',
+          title: 'Safe Fallback',
+          engineType: 'acp:../evil',
+          modelId: 'gpt-4.1',
+          reasoningEffort: 'high',
+          updatedAtMs: 20_000
+        },
+        false
+      );
+      const createdSafe = storeB.getAgent('conv-bad-engine');
+      expect(createdSafe?.engineType).toBe('native');
+      expect(createdSafe?.reasoningEffort).toBe('high');
+      await applyRemoteConversationMetaItem(
+        { orchestrator: orchB, stateStore: cloudStateB },
+        'conv-bad-engine',
+        {
+          conversationId: 'conv-bad-engine',
+          title: 'Safe Fallback',
+          engineType: 'acp:dsh',
+          modelId: 'deepseek-v3.2',
+          reasoningEffort: 'low',
+          updatedAtMs: 21_000
+        },
+        false
+      );
+      expect(storeB.getAgent('conv-bad-engine')?.reasoningEffort).toBe('low');
+
+      // P1-1 + P2-4: acp.configureAgent({ probeNow: true }) recovers a previously auth_required CLI back to ready & handles Path/PATH env cleanly
+      let codexLoggedIn = false;
+      const seenProbeEnvs: Array<Record<string, string | undefined> | undefined> = [];
+      const dataDirRecovery = await makeTempDir('fugue-u4-r2-acp-rec-');
+      const daemonRec = await startLocalDaemonFromEnv(
+        { FUGUE_DATA_DIR: dataDirRecovery, FUGUE_DISABLE_LAN_PAIRING: '1' },
+        {
+          emitBeaconToStdout: false,
+          acpDiagnoseHealthImpl: async (agent, opts) => {
+            const presetId = typeof agent === 'string' ? agent : (agent.presetId ?? 'custom');
+            seenProbeEnvs.push(opts?.env as Record<string, string | undefined> | undefined);
+            if (presetId === 'codex') {
+              return codexLoggedIn
+                ? { presetId: 'codex', displayName: 'Codex', command: 'codex', status: 'available', detail: 'Codex ready' }
+                : { presetId: 'codex', displayName: 'Codex', command: 'codex', status: 'auth_required', detail: 'Not logged in — run codex login' };
+            }
+            return { presetId, displayName: presetId, command: presetId, status: 'missing_binary', detail: 'not found' };
+          },
+          acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {})
+        }
+      );
+      daemonsToShutdown.push(daemonRec);
+      const rpcRec = makeRpcCaller(daemonRec);
+      await rpcRec('acp.configureAgent', { id: 'codex', presetId: 'codex', enabled: true, probeNow: true });
+      const blockedList = await rpcRec<{ agents: AcpAgentDescriptor[] }>('acp.listAgents', { probeNow: false });
+      expect(blockedList.agents.find((a) => a.id === 'codex')?.available).toBe(false);
+      expect(blockedList.agents.find((a) => a.id === 'codex')?.detail).toContain('codex login');
+
+      // User completes login and clicks Re-check -> MUST recover to available: true!
+      codexLoggedIn = true;
+      const recovered = await rpcRec<{ agent: AcpAgentDescriptor }>('acp.configureAgent', {
+        id: 'codex',
+        presetId: 'codex',
+        enabled: true,
+        env: { Path: '/custom/bin' },
+        probeNow: true
+      });
+      expect(recovered.agent.available).toBe(true);
+      const lastEnv = seenProbeEnvs.at(-1) ?? {};
+      const pathKeys = Object.keys(lastEnv).filter((k) => k.toLowerCase() === 'path');
+      expect(pathKeys).toEqual(['Path']);
+      expect(lastEnv.Path).toBe('/custom/bin');
     } finally {
       storeA.close();
       storeB.close();

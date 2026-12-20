@@ -157,6 +157,7 @@ export async function executeNativeRun(
     }
   }
   const priorLen = priorCanonical.length;
+  const maxPriorTurn = priorCanonical.reduce((max, msg) => Math.max(max, msg.turnIndex), 0);
   const eligiblePriorMessages =
     !shareCrossEngineMemory && foreignTurnIndices.size > 0
       ? priorCanonical.filter((msg) => !foreignTurnIndices.has(msg.turnIndex))
@@ -172,6 +173,7 @@ export async function executeNativeRun(
         }).messages
       : [];
 
+  const compactionState: { compacted: boolean; coveredThroughTurn?: number } = { compacted: false };
   const effectiveUserMessageId = context.prePersistedUserMessageId ?? params.clientMessageId;
   const onMessagesUpdated = createIncrementalMessageUpdater({
     orchestrator: deps.orchestrator,
@@ -179,7 +181,8 @@ export async function executeNativeRun(
     model,
     outboundPriorMessages,
     shareCrossEngineMemory,
-    isolatedForeignHistory: !shareCrossEngineMemory && foreignTurnIndices.size > 0
+    isolatedForeignHistory: !shareCrossEngineMemory && foreignTurnIndices.size > 0,
+    compactionState
   });
 
   const runInput: AgentRunInput = {
@@ -230,12 +233,40 @@ export async function executeNativeRun(
       persistAgentSessionAllowRules(deps.orchestrator, agent.agentId, session);
     },
     tokenEstimator: deps.getTokenEstimatorForModel(model.id),
+    ...(maxPriorTurn > 0 ? { turnIndexBase: maxPriorTurn } : {}),
+    onContextCompacted: (coveredThroughTurn) => {
+      compactionState.compacted = true;
+      if (coveredThroughTurn !== undefined) {
+        compactionState.coveredThroughTurn = Math.max(
+          compactionState.coveredThroughTurn ?? 0,
+          coveredThroughTurn
+        );
+      }
+    },
     ...(shareCrossEngineMemory
       ? { projectionCache: session.projectionCache }
       : { disableSharedStateCard: true })
   };
 
   await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+
+  let stateCardPersisted = false;
+  const persistStateCardOnce = async (): Promise<void> => {
+    if (stateCardPersisted) return;
+    stateCardPersisted = true;
+    const previousEngineType = session.lastEngineType;
+    session.lastEngineType = 'native';
+    if (session.messages.length === 0) return;
+    const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
+    await updateDeterministicStateCard({
+      projectId: project.projectId, agentId: agent.agentId, workspaceRoot: effectiveWorkspaceRoot,
+      messages: session.messages, anchors: deps.anchors,
+      ...(activePlan !== undefined ? { activePlan } : {}),
+      currentEngineType: 'native',
+      ...(previousEngineType !== undefined ? { previousEngineType } : {}),
+      currentModelId: model.id, now: deps.nowFn()
+    }).catch(() => {});
+  };
 
   let recordedEvents = [] as AgentRunSummary['events'];
   let emittedApprovalResolutions = new Set<string>();
@@ -254,7 +285,10 @@ export async function executeNativeRun(
       context,
       model,
       stream: runtime.runTurnLoop(runInput),
-      onProviderAuthError: deps.onProviderAuthError
+      onProviderAuthError: deps.onProviderAuthError,
+      beforeRecordRunFinished: async (status) => {
+        if (status === 'completed') await persistStateCardOnce();
+      }
     });
     recordedEvents = consumed.recordedEvents;
     emittedApprovalResolutions = consumed.emittedApprovalResolutions;
@@ -347,23 +381,7 @@ export async function executeNativeRun(
       };
     }
     if (runFinalStatus === 'completed') {
-      const previousEngineType = session.lastEngineType;
-      session.lastEngineType = 'native';
-      if (session.messages.length > 0) {
-        const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
-        await updateDeterministicStateCard({
-          projectId: project.projectId,
-          agentId: agent.agentId,
-          workspaceRoot: effectiveWorkspaceRoot,
-          messages: session.messages,
-          anchors: deps.anchors,
-          ...(activePlan !== undefined ? { activePlan } : {}),
-          currentEngineType: 'native',
-          ...(previousEngineType !== undefined ? { previousEngineType } : {}),
-          currentModelId: model.id,
-          now: deps.nowFn()
-        }).catch(() => {});
-      }
+      await persistStateCardOnce();
     }
   }
 

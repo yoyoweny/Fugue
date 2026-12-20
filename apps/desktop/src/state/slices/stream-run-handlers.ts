@@ -8,6 +8,7 @@ import {
 } from '../helpers/interaction-and-utils';
 import { omitRecordKey } from '../helpers/preferences-storage';
 import type { ChatTurnMessage, InspectorTurnTelemetry } from '../workbench-types';
+import { deriveAcpHealthMap } from './acp-slice';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID, LONG_RUN_NOTIFICATION_THRESHOLD_MS } from './types';
 
@@ -298,7 +299,11 @@ export function handleRunAndTurnEnvelope(
               .listAcpAgents({ probeNow: false })
               .then((res) => {
                 if (ctx.isDisposed() || !Array.isArray(res?.agents) || res.agents.length === 0) return;
-                ctx.setState((prev) => ({ ...prev, acpAgents: res.agents }));
+                ctx.setState((prev) => ({
+                  ...prev,
+                  acpAgents: res.agents,
+                  acpHealthById: deriveAcpHealthMap(res.agents)
+                }));
               })
               .catch(() => undefined);
           }

@@ -263,7 +263,7 @@ export function persistAgentAcpConfigOptions(
   const mergedOptions: AcpSessionConfigOption[] = baseOptions.map((opt) => {
     const fallbackChoices = discoveredById.get(opt.id)?.options;
     const choices =
-      opt.options.length > 0 ? opt.options : (fallbackChoices ?? []);
+      fallbackChoices && fallbackChoices.length > opt.options.length ? fallbackChoices : opt.options;
     return {
       ...opt,
       options: choices.map((choice) => ({ ...choice })),

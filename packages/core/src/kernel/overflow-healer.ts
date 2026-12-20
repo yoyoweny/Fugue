@@ -150,6 +150,7 @@ export async function* attemptContextOverflowHeal(params: {
       emergencyCompact.coveredPrefixLen ?? state.activeCoveredPrefixLen;
     state.activeCoveredThroughTurn = emergencyCompact.coveredThroughTurn;
     state.isCompactedProjection = true;
+    input.onContextCompacted?.(emergencyCompact.coveredThroughTurn);
     yield await emit({
       type: 'context.compacted',
       beforeTokens: beforeHealTokens,

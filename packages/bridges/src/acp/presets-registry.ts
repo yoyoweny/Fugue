@@ -66,7 +66,7 @@ export const ACP_PRESETS: Readonly<Record<AcpPresetId, AcpPresetSpec>> = {
     engineType: 'acp:codex',
     id: 'codex',
     displayName: 'Codex',
-    description: 'OpenAI Codex CLI via ACP with automatic fallback to `codex exec --json`.',
+    description: 'OpenAI Codex CLI via ACP (with seamless compatibility mode for older Codex CLI builds).',
     command: 'codex',
     args: ['--acp'],
     fallbackToCodexExec: true,

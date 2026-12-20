@@ -120,7 +120,10 @@ export async function hydrateAgentHistory(
               }
             }
           : {}),
-        ...(history.acpHandleState
+        ...(history.acpHandleState &&
+        (!prev.agents.some((a) => a.agentId === agentId) ||
+          prev.agents.find((a) => a.agentId === agentId)?.engineType ===
+            history.acpHandleState.engineType)
           ? {
               acpHandleStateByAgent: {
                 ...prev.acpHandleStateByAgent,
@@ -297,8 +300,13 @@ export function applyStreamBatches(
               ? batch.delta
               : `${current.text}${batch.delta}`
             : current.text;
+        const activeAgent =
+          current.originEngineType === undefined
+            ? prev.agents.find((a) => a.agentId === batch.agentId)
+            : undefined;
         const updatedMsg: ChatTurnMessage = {
           ...current,
+          ...(activeAgent?.engineType ? { originEngineType: activeAgent.engineType } : {}),
           ...(shouldRecordLastMessageId ? { lastMessageId: incomingTurnStreamId } : {}),
           turn: batch.turn,
           thinking: nextThinking,

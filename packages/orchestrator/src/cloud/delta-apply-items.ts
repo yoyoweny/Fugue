@@ -18,7 +18,8 @@ import {
   applyRemoteConversationPlanItem,
   applyRemoteConversationStateItem,
   canApplyConversationPlanRecord,
-  canApplyConversationStateRecord
+  canApplyConversationStateRecord,
+  shouldAcceptConversationStateTimestamp
 } from './delta-state-plan.js';
 import { compareLwwTimestamps } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
@@ -94,6 +95,13 @@ export async function applyIncomingLwwItem(
     deviceId: record.deviceId
   };
 
+  if (
+    record.itemKind === 'conversation_state' &&
+    !shouldAcceptConversationStateTimestamp(ctx.stateStore, record.itemKey, incomingStamp)
+  ) {
+    return;
+  }
+
   const localStamp = meta.itemVersions[composite];
   if (localStamp && compareLwwTimestamps(incomingStamp, localStamp) <= 0) {
     return;
@@ -109,6 +117,25 @@ export async function applyIncomingLwwItem(
       return;
     }
     ctx.pendingItemOutbox.delete(composite);
+  }
+
+  // For `conversation_state`, delegate LWW metadata updates to `applyRemoteConversationStateItem`
+  // so cross-granularity whole/section/tombstone clocks stay monotonic and never poison each other.
+  if (record.itemKind === 'conversation_state') {
+    if (record.deviceId === meta.deviceId) {
+      meta.itemVersions[composite] = incomingStamp;
+      if (record.deleted) delete meta.itemDigests[composite];
+      else meta.itemDigests[composite] = computePayloadDigest(payload);
+      return;
+    }
+    await applyRemoteConversationStateItem(
+      ctx,
+      record.itemKey,
+      payload,
+      Boolean(record.deleted),
+      incomingStamp
+    );
+    return;
   }
 
   meta.itemVersions[composite] = incomingStamp;
@@ -150,16 +177,6 @@ export async function applyIncomingLwwItem(
         meta.itemDigests[composite] = computePayloadDigest(refreshed);
       }
     }
-    return;
-  }
-  if (record.itemKind === 'conversation_state') {
-    await applyRemoteConversationStateItem(
-      ctx,
-      record.itemKey,
-      payload,
-      Boolean(record.deleted),
-      incomingStamp
-    );
     return;
   }
   if (record.itemKind === 'conversation_plan') {

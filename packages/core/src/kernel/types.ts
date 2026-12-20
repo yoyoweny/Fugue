@@ -127,8 +127,12 @@ export interface AgentRunInput {
   tokenEstimator?: DynamicTokenEstimator;
   /** Optional per-session window-scoped projection cache for lossless multi-model switching. */
   projectionCache?: SessionProjectionCache;
-  /** When true (`shareCrossEngineMemory: false`), skips loading the shared cross-engine AnchoredStateCard. */
+  /** When true (`shareCrossEngineMemory: false`), skips loading the shared cross-engine AnchoredStateCard and GoalAnchor. */
   disableSharedStateCard?: boolean;
+  /** Optional global turn floor (`max(turnIndex)` across persisted history) preventing turnIndex collisions when prior foreign turns are filtered. */
+  turnIndexBase?: number;
+  /** Optional hook invoked when Tier-2 projection compaction is active during this run. */
+  onContextCompacted?: (coveredThroughTurn?: number) => void;
   signal?: AbortSignal;
 }
 

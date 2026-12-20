@@ -13,10 +13,11 @@ import type { SkillsManager } from '../skills-manager.js';
 import { withStateCardLock } from '../session/deterministic-state-card.js';
 import { captureConversationMetaPayload } from './delta-apply-events.js';
 import {
-  loadCloudClearanceMaps,
-  sanitizePlanForCloudSync,
-  sanitizeStateCardForCloudSync
-} from './delta-state-plan.js';
+  auditConversationForCloudSync,
+  sanitizePlanForCloudWithAudit,
+  sanitizeStateCardForCloudWithAudit
+} from './delta-clearance.js';
+import { loadCloudClearanceMaps } from './delta-state-plan.js';
 import { compareLwwTimestamps, stripCanonicalMessagesForSync } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
 import {
@@ -216,6 +217,9 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
       stageItemIfChanged(stateStore, outbox, 'conversation_meta', agent.agentId, metaPayload);
     }
 
+    const canonicalMessages = orchestrator.store.listAgentMessages(agent.agentId);
+    const clearanceAudit = auditConversationForCloudSync(canonicalMessages, clearance);
+
     if (ctx.anchors?.loadStateCard) {
       const cardItemKey = `card:${agent.agentId}`;
       const cardComposite = itemCompositeKey('conversation_state', cardItemKey);
@@ -225,8 +229,9 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         () => ctx.anchors!.loadStateCard!(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId)
       ).catch(() => undefined);
       if (rawCard) {
-        const sanitizedCard = sanitizeStateCardForCloudSync(
+        const sanitizedCard = sanitizeStateCardForCloudWithAudit(
           rawCard,
+          clearanceAudit,
           generalWorkspaceRoot,
           clearance
         );
@@ -250,7 +255,12 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
     const planComposite = itemCompositeKey('conversation_plan', planItemKey);
     const rawPlan = orchestrator.store.getAgentPlan(agent.agentId);
     if (rawPlan && rawPlan.steps.length > 0) {
-      const sanitizedPlan = sanitizePlanForCloudSync(rawPlan, generalWorkspaceRoot, clearance);
+      const sanitizedPlan = sanitizePlanForCloudWithAudit(
+        rawPlan,
+        clearanceAudit,
+        generalWorkspaceRoot,
+        clearance
+      );
       stageItemIfChanged(stateStore, outbox, 'conversation_plan', planItemKey, {
         conversationId: agent.agentId,
         plan: sanitizedPlan
@@ -266,9 +276,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
       );
     }
 
-    const stripped = stripCanonicalMessagesForSync(
-      orchestrator.store.listAgentMessages(agent.agentId)
-    );
+    const stripped = stripCanonicalMessagesForSync(clearanceAudit.sanitizedMessages);
     for (const entry of stripped) {
       if (stateStore.hasAppliedEventId(entry.messageId)) {
         continue;

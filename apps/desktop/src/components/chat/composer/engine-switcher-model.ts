@@ -1,4 +1,4 @@
-import { DEFAULT_ACP_ENGINE_PRIORITY } from '@fugue/client-core';
+import { DEFAULT_ACP_ENGINE_PRIORITY, isGenericEngineModelAlias } from '@fugue/client-core';
 import {
   inferProviderAccountId,
   type AcpAgentDescriptor,
@@ -65,6 +65,7 @@ function normalizeDisplayNameForEngine(
 }
 
 function mergeModelInfos(
+  engineType: AgentEngineType,
   primary: readonly AcpSessionModelInfo[] | undefined,
   secondary: readonly AcpSessionModelInfo[] | undefined,
   defaultModel: string | undefined,
@@ -74,7 +75,7 @@ function mergeModelInfos(
   const out: AcpSessionModelInfo[] = [];
   const push = (item: AcpSessionModelInfo): void => {
     const id = item.modelId.trim();
-    if (!id || seen.has(id)) return;
+    if (!id || seen.has(id) || isGenericEngineModelAlias(engineType, id)) return;
     seen.add(id);
     out.push({
       modelId: id,
@@ -85,11 +86,11 @@ function mergeModelInfos(
   for (const m of primary ?? []) push(m);
   for (const m of secondary ?? []) push(m);
   const cleanCurrent = currentModelId?.trim();
-  if (cleanCurrent && !cleanCurrent.startsWith('acp:') && !seen.has(cleanCurrent)) {
+  if (cleanCurrent && !isGenericEngineModelAlias(engineType, cleanCurrent) && !seen.has(cleanCurrent)) {
     push({ modelId: cleanCurrent, name: formatCompactModelLabel(cleanCurrent) });
   }
   const cleanDefault = defaultModel?.trim();
-  if (cleanDefault && !cleanDefault.startsWith('acp:') && !seen.has(cleanDefault)) {
+  if (cleanDefault && !isGenericEngineModelAlias(engineType, cleanDefault) && !seen.has(cleanDefault)) {
     push({ modelId: cleanDefault, name: formatCompactModelLabel(cleanDefault) });
   }
   return out;
@@ -178,6 +179,7 @@ export function buildOrderedLocalAgentItems(params: {
         : undefined;
 
     const models = mergeModelInfos(
+      engineType,
       liveMatch?.availableModels,
       desc?.discoveredModels,
       desc?.defaultModel,
@@ -357,7 +359,7 @@ export function formatUnifiedSwitcherTriggerLabel(params: {
     const modelDisplay = matchedModelInfo?.name || formatCompactModelLabel(cleanModel);
     const isRedundant =
       !modelDisplay ||
-      cleanModel === effectiveEngineType ||
+      isGenericEngineModelAlias(effectiveEngineType, cleanModel) ||
       cleanModel === matched?.id ||
       modelDisplay.toLowerCase() === engineLabel.toLowerCase();
     return {

@@ -254,8 +254,8 @@ export function ProjectSettingsDialog({
                           {dirtyProjectSafety.unsafeAgents.some((a) => a.uninspectable)
                             ? m.sidebar.dirtyWorktreeUninspectable
                             : isZh
-                              ? `该项目下有 ${dirtyProjectSafety.unsafeAgents.length} 个隔离工作区存在未提交改动或未合并提交。请选择如何处理工作区代码：`
-                              : `${dirtyProjectSafety.unsafeAgents.length} isolated worktree(s) in this project contain uncommitted changes or unmerged commits. Choose how to handle those files:`}
+                              ? `该项目下有 ${dirtyProjectSafety.unsafeAgents.length} 个独立分支工作区存在未提交改动或未合并提交。请选择如何处理工作区代码：`
+                              : `${dirtyProjectSafety.unsafeAgents.length} isolated branch workspace(s) in this project contain uncommitted changes or unmerged commits. Choose how to handle those files:`}
                         </span>
                       </div>
                     </div>

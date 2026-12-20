@@ -7,7 +7,7 @@ import {
 } from '@fugue/protocol';
 import { trackEngineSelected } from '../../services/desktop-diagnostics';
 import { STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
-import { mergeOptimisticAcpConfigOptions } from './acp-scan-ops';
+import { mergeOptimisticAcpConfigOptions, runSerializedAgentConfigUpdate } from './acp-scan-ops';
 import type { WorkbenchStoreContext } from './context';
 import {
   GENERAL_PROJECT_ID,
@@ -228,6 +228,14 @@ export async function updateAgentConfig(
   agentId: string,
   patch: UpdateAgentConfigPatch
 ): Promise<void> {
+  return runSerializedAgentConfigUpdate(agentId, () => executeUpdateAgentConfig(ctx, agentId, patch));
+}
+
+async function executeUpdateAgentConfig(
+  ctx: WorkbenchStoreContext,
+  agentId: string,
+  patch: UpdateAgentConfigPatch
+): Promise<void> {
   const state = ctx.getState();
   const existing = state.agents.find((agent) => agent.agentId === agentId);
   if (!existing) {
@@ -336,31 +344,28 @@ export async function updateAgentConfig(
           const restoredHandles = { ...prev.acpHandleStateByAgent };
           if (prevHandleState) restoredHandles[agentId] = prevHandleState;
           else delete restoredHandles[agentId];
-          return {
+          const nextState = {
             ...prev,
             agents: prev.agents.map((agent) => (agent.agentId === agentId ? existing : agent)),
             acpHandleStateByAgent: restoredHandles,
-            reasoningEffortByAgent: prevEffortMap,
-            ...(prevLastSelectedEngine !== undefined
-              ? { lastSelectedEngine: prevLastSelectedEngine }
-              : {})
+            reasoningEffortByAgent: prevEffortMap
           };
+          if (nextLastEngine !== undefined) {
+            if (prevLastSelectedEngine !== undefined) nextState.lastSelectedEngine = prevLastSelectedEngine;
+            else delete nextState.lastSelectedEngine;
+          }
+          return nextState;
         });
+        if (nextLastEngine !== undefined) ctx.scheduleWorkspaceSnapshotPersist();
       }
       throw err;
     }
   }
 }
 
-export async function archiveAgent(
-  ctx: WorkbenchStoreContext,
-  agentId: string,
-  archived: boolean
-): Promise<void> {
+export async function archiveAgent(ctx: WorkbenchStoreContext, agentId: string, archived: boolean): Promise<void> {
   const cleanId = agentId.trim();
-  if (!cleanId) {
-    return;
-  }
+  if (!cleanId) return;
   await updateAgentConfig(ctx, cleanId, { archived });
   if (archived) {
     ctx.setState((prev) => {

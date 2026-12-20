@@ -108,7 +108,8 @@ export function cloneMessagesSnapshot(messages: readonly CanonicalMessage[]): Ca
     createdAt: msg.createdAt,
     ...(msg.originProvider !== undefined ? { originProvider: msg.originProvider } : {}),
     ...(msg.originModelId !== undefined ? { originModelId: msg.originModelId } : {}),
-    ...(msg.originEngineType !== undefined ? { originEngineType: msg.originEngineType } : {})
+    ...(msg.originEngineType !== undefined ? { originEngineType: msg.originEngineType } : {}),
+    ...(msg.handoffSummary !== undefined ? { handoffSummary: { ...msg.handoffSummary } } : {})
   }));
 }
 

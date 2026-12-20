@@ -29,6 +29,7 @@ export {
   buildPersistedHandoffSummary,
   formatEngineAttribution,
   getEngineDisplayName,
+  isGenericEngineModelAlias,
   pickDefaultReadyEngine,
   type PickDefaultReadyEngineInput,
   type PickDefaultReadyEngineResult,

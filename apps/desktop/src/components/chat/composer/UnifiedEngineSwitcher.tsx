@@ -117,10 +117,14 @@ export function UnifiedEngineSwitcher({
       ? effectiveEngineType
       : 'native';
   const [hoveredKey, setHoveredKey] = useState<LeftHoverKey>(initialHoverKey);
+  const [alignRight, setAlignRight] = useState(false);
 
   useEffect(() => {
-    if (open) {
-      setHoveredKey(initialHoverKey);
+    if (!open) return;
+    setHoveredKey(initialHoverKey);
+    if (typeof window !== 'undefined' && triggerRef.current) {
+      const rect = triggerRef.current.getBoundingClientRect();
+      setAlignRight(rect.left + 388 > window.innerWidth - 12 && rect.right > 388);
     }
   }, [open, initialHoverKey]);
 
@@ -158,16 +162,7 @@ export function UnifiedEngineSwitcher({
         acpAgents,
         activeRemoteTarget
       }),
-    [
-      acpAgents,
-      activeRemoteTarget,
-      effectiveEngineType,
-      effectiveModelId,
-      enabledModels,
-      localAgents,
-      locale,
-      models
-    ]
+    [acpAgents, activeRemoteTarget, effectiveEngineType, effectiveModelId, enabledModels, localAgents, locale, models]
   );
 
   const previewLocalAgent =
@@ -246,7 +241,7 @@ export function UnifiedEngineSwitcher({
           role="dialog"
           aria-label={m.composer.modelAndEffort}
           data-testid="unified-engine-switcher-popover"
-          className="fg-popover-menu absolute bottom-[calc(100%+8px)] left-0 z-40 grid w-[min(388px,calc(100vw-24px))] max-w-[calc(100vw-24px)] grid-cols-[minmax(136px,168px)_minmax(0,1fr)] overflow-hidden rounded-[12px] bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]"
+          className={`fg-popover-menu absolute bottom-[calc(100%+8px)] ${alignRight ? 'right-0' : 'left-0'} z-40 grid w-[min(388px,calc(100vw-24px))] max-w-[calc(100vw-24px)] grid-cols-[minmax(136px,168px)_minmax(0,1fr)] overflow-hidden rounded-[12px] bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]`}
         >
           {/* Left Column (168px): Pinned Local CLI Agents + Direct Models below */}
           <div

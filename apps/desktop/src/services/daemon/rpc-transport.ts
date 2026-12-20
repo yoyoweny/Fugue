@@ -195,14 +195,14 @@ export async function resolveDaemonConnection(
       return {
         mode: 'error',
         source: 'desktop-ipc',
-        reason: 'Desktop daemon handshake returned incomplete connection details.'
+        reason: 'Local engine handshake returned incomplete connection details.'
       };
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       return {
         mode: 'error',
         source: 'desktop-ipc',
-        reason: detail || 'Local Fugue daemon sidecar failed to start.'
+        reason: detail || 'Local Fugue engine failed to start.'
       };
     }
   }
@@ -231,14 +231,14 @@ export async function resolveDaemonConnection(
     } catch {
       return {
         mode: 'demo',
-        reason: 'Invalid VITE_DAEMON_URL format; falling back to Interactive Demo Mode.'
+        reason: 'Invalid local engine URL format; switched to local preview mode.'
       };
     }
   }
 
   return {
     mode: 'demo',
-    reason: 'Running in browser preview without desktop IPC; Interactive Demo Mode enabled.'
+    reason: 'Running in browser preview without desktop IPC; local preview mode enabled.'
   };
 }
 
@@ -271,14 +271,14 @@ export async function restartDaemonConnection(
     return {
       mode: 'error',
       source: 'desktop-ipc',
-      reason: 'Daemon restart returned incomplete connection details.'
+      reason: 'Local engine restart returned incomplete connection details.'
     };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     return {
       mode: 'error',
       source: 'desktop-ipc',
-      reason: detail || 'Failed to restart local Fugue daemon.'
+      reason: detail || 'Failed to restart local Fugue engine.'
     };
   }
 }

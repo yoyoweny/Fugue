@@ -156,7 +156,9 @@ export async function initializeTurnSessionLedger(params: {
     (input.mode === undefined && input.projectId === GENERAL_WORKSPACE_PROJECT_ID);
 
   const sessionId = input.sessionId ?? input.runId;
-  const goalAnchor = await loadOrUpdateGoalAnchor(deps, input, sessionId, isGeneralChat);
+  const goalAnchor = input.disableSharedStateCard
+    ? undefined
+    : await loadOrUpdateGoalAnchor(deps, input, sessionId, isGeneralChat);
   const projectRules = isGeneralChat
     ? []
     : await loadProjectRulesChain(deps, input.workspaceRoot, input.activeSubPath);
@@ -213,7 +215,7 @@ export async function initializeTurnSessionLedger(params: {
     (maxTurn, msg) => (msg.turnIndex > maxTurn ? msg.turnIndex : maxTurn),
     0
   );
-  const userTurnIndex = initialTurnBase + 1;
+  const userTurnIndex = Math.max(initialTurnBase, input.turnIndexBase ?? 0) + 1;
 
   let messagesVersion = 0;
   let lastNotifiedVersion = -1;

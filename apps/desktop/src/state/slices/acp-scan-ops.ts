@@ -10,6 +10,32 @@ import { deriveAcpAgentHealth, deriveAcpHealthMap } from './acp-slice';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID, type AcpScanSummary } from './types';
 
+const agentConfigQueueByAgent = new Map<string, Promise<void>>();
+
+export async function runSerializedAgentConfigUpdate(
+  agentId: string,
+  fn: () => Promise<void>
+): Promise<void> {
+  const prevTail = agentConfigQueueByAgent.get(agentId);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = (prevTail ? prevTail.catch(() => undefined) : Promise.resolve()).then(() => gate);
+  agentConfigQueueByAgent.set(agentId, tail);
+  if (prevTail) {
+    await prevTail.catch(() => undefined);
+  }
+  try {
+    await fn();
+  } finally {
+    release();
+    if (agentConfigQueueByAgent.get(agentId) === tail) {
+      agentConfigQueueByAgent.delete(agentId);
+    }
+  }
+}
+
 export function mergeOptimisticAcpConfigOptions(params: {
   prevHandles: Readonly<Record<string, AcpSessionHandleState>>;
   acpAgents: readonly AcpAgentDescriptor[];

@@ -51,15 +51,15 @@ export function StageOverlays({
             role="dialog"
             aria-modal="true"
             data-testid="checkpoint-rewind-dialog"
-            aria-label={locale === 'zh-CN' ? '回退确认' : 'Rewind Confirmation'}
+            aria-label={locale === 'zh-CN' ? '撤回确认' : 'Rewind Confirmation'}
             className="fg-radix-content fixed top-1/2 left-1/2 z-[51] w-[420px] max-w-[calc(100vw-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-[var(--surface-modal-nested)] p-5 ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-dialog-nested)]"
           >
             <h3 className="text-[15px] font-semibold text-[var(--ink-primary)]">
-              {locale === 'zh-CN' ? '回退到此消息' : 'Rewind to this message'}
+              {locale === 'zh-CN' ? '撤回到此消息' : 'Rewind to this message'}
             </h3>
             <p className="mt-2 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
               {locale === 'zh-CN'
-                ? '此轮对话前已保存工作区代码快照。你可以仅回退对话记录，或同时将代码文件还原到该时刻。'
+                ? '此轮对话前已保存工作区代码快照。你可以仅撤回对话记录，或同时将代码文件还原到该时刻。'
                 : 'A workspace file checkpoint was captured before this turn. Choose whether to rewind only the conversation or also restore code files.'}
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
@@ -77,7 +77,7 @@ export function StageOverlays({
                   onClick={() => onConfirmRewind(rewindConfirmMsgId, false)}
                   className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
                 >
-                  {locale === 'zh-CN' ? '仅回退对话' : 'Chat only'}
+                  {locale === 'zh-CN' ? '仅撤回对话' : 'Chat only'}
                 </button>
                 <button
                   type="button"
@@ -85,7 +85,7 @@ export function StageOverlays({
                   onClick={() => onConfirmRewind(rewindConfirmMsgId, true)}
                   className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
                 >
-                  {locale === 'zh-CN' ? '回退对话并还原代码文件' : 'Rewind & restore files'}
+                  {locale === 'zh-CN' ? '撤回对话并还原代码文件' : 'Rewind & restore files'}
                 </button>
               </div>
             </div>

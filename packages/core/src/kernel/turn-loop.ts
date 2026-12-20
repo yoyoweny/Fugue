@@ -166,6 +166,9 @@ export async function* runKernelTurnLoop(
         totalUsage,
         emit
       });
+      if (projectionState.isCompactedProjection) {
+        input.onContextCompacted?.(projectionState.activeCoveredThroughTurn);
+      }
 
       const inference = yield* executeInferenceWithHealing({
         deps,

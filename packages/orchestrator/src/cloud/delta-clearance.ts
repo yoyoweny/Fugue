@@ -1,0 +1,169 @@
+import { truncateCharsSafe } from '@fugue/client-core';
+import type {
+  AccessClearanceTier,
+  AgentPlanSnapshot,
+  AnchoredStateCard,
+  CanonicalMessage
+} from '@fugue/protocol';
+import {
+  CLEARANCE_RANK,
+  detectExceedingClearanceTier,
+  sanitizeMessagesForModelClearance
+} from '../session/clearance-guard.js';
+import {
+  extractDeterministicSignals,
+  extractFirstUserObjective
+} from '../session/state-card-signals.js';
+import {
+  sanitizePlanForCloudSync,
+  sanitizeStateCardForCloudSync,
+  type CloudClearanceMaps
+} from './delta-state-plan-validation.js';
+
+const CLOUD_ALLOWED_TIERS: readonly AccessClearanceTier[] = ['public'];
+const CLOUD_ALLOWED_SET = new Set<AccessClearanceTier>(CLOUD_ALLOWED_TIERS);
+
+export interface CloudConversationClearanceAudit {
+  sanitizedMessages: CanonicalMessage[];
+  firstTaintedTurn?: number;
+  highestTaintedTier?: AccessClearanceTier;
+}
+
+function higherTier(
+  a: AccessClearanceTier | undefined,
+  b: AccessClearanceTier | undefined
+): AccessClearanceTier | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return CLEARANCE_RANK[b] > CLEARANCE_RANK[a] ? b : a;
+}
+
+/**
+ * Audits a conversation's canonical history against the strict `public`-only Cloud Sync
+ * clearance ceiling. Once any turn touches `internal` or `confidential` KB data, both that
+ * turn and any subsequent assistant replies (which may paraphrase the restricted KB content
+ * from a `private_local` model's context without repeating literal `docId` tags) are redacted.
+ */
+export function auditConversationForCloudSync(
+  messages: readonly CanonicalMessage[],
+  clearance: CloudClearanceMaps
+): CloudConversationClearanceAudit {
+  let firstTaintedTurn: number | undefined;
+  let highestTaintedTier: AccessClearanceTier | undefined;
+
+  for (const msg of messages) {
+    for (const block of msg.blocks) {
+      let tier: AccessClearanceTier | undefined;
+      if (block.type === 'tool_result') {
+        tier = detectExceedingClearanceTier(
+          block.content,
+          CLOUD_ALLOWED_SET,
+          clearance.docClearances,
+          clearance.lineageClearances
+        );
+      } else if (block.type === 'tool_call') {
+        tier = detectExceedingClearanceTier(
+          JSON.stringify(block.args),
+          CLOUD_ALLOWED_SET,
+          clearance.docClearances,
+          clearance.lineageClearances
+        );
+      } else if (block.type === 'text') {
+        tier = detectExceedingClearanceTier(
+          block.text,
+          CLOUD_ALLOWED_SET,
+          clearance.docClearances,
+          clearance.lineageClearances
+        );
+      }
+      if (tier) {
+        highestTaintedTier = higherTier(highestTaintedTier, tier);
+        if (firstTaintedTurn === undefined || msg.turnIndex < firstTaintedTurn) {
+          firstTaintedTurn = msg.turnIndex;
+        }
+      }
+    }
+  }
+
+  const baseSanitized = sanitizeMessagesForModelClearance({
+    messages,
+    allowedTiers: CLOUD_ALLOWED_TIERS,
+    activeModelId: 'cloud-sync',
+    docClearances: clearance.docClearances,
+    lineageClearances: clearance.lineageClearances
+  }).messages;
+
+  if (firstTaintedTurn === undefined || highestTaintedTier === undefined) {
+    return { sanitizedMessages: baseSanitized };
+  }
+
+  const taintTier = highestTaintedTier;
+  const redactText = `[REDACTED: requires "${taintTier}" clearance]`;
+  const sanitizedMessages: CanonicalMessage[] = baseSanitized.map((msg) => {
+    if (msg.role !== 'assistant' || msg.turnIndex < firstTaintedTurn!) {
+      return msg;
+    }
+    return {
+      ...msg,
+      blocks: msg.blocks.map((block) =>
+        block.type === 'text' ? { type: 'text', text: redactText } : block
+      )
+    };
+  });
+
+  return { sanitizedMessages, firstTaintedTurn, highestTaintedTier: taintTier };
+}
+
+export function sanitizeStateCardForCloudWithAudit(
+  rawCard: AnchoredStateCard,
+  audit: CloudConversationClearanceAudit,
+  workspaceRoot: string | undefined,
+  clearance: CloudClearanceMaps
+): AnchoredStateCard {
+  if (audit.firstTaintedTurn === undefined || audit.highestTaintedTier === undefined) {
+    return sanitizeStateCardForCloudSync(rawCard, workspaceRoot, clearance);
+  }
+  const redactTag = `[REDACTED: requires "${audit.highestTaintedTier}" clearance]`;
+  const signals = extractDeterministicSignals({
+    messages: audit.sanitizedMessages,
+    workspaceRoot: workspaceRoot ?? '',
+    sinceTurn: 0,
+    prevRuledOut: []
+  });
+  const objective = extractFirstUserObjective(audit.sanitizedMessages);
+  const rebuilt: AnchoredStateCard = {
+    compactionGeneration: rawCard.compactionGeneration,
+    ...(rawCard.coveredThroughTurn !== undefined
+      ? { coveredThroughTurn: rawCard.coveredThroughTurn }
+      : {}),
+    slot1_goalAndHardConstraintsRef: objective ? [truncateCharsSafe(objective, 600, '...')] : [],
+    slot2_architecturalConsensus: signals.engineSwitches,
+    slot3_modifiedFilesLedger: signals.modifiedFiles,
+    slot4_ruledOutHypothesesAndFixes: signals.newRuledOut,
+    slot5_keyUserDirectivesVerbatim: signals.userDirectives,
+    slot6_currentActiveFocus: signals.latestFocus || redactTag,
+    slot7_pendingNextSteps: []
+  };
+  return sanitizeStateCardForCloudSync(rebuilt, workspaceRoot, clearance);
+}
+
+export function sanitizePlanForCloudWithAudit(
+  rawPlan: AgentPlanSnapshot,
+  audit: CloudConversationClearanceAudit,
+  workspaceRoot: string | undefined,
+  clearance: CloudClearanceMaps
+): AgentPlanSnapshot {
+  if (audit.firstTaintedTurn === undefined || audit.highestTaintedTier === undefined) {
+    return sanitizePlanForCloudSync(rawPlan, workspaceRoot, clearance);
+  }
+  const redactTag = `[REDACTED: requires "${audit.highestTaintedTier}" clearance]`;
+  const redactedPlan: AgentPlanSnapshot = {
+    ...rawPlan,
+    ...(rawPlan.title !== undefined ? { title: redactTag } : {}),
+    steps: rawPlan.steps.map((step) => ({
+      ...step,
+      title: redactTag
+    }))
+  };
+  return sanitizePlanForCloudSync(redactedPlan, workspaceRoot, clearance);
+}
