@@ -300,7 +300,9 @@ export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: strin
     if (typeof res.id === 'string' && res.id.trim().length > 0) resolvedId = res.id.trim();
   }
   ctx.setState((prev) => {
-    const nextAcpAgents = prev.acpAgents.filter((a) => (a.id !== resolvedId && a.id !== cleanId) || a.presetId !== 'custom');
+    const nextAcpAgents = prev.acpAgents.filter(
+      (a) => (a.id !== resolvedId && a.id !== cleanId && a.engineType !== cleanId) || a.presetId !== 'custom'
+    );
     return { ...prev, acpAgents: nextAcpAgents, acpHealthById: deriveAcpHealthMap(nextAcpAgents) };
   });
   return true;

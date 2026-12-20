@@ -1,5 +1,7 @@
 import {
   buildScopedModelKey,
+  normalizeExecutionPermissionMode,
+  validateSweetSpotConfig,
   type CloudSyncItemKind,
   type EmbeddingProviderConfig,
   type ExecutionPermissionPolicy,
@@ -40,28 +42,14 @@ export interface StrictPreferencePatch {
 
 const VALID_PREFERENCE_SUB_KEYS = new Set<string>(['general', 'permissions', 'embedding']);
 const GENERAL_PREF_KEYS = new Set<string>([
-  'customInstructions',
-  'defaultExpandThinking',
-  'desktopNotifications',
-  'swarmMaxWorkers',
-  'updateChannel',
-  'anonymousDiagnosticsEnabled',
-  'autoProbeLocalAcpOnBoot',
-  'shareCrossEngineMemory'
+  'customInstructions', 'defaultExpandThinking', 'desktopNotifications', 'swarmMaxWorkers',
+  'updateChannel', 'anonymousDiagnosticsEnabled', 'autoProbeLocalAcpOnBoot', 'shareCrossEngineMemory'
 ]);
 const PERMISSION_POLICY_KEYS = new Set<string>([
-  'mode',
-  'workspaceWritePolicy',
-  'allowSafeReadOnlyShell',
-  'allowedCommandPrefixes',
-  'deniedCommandPatterns'
+  'mode', 'workspaceWritePolicy', 'allowSafeReadOnlyShell', 'allowedCommandPrefixes', 'deniedCommandPatterns'
 ]);
 const EMBEDDING_CONFIG_KEYS = new Set<string>([
-  'mode',
-  'baseUrl',
-  'model',
-  'credentialProviderId',
-  'dimensions'
+  'mode', 'baseUrl', 'model', 'credentialProviderId', 'dimensions'
 ]);
 
 function safeNormalizeProviderId(rawKey: string): string | undefined {
@@ -114,6 +102,41 @@ function buildPayloadModelScope(payload: Record<string, unknown>): {
   };
 }
 
+function isValidGeneralPreferenceField(key: string, value: unknown): boolean {
+  switch (key) {
+    case 'customInstructions':
+      return typeof value === 'string';
+    case 'defaultExpandThinking':
+    case 'desktopNotifications':
+    case 'anonymousDiagnosticsEnabled':
+    case 'autoProbeLocalAcpOnBoot':
+    case 'shareCrossEngineMemory':
+      return typeof value === 'boolean';
+    case 'swarmMaxWorkers':
+      return typeof value === 'number' && Number.isInteger(value) && value >= 3 && value <= 8;
+    case 'updateChannel':
+      return value === 'stable' || value === 'beta';
+    default:
+      return false;
+  }
+}
+
+function isValidPermissionPolicyField(key: string, value: unknown): boolean {
+  switch (key) {
+    case 'mode':
+      return typeof value === 'string' && normalizeExecutionPermissionMode(value) !== undefined;
+    case 'workspaceWritePolicy':
+      return value === 'auto' || value === 'ask';
+    case 'allowSafeReadOnlyShell':
+      return typeof value === 'boolean';
+    case 'allowedCommandPrefixes':
+    case 'deniedCommandPatterns':
+      return Array.isArray(value) && value.every((item) => typeof item === 'string');
+    default:
+      return false;
+  }
+}
+
 export function validateStrictRemoteModelConfig(payload: unknown): ProviderModelConfigItem | null {
   if (!isRecord(payload)) return null;
   if (
@@ -123,7 +146,31 @@ export function validateStrictRemoteModelConfig(payload: unknown): ProviderModel
     return null;
   }
   const normalized = normalizeModelConfig(payload);
-  return normalized ?? null;
+  if (!normalized) return null;
+  if (
+    normalized.maxContextWindow <= 0 ||
+    normalized.effectiveContextLimit <= 0 ||
+    normalized.maxOutputTokens <= 0 ||
+    normalized.effectiveContextLimit > normalized.maxContextWindow
+  ) {
+    return null;
+  }
+  try {
+    validateSweetSpotConfig({
+      id: normalized.modelId,
+      displayName: normalized.displayName,
+      provider: normalized.provider,
+      dialect: normalized.dialect,
+      maxContextWindow: normalized.maxContextWindow,
+      effectiveContextLimit: normalized.effectiveContextLimit,
+      maxOutputTokens: normalized.maxOutputTokens,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+      trustDomain: normalized.trustDomain
+    });
+  } catch {
+    return null;
+  }
+  return normalized;
 }
 
 export function extractStrictPreferencePatch(
@@ -142,8 +189,13 @@ export function extractStrictPreferencePatch(
     } else {
       rawGeneral = payload;
     }
-    const keys = Object.keys(rawGeneral);
-    if (keys.length === 0 || !keys.every((k) => GENERAL_PREF_KEYS.has(k))) return null;
+    const entries = Object.entries(rawGeneral);
+    if (
+      entries.length === 0 ||
+      !entries.every(([k, v]) => GENERAL_PREF_KEYS.has(k) && isValidGeneralPreferenceField(k, v))
+    ) {
+      return null;
+    }
     return {
       subKey: 'general',
       generalPatch: rawGeneral as Partial<GeneralUserPreferences>
@@ -158,8 +210,13 @@ export function extractStrictPreferencePatch(
     } else {
       rawPerm = payload;
     }
-    const keys = Object.keys(rawPerm);
-    if (keys.length === 0 || !keys.every((k) => PERMISSION_POLICY_KEYS.has(k))) return null;
+    const entries = Object.entries(rawPerm);
+    if (
+      entries.length === 0 ||
+      !entries.every(([k, v]) => PERMISSION_POLICY_KEYS.has(k) && isValidPermissionPolicyField(k, v))
+    ) {
+      return null;
+    }
     return {
       subKey: 'permissions',
       permissionPatch: rawPerm as Partial<ExecutionPermissionPolicy>

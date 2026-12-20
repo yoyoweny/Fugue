@@ -79,9 +79,33 @@ export function normalizeStoredAcpAgent(raw: unknown): StoredAcpAgentConfig | un
   const obj = raw as Record<string, unknown>;
   const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
   const rawEngine = typeof obj.engineType === 'string' ? obj.engineType.trim() : '';
-  const preset = getAcpPresetSpec(rawEngine || rawId);
+  const isExplicitCustom = obj.presetId === 'custom' || /^acp:custom:/i.test(rawEngine);
+  let sanitizedId: string | undefined;
+  if (rawId) {
+    try {
+      sanitizedId = sanitizeAcpCustomId(rawId);
+    } catch {
+      return undefined;
+    }
+  }
+  let sanitizedEngineId: string | undefined;
+  if (rawEngine) {
+    try {
+      sanitizedEngineId = sanitizeAcpCustomId(rawEngine);
+    } catch {
+      return undefined;
+    }
+  }
+  const preset =
+    getAcpPresetSpec(rawEngine) ??
+    getAcpPresetSpec(rawId) ??
+    (sanitizedId ? getAcpPresetSpec(sanitizedId) : undefined) ??
+    (sanitizedEngineId ? getAcpPresetSpec(sanitizedEngineId) : undefined);
+  if (isExplicitCustom && preset) {
+    return undefined;
+  }
 
-  const id = preset ? preset.id : rawId ? sanitizeAcpCustomId(rawId) : '';
+  const id = preset ? preset.id : (sanitizedId ?? '');
   if (!id) {
     return undefined;
   }

@@ -195,14 +195,12 @@ export function applyPermissionPolicyPatch(
     typeof patch.allowSafeReadOnlyShell === 'boolean'
       ? patch.allowSafeReadOnlyShell
       : current.allowSafeReadOnlyShell;
-  const nextAllowedPrefixes =
-    patch.allowedCommandPrefixes !== undefined
-      ? sanitizeAllowedCommandPrefixes(patch.allowedCommandPrefixes)
-      : [...current.allowedCommandPrefixes];
-  const nextDeniedPatterns =
-    patch.deniedCommandPatterns !== undefined
-      ? sanitizeDeniedCommandPatterns(patch.deniedCommandPatterns)
-      : [...current.deniedCommandPatterns];
+  const nextAllowedPrefixes = Array.isArray(patch.allowedCommandPrefixes)
+    ? sanitizeAllowedCommandPrefixes(patch.allowedCommandPrefixes)
+    : [...current.allowedCommandPrefixes];
+  const nextDeniedPatterns = Array.isArray(patch.deniedCommandPatterns)
+    ? sanitizeDeniedCommandPatterns(patch.deniedCommandPatterns)
+    : [...current.deniedCommandPatterns];
 
   return {
     mode: nextMode,

@@ -318,7 +318,7 @@ export function UnifiedEngineSwitcher({
               onClick={() => {
                 setHoveredKey('native');
                 const firstDirect = enabledModels[0];
-                if (firstDirect && effectiveEngineType !== 'native') {
+                if (firstDirect && (effectiveEngineType !== 'native' || activeRemoteTarget)) {
                   onSelectEngineModel('native', firstDirect.modelId);
                   setOpen(false);
                 }

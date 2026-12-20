@@ -18,7 +18,10 @@ import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import { isTurnAdvancingUserMessage } from './delta-apply-events.js';
-import { validateStrictRemoteModelConfig } from './delta-apply-items-validation.js';
+import {
+  extractStrictPreferencePatch,
+  validateStrictRemoteModelConfig
+} from './delta-apply-items-validation.js';
 import {
   auditConversationForCloudSync,
   sanitizeRemoteHandoffSummary
@@ -295,19 +298,19 @@ export async function applyDomainSnapshot(
   }
 
   if (domain === 'preferences') {
-    if (ctx.runtimeSettings && isRecord(rawPayload.generalPreferences)) {
-      await ctx.runtimeSettings
-        .updateGeneralPreferences(
-          rawPayload.generalPreferences as Partial<GeneralUserPreferences>
-        )
-        .catch(() => undefined);
+    const generalValid =
+      ctx.runtimeSettings && isRecord(rawPayload.generalPreferences)
+        ? extractStrictPreferencePatch('general', rawPayload.generalPreferences)
+        : null;
+    if (ctx.runtimeSettings && generalValid?.generalPatch) {
+      await ctx.runtimeSettings.updateGeneralPreferences(generalValid.generalPatch).catch(() => undefined);
     }
-    if (ctx.runtimeSettings && isRecord(rawPayload.permissionPolicy)) {
-      await ctx.runtimeSettings
-        .updatePermissionPolicy(
-          rawPayload.permissionPolicy as Partial<ExecutionPermissionPolicy>
-        )
-        .catch(() => undefined);
+    const permValid =
+      ctx.runtimeSettings && isRecord(rawPayload.permissionPolicy)
+        ? extractStrictPreferencePatch('permissions', rawPayload.permissionPolicy)
+        : null;
+    if (ctx.runtimeSettings && permValid?.permissionPatch) {
+      await ctx.runtimeSettings.updatePermissionPolicy(permValid.permissionPatch).catch(() => undefined);
     }
     return;
   }

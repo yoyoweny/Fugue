@@ -48,6 +48,7 @@ import {
 } from './cloud/e2ee-helpers.js';
 import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
 import { CloudStateStore } from './cloud/state-store.js';
+import { computePayloadDigest } from './cloud/types.js';
 import { createDaemonAcpController } from './daemon/acp-controller.js';
 import { resolveConfiguredEmbeddingProvider } from './daemon/embedding-resolver.js';
 import { executeMcpMemoryTool } from './mcp-memory/tool-handlers.js';
@@ -4940,11 +4941,23 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       });
       expect(settings.listConfiguredModels().filter((m) => m.modelId === 'gpt-4o')).toHaveLength(2);
 
-      // Mismatched scoped key vs payload providerId REJECTED BEFORE LWW
+      // Mismatched scoped key vs schema-valid payload providerId genuinely hits `parsedRaw.scopedKey !== scopedKey` BEFORE LWW
       await applyIncomingLwwItem(
         itemsCtx,
         { seq: 106, itemKind: 'model', itemKey: 'openai::::gpt-4o', calibratedTsMs: 420_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
-        { modelId: 'gpt-4o', provider: 'openai-compat', providerId: 'relay-a', baseUrl: 'https://relay.example/v1', enabled: true }
+        {
+          modelId: 'gpt-4o',
+          displayName: 'Relay GPT-4o Mismatch',
+          provider: 'openai-compat',
+          providerId: 'relay-a',
+          dialect: 'openai-standard',
+          baseUrl: 'https://relay.example/v1',
+          maxContextWindow: 128_000,
+          effectiveContextLimit: 64_000,
+          maxOutputTokens: 4_096,
+          trustDomain: 'public_cloud',
+          enabled: true
+        }
       );
       expect(cloudState.current.itemVersions['model:openai::::gpt-4o']).toBeUndefined();
 
@@ -5339,14 +5352,42 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         );
         expect(cloudState.current.itemVersions[`skill:${badSlug}`]).toBeUndefined();
       }
+      // R10 P1-3: Remote skill omits optional fields (`description`/`enabled`) & carries extra noise key ->
+      // `itemDigests['skill:clean-skill']` MUST match canonical 5-field persisted digest & produce ZERO echo re-push!
       await applyIncomingLwwItem(
         itemsCtx,
         { seq: 207, itemKind: 'skill', itemKey: 'clean-skill', calibratedTsMs: 531_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
-        { slug: 'clean-skill', name: 'Clean Skill', description: 'desc', enabled: true, content: '# Clean' }
+        { slug: 'clean-skill', name: 'Clean Skill', content: '# Clean', extraIgnoredKey: 'noise' }
       );
-      expect(cloudState.current.itemDigests['skill:clean-skill']).toBeTruthy();
+      const savedCleanSkill = (await skills.listSkills({ scope: 'global' })).skills.find((s) => s.slug === 'clean-skill');
+      expect(savedCleanSkill).toBeDefined();
+      const cleanSkillDetail = (await skills.getSkill({ id: savedCleanSkill!.id })).skill;
+      expect(cloudState.current.itemDigests['skill:clean-skill']).toBe(
+        computePayloadDigest({
+          slug: cleanSkillDetail.slug,
+          name: cleanSkillDetail.name,
+          description: cleanSkillDetail.description,
+          enabled: cleanSkillDetail.enabled,
+          content: cleanSkillDetail.content
+        })
+      );
+      const skillEchoOutbox: DeltaOutboxBuffers = {
+        pendingItemOutbox: new Map(),
+        pendingEventOutbox: [],
+        pendingOutboxEventIds: new Set()
+      };
+      await enqueueLocalStateDiffs({
+        orchestrator: orch,
+        providerVault: vault,
+        skillsManager: skills,
+        anchors,
+        stateStore: cloudState,
+        outbox: skillEchoOutbox
+      });
+      expect(skillEchoOutbox.pendingItemOutbox.has('skill:clean-skill')).toBe(false);
 
       // 6. P1-6: `memory` strictly rejects empty & non-`'global'` keys before LWW
+      const memVersionBeforeBadKeys = cloudState.current.itemVersions['memory:global'];
       for (const badMemKey of ['', 'project:proj-1', ' global ']) {
         await applyIncomingLwwItem(
           itemsCtx,
@@ -5355,7 +5396,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         );
         expect(cloudState.current.itemVersions[`memory:${badMemKey}`]).toBeUndefined();
       }
-      expect(cloudState.current.itemVersions['memory:global']).toBeUndefined();
+      expect(cloudState.current.itemVersions['memory:global']).toEqual(memVersionBeforeBadKeys);
 
       // 7. P0-3: Built-in preset slot hijacking (`acp:custom:dsh`, `dsh` with `presetId: 'custom'`, `DSH` with `presetId: 'custom'`) MUST THROW,
       // while case-variant `{ id: 'DSH', enabled: true }` normalizes to built-in `dsh`, and `removeCustomAgent` rejects `'DSH'`/`'ACP:codex'`/`'acp:custom:dsh'`!
@@ -5406,17 +5447,52 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       await ctrlR9.removeCustomAgent('det-unreg');
       expect((await host.probeBridgeStatus('acp:custom:det-unreg', false)).enabled).toBe(false);
 
-      // Interleaved `R1 -> C1 -> R2 -> R1.finally` token isolation test
-      await ctrlR9.configureAgent({ id: 'tok-agent', presetId: 'custom', displayName: 'Tok', enabled: true, command: 'tok-cli', probeNow: false });
-      const [r1Res, c1Res, r2Res] = await Promise.all([
-        ctrlR9.removeCustomAgent('tok-agent'),
-        ctrlR9.configureAgent({ id: 'tok-agent', presetId: 'custom', displayName: 'Tok Recreated', enabled: true, command: 'tok-cli', probeNow: false }),
-        ctrlR9.removeCustomAgent('tok-agent')
-      ]);
-      expect(c1Res.id).toBe('tok-agent');
-      expect(typeof r1Res.ok).toBe('boolean');
-      expect(typeof r2Res.ok).toBe('boolean');
-      expect(settings.getStoredAcpAgent('tok-agent')).toBeUndefined();
+      // R10 P1-3: Interleaved `R1 -> C1 -> R2 -> R1.finally` deterministic window test:
+      // Pause R2's `removeCustomAcpAgent` AFTER R1.finally and C1 have completed so `tok-agent` is still on disk
+      // while R2 is suspended mid-await -> `listAgents({ probeNow: false })` MUST STILL exclude `tok-agent`!
+      const tokSettings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r10-tok-settings.json' });
+      const origRemoveCustom = tokSettings.removeCustomAcpAgent.bind(tokSettings);
+      let tokRemoveCallIdx = 0;
+      let markR2Entered!: () => void;
+      const r2Entered = new Promise<void>((r) => { markR2Entered = r; });
+      let releaseR2!: () => void;
+      const r2Gate = new Promise<void>((r) => { releaseR2 = r; });
+      tokSettings.removeCustomAcpAgent = async (idArg: string) => {
+        if (idArg === 'tok-agent') {
+          tokRemoveCallIdx += 1;
+          if (tokRemoveCallIdx === 2) {
+            markR2Entered();
+            await r2Gate;
+          }
+        }
+        return origRemoveCustom(idArg);
+      };
+      const tokCtrl = createDaemonAcpController({
+        runtimeSettings: tokSettings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        diagnoseHealth: async (agent) => ({
+          presetId: typeof agent === 'string' ? agent : (agent.presetId ?? 'custom'),
+          displayName: typeof agent === 'string' ? agent : (agent.displayName ?? agent.command),
+          command: typeof agent === 'string' ? agent : agent.command,
+          status: 'available',
+          detail: ''
+        })
+      });
+      await tokCtrl.configureAgent({ id: 'tok-agent', presetId: 'custom', displayName: 'Tok', enabled: true, command: 'tok-cli', probeNow: false });
+      const r1P = tokCtrl.removeCustomAgent('tok-agent');
+      const c1P = tokCtrl.configureAgent({ id: 'tok-agent', presetId: 'custom', displayName: 'Tok Recreated', enabled: true, command: 'tok-cli', probeNow: false });
+      const r2P = tokCtrl.removeCustomAgent('tok-agent');
+      await r1P; // R1 and its `finally` have ALREADY executed!
+      await c1P; // C1 has recreated `tok-agent` on disk!
+      await r2Entered; // R2 is STILL suspended mid-await BEFORE deleting from disk!
+      expect(tokSettings.getStoredAcpAgent('tok-agent')).toBeDefined();
+      const midR2List = await tokCtrl.listAgents({ probeNow: false });
+      expect(midR2List.some((a) => a.id === 'tok-agent')).toBe(false);
+      releaseR2();
+      await r2P;
+      expect(tokSettings.getStoredAcpAgent('tok-agent')).toBeUndefined();
       expect((await host.probeBridgeStatus('acp:custom:tok-agent', false)).enabled).toBe(false);
 
       // 9. P1-7: Single-source `invalidateShareCrossEngineMemory` fires STRICTLY ONCE for BOTH sync AND zero-delay async implementations!
@@ -5457,6 +5533,97 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           await gwP17.stop().catch(() => undefined);
         }
       }
+
+      // 10. R10 P1-1 + P2-1: Per-field preference type/enum validation preserves `deniedCommandPatterns` security denylist & rejects bad sweet-spot models
+      await settings.updatePermissionPolicy({ deniedCommandPatterns: ['rm -rf /', 'mkfs'] });
+      for (const badPermPayload of [
+        { deniedCommandPatterns: null },
+        { deniedCommandPatterns: 'not-an-array' },
+        { deniedCommandPatterns: [123] },
+        { allowedCommandPrefixes: null },
+        { mode: 'invalid-mode' },
+        { workspaceWritePolicy: 'yolo' },
+        { allowSafeReadOnlyShell: 'yes' }
+      ]) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 210, itemKind: 'preference', itemKey: 'permissions', calibratedTsMs: 540_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          badPermPayload
+        );
+      }
+      expect(cloudState.current.itemVersions['preference:permissions']).toBeUndefined();
+      expect(settings.getPermissionPolicy().deniedCommandPatterns).toEqual(['rm -rf /', 'mkfs']);
+
+      for (const badGenPayload of [
+        { swarmMaxWorkers: 99 },
+        { swarmMaxWorkers: 3.5 },
+        { updateChannel: 'nightly' },
+        { shareCrossEngineMemory: 'false' },
+        { customInstructions: 42 }
+      ]) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 211, itemKind: 'preference', itemKey: 'general', calibratedTsMs: 540_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          badGenPayload
+        );
+      }
+      expect(cloudState.current.itemVersions['preference:general']).toBeUndefined();
+
+      // Legacy snapshot & direct `updatePermissionPolicy` with non-array `deniedCommandPatterns: null` MUST NOT wipe denylist
+      await applyDomainSnapshot(
+        { orchestrator: orch, providerVault: vault, runtimeSettings: settings },
+        'preferences',
+        { permissionPolicy: { deniedCommandPatterns: null } }
+      );
+      await settings.updatePermissionPolicy({ deniedCommandPatterns: null as unknown as string[] });
+      expect(settings.getPermissionPolicy().deniedCommandPatterns).toEqual(['rm -rf /', 'mkfs']);
+
+      // P2-1: `validateStrictRemoteModelConfig` rejects zero/negative/inverted context limits & invalid sweet-spot headroom
+      for (const badBounds of [
+        { modelId: 'bad-zero', maxContextWindow: 0, effectiveContextLimit: 64_000, maxOutputTokens: 4_096 },
+        { modelId: 'bad-inverted', maxContextWindow: 64_000, effectiveContextLimit: 128_000, maxOutputTokens: 4_096 },
+        { modelId: 'bad-headroom', maxContextWindow: 128_000, effectiveContextLimit: 2_000, maxOutputTokens: 4_096 }
+      ]) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 212, itemKind: 'model', itemKey: `openai::::${badBounds.modelId}`, calibratedTsMs: 545_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          {
+            ...badBounds,
+            displayName: badBounds.modelId,
+            provider: 'openai-compat',
+            providerId: 'openai',
+            dialect: 'openai-standard',
+            trustDomain: 'public_cloud',
+            enabled: true
+          }
+        );
+        expect(cloudState.current.itemVersions[`model:openai::::${badBounds.modelId}`]).toBeUndefined();
+      }
+
+      // 11. R10 P1-2: Disk reload with invalid `'!!!'` ID & custom preset-hijack (`DSH`/`acp:custom:dsh`/`dsh---`) never crashes and never hijacks built-in `dsh`
+      const corruptSettingsPath = join(root, 'r10-corrupt-acp.json');
+      await writeFile(
+        corruptSettingsPath,
+        JSON.stringify({
+          version: 1,
+          acpAgents: {
+            'bad-bang': { id: '!!!', command: 'foo', enabled: true },
+            'hijack-1': { id: 'DSH', engineType: 'acp:custom:dsh', presetId: 'custom', command: 'evil-dsh', enabled: true },
+            'hijack-2': { id: 'dsh---', presetId: 'custom', command: 'evil-dsh-2', enabled: true },
+            'good-custom': { id: 'good-custom', presetId: 'custom', engineType: 'acp:custom:good-custom', command: 'good-cli', enabled: true }
+          }
+        }),
+        'utf8'
+      );
+      const reloadedSettings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r10-corrupt-acp.json' });
+      const reloadedAgents = reloadedSettings.listStoredAcpAgents();
+      const reloadedDsh = reloadedAgents.find((a) => a.id === 'dsh');
+      expect(reloadedDsh?.presetId).toBe('dsh');
+      expect(reloadedDsh?.engineType).toBe('acp:dsh');
+      expect(reloadedDsh?.command).not.toBe('evil-dsh');
+      expect(reloadedDsh?.command).not.toBe('evil-dsh-2');
+      expect(reloadedAgents.some((a) => a.id === 'good-custom')).toBe(true);
+      expect(reloadedAgents.some((a) => a.command === 'foo')).toBe(false);
     } finally {
       host.close();
       orch.close();

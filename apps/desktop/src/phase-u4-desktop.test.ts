@@ -2220,6 +2220,20 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       engineType: 'acp:claude-code',
       modelId: 'claude-sonnet-4-5'
     });
+
+    // 8. R10 P2-2 & P2-3: Non-live `removeCustomAcpAgent` matches `engineType` too, and UnifiedEngineSwitcher clears `activeRemoteTarget` on Direct API click
+    r9Internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'demo',
+      acpAgents: [...makeAcpAgents(), customDesc]
+    }));
+    expect(await r9Store.removeCustomAcpAgent('acp:custom:my-tool')).toBe(true);
+    expect(r9Store.getSnapshot().acpAgents.some((a) => a.id === 'my-tool')).toBe(false);
+    const switcherSrc = readFileSync(
+      resolve(srcRoot, 'components/chat/composer/UnifiedEngineSwitcher.tsx'),
+      'utf8'
+    );
+    expect(switcherSrc).toContain("if (firstDirect && (effectiveEngineType !== 'native' || activeRemoteTarget))");
     r9Store.dispose();
   });
 });
