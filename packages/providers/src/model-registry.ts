@@ -3,6 +3,7 @@ import {
   normalizeProviderBaseUrl,
   validateSweetSpotConfig,
   type ModelProfile,
+  type ModelTrustDomain,
   type ProviderDialect,
   type ProviderFamily
 } from '@fugue/protocol';
@@ -10,6 +11,10 @@ import { BUILTIN_MODEL_PROFILES } from './model-registry/builtin-profiles.js';
 import { inferModelThinkingCapabilities } from './model-registry/thinking-inference.js';
 
 export { BUILTIN_MODEL_PROFILES, inferModelThinkingCapabilities };
+
+function trustDomainRank(domain: ModelTrustDomain | undefined): number {
+  return domain === 'private_local' || domain === 'enterprise_lan' ? 2 : 1;
+}
 
 function cloneModelProfile(profile: ModelProfile): ModelProfile {
   return {
@@ -46,9 +51,11 @@ export interface ScopedModelLookup {
 export class ModelRegistry {
   private readonly profiles = new Map<string, ModelProfile>();
   private readonly scopedProfiles = new Map<string, ModelProfile>();
+  private readonly builtinDefaults = new Map<string, ModelProfile>();
 
   constructor(initialProfiles: readonly ModelProfile[] = BUILTIN_MODEL_PROFILES) {
     for (const profile of initialProfiles) {
+      this.builtinDefaults.set(profile.id, cloneModelProfile(profile));
       this.register(profile);
     }
   }
@@ -118,6 +125,80 @@ export class ModelRegistry {
     return Array.from(this.scopedProfiles.values(), (profile) => cloneModelProfile(profile));
   }
 
+  /**
+   * Lists every registered profile (unscoped + scoped) matching `modelId` so least-privilege
+   * security callers can inspect all trust domains configured for that identifier.
+   */
+  listById(modelId: string): ModelProfile[] {
+    const trimmed = modelId.trim();
+    if (!trimmed) return [];
+    const seenKeys = new Set<string>();
+    const out: ModelProfile[] = [];
+    for (const [key, profile] of this.scopedProfiles.entries()) {
+      if (profile.id === trimmed && !seenKeys.has(key)) {
+        seenKeys.add(key);
+        out.push(cloneModelProfile(profile));
+      }
+    }
+    const unscoped = this.profiles.get(trimmed);
+    if (unscoped) {
+      const k = buildScopedModelKey({
+        modelId: unscoped.id,
+        providerId: unscoped.providerId,
+        provider: unscoped.provider,
+        dialect: unscoped.dialect,
+        baseUrl: unscoped.baseUrl
+      });
+      if (!seenKeys.has(k)) {
+        out.push(cloneModelProfile(unscoped));
+      }
+    }
+    return out;
+  }
+
+  remove(modelId: string, scope?: ScopedModelLookup): boolean {
+    const trimmed = modelId.trim();
+    if (!trimmed) return false;
+    let removed = false;
+    if (scope) {
+      const exactKey = buildScopedModelKey({ ...scope, modelId: trimmed });
+      if (this.scopedProfiles.delete(exactKey)) {
+        removed = true;
+      } else {
+        const normUrl = normalizeProviderBaseUrl(scope.baseUrl);
+        for (const [key, entry] of [...this.scopedProfiles.entries()]) {
+          if (entry.id !== trimmed) continue;
+          if (scope.provider && entry.provider !== scope.provider) continue;
+          if (scope.providerId && entry.providerId !== scope.providerId) continue;
+          if (normUrl && normalizeProviderBaseUrl(entry.baseUrl) !== normUrl) continue;
+          this.scopedProfiles.delete(key);
+          removed = true;
+        }
+      }
+    } else {
+      for (const [key, entry] of [...this.scopedProfiles.entries()]) {
+        if (entry.id === trimmed) {
+          this.scopedProfiles.delete(key);
+          removed = true;
+        }
+      }
+    }
+
+    const remaining = [...this.scopedProfiles.values()].filter((p) => p.id === trimmed);
+    if (remaining.length > 0) {
+      remaining.sort((a, b) => trustDomainRank(a.trustDomain) - trustDomainRank(b.trustDomain));
+      this.profiles.set(trimmed, remaining[0]!);
+    } else {
+      const builtin = this.builtinDefaults.get(trimmed);
+      if (builtin) {
+        this.register(builtin);
+      } else if (this.profiles.delete(trimmed)) {
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
   register(profile: ModelProfile): ModelProfile {
     if (!profile.id || profile.id.trim().length === 0) {
       throw new Error('ModelProfile.id must be a non-empty string');
@@ -154,7 +235,23 @@ export class ModelRegistry {
       baseUrl: stored.baseUrl
     });
     this.scopedProfiles.set(scopedKey, stored);
-    if (!this.profiles.has(stored.id)) {
+    const legacy = this.profiles.get(stored.id);
+    const legacyKey = legacy
+      ? buildScopedModelKey({
+          modelId: legacy.id,
+          providerId: legacy.providerId,
+          provider: legacy.provider,
+          dialect: legacy.dialect,
+          baseUrl: legacy.baseUrl
+        })
+      : undefined;
+    // P1-3: Never leave a stale higher-trust profile in unscoped `profiles` when a scoped entry
+    // for the same `modelId` updates or downgrades its `trustDomain`.
+    if (
+      !legacy ||
+      legacyKey === scopedKey ||
+      trustDomainRank(stored.trustDomain) < trustDomainRank(legacy.trustDomain)
+    ) {
       this.profiles.set(stored.id, stored);
     }
     return cloneModelProfile(stored);

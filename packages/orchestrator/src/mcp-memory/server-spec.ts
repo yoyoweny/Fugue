@@ -33,16 +33,24 @@ export function resolveDefaultMcpBridgeScriptPath(explicitPath?: string): string
     }
   };
 
+  const pushDaemonOrSiblingBridge = (raw: string | undefined): void => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return;
+    const resolved = path.resolve(trimmed);
+    // P2-1: When pointing at bundled `daemon.mjs`, prefer sibling zero-SQLite `mcp-memory-bridge.mjs`.
+    if (path.basename(resolved) === 'daemon.mjs') {
+      pushIfValid(path.join(path.dirname(resolved), 'mcp-memory-bridge.mjs'));
+    }
+    pushIfValid(resolved);
+  };
+
   pushIfValid(explicitPath);
-  pushIfValid(process.env['FUGUE_DAEMON_SCRIPT']);
-  pushIfValid(process.env['FUGUE_DAEMON_SCRIPT_PATH']);
+  pushDaemonOrSiblingBridge(process.env['FUGUE_DAEMON_SCRIPT']);
+  pushDaemonOrSiblingBridge(process.env['FUGUE_DAEMON_SCRIPT_PATH']);
 
   const argv1 = process.argv[1]?.trim();
   if (argv1 && DAEMON_ENTRY_BASENAMES.has(path.basename(argv1))) {
-    const resolvedArgv = path.resolve(argv1);
-    // Prefer zero-SQLite sibling `mcp-memory-bridge.mjs` next to bundled `daemon.mjs` when present.
-    pushIfValid(path.join(path.dirname(resolvedArgv), 'mcp-memory-bridge.mjs'));
-    pushIfValid(resolvedArgv);
+    pushDaemonOrSiblingBridge(argv1);
   }
 
   try {

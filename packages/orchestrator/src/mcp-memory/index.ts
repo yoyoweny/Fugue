@@ -5,6 +5,8 @@ export {
   revokeAndEvictForProject,
   revokeAndEvictForShareMemoryDisabled,
   revokeAndEvictOnAgentModelChange,
+  sanitizeHandoffFallback,
+  sanitizeHandoffInputsForEngine,
   type AcpMemoryMountPlan,
   type McpMemoryEndpointConfig
 } from './host-binding.js';

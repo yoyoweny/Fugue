@@ -294,20 +294,25 @@ export function sanitizeMessagesForModelClearance(params: {
   return { messages: sanitized, blockedArtifactIds };
 }
 
+export function mergeClearanceTier(
+  target: Map<string, AccessClearanceTier>,
+  key: string,
+  tier: AccessClearanceTier
+): void {
+  const prev = target.get(key);
+  if (!prev || CLEARANCE_RANK[tier] > CLEARANCE_RANK[prev]) {
+    target.set(key, tier);
+  }
+}
+
 export function recordObservedDocClearance(
   session: AgentSessionState,
   docId: string,
   lineageId: string,
   tier: AccessClearanceTier
 ): void {
-  const prevDoc = session.observedDocClearance.get(docId);
-  if (!prevDoc || CLEARANCE_RANK[tier] > CLEARANCE_RANK[prevDoc]) {
-    session.observedDocClearance.set(docId, tier);
-  }
-  const prevLin = session.observedLineageClearance.get(lineageId);
-  if (!prevLin || CLEARANCE_RANK[tier] > CLEARANCE_RANK[prevLin]) {
-    session.observedLineageClearance.set(lineageId, tier);
-  }
+  mergeClearanceTier(session.observedDocClearance, docId, tier);
+  mergeClearanceTier(session.observedLineageClearance, lineageId, tier);
 }
 
 export async function refreshKnownDocClearances(

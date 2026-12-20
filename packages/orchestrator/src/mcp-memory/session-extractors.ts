@@ -1,6 +1,5 @@
 import path from 'node:path';
 import { normalizeRepoRelativePosixPath, scrubPersonalPathsInText, truncateCharsSafe } from '@fugue/client-core';
-import { isArchivedToolStub } from '@fugue/core';
 import type {
   AccessClearanceTier, AgentPlanSnapshot, AnchoredStateCard, CanonicalMessage, ToolCallContentBlock
 } from '@fugue/protocol';
@@ -13,7 +12,6 @@ const MUTATING_TOOL_RE =
 const FILE_DIFF_MARKER_RE =
   /^\[file\.diff\s*\|\s*path=([^|\n]+?)(?:\s*\|\s*\+(\d+)\/-(\d+))?\]\r?$/gm;
 const UNIFIED_DIFF_PLUS_RE = /^\+\+\+\s+(?:b\/)?(.+)$/;
-const ARTIFACT_REF_RE = /artifact=([A-Za-z0-9_.-]+)/g;
 const ENGINE_SWITCH_ENTRY_RE =
   /^\[Engine Switch @ turn (\d+)\]\s+([^\s]+)\s+->\s+([^\s(]+)(?:\s*\(model=([^)]+)\))?$/;
 const SUMMARY_ADD_DEL_RE = /\(\+(\d+)\/-(\d+)/;
@@ -75,33 +73,20 @@ export function formatCanonicalTurnMessage(
 }
 
 /**
- * P0-1: Collects artifact IDs ONLY from trusted host-archived `tool_result` blocks
- * (`archivedArtifactPath` set OR `isArchivedToolStub(content)` true).
- * NEVER scrapes user/assistant `text` blocks or arbitrary unarchived tool outputs.
+ * P0-1: Collects artifact IDs STRICTLY from host-set `block.archivedArtifactPath` metadata
+ * on `tool_result` blocks. NEVER scrapes `block.content` text (`preview=`, `target=`, or
+ * spoofed `[Tool Clue | ...]` prefixes) so untrusted tool outputs cannot unlock foreign artifacts.
  */
 export function collectSessionArtifactIds(messages: readonly CanonicalMessage[]): Set<string> {
   const ids = new Set<string>();
-  const addId = (raw: string): void => {
-    const trimmed = raw.trim();
-    if (!trimmed) return;
-    ids.add(trimmed);
-    const stem = trimmed.replace(/\.(txt|log)$/i, '');
-    if (stem) ids.add(stem);
-  };
   for (const msg of messages) {
     for (const block of msg.blocks) {
-      if (block.type !== 'tool_result') continue;
-      if (block.archivedArtifactPath) {
-        addId(path.basename(block.archivedArtifactPath));
-      }
-      if (isArchivedToolStub(block.content)) {
-        ARTIFACT_REF_RE.lastIndex = 0;
-        let match = ARTIFACT_REF_RE.exec(block.content);
-        while (match !== null) {
-          if (match[1]) addId(match[1]);
-          match = ARTIFACT_REF_RE.exec(block.content);
-        }
-      }
+      if (block.type !== 'tool_result' || !block.archivedArtifactPath) continue;
+      const base = path.basename(block.archivedArtifactPath).trim();
+      if (!base) continue;
+      ids.add(base);
+      const stem = base.replace(/\.(txt|log)$/i, '');
+      if (stem) ids.add(stem);
     }
   }
   return ids;

@@ -11,7 +11,7 @@ import {
   type PersistedHandoffSummary
 } from '@fugue/protocol';
 import { REMOTE_SYNC_EVENT_RUN_PREFIX } from '../cloud/types.js';
-import type { AcpMemoryMountPlan } from '../mcp-memory/index.js';
+import { sanitizeHandoffFallback, type AcpMemoryMountPlan } from '../mcp-memory/index.js';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
 import type { BridgeTerminalStatus } from './bridge-transcript.js';
@@ -130,11 +130,15 @@ export async function planBridgeHandoffAndSessionHint(params: {
     projectId: string; agentId: string; engineType: BridgedAgentEngineType;
     workspaceRoot: string; shareCrossEngineMemory: boolean;
   }) => Promise<AcpMemoryMountPlan>;
+  sanitizeHandoffInputs?: (p: {
+    projectId: string; agentId: string; engineType: BridgedAgentEngineType;
+    workspaceRoot: string; messages: readonly CanonicalMessage[]; stateCard?: AnchoredStateCard;
+  }) => Promise<{ messages: CanonicalMessage[]; stateCard?: AnchoredStateCard }>;
 }): Promise<PlannedBridgeDispatch> {
   const {
     orchestrator, bridges, bridge, engineType, context, scope,
     effectiveReasoningEffort, getPermissionPolicy, getGeneralPreferences,
-    loadStateCard, approvalHandler, planMemoryMcpMount
+    loadStateCard, approvalHandler, planMemoryMcpMount, sanitizeHandoffInputs
   } = params;
   const { project, agent, session, controller, effectiveWorkspaceRoot, priorCanonicalMessages } = context;
 
@@ -171,25 +175,30 @@ export async function planBridgeHandoffAndSessionHint(params: {
     ? priorCanonicalMessages
     : filterSameEngineProjectionMessages(priorCanonicalMessages, engineType);
 
+  const sanitizeForTarget = (msgs: readonly CanonicalMessage[], card?: AnchoredStateCard) =>
+    sanitizeHandoffInputs
+      ? sanitizeHandoffInputs({
+          projectId: project.projectId, agentId: agent.agentId, engineType,
+          workspaceRoot: effectiveWorkspaceRoot, messages: msgs, ...(card !== undefined ? { stateCard: card } : {})
+        })
+      : Promise.resolve(sanitizeHandoffFallback({
+          engineType, workspaceRoot: effectiveWorkspaceRoot, messages: msgs, ...(card !== undefined ? { stateCard: card } : {}),
+          docClearances: session.observedDocClearance, lineageClearances: session.observedLineageClearance
+        }));
+
   let cachedFullProjection: { mounted: boolean; promise: Promise<CrossEngineContextHandoff | undefined> } | undefined;
-  const buildFullProjectionFallback:
-    | ((memoryMcpMounted?: boolean) => Promise<CrossEngineContextHandoff | undefined>)
-    | undefined =
+  const buildFullProjectionFallback: ((memoryMcpMounted?: boolean) => Promise<CrossEngineContextHandoff | undefined>) | undefined =
     projectionMessages.length > 0
       ? (overrideMounted?: boolean) => {
           const mounted = overrideMounted ?? memoryMount.canMount;
-          if (cachedFullProjection && cachedFullProjection.mounted === mounted) {
-            return cachedFullProjection.promise;
-          }
+          if (cachedFullProjection && cachedFullProjection.mounted === mounted) return cachedFullProjection.promise;
           const promise = (async () => {
-            const stateCard = shareCrossEngineMemory
-              ? await loadStateCard(project.projectId, agent.agentId).catch(() => undefined)
-              : undefined;
-            const effectiveFromEngine = shareCrossEngineMemory ? fromEngine : engineType;
+            const rawCard = shareCrossEngineMemory ? await loadStateCard(project.projectId, agent.agentId).catch(() => undefined) : undefined;
+            const safe = await sanitizeForTarget(projectionMessages, rawCard);
             const built = buildFullProjectionHandoff({
-              messages: projectionMessages, targetEngine: engineType,
-              ...(effectiveFromEngine !== undefined ? { fromEngine: effectiveFromEngine } : {}),
-              ...(stateCard !== undefined ? { stateCard } : {}),
+              messages: safe.messages, targetEngine: engineType,
+              ...(shareCrossEngineMemory ? (fromEngine !== undefined ? { fromEngine } : {}) : { fromEngine: engineType }),
+              ...(safe.stateCard !== undefined ? { stateCard: safe.stateCard } : {}),
               workspaceRoot: effectiveWorkspaceRoot, memoryMcpMounted: mounted
             });
             return built.summaryMarkdown.length > 0 ? built : undefined;
@@ -226,15 +235,13 @@ export async function planBridgeHandoffAndSessionHint(params: {
       (handle.lastSyncedTurn < latestPriorTurn || hasUninjectedCloudDelta) &&
       canReuseOrLoad
     ) {
-      const stateCard = await loadStateCard(project.projectId, agent.agentId).catch(() => undefined);
+      const rawDeltaCard = await loadStateCard(project.projectId, agent.agentId).catch(() => undefined);
+      const safeDelta = await sanitizeForTarget(priorCanonicalMessages, rawDeltaCard);
       const builtDelta = buildDeltaCatchupHandoff({
-        messages: priorCanonicalMessages,
-        targetEngine: engineType,
-        lastSyncedTurn: handle.lastSyncedTurn,
+        messages: safeDelta.messages, targetEngine: engineType, lastSyncedTurn: handle.lastSyncedTurn,
         ...(fromEngine !== undefined ? { fromEngine } : {}),
-        ...(stateCard !== undefined ? { stateCard } : {}),
-        workspaceRoot: effectiveWorkspaceRoot,
-        memoryMcpMounted: memoryMount.canMount
+        ...(safeDelta.stateCard !== undefined ? { stateCard: safeDelta.stateCard } : {}),
+        workspaceRoot: effectiveWorkspaceRoot, memoryMcpMounted: memoryMount.canMount
       });
       if (builtDelta.summaryMarkdown.length > 0) {
         plannedHandoffMode = 'delta_catchup';
@@ -353,14 +360,9 @@ export function persistBridgeTurnHandleState(params: {
       : observed.acpSessionId !== undefined
         ? observed.acpSessionId
         : (existing?.acpSessionId ?? null);
-  const isSameSession =
-    candidateSessionId !== null &&
-    existing?.acpSessionId !== undefined &&
-    candidateSessionId === existing.acpSessionId;
+  const isSameSession = candidateSessionId !== null && existing?.acpSessionId !== undefined && candidateSessionId === existing.acpSessionId;
   const warmAlignedAbort =
-    terminalStatus === 'aborted' &&
-    abortedCleanly !== false &&
-    observed.warm === true &&
+    terminalStatus === 'aborted' && abortedCleanly !== false && observed.warm === true &&
     (transcriptPersisted || !observed.promptDispatched) &&
     (isSameSession || (existing?.acpSessionId === undefined && (existing?.lastSyncedTurn ?? 0) === 0));
   const shouldAdvanceSync = (terminalStatus === 'completed' || warmAlignedAbort) && transcriptPersisted;
@@ -370,14 +372,8 @@ export function persistBridgeTurnHandleState(params: {
       (observed.promptDispatched === true && !transcriptPersisted) ||
       (observed.warm === false && terminalStatus !== 'completed') ||
       (candidateSessionId !== (existing?.acpSessionId ?? null) && !shouldAdvanceSync));
-
-  const persistedSessionId =
-    effectiveTransportKind !== 'acp' || mustInvalidateAcpHandle ? null : candidateSessionId;
-  const persistedSyncTurn = mustInvalidateAcpHandle
-    ? 0
-    : shouldAdvanceSync
-      ? baseTurn
-      : effectiveTransportKind !== 'acp' ? 0 : undefined;
+  const persistedSessionId = effectiveTransportKind !== 'acp' || mustInvalidateAcpHandle ? null : candidateSessionId;
+  const persistedSyncTurn = mustInvalidateAcpHandle ? 0 : shouldAdvanceSync ? baseTurn : effectiveTransportKind !== 'acp' ? 0 : undefined;
 
   const persistInput = {
     agentId: agent.agentId, engineType, transportKind: effectiveTransportKind,

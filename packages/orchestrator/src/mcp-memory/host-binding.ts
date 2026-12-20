@@ -3,13 +3,21 @@ import {
   type AccessClearanceTier,
   type AcpAgentCapabilities,
   type AcpMcpServerSpec,
-  type AgentEngineType
+  type AgentEngineType,
+  type AnchoredStateCard,
+  type CanonicalMessage,
+  type ModelTrustDomain
 } from '@fugue/protocol';
+import {
+  mergeClearanceTier,
+  sanitizeMessagesForModelClearance
+} from '../session/clearance-guard.js';
 import type { SessionHostState } from '../session/host-state.js';
 import { cloneCanonicalMessages } from '../session/message-helpers.js';
 import { resolveEffectiveWorkspaceRoot } from '../session/session-state.js';
 import type { McpMemoryHttpHandlerDeps } from './protocol-handler.js';
 import { buildMemoryMcpServerSpec, resolveDefaultMcpBridgeScriptPath } from './server-spec.js';
+import { sanitizeStateCardForClearance } from './session-extractors.js';
 import type { McpMemoryTokenScope } from './token-registry.js';
 
 export interface McpMemoryEndpointConfig {
@@ -30,6 +38,24 @@ export interface AcpMemoryMountPlan {
  *   matching `agent.modelId`) and caps external bridged engines (`engineType !== 'native'`)
  *   at `resolveAllowedClearanceTiers('external_bridge')` (`['public', 'internal']`).
  */
+function resolveLowestTrustDomainForModelId(
+  state: SessionHostState,
+  modelId: string
+): ModelTrustDomain {
+  const candidates = [
+    ...(state.externalModelRegistry?.listById?.(modelId) ?? []),
+    ...(state.modelRegistry.get(modelId) ? [state.modelRegistry.get(modelId)!] : []),
+    ...(state.externalModelRegistry?.get(modelId) ? [state.externalModelRegistry.get(modelId)!] : [])
+  ];
+  if (candidates.length === 0) return 'public_cloud';
+  for (const profile of candidates) {
+    if (profile.trustDomain === 'public_cloud' || profile.trustDomain === 'external_bridge') {
+      return profile.trustDomain;
+    }
+  }
+  return candidates[0]!.trustDomain ?? 'public_cloud';
+}
+
 export function resolveAgentMemoryClearanceTiers(
   state: SessionHostState,
   projectId: string,
@@ -51,16 +77,86 @@ export function resolveAgentMemoryClearanceTiers(
     candidateAgentModel && (!agent || candidateAgentModel.id === agent.modelId)
       ? candidateAgentModel
       : undefined;
-  const profile =
-    matchedAgentModel ??
-    state.modelRegistry.get(modelId) ??
-    state.externalModelRegistry?.get(modelId);
-  const profileTiers = resolveAllowedClearanceTiers(profile?.trustDomain ?? 'public_cloud');
+  const effectiveTrustDomain =
+    matchedAgentModel?.trustDomain ?? resolveLowestTrustDomainForModelId(state, modelId);
+  const profileTiers = resolveAllowedClearanceTiers(effectiveTrustDomain);
   if (engineType !== 'native') {
     const bridgeCap = new Set<AccessClearanceTier>(resolveAllowedClearanceTiers('external_bridge'));
     return profileTiers.filter((t) => bridgeCap.has(t));
   }
   return profileTiers;
+}
+
+/**
+ * P1-4: Sanitizes cross-engine handoff messages and StateCard against the target engine's
+ * effective clearance tiers (including monotonic observed & KB clearances) BEFORE injecting
+ * into an outbound ACP `session/prompt`.
+ */
+export async function sanitizeHandoffInputsForEngine(
+  state: SessionHostState,
+  params: {
+    projectId: string;
+    agentId: string;
+    engineType: AgentEngineType;
+    workspaceRoot: string;
+    messages: readonly CanonicalMessage[];
+    stateCard?: AnchoredStateCard;
+  }
+): Promise<{ messages: CanonicalMessage[]; stateCard?: AnchoredStateCard }> {
+  const allowedTiers = resolveAgentMemoryClearanceTiers(
+    state,
+    params.projectId,
+    params.agentId,
+    params.engineType
+  );
+  const session = state.sessions.get(params.agentId);
+  const docClearances = new Map<string, AccessClearanceTier>(session?.observedDocClearance ?? []);
+  const lineageClearances = new Map<string, AccessClearanceTier>(
+    session?.observedLineageClearance ?? []
+  );
+  if (state.knowledge?.listCollections && state.knowledge?.listDocuments) {
+    try {
+      const collections = await state.knowledge.listCollections({ projectId: params.projectId });
+      for (const col of collections) {
+        const docs = await state.knowledge.listDocuments(col.collectionId);
+        for (const doc of docs) {
+          mergeClearanceTier(docClearances, doc.docId, doc.accessTier);
+          mergeClearanceTier(lineageClearances, doc.lineageId, doc.accessTier);
+        }
+      }
+    } catch {
+      // Best-effort KB clearance scan.
+    }
+  }
+  const sanitized = sanitizeMessagesForModelClearance({
+    messages: params.messages,
+    allowedTiers,
+    activeModelId: params.engineType,
+    docClearances,
+    lineageClearances
+  });
+  const safeCard = params.stateCard
+    ? sanitizeStateCardForClearance(
+        params.stateCard, params.workspaceRoot, allowedTiers, docClearances, lineageClearances
+      )
+    : undefined;
+  return { messages: sanitized.messages, ...(safeCard !== undefined ? { stateCard: safeCard } : {}) };
+}
+
+export function sanitizeHandoffFallback(params: {
+  engineType: AgentEngineType; workspaceRoot: string; messages: readonly CanonicalMessage[];
+  stateCard?: AnchoredStateCard; docClearances: ReadonlyMap<string, AccessClearanceTier>;
+  lineageClearances: ReadonlyMap<string, AccessClearanceTier>;
+}): { messages: CanonicalMessage[]; stateCard?: AnchoredStateCard } {
+  const tiers = resolveAllowedClearanceTiers('external_bridge');
+  const safeMsgs = sanitizeMessagesForModelClearance({
+    messages: params.messages, allowedTiers: tiers, activeModelId: params.engineType,
+    docClearances: params.docClearances, lineageClearances: params.lineageClearances
+  }).messages;
+  const safeCard = params.stateCard
+    ? sanitizeStateCardForClearance(params.stateCard, params.workspaceRoot, tiers, params.docClearances, params.lineageClearances)
+    : undefined;
+  return { messages: safeMsgs, ...(safeCard !== undefined ? { stateCard: safeCard } : {}) };
 }
 
 export async function revokeAndEvictForShareMemoryDisabled(state: SessionHostState): Promise<void> {
@@ -91,11 +187,13 @@ export async function revokeAndEvictOnAgentModelChange(
   nextModelId: string
 ): Promise<void> {
   if (prevModelId === nextModelId) return;
-  const lookupTrust = (modelId: string) =>
-    (state.modelRegistry.get(modelId) ?? state.externalModelRegistry?.get(modelId))?.trustDomain ??
-    'public_cloud';
   // Only revoke & evict when model trust domain changes; same-domain ACP switches use warm `session/set_model`.
-  if (lookupTrust(prevModelId) === lookupTrust(nextModelId)) return;
+  if (
+    resolveLowestTrustDomainForModelId(state, prevModelId) ===
+    resolveLowestTrustDomainForModelId(state, nextModelId)
+  ) {
+    return;
+  }
   state.mcpMemoryTokens.revokeForAgent(agentId);
   await state.acpProcessPool.evict(agentId).catch(() => undefined);
 }
@@ -193,10 +291,12 @@ export async function planAcpMemoryMcpMount(
     engineType: AgentEngineType;
     workspaceRoot: string;
     shareCrossEngineMemory: boolean;
+    resolveBridgeScriptPath?: (explicitPath?: string) => string | undefined;
   }
 ): Promise<AcpMemoryMountPlan> {
   const endpointUrl = state.mcpMemoryEndpoint?.getUrl()?.trim();
-  const bridgeScriptPath = resolveDefaultMcpBridgeScriptPath(
+  const resolveBridge = params.resolveBridgeScriptPath ?? resolveDefaultMcpBridgeScriptPath;
+  const bridgeScriptPath = resolveBridge(
     state.mcpMemoryEndpoint?.bridgeScriptPath ?? state.mcpMemoryBridgeScriptPath
   );
   const canMount = params.shareCrossEngineMemory && Boolean(endpointUrl);

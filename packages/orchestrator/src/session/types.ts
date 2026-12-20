@@ -132,6 +132,7 @@ export interface ModelProfileLookup {
     dialect?: ProviderDialect;
     baseUrl?: string;
   }): ModelProfile | undefined;
+  listById?(modelId: string): ModelProfile[];
 }
 
 export interface AgentSessionHostOptions {

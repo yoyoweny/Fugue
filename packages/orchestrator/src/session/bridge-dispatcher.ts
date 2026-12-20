@@ -1,6 +1,6 @@
 import type { RuntimeKernelOptions } from '@fugue/core';
 import type {
-  AgentEngineType, AgentInstanceSummary, CanonicalMessage, EventEnvelope,
+  AgentEngineType, AgentInstanceSummary, AnchoredStateCard, CanonicalMessage, EventEnvelope,
   ExecutionPermissionPolicy, GeneralUserPreferences, ReasoningEffortLevel,
   Tier0AnchorStore, TraceRecorder
 } from '@fugue/protocol';
@@ -57,6 +57,10 @@ export interface BridgeDispatcherDeps {
     projectId: string; agentId: string; engineType: BridgedAgentEngineType;
     workspaceRoot: string; shareCrossEngineMemory: boolean;
   }) => Promise<AcpMemoryMountPlan>;
+  readonly sanitizeHandoffInputs?: (params: {
+    projectId: string; agentId: string; engineType: BridgedAgentEngineType;
+    workspaceRoot: string; messages: readonly CanonicalMessage[]; stateCard?: AnchoredStateCard;
+  }) => Promise<{ messages: CanonicalMessage[]; stateCard?: AnchoredStateCard }>;
   readonly evictBridgeSessions?: (
     agentId: string,
     engineType?: BridgedAgentEngineType
@@ -211,7 +215,8 @@ export async function executeBridgeRun(
         getPermissionPolicy: deps.getPermissionPolicy, getGeneralPreferences: deps.getGeneralPreferences,
         loadStateCard: (pId, aId) => deps.anchors.loadStateCard?.(pId, aId) ?? Promise.resolve(undefined),
         approvalHandler: bridgeApprovalHandler,
-        ...(deps.planMemoryMcpMount !== undefined ? { planMemoryMcpMount: deps.planMemoryMcpMount } : {})
+        ...(deps.planMemoryMcpMount !== undefined ? { planMemoryMcpMount: deps.planMemoryMcpMount } : {}),
+        ...(deps.sanitizeHandoffInputs !== undefined ? { sanitizeHandoffInputs: deps.sanitizeHandoffInputs } : {})
       });
 
       for await (const env of streamBridgePrompt(bridge, plannedDispatch.dispatchParams)) {

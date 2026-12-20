@@ -15,12 +15,13 @@ import {
   readRpcRequiredString
 } from '../rpc/rpc-utils.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
-import type { RpcMethodHandler } from './types.js';
+import type { GatewaySessionController, RpcMethodHandler } from './types.js';
 
 export interface ModelRpcContext {
   registerMethod: (method: string, handler: RpcMethodHandler) => void;
   modelRegistry?: ModelRegistry;
   runtimeSettings?: RuntimeSettingsStore;
+  sessionHost?: GatewaySessionController;
 }
 
 export function registerModelQueryRpcMethods(ctx: ModelRpcContext): void {
@@ -154,16 +155,16 @@ export function registerModelQueryRpcMethods(ctx: ModelRpcContext): void {
         const baseUrl = readRpcOptionalString(params, 'baseUrl')?.trim() || undefined;
         const hasScope =
           providerId !== undefined || provider !== undefined || baseUrl !== undefined;
-        const removed = await runtimeSettings.removeConfiguredModel(
-          modelId,
-          hasScope
-            ? {
-                ...(providerId !== undefined ? { providerId } : {}),
-                ...(provider !== undefined ? { provider } : {}),
-                ...(baseUrl !== undefined ? { baseUrl } : {})
-              }
-            : undefined
-        );
+        const scopeObj = hasScope
+          ? {
+              ...(providerId !== undefined ? { providerId } : {}),
+              ...(provider !== undefined ? { provider } : {}),
+              ...(baseUrl !== undefined ? { baseUrl } : {})
+            }
+          : undefined;
+        const removed = await runtimeSettings.removeConfiguredModel(modelId, scopeObj);
+        modelRegistry?.remove(modelId, scopeObj ? { modelId, ...scopeObj } : undefined);
+        await ctx.sessionHost?.invalidateModelClearance?.(modelId);
         return { ok: removed, modelId };
       }
     );

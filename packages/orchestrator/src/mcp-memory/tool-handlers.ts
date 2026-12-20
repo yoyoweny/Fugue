@@ -15,6 +15,7 @@ import type {
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import {
   detectExceedingClearanceTier,
+  mergeClearanceTier,
   sanitizeMessagesForModelClearance
 } from '../session/clearance-guard.js';
 import {
@@ -82,8 +83,8 @@ async function buildMergedClearanceMaps(
       for (const col of collections) {
         const docs = await deps.knowledge.listDocuments(col.collectionId);
         for (const doc of docs) {
-          docClearances.set(doc.docId, doc.accessTier);
-          lineageClearances.set(doc.lineageId, doc.accessTier);
+          mergeClearanceTier(docClearances, doc.docId, doc.accessTier);
+          mergeClearanceTier(lineageClearances, doc.lineageId, doc.accessTier);
         }
       }
     } catch {
