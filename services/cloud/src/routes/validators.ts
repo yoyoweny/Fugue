@@ -1,6 +1,7 @@
 import {
   ALL_CLOUD_DEVICE_PLATFORMS,
   ALL_CLOUD_SYNC_DOMAINS,
+  ALL_CLOUD_SYNC_EVENT_TYPES,
   ALL_CLOUD_SYNC_ITEM_KINDS,
   type CloudDeltaPushRequest,
   type CloudSyncConversationEventType,
@@ -14,11 +15,7 @@ import { CloudHttpError, type OAuthProvider } from '../types.js';
 export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const SYNC_DOMAIN_SET = new Set<string>(ALL_CLOUD_SYNC_DOMAINS);
 export const SYNC_ITEM_KIND_SET = new Set<string>(ALL_CLOUD_SYNC_ITEM_KINDS);
-export const SYNC_EVENT_TYPE_SET = new Set<string>([
-  'message.user',
-  'message.assistant_result',
-  'conversation.deleted'
-]);
+export const SYNC_EVENT_TYPE_SET = new Set<string>(ALL_CLOUD_SYNC_EVENT_TYPES);
 export const OAUTH_PROVIDER_SET = new Set<string>(['github', 'google', 'apple']);
 export const DEVICE_PLATFORM_SET = new Set<string>(ALL_CLOUD_DEVICE_PLATFORMS);
 export const PUSH_PLATFORM_SET = new Set<string>(['ios', 'android', 'harmonyos']);

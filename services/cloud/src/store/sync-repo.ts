@@ -16,6 +16,8 @@ import {
 import {
   asNumber,
   asString,
+  assertValidSyncEventType,
+  assertValidSyncItemKind,
   toEnvelope,
   toSyncEventRecord,
   toSyncItemRecord,
@@ -192,6 +194,7 @@ export class SyncRepo {
       );
 
       for (const item of request.items ?? []) {
+        assertValidSyncItemKind(item.itemKind);
         const existingRow = selectExistingItemStmt.get(
           userId,
           item.itemKind,
@@ -263,6 +266,7 @@ export class SyncRepo {
       );
 
       for (const event of request.events ?? []) {
+        assertValidSyncEventType(event.eventType);
         const existingRow = selectExistingEventStmt.get(userId, event.eventId) as
           | SqlRow
           | undefined;

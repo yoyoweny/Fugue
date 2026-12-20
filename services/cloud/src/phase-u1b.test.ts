@@ -1,0 +1,474 @@
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  ALL_CLOUD_SYNC_EVENT_TYPES,
+  ALL_CLOUD_SYNC_ITEM_KINDS,
+  type CloudAuthSession,
+  type CloudDeltaPullResponse,
+  type CloudDeltaPushResponse,
+  type CloudSyncItemKind,
+  type E2eeEncryptedEnvelope,
+  type SyncedConversationMessagePayload,
+  type SyncedConversationMetaPayload
+} from '@fugue/protocol';
+import {
+  encodeWebSocketFrame,
+  FugueCloudServer,
+  type CloudWireFrame
+} from './index.js';
+
+function encryptJson(key: Buffer, value: unknown, deviceId: string, ts: number): E2eeEncryptedEnvelope {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = Buffer.from(JSON.stringify(value), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  return {
+    version: 1,
+    kdfSaltBase64: randomBytes(16).toString('base64'),
+    ivBase64: iv.toString('base64'),
+    ciphertextBase64: ciphertext.toString('base64'),
+    authTagBase64: cipher.getAuthTag().toString('base64'),
+    keyFingerprint: 'fp_u1b_v1',
+    revision: 1,
+    updatedAt: ts,
+    updatedByDeviceId: deviceId
+  };
+}
+
+function decryptJson<T>(key: Buffer, env: E2eeEncryptedEnvelope): T {
+  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(env.ivBase64, 'base64'));
+  decipher.setAuthTag(Buffer.from(env.authTagBase64, 'base64'));
+  const pt = Buffer.concat([
+    decipher.update(Buffer.from(env.ciphertextBase64, 'base64')),
+    decipher.final()
+  ]);
+  return JSON.parse(pt.toString('utf8')) as T;
+}
+
+function connectWsClient(wsUrl: string, token: string): Promise<{
+  frames: CloudWireFrame[];
+  waitForFrame: (pred: (f: CloudWireFrame) => boolean, ms?: number) => Promise<CloudWireFrame>;
+  sendJson: (val: unknown) => void;
+  close: () => void;
+}> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(wsUrl);
+    const req = httpRequest({
+      hostname: parsed.hostname,
+      port: Number(parsed.port),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: 'GET',
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+        Authorization: `Bearer ${token}`
+      }
+    });
+    req.on('upgrade', (_res, socket: Duplex, head: Buffer) => {
+      let buffer: Buffer = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+      const frames: CloudWireFrame[] = [];
+      const waiters: Array<{ pred: (f: CloudWireFrame) => boolean; resolve: (f: CloudWireFrame) => void }> = [];
+
+      const drain = () => {
+        while (buffer.length >= 2) {
+          const b0 = buffer[0] ?? 0;
+          const b1 = buffer[1] ?? 0;
+          const opcode = b0 & 0x0f;
+          const masked = (b1 & 0x80) !== 0;
+          let len = b1 & 0x7f;
+          let offset = 2;
+          if (len === 126) {
+            if (buffer.length < 4) return;
+            len = buffer.readUInt16BE(2);
+            offset = 4;
+          } else if (len === 127) {
+            if (buffer.length < 10) return;
+            len = Number(buffer.readBigUInt64BE(2));
+            offset = 10;
+          }
+          const total = offset + (masked ? 4 : 0) + len;
+          if (buffer.length < total) return;
+          const payload = Buffer.from(buffer.subarray(offset + (masked ? 4 : 0), total));
+          buffer = buffer.subarray(total);
+          if (opcode === 0x1) {
+            const frame = JSON.parse(payload.toString('utf8')) as CloudWireFrame;
+            const idx = waiters.findIndex((w) => w.pred(frame));
+            if (idx >= 0) {
+              waiters.splice(idx, 1)[0]?.resolve(frame);
+            } else {
+              frames.push(frame);
+            }
+          }
+        }
+      };
+
+      socket.on('data', (chunk: Buffer) => {
+        buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+        drain();
+      });
+      if (buffer.length > 0) queueMicrotask(drain);
+
+      resolve({
+        frames,
+        waitForFrame: (pred, ms = 3000) => {
+          const idx = frames.findIndex(pred);
+          if (idx >= 0) return Promise.resolve(frames.splice(idx, 1)[0]!);
+          return new Promise((res, rej) => {
+            const timer = setTimeout(() => rej(new Error('WS frame timeout')), ms);
+            waiters.push({
+              pred,
+              resolve: (f) => {
+                clearTimeout(timer);
+                res(f);
+              }
+            });
+          });
+        },
+        sendJson: (val: unknown) => {
+          socket.write(
+            encodeWebSocketFrame(0x1, Buffer.from(JSON.stringify(val), 'utf8'), {
+              mask: true,
+              maskKey: randomBytes(4)
+            })
+          );
+        },
+        close: () => {
+          if (!socket.destroyed) socket.end();
+        }
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () => {
+  const servers: FugueCloudServer[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      await servers.pop()?.stop();
+    }
+  });
+
+  async function bootAuthedServer() {
+    let otp = '';
+    const srv = new FugueCloudServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        dbPath: ':memory:',
+        nodeEnv: 'development',
+        jwtSigningKey: 'phase-u1b-test-signing-key'
+      },
+      onEmailDevCode: (m) => {
+        otp = m.code;
+      }
+    });
+    servers.push(srv);
+    const info = await srv.start();
+    await fetch(`${info.baseUrl}/v1/auth/email/request-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'u1b@example.com' })
+    });
+    const login = (await (
+      await fetch(`${info.baseUrl}/v1/auth/email/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'u1b@example.com', code: otp, deviceId: 'mac-acp' })
+      })
+    ).json()) as CloudAuthSession;
+    return { srv, baseUrl: info.baseUrl, session: login };
+  }
+
+  it('rejects disallowed itemKinds (session_engine_handles -> 400) & unknown eventTypes while matching @fugue/protocol enums', async () => {
+    expect(ALL_CLOUD_SYNC_ITEM_KINDS).toContain('conversation_state');
+    expect(ALL_CLOUD_SYNC_ITEM_KINDS).toContain('conversation_plan');
+    expect(ALL_CLOUD_SYNC_EVENT_TYPES).toEqual([
+      'message.user',
+      'message.assistant_result',
+      'conversation.deleted'
+    ]);
+
+    const { srv, baseUrl, session } = await bootAuthedServer();
+    const key = randomBytes(32);
+    const headers = {
+      Authorization: `Bearer ${session.accessToken}`,
+      'Content-Type': 'application/json'
+    };
+
+    const badItemRes = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        deviceId: 'mac-acp',
+        clientSentAtMs: Date.now(),
+        items: [
+          {
+            itemKind: 'session_engine_handles',
+            itemKey: 'local:conv_1',
+            calibratedTsMs: 1000,
+            deviceId: 'mac-acp',
+            envelope: encryptJson(key, { pid: 999 }, 'mac-acp', 1000)
+          }
+        ]
+      })
+    });
+    expect(badItemRes.status).toBe(400);
+    expect(((await badItemRes.json()) as { error: string }).error).toBe('invalid_delta_item');
+
+    const badEventRes = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        deviceId: 'mac-acp',
+        clientSentAtMs: Date.now(),
+        events: [
+          {
+            eventId: 'evt_bad_1',
+            conversationId: 'conv_1',
+            eventType: 'acp.raw_handle',
+            calibratedTsMs: 1000,
+            deviceId: 'mac-acp',
+            envelope: encryptJson(key, { sid: 'local' }, 'mac-acp', 1000)
+          }
+        ]
+      })
+    });
+    expect(badEventRes.status).toBe(400);
+    expect(((await badEventRes.json()) as { error: string }).error).toBe('invalid_delta_event');
+
+    // Direct store-layer defense-in-depth check
+    expect(() =>
+      srv.store.pushDelta(
+        session.user.userId,
+        {
+          deviceId: 'mac-acp',
+          clientSentAtMs: 1000,
+          items: [
+            {
+              itemKind: 'session_engine_handles' as CloudSyncItemKind,
+              itemKey: 'local:conv_1',
+              calibratedTsMs: 1000,
+              deviceId: 'mac-acp',
+              envelope: encryptJson(key, { pid: 999 }, 'mac-acp', 1000)
+            }
+          ]
+        },
+        1000
+      )
+    ).toThrow(/session_engine_handles/);
+  });
+
+  it('converges sectioned conversation_state/conversation_plan LWW cleanly & performs passive Mac -> Phone -> Mac sync', async () => {
+    const { baseUrl, session } = await bootAuthedServer();
+    const key = randomBytes(32);
+    const headers = {
+      Authorization: `Bearer ${session.accessToken}`,
+      'Content-Type': 'application/json'
+    };
+
+    const wsBase = baseUrl.replace(/^http:/, 'ws:') + '/v1/relay';
+    const macWs = await connectWsClient(wsBase, session.accessToken);
+    const winWs = await connectWsClient(wsBase, session.accessToken);
+    macWs.sendJson({
+      type: 'relay.hello',
+      deviceId: 'mac-acp',
+      name: 'Mac Studio ACP',
+      platform: 'macos',
+      isHostNode: true,
+      activeRunCount: 0,
+      engines: []
+    });
+    winWs.sendJson({
+      type: 'relay.hello',
+      deviceId: 'win-codex',
+      name: 'Windows Codex',
+      platform: 'windows',
+      isHostNode: true,
+      activeRunCount: 0,
+      engines: []
+    });
+    await macWs.waitForFrame((f) => f.type === 'relay.presence');
+    await winWs.waitForFrame((f) => f.type === 'relay.presence');
+
+    const metaPayload: SyncedConversationMetaPayload = {
+      conversationId: 'conv_u1b',
+      title: 'Cross-Agent Session',
+      modelId: 'claude-sonnet-4-5',
+      createdAtMs: 1000,
+      updatedAtMs: 1000,
+      boundHostId: 'mac-acp',
+      boundProjectId: 'proj_repo',
+      boundAgentId: 'agent_acp_1'
+    };
+    const msgFromMac: SyncedConversationMessagePayload = {
+      messageId: 'msg_mac_1',
+      conversationId: 'conv_u1b',
+      role: 'assistant',
+      text: 'Analyzed auth routes cleanly.',
+      originEngineType: 'acp:claude-code',
+      calibratedTsMs: 1000,
+      sourceDeviceId: 'mac-acp'
+    };
+
+    // Mac pushes conversation_meta, card:goal, plan, and ACP message event
+    const macPush = (await (
+      await fetch(`${baseUrl}/v1/delta/push`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          deviceId: 'mac-acp',
+          clientSentAtMs: 1000,
+          items: [
+            {
+              itemKind: 'conversation_meta',
+              itemKey: 'conv_u1b',
+              calibratedTsMs: 1000,
+              deviceId: 'mac-acp',
+              envelope: encryptJson(key, metaPayload, 'mac-acp', 1000)
+            },
+            {
+              itemKind: 'conversation_state',
+              itemKey: 'card:conv_u1b:goal',
+              calibratedTsMs: 1000,
+              deviceId: 'mac-acp',
+              envelope: encryptJson(key, { goal: 'Harden OAuth' }, 'mac-acp', 1000)
+            },
+            {
+              itemKind: 'conversation_plan',
+              itemKey: 'plan:conv_u1b',
+              calibratedTsMs: 1050,
+              deviceId: 'mac-acp',
+              envelope: encryptJson(key, { steps: ['S1', 'S2'] }, 'mac-acp', 1050)
+            }
+          ],
+          events: [
+            {
+              eventId: 'evt_mac_1',
+              conversationId: 'conv_u1b',
+              eventType: 'message.assistant_result',
+              calibratedTsMs: 1000,
+              deviceId: 'mac-acp',
+              envelope: encryptJson(key, msgFromMac, 'mac-acp', 1000)
+            }
+          ]
+        })
+      })
+    ).json()) as CloudDeltaPushResponse;
+    expect(macPush.ok).toBe(true);
+    expect(macPush.latestSeq).toBe(4);
+
+    // Dual-host verification: Windows receives passive sync.delta ONLY (no relay.rpc_request wake)
+    const winDelta = await winWs.waitForFrame((f) => f.type === 'sync.delta');
+    expect(winDelta.type).toBe('sync.delta');
+    expect(winWs.frames.some((f) => f.type === 'relay.rpc_request')).toBe(false);
+
+    // Offline iPhone edits sibling section `card:conv_u1b:files` cleanly (1020),
+    // sends delayed stale `card:conv_u1b:goal` (900 < 1000 -> rejected),
+    // and appends mobile reply event (`evt_phone_2`).
+    const msgFromPhone: SyncedConversationMessagePayload = {
+      messageId: 'msg_phone_2',
+      conversationId: 'conv_u1b',
+      role: 'user',
+      text: 'Continue offline via Pocket Direct',
+      originEngineType: 'native',
+      calibratedTsMs: 1100,
+      sourceDeviceId: 'iphone-pocket'
+    };
+    const phonePush = (await (
+      await fetch(`${baseUrl}/v1/delta/push`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          deviceId: 'iphone-pocket',
+          clientSentAtMs: 1100,
+          items: [
+            {
+              itemKind: 'conversation_state',
+              itemKey: 'card:conv_u1b:files',
+              calibratedTsMs: 1020,
+              deviceId: 'iphone-pocket',
+              envelope: encryptJson(key, { files: ['src/oauth.ts'] }, 'iphone-pocket', 1020)
+            },
+            {
+              itemKind: 'conversation_state',
+              itemKey: 'card:conv_u1b:goal',
+              calibratedTsMs: 900,
+              deviceId: 'iphone-pocket',
+              envelope: encryptJson(key, { goal: 'Stale Goal' }, 'iphone-pocket', 900)
+            }
+          ],
+          events: [
+            {
+              eventId: 'evt_phone_2',
+              conversationId: 'conv_u1b',
+              eventType: 'message.user',
+              calibratedTsMs: 1100,
+              deviceId: 'iphone-pocket',
+              envelope: encryptJson(key, msgFromPhone, 'iphone-pocket', 1100)
+            }
+          ]
+        })
+      })
+    ).json()) as CloudDeltaPushResponse;
+    expect(phonePush.itemAcks[0]?.applied).toBe(true);
+    expect(phonePush.itemAcks[1]?.applied).toBe(false);
+    expect(phonePush.itemAcks[1]?.winnerDeviceId).toBe('mac-acp');
+    expect(phonePush.itemAcks[1]?.winnerTsMs).toBe(1000);
+    expect(phonePush.latestSeq).toBe(6);
+
+    // Retry same mobile eventId -> idempotent dedup (seq stays 6, no duplicate)
+    const retryRes = (await (
+      await fetch(`${baseUrl}/v1/delta/push`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          deviceId: 'iphone-pocket',
+          clientSentAtMs: 1101,
+          events: [
+            {
+              eventId: 'evt_phone_2',
+              conversationId: 'conv_u1b',
+              eventType: 'message.user',
+              calibratedTsMs: 1100,
+              deviceId: 'iphone-pocket',
+              envelope: encryptJson(key, msgFromPhone, 'iphone-pocket', 1100)
+            }
+          ]
+        })
+      })
+    ).json()) as CloudDeltaPushResponse;
+    expect(retryRes.eventAcks[0]).toEqual({
+      eventId: 'evt_phone_2',
+      accepted: true,
+      deduplicated: true,
+      seq: 6
+    });
+    expect(retryRes.latestSeq).toBe(6);
+
+    // Mac reconnect catchup afterSeq=4 gets mobile's sibling section + phone turn in monotonic seq order,
+    // while Mac's original `card:conv_u1b:goal` and `plan:conv_u1b` remain intact when pulling all (afterSeq=0).
+    const catchup = (await (
+      await fetch(`${baseUrl}/v1/delta/pull?afterSeq=4`, { headers })
+    ).json()) as CloudDeltaPullResponse;
+    expect(catchup.items.map((i) => i.itemKey)).toEqual(['card:conv_u1b:files']);
+    expect(catchup.events.map((e) => e.eventId)).toEqual(['evt_phone_2']);
+    expect(decryptJson<SyncedConversationMessagePayload>(key, catchup.events[0]!.envelope).originEngineType).toBe('native');
+
+    const fullPull = (await (
+      await fetch(`${baseUrl}/v1/delta/pull?afterSeq=0`, { headers })
+    ).json()) as CloudDeltaPullResponse;
+    const goalItem = fullPull.items.find((i) => i.itemKey === 'card:conv_u1b:goal');
+    expect(decryptJson<{ goal: string }>(key, goalItem!.envelope).goal).toBe('Harden OAuth');
+    expect(fullPull.items.find((i) => i.itemKey === 'plan:conv_u1b')).toBeTruthy();
+
+    macWs.close();
+    winWs.close();
+  });
+});

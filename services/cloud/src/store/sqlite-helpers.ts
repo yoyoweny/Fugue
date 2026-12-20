@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
   ALL_CLOUD_DEVICE_PLATFORMS,
+  ALL_CLOUD_SYNC_EVENT_TYPES,
+  ALL_CLOUD_SYNC_ITEM_KINDS,
   type CloudAuthProvider,
   type CloudDeviceEngineCapability,
   type CloudDevicePlatform,
@@ -13,10 +15,33 @@ import {
   type CloudUserProfile,
   type E2eeEncryptedEnvelope
 } from '@fugue/protocol';
+import { CloudHttpError } from '../types.js';
 
 export const DEVICE_PLATFORM_SET = new Set<string>(ALL_CLOUD_DEVICE_PLATFORMS);
 export const PUSH_PLATFORM_SET = new Set<string>(['ios', 'android', 'harmonyos']);
 export const PUSH_PROVIDER_SET = new Set<string>(['apns', 'fcm', 'expo', 'pushkit']);
+const ALLOWED_ITEM_KINDS = new Set<string>(ALL_CLOUD_SYNC_ITEM_KINDS);
+const ALLOWED_EVENT_TYPES = new Set<string>(ALL_CLOUD_SYNC_EVENT_TYPES);
+
+export function assertValidSyncItemKind(itemKind: unknown): void {
+  if (typeof itemKind !== 'string' || !ALLOWED_ITEM_KINDS.has(itemKind)) {
+    throw new CloudHttpError(
+      400,
+      'invalid_delta_item',
+      `Disallowed or unknown sync itemKind: ${String(itemKind)}`
+    );
+  }
+}
+
+export function assertValidSyncEventType(eventType: unknown): void {
+  if (typeof eventType !== 'string' || !ALLOWED_EVENT_TYPES.has(eventType)) {
+    throw new CloudHttpError(
+      400,
+      'invalid_delta_event',
+      `Disallowed or unknown sync eventType: ${String(eventType)}`
+    );
+  }
+}
 
 export type SqlRow = Record<string, unknown>;
 
