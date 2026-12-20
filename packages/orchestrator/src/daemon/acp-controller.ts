@@ -1,6 +1,7 @@
 import {
   ACP_BRIDGE_CAPABILITIES,
   diagnoseAcpAgentHealth,
+  getAcpPresetSpec,
   type AcpHealthDiagnostic
 } from '@fugue/bridges';
 import type {
@@ -13,7 +14,11 @@ import type {
   AcpRemoveCustomAgentRpcResult
 } from '@fugue/protocol';
 import type { GatewayAcpController } from '../gateway.js';
-import type { RuntimeSettingsStore, StoredAcpAgentConfig } from '../runtime-config.js';
+import {
+  resolveCanonicalAcpAgentId,
+  type RuntimeSettingsStore,
+  type StoredAcpAgentConfig
+} from '../runtime-config.js';
 import type { AgentSessionHost } from '../session-host.js';
 import { toAcpBridgeMetadata } from './bridge-configurator.js';
 import type { DaemonAcpBridgeFactory } from './types.js';
@@ -47,13 +52,15 @@ export function createDaemonAcpController(deps: {
   const preferDiagnoseHealth = deps.preferDiagnoseHealth ?? true;
   const cachedDiagnostics = new Map<string, AcpHealthDiagnostic>();
   const probeGenerationById = new Map<string, number>();
-  const removingAgentIds = new Set<string>();
-  const getProbeGen = (id: string): number => probeGenerationById.get(id) ?? 0;
-  const bumpProbeGen = (id: string): number => {
-    const next = getProbeGen(id) + 1;
-    probeGenerationById.set(id, next);
-    return next;
+  const removingAgentCounts = new Map<string, number>();
+  const isRemovingAgent = (id: string): boolean => (removingAgentCounts.get(id) ?? 0) > 0;
+  const incRemoving = (id: string): void => { removingAgentCounts.set(id, (removingAgentCounts.get(id) ?? 0) + 1); };
+  const decRemoving = (id: string): void => {
+    const next = (removingAgentCounts.get(id) ?? 0) - 1;
+    if (next > 0) removingAgentCounts.set(id, next); else removingAgentCounts.delete(id);
   };
+  const getProbeGen = (id: string): number => probeGenerationById.get(id) ?? 0;
+  const bumpProbeGen = (id: string): number => { const next = getProbeGen(id) + 1; probeGenerationById.set(id, next); return next; };
 
   const toAcpAgentDescriptor = async (
     cfg: StoredAcpAgentConfig,
@@ -92,7 +99,9 @@ export function createDaemonAcpController(deps: {
         : 'disabled'
       : effectiveAvailable
         ? 'ready'
-        : (diagHealth ?? 'error');
+        : diagHealth && diagHealth !== 'ready'
+          ? diagHealth
+          : 'error';
 
     return {
       engineType: cfg.engineType,
@@ -137,12 +146,12 @@ export function createDaemonAcpController(deps: {
   };
 
   const resolveStaleDescriptor = async (id: string): Promise<AcpAgentDescriptor | undefined> => {
-    if (removingAgentIds.has(id)) return undefined;
+    if (isRemovingAgent(id)) return undefined;
     const latest = deps.runtimeSettings.getStoredAcpAgent(id);
     return latest ? toAcpAgentDescriptor(latest, false) : undefined;
   };
   const isProbeStale = (id: string, gen: number): boolean =>
-    removingAgentIds.has(id) || getProbeGen(id) !== gen || !deps.runtimeSettings.getStoredAcpAgent(id);
+    isRemovingAgent(id) || getProbeGen(id) !== gen || !deps.runtimeSettings.getStoredAcpAgent(id);
 
   const diagnoseAndPersist = async (
     cfg: StoredAcpAgentConfig,
@@ -208,7 +217,7 @@ export function createDaemonAcpController(deps: {
       );
       return results.filter(
         (d): d is AcpAgentDescriptor =>
-          d !== undefined && !removingAgentIds.has(d.id) && deps.runtimeSettings.getStoredAcpAgent(d.id) !== undefined
+          d !== undefined && !isRemovingAgent(d.id) && deps.runtimeSettings.getStoredAcpAgent(d.id) !== undefined
       );
     },
     probeAgents: async (params?: AcpProbeAgentsRpcParams): Promise<AcpProbeAgentsRpcResult> => {
@@ -228,10 +237,10 @@ export function createDaemonAcpController(deps: {
       };
 
       for (const cfg of stored) {
-        if (removingAgentIds.has(cfg.id) || !deps.runtimeSettings.getStoredAcpAgent(cfg.id)) continue;
+        if (isRemovingAgent(cfg.id) || !deps.runtimeSettings.getStoredAcpAgent(cfg.id)) continue;
         if (filterSet && !filterSet.has(cfg.presetId) && !filterSet.has(cfg.id)) {
           const skippedDesc = await toAcpAgentDescriptor(cfg, false);
-          if (!removingAgentIds.has(cfg.id) && deps.runtimeSettings.getStoredAcpAgent(cfg.id)) {
+          if (!isRemovingAgent(cfg.id) && deps.runtimeSettings.getStoredAcpAgent(cfg.id)) {
             descriptors.push(skippedDesc);
           }
           continue;
@@ -303,24 +312,22 @@ export function createDaemonAcpController(deps: {
       }
       deps.onCapabilitiesChanged();
       const liveDescriptors = descriptors.filter(
-        (d) => !removingAgentIds.has(d.id) && deps.runtimeSettings.getStoredAcpAgent(d.id) !== undefined
+        (d) => !isRemovingAgent(d.id) && deps.runtimeSettings.getStoredAcpAgent(d.id) !== undefined
       );
       return { agents: liveDescriptors, probedAt: (deps.now ?? Date.now)() };
     },
     configureAgent: async (params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> => {
-      const rawInputId =
-        params.id?.trim() || (params.presetId && params.presetId !== 'custom' ? params.presetId : undefined);
-      const existingBefore = rawInputId ? deps.runtimeSettings.getStoredAcpAgent(rawInputId) : undefined;
-      const preBumpId = existingBefore?.id ?? (rawInputId ? rawInputId.replace(/^acp:/, '') : undefined);
+      const preBumpId = resolveCanonicalAcpAgentId(params.id, params.presetId);
+      const existingBefore = preBumpId ? deps.runtimeSettings.getStoredAcpAgent(preBumpId) : undefined;
       let configGen = 0;
       if (preBumpId) {
-        removingAgentIds.delete(preBumpId);
+        removingAgentCounts.delete(preBumpId);
         configGen = bumpProbeGen(preBumpId);
       }
       if (existingBefore) cachedDiagnostics.delete(existingBefore.engineType);
       const saved = await deps.runtimeSettings.upsertStoredAcpAgent(params);
       if (saved.id !== preBumpId) {
-        removingAgentIds.delete(saved.id);
+        removingAgentCounts.delete(saved.id);
         configGen = bumpProbeGen(saved.id);
       }
       const abortIfStale = async (): Promise<AcpAgentDescriptor | undefined> => {
@@ -357,26 +364,25 @@ export function createDaemonAcpController(deps: {
       return descriptor;
     },
     removeCustomAgent: async (id: string): Promise<AcpRemoveCustomAgentRpcResult> => {
-      const existingBefore = deps.runtimeSettings.getStoredAcpAgent(id);
-      const preBumpId = existingBefore?.id ?? id.trim().replace(/^acp:/, '');
-      const isRemovableCustom = !existingBefore || existingBefore.presetId === 'custom';
+      const preBumpId = resolveCanonicalAcpAgentId(id);
+      const existingBefore = preBumpId ? deps.runtimeSettings.getStoredAcpAgent(preBumpId) : deps.runtimeSettings.getStoredAcpAgent(id);
+      const isBuiltInPreset = Boolean(preBumpId && getAcpPresetSpec(preBumpId));
+      const isRemovableCustom = !isBuiltInPreset && (!existingBefore || existingBefore.presetId === 'custom');
       let removeGen = 0;
-      if (preBumpId) {
-        if (isRemovableCustom) removingAgentIds.add(preBumpId);
-        removeGen = bumpProbeGen(preBumpId);
-      }
+      if (preBumpId && isRemovableCustom) { incRemoving(preBumpId); removeGen = bumpProbeGen(preBumpId); }
       if (existingBefore && isRemovableCustom) cachedDiagnostics.delete(existingBefore.engineType);
       try {
         const removed = await deps.runtimeSettings.removeCustomAcpAgent(id);
         if (removed.id !== preBumpId) removeGen = bumpProbeGen(removed.id);
-        if (removed.engineType && getProbeGen(removed.id) === removeGen) {
-          cachedDiagnostics.delete(removed.engineType);
-          await deps.sessionHost.unregisterBridge(removed.engineType);
+        const targetEngine = removed.engineType ?? existingBefore?.engineType;
+        if (targetEngine && getProbeGen(removed.id) === removeGen && !deps.runtimeSettings.getStoredAcpAgent(removed.id)) {
+          cachedDiagnostics.delete(targetEngine);
+          await deps.sessionHost.unregisterBridge(targetEngine);
         }
         deps.onCapabilitiesChanged();
         return { ok: removed.removed, id: removed.id };
       } finally {
-        if (preBumpId && isRemovableCustom) removingAgentIds.delete(preBumpId);
+        if (preBumpId && isRemovableCustom) decRemoving(preBumpId);
       }
     }
   };

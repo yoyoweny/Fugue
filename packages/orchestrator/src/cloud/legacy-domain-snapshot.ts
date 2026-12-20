@@ -200,7 +200,8 @@ export async function captureDomainSnapshot(
         ...(entry.originEngineType !== undefined
           ? { originEngineType: entry.originEngineType }
           : {}),
-        ...(entry.originModelId !== undefined ? { originModelId: entry.originModelId } : {})
+        ...(entry.originModelId !== undefined ? { originModelId: entry.originModelId } : {}),
+        ...(entry.handoffSummary !== undefined ? { handoffSummary: entry.handoffSummary } : {})
       };
     });
     sessions.push({

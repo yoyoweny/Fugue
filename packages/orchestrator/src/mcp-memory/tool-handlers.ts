@@ -4,7 +4,6 @@ import {
   scrubPersonalPathsInText,
   serializeStateCardJson
 } from '@fugue/client-core';
-import { readArtifactById } from '@fugue/core';
 import type { TemporalKnowledgeEngine } from '@fugue/knowledge';
 import type {
   AccessClearanceTier,
@@ -26,7 +25,8 @@ import {
   formatCanonicalTurnMessage,
   MCP_MEMORY_MAX_OUTPUT_CHARS,
   normalizeEngineLabel,
-  resolveAllowedArtifactFilenames,
+  readWhitelistedArtifact,
+  resolveAllowedArtifactEntries,
   sanitizeAgentPlanForMcp,
   sanitizeStateCardForClearance
 } from './session-extractors.js';
@@ -306,11 +306,11 @@ export async function executeMcpMemoryTool(
       };
     }
 
-    const allowedNames = resolveAllowedArtifactFilenames(ctx.artifactWhitelist, rawId);
-    if (allowedNames.length === 0) {
+    const allowedEntries = resolveAllowedArtifactEntries(ctx.artifactWhitelist, rawId);
+    if (allowedEntries.length === 0) {
       return { isError: true, text: `Archived artifact "${rawId}" is not referenced by this session.` };
     }
-    const exactBlockedTier = allowedNames.map((n) => ctx.blockedArtifactIds.get(n)).find(Boolean);
+    const exactBlockedTier = allowedEntries.map((e) => ctx.blockedArtifactIds.get(e.exactName)).find(Boolean);
     if (exactBlockedTier) {
       return {
         isError: true,
@@ -320,15 +320,8 @@ export async function executeMcpMemoryTool(
 
     const dirs: string[] = [path.join(scope.workspaceRoot, '.trace', 'artifacts')];
     if (deps.artifactDir) dirs.unshift(deps.artifactDir);
-    // P0-1: Resolve bare stems strictly to exact session-owned filenames & re-check basename after read.
-    let artifact: ReturnType<typeof readArtifactById> | undefined;
-    for (const exactName of allowedNames) {
-      const candidate = readArtifactById(dirs, exactName, Number.POSITIVE_INFINITY);
-      if (candidate && ctx.artifactWhitelist.allowedExactNames.has(path.basename(candidate.artifactPath))) {
-        artifact = candidate;
-        break;
-      }
-    }
+    // P0-1 / P2-5: Read strictly from the exact pinned directory & filename in this session's whitelist.
+    const artifact = readWhitelistedArtifact(allowedEntries, dirs);
     if (!artifact) {
       return { isError: true, text: `Archived artifact "${rawId}" was not found (it may have been evicted by the bounded LRU cache).` };
     }

@@ -44,6 +44,7 @@ export class LocalDaemonGateway {
   private readonly httpServer: GatewayHttpServer;
   private unsubscribeOrchestratorEvents: (() => void) | undefined;
   private unsubscribePreferencesChanged: (() => void) | undefined;
+  private pendingShareMemoryInvalidation: Promise<void> | undefined;
 
   constructor(orchestrator: LocalWorkspaceOrchestrator, options: LocalDaemonGatewayOptions = {}) {
     this.orchestrator = orchestrator;
@@ -91,7 +92,7 @@ export class LocalDaemonGateway {
     if (options.runtimeSettings && options.sessionHost?.invalidateShareCrossEngineMemory) {
       this.unsubscribePreferencesChanged = options.runtimeSettings.onPreferencesChanged((next, prev) => {
         if (prev.shareCrossEngineMemory !== false && next.shareCrossEngineMemory === false) {
-          void options.sessionHost?.invalidateShareCrossEngineMemory?.();
+          void this.triggerShareMemoryInvalidation(options.sessionHost);
         }
       });
     }
@@ -189,6 +190,20 @@ export class LocalDaemonGateway {
     this.sseHub.broadcastExternalRelayEvent(envelope);
   }
 
+  private triggerShareMemoryInvalidation(
+    sessionHost?: LocalDaemonGatewayOptions['sessionHost']
+  ): Promise<void> {
+    if (!sessionHost?.invalidateShareCrossEngineMemory) return Promise.resolve();
+    if (this.pendingShareMemoryInvalidation) return this.pendingShareMemoryInvalidation;
+    const promise = Promise.resolve(sessionHost.invalidateShareCrossEngineMemory()).finally(() => {
+      if (this.pendingShareMemoryInvalidation === promise) {
+        this.pendingShareMemoryInvalidation = undefined;
+      }
+    });
+    this.pendingShareMemoryInvalidation = promise;
+    return promise;
+  }
+
   private registerBuiltinMethods(options: LocalDaemonGatewayOptions): void {
     const registerMethod = this.registerMethod.bind(this);
     const watchdog = options.watchdog ?? new StallWatchdog(this.orchestrator);
@@ -202,6 +217,8 @@ export class LocalDaemonGateway {
       skillsManager: options.skillsManager,
       cloudConnector: options.cloudConnector,
       sessionHost: options.sessionHost,
+      invalidateShareCrossEngineMemory: () =>
+        this.triggerShareMemoryInvalidation(options.sessionHost),
       syncLanListener: () => this.syncLanListener()
     });
 

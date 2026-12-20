@@ -33,6 +33,7 @@ export interface SystemCloudRpcRegistrationContext {
   skillsManager?: SkillsManager;
   cloudConnector?: CloudConnector;
   sessionHost?: GatewaySessionController;
+  invalidateShareCrossEngineMemory?: () => Promise<void>;
   syncLanListener: () => Promise<void>;
 }
 
@@ -205,7 +206,11 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
       flippedShareOff = prev.shareCrossEngineMemory !== false && next.shareCrossEngineMemory === false;
     });
     if (flippedShareOff) {
-      await ctx.sessionHost?.invalidateShareCrossEngineMemory?.();
+      if (ctx.invalidateShareCrossEngineMemory) {
+        await ctx.invalidateShareCrossEngineMemory();
+      } else {
+        await ctx.sessionHost?.invalidateShareCrossEngineMemory?.();
+      }
     }
     return { preferences };
   });

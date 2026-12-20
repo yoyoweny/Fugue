@@ -2089,5 +2089,60 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(probeSpy).toHaveBeenCalledWith(expect.objectContaining({ persistAutoProbe: false }));
     expect(optBStore.getSnapshot().generalPreferences.autoProbeLocalAcpOnBoot).toBe(false);
     optBStore.dispose();
+
+    // 6. R8 P2-2: Failed `updateAgentConfig` rollback restores ONLY `[agentId]`'s reasoningEffort without clobbering concurrent edits to another agent
+    const rbStore = new WorkbenchStore();
+    const rbInternal = rbStore as unknown as {
+      setState: (
+        updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>
+      ) => void;
+      client: { updateAgentConfig: ReturnType<typeof vi.fn> } | null;
+    };
+    const agentA: AgentInstanceSummary = {
+      agentId: 'ag-rb-a',
+      projectId: GENERAL_PROJECT_ID,
+      displayName: 'Agent A',
+      engineType: 'native',
+      modelId: 'gpt-5',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WAITING',
+      createdAt: 100
+    };
+    const agentB: AgentInstanceSummary = {
+      agentId: 'ag-rb-b',
+      projectId: GENERAL_PROJECT_ID,
+      displayName: 'Agent B',
+      engineType: 'native',
+      modelId: 'gpt-5',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WAITING',
+      createdAt: 101
+    };
+    let rejectAgentA!: (err: Error) => void;
+    rbInternal.client = {
+      updateAgentConfig: vi.fn((params: { agentId: string; reasoningEffort?: string }) => {
+        if (params.agentId === agentA.agentId) {
+          return new Promise<AgentInstanceSummary>((_resolve, reject) => {
+            rejectAgentA = reject;
+          });
+        }
+        return Promise.resolve({ ...agentB, reasoningEffort: 'xhigh' as const });
+      })
+    };
+    rbInternal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      agents: [agentA, agentB],
+      activeAgentId: agentA.agentId,
+      reasoningEffortByAgent: { [agentA.agentId]: 'low', [agentB.agentId]: 'medium' }
+    }));
+    const pendingFailA = rbStore.updateAgentConfig(agentA.agentId, { reasoningEffort: 'high' });
+    await rbStore.updateAgentConfig(agentB.agentId, { reasoningEffort: 'xhigh' });
+    expect(rbStore.getSnapshot().reasoningEffortByAgent[agentB.agentId]).toBe('xhigh');
+    rejectAgentA(new Error('network blip'));
+    await expect(pendingFailA).rejects.toThrow('network blip');
+    expect(rbStore.getSnapshot().reasoningEffortByAgent[agentA.agentId]).toBe('low');
+    expect(rbStore.getSnapshot().reasoningEffortByAgent[agentB.agentId]).toBe('xhigh');
+    rbStore.dispose();
   });
 });

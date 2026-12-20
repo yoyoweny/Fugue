@@ -21,8 +21,8 @@ import {
 import { createCollaborationTools } from '../collab-tools.js';
 import {
   collectSessionArtifactWhitelist,
-  resolveAllowedArtifactFilenames
-} from '../mcp-memory/session-extractors.js';
+  resolveAllowedArtifactEntries
+} from './artifact-whitelist.js';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import { createPeerTools, type PeerToolsHostBridge } from '../peer-tools.js';
 import type { AdaptiveResourceGovernor } from '../resource-governor.js';
@@ -173,8 +173,8 @@ export async function buildToolsForAgent(
         })
     );
   };
-  const resolveSessionAllowedArtifacts = (artifactId: string): readonly string[] =>
-    resolveAllowedArtifactFilenames(
+  const resolveSessionAllowedArtifacts = (artifactId: string) =>
+    resolveAllowedArtifactEntries(
       collectSessionArtifactWhitelist(getVisibleRecallMessages()),
       artifactId
     );
@@ -187,7 +187,7 @@ export async function buildToolsForAgent(
         createRecallSessionHistoryTool({
           getMessages: getVisibleRecallMessages,
           isArtifactIsolated: isForeignEngineArtifact,
-          resolveAllowedArtifactFilenames: (artifactId) => resolveSessionAllowedArtifacts(artifactId),
+          resolveAllowedArtifactEntries: (artifactId) => resolveSessionAllowedArtifacts(artifactId),
           isArtifactBlocked: (artifactId) => {
             const stem = artifactId.replace(/\.(txt|log)$/i, '');
             const blocked = sanitizeMessagesForModelClearance({

@@ -55,6 +55,20 @@ export function sanitizeAcpCustomId(raw: string): string {
   return stripped;
 }
 
+export function resolveCanonicalAcpAgentId(rawId?: string, presetId?: string): string | undefined {
+  const trimmedId = typeof rawId === 'string' ? rawId.trim() : '';
+  const preset =
+    (presetId && presetId !== 'custom' ? getAcpPresetSpec(presetId) : undefined) ??
+    (trimmedId ? getAcpPresetSpec(trimmedId) : undefined);
+  if (preset) return preset.id;
+  if (!trimmedId) return undefined;
+  try {
+    return sanitizeAcpCustomId(trimmedId);
+  } catch {
+    return undefined;
+  }
+}
+
 export function normalizeStoredAcpAgent(raw: unknown): StoredAcpAgentConfig | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return undefined;

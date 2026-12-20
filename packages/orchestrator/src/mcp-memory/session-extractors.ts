@@ -72,51 +72,13 @@ export function formatCanonicalTurnMessage(
   return `[Turn ${msg.turnIndex} | ${msg.role}${engineMeta}${modelMeta}]\n${clipped || '(empty)'}`;
 }
 
-export interface SessionArtifactWhitelist {
-  readonly allowedExactNames: ReadonlySet<string>;
-  readonly stemToExactNames: ReadonlyMap<string, readonly string[]>;
-}
-
-/**
- * P0-1: Collects artifact filenames STRICTLY from host-set `block.archivedArtifactPath` metadata
- * on `tool_result` blocks, separating exact filenames from stem->exact mappings so explicit
- * extensions cannot be swapped and bare stems resolve strictly to this session's archived filenames.
- */
-export function collectSessionArtifactWhitelist(
-  messages: readonly CanonicalMessage[]
-): SessionArtifactWhitelist {
-  const allowedExactNames = new Set<string>();
-  const stemToExact = new Map<string, string[]>();
-  for (const msg of messages) {
-    for (const block of msg.blocks) {
-      if (block.type !== 'tool_result' || !block.archivedArtifactPath) continue;
-      const base = path.basename(block.archivedArtifactPath).trim();
-      if (!base) continue;
-      allowedExactNames.add(base);
-      const stem = base.replace(/\.(txt|log)$/i, '');
-      if (stem) {
-        const list = stemToExact.get(stem) ?? [];
-        if (!list.includes(base)) list.push(base);
-        stemToExact.set(stem, list);
-      }
-    }
-  }
-  return { allowedExactNames, stemToExactNames: stemToExact };
-}
-
-export function resolveAllowedArtifactFilenames(
-  whitelist: SessionArtifactWhitelist,
-  rawArtifactId: string
-): readonly string[] {
-  const cleanId = rawArtifactId.trim();
-  if (!cleanId) return [];
-  if (/\.(txt|log)$/i.test(cleanId)) {
-    return whitelist.allowedExactNames.has(cleanId) ? [cleanId] : [];
-  }
-  const byStem = whitelist.stemToExactNames.get(cleanId);
-  if (byStem && byStem.length > 0) return byStem;
-  return whitelist.allowedExactNames.has(cleanId) ? [cleanId] : [];
-}
+export {
+  collectSessionArtifactWhitelist,
+  readWhitelistedArtifact,
+  resolveAllowedArtifactEntries,
+  type AllowedArtifactEntry,
+  type SessionArtifactWhitelist
+} from '../session/artifact-whitelist.js';
 
 export function sanitizeStateCardForClearance(
   card: AnchoredStateCard,

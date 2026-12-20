@@ -230,7 +230,8 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
   const state = ctx.getState();
   const existing = state.agents.find((agent) => agent.agentId === agentId);
   if (!existing) return;
-  const prevEffortMap = state.reasoningEffortByAgent;
+  const hadPrevEffort = Object.prototype.hasOwnProperty.call(state.reasoningEffortByAgent, agentId);
+  const prevAgentEffort = state.reasoningEffortByAgent[agentId];
   const prevHandleState = state.acpHandleStateByAgent[agentId];
   const prevLastSelectedEngine = state.lastSelectedEngine;
   const reqSeq = (updateConfigSeqByAgent.get(agentId) ?? 0) + 1;
@@ -242,14 +243,7 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
 
   const cleanName = patch.displayName?.trim();
   const cleanModelId = patch.modelId?.trim();
-  const nextEffortMap: Record<string, ReasoningEffortLevel> =
-    patch.reasoningEffort !== undefined
-      ? { ...state.reasoningEffortByAgent, [agentId]: patch.reasoningEffort }
-      : state.reasoningEffortByAgent;
-
-  if (patch.reasoningEffort !== undefined) {
-    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
-  }
+  let optimisticEffortMap: Record<string, ReasoningEffortLevel> | undefined;
 
   const optimistic: AgentInstanceSummary = {
     ...existing,
@@ -291,14 +285,22 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
         patchOptions: patch.acpConfigOptions
       });
     }
+    const nextEffortForState =
+      patch.reasoningEffort !== undefined
+        ? { ...prev.reasoningEffortByAgent, [agentId]: patch.reasoningEffort }
+        : prev.reasoningEffortByAgent;
+    if (patch.reasoningEffort !== undefined) optimisticEffortMap = nextEffortForState;
     return {
       ...prev,
       agents: prev.agents.map((agent) => (agent.agentId === agentId ? optimistic : agent)),
       acpHandleStateByAgent: nextHandleStateByAgent,
-      reasoningEffortByAgent: nextEffortMap,
+      reasoningEffortByAgent: nextEffortForState,
       ...(nextLastEngine !== undefined ? { lastSelectedEngine: nextLastEngine } : {})
     };
   });
+  if (optimisticEffortMap !== undefined) {
+    writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(optimisticEffortMap));
+  }
   if (nextLastEngine !== undefined) {
     ctx.scheduleWorkspaceSnapshotPersist();
   }
@@ -336,18 +338,22 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
       if (switchedEngine && updated.engineType !== 'native') shouldHydrateAfterSwitch = updated;
     } catch (err) {
       if (updateConfigSeqByAgent.get(agentId) === reqSeq && !ctx.isDisposed()) {
-        if (patch.reasoningEffort !== undefined) {
-          writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(prevEffortMap));
-        }
+        let rolledBackEffortMap: Record<string, ReasoningEffortLevel> | undefined;
         ctx.setState((prev) => {
           const restoredHandles = { ...prev.acpHandleStateByAgent };
-          if (prevHandleState) restoredHandles[agentId] = prevHandleState;
-          else delete restoredHandles[agentId];
+          if (prevHandleState) restoredHandles[agentId] = prevHandleState; else delete restoredHandles[agentId];
+          let restoredEffort = prev.reasoningEffortByAgent;
+          if (patch.reasoningEffort !== undefined) {
+            restoredEffort = { ...prev.reasoningEffortByAgent };
+            if (hadPrevEffort && prevAgentEffort !== undefined) restoredEffort[agentId] = prevAgentEffort;
+            else delete restoredEffort[agentId];
+            rolledBackEffortMap = restoredEffort;
+          }
           const nextState = {
             ...prev,
-            agents: prev.agents.map((agent) => (agent.agentId === agentId ? existing : agent)),
+            agents: prev.agents.map((a) => (a.agentId === agentId ? existing : a)),
             acpHandleStateByAgent: restoredHandles,
-            reasoningEffortByAgent: prevEffortMap
+            reasoningEffortByAgent: restoredEffort
           };
           if (nextLastEngine !== undefined) {
             if (prevLastSelectedEngine !== undefined) nextState.lastSelectedEngine = prevLastSelectedEngine;
@@ -355,6 +361,7 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
           }
           return nextState;
         });
+        if (rolledBackEffortMap !== undefined) writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(rolledBackEffortMap));
         if (nextLastEngine !== undefined) ctx.scheduleWorkspaceSnapshotPersist();
       }
       throw err;

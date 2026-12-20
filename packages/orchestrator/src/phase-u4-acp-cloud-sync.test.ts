@@ -4025,7 +4025,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
     expect(directProbeRes.agents.some((a) => a.id === 'race-custom-2')).toBe(false);
     expect(directSettings.getStoredAcpAgent('race-custom-2')).toBeUndefined();
     expect(
-      (await directHost.probeBridgeStatus('acp:race-custom-2' as Parameters<typeof directHost.probeBridgeStatus>[0], false)).enabled
+      (await directHost.probeBridgeStatus('acp:custom:race-custom-2', false)).enabled
     ).toBe(false);
     directHost.close();
 
@@ -4678,6 +4678,457 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       ]);
       expect(flipCount).toBe(1);
     } finally {
+      orch.close();
+    }
+  });
+
+  it('R8 P1-1..P1-6 + P2-1/P2-3/P2-4/P2-5/P2-6: handles concurrent double removeCustomAgent without ghost bridge, normalizes canonical custom IDs across aliases, never emits {available:false,healthStatus:ready}, enforces strict preference/skill/model LWW & pre-LWW payload validation, preserves handoffSummary on legacy export, deduplicates & awaits shareCrossEngineMemory invalidation, pins absolute artifact paths across directories, and filters concurrently deleted custom agents in probeAgents', async () => {
+    const root = await makeTempDir('fugue-u4-r8-all-');
+    const generalWs = join(root, 'general');
+    const dataArtDir = join(root, 'data-artifacts');
+    const wsArtDir = join(generalWs, '.trace', 'artifacts');
+    await mkdir(dataArtDir, { recursive: true });
+    await mkdir(wsArtDir, { recursive: true });
+
+    const orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+    const anchors = new InMemoryTier0AnchorStore();
+    const vault = new LocalProviderVault({ dataDir: root });
+    const skills = new SkillsManager({ dataDir: root, resolveProjectWorkspaceRoot: () => generalWs });
+    const settings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r8-settings.json' });
+    const cloudState = new CloudStateStore(join(root, 'cloud.json'), 'https://cloud.example.test', () => 400_000);
+    await orch.ensureGeneralWorkspace(generalWs);
+    const host = new AgentSessionHost({ orchestrator: orch, enableBridgeFallbackToNative: false });
+
+    try {
+      // 1. P1-1: Concurrent double-click `removeCustomAgent` still unregisters bridge & decrements ref-count cleanly
+      const ctrl = createDaemonAcpController({
+        runtimeSettings: settings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        diagnoseHealth: async (agent) => ({
+          presetId: typeof agent === 'string' ? agent : (agent.presetId ?? 'custom'),
+          displayName: typeof agent === 'string' ? agent : (agent.displayName ?? agent.command),
+          command: typeof agent === 'string' ? agent : agent.command,
+          status: 'available',
+          detail: ''
+        })
+      });
+      await ctrl.configureAgent({
+        id: 'double-del-custom',
+        presetId: 'custom',
+        displayName: 'Double Del',
+        enabled: true,
+        command: 'double-del-cli',
+        probeNow: false
+      });
+      expect((await host.probeBridgeStatus('acp:custom:double-del-custom', false)).enabled).toBe(true);
+      await Promise.all([
+        ctrl.removeCustomAgent('double-del-custom'),
+        ctrl.removeCustomAgent('double-del-custom')
+      ]);
+      expect(settings.getStoredAcpAgent('double-del-custom')).toBeUndefined();
+      expect((await host.probeBridgeStatus('acp:custom:double-del-custom', false)).enabled).toBe(false);
+
+      // 2. P1-2: Canonical ID normalization across `'My-Tool'` / `'acp:custom:my-tool'` / `'my-tool'` prevents generation skew
+      await ctrl.configureAgent({
+        id: 'my-tool',
+        presetId: 'custom',
+        displayName: 'My Tool',
+        enabled: true,
+        command: 'my-tool-cli',
+        probeNow: false
+      });
+      const cfgMixedP = ctrl.configureAgent({
+        id: 'My-Tool',
+        presetId: 'custom',
+        displayName: 'My Tool Renamed',
+        enabled: true,
+        command: 'my-tool-cli',
+        probeNow: false
+      });
+      const remPrefixedP = ctrl.removeCustomAgent('acp:custom:my-tool');
+      await Promise.all([cfgMixedP, remPrefixedP]);
+      expect(settings.getStoredAcpAgent('my-tool')).toBeUndefined();
+      expect((await host.probeBridgeStatus('acp:custom:my-tool', false)).enabled).toBe(false);
+
+      // P2-1: Calling `removeCustomAgent` on built-in preset rejects without invalidating an in-flight probe on that preset
+      let enterCodexP21!: () => void;
+      const codexP21Entered = new Promise<void>((r) => { enterCodexP21 = r; });
+      let releaseCodexP21!: () => void;
+      const codexP21Gate = new Promise<void>((r) => { releaseCodexP21 = r; });
+      await settings.upsertStoredAcpAgent({ id: 'codex', presetId: 'codex', enabled: true, command: 'codex' });
+      const p21Ctrl = createDaemonAcpController({
+        runtimeSettings: settings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        diagnoseHealth: async (agent) => {
+          const p = typeof agent === 'string' ? agent : (agent.presetId ?? 'custom');
+          if (p === 'codex') {
+            enterCodexP21();
+            await codexP21Gate;
+            return { presetId: 'codex', displayName: 'Codex', command: 'codex', status: 'auth_required', detail: 'Run codex login' };
+          }
+          return { presetId: p, displayName: p, command: p, status: 'missing_binary', detail: 'no' };
+        }
+      });
+      const codexProbeP = p21Ctrl.probeAgents!({ presetIds: ['codex'], enableReady: true, persistAutoProbe: false });
+      await codexP21Entered;
+      await expect(p21Ctrl.removeCustomAgent('codex')).rejects.toThrow(/cannot be deleted/i);
+      releaseCodexP21();
+      const codexProbeRes = await codexProbeP;
+      expect(codexProbeRes.agents.find((a) => a.id === 'codex')?.healthStatus).toBe('auth_required');
+
+      // 3. P1-3: Enabled agent with `lastKnownStatus: 'ready'` but unavailable bridge NEVER returns `{ available: false, healthStatus: 'ready' }`
+      await settings.upsertStoredAcpAgent({ id: 'gemini', presetId: 'gemini', enabled: true, command: 'gemini' });
+      await settings.recordStoredAcpAgentProbe('gemini', 'ready');
+      await host.unregisterBridge('acp:gemini');
+      const passiveAgents = await ctrl.listAgents({ probeNow: false });
+      const passiveGemini = passiveAgents.find((a) => a.id === 'gemini');
+      expect(passiveGemini?.enabled).toBe(true);
+      expect(passiveGemini?.available).toBe(false);
+      expect(passiveGemini?.healthStatus).toBe('error');
+
+      // 4. P2-6: Two custom agents where second custom agent is concurrently removed while probing first -> final filter omits deleted custom agent
+      await ctrl.configureAgent({ id: 'custom-alpha', presetId: 'custom', displayName: 'Alpha', enabled: true, command: 'alpha-cli', probeNow: false });
+      await ctrl.configureAgent({ id: 'custom-beta', presetId: 'custom', displayName: 'Beta', enabled: true, command: 'beta-cli', probeNow: false });
+      let enterAlpha!: () => void;
+      const alphaEntered = new Promise<void>((r) => { enterAlpha = r; });
+      let releaseAlpha!: () => void;
+      const alphaGate = new Promise<void>((r) => { releaseAlpha = r; });
+      const twoCustomCtrl = createDaemonAcpController({
+        runtimeSettings: settings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        diagnoseHealth: async (agent) => {
+          const cmd = typeof agent === 'string' ? agent : agent.command;
+          if (cmd === 'alpha-cli') {
+            enterAlpha();
+            await alphaGate;
+          }
+          return { presetId: 'custom', displayName: cmd, command: cmd, status: 'available', detail: '' };
+        }
+      });
+      const probeTwoP = twoCustomCtrl.probeAgents!({ enableReady: false, persistAutoProbe: false });
+      await alphaEntered;
+      const remBetaP = twoCustomCtrl.removeCustomAgent('custom-beta');
+      releaseAlpha();
+      const [remBetaRes, probeTwoRes] = await Promise.all([remBetaP, probeTwoP]);
+      expect(remBetaRes.ok).toBe(true);
+      expect(probeTwoRes.agents.some((a) => a.id === 'custom-beta')).toBe(false);
+      expect(probeTwoRes.agents.some((a) => a.id === 'custom-alpha')).toBe(true);
+
+      // 5. P1-4 + P1-5: Strict key normalization, domain boundaries, scoped model deletion & pre-LWW payload validation
+      const dummyEnvR8 = {
+        version: 1 as const,
+        kdfSaltBase64: 'a',
+        ivBase64: 'b',
+        ciphertextBase64: 'c',
+        authTagBase64: 'd',
+        keyFingerprint: 'fp',
+        revision: 1,
+        updatedAt: 410_000,
+        updatedByDeviceId: 'dev-remote'
+      };
+      const itemsCtx = {
+        orchestrator: orch,
+        providerVault: vault,
+        runtimeSettings: settings,
+        skillsManager: skills,
+        anchors,
+        stateStore: cloudState,
+        pendingItemOutbox: new Map()
+      };
+
+      // 5a. Preference domain boundaries & pre-LWW rejection
+      await settings.updateGeneralPreferences({ customInstructions: 'SAFE_GENERAL' });
+      cloudState.current.itemVersions['preference:general'] = { calibratedTsMs: 405_000, deviceId: cloudState.current.deviceId };
+      // Stale uppercase `GENERAL` rejected against normalized `preference:general`
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 101, itemKind: 'preference', itemKey: 'GENERAL', calibratedTsMs: 400_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        { generalPreferences: { customInstructions: 'STALE_UPPERCASE' } }
+      );
+      expect(settings.getGeneralPreferences().customInstructions).toBe('SAFE_GENERAL');
+      expect(cloudState.current.itemVersions['preference:GENERAL']).toBeUndefined();
+      // Cross-sub-key smuggle (`permissions` carrying `generalPreferences`) REJECTED BEFORE advancing LWW
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 102, itemKind: 'preference', itemKey: 'permissions', calibratedTsMs: 420_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        { generalPreferences: { customInstructions: 'SMUGGLED_VIA_PERMISSIONS' } }
+      );
+      expect(settings.getGeneralPreferences().customInstructions).toBe('SAFE_GENERAL');
+      expect(cloudState.current.itemVersions['preference:permissions']).toBeUndefined();
+      // Unknown preference sub-key REJECTED BEFORE advancing LWW
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 103, itemKind: 'preference', itemKey: 'unknown_bucket', calibratedTsMs: 420_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        { foo: 'bar' }
+      );
+      expect(cloudState.current.itemVersions['preference:unknown_bucket']).toBeUndefined();
+
+      // 5b. Skill key trim, slug equality & pre-LWW validation
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 104, itemKind: 'skill', itemKey: ' my-skill ', calibratedTsMs: 420_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        { slug: 'different-slug', name: 'Bad Skill', content: 'body' }
+      );
+      expect(cloudState.current.itemVersions['skill:my-skill']).toBeUndefined();
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 105, itemKind: 'skill', itemKey: ' my-skill ', calibratedTsMs: 420_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        { slug: 'my-skill', name: 'Valid Skill', content: '# Valid' }
+      );
+      expect(cloudState.current.itemVersions['skill:my-skill']?.calibratedTsMs).toBe(420_000);
+      expect(cloudState.current.itemVersions['skill: my-skill ']).toBeUndefined();
+
+      // 5c. Model scoped key normalization, consistency check & scoped deletion (never deletes same modelId on other provider!)
+      await settings.upsertConfiguredModel({
+        modelId: 'gpt-4o',
+        displayName: 'OpenAI GPT-4o',
+        provider: 'openai-compat',
+        providerId: 'openai',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        trustDomain: 'public_cloud',
+        enabled: true
+      });
+      await settings.upsertConfiguredModel({
+        modelId: 'gpt-4o',
+        displayName: 'Relay GPT-4o',
+        provider: 'openai-compat',
+        providerId: 'relay-a',
+        dialect: 'openai-standard',
+        baseUrl: 'https://relay.example/v1',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        trustDomain: 'public_cloud',
+        enabled: true
+      });
+      expect(settings.listConfiguredModels().filter((m) => m.modelId === 'gpt-4o')).toHaveLength(2);
+
+      // Mismatched scoped key vs payload providerId REJECTED BEFORE LWW
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 106, itemKind: 'model', itemKey: 'openai::::gpt-4o', calibratedTsMs: 420_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        { modelId: 'gpt-4o', provider: 'openai-compat', providerId: 'relay-a', baseUrl: 'https://relay.example/v1', enabled: true }
+      );
+      expect(cloudState.current.itemVersions['model:openai::::gpt-4o']).toBeUndefined();
+
+      // Unscoped deletion REJECTED BEFORE LWW (must never wipe across providers)
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 107, itemKind: 'model', itemKey: 'gpt-4o', deleted: true, calibratedTsMs: 420_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        { modelId: 'gpt-4o' }
+      );
+      expect(settings.listConfiguredModels().filter((m) => m.modelId === 'gpt-4o')).toHaveLength(2);
+      expect(cloudState.current.itemVersions['model:gpt-4o']).toBeUndefined();
+
+      // Scoped deletion deletes ONLY `relay-a::https://relay.example/v1::gpt-4o`, preserving `openai`!
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 108, itemKind: 'model', itemKey: 'relay-a::https://relay.example/v1::gpt-4o', deleted: true, calibratedTsMs: 425_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        { modelId: 'relay-a::https://relay.example/v1::gpt-4o' }
+      );
+      const remainingGpt4o = settings.listConfiguredModels().filter((m) => m.modelId === 'gpt-4o');
+      expect(remainingGpt4o).toHaveLength(1);
+      expect(remainingGpt4o[0]?.providerId).toBe('openai');
+      expect(cloudState.current.itemVersions['model:relay-a::https://relay.example/v1::gpt-4o']?.calibratedTsMs).toBe(425_000);
+
+      // 5d. Malformed provider & memory payloads REJECTED BEFORE touching itemVersions
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 109, itemKind: 'provider', itemKey: 'deepseek', calibratedTsMs: 430_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        { apiKey: '   ' }
+      );
+      expect(cloudState.current.itemVersions['provider:deepseek']).toBeUndefined();
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 110, itemKind: 'memory', itemKey: 'global', calibratedTsMs: 430_000, deviceId: 'dev-remote', envelope: dummyEnvR8 },
+        12345
+      );
+      expect(cloudState.current.itemVersions['memory:global']).toBeUndefined();
+
+      // 6. P2-3: `captureDomainSnapshot('standalone_sessions')` preserves `handoffSummary`
+      const legacyHandoffAgent = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Legacy Handoff Export',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      orch.store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: legacyHandoffAgent.agentId,
+        messages: [
+          { id: 'lh-u1', role: 'user', turnIndex: 1, createdAt: 10, blocks: [{ type: 'text', text: 'Continue work' }] },
+          {
+            id: 'lh-a1',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 11,
+            originEngineType: 'native',
+            originModelId: 'gpt-4.1',
+            handoffSummary: { syncedTurnCount: 4, fromEngineType: 'acp:codex', handoffMode: 'full_projection' },
+            blocks: [{ type: 'text', text: 'Continuing from Codex' }]
+          }
+        ],
+        modelId: 'gpt-4.1'
+      });
+      const captured = (await captureDomainSnapshot(
+        { orchestrator: orch, providerVault: vault },
+        'standalone_sessions'
+      )) as { sessions: Array<{ agent: AgentInstanceSummary; messages: Array<{ id: string; handoffSummary?: unknown }> }> };
+      const exportedSession = captured.sessions.find((s) => s.agent.agentId === legacyHandoffAgent.agentId);
+      expect(exportedSession?.messages.find((m) => m.id === 'lh-a1')?.handoffSummary).toEqual({
+        syncedTurnCount: 4,
+        fromEngineType: 'acp:codex',
+        handoffMode: 'full_projection'
+      });
+
+      // 7. P2-4: `preferences.update` flipping `shareCrossEngineMemory: true -> false` invokes `invalidateShareCrossEngineMemory` ONCE and awaits completion before RPC returns
+      await settings.updateGeneralPreferences({ shareCrossEngineMemory: true });
+      let invalidateCalls = 0;
+      let invalidateCompleted = false;
+      const gwDedup = new LocalDaemonGateway(orch, {
+        runtimeSettings: settings,
+        sessionHost: {
+          invalidateShareCrossEngineMemory: async () => {
+            invalidateCalls += 1;
+            await new Promise((r) => setTimeout(r, 25));
+            invalidateCompleted = true;
+          }
+        } as unknown as AgentSessionHost
+      });
+      const startedDedup = await gwDedup.start();
+      try {
+        const rpcRes = await fetch(`${startedDedup.baseUrl}/rpc`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${startedDedup.token}` },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'preferences.update',
+            params: { shareCrossEngineMemory: false }
+          })
+        });
+        expect(rpcRes.ok).toBe(true);
+        expect(invalidateCompleted).toBe(true);
+        expect(invalidateCalls).toBe(1);
+      } finally {
+        await gwDedup.stop().catch(() => undefined);
+      }
+
+      // 8. P2-5: Cross-directory same-basename collision (`dataArtDir/collide.txt` vs `wsArtDir/collide.txt`) pinned by `path.resolve(...)`
+      const foreignDataDirFile = join(dataArtDir, 'collide.txt');
+      const ownWsFile = join(wsArtDir, 'collide.txt');
+      await writeFile(foreignDataDirFile, 'FOREIGN_DATA_DIR_SECRET_CONTENT', 'utf8');
+      await writeFile(ownWsFile, 'OWN_WORKSPACE_ARTIFACT_SAFE_CONTENT', 'utf8');
+      const pinMessages = [
+        { id: 'pin-u1', role: 'user' as const, turnIndex: 1, createdAt: 1, blocks: [{ type: 'text' as const, text: 'check' }] },
+        {
+          id: 'pin-t1',
+          role: 'user' as const,
+          turnIndex: 1,
+          createdAt: 2,
+          blocks: [{
+            type: 'tool_result' as const,
+            callId: 'c-pin',
+            toolName: 'read_file',
+            content: '[Tool Clue | artifact=collide]',
+            isError: false,
+            archivedArtifactPath: ownWsFile
+          }]
+        }
+      ];
+      // MCP `fugue_read_artifact` searches `artifactDir: dataArtDir` BEFORE `workspace/.trace/artifacts` — MUST STILL read ONLY `ownWsFile`!
+      const pinMcpRes = await executeMcpMemoryTool(
+        {
+          orchestrator: orch,
+          artifactDir: dataArtDir,
+          getAgentMessages: () => pinMessages,
+          loadStateCard: () => anchors.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, legacyHandoffAgent.agentId)
+        },
+        {
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: legacyHandoffAgent.agentId,
+          allowedClearanceTiers: ['public'],
+          workspaceRoot: generalWs,
+          engineType: 'acp:codex',
+          issuedAt: 1,
+          expiresAt: Date.now() + 60_000
+        },
+        'fugue_read_artifact',
+        { artifactId: 'collide.txt' }
+      );
+      expect(pinMcpRes.isError).toBeUndefined();
+      expect(pinMcpRes.text).toContain('OWN_WORKSPACE_ARTIFACT_SAFE_CONTENT');
+      expect(pinMcpRes.text).not.toContain('FOREIGN_DATA_DIR_SECRET_CONTENT');
+
+      // Native `recall_session_history` with `artifactDir: dataArtDir` searched first MUST ALSO read ONLY `ownWsFile`!
+      const pinSession = {
+        messages: pinMessages,
+        inbox: [],
+        fileHashTracker: { recordRead: () => {}, isStale: () => false } as unknown as AgentSessionState['fileHashTracker'],
+        sessionAllowRules: new Set<string>(),
+        projectionCache: { hasAny: () => true } as unknown as AgentSessionState['projectionCache'],
+        observedDocClearance: new Map(),
+        observedLineageClearance: new Map()
+      } as unknown as AgentSessionState;
+      const pinTools = await buildToolsForAgent(
+        {
+          orchestrator: orch,
+          peerBridge: {
+            listPeerAgents: () => [],
+            readPeerContext: () => ({ messages: [] }),
+            sendPeerMessage: async () => ({ queued: true })
+          } as unknown as Parameters<typeof buildToolsForAgent>[0]['peerBridge'],
+          resourceGovernor: new AdaptiveResourceGovernor(),
+          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+          nowFn: () => Date.now(),
+          kernelOptions: { artifactDir: dataArtDir },
+          getSwarmEngine: () => undefined,
+          getSkillsManager: () => undefined,
+          getBrowserDriver: () => undefined,
+          getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: false }),
+          getOrCreateSession: () => pinSession
+        },
+        orch.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)!,
+        legacyHandoffAgent,
+        {
+          id: 'gpt-4.1',
+          displayName: 'GPT-4.1',
+          provider: 'openai-compat',
+          dialect: 'openai-standard',
+          maxContextWindow: 128_000,
+          effectiveContextLimit: 64_000,
+          maxOutputTokens: 4_096,
+          capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+          trustDomain: 'public_cloud'
+        },
+        ['public']
+      );
+      const pinRecallTool = pinTools.find((t) => t.definition.name === 'recall_session_history')!;
+      const pinRecallRes = await pinRecallTool.execute(
+        { artifactId: 'collide' },
+        {
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: legacyHandoffAgent.agentId,
+          runId: 'run-pin',
+          workspaceRoot: generalWs,
+          artifactDir: dataArtDir,
+          snapshotDir: root
+        }
+      );
+      expect(pinRecallRes.ok).toBe(true);
+      expect(pinRecallRes.output).toContain('OWN_WORKSPACE_ARTIFACT_SAFE_CONTENT');
+      expect(pinRecallRes.output).not.toContain('FOREIGN_DATA_DIR_SECRET_CONTENT');
+    } finally {
+      host.close();
       orch.close();
     }
   });

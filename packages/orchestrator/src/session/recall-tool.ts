@@ -1,4 +1,7 @@
-import path from 'node:path';
+import {
+  readWhitelistedArtifact,
+  type AllowedArtifactEntry
+} from './artifact-whitelist.js';
 import { readArtifactById } from '@fugue/core';
 import type { AccessClearanceTier, CanonicalMessage, SandboxedTool } from '@fugue/protocol';
 
@@ -38,7 +41,7 @@ export function createRecallSessionHistoryTool(deps: {
   isArtifactBlocked?: (artifactId: string) => AccessClearanceTier | undefined;
   isArtifactIsolated?: (artifactId: string) => boolean;
   isArtifactAllowed?: (artifactId: string, stem: string) => boolean;
-  resolveAllowedArtifactFilenames?: (artifactId: string, stem: string) => readonly string[];
+  resolveAllowedArtifactEntries?: (artifactId: string, stem: string) => readonly AllowedArtifactEntry[];
   checkArtifactContentClearance?: (fullContent: string) => AccessClearanceTier | undefined;
 }): SandboxedTool {
   return {
@@ -98,29 +101,22 @@ export function createRecallSessionHistoryTool(deps: {
           };
         }
         let artifact: ReturnType<typeof readArtifactById> | undefined;
-        if (deps.resolveAllowedArtifactFilenames) {
-          const allowedNames = deps.resolveAllowedArtifactFilenames(rawArtifactId, stem);
-          if (allowedNames.length === 0) {
+        if (deps.resolveAllowedArtifactEntries) {
+          const allowedEntries = deps.resolveAllowedArtifactEntries(rawArtifactId, stem);
+          if (allowedEntries.length === 0) {
             return {
               ok: false,
               output: `Archived artifact "${rawArtifactId}" is not referenced by this session.`
             };
           }
-          const exactBlockedTier = allowedNames.map((n) => deps.isArtifactBlocked?.(n)).find(Boolean);
+          const exactBlockedTier = allowedEntries.map((e) => deps.isArtifactBlocked?.(e.exactName)).find(Boolean);
           if (exactBlockedTier) {
             return {
               ok: false,
               output: `[REDACTED: Archived artifact "${rawArtifactId}" requires "${exactBlockedTier}" clearance, exceeding the active model's data clearance.]`
             };
           }
-          const allowedExactSet = new Set(allowedNames);
-          for (const exactName of allowedNames) {
-            const candidate = readArtifactById(deps.getArtifactDirs(), exactName, Number.POSITIVE_INFINITY);
-            if (candidate && allowedExactSet.has(path.basename(candidate.artifactPath))) {
-              artifact = candidate;
-              break;
-            }
-          }
+          artifact = readWhitelistedArtifact(allowedEntries, deps.getArtifactDirs());
         } else {
           if (deps.isArtifactAllowed && !deps.isArtifactAllowed(rawArtifactId, stem)) {
             return {

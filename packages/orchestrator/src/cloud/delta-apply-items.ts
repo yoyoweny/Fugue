@@ -1,9 +1,6 @@
 import type {
   CloudSyncItemKind,
   CloudSyncItemRecord,
-  EmbeddingProviderConfig,
-  ExecutionPermissionPolicy,
-  GeneralUserPreferences,
   ProviderModelConfigItem
 } from '@fugue/protocol';
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
@@ -16,12 +13,15 @@ import {
   captureConversationMetaPayload
 } from './delta-apply-events.js';
 import {
+  extractStrictPreferencePatch,
+  resolveAndValidateRemoteItemTarget,
+  type ResolvedModelDeletionScope
+} from './delta-apply-items-validation.js';
+import {
   applyRemoteConversationPlanItem,
   applyRemoteConversationStateItem,
   canApplyConversationPlanRecord,
   canApplyConversationStateRecord,
-  parseConversationPlanItemKey,
-  parseConversationStateItemKey,
   shouldAcceptConversationStateTimestamp
 } from './delta-state-plan.js';
 import { compareLwwTimestamps } from './e2ee-helpers.js';
@@ -45,7 +45,7 @@ export interface DeltaApplyItemsContext {
   knowledge?: CloudKnowledgeClearanceReader;
   stateStore: CloudStateStore;
   pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
-  onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
+  onStandaloneAgentDeleted?: (agentId: string) => void | Promise<void>;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
 }
 
@@ -60,42 +60,55 @@ const IMPLEMENTED_REMOTE_ITEM_KINDS = new Set<CloudSyncItemKind>([
   'conversation_plan'
 ]);
 
-function normalizeRemoteItemKey(itemKind: CloudSyncItemKind, rawKey: string): string {
-  if (itemKind === 'provider') return normalizeProviderId(rawKey) || rawKey.trim();
-  if (itemKind === 'conversation_meta') return rawKey.trim();
-  if (itemKind === 'memory') return 'global';
-  if (itemKind === 'conversation_plan') {
-    const parsedConv = parseConversationPlanItemKey(rawKey);
-    return parsedConv ? `plan:${parsedConv}` : rawKey.trim();
-  }
-  if (itemKind === 'conversation_state') {
-    const parsedState = parseConversationStateItemKey(rawKey);
-    if (parsedState) {
-      return parsedState.section
-        ? `card:${parsedState.conversationId}:${parsedState.section}`
-        : `card:${parsedState.conversationId}`;
-    }
-    return rawKey.trim();
-  }
-  return rawKey;
-}
-
 export async function applyIncomingLwwItem(
   ctx: DeltaApplyItemsContext,
   record: CloudSyncItemRecord,
   payload: unknown
 ): Promise<void> {
-  if (!IMPLEMENTED_REMOTE_ITEM_KINDS.has(record.itemKind)) {
+  if (!IMPLEMENTED_REMOTE_ITEM_KINDS.has(record.itemKind)) return;
+  const deleted = Boolean(record.deleted);
+  const resolved = resolveAndValidateRemoteItemTarget({
+    itemKind: record.itemKind,
+    rawKey: record.itemKey,
+    payload,
+    deleted,
+    runtimeSettings: ctx.runtimeSettings,
+    skillsManager: ctx.skillsManager
+  });
+  if (!resolved) return;
+
+  const { normalizedItemKey, modelScope } = resolved;
+  if (
+    record.itemKind === 'conversation_meta' &&
+    !canApplyConversationMetaRecord(ctx.orchestrator, normalizedItemKey, payload, deleted)
+  ) {
     return;
   }
-  const normalizedItemKey = normalizeRemoteItemKey(record.itemKind, record.itemKey);
-  if (record.itemKind === 'conversation_meta' && !canApplyConversationMetaRecord(ctx.orchestrator, normalizedItemKey, payload, Boolean(record.deleted))) return;
-  if (record.itemKind === 'conversation_state' && !canApplyConversationStateRecord(ctx.orchestrator, ctx.anchors, normalizedItemKey, payload, Boolean(record.deleted))) return;
-  if (record.itemKind === 'conversation_plan' && !canApplyConversationPlanRecord(ctx.orchestrator, normalizedItemKey, payload, Boolean(record.deleted))) return;
+  if (
+    record.itemKind === 'conversation_state' &&
+    !canApplyConversationStateRecord(ctx.orchestrator, ctx.anchors, normalizedItemKey, payload, deleted)
+  ) {
+    return;
+  }
+  if (
+    record.itemKind === 'conversation_plan' &&
+    !canApplyConversationPlanRecord(ctx.orchestrator, normalizedItemKey, payload, deleted)
+  ) {
+    return;
+  }
+
   const meta = ctx.stateStore.current;
   const composite = itemCompositeKey(record.itemKind, normalizedItemKey);
-  const incomingStamp: LwwVersionStamp = { calibratedTsMs: record.calibratedTsMs, deviceId: record.deviceId };
-  if (record.itemKind === 'conversation_state' && !shouldAcceptConversationStateTimestamp(ctx.stateStore, normalizedItemKey, incomingStamp)) return;
+  const incomingStamp: LwwVersionStamp = {
+    calibratedTsMs: record.calibratedTsMs,
+    deviceId: record.deviceId
+  };
+  if (
+    record.itemKind === 'conversation_state' &&
+    !shouldAcceptConversationStateTimestamp(ctx.stateStore, normalizedItemKey, incomingStamp)
+  ) {
+    return;
+  }
 
   const localStamp = meta.itemVersions[composite];
   if (localStamp && compareLwwTimestamps(incomingStamp, localStamp) <= 0) {
@@ -119,22 +132,16 @@ export async function applyIncomingLwwItem(
   if (record.itemKind === 'conversation_state') {
     if (record.deviceId === meta.deviceId) {
       meta.itemVersions[composite] = incomingStamp;
-      if (record.deleted) delete meta.itemDigests[composite];
+      if (deleted) delete meta.itemDigests[composite];
       else meta.itemDigests[composite] = computePayloadDigest(payload);
       return;
     }
-    await applyRemoteConversationStateItem(
-      ctx,
-      normalizedItemKey,
-      payload,
-      Boolean(record.deleted),
-      incomingStamp
-    );
+    await applyRemoteConversationStateItem(ctx, normalizedItemKey, payload, deleted, incomingStamp);
     return;
   }
 
   meta.itemVersions[composite] = incomingStamp;
-  if (record.deleted) {
+  if (deleted) {
     delete meta.itemDigests[composite];
   } else {
     meta.itemDigests[composite] = computePayloadDigest(payload);
@@ -145,28 +152,28 @@ export async function applyIncomingLwwItem(
   }
 
   if (record.itemKind === 'provider') {
-    await applyRemoteProviderItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
+    await applyRemoteProviderItem(ctx, normalizedItemKey, payload, deleted);
     return;
   }
   if (record.itemKind === 'model') {
-    await applyRemoteModelItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
+    await applyRemoteModelItem(ctx, normalizedItemKey, payload, deleted, modelScope);
     return;
   }
   if (record.itemKind === 'skill') {
-    await applyRemoteSkillItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
+    await applyRemoteSkillItem(ctx, normalizedItemKey, payload, deleted);
     return;
   }
   if (record.itemKind === 'memory') {
-    await applyRemoteMemoryItem(ctx, payload, Boolean(record.deleted));
+    await applyRemoteMemoryItem(ctx, payload, deleted);
     return;
   }
   if (record.itemKind === 'preference') {
-    await applyRemotePreferenceItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
+    await applyRemotePreferenceItem(ctx, normalizedItemKey, payload, deleted);
     return;
   }
   if (record.itemKind === 'conversation_meta') {
-    await applyRemoteConversationMetaItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
-    if (!record.deleted) {
+    await applyRemoteConversationMetaItem(ctx, normalizedItemKey, payload, deleted);
+    if (!deleted) {
       const refreshed = captureConversationMetaPayload(ctx.orchestrator, normalizedItemKey);
       if (refreshed) {
         meta.itemDigests[composite] = computePayloadDigest(refreshed);
@@ -175,7 +182,7 @@ export async function applyIncomingLwwItem(
     return;
   }
   if (record.itemKind === 'conversation_plan') {
-    await applyRemoteConversationPlanItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
+    await applyRemoteConversationPlanItem(ctx, normalizedItemKey, payload, deleted);
   }
 }
 
@@ -186,27 +193,17 @@ async function applyRemoteProviderItem(
   deleted: boolean
 ): Promise<void> {
   const accountId = normalizeProviderId(itemKey);
-  if (!accountId) {
-    return;
-  }
+  if (!accountId) return;
   if (deleted) {
     const existing = ctx.providerVault.resolveRawCredentialByAccountId(accountId);
     if (existing) {
-      await ctx.providerVault
-        .clearCredential(existing.provider, accountId)
-        .catch(() => undefined);
+      await ctx.providerVault.clearCredential(existing.provider, accountId).catch(() => undefined);
     }
     return;
   }
-  if (!isRecord(payload) || typeof payload.apiKey !== 'string' || !payload.apiKey.trim()) {
-    return;
-  }
+  if (!isRecord(payload) || typeof payload.apiKey !== 'string' || !payload.apiKey.trim()) return;
   await ctx.providerVault
-    .importSyncCredentials({
-      accounts: {
-        [accountId]: payload
-      }
-    })
+    .importSyncCredentials({ accounts: { [accountId]: payload } })
     .catch(() => undefined);
   const exported = ctx.providerVault.exportSyncCredentials().accounts[accountId];
   if (exported) {
@@ -219,23 +216,26 @@ async function applyRemoteModelItem(
   ctx: DeltaApplyItemsContext,
   itemKey: string,
   payload: unknown,
-  deleted: boolean
+  deleted: boolean,
+  modelScope?: ResolvedModelDeletionScope
 ): Promise<void> {
-  if (!ctx.runtimeSettings) {
-    return;
-  }
+  if (!ctx.runtimeSettings) return;
   if (deleted) {
-    const modelId =
-      isRecord(payload) && typeof payload.modelId === 'string' ? payload.modelId : itemKey;
-    await ctx.runtimeSettings.removeConfiguredModel(modelId).catch(() => undefined);
+    if (!modelScope) return;
+    await ctx.runtimeSettings
+      .removeConfiguredModel(modelScope.modelId, {
+        ...(modelScope.providerId !== undefined ? { providerId: modelScope.providerId } : {}),
+        ...(modelScope.provider !== undefined ? { provider: modelScope.provider } : {}),
+        ...(modelScope.dialect !== undefined ? { dialect: modelScope.dialect } : {}),
+        ...(modelScope.baseUrl !== undefined ? { baseUrl: modelScope.baseUrl } : {})
+      })
+      .catch(() => undefined);
     if (isRecord(payload) && typeof payload.modelId === 'string') {
       ctx.onModelConfigSynced?.(payload as unknown as ProviderModelConfigItem, true);
     }
     return;
   }
-  if (!isRecord(payload) || typeof payload.modelId !== 'string') {
-    return;
-  }
+  if (!isRecord(payload) || typeof payload.modelId !== 'string') return;
   const saved = await ctx.runtimeSettings
     .upsertConfiguredModel(payload as unknown as ProviderModelConfigItem)
     .catch(() => undefined);
@@ -252,9 +252,7 @@ async function applyRemoteSkillItem(
   payload: unknown,
   deleted: boolean
 ): Promise<void> {
-  if (!ctx.skillsManager) {
-    return;
-  }
+  if (!ctx.skillsManager) return;
   if (deleted) {
     const listed = await ctx.skillsManager.listSkills({ scope: 'global' }).catch(() => undefined);
     const target = listed?.skills.find((s) => s.slug === itemKey || s.id === itemKey);
@@ -263,16 +261,12 @@ async function applyRemoteSkillItem(
     }
     return;
   }
-  if (
-    !isRecord(payload) ||
-    typeof payload.name !== 'string' ||
-    typeof payload.content !== 'string'
-  ) {
+  if (!isRecord(payload) || typeof payload.name !== 'string' || typeof payload.content !== 'string') {
     return;
   }
   await ctx.skillsManager
     .upsertSkill({
-      slug: typeof payload.slug === 'string' ? payload.slug : itemKey,
+      slug: itemKey,
       name: payload.name,
       ...(typeof payload.description === 'string' ? { description: payload.description } : {}),
       scope: 'global',
@@ -287,9 +281,7 @@ async function applyRemoteMemoryItem(
   payload: unknown,
   deleted: boolean
 ): Promise<void> {
-  if (!ctx.skillsManager) {
-    return;
-  }
+  if (!ctx.skillsManager) return;
   const content = deleted
     ? ''
     : typeof payload === 'string'
@@ -297,17 +289,11 @@ async function applyRemoteMemoryItem(
       : isRecord(payload) && typeof payload.content === 'string'
         ? payload.content
         : undefined;
-  if (content === undefined) {
-    return;
-  }
-  await ctx.skillsManager
-    .updateMemory({
-      scope: 'global',
-      content
-    })
-    .catch(() => undefined);
-  ctx.stateStore.current.itemDigests[itemCompositeKey('memory', 'global')] =
-    computePayloadDigest({ content });
+  if (content === undefined) return;
+  await ctx.skillsManager.updateMemory({ scope: 'global', content }).catch(() => undefined);
+  ctx.stateStore.current.itemDigests[itemCompositeKey('memory', 'global')] = computePayloadDigest({
+    content
+  });
 }
 
 async function applyRemotePreferenceItem(
@@ -316,57 +302,44 @@ async function applyRemotePreferenceItem(
   payload: unknown,
   deleted: boolean
 ): Promise<void> {
-  if (!ctx.runtimeSettings || deleted || !isRecord(payload)) {
-    return;
-  }
+  if (!ctx.runtimeSettings || deleted) return;
+  const strict = extractStrictPreferencePatch(itemKey, payload);
+  if (!strict) return;
   const meta = ctx.stateStore.current;
-  const generalPatch = isRecord(payload.generalPreferences)
-    ? (payload.generalPreferences as Partial<GeneralUserPreferences>)
-    : itemKey === 'general'
-      ? (payload as Partial<GeneralUserPreferences>)
-      : undefined;
-  if (generalPatch) {
+
+  if (strict.subKey === 'general' && strict.generalPatch) {
     const updated = await ctx.runtimeSettings
-      .updateGeneralPreferences(generalPatch)
+      .updateGeneralPreferences(strict.generalPatch)
       .catch(() => undefined);
     if (updated) {
       meta.itemDigests[itemCompositeKey('preference', 'general')] = computePayloadDigest({
         generalPreferences: updated
       });
     }
+    return;
   }
-
-  const permPatch = isRecord(payload.permissionPolicy)
-    ? (payload.permissionPolicy as Partial<ExecutionPermissionPolicy>)
-    : itemKey === 'permissions'
-      ? (payload as Partial<ExecutionPermissionPolicy>)
-      : undefined;
-  if (permPatch) {
+  if (strict.subKey === 'permissions' && strict.permissionPatch) {
     const updated = await ctx.runtimeSettings
-      .updatePermissionPolicy(permPatch)
+      .updatePermissionPolicy(strict.permissionPatch)
       .catch(() => undefined);
     if (updated) {
       meta.itemDigests[itemCompositeKey('preference', 'permissions')] = computePayloadDigest({
         permissionPolicy: updated
       });
     }
+    return;
   }
-
-  const embPatch = isRecord(payload.embeddingConfig)
-    ? (payload.embeddingConfig as unknown as EmbeddingProviderConfig)
-    : itemKey === 'embedding' && typeof payload.mode === 'string'
-      ? (payload as unknown as EmbeddingProviderConfig)
-      : undefined;
-  if (embPatch && typeof embPatch.mode === 'string') {
+  if (strict.subKey === 'embedding' && strict.embeddingPatch) {
+    const emb = strict.embeddingPatch;
     const updated = await ctx.runtimeSettings
       .updateEmbeddingConfig({
-        mode: embPatch.mode,
-        ...(embPatch.baseUrl !== undefined ? { baseUrl: embPatch.baseUrl } : {}),
-        ...(embPatch.model !== undefined ? { model: embPatch.model } : {}),
-        ...(embPatch.credentialProviderId !== undefined
-          ? { credentialProviderId: embPatch.credentialProviderId }
+        mode: emb.mode,
+        ...(emb.baseUrl !== undefined ? { baseUrl: emb.baseUrl } : {}),
+        ...(emb.model !== undefined ? { model: emb.model } : {}),
+        ...(emb.credentialProviderId !== undefined
+          ? { credentialProviderId: emb.credentialProviderId }
           : {}),
-        ...(embPatch.dimensions !== undefined ? { dimensions: embPatch.dimensions } : {})
+        ...(emb.dimensions !== undefined ? { dimensions: emb.dimensions } : {})
       })
       .catch(() => undefined);
     if (updated) {

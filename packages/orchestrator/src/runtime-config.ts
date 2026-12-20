@@ -1,6 +1,8 @@
 export {
   RuntimeSettingsStore,
   buildConfiguredModelStoreKey,
+  resolveCanonicalAcpAgentId,
+  sanitizeAcpCustomId,
   sanitizeMcpServerConfigInput,
   type ConfiguredModelLookupScope,
   type PersistedRuntimeSettings,
