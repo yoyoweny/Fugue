@@ -17,7 +17,7 @@ import {
   resolveInteractionScopedKey
 } from '../helpers/interaction-and-utils';
 import { clampEffortForCapability } from '../helpers/model-capabilities';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { ChatTurnMessage } from '../workbench-types';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID, type SendPromptOptions } from './types';
@@ -51,7 +51,7 @@ export async function sendPrompt(
   }
 
   const activeAgent = state.agents.find((a) => a.agentId === targetAgentId);
-  const activeChoices = state.pendingChoicesByAgent[targetAgentId] ?? [];
+  const activeChoices = ownRecordGet(state.pendingChoicesByAgent, targetAgentId) ?? [];
   const hasAnyAttachments =
     (clonedAttachments && clonedAttachments.length > 0) ||
     (clonedFileAttachments && clonedFileAttachments.length > 0);
@@ -81,9 +81,9 @@ export async function sendPrompt(
   const swarmMode =
     options?.swarmMode === true ||
     hasSwarmSlashPrefix(prompt) ||
-    Boolean(state.swarmModeByAgent[targetAgentId]);
+    Boolean(ownRecordGet(state.swarmModeByAgent, targetAgentId));
   const executionMode: ExecutionMode =
-    options?.executionMode ?? state.executionModeByAgent[targetAgentId] ?? 'build';
+    options?.executionMode ?? ownRecordGet(state.executionModeByAgent, targetAgentId) ?? 'build';
 
   if (activeAgent && isGenericAgentTitle(activeAgent.displayName)) {
     const autoTitle = deriveAgentTitleFromPrompt(
@@ -104,7 +104,7 @@ export async function sendPrompt(
   const nextTurn = agentMessages.reduce((max, item) => Math.max(max, item.turn), 0) + 1;
   const rawEffort: ReasoningEffortLevel =
     normalizeReasoningEffort(
-      state.reasoningEffortByAgent[targetAgentId] ?? activeAgent?.reasoningEffort
+      ownRecordGet(state.reasoningEffortByAgent, targetAgentId) ?? activeAgent?.reasoningEffort
     ) ?? 'default';
   const reasoningEffort = activeAgent
     ? clampEffortForCapability(
@@ -164,23 +164,18 @@ export async function sendPrompt(
           )
         }
       : {}),
-    agentActivityById: isMidRunSteer
-      ? {
-          ...prev.agentActivityById,
-          [targetAgentId]: prev.agentActivityById[targetAgentId] ?? {
-            phase: 'connecting',
-            startedAt
-          }
-        }
-      : {
-          ...prev.agentActivityById,
-          [targetAgentId]: { phase: 'connecting', startedAt }
-        }
+    agentActivityById: withOwnRecordValue(
+      prev.agentActivityById,
+      targetAgentId,
+      isMidRunSteer
+        ? (ownRecordGet(prev.agentActivityById, targetAgentId) ?? { phase: 'connecting', startedAt })
+        : { phase: 'connecting', startedAt }
+    )
   }));
 
   const client = ctx.getClient();
   if (connectionMode === 'live' && client) {
-    const activeRemoteTarget = ctx.getState().remoteTargetByKey[`agent:${targetAgentId}`];
+    const activeRemoteTarget = ownRecordGet(ctx.getState().remoteTargetByKey, `agent:${targetAgentId}`);
     if (activeRemoteTarget) {
       await ctx.dispatchPromptViaRemoteHost({
         target: activeRemoteTarget,

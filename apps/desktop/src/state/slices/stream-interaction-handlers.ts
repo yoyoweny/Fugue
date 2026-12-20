@@ -4,7 +4,7 @@ import {
   resolveChoiceLabels,
   resolveInteractionScopedKey
 } from '../helpers/interaction-and-utils';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import type {
   ChatTurnMessage,
   InspectorCompactionRecord,
@@ -114,10 +114,10 @@ export function handleInteractionAndAuxEnvelope(
       };
       const isStaleHistoricalChoice = ctx.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq);
       ctx.setState((prev) => {
-        if (prev.resolvedChoicesByCallId[scopedKey]) {
+        if (ownRecordGet(prev.resolvedChoicesByCallId, scopedKey)) {
           return prev;
         }
-        const existing = prev.pendingChoicesByAgent[envelope.agentId] ?? [];
+        const existing = ownRecordGet(prev.pendingChoicesByAgent, envelope.agentId) ?? [];
         const nextList = [
           ...existing.filter((item) => resolveInteractionScopedKey(item) !== scopedKey),
           choice
@@ -134,10 +134,7 @@ export function handleInteractionAndAuxEnvelope(
             !prev.unreadAgentIds.includes(envelope.agentId)
               ? [...prev.unreadAgentIds, envelope.agentId]
               : prev.unreadAgentIds,
-          pendingChoicesByAgent: {
-            ...prev.pendingChoicesByAgent,
-            [envelope.agentId]: nextList
-          }
+          pendingChoicesByAgent: withOwnRecordValue(prev.pendingChoicesByAgent, envelope.agentId, nextList)
         };
       });
       if (!isStaleHistoricalChoice) {
@@ -157,14 +154,14 @@ export function handleInteractionAndAuxEnvelope(
         payload.callId
       );
       ctx.setState((prev) => {
-        const existingList = prev.pendingChoicesByAgent[envelope.agentId] ?? [];
+        const existingList = ownRecordGet(prev.pendingChoicesByAgent, envelope.agentId) ?? [];
         const pending = existingList.find(
           (item) => resolveInteractionScopedKey(item) === scopedKey
         );
         const remaining = existingList.filter(
           (item) => resolveInteractionScopedKey(item) !== scopedKey
         );
-        const priorResolved = prev.resolvedChoicesByCallId[scopedKey];
+        const priorResolved = ownRecordGet(prev.resolvedChoicesByCallId, scopedKey);
         const options = pending?.options ?? priorResolved?.options ?? [];
         const question = pending?.question ?? priorResolved?.question ?? '';
         const customText =
@@ -189,12 +186,9 @@ export function handleInteractionAndAuxEnvelope(
           ...prev,
           pendingChoicesByAgent:
             remaining.length > 0
-              ? { ...prev.pendingChoicesByAgent, [envelope.agentId]: remaining }
+              ? withOwnRecordValue(prev.pendingChoicesByAgent, envelope.agentId, remaining)
               : omitRecordKey(prev.pendingChoicesByAgent, envelope.agentId),
-          resolvedChoicesByCallId: {
-            ...prev.resolvedChoicesByCallId,
-            [scopedKey]: resolved
-          }
+          resolvedChoicesByCallId: withOwnRecordValue(prev.resolvedChoicesByCallId, scopedKey, resolved)
         };
       });
       return true;
@@ -227,10 +221,7 @@ export function handleInteractionAndAuxEnvelope(
         });
         ctx.setState((prev) => ({
           ...prev,
-          previewUrlByAgent: {
-            ...prev.previewUrlByAgent,
-            [envelope.agentId]: payload.url
-          },
+          previewUrlByAgent: withOwnRecordValue(prev.previewUrlByAgent, envelope.agentId, payload.url),
           ...(prev.activeAgentId === envelope.agentId
             ? {
                 inspectorOpen: true,
@@ -245,17 +236,14 @@ export function handleInteractionAndAuxEnvelope(
       const incomingSwarm = payload.swarm;
       const coordinatorId = incomingSwarm.coordinatorAgentId || envelope.agentId;
       const state = ctx.getState();
-      const prevStatus = state.swarmSessionsByAgent[coordinatorId]?.status;
+      const prevStatus = ownRecordGet(state.swarmSessionsByAgent, coordinatorId)?.status;
       const shouldAutoExposeSwarmTab =
         incomingSwarm.status === 'active' &&
         prevStatus !== 'active' &&
         state.activeAgentId === coordinatorId;
       ctx.setState((prev) => ({
         ...prev,
-        swarmSessionsByAgent: {
-          ...prev.swarmSessionsByAgent,
-          [coordinatorId]: incomingSwarm
-        }
+        swarmSessionsByAgent: withOwnRecordValue(prev.swarmSessionsByAgent, coordinatorId, incomingSwarm)
       }));
       if (shouldAutoExposeSwarmTab) {
         ctx.openWorkbenchTab(coordinatorId, {
@@ -269,7 +257,7 @@ export function handleInteractionAndAuxEnvelope(
       ctx.batcher.flushNow();
       const state = ctx.getState();
       const existingAgentMsgs =
-        state.messagesByAgent[envelope.agentId] ??
+        ownRecordGet(state.messagesByAgent, envelope.agentId) ??
         state.messages.filter((m) => m.agentId === envelope.agentId);
       const targetIdx = existingAgentMsgs.findIndex((m) => m.id === payload.targetMessageId);
       if (targetIdx !== -1) {
@@ -298,10 +286,7 @@ export function handleInteractionAndAuxEnvelope(
     case 'plan.updated': {
       ctx.setState((prev) => ({
         ...prev,
-        activePlanByAgent: {
-          ...prev.activePlanByAgent,
-          [envelope.agentId]: payload.plan
-        }
+        activePlanByAgent: withOwnRecordValue(prev.activePlanByAgent, envelope.agentId, payload.plan)
       }));
       return true;
     }

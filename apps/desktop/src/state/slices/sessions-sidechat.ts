@@ -1,6 +1,6 @@
 import type { SideChatMessageItem } from '@fugue/protocol';
 import { generateClientId } from '../helpers/interaction-and-utils';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { SideChatTurn } from '../workbench-types';
 import type { WorkbenchStoreContext } from './context';
 
@@ -11,7 +11,7 @@ export async function sendSideChatPrompt(
 ): Promise<void> {
   const trimmed = prompt.trim();
   const state = ctx.getState();
-  if (!trimmed || state.sideChatBusyByAgent[agentId]) {
+  if (!trimmed || ownRecordGet(state.sideChatBusyByAgent, agentId)) {
     return;
   }
   const agent = state.agents.find((a) => a.agentId === agentId);
@@ -19,7 +19,7 @@ export async function sendSideChatPrompt(
     return;
   }
 
-  const priorTurns = state.sideChatByAgent[agentId] ?? [];
+  const priorTurns = ownRecordGet(state.sideChatByAgent, agentId) ?? [];
   const history: SideChatMessageItem[] = priorTurns.map((turn) => ({
     role: turn.role,
     text: turn.text
@@ -33,20 +33,18 @@ export async function sendSideChatPrompt(
 
   ctx.setState((prev) => ({
     ...prev,
-    sideChatByAgent: {
-      ...prev.sideChatByAgent,
-      [agentId]: [...(prev.sideChatByAgent[agentId] ?? []), userTurn]
-    },
-    sideChatBusyByAgent: {
-      ...prev.sideChatBusyByAgent,
-      [agentId]: true
-    }
+    sideChatByAgent: withOwnRecordValue(prev.sideChatByAgent, agentId, [
+      ...(ownRecordGet(prev.sideChatByAgent, agentId) ?? []),
+      userTurn
+    ]),
+    sideChatBusyByAgent: withOwnRecordValue(prev.sideChatBusyByAgent, agentId, true)
   }));
 
   try {
     const client = ctx.getClient();
     if (ctx.getState().connectionMode === 'live' && client) {
-      const effort = ctx.getState().reasoningEffortByAgent[agentId] ?? agent.reasoningEffort;
+      const effort =
+        ownRecordGet(ctx.getState().reasoningEffortByAgent, agentId) ?? agent.reasoningEffort;
       const res = await client.runSideChat({
         projectId: agent.projectId,
         parentAgentId: agent.agentId,
@@ -65,10 +63,10 @@ export async function sendSideChatPrompt(
       };
       ctx.setState((prev) => ({
         ...prev,
-        sideChatByAgent: {
-          ...prev.sideChatByAgent,
-          [agentId]: [...(prev.sideChatByAgent[agentId] ?? []), assistantTurn]
-        }
+        sideChatByAgent: withOwnRecordValue(prev.sideChatByAgent, agentId, [
+          ...(ownRecordGet(prev.sideChatByAgent, agentId) ?? []),
+          assistantTurn
+        ])
       }));
     } else {
       const assistantTurn: SideChatTurn = {
@@ -80,10 +78,10 @@ export async function sendSideChatPrompt(
       };
       ctx.setState((prev) => ({
         ...prev,
-        sideChatByAgent: {
-          ...prev.sideChatByAgent,
-          [agentId]: [...(prev.sideChatByAgent[agentId] ?? []), assistantTurn]
-        }
+        sideChatByAgent: withOwnRecordValue(prev.sideChatByAgent, agentId, [
+          ...(ownRecordGet(prev.sideChatByAgent, agentId) ?? []),
+          assistantTurn
+        ])
       }));
     }
   } catch (err) {
@@ -96,18 +94,15 @@ export async function sendSideChatPrompt(
     };
     ctx.setState((prev) => ({
       ...prev,
-      sideChatByAgent: {
-        ...prev.sideChatByAgent,
-        [agentId]: [...(prev.sideChatByAgent[agentId] ?? []), errorTurn]
-      }
+      sideChatByAgent: withOwnRecordValue(prev.sideChatByAgent, agentId, [
+        ...(ownRecordGet(prev.sideChatByAgent, agentId) ?? []),
+        errorTurn
+      ])
     }));
   } finally {
     ctx.setState((prev) => ({
       ...prev,
-      sideChatBusyByAgent: {
-        ...prev.sideChatBusyByAgent,
-        [agentId]: false
-      }
+      sideChatBusyByAgent: withOwnRecordValue(prev.sideChatBusyByAgent, agentId, false)
     }));
   }
 }

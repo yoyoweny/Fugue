@@ -6,7 +6,7 @@ import {
   type ReasoningEffortLevel
 } from '@fugue/protocol';
 import { trackEngineSelected } from '../../services/desktop-diagnostics';
-import { STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, STORAGE_KEYS, withOwnRecordValue, writeStoredValue } from '../helpers/preferences-storage';
 import {
   beginAgentConfigMutation,
   bumpAgentConfigMutationEpoch,
@@ -271,23 +271,18 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
       : undefined;
 
   ctx.setState((prev) => {
-    let nextHandleStateByAgent = prev.acpHandleStateByAgent;
-    if (switchedEngine) {
-      const { [agentId]: _stale, ...restHandles } = prev.acpHandleStateByAgent;
-      nextHandleStateByAgent = restHandles;
-    }
+    let nextHandleStateByAgent = switchedEngine
+      ? omitRecordKey(prev.acpHandleStateByAgent, agentId)
+      : prev.acpHandleStateByAgent;
     if (patch.acpConfigOptions !== undefined && optimistic.engineType !== 'native') {
       nextHandleStateByAgent = mergeOptimisticAcpConfigOptions({
-        prevHandles: nextHandleStateByAgent,
-        acpAgents: prev.acpAgents,
-        agentId,
-        engineType: optimistic.engineType,
-        patchOptions: patch.acpConfigOptions
+        prevHandles: nextHandleStateByAgent, acpAgents: prev.acpAgents,
+        agentId, engineType: optimistic.engineType, patchOptions: patch.acpConfigOptions
       });
     }
     const nextEffortForState =
       patch.reasoningEffort !== undefined
-        ? { ...prev.reasoningEffortByAgent, [agentId]: patch.reasoningEffort }
+        ? withOwnRecordValue(prev.reasoningEffortByAgent, agentId, patch.reasoningEffort)
         : prev.reasoningEffortByAgent;
     if (patch.reasoningEffort !== undefined) optimisticEffortMap = nextEffortForState;
     return {
@@ -324,13 +319,12 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
       let syncedEffortMap: Record<string, ReasoningEffortLevel> | undefined;
       ctx.setState((prev) => {
         let nextEffort = prev.reasoningEffortByAgent;
-        const currentEffort = Object.hasOwn(nextEffort, agentId) ? nextEffort[agentId] : undefined;
+        const currentEffort = ownRecordGet(nextEffort, agentId);
         if (updated.reasoningEffort !== undefined && currentEffort !== updated.reasoningEffort) {
-          nextEffort = { ...nextEffort, [agentId]: updated.reasoningEffort };
+          nextEffort = withOwnRecordValue(nextEffort, agentId, updated.reasoningEffort);
           syncedEffortMap = nextEffort;
         } else if (updated.reasoningEffort === undefined && currentEffort !== undefined && (patch.reasoningEffort !== undefined || switchedEngine)) {
-          const { [agentId]: _removed, ...restEffort } = nextEffort;
-          nextEffort = restEffort;
+          nextEffort = omitRecordKey(nextEffort, agentId);
           syncedEffortMap = nextEffort;
         }
         return { ...prev, agents: prev.agents.map((a) => (a.agentId === agentId ? updated : a)), reasoningEffortByAgent: nextEffort };
@@ -342,13 +336,15 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
         let rolledBackEffortMap: Record<string, ReasoningEffortLevel> | undefined;
         let rolledBackLastEngine = false;
         ctx.setState((prev) => {
-          const restoredHandles = { ...prev.acpHandleStateByAgent };
-          if (prevHandleState) restoredHandles[agentId] = prevHandleState; else delete restoredHandles[agentId];
+          const restoredHandles = prevHandleState
+            ? withOwnRecordValue(prev.acpHandleStateByAgent, agentId, prevHandleState)
+            : omitRecordKey(prev.acpHandleStateByAgent, agentId);
           let restoredEffort = prev.reasoningEffortByAgent;
           if (patch.reasoningEffort !== undefined) {
-            restoredEffort = { ...prev.reasoningEffortByAgent };
-            if (hadPrevEffort && prevAgentEffort !== undefined) restoredEffort[agentId] = prevAgentEffort;
-            else delete restoredEffort[agentId];
+            restoredEffort =
+              hadPrevEffort && prevAgentEffort !== undefined
+                ? withOwnRecordValue(prev.reasoningEffortByAgent, agentId, prevAgentEffort)
+                : omitRecordKey(prev.reasoningEffortByAgent, agentId);
             rolledBackEffortMap = restoredEffort;
           }
           const nextState = { ...prev, agents: prev.agents.map((a) => (a.agentId === agentId ? existing : a)), acpHandleStateByAgent: restoredHandles, reasoningEffortByAgent: restoredEffort };

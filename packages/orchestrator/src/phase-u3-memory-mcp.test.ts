@@ -444,6 +444,7 @@ function seedLongCrossEngineSession(params: {
   agentId: string;
   workspaceRoot: string;
   artifactDir: string;
+  includeConfidential?: boolean;
 }): { publicArtifactId: string; confidentialArtifactId: string } {
   const largePayload = `ARCHIVED_TOOL_HEADER_OK\n${'LOG_LINE_DATA_9876543210 '.repeat(220)}\nARCHIVED_TAIL_MARKER_Z9`;
   expect(Buffer.byteLength(largePayload, 'utf8')).toBeGreaterThan(4 * 1024);
@@ -544,49 +545,70 @@ function seedLongCrossEngineSession(params: {
       blocks: [{ type: 'text', text: 'Set ALPHA_SECRET_PORT=7419 in auth config.' }],
       createdAt: 110
     },
-    {
-      id: 'm_u2',
-      role: 'user',
-      turnIndex: 2,
-      blocks: [{ type: 'text', text: 'Inspect restricted financial spec.' }],
-      createdAt: 120
-    },
-    {
-      id: 'm_a2_call',
-      role: 'assistant',
-      turnIndex: 2,
-      originEngineType: 'direct',
-      originModelId: 'local-private-model',
-      blocks: [
-        { type: 'tool_call', callId: 'call_secret_1', toolName: 'kb_read_section', args: { docId: 'doc_conf_1' } }
-      ],
-      createdAt: 125
-    },
-    {
-      id: 'm_t2',
-      role: 'tool',
-      turnIndex: 2,
-      blocks: [
-        {
-          type: 'tool_result',
-          callId: 'call_secret_1',
-          toolName: 'kb_read_section',
-          content: `[clearance=confidential] ${confidentialStub.stub}`,
-          archivedArtifactPath: confidentialStub.artifactPath,
-          isError: false
-        }
-      ],
-      createdAt: 128
-    },
-    {
-      id: 'm_a2',
-      role: 'assistant',
-      turnIndex: 2,
-      originEngineType: 'direct',
-      originModelId: 'local-private-model',
-      blocks: [{ type: 'text', text: 'Reviewed confidential doc_conf_1.' }],
-      createdAt: 130
-    }
+    ...(params.includeConfidential === false
+      ? [
+          {
+            id: 'm_u2',
+            role: 'user' as const,
+            turnIndex: 2,
+            blocks: [{ type: 'text' as const, text: 'Inspect public design notes.' }],
+            createdAt: 120
+          },
+          {
+            id: 'm_a2',
+            role: 'assistant' as const,
+            turnIndex: 2,
+            originEngineType: 'direct' as const,
+            originModelId: 'gpt-5',
+            blocks: [{ type: 'text' as const, text: 'Reviewed public design notes.' }],
+            createdAt: 130
+          }
+        ]
+      : [
+          {
+            id: 'm_u2',
+            role: 'user' as const,
+            turnIndex: 2,
+            blocks: [{ type: 'text' as const, text: 'Inspect restricted financial spec.' }],
+            createdAt: 120
+          },
+          {
+            id: 'm_a2_call',
+            role: 'assistant' as const,
+            turnIndex: 2,
+            originEngineType: 'direct' as const,
+            originModelId: 'local-private-model',
+            blocks: [
+              { type: 'tool_call' as const, callId: 'call_secret_1', toolName: 'kb_read_section', args: { docId: 'doc_conf_1' } }
+            ],
+            createdAt: 125
+          },
+          {
+            id: 'm_t2',
+            role: 'tool' as const,
+            turnIndex: 2,
+            blocks: [
+              {
+                type: 'tool_result' as const,
+                callId: 'call_secret_1',
+                toolName: 'kb_read_section',
+                content: `[clearance=confidential] ${confidentialStub.stub}`,
+                archivedArtifactPath: confidentialStub.artifactPath,
+                isError: false
+              }
+            ],
+            createdAt: 128
+          },
+          {
+            id: 'm_a2',
+            role: 'assistant' as const,
+            turnIndex: 2,
+            originEngineType: 'direct' as const,
+            originModelId: 'local-private-model',
+            blocks: [{ type: 'text' as const, text: 'Reviewed confidential doc_conf_1.' }],
+            createdAt: 130
+          }
+        ])
   ];
 
   // Add 24 more turns (turns 3..26) including an acp:codex turn and additional file edits
@@ -976,7 +998,8 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
         projectId: project.projectId,
         agentId: agent.agentId,
         workspaceRoot: workspace,
-        artifactDir
+        artifactDir,
+        includeConfidential: false
       });
       store.upsertAgentPlan(project.projectId, {
         agentId: agent.agentId,

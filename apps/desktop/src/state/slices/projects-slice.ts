@@ -4,6 +4,7 @@ import {
   normalizeWorkspacePath,
   sortInspectorTurnsDesc
 } from '../helpers/interaction-and-utils';
+import { ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID } from './types';
 
@@ -251,16 +252,14 @@ export async function inspectProjectGit(
     return undefined;
   }
   const initialState = ctx.getState();
-  if (!force && initialState.projectGitById[cleanProjectId]) {
-    return initialState.projectGitById[cleanProjectId];
+  const cachedProjectGit = ownRecordGet(initialState.projectGitById, cleanProjectId);
+  if (!force && cachedProjectGit) {
+    return cachedProjectGit;
   }
 
   ctx.setState((prev) => ({
     ...prev,
-    projectGitLoadingById: {
-      ...prev.projectGitLoadingById,
-      [cleanProjectId]: true
-    }
+    projectGitLoadingById: withOwnRecordValue(prev.projectGitLoadingById, cleanProjectId, true)
   }));
 
   let result: ProjectInspectGitRpcResult;

@@ -73,13 +73,16 @@ export async function prepareNativeRun(
   const model = await deps.resolveModel(agent, fallbackModelId);
   const allowedTiers = deps.resolveAllowedTiers(project.projectId, agent.agentId, model);
   await refreshKnownDocClearances(deps.knowledge, project.projectId, session);
+  const shareCrossEngineMemory = deps.getGeneralPreferences?.().shareCrossEngineMemory !== false;
   const filteredAnchors = createClearanceFilteredAnchorStore({
     base: deps.anchors,
     workspaceRoot: effectiveWorkspaceRoot,
     allowedTiers,
     getMessages: () => session.messages,
     docClearances: session.observedDocClearance,
-    lineageClearances: session.observedLineageClearance
+    lineageClearances: session.observedLineageClearance,
+    disableRead: !shareCrossEngineMemory,
+    disableWrite: !shareCrossEngineMemory
   });
 
   const tools = await deps.buildToolsForAgent(project, agent, model, allowedTiers, {

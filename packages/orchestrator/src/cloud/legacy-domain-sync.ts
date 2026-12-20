@@ -91,11 +91,11 @@ export async function runLegacyDomainSync(
   };
 
   for (const domain of ALL_CLOUD_SYNC_DOMAINS) {
-    if (
-      domain === 'providers_and_models' &&
-      ctx.snapshotCtx.providerVault.getVaultState() !== 'ready'
-    ) {
-      continue;
+    if (domain === 'providers_and_models') {
+      const vaultState = ctx.snapshotCtx.providerVault.getVaultState();
+      if (vaultState === 'locked' || vaultState === 'corrupt') {
+        continue;
+      }
     }
     const remoteEntry = decryptedByDomain.get(domain);
     const localRev = nextRevisions[domain] ?? 0;
@@ -106,6 +106,17 @@ export async function runLegacyDomainSync(
         await applyDomainSnapshot(ctx.snapshotCtx, domain, remoteEntry.payload);
       }
       baseRevision = Math.max(localRev, remoteEntry.envelope.revision);
+    }
+
+    if (
+      domain === 'providers_and_models' &&
+      ctx.snapshotCtx.providerVault.getVaultState() !== 'ready'
+    ) {
+      if (remoteEntry) {
+        nextRevisions[domain] = baseRevision;
+        syncedDomains.push(domain);
+      }
+      continue;
     }
 
     const localPayload = await captureDomainSnapshot(ctx.snapshotCtx, domain);
@@ -163,12 +174,14 @@ export async function runLegacyDomainSync(
         },
         authenticated: true
       });
-      nextRevisions[domain] = retryRes.revision ?? retryRev;
-    } else {
+      if (retryRes.ok) {
+        nextRevisions[domain] = retryRes.revision ?? retryRev;
+        syncedDomains.push(domain);
+      }
+    } else if (pushRes.ok) {
       nextRevisions[domain] = pushRes.revision ?? nextRevision;
+      syncedDomains.push(domain);
     }
-
-    syncedDomains.push(domain);
   }
 
   ctx.outbox.pendingItemOutbox.clear();

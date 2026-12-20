@@ -61,6 +61,7 @@ export async function applyTier2ProjectionCompaction(params: {
   workspaceRoot: string;
   model: ModelProfile;
   knowledgeAllowedTiers?: readonly AccessClearanceTier[];
+  disableSharedStateCard?: boolean;
   compactFocus?: string;
   signal?: AbortSignal;
   goalAnchor?: SessionGoalAnchor;
@@ -123,16 +124,15 @@ export async function applyTier2ProjectionCompaction(params: {
     coveredThroughTurn
   };
 
-  await params.deps.anchors.saveStateCard?.(params.projectId, params.sessionId, nextCard);
+  if (!params.disableSharedStateCard) {
+    await params.deps.anchors.saveStateCard?.(params.projectId, params.sessionId, nextCard);
+  }
 
   if (newCoveredPrefixLen > 0 && lastCoveredMsg !== undefined) {
     params.projectionCache.set({
       sessionId: params.sessionId,
       effectiveContextLimit: params.model.effectiveContextLimit,
-      clearanceScope: computeClearanceCacheScope(
-        params.model.trustDomain,
-        params.knowledgeAllowedTiers
-      ),
+      clearanceScope: computeClearanceCacheScope(params.model.trustDomain, params.knowledgeAllowedTiers),
       coveredPrefixLen: newCoveredPrefixLen,
       lastCoveredMessageId: lastCoveredMsg.id,
       coveredThroughTurn,
@@ -177,6 +177,7 @@ export async function* prepareTurnContextProjection(params: {
   workspaceRoot: string;
   model: ModelProfile;
   knowledgeAllowedTiers?: readonly AccessClearanceTier[];
+  disableSharedStateCard?: boolean;
   compactFocus?: string;
   signal?: AbortSignal;
   goalAnchor?: SessionGoalAnchor;
@@ -215,15 +216,8 @@ export async function* prepareTurnContextProjection(params: {
     params.sortedToolDefinitions
   );
 
-  const clearanceScope = computeClearanceCacheScope(
-    params.model.trustDomain,
-    params.knowledgeAllowedTiers
-  );
-  const cached = params.projectionCache.get(
-    params.sessionId,
-    params.model.effectiveContextLimit,
-    clearanceScope
-  );
+  const clearanceScope = computeClearanceCacheScope(params.model.trustDomain, params.knowledgeAllowedTiers);
+  const cached = params.projectionCache.get(params.sessionId, params.model.effectiveContextLimit, clearanceScope);
   const cacheValid =
     cached !== undefined &&
     cached.coveredPrefixLen > 0 &&
@@ -270,9 +264,8 @@ export async function* prepareTurnContextProjection(params: {
           sessionId: params.sessionId,
           workspaceRoot: params.workspaceRoot,
           model: params.model,
-          ...(params.knowledgeAllowedTiers !== undefined
-            ? { knowledgeAllowedTiers: params.knowledgeAllowedTiers }
-            : {}),
+          ...(params.knowledgeAllowedTiers !== undefined ? { knowledgeAllowedTiers: params.knowledgeAllowedTiers } : {}),
+          ...(params.disableSharedStateCard ? { disableSharedStateCard: true } : {}),
           compactFocus: params.compactFocus,
           signal: params.signal,
           goalAnchor: params.goalAnchor,
@@ -335,9 +328,8 @@ export async function* prepareTurnContextProjection(params: {
         sessionId: params.sessionId,
         workspaceRoot: params.workspaceRoot,
         model: params.model,
-        ...(params.knowledgeAllowedTiers !== undefined
-          ? { knowledgeAllowedTiers: params.knowledgeAllowedTiers }
-          : {}),
+        ...(params.knowledgeAllowedTiers !== undefined ? { knowledgeAllowedTiers: params.knowledgeAllowedTiers } : {}),
+        ...(params.disableSharedStateCard ? { disableSharedStateCard: true } : {}),
         compactFocus: params.compactFocus,
         signal: params.signal,
         goalAnchor: params.goalAnchor,

@@ -536,7 +536,7 @@ describe('Phase U3 Blind-Audit Round 1 Regressions (P0-1..P0-2, P1-1..P1-6, P2-1
       expect(taintedJson.result.content[0].text).toContain('[REDACTED:');
       expect(taintedJson.result.content[0].text).not.toContain('TAINTED_TURN_DERIVED_DATA_444');
 
-      // P0-2a: activePlan and slot3_modifiedFilesLedger redact confidential markers & scrub host paths
+      // P0-2a (strengthened in R21 P0-4): Tainted session fail-closed suppresses activePlan & stateCard completely (zero host path / secret / paraphrase leak), while untainted session applies field-level marker redaction & path scrubbing!
       const briefRes = await postMcp(started.port, tokA.token, {
         jsonrpc: '2.0',
         id: 5,
@@ -547,9 +547,48 @@ describe('Phase U3 Blind-Audit Round 1 Regressions (P0-1..P0-2, P1-1..P1-6, P2-1
       expect(briefText).not.toContain(workspaceA);
       expect(briefText).not.toContain('secretSymbol');
       const briefObj = JSON.parse(briefText);
-      expect(briefObj.activePlan.title).toContain('[REDACTED:');
-      expect(briefObj.activePlan.steps[1].title).toContain('[REDACTED:');
-      expect(briefObj.stateCard.slot3_modifiedFilesLedger[0].symbolsChanged[0]).toContain('[REDACTED:');
+      expect(briefObj.activePlan).toBeNull();
+      expect(briefObj.stateCard).toBeNull();
+
+      // Untainted session (`agentB`) exercises field-level redaction & host-path scrubbing on activePlan and stateCard
+      store.upsertAgentPlan(projB.projectId, {
+        agentId: agentB.agentId,
+        title: `Plan at ${workspaceB}/secret/plan.md tier=confidential`,
+        steps: [
+          { id: 'p1', title: `Edit ${workspaceB}/src/ok.ts`, status: 'in_progress' },
+          { id: 'p2', title: 'Audit [clearance=confidential] ledger', status: 'pending' }
+        ],
+        updatedAt: Date.now()
+      });
+      await host.anchors.saveStateCard?.(projB.projectId, agentB.agentId, {
+        compactionGeneration: 1,
+        slot1_goalAndHardConstraintsRef: ['Ship clean MCP'],
+        slot2_architecturalConsensus: [],
+        slot3_modifiedFilesLedger: [
+          {
+            path: `${workspaceB}/src/confidential.ts`,
+            symbolsChanged: ['tier=confidential secretSymbol'],
+            changeSummary: `Updated ${workspaceB}/src/confidential.ts [clearance=confidential]`
+          }
+        ],
+        slot4_ruledOutHypothesesAndFixes: [],
+        slot5_keyUserDirectivesVerbatim: [],
+        slot6_currentActiveFocus: 'Testing',
+        slot7_pendingNextSteps: []
+      });
+      const briefResB = await postMcp(started.port, tokB.token, {
+        jsonrpc: '2.0',
+        id: 50,
+        method: 'tools/call',
+        params: { name: 'fugue_get_session_brief', arguments: {} }
+      });
+      const briefTextB: string = JSON.parse(briefResB.body).result.content[0].text;
+      expect(briefTextB).not.toContain(workspaceB);
+      expect(briefTextB).not.toContain('secretSymbol');
+      const briefObjB = JSON.parse(briefTextB);
+      expect(briefObjB.activePlan.title).toContain('[REDACTED:');
+      expect(briefObjB.activePlan.steps[1].title).toContain('[REDACTED:');
+      expect(briefObjB.stateCard.slot3_modifiedFilesLedger[0].symbolsChanged[0]).toContain('[REDACTED:');
 
       // P0-2b: tool_call.args referencing confidential data is redacted in fugue_read_turns
       const turnsRes = await postMcp(started.port, tokA.token, {
@@ -1443,9 +1482,10 @@ describe('Phase U3 Blind-Audit Round 1 Regressions (P0-1..P0-2, P1-1..P1-6, P2-1
         handoffLogs.find((l) => l.method === 'session/prompt').params.prompt as Array<{ text: string }>
       )[0]!.text;
       expect(promptPayload).toContain('PUBLIC_NATIVE_FACT_555');
-      expect(promptPayload).toContain('Public consensus OK');
+      // R21 P0-3 + P0-4: Tainted session fail-closed suppresses tainted StateCard & subsequent paraphrased assistant turns on handoff
       expect(promptPayload).not.toContain('CONFIDENTIAL_NATIVE_PAYLOAD_777');
       expect(promptPayload).not.toContain('CONFIDENTIAL_CARD_PAYLOAD_888');
+      expect(promptPayload).not.toContain('Public consensus OK');
 
       // 3. P2-2: Deterministic LAN companion listener refusal (127.0.0.2 binds real lanServer -> 403 FORBIDDEN_LOOPBACK_ONLY)
       const lanInfo = gateway.getLanPairingInfo();

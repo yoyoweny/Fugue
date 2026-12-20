@@ -1,8 +1,10 @@
 import type { AgentInstanceSummary, ChatImageAttachment } from '@fugue/protocol';
 import {
   omitRecordKey,
+  ownRecordGet,
   sortAgentsWithPinnedFirst,
   STORAGE_KEYS,
+  withOwnRecordValue,
   writeStoredValue
 } from '../helpers/preferences-storage';
 import type { PersistedUnsentAttachments } from '../snapshot/types';
@@ -189,24 +191,17 @@ export function setComposerDraft(ctx: WorkbenchStoreContext, key: string, text: 
     return;
   }
   ctx.setState((prev) => {
-    const current = prev.draftsByKey[key] ?? '';
+    const current = ownRecordGet(prev.draftsByKey, key) ?? '';
     if (current === text) {
       return prev;
     }
     if (text.length === 0) {
-      if (!(key in prev.draftsByKey)) {
-        return prev;
-      }
-      const nextDrafts = { ...prev.draftsByKey };
-      delete nextDrafts[key];
-      return { ...prev, draftsByKey: nextDrafts };
+      const nextDrafts = omitRecordKey(prev.draftsByKey, key);
+      return nextDrafts === prev.draftsByKey ? prev : { ...prev, draftsByKey: nextDrafts };
     }
     return {
       ...prev,
-      draftsByKey: {
-        ...prev.draftsByKey,
-        [key]: text
-      }
+      draftsByKey: withOwnRecordValue(prev.draftsByKey, key, text)
     };
   });
 }
@@ -237,13 +232,10 @@ export function setComposerAttachments(
     unsentAttachmentsByKey:
       !hasImages && !hasFiles
         ? omitRecordKey(prev.unsentAttachmentsByKey, key)
-        : {
-            ...prev.unsentAttachmentsByKey,
-            [key]: {
-              ...(hasImages ? { images: next.images } : {}),
-              ...(hasFiles ? { files: next.files } : {})
-            }
-          }
+        : withOwnRecordValue(prev.unsentAttachmentsByKey, key, {
+            ...(hasImages ? { images: next.images } : {}),
+            ...(hasFiles ? { files: next.files } : {})
+          })
   }));
 }
 
@@ -258,15 +250,12 @@ export function setAgentScrollTop(
   }
   const clamped = Math.max(0, Math.round(scrollTop));
   const current = ctx.getState();
-  if (current.scrollTopByAgent[cleanId] === clamped) {
+  if (ownRecordGet(current.scrollTopByAgent, cleanId) === clamped) {
     return;
   }
   ctx.setStateSilent({
     ...current,
-    scrollTopByAgent: {
-      ...current.scrollTopByAgent,
-      [cleanId]: clamped
-    }
+    scrollTopByAgent: withOwnRecordValue(current.scrollTopByAgent, cleanId, clamped)
   });
   ctx.scheduleWorkspaceSnapshotPersist();
 }
@@ -276,7 +265,7 @@ export function restorePreviousDraft(ctx: WorkbenchStoreContext, agentId: string
   if (!cleanAgentId) {
     return;
   }
-  const savedDraft = ctx.getState().previousDraftByAgent[cleanAgentId];
+  const savedDraft = ownRecordGet(ctx.getState().previousDraftByAgent, cleanAgentId);
   if (savedDraft === undefined) {
     return;
   }
@@ -285,10 +274,7 @@ export function restorePreviousDraft(ctx: WorkbenchStoreContext, agentId: string
   ctx.setState((prev) => ({
     ...prev,
     previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, cleanAgentId),
-    draftsByKey: {
-      ...prev.draftsByKey,
-      [draftKey]: savedDraft
-    },
+    draftsByKey: withOwnRecordValue(prev.draftsByKey, draftKey, savedDraft),
     composerFocusNonce: prev.composerFocusNonce + 1,
     pendingComposerInsert: {
       agentId: cleanAgentId,

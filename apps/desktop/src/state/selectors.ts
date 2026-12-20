@@ -5,6 +5,7 @@ import type {
   ExecutionMode,
   ReasoningEffortLevel
 } from '@fugue/protocol';
+import { ownRecordGet } from './helpers/preferences-storage';
 import type { ChatTurnMessage } from './workbench-types';
 import type { AgentRunActivity, WorkbenchState } from './slices/types';
 
@@ -57,7 +58,7 @@ export function useAgentMessages(
     if (!targetId) {
       return EMPTY_AGENT_MESSAGES;
     }
-    return state.messagesByAgentId[targetId] ?? EMPTY_AGENT_MESSAGES;
+    return ownRecordGet(state.messagesByAgentId, targetId) ?? EMPTY_AGENT_MESSAGES;
   });
 }
 
@@ -102,14 +103,14 @@ export function useActiveAgentState(store: SubscribableWorkbenchStore): ActiveAg
         activeAgentId: id,
         activeProjectId: state.activeProjectId,
         agent,
-        activity: id ? state.agentActivityById[id] : undefined,
-        executionMode: (id ? state.executionModeByAgent[id] : undefined) ?? 'build',
-        swarmMode: Boolean(id ? state.swarmModeByAgent[id] : false),
+        activity: id ? ownRecordGet(state.agentActivityById, id) : undefined,
+        executionMode: (id ? ownRecordGet(state.executionModeByAgent, id) : undefined) ?? 'build',
+        swarmMode: Boolean(id ? ownRecordGet(state.swarmModeByAgent, id) : false),
         reasoningEffort:
-          (id ? state.reasoningEffortByAgent[id] : undefined) ??
+          (id ? ownRecordGet(state.reasoningEffortByAgent, id) : undefined) ??
           agent?.reasoningEffort ??
           'default',
-        activePlan: id ? state.activePlanByAgent[id] : undefined
+        activePlan: id ? ownRecordGet(state.activePlanByAgent, id) : undefined
       };
     },
     shallowEqualActiveAgentState

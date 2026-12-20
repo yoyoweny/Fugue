@@ -1,4 +1,5 @@
 import type { AgentInstanceSummary, ProjectWorkspace } from '@fugue/protocol';
+import { ownRecordGet, setOwnRecordValue } from '../helpers/preferences-storage';
 import type { RightPanelTabId, WorkbenchPaneTab } from '../workbench-types';
 import type {
   PersistedUnsentAttachments,
@@ -66,18 +67,16 @@ export function resolveRestoredSessionTarget(
     if (!agentById.has(agentId) || tabs.length === 0) {
       continue;
     }
-    workbenchTabsByAgent[agentId] = tabs;
-    const savedActiveTabId = Object.hasOwn(snapshot.activeWorkbenchTabIdByAgent, agentId)
-      ? snapshot.activeWorkbenchTabIdByAgent[agentId]
-      : undefined;
+    setOwnRecordValue(workbenchTabsByAgent, agentId, tabs);
+    const savedActiveTabId = ownRecordGet(snapshot.activeWorkbenchTabIdByAgent, agentId);
     const matched = savedActiveTabId && tabs.some((t) => t.id === savedActiveTabId);
-    activeWorkbenchTabIdByAgent[agentId] = matched ? savedActiveTabId : tabs[0]!.id;
+    setOwnRecordValue(activeWorkbenchTabIdByAgent, agentId, matched ? savedActiveTabId : tabs[0]!.id);
   }
 
   const scrollTopByAgent: Record<string, number> = {};
   for (const [agentId, top] of Object.entries(snapshot.scrollTopByAgent)) {
     if (agentById.has(agentId) && Number.isFinite(top) && top >= 0) {
-      scrollTopByAgent[agentId] = Math.round(top);
+      setOwnRecordValue(scrollTopByAgent, agentId, Math.round(top));
     }
   }
 
@@ -87,11 +86,11 @@ export function resolveRestoredSessionTarget(
       continue;
     }
     if (key.startsWith('draft:')) {
-      draftsByKey[key] = value;
+      setOwnRecordValue(draftsByKey, key, value);
     } else if (key.startsWith('agent:')) {
       const agentId = key.slice('agent:'.length);
       if (agentById.has(agentId)) {
-        draftsByKey[key] = value;
+        setOwnRecordValue(draftsByKey, key, value);
       }
     }
   }
@@ -99,11 +98,11 @@ export function resolveRestoredSessionTarget(
   const unsentAttachmentsByKey: Record<string, PersistedUnsentAttachments> = {};
   for (const [key, value] of Object.entries(snapshot.unsentAttachmentsByKey)) {
     if (key.startsWith('draft:')) {
-      unsentAttachmentsByKey[key] = value;
+      setOwnRecordValue(unsentAttachmentsByKey, key, value);
     } else if (key.startsWith('agent:')) {
       const agentId = key.slice('agent:'.length);
       if (agentById.has(agentId)) {
-        unsentAttachmentsByKey[key] = value;
+        setOwnRecordValue(unsentAttachmentsByKey, key, value);
       }
     }
   }

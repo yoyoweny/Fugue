@@ -12,7 +12,7 @@ import {
   cloneFileAttachments,
   deriveAgentTitleFromPrompt
 } from '../helpers/interaction-and-utils';
-import { omitRecordKey, STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, STORAGE_KEYS, withOwnRecordValue, writeStoredValue } from '../helpers/preferences-storage';
 import type { WorkbenchTabId } from '../workbench-types';
 import { mergeOptimisticAcpConfigOptions } from './acp-scan-ops';
 import type { WorkbenchStoreContext } from './context';
@@ -62,7 +62,7 @@ export async function submitDraftPrompt(
   };
 
   let gitInfo = draftSnapshot.projectId
-    ? ctx.getState().projectGitById[draftSnapshot.projectId]
+    ? ownRecordGet(ctx.getState().projectGitById, draftSnapshot.projectId)
     : undefined;
   if (draftSnapshot.projectId && !gitInfo) {
     gitInfo = await ctx.inspectProjectGit(draftSnapshot.projectId);
@@ -239,16 +239,17 @@ export async function submitDraftPrompt(
   const draftComposerKey = draftSnapshot.projectId
     ? `draft:project:${draftSnapshot.projectId}`
     : 'draft:standalone';
-  const inheritedRemoteTarget = ctx.getState().remoteTargetByKey[draftComposerKey];
+  const inheritedRemoteTarget = ownRecordGet(ctx.getState().remoteTargetByKey, draftComposerKey);
   ctx.setState((prev) => ({
     ...prev,
     draftsByKey: omitRecordKey(prev.draftsByKey, draftComposerKey),
     unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, draftComposerKey),
     remoteTargetByKey: inheritedRemoteTarget
-      ? {
-          ...omitRecordKey(prev.remoteTargetByKey, draftComposerKey),
-          [`agent:${created.agentId}`]: inheritedRemoteTarget
-        }
+      ? withOwnRecordValue(
+          omitRecordKey(prev.remoteTargetByKey, draftComposerKey),
+          `agent:${created.agentId}`,
+          inheritedRemoteTarget
+        )
       : omitRecordKey(prev.remoteTargetByKey, draftComposerKey)
   }));
 

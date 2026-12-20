@@ -4,7 +4,7 @@ import {
   resolveChoiceLabels,
   resolveInteractionScopedKey
 } from '../helpers/interaction-and-utils';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { ResolvedUserChoice } from '../workbench-types';
 import type { WorkbenchStoreContext } from './context';
 
@@ -58,13 +58,10 @@ export async function resolveToolApproval(
     agents: prev.agents.map((ag) =>
       ag.agentId === approval.agentId ? { ...ag, lifecycleState: 'WORKING' } : ag
     ),
-    agentActivityById: {
-      ...prev.agentActivityById,
-      [approval.agentId]: {
-        phase: 'connecting',
-        startedAt: prev.agentActivityById[approval.agentId]?.startedAt ?? Date.now()
-      }
-    },
+    agentActivityById: withOwnRecordValue(prev.agentActivityById, approval.agentId, {
+      phase: 'connecting',
+      startedAt: ownRecordGet(prev.agentActivityById, approval.agentId)?.startedAt ?? Date.now()
+    }),
     tasks: prev.tasks.map((task) =>
       task.assigneeAgentId === approval.agentId && task.status === 'blocked'
         ? {
@@ -89,7 +86,7 @@ export async function submitUserChoice(
   answer: UserChoiceAnswer
 ): Promise<void> {
   const state = ctx.getState();
-  const pendingList = state.pendingChoicesByAgent[agentId] ?? [];
+  const pendingList = ownRecordGet(state.pendingChoicesByAgent, agentId) ?? [];
   const choice = pendingList.find((item) =>
     matchesInteractionKey(item, callIdOrScopedKey, { agentId })
   );
@@ -136,33 +133,27 @@ export async function submitUserChoice(
   };
 
   ctx.setState((prev) => {
-    const remaining = (prev.pendingChoicesByAgent[agentId] ?? []).filter(
+    const remaining = (ownRecordGet(prev.pendingChoicesByAgent, agentId) ?? []).filter(
       (item) => resolveInteractionScopedKey(item) !== scopedKey
     );
     const nextPendingByAgent =
       remaining.length > 0
-        ? { ...prev.pendingChoicesByAgent, [agentId]: remaining }
+        ? withOwnRecordValue(prev.pendingChoicesByAgent, agentId, remaining)
         : omitRecordKey(prev.pendingChoicesByAgent, agentId);
 
     return {
       ...prev,
       pendingChoicesByAgent: nextPendingByAgent,
-      resolvedChoicesByCallId: {
-        ...prev.resolvedChoicesByCallId,
-        [scopedKey]: resolved
-      },
+      resolvedChoicesByCallId: withOwnRecordValue(prev.resolvedChoicesByCallId, scopedKey, resolved),
       agents: prev.agents.map((ag) =>
         ag.agentId === agentId && ag.lifecycleState === 'AWAITING_APPROVAL'
           ? { ...ag, lifecycleState: 'WORKING' }
           : ag
       ),
-      agentActivityById: {
-        ...prev.agentActivityById,
-        [agentId]: {
-          phase: 'connecting',
-          startedAt: prev.agentActivityById[agentId]?.startedAt ?? Date.now()
-        }
-      }
+      agentActivityById: withOwnRecordValue(prev.agentActivityById, agentId, {
+        phase: 'connecting',
+        startedAt: ownRecordGet(prev.agentActivityById, agentId)?.startedAt ?? Date.now()
+      })
     };
   });
 }

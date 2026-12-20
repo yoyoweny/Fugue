@@ -255,7 +255,7 @@ export async function executeNativeRun(
     stateCardPersisted = true;
     const previousEngineType = session.lastEngineType;
     session.lastEngineType = 'native';
-    if (session.messages.length === 0) return;
+    if (!shareCrossEngineMemory || session.messages.length === 0) return;
     const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
     await updateDeterministicStateCard({
       projectId: project.projectId, agentId: agent.agentId, workspaceRoot: effectiveWorkspaceRoot,

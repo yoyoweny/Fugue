@@ -18,6 +18,7 @@ import {
 } from '@fugue/protocol';
 import { ColdEmptyStage } from './app/EmptyStageViews';
 import { DaemonErrorView } from './app/DaemonErrorView';
+import { useShellChromeSlice } from './app/selectors';
 import { computeThreadHandoffDisplay } from './components/chat-stage/handoff-display';
 import { buildGroupedModelSelectorOptions } from './components/chat-stage/model-selector-helpers';
 import { StageOverlays } from './components/chat-stage/StageOverlays';
@@ -49,12 +50,23 @@ import {
   reconcileMessagesByAgent
 } from './state/helpers/message-hydration';
 import {
+  mergeReasoningEffortsFromAgents,
+  omitRecordKey,
+  ownRecordGet,
+  setOwnRecordValue,
+  withOwnRecordValue
+} from './state/helpers/preferences-storage';
+import { useActiveAgentState, useAgentMessages } from './state/selectors';
+import {
   mergeOptimisticAcpConfigOptions,
   runPostBootstrapConvergence
 } from './state/slices/acp-scan-ops';
 import { deriveAcpAgentHealth, deriveAcpHealthMap } from './state/slices/acp-slice';
 import { applyStreamBatches } from './state/slices/stream-events-slice';
+import { resolveRestoredSessionTarget } from './state/snapshot/reconcile';
 import {
+  normalizeNumberMap,
+  normalizeStringMap,
   sanitizeDraftState,
   sanitizeUnsentAttachmentsMap,
   sanitizeWorkbenchTabsMap
@@ -3358,5 +3370,238 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     });
     expect(crossEngineNoModelHandoff.attributionLabelByMsgId.get('ce-a1')).toBe('Codex');
     expect(crossEngineNoModelHandoff.dividerBeforeMsgId.size).toBe(0);
+
+    // 18. R21 P0-6..P0-8 + P1-1 + P1-2: Exhaustive Desktop Store / Selector / Sanitizer / Stream prototype-key (`__proto__`, `constructor`, `toString`, `prototype`) immunity
+    // 18a. P0-6: `updateAgentConfig('__proto__', ...)` rollback with pre-existing own handle & reasoning effort restores both cleanly with ZERO prototype pollution!
+    const r21Store = new WorkbenchStore();
+    const r21Internal = r21Store as unknown as {
+      setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      client: unknown;
+      ingestEnvelope: (envelope: unknown) => void;
+    };
+    const protoHandle: AcpSessionHandleState = {
+      engineType: 'acp:codex',
+      warm: true,
+      currentModelId: 'gpt-5-codex'
+    };
+    r21Internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      agents: [
+        {
+          agentId: '__proto__',
+          projectId: '__proto__',
+          displayName: 'Proto Agent',
+          engineType: 'acp:codex',
+          modelId: 'gpt-5-codex',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WAITING',
+          createdAt: 10
+        },
+        {
+          agentId: 'constructor',
+          projectId: 'constructor',
+          displayName: 'Ctor Agent',
+          engineType: 'native',
+          modelId: 'gpt-5',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WAITING',
+          createdAt: 11
+        }
+      ],
+      activeAgentId: 'constructor',
+      acpHandleStateByAgent: withOwnRecordValue<AcpSessionHandleState>({}, '__proto__', protoHandle),
+      reasoningEffortByAgent: withOwnRecordValue(prev.reasoningEffortByAgent, '__proto__', 'medium')
+    }));
+    r21Internal.client = {
+      updateAgentConfig: vi.fn(async () => {
+        throw new Error('Proto RPC failed');
+      })
+    };
+    await expect(
+      r21Store.updateAgentConfig('__proto__', {
+        engineType: 'native',
+        modelId: 'gpt-5',
+        reasoningEffort: 'high'
+      })
+    ).rejects.toThrow(/Proto RPC failed/);
+    const afterProtoRb = r21Store.getSnapshot();
+    expect(Object.getPrototypeOf(afterProtoRb.acpHandleStateByAgent)).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(afterProtoRb.reasoningEffortByAgent)).toBe(Object.prototype);
+    expect(({} as Record<string, unknown>)['warm']).toBeUndefined();
+    expect(ownRecordGet(afterProtoRb.acpHandleStateByAgent, '__proto__')?.warm).toBe(true);
+    expect(ownRecordGet(afterProtoRb.reasoningEffortByAgent, '__proto__')).toBe('medium');
+
+    // 18b. P0-7: REAL `useAgentMessages`, `useActiveAgentState`, and `useShellChromeSlice` selectors never read `Object.prototype` properties for `constructor` / `toString`!
+    const reactInternals = (
+      React as unknown as {
+        __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { H: unknown };
+      }
+    ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+    expect(reactInternals).toBeDefined();
+    const runSelectorHook = <T,>(fn: () => T): T => {
+      const refs: Array<{ current: unknown }> = [];
+      let refIdx = 0;
+      const prevH = reactInternals!.H;
+      reactInternals!.H = {
+        useRef: (initial: unknown) => {
+          const idx = refIdx++;
+          if (!(idx in refs)) refs[idx] = { current: initial };
+          return refs[idx];
+        },
+        useSyncExternalStore: (_sub: unknown, getSnap: () => unknown) => getSnap()
+      };
+      try {
+        return fn();
+      } finally {
+        reactInternals!.H = prevH;
+      }
+    };
+    expect(runSelectorHook(() => useAgentMessages(r21Store, 'constructor'))).toEqual([]);
+    expect(runSelectorHook(() => useAgentMessages(r21Store, 'toString'))).toEqual([]);
+    const ctorActiveState = runSelectorHook(() => useActiveAgentState(r21Store));
+    expect(ctorActiveState.activity).toBeUndefined();
+    expect(ctorActiveState.executionMode).toBe('build');
+    expect(ctorActiveState.swarmMode).toBe(false);
+    expect(ctorActiveState.reasoningEffort).toBe('default');
+    expect(ctorActiveState.activePlan).toBeUndefined();
+    const chromeSliceProto = runSelectorHook(() => useShellChromeSlice(r21Store));
+    expect(chromeSliceProto.activeAgentGitDiff).toBeUndefined();
+    expect(chromeSliceProto.activeSwarmSession).toBeUndefined();
+
+    // 18c. P0-8 + P1-2: `stream-interaction-handlers` & `getProjectCursors()` handle `'constructor'` & `'__proto__'` with zero crash, zero `NaN`, zero prototype pollution
+    r21Internal.ingestEnvelope({
+      seq: 7,
+      timestamp: 1000,
+      projectId: 'constructor',
+      agentId: 'constructor',
+      runId: 'run-ctor',
+      payload: {
+        type: 'interaction.choice_requested',
+        callId: 'call-ctor-1',
+        question: 'Pick one',
+        options: [{ id: 'a', label: 'A' }]
+      }
+    });
+    expect(ownRecordGet(r21Store.getSnapshot().pendingChoicesByAgent, 'constructor')?.length).toBe(1);
+    r21Internal.ingestEnvelope({
+      seq: 8,
+      timestamp: 1001,
+      projectId: 'constructor',
+      agentId: 'constructor',
+      runId: 'run-ctor',
+      payload: {
+        type: 'interaction.choice_resolved',
+        callId: 'call-ctor-1',
+        selectedOptionIds: ['a']
+      }
+    });
+    expect(ownRecordGet(r21Store.getSnapshot().pendingChoicesByAgent, 'constructor')).toBeUndefined();
+    r21Internal.ingestEnvelope({
+      seq: 9,
+      timestamp: 1002,
+      projectId: '__proto__',
+      agentId: '__proto__',
+      runId: 'run-proto',
+      payload: {
+        type: 'swarm.updated',
+        swarm: {
+          swarmId: 'sw-1',
+          projectId: '__proto__',
+          coordinatorAgentId: '__proto__',
+          goal: 'test',
+          status: 'active',
+          workers: [],
+          createdAt: 1000,
+          updatedAt: 1002
+        }
+      }
+    });
+    expect(ownRecordGet(r21Store.getSnapshot().swarmSessionsByAgent, '__proto__')?.status).toBe('active');
+    expect(Object.getPrototypeOf(r21Store.getSnapshot().swarmSessionsByAgent)).toBe(Object.prototype);
+    const cursorsProto = r21Store.getProjectCursors();
+    expect(ownRecordGet(cursorsProto, 'constructor')).toBe(8);
+    expect(ownRecordGet(cursorsProto, '__proto__')).toBe(9);
+    expect(Object.getPrototypeOf(cursorsProto)).toBe(Object.prototype);
+    r21Store.dispose();
+
+    // 18d. P1-1: `normalizeStringMap`, `normalizeNumberMap`, `omitRecordKey`, `mergeReasoningEffortsFromAgents`, and `resolveRestoredSessionTarget` prototype-key immunity
+    const cleanStrMap = normalizeStringMap(
+      JSON.parse('{"__proto__":"bad","constructor":"bad","prototype":"bad","safe":"ok"}')
+    );
+    expect(Object.keys(cleanStrMap)).toEqual(['safe']);
+    expect(Object.getPrototypeOf(cleanStrMap)).toBe(Object.prototype);
+
+    const cleanNumMap = normalizeNumberMap(
+      JSON.parse('{"__proto__":1,"constructor":2,"prototype":3,"safe":42}')
+    );
+    expect(Object.keys(cleanNumMap)).toEqual(['safe']);
+    expect(cleanNumMap['safe']).toBe(42);
+
+    const emptyRec: Record<string, string> = {};
+    expect(omitRecordKey(emptyRec, 'toString')).toBe(emptyRec);
+    const withProto = withOwnRecordValue<string>({}, '__proto__', 'val');
+    const omittedProto = omitRecordKey(withProto, '__proto__');
+    expect(Object.hasOwn(omittedProto, '__proto__')).toBe(false);
+    expect(Object.getPrototypeOf(omittedProto)).toBe(Object.prototype);
+
+    const mergedEffortsProto = mergeReasoningEffortsFromAgents({}, [
+      {
+        agentId: '__proto__',
+        projectId: GENERAL_PROJECT_ID,
+        displayName: 'Proto',
+        engineType: 'native',
+        modelId: 'gpt-5',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        reasoningEffort: 'high',
+        createdAt: 1
+      }
+    ]);
+    expect(Object.getPrototypeOf(mergedEffortsProto)).toBe(Object.prototype);
+    expect(ownRecordGet(mergedEffortsProto, '__proto__')).toBe('high');
+
+    const tabsSnap: Record<string, Array<{ id: string; kind: 'diff'; title: string; createdAt: number }>> = {};
+    setOwnRecordValue(tabsSnap, '__proto__', [{ id: 'tab-1', kind: 'diff', title: 'Diff', createdAt: 1 }]);
+    const scrollSnap: Record<string, number> = {};
+    setOwnRecordValue(scrollSnap, '__proto__', 120);
+    const reconciledSnap = resolveRestoredSessionTarget(
+      {
+        version: 1,
+        savedAt: 10,
+        activeProjectId: '',
+        activeAgentId: '__proto__',
+        activeMainView: 'chat',
+        newChatDraft: null,
+        sidebarOpen: true,
+        collapsedProjects: [],
+        pinnedProjectIds: [],
+        unreadAgentIds: [],
+        inspectorOpen: false,
+        rightPanelTab: 'diff',
+        workbenchTabsByAgent: tabsSnap,
+        activeWorkbenchTabIdByAgent: {},
+        draftsByKey: {},
+        unsentAttachmentsByKey: {},
+        scrollTopByAgent: scrollSnap
+      },
+      [],
+      [
+        {
+          agentId: '__proto__',
+          projectId: GENERAL_PROJECT_ID,
+          displayName: 'Proto',
+          engineType: 'native',
+          modelId: 'gpt-5',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WAITING',
+          createdAt: 1
+        }
+      ],
+      GENERAL_PROJECT_ID
+    );
+    expect(Object.getPrototypeOf(reconciledSnap.workbenchTabsByAgent)).toBe(Object.prototype);
+    expect(ownRecordGet(reconciledSnap.workbenchTabsByAgent, '__proto__')?.[0]?.id).toBe('tab-1');
+    expect(ownRecordGet(reconciledSnap.scrollTopByAgent, '__proto__')).toBe(120);
   });
 });

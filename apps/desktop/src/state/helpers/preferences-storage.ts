@@ -111,8 +111,8 @@ export function mergeReasoningEffortsFromAgents(
   const next: Record<string, ReasoningEffortLevel> = { ...current };
   for (const agent of agents) {
     const normalized = normalizeReasoningEffort(agent.reasoningEffort);
-    if (normalized !== undefined && next[agent.agentId] !== normalized) {
-      next[agent.agentId] = normalized;
+    if (normalized !== undefined && ownRecordGet(next, agent.agentId) !== normalized) {
+      setOwnRecordValue(next, agent.agentId, normalized);
       changed = true;
     }
   }
@@ -120,7 +120,7 @@ export function mergeReasoningEffortsFromAgents(
 }
 
 export function omitRecordKey<T>(record: Record<string, T>, key: string): Record<string, T> {
-  if (!(key in record)) {
+  if (!Object.hasOwn(record, key)) {
     return record;
   }
   const next = { ...record };
@@ -231,6 +231,7 @@ export function readStoredReasoningMap(): Record<string, ReasoningEffortLevel> {
     }
     const result: Record<string, ReasoningEffortLevel> = {};
     for (const [agentId, level] of Object.entries(parsed as Record<string, unknown>)) {
+      if (isUnsafeRecordKey(agentId)) continue;
       const normalized = normalizeReasoningEffort(level);
       if (normalized) {
         result[agentId] = normalized;
@@ -323,4 +324,14 @@ export function setOwnRecordValue<T>(
   } else {
     record[key] = value;
   }
+}
+
+export function withOwnRecordValue<T>(
+  record: Readonly<Record<string, T>>,
+  key: string,
+  value: NoInfer<T>
+): Record<string, T> {
+  const next = { ...record };
+  setOwnRecordValue(next, key, value);
+  return next;
 }

@@ -5,7 +5,7 @@ import type {
   WorktreeDeleteAction
 } from '@fugue/protocol';
 import { sortInspectorTurnsDesc } from '../helpers/interaction-and-utils';
-import { omitRecordKey, STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
+import { omitRecordKey, setOwnRecordValue, STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
 import { collectAgentNativeResources } from '../workbench-tabs-state';
 import type { ResolvedUserChoice } from '../workbench-types';
 import type { WorkbenchStoreContext } from './context';
@@ -112,7 +112,7 @@ export async function deleteAgent(
     const nextResolvedChoices: Record<string, ResolvedUserChoice> = {};
     for (const [k, v] of Object.entries(prev.resolvedChoicesByCallId)) {
       if (v.agentId !== agentId) {
-        nextResolvedChoices[k] = v;
+        setOwnRecordValue(nextResolvedChoices, k, v);
       }
     }
 

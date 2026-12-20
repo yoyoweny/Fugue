@@ -9,6 +9,7 @@ import {
   isMacDesktopShell,
   isWindowsDesktopShell
 } from '../services/desktop-bridge';
+import { ownRecordGet } from '../state/helpers/preferences-storage';
 import { GENERAL_PROJECT_ID, type WorkbenchStore } from '../state/workbench-store';
 import { computeDiffTotals, useShellChromeSlice } from './selectors';
 import { deriveActiveDirectoryGrants, useLabsPrefs } from './useLabsPrefs';
@@ -251,7 +252,7 @@ export function useAppShellController(store: WorkbenchStore) {
   );
 
   const draftProjectGit = chrome.newChatDraft?.projectId
-    ? chrome.projectGitById[chrome.newChatDraft.projectId]
+    ? ownRecordGet(chrome.projectGitById, chrome.newChatDraft.projectId)
     : undefined;
   const isDraftMode = !activeAgent && Boolean(chrome.newChatDraft);
   const draftProject = useMemo(

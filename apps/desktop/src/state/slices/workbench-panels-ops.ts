@@ -1,5 +1,5 @@
 import { trackWorkbenchTabOpened } from '../../services/desktop-diagnostics';
-import { STORAGE_KEYS, omitRecordKey, writeStoredValue } from '../helpers/preferences-storage';
+import { STORAGE_KEYS, omitRecordKey, ownRecordGet, withOwnRecordValue, writeStoredValue } from '../helpers/preferences-storage';
 import {
   clampRightPanelWidth,
   isRightPanelTabAllowedForStandalone,
@@ -26,7 +26,7 @@ export function setPreviewUrl(
   ctx.setState((prev) => ({
     ...prev,
     previewUrlByAgent: cleanUrl
-      ? { ...prev.previewUrlByAgent, [cleanAgentId]: cleanUrl }
+      ? withOwnRecordValue(prev.previewUrlByAgent, cleanAgentId, cleanUrl)
       : omitRecordKey(prev.previewUrlByAgent, cleanAgentId)
   }));
 }
@@ -70,11 +70,10 @@ export function openRightPanel(ctx: WorkbenchStoreContext, tab: RightPanelTabId)
       : tab;
 
   const mappedKind = legacyRightPanelTabToPaneKind(resolvedTab);
+  const previewUrl = ownRecordGet(state.previewUrlByAgent, activeAgentId);
   ctx.openWorkbenchTab(activeAgentId, {
     kind: mappedKind,
-    ...(mappedKind === 'browser' && state.previewUrlByAgent[activeAgentId]
-      ? { url: state.previewUrlByAgent[activeAgentId] }
-      : {}),
+    ...(mappedKind === 'browser' && previewUrl ? { url: previewUrl } : {}),
     reuseSingleton: true
   });
 
@@ -139,9 +138,9 @@ export function toggleInspector(
     return;
   }
 
-  const existingTabs = state.workbenchTabsByAgent[activeAgentId] ?? [];
+  const existingTabs = ownRecordGet(state.workbenchTabsByAgent, activeAgentId) ?? [];
   if (existingTabs.length > 0) {
-    const activeId = state.activeWorkbenchTabIdByAgent[activeAgentId] ?? existingTabs[0]!.id;
+    const activeId = ownRecordGet(state.activeWorkbenchTabIdByAgent, activeAgentId) ?? existingTabs[0]!.id;
     selectTabFn(ctx, activeAgentId, activeId);
     return;
   }
@@ -149,7 +148,7 @@ export function toggleInspector(
   const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
   const defaultTab: RightPanelTabId = isStandalone
     ? 'inspector'
-    : (state.workspaceGitDiffByAgent[activeAgentId]?.files.length ?? 0) > 0
+    : (ownRecordGet(state.workspaceGitDiffByAgent, activeAgentId)?.files.length ?? 0) > 0
       ? 'diff'
       : 'files';
 

@@ -7,6 +7,7 @@ import {
   type ProviderModelConfigItem,
   type WorkspaceGitDiffRpcResult
 } from '@fugue/protocol';
+import { ownRecordGet } from '../state/helpers/preferences-storage';
 import { computeSweetSpotGauge, type SweetSpotGaugeMetrics } from '../state/inspector-metrics';
 import {
   useWorkbenchSelector,
@@ -79,10 +80,10 @@ export function useShellChromeSlice(store: WorkbenchStore) {
       updateNotice: s.updateNotice,
       generalPreferences: s.generalPreferences,
       activeAgentGitDiff: s.activeAgentId
-        ? s.workspaceGitDiffByAgent[s.activeAgentId]
+        ? ownRecordGet(s.workspaceGitDiffByAgent, s.activeAgentId)
         : undefined,
       activeSwarmSession: s.activeAgentId
-        ? s.swarmSessionsByAgent[s.activeAgentId]
+        ? ownRecordGet(s.swarmSessionsByAgent, s.activeAgentId)
         : undefined
     }),
     shallowEqualObject

@@ -89,14 +89,54 @@ export function sessionHasExceedingClearanceTaint(params: {
         ) {
           return true;
         }
+      } else if (block.type === 'thinking') {
+        if (
+          detectExceedingClearanceTier(
+            block.thinking,
+            allowedSet,
+            params.docClearances,
+            params.lineageClearances
+          )
+        ) {
+          return true;
+        }
       }
     }
   }
   return false;
 }
 
-export function createNoOpAnchorStore(): Tier0AnchorStore {
+type ExtendedTier0AnchorStore = Tier0AnchorStore & {
+  deleteStateCard?: (projectId: string, sessionId: string) => Promise<void>;
+};
+
+function forwardOptionalAnchorMethods(base?: Tier0AnchorStore): Partial<ExtendedTier0AnchorStore> {
+  if (!base) return {};
+  const ext = base as ExtendedTier0AnchorStore;
   return {
+    ...(ext.loadProjectRules ? { loadProjectRules: (root) => ext.loadProjectRules!(root) } : {}),
+    ...(ext.loadHierarchicalProjectRules
+      ? {
+          loadHierarchicalProjectRules: (root, subPath) =>
+            ext.loadHierarchicalProjectRules!(root, subPath)
+        }
+      : {}),
+    ...(ext.loadCollabGroupSnapshot
+      ? { loadCollabGroupSnapshot: (p, a) => ext.loadCollabGroupSnapshot!(p, a) }
+      : {}),
+    ...(ext.saveCollabGroupSnapshot
+      ? { saveCollabGroupSnapshot: (p, a, md) => ext.saveCollabGroupSnapshot!(p, a, md) }
+      : {}),
+    ...(ext.clearCollabGroupSnapshot
+      ? { clearCollabGroupSnapshot: (p, a) => ext.clearCollabGroupSnapshot!(p, a) }
+      : {}),
+    ...(ext.deleteStateCard ? { deleteStateCard: (p, s) => ext.deleteStateCard!(p, s) } : {})
+  };
+}
+
+export function createNoOpAnchorStore(base?: Tier0AnchorStore): Tier0AnchorStore {
+  return {
+    ...forwardOptionalAnchorMethods(base),
     loadGoalAnchor: async () => undefined,
     saveGoalAnchor: async () => {},
     loadStateCard: async () => undefined,
@@ -148,6 +188,7 @@ export function createClearanceFilteredAnchorStore(params: {
   };
 
   return {
+    ...forwardOptionalAnchorMethods(params.base),
     loadGoalAnchor: async (projectId: string, sessionId: string): Promise<SessionGoalAnchor | undefined> => {
       if (params.disableRead) return undefined;
       const goal = await params.base.loadGoalAnchor(projectId, sessionId);

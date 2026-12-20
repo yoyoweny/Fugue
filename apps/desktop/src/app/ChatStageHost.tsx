@@ -110,7 +110,7 @@ export function ChatStageHost({
     store,
     (s: WorkbenchState) => ({
       draftProjectGit: newChatDraft?.projectId
-        ? s.projectGitById[newChatDraft.projectId]
+        ? ownRecordGet(s.projectGitById, newChatDraft.projectId)
         : undefined,
       draftProjectGitLoading: Boolean(
         newChatDraft?.projectId && ownRecordGet(s.projectGitLoadingById, newChatDraft.projectId)

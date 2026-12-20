@@ -6,6 +6,7 @@ import {
   type AcpSessionHandleState,
   type AgentEngineType
 } from '@fugue/protocol';
+import { ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import {
   deriveAcpAgentHealth,
   deriveAcpHealthMap,
@@ -81,10 +82,8 @@ export function mergeOptimisticAcpConfigOptions(params: {
   patchOptions: Readonly<Record<string, string>>;
 }): Record<string, AcpSessionHandleState> {
   const { prevHandles, acpAgents, agentId, engineType, patchOptions } = params;
-  const currentHandle =
-    Object.hasOwn(prevHandles, agentId) && prevHandles[agentId]?.engineType === engineType
-      ? prevHandles[agentId]
-      : undefined;
+  const existingHandle = ownRecordGet(prevHandles, agentId);
+  const currentHandle = existingHandle?.engineType === engineType ? existingHandle : undefined;
   const descriptor = acpAgents.find((a) => a.engineType === engineType);
   const discoveredById = new Map(
     (descriptor?.discoveredConfigOptions ?? []).map((opt) => [opt.id, opt])
@@ -114,17 +113,14 @@ export function mergeOptimisticAcpConfigOptions(params: {
       );
     }
   }
-  return {
-    ...prevHandles,
-    [agentId]: {
-      ...currentHandle,
-      engineType,
-      warm: currentHandle?.warm ?? false,
-      ...(currentHandle?.currentModelId ? { currentModelId: currentHandle.currentModelId } : {}),
-      ...(currentHandle?.availableModels ? { availableModels: currentHandle.availableModels } : {}),
-      configOptions: mergedOpts
-    }
-  };
+  return withOwnRecordValue(prevHandles, agentId, {
+    ...currentHandle,
+    engineType,
+    warm: currentHandle?.warm ?? false,
+    ...(currentHandle?.currentModelId ? { currentModelId: currentHandle.currentModelId } : {}),
+    ...(currentHandle?.availableModels ? { availableModels: currentHandle.availableModels } : {}),
+    configOptions: mergedOpts
+  });
 }
 
 export async function convergeStandaloneAgentsAfterCloudSync(

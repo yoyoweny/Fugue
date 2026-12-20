@@ -11,6 +11,7 @@ import {
 } from '../../services/updater-client';
 import { buildDemoTurnCompletionPatch, runDemoStreamingTurn } from '../demo-simulator';
 import { reconcileMessagesByAgent } from '../helpers/message-hydration';
+import { ownRecordGet, setOwnRecordValue } from '../helpers/preferences-storage';
 import { StreamDeltaBatcher } from '../stream-buffer';
 import type { WorkbenchDataset } from '../workbench-types';
 import { deriveAcpHealthMap } from './acp-slice';
@@ -215,7 +216,7 @@ export class WorkbenchStoreBase {
   getProjectCursors(): Record<string, number> {
     const merged: Record<string, number> = { ...this.state.lastSeenSeqByProject };
     for (const [projId, seq] of this.latestSeqByProject.entries()) {
-      merged[projId] = Math.max(merged[projId] ?? 0, seq);
+      setOwnRecordValue(merged, projId, Math.max(ownRecordGet(merged, projId) ?? 0, seq));
     }
     return merged;
   }

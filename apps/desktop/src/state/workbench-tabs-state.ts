@@ -1,3 +1,4 @@
+import { ownRecordGet } from './helpers/preferences-storage';
 import type { RightPanelTabId, WorkbenchPaneTab, WorkbenchPaneTabKind } from './demo-data';
 
 export const RIGHT_PANEL_DEFAULT_WIDTH = 520;
@@ -149,7 +150,7 @@ export function isRightPanelTabAllowedForStandalone(
     return false;
   }
   if (tab === 'preview') {
-    return Boolean(previewUrlByAgent[agentId]?.trim());
+    return Boolean(ownRecordGet(previewUrlByAgent, agentId)?.trim());
   }
   return true;
 }
@@ -172,7 +173,7 @@ export function collectAgentNativeResources(
   const ptySessionIdSet = new Set<string>();
 
   for (const agentId of agentIds) {
-    const tabs = workbenchTabsByAgent[agentId];
+    const tabs = ownRecordGet(workbenchTabsByAgent, agentId);
     if (!tabs || tabs.length === 0) {
       continue;
     }

@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import {
   computeTriggerThreshold,
@@ -191,7 +191,19 @@ export function createWorkspaceFileHeaderReader(
     }
 
     try {
-      const content = await readFile(resolvedFile, 'utf8');
+      const fileStat = await lstat(resolvedFile);
+      if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+        return undefined;
+      }
+      const [realRoot, realFile] = await Promise.all([
+        realpath(resolvedRoot),
+        realpath(resolvedFile)
+      ]);
+      const realRelative = path.relative(realRoot, realFile);
+      if (!realRelative || realRelative.startsWith('..') || path.isAbsolute(realRelative)) {
+        return undefined;
+      }
+      const content = await readFile(realFile, 'utf8');
       const lines = content.split(/\r?\n/).slice(0, maxLines);
       const numbered = lines.map((line, idx) => `${idx + 1}: ${line}`).join('\n');
       return numbered.length > maxChars ? `${numbered.slice(0, maxChars - 3)}...` : numbered;

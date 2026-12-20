@@ -111,6 +111,10 @@ export async function* attemptContextOverflowHeal(params: {
     sessionId: params.sessionId,
     workspaceRoot: input.workspaceRoot,
     model: input.model,
+    ...(input.knowledgeAllowedTiers !== undefined
+      ? { knowledgeAllowedTiers: input.knowledgeAllowedTiers }
+      : {}),
+    ...(input.disableSharedStateCard ? { disableSharedStateCard: true } : {}),
     compactFocus: input.compactFocus,
     signal: input.signal,
     goalAnchor: params.goalAnchor,

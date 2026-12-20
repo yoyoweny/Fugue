@@ -9,7 +9,9 @@ import { persistedItemsToChatMessages } from '../helpers/message-hydration';
 import {
   mergeReasoningEffortsFromAgents,
   omitRecordKey,
+  ownRecordGet,
   STORAGE_KEYS,
+  withOwnRecordValue,
   writeStoredValue
 } from '../helpers/preferences-storage';
 import type { ChatTurnMessage } from '../workbench-types';
@@ -35,7 +37,7 @@ export async function rewindToMessage(
     return null;
   }
 
-  if (agent.lifecycleState === 'WORKING' || state.agentActivityById[cleanAgentId]) {
+  if (agent.lifecycleState === 'WORKING' || ownRecordGet(state.agentActivityById, cleanAgentId)) {
     await ctx.abortActiveRun(cleanAgentId);
   }
 
@@ -56,7 +58,7 @@ export async function rewindToMessage(
     rewoundMessages = persistedItemsToChatMessages(result.remainingMessages);
   } else {
     const currentAgentMessages =
-      latestState.messagesByAgent[cleanAgentId] ??
+      ownRecordGet(latestState.messagesByAgent, cleanAgentId) ??
       latestState.messages.filter((m) => m.agentId === cleanAgentId);
     const targetIdx = currentAgentMessages.findIndex(
       (m) => m.id === cleanMessageId && m.role === 'user'
@@ -104,7 +106,9 @@ export async function rewindToMessage(
   ctx.setState((prev) => {
     // P1-09: Preserve any non-empty unsent draft before replacing the composer with rewoundText.
     const priorUnsentDraft =
-      currentUnsentDraft !== undefined ? currentUnsentDraft : (prev.draftsByKey[draftKey] ?? '');
+      currentUnsentDraft !== undefined
+        ? currentUnsentDraft
+        : (ownRecordGet(prev.draftsByKey, draftKey) ?? '');
     const shouldPreservePriorDraft =
       priorUnsentDraft.trim().length > 0 &&
       priorUnsentDraft.trim() !== result.rewoundText.trim();
@@ -120,16 +124,14 @@ export async function rewindToMessage(
       ],
       agentActivityById: omitRecordKey(prev.agentActivityById, cleanAgentId),
       pendingChoicesByAgent: omitRecordKey(prev.pendingChoicesByAgent, cleanAgentId),
-      draftsByKey: {
-        ...prev.draftsByKey,
-        [draftKey]: result.rewoundText
-      },
+      draftsByKey: withOwnRecordValue(prev.draftsByKey, draftKey, result.rewoundText),
       ...(shouldPreservePriorDraft
         ? {
-            previousDraftByAgent: {
-              ...prev.previousDraftByAgent,
-              [cleanAgentId]: priorUnsentDraft
-            }
+            previousDraftByAgent: withOwnRecordValue(
+              prev.previousDraftByAgent,
+              cleanAgentId,
+              priorUnsentDraft
+            )
           }
         : {}),
       composerFocusNonce: prev.composerFocusNonce + 1,
@@ -188,7 +190,7 @@ export async function forkAgent(
   // P1-08: When forking a merged multi-turn assistant bubble, always advance the cutoff
   // to `lastMessageId` so tool-using final answers are never truncated.
   const sourceMessages =
-    state.messagesByAgent[cleanAgentId] ??
+    ownRecordGet(state.messagesByAgent, cleanAgentId) ??
     state.messages.filter((m) => m.agentId === cleanAgentId);
   const matchedBubble = rawUpToMessageId
     ? sourceMessages.find(

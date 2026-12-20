@@ -1,5 +1,5 @@
 import { generateClientId } from '../helpers/interaction-and-utils';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import {
   deriveWorkbenchTabTitle,
   paneKindToLegacyRightPanelTab,
@@ -37,7 +37,7 @@ function triggerLazyLoadForTabKind(
   if (!isStandalone) {
     if (kind === 'diff') {
       void ctx.refreshWorkspaceDiff(agentId);
-    } else if (kind === 'files' && !state.workspaceTreeByAgent[agentId]) {
+    } else if (kind === 'files' && !ownRecordGet(state.workspaceTreeByAgent, agentId)) {
       void ctx.loadWorkspaceTree(agentId);
     }
   }
@@ -60,7 +60,7 @@ export function openWorkbenchTab(
   const cleanUrl = spec.url?.trim() || undefined;
   const preferZh = ctx.preferChineseLocale();
 
-  const existingTabs = state.workbenchTabsByAgent[agentId] ?? [];
+  const existingTabs = ownRecordGet(state.workbenchTabsByAgent, agentId) ?? [];
   let matchedTab: WorkbenchPaneTab | undefined;
 
   if (spec.id) {
@@ -124,7 +124,7 @@ export function openWorkbenchTab(
   }
 
   ctx.setState((prev) => {
-    const prevTabs = prev.workbenchTabsByAgent[agentId] ?? [];
+    const prevTabs = ownRecordGet(prev.workbenchTabsByAgent, agentId) ?? [];
     const nextTabs = matchedTab
       ? prevTabs.map((t) => (t.id === targetTab.id ? targetTab : t))
       : [...prevTabs, targetTab];
@@ -132,21 +132,10 @@ export function openWorkbenchTab(
     const isActiveAgent = prev.activeAgentId === agentId && prev.newChatDraft === null;
     return {
       ...prev,
-      workbenchTabsByAgent: {
-        ...prev.workbenchTabsByAgent,
-        [agentId]: nextTabs
-      },
-      activeWorkbenchTabIdByAgent: {
-        ...prev.activeWorkbenchTabIdByAgent,
-        [agentId]: targetTab.id
-      },
+      workbenchTabsByAgent: withOwnRecordValue(prev.workbenchTabsByAgent, agentId, nextTabs),
+      activeWorkbenchTabIdByAgent: withOwnRecordValue(prev.activeWorkbenchTabIdByAgent, agentId, targetTab.id),
       ...(cleanUrl && requestedKind === 'browser'
-        ? {
-            previewUrlByAgent: {
-              ...prev.previewUrlByAgent,
-              [agentId]: cleanUrl
-            }
-          }
+        ? { previewUrlByAgent: withOwnRecordValue(prev.previewUrlByAgent, agentId, cleanUrl) }
         : {}),
       ...(isActiveAgent
         ? {
@@ -166,7 +155,7 @@ export function selectWorkbenchTab(
   agentId: string,
   tabId: string
 ): void {
-  const existingTabs = ctx.getState().workbenchTabsByAgent[agentId] ?? [];
+  const existingTabs = ownRecordGet(ctx.getState().workbenchTabsByAgent, agentId) ?? [];
   const target = existingTabs.find((t) => t.id === tabId);
   if (!target) {
     return;
@@ -176,10 +165,7 @@ export function selectWorkbenchTab(
     const isActiveAgent = prev.activeAgentId === agentId && prev.newChatDraft === null;
     return {
       ...prev,
-      activeWorkbenchTabIdByAgent: {
-        ...prev.activeWorkbenchTabIdByAgent,
-        [agentId]: target.id
-      },
+      activeWorkbenchTabIdByAgent: withOwnRecordValue(prev.activeWorkbenchTabIdByAgent, agentId, target.id),
       ...(isActiveAgent
         ? {
             inspectorOpen: true,
@@ -197,7 +183,7 @@ export function closeWorkbenchTab(
   agentId: string,
   tabId: string
 ): void {
-  const existingTabs = ctx.getState().workbenchTabsByAgent[agentId] ?? [];
+  const existingTabs = ownRecordGet(ctx.getState().workbenchTabsByAgent, agentId) ?? [];
   const closedIdx = existingTabs.findIndex((t) => t.id === tabId);
   if (closedIdx === -1) {
     return;
@@ -205,7 +191,7 @@ export function closeWorkbenchTab(
 
   let nextActiveKind: WorkbenchPaneTabKind | undefined;
   ctx.setState((prev) => {
-    const currentTabs = prev.workbenchTabsByAgent[agentId] ?? [];
+    const currentTabs = ownRecordGet(prev.workbenchTabsByAgent, agentId) ?? [];
     const idx = currentTabs.findIndex((t) => t.id === tabId);
     if (idx === -1) {
       return prev;
@@ -222,7 +208,7 @@ export function closeWorkbenchTab(
       };
     }
 
-    const prevActiveId = prev.activeWorkbenchTabIdByAgent[agentId];
+    const prevActiveId = ownRecordGet(prev.activeWorkbenchTabIdByAgent, agentId);
     const nextActiveTab =
       prevActiveId === tabId
         ? remaining[Math.min(idx, remaining.length - 1)]!
@@ -231,14 +217,8 @@ export function closeWorkbenchTab(
 
     return {
       ...prev,
-      workbenchTabsByAgent: {
-        ...prev.workbenchTabsByAgent,
-        [agentId]: remaining
-      },
-      activeWorkbenchTabIdByAgent: {
-        ...prev.activeWorkbenchTabIdByAgent,
-        [agentId]: nextActiveTab.id
-      },
+      workbenchTabsByAgent: withOwnRecordValue(prev.workbenchTabsByAgent, agentId, remaining),
+      activeWorkbenchTabIdByAgent: withOwnRecordValue(prev.activeWorkbenchTabIdByAgent, agentId, nextActiveTab.id),
       ...(isActiveAgent
         ? {
             rightPanelTab: paneKindToLegacyRightPanelTab(nextActiveTab.kind, prev.rightPanelTab)
@@ -264,7 +244,7 @@ export function updateWorkbenchTab(
   >
 ): void {
   const state = ctx.getState();
-  const existingTabs = state.workbenchTabsByAgent[agentId] ?? [];
+  const existingTabs = ownRecordGet(state.workbenchTabsByAgent, agentId) ?? [];
   const current = existingTabs.find((t) => t.id === tabId);
   if (!current) {
     return;
@@ -323,24 +303,16 @@ export function updateWorkbenchTab(
   };
 
   ctx.setState((prev) => {
-    const prevTabs = prev.workbenchTabsByAgent[agentId] ?? [];
+    const prevTabs = ownRecordGet(prev.workbenchTabsByAgent, agentId) ?? [];
     const nextTabs = prevTabs.map((t) => (t.id === tabId ? updated : t));
     const isActiveTab =
-      prev.activeAgentId === agentId && prev.activeWorkbenchTabIdByAgent[agentId] === tabId;
+      prev.activeAgentId === agentId && ownRecordGet(prev.activeWorkbenchTabIdByAgent, agentId) === tabId;
 
     return {
       ...prev,
-      workbenchTabsByAgent: {
-        ...prev.workbenchTabsByAgent,
-        [agentId]: nextTabs
-      },
+      workbenchTabsByAgent: withOwnRecordValue(prev.workbenchTabsByAgent, agentId, nextTabs),
       ...(nextKind === 'browser' && nextUrl
-        ? {
-            previewUrlByAgent: {
-              ...prev.previewUrlByAgent,
-              [agentId]: nextUrl
-            }
-          }
+        ? { previewUrlByAgent: withOwnRecordValue(prev.previewUrlByAgent, agentId, nextUrl) }
         : {}),
       ...(isActiveTab
         ? {

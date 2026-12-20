@@ -20,6 +20,7 @@ import type {
   Tier0AnchorStore,
   TraceRecorder
 } from '@fugue/protocol';
+import { sanitizeAgentPlanForMcp } from '../mcp-memory/session-extractors.js';
 import {
   OrchestratorValidationError,
   type LocalWorkspaceOrchestrator
@@ -27,7 +28,8 @@ import {
 import {
   createClearanceFilteredAnchorStore,
   createNoOpAnchorStore,
-  filterMessagesByEngineOrigin
+  filterMessagesByEngineOrigin,
+  sessionHasExceedingClearanceTaint
 } from './clearance-anchors.js';
 import {
   refreshKnownDocClearances,
@@ -144,8 +146,23 @@ export async function compactAgentSession(
           docClearances: session.observedDocClearance,
           lineageClearances: session.observedLineageClearance
         })
-      : createNoOpAnchorStore();
-    const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
+      : createNoOpAnchorStore(deps.anchors);
+    const hasTaint = sessionHasExceedingClearanceTaint({
+      messages: session.messages,
+      allowedTiers: fallbackTiers,
+      docClearances: session.observedDocClearance,
+      lineageClearances: session.observedLineageClearance
+    });
+    const safeActivePlan =
+      shareCrossEngineMemory && !hasTaint
+        ? (sanitizeAgentPlanForMcp(
+            deps.orchestrator.store.getAgentPlan(agent.agentId),
+            effectiveWorkspaceRoot,
+            fallbackTiers,
+            session.observedDocClearance,
+            session.observedLineageClearance
+          ) ?? undefined)
+        : undefined;
 
     const atomicOutcome = await withStateCardLock(project.projectId, agent.agentId, async () => {
       const previousCard = await effectiveAnchors
@@ -171,7 +188,7 @@ export async function compactAgentSession(
         workspaceRoot: effectiveWorkspaceRoot,
         messages: canonicalMessages,
         anchors: effectiveAnchors,
-        ...(activePlan !== undefined ? { activePlan } : {}),
+        ...(safeActivePlan !== undefined ? { activePlan: safeActivePlan } : {}),
         currentEngineType: agent.engineType,
         ...(agent.modelId ? { currentModelId: agent.modelId } : {}),
         ...(params.focus?.trim() ? { focusInstruction: params.focus.trim() } : {}),

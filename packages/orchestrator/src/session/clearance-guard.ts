@@ -188,19 +188,22 @@ export function sanitizeMessagesForModelClearance(params: {
           redactedRunTurnIndices.set(msg.turnIndex, tier);
           recordBlockedArtifact({ content: block.text }, tier);
         }
+      } else if (block.type === 'thinking') {
+        const tier = detectExceedingClearanceTier(
+          block.thinking, allowedSet, params.docClearances, params.lineageClearances
+        );
+        if (tier) redactedRunTurnIndices.set(msg.turnIndex, tier);
       }
     }
   }
 
   let activeTaintedTier: AccessClearanceTier | undefined;
-  const sanitized: CanonicalMessage[] = params.messages.map((msg) => {
-    if (
-      msg.role === 'user' &&
-      !msg.blocks.some((b) => b.type === 'text' && b.text.startsWith('[Session compacted'))
-    ) {
-      activeTaintedTier = undefined;
+  const escalateTaint = (tier: AccessClearanceTier | undefined): void => {
+    if (tier && (!activeTaintedTier || CLEARANCE_RANK[tier] > CLEARANCE_RANK[activeTaintedTier])) {
+      activeTaintedTier = tier;
     }
-
+  };
+  const sanitized: CanonicalMessage[] = params.messages.map((msg) => {
     const blocks: ContentBlock[] = msg.blocks.map((block) => {
       if (block.type === 'tool_call') {
         const directExceeded = detectExceedingClearanceTier(
@@ -208,7 +211,7 @@ export function sanitizeMessagesForModelClearance(params: {
         );
         const turnExceeded = directExceeded ?? redactedRunTurnIndices.get(msg.turnIndex) ?? activeTaintedTier;
         if (turnExceeded) {
-          activeTaintedTier = turnExceeded;
+          escalateTaint(turnExceeded);
           return {
             type: 'tool_call',
             callId: block.callId,
@@ -230,7 +233,7 @@ export function sanitizeMessagesForModelClearance(params: {
             ? (redactedRunTurnIndices.get(msg.turnIndex) ?? activeTaintedTier)
             : redactedRunTurnIndices.get(msg.turnIndex));
         if (exceeded) {
-          activeTaintedTier = exceeded;
+          escalateTaint(exceeded);
           recordBlockedArtifact(block, exceeded);
           return {
             type: 'tool_result',
@@ -245,10 +248,7 @@ export function sanitizeMessagesForModelClearance(params: {
 
       if (block.type === 'text') {
         const directExceeded = detectExceedingClearanceTier(
-          block.text,
-          allowedSet,
-          params.docClearances,
-          params.lineageClearances
+          block.text, allowedSet, params.docClearances, params.lineageClearances
         );
         const turnExceeded =
           directExceeded ??
@@ -256,6 +256,7 @@ export function sanitizeMessagesForModelClearance(params: {
             ? (redactedRunTurnIndices.get(msg.turnIndex) ?? activeTaintedTier)
             : undefined);
         if (turnExceeded) {
+          escalateTaint(turnExceeded);
           return {
             type: 'text',
             text: `[REDACTED: Historical content/citation referencing "${turnExceeded}" clearance data withheld for active model "${params.activeModelId}" (max clearance: ${allowedLabel}).]`
@@ -266,14 +267,12 @@ export function sanitizeMessagesForModelClearance(params: {
 
       if (block.type === 'thinking') {
         const directExceeded = detectExceedingClearanceTier(
-          block.thinking,
-          allowedSet,
-          params.docClearances,
-          params.lineageClearances
+          block.thinking, allowedSet, params.docClearances, params.lineageClearances
         );
         const turnExceeded =
           directExceeded ?? redactedRunTurnIndices.get(msg.turnIndex) ?? activeTaintedTier;
         if (turnExceeded) {
+          escalateTaint(turnExceeded);
           return {
             type: 'thinking',
             thinking: `[REDACTED: Historical reasoning referencing "${turnExceeded}" clearance data withheld.]`
@@ -285,10 +284,7 @@ export function sanitizeMessagesForModelClearance(params: {
       return cloneCanonicalBlock(block);
     });
 
-    return {
-      ...msg,
-      blocks
-    };
+    return { ...msg, blocks };
   });
 
   return { messages: sanitized, blockedArtifactIds };

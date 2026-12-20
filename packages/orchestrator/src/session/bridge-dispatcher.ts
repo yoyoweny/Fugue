@@ -184,7 +184,8 @@ export async function executeBridgeRun(
   };
   let bridgeStateCardPersisted = false;
   const persistBridgeStateCardOnce = async (): Promise<void> => {
-    if (bridgeStateCardPersisted || session.messages.length === 0) return;
+    const shareCrossEngineMemory = deps.getGeneralPreferences?.().shareCrossEngineMemory !== false;
+    if (bridgeStateCardPersisted || !shareCrossEngineMemory || session.messages.length === 0) return;
     bridgeStateCardPersisted = true;
     const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
     const stateCardModelId = plannedDispatch?.observedState.currentModelId ?? agent.modelId;

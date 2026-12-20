@@ -15,9 +15,13 @@ import {
   buildUserContentBlocks,
   cloneMessagesSnapshot,
   computeClearanceCacheScope,
-  readArtifactById
+  createWorkspaceFileHeaderReader,
+  NativeRuntimeKernel,
+  readArtifactById,
+  SessionProjectionCache
 } from '@fugue/core';
 import {
+  ContextOverflowError,
   DEFAULT_GENERAL_USER_PREFERENCES,
   isValidAgentEngineType,
   type AcpAgentDescriptor,
@@ -70,7 +74,11 @@ import {
   restorePersistedModelsIntoRegistry
 } from './daemon/model-restorer.js';
 import { formatProviderAccountLabel } from './daemon/types.js';
-import { resolveAgentMemoryClearanceTiers } from './mcp-memory/host-binding.js';
+import {
+  resolveAgentMemoryClearanceTiers,
+  sanitizeHandoffFallback,
+  sanitizeHandoffInputsForEngine
+} from './mcp-memory/host-binding.js';
 import { executeMcpMemoryTool } from './mcp-memory/tool-handlers.js';
 import { SkillsManager } from './skills-manager.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
@@ -85,6 +93,12 @@ import {
   resolveBridgeHandoffSummary
 } from './session/bridge-handoff-planner.js';
 import { SessionBridgeRegistry } from './session/bridge-registry.js';
+import {
+  createClearanceFilteredAnchorStore,
+  createNoOpAnchorStore,
+  sessionHasExceedingClearanceTaint
+} from './session/clearance-anchors.js';
+import { sanitizeMessagesForModelClearance } from './session/clearance-guard.js';
 import { InMemoryTier0AnchorStore } from './session/message-helpers.js';
 import { createIncrementalMessageUpdater } from './session/part-emitter.js';
 import { buildToolsForAgent } from './session/tool-assembly.js';
@@ -7785,8 +7799,11 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         capturedR20Reqs.length = 0;
         r20ShareCrossEngine = true;
         r20ActiveModel = r20PublicModel;
-        await r20Host.compactSession({ projectId: r20Proj.projectId, agentId: r20Agent.agentId });
+        const compactRes1 = await r20Host.compactSession({ projectId: r20Proj.projectId, agentId: r20Agent.agentId });
+        expect(compactRes1.compacted).toBe(true);
+        expect(capturedR20Reqs.length).toBeGreaterThan(0);
         const llmCompactWire = JSON.stringify(capturedR20Reqs);
+        expect(llmCompactWire).toContain('REDACTED');
         expect(llmCompactWire).not.toContain('ULTRA_SECRET_LAUNCH_CODE_777');
         expect(llmCompactWire).not.toContain('PARAPHRASED_LAUNCH_CODE_777');
         expect(llmCompactWire).not.toContain('TAINTED_LOCAL_CARD_SECRET_444');
@@ -7800,8 +7817,11 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         r20Session.projectionCache.clearSession(r20Agent.agentId);
         capturedR20Reqs.length = 0;
         r20ShareCrossEngine = false;
-        await r20Host.compactSession({ projectId: r20Proj.projectId, agentId: r20Agent.agentId });
+        const compactRes2 = await r20Host.compactSession({ projectId: r20Proj.projectId, agentId: r20Agent.agentId });
+        expect(compactRes2.compacted).toBe(true);
+        expect(capturedR20Reqs.length).toBeGreaterThan(0);
         const isoCompactWire = JSON.stringify(capturedR20Reqs);
+        expect(isoCompactWire).toContain('REDACTED');
         expect(isoCompactWire).not.toContain('CODEX_ISOLATED_SECRET_PLAN_888');
         expect(isoCompactWire).not.toContain('SHARED_CROSS_ENGINE_CARD_999');
         expect(r20Session.projectionCache.hasAny(r20Agent.agentId)).toBe(false);
@@ -7865,7 +7885,9 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           prompt: 'Public cloud follow-up question'
         });
         if (r20Run.runId) await r20Host.waitForRun(r20Run.runId);
+        expect(capturedR20Reqs.length).toBeGreaterThan(0);
         const nativeDowngradeWire = JSON.stringify(capturedR20Reqs);
+        expect(nativeDowngradeWire).toContain('Public cloud follow-up question');
         expect(nativeDowngradeWire).not.toContain('TAINTED_LOCAL_CARD_SECRET_444');
         expect(nativeDowngradeWire).not.toContain('TAINTED_CACHE_SECRET_555');
         expect(nativeDowngradeWire).not.toContain('ULTRA_SECRET_LAUNCH_CODE_777');
@@ -7913,6 +7935,46 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         expect(
           readWhitelistedArtifact(symWl.exactNameToEntries.get('art-symlink-hijack.txt') ?? [], [symArtDir])
         ).toBeUndefined();
+        const mcpSymRes = await executeMcpMemoryTool(
+          {
+            orchestrator: r20Orch,
+            getAgentMessages: () => [
+              {
+                id: 'sym-tool-msg',
+                role: 'tool',
+                turnIndex: 1,
+                createdAt: 100,
+                blocks: [
+                  {
+                    type: 'tool_result',
+                    callId: 'c-sym',
+                    toolName: 'read_file',
+                    content: 'archived',
+                    isError: false,
+                    archivedArtifactPath: symlinkArtPath
+                  }
+                ]
+              }
+            ],
+            loadStateCard: async () => undefined,
+            getObservedClearances: () => ({ docClearances: new Map(), lineageClearances: new Map() }),
+            resolveEffectiveClearanceTiers: () => ['public'],
+            artifactDir: symArtDir
+          },
+          {
+            projectId: r20Proj.projectId,
+            agentId: r20Agent.agentId,
+            engineType: 'acp:codex',
+            workspaceRoot: symRoot,
+            allowedClearanceTiers: ['public'],
+            issuedAt: Date.now(),
+            expiresAt: Date.now() + 60_000
+          },
+          'fugue_read_artifact',
+          { artifactId: 'art-symlink-hijack.txt' }
+        );
+        expect(mcpSymRes.isError).toBe(true);
+        expect(mcpSymRes.text).not.toContain('SSH_PRIVATE_KEY_TOP_SECRET_R20');
 
         // 42e (P2-1: `ModelRegistry.getScoped` omitting `baseUrl` selects lowest trust domain across multiple same-account profiles)
         const regR20 = new ModelRegistry();
@@ -7945,6 +8007,429 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         expect(regR20.getScoped({ modelId: 'multi-url-r20', providerId: 'proxy-acct' })?.trustDomain).toBe(
           'public_cloud'
         );
+
+        // 43. R21 Blind Audit Closure: P0-1..P0-5, P1-3..P1-8, P2-1
+        // 43a (P0-1 + P1-6): Tier-0 rule & collab snapshot forwarding on `createClearanceFilteredAnchorStore` / `createNoOpAnchorStore`, AND Native run under `shareCrossEngineMemory: false` still loads `AGENTS.md` while making ZERO shared-anchor writes!
+        const r21WsDir = join(r20Dir, 'r21-rules-ws');
+        await mkdir(r21WsDir, { recursive: true });
+        await writeFile(join(r21WsDir, 'AGENTS.md'), '# Project Rules\nRULE_R21_ALWAYS_USE_STRICT_TS\n', 'utf8');
+        const r21FileAnchors = new FileTier0AnchorStore(join(r20Dir, 'r21-anchors'));
+        await r21FileAnchors.saveCollabGroupSnapshot('p-r21', 'ag-r21', '## Collab Snapshot R21');
+        const filteredDis = createClearanceFilteredAnchorStore({
+          base: r21FileAnchors,
+          workspaceRoot: r21WsDir,
+          allowedTiers: ['public'],
+          getMessages: () => [],
+          docClearances: new Map(),
+          lineageClearances: new Map(),
+          disableRead: true,
+          disableWrite: true
+        });
+        expect((await filteredDis.loadProjectRules?.(r21WsDir)) ?? '').toContain('RULE_R21_ALWAYS_USE_STRICT_TS');
+        expect((await filteredDis.loadHierarchicalProjectRules?.(r21WsDir))?.some((r) => r.includes('RULE_R21_ALWAYS_USE_STRICT_TS'))).toBe(true);
+        expect(await filteredDis.loadCollabGroupSnapshot?.('p-r21', 'ag-r21')).toContain('Collab Snapshot R21');
+        await filteredDis.saveCollabGroupSnapshot?.('p-r21', 'ag-r21', '## Updated Collab R21');
+        expect(await r21FileAnchors.loadCollabGroupSnapshot('p-r21', 'ag-r21')).toContain('Updated Collab R21');
+        await filteredDis.clearCollabGroupSnapshot?.('p-r21', 'ag-r21');
+        expect(await r21FileAnchors.loadCollabGroupSnapshot('p-r21', 'ag-r21')).toBeUndefined();
+        const noopForwarded = createNoOpAnchorStore(r21FileAnchors);
+        expect((await noopForwarded.loadProjectRules?.(r21WsDir)) ?? '').toContain('RULE_R21_ALWAYS_USE_STRICT_TS');
+
+        // End-to-end Native run with `shareCrossEngineMemory: false`: injects AGENTS.md into systemPrompt AND performs ZERO `saveStateCard`/`saveGoalAnchor` writes!
+        let r21SaveCardCalls = 0;
+        let r21SaveGoalCalls = 0;
+        const spyingAnchors: import('@fugue/protocol').Tier0AnchorStore = {
+          loadGoalAnchor: (p, s) => r21FileAnchors.loadGoalAnchor(p, s),
+          saveGoalAnchor: async (p, a) => { r21SaveGoalCalls += 1; await r21FileAnchors.saveGoalAnchor(p, a); },
+          loadStateCard: (p, s) => r21FileAnchors.loadStateCard(p, s),
+          saveStateCard: async (p, s, c) => { r21SaveCardCalls += 1; await r21FileAnchors.saveStateCard(p, s, c); },
+          loadProjectRules: (root) => r21FileAnchors.loadProjectRules(root),
+          loadHierarchicalProjectRules: (root, sub) => r21FileAnchors.loadHierarchicalProjectRules(root, sub)
+        };
+        const r21IsoReqs: InferenceRequest[] = [];
+        const r21IsoHost = new AgentSessionHost({
+          orchestrator: r20Orch,
+          anchors: spyingAnchors,
+          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+          resolveModel: () => r20PublicModel,
+          provider: {
+            family: 'openai-compat',
+            async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+              r21IsoReqs.push(req);
+              yield { type: 'text_delta', delta: 'Isolated reply ok' };
+              yield { type: 'done', stopReason: 'end_turn' };
+            }
+          },
+          getGeneralPreferences: () => ({
+            ...DEFAULT_GENERAL_USER_PREFERENCES,
+            shareCrossEngineMemory: false
+          })
+        });
+        try {
+          const r21Proj = await r20Orch.registerProject('R21 Iso Rules', r21WsDir);
+          const r21Ag = await r20Orch.createAgent({
+            projectId: r21Proj.projectId,
+            displayName: 'R21 Iso Agent',
+            engineType: 'native',
+            modelId: r20PublicModel.id,
+            isolationMode: 'shared_tree'
+          });
+          const isoRun = await r21IsoHost.sendPrompt({
+            projectId: r21Proj.projectId,
+            agentId: r21Ag.agentId,
+            prompt: 'Check rules under isolated memory'
+          });
+          if (isoRun.runId) await r21IsoHost.waitForRun(isoRun.runId);
+          expect(r21IsoReqs.length).toBeGreaterThan(0);
+          expect(r21IsoReqs[0]!.systemPrompt).toContain('RULE_R21_ALWAYS_USE_STRICT_TS');
+          expect(r21SaveCardCalls).toBe(0);
+          expect(r21SaveGoalCalls).toBe(0);
+        } finally {
+          r21IsoHost.close();
+        }
+
+        // 43b (P0-2): `createWorkspaceFileHeaderReader` rejects BOTH direct file symlink AND parent-directory symlink pointing outside workspace while reading valid files
+        const hdrWs = join(r20Dir, 'r21-hdr-ws');
+        const hdrOutsideDir = join(r20Dir, 'r21-outside-secrets');
+        await mkdir(join(hdrWs, 'src'), { recursive: true });
+        await mkdir(hdrOutsideDir, { recursive: true });
+        await writeFile(join(hdrWs, 'src', 'ok.ts'), 'export const OK_HEADER = 1;\n', 'utf8');
+        await writeFile(join(hdrOutsideDir, 'secret.txt'), 'OUTSIDE_ETC_PASSWD_R21\n', 'utf8');
+        await symlink(join(hdrOutsideDir, 'secret.txt'), join(hdrWs, 'src', 'file-link.txt'));
+        await symlink(hdrOutsideDir, join(hdrWs, 'linked-dir'));
+        const hdrReader = createWorkspaceFileHeaderReader(10);
+        expect(await hdrReader('src/ok.ts', hdrWs)).toContain('OK_HEADER');
+        expect(await hdrReader('src/file-link.txt', hdrWs)).toBeUndefined();
+        expect(await hdrReader('linked-dir/secret.txt', hdrWs)).toBeUndefined();
+        expect(await hdrReader('../r21-outside-secrets/secret.txt', hdrWs)).toBeUndefined();
+
+        // 43c (P0-3 + P1-4): Monotonic taint redacts subsequent paraphrased assistant turns without docId AND detects `thinking` block taint
+        const r21DocClearances = new Map<string, 'confidential'>([['doc-r21-top', 'confidential']]);
+        const multiTurnMsgs: import('@fugue/protocol').CanonicalMessage[] = [
+          { id: 'mt-u1', role: 'user', turnIndex: 1, createdAt: 10, blocks: [{ type: 'text', text: 'Read doc-r21-top' }] },
+          { id: 'mt-a1', role: 'assistant', turnIndex: 1, createdAt: 11, blocks: [{ type: 'text', text: 'doc-r21-top says alpha=999' }] },
+          { id: 'mt-u2', role: 'user', turnIndex: 2, createdAt: 20, blocks: [{ type: 'text', text: 'Summarize without naming the doc' }] },
+          { id: 'mt-a2', role: 'assistant', turnIndex: 2, createdAt: 21, blocks: [{ type: 'text', text: 'PARAPHRASED_REVENUE_987654' }] }
+        ];
+        const monoSan = sanitizeMessagesForModelClearance({
+          messages: multiTurnMsgs,
+          allowedTiers: ['public'],
+          activeModelId: 'gpt-5-public',
+          docClearances: r21DocClearances,
+          lineageClearances: new Map()
+        });
+        const monoWire = JSON.stringify(monoSan.messages);
+        expect(monoWire).toContain('Summarize without naming the doc');
+        expect(monoWire).not.toContain('PARAPHRASED_REVENUE_987654');
+        expect(monoWire).not.toContain('alpha=999');
+
+        const thinkingTaintMsgs: import('@fugue/protocol').CanonicalMessage[] = [
+          {
+            id: 'th-a1',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 10,
+            blocks: [
+              { type: 'thinking', thinking: 'Checking doc-r21-top secret details internally' },
+              { type: 'text', text: 'PARAPHRASED_FROM_THINKING_123' }
+            ]
+          }
+        ];
+        expect(
+          sessionHasExceedingClearanceTaint({
+            messages: thinkingTaintMsgs,
+            allowedTiers: ['public'],
+            docClearances: r21DocClearances,
+            lineageClearances: new Map()
+          })
+        ).toBe(true);
+        const thinkingSan = sanitizeMessagesForModelClearance({
+          messages: thinkingTaintMsgs,
+          allowedTiers: ['public'],
+          activeModelId: 'gpt-5-public',
+          docClearances: r21DocClearances,
+          lineageClearances: new Map()
+        });
+        expect(JSON.stringify(thinkingSan.messages)).not.toContain('PARAPHRASED_FROM_THINKING_123');
+
+        // 43d (P0-4): ACP handoff & MCP memory tools suppress paraphrased `stateCard` & `activePlan` on tainted sessions
+        const paraphrasedCard: AnchoredStateCard = {
+          compactionGeneration: 2,
+          slot1_goalAndHardConstraintsRef: ['Ship'],
+          slot2_architecturalConsensus: ['PARAPHRASED_BRIEF_SECRET_R21'],
+          slot3_modifiedFilesLedger: [{ path: 'src/secret-card-only-file.ts', symbolsChanged: ['secretFn'], changeSummary: 'modified secret' }],
+          slot4_ruledOutHypothesesAndFixes: [],
+          slot5_keyUserDirectivesVerbatim: [],
+          slot6_currentActiveFocus: 'PARAPHRASED_FOCUS_R21',
+          slot7_pendingNextSteps: []
+        };
+        const paraphrasedPlan: AgentPlanSnapshot = {
+          agentId: r20Agent.agentId,
+          title: 'PARAPHRASED_PLAN_SECRET_R21',
+          steps: [{ id: 's1', title: 'PARAPHRASED_STEP_SECRET_R21', status: 'in_progress' }],
+          updatedAt: 500
+        };
+        r20Orch.store.upsertAgentPlan(r20Proj.projectId, paraphrasedPlan);
+        const fallbackRes = sanitizeHandoffFallback({
+          messages: multiTurnMsgs,
+          stateCard: paraphrasedCard,
+          workspaceRoot: r21WsDir,
+          engineType: 'acp:codex',
+          docClearances: r21DocClearances,
+          lineageClearances: new Map()
+        });
+        expect(fallbackRes.stateCard).toBeUndefined();
+        expect(JSON.stringify(fallbackRes.messages)).not.toContain('PARAPHRASED_REVENUE_987654');
+
+        const mcpTaintDeps = {
+          orchestrator: r20Orch,
+          getAgentMessages: () => multiTurnMsgs,
+          loadStateCard: async () => paraphrasedCard,
+          getObservedClearances: () => ({ docClearances: r21DocClearances, lineageClearances: new Map() }),
+          resolveEffectiveClearanceTiers: () => ['public'] as import('@fugue/protocol').AccessClearanceTier[]
+        };
+        const mcpTaintScope = {
+          projectId: r20Proj.projectId,
+          agentId: r20Agent.agentId,
+          engineType: 'acp:codex' as const,
+          workspaceRoot: r21WsDir,
+          allowedClearanceTiers: ['public'] as import('@fugue/protocol').AccessClearanceTier[],
+          issuedAt: Date.now(),
+          expiresAt: Date.now() + 60_000
+        };
+        const briefRes = await executeMcpMemoryTool(mcpTaintDeps, mcpTaintScope, 'fugue_get_session_brief', {});
+        expect(briefRes.text).not.toContain('PARAPHRASED_BRIEF_SECRET_R21');
+        expect(briefRes.text).not.toContain('PARAPHRASED_PLAN_SECRET_R21');
+        expect(briefRes.text).not.toContain('PARAPHRASED_STEP_SECRET_R21');
+        const changesRes = await executeMcpMemoryTool(mcpTaintDeps, mcpTaintScope, 'fugue_list_workspace_changes', {});
+        expect(changesRes.text).not.toContain('secret-card-only-file.ts');
+
+        // Also exercise `sanitizeHandoffInputsForEngine` directly against a real SessionHostState
+        const r20HostState = (r20Host as unknown as { state: Parameters<typeof sanitizeHandoffInputsForEngine>[0] }).state;
+        const engineHandoffRes = await sanitizeHandoffInputsForEngine(r20HostState, {
+          projectId: r20Proj.projectId,
+          agentId: r20Agent.agentId,
+          engineType: 'acp:codex',
+          workspaceRoot: r21WsDir,
+          messages: seedR20Messages,
+          stateCard: paraphrasedCard
+        });
+        expect(engineHandoffRes.stateCard).toBeUndefined();
+
+        // 43e (P0-5 + P1-6): Real `NativeRuntimeKernel.runTurnLoop` overflow heal forwards `knowledgeAllowedTiers` into `SessionProjectionCache` AND respects `disableSharedStateCard: true`
+        let ovfCalls = 0;
+        let ovfSavedCards = 0;
+        const ovfCache = new SessionProjectionCache();
+        const ovfKernel = new NativeRuntimeKernel({
+          provider: {
+            family: 'openai-compat',
+            async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+              ovfCalls += 1;
+              if (ovfCalls === 1) {
+                throw new ContextOverflowError(
+                  'maximum context length exceeded (context_length_exceeded)',
+                  400,
+                  '{"error":{"code":"context_length_exceeded"}}'
+                );
+              }
+              if ((req.systemPrompt ?? '').includes('State Card') || req.messages.some((m) => JSON.stringify(m).includes('AnchoredStateCard'))) {
+                yield {
+                  type: 'text_delta',
+                  delta: '{"slot1_goalAndHardConstraintsRef":["Goal"],"slot2_architecturalConsensus":["Ovf"],"slot3_modifiedFilesLedger":[],"slot4_ruledOutHypothesesAndFixes":[],"slot5_keyUserDirectivesVerbatim":[],"slot6_currentActiveFocus":"Ovf focus","slot7_pendingNextSteps":[]}'
+                };
+                yield { type: 'done', stopReason: 'end_turn' };
+                return;
+              }
+              yield { type: 'text_delta', delta: 'Recovered after overflow heal!' };
+              yield { type: 'done', stopReason: 'end_turn' };
+            }
+          },
+          tools: [],
+          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+          anchors: {
+            loadGoalAnchor: async () => undefined,
+            saveGoalAnchor: async () => {},
+            loadStateCard: async () => undefined,
+            saveStateCard: async () => { ovfSavedCards += 1; }
+          }
+        });
+        const ovfPrior: import('@fugue/protocol').CanonicalMessage[] = [
+          { id: 'ovf-u1', role: 'user', turnIndex: 1, createdAt: 1, blocks: [{ type: 'text', text: 'A'.repeat(400) }] },
+          { id: 'ovf-a1', role: 'assistant', turnIndex: 1, createdAt: 2, blocks: [{ type: 'text', text: 'B'.repeat(400) }] },
+          { id: 'ovf-u2', role: 'user', turnIndex: 2, createdAt: 3, blocks: [{ type: 'text', text: 'C'.repeat(400) }] },
+          { id: 'ovf-a2', role: 'assistant', turnIndex: 2, createdAt: 4, blocks: [{ type: 'text', text: 'D'.repeat(400) }] }
+        ];
+        const ovfEvents: EventEnvelope[] = [];
+        for await (const ev of ovfKernel.runTurnLoop({
+          projectId: 'p-ovf',
+          agentId: 'ag-ovf',
+          runId: 'run-ovf',
+          sessionId: 'sess-ovf-r21',
+          workspaceRoot: r21WsDir,
+          model: r20PrivateModel,
+          userPrompt: 'Trigger overflow heal',
+          initialMessages: ovfPrior,
+          knowledgeAllowedTiers: ['public', 'internal', 'confidential'],
+          projectionCache: ovfCache,
+          disableSharedStateCard: true
+        })) {
+          ovfEvents.push(ev);
+        }
+        expect(ovfEvents.some((e) => e.payload.type === 'context.healed')).toBe(true);
+        expect(ovfSavedCards).toBe(0);
+        expect(
+          ovfCache.get(
+            'sess-ovf-r21',
+            r20PrivateModel.effectiveContextLimit,
+            computeClearanceCacheScope('private_local', ['public', 'internal', 'confidential'])
+          )
+        ).toBeDefined();
+        expect(
+          ovfCache.get(
+            'sess-ovf-r21',
+            r20PrivateModel.effectiveContextLimit,
+            computeClearanceCacheScope('private_local', ['public'])
+          )
+        ).toBeUndefined();
+
+        // 43f (P1-5): Deterministic zero-LLM `/compact` suppresses `activePlan` on tainted sessions (even with `shareCrossEngineMemory: true`)
+        r20Orch.store.upsertAgentPlan(r20Proj.projectId, paraphrasedPlan);
+        const r21DetTaintHost = new AgentSessionHost({
+          orchestrator: r20Orch,
+          anchors: r20Anchors,
+          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+          getGeneralPreferences: () => ({
+            ...DEFAULT_GENERAL_USER_PREFERENCES,
+            shareCrossEngineMemory: true
+          })
+        });
+        try {
+          const detTaintSess = (r21DetTaintHost as unknown as {
+            coord: { getOrCreateSession: (id: string) => AgentSessionState };
+          }).coord.getOrCreateSession(r20Agent.agentId);
+          detTaintSess.observedDocClearance.set('doc-r20-secret', 'confidential');
+          const detTaintRes = await r21DetTaintHost.compactSession({
+            projectId: r20Proj.projectId,
+            agentId: r20Agent.agentId
+          });
+          expect(detTaintRes.compacted).toBe(true);
+          const detEvs = r20Orch.store.listAgentEvents(r20Proj.projectId, r20Agent.agentId);
+          const latestDetEv = [...detEvs].reverse().find((e) => e.payload.type === 'context.compacted');
+          expect(JSON.stringify(latestDetEv?.payload ?? {})).not.toContain('PARAPHRASED_PLAN_SECRET_R21');
+          expect(JSON.stringify(latestDetEv?.payload ?? {})).not.toContain('PARAPHRASED_STEP_SECRET_R21');
+        } finally {
+          r21DetTaintHost.close();
+        }
+
+        // 43g (P1-3 + P2-1): `runLegacyDomainSync` bootstraps remote credentials into a fresh `'uninitialized'` vault, skips pushing credentials-less snapshot if still uninitialized, AND does NOT advance revision when conflict retry returns `{ ok: false }`
+        const r21Key = await deriveE2eeKey('r21-legacy-pass');
+        const freshVault = new LocalProviderVault({ dataDir: join(r20Dir, 'r21-fresh-vault') });
+        expect(freshVault.getVaultState()).toBe('uninitialized');
+        const remoteCredEnv = encryptE2eeEnvelope({
+          payload: {
+            credentials: {
+              accounts: {
+                openai: {
+                  provider: 'openai-compat',
+                  providerId: 'openai',
+                  apiKey: 'sk-r21-fresh-bootstrap-key',
+                  updatedAt: 100
+                }
+              }
+            },
+            configuredModels: []
+          },
+          key: r21Key.key,
+          kdfSaltBase64: r21Key.kdfSaltBase64,
+          keyFingerprint: r21Key.keyFingerprint,
+          revision: 1,
+          deviceId: 'dev-src',
+          now: 100
+        });
+        const freshState = new CloudStateStore(join(r20Dir, 'r21-fresh-cloud.json'), 'https://cloud.example.test', () => 200);
+        const freshPushDomains: string[] = [];
+        const freshHttp = {
+          requestJson: async <T,>(req: { path: string; method: string; body?: unknown }): Promise<T> => {
+            if (req.path === '/v1/sync' && req.method === 'GET') {
+              return { items: { providers_and_models: remoteCredEnv } } as unknown as T;
+            }
+            if (req.path === '/v1/sync' && req.method === 'POST') {
+              const body = req.body as { domain: string };
+              freshPushDomains.push(body.domain);
+              return { ok: true, revision: 2 } as unknown as T;
+            }
+            throw new Error(`Unexpected legacy path: ${req.method} ${req.path}`);
+          }
+        } as unknown as CloudHttpClient;
+        const freshSyncRes = await runLegacyDomainSync({
+          stateStore: freshState,
+          httpClient: freshHttp,
+          snapshotCtx: { orchestrator: r20Orch, providerVault: freshVault },
+          outbox: { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() },
+          getUnlockedE2ee: () => ({
+            passphrase: 'r21-legacy-pass',
+            key: r21Key.key,
+            kdfSaltBase64: r21Key.kdfSaltBase64,
+            keyFingerprint: r21Key.keyFingerprint
+          }),
+          setUnlockedE2ee: () => {},
+          setLastError: () => {},
+          buildStatusSnapshot: async () => ({ connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: true, hostRelayEnabled: false, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+        });
+        expect(freshVault.getVaultState()).toBe('ready');
+        expect(freshVault.resolveRawCredentialByAccountId('openai')?.apiKey).toBe('sk-r21-fresh-bootstrap-key');
+        expect(freshSyncRes.syncedDomains).toContain('providers_and_models');
+        expect(freshPushDomains).toContain('providers_and_models');
+
+        // P2-1: Conflict retry returning `{ ok: false }` MUST NOT advance `domainRevisions[domain]` or include domain in `syncedDomains`
+        const conflictFailState = new CloudStateStore(join(r20Dir, 'r21-conflict-fail.json'), 'https://cloud.example.test', () => 300);
+        const remoteConflictEnv = encryptE2eeEnvelope({
+          payload: { skills: [], globalMemory: '' },
+          key: r21Key.key,
+          kdfSaltBase64: r21Key.kdfSaltBase64,
+          keyFingerprint: r21Key.keyFingerprint,
+          revision: 5,
+          deviceId: 'dev-other',
+          now: 300
+        });
+        let skillsPostCount = 0;
+        const conflictFailHttp = {
+          requestJson: async <T,>(req: { path: string; method: string; body?: unknown }): Promise<T> => {
+            if (req.path === '/v1/sync' && req.method === 'GET') {
+              return { items: {} } as unknown as T;
+            }
+            if (req.path === '/v1/sync' && req.method === 'POST') {
+              const body = req.body as { domain: string };
+              if (body.domain === 'skills_and_memory') {
+                skillsPostCount += 1;
+                if (skillsPostCount === 1) {
+                  return { ok: false, conflictEnvelope: remoteConflictEnv } as unknown as T;
+                }
+                return { ok: false, revision: 6 } as unknown as T;
+              }
+              return { ok: true, revision: 1 } as unknown as T;
+            }
+            throw new Error(`Unexpected legacy path: ${req.method} ${req.path}`);
+          }
+        } as unknown as CloudHttpClient;
+        const conflictFailRes = await runLegacyDomainSync({
+          stateStore: conflictFailState,
+          httpClient: conflictFailHttp,
+          snapshotCtx: { orchestrator: r20Orch, providerVault: freshVault },
+          outbox: { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() },
+          getUnlockedE2ee: () => ({
+            passphrase: 'r21-legacy-pass',
+            key: r21Key.key,
+            kdfSaltBase64: r21Key.kdfSaltBase64,
+            keyFingerprint: r21Key.keyFingerprint
+          }),
+          setUnlockedE2ee: () => {},
+          setLastError: () => {},
+          buildStatusSnapshot: async () => ({ connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: true, hostRelayEnabled: false, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+        });
+        expect(skillsPostCount).toBe(2);
+        expect(conflictFailRes.syncedDomains).not.toContain('skills_and_memory');
+        expect(conflictFailState.current.domainRevisions.skills_and_memory).toBeUndefined();
       } finally {
         r20Host.close();
         r20Orch.close();

@@ -1,6 +1,6 @@
 import type { SwarmSessionSnapshot } from '@fugue/protocol';
 import { persistedItemsToChatMessages } from '../helpers/message-hydration';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { ChatTurnMessage } from '../workbench-types';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID } from './types';
@@ -33,13 +33,10 @@ export function toggleSwarmMode(
     return;
   }
   const nextEnabled =
-    enabled !== undefined ? enabled : !Boolean(state.swarmModeByAgent[targetAgentId]);
+    enabled !== undefined ? enabled : !Boolean(ownRecordGet(state.swarmModeByAgent, targetAgentId));
   ctx.setState((prev) => ({
     ...prev,
-    swarmModeByAgent: {
-      ...prev.swarmModeByAgent,
-      [targetAgentId]: nextEnabled
-    }
+    swarmModeByAgent: withOwnRecordValue(prev.swarmModeByAgent, targetAgentId, nextEnabled)
   }));
 }
 
@@ -54,7 +51,7 @@ export async function refreshSwarmSession(
   }
   const agent = state.agents.find((a) => a.agentId === targetAgentId);
   if (!agent) {
-    return state.swarmSessionsByAgent[targetAgentId] ?? null;
+    return ownRecordGet(state.swarmSessionsByAgent, targetAgentId) ?? null;
   }
 
   const client = ctx.getClient();
@@ -67,16 +64,16 @@ export async function refreshSwarmSession(
       ctx.setState((prev) => ({
         ...prev,
         swarmSessionsByAgent: res.swarm
-          ? { ...prev.swarmSessionsByAgent, [agent.agentId]: res.swarm }
+          ? withOwnRecordValue(prev.swarmSessionsByAgent, agent.agentId, res.swarm)
           : omitRecordKey(prev.swarmSessionsByAgent, agent.agentId)
       }));
       return res.swarm;
     } catch {
-      return ctx.getState().swarmSessionsByAgent[targetAgentId] ?? null;
+      return ownRecordGet(ctx.getState().swarmSessionsByAgent, targetAgentId) ?? null;
     }
   }
 
-  return state.swarmSessionsByAgent[targetAgentId] ?? null;
+  return ownRecordGet(state.swarmSessionsByAgent, targetAgentId) ?? null;
 }
 
 export async function stopSwarm(ctx: WorkbenchStoreContext, agentId?: string): Promise<void> {
@@ -85,7 +82,7 @@ export async function stopSwarm(ctx: WorkbenchStoreContext, agentId?: string): P
   if (!targetAgentId) {
     return;
   }
-  const existing = state.swarmSessionsByAgent[targetAgentId];
+  const existing = ownRecordGet(state.swarmSessionsByAgent, targetAgentId);
   const agent = state.agents.find((a) => a.agentId === targetAgentId);
   const projectId = existing?.projectId ?? agent?.projectId;
   if (!projectId) {
@@ -99,7 +96,7 @@ export async function stopSwarm(ctx: WorkbenchStoreContext, agentId?: string): P
       coordinatorAgentId: targetAgentId
     });
     ctx.setState((prev) => {
-      const current = prev.swarmSessionsByAgent[targetAgentId];
+      const current = ownRecordGet(prev.swarmSessionsByAgent, targetAgentId);
       const nextSwarm =
         res.swarm ??
         (current
@@ -117,7 +114,7 @@ export async function stopSwarm(ctx: WorkbenchStoreContext, agentId?: string): P
       return {
         ...prev,
         swarmSessionsByAgent: nextSwarm
-          ? { ...prev.swarmSessionsByAgent, [targetAgentId]: nextSwarm }
+          ? withOwnRecordValue(prev.swarmSessionsByAgent, targetAgentId, nextSwarm)
           : prev.swarmSessionsByAgent
       };
     });
@@ -126,25 +123,22 @@ export async function stopSwarm(ctx: WorkbenchStoreContext, agentId?: string): P
 
   if (existing) {
     ctx.setState((prev) => {
-      const current = prev.swarmSessionsByAgent[targetAgentId];
+      const current = ownRecordGet(prev.swarmSessionsByAgent, targetAgentId);
       if (!current) {
         return prev;
       }
       return {
         ...prev,
-        swarmSessionsByAgent: {
-          ...prev.swarmSessionsByAgent,
-          [targetAgentId]: {
-            ...current,
-            status: 'stopped',
-            workers: current.workers.map((w) =>
-              w.state === 'working' || w.state === 'waiting'
-                ? { ...w, state: 'stopped' as const }
-                : w
-            ),
-            updatedAt: Date.now()
-          }
-        }
+        swarmSessionsByAgent: withOwnRecordValue(prev.swarmSessionsByAgent, targetAgentId, {
+          ...current,
+          status: 'stopped',
+          workers: current.workers.map((w) =>
+            w.state === 'working' || w.state === 'waiting'
+              ? { ...w, state: 'stopped' as const }
+              : w
+          ),
+          updatedAt: Date.now()
+        })
       };
     });
   }
@@ -182,15 +176,16 @@ export async function loadSwarmWorkerMessages(
     const mapped = persistedItemsToChatMessages(res.messages);
     ctx.setState((prev) => ({
       ...prev,
-      swarmWorkerMessagesByAgent: {
-        ...prev.swarmWorkerMessagesByAgent,
-        [cleanWorkerId]: mapped
-      }
+      swarmWorkerMessagesByAgent: withOwnRecordValue(
+        prev.swarmWorkerMessagesByAgent,
+        cleanWorkerId,
+        mapped
+      )
     }));
     return mapped;
   }
 
-  return state.swarmWorkerMessagesByAgent[cleanWorkerId] ?? [];
+  return ownRecordGet(state.swarmWorkerMessagesByAgent, cleanWorkerId) ?? [];
 }
 
 export async function postHumanBoardMessage(

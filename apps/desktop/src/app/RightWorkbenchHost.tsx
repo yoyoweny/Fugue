@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import type { AgentInstanceSummary, ModelProfile, ProjectWorkspace } from '@fugue/protocol';
 import { RightWorkbenchDrawer } from '../components/RightWorkbenchDrawer';
 import type { EffectiveLocale } from '../i18n';
+import { ownRecordGet } from '../state/helpers/preferences-storage';
 import {
   useWorkbenchSelector,
   type WorkbenchState,
@@ -49,14 +50,14 @@ export function RightWorkbenchHost({
   const drawerSlice = useWorkbenchSelector(
     store,
     (s: WorkbenchState) => ({
-      tabs: s.workbenchTabsByAgent[agentId],
-      activeTabId: s.activeWorkbenchTabIdByAgent[agentId],
-      swarmSession: s.swarmSessionsByAgent[agentId],
+      tabs: ownRecordGet(s.workbenchTabsByAgent, agentId),
+      activeTabId: ownRecordGet(s.activeWorkbenchTabIdByAgent, agentId),
+      swarmSession: ownRecordGet(s.swarmSessionsByAgent, agentId),
       swarmWorkerMessagesByAgent: s.swarmWorkerMessagesByAgent,
-      gitDiff: s.workspaceGitDiffByAgent[agentId],
-      fileTree: s.workspaceTreeByAgent[agentId],
-      sideChatMessages: s.sideChatByAgent[agentId],
-      sideChatBusy: Boolean(s.sideChatBusyByAgent[agentId]),
+      gitDiff: ownRecordGet(s.workspaceGitDiffByAgent, agentId),
+      fileTree: ownRecordGet(s.workspaceTreeByAgent, agentId),
+      sideChatMessages: ownRecordGet(s.sideChatByAgent, agentId),
+      sideChatBusy: Boolean(ownRecordGet(s.sideChatBusyByAgent, agentId)),
       inspectorTurns: s.inspectorTurns,
       selectedInspectorTurnId: s.selectedInspectorTurnId,
       compactions: s.compactions,

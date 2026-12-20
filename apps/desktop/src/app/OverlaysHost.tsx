@@ -12,6 +12,7 @@ import { RegisterProjectDialog } from '../components/SetupDialogs';
 import type { EffectiveLocale } from '../i18n';
 import { pickWorkspaceDirectory } from '../services/daemon-client';
 import { isDesktopShell } from '../services/desktop-bridge';
+import { ownRecordGet } from '../state/helpers/preferences-storage';
 import {
   useWorkbenchSelector,
   type LocalePreference,
@@ -121,13 +122,15 @@ export function OverlaysHost({
       activeCitation: s.activeCitation,
       cloudStatus: s.cloudStatus,
       workspaceTree:
-        activeAgent && !isStandaloneActive ? s.workspaceTreeByAgent[activeAgent.agentId] : undefined
+        activeAgent && !isStandaloneActive
+          ? ownRecordGet(s.workspaceTreeByAgent, activeAgent.agentId)
+          : undefined
     }),
     shallowEqualObject
   );
 
   const openDocumentCitation = (docId: string) => {
-    const excerpt = overlaySlice.kbExcerpts[docId];
+    const excerpt = ownRecordGet(overlaySlice.kbExcerpts, docId);
     const firstLine = excerpt?.lines[0]?.lineNumber ?? 1;
     const lastLine = excerpt?.lines[excerpt.lines.length - 1]?.lineNumber ?? firstLine;
     store.openCitation(docId, firstLine, lastLine);

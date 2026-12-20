@@ -6,7 +6,7 @@ import {
   cloneFileAttachments,
   resolveInteractionScopedKey
 } from '../helpers/interaction-and-utils';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, setOwnRecordValue, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { ChatTurnMessage, InspectorTurnTelemetry } from '../workbench-types';
 import { deriveAcpHealthMap } from './acp-slice';
 import type { WorkbenchStoreContext } from './context';
@@ -27,13 +27,14 @@ export function handleRunAndTurnEnvelope(
         agents: prev.agents.map((a) =>
           a.agentId === envelope.agentId ? { ...a, lifecycleState: 'WORKING' } : a
         ),
-        agentActivityById: {
-          ...prev.agentActivityById,
-          [envelope.agentId]: prev.agentActivityById[envelope.agentId] ?? {
+        agentActivityById: withOwnRecordValue(
+          prev.agentActivityById,
+          envelope.agentId,
+          ownRecordGet(prev.agentActivityById, envelope.agentId) ?? {
             phase: 'connecting',
             startedAt: envelope.timestamp
           }
-        }
+        )
       }));
       return true;
     }
@@ -227,13 +228,13 @@ export function handleRunAndTurnEnvelope(
           }
         }
 
-        const pendingForAgent = prev.pendingChoicesByAgent[envelope.agentId] ?? [];
+        const pendingForAgent = ownRecordGet(prev.pendingChoicesByAgent, envelope.agentId) ?? [];
         const remainingChoices = pendingForAgent.filter((c) => c.runId !== envelope.runId);
         const nextResolvedChoices = { ...prev.resolvedChoicesByCallId };
         for (const dangling of pendingForAgent) {
           const scopedKey = resolveInteractionScopedKey(dangling);
-          if (dangling.runId === envelope.runId && !nextResolvedChoices[scopedKey]) {
-            nextResolvedChoices[scopedKey] = {
+          if (dangling.runId === envelope.runId && !ownRecordGet(nextResolvedChoices, scopedKey)) {
+            setOwnRecordValue(nextResolvedChoices, scopedKey, {
               callId: dangling.callId,
               scopedKey,
               runId: dangling.runId,
@@ -245,12 +246,12 @@ export function handleRunAndTurnEnvelope(
               selectedLabels: [],
               cancelled: true,
               resolvedAt: envelope.timestamp
-            };
+            });
           }
         }
         const nextPendingChoicesByAgent =
           remainingChoices.length > 0
-            ? { ...prev.pendingChoicesByAgent, [envelope.agentId]: remainingChoices }
+            ? withOwnRecordValue(prev.pendingChoicesByAgent, envelope.agentId, remainingChoices)
             : omitRecordKey(prev.pendingChoicesByAgent, envelope.agentId);
 
         const isStaleHistorical = ctx.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq);

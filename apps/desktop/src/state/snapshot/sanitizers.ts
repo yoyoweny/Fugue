@@ -71,7 +71,7 @@ export function normalizeStringMap(raw: unknown): Record<string, string> {
   }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof k === 'string' && k.length > 0 && typeof v === 'string') {
+    if (typeof k === 'string' && k.length > 0 && !isUnsafeRecordKey(k) && typeof v === 'string') {
       out[k] = v;
     }
   }
@@ -84,7 +84,14 @@ export function normalizeNumberMap(raw: unknown): Record<string, number> {
   }
   const out: Record<string, number> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof k === 'string' && k.length > 0 && typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+    if (
+      typeof k === 'string' &&
+      k.length > 0 &&
+      !isUnsafeRecordKey(k) &&
+      typeof v === 'number' &&
+      Number.isFinite(v) &&
+      v >= 0
+    ) {
       out[k] = Math.round(v);
     }
   }

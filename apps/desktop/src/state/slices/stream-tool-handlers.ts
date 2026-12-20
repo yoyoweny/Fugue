@@ -4,6 +4,7 @@ import {
   resolveInteractionScopedKey
 } from '../helpers/interaction-and-utils';
 import { coalesceAgentDiffCards, isAssistantChatBubble } from '../helpers/message-hydration';
+import { ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { MultiAgentDiffCard, PendingToolApproval } from '../workbench-types';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID } from './types';
@@ -188,14 +189,11 @@ export function handleToolAndCollabEnvelope(
               ? { ...a, lifecycleState: 'WORKING' }
               : a
           ),
-          agentActivityById: {
-            ...prev.agentActivityById,
-            [envelope.agentId]: {
-              phase: 'tool',
-              toolName: payload.toolName,
-              startedAt: prev.agentActivityById[envelope.agentId]?.startedAt ?? envelope.timestamp
-            }
-          }
+          agentActivityById: withOwnRecordValue(prev.agentActivityById, envelope.agentId, {
+            phase: 'tool',
+            toolName: payload.toolName,
+            startedAt: ownRecordGet(prev.agentActivityById, envelope.agentId)?.startedAt ?? envelope.timestamp
+          })
         };
       });
       return true;
@@ -247,13 +245,10 @@ export function handleToolAndCollabEnvelope(
               ? { ...a, status: !payload.ok ? 'rejected' : 'approved' }
               : a
           ),
-          agentActivityById: {
-            ...prev.agentActivityById,
-            [envelope.agentId]: {
-              phase: 'responding',
-              startedAt: prev.agentActivityById[envelope.agentId]?.startedAt ?? envelope.timestamp
-            }
-          }
+          agentActivityById: withOwnRecordValue(prev.agentActivityById, envelope.agentId, {
+            phase: 'responding',
+            startedAt: ownRecordGet(prev.agentActivityById, envelope.agentId)?.startedAt ?? envelope.timestamp
+          })
         };
       });
       if (payload.diffPreview && payload.filePath) {

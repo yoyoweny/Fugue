@@ -8,6 +8,7 @@ import {
   type CanonicalMessage,
   type ModelTrustDomain
 } from '@fugue/protocol';
+import { sessionHasExceedingClearanceTaint } from '../session/clearance-anchors.js';
 import {
   mergeClearanceTier,
   sanitizeMessagesForModelClearance
@@ -141,7 +142,10 @@ export async function sanitizeHandoffInputsForEngine(
     docClearances,
     lineageClearances
   });
-  const safeCard = params.stateCard
+  const hasTaint = sessionHasExceedingClearanceTaint({
+    messages: params.messages, allowedTiers, docClearances, lineageClearances
+  });
+  const safeCard = params.stateCard && !hasTaint
     ? sanitizeStateCardForClearance(
         params.stateCard, params.workspaceRoot, allowedTiers, docClearances, lineageClearances
       )
@@ -159,7 +163,11 @@ export function sanitizeHandoffFallback(params: {
     messages: params.messages, allowedTiers: tiers, activeModelId: params.engineType,
     docClearances: params.docClearances, lineageClearances: params.lineageClearances
   }).messages;
-  const safeCard = params.stateCard
+  const hasTaint = sessionHasExceedingClearanceTaint({
+    messages: params.messages, allowedTiers: tiers,
+    docClearances: params.docClearances, lineageClearances: params.lineageClearances
+  });
+  const safeCard = params.stateCard && !hasTaint
     ? sanitizeStateCardForClearance(params.stateCard, params.workspaceRoot, tiers, params.docClearances, params.lineageClearances)
     : undefined;
   return { messages: safeMsgs, ...(safeCard !== undefined ? { stateCard: safeCard } : {}) };

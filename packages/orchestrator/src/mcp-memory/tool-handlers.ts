@@ -12,6 +12,7 @@ import type {
   CanonicalMessage
 } from '@fugue/protocol';
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
+import { sessionHasExceedingClearanceTaint } from '../session/clearance-anchors.js';
 import {
   detectExceedingClearanceTier,
   mergeClearanceTier,
@@ -122,13 +123,17 @@ async function loadScopedSessionData(deps: McpMemoryToolDeps, scope: McpMemoryTo
   });
   // P0-1: Collect trusted artifact whitelist ONLY from sanitized tool_result blocks (never user/assistant text).
   const artifactWhitelist = collectSessionArtifactWhitelist(sanitized.messages);
+  const hasTaint = sessionHasExceedingClearanceTaint({
+    messages: rawMessages, allowedTiers, docClearances, lineageClearances
+  });
   return {
     sanitizedMessages: sanitized.messages,
     blockedArtifactIds: sanitized.blockedArtifactIds,
     artifactWhitelist,
     allowedTiers,
     docClearances,
-    lineageClearances
+    lineageClearances,
+    hasTaint
   };
 }
 
@@ -140,27 +145,15 @@ export async function executeMcpMemoryTool(
 ): Promise<McpToolExecutionResult> {
   if (toolName === 'fugue_get_session_brief') {
     const ctx = await loadScopedSessionData(deps, scope);
-    const rawCard = await deps.loadStateCard(scope.projectId, scope.agentId).catch(() => undefined);
+    const rawCard = ctx.hasTaint ? undefined : await deps.loadStateCard(scope.projectId, scope.agentId).catch(() => undefined);
     const serializedCard = rawCard
       ? serializeStateCardJson(
-          sanitizeStateCardForClearance(
-            rawCard,
-            scope.workspaceRoot,
-            ctx.allowedTiers,
-            ctx.docClearances,
-            ctx.lineageClearances
-          ),
+          sanitizeStateCardForClearance(rawCard, scope.workspaceRoot, ctx.allowedTiers, ctx.docClearances, ctx.lineageClearances),
           { workspaceRoot: scope.workspaceRoot, maxBytes: MAX_STATE_CARD_UTF8_BYTES }
         )
       : undefined;
-    const rawPlan = deps.orchestrator.store.getAgentPlan(scope.agentId);
-    const activePlan = sanitizeAgentPlanForMcp(
-      rawPlan,
-      scope.workspaceRoot,
-      ctx.allowedTiers,
-      ctx.docClearances,
-      ctx.lineageClearances
-    );
+    const rawPlan = ctx.hasTaint ? undefined : deps.orchestrator.store.getAgentPlan(scope.agentId);
+    const activePlan = sanitizeAgentPlanForMcp(rawPlan, scope.workspaceRoot, ctx.allowedTiers, ctx.docClearances, ctx.lineageClearances);
     const engineSwitchHistory = extractEngineSwitchHistory(
       ctx.sanitizedMessages,
       serializedCard?.card
@@ -345,15 +338,9 @@ export async function executeMcpMemoryTool(
 
   if (toolName === 'fugue_list_workspace_changes') {
     const ctx = await loadScopedSessionData(deps, scope);
-    const rawCard = await deps.loadStateCard(scope.projectId, scope.agentId).catch(() => undefined);
+    const rawCard = ctx.hasTaint ? undefined : await deps.loadStateCard(scope.projectId, scope.agentId).catch(() => undefined);
     const safeCard = rawCard
-      ? sanitizeStateCardForClearance(
-          rawCard,
-          scope.workspaceRoot,
-          ctx.allowedTiers,
-          ctx.docClearances,
-          ctx.lineageClearances
-        )
+      ? sanitizeStateCardForClearance(rawCard, scope.workspaceRoot, ctx.allowedTiers, ctx.docClearances, ctx.lineageClearances)
       : undefined;
     const allChanges = extractWorkspaceChanges(ctx.sanitizedMessages, scope.workspaceRoot, safeCard);
     const boundedChanges = [];

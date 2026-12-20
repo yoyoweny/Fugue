@@ -4,7 +4,7 @@ import {
   resolveInteractionScopedKey,
   sortInspectorTurnsDesc
 } from '../helpers/interaction-and-utils';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, setOwnRecordValue, withOwnRecordValue } from '../helpers/preferences-storage';
 import {
   isRightPanelTabAllowedForStandalone,
   paneKindToLegacyRightPanelTab
@@ -50,7 +50,7 @@ export function getAgentExecutionMode(
   if (!targetId) {
     return 'build';
   }
-  return state.executionModeByAgent[targetId] ?? 'build';
+  return ownRecordGet(state.executionModeByAgent, targetId) ?? 'build';
 }
 
 export function setAgentExecutionMode(
@@ -64,16 +64,13 @@ export function setAgentExecutionMode(
   }
   const normalized: ExecutionMode = mode === 'plan' ? 'plan' : 'build';
   ctx.setState((prev) => {
-    if (prev.executionModeByAgent[cleanId] === normalized) {
+    if (ownRecordGet(prev.executionModeByAgent, cleanId) === normalized) {
       return prev;
     }
     trackModeSwitched(normalized);
     return {
       ...prev,
-      executionModeByAgent: {
-        ...prev.executionModeByAgent,
-        [cleanId]: normalized
-      }
+      executionModeByAgent: withOwnRecordValue(prev.executionModeByAgent, cleanId, normalized)
     };
   });
 }
@@ -92,8 +89,8 @@ export function selectAgent(ctx: WorkbenchStoreContext, agentId: string): void {
   const isStandalone = agent.projectId === GENERAL_PROJECT_ID;
 
   ctx.setState((prev) => {
-    const existingTabs = prev.workbenchTabsByAgent[agentId] ?? [];
-    const activeDynamicTabId = prev.activeWorkbenchTabIdByAgent[agentId];
+    const existingTabs = ownRecordGet(prev.workbenchTabsByAgent, agentId) ?? [];
+    const activeDynamicTabId = ownRecordGet(prev.activeWorkbenchTabIdByAgent, agentId);
     const activeDynamicTab =
       existingTabs.find((t) => t.id === activeDynamicTabId) ?? existingTabs[0];
 
@@ -105,7 +102,7 @@ export function selectAgent(ctx: WorkbenchStoreContext, agentId: string): void {
       !isRightPanelTabAllowedForStandalone(nextRightTab, agentId, prev.previewUrlByAgent)
     ) {
       nextRightTab = 'side-chat';
-    } else if (nextRightTab === 'swarm' && !prev.swarmSessionsByAgent[agentId]) {
+    } else if (nextRightTab === 'swarm' && !ownRecordGet(prev.swarmSessionsByAgent, agentId)) {
       nextRightTab = isStandalone ? 'inspector' : 'diff';
     }
     return {
@@ -204,13 +201,13 @@ export async function abortActiveRun(ctx: WorkbenchStoreContext, agentId: string
   ctx.batcher.flushNow();
 
   ctx.setState((prev) => {
-    const pendingForAgent = prev.pendingChoicesByAgent[agentId] ?? [];
+    const pendingForAgent = ownRecordGet(prev.pendingChoicesByAgent, agentId) ?? [];
     const nextResolved = { ...prev.resolvedChoicesByCallId };
     const now = Date.now();
     for (const pending of pendingForAgent) {
       const scopedKey = resolveInteractionScopedKey(pending);
-      if (!nextResolved[scopedKey]) {
-        nextResolved[scopedKey] = {
+      if (!ownRecordGet(nextResolved, scopedKey)) {
+        setOwnRecordValue(nextResolved, scopedKey, {
           callId: pending.callId,
           scopedKey,
           runId: pending.runId,
@@ -222,7 +219,7 @@ export async function abortActiveRun(ctx: WorkbenchStoreContext, agentId: string
           selectedLabels: [],
           cancelled: true,
           resolvedAt: now
-        };
+        });
       }
     }
     return {
@@ -278,19 +275,16 @@ export async function approveAgentPlan(
     return;
   }
   ctx.setState((prev) => {
-    const plan = prev.activePlanByAgent[cleanId];
+    const plan = ownRecordGet(prev.activePlanByAgent, cleanId);
     return {
       ...prev,
-      executionModeByAgent: {
-        ...prev.executionModeByAgent,
-        [cleanId]: 'build'
-      },
+      executionModeByAgent: withOwnRecordValue(prev.executionModeByAgent, cleanId, 'build'),
       ...(plan
         ? {
-            activePlanByAgent: {
-              ...prev.activePlanByAgent,
-              [cleanId]: { ...plan, awaitingApproval: false }
-            }
+            activePlanByAgent: withOwnRecordValue(prev.activePlanByAgent, cleanId, {
+              ...plan,
+              awaitingApproval: false
+            })
           }
         : {})
     };

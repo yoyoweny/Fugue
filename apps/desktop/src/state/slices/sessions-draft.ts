@@ -7,6 +7,7 @@ import {
   type WorkspaceIsolationMode
 } from '@fugue/protocol';
 import { resolveActiveThinkingCapability } from '../helpers/model-capabilities';
+import { ownRecordGet } from '../helpers/preferences-storage';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID } from './types';
 
@@ -21,7 +22,7 @@ export function startNewChatDraft(
     projectId && projectId.trim().length > 0 && projectId !== GENERAL_PROJECT_ID
       ? projectId.trim()
       : null;
-  const cachedGit = targetProjectId ? ctx.getState().projectGitById[targetProjectId] : undefined;
+  const cachedGit = targetProjectId ? ownRecordGet(ctx.getState().projectGitById, targetProjectId) : undefined;
 
   ctx.setState((prev) => ({
     ...prev,
@@ -52,7 +53,7 @@ export function setDraftProject(ctx: WorkbenchStoreContext, projectId: string | 
     projectId && projectId.trim().length > 0 && projectId !== GENERAL_PROJECT_ID
       ? projectId.trim()
       : null;
-  const cachedGit = targetProjectId ? ctx.getState().projectGitById[targetProjectId] : undefined;
+  const cachedGit = targetProjectId ? ownRecordGet(ctx.getState().projectGitById, targetProjectId) : undefined;
 
   ctx.setState((prev) => {
     if (!prev.newChatDraft) {
