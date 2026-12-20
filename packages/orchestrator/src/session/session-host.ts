@@ -224,7 +224,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   async listBridgeStatuses(): Promise<BridgeStatusSummary[]> { return this.state.bridgeRegistry.listBridgeStatuses(); }
   private invalidateAgentHandles(agentId: string): void { try { this.orchestrator.store.invalidateEngineHandlesAfterTurn(agentId, 0, this.state.nowFn()); } catch { /* deleted */ } }
   setAgentModelProfile(agentId: string, profile: ModelProfile): void { this.state.agentModelOverrides.set(agentId, profile); this.invalidateAgentHandles(agentId); void this.evictBridgeSessions(agentId); }
-  clearAgentModelProfile(agentId: string): void { if (this.state.agentModelOverrides.delete(agentId)) { this.invalidateAgentHandles(agentId); void this.evictBridgeSessions(agentId); } }
+  clearAgentModelProfile(agentId: string): Promise<void> { if (!this.state.agentModelOverrides.delete(agentId)) return Promise.resolve(); this.invalidateAgentHandles(agentId); return this.evictBridgeSessions(agentId); }
 
   setAgentReasoningEffort(agentId: string, effort: ReasoningEffortLevel | undefined): void {
     if (effort === undefined) {

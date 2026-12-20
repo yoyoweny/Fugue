@@ -112,18 +112,21 @@ function mergeConversationMessageSorted(
 export interface DeltaApplyEventsContext {
   orchestrator: LocalWorkspaceOrchestrator;
   stateStore: CloudStateStore;
+  assertActive?: () => void;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
   onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
 }
 
 async function deleteSyncedStandaloneAgent(
-  ctx: Pick<DeltaApplyEventsContext, 'orchestrator' | 'stateStore' | 'onStandaloneAgentDeleted'>,
+  ctx: Pick<DeltaApplyEventsContext, 'orchestrator' | 'stateStore' | 'assertActive' | 'onStandaloneAgentDeleted'>,
   conversationId: string
 ): Promise<void> {
+  ctx.assertActive?.();
   const existing = ctx.orchestrator.store.getAgent(conversationId);
   if (existing && existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
     await Promise.resolve(ctx.onStandaloneAgentDeleted?.(conversationId)).catch(() => undefined);
+    ctx.assertActive?.();
     ctx.orchestrator.deleteAgent(conversationId);
   }
   ctx.stateStore.current.syncedConversationIds =
@@ -173,15 +176,15 @@ export function canApplyConversationMetaRecord(
 export async function applyRemoteConversationMetaItem(
   ctx: Pick<
     DeltaApplyEventsContext,
-    'orchestrator' | 'stateStore' | 'onStandaloneAgentDeleted' | 'onStandaloneAgentConfigSynced'
+    'orchestrator' | 'stateStore' | 'assertActive' | 'onStandaloneAgentDeleted' | 'onStandaloneAgentConfigSynced'
   >,
   itemKey: string,
   payload: unknown,
   deleted: boolean
 ): Promise<void> {
+  ctx.assertActive?.();
   if (!canApplyConversationMetaRecord(ctx.orchestrator, itemKey, payload, deleted)) return;
   const conversationId = itemKey.trim();
-  const stateMeta = ctx.stateStore.current;
   if (deleted) {
     await deleteSyncedStandaloneAgent(ctx, conversationId);
     return;
@@ -220,6 +223,7 @@ export async function applyRemoteConversationMetaItem(
         ...(normalizedEffort !== undefined ? { reasoningEffort: normalizedEffort } : {})
       })
       .catch(() => undefined);
+    ctx.assertActive?.();
     if (convMeta.archived === true) {
       ctx.orchestrator.store.updateAgentConfig(
         { agentId: conversationId, archived: true },
@@ -252,17 +256,20 @@ export async function applyRemoteConversationMetaItem(
     const effortChanged =
       effectiveEffort !== (existing.reasoningEffort ?? 'default');
     if (prevModelId !== modelId || existing.engineType !== alignedEngine || effortChanged) {
+      ctx.assertActive?.();
       await ctx.onStandaloneAgentConfigSynced?.({
         agentId: conversationId,
         prevModelId,
         nextModelId: modelId,
         reasoningEffort: effectiveEffort
       });
+      ctx.assertActive?.();
     }
   }
 
-  if (!stateMeta.syncedConversationIds.includes(conversationId)) {
-    stateMeta.syncedConversationIds.push(conversationId);
+  const liveMeta = ctx.stateStore.current;
+  if (!liveMeta.syncedConversationIds.includes(conversationId)) {
+    liveMeta.syncedConversationIds.push(conversationId);
   }
 }
 
@@ -271,9 +278,9 @@ export async function applyIncomingConversationEvent(
   record: CloudSyncEventRecord,
   rawPayload: unknown
 ): Promise<void> {
+  ctx.assertActive?.();
   if (ctx.stateStore.hasAppliedEventId(record.eventId)) return;
-  const meta = ctx.stateStore.current;
-  if (record.deviceId === meta.deviceId) {
+  if (record.deviceId === ctx.stateStore.getDeviceId()) {
     ctx.stateStore.markEventAppliedInMemory(record.eventId);
     return;
   }
@@ -310,9 +317,11 @@ export async function applyIncomingConversationEvent(
       agentId: conversationId, projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: fallbackTitle,
       engineType: 'native', modelId, isolationMode: 'shared_tree', lifecycleState: 'WAITING'
     }).catch(() => undefined);
+    ctx.assertActive?.();
   }
   if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
-  if (!meta.syncedConversationIds.includes(conversationId)) meta.syncedConversationIds.push(conversationId);
+  const liveMeta = ctx.stateStore.current;
+  if (!liveMeta.syncedConversationIds.includes(conversationId)) liveMeta.syncedConversationIds.push(conversationId);
 
   const currentMessages = ctx.orchestrator.store.listAgentMessages(conversationId);
   if (currentMessages.some((m) => m.id === messageId)) return;

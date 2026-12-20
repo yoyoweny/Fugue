@@ -77,6 +77,12 @@ export async function handleIncomingRelayFrame(
   }
 
   const deviceId = ctx.stateStore.getDeviceId();
+  const isE2eeStillValid = (expectedFp?: string): boolean => {
+    if (ctx.isClosed?.()) return false;
+    if (!expectedFp) return true;
+    const cur = ctx.getUnlockedE2ee();
+    return Boolean(cur && cur.keyFingerprint === expectedFp);
+  };
 
   if (frame.type === 'relay.ping') {
     if (typeof frame.serverTimeMs === 'number') {
@@ -135,6 +141,7 @@ export async function handleIncomingRelayFrame(
 
     const unlocked = ctx.getUnlockedE2ee();
     if (frame.encryptedPayload) {
+      const expectedFp = unlocked?.keyFingerprint;
       try {
         const decrypted = await decryptE2eeEnvelope<{
           ok: boolean;
@@ -143,25 +150,23 @@ export async function handleIncomingRelayFrame(
         }>({
           envelope: frame.encryptedPayload,
           ...(unlocked
-            ? {
-                passphrase: unlocked.passphrase,
-                cachedKey: {
-                  key: unlocked.key,
-                  kdfSaltBase64: unlocked.kdfSaltBase64
-                }
-              }
+            ? { passphrase: unlocked.passphrase, cachedKey: { key: unlocked.key, kdfSaltBase64: unlocked.kdfSaltBase64 } }
             : {})
         });
+        if (!isE2eeStillValid(expectedFp)) {
+          pending.reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay session closed or locked during response decrypt.'));
+          return;
+        }
         if (!decrypted.payload.ok) {
-          pending.reject(
-            new OrchestratorValidationError(
-              decrypted.payload.error?.message ?? 'Remote Host Node RPC failed.'
-            )
-          );
+          pending.reject(new OrchestratorValidationError(decrypted.payload.error?.message ?? 'Remote Host Node RPC failed.'));
           return;
         }
         pending.resolve(decrypted.payload.result);
       } catch (err) {
+        if (!isE2eeStillValid(expectedFp)) {
+          pending.reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay session closed or locked during response decrypt.'));
+          return;
+        }
         pending.reject(err instanceof Error ? err : new Error(String(err)));
       }
       return;
@@ -193,25 +198,17 @@ export async function handleIncomingRelayFrame(
       return;
     }
     const unlocked = ctx.getUnlockedE2ee();
+    const expectedFp = frame.encryptedPayload ? unlocked?.keyFingerprint : undefined;
     let envelope: EventEnvelope | undefined;
     if (frame.encryptedPayload) {
-      if (!unlocked) {
-        return;
-      }
+      if (!unlocked) return;
       try {
-        const decrypted = await decryptE2eeEnvelope<
-          EventEnvelope | { envelope?: EventEnvelope }
-        >({
+        const decrypted = await decryptE2eeEnvelope<EventEnvelope | { envelope?: EventEnvelope }>({
           envelope: frame.encryptedPayload,
           passphrase: unlocked.passphrase,
-          cachedKey: {
-            key: unlocked.key,
-            kdfSaltBase64: unlocked.kdfSaltBase64
-          }
+          cachedKey: { key: unlocked.key, kdfSaltBase64: unlocked.kdfSaltBase64 }
         });
-        if (ctx.isClosed?.()) {
-          return;
-        }
+        if (!isE2eeStillValid(expectedFp)) return;
         const unwrapped = decrypted.payload;
         envelope =
           isRecord(unwrapped) && isRecord((unwrapped as { envelope?: unknown }).envelope)
@@ -225,7 +222,7 @@ export async function handleIncomingRelayFrame(
     } else {
       return;
     }
-    if (envelope && !ctx.isClosed?.()) {
+    if (envelope && isE2eeStillValid(expectedFp)) {
       ctx.onRemoteRelayEvent?.(frame.sourceDeviceId, envelope);
     }
     return;
@@ -236,13 +233,18 @@ export async function handleIncomingRelayFrame(
       return;
     }
     const unlocked = ctx.getUnlockedE2ee();
+    const expectedFp = frame.encryptedPayload ? unlocked?.keyFingerprint : undefined;
+    const isHostRpcAuthorized = (): boolean =>
+      isE2eeStillValid(expectedFp) && ctx.stateStore.isHostRelayEnabled();
     const sendResponse = (payload: {
       ok: boolean;
       result?: unknown;
       error?: { code: number; message: string };
     }): void => {
+      if (ctx.isClosed?.()) return;
       try {
         if (frame.encryptedPayload && unlocked) {
+          if (!isE2eeStillValid(expectedFp)) return;
           ctx.sendRelayFrame({
             type: 'relay.rpc_response',
             requestId: frame.requestId,
@@ -304,33 +306,17 @@ export async function handleIncomingRelayFrame(
         return;
       }
       try {
-        const decrypted = await decryptE2eeEnvelope<{
-          method?: unknown;
-          params?: unknown;
-        }>({
+        const decrypted = await decryptE2eeEnvelope<{ method?: unknown; params?: unknown }>({
           envelope: frame.encryptedPayload,
           passphrase: unlocked.passphrase,
-          cachedKey: {
-            key: unlocked.key,
-            kdfSaltBase64: unlocked.kdfSaltBase64
-          }
+          cachedKey: { key: unlocked.key, kdfSaltBase64: unlocked.kdfSaltBase64 }
         });
-        if (ctx.isClosed?.()) {
-          return;
-        }
+        if (!isHostRpcAuthorized()) return;
         method = decrypted.payload?.method;
         rpcParams = isRecord(decrypted.payload?.params) ? decrypted.payload.params : {};
       } catch (err) {
-        if (ctx.isClosed?.()) {
-          return;
-        }
-        sendResponse({
-          ok: false,
-          error: {
-            code: -32003,
-            message: err instanceof Error ? err.message : String(err)
-          }
-        });
+        if (!isHostRpcAuthorized()) return;
+        sendResponse({ ok: false, error: { code: -32003, message: err instanceof Error ? err.message : String(err) } });
         return;
       }
     }
@@ -372,26 +358,14 @@ export async function handleIncomingRelayFrame(
       return;
     }
 
-    if (ctx.isClosed?.()) {
-      return;
-    }
+    if (!isHostRpcAuthorized()) return;
     try {
       const result = await dispatchLocalRpc(cleanMethod, rpcParams);
-      if (ctx.isClosed?.()) {
-        return;
-      }
+      if (!isHostRpcAuthorized()) return;
       sendResponse({ ok: true, result });
     } catch (err) {
-      if (ctx.isClosed?.()) {
-        return;
-      }
-      sendResponse({
-        ok: false,
-        error: {
-          code: -32000,
-          message: err instanceof Error ? err.message : String(err)
-        }
-      });
+      if (!isHostRpcAuthorized()) return;
+      sendResponse({ ok: false, error: { code: -32000, message: err instanceof Error ? err.message : String(err) } });
     }
   }
 }

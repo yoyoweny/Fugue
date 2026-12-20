@@ -167,12 +167,14 @@ export async function applyRemoteConversationStateItem(
     anchors?: CloudStateCardAnchorAccess;
     knowledge?: CloudKnowledgeClearanceReader;
     stateStore: CloudStateStore;
+    assertActive?: () => void;
   },
   itemKey: string,
   payload: unknown,
   deleted: boolean,
   incomingStamp?: LwwVersionStamp
 ): Promise<void> {
+  ctx.assertActive?.();
   if (!ctx.anchors?.saveStateCard) return;
   const generalProj = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
   if (!generalProj) return;
@@ -180,51 +182,47 @@ export async function applyRemoteConversationStateItem(
   if (!parsedKey) return;
   const { conversationId, section } = parsedKey;
   const existingAgent = ctx.orchestrator.store.getAgent(conversationId);
-  if (existingAgent && existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
-    return;
-  }
+  if (existingAgent && existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
 
-  const meta = ctx.stateStore.current;
   const wholeComposite = itemCompositeKey('conversation_state', `card:${conversationId}`);
   const stamp: LwwVersionStamp = incomingStamp ?? {
     calibratedTsMs: ctx.stateStore.calibratedNowMs(),
-    deviceId: meta.deviceId
+    deviceId: ctx.stateStore.getDeviceId()
   };
 
   try {
     await withStateCardLock(GENERAL_WORKSPACE_PROJECT_ID, conversationId, async () => {
+      ctx.assertActive?.();
       if (deleted && !section) {
-        const existing = await ctx.anchors
-          ?.loadStateCard?.(GENERAL_WORKSPACE_PROJECT_ID, conversationId)
-          .catch(() => undefined);
+        const existing = await ctx.anchors?.loadStateCard?.(GENERAL_WORKSPACE_PROJECT_ID, conversationId).catch(() => undefined);
+        ctx.assertActive?.();
+        const curMeta = ctx.stateStore.current;
         let merged = existing ?? emptyAnchoredStateCard();
         let keptNewerSection = false;
         for (const sec of ALL_STATE_CARD_SECTIONS) {
           const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
-          const secStamp = meta.itemVersions[secKey];
-          if (secStamp && compareLwwTimestamps(stamp, secStamp) <= 0) {
-            keptNewerSection = true;
-            continue;
-          }
+          const secStamp = curMeta.itemVersions[secKey];
+          if (secStamp && compareLwwTimestamps(stamp, secStamp) <= 0) { keptNewerSection = true; continue; }
           merged = clearCardSection(merged, sec);
           if (sec === 'focus') delete merged.topicCue;
-          meta.itemVersions[secKey] = stamp;
-          delete meta.itemDigests[secKey];
+          curMeta.itemVersions[secKey] = stamp;
+          delete curMeta.itemDigests[secKey];
         }
-        const prevWhole = meta.itemVersions[wholeComposite];
-        if (!prevWhole || compareLwwTimestamps(stamp, prevWhole) > 0) {
-          meta.itemVersions[wholeComposite] = stamp;
-        }
+        const prevWhole = curMeta.itemVersions[wholeComposite];
+        if (!prevWhole || compareLwwTimestamps(stamp, prevWhole) > 0) curMeta.itemVersions[wholeComposite] = stamp;
         if (keptNewerSection && existing) {
           const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
+          ctx.assertActive?.();
           const normalized = sanitizeStateCardForCloudSync(merged, generalProj.workspaceRoot, clearance);
           await ctx.anchors!.saveStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId, normalized);
-          meta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
+          ctx.assertActive?.();
+          ctx.stateStore.current.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
         } else {
           if (ctx.anchors?.deleteStateCard) {
             await ctx.anchors.deleteStateCard(GENERAL_WORKSPACE_PROJECT_ID, conversationId).catch(() => undefined);
+            ctx.assertActive?.();
           }
-          delete meta.itemDigests[wholeComposite];
+          delete ctx.stateStore.current.itemDigests[wholeComposite];
         }
         return;
       }
@@ -232,8 +230,11 @@ export async function applyRemoteConversationStateItem(
       const existing =
         (await ctx.anchors?.loadStateCard?.(GENERAL_WORKSPACE_PROJECT_ID, conversationId).catch(() => undefined)) ??
         emptyAnchoredStateCard();
+      ctx.assertActive?.();
 
+      const mergeMeta = ctx.stateStore.current;
       let mergedRaw: AnchoredStateCard = existing;
+      const updatedWholeSections: StateCardSectionName[] = [];
       if (section) {
         if (!shouldAcceptConversationStateTimestamp(ctx.stateStore, itemKey, stamp)) return;
         if (deleted) {
@@ -247,83 +248,58 @@ export async function applyRemoteConversationStateItem(
           );
         }
       } else if (isRecord(payload)) {
-        const incomingCard = (
-          'card' in payload && isRecord(payload.card) ? payload.card : payload
-        ) as Partial<AnchoredStateCard>;
-        const focusSecKey = itemCompositeKey('conversation_state', `card:${conversationId}:focus`);
-        const focusSecStamp = meta.itemVersions[focusSecKey];
+        const incomingCard = ('card' in payload && isRecord(payload.card) ? payload.card : payload) as Partial<AnchoredStateCard>;
+        const focusSecStamp = mergeMeta.itemVersions[itemCompositeKey('conversation_state', `card:${conversationId}:focus`)];
         const canUpdateTopicCue = !focusSecStamp || compareLwwTimestamps(stamp, focusSecStamp) > 0;
         mergedRaw = {
           ...existing,
           compactionGeneration: Math.max(
             existing.compactionGeneration,
-            typeof incomingCard.compactionGeneration === 'number' &&
-              Number.isInteger(incomingCard.compactionGeneration) &&
-              incomingCard.compactionGeneration >= 0
-              ? incomingCard.compactionGeneration
-              : 0
+            typeof incomingCard.compactionGeneration === 'number' && Number.isInteger(incomingCard.compactionGeneration) && incomingCard.compactionGeneration >= 0
+              ? incomingCard.compactionGeneration : 0
           ),
-          ...(typeof incomingCard.coveredThroughTurn === 'number' &&
-          incomingCard.coveredThroughTurn > (existing.coveredThroughTurn ?? 0)
-            ? { coveredThroughTurn: incomingCard.coveredThroughTurn }
-            : {})
+          ...(typeof incomingCard.coveredThroughTurn === 'number' && incomingCard.coveredThroughTurn > (existing.coveredThroughTurn ?? 0)
+            ? { coveredThroughTurn: incomingCard.coveredThroughTurn } : {})
         };
         if (canUpdateTopicCue) {
-          if (typeof incomingCard.topicCue === 'string' && incomingCard.topicCue.trim().length > 0) {
-            mergedRaw.topicCue = incomingCard.topicCue;
-          } else {
-            delete mergedRaw.topicCue;
-          }
+          if (typeof incomingCard.topicCue === 'string' && incomingCard.topicCue.trim().length > 0) mergedRaw.topicCue = incomingCard.topicCue;
+          else delete mergedRaw.topicCue;
         }
         for (const sec of ALL_STATE_CARD_SECTIONS) {
           const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
-          const secStamp = meta.itemVersions[secKey];
-          if (secStamp && compareLwwTimestamps(stamp, secStamp) <= 0) {
-            continue;
-          }
+          const secStamp = mergeMeta.itemVersions[secKey];
+          if (secStamp && compareLwwTimestamps(stamp, secStamp) <= 0) continue;
           const incomingSec = readSectionFromPartialCard(incomingCard, sec);
           if (incomingSec.present && isValidSectionValue(sec, incomingSec.value)) {
             mergedRaw = applySectionPatchToCard(mergedRaw, sec, incomingSec.value);
-            meta.itemVersions[secKey] = stamp;
+            updatedWholeSections.push(sec);
           }
         }
       }
 
       const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
-      const normalized = sanitizeStateCardForCloudSync(
-        mergedRaw,
-        generalProj.workspaceRoot,
-        clearance
-      );
+      ctx.assertActive?.();
+      const normalized = sanitizeStateCardForCloudSync(mergedRaw, generalProj.workspaceRoot, clearance);
       await ctx.anchors!.saveStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId, normalized);
+      ctx.assertActive?.();
 
-      // Keep whole-card digest aligned after ANY whole or section merge so
-      // `enqueueLocalStateDiffs` never echo-pushes the merged card back in a loop.
-      // Only update `itemVersions[wholeComposite]` for whole-card writes so older
-      // whole-cards carrying other missing sections can still merge per-section LWW.
-      meta.itemDigests[wholeComposite] = computePayloadDigest({
-        conversationId,
-        card: normalized
-      });
+      const postMeta = ctx.stateStore.current;
+      postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
       if (section) {
         const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${section}`);
-        meta.itemVersions[secKey] = stamp;
-        meta.itemDigests[secKey] = computePayloadDigest({
-          conversationId,
-          value: getCardSectionValue(normalized, section)
-        });
+        postMeta.itemVersions[secKey] = stamp;
+        postMeta.itemDigests[secKey] = computePayloadDigest({ conversationId, value: getCardSectionValue(normalized, section) });
       } else {
-        const prevWholeStamp = meta.itemVersions[wholeComposite];
-        if (!prevWholeStamp || compareLwwTimestamps(stamp, prevWholeStamp) > 0) {
-          meta.itemVersions[wholeComposite] = stamp;
+        for (const sec of updatedWholeSections) {
+          postMeta.itemVersions[itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`)] = stamp;
         }
+        const prevWholeStamp = postMeta.itemVersions[wholeComposite];
+        if (!prevWholeStamp || compareLwwTimestamps(stamp, prevWholeStamp) > 0) postMeta.itemVersions[wholeComposite] = stamp;
       }
     });
   } catch (err) {
-    console.warn(
-      `[cloud-sync] Skipped malformed conversation_state for "${itemKey}":`,
-      err instanceof Error ? err.message : String(err)
-    );
+    if (err instanceof Error && (err.message.includes('CLOUD_CLOSED') || err.message.includes('E2EE_LOCKED'))) throw err;
+    console.warn(`[cloud-sync] Skipped malformed conversation_state for "${itemKey}":`, err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -332,29 +308,26 @@ export async function applyRemoteConversationPlanItem(
     orchestrator: LocalWorkspaceOrchestrator;
     knowledge?: CloudKnowledgeClearanceReader;
     stateStore: CloudStateStore;
+    assertActive?: () => void;
   },
   itemKey: string,
   payload: unknown,
   deleted: boolean
 ): Promise<void> {
+  ctx.assertActive?.();
   const generalProj = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
   if (!generalProj) return;
   const conversationId = parseConversationPlanItemKey(itemKey);
   if (!conversationId) return;
   const existingAgent = ctx.orchestrator.store.getAgent(conversationId);
-  if (!existingAgent || existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
-    return;
-  }
+  if (!existingAgent || existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
 
   try {
     const composite = itemCompositeKey('conversation_plan', `plan:${conversationId}`);
     if (deleted) {
-      const cleared: AgentPlanSnapshot = {
-        agentId: conversationId,
-        steps: [],
-        updatedAt: ctx.stateStore.calibratedNowMs()
-      };
-      ctx.orchestrator.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, cleared);
+      ctx.orchestrator.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, {
+        agentId: conversationId, steps: [], updatedAt: ctx.stateStore.calibratedNowMs()
+      });
       delete ctx.stateStore.current.itemDigests[composite];
       return;
     }
@@ -364,31 +337,24 @@ export async function applyRemoteConversationPlanItem(
     if (!Array.isArray(candidate.steps)) return;
 
     const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
+    ctx.assertActive?.();
     const normalized = sanitizePlanForCloudSync(
       {
         agentId: conversationId,
         ...(typeof candidate.title === 'string' ? { title: candidate.title } : {}),
-        ...(typeof candidate.awaitingApproval === 'boolean'
-          ? { awaitingApproval: candidate.awaitingApproval }
-          : {}),
+        ...(typeof candidate.awaitingApproval === 'boolean' ? { awaitingApproval: candidate.awaitingApproval } : {}),
         steps: candidate.steps as AgentPlanStep[],
         updatedAt:
           typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
-            ? candidate.updatedAt
-            : ctx.stateStore.calibratedNowMs()
+            ? candidate.updatedAt : ctx.stateStore.calibratedNowMs()
       },
       generalProj.workspaceRoot,
       clearance
     );
     ctx.orchestrator.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, normalized);
-    ctx.stateStore.current.itemDigests[composite] = computePayloadDigest({
-      conversationId,
-      plan: normalized
-    });
+    ctx.stateStore.current.itemDigests[composite] = computePayloadDigest({ conversationId, plan: normalized });
   } catch (err) {
-    console.warn(
-      `[cloud-sync] Skipped malformed conversation_plan for "${itemKey}":`,
-      err instanceof Error ? err.message : String(err)
-    );
+    if (err instanceof Error && (err.message.includes('CLOUD_CLOSED') || err.message.includes('E2EE_LOCKED'))) throw err;
+    console.warn(`[cloud-sync] Skipped malformed conversation_plan for "${itemKey}":`, err instanceof Error ? err.message : String(err));
   }
 }

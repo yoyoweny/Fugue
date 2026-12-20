@@ -1,37 +1,17 @@
 import {
-  isValidAgentEngineType,
-  type AgentInstanceSummary,
-  type CanonicalMessage,
-  type CloudSyncDomain,
-  type ContentBlock,
-  type ExecutionPermissionPolicy,
-  type GeneralUserPreferences,
-  type MessageOriginEngineType,
-  type ProviderModelConfigItem
+  isValidAgentEngineType, type AgentInstanceSummary, type CanonicalMessage, type CloudSyncDomain,
+  type ContentBlock, type MessageOriginEngineType, type ProviderModelConfigItem
 } from '@fugue/protocol';
-import {
-  GENERAL_WORKSPACE_PROJECT_ID,
-  type LocalWorkspaceOrchestrator
-} from '../orchestrator.js';
+import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import { isTurnAdvancingUserMessage } from './delta-apply-events.js';
-import {
-  extractStrictPreferencePatch,
-  validateStrictRemoteModelConfig
-} from './delta-apply-items-validation.js';
-import {
-  auditConversationForCloudSync,
-  sanitizeRemoteHandoffSummary
-} from './delta-clearance.js';
+import { extractStrictPreferencePatch, validateStrictRemoteModelConfig } from './delta-apply-items-validation.js';
+import { auditConversationForCloudSync, sanitizeRemoteHandoffSummary } from './delta-clearance.js';
 import { isSafeCloudPathSegment, loadCloudClearanceMaps } from './delta-state-plan-validation.js';
 import { stripCanonicalMessagesForSync } from './e2ee-helpers.js';
-import {
-  isRecord,
-  type CloudKnowledgeClearanceReader,
-  type StandaloneSyncedAgentRecord
-} from './types.js';
+import { isRecord, type CloudKnowledgeClearanceReader, type StandaloneSyncedAgentRecord } from './types.js';
 
 export interface LegacyDomainSnapshotContext {
   orchestrator: LocalWorkspaceOrchestrator;
@@ -41,6 +21,7 @@ export interface LegacyDomainSnapshotContext {
   knowledge?: CloudKnowledgeClearanceReader;
   activeStandaloneRunText?: ReadonlyMap<string, { agentId: string; text: string }>;
   isAgentRunActive?: (agentId: string) => boolean;
+  assertActive?: () => void;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
   onProviderCredentialSynced?: (accountId: string, deleted: boolean) => void;
@@ -139,26 +120,20 @@ export async function captureDomainSnapshot(
       return { skills: [], globalMemory: '' };
     }
     const listed = await ctx.skillsManager.listSkills({ scope: 'global' });
+    ctx.assertActive?.();
     const detailedSkills = [];
     for (const summary of listed.skills) {
-      const detail = await ctx.skillsManager
-        .getSkill({ id: summary.id })
-        .then((r) => r.skill)
-        .catch(() => undefined);
+      ctx.assertActive?.();
+      const detail = await ctx.skillsManager.getSkill({ id: summary.id }).then((r) => r.skill).catch(() => undefined);
+      ctx.assertActive?.();
       if (detail) {
         detailedSkills.push({
-          slug: detail.slug,
-          name: detail.name,
-          description: detail.description,
-          enabled: detail.enabled,
-          content: detail.content
+          slug: detail.slug, name: detail.name, description: detail.description,
+          enabled: detail.enabled, content: detail.content
         });
       }
     }
-    return {
-      skills: detailedSkills,
-      globalMemory: listed.globalMemory
-    };
+    return { skills: detailedSkills, globalMemory: listed.globalMemory };
   }
 
   if (domain === 'preferences') {
@@ -170,6 +145,7 @@ export async function captureDomainSnapshot(
 
   // domain === 'standalone_sessions'
   const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
+  ctx.assertActive?.();
   const standaloneAgents = ctx.orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
   const sessions: StandaloneSyncedAgentRecord[] = [];
   for (const agent of standaloneAgents) {
@@ -220,54 +196,52 @@ export async function applyDomainSnapshot(
   domain: CloudSyncDomain,
   rawPayload: unknown
 ): Promise<void> {
-  if (!isRecord(rawPayload)) {
-    return;
-  }
+  ctx.assertActive?.();
+  if (!isRecord(rawPayload)) return;
 
   if (domain === 'providers_and_models') {
     if (isRecord(rawPayload.credentials)) {
+      ctx.assertActive?.();
       await ctx.providerVault.importSyncCredentials(rawPayload.credentials as { accounts?: Record<string, unknown> });
+      ctx.assertActive?.();
       ctx.onProviderCredentialSynced?.('*', false);
     }
     if (ctx.runtimeSettings && Array.isArray(rawPayload.configuredModels)) {
       for (const item of rawPayload.configuredModels) {
+        ctx.assertActive?.();
         const normalizedModel = validateStrictRemoteModelConfig(item);
         if (normalizedModel) {
-          const saved = await ctx.runtimeSettings
-            .upsertConfiguredModel(normalizedModel)
-            .catch(() => undefined);
+          const saved = await ctx.runtimeSettings.upsertConfiguredModel(normalizedModel).catch(() => undefined);
+          ctx.assertActive?.();
           if (saved) {
             await ctx.onModelConfigSynced?.(saved, false);
+            ctx.assertActive?.();
           }
         }
       }
     }
     if (ctx.runtimeSettings && isRecord(rawPayload.embeddingConfig)) {
-      const strictEmb = extractStrictPreferencePatch('embedding', {
-        embeddingConfig: rawPayload.embeddingConfig
-      });
+      ctx.assertActive?.();
+      const strictEmb = extractStrictPreferencePatch('embedding', { embeddingConfig: rawPayload.embeddingConfig });
       if (strictEmb?.embeddingPatch) {
         const emb = strictEmb.embeddingPatch;
         await ctx.runtimeSettings
           .updateEmbeddingConfig({
-            mode: emb.mode,
-            baseUrl: emb.baseUrl ?? null,
-            model: emb.model ?? null,
-            credentialProviderId: emb.credentialProviderId ?? null,
-            dimensions: emb.dimensions ?? null
+            mode: emb.mode, baseUrl: emb.baseUrl ?? null, model: emb.model ?? null,
+            credentialProviderId: emb.credentialProviderId ?? null, dimensions: emb.dimensions ?? null
           })
           .catch(() => undefined);
+        ctx.assertActive?.();
       }
     }
     return;
   }
 
   if (domain === 'skills_and_memory') {
-    if (!ctx.skillsManager) {
-      return;
-    }
+    if (!ctx.skillsManager) return;
     if (Array.isArray(rawPayload.skills)) {
       for (const sk of rawPayload.skills) {
+        ctx.assertActive?.();
         if (isRecord(sk) && typeof sk.name === 'string' && typeof sk.content === 'string') {
           await ctx.skillsManager
             .upsertSkill({
@@ -279,18 +253,17 @@ export async function applyDomainSnapshot(
               content: sk.content
             })
             .catch(() => undefined);
+          ctx.assertActive?.();
         }
       }
     }
     if (typeof rawPayload.globalMemory === 'string' && rawPayload.globalMemory.trim().length > 0) {
+      ctx.assertActive?.();
       const localMem = await ctx.skillsManager.readMemory('global');
+      ctx.assertActive?.();
       if (localMem.trim().length === 0 || localMem !== rawPayload.globalMemory) {
-        await ctx.skillsManager
-          .updateMemory({
-            scope: 'global',
-            content: rawPayload.globalMemory
-          })
-          .catch(() => undefined);
+        await ctx.skillsManager.updateMemory({ scope: 'global', content: rawPayload.globalMemory }).catch(() => undefined);
+        ctx.assertActive?.();
       }
     }
     return;
@@ -302,68 +275,57 @@ export async function applyDomainSnapshot(
         ? extractStrictPreferencePatch('general', rawPayload.generalPreferences)
         : null;
     if (ctx.runtimeSettings && generalValid?.generalPatch) {
+      ctx.assertActive?.();
       await ctx.runtimeSettings.updateGeneralPreferences(generalValid.generalPatch).catch(() => undefined);
+      ctx.assertActive?.();
     }
     const permValid =
       ctx.runtimeSettings && isRecord(rawPayload.permissionPolicy)
         ? extractStrictPreferencePatch('permissions', rawPayload.permissionPolicy)
         : null;
     if (ctx.runtimeSettings && permValid?.permissionPatch) {
+      ctx.assertActive?.();
       await ctx.runtimeSettings.updatePermissionPolicy(permValid.permissionPatch).catch(() => undefined);
+      ctx.assertActive?.();
     }
     return;
   }
 
   // domain === 'standalone_sessions'
-  if (
-    Array.isArray(rawPayload.sessions) &&
-    ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)
-  ) {
+  if (Array.isArray(rawPayload.sessions) && ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) {
     for (const entry of rawPayload.sessions) {
-      if (!isRecord(entry) || !isRecord(entry.agent) || !Array.isArray(entry.messages)) {
-        continue;
-      }
+      ctx.assertActive?.();
+      if (!isRecord(entry) || !isRecord(entry.agent) || !Array.isArray(entry.messages)) continue;
       const remoteAgent = entry.agent as unknown as AgentInstanceSummary;
       const remoteMessages = entry.messages as CanonicalMessage[];
       const cleanAgentId = typeof remoteAgent.agentId === 'string' ? remoteAgent.agentId.trim() : '';
-      const rawEngineType =
-        typeof remoteAgent.engineType === 'string' ? remoteAgent.engineType.trim() : 'native';
+      const rawEngineType = typeof remoteAgent.engineType === 'string' ? remoteAgent.engineType.trim() : 'native';
       if (
         !isSafeCloudPathSegment(cleanAgentId) ||
         !isValidAgentEngineType(rawEngineType) ||
         typeof remoteAgent.displayName !== 'string' ||
         typeof remoteAgent.modelId !== 'string'
-      ) {
-        continue;
-      }
+      ) continue;
       const existing = ctx.orchestrator.store.getAgent(cleanAgentId);
-      if (existing && existing.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
-        continue;
-      }
+      if (existing && existing.projectId !== GENERAL_WORKSPACE_PROJECT_ID) continue;
       if (!existing) {
         await ctx.orchestrator
           .createAgent({
-            agentId: cleanAgentId,
-            projectId: GENERAL_WORKSPACE_PROJECT_ID,
-            displayName: remoteAgent.displayName,
-            engineType: rawEngineType,
-            modelId: remoteAgent.modelId,
-            isolationMode: 'shared_tree',
-            lifecycleState: 'WAITING',
-            ...(remoteAgent.reasoningEffort !== undefined
-              ? { reasoningEffort: remoteAgent.reasoningEffort }
-              : {}),
-            ...(remoteAgent.permissionMode !== undefined
-              ? { permissionMode: remoteAgent.permissionMode }
-              : {})
+            agentId: cleanAgentId, projectId: GENERAL_WORKSPACE_PROJECT_ID,
+            displayName: remoteAgent.displayName, engineType: rawEngineType, modelId: remoteAgent.modelId,
+            isolationMode: 'shared_tree', lifecycleState: 'WAITING',
+            ...(remoteAgent.reasoningEffort !== undefined ? { reasoningEffort: remoteAgent.reasoningEffort } : {}),
+            ...(remoteAgent.permissionMode !== undefined ? { permissionMode: remoteAgent.permissionMode } : {})
           })
           .catch(() => undefined);
+        ctx.assertActive?.();
         if (typeof remoteAgent.archivedAt === 'number' && Number.isFinite(remoteAgent.archivedAt)) {
           try {
             ctx.orchestrator.store.updateAgentConfig({ agentId: cleanAgentId, archived: true }, remoteAgent.archivedAt);
           } catch { /* Ignore invalid archivedAt update from malformed legacy snapshot. */ }
         }
       }
+      ctx.assertActive?.();
       const sanitizedRemote = sanitizeRemoteLegacyMessages(remoteMessages);
       const localMessages = ctx.orchestrator.store.listAgentMessages(cleanAgentId);
       if (
@@ -376,20 +338,15 @@ export async function applyDomainSnapshot(
           ? (() => {
               let turnCursor = 0;
               return sanitizedRemote.map((m) => {
-                if (isTurnAdvancingUserMessage(m)) {
-                  turnCursor += 1;
-                } else if (turnCursor === 0) {
-                  turnCursor = 1;
-                }
+                if (isTurnAdvancingUserMessage(m)) turnCursor += 1;
+                else if (turnCursor === 0) turnCursor = 1;
                 return { ...m, turnIndex: turnCursor };
               });
             })()
           : sanitizedRemote;
         ctx.orchestrator.store.replaceAgentMessages({
-          projectId: GENERAL_WORKSPACE_PROJECT_ID,
-          agentId: cleanAgentId,
-          messages: normalizedRemote,
-          modelId: remoteAgent.modelId
+          projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: cleanAgentId,
+          messages: normalizedRemote, modelId: remoteAgent.modelId
         });
         ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(cleanAgentId, 0, Date.now());
         ctx.onStandaloneSessionSynced?.(cleanAgentId, normalizedRemote);

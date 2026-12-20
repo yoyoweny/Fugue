@@ -118,7 +118,6 @@ export function stageConversationEvent(
 
 export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promise<void> {
   const { orchestrator, providerVault, runtimeSettings, skillsManager, stateStore, outbox } = ctx;
-  const meta = stateStore.current;
 
   // 1. Providers (skip diffing/tombstones when vault is locked or corrupt to prevent wiping cloud credentials)
   if (providerVault.getVaultState() === 'ready') {
@@ -128,7 +127,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
       currentProviderKeys.add(accountId);
       stageItemIfChanged(stateStore, outbox, 'provider', accountId, cred);
     }
-    for (const composite of Object.keys(meta.itemDigests)) {
+    for (const composite of Object.keys(stateStore.current.itemDigests)) {
       if (composite.startsWith('provider:')) {
         const key = composite.slice('provider:'.length);
         if (!currentProviderKeys.has(key)) {
@@ -152,7 +151,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
       currentModelKeys.add(key);
       stageItemIfChanged(stateStore, outbox, 'model', key, item);
     }
-    for (const composite of Object.keys(meta.itemDigests)) {
+    for (const composite of Object.keys(stateStore.current.itemDigests)) {
       if (composite.startsWith('model:')) {
         const key = composite.slice('model:'.length);
         if (!currentModelKeys.has(key)) {
@@ -192,7 +191,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         });
       }
     }
-    for (const composite of Object.keys(meta.itemDigests)) {
+    for (const composite of Object.keys(stateStore.current.itemDigests)) {
       if (composite.startsWith('skill:')) {
         const slug = composite.slice('skill:'.length);
         if (!currentSkillKeys.has(slug)) {
@@ -213,8 +212,8 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
   const activeConvIds = new Set<string>();
   for (const agent of standaloneAgents) {
     activeConvIds.add(agent.agentId);
-    if (!meta.syncedConversationIds.includes(agent.agentId)) {
-      meta.syncedConversationIds.push(agent.agentId);
+    if (!stateStore.current.syncedConversationIds.includes(agent.agentId)) {
+      stateStore.current.syncedConversationIds.push(agent.agentId);
     }
     const metaPayload = captureConversationMetaPayload(orchestrator, agent);
     if (metaPayload) {
@@ -255,7 +254,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
           conversationId: agent.agentId,
           card: sanitizedCard
         });
-      } else if (meta.itemDigests[cardComposite] !== undefined) {
+      } else if (stateStore.current.itemDigests[cardComposite] !== undefined) {
         stageItemIfChanged(
           stateStore,
           outbox,
@@ -281,7 +280,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         conversationId: agent.agentId,
         plan: sanitizedPlan
       });
-    } else if (meta.itemDigests[planComposite] !== undefined) {
+    } else if (stateStore.current.itemDigests[planComposite] !== undefined) {
       stageItemIfChanged(
         stateStore,
         outbox,
@@ -305,6 +304,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         entry.originEngineType ?? (entry.role === 'assistant' ? agent.engineType : undefined);
       const originModelId =
         entry.originModelId ?? (entry.role === 'assistant' ? agent.modelId : undefined);
+      const deviceId = stateStore.getDeviceId();
       const msgPayload: SyncedConversationMessagePayload = {
         messageId: entry.messageId,
         conversationId: agent.agentId,
@@ -315,22 +315,25 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         ...(originModelId !== undefined ? { originModelId } : {}),
         ...(entry.handoffSummary !== undefined ? { handoffSummary: entry.handoffSummary } : {}),
         calibratedTsMs,
-        sourceDeviceId: meta.deviceId
+        sourceDeviceId: deviceId
       };
       stageConversationEvent(stateStore, outbox, {
         eventId: entry.messageId,
         conversationId: agent.agentId,
         eventType: entry.role === 'user' ? 'message.user' : 'message.assistant_result',
         calibratedTsMs,
-        deviceId: meta.deviceId,
+        deviceId,
         payload: msgPayload
       });
     }
   }
 
-  for (const prevConvId of [...meta.syncedConversationIds]) {
+  const deviceId = stateStore.getDeviceId();
+  for (const prevConvId of [...stateStore.current.syncedConversationIds]) {
     if (!activeConvIds.has(prevConvId)) {
-      meta.syncedConversationIds = meta.syncedConversationIds.filter((id) => id !== prevConvId);
+      stateStore.current.syncedConversationIds = stateStore.current.syncedConversationIds.filter(
+        (id) => id !== prevConvId
+      );
       const delTs = stateStore.nextCalibratedTimestampMs();
       stageItemIfChanged(
         stateStore,
@@ -361,7 +364,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         conversationId: prevConvId,
         eventType: 'conversation.deleted',
         calibratedTsMs: delTs,
-        deviceId: meta.deviceId,
+        deviceId,
         payload: { conversationId: prevConvId, calibratedTsMs: delTs }
       });
     }

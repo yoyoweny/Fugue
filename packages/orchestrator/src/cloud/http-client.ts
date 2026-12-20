@@ -103,17 +103,34 @@ export class CloudHttpClient {
   private readonly stateStore: CloudStateStore;
   private readonly fetchImpl: CloudFetchLike;
   private readonly nowFn: () => number;
+  private readonly isClosedFn?: () => boolean;
+  private readonly getAuthEpochFn?: () => number;
 
   constructor(options: {
     providerVault: LocalProviderVault;
     stateStore: CloudStateStore;
     fetchImpl: CloudFetchLike;
     nowFn: () => number;
+    isClosed?: () => boolean;
+    getAuthEpoch?: () => number;
   }) {
     this.providerVault = options.providerVault;
     this.stateStore = options.stateStore;
     this.fetchImpl = options.fetchImpl;
     this.nowFn = options.nowFn;
+    this.isClosedFn = options.isClosed;
+    this.getAuthEpochFn = options.getAuthEpoch;
+  }
+
+  private isRefreshStillValid(session: CloudAuthSession, startEpoch: number): boolean {
+    if (this.isClosedFn?.()) return false;
+    if (this.getAuthEpochFn && this.getAuthEpochFn() !== startEpoch) return false;
+    const live = this.safeGetCloudSession();
+    return Boolean(
+      live &&
+        live.refreshToken === session.refreshToken &&
+        live.user.userId === session.user.userId
+    );
   }
 
   safeGetCloudSession(): CloudAuthSession | undefined {
@@ -125,6 +142,10 @@ export class CloudHttpClient {
   }
 
   async tryRefreshSession(session: CloudAuthSession): Promise<CloudAuthSession> {
+    const startEpoch = this.getAuthEpochFn?.() ?? 0;
+    if (!this.isRefreshStillValid(session, startEpoch)) {
+      return session;
+    }
     try {
       const res = await this.fetchImpl(`${normalizeServerUrl(session.serverUrl)}/v1/auth/refresh`, {
         method: 'POST',
@@ -137,10 +158,13 @@ export class CloudHttpClient {
           deviceId: this.stateStore.getDeviceId()
         })
       });
-      if (!res.ok) {
+      if (!res.ok || !this.isRefreshStillValid(session, startEpoch)) {
         return session;
       }
       const next = extractCloudAuthSession(await res.json(), session.serverUrl);
+      if (!this.isRefreshStillValid(session, startEpoch)) {
+        return session;
+      }
       await this.providerVault.setCloudSession(next);
       return next;
     } catch {
@@ -154,15 +178,20 @@ export class CloudHttpClient {
     method: 'GET' | 'POST' | 'PUT' | 'DELETE';
     body?: unknown;
     authenticated?: boolean;
+    bearerToken?: string;
   }): Promise<T> {
+    const startEpoch = this.getAuthEpochFn?.() ?? 0;
     const session = this.safeGetCloudSession();
     const baseUrl = normalizeServerUrl(
       params.serverUrl ?? session?.serverUrl ?? this.stateStore.current.serverUrl,
       this.stateStore.current.serverUrl
     );
-    let accessToken = session?.accessToken;
+    let accessToken = params.bearerToken ?? session?.accessToken;
 
     if (params.authenticated) {
+      if (this.isClosedFn?.()) {
+        throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
+      }
       if (!session) {
         throw new OrchestratorValidationError(
           'CLOUD_UNAUTHENTICATED: Sign in to Fugue Cloud first.'
@@ -170,6 +199,17 @@ export class CloudHttpClient {
       }
       if (this.nowFn() >= session.expiresAt - 60_000 && session.refreshToken) {
         const refreshed = await this.tryRefreshSession(session);
+        if (this.isClosedFn?.()) {
+          throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
+        }
+        if (
+          (this.getAuthEpochFn && this.getAuthEpochFn() !== startEpoch) ||
+          !this.safeGetCloudSession()
+        ) {
+          throw new OrchestratorValidationError(
+            'CLOUD_UNAUTHENTICATED: Cloud session ended during token refresh.'
+          );
+        }
         accessToken = refreshed.accessToken;
       }
     }
@@ -186,9 +226,20 @@ export class CloudHttpClient {
       });
 
     const t0 = this.nowFn();
-    let res = await doFetch(params.authenticated ? accessToken : undefined);
+    let res = await doFetch(params.authenticated || params.bearerToken ? accessToken : undefined);
     if (res.status === 401 && params.authenticated && session?.refreshToken) {
       const refreshed = await this.tryRefreshSession(session);
+      if (this.isClosedFn?.()) {
+        throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
+      }
+      if (
+        (this.getAuthEpochFn && this.getAuthEpochFn() !== startEpoch) ||
+        !this.safeGetCloudSession()
+      ) {
+        throw new OrchestratorValidationError(
+          'CLOUD_UNAUTHENTICATED: Cloud session ended during token refresh.'
+        );
+      }
       res = await doFetch(refreshed.accessToken);
     }
     const t1 = this.nowFn();
@@ -230,12 +281,15 @@ export class CloudHttpClient {
         authenticated: Boolean(this.safeGetCloudSession())
       });
       const t1 = this.nowFn();
-      if (isRecord(res) && typeof res.serverTimeMs === 'number') {
+      if (isRecord(res) && typeof res.serverTimeMs === 'number' && !this.isClosedFn?.()) {
         const midpoint = t0 + (t1 - t0) / 2;
         this.stateStore.updateClockOffsetFromServerTime(res.serverTimeMs, midpoint);
-        await this.stateStore.persistMetadata((draft) => {
-          draft.clockOffsetMs = this.stateStore.getClockOffsetMs();
-        });
+        await this.stateStore.persistMetadata(
+          (draft) => {
+            draft.clockOffsetMs = this.stateStore.getClockOffsetMs();
+          },
+          { shouldProceed: () => !this.isClosedFn?.() }
+        );
       }
     } catch {
       // Offline or v0.7.0 server without /v1/time: retain last calibrated offset.

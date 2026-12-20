@@ -94,10 +94,11 @@ export async function runLegacyDomainSync(
     });
   }
 
-  const meta = ctx.stateStore.current;
+  const activeSnapshotCtx = { ...ctx.snapshotCtx, assertActive };
+  const deviceId = ctx.stateStore.getDeviceId();
   const syncedDomains: CloudSyncDomain[] = [];
   const nextRevisions: Partial<Record<CloudSyncDomain, number>> = {
-    ...meta.domainRevisions
+    ...ctx.stateStore.current.domainRevisions
   };
 
   for (const domain of ALL_CLOUD_SYNC_DOMAINS) {
@@ -114,7 +115,8 @@ export async function runLegacyDomainSync(
 
     if (remoteEntry) {
       if (remoteEntry.envelope.revision > localRev) {
-        await applyDomainSnapshot(ctx.snapshotCtx, domain, remoteEntry.payload);
+        await applyDomainSnapshot(activeSnapshotCtx, domain, remoteEntry.payload);
+        assertActive();
       }
       baseRevision = Math.max(localRev, remoteEntry.envelope.revision);
     }
@@ -130,7 +132,7 @@ export async function runLegacyDomainSync(
       continue;
     }
 
-    const localPayload = await captureDomainSnapshot(ctx.snapshotCtx, domain);
+    const localPayload = await captureDomainSnapshot(activeSnapshotCtx, domain);
     assertActive();
     const nextRevision = baseRevision + 1;
     const outboundEnvelope = encryptE2eeEnvelope({
@@ -139,7 +141,7 @@ export async function runLegacyDomainSync(
       kdfSaltBase64: unlocked.kdfSaltBase64,
       keyFingerprint: unlocked.keyFingerprint,
       revision: nextRevision,
-      deviceId: meta.deviceId,
+      deviceId,
       now: ctx.stateStore.calibratedNowMs()
     });
 
@@ -178,9 +180,9 @@ export async function runLegacyDomainSync(
         keyFingerprint: conflictDecrypted.keyFingerprint
       };
       ctx.setUnlockedE2ee(unlocked);
-      await applyDomainSnapshot(ctx.snapshotCtx, domain, conflictDecrypted.payload);
+      await applyDomainSnapshot(activeSnapshotCtx, domain, conflictDecrypted.payload);
       assertActive();
-      const mergedPayload = await captureDomainSnapshot(ctx.snapshotCtx, domain);
+      const mergedPayload = await captureDomainSnapshot(activeSnapshotCtx, domain);
       assertActive();
       const retryRev = pushRes.conflictEnvelope.revision + 1;
       const retryEnv = encryptE2eeEnvelope({
@@ -189,7 +191,7 @@ export async function runLegacyDomainSync(
         kdfSaltBase64: conflictDecrypted.kdfSaltBase64,
         keyFingerprint: conflictDecrypted.keyFingerprint,
         revision: retryRev,
-        deviceId: meta.deviceId,
+        deviceId,
         now: ctx.stateStore.calibratedNowMs()
       });
       const retryRes = await ctx.httpClient.requestJson<CloudSyncPushResponse>({
@@ -213,19 +215,24 @@ export async function runLegacyDomainSync(
     }
   }
 
+  const canPersist = (): boolean =>
+    !ctx.isClosed?.() &&
+    Boolean(ctx.getUnlockedE2ee()) &&
+    (ctx.httpClient.safeGetCloudSession ? Boolean(ctx.httpClient.safeGetCloudSession()) : true);
   assertActive();
   ctx.outbox.pendingItemOutbox.clear();
   ctx.outbox.pendingEventOutbox.length = 0;
   ctx.outbox.pendingOutboxEventIds.clear();
 
-  const syncedAt = ctx.stateStore.calibratedNowMs();
-  const activeE2ee = unlocked;
-  await ctx.stateStore.persistMetadata((draft) => {
-    draft.kdfSaltBase64 = activeE2ee.kdfSaltBase64;
-    draft.keyFingerprint = activeE2ee.keyFingerprint;
-    draft.lastSyncedAt = syncedAt;
-    draft.domainRevisions = nextRevisions;
-  });
+  await ctx.stateStore.persistMetadata(
+    (draft) => {
+      draft.kdfSaltBase64 = unlocked.kdfSaltBase64;
+      draft.keyFingerprint = unlocked.keyFingerprint;
+      draft.lastSyncedAt = ctx.stateStore.calibratedNowMs();
+      draft.domainRevisions = { ...draft.domainRevisions, ...nextRevisions };
+    },
+    { shouldProceed: canPersist }
+  );
   assertActive();
   ctx.setLastError(undefined);
 

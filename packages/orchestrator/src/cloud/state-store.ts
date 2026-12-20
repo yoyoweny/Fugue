@@ -267,8 +267,14 @@ export class CloudStateStore {
     return true;
   }
 
-  async persistMetadata(updater: (draft: PersistedCloudMetadata) => void): Promise<void> {
+  async persistMetadata(
+    updater: (draft: PersistedCloudMetadata) => void,
+    options?: { shouldProceed?: () => boolean }
+  ): Promise<void> {
     const write = this.metaWriteQueue.then(async () => {
+      if (options?.shouldProceed && !options.shouldProceed()) {
+        return;
+      }
       const next: PersistedCloudMetadata = {
         ...this.meta,
         version: 2,
@@ -279,6 +285,9 @@ export class CloudStateStore {
         appliedEventIds: [...this.meta.appliedEventIds]
       };
       updater(next);
+      if (options?.shouldProceed && !options.shouldProceed()) {
+        return;
+      }
       if (next.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
         next.appliedEventIds = next.appliedEventIds.slice(-MAX_APPLIED_EVENT_IDS);
       }
@@ -287,8 +296,14 @@ export class CloudStateStore {
       try {
         await writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600, flag: 'wx' });
         await chmod(tmp, 0o600);
+        if (options?.shouldProceed && !options.shouldProceed()) {
+          return;
+        }
         await rename(tmp, this.filePath);
-        this.meta = next;
+        updater(this.meta);
+        if (this.meta.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
+          this.meta.appliedEventIds = this.meta.appliedEventIds.slice(-MAX_APPLIED_EVENT_IDS);
+        }
         await chmod(this.filePath, 0o600);
       } finally {
         await rm(tmp, { force: true }).catch(() => undefined);

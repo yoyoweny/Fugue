@@ -90,7 +90,7 @@ export interface GatewaySessionController {
     modelId: string | null | undefined
   ): void;
   setAgentReasoningEffort?(agentId: string, effort: ReasoningEffortLevel | undefined): void;
-  clearAgentModelProfile?(agentId: string): void;
+  clearAgentModelProfile?(agentId: string): Promise<void> | void;
   evictBridgeSessions?(agentId: string): Promise<void> | void;
   getLiveAcpHandleOverlay?(agentId: string): LiveAcpHandleOverlay | undefined;
   getBridgeDiscoveredMetadata?(

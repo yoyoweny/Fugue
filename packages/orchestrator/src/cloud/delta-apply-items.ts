@@ -46,6 +46,7 @@ export interface DeltaApplyItemsContext {
   knowledge?: CloudKnowledgeClearanceReader;
   stateStore: CloudStateStore;
   pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
+  assertActive?: () => void;
   onStandaloneAgentDeleted?: (agentId: string) => void | Promise<void>;
   onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
@@ -69,6 +70,7 @@ export async function applyIncomingLwwItem(
   record: CloudSyncItemRecord,
   payload: unknown
 ): Promise<void> {
+  ctx.assertActive?.();
   if (!IMPLEMENTED_REMOTE_ITEM_KINDS.has(record.itemKind)) return;
   const deleted = Boolean(record.deleted);
   const resolved = resolveAndValidateRemoteItemTarget({
@@ -147,20 +149,22 @@ export async function applyIncomingLwwItem(
   // For remote `provider` writes/deletes, persist to vault BEFORE advancing LWW clock or draining outbox.
   if (record.itemKind === 'provider' && record.deviceId !== meta.deviceId) {
     const applied = await applyRemoteProviderItem(ctx, normalizedItemKey, payload, deleted);
+    ctx.assertActive?.();
     if (!applied) {
       ctx.onRetryableFailure?.('provider', normalizedItemKey);
       return;
     }
     if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
-    meta.itemVersions[composite] = incomingStamp;
+    const liveMeta = ctx.stateStore.current;
+    liveMeta.itemVersions[composite] = incomingStamp;
     if (deleted) {
-      delete meta.itemDigests[composite];
+      delete liveMeta.itemDigests[composite];
     } else {
       const exportedAccounts = ctx.providerVault.exportSyncCredentials().accounts;
       const exported = Object.hasOwn(exportedAccounts, normalizedItemKey)
         ? exportedAccounts[normalizedItemKey]
         : undefined;
-      meta.itemDigests[composite] = computePayloadDigest(exported ?? payload);
+      liveMeta.itemDigests[composite] = computePayloadDigest(exported ?? payload);
     }
     ctx.onProviderCredentialSynced?.(normalizedItemKey, deleted);
     return;
@@ -168,39 +172,20 @@ export async function applyIncomingLwwItem(
 
   if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
   meta.itemVersions[composite] = incomingStamp;
-  if (deleted) {
-    delete meta.itemDigests[composite];
-  } else {
-    meta.itemDigests[composite] = computePayloadDigest(payload);
-  }
+  if (deleted) delete meta.itemDigests[composite];
+  else meta.itemDigests[composite] = computePayloadDigest(payload);
+  if (record.deviceId === meta.deviceId) return;
 
-  if (record.deviceId === meta.deviceId) {
-    return;
-  }
-
-  if (record.itemKind === 'model') {
-    await applyRemoteModelItem(ctx, normalizedItemKey, payload, deleted, normalizedModel, modelScope);
-    return;
-  }
-  if (record.itemKind === 'skill') {
-    await applyRemoteSkillItem(ctx, normalizedItemKey, payload, deleted);
-    return;
-  }
-  if (record.itemKind === 'memory') {
-    await applyRemoteMemoryItem(ctx, payload, deleted);
-    return;
-  }
-  if (record.itemKind === 'preference') {
-    await applyRemotePreferenceItem(ctx, normalizedItemKey, payload, deleted);
-    return;
-  }
+  if (record.itemKind === 'model') { await applyRemoteModelItem(ctx, normalizedItemKey, payload, deleted, normalizedModel, modelScope); return; }
+  if (record.itemKind === 'skill') { await applyRemoteSkillItem(ctx, normalizedItemKey, payload, deleted); return; }
+  if (record.itemKind === 'memory') { await applyRemoteMemoryItem(ctx, payload, deleted); return; }
+  if (record.itemKind === 'preference') { await applyRemotePreferenceItem(ctx, normalizedItemKey, payload, deleted); return; }
   if (record.itemKind === 'conversation_meta') {
     await applyRemoteConversationMetaItem(ctx, normalizedItemKey, payload, deleted);
+    ctx.assertActive?.();
     if (!deleted) {
       const refreshed = captureConversationMetaPayload(ctx.orchestrator, normalizedItemKey);
-      if (refreshed) {
-        meta.itemDigests[composite] = computePayloadDigest(refreshed);
-      }
+      if (refreshed) ctx.stateStore.current.itemDigests[composite] = computePayloadDigest(refreshed);
     }
     return;
   }
@@ -215,6 +200,7 @@ async function applyRemoteProviderItem(
   payload: unknown,
   deleted: boolean
 ): Promise<boolean> {
+  ctx.assertActive?.();
   const vaultState = ctx.providerVault.getVaultState();
   if (vaultState === 'locked' || vaultState === 'corrupt') return false;
   const accountId = normalizeProviderId(itemKey);
@@ -222,20 +208,14 @@ async function applyRemoteProviderItem(
   if (deleted) {
     const existing = ctx.providerVault.resolveRawCredentialByAccountId(accountId);
     if (existing) {
-      try {
-        await ctx.providerVault.clearCredential(existing.provider, accountId);
-      } catch {
-        return false;
-      }
+      try { await ctx.providerVault.clearCredential(existing.provider, accountId); } catch { return false; }
+      ctx.assertActive?.();
     }
     return true;
   }
   if (!isRecord(payload) || typeof payload.apiKey !== 'string' || !payload.apiKey.trim()) return false;
-  try {
-    await ctx.providerVault.importSyncCredentials({ accounts: { [accountId]: payload } });
-  } catch {
-    return false;
-  }
+  try { await ctx.providerVault.importSyncCredentials({ accounts: { [accountId]: payload } }); } catch { return false; }
+  ctx.assertActive?.();
   const exportedAccounts = ctx.providerVault.exportSyncCredentials().accounts;
   return Object.hasOwn(exportedAccounts, accountId) && Boolean(exportedAccounts[accountId]);
 }
@@ -249,6 +229,7 @@ async function applyRemoteModelItem(
   modelScope?: ResolvedModelDeletionScope
 ): Promise<void> {
   if (!ctx.runtimeSettings) return;
+  ctx.assertActive?.();
   if (deleted) {
     if (!modelScope) return;
     await ctx.runtimeSettings
@@ -259,6 +240,7 @@ async function applyRemoteModelItem(
         ...(modelScope.baseUrl !== undefined ? { baseUrl: modelScope.baseUrl } : {})
       })
       .catch(() => undefined);
+    ctx.assertActive?.();
     const scopedDeletePayload = {
       modelId: modelScope.modelId,
       ...(modelScope.providerId !== undefined ? { providerId: modelScope.providerId } : {}),
@@ -270,12 +252,10 @@ async function applyRemoteModelItem(
     return;
   }
   if (!normalizedModel) return;
-  const saved = await ctx.runtimeSettings
-    .upsertConfiguredModel(normalizedModel)
-    .catch(() => undefined);
+  const saved = await ctx.runtimeSettings.upsertConfiguredModel(normalizedModel).catch(() => undefined);
+  ctx.assertActive?.();
   if (saved) {
-    ctx.stateStore.current.itemDigests[itemCompositeKey('model', itemKey)] =
-      computePayloadDigest(saved);
+    ctx.stateStore.current.itemDigests[itemCompositeKey('model', itemKey)] = computePayloadDigest(saved);
     await ctx.onModelConfigSynced?.(saved, false);
   }
 }
@@ -287,17 +267,15 @@ async function applyRemoteSkillItem(
   deleted: boolean
 ): Promise<void> {
   if (!ctx.skillsManager) return;
+  ctx.assertActive?.();
   if (deleted) {
     const listed = await ctx.skillsManager.listSkills({ scope: 'global' }).catch(() => undefined);
+    ctx.assertActive?.();
     const target = listed?.skills.find((s) => s.slug === itemKey || s.id === itemKey);
-    if (target) {
-      await ctx.skillsManager.deleteSkill({ id: target.id }).catch(() => undefined);
-    }
+    if (target) await ctx.skillsManager.deleteSkill({ id: target.id }).catch(() => undefined);
     return;
   }
-  if (!isRecord(payload) || typeof payload.name !== 'string' || typeof payload.content !== 'string') {
-    return;
-  }
+  if (!isRecord(payload) || typeof payload.name !== 'string' || typeof payload.content !== 'string') return;
   const saved = await ctx.skillsManager
     .upsertSkill({
       slug: itemKey,
@@ -308,13 +286,11 @@ async function applyRemoteSkillItem(
       content: payload.content
     })
     .catch(() => undefined);
+  ctx.assertActive?.();
   if (saved?.skill) {
     ctx.stateStore.current.itemDigests[itemCompositeKey('skill', itemKey)] = computePayloadDigest({
-      slug: saved.skill.slug,
-      name: saved.skill.name,
-      description: saved.skill.description,
-      enabled: saved.skill.enabled,
-      content: saved.skill.content
+      slug: saved.skill.slug, name: saved.skill.name, description: saved.skill.description,
+      enabled: saved.skill.enabled, content: saved.skill.content
     });
   }
 }
@@ -325,6 +301,7 @@ async function applyRemoteMemoryItem(
   deleted: boolean
 ): Promise<void> {
   if (!ctx.skillsManager) return;
+  ctx.assertActive?.();
   const content = deleted
     ? ''
     : typeof payload === 'string'
@@ -334,9 +311,8 @@ async function applyRemoteMemoryItem(
         : undefined;
   if (content === undefined) return;
   await ctx.skillsManager.updateMemory({ scope: 'global', content }).catch(() => undefined);
-  ctx.stateStore.current.itemDigests[itemCompositeKey('memory', 'global')] = computePayloadDigest({
-    content
-  });
+  ctx.assertActive?.();
+  ctx.stateStore.current.itemDigests[itemCompositeKey('memory', 'global')] = computePayloadDigest({ content });
 }
 
 async function applyRemotePreferenceItem(
@@ -346,47 +322,31 @@ async function applyRemotePreferenceItem(
   deleted: boolean
 ): Promise<void> {
   if (!ctx.runtimeSettings || deleted) return;
+  ctx.assertActive?.();
   const strict = extractStrictPreferencePatch(itemKey, payload);
   if (!strict) return;
-  const meta = ctx.stateStore.current;
 
   if (strict.subKey === 'general' && strict.generalPatch) {
-    const updated = await ctx.runtimeSettings
-      .updateGeneralPreferences(strict.generalPatch)
-      .catch(() => undefined);
-    if (updated) {
-      meta.itemDigests[itemCompositeKey('preference', 'general')] = computePayloadDigest({
-        generalPreferences: updated
-      });
-    }
+    const updated = await ctx.runtimeSettings.updateGeneralPreferences(strict.generalPatch).catch(() => undefined);
+    ctx.assertActive?.();
+    if (updated) ctx.stateStore.current.itemDigests[itemCompositeKey('preference', 'general')] = computePayloadDigest({ generalPreferences: updated });
     return;
   }
   if (strict.subKey === 'permissions' && strict.permissionPatch) {
-    const updated = await ctx.runtimeSettings
-      .updatePermissionPolicy(strict.permissionPatch)
-      .catch(() => undefined);
-    if (updated) {
-      meta.itemDigests[itemCompositeKey('preference', 'permissions')] = computePayloadDigest({
-        permissionPolicy: updated
-      });
-    }
+    const updated = await ctx.runtimeSettings.updatePermissionPolicy(strict.permissionPatch).catch(() => undefined);
+    ctx.assertActive?.();
+    if (updated) ctx.stateStore.current.itemDigests[itemCompositeKey('preference', 'permissions')] = computePayloadDigest({ permissionPolicy: updated });
     return;
   }
   if (strict.subKey === 'embedding' && strict.embeddingPatch) {
     const emb = strict.embeddingPatch;
     const updated = await ctx.runtimeSettings
       .updateEmbeddingConfig({
-        mode: emb.mode,
-        baseUrl: emb.baseUrl ?? null,
-        model: emb.model ?? null,
-        credentialProviderId: emb.credentialProviderId ?? null,
-        dimensions: emb.dimensions ?? null
+        mode: emb.mode, baseUrl: emb.baseUrl ?? null, model: emb.model ?? null,
+        credentialProviderId: emb.credentialProviderId ?? null, dimensions: emb.dimensions ?? null
       })
       .catch(() => undefined);
-    if (updated) {
-      meta.itemDigests[itemCompositeKey('preference', 'embedding')] = computePayloadDigest({
-        embeddingConfig: updated
-      });
-    }
+    ctx.assertActive?.();
+    if (updated) ctx.stateStore.current.itemDigests[itemCompositeKey('preference', 'embedding')] = computePayloadDigest({ embeddingConfig: updated });
   }
 }

@@ -207,6 +207,7 @@ export class CloudRelayTunnel {
         const connectTimeout = setTimeout(() => {
           if (settled) return;
           settled = true;
+          if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
           try { ws.close(); } catch { /* ignore */ }
           reject(new Error('Timed out connecting to Fugue Cloud /v1/relay WebSocket.'));
         }, 10_000);
@@ -253,11 +254,14 @@ export class CloudRelayTunnel {
           if (!rawText) return;
           void handleIncomingRelayFrame(
             {
-              isClosed: this.deps.isClosed,
+              isClosed: () => this.deps.isClosed() || this.relaySocket !== ws,
               stateStore: this.deps.stateStore,
               nowFn: this.deps.nowFn,
               getUnlockedE2ee: this.deps.getUnlockedE2ee,
-              sendRelayFrame: (frame) => this.sendRelayFrame(frame),
+              sendRelayFrame: (frame) => {
+                if (this.deps.isClosed() || this.relaySocket !== ws || !this.relayConnected) return;
+                ws.send(JSON.stringify(frame));
+              },
               setRemoteDevices: this.deps.setRemoteDevices,
               handleSyncDeltaFrame: this.deps.handleSyncDeltaFrame,
               pendingRemoteRpcs: this.pendingRemoteRpcs,

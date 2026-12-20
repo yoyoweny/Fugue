@@ -80,21 +80,21 @@ export class CloudE2eeSyncEngine {
   }
 
   private async persistDeltaSyncMetadata(): Promise<void> {
-    if (this.deps.isClosed() || !this.unlockedE2ee) return;
-    const meta = this.deps.stateStore.current;
-    const syncedAt = this.deps.stateStore.calibratedNowMs();
-    const activeE2ee = this.unlockedE2ee;
-    await this.deps.stateStore.persistMetadata((draft) => {
-      draft.kdfSaltBase64 = activeE2ee.kdfSaltBase64;
-      draft.keyFingerprint = activeE2ee.keyFingerprint;
-      draft.lastSyncedAt = syncedAt;
-      draft.clockOffsetMs = meta.clockOffsetMs;
-      draft.syncCursorSeq = meta.syncCursorSeq;
-      draft.itemVersions = { ...meta.itemVersions };
-      draft.itemDigests = { ...meta.itemDigests };
-      draft.syncedConversationIds = [...meta.syncedConversationIds];
-      draft.appliedEventIds = [...meta.appliedEventIds];
-    });
+    const canPersist = (): boolean =>
+      !this.deps.isClosed() &&
+      Boolean(this.unlockedE2ee) &&
+      (this.deps.httpClient.safeGetCloudSession ? Boolean(this.deps.httpClient.safeGetCloudSession()) : true);
+    if (!canPersist()) return;
+    await this.deps.stateStore.persistMetadata(
+      (draft) => {
+        const activeE2ee = this.unlockedE2ee;
+        if (!activeE2ee) return;
+        draft.kdfSaltBase64 = activeE2ee.kdfSaltBase64;
+        draft.keyFingerprint = activeE2ee.keyFingerprint;
+        draft.lastSyncedAt = this.deps.stateStore.calibratedNowMs();
+      },
+      { shouldProceed: canPersist }
+    );
   }
 
   private assertNotClosed(): void {
@@ -236,12 +236,11 @@ export class CloudE2eeSyncEngine {
 
   private async pullAndApplyDeltasInternal(): Promise<void> {
     this.assertActiveSync();
-    const meta = this.deps.stateStore.current;
     let safetyPages = 0;
     while (safetyPages < 50) {
       safetyPages += 1;
       const pullRes = await this.deps.httpClient.requestJson<CloudDeltaPullResponse>({
-        path: `/v1/delta/pull?afterSeq=${meta.syncCursorSeq}`, method: 'GET', authenticated: true
+        path: `/v1/delta/pull?afterSeq=${this.deps.stateStore.current.syncCursorSeq}`, method: 'GET', authenticated: true
       });
       this.assertActiveSync();
       this.deltaEndpointSupported = true;
@@ -255,8 +254,9 @@ export class CloudE2eeSyncEngine {
         this.deps.setLastError(msg);
         throw new Error(msg);
       }
-      if (typeof pullRes.latestSeq === 'number' && pullRes.latestSeq > meta.syncCursorSeq) {
-        meta.syncCursorSeq = pullRes.latestSeq;
+      const liveMeta = this.deps.stateStore.current;
+      if (typeof pullRes.latestSeq === 'number' && pullRes.latestSeq > liveMeta.syncCursorSeq) {
+        liveMeta.syncCursorSeq = pullRes.latestSeq;
       }
       if (!pullRes.hasMore || (items.length === 0 && events.length === 0)) break;
     }
@@ -307,8 +307,10 @@ export class CloudE2eeSyncEngine {
       if (this.deps.isClosed() || !this.unlockedE2ee) return;
       await this.persistDeltaSyncMetadata();
     }).catch((err) => {
-      this.clearUnlockedOnPassphraseMismatch(err);
-      if (!this.deps.isClosed()) this.deps.setLastError(err instanceof Error ? err.message : String(err));
+      const wasMismatch = this.clearUnlockedOnPassphraseMismatch(err);
+      if (!this.deps.isClosed() && (wasMismatch || this.unlockedE2ee !== undefined)) {
+        this.deps.setLastError(err instanceof Error ? err.message : String(err));
+      }
     });
   }
 
@@ -334,8 +336,10 @@ export class CloudE2eeSyncEngine {
         throw err;
       }
     }).catch((err) => {
-      this.clearUnlockedOnPassphraseMismatch(err);
-      if (!this.deps.isClosed()) this.deps.setLastError(err instanceof Error ? err.message : String(err));
+      const wasMismatch = this.clearUnlockedOnPassphraseMismatch(err);
+      if (!this.deps.isClosed() && (wasMismatch || this.unlockedE2ee !== undefined)) {
+        this.deps.setLastError(err instanceof Error ? err.message : String(err));
+      }
     });
   }
 
@@ -345,7 +349,6 @@ export class CloudE2eeSyncEngine {
     if (!this.isUnlocked()) return;
     void this.runSerializedSync(async () => {
       if (this.deps.isClosed() || !this.isUnlocked()) return;
-      const meta = this.deps.stateStore.current;
       const items = Array.isArray(frame.items) ? frame.items : [];
       const events = Array.isArray(frame.events) ? frame.events : [];
       const allSeqs = [...items.map((i) => i.seq), ...events.map((e) => e.seq)].filter((s): s is number => typeof s === 'number' && Number.isSafeInteger(s));
@@ -353,8 +356,9 @@ export class CloudE2eeSyncEngine {
       const minSeq = uniqueSeqs[0];
       const maxSeq = uniqueSeqs[uniqueSeqs.length - 1];
       const hasInternalGap = uniqueSeqs.some((seq, i) => i > 0 && seq > uniqueSeqs[i - 1]! + 1);
-      const hasLeadingOrInternalGap = (minSeq !== undefined && minSeq > meta.syncCursorSeq + 1) || hasInternalGap;
-      const isEmptyHigherSeq = uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq;
+      const startCursor = this.deps.stateStore.current.syncCursorSeq;
+      const hasLeadingOrInternalGap = (minSeq !== undefined && minSeq > startCursor + 1) || hasInternalGap;
+      const isEmptyHigherSeq = uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > startCursor;
       if (hasLeadingOrInternalGap || isEmptyHigherSeq) {
         await this.pullAndApplyDeltasInternal();
         if (this.deps.isClosed() || !this.unlockedE2ee) return;
@@ -368,19 +372,22 @@ export class CloudE2eeSyncEngine {
         await this.persistDeltaSyncMetadata();
         return;
       }
-      if (maxSeq !== undefined && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq && maxSeq < frame.latestSeq) {
-        if (maxSeq > meta.syncCursorSeq) meta.syncCursorSeq = maxSeq;
+      const postApplyMeta = this.deps.stateStore.current;
+      if (maxSeq !== undefined && typeof frame.latestSeq === 'number' && frame.latestSeq > postApplyMeta.syncCursorSeq && maxSeq < frame.latestSeq) {
+        if (maxSeq > postApplyMeta.syncCursorSeq) postApplyMeta.syncCursorSeq = maxSeq;
         await this.persistDeltaSyncMetadata();
         if (this.deps.isClosed() || !this.unlockedE2ee) return;
         await this.pullAndApplyDeltasInternal();
-      } else if (typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq) {
-        meta.syncCursorSeq = frame.latestSeq;
+      } else if (typeof frame.latestSeq === 'number' && frame.latestSeq > postApplyMeta.syncCursorSeq) {
+        postApplyMeta.syncCursorSeq = frame.latestSeq;
       }
       if (this.deps.isClosed() || !this.unlockedE2ee) return;
       await this.persistDeltaSyncMetadata();
     }).catch((err) => {
-      this.clearUnlockedOnPassphraseMismatch(err);
-      if (!this.deps.isClosed()) this.deps.setLastError(err instanceof Error ? err.message : String(err));
+      const wasMismatch = this.clearUnlockedOnPassphraseMismatch(err);
+      if (!this.deps.isClosed() && (wasMismatch || this.unlockedE2ee !== undefined)) {
+        this.deps.setLastError(err instanceof Error ? err.message : String(err));
+      }
     });
   }
 }

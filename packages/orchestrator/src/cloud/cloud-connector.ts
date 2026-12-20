@@ -62,6 +62,7 @@ export class CloudConnector {
   private remoteDevices: CloudDeviceSummary[] = [];
   private lastError?: string;
   private closed = false;
+  private authEpoch = 0;
   private readonly unsubscribeOrchestratorEvents: () => void;
 
   constructor(options: CloudConnectorOptions) {
@@ -95,7 +96,9 @@ export class CloudConnector {
       providerVault: options.providerVault,
       stateStore: this.stateStore,
       fetchImpl,
-      nowFn
+      nowFn,
+      isClosed: () => this.closed,
+      getAuthEpoch: () => this.authEpoch
     });
 
     this.syncEngine = new CloudE2eeSyncEngine({
@@ -147,6 +150,11 @@ export class CloudConnector {
       providerVault: options.providerVault,
       stateStore: this.stateStore,
       httpClient: this.httpClient,
+      isClosed: () => this.closed,
+      getAuthEpoch: () => this.authEpoch,
+      bumpAuthEpoch: () => {
+        this.authEpoch += 1;
+      },
       setLastError: (err) => {
         this.lastError = err;
       },
@@ -157,6 +165,7 @@ export class CloudConnector {
       },
       ensureRelayConnected: () => this.relayTunnel.ensureRelayConnected(),
       onLogoutReset: () => {
+        this.authEpoch += 1;
         this.relayTunnel.clearDemandAndDisconnect();
         this.syncEngine.clearOnLogout();
         this.remoteDevices = [];
@@ -237,10 +246,10 @@ export class CloudConnector {
   }
 
   private async buildStatusSnapshot(): Promise<CloudConnectionStatus> {
+    const selfDevice = await this.buildSelfDeviceSummary();
     const meta = this.stateStore.current;
     const session = this.httpClient.safeGetCloudSession();
     const serverUrl = session?.serverUrl ?? meta.serverUrl;
-    const selfDevice = await this.buildSelfDeviceSummary();
     const mergedDevices: CloudDeviceSummary[] = [];
     if (session) {
       mergedDevices.push(selfDevice);
@@ -376,6 +385,7 @@ export class CloudConnector {
 
   close(): void {
     this.closed = true;
+    this.authEpoch += 1;
     this.unsubscribeOrchestratorEvents();
     this.relayTunnel.disconnectRelay();
     this.syncEngine.clearUnlockedOnClose();

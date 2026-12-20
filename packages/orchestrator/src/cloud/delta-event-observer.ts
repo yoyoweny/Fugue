@@ -64,7 +64,6 @@ export function observeLocalStandaloneConversationEvent(
     return;
   }
 
-  const meta = ctx.stateStore.current;
   const payload = envelope.payload;
 
   if (payload.type === 'run.started') {
@@ -167,17 +166,18 @@ export function observeLocalStandaloneConversationEvent(
             { ...metaPayload, updatedAtMs: ts }, { explicitTsMs: ts }
           );
         }
-        if (!meta.syncedConversationIds.includes(freshAgent.agentId)) {
-          meta.syncedConversationIds.push(freshAgent.agentId);
+        if (!ctx.stateStore.current.syncedConversationIds.includes(freshAgent.agentId)) {
+          ctx.stateStore.current.syncedConversationIds.push(freshAgent.agentId);
         }
+        const deviceId = ctx.stateStore.getDeviceId();
         const userSyncPayload: SyncedConversationMessagePayload = {
           messageId: payload.messageId, conversationId: freshAgent.agentId, role: 'user',
-          text: safeText, modelId: freshAgent.modelId, calibratedTsMs: ts, sourceDeviceId: meta.deviceId,
+          text: safeText, modelId: freshAgent.modelId, calibratedTsMs: ts, sourceDeviceId: deviceId,
           ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
         };
         stageConversationEvent(ctx.stateStore, ctx.outbox, {
           eventId: payload.messageId, conversationId: freshAgent.agentId,
-          eventType: 'message.user', calibratedTsMs: ts, deviceId: meta.deviceId, payload: userSyncPayload
+          eventType: 'message.user', calibratedTsMs: ts, deviceId, payload: userSyncPayload
         });
         ctx.flushRealtimeOutboxIfUnlocked();
       })
@@ -324,21 +324,22 @@ export function observeLocalStandaloneConversationEvent(
               { ...metaPayload, updatedAtMs: ts }, { explicitTsMs: ts }
             );
           }
-          if (!meta.syncedConversationIds.includes(agent.agentId)) {
-            meta.syncedConversationIds.push(agent.agentId);
+          if (!ctx.stateStore.current.syncedConversationIds.includes(agent.agentId)) {
+            ctx.stateStore.current.syncedConversationIds.push(agent.agentId);
           }
+          const deviceId = ctx.stateStore.getDeviceId();
           for (const item of toStageUsers) {
             const eventTs = ctx.stateStore.nextCalibratedTimestampMs();
             const userSyncPayload: SyncedConversationMessagePayload = {
               messageId: item.messageId, conversationId: agent.agentId, role: 'user',
               text: item.text, modelId: agent.modelId,
-              calibratedTsMs: eventTs, sourceDeviceId: meta.deviceId,
+              calibratedTsMs: eventTs, sourceDeviceId: deviceId,
               ...(item.attachmentsMeta ? { attachmentsMeta: item.attachmentsMeta } : {})
             };
             stageConversationEvent(ctx.stateStore, ctx.outbox, {
               eventId: item.messageId, conversationId: agent.agentId,
               eventType: 'message.user', calibratedTsMs: eventTs,
-              deviceId: meta.deviceId, payload: userSyncPayload
+              deviceId, payload: userSyncPayload
             });
           }
           for (const item of toStageAssistants) {
@@ -350,23 +351,25 @@ export function observeLocalStandaloneConversationEvent(
               ...('handoffSummary' in item && item.handoffSummary !== undefined
                 ? { handoffSummary: item.handoffSummary }
                 : {}),
-              calibratedTsMs: eventTs, sourceDeviceId: meta.deviceId
+              calibratedTsMs: eventTs, sourceDeviceId: deviceId
             };
             stageConversationEvent(ctx.stateStore, ctx.outbox, {
               eventId: item.messageId, conversationId: agent.agentId,
               eventType: 'message.assistant_result', calibratedTsMs: eventTs,
-              deviceId: meta.deviceId, payload: assistantSyncPayload
+              deviceId, payload: assistantSyncPayload
             });
           }
         }
 
         if (ctx.anchors?.loadStateCard) {
           const rawCard = await withStateCardLock(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId, () => ctx.anchors!.loadStateCard!(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId)).catch(() => undefined);
+          if (ctx.isClosed()) return;
           if (rawCard) {
             const sanitizedCard = sanitizeStateCardForCloudWithAudit(rawCard, audit, workspaceRoot, clearance);
             stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_state', `card:${agent.agentId}`, { conversationId: agent.agentId, card: sanitizedCard });
           }
         }
+        if (ctx.isClosed()) return;
         const rawPlan = ctx.orchestrator.store.getAgentPlan(agent.agentId);
         const planItemKey = `plan:${agent.agentId}`;
         const planComposite = itemCompositeKey('conversation_plan', planItemKey);
@@ -378,7 +381,7 @@ export function observeLocalStandaloneConversationEvent(
         }
         ctx.flushRealtimeOutboxIfUnlocked();
       })().catch(() => {
-        ctx.flushRealtimeOutboxIfUnlocked();
+        if (!ctx.isClosed()) ctx.flushRealtimeOutboxIfUnlocked();
       });
       } catch {
         // Ignore teardown race if orchestrator store closes before microtask executes.

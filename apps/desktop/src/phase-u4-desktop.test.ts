@@ -4923,6 +4923,8 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       srhStore.dispose();
 
       expect(shallowEqualObject({ a: undefined } as Record<string, unknown>, { b: undefined } as Record<string, unknown>)).toBe(false);
+      expect(shallowEqualObject({ toString: Object.prototype.toString } as Record<string, unknown>, {} as Record<string, unknown>)).toBe(false);
+      expect(shallowEqualObject({ toString: Object.prototype.toString } as Record<string, unknown>, { other: undefined } as Record<string, unknown>)).toBe(false);
       expect(shallowEqualObject({ a: 1 }, { a: 1 })).toBe(true);
     } finally {
       if (prevStorageDesc) {

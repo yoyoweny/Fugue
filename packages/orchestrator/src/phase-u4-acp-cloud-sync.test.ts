@@ -60,7 +60,7 @@ import {
   stripCanonicalMessagesForSync
 } from './cloud/e2ee-helpers.js';
 import { CloudE2eeSyncEngine } from './cloud/e2ee-sync-engine.js';
-import type { CloudHttpClient } from './cloud/http-client.js';
+import { CloudHttpClient } from './cloud/http-client.js';
 import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
 import { runLegacyDomainSync } from './cloud/legacy-domain-sync.js';
 import { handleIncomingRelayFrame } from './cloud/relay-frame-handler.js';
@@ -10272,6 +10272,531 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       await Promise.all([conc1, conc2]);
       expect(r28ConcurrentTunnel.isConnected()).toBe(true);
       r28ConcurrentTunnel.disconnectRelay();
+
+      // 50. R29 P0-1 + P1-1..P1-5: Real `CloudRelayTunnel` socket-bound authorization & cross-account isolation, Pass 2-4 per-step `assertActive()`, concurrent `persistMetadata()` zero-loss cursor/LWW, queued `persistDeltaSyncMetadata()` logout skip, real `CloudHttpClient.tryRefreshSession()` anti-resurrection, and `runLegacyDomainSync` mid-`applyDomainSnapshot` abort!
+      const r29Dir = join(root, 'r29-cloud-atomic');
+      await mkdir(r29Dir, { recursive: true });
+      const r29StatePath = join(r29Dir, 'cloud-state.json');
+      const r29State = new CloudStateStore(r29StatePath, 'https://cloud.example.test', () => 1_340_000);
+      await r29State.persistMetadata((d) => { d.hostRelayEnabled = true; });
+      const r29HostId = r29State.getDeviceId();
+      const r29KeyA = await deriveE2eeKey('r29-account-A-pass');
+      const r29KeyAAltSalt = await deriveE2eeKey('r29-account-A-pass'); // distinct salt -> forces async PBKDF2
+      const r29KeyB = await deriveE2eeKey('r29-account-B-pass');
+
+      // 50a (P0-1): Real `CloudRelayTunnel` bound to `ws1` vs `ws2`: mid-decrypt `setHostRelay(false)` & `logout()` block `dispatchLocalRpc`/`onRemoteRelayEvent`, reject `relay.rpc_response` with `CLOUD_CLOSED`, and NEVER send old-socket replies onto new-account `ws2`!
+      let r29Unlocked:
+        | { passphrase: string; key: Buffer; kdfSaltBase64: string; keyFingerprint: string }
+        | undefined = {
+        passphrase: 'r29-account-A-pass',
+        key: r29KeyA.key,
+        kdfSaltBase64: r29KeyA.kdfSaltBase64,
+        keyFingerprint: r29KeyA.keyFingerprint
+      };
+      const r29Sockets: Array<{
+        sent: string[];
+        fireOpen: () => void;
+        fireMessage: (raw: string) => void;
+      }> = [];
+      const r29RemoteEvents: EventEnvelope[] = [];
+      const r29DispatchedRpc: string[] = [];
+      let resolveDelayedLocalRpc: ((v: unknown) => void) | undefined;
+      let r29DelayLocalRpc = false;
+      const r29Tunnel = new CloudRelayTunnel({
+        stateStore: r29State,
+        httpClient: {
+          safeGetCloudSession: () => ({
+            userId: 'u-r29',
+            accessToken: 'tok-r29',
+            serverUrl: 'https://cloud.example.test',
+            email: 'r29@example.test',
+            provider: 'email' as const,
+            expiresAt: 9_999_999
+          })
+        } as unknown as CloudHttpClient,
+        webSocketFactory: () => {
+          const sent: string[] = [];
+          let onOpen: (() => void) | undefined;
+          let onMsg: ((ev: { data?: unknown }) => void) | undefined;
+          const rec = {
+            sent,
+            fireOpen: () => onOpen?.(),
+            fireMessage: (raw: string) => onMsg?.({ data: raw })
+          };
+          r29Sockets.push(rec);
+          return {
+            readyState: 1,
+            send: (d: string) => { sent.push(d); },
+            close: () => {},
+            addEventListener: (ev: 'open' | 'message' | 'close' | 'error', fn: (event: { data?: unknown }) => void) => {
+              if (ev === 'open') onOpen = () => fn({});
+              if (ev === 'message') onMsg = fn;
+            }
+          };
+        },
+        nowFn: () => 1_340_000,
+        isClosed: () => false,
+        getUnlockedE2ee: () => r29Unlocked,
+        setLastError: () => {},
+        buildSelfDeviceSummary: async () => ({
+          deviceId: r29HostId,
+          name: 'Host',
+          platform: 'macos',
+          isHostNode: r29State.isHostRelayEnabled(),
+          online: true,
+          lastSeenAt: 1_340_000,
+          activeRunCount: 0,
+          engines: []
+        }),
+        setRemoteDevices: () => {},
+        handleSyncDeltaFrame: () => {},
+        onRemoteRelayEvent: (_src, env) => { r29RemoteEvents.push(env); },
+        getDispatchLocalRpc: () => async (method: string) => {
+          r29DispatchedRpc.push(method);
+          if (r29DelayLocalRpc) {
+            return new Promise((res) => { resolveDelayedLocalRpc = res; });
+          }
+          return { ok: true, method };
+        }
+      });
+      const r29Conn1 = r29Tunnel.ensureRelayConnected();
+      await Promise.resolve();
+      r29Sockets[0]!.fireOpen();
+      await r29Conn1;
+      const ws1 = r29Sockets[0]!;
+      ws1.sent.length = 0;
+
+      // Subcase 1: `setHostRelay(false)` mid-decrypt of encrypted `relay.rpc_request` -> 0 `dispatchLocalRpc`, 0 replies
+      ws1.fireMessage(
+        JSON.stringify({
+          type: 'relay.rpc_request',
+          requestId: 'req-r29-host-disabled',
+          sourceDeviceId: 'peer-r29',
+          targetDeviceId: r29HostId,
+          method: 'e2ee.encrypted',
+          encryptedPayload: encryptE2eeEnvelope({
+            payload: { method: 'session.send', params: { prompt: 'blocked after disable' } },
+            key: r29KeyAAltSalt.key,
+            kdfSaltBase64: r29KeyAAltSalt.kdfSaltBase64,
+            keyFingerprint: r29KeyAAltSalt.keyFingerprint,
+            revision: 1,
+            deviceId: 'peer-r29',
+            now: 1_340_010
+          })
+        })
+      );
+      r29State.current.hostRelayEnabled = false;
+      await new Promise((r) => setTimeout(r, 80));
+      expect(r29DispatchedRpc).toHaveLength(0);
+      expect(ws1.sent).toHaveLength(0);
+
+      // Subcase 2: `logout()` mid-decrypt of encrypted `relay.rpc_request`, `relay.event`, and `relay.rpc_response`
+      r29State.current.hostRelayEnabled = true;
+      const pendingRespP = new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), 5_000);
+        timer.unref?.();
+        (r29Tunnel as unknown as { pendingRemoteRpcs: Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; encrypted?: boolean }> }).pendingRemoteRpcs.set('req-r29-resp-logout', { resolve, reject, timer, encrypted: true });
+      });
+      ws1.fireMessage(
+        JSON.stringify({
+          type: 'relay.rpc_request',
+          requestId: 'req-r29-logout-mid',
+          sourceDeviceId: 'peer-r29',
+          targetDeviceId: r29HostId,
+          method: 'e2ee.encrypted',
+          encryptedPayload: encryptE2eeEnvelope({
+            payload: { method: 'session.send', params: { prompt: 'blocked after logout' } },
+            key: r29KeyAAltSalt.key,
+            kdfSaltBase64: r29KeyAAltSalt.kdfSaltBase64,
+            keyFingerprint: r29KeyAAltSalt.keyFingerprint,
+            revision: 1,
+            deviceId: 'peer-r29',
+            now: 1_340_020
+          })
+        })
+      );
+      ws1.fireMessage(
+        JSON.stringify({
+          type: 'relay.event',
+          sourceDeviceId: 'peer-r29',
+          encryptedPayload: encryptE2eeEnvelope({
+            payload: authenticEvent,
+            key: r29KeyAAltSalt.key,
+            kdfSaltBase64: r29KeyAAltSalt.kdfSaltBase64,
+            keyFingerprint: r29KeyAAltSalt.keyFingerprint,
+            revision: 1,
+            deviceId: 'peer-r29',
+            now: 1_340_021
+          })
+        })
+      );
+      ws1.fireMessage(
+        JSON.stringify({
+          type: 'relay.rpc_response',
+          requestId: 'req-r29-resp-logout',
+          sourceDeviceId: 'peer-r29',
+          targetDeviceId: r29HostId,
+          ok: true,
+          encryptedPayload: encryptE2eeEnvelope({
+            payload: { ok: true, result: { leaked: 'NEVER' } },
+            key: r29KeyAAltSalt.key,
+            kdfSaltBase64: r29KeyAAltSalt.kdfSaltBase64,
+            keyFingerprint: r29KeyAAltSalt.keyFingerprint,
+            revision: 1,
+            deviceId: 'peer-r29',
+            now: 1_340_022
+          })
+        })
+      );
+      // Immediately simulate logout (clear E2EE key; keep ws1 connected briefly to prove frame-handler rejects even before socket close!)
+      r29Unlocked = undefined;
+      await expect(pendingRespP).rejects.toThrow(/CLOUD_CLOSED/);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(r29DispatchedRpc).toHaveLength(0);
+      expect(r29RemoteEvents).toHaveLength(0);
+      expect(ws1.sent).toHaveLength(0);
+
+      // Subcase 3: Cross-account swap (`ws1` -> `ws2` with `r29KeyB`) while `dispatchLocalRpc` is in flight -> 0 frames leaked onto `ws2`!
+      r29Unlocked = {
+        passphrase: 'r29-account-A-pass',
+        key: r29KeyA.key,
+        kdfSaltBase64: r29KeyA.kdfSaltBase64,
+        keyFingerprint: r29KeyA.keyFingerprint
+      };
+      r29DelayLocalRpc = true;
+      ws1.fireMessage(
+        JSON.stringify({
+          type: 'relay.rpc_request',
+          requestId: 'req-r29-cross-acct',
+          sourceDeviceId: 'peer-r29',
+          targetDeviceId: r29HostId,
+          method: 'e2ee.encrypted',
+          encryptedPayload: encryptE2eeEnvelope({
+            payload: { method: 'project.list', params: {} },
+            key: r29KeyA.key,
+            kdfSaltBase64: r29KeyA.kdfSaltBase64,
+            keyFingerprint: r29KeyA.keyFingerprint,
+            revision: 1,
+            deviceId: 'peer-r29',
+            now: 1_340_030
+          })
+        })
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      expect(r29DispatchedRpc).toEqual(['project.list']);
+      // Switch to account B on a brand new socket `ws2`
+      r29Tunnel.disconnectRelay();
+      r29Unlocked = {
+        passphrase: 'r29-account-B-pass',
+        key: r29KeyB.key,
+        kdfSaltBase64: r29KeyB.kdfSaltBase64,
+        keyFingerprint: r29KeyB.keyFingerprint
+      };
+      const r29Conn2 = r29Tunnel.ensureRelayConnected();
+      await Promise.resolve();
+      r29Sockets[1]!.fireOpen();
+      await r29Conn2;
+      const ws2 = r29Sockets[1]!;
+      ws2.sent.length = 0;
+      resolveDelayedLocalRpc?.({ secretAccountAProjects: ['alpha'] });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(ws2.sent).toHaveLength(0);
+      r29Tunnel.disconnectRelay();
+
+      // 50b (P1-1): Multi-item `decryptAndApplyDeltaBatch` closes mid-Pass-2 item #1 -> item #2, Pass 3 events, Pass 4 stateCard & plan ALL 0 writes!
+      const r29BatchDir = join(root, 'r29-batch-mid-close');
+      await mkdir(r29BatchDir, { recursive: true });
+      const r29BatchVault = new LocalProviderVault({ dataDir: r29BatchDir });
+      const r29BatchSettings = new RuntimeSettingsStore({ dataDir: r29BatchDir, filePath: 'settings.json' });
+      const r29BatchState = new CloudStateStore(join(r29BatchDir, 'cloud-state.json'), 'https://cloud.example.test', () => 1_341_000);
+      const r29ConvAgent = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'R29 Batch Conv',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      let r29BatchClosed = false;
+      let r29SessionSyncedCount = 0;
+      let r29StateCardSaves = 0;
+      const origUpdateGenPrefs = r29BatchSettings.updateGeneralPreferences.bind(r29BatchSettings);
+      r29BatchSettings.updateGeneralPreferences = async (patch) => {
+        const res = await origUpdateGenPrefs(patch);
+        r29BatchClosed = true; // Simulate `close()` right inside Pass 2 item #1!
+        return res;
+      };
+      const encA = (payload: unknown, now: number) =>
+        encryptE2eeEnvelope({
+          payload,
+          key: r29KeyA.key,
+          kdfSaltBase64: r29KeyA.kdfSaltBase64,
+          keyFingerprint: r29KeyA.keyFingerprint,
+          revision: 1,
+          deviceId: 'peer-r29-batch',
+          now
+        });
+      await expect(
+        decryptAndApplyDeltaBatch(
+          {
+            isClosed: () => r29BatchClosed,
+            getUnlockedE2ee: () => ({
+              passphrase: 'r29-account-A-pass',
+              key: r29KeyA.key,
+              kdfSaltBase64: r29KeyA.kdfSaltBase64,
+              keyFingerprint: r29KeyA.keyFingerprint
+            }),
+            setUnlockedE2ee: () => {},
+            applyItemsCtx: {
+              orchestrator: orch,
+              providerVault: r29BatchVault,
+              runtimeSettings: r29BatchSettings,
+              anchors: {
+                loadStateCard: async () => undefined,
+                saveStateCard: async () => { r29StateCardSaves += 1; }
+              },
+              stateStore: r29BatchState,
+              pendingItemOutbox: new Map()
+            },
+            applyEventsCtx: {
+              orchestrator: orch,
+              stateStore: r29BatchState,
+              onStandaloneSessionSynced: () => { r29SessionSyncedCount += 1; }
+            }
+          },
+          [
+            {
+              seq: 1, itemKind: 'preference', itemKey: 'general', calibratedTsMs: 1_341_001, deviceId: 'peer-r29-batch',
+              envelope: encA({ generalPreferences: { customInstructions: 'ITEM1_TRIGGERED_CLOSE' } }, 1_341_001)
+            },
+            {
+              seq: 2, itemKind: 'preference', itemKey: 'permissions', calibratedTsMs: 1_341_002, deviceId: 'peer-r29-batch',
+              envelope: encA({ permissionPolicy: { mode: 'ask' } }, 1_341_002)
+            },
+            {
+              seq: 3, itemKind: 'conversation_state', itemKey: `card:${r29ConvAgent.agentId}`, calibratedTsMs: 1_341_003, deviceId: 'peer-r29-batch',
+              envelope: encA({ conversationId: r29ConvAgent.agentId, card: { compactionGeneration: 1, slot6_currentActiveFocus: 'NEVER_SAVE' } }, 1_341_003)
+            },
+            {
+              seq: 4, itemKind: 'conversation_plan', itemKey: `plan:${r29ConvAgent.agentId}`, calibratedTsMs: 1_341_004, deviceId: 'peer-r29-batch',
+              envelope: encA({ conversationId: r29ConvAgent.agentId, plan: { steps: [{ id: 's1', title: 'NEVER_PLAN', status: 'pending' }] } }, 1_341_004)
+            }
+          ],
+          [
+            {
+              seq: 5, eventId: 'evt-r29-never-apply', conversationId: r29ConvAgent.agentId,
+              eventType: 'message.user', calibratedTsMs: 1_341_005, deviceId: 'peer-r29-batch',
+              envelope: encA({ messageId: 'msg-r29-never', conversationId: r29ConvAgent.agentId, role: 'user', text: 'NEVER_APPLY_EVENT', modelId: 'gpt-4.1', calibratedTsMs: 1_341_005, sourceDeviceId: 'peer-r29-batch' }, 1_341_005)
+            }
+          ]
+        )
+      ).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r29BatchSettings.getPermissionPolicy().mode).not.toBe('ask');
+      expect(r29SessionSyncedCount).toBe(0);
+      expect(orch.store.listAgentMessages(r29ConvAgent.agentId)).toHaveLength(0);
+      expect(r29StateCardSaves).toBe(0);
+      expect(orch.store.getAgentPlan(r29ConvAgent.agentId)).toBeUndefined();
+
+      // 50c (P1-2): Concurrent `stateStore.persistMetadata(...)` during `/v1/delta/pull` & `applyBatch` preserves `syncCursorSeq`, `itemVersions`, `itemDigests` with zero silent loss!
+      const r29RaceDir = join(root, 'r29-concurrent-persist');
+      await mkdir(r29RaceDir, { recursive: true });
+      const r29RaceStatePath = join(r29RaceDir, 'cloud-state.json');
+      const r29RaceVault = new LocalProviderVault({ dataDir: r29RaceDir });
+      const r29RaceSettings = new RuntimeSettingsStore({ dataDir: r29RaceDir, filePath: 'settings.json' });
+      const r29RaceSkills = new SkillsManager({ dataDir: r29RaceDir, resolveProjectWorkspaceRoot: () => generalWs });
+      const r29RaceState = new CloudStateStore(r29RaceStatePath, 'https://cloud.example.test', () => 1_342_000);
+      let r29PullServed = false;
+      const r29RaceHttp = {
+        safeGetCloudSession: () => ({
+          userId: 'u-r29-race', accessToken: 'tok-race', email: 'race@example.test',
+          provider: 'email' as const, expiresAt: Date.now() + 60_000
+        }),
+        calibrateClock: async () => 0,
+        requestJson: async <T,>(req: { path: string }): Promise<T> => {
+          if (req.path === '/v1/delta/push') return { latestSeq: 12, itemAcks: [], eventAcks: [] } as unknown as T;
+          if (req.path.startsWith('/v1/delta/pull')) {
+            if (!r29PullServed) {
+              r29PullServed = true;
+              // Fire a concurrent `persistMetadata()` mid-pull (simulating `setHostRelay` / `calibrateClock`)!
+              await r29RaceState.persistMetadata((d) => {
+                d.hostRelayEnabled = true;
+                d.clockOffsetMs = 321;
+              });
+              return {
+                latestSeq: 12,
+                hasMore: false,
+                items: [{
+                  seq: 12, itemKind: 'preference', itemKey: 'general', calibratedTsMs: 1_342_100, deviceId: 'peer-r29-race',
+                  envelope: encA({ generalPreferences: { customInstructions: 'CONCURRENT_PERSIST_OK' } }, 1_342_100)
+                }],
+                events: []
+              } as unknown as T;
+            }
+            return { latestSeq: 12, hasMore: false, items: [], events: [] } as unknown as T;
+          }
+          throw new Error(`Unexpected R29 race path: ${req.path}`);
+        }
+      } as unknown as CloudHttpClient;
+      const r29RaceEngine: CloudE2eeSyncEngine = new CloudE2eeSyncEngine({
+        orchestrator: orch,
+        providerVault: r29RaceVault,
+        runtimeSettings: r29RaceSettings,
+        skillsManager: r29RaceSkills,
+        stateStore: r29RaceState,
+        httpClient: r29RaceHttp,
+        isClosed: () => false,
+        setLastError: () => {},
+        ensureRelayConnected: async () => {},
+        buildStatusSnapshot: async (): Promise<import('@fugue/protocol').CloudConnectionStatus> =>
+          ({ connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: r29RaceEngine.isUnlocked(), hostRelayEnabled: true, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+      });
+      await r29RaceEngine.unlockSync({ passphrase: 'r29-account-A-pass' });
+      expect(r29RaceState.current.hostRelayEnabled).toBe(true);
+      expect(r29RaceState.current.clockOffsetMs).toBe(321);
+      expect(r29RaceState.current.syncCursorSeq).toBe(12);
+      expect(r29RaceState.current.itemVersions['preference:general']?.calibratedTsMs).toBe(1_342_100);
+      expect(r29RaceState.current.itemDigests['preference:general']).toBeTruthy();
+      const persistedRaceJson = JSON.parse(await readFile(r29RaceStatePath, 'utf8'));
+      expect(persistedRaceJson.syncCursorSeq).toBe(12);
+      expect(persistedRaceJson.hostRelayEnabled).toBe(true);
+      expect(persistedRaceJson.itemVersions['preference:general']?.calibratedTsMs).toBe(1_342_100);
+      expect(persistedRaceJson.itemDigests['preference:general']).toBeTruthy();
+
+      // 50d (P1-3): Queued `persistDeltaSyncMetadata()` blocked behind a logout metadata reset is skipped cleanly & never overwrites cleared `cloud-state.json`!
+      const clearMetaP = r29RaceState.persistMetadata((d) => {
+        d.syncCursorSeq = 0;
+        delete d.kdfSaltBase64;
+        delete d.keyFingerprint;
+      });
+      const queuedSyncPersistP = (r29RaceEngine as unknown as { persistDeltaSyncMetadata(): Promise<void> }).persistDeltaSyncMetadata();
+      // Immediately log out BEFORE the queued `persistDeltaSyncMetadata` executes!
+      r29RaceEngine.clearOnLogout();
+      await Promise.all([clearMetaP, queuedSyncPersistP]);
+      const postLogoutDisk = JSON.parse(await readFile(r29RaceStatePath, 'utf8'));
+      expect(postLogoutDisk.syncCursorSeq).toBe(0);
+      expect(postLogoutDisk.kdfSaltBase64).toBeUndefined();
+      expect(postLogoutDisk.keyFingerprint).toBeUndefined();
+
+      // 50e (P1-4): Real `CloudHttpClient.tryRefreshSession()` encountering `logout()` mid-flight NEVER resurrects `providerVault.getCloudSession()`!
+      const r29AuthDir = join(root, 'r29-refresh-logout');
+      await mkdir(r29AuthDir, { recursive: true });
+      const r29AuthVault = new LocalProviderVault({ dataDir: r29AuthDir });
+      const r29AuthState = new CloudStateStore(join(r29AuthDir, 'cloud-state.json'), 'https://cloud.example.test', () => 1_343_000);
+      const r29SeedSession = {
+        accessToken: 'tok-initial',
+        refreshToken: 'ref-initial',
+        expiresAt: 1_343_000,
+        serverUrl: 'https://cloud.example.test',
+        user: {
+          userId: 'u-r29-auth',
+          email: 'auth@example.test',
+          displayName: 'R29 Auth',
+          providers: ['email' as const],
+          createdAt: 1_340_000
+        }
+      };
+      await r29AuthVault.setCloudSession(r29SeedSession);
+      let r29AuthEpoch = 0;
+      let resolveRefreshFetch!: (res: { ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }) => void;
+      const refreshFetchP = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }>((res) => { resolveRefreshFetch = res; });
+      const r29RealHttp = new CloudHttpClient({
+        providerVault: r29AuthVault,
+        stateStore: r29AuthState,
+        fetchImpl: () => refreshFetchP,
+        nowFn: () => 1_343_000,
+        isClosed: () => false,
+        getAuthEpoch: () => r29AuthEpoch
+      });
+      const inFlightRefresh = r29RealHttp.tryRefreshSession(r29SeedSession);
+      // Simulate `logout()` while `/v1/auth/refresh` is in flight!
+      r29AuthEpoch += 1;
+      await r29AuthVault.clearCloudSession();
+      resolveRefreshFetch({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accessToken: 'tok-resurrected-bad',
+          refreshToken: 'ref-resurrected-bad',
+          expiresAt: 9_999_999,
+          user: r29SeedSession.user
+        }),
+        text: async () => ''
+      });
+      await inFlightRefresh;
+      expect(r29AuthVault.getCloudSession()).toBeUndefined();
+
+      // 50f (P1-5): `runLegacyDomainSync` closing mid-`applyDomainSnapshot` writes 0 subsequent loop items, 0 subsequent domains, 0 POSTs!
+      const r29LegDir = join(root, 'r29-legacy-mid-apply');
+      await mkdir(r29LegDir, { recursive: true });
+      const r29LegVault = new LocalProviderVault({ dataDir: r29LegDir });
+      const r29LegSettings = new RuntimeSettingsStore({ dataDir: r29LegDir, filePath: 'settings.json' });
+      const r29LegSkills = new SkillsManager({ dataDir: r29LegDir, resolveProjectWorkspaceRoot: () => generalWs });
+      const r29LegState = new CloudStateStore(join(r29LegDir, 'cloud-state.json'), 'https://cloud.example.test', () => 1_344_000);
+      let r29LegClosed = false;
+      let r29LegPostCount = 0;
+      const origUpsertModel = r29LegSettings.upsertConfiguredModel.bind(r29LegSettings);
+      r29LegSettings.upsertConfiguredModel = async (item) => {
+        const saved = await origUpsertModel(item);
+        r29LegClosed = true; // Close right after 1st model inside `applyDomainSnapshot`!
+        return saved;
+      };
+      await expect(
+        runLegacyDomainSync({
+          isClosed: () => r29LegClosed,
+          stateStore: r29LegState,
+          httpClient: {
+            requestJson: async <T,>(req: { path: string; method: string }): Promise<T> => {
+              if (req.method === 'GET' && req.path === '/v1/sync') {
+                return {
+                  items: {
+                    providers_and_models: encA({
+                      configuredModels: [
+                        {
+                          modelId: 'model-r29-first', displayName: 'First', provider: 'openai-compat',
+                          providerId: 'openai', dialect: 'openai-standard', enabled: true,
+                          maxContextWindow: 128_000, effectiveContextLimit: 64_000, maxOutputTokens: 4_096, trustDomain: 'public_cloud'
+                        },
+                        {
+                          modelId: 'model-r29-second-never', displayName: 'Second Never', provider: 'openai-compat',
+                          providerId: 'openai', dialect: 'openai-standard', enabled: true,
+                          maxContextWindow: 128_000, effectiveContextLimit: 64_000, maxOutputTokens: 4_096, trustDomain: 'public_cloud'
+                        }
+                      ],
+                      embeddingConfig: { mode: 'gemini', model: 'text-embedding-004' }
+                    }, 1_344_001),
+                    preferences: encA({
+                      generalPreferences: { customInstructions: 'NEVER_APPLY_SECOND_DOMAIN' }
+                    }, 1_344_002)
+                  }
+                } as unknown as T;
+              }
+              r29LegPostCount += 1;
+              return { ok: true, revision: 2 } as unknown as T;
+            }
+          } as unknown as CloudHttpClient,
+          snapshotCtx: {
+            orchestrator: orch,
+            providerVault: r29LegVault,
+            runtimeSettings: r29LegSettings,
+            skillsManager: r29LegSkills,
+            activeStandaloneRunText: new Map()
+          },
+          outbox: { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() },
+          getUnlockedE2ee: () => ({
+            passphrase: 'r29-account-A-pass',
+            key: r29KeyA.key,
+            kdfSaltBase64: r29KeyA.kdfSaltBase64,
+            keyFingerprint: r29KeyA.keyFingerprint
+          }),
+          setUnlockedE2ee: () => {},
+          setLastError: () => {},
+          buildStatusSnapshot: async () =>
+            ({ connected: false, authenticated: true, syncEnabled: true, e2eeUnlocked: false, hostRelayEnabled: false, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+        })
+      ).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r29LegSettings.listConfiguredModels().some((m) => m.modelId === 'model-r29-second-never')).toBe(false);
+      expect(r29LegSettings.getEmbeddingConfig().mode).not.toBe('gemini');
+      expect(r29LegSettings.getGeneralPreferences().customInstructions).not.toBe('NEVER_APPLY_SECOND_DOMAIN');
+      expect(r29LegPostCount).toBe(0);
+      expect(r29LegState.current.lastSyncedAt).toBeUndefined();
     } finally {
       host.close();
       orch.close();

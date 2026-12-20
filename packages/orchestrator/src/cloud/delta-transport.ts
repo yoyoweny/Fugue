@@ -133,14 +133,21 @@ export async function decryptAndApplyDeltaBatch(
   let hasRetryableFailure = false;
   const trackedItemsCtx: DeltaApplyItemsContext = {
     ...ctx.applyItemsCtx,
+    assertActive,
     onRetryableFailure: (itemKind, itemKey) => {
       hasRetryableFailure = true;
       ctx.applyItemsCtx.onRetryableFailure?.(itemKind, itemKey);
     }
   };
+  const trackedEventsCtx: DeltaApplyEventsContext = {
+    ...ctx.applyEventsCtx,
+    assertActive
+  };
 
   for (const { record, payload } of preEventItems) {
+    assertActive();
     await applyIncomingLwwItem(trackedItemsCtx, record, payload);
+    assertActive();
   }
 
   // Pass 3: Sort conversation events by locale-independent `(calibratedTsMs, deviceId, seq)` and apply idempotently.
@@ -152,15 +159,21 @@ export async function decryptAndApplyDeltaBatch(
     return a.record.seq - b.record.seq;
   });
   for (const { record, payload } of orderedEvents) {
-    await applyIncomingConversationEvent(ctx.applyEventsCtx, record, payload);
+    assertActive();
+    await applyIncomingConversationEvent(trackedEventsCtx, record, payload);
+    assertActive();
   }
 
   // Pass 4: Apply `conversation_state` and `conversation_plan` after `conversation_meta` & events.
   for (const { record, payload } of postEventStateItems) {
+    assertActive();
     await applyIncomingLwwItem(trackedItemsCtx, record, payload);
+    assertActive();
   }
   for (const { record, payload } of postEventPlanItems) {
+    assertActive();
     await applyIncomingLwwItem(trackedItemsCtx, record, payload);
+    assertActive();
   }
   return { hasRetryableFailure };
 }
@@ -189,7 +202,7 @@ export async function flushDeltaOutboxBatch(
     return { sawLwwRejection: false };
   }
 
-  const meta = ctx.stateStore.current;
+  const deviceId = ctx.stateStore.getDeviceId();
   const itemEntries = Array.from(pendingItemOutbox.entries());
   const eventEntries = [...pendingEventOutbox];
 
@@ -205,7 +218,7 @@ export async function flushDeltaOutboxBatch(
       kdfSaltBase64: activeE2ee.kdfSaltBase64,
       keyFingerprint: activeE2ee.keyFingerprint,
       revision: 1,
-      deviceId: meta.deviceId,
+      deviceId,
       now: entry.calibratedTsMs
     })
   }));
@@ -222,13 +235,13 @@ export async function flushDeltaOutboxBatch(
       kdfSaltBase64: activeE2ee.kdfSaltBase64,
       keyFingerprint: activeE2ee.keyFingerprint,
       revision: 1,
-      deviceId: meta.deviceId,
+      deviceId,
       now: entry.calibratedTsMs
     })
   }));
 
   const reqBody: CloudDeltaPushRequest = {
-    deviceId: meta.deviceId,
+    deviceId,
     clientSentAtMs: ctx.stateStore.calibratedNowMs(),
     ...(itemsPayload.length > 0 ? { items: itemsPayload } : {}),
     ...(eventsPayload.length > 0 ? { events: eventsPayload } : {})
@@ -248,13 +261,14 @@ export async function flushDeltaOutboxBatch(
   }
   ctx.markDeltaSupported();
 
+  const liveMeta = ctx.stateStore.current;
   const ackedItemKeys = new Set<string>();
   let sawLwwRejection = false;
   for (const ack of res.itemAcks ?? []) {
     const composite = itemCompositeKey(ack.itemKind, ack.itemKey);
     ackedItemKeys.add(composite);
     if (ack.applied) {
-      meta.itemVersions[composite] = {
+      liveMeta.itemVersions[composite] = {
         calibratedTsMs: ack.winnerTsMs,
         deviceId: ack.winnerDeviceId
       };
