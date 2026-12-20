@@ -151,9 +151,8 @@ export async function planBridgeHandoffAndSessionHint(params: {
   const projectionMessages = shareCrossEngineMemory
     ? priorCanonicalMessages
     : filterSameEngineProjectionMessages(priorCanonicalMessages, engineType);
-  const effectivePriorMessages = shareCrossEngineMemory ? priorCanonicalMessages : projectionMessages;
-  const latestPriorTurn = effectivePriorMessages.reduce((m, msg) => Math.max(m, msg.turnIndex), 0);
-  const lastPriorAssistant = [...effectivePriorMessages].reverse().find((m) => m.role === 'assistant');
+  const latestPriorTurn = projectionMessages.reduce((m, msg) => Math.max(m, msg.turnIndex), 0);
+  const lastPriorAssistant = [...projectionMessages].reverse().find((m) => m.role === 'assistant');
   const fromEngine: AgentEngineType | undefined = shareCrossEngineMemory
     ? (session.lastEngineType ??
       (lastPriorAssistant?.originEngineType === 'direct' ? 'native' : lastPriorAssistant?.originEngineType))
@@ -195,9 +194,10 @@ export async function planBridgeHandoffAndSessionHint(params: {
           if (cachedFullProjection && cachedFullProjection.mounted === mounted) return cachedFullProjection.promise;
           const promise = (async () => {
             const rawCard = shareCrossEngineMemory ? await loadStateCard(project.projectId, agent.agentId).catch(() => undefined) : undefined;
-            const safe = await sanitizeForTarget(projectionMessages, rawCard);
+            const safe = await sanitizeForTarget(priorCanonicalMessages, rawCard);
+            const safeMsgs = shareCrossEngineMemory ? safe.messages : filterSameEngineProjectionMessages(safe.messages, engineType);
             const built = buildFullProjectionHandoff({
-              messages: safe.messages, targetEngine: engineType,
+              messages: safeMsgs, targetEngine: engineType,
               ...(shareCrossEngineMemory ? (fromEngine !== undefined ? { fromEngine } : {}) : { fromEngine: engineType }),
               ...(safe.stateCard !== undefined ? { stateCard: safe.stateCard } : {}),
               workspaceRoot: effectiveWorkspaceRoot, memoryMcpMounted: mounted

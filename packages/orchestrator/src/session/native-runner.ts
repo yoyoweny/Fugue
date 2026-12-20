@@ -157,20 +157,20 @@ export async function executeNativeRun(
   }
   const priorLen = priorCanonical.length;
   const maxPriorTurn = priorCanonical.reduce((max, msg) => Math.max(max, msg.turnIndex), 0);
-  const eligiblePriorMessages =
-    !shareCrossEngineMemory && foreignTurnIndices.size > 0
-      ? priorCanonical.filter((msg) => !foreignTurnIndices.has(msg.turnIndex))
-      : priorCanonical;
-  const outboundPriorMessages =
-    eligiblePriorMessages.length > 0
+  const sanitizedPriorMessages =
+    priorCanonical.length > 0
       ? sanitizeMessagesForModelClearance({
-          messages: eligiblePriorMessages,
+          messages: priorCanonical,
           allowedTiers,
           activeModelId: model.id,
           docClearances: session.observedDocClearance,
           lineageClearances: session.observedLineageClearance
         }).messages
       : [];
+  const outboundPriorMessages =
+    !shareCrossEngineMemory && foreignTurnIndices.size > 0
+      ? sanitizedPriorMessages.filter((msg) => !foreignTurnIndices.has(msg.turnIndex))
+      : sanitizedPriorMessages;
 
   const compactionState: { compacted: boolean; coveredThroughTurn?: number } = { compacted: false };
   const effectiveUserMessageId = context.prePersistedUserMessageId ?? params.clientMessageId;

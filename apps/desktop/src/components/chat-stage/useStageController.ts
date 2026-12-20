@@ -325,7 +325,7 @@ export function useStageController({
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmittingByKey((prev) => {
-        if (!(sendingKey in prev)) return prev;
+        if (!Object.hasOwn(prev, sendingKey)) return prev;
         const copy = { ...prev };
         delete copy[sendingKey];
         return copy;

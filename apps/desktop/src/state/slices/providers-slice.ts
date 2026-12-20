@@ -93,6 +93,7 @@ export async function setProviderCredential(
       ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
     });
     await refreshRuntimeSettings(ctx);
+    if (ctx.isDisposed() || ctx.getClient() !== client) return;
     ctx.setState((prev) => ({
       ...prev,
       statusBanner: `Saved ${accountId} API credential to local encrypted storage.`
@@ -155,6 +156,7 @@ export async function updateProviderBaseUrl(
       baseUrl: cleanBaseUrl ?? ''
     });
     await refreshRuntimeSettings(ctx);
+    if (ctx.isDisposed() || ctx.getClient() !== client) return;
     ctx.setState((prev) => ({
       ...prev,
       statusBanner: `Updated ${accountId} API base URL.`
@@ -202,6 +204,7 @@ export async function clearProviderCredential(
       ...(cleanProviderId ? { providerId: cleanProviderId } : {})
     });
     await refreshRuntimeSettings(ctx);
+    if (ctx.isDisposed() || ctx.getClient() !== client) return;
     ctx.setState((prev) => ({
       ...prev,
       statusBanner: `Cleared ${cleanProviderId ?? provider} credential from local encrypted storage.`
@@ -278,7 +281,7 @@ export async function refreshRuntimeSettings(ctx: WorkbenchStoreContext): Promis
     client.getGeneralPreferences().catch(() => undefined),
     client.listMcpServers().catch(() => undefined)
   ]);
-  if (ctx.isDisposed()) return;
+  if (ctx.isDisposed() || ctx.getClient() !== client) return;
 
   ctx.setState((prev) => {
     const providerCredentials = credRes?.credentials ?? prev.providerCredentials;

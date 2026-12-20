@@ -291,7 +291,7 @@ export function dismissPreviousDraft(ctx: WorkbenchStoreContext, agentId: string
     return;
   }
   ctx.setState((prev) => {
-    if (!(cleanAgentId in prev.previousDraftByAgent)) {
+    if (!Object.hasOwn(prev.previousDraftByAgent, cleanAgentId)) {
       return prev;
     }
     return {

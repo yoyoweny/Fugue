@@ -70,12 +70,10 @@ export async function runAgentSideChat(
   const existingSession = deps.getOrCreateSession(agent.agentId);
   await refreshKnownDocClearances(deps.knowledge, project.projectId, existingSession);
   const shareCrossEngineMemory = deps.getGeneralPreferences?.().shareCrossEngineMemory !== false;
-  const eligibleParentMessages = shareCrossEngineMemory
-    ? existingSession.messages
-    : filterMessagesByEngineOrigin(existingSession.messages, 'native');
+  const fullParentMessages = existingSession.messages;
   const sideAllowedTiers = deps.resolveAllowedTiers(project.projectId, agent.agentId, model);
   const now = deps.nowFn();
-  const maxParentTurn = eligibleParentMessages.reduce((max, m) => Math.max(max, m.turnIndex), 0);
+  const maxParentTurn = fullParentMessages.reduce((max, m) => Math.max(max, m.turnIndex), 0);
   const rawHistoryMessages: CanonicalMessage[] = [];
   for (const item of params.history ?? []) {
     const text = item.text.trim();
@@ -89,14 +87,17 @@ export async function runAgentSideChat(
     });
   }
   const combinedSanitized = sanitizeMessagesForModelClearance({
-    messages: [...eligibleParentMessages, ...rawHistoryMessages],
+    messages: [...fullParentMessages, ...rawHistoryMessages],
     allowedTiers: sideAllowedTiers,
     activeModelId: model.id,
     docClearances: existingSession.observedDocClearance,
     lineageClearances: existingSession.observedLineageClearance
   }).messages;
-  const sanitizedParent = combinedSanitized.slice(0, eligibleParentMessages.length);
-  const sanitizedHistory = combinedSanitized.slice(eligibleParentMessages.length);
+  const sanitizedFullParent = combinedSanitized.slice(0, fullParentMessages.length);
+  const sanitizedParent = shareCrossEngineMemory
+    ? sanitizedFullParent
+    : filterMessagesByEngineOrigin(sanitizedFullParent, 'native');
+  const sanitizedHistory = combinedSanitized.slice(fullParentMessages.length);
   const recentParentTurns = sanitizedParent.slice(-8);
 
   const snapshotLines: string[] = [];

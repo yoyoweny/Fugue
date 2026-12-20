@@ -142,18 +142,17 @@ export async function buildToolsForAgent(
     return foreignTurns;
   };
   const getVisibleRecallMessages = (): CanonicalMessage[] => {
-    const foreignTurns = collectForeignTurnIndices();
-    const candidateMessages =
-      foreignTurns.size > 0
-        ? session.messages.filter((msg) => !foreignTurns.has(msg.turnIndex))
-        : session.messages;
-    return sanitizeMessagesForModelClearance({
-      messages: candidateMessages,
+    const sanitizedAll = sanitizeMessagesForModelClearance({
+      messages: session.messages,
       allowedTiers,
       activeModelId: model.id,
       docClearances: session.observedDocClearance,
       lineageClearances: session.observedLineageClearance
     }).messages;
+    const foreignTurns = collectForeignTurnIndices();
+    return foreignTurns.size > 0
+      ? sanitizedAll.filter((msg) => !foreignTurns.has(msg.turnIndex))
+      : sanitizedAll;
   };
   const isForeignEngineArtifact = (artifactId: string): boolean => {
     const foreignTurns = collectForeignTurnIndices();

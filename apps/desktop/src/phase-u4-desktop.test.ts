@@ -52,6 +52,7 @@ import { BUILT_IN_ACP_PRESETS } from './components/settings/shared';
 import { SkillsSettingsPanel } from './components/settings/SkillsSettingsPanel';
 import { formatAccessTier, formatTrustDomainOption, getMessages } from './i18n';
 import { DaemonGatewayClient } from './services/daemon-client';
+import { buildSseRequestSpec } from './services/daemon/sse-parser';
 import { createDemoWorkbenchSnapshot } from './state/demo-fixtures';
 import { defaultAcpAgentDescriptors } from './state/helpers/provider-defaults';
 import {
@@ -68,6 +69,7 @@ import {
 } from './state/helpers/preferences-storage';
 import { useActiveAgentState, useAgentMessages } from './state/selectors';
 import {
+  convergeStandaloneAgentsAfterCloudSync,
   mergeOptimisticAcpConfigOptions,
   runPostBootstrapConvergence
 } from './state/slices/acp-scan-ops';
@@ -4199,5 +4201,171 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     await Promise.resolve();
     expect(p23Mock.listAcpAgents).toHaveBeenCalledWith({ probeNow: true });
     p23Store.dispose();
+
+    // 22. R25 P1-1 + P1-2 + P2-1..P2-4: `scanLocalAcpAgents` (success & error), `refreshRuntimeSettings`, `refreshLiveProject` (success & error), `configureBridge`, `convergeStandaloneAgentsAfterCloudSync`, and `restartDaemon` enforce `isDisposed()` / `getClient() !== client`; prototype-safe `Object.hasOwn` / `cursorPayload`; warm `liveMatch.currentModelId` precedence in `buildOrderedLocalAgentItems`!
+    // 22a. P1-1: `scanLocalAcpAgents` mid-flight client swap (success + error) & dispose leaves ZERO state/acpScanning/autoProbeLocalAcpOnBoot/statusBanner pollution
+    let resolveScan1!: (val: { agents: AcpAgentDescriptor[]; probedAt: number }) => void;
+    const scan1P = new Promise<{ agents: AcpAgentDescriptor[]; probedAt: number }>((res) => { resolveScan1 = res; });
+    const scanStore = new WorkbenchStore();
+    const scanInternal = scanStore as unknown as {
+      setState: (u: (p: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      client: unknown;
+      ctx: Parameters<typeof convergeStandaloneAgentsAfterCloudSync>[0];
+    };
+    const scanClient1 = { probeAcpAgents: vi.fn(() => scan1P) };
+    const scanClient2 = { probeAcpAgents: vi.fn() };
+    scanInternal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpAgents: [postRestartDesc],
+      generalPreferences: { ...prev.generalPreferences, autoProbeLocalAcpOnBoot: false },
+      statusBanner: 'clean-session-2'
+    }));
+    scanInternal.client = scanClient1;
+    const inFlightScan1 = scanStore.scanLocalAcpAgents({ enableReady: true, persistAutoProbe: true });
+    expect(scanStore.getSnapshot().acpScanning).toBe(true);
+    // Simulate `restartDaemon()` replacing client and setting fresh post-restart state (including `acpScanning: true` from a new scan or `false` from hydrate)
+    scanInternal.client = scanClient2;
+    scanInternal.setState((prev) => ({
+      ...prev,
+      acpScanning: true,
+      acpAgents: [postRestartDesc],
+      generalPreferences: { ...prev.generalPreferences, autoProbeLocalAcpOnBoot: false },
+      statusBanner: 'clean-session-2'
+    }));
+    resolveScan1({ agents: [stalePreRestartDesc], probedAt: 999 });
+    await inFlightScan1;
+    expect(scanStore.getSnapshot().acpScanning).toBe(true);
+    expect(scanStore.getSnapshot().generalPreferences.autoProbeLocalAcpOnBoot).toBe(false);
+    expect(scanStore.getSnapshot().acpAgents.some((a) => a.id === 'post-restart-fresh')).toBe(true);
+    expect(scanStore.getSnapshot().acpAgents.some((a) => a.id === 'stale-pre-restart')).toBe(false);
+
+    // Error path of `scanLocalAcpAgents` after client swap MUST NOT clear new session's `acpScanning` or clobber `statusBanner`
+    let rejectScanErr!: (err: Error) => void;
+    const scanErrP = new Promise<never>((_res, rej) => { rejectScanErr = rej; });
+    const scanErrClient1 = { probeAcpAgents: vi.fn(() => scanErrP) };
+    scanInternal.setState((prev) => ({ ...prev, acpScanning: false, statusBanner: 'clean-session-2' }));
+    scanInternal.client = scanErrClient1;
+    const inFlightErrScan = scanStore.scanLocalAcpAgents();
+    scanInternal.client = scanClient2;
+    scanInternal.setState((prev) => ({ ...prev, acpScanning: true, statusBanner: 'session-2-active' }));
+    rejectScanErr(new Error('old-daemon-probe-crashed'));
+    await expect(inFlightErrScan).rejects.toThrow('old-daemon-probe-crashed');
+    expect(scanStore.getSnapshot().acpScanning).toBe(true);
+    expect(scanStore.getSnapshot().statusBanner).toBe('session-2-active');
+
+    // 22b. P1-2: `refreshRuntimeSettings`, `refreshLiveProject` (success & error), `configureBridge`, `convergeStandaloneAgentsAfterCloudSync` drop stale `client1` completions after `client1 -> client2` swap
+    let resolveRt1!: (v: { preferences: GeneralUserPreferences }) => void;
+    const rt1P = new Promise<{ preferences: GeneralUserPreferences }>((res) => { resolveRt1 = res; });
+    const rtClient1 = {
+      listProviderCredentials: vi.fn(async () => ({ credentials: [], accounts: [] })),
+      listBridgeStatus: vi.fn(async () => ({ bridges: [] })),
+      listAcpAgents: vi.fn(async () => ({ agents: [stalePreRestartDesc] })),
+      getCloudStatus: vi.fn(async () => ({ status: { loggedIn: false, e2eeUnlocked: false, devices: [], availableOAuthProviders: [] } })),
+      listModelProfiles: vi.fn(async () => ({ models: [] })),
+      listConfiguredModels: vi.fn(async () => ({ models: [] })),
+      getPermissionPolicy: vi.fn(async () => ({ policy: DEFAULT_EXECUTION_PERMISSION_POLICY })),
+      getGeneralPreferences: vi.fn(() => rt1P),
+      listMcpServers: vi.fn(async () => ({ servers: [], statuses: [] }))
+    };
+    scanInternal.client = rtClient1;
+    scanInternal.setState((prev) => ({
+      ...prev,
+      generalPreferences: { ...prev.generalPreferences, customInstructions: 'FRESH_DAEMON_2_INSTRUCTIONS' }
+    }));
+    const inFlightRt = scanStore.refreshRuntimeSettings();
+    scanInternal.client = scanClient2;
+    resolveRt1({ preferences: { ...DEFAULT_GENERAL_USER_PREFERENCES, customInstructions: 'STALE_DAEMON_1_INSTRUCTIONS' } });
+    await inFlightRt;
+    expect(scanStore.getSnapshot().generalPreferences.customInstructions).toBe('FRESH_DAEMON_2_INSTRUCTIONS');
+
+    // `refreshLiveProject` success & error paths after client swap
+    let resolveProjAgents1!: (v: AgentInstanceSummary[]) => void;
+    const projAgents1P = new Promise<AgentInstanceSummary[]>((res) => { resolveProjAgents1 = res; });
+    let rejectProjAgentsErr!: (e: Error) => void;
+    const projAgentsErrP = new Promise<AgentInstanceSummary[]>((_res, rej) => { rejectProjAgentsErr = rej; });
+    const projClientOk = {
+      listAgents: vi.fn(() => projAgents1P),
+      listCollabGroups: vi.fn(async () => []),
+      listKbCollections: vi.fn(async () => []),
+      listKbDocuments: vi.fn(async () => [])
+    };
+    const projClientErr = {
+      listAgents: vi.fn(() => projAgentsErrP),
+      listCollabGroups: vi.fn(async () => []),
+      listKbCollections: vi.fn(async () => [])
+    };
+    scanInternal.setState((prev) => ({ ...prev, agents: [p23StandaloneAgent], statusBanner: 'clean-proj-banner' }));
+    scanInternal.client = projClientOk;
+    const inFlightProjOk = scanInternal.ctx.refreshLiveProject('proj-r25');
+    scanInternal.client = projClientErr;
+    const inFlightProjErr = scanInternal.ctx.refreshLiveProject('proj-r25');
+    scanInternal.client = scanClient2;
+    resolveProjAgents1([{ ...p23StandaloneAgent, agentId: 'stale-proj-agent', projectId: 'proj-r25' }]);
+    rejectProjAgentsErr(new Error('old-proj-rpc-fail'));
+    await Promise.all([inFlightProjOk, inFlightProjErr]);
+    expect(scanStore.getSnapshot().agents.some((a) => a.agentId === 'stale-proj-agent')).toBe(false);
+    expect(scanStore.getSnapshot().statusBanner).toBe('clean-proj-banner');
+
+    // `configureBridge` after client swap
+    let resolveBridge1!: (v: { engineType: 'bridge:codex'; enabled: boolean; available: boolean; detail: string }) => void;
+    const bridge1P = new Promise<{ engineType: 'bridge:codex'; enabled: boolean; available: boolean; detail: string }>((res) => { resolveBridge1 = res; });
+    scanInternal.client = { configureBridge: vi.fn(() => bridge1P) };
+    scanInternal.setState((prev) => ({ ...prev, bridgeStatuses: [], statusBanner: 'clean-bridge-banner' }));
+    const inFlightBridge = scanStore.configureBridge({ engineType: 'bridge:codex', enabled: true });
+    scanInternal.client = scanClient2;
+    resolveBridge1({ engineType: 'bridge:codex', enabled: true, available: true, detail: 'stale-bridge' });
+    await inFlightBridge;
+    expect(scanStore.getSnapshot().bridgeStatuses).toHaveLength(0);
+    expect(scanStore.getSnapshot().statusBanner).toBe('clean-bridge-banner');
+
+    // `convergeStandaloneAgentsAfterCloudSync` after client swap
+    let resolveConv1!: (v: AgentInstanceSummary[]) => void;
+    const conv1P = new Promise<AgentInstanceSummary[]>((res) => { resolveConv1 = res; });
+    scanInternal.client = { listAgents: vi.fn(() => conv1P) };
+    const inFlightConv = convergeStandaloneAgentsAfterCloudSync(scanInternal.ctx);
+    scanInternal.client = scanClient2;
+    resolveConv1([{ ...p23StandaloneAgent, agentId: 'stale-cloud-standalone' }]);
+    await inFlightConv;
+    expect(scanStore.getSnapshot().agents.some((a) => a.agentId === 'stale-cloud-standalone')).toBe(false);
+
+    // 22c. P2-2 + P2-3 + P2-4: `restartDaemon()` no-ops when disposed; `Object.hasOwn` / `cursorPayload` prototype-key safety; `buildOrderedLocalAgentItems` prefers warm `liveMatch.currentModelId` over static `desc.defaultModel`
+    scanStore.setRemoteExecutionTarget('toString', null);
+    scanStore.dismissPreviousDraft('constructor');
+    const sseSpec = buildSseRequestSpec(
+      { baseUrl: 'http://127.0.0.1:4199', daemonToken: 'tok', defaultClientId: 'c1' },
+      { useGlobalScope: true, cursor: 5, cursorByProject: new Map([['__proto__', 7], ['proj-1', 3]]) }
+    );
+    expect(sseSpec.headers['X-Fugue-Project-Cursors']).toContain('"__proto__":7');
+    expect(sseSpec.headers['X-Fugue-Project-Cursors']).toContain('"proj-1":3');
+    expect(({} as Record<string, unknown>)['proj-1']).toBeUndefined();
+
+    const orderedWarmPrecedence = buildOrderedLocalAgentItems({
+      locale: 'en',
+      acpAgents: makeAcpAgents().map((a) =>
+        a.id === 'dsh'
+          ? { ...a, enabled: true, available: true, healthStatus: 'ready' as const, defaultModel: 'static-default-model' }
+          : a
+      ),
+      enabledBridges: [],
+      acpHandleState: {
+        engineType: 'acp:dsh',
+        warm: true,
+        currentModelId: 'live-runtime-model',
+        availableModels: [
+          { modelId: 'static-default-model', name: 'Static Default' },
+          { modelId: 'live-runtime-model', name: 'Live Runtime' }
+        ],
+        configOptions: []
+      },
+      activeEngineType: 'acp:dsh',
+      activeModelId: 'acp:dsh'
+    });
+    expect(orderedWarmPrecedence.find((i) => i.key === 'acp:dsh')?.defaultModel).toBe('live-runtime-model');
+
+    scanStore.dispose();
+    const bannerBeforeDisposedRestart = scanStore.getSnapshot().connectionNote;
+    await scanStore.restartDaemon();
+    expect(scanStore.getSnapshot().connectionNote).toBe(bannerBeforeDisposedRestart);
   });
 });

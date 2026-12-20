@@ -80,6 +80,7 @@ export async function bootstrap(ctx: WorkbenchStoreContext): Promise<void> {
 }
 
 export async function restartDaemon(ctx: WorkbenchStoreContext): Promise<void> {
+  if (ctx.isDisposed()) return;
   ctx.resetConnectionTransport();
   const gen = nextConnectionGeneration(ctx);
   ctx.setState((prev) => ({

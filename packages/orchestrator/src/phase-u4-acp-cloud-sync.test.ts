@@ -9028,6 +9028,391 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       await writeFile(internalRulesTarget, 'SAFE_INTERNAL_RULES_R24', 'utf8');
       await symlink(internalRulesTarget, wsAgentsMd);
       await expect(r24AnchorStore.loadProjectRules(r24RuleWs)).resolves.toBe('SAFE_INTERNAL_RULES_R24');
+
+      // 46. R25 P0-1 + P0-2: Monotonic taint always runs on full canonical session BEFORE `shareCrossEngineMemory: false` filtering across all 6 paths, AND all clearance/trust-domain/model-override changes synchronously invalidate SQLite `session_engine_handles`!
+      // 46a (R25 P0-1): Turn 1 (`acp:claude-code` reads `internal` KB) -> Turn 2 (Native paraphrases with NO literal docId) -> downgrade to `['public']` + `shareCrossEngineMemory: false`
+      const r25Orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      const r25Reqs: InferenceRequest[] = [];
+      let r25ShareMemory = true;
+      const r25PublicModel: ModelProfile = {
+        id: 'gpt-4.1',
+        displayName: 'GPT-4.1 Public',
+        provider: 'openai-compat',
+        providerId: 'openai',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'public_cloud'
+      };
+      const r25Provider: ModelProviderAdapter = {
+        family: 'openai-compat',
+        async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+          r25Reqs.push(req);
+          yield { type: 'text_delta', delta: 'OK_R25_CLEAN' };
+          yield {
+            type: 'usage',
+            usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 }
+          };
+          yield { type: 'done', stopReason: 'end_turn' };
+        }
+      };
+      const r25Host = new AgentSessionHost({
+        orchestrator: r25Orch,
+        provider: r25Provider,
+        resolveModel: async () => r25PublicModel,
+        getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: r25ShareMemory }),
+        enableBridgeFallbackToNative: false
+      });
+      try {
+        const r25Proj = await r25Orch.registerProject('R25 P0-1', generalWs);
+        const r25Agent = await r25Orch.createAgent({
+          projectId: r25Proj.projectId,
+          displayName: 'R25 Cross-Engine Monotonic',
+          engineType: 'native',
+          modelId: 'gpt-4.1'
+        });
+        const r25Coord = (r25Host as unknown as { coord: { getOrCreateSession: (id: string) => AgentSessionState } }).coord;
+        const r25Sess = r25Coord.getOrCreateSession(r25Agent.agentId);
+        r25Sess.observedDocClearance.set('doc-r25-internal', 'internal');
+        const r25SeedMsgs = [
+          {
+            id: 'r25-u1',
+            role: 'user' as const,
+            turnIndex: 1,
+            createdAt: 10,
+            originEngineType: 'acp:claude-code' as const,
+            blocks: [{ type: 'text' as const, text: 'Inspect doc-r25-internal' }]
+          },
+          {
+            id: 'r25-a1',
+            role: 'assistant' as const,
+            turnIndex: 1,
+            createdAt: 11,
+            originEngineType: 'acp:claude-code' as const,
+            blocks: [{ type: 'text' as const, text: 'ACP_TURN1_INTERNAL_DIRECT from doc-r25-internal' }]
+          },
+          {
+            id: 'r25-u2',
+            role: 'user' as const,
+            turnIndex: 2,
+            createdAt: 20,
+            originEngineType: 'native' as const,
+            blocks: [{ type: 'text' as const, text: 'Summarize simply' }]
+          },
+          {
+            id: 'r25-a2',
+            role: 'assistant' as const,
+            turnIndex: 2,
+            createdAt: 21,
+            originEngineType: 'native' as const,
+            blocks: [{ type: 'text' as const, text: 'NATIVE_TURN2_PARAPHRASED_SECRET_R25' }]
+          }
+        ];
+        r25Sess.messages.push(...r25SeedMsgs);
+
+        // Downgrade clearance to `['public']` AND disable `shareCrossEngineMemory`
+        r25ShareMemory = false;
+        r25Host.setProjectClearanceOverride(r25Proj.projectId, ['public']);
+
+        // Path 1: Native run (`native-runner.ts`)
+        r25Reqs.length = 0;
+        await r25Host.runAgent({
+          projectId: r25Proj.projectId,
+          agentId: r25Agent.agentId,
+          prompt: 'Turn 3 public question'
+        });
+        expect(r25Reqs.length).toBeGreaterThanOrEqual(1);
+        const nativeWireR25 = JSON.stringify(r25Reqs[0]!.messages);
+        expect(nativeWireR25).not.toContain('ACP_TURN1_INTERNAL_DIRECT');
+        expect(nativeWireR25).not.toContain('NATIVE_TURN2_PARAPHRASED_SECRET_R25');
+        expect(nativeWireR25).toContain('Summarize simply');
+
+        // Reset session messages back to the exact 2-turn seed for compaction / side-chat / recall checks
+        r25Sess.messages.splice(0, r25Sess.messages.length, ...r25SeedMsgs.map((m) => ({ ...m, blocks: [...m.blocks] })));
+
+        // Path 2: LLM `/compact` (`compaction-service.ts` LLM branch)
+        r25Reqs.length = 0;
+        await r25Host.compactSession({ projectId: r25Proj.projectId, agentId: r25Agent.agentId });
+        expect(r25Reqs.length).toBeGreaterThanOrEqual(1);
+        const llmCompactWireR25 = JSON.stringify(r25Reqs[0]!.messages);
+        expect(llmCompactWireR25).not.toContain('ACP_TURN1_INTERNAL_DIRECT');
+        expect(llmCompactWireR25).not.toContain('NATIVE_TURN2_PARAPHRASED_SECRET_R25');
+
+        // Path 3: Deterministic `/compact` (`compaction-service.ts` deterministic branch)
+        const r25DetHost = new AgentSessionHost({
+          orchestrator: r25Orch,
+          getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: false }),
+          enableBridgeFallbackToNative: false
+        });
+        try {
+          r25DetHost.setProjectClearanceOverride(r25Proj.projectId, ['public']);
+          const r25DetSess = (r25DetHost as unknown as { coord: { getOrCreateSession: (id: string) => AgentSessionState } }).coord.getOrCreateSession(r25Agent.agentId);
+          r25DetSess.observedDocClearance.set('doc-r25-internal', 'internal');
+          r25DetSess.messages.splice(0, r25DetSess.messages.length, ...r25SeedMsgs.map((m) => ({ ...m, blocks: [...m.blocks] })));
+          const detRes = await r25DetHost.compactSession({ projectId: r25Proj.projectId, agentId: r25Agent.agentId });
+          expect(detRes.compacted).toBe(true);
+          const detEv = [...r25Orch.store.listAgentEvents(r25Proj.projectId, r25Agent.agentId)]
+            .reverse()
+            .find((e) => e.payload.type === 'context.compacted');
+          const detJson = JSON.stringify(detEv?.payload ?? {});
+          expect(detJson).not.toContain('ACP_TURN1_INTERNAL_DIRECT');
+          expect(detJson).not.toContain('NATIVE_TURN2_PARAPHRASED_SECRET_R25');
+        } finally {
+          r25DetHost.close();
+        }
+
+        // Path 4: `/btw` side-chat (`side-chat-service.ts`)
+        r25Reqs.length = 0;
+        await r25Host.runSideChat({
+          projectId: r25Proj.projectId,
+          parentAgentId: r25Agent.agentId,
+          prompt: 'Quick public side check',
+          history: [
+            { role: 'user', text: 'Any details?' },
+            { role: 'assistant', text: 'SIDE_HIST_PARAPHRASE_R25' }
+          ]
+        });
+        expect(r25Reqs).toHaveLength(1);
+        const sideSysR25 = r25Reqs[0]!.systemPrompt ?? '';
+        const sideMsgR25 = JSON.stringify(r25Reqs[0]!.messages);
+        expect(sideSysR25).not.toContain('ACP_TURN1_INTERNAL_DIRECT');
+        expect(sideSysR25).not.toContain('NATIVE_TURN2_PARAPHRASED_SECRET_R25');
+        expect(sideMsgR25).not.toContain('SIDE_HIST_PARAPHRASE_R25');
+
+        // Path 5: `recall_session_history` (`tool-assembly.ts`)
+        const r25Tools = await buildToolsForAgent(
+          {
+            orchestrator: r25Orch,
+            peerBridge: {
+              listPeerAgents: () => [],
+              readPeerContext: () => ({ messages: [] }),
+              sendPeerMessage: async () => ({ queued: true })
+            } as unknown as Parameters<typeof buildToolsForAgent>[0]['peerBridge'],
+            resourceGovernor: new AdaptiveResourceGovernor(),
+            trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+            nowFn: () => Date.now(),
+            getSwarmEngine: () => undefined,
+            getSkillsManager: () => undefined,
+            getBrowserDriver: () => undefined,
+            getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: false }),
+            getOrCreateSession: () => r25Sess
+          },
+          r25Proj,
+          r25Agent,
+          r25PublicModel,
+          ['public']
+        );
+        const r25Recall = r25Tools.find((t) => t.definition.name === 'recall_session_history')!;
+        expect(r25Recall).toBeDefined();
+        const recallR25Out = await r25Recall.execute(
+          { query: 'Summarize simply' },
+          {
+            projectId: r25Proj.projectId,
+            agentId: r25Agent.agentId,
+            runId: 'run-r25-recall',
+            workspaceRoot: generalWs,
+            artifactDir: root,
+            snapshotDir: root
+          }
+        );
+        expect(recallR25Out.output).not.toContain('NATIVE_TURN2_PARAPHRASED_SECRET_R25');
+        expect(recallR25Out.output).not.toContain('ACP_TURN1_INTERNAL_DIRECT');
+
+        // Path 6: Reverse direction — Native Turn 1 reads `internal` KB -> ACP Turn 2 paraphrases -> `shareCrossEngineMemory: false` + `['public']` -> ACP `full_projection` MUST redact Turn 2 paraphrase!
+        const r25AcpAgent = await r25Orch.createAgent({
+          projectId: r25Proj.projectId,
+          displayName: 'R25 ACP Reverse Monotonic',
+          engineType: 'acp:claude-code',
+          modelId: 'acp:claude-code'
+        });
+        const r25AcpSess = r25Coord.getOrCreateSession(r25AcpAgent.agentId);
+        r25AcpSess.observedDocClearance.set('doc-r25-internal', 'internal');
+        const reverseSeedMsgs = [
+          {
+            id: 'r25-rev-u1',
+            role: 'user' as const,
+            turnIndex: 1,
+            createdAt: 10,
+            originEngineType: 'native' as const,
+            blocks: [{ type: 'text' as const, text: 'Inspect doc-r25-internal' }]
+          },
+          {
+            id: 'r25-rev-a1',
+            role: 'assistant' as const,
+            turnIndex: 1,
+            createdAt: 11,
+            originEngineType: 'native' as const,
+            blocks: [{ type: 'text' as const, text: 'NATIVE_TURN1_INTERNAL_DIRECT from doc-r25-internal' }]
+          },
+          {
+            id: 'r25-rev-u2',
+            role: 'user' as const,
+            turnIndex: 2,
+            createdAt: 20,
+            originEngineType: 'acp:claude-code' as const,
+            blocks: [{ type: 'text' as const, text: 'Rephrase briefly' }]
+          },
+          {
+            id: 'r25-rev-a2',
+            role: 'assistant' as const,
+            turnIndex: 2,
+            createdAt: 21,
+            originEngineType: 'acp:claude-code' as const,
+            blocks: [{ type: 'text' as const, text: 'ACP_TURN2_PARAPHRASED_SECRET_R25' }]
+          }
+        ];
+        r25AcpSess.messages.push(...reverseSeedMsgs);
+        const r25HostState = (r25Host as unknown as { state: Parameters<typeof sanitizeHandoffInputsForEngine>[0] }).state;
+        const r25BridgeReg = new SessionBridgeRegistry({ bridgeCooldownMs: 60_000, nowFn: () => Date.now() });
+        const r25FakeBridge = createFakeAcpBridge('acp:claude-code', () => {});
+        const reversePlanned = await planBridgeHandoffAndSessionHint({
+          orchestrator: r25Orch,
+          bridges: r25BridgeReg,
+          bridge: r25FakeBridge,
+          engineType: 'acp:claude-code',
+          context: {
+            project: r25Proj,
+            agent: r25AcpAgent,
+            session: r25AcpSess,
+            runId: 'run-r25-acp-rev',
+            controller: new AbortController(),
+            params: { projectId: r25Proj.projectId, agentId: r25AcpAgent.agentId, prompt: 'Continue cleanly' },
+            effectiveWorkspaceRoot: generalWs,
+            priorCanonicalMessages: reverseSeedMsgs,
+            userMessageRecorded: false,
+            suppressUserMessageEvent: false,
+            swarmMode: false,
+            userMessageSource: 'user'
+          },
+          scope: { projectId: r25Proj.projectId, agentId: r25AcpAgent.agentId, runId: 'run-r25-acp-rev' },
+          getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: false }),
+          loadStateCard: async () => undefined,
+          approvalHandler: async () => ({ approved: false }),
+          sanitizeHandoffInputs: (p) => sanitizeHandoffInputsForEngine(r25HostState, p)
+        });
+        expect(reversePlanned.plannedHandoffMode).toBe('full_projection');
+        expect(reversePlanned.plannedHandoff?.summaryMarkdown ?? '').not.toContain('ACP_TURN2_PARAPHRASED_SECRET_R25');
+        expect(reversePlanned.plannedHandoff?.summaryMarkdown ?? '').not.toContain('NATIVE_TURN1_INTERNAL_DIRECT');
+
+        // 46b (R25 P0-2): All clearance/trust-domain/model-override invalidation paths wipe SQLite `session_engine_handles` (`acpSessionId === undefined, lastSyncedTurn === 0`) and force `full_projection` instead of `session/load`!
+        const p02PrivModel: ModelProfile = {
+          ...r25PublicModel,
+          id: 'local-priv-r25',
+          displayName: 'Local Private R25',
+          providerId: 'custom',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          trustDomain: 'private_local'
+        };
+        const p02Reg = new ModelRegistry([r25PublicModel, p02PrivModel]);
+        const p02Orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+        const p02Host = new AgentSessionHost({
+          orchestrator: p02Orch,
+          modelRegistry: p02Reg,
+          getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: true }),
+          enableBridgeFallbackToNative: false
+        });
+        try {
+          const p02Proj = await p02Orch.registerProject('R25 P0-2', generalWs);
+          const p02Agent = await p02Orch.createAgent({
+            projectId: p02Proj.projectId,
+            displayName: 'R25 Handle Invalidation',
+            engineType: 'acp:claude-code',
+            modelId: 'local-priv-r25'
+          });
+          const p02Coord = (p02Host as unknown as { coord: { getOrCreateSession: (id: string) => AgentSessionState } }).coord;
+          const p02Sess = p02Coord.getOrCreateSession(p02Agent.agentId);
+          const p02History = [
+            { id: 'p02-u1', role: 'user' as const, turnIndex: 1, createdAt: 1, originEngineType: 'acp:claude-code' as const, blocks: [{ type: 'text' as const, text: 'hi' }] },
+            { id: 'p02-a1', role: 'assistant' as const, turnIndex: 1, createdAt: 2, originEngineType: 'acp:claude-code' as const, blocks: [{ type: 'text' as const, text: 'hello' }] }
+          ];
+          p02Sess.messages.push(...p02History);
+          const seedLoadableHandle = () => {
+            p02Orch.store.upsertEngineHandle({
+              agentId: p02Agent.agentId,
+              engineType: 'acp:claude-code',
+              transportKind: 'acp',
+              acpSessionId: 'cli-sess-1',
+              cwd: generalWs,
+              lastSyncedTurn: 1,
+              capabilities: { loadSession: true },
+              updatedAt: 5000
+            });
+            const h = p02Orch.store.getEngineHandle(p02Agent.agentId, 'acp:claude-code');
+            expect(h?.acpSessionId).toBe('cli-sess-1');
+            expect(h?.lastSyncedTurn).toBe(1);
+          };
+          const expectHandleWipedAndFullProjection = async () => {
+            const h = p02Orch.store.getEngineHandle(p02Agent.agentId, 'acp:claude-code');
+            expect(h?.acpSessionId).toBeUndefined();
+            expect(h?.lastSyncedTurn).toBe(0);
+            const nextPlan = await planBridgeHandoffAndSessionHint({
+              orchestrator: p02Orch,
+              bridges: r25BridgeReg,
+              bridge: r25FakeBridge,
+              engineType: 'acp:claude-code',
+              context: {
+                project: p02Proj,
+                agent: p02Agent,
+                session: p02Sess,
+                runId: 'run-p02-check',
+                controller: new AbortController(),
+                params: { projectId: p02Proj.projectId, agentId: p02Agent.agentId, prompt: 'next' },
+                effectiveWorkspaceRoot: generalWs,
+                priorCanonicalMessages: p02History,
+                userMessageRecorded: false,
+                suppressUserMessageEvent: false,
+                swarmMode: false,
+                userMessageSource: 'user'
+              },
+              scope: { projectId: p02Proj.projectId, agentId: p02Agent.agentId, runId: 'run-p02-check' },
+              getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: true }),
+              loadStateCard: async () => undefined,
+              approvalHandler: async () => ({ approved: false })
+            });
+            expect(nextPlan.plannedHandoffMode).toBe('full_projection');
+            expect(nextPlan.dispatchParams.acpSession?.persistedSessionId).toBeUndefined();
+          };
+
+          // 1. `setProjectClearanceOverride`
+          seedLoadableHandle();
+          p02Host.setProjectClearanceOverride(p02Proj.projectId, ['public']);
+          await expectHandleWipedAndFullProjection();
+
+          // 2. `setAgentClearanceOverride`
+          seedLoadableHandle();
+          p02Host.setAgentClearanceOverride(p02Agent.agentId, ['public']);
+          await expectHandleWipedAndFullProjection();
+
+          // 3. `invalidateModelClearance`
+          seedLoadableHandle();
+          await p02Host.invalidateModelClearance('local-priv-r25');
+          await expectHandleWipedAndFullProjection();
+
+          // 4. `onAgentModelChanged` (cross-trust-domain wipes handle; same-trust-domain keeps warm handle)
+          seedLoadableHandle();
+          await p02Host.onAgentModelChanged(p02Agent.agentId, 'local-priv-r25', 'gpt-4.1');
+          await expectHandleWipedAndFullProjection();
+          seedLoadableHandle();
+          await p02Host.onAgentModelChanged(p02Agent.agentId, 'gpt-4.1', 'gpt-4o');
+          expect(p02Orch.store.getEngineHandle(p02Agent.agentId, 'acp:claude-code')?.acpSessionId).toBe('cli-sess-1');
+
+          // 5. `setAgentModelProfile` & `clearAgentModelProfile`
+          seedLoadableHandle();
+          p02Host.setAgentModelProfile(p02Agent.agentId, r25PublicModel);
+          await expectHandleWipedAndFullProjection();
+          seedLoadableHandle();
+          p02Host.clearAgentModelProfile(p02Agent.agentId);
+          await expectHandleWipedAndFullProjection();
+        } finally {
+          p02Host.close();
+          p02Orch.close();
+        }
+      } finally {
+        r25Host.close();
+        r25Orch.close();
+      }
     } finally {
       host.close();
       orch.close();

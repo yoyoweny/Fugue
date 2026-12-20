@@ -61,7 +61,7 @@ export async function refreshAcpAgents(
   if (state.connectionMode === 'live' && client) {
     const startEpoch = ctx.getAcpMutationEpoch();
     const res = await client.listAcpAgents(params);
-    if (ctx.isDisposed()) return ctx.getState().acpAgents;
+    if (ctx.isDisposed() || ctx.getClient() !== client) return ctx.getState().acpAgents;
     if (ctx.getAcpMutationEpoch() !== startEpoch) {
       if (params?.probeNow === true) scheduleConvergentAcpRefresh(ctx);
       return ctx.getState().acpAgents;
@@ -94,7 +94,7 @@ export function scheduleConvergentAcpRefresh(ctx: WorkbenchStoreContext): void {
   void client
     .listAcpAgents({ probeNow: false })
     .then((refreshed) => {
-      if (ctx.isDisposed()) { pendingConvergentAcpRefresh.delete(ctx); return; }
+      if (ctx.isDisposed() || ctx.getClient() !== client) { pendingConvergentAcpRefresh.delete(ctx); return; }
       const currentEpoch = ctx.getAcpMutationEpoch();
       if (currentEpoch !== refreshEpoch) {
         if ((lastConvergentRefreshEpoch.get(ctx) ?? -1) < currentEpoch) pendingConvergentAcpRefresh.add(ctx);
@@ -131,6 +131,7 @@ export async function configureAcpAgent(
       const res = await client.configureAcpAgent(params);
       updated = res.agent;
     } catch (err) {
+      if (ctx.isDisposed() || ctx.getClient() !== client) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       if (ctx.getAcpMutationEpoch() !== myEpoch && /concurrently removed/i.test(msg)) {
         scheduleConvergentAcpRefresh(ctx);
@@ -141,36 +142,22 @@ export async function configureAcpAgent(
         );
         if (existingLatest) return existingLatest;
         const canonicalId = normId || trimmedId;
-        const presetId =
-          params.presetId ??
-          (BUILTIN_ACP_PRESET_IDS.has(canonicalId)
-            ? (canonicalId as AcpAgentDescriptor['presetId'])
-            : 'custom');
-        const engineType = (
-          presetId === 'custom' ? `acp:custom:${canonicalId}` : `acp:${presetId}`
-        ) as Exclude<AgentEngineType, 'native'>;
+        const presetId = params.presetId ??
+          (BUILTIN_ACP_PRESET_IDS.has(canonicalId) ? (canonicalId as AcpAgentDescriptor['presetId']) : 'custom');
+        const engineType = (presetId === 'custom' ? `acp:custom:${canonicalId}` : `acp:${presetId}`) as Exclude<AgentEngineType, 'native'>;
         return {
-          id: canonicalId,
-          presetId,
-          engineType,
+          id: canonicalId, presetId, engineType,
           displayName: params.displayName?.trim() || canonicalId,
-          enabled: false,
-          available: false,
-          command: params.command?.trim() || canonicalId,
-          args: params.args ?? [],
-          capabilities: {
-            supportsInteractiveApproval: true,
-            supportsSessionHistory: true,
-            supportsMidRunModelSwitch: true,
-            supportsTokenUsage: true
-          }
+          enabled: false, available: false, command: params.command?.trim() || canonicalId, args: params.args ?? [],
+          capabilities: { supportsInteractiveApproval: true, supportsSessionHistory: true, supportsMidRunModelSwitch: true, supportsTokenUsage: true }
         };
       }
       flushPendingConvergentAcpRefresh(ctx);
       throw err;
     }
-    if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== myEpoch) {
-      if (!ctx.isDisposed()) scheduleConvergentAcpRefresh(ctx);
+    if (ctx.isDisposed() || ctx.getClient() !== client) return updated;
+    if (ctx.getAcpMutationEpoch() !== myEpoch) {
+      scheduleConvergentAcpRefresh(ctx);
       return updated;
     }
   } else {
@@ -289,16 +276,18 @@ export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: strin
     try {
       res = await client.removeCustomAcpAgent({ id: cleanId });
     } catch (err) {
+      if (ctx.isDisposed() || ctx.getClient() !== client) throw err;
       flushPendingConvergentAcpRefresh(ctx);
       throw err;
     }
+    if (ctx.isDisposed() || ctx.getClient() !== client) return Boolean(res.ok);
     if (!res.ok) {
       flushPendingConvergentAcpRefresh(ctx);
       return false;
     }
     if (typeof res.id === 'string' && res.id.trim().length > 0) resolvedId = res.id.trim();
-    if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== myEpoch) {
-      if (!ctx.isDisposed()) scheduleConvergentAcpRefresh(ctx);
+    if (ctx.getAcpMutationEpoch() !== myEpoch) {
+      scheduleConvergentAcpRefresh(ctx);
       return true;
     }
   }
@@ -326,6 +315,7 @@ export async function configureBridge(
 
   if (state.connectionMode === 'live' && client) {
     updated = await client.configureBridge(params);
+    if (ctx.isDisposed() || ctx.getClient() !== client) return updated;
   } else {
     const prev = state.bridgeStatuses.find((b) => b.engineType === params.engineType);
     const model =

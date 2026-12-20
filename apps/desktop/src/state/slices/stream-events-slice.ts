@@ -46,6 +46,9 @@ export async function hydrateAgentHistory(
   const startedDuringConfigMutation = hasInFlightAgentConfigMutation(agentId);
   try {
     const history = await client.getSessionHistory({ projectId, agentId });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
     const hydratedMessages = persistedItemsToChatMessages(history.messages);
     const hydratedTurns = history.inspectorTurns.map(persistedTurnToTelemetry);
     const hydratedApprovals = history.pendingApprovals.map(persistedApprovalToPending);

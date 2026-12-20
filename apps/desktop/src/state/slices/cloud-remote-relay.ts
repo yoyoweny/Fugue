@@ -6,7 +6,7 @@ import {
   deriveAgentTitleFromPrompt,
   generateClientId
 } from '../helpers/interaction-and-utils';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { WorkbenchStoreContext } from './context';
 import {
   GENERAL_PROJECT_ID,
@@ -25,7 +25,7 @@ export function setRemoteExecutionTarget(
   }
   ctx.setState((prev) => {
     if (!target) {
-      if (!(cleanKey in prev.remoteTargetByKey)) {
+      if (!Object.hasOwn(prev.remoteTargetByKey, cleanKey)) {
         return prev;
       }
       return {
@@ -35,10 +35,7 @@ export function setRemoteExecutionTarget(
     }
     return {
       ...prev,
-      remoteTargetByKey: {
-        ...prev.remoteTargetByKey,
-        [cleanKey]: target
-      }
+      remoteTargetByKey: withOwnRecordValue(prev.remoteTargetByKey, cleanKey, target)
     };
   });
 }

@@ -139,17 +139,16 @@ export async function compactAgentSession(
       agent.agentId,
       fallbackModelProfile
     );
-    const rawCanonical = cloneCanonicalMessages(session.messages);
-    const originFiltered = shareCrossEngineMemory
-      ? rawCanonical
-      : filterMessagesByEngineOrigin(rawCanonical, agent.engineType);
-    const canonicalMessages = sanitizeMessagesForModelClearance({
-      messages: originFiltered,
+    const sanitizedCanonical = sanitizeMessagesForModelClearance({
+      messages: cloneCanonicalMessages(session.messages),
       allowedTiers: fallbackTiers,
       activeModelId: agent.modelId || 'deterministic',
       docClearances: session.observedDocClearance,
       lineageClearances: session.observedLineageClearance
     }).messages;
+    const canonicalMessages = shareCrossEngineMemory
+      ? sanitizedCanonical
+      : filterMessagesByEngineOrigin(sanitizedCanonical, agent.engineType);
     const effectiveAnchors = shareCrossEngineMemory
       ? createClearanceFilteredAnchorStore({
           base: deps.anchors,
@@ -274,16 +273,16 @@ export async function compactAgentSession(
   const model = resolvedModel;
   const provider = resolvedProvider;
   const allowedTiers = deps.resolveAllowedTiers(project.projectId, agent.agentId, model);
-  const originFiltered = shareCrossEngineMemory
-    ? cloneCanonicalMessages(session.messages)
-    : filterMessagesByEngineOrigin(session.messages, 'native');
-  const sanitizedMessages = sanitizeMessagesForModelClearance({
-    messages: originFiltered,
+  const fullSanitized = sanitizeMessagesForModelClearance({
+    messages: cloneCanonicalMessages(session.messages),
     allowedTiers,
     activeModelId: model.id,
     docClearances: session.observedDocClearance,
     lineageClearances: session.observedLineageClearance
   }).messages;
+  const sanitizedMessages = shareCrossEngineMemory
+    ? fullSanitized
+    : filterMessagesByEngineOrigin(fullSanitized, 'native');
   const filteredAnchors = createClearanceFilteredAnchorStore({
     base: deps.anchors,
     workspaceRoot: effectiveWorkspaceRoot,

@@ -136,19 +136,13 @@ export async function sanitizeHandoffInputsForEngine(
     }
   }
   const sanitized = sanitizeMessagesForModelClearance({
-    messages: params.messages,
-    allowedTiers,
-    activeModelId: params.engineType,
-    docClearances,
-    lineageClearances
+    messages: params.messages, allowedTiers, activeModelId: params.engineType, docClearances, lineageClearances
   });
-  const hasTaint = sessionHasExceedingClearanceTaint({
-    messages: params.messages, allowedTiers, docClearances, lineageClearances
-  });
+  const hasTaint =
+    sessionHasExceedingClearanceTaint({ messages: params.messages, allowedTiers, docClearances, lineageClearances }) ||
+    Boolean(session && sessionHasExceedingClearanceTaint({ messages: session.messages, allowedTiers, docClearances, lineageClearances }));
   const safeCard = params.stateCard && !hasTaint
-    ? sanitizeStateCardForClearance(
-        params.stateCard, params.workspaceRoot, allowedTiers, docClearances, lineageClearances
-      )
+    ? sanitizeStateCardForClearance(params.stateCard, params.workspaceRoot, allowedTiers, docClearances, lineageClearances)
     : undefined;
   return { messages: sanitized.messages, ...(safeCard !== undefined ? { stateCard: safeCard } : {}) };
 }
@@ -173,65 +167,52 @@ export function sanitizeHandoffFallback(params: {
   return { messages: safeMsgs, ...(safeCard !== undefined ? { stateCard: safeCard } : {}) };
 }
 
+function invalidateAgentEngineHandles(state: SessionHostState, agentId: string): void {
+  try {
+    state.orchestrator.store.invalidateEngineHandlesAfterTurn(agentId, 0, state.nowFn());
+  } catch { /* deleted */ }
+}
+
 export async function revokeAndEvictForShareMemoryDisabled(state: SessionHostState): Promise<void> {
   state.mcpMemoryTokens.revokeAll();
   await state.acpProcessPool.evictAll().catch(() => undefined);
 }
 
-export async function revokeAndEvictForProject(
-  state: SessionHostState,
-  projectId: string
-): Promise<void> {
+export async function revokeAndEvictForProject(state: SessionHostState, projectId: string): Promise<void> {
   state.mcpMemoryTokens.revokeForProject(projectId);
-  const agentIds = new Set(
-    state.orchestrator.store.listProjectAgents(projectId).map((a) => a.agentId)
-  );
+  const agentIds = new Set(state.orchestrator.store.listProjectAgents(projectId).map((a) => a.agentId));
   if (agentIds.size === 0) return;
-  await Promise.all(
-    [...agentIds].map((id) => state.acpProcessPool.evict(id).catch(() => undefined))
-  );
+  for (const id of agentIds) invalidateAgentEngineHandles(state, id);
+  await Promise.all([...agentIds].map((id) => state.acpProcessPool.evict(id).catch(() => undefined)));
 }
 
 export async function revokeAndEvictOnAgentModelChange(
-  state: SessionHostState,
-  agentId: string,
-  prevModelId: string,
-  nextModelId: string
+  state: SessionHostState, agentId: string, prevModelId: string, nextModelId: string
 ): Promise<void> {
   if (prevModelId === nextModelId) return;
   // Only revoke & evict when model trust domain changes; same-domain ACP switches use warm `session/set_model`.
-  if (
-    resolveLowestTrustDomainForModelId(state, prevModelId) ===
-    resolveLowestTrustDomainForModelId(state, nextModelId)
-  ) {
-    return;
-  }
+  if (resolveLowestTrustDomainForModelId(state, prevModelId) === resolveLowestTrustDomainForModelId(state, nextModelId)) return;
   state.mcpMemoryTokens.revokeForAgent(agentId);
+  invalidateAgentEngineHandles(state, agentId);
   await state.acpProcessPool.evict(agentId).catch(() => undefined);
 }
 
-export async function revokeAndEvictForModel(
-  state: SessionHostState,
-  modelId: string
-): Promise<void> {
+export async function revokeAndEvictForModel(state: SessionHostState, modelId: string): Promise<void> {
   const trimmed = modelId.trim();
   if (!trimmed) return;
   const affectedAgentIds = new Set<string>();
   for (const project of state.orchestrator.store.listProjects()) {
     for (const agent of state.orchestrator.store.listProjectAgents(project.projectId)) {
       const override = state.agentModelOverrides.get(agent.agentId);
-      if (agent.modelId === trimmed || override?.id === trimmed) {
-        affectedAgentIds.add(agent.agentId);
-      }
+      if (agent.modelId === trimmed || override?.id === trimmed) affectedAgentIds.add(agent.agentId);
     }
   }
   for (const agentId of affectedAgentIds) {
     state.mcpMemoryTokens.revokeForAgent(agentId);
+    invalidateAgentEngineHandles(state, agentId);
   }
   if (affectedAgentIds.size > 0) {
-    await Promise.all(
-      [...affectedAgentIds].map((id) => state.acpProcessPool.evict(id).catch(() => undefined))
-    );
+    await Promise.all([...affectedAgentIds].map((id) => state.acpProcessPool.evict(id).catch(() => undefined)));
   }
 }
 

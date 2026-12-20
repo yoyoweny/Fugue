@@ -222,8 +222,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   setBridgeKnownAvailability(engineType: BridgedAgentEngineType, available: boolean): void { this.state.bridgeRegistry.setBridgeKnownAvailability(engineType, available); }
   async probeBridgeStatus(engineType: BridgedAgentEngineType, probeNow = true): Promise<BridgeStatusSummary> { return this.state.bridgeRegistry.probeBridgeStatus(engineType, probeNow); }
   async listBridgeStatuses(): Promise<BridgeStatusSummary[]> { return this.state.bridgeRegistry.listBridgeStatuses(); }
-  setAgentModelProfile(agentId: string, profile: ModelProfile): void { this.state.agentModelOverrides.set(agentId, profile); void this.evictBridgeSessions(agentId); }
-  clearAgentModelProfile(agentId: string): void { if (this.state.agentModelOverrides.delete(agentId)) void this.evictBridgeSessions(agentId); }
+  private invalidateAgentHandles(agentId: string): void { try { this.orchestrator.store.invalidateEngineHandlesAfterTurn(agentId, 0, this.state.nowFn()); } catch { /* deleted */ } }
+  setAgentModelProfile(agentId: string, profile: ModelProfile): void { this.state.agentModelOverrides.set(agentId, profile); this.invalidateAgentHandles(agentId); void this.evictBridgeSessions(agentId); }
+  clearAgentModelProfile(agentId: string): void { if (this.state.agentModelOverrides.delete(agentId)) { this.invalidateAgentHandles(agentId); void this.evictBridgeSessions(agentId); } }
 
   setAgentReasoningEffort(agentId: string, effort: ReasoningEffortLevel | undefined): void {
     if (effort === undefined) {
@@ -269,6 +270,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   setAgentClearanceOverride(agentId: string, tiers: readonly AccessClearanceTier[] | undefined): void {
     if (tiers === undefined) this.state.agentClearanceOverrides.delete(agentId);
     else this.state.agentClearanceOverrides.set(agentId, dedupeTiers(tiers));
+    this.invalidateAgentHandles(agentId);
     void this.evictBridgeSessions(agentId);
   }
 

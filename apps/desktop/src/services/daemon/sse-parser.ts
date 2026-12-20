@@ -193,10 +193,15 @@ export function buildSseRequestSpec(
         }
       }
     }
-    const cursorPayload: Record<string, number> = {};
+    const cursorPayload = Object.create(null) as Record<string, number>;
     for (const [projId, seq] of state.cursorByProject.entries()) {
       if (projId.trim().length > 0 && Number.isSafeInteger(seq) && seq >= 0) {
-        cursorPayload[projId] = seq;
+        Object.defineProperty(cursorPayload, projId, {
+          value: seq,
+          enumerable: true,
+          configurable: true,
+          writable: true
+        });
       }
     }
     if (Object.keys(cursorPayload).length > 0) {

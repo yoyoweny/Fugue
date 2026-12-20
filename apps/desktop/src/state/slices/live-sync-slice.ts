@@ -8,9 +8,10 @@ export async function refreshLiveProject(
   projectId: string
 ): Promise<void> {
   const client = ctx.getClient();
-  if (!client) {
+  if (!client || ctx.isDisposed()) {
     return;
   }
+  const isStale = () => ctx.isDisposed() || ctx.getClient() !== client;
   try {
     const [agents, collabGroups, globalKbCollections, projectKbCollections] = await Promise.all([
       client.listAgents(projectId),
@@ -18,6 +19,7 @@ export async function refreshLiveProject(
       client.listKbCollections({ scope: 'global' }).catch(() => []),
       client.listKbCollections({ projectId }).catch(() => [])
     ]);
+    if (isStale()) return;
 
     const incomingKbMap = new Map<string, KnowledgeCollection>();
     for (const col of [...globalKbCollections, ...projectKbCollections]) {
@@ -39,6 +41,7 @@ export async function refreshLiveProject(
         )
       )
     ]);
+    if (isStale()) return;
 
     const incomingMembers = members.flat();
     const incomingTasks = tasks.flat();
@@ -122,6 +125,7 @@ export async function refreshLiveProject(
       };
     });
   } catch (err) {
+    if (isStale()) return;
     ctx.setState((prev) => ({
       ...prev,
       statusBanner: `Failed to sync project ${projectId}: ${err instanceof Error ? err.message : String(err)}`
@@ -131,7 +135,8 @@ export async function refreshLiveProject(
 
 export async function reconcileAfterReconnect(ctx: WorkbenchStoreContext): Promise<void> {
   const state = ctx.getState();
-  if (ctx.isDisposed() || state.connectionMode !== 'live' || !ctx.getClient()) {
+  const client = ctx.getClient();
+  if (ctx.isDisposed() || state.connectionMode !== 'live' || !client) {
     return;
   }
   const activeAgent = state.agents.find((a) => a.agentId === state.activeAgentId);
@@ -139,6 +144,9 @@ export async function reconcileAfterReconnect(ctx: WorkbenchStoreContext): Promi
     return;
   }
   await ctx.hydrateAgentHistory(activeAgent.projectId, activeAgent.agentId).catch(() => undefined);
+  if (ctx.isDisposed() || ctx.getClient() !== client) {
+    return;
+  }
   void ctx.refreshSwarmSession(activeAgent.agentId).catch(() => undefined);
   if (activeAgent.projectId !== GENERAL_PROJECT_ID) {
     void ctx.refreshWorkspaceDiff(activeAgent.agentId);

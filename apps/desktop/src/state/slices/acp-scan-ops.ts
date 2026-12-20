@@ -131,7 +131,7 @@ export async function convergeStandaloneAgentsAfterCloudSync(
     return;
   }
   const standaloneAgents = await client.listAgents(GENERAL_PROJECT_ID).catch(() => null);
-  if (ctx.isDisposed() || !Array.isArray(standaloneAgents)) {
+  if (ctx.isDisposed() || ctx.getClient() !== client || !Array.isArray(standaloneAgents)) {
     return;
   }
   let fellBackToAgentProjectId: string | undefined;
@@ -181,7 +181,7 @@ export function runPostBootstrapConvergence(
     void client
       .listAcpAgents({ probeNow: true })
       .then((refreshed) => {
-        if (ctx.isDisposed()) return;
+        if (ctx.isDisposed() || ctx.getClient() !== client) return;
         if (ctx.getAcpMutationEpoch() !== startEpoch) {
           scheduleConvergentAcpRefresh(ctx);
           return;
@@ -224,13 +224,15 @@ export async function scanLocalAcpAgents(
   }
 
   const myEpoch = ctx.bumpAcpMutationEpoch();
+  const client = ctx.getClient();
+  const isStaleSession = (): boolean =>
+    ctx.isDisposed() || (prevState.connectionMode === 'live' && ctx.getClient() !== client);
   ctx.setState((prev) => ({
     ...prev,
     acpScanning: true
   }));
 
   try {
-    const client = ctx.getClient();
     const enableReady = params?.enableReady !== false;
     const persistAutoProbe = params?.persistAutoProbe !== false;
     let nextAgents: AcpAgentDescriptor[];
@@ -242,6 +244,9 @@ export async function scanLocalAcpAgents(
         enableReady,
         persistAutoProbe
       });
+      if (isStaleSession()) {
+        return { probedAt: Date.now(), readyCount: 0, authRequiredAgents: [] };
+      }
       nextAgents = Array.isArray(res?.agents) ? res.agents : prevState.acpAgents;
       probedAt = typeof res?.probedAt === 'number' ? res.probedAt : Date.now();
     } else {
@@ -378,6 +383,9 @@ export async function scanLocalAcpAgents(
     ctx.scheduleWorkspaceSnapshotPersist();
     return summary;
   } catch (err) {
+    if (isStaleSession()) {
+      throw err;
+    }
     ctx.setState((prev) => ({
       ...prev,
       acpScanning: false,
