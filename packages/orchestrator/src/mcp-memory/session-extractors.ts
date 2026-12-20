@@ -72,24 +72,50 @@ export function formatCanonicalTurnMessage(
   return `[Turn ${msg.turnIndex} | ${msg.role}${engineMeta}${modelMeta}]\n${clipped || '(empty)'}`;
 }
 
+export interface SessionArtifactWhitelist {
+  readonly allowedExactNames: ReadonlySet<string>;
+  readonly stemToExactNames: ReadonlyMap<string, readonly string[]>;
+}
+
 /**
- * P0-1: Collects artifact IDs STRICTLY from host-set `block.archivedArtifactPath` metadata
- * on `tool_result` blocks. NEVER scrapes `block.content` text (`preview=`, `target=`, or
- * spoofed `[Tool Clue | ...]` prefixes) so untrusted tool outputs cannot unlock foreign artifacts.
+ * P0-1: Collects artifact filenames STRICTLY from host-set `block.archivedArtifactPath` metadata
+ * on `tool_result` blocks, separating exact filenames from stem->exact mappings so explicit
+ * extensions cannot be swapped and bare stems resolve strictly to this session's archived filenames.
  */
-export function collectSessionArtifactIds(messages: readonly CanonicalMessage[]): Set<string> {
-  const ids = new Set<string>();
+export function collectSessionArtifactWhitelist(
+  messages: readonly CanonicalMessage[]
+): SessionArtifactWhitelist {
+  const allowedExactNames = new Set<string>();
+  const stemToExact = new Map<string, string[]>();
   for (const msg of messages) {
     for (const block of msg.blocks) {
       if (block.type !== 'tool_result' || !block.archivedArtifactPath) continue;
       const base = path.basename(block.archivedArtifactPath).trim();
       if (!base) continue;
-      ids.add(base);
+      allowedExactNames.add(base);
       const stem = base.replace(/\.(txt|log)$/i, '');
-      if (stem) ids.add(stem);
+      if (stem) {
+        const list = stemToExact.get(stem) ?? [];
+        if (!list.includes(base)) list.push(base);
+        stemToExact.set(stem, list);
+      }
     }
   }
-  return ids;
+  return { allowedExactNames, stemToExactNames: stemToExact };
+}
+
+export function resolveAllowedArtifactFilenames(
+  whitelist: SessionArtifactWhitelist,
+  rawArtifactId: string
+): readonly string[] {
+  const cleanId = rawArtifactId.trim();
+  if (!cleanId) return [];
+  if (/\.(txt|log)$/i.test(cleanId)) {
+    return whitelist.allowedExactNames.has(cleanId) ? [cleanId] : [];
+  }
+  const byStem = whitelist.stemToExactNames.get(cleanId);
+  if (byStem && byStem.length > 0) return byStem;
+  return whitelist.allowedExactNames.has(cleanId) ? [cleanId] : [];
 }
 
 export function sanitizeStateCardForClearance(
@@ -219,25 +245,16 @@ function countDiffLines(diffText: string): { additions: number; deletions: numbe
   return { additions, deletions };
 }
 
-function parsePerFileUnifiedDiffs(
-  content: string
-): Array<{ rawPath: string; additions: number; deletions: number }> {
+function parsePerFileUnifiedDiffs(content: string): Array<{ rawPath: string; additions: number; deletions: number }> {
   const sections: Array<{ rawPath: string; additions: number; deletions: number }> = [];
   let current: { rawPath: string; additions: number; deletions: number } | undefined;
   for (const line of content.split(/\r?\n/)) {
-    if (line.startsWith('diff --git ') || line.startsWith('--- ')) {
-      current = undefined;
-      continue;
-    }
+    if (line.startsWith('diff --git ') || line.startsWith('--- ')) { current = undefined; continue; }
     const plusMatch = UNIFIED_DIFF_PLUS_RE.exec(line);
     if (plusMatch) {
       const rawPath = plusMatch[1]?.trim();
-      if (rawPath && rawPath !== '/dev/null') {
-        current = { rawPath, additions: 0, deletions: 0 };
-        sections.push(current);
-      } else {
-        current = undefined;
-      }
+      current = rawPath && rawPath !== '/dev/null' ? { rawPath, additions: 0, deletions: 0 } : undefined;
+      if (current) sections.push(current);
       continue;
     }
     if (!current) continue;
@@ -260,15 +277,7 @@ export function extractWorkspaceChanges(
   workspaceRoot: string,
   stateCard?: AnchoredStateCard
 ): WorkspaceChangeSummary[] {
-  interface Accum {
-    path: string;
-    additions: number;
-    deletions: number;
-    editCount: number;
-    lastTurn: number;
-    tools: Set<string>;
-    fallbackSummary?: string;
-  }
+  interface Accum { path: string; additions: number; deletions: number; editCount: number; lastTurn: number; tools: Set<string>; fallbackSummary?: string; }
   const byPath = new Map<string, Accum>();
   const order: string[] = [];
   const toolCallsById = new Map<string, ToolCallContentBlock>();

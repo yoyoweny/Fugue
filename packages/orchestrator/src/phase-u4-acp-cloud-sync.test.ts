@@ -50,6 +50,8 @@ import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domai
 import { CloudStateStore } from './cloud/state-store.js';
 import { createDaemonAcpController } from './daemon/acp-controller.js';
 import { resolveConfiguredEmbeddingProvider } from './daemon/embedding-resolver.js';
+import { executeMcpMemoryTool } from './mcp-memory/tool-handlers.js';
+import { SkillsManager } from './skills-manager.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
 import { persistAgentAcpConfigOptions } from './rpc/project-worktree-rpc.js';
 import { RuntimeSettingsStore } from './runtime-config.js';
@@ -3369,18 +3371,48 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       handoffMode: 'full_projection'
     });
 
-    // 5. P0-3: Turning `shareCrossEngineMemory` true -> false evicts ALL warm ACP processes (including memoryMcpMounted === false!)
+    // 5. P0-3 / R7 P2-3: Turning `shareCrossEngineMemory` true -> false evicts ALL warm ACP processes on a REAL `AcpProcessPool` (including memoryMcpMounted === false!)
     const poolR5 = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
-    let evictedCount = 0;
-    (poolR5 as unknown as { evictWhere: (pred: (entry: { memoryMcpMounted?: boolean }) => boolean) => Promise<void> }).evictWhere = async (pred) => {
-      const syntheticWarmEntries = [
-        { memoryMcpMounted: true },
-        { memoryMcpMounted: false }
-      ];
-      for (const e of syntheticWarmEntries) {
-        if (pred(e)) evictedCount += 1;
-      }
+    type R5PoolTransport = Parameters<AcpProcessPool['registerActive']>[0]['transport'];
+    const makeRealPoolEntryTransport = () => {
+      let exited = false;
+      let terminateCalls = 0;
+      let resolveExit!: () => void;
+      const waitExit = new Promise<void>((r) => { resolveExit = r; });
+      const transport = {
+        initializeResult: { protocolVersion: 1 },
+        setIncomingHandler: () => {},
+        isExited: () => exited,
+        getStderr: () => '',
+        resetStderr: () => {},
+        terminateGracefully: () => {
+          terminateCalls += 1;
+          exited = true;
+          resolveExit();
+        },
+        waitExit
+      } as unknown as R5PoolTransport;
+      return { transport, getTerminateCalls: () => terminateCalls };
     };
+    const r5MountedProc = makeRealPoolEntryTransport();
+    const r5UnmountedProc = makeRealPoolEntryTransport();
+    const mountedEntry = poolR5.registerActive({
+      agentId: 'ag-r5-mounted',
+      engineType: 'acp:codex',
+      cwd: '/tmp/r5',
+      launcherKey: 'codex-r5',
+      transport: r5MountedProc.transport
+    });
+    if (mountedEntry) mountedEntry.memoryMcpMounted = true;
+    const unmountedEntry = poolR5.registerActive({
+      agentId: 'ag-r5-unmounted',
+      engineType: 'acp:claude-code',
+      cwd: '/tmp/r5',
+      launcherKey: 'claude-r5',
+      transport: r5UnmountedProc.transport
+    });
+    if (unmountedEntry) unmountedEntry.memoryMcpMounted = false;
+    expect(poolR5.getStats().total).toBe(2);
     const dirR5 = await makeTempDir('fugue-u4-r5-core-');
     const orch = new LocalWorkspaceOrchestrator({ dbPath: join(dirR5, 'r5.db') });
     const anchors = new FileTier0AnchorStore(join(dirR5, 'anchors'));
@@ -3394,7 +3426,9 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
     });
     try {
       await hostEvict.invalidateShareCrossEngineMemory();
-      expect(evictedCount).toBe(2);
+      expect(poolR5.getStats().total).toBe(0);
+      expect(r5MountedProc.getTerminateCalls()).toBe(1);
+      expect(r5UnmountedProc.getTerminateCalls()).toBe(1);
 
       // 6. P1-2: Bridge failed `run.finished` without backup model strips `[BRIDGE_FALLBACK:quota_exhausted]`
       await orch.ensureGeneralWorkspace(join(dirR5, 'general'));
@@ -4154,12 +4188,22 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(errCardCanonical?.text).toBe('Codex CLI weekly quota reached');
       expect(errCardCanonical?.text).not.toContain('BRIDGE_FALLBACK');
 
-      // 7. P2-3: Unprefixed `conversation_state` item key normalizes to `conversation_state:card:<convId>` for LWW & pendingItemOutbox lookup
+      // 7. P2-3 + R7 P1-4: Schema-valid `AnchoredStateCard` with unprefixed `conversation_state` key normalizes to `conversation_state:card:<convId>`
       const stateNormAgent = await orch.createAgent({
         projectId: GENERAL_WORKSPACE_PROJECT_ID,
         displayName: 'State Key Norm',
         engineType: 'native',
         modelId: 'gpt-4.1'
+      });
+      const validCard = (focus: string): AnchoredStateCard => ({
+        compactionGeneration: 1,
+        slot1_goalAndHardConstraintsRef: ['Ship clean sync'],
+        slot2_architecturalConsensus: ['LWW canonical keys'],
+        slot3_modifiedFilesLedger: [],
+        slot4_ruledOutHypothesesAndFixes: [],
+        slot5_keyUserDirectivesVerbatim: ['Keep state card valid'],
+        slot6_currentActiveFocus: focus,
+        slot7_pendingNextSteps: ['Verify LWW']
       });
       const dummyEnvR6 = {
         version: 1 as const,
@@ -4181,11 +4225,12 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
             calibratedTsMs: 210_000,
             deviceId: cloudState.current.deviceId,
             digest: 'local-digest-r6',
-            payload: { conversationId: stateNormAgent.agentId, card: { goal: 'newer local' } },
+            payload: { conversationId: stateNormAgent.agentId, card: validCard('newer local') },
             deleted: false
           }
         ]
       ]);
+      // Stale remote timestamp (205_000 < pending local 210_000) MUST be rejected by LWW while preserving pendingItemOutbox
       await applyIncomingLwwItem(
         {
           orchestrator: orch,
@@ -4198,28 +4243,44 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           seq: 80,
           itemKind: 'conversation_state',
           itemKey: stateNormAgent.agentId, // unprefixed!
-          calibratedTsMs: 205_000, // older than pending local 210_000!
+          calibratedTsMs: 205_000,
           deviceId: 'dev-remote',
           envelope: dummyEnvR6
         },
         {
           conversationId: stateNormAgent.agentId,
-          card: {
-            version: 1,
-            projectId: GENERAL_WORKSPACE_PROJECT_ID,
-            agentId: stateNormAgent.agentId,
-            goal: 'stale remote overwrite attempt',
-            confirmedFacts: [],
-            decisions: [],
-            modifiedFiles: [],
-            openQuestions: [],
-            ruledOut: [],
-            updatedAt: 205_000
-          }
+          card: validCard('stale remote overwrite attempt')
         }
       );
       expect(await anchors.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, stateNormAgent.agentId)).toBeUndefined();
       expect(statePendingOutbox.has(`conversation_state:card:${stateNormAgent.agentId}`)).toBe(true);
+
+      // Newer remote timestamp (220_000 > pending local 210_000) MUST clear pendingItemOutbox, persist card, and record version strictly under `conversation_state:card:<id>`
+      await applyIncomingLwwItem(
+        {
+          orchestrator: orch,
+          providerVault: vault,
+          anchors,
+          stateStore: cloudState,
+          pendingItemOutbox: statePendingOutbox
+        },
+        {
+          seq: 81,
+          itemKind: 'conversation_state',
+          itemKey: stateNormAgent.agentId, // unprefixed!
+          calibratedTsMs: 220_000,
+          deviceId: 'dev-remote',
+          envelope: { ...dummyEnvR6, updatedAt: 220_000 }
+        },
+        {
+          conversationId: stateNormAgent.agentId,
+          card: validCard('newer remote wins LWW')
+        }
+      );
+      expect(statePendingOutbox.has(`conversation_state:card:${stateNormAgent.agentId}`)).toBe(false);
+      expect((await anchors.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, stateNormAgent.agentId))?.slot6_currentActiveFocus).toBe('newer remote wins LWW');
+      expect(cloudState.current.itemVersions[`conversation_state:card:${stateNormAgent.agentId}`]?.calibratedTsMs).toBe(220_000);
+      expect(cloudState.current.itemVersions[`conversation_state:${stateNormAgent.agentId}`]).toBeUndefined();
 
       // 8. P2-5: UTF-16 surrogate-safe truncation at 12,000 units AND strict `.txt` vs `.log` extension check on recall
       const recallDir = join(root, 'r6-recall-artifacts');
@@ -4314,6 +4375,309 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       await gwReal.stop().catch(() => undefined);
       hostReal.close();
       await poolReal.dispose().catch(() => undefined);
+      orch.close();
+    }
+  });
+
+  it('R7 P0-1 + P1-1/P1-2 + P2-1/P2-2: blocks cross-extension & bare-stem .txt shadowing in BOTH fugue_read_artifact and recall_session_history, prevents concurrent configureAgent(true/false) bridge resurrection & probeAgents filterSet deleted leak, normalizes provider/conversation_meta/memory LWW keys, captures atomic prev inside settings mutate, and makes formatMessageForRecall UTF-16 safe', async () => {
+    const root = await makeTempDir('fugue-u4-r7-all-');
+    const generalWs = join(root, 'general');
+    const sharedArtDir = join(root, 'shared-artifacts');
+    await mkdir(generalWs, { recursive: true });
+    await mkdir(sharedArtDir, { recursive: true });
+
+    const orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+    const anchors = new InMemoryTier0AnchorStore();
+    const vault = new LocalProviderVault({ dataDir: root });
+    const skills = new SkillsManager({ dataDir: root, resolveProjectWorkspaceRoot: () => generalWs });
+    const cloudState = new CloudStateStore(join(root, 'cloud.json'), 'https://cloud.example.test', () => 300_000);
+    await orch.ensureGeneralWorkspace(generalWs);
+    const r7Agent = await orch.createAgent({
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      displayName: 'R7 Agent',
+      engineType: 'native',
+      modelId: 'gpt-4.1'
+    });
+
+    try {
+      // 1. P0-1: Shared artifact dir holds FOREIGN `shared_stem.txt` AND OWN `shared_stem.log`!
+      // Both `fugue_read_artifact` and `recall_session_history` MUST reject `shared_stem.txt` AND
+      // resolve bare stem `shared_stem` strictly to own `shared_stem.log` (never shadowed by foreign `.txt`!).
+      const foreignTxtPath = join(sharedArtDir, 'shared_stem.txt');
+      const ownLogPath = join(sharedArtDir, 'shared_stem.log');
+      await writeFile(foreignTxtPath, 'FOREIGN_SESSION_SECRET_TXT_CONTENT', 'utf8');
+      await writeFile(ownLogPath, 'OWN_SESSION_LOG_SAFE_CONTENT', 'utf8');
+
+      // Also include an emoji straddling the 1,500-char formatMessageForRecall boundary (P2-2)
+      const recallEmojiMsg = `${'k'.repeat(1_496)}\u{1F680}TAIL_SEARCH_TOKEN`;
+      const r7Messages = [
+        { id: 'r7-u1', role: 'user' as const, turnIndex: 1, createdAt: 1, blocks: [{ type: 'text' as const, text: recallEmojiMsg }] },
+        {
+          id: 'r7-t1',
+          role: 'user' as const,
+          turnIndex: 1,
+          createdAt: 2,
+          blocks: [{
+            type: 'tool_result' as const,
+            callId: 'c-own-log',
+            toolName: 'run_command',
+            content: '[Tool Clue | artifact=shared_stem]',
+            isError: false,
+            archivedArtifactPath: ownLogPath
+          }]
+        }
+      ];
+
+      // 1a. Test `fugue_read_artifact` (MCP Memory)
+      const mcpScope = {
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: r7Agent.agentId,
+        allowedClearanceTiers: ['public'] as const,
+        workspaceRoot: generalWs,
+        engineType: 'acp:codex' as const,
+        issuedAt: 1,
+        expiresAt: Date.now() + 60_000
+      };
+      const mcpDeps = {
+        orchestrator: orch,
+        artifactDir: sharedArtDir,
+        getAgentMessages: () => r7Messages,
+        loadStateCard: () => anchors.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, r7Agent.agentId)
+      };
+      const mcpForeignExt = await executeMcpMemoryTool(mcpDeps, mcpScope, 'fugue_read_artifact', { artifactId: 'shared_stem.txt' });
+      expect(mcpForeignExt.isError).toBe(true);
+      expect(mcpForeignExt.text).not.toContain('FOREIGN_SESSION_SECRET_TXT_CONTENT');
+
+      const mcpBareStem = await executeMcpMemoryTool(mcpDeps, mcpScope, 'fugue_read_artifact', { artifactId: 'shared_stem' });
+      expect(mcpBareStem.isError).toBeUndefined();
+      expect(mcpBareStem.text).toContain('OWN_SESSION_LOG_SAFE_CONTENT');
+      expect(mcpBareStem.text).not.toContain('FOREIGN_SESSION_SECRET_TXT_CONTENT');
+
+      const mcpOwnExt = await executeMcpMemoryTool(mcpDeps, mcpScope, 'fugue_read_artifact', { artifactId: 'shared_stem.log' });
+      expect(mcpOwnExt.isError).toBeUndefined();
+      expect(mcpOwnExt.text).toContain('OWN_SESSION_LOG_SAFE_CONTENT');
+
+      // 1b. Test `recall_session_history` (Native tool) + P2-2 UTF-16 safe `formatMessageForRecall`
+      const r7Session = {
+        messages: r7Messages,
+        inbox: [],
+        fileHashTracker: { recordRead: () => {}, isStale: () => false } as unknown as AgentSessionState['fileHashTracker'],
+        sessionAllowRules: new Set<string>(),
+        projectionCache: { hasAny: () => true } as unknown as AgentSessionState['projectionCache'],
+        observedDocClearance: new Map(),
+        observedLineageClearance: new Map()
+      } as unknown as AgentSessionState;
+      const r7Model: ModelProfile = {
+        id: 'gpt-4.1',
+        displayName: 'GPT-4.1',
+        provider: 'openai-compat',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'public_cloud'
+      };
+      const toolsR7 = await buildToolsForAgent(
+        {
+          orchestrator: orch,
+          peerBridge: {
+            listPeerAgents: () => [],
+            readPeerContext: () => ({ messages: [] }),
+            sendPeerMessage: async () => ({ queued: true })
+          } as unknown as Parameters<typeof buildToolsForAgent>[0]['peerBridge'],
+          resourceGovernor: new AdaptiveResourceGovernor(),
+          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+          nowFn: () => Date.now(),
+          kernelOptions: { artifactDir: sharedArtDir },
+          getSwarmEngine: () => undefined,
+          getSkillsManager: () => undefined,
+          getBrowserDriver: () => undefined,
+          getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: false }),
+          getOrCreateSession: () => r7Session
+        },
+        orch.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)!,
+        r7Agent,
+        r7Model,
+        ['public']
+      );
+      const recallToolR7 = toolsR7.find((t) => t.definition.name === 'recall_session_history')!;
+      const tCtxR7 = {
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: r7Agent.agentId,
+        runId: 'run-r7',
+        workspaceRoot: generalWs,
+        artifactDir: sharedArtDir,
+        snapshotDir: root
+      };
+      const recallForeignExt = await recallToolR7.execute({ artifactId: 'shared_stem.txt' }, tCtxR7);
+      expect(recallForeignExt.ok).toBe(false);
+      expect(recallForeignExt.output).not.toContain('FOREIGN_SESSION_SECRET_TXT_CONTENT');
+
+      const recallBareStem = await recallToolR7.execute({ artifactId: 'shared_stem' }, tCtxR7);
+      expect(recallBareStem.ok).toBe(true);
+      expect(recallBareStem.output).toContain('OWN_SESSION_LOG_SAFE_CONTENT');
+      expect(recallBareStem.output).not.toContain('FOREIGN_SESSION_SECRET_TXT_CONTENT');
+
+      const recallSearch = await recallToolR7.execute({ query: 'TAIL_SEARCH_TOKEN' }, tCtxR7);
+      expect(recallSearch.ok).toBe(true);
+      const ellipsisIdx = recallSearch.output.indexOf('...');
+      expect(ellipsisIdx).toBeGreaterThan(0);
+      const codeBeforeEllipsis = recallSearch.output.charCodeAt(ellipsisIdx - 1);
+      expect(codeBeforeEllipsis >= 0xd800 && codeBeforeEllipsis <= 0xdbff).toBe(false);
+
+      // 2. P1-1: Concurrent `configureAgent(enabled: true)` vs `configureAgent(enabled: false)` NEVER resurrects disabled bridge,
+      // AND `probeAgents({ presetIds: ['codex'] })` skips deleted filtered-out custom agent
+      const raceSettings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r7-acp-race.json' });
+      const raceHost = new AgentSessionHost({ orchestrator: orch, enableBridgeFallbackToNative: false });
+      const raceCtrl = createDaemonAcpController({
+        runtimeSettings: raceSettings,
+        sessionHost: raceHost,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        diagnoseHealth: async (agent) => ({
+          presetId: typeof agent === 'string' ? agent : (agent.presetId ?? 'custom'),
+          displayName: typeof agent === 'string' ? agent : (agent.displayName ?? agent.command),
+          command: typeof agent === 'string' ? agent : agent.command,
+          status: 'available',
+          detail: ''
+        })
+      });
+      // Fire Call 1 (enabled: true) and Call 2 (enabled: false) concurrently on the same tick!
+      const cfgEnableP = raceCtrl.configureAgent({ id: 'codex', presetId: 'codex', enabled: true, probeNow: false });
+      const cfgDisableP = raceCtrl.configureAgent({ id: 'codex', presetId: 'codex', enabled: false, probeNow: false });
+      await Promise.all([cfgEnableP, cfgDisableP]);
+      expect(raceSettings.getStoredAcpAgent('codex')?.enabled).toBe(false);
+      expect((await raceHost.probeBridgeStatus('acp:codex', false)).enabled).toBe(false);
+
+      // Filtered-out custom agent deleted concurrently during `probeAgents({ presetIds: ['codex'] })` NEVER leaks into response
+      await raceCtrl.configureAgent({
+        id: 'filtered-out-custom',
+        presetId: 'custom',
+        displayName: 'Filtered Custom',
+        enabled: true,
+        command: 'filtered-cli',
+        probeNow: false
+      });
+      let enterCodexProbe!: () => void;
+      const codexProbeEntered = new Promise<void>((r) => { enterCodexProbe = r; });
+      let releaseCodexProbe!: () => void;
+      const codexProbeGate = new Promise<void>((r) => { releaseCodexProbe = r; });
+      const filterCtrl = createDaemonAcpController({
+        runtimeSettings: raceSettings,
+        sessionHost: raceHost,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        diagnoseHealth: async (agent) => {
+          const p = typeof agent === 'string' ? agent : (agent.presetId ?? 'custom');
+          if (p === 'codex') {
+            enterCodexProbe();
+            await codexProbeGate;
+          }
+          return { presetId: p, displayName: p, command: p, status: 'missing_binary', detail: 'none' };
+        }
+      });
+      const probeFilteredP = filterCtrl.probeAgents!({ presetIds: ['codex'], enableReady: false, persistAutoProbe: false });
+      await codexProbeEntered;
+      const removeFilteredP = filterCtrl.removeCustomAgent('filtered-out-custom');
+      releaseCodexProbe();
+      const [remFilteredRes, probeFilteredRes] = await Promise.all([removeFilteredP, probeFilteredP]);
+      expect(remFilteredRes.ok).toBe(true);
+      expect(probeFilteredRes.agents.some((a) => a.id === 'filtered-out-custom')).toBe(false);
+      raceHost.close();
+
+      // 3. P1-2: `delta-apply-items.ts` normalizes `provider` ("OPENAI"), `conversation_meta` (" convId "), and `memory` (custom key -> global) BEFORE LWW lookup
+      const dummyEnvR7 = {
+        version: 1 as const,
+        kdfSaltBase64: 'a',
+        ivBase64: 'b',
+        ciphertextBase64: 'c',
+        authTagBase64: 'd',
+        keyFingerprint: 'fp',
+        revision: 1,
+        updatedAt: 300_000,
+        updatedByDeviceId: 'dev-remote'
+      };
+      const normItemsCtx = {
+        orchestrator: orch,
+        providerVault: vault,
+        skillsManager: skills,
+        anchors,
+        stateStore: cloudState,
+        pendingItemOutbox: new Map()
+      };
+      // Seed newer local LWW versions under canonical keys
+      await vault.setCredential({ provider: 'openai-compat', providerId: 'openai', apiKey: 'sk-local-newer' });
+      cloudState.current.itemVersions['provider:openai'] = { calibratedTsMs: 300_000, deviceId: cloudState.current.deviceId };
+      cloudState.current.itemVersions[`conversation_meta:${r7Agent.agentId}`] = { calibratedTsMs: 300_000, deviceId: cloudState.current.deviceId };
+      await skills.updateMemory({ scope: 'global', content: 'LOCAL_NEWER_MEMORY' });
+      cloudState.current.itemVersions['memory:global'] = { calibratedTsMs: 300_000, deviceId: cloudState.current.deviceId };
+
+      // Stale remote items with non-canonical keys MUST be rejected by LWW and NEVER overwrite local state or pollute raw keys
+      await applyIncomingLwwItem(
+        normItemsCtx,
+        { seq: 90, itemKind: 'provider', itemKey: 'OPENAI', calibratedTsMs: 290_000, deviceId: 'dev-remote', envelope: dummyEnvR7 },
+        { provider: 'openai-compat', apiKey: 'sk-stale-overwrite' }
+      );
+      expect(vault.resolveRawCredentialByAccountId('openai')?.apiKey).toBe('sk-local-newer');
+      expect(cloudState.current.itemVersions['provider:OPENAI']).toBeUndefined();
+
+      await applyIncomingLwwItem(
+        normItemsCtx,
+        { seq: 91, itemKind: 'conversation_meta', itemKey: ` ${r7Agent.agentId} `, calibratedTsMs: 290_000, deviceId: 'dev-remote', envelope: dummyEnvR7 },
+        { conversationId: r7Agent.agentId, title: 'Stale Padded Title', engineType: 'native', modelId: 'gpt-4.1' }
+      );
+      expect(orch.store.getAgent(r7Agent.agentId)?.displayName).toBe('R7 Agent');
+      expect(cloudState.current.itemVersions[`conversation_meta: ${r7Agent.agentId} `]).toBeUndefined();
+
+      await applyIncomingLwwItem(
+        normItemsCtx,
+        { seq: 92, itemKind: 'memory', itemKey: 'legacy_mem_alias', calibratedTsMs: 290_000, deviceId: 'dev-remote', envelope: dummyEnvR7 },
+        { content: 'STALE_REMOTE_MEMORY' }
+      );
+      expect((await skills.readMemory('global')).trim()).toBe('LOCAL_NEWER_MEMORY');
+      expect(cloudState.current.itemVersions['memory:legacy_mem_alias']).toBeUndefined();
+
+      // Newer remote items with non-canonical keys MUST apply cleanly and record versions strictly under canonical keys
+      await applyIncomingLwwItem(
+        normItemsCtx,
+        { seq: 93, itemKind: 'provider', itemKey: 'OPENAI', calibratedTsMs: 310_000, deviceId: 'dev-remote', envelope: { ...dummyEnvR7, updatedAt: 310_000 } },
+        { provider: 'openai-compat', apiKey: 'sk-newer-remote' }
+      );
+      expect(vault.resolveRawCredentialByAccountId('openai')?.apiKey).toBe('sk-newer-remote');
+      expect(cloudState.current.itemVersions['provider:openai']?.calibratedTsMs).toBe(310_000);
+      expect(cloudState.current.itemVersions['provider:OPENAI']).toBeUndefined();
+
+      await applyIncomingLwwItem(
+        normItemsCtx,
+        { seq: 94, itemKind: 'conversation_meta', itemKey: ` ${r7Agent.agentId} `, calibratedTsMs: 310_000, deviceId: 'dev-remote', envelope: { ...dummyEnvR7, updatedAt: 310_000 } },
+        { conversationId: r7Agent.agentId, title: 'Newer Trimmed Title', engineType: 'native', modelId: 'gpt-4.1' }
+      );
+      expect(orch.store.getAgent(r7Agent.agentId)?.displayName).toBe('Newer Trimmed Title');
+      expect(cloudState.current.itemVersions[`conversation_meta:${r7Agent.agentId}`]?.calibratedTsMs).toBe(310_000);
+
+      await applyIncomingLwwItem(
+        normItemsCtx,
+        { seq: 95, itemKind: 'memory', itemKey: 'legacy_mem_alias', calibratedTsMs: 310_000, deviceId: 'dev-remote', envelope: { ...dummyEnvR7, updatedAt: 310_000 } },
+        { content: 'NEWER_REMOTE_MEMORY' }
+      );
+      expect((await skills.readMemory('global')).trim()).toBe('NEWER_REMOTE_MEMORY');
+      expect(cloudState.current.itemVersions['memory:global']?.calibratedTsMs).toBe(310_000);
+
+      // 4. P2-1: Atomic `prev` capture inside `settings-store.ts` `this.mutate` reports `true -> false` transition EXACTLY once under concurrent preference updates
+      const atomicSettings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r7-atomic-prefs.json' });
+      await atomicSettings.updateGeneralPreferences({ shareCrossEngineMemory: true });
+      let flipCount = 0;
+      await Promise.all([
+        atomicSettings.updateGeneralPreferences({ shareCrossEngineMemory: false }, (next, prev) => {
+          if (prev.shareCrossEngineMemory !== false && next.shareCrossEngineMemory === false) flipCount += 1;
+        }),
+        atomicSettings.updateGeneralPreferences({ defaultExpandThinking: true }, (next, prev) => {
+          if (prev.shareCrossEngineMemory !== false && next.shareCrossEngineMemory === false) flipCount += 1;
+        })
+      ]);
+      expect(flipCount).toBe(1);
+    } finally {
       orch.close();
     }
   });

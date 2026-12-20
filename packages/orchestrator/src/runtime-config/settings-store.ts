@@ -279,20 +279,20 @@ export class RuntimeSettingsStore {
   }
 
   async updateGeneralPreferences(
-    patch: PreferencesUpdateRpcParams
+    patch: PreferencesUpdateRpcParams,
+    onApplied?: (next: GeneralUserPreferences, prev: GeneralUserPreferences) => void
   ): Promise<GeneralUserPreferences> {
-    const prev = this.getGeneralPreferences();
+    let prev!: GeneralUserPreferences;
+    let next!: GeneralUserPreferences;
     await this.mutate((draft) => {
+      prev = cloneGeneralPreferences(draft.generalPreferences);
       draft.generalPreferences = applyGeneralPreferencesPatch(draft.generalPreferences, patch);
+      next = cloneGeneralPreferences(draft.generalPreferences);
     });
-    const next = this.getGeneralPreferences();
     setRuntimeObserverEnabled(next.anonymousDiagnosticsEnabled ?? true);
+    onApplied?.(next, prev);
     for (const listener of this.preferencesListeners) {
-      try {
-        listener(next, prev);
-      } catch {
-        // Ignore preference listener errors.
-      }
+      try { listener(next, prev); } catch { /* Ignore preference listener errors. */ }
     }
     return next;
   }

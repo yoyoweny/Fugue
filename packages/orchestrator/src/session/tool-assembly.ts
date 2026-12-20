@@ -19,6 +19,10 @@ import {
   type BrowserBridgeDriver
 } from '@fugue/tools';
 import { createCollaborationTools } from '../collab-tools.js';
+import {
+  collectSessionArtifactWhitelist,
+  resolveAllowedArtifactFilenames
+} from '../mcp-memory/session-extractors.js';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import { createPeerTools, type PeerToolsHostBridge } from '../peer-tools.js';
 import type { AdaptiveResourceGovernor } from '../resource-governor.js';
@@ -169,23 +173,11 @@ export async function buildToolsForAgent(
         })
     );
   };
-  const isSessionVisibleArtifactAllowed = (artifactId: string, stem: string): boolean => {
-    const visibleMessages = getVisibleRecallMessages();
-    const allowedExactNames = new Set<string>();
-    const allowedStems = new Set<string>();
-    for (const msg of visibleMessages) {
-      for (const block of msg.blocks) {
-        if (block.type === 'tool_result' && block.archivedArtifactPath) {
-          const base = path.basename(block.archivedArtifactPath);
-          const baseStem = base.replace(/\.(txt|log)$/i, '');
-          if (base) allowedExactNames.add(base);
-          if (baseStem) allowedStems.add(baseStem);
-        }
-      }
-    }
-    const hasExplicitExt = /\.(txt|log)$/i.test(artifactId);
-    return hasExplicitExt ? allowedExactNames.has(artifactId) : allowedStems.has(stem);
-  };
+  const resolveSessionAllowedArtifacts = (artifactId: string): readonly string[] =>
+    resolveAllowedArtifactFilenames(
+      collectSessionArtifactWhitelist(getVisibleRecallMessages()),
+      artifactId
+    );
   const includeRecallTool =
     !isGeneralChat ||
     session.messages.length >= 6 ||
@@ -195,7 +187,7 @@ export async function buildToolsForAgent(
         createRecallSessionHistoryTool({
           getMessages: getVisibleRecallMessages,
           isArtifactIsolated: isForeignEngineArtifact,
-          isArtifactAllowed: isSessionVisibleArtifactAllowed,
+          resolveAllowedArtifactFilenames: (artifactId) => resolveSessionAllowedArtifacts(artifactId),
           isArtifactBlocked: (artifactId) => {
             const stem = artifactId.replace(/\.(txt|log)$/i, '');
             const blocked = sanitizeMessagesForModelClearance({

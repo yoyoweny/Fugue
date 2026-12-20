@@ -60,6 +60,26 @@ const IMPLEMENTED_REMOTE_ITEM_KINDS = new Set<CloudSyncItemKind>([
   'conversation_plan'
 ]);
 
+function normalizeRemoteItemKey(itemKind: CloudSyncItemKind, rawKey: string): string {
+  if (itemKind === 'provider') return normalizeProviderId(rawKey) || rawKey.trim();
+  if (itemKind === 'conversation_meta') return rawKey.trim();
+  if (itemKind === 'memory') return 'global';
+  if (itemKind === 'conversation_plan') {
+    const parsedConv = parseConversationPlanItemKey(rawKey);
+    return parsedConv ? `plan:${parsedConv}` : rawKey.trim();
+  }
+  if (itemKind === 'conversation_state') {
+    const parsedState = parseConversationStateItemKey(rawKey);
+    if (parsedState) {
+      return parsedState.section
+        ? `card:${parsedState.conversationId}:${parsedState.section}`
+        : `card:${parsedState.conversationId}`;
+    }
+    return rawKey.trim();
+  }
+  return rawKey;
+}
+
 export async function applyIncomingLwwItem(
   ctx: DeltaApplyItemsContext,
   record: CloudSyncItemRecord,
@@ -68,23 +88,14 @@ export async function applyIncomingLwwItem(
   if (!IMPLEMENTED_REMOTE_ITEM_KINDS.has(record.itemKind)) {
     return;
   }
-  if (record.itemKind === 'conversation_meta' && !canApplyConversationMetaRecord(ctx.orchestrator, record.itemKey, payload, Boolean(record.deleted))) return;
-  if (record.itemKind === 'conversation_state' && !canApplyConversationStateRecord(ctx.orchestrator, ctx.anchors, record.itemKey, payload, Boolean(record.deleted))) return;
-  if (record.itemKind === 'conversation_plan' && !canApplyConversationPlanRecord(ctx.orchestrator, record.itemKey, payload, Boolean(record.deleted))) return;
+  const normalizedItemKey = normalizeRemoteItemKey(record.itemKind, record.itemKey);
+  if (record.itemKind === 'conversation_meta' && !canApplyConversationMetaRecord(ctx.orchestrator, normalizedItemKey, payload, Boolean(record.deleted))) return;
+  if (record.itemKind === 'conversation_state' && !canApplyConversationStateRecord(ctx.orchestrator, ctx.anchors, normalizedItemKey, payload, Boolean(record.deleted))) return;
+  if (record.itemKind === 'conversation_plan' && !canApplyConversationPlanRecord(ctx.orchestrator, normalizedItemKey, payload, Boolean(record.deleted))) return;
   const meta = ctx.stateStore.current;
-  let normalizedItemKey = record.itemKey;
-  if (record.itemKind === 'conversation_plan') {
-    const parsedConv = parseConversationPlanItemKey(record.itemKey);
-    if (parsedConv) normalizedItemKey = `plan:${parsedConv}`;
-  } else if (record.itemKind === 'conversation_state') {
-    const parsedState = parseConversationStateItemKey(record.itemKey);
-    if (parsedState) {
-      normalizedItemKey = parsedState.section ? `card:${parsedState.conversationId}:${parsedState.section}` : `card:${parsedState.conversationId}`;
-    }
-  }
   const composite = itemCompositeKey(record.itemKind, normalizedItemKey);
   const incomingStamp: LwwVersionStamp = { calibratedTsMs: record.calibratedTsMs, deviceId: record.deviceId };
-  if (record.itemKind === 'conversation_state' && !shouldAcceptConversationStateTimestamp(ctx.stateStore, record.itemKey, incomingStamp)) return;
+  if (record.itemKind === 'conversation_state' && !shouldAcceptConversationStateTimestamp(ctx.stateStore, normalizedItemKey, incomingStamp)) return;
 
   const localStamp = meta.itemVersions[composite];
   if (localStamp && compareLwwTimestamps(incomingStamp, localStamp) <= 0) {
@@ -114,7 +125,7 @@ export async function applyIncomingLwwItem(
     }
     await applyRemoteConversationStateItem(
       ctx,
-      record.itemKey,
+      normalizedItemKey,
       payload,
       Boolean(record.deleted),
       incomingStamp
@@ -134,15 +145,15 @@ export async function applyIncomingLwwItem(
   }
 
   if (record.itemKind === 'provider') {
-    await applyRemoteProviderItem(ctx, record.itemKey, payload, Boolean(record.deleted));
+    await applyRemoteProviderItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
     return;
   }
   if (record.itemKind === 'model') {
-    await applyRemoteModelItem(ctx, record.itemKey, payload, Boolean(record.deleted));
+    await applyRemoteModelItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
     return;
   }
   if (record.itemKind === 'skill') {
-    await applyRemoteSkillItem(ctx, record.itemKey, payload, Boolean(record.deleted));
+    await applyRemoteSkillItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
     return;
   }
   if (record.itemKind === 'memory') {
@@ -150,13 +161,13 @@ export async function applyIncomingLwwItem(
     return;
   }
   if (record.itemKind === 'preference') {
-    await applyRemotePreferenceItem(ctx, record.itemKey, payload, Boolean(record.deleted));
+    await applyRemotePreferenceItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
     return;
   }
   if (record.itemKind === 'conversation_meta') {
-    await applyRemoteConversationMetaItem(ctx, record.itemKey, payload, Boolean(record.deleted));
+    await applyRemoteConversationMetaItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
     if (!record.deleted) {
-      const refreshed = captureConversationMetaPayload(ctx.orchestrator, record.itemKey);
+      const refreshed = captureConversationMetaPayload(ctx.orchestrator, normalizedItemKey);
       if (refreshed) {
         meta.itemDigests[composite] = computePayloadDigest(refreshed);
       }
@@ -164,7 +175,7 @@ export async function applyIncomingLwwItem(
     return;
   }
   if (record.itemKind === 'conversation_plan') {
-    await applyRemoteConversationPlanItem(ctx, record.itemKey, payload, Boolean(record.deleted));
+    await applyRemoteConversationPlanItem(ctx, normalizedItemKey, payload, Boolean(record.deleted));
   }
 }
 

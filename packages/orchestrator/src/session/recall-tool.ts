@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { readArtifactById } from '@fugue/core';
 import type { AccessClearanceTier, CanonicalMessage, SandboxedTool } from '@fugue/protocol';
 
@@ -24,7 +25,9 @@ function formatMessageForRecall(msg: CanonicalMessage, maxChars = 1_500): string
   }
   const combined = parts.join('\n').trim();
   const clipped =
-    combined.length > maxChars ? `${combined.slice(0, Math.max(64, maxChars - 3))}...` : combined;
+    combined.length > maxChars
+      ? `${truncateUtf16Safe(combined, Math.max(64, maxChars - 3))}...`
+      : combined;
   const modelMeta = msg.originModelId ? ` | model=${msg.originModelId}` : '';
   return `[Turn ${msg.turnIndex} | ${msg.role}${modelMeta}]\n${clipped || '(empty)'}`;
 }
@@ -35,6 +38,7 @@ export function createRecallSessionHistoryTool(deps: {
   isArtifactBlocked?: (artifactId: string) => AccessClearanceTier | undefined;
   isArtifactIsolated?: (artifactId: string) => boolean;
   isArtifactAllowed?: (artifactId: string, stem: string) => boolean;
+  resolveAllowedArtifactFilenames?: (artifactId: string, stem: string) => readonly string[];
   checkArtifactContentClearance?: (fullContent: string) => AccessClearanceTier | undefined;
 }): SandboxedTool {
   return {
@@ -93,13 +97,39 @@ export function createRecallSessionHistoryTool(deps: {
             output: `[REDACTED: Archived artifact "${rawArtifactId}" requires "${blockedTier}" clearance, exceeding the active model's data clearance.]`
           };
         }
-        if (deps.isArtifactAllowed && !deps.isArtifactAllowed(rawArtifactId, stem)) {
-          return {
-            ok: false,
-            output: `Archived artifact "${rawArtifactId}" is not referenced by this session.`
-          };
+        let artifact: ReturnType<typeof readArtifactById> | undefined;
+        if (deps.resolveAllowedArtifactFilenames) {
+          const allowedNames = deps.resolveAllowedArtifactFilenames(rawArtifactId, stem);
+          if (allowedNames.length === 0) {
+            return {
+              ok: false,
+              output: `Archived artifact "${rawArtifactId}" is not referenced by this session.`
+            };
+          }
+          const exactBlockedTier = allowedNames.map((n) => deps.isArtifactBlocked?.(n)).find(Boolean);
+          if (exactBlockedTier) {
+            return {
+              ok: false,
+              output: `[REDACTED: Archived artifact "${rawArtifactId}" requires "${exactBlockedTier}" clearance, exceeding the active model's data clearance.]`
+            };
+          }
+          const allowedExactSet = new Set(allowedNames);
+          for (const exactName of allowedNames) {
+            const candidate = readArtifactById(deps.getArtifactDirs(), exactName, Number.POSITIVE_INFINITY);
+            if (candidate && allowedExactSet.has(path.basename(candidate.artifactPath))) {
+              artifact = candidate;
+              break;
+            }
+          }
+        } else {
+          if (deps.isArtifactAllowed && !deps.isArtifactAllowed(rawArtifactId, stem)) {
+            return {
+              ok: false,
+              output: `Archived artifact "${rawArtifactId}" is not referenced by this session.`
+            };
+          }
+          artifact = readArtifactById(deps.getArtifactDirs(), rawArtifactId, Number.POSITIVE_INFINITY);
         }
-        const artifact = readArtifactById(deps.getArtifactDirs(), rawArtifactId, Number.POSITIVE_INFINITY);
         if (!artifact) {
           return {
             ok: false,

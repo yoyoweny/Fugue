@@ -168,7 +168,7 @@ export function SettingsDialogHost({
         acpHealthById={s.acpHealthById}
         acpScanning={s.acpScanning}
         onScanLocalAcpAgents={async () => {
-          await store.scanLocalAcpAgents();
+          await store.scanLocalAcpAgents({ persistAutoProbe: false });
         }}
         developerDiagnosticsEnabled={developerDiagnosticsEnabled}
         onToggleDeveloperDiagnostics={onToggleDeveloperDiagnostics}

@@ -1995,7 +1995,7 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(store.getSnapshot().reasoningEffortByAgent[r6Agent.agentId]).toBe('xhigh');
     store.dispose();
 
-    // 4. P2-6: computeThreadHandoffDisplay preserves `latestSummaryNotice` across same-turn multi-bubble reply
+    // 4. P2-6 + R7 P1-3: computeThreadHandoffDisplay preserves `latestSummaryNotice` across same-user-turn multi-step Native tool bubbles (even when `turn` increments from 2 -> 3!)
     const baseMsg = (partial: Partial<ChatTurnMessage>): ChatTurnMessage => ({
       id: 'm',
       projectId: GENERAL_PROJECT_ID,
@@ -2030,10 +2030,10 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
         baseMsg({
           id: 'a2-final',
           role: 'assistant',
-          turn: 2,
+          turn: 3, // Native turn-loop increments `turn` for Step 2 within the SAME user turn!
           originEngineType: 'native',
           modelId: 'gpt-4.1',
-          text: 'Final answer in same turn'
+          text: 'Final answer in same user turn'
         })
       ]
     });
@@ -2060,11 +2060,34 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
           handoffSummary: { syncedTurnCount: 1, fromEngineType: 'acp:codex', handoffMode: 'full_projection' },
           text: 'Calling tool...'
         }),
-        baseMsg({ id: 'a2-final', role: 'assistant', turn: 2, originEngineType: 'native', modelId: 'gpt-4.1', text: 'Final' }),
-        baseMsg({ id: 'u3', role: 'user', turn: 3, text: 'q3' }),
-        baseMsg({ id: 'a3', role: 'assistant', turn: 3, originEngineType: 'native', modelId: 'gpt-4.1', text: 'Turn 3 settled' })
+        baseMsg({ id: 'a2-final', role: 'assistant', turn: 3, originEngineType: 'native', modelId: 'gpt-4.1', text: 'Final' }),
+        baseMsg({ id: 'u3', role: 'user', turn: 4, text: 'q3' }),
+        baseMsg({ id: 'a3', role: 'assistant', turn: 4, originEngineType: 'native', modelId: 'gpt-4.1', text: 'Turn 3 settled' })
       ]
     });
     expect(nextTurnDisplay.latestSummaryNotice).toBeNull();
+
+    // 5. R7 P2-4: Settings manual scan passes `{ persistAutoProbe: false }` and never silently re-enables Option B
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const settingsHostSrc = readFileSync(resolve(srcRoot, 'app/SettingsDialogHost.tsx'), 'utf8');
+    expect(settingsHostSrc).toContain('scanLocalAcpAgents({ persistAutoProbe: false })');
+    const optBStore = new WorkbenchStore();
+    const optBInternal = optBStore as unknown as {
+      setState: (
+        updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>
+      ) => void;
+      client: { probeAcpAgents: ReturnType<typeof vi.fn> } | null;
+    };
+    const probeSpy = vi.fn().mockResolvedValue({ agents: makeAcpAgents(), probedAt: Date.now() });
+    optBInternal.client = { probeAcpAgents: probeSpy };
+    optBInternal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      generalPreferences: { ...prev.generalPreferences, autoProbeLocalAcpOnBoot: false }
+    }));
+    await optBStore.scanLocalAcpAgents({ persistAutoProbe: false });
+    expect(probeSpy).toHaveBeenCalledWith(expect.objectContaining({ persistAutoProbe: false }));
+    expect(optBStore.getSnapshot().generalPreferences.autoProbeLocalAcpOnBoot).toBe(false);
+    optBStore.dispose();
   });
 });

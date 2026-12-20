@@ -20,12 +20,13 @@ import {
 } from '../session/clearance-guard.js';
 import {
   clipMcpOutput,
-  collectSessionArtifactIds,
+  collectSessionArtifactWhitelist,
   extractEngineSwitchHistory,
   extractWorkspaceChanges,
   formatCanonicalTurnMessage,
   MCP_MEMORY_MAX_OUTPUT_CHARS,
   normalizeEngineLabel,
+  resolveAllowedArtifactFilenames,
   sanitizeAgentPlanForMcp,
   sanitizeStateCardForClearance
 } from './session-extractors.js';
@@ -119,12 +120,12 @@ async function loadScopedSessionData(deps: McpMemoryToolDeps, scope: McpMemoryTo
     docClearances,
     lineageClearances
   });
-  // P0-1: Collect trusted artifact IDs ONLY from sanitized tool_result blocks (never user/assistant text).
-  const referencedArtifactIds = collectSessionArtifactIds(sanitized.messages);
+  // P0-1: Collect trusted artifact whitelist ONLY from sanitized tool_result blocks (never user/assistant text).
+  const artifactWhitelist = collectSessionArtifactWhitelist(sanitized.messages);
   return {
     sanitizedMessages: sanitized.messages,
     blockedArtifactIds: sanitized.blockedArtifactIds,
-    referencedArtifactIds,
+    artifactWhitelist,
     allowedTiers,
     docClearances,
     lineageClearances
@@ -262,20 +263,11 @@ export async function executeMcpMemoryTool(
     const startTurn = rawArgs['startTurn'];
     const endTurn = rawArgs['endTurn'];
     if (
-      typeof startTurn !== 'number' ||
-      !Number.isFinite(startTurn) ||
-      !Number.isInteger(startTurn) ||
-      startTurn < 1 ||
-      typeof endTurn !== 'number' ||
-      !Number.isFinite(endTurn) ||
-      !Number.isInteger(endTurn) ||
-      endTurn < startTurn ||
+      typeof startTurn !== 'number' || !Number.isFinite(startTurn) || !Number.isInteger(startTurn) || startTurn < 1 ||
+      typeof endTurn !== 'number' || !Number.isFinite(endTurn) || !Number.isInteger(endTurn) || endTurn < startTurn ||
       endTurn - startTurn > MAX_READ_TURNS_SPAN
     ) {
-      return {
-        isError: true,
-        text: `Invalid turn range: startTurn and endTurn must be finite integers >= 1 with startTurn <= endTurn and span <= ${MAX_READ_TURNS_SPAN}.`
-      };
+      return { isError: true, text: `Invalid turn range: startTurn and endTurn must be finite integers >= 1 with startTurn <= endTurn and span <= ${MAX_READ_TURNS_SPAN}.` };
     }
 
     const ctx = await loadScopedSessionData(deps, scope);
@@ -314,22 +306,31 @@ export async function executeMcpMemoryTool(
       };
     }
 
-    if (!ctx.referencedArtifactIds.has(rawId) && !ctx.referencedArtifactIds.has(stem)) {
+    const allowedNames = resolveAllowedArtifactFilenames(ctx.artifactWhitelist, rawId);
+    if (allowedNames.length === 0) {
+      return { isError: true, text: `Archived artifact "${rawId}" is not referenced by this session.` };
+    }
+    const exactBlockedTier = allowedNames.map((n) => ctx.blockedArtifactIds.get(n)).find(Boolean);
+    if (exactBlockedTier) {
       return {
         isError: true,
-        text: `Archived artifact "${rawId}" is not referenced by this session.`
+        text: `[REDACTED: Archived artifact "${rawId}" requires "${exactBlockedTier}" clearance, exceeding this session's allowed clearance (${ctx.allowedTiers.join(', ') || 'none'}).]`
       };
     }
 
     const dirs: string[] = [path.join(scope.workspaceRoot, '.trace', 'artifacts')];
     if (deps.artifactDir) dirs.unshift(deps.artifactDir);
-    // P0-1: Read FULL untruncated content first so clearance markers past 12,000 chars cannot evade detection.
-    const artifact = readArtifactById(dirs, rawId, Number.POSITIVE_INFINITY);
+    // P0-1: Resolve bare stems strictly to exact session-owned filenames & re-check basename after read.
+    let artifact: ReturnType<typeof readArtifactById> | undefined;
+    for (const exactName of allowedNames) {
+      const candidate = readArtifactById(dirs, exactName, Number.POSITIVE_INFINITY);
+      if (candidate && ctx.artifactWhitelist.allowedExactNames.has(path.basename(candidate.artifactPath))) {
+        artifact = candidate;
+        break;
+      }
+    }
     if (!artifact) {
-      return {
-        isError: true,
-        text: `Archived artifact "${rawId}" was not found (it may have been evicted by the bounded LRU cache).`
-      };
+      return { isError: true, text: `Archived artifact "${rawId}" was not found (it may have been evicted by the bounded LRU cache).` };
     }
 
     const contentBlockedTier = detectExceedingClearanceTier(

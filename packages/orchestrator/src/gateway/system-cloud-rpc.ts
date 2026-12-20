@@ -200,9 +200,11 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
       ...(autoProbeLocalAcpOnBoot !== undefined ? { autoProbeLocalAcpOnBoot } : {}),
       ...(shareCrossEngineMemory !== undefined ? { shareCrossEngineMemory } : {})
     };
-    const prevPreferences = runtimeSettings.getGeneralPreferences();
-    const preferences = await runtimeSettings.updateGeneralPreferences(patch);
-    if (prevPreferences.shareCrossEngineMemory !== false && preferences.shareCrossEngineMemory === false) {
+    let flippedShareOff = false;
+    const preferences = await runtimeSettings.updateGeneralPreferences(patch, (next, prev) => {
+      flippedShareOff = prev.shareCrossEngineMemory !== false && next.shareCrossEngineMemory === false;
+    });
+    if (flippedShareOff) {
       await ctx.sessionHost?.invalidateShareCrossEngineMemory?.();
     }
     return { preferences };
