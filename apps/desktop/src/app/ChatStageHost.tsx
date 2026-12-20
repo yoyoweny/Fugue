@@ -13,6 +13,7 @@ import type {
 } from '@fugue/protocol';
 import { ChatStage } from '../components/ChatStage';
 import type { EffectiveLocale } from '../i18n';
+import { ownRecordGet } from '../state/helpers/preferences-storage';
 import {
   useActiveAgentState,
   useAgentMessages,
@@ -112,23 +113,25 @@ export function ChatStageHost({
         ? s.projectGitById[newChatDraft.projectId]
         : undefined,
       draftProjectGitLoading: Boolean(
-        newChatDraft?.projectId && s.projectGitLoadingById[newChatDraft.projectId]
+        newChatDraft?.projectId && ownRecordGet(s.projectGitLoadingById, newChatDraft.projectId)
       ),
       workspaceTree:
-        activeAgent && !isStandaloneActive ? s.workspaceTreeByAgent[activeAgent.agentId] : undefined,
-      activeRemoteTarget: s.remoteTargetByKey[activeComposerKey] ?? null,
+        activeAgent && !isStandaloneActive
+          ? ownRecordGet(s.workspaceTreeByAgent, activeAgent.agentId)
+          : undefined,
+      activeRemoteTarget: ownRecordGet(s.remoteTargetByKey, activeComposerKey) ?? null,
       permissionPolicy: s.permissionPolicy,
       pendingComposerInsert: s.pendingComposerInsert,
       composerFocusNonce: s.composerFocusNonce,
-      previousDraft: activeAgent ? s.previousDraftByAgent[activeAgent.agentId] : undefined,
+      previousDraft: activeAgent ? ownRecordGet(s.previousDraftByAgent, activeAgent.agentId) : undefined,
       diffs: s.diffs,
-      pendingChoices: activeAgent ? s.pendingChoicesByAgent[activeAgent.agentId] : undefined,
+      pendingChoices: activeAgent ? ownRecordGet(s.pendingChoicesByAgent, activeAgent.agentId) : undefined,
       resolvedChoicesByCallId: s.resolvedChoicesByCallId,
-      initialScrollTop: activeAgent ? s.scrollTopByAgent[activeAgent.agentId] : undefined,
+      initialScrollTop: activeAgent ? ownRecordGet(s.scrollTopByAgent, activeAgent.agentId) : undefined,
       draftsByKey: s.draftsByKey,
       unsentAttachmentsByKey: s.unsentAttachmentsByKey,
       inspectorTurns: s.inspectorTurns,
-      acpHandleState: activeAgent ? s.acpHandleStateByAgent[activeAgent.agentId] : undefined,
+      acpHandleState: activeAgent ? ownRecordGet(s.acpHandleStateByAgent, activeAgent.agentId) : undefined,
       acpScanning: s.acpScanning,
       acpScanSummary: s.acpScanSummary
     }),

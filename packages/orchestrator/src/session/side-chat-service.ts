@@ -12,6 +12,7 @@ import {
   GENERAL_WORKSPACE_PROJECT_ID,
   OrchestratorValidationError
 } from '../orchestrator.js';
+import { filterMessagesByEngineOrigin } from './clearance-anchors.js';
 import {
   refreshKnownDocClearances,
   sanitizeMessagesForModelClearance
@@ -68,9 +69,13 @@ export async function runAgentSideChat(
 
   const existingSession = deps.getOrCreateSession(agent.agentId);
   await refreshKnownDocClearances(deps.knowledge, project.projectId, existingSession);
+  const shareCrossEngineMemory = deps.getGeneralPreferences?.().shareCrossEngineMemory !== false;
+  const eligibleParentMessages = shareCrossEngineMemory
+    ? existingSession.messages
+    : filterMessagesByEngineOrigin(existingSession.messages, 'native');
   const sideAllowedTiers = deps.resolveAllowedTiers(project.projectId, agent.agentId, model);
   const sanitizedParent = sanitizeMessagesForModelClearance({
-    messages: existingSession.messages,
+    messages: eligibleParentMessages,
     allowedTiers: sideAllowedTiers,
     activeModelId: model.id,
     docClearances: existingSession.observedDocClearance,

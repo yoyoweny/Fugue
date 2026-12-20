@@ -117,7 +117,9 @@ export function buildGroupedModelSelectorOptions({
       coveredLegacyEngines.add('bridge:opencode');
     }
     const modelId = agent.defaultModel?.trim() || agent.id;
-    const health = acpHealthById?.[agent.id] ?? acpHealthById?.[agent.engineType];
+    const health =
+      (acpHealthById && Object.hasOwn(acpHealthById, agent.id) ? acpHealthById[agent.id] : undefined) ??
+      (acpHealthById && Object.hasOwn(acpHealthById, agent.engineType) ? acpHealthById[agent.engineType] : undefined);
     const quotaExhausted = Boolean(agent.quotaExhausted || health?.quotaExhausted);
     pushUnique({
       value: buildEngineModelKey(agent.engineType, modelId),

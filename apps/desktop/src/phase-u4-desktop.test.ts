@@ -19,6 +19,7 @@ import {
 import { ColdEmptyStage } from './app/EmptyStageViews';
 import { DaemonErrorView } from './app/DaemonErrorView';
 import { computeThreadHandoffDisplay } from './components/chat-stage/handoff-display';
+import { buildGroupedModelSelectorOptions } from './components/chat-stage/model-selector-helpers';
 import { StageOverlays } from './components/chat-stage/StageOverlays';
 import { ProjectSettingsDialog } from './components/ProjectSettingsDialog';
 import {
@@ -42,13 +43,22 @@ import { getMessages } from './i18n';
 import { DaemonGatewayClient } from './services/daemon-client';
 import { createDemoWorkbenchSnapshot } from './state/demo-fixtures';
 import { defaultAcpAgentDescriptors } from './state/helpers/provider-defaults';
-import { persistedItemsToChatMessages } from './state/helpers/message-hydration';
+import {
+  groupMessagesByAgent,
+  persistedItemsToChatMessages,
+  reconcileMessagesByAgent
+} from './state/helpers/message-hydration';
 import {
   mergeOptimisticAcpConfigOptions,
   runPostBootstrapConvergence
 } from './state/slices/acp-scan-ops';
-import { deriveAcpAgentHealth } from './state/slices/acp-slice';
-import { sanitizeDraftState } from './state/snapshot/sanitizers';
+import { deriveAcpAgentHealth, deriveAcpHealthMap } from './state/slices/acp-slice';
+import { applyStreamBatches } from './state/slices/stream-events-slice';
+import {
+  sanitizeDraftState,
+  sanitizeUnsentAttachmentsMap,
+  sanitizeWorkbenchTabsMap
+} from './state/snapshot/sanitizers';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
 import type { ChatTurnMessage } from './state/workbench-types';
 import {
@@ -3231,5 +3241,122 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(legacyHandoff.attributionLabelByMsgId.get('as2')).toBe(
       legacyHandoff.attributionLabelByMsgId.get('as1')
     );
+
+    // 17. R20 P0-4 + P1-2 + P2-2: Prototype keys (`constructor`, `toString`, `JSON.parse('{"__proto__": ...}')`) never crash or pollute across sanitizers, hydrators, stream batcher, `updateAgentConfig` rollback, `buildGroupedModelSelectorOptions`, and `deriveAcpHealthMap`; cross-engine history lacking `modelId` never borrows active model or emits phantom switch divider!
+    // 17a. P0-4 + P2-2: Sanitizers reject `__proto__`/`constructor`/`prototype` without polluting Object.prototype
+    const rawProtoTabs = JSON.parse(
+      '{"__proto__":[{"id":"t1","kind":"diff","title":"Diff"}],"constructor":[{"id":"t2","kind":"diff","title":"Diff"}],"ok-agent":[{"id":"t3","kind":"diff","title":"Diff"}]}'
+    );
+    const cleanTabs = sanitizeWorkbenchTabsMap(rawProtoTabs);
+    expect(Object.keys(cleanTabs)).toEqual(['ok-agent']);
+    expect(Object.getPrototypeOf(cleanTabs)).toBe(Object.prototype);
+    expect(({} as Record<string, unknown>)['t1']).toBeUndefined();
+
+    const rawProtoAtt = JSON.parse(
+      '{"__proto__":{"files":[{"id":"f1","fileName":"a.txt","textContent":"x"}]},"constructor":{"files":[{"id":"f2","fileName":"b.txt","textContent":"y"}]},"ok-agent":{"files":[{"id":"f3","fileName":"c.txt","textContent":"z"}]}}'
+    );
+    const cleanAtt = sanitizeUnsentAttachmentsMap(rawProtoAtt);
+    expect(Object.keys(cleanAtt)).toEqual(['ok-agent']);
+    expect(Object.getPrototypeOf(cleanAtt)).toBe(Object.prototype);
+
+    // `groupMessagesByAgent` & `reconcileMessagesByAgent` handle `constructor`, `toString`, `__proto__`
+    const protoMsgs: ChatTurnMessage[] = [
+      { id: 'pm-1', projectId: 'p1', agentId: 'constructor', role: 'user', kind: 'chat', turn: 1, text: 'hi', createdAt: 1 },
+      { id: 'pm-2', projectId: 'p1', agentId: 'toString', role: 'user', kind: 'chat', turn: 1, text: 'hi', createdAt: 2 },
+      { id: 'pm-3', projectId: 'p1', agentId: '__proto__', role: 'user', kind: 'chat', turn: 1, text: 'hi', createdAt: 3 }
+    ];
+    const groupedProtoMsgs = groupMessagesByAgent(protoMsgs);
+    expect(Object.getPrototypeOf(groupedProtoMsgs)).toBe(Object.prototype);
+    expect(groupedProtoMsgs['constructor']?.length).toBe(1);
+    expect(groupedProtoMsgs['toString']?.length).toBe(1);
+    expect(Object.hasOwn(groupedProtoMsgs, '__proto__')).toBe(true);
+    const reconciledProto = reconcileMessagesByAgent({}, protoMsgs);
+    expect(reconciledProto['constructor']?.length).toBe(1);
+
+    // `applyStreamBatches`, `hydrateAgentHistory`, and `updateAgentConfig` rollback on `agentId = 'constructor'`
+    const r20Store = new WorkbenchStore();
+    const r20Internal = r20Store as unknown as {
+      setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      client: unknown;
+      ctx: Parameters<typeof applyStreamBatches>[0] & {
+        hydrateAgentHistory: (projectId: string, agentId: string) => Promise<void>;
+      };
+    };
+    r20Internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      agents: [
+        {
+          agentId: 'constructor',
+          projectId: 'constructor',
+          displayName: 'Ctor Agent',
+          engineType: 'native',
+          modelId: 'gpt-5',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WAITING',
+          createdAt: 10
+        }
+      ]
+    }));
+    r20Internal.client = {
+      getSessionHistory: vi.fn(async () => ({
+        messages: [],
+        inspectorTurns: [],
+        pendingApprovals: [],
+        latestSeq: 5
+      })),
+      updateAgentConfig: vi.fn(async () => {
+        throw new Error('RPC failed');
+      })
+    };
+    applyStreamBatches(r20Internal.ctx, [
+      { projectId: 'constructor', agentId: 'constructor', turn: 1, channel: 'text', delta: 'hello', lastSeq: 3, frameCount: 1 }
+    ]);
+    expect(r20Store.getSnapshot().messagesByAgent['constructor']?.[0]?.text).toBe('hello');
+    await r20Internal.ctx.hydrateAgentHistory('constructor', 'constructor');
+    await expect(
+      r20Store.updateAgentConfig('constructor', { reasoningEffort: 'high' })
+    ).rejects.toThrow(/RPC failed/);
+    expect(Object.hasOwn(r20Store.getSnapshot().acpHandleStateByAgent, 'constructor')).toBe(false);
+    expect(Object.hasOwn(r20Store.getSnapshot().reasoningEffortByAgent, 'constructor')).toBe(false);
+    r20Store.dispose();
+
+    // `buildGroupedModelSelectorOptions` & `deriveAcpHealthMap` prototype-key immunity
+    const groupedOptsProto = buildGroupedModelSelectorOptions({
+      locale: 'en',
+      effectiveEngineType: 'native',
+      effectiveModelId: 'gpt-5',
+      acpAgents: [
+        { ...freshCustomDesc, id: 'constructor', engineType: 'acp:custom:constructor', displayName: 'Ctor CLI' }
+      ],
+      acpHealthById: {},
+      enabledBridges: [],
+      enabledModels: [],
+      models: []
+    });
+    expect(groupedOptsProto.some((o) => o.label === 'Ctor CLI')).toBe(true);
+    const healthProtoMap = deriveAcpHealthMap([
+      { ...freshCustomDesc, id: '__proto__', engineType: 'acp:custom:safe', displayName: 'Proto' },
+      { ...freshCustomDesc, id: 'safe-id', engineType: 'acp:custom:safe-id', displayName: 'Safe' }
+    ]);
+    expect(Object.hasOwn(healthProtoMap, '__proto__')).toBe(false);
+    expect(Object.hasOwn(healthProtoMap, 'safe-id')).toBe(true);
+
+    // 17b. P1-2: Turn 1 `acp:codex` (`modelId: undefined`) + Turn 2 `acp:codex` (`modelId: 'gpt-5.3-codex'`) when active agent is `native / deepseek-chat` shows `Codex` for Turn 1 and emits ZERO phantom model-switch divider!
+    const crossEngineNoModelHandoff = computeThreadHandoffDisplay({
+      messages: [
+        { id: 'ce-u1', projectId: 'p1', agentId: 'a1', role: 'user', kind: 'chat', turn: 1, text: 'q1', createdAt: 10 },
+        { id: 'ce-a1', projectId: 'p1', agentId: 'a1', role: 'assistant', kind: 'chat', turn: 1, text: 'ans1', originEngineType: 'acp:codex', createdAt: 11 },
+        { id: 'ce-u2', projectId: 'p1', agentId: 'a1', role: 'user', kind: 'chat', turn: 2, text: 'q2', createdAt: 12 },
+        { id: 'ce-a2', projectId: 'p1', agentId: 'a1', role: 'assistant', kind: 'chat', turn: 2, text: 'ans2', originEngineType: 'acp:codex', modelId: 'gpt-5.3-codex', createdAt: 13 }
+      ],
+      locale: 'en',
+      activeAgentEngineType: 'native',
+      activeAgentModelId: 'deepseek-chat',
+      enabledModels: directModels,
+      models: []
+    });
+    expect(crossEngineNoModelHandoff.attributionLabelByMsgId.get('ce-a1')).toBe('Codex');
+    expect(crossEngineNoModelHandoff.dividerBeforeMsgId.size).toBe(0);
   });
 });

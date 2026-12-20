@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { readArtifactById, type ReadArtifactResult } from '@fugue/core';
 import type { CanonicalMessage } from '@fugue/protocol';
@@ -88,14 +89,37 @@ export function readWhitelistedArtifact(
   artifactDirs: readonly string[]
 ): ReadArtifactResult | undefined {
   const resolvedDirs = artifactDirs.map((d) => path.resolve(d));
+  const realDirs: string[] = [];
+  for (const dir of resolvedDirs) {
+    try {
+      if (!fs.lstatSync(dir).isSymbolicLink()) {
+        realDirs.push(fs.realpathSync(dir));
+      }
+    } catch {
+      /* Directory may not exist yet. */
+    }
+  }
   for (const entry of entries) {
     if (!isWithinAnyDirectory(entry.resolvedPath, resolvedDirs)) continue;
+    let realEntry: string;
+    try {
+      const lstat = fs.lstatSync(entry.resolvedPath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) continue;
+      realEntry = fs.realpathSync(entry.resolvedPath);
+    } catch {
+      continue;
+    }
+    if (!isWithinAnyDirectory(realEntry, realDirs)) continue;
     const candidate = readArtifactById(
       [path.dirname(entry.resolvedPath)],
       entry.exactName,
       Number.POSITIVE_INFINITY
     );
-    if (candidate && path.resolve(candidate.artifactPath) === entry.resolvedPath) {
+    if (
+      candidate &&
+      path.resolve(candidate.artifactPath) === entry.resolvedPath &&
+      fs.realpathSync(candidate.artifactPath) === realEntry
+    ) {
       return candidate;
     }
   }

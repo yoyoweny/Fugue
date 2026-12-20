@@ -213,7 +213,7 @@ export async function executeNativeRun(
     ...(groupId !== undefined ? { groupId } : {}),
     ...(collabStaticTopology !== undefined ? { collabStaticTopology } : {}),
     ...(collabGroupSnapshot !== undefined ? { collabGroupSnapshot } : {}),
-    ...(deps.knowledge !== undefined ? { knowledgeAllowedTiers: allowedTiers } : {}),
+    knowledgeAllowedTiers: allowedTiers,
     ...(outboundPriorMessages.length > 0 ? { initialMessages: outboundPriorMessages } : {}),
     ...(params.hardConstraints !== undefined ? { hardConstraints: params.hardConstraints } : {}),
     ...(params.activeSubPath !== undefined ? { activeSubPath: params.activeSubPath } : {}),

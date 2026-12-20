@@ -12,7 +12,11 @@ import {
   persistedItemsToChatMessages,
   persistedTurnToTelemetry
 } from '../helpers/message-hydration';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import {
+  omitRecordKey,
+  ownRecordGet,
+  setOwnRecordValue
+} from '../helpers/preferences-storage';
 import type { StreamDeltaBatchFlush } from '../stream-buffer';
 import type {
   ChatTurnMessage,
@@ -52,7 +56,7 @@ export async function hydrateAgentHistory(
     ctx.setState((prev) => {
       const isAgentBusyOrStreaming =
         prev.messages.some((m) => m.agentId === agentId && m.streaming) ||
-        Boolean(prev.agentActivityById[agentId]) ||
+        Boolean(ownRecordGet(prev.agentActivityById, agentId)) ||
         prev.agents.some((a) => a.agentId === agentId && a.lifecycleState === 'WORKING');
       let mergedMessages: ChatTurnMessage[];
       if (isAgentBusyOrStreaming) {
@@ -90,7 +94,10 @@ export async function hydrateAgentHistory(
 
       const filteredChoices = hydratedChoices.filter((choice) => {
         const scoped = resolveInteractionScopedKey(choice);
-        return !prev.resolvedChoicesByCallId[scoped] && !prev.resolvedChoicesByCallId[choice.callId];
+        return (
+          !ownRecordGet(prev.resolvedChoicesByCallId, scoped) &&
+          !ownRecordGet(prev.resolvedChoicesByCallId, choice.callId)
+        );
       });
       const nextPendingChoicesByAgent =
         filteredChoices.length > 0
@@ -125,7 +132,7 @@ export async function hydrateAgentHistory(
         ...prev,
         lastSeenSeqByProject: {
           ...prev.lastSeenSeqByProject,
-          [projectId]: Math.max(prev.lastSeenSeqByProject[projectId] ?? 0, history.latestSeq)
+          [projectId]: Math.max(ownRecordGet(prev.lastSeenSeqByProject, projectId) ?? 0, history.latestSeq)
         },
         messages: mergedMessages,
         inspectorTurns: mergedTurns,
@@ -151,7 +158,7 @@ export async function hydrateAgentHistory(
 
 export function ingestEnvelope(ctx: WorkbenchStoreContext, envelope: EventEnvelope): void {
   const prevLastSeenSeq = Math.max(
-    ctx.getState().lastSeenSeqByProject[envelope.projectId] ?? 0,
+    ownRecordGet(ctx.getState().lastSeenSeqByProject, envelope.projectId) ?? 0,
     ctx.latestSeqByProject.get(envelope.projectId) ?? 0
   );
   const nextProjectSeq = Math.max(prevLastSeenSeq, envelope.seq);
@@ -165,7 +172,7 @@ export function ingestEnvelope(ctx: WorkbenchStoreContext, envelope: EventEnvelo
   }
 
   ctx.setState((prev) => {
-    const currentSeq = prev.lastSeenSeqByProject[envelope.projectId] ?? 0;
+    const currentSeq = ownRecordGet(prev.lastSeenSeqByProject, envelope.projectId) ?? 0;
     if (currentSeq >= nextProjectSeq) {
       return prev;
     }
@@ -201,31 +208,31 @@ export function applyStreamBatches(
     const clonedAgentBuckets = new Set<string>();
     const ensureAgentBucket = (agentId: string): ChatTurnMessage[] => {
       if (!clonedAgentBuckets.has(agentId)) {
-        nextMessagesByAgent[agentId] = [...(prev.messagesByAgent[agentId] ?? [])];
+        setOwnRecordValue(nextMessagesByAgent, agentId, [...(ownRecordGet(prev.messagesByAgent, agentId) ?? [])]);
         clonedAgentBuckets.add(agentId);
       }
-      return nextMessagesByAgent[agentId]!;
+      return ownRecordGet(nextMessagesByAgent, agentId)!;
     };
     const nextActivity = { ...prev.agentActivityById };
     let nextSeqMap: Record<string, number> | undefined;
 
     for (const batch of batches) {
       if (batch.lastSeq !== undefined) {
-        const currentSeq = (nextSeqMap ?? prev.lastSeenSeqByProject)[batch.projectId] ?? 0;
+        const currentSeq = ownRecordGet(nextSeqMap ?? prev.lastSeenSeqByProject, batch.projectId) ?? 0;
         if (batch.lastSeq > currentSeq) {
           if (!nextSeqMap) {
             nextSeqMap = { ...prev.lastSeenSeqByProject };
           }
-          nextSeqMap[batch.projectId] = batch.lastSeq;
+          setOwnRecordValue(nextSeqMap, batch.projectId, batch.lastSeq);
         }
       }
       const batchTs = batch.timestamp ?? Date.now();
       const matchedAgent = prev.agents.find((a) => a.agentId === batch.agentId);
       trackFirstTokenIfPending(batch.agentId, matchedAgent?.engineType);
-      nextActivity[batch.agentId] = {
+      setOwnRecordValue(nextActivity, batch.agentId, {
         phase: batch.channel === 'thinking' ? 'thinking' : 'responding',
-        startedAt: nextActivity[batch.agentId]?.startedAt ?? batchTs
-      };
+        startedAt: ownRecordGet(nextActivity, batch.agentId)?.startedAt ?? batchTs
+      });
 
       let lastAgentMsgIdx = -1;
       for (let i = nextMessages.length - 1; i >= 0; i -= 1) {

@@ -89,6 +89,7 @@ export function loadCloudMetadataSync(
     const itemVersions: Record<string, LwwVersionStamp> = {};
     if (isRecord(parsed.itemVersions)) {
       for (const [k, v] of Object.entries(parsed.itemVersions)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
         if (
           isRecord(v) &&
           typeof v.calibratedTsMs === 'number' &&
@@ -107,6 +108,7 @@ export function loadCloudMetadataSync(
     const itemDigests: Record<string, string> = {};
     if (isRecord(parsed.itemDigests)) {
       for (const [k, v] of Object.entries(parsed.itemDigests)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
         if (typeof v === 'string' && v.length > 0) {
           itemDigests[k] = v;
         }

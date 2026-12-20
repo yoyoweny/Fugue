@@ -87,6 +87,7 @@ export class ModelRegistry {
 
     if (rawAccount.length > 0 && rawAccount !== 'openai-compat') {
       const targetModelId = lookup.modelId.trim();
+      const matches: ModelProfile[] = [];
       for (const candidate of this.scopedProfiles.values()) {
         if (candidate.id !== targetModelId) {
           continue;
@@ -99,10 +100,12 @@ export class ModelRegistry {
           baseUrl: candidate.baseUrl
         });
         if (candidateKey.startsWith(`${rawAccount}::`)) {
-          return cloneModelProfile(candidate);
+          matches.push(candidate);
         }
       }
-      return undefined;
+      if (matches.length === 0) return undefined;
+      matches.sort((a, b) => trustDomainRank(a.trustDomain) - trustDomainRank(b.trustDomain));
+      return cloneModelProfile(matches[0]!);
     }
 
     const fallback = this.profiles.get(lookup.modelId.trim());

@@ -10,6 +10,7 @@ import {
   deriveAcpAgentHealth,
   deriveAcpHealthMap,
   flushPendingConvergentAcpRefresh,
+  markConvergentAcpRefreshApplied,
   scheduleConvergentAcpRefresh
 } from './acp-slice';
 import type { WorkbenchStoreContext } from './context';
@@ -190,6 +191,7 @@ export function runPostBootstrapConvergence(
           return;
         }
         if (!Array.isArray(refreshed?.agents) || refreshed.agents.length === 0) return;
+        markConvergentAcpRefreshApplied(ctx, startEpoch);
         ctx.setState((prev) => ({
           ...prev,
           acpAgents: refreshed.agents,

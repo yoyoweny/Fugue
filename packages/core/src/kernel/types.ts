@@ -162,6 +162,8 @@ export interface CompactSessionInput {
   tokenEstimator?: DynamicTokenEstimator;
   /** Optional per-session projection cache updated when manual compaction succeeds. */
   projectionCache?: SessionProjectionCache;
+  /** When true (`shareCrossEngineMemory: false`), skips loading/writing shared cross-engine anchors & projection cache. */
+  disableSharedStateCard?: boolean;
   seq?: number;
   signal?: AbortSignal;
 }

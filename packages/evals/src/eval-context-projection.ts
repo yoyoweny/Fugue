@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
   archiveColdToolOutputs,
+  computeClearanceCacheScope,
   NativeRuntimeKernel,
   SessionProjectionCache,
   TOOL_CLUE_STUB_PREFIX
@@ -151,7 +152,11 @@ export async function runContextProjectionAndRecallEval(): Promise<EvalCaseResul
       // consume stream
     }
 
-    const cachedSmallProjection = projectionCache.get('sess-eval-1', smallModel.effectiveContextLimit);
+    const cachedSmallProjection = projectionCache.get(
+      'sess-eval-1',
+      smallModel.effectiveContextLimit,
+      computeClearanceCacheScope(smallModel.trustDomain)
+    );
     if (!cachedSmallProjection) {
       throw new Error('Expected SessionProjectionCache to store Tier-2 projection for Small model.');
     }

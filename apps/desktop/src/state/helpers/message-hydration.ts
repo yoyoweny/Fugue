@@ -304,9 +304,16 @@ export function groupMessagesByAgent(
 ): Record<string, ChatTurnMessage[]> {
   const grouped: Record<string, ChatTurnMessage[]> = {};
   for (const msg of messages) {
-    const bucket = grouped[msg.agentId];
+    const bucket = Object.hasOwn(grouped, msg.agentId) ? grouped[msg.agentId] : undefined;
     if (bucket) {
       bucket.push(msg);
+    } else if (msg.agentId === '__proto__') {
+      Object.defineProperty(grouped, msg.agentId, {
+        value: [msg],
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
     } else {
       grouped[msg.agentId] = [msg];
     }
@@ -341,12 +348,17 @@ export function reconcileMessagesByAgent(
 
   for (const agentId of nextKeys) {
     const candidate = grouped[agentId]!;
-    const existing = prevMap[agentId];
-    if (sameMessageArray(existing, candidate)) {
-      nextMap[agentId] = existing!;
+    const existing = Object.hasOwn(prevMap, agentId) ? prevMap[agentId] : undefined;
+    const resolved = sameMessageArray(existing, candidate) ? existing! : ((changed = true), candidate);
+    if (agentId === '__proto__') {
+      Object.defineProperty(nextMap, agentId, {
+        value: resolved,
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
     } else {
-      nextMap[agentId] = candidate;
-      changed = true;
+      nextMap[agentId] = resolved;
     }
   }
 

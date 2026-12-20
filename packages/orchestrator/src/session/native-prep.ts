@@ -17,6 +17,8 @@ import {
 } from '../orchestrator.js';
 import type { SkillsManager } from '../skills-manager.js';
 import type { SwarmEngine } from '../swarm-engine.js';
+import { createClearanceFilteredAnchorStore } from './clearance-anchors.js';
+import { refreshKnownDocClearances } from './clearance-guard.js';
 import { createSessionApprovalHandler } from './interaction-bridge.js';
 import type { NativeRunnerDeps } from './native-runner.js';
 import type { AgentRuntimeFactoryContext, NativeRun, RunContext } from './types.js';
@@ -67,9 +69,18 @@ export async function prepareNativeRun(
   context: RunContext,
   fallbackModelId?: string
 ): Promise<NativeRun> {
-  const { project, agent, controller, swarmMode, params, effectiveWorkspaceRoot } = context;
+  const { project, agent, session, controller, swarmMode, params, effectiveWorkspaceRoot } = context;
   const model = await deps.resolveModel(agent, fallbackModelId);
   const allowedTiers = deps.resolveAllowedTiers(project.projectId, agent.agentId, model);
+  await refreshKnownDocClearances(deps.knowledge, project.projectId, session);
+  const filteredAnchors = createClearanceFilteredAnchorStore({
+    base: deps.anchors,
+    workspaceRoot: effectiveWorkspaceRoot,
+    allowedTiers,
+    getMessages: () => session.messages,
+    docClearances: session.observedDocClearance,
+    lineageClearances: session.observedLineageClearance
+  });
 
   const tools = await deps.buildToolsForAgent(project, agent, model, allowedTiers, {
     swarmMode,
@@ -99,7 +110,7 @@ export async function prepareNativeRun(
     userChoiceHandler,
     fileLease: deps.fileLease,
     ...(deps.knowledge !== undefined ? { knowledge: deps.knowledge } : {}),
-    anchors: deps.anchors,
+    anchors: filteredAnchors,
     trace: deps.trace
   });
 

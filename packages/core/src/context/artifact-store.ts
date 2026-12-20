@@ -317,10 +317,6 @@ export function buildStructuredToolClueStub(
   };
 }
 
-/**
- * Safe inline truncation fallback used strictly during emergency overflow healing when
- * cold artifact persistence is unavailable, preventing unreadable artifact references.
- */
 export function buildInlineTruncatedToolFallback(
   block: ToolResultContentBlock,
   maxChars: number,
@@ -328,65 +324,62 @@ export function buildInlineTruncatedToolFallback(
 ): string {
   const notice = `\n...[Inline truncated from ${block.content.length} chars; cold artifact archival unavailable: ${warningReason}]`;
   const safeBudget = Math.max(64, maxChars - notice.length);
-  if (block.content.length <= maxChars) {
-    return block.content;
-  }
-  return `${block.content.slice(0, safeBudget)}${notice}`;
+  return block.content.length <= maxChars ? block.content : `${block.content.slice(0, safeBudget)}${notice}`;
 }
 
 const SAFE_ARTIFACT_ID_RE = /^[a-zA-Z0-9._-]+$/;
 
-/**
- * Safely resolves and reads an archived artifact by ID from one or more candidate artifact dirs.
- */
 export function readArtifactById(
   artifactDirs: readonly string[],
   artifactId: string,
   maxChars = 12_000
 ): ReadArtifactResult | undefined {
   const cleanId = artifactId.trim();
-  if (
-    cleanId.length === 0 ||
-    cleanId.includes('..') ||
-    !SAFE_ARTIFACT_ID_RE.test(cleanId)
-  ) {
+  if (cleanId.length === 0 || cleanId.includes('..') || !SAFE_ARTIFACT_ID_RE.test(cleanId)) {
     return undefined;
   }
-
-  const candidateNames = cleanId.includes('.')
-    ? [cleanId]
-    : [`${cleanId}.txt`, `${cleanId}.log`, cleanId];
+  const candidateNames = cleanId.includes('.') ? [cleanId] : [`${cleanId}.txt`, `${cleanId}.log`, cleanId];
 
   const visitedDirs = new Set<string>();
-  const searchDirs: string[] = [];
+  const searchDirs: Array<{ dir: string; realDir: string }> = [];
+  const isInsideRealDir = (realFile: string, realDir: string): boolean => {
+    const rel = path.relative(realDir, realFile);
+    return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+  };
 
   for (const dir of artifactDirs) {
     const resolved = path.resolve(dir);
     if (visitedDirs.has(resolved)) continue;
     visitedDirs.add(resolved);
-    searchDirs.push(resolved);
     try {
+      if (fs.lstatSync(resolved).isSymbolicLink()) continue;
+      const realRoot = fs.realpathSync(resolved);
+      searchDirs.push({ dir: resolved, realDir: realRoot });
       for (const entry of fs.readdirSync(resolved, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
         const sub = path.join(resolved, entry.name);
-        if (!visitedDirs.has(sub)) { visitedDirs.add(sub); searchDirs.push(sub); }
+        if (visitedDirs.has(sub)) continue;
+        const realSub = fs.realpathSync(sub);
+        if (!isInsideRealDir(realSub, realRoot)) continue;
+        visitedDirs.add(sub);
+        searchDirs.push({ dir: sub, realDir: realSub });
       }
     } catch { /* Directory may not exist yet. */ }
   }
 
-  for (const dir of searchDirs) {
+  for (const { dir, realDir } of searchDirs) {
     for (const name of candidateNames) {
       const candidatePath = path.join(dir, name);
       try {
-        if (!fs.existsSync(candidatePath) || !fs.statSync(candidatePath).isFile()) continue;
-        const raw = fs.readFileSync(candidatePath, 'utf8');
+        const lstat = fs.lstatSync(candidatePath);
+        if (lstat.isSymbolicLink() || !lstat.isFile()) continue;
+        const realCandidate = fs.realpathSync(candidatePath);
+        if (!isInsideRealDir(realCandidate, realDir)) continue;
+        const raw = fs.readFileSync(realCandidate, 'utf8');
         const unlimited = maxChars === Number.POSITIVE_INFINITY;
         const safeCap = unlimited ? raw.length : Math.max(256, Math.floor(maxChars));
         const truncated = !unlimited && raw.length > safeCap;
-        let end = safeCap;
-        if (truncated && end > 0 && raw.charCodeAt(end - 1) >= 0xd800 && raw.charCodeAt(end - 1) <= 0xdbff) {
-          end -= 1;
-        }
+        const end = truncated && safeCap > 0 && raw.charCodeAt(safeCap - 1) >= 0xd800 && raw.charCodeAt(safeCap - 1) <= 0xdbff ? safeCap - 1 : safeCap;
         return { artifactPath: candidatePath, content: truncated ? raw.slice(0, end) : raw, truncated };
       } catch { /* Continue searching remaining candidates. */ }
     }

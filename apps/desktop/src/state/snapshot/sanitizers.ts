@@ -3,6 +3,7 @@ import {
   type AgentEngineType,
   type ChatImageAttachment
 } from '@fugue/protocol';
+import { isUnsafeRecordKey } from '../helpers/preferences-storage';
 import type {
   ArtifactPreviewLanguage,
   WorkbenchPaneTab,
@@ -147,7 +148,7 @@ export function sanitizeWorkbenchTabsMap(raw: unknown): Record<string, Workbench
   }
   const out: Record<string, WorkbenchPaneTab[]> = {};
   for (const [agentId, list] of Object.entries(raw as Record<string, unknown>)) {
-    if (!agentId || !Array.isArray(list)) {
+    if (!agentId || isUnsafeRecordKey(agentId) || !Array.isArray(list)) {
       continue;
     }
     const cleanTabs: WorkbenchPaneTab[] = [];
@@ -199,8 +200,9 @@ export function sanitizeDraftState(raw: unknown): NewChatDraftState | null {
   if (rec.acpConfigOptions && typeof rec.acpConfigOptions === 'object' && !Array.isArray(rec.acpConfigOptions)) {
     const cleanOpts: Record<string, string> = {};
     for (const [k, v] of Object.entries(rec.acpConfigOptions as Record<string, unknown>)) {
-      if (k.trim() && typeof v === 'string' && v.trim()) {
-        cleanOpts[k.trim()] = v.trim();
+      const cleanK = k.trim();
+      if (cleanK && !isUnsafeRecordKey(cleanK) && typeof v === 'string' && v.trim()) {
+        cleanOpts[cleanK] = v.trim();
       }
     }
     if (Object.keys(cleanOpts).length > 0) {
@@ -231,7 +233,7 @@ export function sanitizeUnsentAttachmentsMap(
   }
   const out: Record<string, PersistedUnsentAttachments> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!key || !value || typeof value !== 'object' || Array.isArray(value)) {
+    if (!key || isUnsafeRecordKey(key) || !value || typeof value !== 'object' || Array.isArray(value)) {
       continue;
     }
     const rec = value as Record<string, unknown>;

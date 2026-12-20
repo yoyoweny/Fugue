@@ -139,10 +139,12 @@ export function computeThreadHandoffDisplay(params: {
           ? (msg.modelId as AgentEngineType)
           : (prevEngine ?? activeAgentEngineType ?? 'native');
     const sameEngineAsPrev = prevEngine !== undefined && prevEngine === inferredEngine;
+    const sameEngineAsActive =
+      activeAgentEngineType === undefined || inferredEngine === activeAgentEngineType;
     const resolvedModelId = (
       msg.modelId ??
       (sameEngineAsPrev ? prevModel : undefined) ??
-      activeAgentModelId ??
+      (sameEngineAsActive ? activeAgentModelId : undefined) ??
       ''
     ).trim();
 

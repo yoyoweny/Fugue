@@ -112,6 +112,11 @@ export function flushPendingConvergentAcpRefresh(ctx: WorkbenchStoreContext): vo
   if (pendingConvergentAcpRefresh.has(ctx)) scheduleConvergentAcpRefresh(ctx);
 }
 
+export function markConvergentAcpRefreshApplied(ctx: WorkbenchStoreContext, epoch: number): void {
+  lastConvergentRefreshEpoch.set(ctx, epoch);
+  pendingConvergentAcpRefresh.delete(ctx);
+}
+
 export async function configureAcpAgent(
   ctx: WorkbenchStoreContext,
   params: AcpConfigureAgentRpcParams

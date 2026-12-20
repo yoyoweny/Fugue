@@ -117,6 +117,7 @@ export function deriveAcpHealthMap(
 ): Record<string, AcpPresetHealthView> {
   const map: Record<string, AcpPresetHealthView> = {};
   for (const agent of agents) {
+    if (agent.id === '__proto__') continue;
     map[agent.id] = deriveAcpAgentHealth(agent);
   }
   return map;

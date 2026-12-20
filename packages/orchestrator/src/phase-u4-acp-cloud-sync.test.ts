@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,7 +11,12 @@ import {
   type BridgeDispatchParams
 } from '@fugue/bridges';
 import { MAX_STATE_CARD_UTF8_BYTES, utf8ByteLength } from '@fugue/client-core';
-import { buildUserContentBlocks, cloneMessagesSnapshot } from '@fugue/core';
+import {
+  buildUserContentBlocks,
+  cloneMessagesSnapshot,
+  computeClearanceCacheScope,
+  readArtifactById
+} from '@fugue/core';
 import {
   DEFAULT_GENERAL_USER_PREFERENCES,
   isValidAgentEngineType,
@@ -71,6 +76,10 @@ import { SkillsManager } from './skills-manager.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
 import { persistAgentAcpConfigOptions } from './rpc/project-worktree-rpc.js';
 import { RuntimeSettingsStore } from './runtime-config.js';
+import {
+  collectSessionArtifactWhitelist,
+  readWhitelistedArtifact
+} from './session/artifact-whitelist.js';
 import {
   planBridgeHandoffAndSessionHint,
   resolveBridgeHandoffSummary
@@ -7636,6 +7645,310 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       );
       expect(r19RetryFailures).toBe(0);
       expect(Object.hasOwn(r19Vault.exportSyncCredentials().accounts, 'constructor')).toBe(false);
+
+      // 42. R20 P0-1 + P0-2 + P0-3 + P1-1 + P2-1: `/compact` (LLM & deterministic) clearance + `shareCrossEngineMemory: false`, Native `SessionProjectionCache` clearance keying & tainted `StateCard` blocking, `/btw` side-chat cross-engine isolation, artifact symlink hard-rejection, and `ModelRegistry.getScoped` lowest-trust selection!
+      const r20Dir = join(root, 'r20-sec-suite');
+      await mkdir(r20Dir, { recursive: true });
+      const r20Orch = new LocalWorkspaceOrchestrator({ dbPath: join(r20Dir, 'r20.db') });
+      const r20Anchors = new InMemoryTier0AnchorStore();
+      const capturedR20Reqs: InferenceRequest[] = [];
+      let r20ShareCrossEngine = true;
+      const r20PrivateModel: ModelProfile = {
+        id: 'r20-local-model',
+        displayName: 'Local Private',
+        provider: 'openai-compat',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'private_local'
+      };
+      const r20PublicModel: ModelProfile = {
+        id: 'r20-cloud-model',
+        displayName: 'Public Cloud',
+        provider: 'openai-compat',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'public_cloud'
+      };
+      let r20ActiveModel: ModelProfile = r20PublicModel;
+      const r20Host = new AgentSessionHost({
+        orchestrator: r20Orch,
+        anchors: r20Anchors,
+        trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+        resolveModel: () => r20ActiveModel,
+        provider: {
+          family: 'openai-compat',
+          async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+            capturedR20Reqs.push(req);
+            yield { type: 'text_delta', delta: '{"slot1_goalAndHardConstraintsRef":[],"slot2_architecturalConsensus":["Clean summary"],"slot3_modifiedFilesLedger":[],"slot4_ruledOutHypothesesAndFixes":[],"slot5_keyUserDirectivesVerbatim":[],"slot6_currentActiveFocus":"Clean focus","slot7_pendingNextSteps":[]}' };
+            yield { type: 'done', stopReason: 'end_turn' };
+          }
+        },
+        getGeneralPreferences: () => ({
+          ...DEFAULT_GENERAL_USER_PREFERENCES,
+          shareCrossEngineMemory: r20ShareCrossEngine
+        })
+      });
+      try {
+        const r20Proj = await r20Orch.registerProject('R20 Sec', r20Dir);
+        const r20Agent = await r20Orch.createAgent({
+          projectId: r20Proj.projectId,
+          displayName: 'R20 Sec Agent',
+          engineType: 'native',
+          modelId: r20PublicModel.id,
+          isolationMode: 'shared_tree'
+        });
+        const r20Session = (r20Host as unknown as {
+          coord: { getOrCreateSession: (id: string) => AgentSessionState };
+        }).coord.getOrCreateSession(r20Agent.agentId);
+        r20Session.observedDocClearance.set('doc-r20-secret', 'confidential');
+        const seedR20Messages = [
+          {
+            id: 'r20-u1',
+            role: 'user' as const,
+            turnIndex: 1,
+            createdAt: 100,
+            blocks: [{ type: 'text' as const, text: 'Inspect doc-r20-secret' }]
+          },
+          {
+            id: 'r20-a1',
+            role: 'assistant' as const,
+            turnIndex: 1,
+            createdAt: 101,
+            originEngineType: 'native' as const,
+            originModelId: r20PrivateModel.id,
+            blocks: [
+              {
+                type: 'text' as const,
+                text: 'Found [kb:confidential] doc-r20-secret ULTRA_SECRET_LAUNCH_CODE_777'
+              }
+            ]
+          },
+          {
+            id: 'r20-u2',
+            role: 'user' as const,
+            turnIndex: 2,
+            createdAt: 200,
+            blocks: [{ type: 'text' as const, text: 'Codex isolated question' }]
+          },
+          {
+            id: 'r20-a2',
+            role: 'assistant' as const,
+            turnIndex: 2,
+            createdAt: 201,
+            originEngineType: 'acp:codex' as const,
+            originModelId: 'gpt-5-codex',
+            blocks: [{ type: 'text' as const, text: 'CODEX_ISOLATED_SECRET_PLAN_888' }]
+          },
+          {
+            id: 'r20-u3',
+            role: 'user' as const,
+            turnIndex: 3,
+            createdAt: 300,
+            blocks: [{ type: 'text' as const, text: 'Normal public question' }]
+          },
+          {
+            id: 'r20-a3',
+            role: 'assistant' as const,
+            turnIndex: 3,
+            createdAt: 301,
+            originEngineType: 'native' as const,
+            originModelId: r20PublicModel.id,
+            blocks: [{ type: 'text' as const, text: 'Normal public answer' }]
+          }
+        ];
+        r20Session.messages.push(...seedR20Messages);
+        r20Orch.store.replaceAgentMessages({
+          projectId: r20Proj.projectId,
+          agentId: r20Agent.agentId,
+          messages: seedR20Messages,
+          modelId: r20PublicModel.id
+        });
+        const taintedCard: AnchoredStateCard = {
+          compactionGeneration: 1,
+          slot1_goalAndHardConstraintsRef: ['Goal'],
+          slot2_architecturalConsensus: ['PARAPHRASED_LAUNCH_CODE_777'],
+          slot3_modifiedFilesLedger: [],
+          slot4_ruledOutHypothesesAndFixes: [],
+          slot5_keyUserDirectivesVerbatim: [],
+          slot6_currentActiveFocus: 'TAINTED_LOCAL_CARD_SECRET_444',
+          slot7_pendingNextSteps: []
+        };
+        await r20Anchors.saveStateCard(r20Proj.projectId, r20Agent.agentId, taintedCard);
+
+        // 42a-1 (P0-1 LLM /compact): downgraded to `public_cloud` -> ZERO confidential KB text AND ZERO paraphrased tainted StateCard sent to LLM
+        capturedR20Reqs.length = 0;
+        r20ShareCrossEngine = true;
+        r20ActiveModel = r20PublicModel;
+        await r20Host.compactSession({ projectId: r20Proj.projectId, agentId: r20Agent.agentId });
+        const llmCompactWire = JSON.stringify(capturedR20Reqs);
+        expect(llmCompactWire).not.toContain('ULTRA_SECRET_LAUNCH_CODE_777');
+        expect(llmCompactWire).not.toContain('PARAPHRASED_LAUNCH_CODE_777');
+        expect(llmCompactWire).not.toContain('TAINTED_LOCAL_CARD_SECRET_444');
+
+        // 42a-2 (P0-1 LLM /compact with shareCrossEngineMemory=false): filters out ACP turns, does NOT load/overwrite shared StateCard or populate projectionCache
+        const sharedSentinelCard: AnchoredStateCard = {
+          ...taintedCard,
+          slot6_currentActiveFocus: 'SHARED_CROSS_ENGINE_CARD_999'
+        };
+        await r20Anchors.saveStateCard(r20Proj.projectId, r20Agent.agentId, sharedSentinelCard);
+        r20Session.projectionCache.clearSession(r20Agent.agentId);
+        capturedR20Reqs.length = 0;
+        r20ShareCrossEngine = false;
+        await r20Host.compactSession({ projectId: r20Proj.projectId, agentId: r20Agent.agentId });
+        const isoCompactWire = JSON.stringify(capturedR20Reqs);
+        expect(isoCompactWire).not.toContain('CODEX_ISOLATED_SECRET_PLAN_888');
+        expect(isoCompactWire).not.toContain('SHARED_CROSS_ENGINE_CARD_999');
+        expect(r20Session.projectionCache.hasAny(r20Agent.agentId)).toBe(false);
+        expect((await r20Anchors.loadStateCard(r20Proj.projectId, r20Agent.agentId))?.slot6_currentActiveFocus).toBe(
+          'SHARED_CROSS_ENGINE_CARD_999'
+        );
+
+        // 42a-3 (P0-1 Deterministic zero-LLM /compact): sanitizes confidential KB & enforces shareCrossEngineMemory=false without touching shared StateCard
+        const r20DetHost = new AgentSessionHost({
+          orchestrator: r20Orch,
+          anchors: r20Anchors,
+          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+          getGeneralPreferences: () => ({
+            ...DEFAULT_GENERAL_USER_PREFERENCES,
+            shareCrossEngineMemory: false
+          })
+        });
+        try {
+          const detSess = (r20DetHost as unknown as {
+            coord: { getOrCreateSession: (id: string) => AgentSessionState };
+          }).coord.getOrCreateSession(r20Agent.agentId);
+          detSess.observedDocClearance.set('doc-r20-secret', 'confidential');
+          const detRes = await r20DetHost.compactSession({
+            projectId: r20Proj.projectId,
+            agentId: r20Agent.agentId
+          });
+          expect(detRes.ok).toBe(true);
+          expect((await r20Anchors.loadStateCard(r20Proj.projectId, r20Agent.agentId))?.slot6_currentActiveFocus).toBe(
+            'SHARED_CROSS_ENGINE_CARD_999'
+          );
+          const detEvents = r20Orch.store.listAgentEvents(r20Proj.projectId, r20Agent.agentId);
+          const lastCompactEv = [...detEvents].reverse().find((e) => e.payload.type === 'context.compacted');
+          const lastCompactJson = JSON.stringify(lastCompactEv?.payload ?? {});
+          expect(lastCompactJson).not.toContain('ULTRA_SECRET_LAUNCH_CODE_777');
+          expect(lastCompactJson).not.toContain('CODEX_ISOLATED_SECRET_PLAN_888');
+        } finally {
+          r20DetHost.close();
+        }
+
+        // 42b (P0-2 Native run after `private_local` populated StateCard + SessionProjectionCache -> downgraded to SAME context-bucket `public_cloud`): ZERO cache reuse & ZERO tainted StateCard leak!
+        r20ShareCrossEngine = true;
+        r20ActiveModel = r20PublicModel;
+        await r20Anchors.saveStateCard(r20Proj.projectId, r20Agent.agentId, taintedCard);
+        r20Session.projectionCache.set({
+          sessionId: r20Agent.agentId,
+          effectiveContextLimit: r20PrivateModel.effectiveContextLimit,
+          clearanceScope: computeClearanceCacheScope('private_local', ['public', 'internal', 'confidential']),
+          coveredPrefixLen: 2,
+          lastCoveredMessageId: 'r20-a1',
+          coveredThroughTurn: 1,
+          stateCard: {
+            ...taintedCard,
+            slot6_currentActiveFocus: 'TAINTED_CACHE_SECRET_555'
+          },
+          rehydratedFiles: []
+        });
+        capturedR20Reqs.length = 0;
+        const r20Run = await r20Host.sendPrompt({
+          projectId: r20Proj.projectId,
+          agentId: r20Agent.agentId,
+          prompt: 'Public cloud follow-up question'
+        });
+        if (r20Run.runId) await r20Host.waitForRun(r20Run.runId);
+        const nativeDowngradeWire = JSON.stringify(capturedR20Reqs);
+        expect(nativeDowngradeWire).not.toContain('TAINTED_LOCAL_CARD_SECRET_444');
+        expect(nativeDowngradeWire).not.toContain('TAINTED_CACHE_SECRET_555');
+        expect(nativeDowngradeWire).not.toContain('ULTRA_SECRET_LAUNCH_CODE_777');
+
+        // 42c (P0-3 `/btw` `runAgentSideChat` under `shareCrossEngineMemory: false` excludes isolated ACP turns!)
+        r20ShareCrossEngine = false;
+        capturedR20Reqs.length = 0;
+        await r20Host.runSideChat({
+          projectId: r20Proj.projectId,
+          parentAgentId: r20Agent.agentId,
+          prompt: 'Quick side question'
+        });
+        expect(capturedR20Reqs).toHaveLength(1);
+        expect(capturedR20Reqs[0]!.systemPrompt).toContain('Normal public');
+        expect(capturedR20Reqs[0]!.systemPrompt).not.toContain('CODEX_ISOLATED_SECRET_PLAN_888');
+        expect(capturedR20Reqs[0]!.systemPrompt).not.toContain('ULTRA_SECRET_LAUNCH_CODE_777');
+
+        // 42d (P1-1: Real symlink replacing archived artifact pointing to external secret file is hard-rejected by BOTH `readArtifactById` AND `readWhitelistedArtifact` / `fugue_read_artifact`)
+        const symRoot = join(r20Dir, 'sym-check');
+        const symArtDir = join(symRoot, 'artifacts');
+        await mkdir(symArtDir, { recursive: true });
+        const outsideSecretPath = join(symRoot, 'outside-ssh-key.txt');
+        await writeFile(outsideSecretPath, 'SSH_PRIVATE_KEY_TOP_SECRET_R20', 'utf8');
+        const symlinkArtPath = join(symArtDir, 'art-symlink-hijack.txt');
+        await symlink(outsideSecretPath, symlinkArtPath);
+        expect(readArtifactById([symArtDir], 'art-symlink-hijack.txt')).toBeUndefined();
+        const symWl = collectSessionArtifactWhitelist([
+          {
+            id: 'sym-tool-msg',
+            role: 'tool',
+            turnIndex: 1,
+            createdAt: 100,
+            blocks: [
+              {
+                type: 'tool_result',
+                callId: 'c-sym',
+                toolName: 'read_file',
+                content: 'archived',
+                isError: false,
+                archivedArtifactPath: symlinkArtPath
+              }
+            ]
+          }
+        ]);
+        expect(
+          readWhitelistedArtifact(symWl.exactNameToEntries.get('art-symlink-hijack.txt') ?? [], [symArtDir])
+        ).toBeUndefined();
+
+        // 42e (P2-1: `ModelRegistry.getScoped` omitting `baseUrl` selects lowest trust domain across multiple same-account profiles)
+        const regR20 = new ModelRegistry();
+        regR20.registerScoped({
+          id: 'multi-url-r20',
+          displayName: 'Local LAN First',
+          provider: 'openai-compat',
+          providerId: 'proxy-acct',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          dialect: 'openai-standard',
+          maxContextWindow: 128_000,
+          effectiveContextLimit: 64_000,
+          maxOutputTokens: 4_096,
+          capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+          trustDomain: 'private_local'
+        });
+        regR20.registerScoped({
+          id: 'multi-url-r20',
+          displayName: 'Public Cloud Second',
+          provider: 'openai-compat',
+          providerId: 'proxy-acct',
+          baseUrl: 'https://public-proxy.example/v1',
+          dialect: 'openai-standard',
+          maxContextWindow: 128_000,
+          effectiveContextLimit: 64_000,
+          maxOutputTokens: 4_096,
+          capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+          trustDomain: 'public_cloud'
+        });
+        expect(regR20.getScoped({ modelId: 'multi-url-r20', providerId: 'proxy-acct' })?.trustDomain).toBe(
+          'public_cloud'
+        );
+      } finally {
+        r20Host.close();
+        r20Orch.close();
+      }
     } finally {
       host.close();
       orch.close();

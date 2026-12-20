@@ -7,6 +7,7 @@ import {
   assembleContextSegments,
   flattenContextSegments
 } from '../context/prefix-assembler.js';
+import { computeClearanceCacheScope } from '../context/projection-cache.js';
 import {
   AnchoredStateCardMerger,
   createWorkspaceFileHeaderReader,
@@ -63,7 +64,9 @@ export async function compactSessionCore(
     input.customInstructions
   );
 
-  const goalAnchor = await deps.anchors.loadGoalAnchor(input.projectId, sessionId);
+  const goalAnchor = input.disableSharedStateCard
+    ? undefined
+    : await deps.anchors.loadGoalAnchor(input.projectId, sessionId);
   const projectRules = await loadProjectRulesChain(deps, input.workspaceRoot, input.activeSubPath);
   const collabStaticTopology = resolveCollabStaticTopology(
     input.collabStaticTopology,
@@ -81,8 +84,9 @@ export async function compactSessionCore(
     input.projectId,
     input.knowledgeAllowedTiers
   );
-  const previousCard =
-    input.previousCard ?? (await deps.anchors.loadStateCard?.(input.projectId, sessionId));
+  const previousCard = input.disableSharedStateCard
+    ? undefined
+    : (input.previousCard ?? (await deps.anchors.loadStateCard?.(input.projectId, sessionId)));
   const priorCardSnapshot =
     previousCard !== undefined ? cloneAnchoredStateCard(previousCard) : undefined;
 
@@ -181,14 +185,20 @@ export async function compactSessionCore(
         }
       : mergeResult.stateCard;
 
-  await deps.anchors.saveStateCard?.(input.projectId, sessionId, nextStateCard);
+  if (!input.disableSharedStateCard) {
+    await deps.anchors.saveStateCard?.(input.projectId, sessionId, nextStateCard);
+  }
 
-  if (projectionCache !== undefined && split.deltaMessages.length > 0) {
+  if (!input.disableSharedStateCard && projectionCache !== undefined && split.deltaMessages.length > 0) {
     const lastCoveredMsg = split.deltaMessages[split.deltaMessages.length - 1];
     if (lastCoveredMsg !== undefined) {
       projectionCache.set({
         sessionId,
         effectiveContextLimit: input.model.effectiveContextLimit,
+        clearanceScope: computeClearanceCacheScope(
+          input.model.trustDomain,
+          input.knowledgeAllowedTiers
+        ),
         coveredPrefixLen: split.deltaMessages.length,
         lastCoveredMessageId: lastCoveredMsg.id,
         coveredThroughTurn: nextStateCard.coveredThroughTurn ?? maxDeltaTurn,

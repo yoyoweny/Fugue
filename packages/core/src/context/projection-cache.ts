@@ -28,25 +28,49 @@ export function computeContextLimitBucket(effectiveContextLimit: number): number
   return Math.max(16_384, Math.floor(safe / 4_096) * 4_096);
 }
 
+export function computeClearanceCacheScope(
+  trustDomain?: string,
+  allowedTiers?: readonly string[]
+): string {
+  const td = trustDomain?.trim() || 'public_cloud';
+  const tiers =
+    allowedTiers && allowedTiers.length > 0
+      ? [...new Set(allowedTiers)].sort().join(',')
+      : 'default';
+  return `${td}|${tiers}`;
+}
+
+export const DEFAULT_CLEARANCE_CACHE_SCOPE = computeClearanceCacheScope();
+
 /**
- * Non-destructive per-session, per-context-window cache of Tier-2 AnchoredStateCard projections.
- * Keyed strictly by `(sessionId, contextLimitBucket)` so switching Big -> Small -> Big
- * preserves full canonical verbatim history AND avoids redundant Small-model re-summarization.
+ * Non-destructive per-session, per-context-window, per-clearance-scope cache of Tier-2
+ * AnchoredStateCard projections. Keyed strictly by `(sessionId, contextLimitBucket, clearanceScope)`
+ * so switching Big -> Small -> Big preserves verbatim history AND downgrading
+ * `private_local -> public_cloud` never reuses a high-clearance cached StateCard.
  */
 export class SessionProjectionCache {
   private readonly entries = new Map<string, CachedWindowProjection>();
 
-  private makeKey(sessionId: string, contextLimitBucket: number): string {
-    return `${sessionId}::${contextLimitBucket}`;
+  private makeKey(
+    sessionId: string,
+    contextLimitBucket: number,
+    clearanceScope = DEFAULT_CLEARANCE_CACHE_SCOPE
+  ): string {
+    return `${sessionId}::${contextLimitBucket}::${clearanceScope}`;
   }
 
-  get(sessionId: string, effectiveContextLimit: number): CachedWindowProjection | undefined {
+  get(
+    sessionId: string,
+    effectiveContextLimit: number,
+    clearanceScope = DEFAULT_CLEARANCE_CACHE_SCOPE
+  ): CachedWindowProjection | undefined {
     const bucket = computeContextLimitBucket(effectiveContextLimit);
-    return this.entries.get(this.makeKey(sessionId, bucket));
+    return this.entries.get(this.makeKey(sessionId, bucket, clearanceScope));
   }
 
   set(entry: Omit<CachedWindowProjection, 'contextLimitBucket' | 'updatedAt'> & {
     effectiveContextLimit: number;
+    clearanceScope?: string;
     updatedAt?: number;
   }): CachedWindowProjection {
     const contextLimitBucket = computeContextLimitBucket(entry.effectiveContextLimit);
@@ -60,7 +84,14 @@ export class SessionProjectionCache {
       rehydratedFiles: [...entry.rehydratedFiles],
       updatedAt: entry.updatedAt ?? Date.now()
     };
-    this.entries.set(this.makeKey(entry.sessionId, contextLimitBucket), stored);
+    this.entries.set(
+      this.makeKey(
+        entry.sessionId,
+        contextLimitBucket,
+        entry.clearanceScope ?? DEFAULT_CLEARANCE_CACHE_SCOPE
+      ),
+      stored
+    );
     return stored;
   }
 

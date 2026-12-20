@@ -25,6 +25,15 @@ import {
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
 import {
+  createClearanceFilteredAnchorStore,
+  createNoOpAnchorStore,
+  filterMessagesByEngineOrigin
+} from './clearance-anchors.js';
+import {
+  refreshKnownDocClearances,
+  sanitizeMessagesForModelClearance
+} from './clearance-guard.js';
+import {
   updateDeterministicStateCardUnlocked,
   withStateCardLock
 } from './deterministic-state-card.js';
@@ -91,6 +100,8 @@ export async function compactAgentSession(
   }
   const effectiveWorkspaceRoot = resolveEffectiveWorkspaceRoot(project, agent);
   const compactRunId = `compact_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const shareCrossEngineMemory = deps.getGeneralPreferences?.().shareCrossEngineMemory !== false;
+  await refreshKnownDocClearances(deps.knowledge, project.projectId, session);
 
   let resolvedModel: ModelProfile | undefined;
   let resolvedProvider: ModelProviderAdapter | undefined;
@@ -110,11 +121,34 @@ export async function compactAgentSession(
 
   if (!resolvedModel || !resolvedProvider) {
     const estimator = deps.getTokenEstimatorForModel(agent.modelId || 'deterministic');
-    const canonicalMessages = cloneCanonicalMessages(session.messages);
+    const fallbackTiers: AccessClearanceTier[] = resolvedModel
+      ? deps.resolveAllowedTiers(project.projectId, agent.agentId, resolvedModel)
+      : ['public', 'internal'];
+    const rawCanonical = cloneCanonicalMessages(session.messages);
+    const originFiltered = shareCrossEngineMemory
+      ? rawCanonical
+      : filterMessagesByEngineOrigin(rawCanonical, agent.engineType);
+    const canonicalMessages = sanitizeMessagesForModelClearance({
+      messages: originFiltered,
+      allowedTiers: fallbackTiers,
+      activeModelId: agent.modelId || 'deterministic',
+      docClearances: session.observedDocClearance,
+      lineageClearances: session.observedLineageClearance
+    }).messages;
+    const effectiveAnchors = shareCrossEngineMemory
+      ? createClearanceFilteredAnchorStore({
+          base: deps.anchors,
+          workspaceRoot: effectiveWorkspaceRoot,
+          allowedTiers: fallbackTiers,
+          getMessages: () => session.messages,
+          docClearances: session.observedDocClearance,
+          lineageClearances: session.observedLineageClearance
+        })
+      : createNoOpAnchorStore();
     const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
 
     const atomicOutcome = await withStateCardLock(project.projectId, agent.agentId, async () => {
-      const previousCard = await deps.anchors
+      const previousCard = await effectiveAnchors
         .loadStateCard?.(project.projectId, agent.agentId)
         .catch(() => undefined);
       const priorCardSnapshot: AnchoredStateCard | undefined =
@@ -136,7 +170,7 @@ export async function compactAgentSession(
         agentId: agent.agentId,
         workspaceRoot: effectiveWorkspaceRoot,
         messages: canonicalMessages,
-        anchors: deps.anchors,
+        anchors: effectiveAnchors,
         ...(activePlan !== undefined ? { activePlan } : {}),
         currentEngineType: agent.engineType,
         ...(agent.modelId ? { currentModelId: agent.modelId } : {}),
@@ -210,13 +244,33 @@ export async function compactAgentSession(
   const model = resolvedModel;
   const provider = resolvedProvider;
   const allowedTiers = deps.resolveAllowedTiers(project.projectId, agent.agentId, model);
+  const originFiltered = shareCrossEngineMemory
+    ? cloneCanonicalMessages(session.messages)
+    : filterMessagesByEngineOrigin(session.messages, 'native');
+  const sanitizedMessages = sanitizeMessagesForModelClearance({
+    messages: originFiltered,
+    allowedTiers,
+    activeModelId: model.id,
+    docClearances: session.observedDocClearance,
+    lineageClearances: session.observedLineageClearance
+  }).messages;
+  const filteredAnchors = createClearanceFilteredAnchorStore({
+    base: deps.anchors,
+    workspaceRoot: effectiveWorkspaceRoot,
+    allowedTiers,
+    getMessages: () => session.messages,
+    docClearances: session.observedDocClearance,
+    lineageClearances: session.observedLineageClearance,
+    disableRead: !shareCrossEngineMemory,
+    disableWrite: !shareCrossEngineMemory
+  });
 
   const kernel = new NativeRuntimeKernel(
     {
       provider,
       tools: [],
       trace: deps.trace,
-      anchors: deps.anchors,
+      anchors: filteredAnchors,
       ...(deps.knowledge !== undefined ? { knowledge: deps.knowledge } : {})
     },
     deps.kernelOptions
@@ -236,7 +290,7 @@ export async function compactAgentSession(
       sessionId: agent.agentId,
       workspaceRoot: effectiveWorkspaceRoot,
       model,
-      messages: cloneCanonicalMessages(session.messages),
+      messages: sanitizedMessages,
       ...(params.focus?.trim() ? { focusInstruction: params.focus.trim() } : {}),
       ...(customInstructions ? { customInstructions } : {}),
       ...(splitCollab?.groupId !== undefined ? { groupId: splitCollab.groupId } : {}),
@@ -246,12 +300,17 @@ export async function compactAgentSession(
       ...(splitCollab?.dynamicSnapshot !== undefined
         ? { collabGroupSnapshot: splitCollab.dynamicSnapshot }
         : {}),
-      ...(deps.knowledge !== undefined ? { knowledgeAllowedTiers: allowedTiers } : {}),
+      knowledgeAllowedTiers: allowedTiers,
       tokenEstimator: deps.getTokenEstimatorForModel(model.id),
-      projectionCache: session.projectionCache,
+      ...(shareCrossEngineMemory
+        ? { projectionCache: session.projectionCache }
+        : { disableSharedStateCard: true }),
       seq: deps.orchestrator.getLatestEventSeq(project.projectId)
     })
   );
+  if (!shareCrossEngineMemory) {
+    session.projectionCache.clearSession(agent.agentId);
+  }
 
   if (result.compacted) {
     deps.orchestrator.store.invalidateEngineHandlesAfterTurn(agent.agentId, 0, deps.nowFn());

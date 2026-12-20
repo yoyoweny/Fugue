@@ -148,6 +148,9 @@ export async function* runKernelTurnLoop(
         sessionId: ledger.sessionId,
         workspaceRoot: input.workspaceRoot,
         model: input.model,
+        ...(input.knowledgeAllowedTiers !== undefined
+          ? { knowledgeAllowedTiers: input.knowledgeAllowedTiers }
+          : {}),
         compactFocus: input.compactFocus,
         signal: input.signal,
         goalAnchor: ledger.goalAnchor,

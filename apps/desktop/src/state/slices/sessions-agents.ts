@@ -230,9 +230,9 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
   const state = ctx.getState();
   const existing = state.agents.find((agent) => agent.agentId === agentId);
   if (!existing) return;
-  const hadPrevEffort = Object.prototype.hasOwnProperty.call(state.reasoningEffortByAgent, agentId);
-  const prevAgentEffort = state.reasoningEffortByAgent[agentId];
-  const prevHandleState = state.acpHandleStateByAgent[agentId];
+  const hadPrevEffort = Object.hasOwn(state.reasoningEffortByAgent, agentId);
+  const prevAgentEffort = hadPrevEffort ? state.reasoningEffortByAgent[agentId] : undefined;
+  const prevHandleState = Object.hasOwn(state.acpHandleStateByAgent, agentId) ? state.acpHandleStateByAgent[agentId] : undefined;
   const prevLastSelectedEngine = state.lastSelectedEngine;
   const reqSeq = (updateConfigSeqByAgent.get(agentId) ?? 0) + 1;
   updateConfigSeqByAgent.set(agentId, reqSeq);
@@ -324,10 +324,11 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
       let syncedEffortMap: Record<string, ReasoningEffortLevel> | undefined;
       ctx.setState((prev) => {
         let nextEffort = prev.reasoningEffortByAgent;
-        if (updated.reasoningEffort !== undefined && nextEffort[agentId] !== updated.reasoningEffort) {
+        const currentEffort = Object.hasOwn(nextEffort, agentId) ? nextEffort[agentId] : undefined;
+        if (updated.reasoningEffort !== undefined && currentEffort !== updated.reasoningEffort) {
           nextEffort = { ...nextEffort, [agentId]: updated.reasoningEffort };
           syncedEffortMap = nextEffort;
-        } else if (updated.reasoningEffort === undefined && nextEffort[agentId] !== undefined && (patch.reasoningEffort !== undefined || switchedEngine)) {
+        } else if (updated.reasoningEffort === undefined && currentEffort !== undefined && (patch.reasoningEffort !== undefined || switchedEngine)) {
           const { [agentId]: _removed, ...restEffort } = nextEffort;
           nextEffort = restEffort;
           syncedEffortMap = nextEffort;

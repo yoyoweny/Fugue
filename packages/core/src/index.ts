@@ -73,6 +73,7 @@ export {
 } from './tool-scheduler.js';
 
 export {
+  computeClearanceCacheScope,
   computeContextLimitBucket,
   SessionProjectionCache,
   type CachedWindowProjection

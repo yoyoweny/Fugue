@@ -67,7 +67,9 @@ export function resolveRestoredSessionTarget(
       continue;
     }
     workbenchTabsByAgent[agentId] = tabs;
-    const savedActiveTabId = snapshot.activeWorkbenchTabIdByAgent[agentId];
+    const savedActiveTabId = Object.hasOwn(snapshot.activeWorkbenchTabIdByAgent, agentId)
+      ? snapshot.activeWorkbenchTabIdByAgent[agentId]
+      : undefined;
     const matched = savedActiveTabId && tabs.some((t) => t.id === savedActiveTabId);
     activeWorkbenchTabIdByAgent[agentId] = matched ? savedActiveTabId : tabs[0]!.id;
   }

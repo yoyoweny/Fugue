@@ -296,3 +296,31 @@ export function sortAgentsWithPinnedFirst(
   pinned.sort((a, b) => (pinOrder.get(a.agentId) ?? 0) - (pinOrder.get(b.agentId) ?? 0));
   return [...pinned, ...unpinned];
 }
+
+export function ownRecordGet<T>(
+  record: Readonly<Record<string, T>> | undefined,
+  key: string
+): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+export function isUnsafeRecordKey(key: string): boolean {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+export function setOwnRecordValue<T>(
+  record: Record<string, T>,
+  key: string,
+  value: T
+): void {
+  if (key === '__proto__') {
+    Object.defineProperty(record, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true
+    });
+  } else {
+    record[key] = value;
+  }
+}
