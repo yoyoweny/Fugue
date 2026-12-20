@@ -34,7 +34,7 @@ export function normalizeBaseUrl(options: DaemonGatewayClientOptions): string {
   if (options.beacon) {
     return `http://127.0.0.1:${options.beacon.port}`;
   }
-  throw new Error('DaemonGatewayClient requires either `baseUrl` or `beacon`.');
+  throw new Error('Local engine client requires either `baseUrl` or `beacon`.');
 }
 
 export function generateDaemonClientId(): string {
@@ -133,7 +133,7 @@ export async function executeDaemonRpcCall<TResult = unknown, TParams = Record<s
     });
   } catch (err) {
     if (timedOut) {
-      throw new Error(`Daemon RPC "${method}" timed out after ${effectiveTimeoutMs}ms.`);
+      throw new Error(`Local engine RPC "${method}" timed out after ${effectiveTimeoutMs}ms.`);
     }
     throw err;
   } finally {
@@ -144,12 +144,17 @@ export async function executeDaemonRpcCall<TResult = unknown, TParams = Record<s
   }
 
   if (!response.ok) {
-    throw await buildDaemonHttpError(response, `Daemon RPC "${method}" failed`);
+    throw await buildDaemonHttpError(response, `Local engine RPC "${method}" failed`);
   }
 
   const body: unknown = await response.json();
   if (!isRecord(body) || body.jsonrpc !== '2.0') {
-    throw new DaemonRpcError(-32603, 'Malformed JSON-RPC 2.0 response from daemon.', method, body);
+    throw new DaemonRpcError(
+      -32603,
+      'Malformed JSON-RPC 2.0 response from local engine.',
+      method,
+      body
+    );
   }
 
   const rpcResponse = body as unknown as JsonRpcResponse<TResult>;

@@ -174,7 +174,7 @@ export function connectProjectStream(ctx: WorkbenchStoreContext, projectId: stri
     onError: (err) => {
       ctx.setState((prev) => ({
         ...prev,
-        statusBanner: `Daemon event stream warning: ${err.message}`
+        statusBanner: `Local engine event stream warning: ${err.message}`
       }));
     }
   });

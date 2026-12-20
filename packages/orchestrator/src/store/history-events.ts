@@ -218,6 +218,9 @@ export function appendTrailingFailedOrAbortedRun(
       ...(latestUserPayload.attachments && latestUserPayload.attachments.length > 0
         ? { attachments: [...latestUserPayload.attachments] }
         : {}),
+      ...(latestUserPayload.fileAttachments && latestUserPayload.fileAttachments.length > 0
+        ? { fileAttachments: latestUserPayload.fileAttachments.map((f) => ({ ...f })) }
+        : {}),
       createdAt: latestUserEv.timestamp
     });
   }

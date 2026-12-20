@@ -182,11 +182,24 @@ export class AcpBridge implements ExternalRuntimeBridge {
   }
 
   private buildChildEnv(): NodeJS.ProcessEnv {
-    return {
+    const merged: NodeJS.ProcessEnv = {
       ...sanitizeBridgeChildEnv(process.env),
-      ...CODEX_NON_INTERACTIVE_ENV,
-      ...(this.extraEnv !== undefined ? sanitizeBridgeChildEnv(this.extraEnv) : {})
+      ...CODEX_NON_INTERACTIVE_ENV
     };
+    if (this.extraEnv !== undefined) {
+      const sanitizedExtra = sanitizeBridgeChildEnv(this.extraEnv);
+      for (const [k, v] of Object.entries(sanitizedExtra)) {
+        if (k.toLowerCase() === 'path') {
+          for (const existingKey of Object.keys(merged)) {
+            if (existingKey.toLowerCase() === 'path' && existingKey !== k) {
+              delete merged[existingKey];
+            }
+          }
+        }
+        merged[k] = v;
+      }
+    }
+    return merged;
   }
 
   private resolveLaunchers(): AcpLauncherCommand[] {

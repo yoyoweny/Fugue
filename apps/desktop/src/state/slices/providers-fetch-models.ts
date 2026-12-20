@@ -258,7 +258,7 @@ export async function updateModelSweetSpot(
     } catch (err) {
       ctx.setState((prev) => ({
         ...prev,
-        statusBanner: `Sweet-spot update rejected: ${err instanceof Error ? err.message : String(err)}`
+        statusBanner: `Smart context update rejected: ${err instanceof Error ? err.message : String(err)}`
       }));
     }
   }

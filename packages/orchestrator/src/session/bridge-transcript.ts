@@ -298,15 +298,19 @@ export function finalizeBridgeSessionTranscript(params: {
     } catch {
       // Best-effort persistence
     }
-  } else if (session.messages.at(-1) === userMessage) {
-    session.messages.pop();
-    try {
-      orchestrator.store.truncateAgentMessagesAfter({
-        agentId: agent.agentId,
-        keepCount: session.messages.length
-      });
-    } catch {
-      // Best-effort rollback of pre-persisted user slot
+  } else if (!nativeCompleted) {
+    if (session.messages.at(-1) === userMessage) {
+      session.messages.pop();
+    }
+    if (context.prePersistedUserMessageId || session.messages.length === priorLen) {
+      try {
+        orchestrator.store.truncateAgentMessagesAfter({
+          agentId: agent.agentId,
+          keepCount: priorLen
+        });
+      } catch {
+        // Best-effort rollback of pre-persisted user slot
+      }
     }
   }
 

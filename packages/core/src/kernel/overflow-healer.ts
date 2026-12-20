@@ -175,6 +175,7 @@ export async function* attemptContextOverflowHeal(params: {
   );
   if (evictionDetail !== undefined) {
     state.isCompactedProjection = true;
+    input.onContextCompacted?.();
     yield await emit({
       type: 'context.healed',
       turn,

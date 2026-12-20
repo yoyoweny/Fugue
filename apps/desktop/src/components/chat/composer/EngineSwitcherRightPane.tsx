@@ -2,6 +2,7 @@ import type { KeyboardEvent, RefObject } from 'react';
 import { Check } from '@phosphor-icons/react';
 import type { AgentEngineType, ReasoningEffortLevel } from '@fugue/protocol';
 import { formatEffortLabel, type EffectiveLocale, type Messages } from '../../../i18n';
+import { BUILT_IN_ACP_PRESETS } from '../../settings/shared';
 import type {
   RemoteExecutionTarget,
   ResolvedThinkingCapability
@@ -66,6 +67,10 @@ export function EngineSwitcherRightPane({
   onClose
 }: EngineSwitcherRightPaneProps) {
   const zh = locale === 'zh-CN';
+  const authHintCommand = previewLocalAgent
+    ? (BUILT_IN_ACP_PRESETS.find((p) => p.id === previewLocalAgent.id || p.engineType === previewLocalAgent.key)?.authHint ??
+        `${previewLocalAgent.command} login`)
+    : '';
 
   return (
     <div
@@ -104,18 +109,15 @@ export function EngineSwitcherRightPane({
               <p>
                 {previewLocalAgent.status === 'auth_required'
                   ? zh
-                    ? `请在终端运行 \`${previewLocalAgent.command} login\` 完成登录授权。`
-                    : `Run \`${previewLocalAgent.command} login\` in your terminal to sign in.`
+                    ? `请在终端运行 \`${authHintCommand}\` 完成登录授权。`
+                    : `Run \`${authHintCommand}\` in your terminal to sign in.`
                   : zh
                     ? `尚未检测到可用的 ${previewLocalAgent.displayName}，可前往设置检测或配置命令。`
                     : `${previewLocalAgent.displayName} is not ready yet. Open Settings to scan or configure it.`}
               </p>
               <button
                 type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenSettings();
-                }}
+                onClick={() => { onClose(); onOpenSettings(); }}
                 className="self-start text-[11.5px] font-medium text-[var(--accent-ink)] hover:underline cursor-pointer"
               >
                 {zh ? '前往模型与引擎设置' : 'Open Models & Engines'}
@@ -310,10 +312,7 @@ export function EngineSwitcherRightPane({
               <p>{zh ? '尚未添加直连 API 模型。' : 'No Direct API models enabled yet.'}</p>
               <button
                 type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenSettings();
-                }}
+                onClick={() => { onClose(); onOpenSettings(); }}
                 className="self-start text-[11.5px] font-medium text-[var(--accent-ink)] hover:underline cursor-pointer"
               >
                 {zh ? '添加 API 密钥' : 'Add API Key'}

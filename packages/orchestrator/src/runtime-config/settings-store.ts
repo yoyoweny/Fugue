@@ -126,19 +126,15 @@ export class RuntimeSettingsStore {
     const cleanDetail = detail?.trim().slice(0, 400) || undefined;
     await this.mutate((draft) => {
       draft.acpAgents = draft.acpAgents ?? {};
-      draft.acpAgents[base.id] = { ...cloneAcpAgentConfig(base), ...(status ? { lastKnownStatus: status } : {}), ...(cleanDetail ? { lastKnownDetail: cleanDetail } : {}) };
+      const next: StoredAcpAgentConfig = { ...cloneAcpAgentConfig(base), ...(status ? { lastKnownStatus: status } : {}) };
+      if (cleanDetail) next.lastKnownDetail = cleanDetail; else delete next.lastKnownDetail;
+      draft.acpAgents[base.id] = next;
     });
   }
 
-  async removeCustomAcpAgent(idOrEngineType: string): Promise<{
-    removed: boolean;
-    id: string;
-    engineType?: Exclude<AgentEngineType, 'native'>;
-  }> {
+  async removeCustomAcpAgent(idOrEngineType: string): Promise<{ removed: boolean; id: string; engineType?: Exclude<AgentEngineType, 'native'> }> {
     const trimmed = idOrEngineType.trim();
-    if (!trimmed) {
-      throw new OrchestratorValidationError('ACP agent "id" must be non-empty.');
-    }
+    if (!trimmed) throw new OrchestratorValidationError('ACP agent "id" must be non-empty.');
     if (getAcpPresetSpec(trimmed)) {
       throw new OrchestratorValidationError(
         `Built-in ACP preset "${trimmed}" cannot be deleted; disable it with acp.configureAgent({ enabled: false }) instead.`

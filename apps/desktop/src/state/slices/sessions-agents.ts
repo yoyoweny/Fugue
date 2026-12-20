@@ -7,7 +7,11 @@ import {
 } from '@fugue/protocol';
 import { trackEngineSelected } from '../../services/desktop-diagnostics';
 import { STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
-import { mergeOptimisticAcpConfigOptions, runSerializedAgentConfigUpdate } from './acp-scan-ops';
+import {
+  bumpAgentConfigMutationEpoch,
+  mergeOptimisticAcpConfigOptions,
+  runSerializedAgentConfigUpdate
+} from './acp-scan-ops';
 import type { WorkbenchStoreContext } from './context';
 import {
   GENERAL_PROJECT_ID,
@@ -246,6 +250,7 @@ async function executeUpdateAgentConfig(
   const prevLastSelectedEngine = state.lastSelectedEngine;
   const reqSeq = (updateConfigSeqByAgent.get(agentId) ?? 0) + 1;
   updateConfigSeqByAgent.set(agentId, reqSeq);
+  bumpAgentConfigMutationEpoch(agentId);
 
   const cleanName = patch.displayName?.trim();
   const cleanModelId = patch.modelId?.trim();
@@ -337,6 +342,7 @@ async function executeUpdateAgentConfig(
       }
     } catch (err) {
       if (updateConfigSeqByAgent.get(agentId) === reqSeq && !ctx.isDisposed()) {
+        bumpAgentConfigMutationEpoch(agentId);
         if (patch.reasoningEffort !== undefined) {
           writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(prevEffortMap));
         }

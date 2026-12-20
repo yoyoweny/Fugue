@@ -10,6 +10,7 @@ import { captureConversationMetaPayload } from './delta-apply-events.js';
 import {
   auditConversationForCloudSync,
   sanitizePlanForCloudWithAudit,
+  sanitizeStandaloneUserTextForCloud,
   sanitizeStateCardForCloudWithAudit
 } from './delta-clearance.js';
 import {
@@ -53,6 +54,18 @@ export function observeLocalStandaloneConversationEvent(
   const meta = ctx.stateStore.current;
   const payload = envelope.payload;
 
+  if (payload.type === 'run.started') {
+    if (!ctx.activeStandaloneRunText.has(envelope.runId)) {
+      ctx.activeStandaloneRunText.set(envelope.runId, { agentId: envelope.agentId, text: '' });
+    }
+    return;
+  }
+
+  if (payload.type === 'run.paused') {
+    ctx.activeStandaloneRunText.delete(envelope.runId);
+    return;
+  }
+
   if (payload.type === 'message.user') {
     if (payload.source === 'wakeup' || isInternalSystemUserPromptText(payload.text)) {
       return;
@@ -62,21 +75,6 @@ export function observeLocalStandaloneConversationEvent(
       return;
     }
     const ts = ctx.stateStore.nextCalibratedTimestampMs();
-    const metaPayload = captureConversationMetaPayload(ctx.orchestrator, agent);
-    if (metaPayload) {
-      stageItemIfChanged(
-        ctx.stateStore,
-        ctx.outbox,
-        'conversation_meta',
-        agent.agentId,
-        { ...metaPayload, updatedAtMs: ts },
-        { explicitTsMs: ts }
-      );
-    }
-    if (!meta.syncedConversationIds.includes(agent.agentId)) {
-      meta.syncedConversationIds.push(agent.agentId);
-    }
-
     const attachmentsMeta: NonNullable<SyncedConversationMessagePayload['attachmentsMeta']> = [];
     for (const img of payload.attachments ?? []) {
       attachmentsMeta.push({
@@ -93,26 +91,52 @@ export function observeLocalStandaloneConversationEvent(
       });
     }
 
-    const userSyncPayload: SyncedConversationMessagePayload = {
-      messageId: payload.messageId,
-      conversationId: agent.agentId,
-      role: 'user',
-      text: payload.text,
-      modelId: agent.modelId,
-      calibratedTsMs: ts,
-      sourceDeviceId: meta.deviceId,
-      ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
-    };
-    stageConversationEvent(ctx.stateStore, ctx.outbox, {
-      eventId: payload.messageId,
-      conversationId: agent.agentId,
-      eventType: 'message.user',
-      calibratedTsMs: ts,
-      deviceId: meta.deviceId,
-      payload: userSyncPayload
-    });
-
-    ctx.flushRealtimeOutboxIfUnlocked();
+    // P0-1: Always audit real-time user prompts against public-only Cloud clearance & prior turn taint
+    // BEFORE staging into outbox or marking synced.
+    void loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID)
+      .then((clearance) => {
+        if (ctx.isClosed()) return;
+        const freshAgent = ctx.orchestrator.store.getAgent(envelope.agentId);
+        if (!freshAgent || freshAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
+        const priorMessages = ctx.orchestrator.store
+          .listAgentMessages(freshAgent.agentId)
+          .filter((msg) => msg.id !== payload.messageId && msg.turnIndex < payload.turn);
+        const safeText = sanitizeStandaloneUserTextForCloud(payload.text, priorMessages, clearance);
+        const metaPayload = captureConversationMetaPayload(ctx.orchestrator, freshAgent);
+        if (metaPayload) {
+          stageItemIfChanged(
+            ctx.stateStore,
+            ctx.outbox,
+            'conversation_meta',
+            freshAgent.agentId,
+            { ...metaPayload, updatedAtMs: ts },
+            { explicitTsMs: ts }
+          );
+        }
+        if (!meta.syncedConversationIds.includes(freshAgent.agentId)) {
+          meta.syncedConversationIds.push(freshAgent.agentId);
+        }
+        const userSyncPayload: SyncedConversationMessagePayload = {
+          messageId: payload.messageId,
+          conversationId: freshAgent.agentId,
+          role: 'user',
+          text: safeText,
+          modelId: freshAgent.modelId,
+          calibratedTsMs: ts,
+          sourceDeviceId: meta.deviceId,
+          ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
+        };
+        stageConversationEvent(ctx.stateStore, ctx.outbox, {
+          eventId: payload.messageId,
+          conversationId: freshAgent.agentId,
+          eventType: 'message.user',
+          calibratedTsMs: ts,
+          deviceId: meta.deviceId,
+          payload: userSyncPayload
+        });
+        ctx.flushRealtimeOutboxIfUnlocked();
+      })
+      .catch(() => undefined);
     return;
   }
 
@@ -134,6 +158,14 @@ export function observeLocalStandaloneConversationEvent(
   if (payload.type === 'plan.updated') {
     const agent = ctx.orchestrator.store.getAgent(envelope.agentId);
     if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
+      return;
+    }
+    // P0-2: Defer mid-run `plan.updated` pushes until `run.finished` (when all tool_results &
+    // StateCard are persisted) so parallel/in-flight `kb_read` + `update_plan` calls cannot leak.
+    const hasActiveRun = [...ctx.activeStandaloneRunText.values()].some(
+      (entry) => entry.agentId === agent.agentId
+    );
+    if (hasActiveRun || agent.lifecycleState === 'WORKING') {
       return;
     }
     const workspaceRoot = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)?.workspaceRoot;
@@ -219,7 +251,7 @@ export function observeLocalStandaloneConversationEvent(
                     text:
                       audit.highestTaintedTier !== undefined
                         ? `[REDACTED: requires "${audit.highestTaintedTier}" clearance]`
-                        : tracked.text.trim(),
+                        : sanitizeStandaloneUserTextForCloud(tracked.text.trim(), [], clearance),
                     originEngineType: agent.engineType,
                     originModelId: agent.modelId
                   }

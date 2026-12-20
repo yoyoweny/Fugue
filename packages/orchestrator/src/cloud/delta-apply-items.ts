@@ -12,6 +12,7 @@ import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import {
   applyRemoteConversationMetaItem,
+  canApplyConversationMetaRecord,
   captureConversationMetaPayload
 } from './delta-apply-events.js';
 import {
@@ -66,6 +67,12 @@ export async function applyIncomingLwwItem(
     return;
   }
   if (
+    record.itemKind === 'conversation_meta' &&
+    !canApplyConversationMetaRecord(record.itemKey, payload)
+  ) {
+    return;
+  }
+  if (
     record.itemKind === 'conversation_state' &&
     !canApplyConversationStateRecord(
       ctx.orchestrator,
@@ -95,6 +102,12 @@ export async function applyIncomingLwwItem(
     deviceId: record.deviceId
   };
 
+  if (
+    record.itemKind === 'conversation_meta' &&
+    !canApplyConversationMetaRecord(record.itemKey, payload)
+  ) {
+    return;
+  }
   if (
     record.itemKind === 'conversation_state' &&
     !shouldAcceptConversationStateTimestamp(ctx.stateStore, record.itemKey, incomingStamp)

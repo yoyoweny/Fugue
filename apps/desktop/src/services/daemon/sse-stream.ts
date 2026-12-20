@@ -147,7 +147,7 @@ export function openSseSubscription(
             : `project "${options.projectId ?? ''}"`;
           const httpErr = await buildDaemonHttpError(
             response,
-            `Daemon SSE subscription failed for ${streamDesc}`
+            `Local engine event stream subscription failed for ${streamDesc}`
           );
           options.onStatusChange?.('error');
           options.onError?.(httpErr);
@@ -165,7 +165,7 @@ export function openSseSubscription(
         }
 
         if (!response.body) {
-          throw new Error('Daemon SSE response did not include a readable body stream.');
+          throw new Error('Local engine event stream response did not include a readable body stream.');
         }
 
         const isReconnect = hasConnectedOnce;
@@ -255,7 +255,7 @@ export function openSseSubscription(
             : `project "${options.projectId ?? ''}"`;
           options.onError?.(
             new Error(
-              `Daemon SSE stream for ${streamDesc} closed unexpectedly after ${maxReconnectAttempts} reconnect attempt(s).`
+              `Local engine event stream for ${streamDesc} closed unexpectedly after ${maxReconnectAttempts} reconnect attempt(s).`
             )
           );
           return;

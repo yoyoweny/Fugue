@@ -261,13 +261,13 @@ export function persistAgentAcpConfigOptions(
       : (discoveredOptions ?? []);
   const discoveredById = new Map((discoveredOptions ?? []).map((opt) => [opt.id, opt]));
   const mergedOptions: AcpSessionConfigOption[] = baseOptions.map((opt) => {
-    const fallbackChoices = discoveredById.get(opt.id)?.options;
-    const choices =
-      fallbackChoices && fallbackChoices.length > opt.options.length ? fallbackChoices : opt.options;
+    const discovered = discoveredById.get(opt.id);
+    const base =
+      discovered !== undefined && discovered.options.length > opt.options.length ? discovered : opt;
     return {
-      ...opt,
-      options: choices.map((choice) => ({ ...choice })),
-      ...(acpConfigOptions[opt.id] !== undefined ? { currentValue: acpConfigOptions[opt.id]! } : {})
+      ...base,
+      options: base.options.map((choice) => ({ ...choice })),
+      currentValue: acpConfigOptions[opt.id] ?? opt.currentValue ?? base.currentValue
     };
   });
   const existingIds = new Set(mergedOptions.map((opt) => opt.id));

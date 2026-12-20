@@ -17,6 +17,7 @@ import {
   isInternalSystemUserPromptText,
   splitUserBlocksAndFileAttachments
 } from '../store.js';
+import { isSafeCloudPathSegment } from './delta-state-plan-validation.js';
 import type { CloudStateStore } from './state-store.js';
 import { isRecord, REMOTE_SYNC_EVENT_RUN_PREFIX } from './types.js';
 
@@ -152,6 +153,16 @@ export function captureConversationMetaPayload(
   };
 }
 
+export function canApplyConversationMetaRecord(itemKey: string, payload: unknown): boolean {
+  const cleanKey = itemKey.trim();
+  if (!isSafeCloudPathSegment(cleanKey)) return false;
+  if (isRecord(payload) && typeof payload.conversationId === 'string') {
+    const payloadId = payload.conversationId.trim();
+    if (payloadId.length > 0 && payloadId !== cleanKey) return false;
+  }
+  return true;
+}
+
 export async function applyRemoteConversationMetaItem(
   ctx: Pick<DeltaApplyEventsContext, 'orchestrator' | 'stateStore' | 'onStandaloneAgentDeleted'>,
   itemKey: string,
@@ -159,21 +170,14 @@ export async function applyRemoteConversationMetaItem(
   deleted: boolean
 ): Promise<void> {
   if (!ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) return;
-  const conversationId =
-    isRecord(payload) && typeof payload.conversationId === 'string'
-      ? payload.conversationId.trim()
-      : itemKey.trim();
-  if (!conversationId) return;
-
+  if (!canApplyConversationMetaRecord(itemKey, payload)) return;
+  const conversationId = itemKey.trim();
   const stateMeta = ctx.stateStore.current;
   if (deleted) {
     await deleteSyncedStandaloneAgent(ctx, conversationId);
     return;
   }
-
-  if (!isRecord(payload)) {
-    return;
-  }
+  if (!isRecord(payload)) return;
   const convMeta = payload as unknown as SyncedConversationMetaPayload;
   const title =
     typeof convMeta.title === 'string' && convMeta.title.trim().length > 0
@@ -246,31 +250,22 @@ export async function applyIncomingConversationEvent(
   record: CloudSyncEventRecord,
   rawPayload: unknown
 ): Promise<void> {
-  if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) {
-    return;
-  }
+  if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
   const meta = ctx.stateStore.current;
-  if (record.deviceId === meta.deviceId) {
-    return;
-  }
+  if (record.deviceId === meta.deviceId) return;
   const generalProject = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
-  if (!generalProject) {
-    return;
-  }
-
+  if (!generalProject) return;
   const conversationId = record.conversationId.trim();
-  if (!conversationId) {
-    return;
+  if (!isSafeCloudPathSegment(conversationId)) return;
+  if (isRecord(rawPayload) && typeof rawPayload.conversationId === 'string') {
+    const payloadConvId = rawPayload.conversationId.trim();
+    if (payloadConvId.length > 0 && payloadConvId !== conversationId) return;
   }
-
   if (record.eventType === 'conversation.deleted') {
     await deleteSyncedStandaloneAgent(ctx, conversationId);
     return;
   }
-
-  if (!isRecord(rawPayload)) {
-    return;
-  }
+  if (!isRecord(rawPayload)) return;
   const msgPayload = rawPayload as unknown as SyncedConversationMessagePayload;
   const messageId =
     typeof msgPayload.messageId === 'string' && msgPayload.messageId.trim()

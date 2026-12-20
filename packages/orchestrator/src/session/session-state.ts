@@ -98,7 +98,9 @@ export function getOrCreateAgentSession(
           (item.kind ?? 'chat') === 'chat' &&
           (item.role === 'user' || item.role === 'assistant')
       );
-      const firstUserIndex = chatOnly.findIndex((item) => item.role === 'user');
+      const firstUserIndex = chatOnly.some((item) => item.role === 'assistant')
+        ? chatOnly.findIndex((item) => item.role === 'user')
+        : -1;
       if (firstUserIndex >= 0) {
         hydratedMessages = chatOnly.slice(firstUserIndex).flatMap((item): CanonicalMessage[] => {
           const blocks: ContentBlock[] = [];

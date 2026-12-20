@@ -11,6 +11,17 @@ import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID, type AcpScanSummary } from './types';
 
 const agentConfigQueueByAgent = new Map<string, Promise<void>>();
+const configMutationEpochByAgent = new Map<string, number>();
+
+export function bumpAgentConfigMutationEpoch(agentId: string): number {
+  const next = (configMutationEpochByAgent.get(agentId) ?? 0) + 1;
+  configMutationEpochByAgent.set(agentId, next);
+  return next;
+}
+
+export function getAgentConfigMutationEpoch(agentId: string): number {
+  return configMutationEpochByAgent.get(agentId) ?? 0;
+}
 
 export async function runSerializedAgentConfigUpdate(
   agentId: string,
@@ -55,12 +66,13 @@ export function mergeOptimisticAcpConfigOptions(params: {
       ? currentHandle.configOptions
       : (descriptor?.discoveredConfigOptions ?? []);
   const mergedOpts = baseOpts.map((opt) => {
-    const fallbackChoices = discoveredById.get(opt.id)?.options ?? [];
-    const choices = opt.options.length >= fallbackChoices.length ? opt.options : fallbackChoices;
+    const discovered = discoveredById.get(opt.id);
+    const base =
+      discovered && discovered.options.length > opt.options.length ? discovered : opt;
     return {
-      ...opt,
-      options: choices.map((c) => ({ ...c })),
-      ...(patchOptions[opt.id] !== undefined ? { currentValue: patchOptions[opt.id]! } : {})
+      ...base,
+      options: base.options.map((c) => ({ ...c })),
+      currentValue: patchOptions[opt.id] ?? opt.currentValue ?? base.currentValue
     };
   });
   const seenIds = new Set(mergedOpts.map((opt) => opt.id));
@@ -270,6 +282,11 @@ export async function scanLocalAcpAgents(
       const shouldEnterDraft =
         Boolean(picked) && !prev.activeAgentId && prev.activeMainView === 'chat';
       const pickedModelId = picked ? picked.modelId?.trim() || picked.engineType : undefined;
+      const preserveDraftAcpOpts =
+        prev.newChatDraft?.engineType === picked?.engineType &&
+        prev.newChatDraft?.acpConfigOptions !== undefined
+          ? { acpConfigOptions: prev.newChatDraft.acpConfigOptions }
+          : {};
       const nextDraft = shouldEnterDraft && picked && pickedModelId
         ? {
             projectId: prev.newChatDraft?.projectId ?? null,
@@ -277,14 +294,19 @@ export async function scanLocalAcpAgents(
             isolationMode: prev.newChatDraft?.isolationMode ?? ('shared_tree' as const),
             engineType: picked.engineType,
             modelId: pickedModelId,
-            reasoningEffort: prev.newChatDraft?.reasoningEffort ?? ('default' as const)
+            reasoningEffort: prev.newChatDraft?.reasoningEffort ?? ('default' as const),
+            ...preserveDraftAcpOpts
           }
         : prev.newChatDraft && picked && pickedModelId
-          ? {
-              ...prev.newChatDraft,
-              engineType: picked.engineType,
-              modelId: pickedModelId
-            }
+          ? (() => {
+              const { acpConfigOptions: _droppedOpts, ...restDraft } = prev.newChatDraft;
+              return {
+                ...restDraft,
+                engineType: picked.engineType,
+                modelId: pickedModelId,
+                ...preserveDraftAcpOpts
+              };
+            })()
           : prev.newChatDraft;
 
       return {

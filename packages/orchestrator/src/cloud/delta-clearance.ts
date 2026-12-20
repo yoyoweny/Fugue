@@ -75,6 +75,13 @@ export function auditConversationForCloudSync(
           clearance.docClearances,
           clearance.lineageClearances
         );
+      } else if (block.type === 'thinking') {
+        tier = detectExceedingClearanceTier(
+          block.thinking,
+          CLOUD_ALLOWED_SET,
+          clearance.docClearances,
+          clearance.lineageClearances
+        );
       }
       if (tier) {
         highestTaintedTier = higherTier(highestTaintedTier, tier);
@@ -100,18 +107,66 @@ export function auditConversationForCloudSync(
   const taintTier = highestTaintedTier;
   const redactText = `[REDACTED: requires "${taintTier}" clearance]`;
   const sanitizedMessages: CanonicalMessage[] = baseSanitized.map((msg) => {
-    if (msg.role !== 'assistant' || msg.turnIndex < firstTaintedTurn!) {
+    if (msg.turnIndex < firstTaintedTurn!) {
+      return msg;
+    }
+    // Preserve untainted Turn `firstTaintedTurn` user prompt (already checked by `baseSanitized`),
+    // while redacting ALL non-user blocks on `firstTaintedTurn` and ALL roles/blocks on subsequent turns
+    // (`msg.turnIndex > firstTaintedTurn`) so paraphrased follow-ups, tool args, paths, and errors cannot escape.
+    if (msg.role === 'user' && msg.turnIndex === firstTaintedTurn) {
       return msg;
     }
     return {
       ...msg,
-      blocks: msg.blocks.map((block) =>
-        block.type === 'text' ? { type: 'text', text: redactText } : block
-      )
+      blocks: msg.blocks.map((block) => {
+        if (block.type === 'text') {
+          return { type: 'text', text: redactText };
+        }
+        if (block.type === 'thinking') {
+          return { type: 'thinking', thinking: redactText };
+        }
+        if (block.type === 'tool_call') {
+          return {
+            type: 'tool_call',
+            callId: block.callId,
+            toolName: block.toolName,
+            args: { _redacted: redactText }
+          };
+        }
+        if (block.type === 'tool_result') {
+          return {
+            type: 'tool_result',
+            callId: block.callId,
+            toolName: block.toolName,
+            isError: block.isError,
+            content: redactText
+          };
+        }
+        return block;
+      })
     };
   });
 
   return { sanitizedMessages, firstTaintedTurn, highestTaintedTier: taintTier };
+}
+
+export function sanitizeStandaloneUserTextForCloud(
+  text: string,
+  priorMessages: readonly CanonicalMessage[],
+  clearance: CloudClearanceMaps
+): string {
+  const directTier = detectExceedingClearanceTier(
+    text,
+    CLOUD_ALLOWED_SET,
+    clearance.docClearances,
+    clearance.lineageClearances
+  );
+  const audit = auditConversationForCloudSync(priorMessages, clearance);
+  const effectiveTier = higherTier(directTier, audit.highestTaintedTier);
+  if (effectiveTier) {
+    return `[REDACTED: requires "${effectiveTier}" clearance]`;
+  }
+  return text;
 }
 
 export function sanitizeStateCardForCloudWithAudit(

@@ -2,31 +2,42 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { AcpBridge } from '@fugue/bridges';
 import { MAX_STATE_CARD_UTF8_BYTES, utf8ByteLength } from '@fugue/client-core';
 import { cloneMessagesSnapshot } from '@fugue/core';
-import type {
-  AcpAgentDescriptor,
-  AcpProbeAgentsRpcResult,
-  AgentInstanceSummary,
-  AgentPlanSnapshot,
-  AnchoredStateCard,
-  EventEnvelope,
-  GeneralUserPreferences,
-  InferenceRequest,
-  JsonRpcResponse,
-  ModelProfile,
-  ModelProviderAdapter,
-  ProviderStreamChunk,
-  SessionGetHistoryRpcResult
+import {
+  DEFAULT_GENERAL_USER_PREFERENCES,
+  isValidAgentEngineType,
+  type AcpAgentDescriptor,
+  type AcpProbeAgentsRpcResult,
+  type AgentInstanceSummary,
+  type AgentPlanSnapshot,
+  type AnchoredStateCard,
+  type EventEnvelope,
+  type GeneralUserPreferences,
+  type InferenceRequest,
+  type JsonRpcResponse,
+  type ModelProfile,
+  type ModelProviderAdapter,
+  type ProviderStreamChunk,
+  type SessionGetHistoryRpcResult
 } from '@fugue/protocol';
 import { FileTier0AnchorStore } from '@fugue/trace';
 import { applyIncomingLwwItem } from './cloud/delta-apply-items.js';
-import { applyRemoteConversationMetaItem } from './cloud/delta-apply-events.js';
+import {
+  applyIncomingConversationEvent,
+  applyRemoteConversationMetaItem
+} from './cloud/delta-apply-events.js';
+import {
+  auditConversationForCloudSync,
+  sanitizeStateCardForCloudWithAudit
+} from './cloud/delta-clearance.js';
 import { observeLocalStandaloneConversationEvent } from './cloud/delta-event-observer.js';
 import { enqueueLocalStateDiffs, type DeltaOutboxBuffers } from './cloud/delta-local-diff.js';
 import { decryptAndApplyDeltaBatch } from './cloud/delta-transport.js';
 import { deriveE2eeKey, encryptE2eeEnvelope } from './cloud/e2ee-helpers.js';
 import { CloudStateStore } from './cloud/state-store.js';
+import { persistAgentAcpConfigOptions } from './rpc/project-worktree-rpc.js';
 import {
   planBridgeHandoffAndSessionHint,
   resolveBridgeHandoffSummary
@@ -34,6 +45,7 @@ import {
 import { SessionBridgeRegistry } from './session/bridge-registry.js';
 import { InMemoryTier0AnchorStore } from './session/message-helpers.js';
 import {
+  AgentSessionHost,
   GENERAL_WORKSPACE_PROJECT_ID,
   LocalWorkspaceOrchestrator,
   OrchestratorStore,
@@ -1841,6 +1853,684 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
     } finally {
       storeA.close();
       storeB.close();
+    }
+  });
+
+  it('R3 P0-1/P0-2/P0-3 + P1-1/P1-2/P1-7/P1-8 + P2-2: enforces realtime Cloud audit, mid-run plan deferral, custom slug & itemKey validation, clean ACP recovery, Windows Path merge, and zero SQLite orphan user rows', async () => {
+    // 1. P0-3: Strict `acp:custom:` slug validation rejects traversal, spaces, slashes, control chars
+    expect(isValidAgentEngineType('acp:custom:../../evil')).toBe(false);
+    expect(isValidAgentEngineType('acp:custom:   ')).toBe(false);
+    expect(isValidAgentEngineType('acp:custom:a/b')).toBe(false);
+    expect(isValidAgentEngineType('acp:custom:a\0b')).toBe(false);
+    expect(isValidAgentEngineType('acp:custom:my-agent_1.0')).toBe(true);
+
+    // 2. P1-2: AcpBridge.buildChildEnv() deduplicates Windows case-variant Path/PATH keys
+    const winBridge = new AcpBridge({
+      engineType: 'acp:codex',
+      command: 'codex',
+      args: [],
+      env: { Path: '/win/override/bin' }
+    });
+    const childEnv = (winBridge as unknown as { buildChildEnv(): NodeJS.ProcessEnv }).buildChildEnv();
+    const childPathKeys = Object.keys(childEnv).filter((k) => k.toLowerCase() === 'path');
+    expect(childPathKeys).toEqual(['Path']);
+    expect(childEnv.Path).toBe('/win/override/bin');
+
+    // 3. P1-1a: Production `shouldDiagnose === false` recovery (NO custom acpDiagnoseHealthImpl) clears stale detail & disables cleanly
+    let prodBridgeHealthy = false;
+    const dataDirProdRec = await makeTempDir('fugue-u4-r3-prod-rec-');
+    const daemonProd = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dataDirProdRec, FUGUE_DISABLE_LAN_PAIRING: '1' },
+      {
+        emitBeaconToStdout: false,
+        acpBridgeFactory: (cfg) => ({
+          ...createFakeAcpBridge(cfg.engineType, () => {}),
+          async isAvailable() {
+            return prodBridgeHealthy;
+          }
+        })
+      }
+    );
+    daemonsToShutdown.push(daemonProd);
+    const rpcProd = makeRpcCaller(daemonProd);
+    const failedCfg = await rpcProd<{ agent: AcpAgentDescriptor }>('acp.configureAgent', {
+      id: 'codex',
+      presetId: 'codex',
+      enabled: true,
+      command: 'nonexistent-codex-r3-bin',
+      probeNow: true
+    });
+    expect(failedCfg.agent.available).toBe(false);
+    expect(failedCfg.agent.detail).toBeTruthy();
+
+    prodBridgeHealthy = true;
+    const recoveredProd = await rpcProd<{ agent: AcpAgentDescriptor }>('acp.configureAgent', {
+      id: 'codex',
+      presetId: 'codex',
+      enabled: true,
+      command: 'nonexistent-codex-r3-bin',
+      probeNow: true
+    });
+    expect(recoveredProd.agent.available).toBe(true);
+    expect(recoveredProd.agent.detail).toBeUndefined();
+
+    const disabledAfterRec = await rpcProd<{ agent: AcpAgentDescriptor }>('acp.configureAgent', {
+      id: 'codex',
+      presetId: 'codex',
+      enabled: false,
+      probeNow: false
+    });
+    expect(disabledAfterRec.agent.enabled).toBe(false);
+    expect(disabledAfterRec.agent.detail).toBeUndefined();
+
+    // 4. P1-1b: `acp.listAgents({ probeNow: true })` runs full diagnoseHealth and does NOT flip `auth_required` to `available: true` via --version
+    let authFixed = false;
+    const dataDirAuthProbe = await makeTempDir('fugue-u4-r3-auth-probe-');
+    const daemonAuth = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dataDirAuthProbe, FUGUE_DISABLE_LAN_PAIRING: '1' },
+      {
+        emitBeaconToStdout: false,
+        acpDiagnoseHealthImpl: async (agent) => {
+          const presetId = typeof agent === 'string' ? agent : (agent.presetId ?? 'custom');
+          if (presetId === 'codex') {
+            return authFixed
+              ? { presetId: 'codex', displayName: 'Codex', command: 'codex', status: 'available', detail: '' }
+              : {
+                  presetId: 'codex',
+                  displayName: 'Codex',
+                  command: 'codex',
+                  status: 'auth_required',
+                  detail: 'Not logged in — run codex login'
+                };
+          }
+          return { presetId, displayName: presetId, command: presetId, status: 'missing_binary', detail: 'missing' };
+        },
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {})
+      }
+    );
+    daemonsToShutdown.push(daemonAuth);
+    const rpcAuth = makeRpcCaller(daemonAuth);
+    await rpcAuth('acp.configureAgent', { id: 'codex', presetId: 'codex', enabled: true, probeNow: true });
+    const probedStillBlocked = await rpcAuth<{ agents: AcpAgentDescriptor[] }>('acp.listAgents', {
+      probeNow: true
+    });
+    const codexBlocked = probedStillBlocked.agents.find((a) => a.id === 'codex');
+    expect(codexBlocked?.available).toBe(false);
+    expect(codexBlocked?.detail).toContain('codex login');
+
+    authFixed = true;
+    const probedRecovered = await rpcAuth<{ agents: AcpAgentDescriptor[] }>('acp.listAgents', {
+      probeNow: true
+    });
+    const codexRecovered = probedRecovered.agents.find((a) => a.id === 'codex');
+    expect(codexRecovered?.available).toBe(true);
+    expect(codexRecovered?.detail).toBeUndefined();
+
+    // 5. P0-1 + P0-2 + P1-7 + P2-2: Realtime message.user audit, Turn 2+ taint (thinking/tool_call/tool_result/user follow-up), mid-run plan deferral, itemKey validation, and stub option upgrade
+    const dirR3 = await makeTempDir('fugue-u4-r3-cloud-');
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: join(dirR3, 'r3.db') });
+    const anchors = new FileTier0AnchorStore(join(dirR3, 'anchors'));
+    const cloudState = new CloudStateStore(join(dirR3, 'cloud.json'), 'https://cloud.fugue.dev', () => Date.now());
+    cloudState.current.deviceId = 'dev-r3-a';
+    try {
+      await orch.ensureGeneralWorkspace(join(dirR3, 'general'));
+      const conv = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'R3 Security Thread',
+        engineType: 'native',
+        modelId: 'gpt-4.1',
+        isolationMode: 'shared_tree'
+      });
+
+      const mockKnowledge = {
+        listCollections: async () => [{ collectionId: 'col-sec', projectId: 'proj-sec', name: 'Sec' }],
+        listDocuments: async () => [
+          { docId: 'doc-secret-r3', lineageId: 'lin-secret-r3', accessTier: 'confidential' as const }
+        ]
+      };
+      const clearanceMaps = {
+        docClearances: new Map<string, 'public' | 'internal' | 'confidential'>([['doc-secret-r3', 'confidential']]),
+        lineageClearances: new Map<string, 'public' | 'internal' | 'confidential'>([['lin-secret-r3', 'confidential']])
+      };
+
+      // 5a. P0-1: Real-time `message.user` with literal confidential docId/tag is audited & redacted BEFORE entering outbox
+      const userOutbox: DeltaOutboxBuffers = {
+        pendingItemOutbox: new Map(),
+        pendingEventOutbox: [],
+        pendingOutboxEventIds: new Set()
+      };
+      const activeRuns = new Map<string, { agentId: string; text: string }>();
+      observeLocalStandaloneConversationEvent(
+        {
+          isClosed: () => false,
+          orchestrator: orch,
+          anchors,
+          knowledge: mockKnowledge,
+          stateStore: cloudState,
+          outbox: userOutbox,
+          activeStandaloneRunText: activeRuns,
+          flushRealtimeOutboxIfUnlocked: () => {}
+        },
+        {
+          seq: 1,
+          timestamp: 1_000,
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: conv.agentId,
+          runId: 'run-r3-user',
+          payload: {
+            type: 'message.user',
+            turn: 1,
+            messageId: 'u-r3-direct',
+            text: 'Inspect [KB:confidential] doc-secret-r3 secret-alpha-token',
+            source: 'user'
+          }
+        }
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      expect(userOutbox.pendingEventOutbox).toHaveLength(1);
+      const userPayloadJson = JSON.stringify(userOutbox.pendingEventOutbox[0]?.payload);
+      expect(userPayloadJson).toContain('REDACTED');
+      expect(userPayloadJson).not.toContain('secret-alpha-token');
+      expect(userPayloadJson).not.toContain('doc-secret-r3');
+
+      // 5b. P0-2: Turn 1 `thinking`-only taint redacts Turn 2+ user follow-ups, tool_call args, tool_result, assistant text, StateCard slots, and live Turn 3 follow-up
+      const taintedMessages = [
+        {
+          id: 'u-t1',
+          role: 'user' as const,
+          turnIndex: 1,
+          createdAt: 2_000,
+          blocks: [{ type: 'text' as const, text: 'General question' }]
+        },
+        {
+          id: 'a-t1',
+          role: 'assistant' as const,
+          turnIndex: 1,
+          createdAt: 2_001,
+          blocks: [
+            { type: 'thinking' as const, thinking: 'Recalling doc-secret-r3 payroll numbers' },
+            { type: 'text' as const, text: 'Paraphrased safe-looking summary' }
+          ]
+        },
+        {
+          id: 'u-t2',
+          role: 'user' as const,
+          turnIndex: 2,
+          createdAt: 2_002,
+          blocks: [{ type: 'text' as const, text: 'Update /workspace/secret/payroll.csv with 999999' }]
+        },
+        {
+          id: 'a-t2',
+          role: 'assistant' as const,
+          turnIndex: 2,
+          createdAt: 2_003,
+          blocks: [
+            {
+              type: 'tool_call' as const,
+              callId: 'tc-r3',
+              toolName: 'edit_file',
+              args: { path: '/workspace/secret/payroll.csv', patch: 'salary=999999' }
+            }
+          ]
+        },
+        {
+          id: 't-t2',
+          role: 'tool' as const,
+          turnIndex: 2,
+          createdAt: 2_004,
+          blocks: [
+            {
+              type: 'tool_result' as const,
+              callId: 'tc-r3',
+              toolName: 'edit_file',
+              content: 'Updated salary=999999 in /workspace/secret/payroll.csv',
+              archivedArtifactPath: '/workspace/.trace/secret-payroll.txt',
+              isError: false
+            }
+          ]
+        },
+        {
+          id: 'a-t2-final',
+          role: 'assistant' as const,
+          turnIndex: 2,
+          createdAt: 2_005,
+          blocks: [{ type: 'text' as const, text: 'Done updating payroll file' }]
+        }
+      ];
+      orch.store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: conv.agentId,
+        messages: taintedMessages,
+        modelId: 'gpt-4.1'
+      });
+      const audit = auditConversationForCloudSync(taintedMessages, clearanceMaps);
+      expect(audit.firstTaintedTurn).toBe(1);
+      expect(audit.highestTaintedTier).toBe('confidential');
+      const serializedAudit = JSON.stringify(audit.sanitizedMessages);
+      expect(serializedAudit).not.toContain('payroll');
+      expect(serializedAudit).not.toContain('999999');
+      expect(serializedAudit).not.toContain('secret-payroll.txt');
+      const sanitizedCard = sanitizeStateCardForCloudWithAudit(
+        {
+          compactionGeneration: 1,
+          slot1_goalAndHardConstraintsRef: ['General question'],
+          slot2_architecturalConsensus: [],
+          slot3_modifiedFilesLedger: [
+            { path: '/workspace/secret/payroll.csv', symbolsChanged: ['salary'], changeSummary: 'salary=999999' }
+          ],
+          slot4_ruledOutHypothesesAndFixes: [
+            { issue: 'payroll', failedAttempt: 'edit payroll', rootCauseOrResolution: 'salary=999999' }
+          ],
+          slot5_keyUserDirectivesVerbatim: ['Update payroll'],
+          slot6_currentActiveFocus: 'payroll.csv',
+          slot7_pendingNextSteps: []
+        },
+        audit,
+        dirR3,
+        clearanceMaps
+      );
+      expect(JSON.stringify(sanitizedCard)).not.toContain('payroll');
+      expect(JSON.stringify(sanitizedCard)).not.toContain('999999');
+
+      // Real-time Turn 3 follow-up user message after tainted Turn 1 is also redacted
+      observeLocalStandaloneConversationEvent(
+        {
+          isClosed: () => false,
+          orchestrator: orch,
+          anchors,
+          knowledge: mockKnowledge,
+          stateStore: cloudState,
+          outbox: userOutbox,
+          activeStandaloneRunText: activeRuns,
+          flushRealtimeOutboxIfUnlocked: () => {}
+        },
+        {
+          seq: 2,
+          timestamp: 3_000,
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: conv.agentId,
+          runId: 'run-r3-followup',
+          payload: {
+            type: 'message.user',
+            turn: 3,
+            messageId: 'u-t3-followup',
+            text: 'Can you explain the executive payroll bonus again?',
+            source: 'user'
+          }
+        }
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      const followupEv = userOutbox.pendingEventOutbox.find((e) => e.eventId === 'u-t3-followup');
+      expect(JSON.stringify(followupEv?.payload)).toContain('REDACTED');
+      expect(JSON.stringify(followupEv?.payload)).not.toContain('payroll');
+
+      // 5c. P0-2: Mid-run `plan.updated` is deferred until `run.finished`, then audited & redacted
+      const convPlan = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'R3 Mid-Run Plan',
+        engineType: 'native',
+        modelId: 'gpt-4.1',
+        isolationMode: 'shared_tree'
+      });
+      const planOutbox: DeltaOutboxBuffers = {
+        pendingItemOutbox: new Map(),
+        pendingEventOutbox: [],
+        pendingOutboxEventIds: new Set()
+      };
+      const planRuns = new Map<string, { agentId: string; text: string }>();
+      const planObserverCtx = {
+        isClosed: () => false,
+        orchestrator: orch,
+        anchors,
+        knowledge: mockKnowledge,
+        stateStore: cloudState,
+        outbox: planOutbox,
+        activeStandaloneRunText: planRuns,
+        flushRealtimeOutboxIfUnlocked: () => {}
+      };
+      observeLocalStandaloneConversationEvent(planObserverCtx, {
+        seq: 10,
+        timestamp: 4_000,
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: convPlan.agentId,
+        runId: 'run-plan-mid',
+        payload: { type: 'run.started', modelId: 'gpt-4.1', workspaceRoot: dirR3 }
+      });
+      const secretPlan: AgentPlanSnapshot = {
+        agentId: convPlan.agentId,
+        title: 'Inspect payroll leaks',
+        steps: [{ id: 's1', title: 'Audit secret payroll spreadsheet', status: 'in_progress' }],
+        updatedAt: 4_001
+      };
+      orch.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, secretPlan);
+      observeLocalStandaloneConversationEvent(planObserverCtx, {
+        seq: 11,
+        timestamp: 4_001,
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: convPlan.agentId,
+        runId: 'run-plan-mid',
+        payload: { type: 'plan.updated', plan: secretPlan }
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      // Must NOT push plan mid-run before tool_results persist!
+      expect(planOutbox.pendingItemOutbox.has(`conversation_plan:plan:${convPlan.agentId}`)).toBe(false);
+
+      // Persist tainted tool_result, then emit run.finished -> plan is now audited & redacted!
+      orch.store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: convPlan.agentId,
+        messages: [
+          { id: 'u-p1', role: 'user', turnIndex: 1, createdAt: 4_000, blocks: [{ type: 'text', text: 'Plan work' }] },
+          {
+            id: 't-p1',
+            role: 'tool',
+            turnIndex: 1,
+            createdAt: 4_002,
+            blocks: [{ type: 'tool_result', callId: 'c-kb', toolName: 'kb_read', content: '[KB:confidential] secret', isError: false }]
+          }
+        ],
+        modelId: 'gpt-4.1'
+      });
+      observeLocalStandaloneConversationEvent(planObserverCtx, {
+        seq: 12,
+        timestamp: 4_003,
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: convPlan.agentId,
+        runId: 'run-plan-mid',
+        payload: {
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 }
+        }
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const stagedPlan = planOutbox.pendingItemOutbox.get(`conversation_plan:plan:${convPlan.agentId}`);
+      expect(stagedPlan).toBeDefined();
+      expect(JSON.stringify(stagedPlan?.payload)).toContain('REDACTED');
+      expect(JSON.stringify(stagedPlan?.payload)).not.toContain('payroll');
+
+      // 5d. P1-7: Reject unsafe `../evil` conversationId & mismatched `itemKey` vs `payload.conversationId`
+      const r3Vault = new LocalProviderVault({ dataDir: join(dirR3, 'vault') });
+      const dummyEnv = {
+        version: 1 as const,
+        kdfSaltBase64: 'a',
+        ivBase64: 'b',
+        ciphertextBase64: 'c',
+        authTagBase64: 'd',
+        keyFingerprint: 'fp',
+        revision: 1,
+        updatedAt: 90_000,
+        updatedByDeviceId: 'dev-remote'
+      };
+      const itemsCtx = {
+        orchestrator: orch,
+        providerVault: r3Vault,
+        anchors,
+        stateStore: cloudState,
+        pendingItemOutbox: new Map()
+      };
+      await applyIncomingLwwItem(
+        itemsCtx,
+        {
+          seq: 1,
+          itemKind: 'conversation_meta',
+          itemKey: 'conv-a',
+          calibratedTsMs: 90_000,
+          deleted: false,
+          deviceId: 'dev-remote',
+          envelope: dummyEnv
+        },
+        {
+          conversationId: 'conv-b',
+          title: 'Cross-Conversation Hijack',
+          engineType: 'native',
+          modelId: 'gpt-4.1',
+          updatedAtMs: 90_000
+        }
+      );
+      expect(orch.store.getAgent('conv-a')).toBeUndefined();
+      expect(orch.store.getAgent('conv-b')).toBeUndefined();
+      expect(cloudState.current.itemVersions['conversation_meta:conv-a']).toBeUndefined();
+
+      await applyIncomingLwwItem(
+        itemsCtx,
+        {
+          seq: 2,
+          itemKind: 'conversation_meta',
+          itemKey: '../evil',
+          calibratedTsMs: 90_001,
+          deleted: false,
+          deviceId: 'dev-remote',
+          envelope: dummyEnv
+        },
+        { conversationId: '../evil', title: 'Traversal', engineType: 'native', modelId: 'gpt-4.1' }
+      );
+      expect(orch.store.getAgent('../evil')).toBeUndefined();
+
+      await applyIncomingConversationEvent(
+        { orchestrator: orch, stateStore: cloudState },
+        {
+          seq: 3,
+          eventId: 'ev-hijack-1',
+          conversationId: 'conv-a',
+          eventType: 'message.user',
+          calibratedTsMs: 90_002,
+          deviceId: 'dev-remote',
+          envelope: dummyEnv
+        },
+        { conversationId: 'conv-b', messageId: 'm-hijack', role: 'user', text: 'hijacked' }
+      );
+      expect(orch.store.getAgent('conv-a')).toBeUndefined();
+      expect(orch.store.getAgent('conv-b')).toBeUndefined();
+
+      // 5e. P2-2: Upgrading a 1-item stub config option preserves discovered name/category/description
+      const acpAgent = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'ACP Stub Upgrade',
+        engineType: 'acp:codex',
+        modelId: 'gpt-5-codex',
+        isolationMode: 'shared_tree'
+      });
+      persistAgentAcpConfigOptions(orch, acpAgent, { reasoning_effort: 'low' });
+      persistAgentAcpConfigOptions(
+        orch,
+        acpAgent,
+        { reasoning_effort: 'high' },
+        [
+          {
+            id: 'reasoning_effort',
+            name: 'Reasoning Effort',
+            category: 'thought_level',
+            description: 'Controls thinking depth',
+            currentValue: 'medium',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' }
+            ]
+          }
+        ]
+      );
+      const upgradedOpt = orch.store
+        .getEngineHandle(acpAgent.agentId, 'acp:codex')
+        ?.configOptions?.find((o) => o.id === 'reasoning_effort');
+      expect(upgradedOpt?.name).toBe('Reasoning Effort');
+      expect(upgradedOpt?.category).toBe('thought_level');
+      expect(upgradedOpt?.description).toBe('Controls thinking depth');
+      expect(upgradedOpt?.currentValue).toBe('high');
+      expect(upgradedOpt?.options).toHaveLength(3);
+    } finally {
+      orch.close();
+    }
+
+    // 6. P1-8: Real cold/evicted Bridge dispatch under shareCrossEngineMemory=false + pre-aborted Native/Bridge & failed Native leave ZERO orphan user rows in SQLite
+    const dirHost = await makeTempDir('fugue-u4-r3-host-');
+    const orchHost = new LocalWorkspaceOrchestrator({ dbPath: join(dirHost, 'host.db') });
+    const capturedBridgeParamsRef: { current?: { handoff?: unknown } } = {};
+    let shouldFailNative = false;
+    const testModel: ModelProfile = {
+      id: 'gpt-4.1',
+      displayName: 'GPT-4.1',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 64_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+      trustDomain: 'public_cloud'
+    };
+    const host = new AgentSessionHost({
+      orchestrator: orchHost,
+      anchors: new InMemoryTier0AnchorStore(),
+      trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+      resolveModel: () => testModel,
+      provider: {
+        family: 'openai-compat',
+        async *streamInference(): AsyncIterable<ProviderStreamChunk> {
+          if (shouldFailNative) {
+            throw new Error('HTTP 401 Unauthorized');
+          }
+          yield { type: 'text_delta', delta: 'ok' };
+          yield { type: 'done', stopReason: 'end_turn' };
+        }
+      },
+      getGeneralPreferences: () => ({
+        ...DEFAULT_GENERAL_USER_PREFERENCES,
+        shareCrossEngineMemory: false
+      })
+    });
+    host.registerBridge({
+      engineType: 'acp:codex',
+      capabilities: {
+        supportsInteractiveApproval: true,
+        supportsSessionHistory: false,
+        supportsMidRunModelSwitch: true,
+        supportsTokenUsage: true
+      },
+      async isAvailable() {
+        return true;
+      },
+      async *dispatchPrompt(params): AsyncIterable<EventEnvelope> {
+        capturedBridgeParamsRef.current = params as { handoff?: unknown };
+        yield {
+          seq: 1,
+          timestamp: Date.now(),
+          projectId: params.projectId,
+          agentId: params.agentId,
+          runId: params.runId,
+          payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'Bridge clean reply' }
+        };
+        yield {
+          seq: 2,
+          timestamp: Date.now(),
+          projectId: params.projectId,
+          agentId: params.agentId,
+          runId: params.runId,
+          payload: {
+            type: 'run.finished',
+            status: 'completed',
+            totalUsage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }
+          }
+        };
+      }
+    });
+    try {
+      const proj = await orchHost.registerProject('R3 Host', dirHost);
+
+      // 6a. Bridge pre-abort leaves ZERO orphan user rows in SQLite
+      const bridgeAbortAgent = await orchHost.createAgent({
+        projectId: proj.projectId,
+        displayName: 'Bridge Pre-Abort',
+        engineType: 'acp:codex',
+        modelId: 'gpt-5-codex',
+        isolationMode: 'shared_tree'
+      });
+      const brRun = await host.sendPrompt({
+        projectId: proj.projectId,
+        agentId: bridgeAbortAgent.agentId,
+        prompt: 'Pre-aborted bridge prompt'
+      });
+      await host.abortAgent({ projectId: proj.projectId, agentId: bridgeAbortAgent.agentId });
+      if (brRun.runId) await host.waitForRun(brRun.runId).catch(() => undefined);
+      expect(orchHost.store.listAgentMessages(bridgeAbortAgent.agentId)).toHaveLength(0);
+
+      // 6b. Native pre-abort leaves ZERO orphan user rows in SQLite
+      const nativeAbortAgent = await orchHost.createAgent({
+        projectId: proj.projectId,
+        displayName: 'Native Pre-Abort',
+        engineType: 'native',
+        modelId: 'gpt-4.1',
+        isolationMode: 'shared_tree'
+      });
+      const natAbortRun = await host.sendPrompt({
+        projectId: proj.projectId,
+        agentId: nativeAbortAgent.agentId,
+        prompt: 'Pre-aborted native prompt'
+      });
+      await host.abortAgent({ projectId: proj.projectId, agentId: nativeAbortAgent.agentId });
+      if (natAbortRun.runId) await host.waitForRun(natAbortRun.runId).catch(() => undefined);
+      expect(orchHost.store.listAgentMessages(nativeAbortAgent.agentId)).toHaveLength(0);
+
+      // 6c. Failed Native run rolls back SQLite session_messages (zero orphan) while event_log history preserves prompt + error card
+      shouldFailNative = true;
+      const nativeFailAgent = await orchHost.createAgent({
+        projectId: proj.projectId,
+        displayName: 'Native Failed Rollback',
+        engineType: 'native',
+        modelId: 'gpt-4.1',
+        isolationMode: 'shared_tree'
+      });
+      const natFailRun = await host.sendPrompt({
+        projectId: proj.projectId,
+        agentId: nativeFailAgent.agentId,
+        prompt: 'Failed native prompt with file',
+        fileAttachments: [{ id: 'f-spec-1', fileName: 'spec.txt', format: 'text', textContent: 'hello', sizeBytes: 5 }]
+      });
+      if (natFailRun.runId) await host.waitForRun(natFailRun.runId).catch(() => undefined);
+      expect(orchHost.store.listAgentMessages(nativeFailAgent.agentId)).toHaveLength(0);
+      const failHistory = orchHost.getAgentHistory(proj.projectId, nativeFailAgent.agentId);
+      expect(failHistory.messages.some((m) => m.role === 'user' && m.text === 'Failed native prompt with file')).toBe(true);
+      expect(failHistory.messages.some((m) => m.kind === 'error')).toBe(true);
+      shouldFailNative = false;
+
+      // 6d. Cold/evicted Bridge dispatch under shareCrossEngineMemory=false receives NO foreign native handoff
+      const isoAgent = await orchHost.createAgent({
+        projectId: proj.projectId,
+        displayName: 'Isolated Cold Bridge',
+        engineType: 'acp:codex',
+        modelId: 'gpt-5-codex',
+        isolationMode: 'shared_tree'
+      });
+      orchHost.store.replaceAgentMessages({
+        projectId: proj.projectId,
+        agentId: isoAgent.agentId,
+        messages: [
+          { id: 'u-iso-1', role: 'user', turnIndex: 1, createdAt: 100, blocks: [{ type: 'text', text: 'Native secret question' }] },
+          {
+            id: 'a-iso-1',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 101,
+            originEngineType: 'native',
+            originModelId: 'gpt-4.1',
+            blocks: [{ type: 'text', text: 'Native secret answer' }]
+          }
+        ],
+        modelId: 'gpt-4.1'
+      });
+      capturedBridgeParamsRef.current = undefined;
+      const isoRun = await host.sendPrompt({
+        projectId: proj.projectId,
+        agentId: isoAgent.agentId,
+        prompt: 'Fresh isolated Codex turn'
+      });
+      if (isoRun.runId) await host.waitForRun(isoRun.runId);
+      const seenBridgeParams = capturedBridgeParamsRef.current as { handoff?: unknown } | undefined;
+      expect(seenBridgeParams).toBeDefined();
+      expect(seenBridgeParams?.handoff).toBeUndefined();
+    } finally {
+      host.close();
+      orchHost.close();
     }
   });
 });

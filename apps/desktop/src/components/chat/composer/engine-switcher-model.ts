@@ -225,6 +225,10 @@ export function buildOrderedLocalAgentItems(params: {
       continue;
     }
     if (!bridge.enabled || !bridge.available) continue;
+    const specificModel =
+      bridge.model && !isGenericEngineModelAlias(bridge.engineType, bridge.model)
+        ? bridge.model
+        : undefined;
     items.push({
       key: bridge.engineType,
       id: bridge.engineType,
@@ -233,8 +237,8 @@ export function buildOrderedLocalAgentItems(params: {
       status: 'available',
       ready: true,
       quotaExhausted: Boolean(bridge.quotaExhausted),
-      ...(bridge.model ? { defaultModel: bridge.model } : {}),
-      models: bridge.model ? [{ modelId: bridge.model, name: formatCompactModelLabel(bridge.model) }] : [],
+      ...(specificModel ? { defaultModel: specificModel } : {}),
+      models: specificModel ? [{ modelId: specificModel, name: formatCompactModelLabel(specificModel) }] : [],
       configOptions: []
     });
   }

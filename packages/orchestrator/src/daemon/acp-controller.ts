@@ -53,12 +53,12 @@ export function createDaemonAcpController(deps: {
     const fallbackModelId = status.fallbackModelId ?? cfg.fallbackModelId;
     const discovered = deps.sessionHost.getBridgeDiscoveredMetadata(cfg.engineType);
     const cachedDiag = cachedDiagnostics.get(cfg.engineType);
+    const statusDetail = status.detail?.trim() || undefined;
+    const diagDetail = cachedDiag?.detail?.trim() || undefined;
+    const cfgDetail = cfg.lastKnownDetail?.trim() || undefined;
     const resolvedDetail = status.quotaExhausted
-      ? (status.detail ?? cachedDiag?.detail ?? cfg.lastKnownDetail)
-      : (cachedDiag?.detail ??
-          (!probeNow ? cfg.lastKnownDetail : undefined) ??
-          status.detail ??
-          cfg.lastKnownDetail);
+      ? (statusDetail ?? diagDetail ?? cfgDetail)
+      : (diagDetail ?? (!probeNow ? cfgDetail : undefined) ?? statusDetail ?? cfgDetail);
     const knownBlocked = probeNow
       ? cachedDiag !== undefined && cachedDiag.status !== 'available'
       : cachedDiag !== undefined
@@ -97,6 +97,42 @@ export function createDaemonAcpController(deps: {
     };
   };
 
+  const withProbeState = (
+    cfg: StoredAcpAgentConfig,
+    status: StoredAcpAgentConfig['lastKnownStatus'],
+    detail?: string
+  ): StoredAcpAgentConfig => {
+    const { lastKnownDetail: _staleDetail, ...rest } = cfg;
+    const cleanDetail = detail?.trim() || undefined;
+    return {
+      ...rest,
+      ...(status !== undefined ? { lastKnownStatus: status } : {}),
+      ...(cleanDetail !== undefined ? { lastKnownDetail: cleanDetail } : {})
+    };
+  };
+
+  const diagnoseAndPersist = async (cfg: StoredAcpAgentConfig): Promise<AcpAgentDescriptor> => {
+    const diag = await diagnoseHealth(
+      { presetId: cfg.presetId, displayName: cfg.displayName, command: cfg.command },
+      { probe: true, ...(cfg.env ? { env: mergeProcessEnv(cfg.env) } : {}) }
+    );
+    cachedDiagnostics.set(cfg.engineType, diag);
+    const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
+    const isReady = diag.status === 'available';
+    const cleanDetail = diag.detail?.trim() || undefined;
+    await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, persistedStatus, cleanDetail);
+    deps.sessionHost.setBridgeKnownAvailability(cfg.engineType, isReady);
+    const descriptor = await toAcpAgentDescriptor(
+      withProbeState(cfg, persistedStatus, cleanDetail),
+      false
+    );
+    return {
+      ...descriptor,
+      available: isReady,
+      ...(cleanDetail ? { detail: cleanDetail } : {})
+    };
+  };
+
   return {
     listAgents: async (params?: AcpListAgentsRpcParams): Promise<AcpAgentDescriptor[]> => {
       const stored = deps.runtimeSettings.listStoredAcpAgents();
@@ -106,7 +142,21 @@ export function createDaemonAcpController(deps: {
       const shouldProbe =
         params?.probeNow === true || (params?.probeNow !== false && autoProbe);
       return Promise.all(
-        stored.map((cfg) => toAcpAgentDescriptor(cfg, cfg.enabled && shouldProbe))
+        stored.map(async (cfg) => {
+          if (!cfg.enabled || !shouldProbe) {
+            return toAcpAgentDescriptor(cfg, false);
+          }
+          cachedDiagnostics.delete(cfg.engineType);
+          const needsFullDiagnose =
+            deps.diagnoseHealth !== undefined ||
+            cfg.lastKnownStatus === 'auth_required' ||
+            cfg.lastKnownStatus === 'missing_binary' ||
+            cfg.lastKnownStatus === 'error';
+          if (needsFullDiagnose) {
+            return diagnoseAndPersist(cfg);
+          }
+          return toAcpAgentDescriptor(cfg, true);
+        })
       );
     },
     probeAgents: async (params?: AcpProbeAgentsRpcParams): Promise<AcpProbeAgentsRpcResult> => {
@@ -173,14 +223,15 @@ export function createDaemonAcpController(deps: {
             );
           }
           deps.sessionHost.setBridgeKnownAvailability(activeCfg.engineType, true);
+          const cleanDiagDetail = diag.detail?.trim() || undefined;
           const desc = await toAcpAgentDescriptor(
-            { ...activeCfg, lastKnownStatus: 'ready', lastKnownDetail: diag.detail },
+            withProbeState(activeCfg, 'ready', cleanDiagDetail),
             false
           );
           descriptors.push({
             ...desc,
             available: true,
-            ...(diag.detail ? { detail: diag.detail } : {})
+            ...(cleanDiagDetail ? { detail: cleanDiagDetail } : {})
           });
           continue;
         }
@@ -188,7 +239,7 @@ export function createDaemonAcpController(deps: {
         await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, persistedStatus, diag.detail);
         deps.sessionHost.setBridgeKnownAvailability(cfg.engineType, false);
         const desc = await toAcpAgentDescriptor(
-          { ...cfg, lastKnownStatus: persistedStatus, lastKnownDetail: diag.detail },
+          withProbeState(cfg, persistedStatus, diag.detail),
           false
         );
         descriptors.push({
@@ -230,32 +281,16 @@ export function createDaemonAcpController(deps: {
           !liveBridge.available ||
           saved.lastKnownStatus === 'auth_required';
         if (shouldDiagnose) {
-          const diag = await diagnoseHealth(
-            { presetId: saved.presetId, displayName: saved.displayName, command: saved.command },
-            { probe: true, ...(saved.env ? { env: mergeProcessEnv(saved.env) } : {}) }
-          );
-          cachedDiagnostics.set(saved.engineType, diag);
-          const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
-          const isReady = diag.status === 'available';
-          await deps.runtimeSettings.recordStoredAcpAgentProbe(saved.id, persistedStatus, diag.detail);
-          deps.sessionHost.setBridgeKnownAvailability(saved.engineType, isReady);
-          const refreshedCfg: StoredAcpAgentConfig = {
-            ...saved,
-            lastKnownStatus: persistedStatus,
-            ...(diag.detail !== undefined ? { lastKnownDetail: diag.detail } : {})
-          };
-          const descriptor = await toAcpAgentDescriptor(refreshedCfg, false);
+          const descriptor = await diagnoseAndPersist(saved);
           deps.onCapabilitiesChanged();
-          return { ...descriptor, available: isReady, ...(diag.detail ? { detail: diag.detail } : {}) };
+          return descriptor;
         }
         await deps.runtimeSettings.recordStoredAcpAgentProbe(saved.id, 'ready', liveBridge.detail);
         deps.sessionHost.setBridgeKnownAvailability(saved.engineType, true);
-        const refreshedCfg: StoredAcpAgentConfig = {
-          ...saved,
-          lastKnownStatus: 'ready',
-          ...(liveBridge.detail !== undefined ? { lastKnownDetail: liveBridge.detail } : {})
-        };
-        const descriptor = await toAcpAgentDescriptor(refreshedCfg, false);
+        const descriptor = await toAcpAgentDescriptor(
+          withProbeState(saved, 'ready', liveBridge.detail),
+          false
+        );
         deps.onCapabilitiesChanged();
         return descriptor;
       }

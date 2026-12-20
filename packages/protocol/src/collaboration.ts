@@ -27,11 +27,17 @@ const LEGACY_BRIDGE_ENGINE_TYPES: ReadonlySet<string> = new Set([
   'bridge:codex'
 ]);
 
+const CUSTOM_ACP_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
 export function isAcpEngineType(engineType: string): boolean {
   if (BUILTIN_ACP_ENGINE_TYPES.has(engineType)) {
     return true;
   }
-  return engineType.startsWith('acp:custom:') && engineType.length > 'acp:custom:'.length;
+  if (!engineType.startsWith('acp:custom:')) {
+    return false;
+  }
+  const suffix = engineType.slice('acp:custom:'.length);
+  return suffix.length > 0 && !suffix.includes('..') && CUSTOM_ACP_ID_RE.test(suffix);
 }
 
 export function isExternalEngineType(

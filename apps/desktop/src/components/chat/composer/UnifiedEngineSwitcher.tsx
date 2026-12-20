@@ -117,14 +117,17 @@ export function UnifiedEngineSwitcher({
       ? effectiveEngineType
       : 'native';
   const [hoveredKey, setHoveredKey] = useState<LeftHoverKey>(initialHoverKey);
-  const [alignRight, setAlignRight] = useState(false);
+  const [shiftX, setShiftX] = useState(0);
 
   useEffect(() => {
     if (!open) return;
     setHoveredKey(initialHoverKey);
     if (typeof window !== 'undefined' && triggerRef.current) {
       const rect = triggerRef.current.getBoundingClientRect();
-      setAlignRight(rect.left + 388 > window.innerWidth - 12 && rect.right > 388);
+      const vw = window.innerWidth;
+      const popoverW = Math.min(388, Math.max(0, vw - 24));
+      const clampedLeft = Math.min(Math.max(12, rect.left), Math.max(12, vw - popoverW - 12));
+      setShiftX(Math.round(clampedLeft - rect.left));
     }
   }, [open, initialHoverKey]);
 
@@ -241,7 +244,8 @@ export function UnifiedEngineSwitcher({
           role="dialog"
           aria-label={m.composer.modelAndEffort}
           data-testid="unified-engine-switcher-popover"
-          className={`fg-popover-menu absolute bottom-[calc(100%+8px)] ${alignRight ? 'right-0' : 'left-0'} z-40 grid w-[min(388px,calc(100vw-24px))] max-w-[calc(100vw-24px)] grid-cols-[minmax(136px,168px)_minmax(0,1fr)] overflow-hidden rounded-[12px] bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]`}
+          style={shiftX !== 0 ? { left: `${shiftX}px` } : undefined}
+          className="fg-popover-menu absolute bottom-[calc(100%+8px)] left-0 z-40 grid w-[min(388px,calc(100vw-24px))] max-w-[calc(100vw-24px)] grid-cols-[minmax(136px,168px)_minmax(0,1fr)] overflow-hidden rounded-[12px] bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]"
         >
           {/* Left Column (168px): Pinned Local CLI Agents + Direct Models below */}
           <div

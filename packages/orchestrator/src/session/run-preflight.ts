@@ -274,27 +274,24 @@ export async function recordRunFailureFallback(params: {
       context?.suppressUserMessageEvent === true ||
       launchParams.suppressUserMessageEvent === true ||
       launchParams.userMessageSource === 'system';
+    if (prePersistedUserMessageId && session.messages.length <= priorCanonicalMessages.length) {
+      session.messages = [...priorCanonicalMessages];
+      session.danglingFailedUserMessageId = undefined;
+      try {
+        orchestrator.store.truncateAgentMessagesAfter({
+          agentId: agent.agentId,
+          keepCount: priorCanonicalMessages.length
+        });
+      } catch {
+        // Best-effort rollback of pre-persisted user slot on pre-init failure/abort
+      }
+    }
     if (!controller.signal.aborted && !context?.userMessageRecorded) {
       const turn = priorCanonicalMessages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
       const userMsgId =
         prePersistedUserMessageId ||
         launchParams.clientMessageId?.trim() ||
         `${runId}_msg_user_${turn}`;
-      if (prePersistedUserMessageId) {
-        const persistedMsg: CanonicalMessage = {
-          id: userMsgId,
-          role: 'user',
-          turnIndex: turn,
-          blocks: buildUserContentBlocksForHost(
-            launchParams.prompt,
-            launchParams.attachments,
-            launchParams.fileAttachments
-          ),
-          createdAt: nowFn()
-        };
-        session.messages = [...priorCanonicalMessages, persistedMsg];
-        session.danglingFailedUserMessageId = userMsgId;
-      }
       if (!suppressFailureUserEvent) {
         const recordedSource: 'user' | 'wakeup' =
           launchParams.userMessageSource === 'wakeup' ? 'wakeup' : 'user';
@@ -319,15 +316,6 @@ export async function recordRunFailureFallback(params: {
           }
         });
         await trace.appendEvent(userEvent).catch(() => {});
-      }
-    } else if (controller.signal.aborted && prePersistedUserMessageId) {
-      try {
-        orchestrator.store.truncateAgentMessagesAfter({
-          agentId: agent.agentId,
-          keepCount: priorCanonicalMessages.length
-        });
-      } catch {
-        // Best-effort rollback
       }
     }
     const failureEvent = orchestrator.recordEvent({

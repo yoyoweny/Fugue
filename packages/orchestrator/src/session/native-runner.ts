@@ -10,7 +10,6 @@ import type {
   AccessClearanceTier,
   AgentInstanceSummary,
   AgentLifecycleState,
-  CanonicalMessage,
   ExecutionPermissionPolicy,
   GeneralUserPreferences,
   InboxMessageDrainer,
@@ -33,7 +32,7 @@ import {
   sanitizeMessagesForModelClearance
 } from './clearance-guard.js';
 import { updateDeterministicStateCard } from './deterministic-state-card.js';
-import { buildUserContentBlocksForHost, cloneCanonicalMessages } from './message-helpers.js';
+import { cloneCanonicalMessages } from './message-helpers.js';
 import {
   detectProviderAuthHttpStatus,
   reconcileReasoningEffortForModel
@@ -331,32 +330,17 @@ export async function executeNativeRun(
       emittedChoiceResolutions
     );
     if (
-      runFinalStatus === 'failed' &&
-      !controller.signal.aborted &&
+      (runFinalStatus === 'failed' || runFinalStatus === 'aborted' || controller.signal.aborted) &&
       session.messages.length === priorLen &&
       context.prePersistedUserMessageId
     ) {
-      const turn = priorCanonical.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
-      const retainedUserMsg: CanonicalMessage = {
-        id: context.prePersistedUserMessageId,
-        role: 'user',
-        turnIndex: turn,
-        blocks: buildUserContentBlocksForHost(params.prompt, params.attachments),
-        createdAt: deps.nowFn()
-      };
-      session.messages = [...priorCanonical, retainedUserMsg];
-      session.danglingFailedUserMessageId = retainedUserMsg.id;
       try {
-        deps.orchestrator.store.appendOrUpdateAgentMessages({
-          projectId: project.projectId,
+        deps.orchestrator.store.truncateAgentMessagesAfter({
           agentId: agent.agentId,
-          startIndex: priorLen,
-          messages: [retainedUserMsg],
-          runId,
-          modelId: model.id
+          keepCount: priorLen
         });
       } catch {
-        // Best-effort retention
+        // Best-effort rollback of failed/aborted pre-persisted user slot
       }
     }
     if (!endedPaused) {

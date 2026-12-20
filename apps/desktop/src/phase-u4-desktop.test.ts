@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
@@ -36,6 +39,7 @@ import { getMessages } from './i18n';
 import { DaemonGatewayClient } from './services/daemon-client';
 import { createDemoWorkbenchSnapshot } from './state/demo-fixtures';
 import { defaultAcpAgentDescriptors } from './state/helpers/provider-defaults';
+import { mergeOptimisticAcpConfigOptions } from './state/slices/acp-scan-ops';
 import { deriveAcpAgentHealth } from './state/slices/acp-slice';
 import { sanitizeDraftState } from './state/snapshot/sanitizers';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
@@ -1315,5 +1319,272 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     }
     expect(surfaces[1]).toContain('撤回到此消息');
     expect(mEn.daemon.daemonErrorTitle).not.toContain('Daemon');
+  });
+
+  it('R3 P1-3/P1-4/P1-5/P1-6 + P2-1/P2-2: filters legacy bridge aliases, renders preset authHints in EngineSwitcherRightPane, guards same-engine hydrateAgentHistory race, upgrades stub options cleanly, preserves/clears draft acpConfigOptions, and eliminates remaining daemon/sweet-spot copy', async () => {
+    // 1. P1-4: Legacy enabledBridges filter generic aliases (`codex-default`, `opencode/default`)
+    const legacyFiltered = buildOrderedLocalAgentItems({
+      locale: 'en',
+      acpAgents: [],
+      acpHealthById: {},
+      enabledBridges: [
+        { engineType: 'bridge:codex', enabled: true, available: true, model: 'codex-default' },
+        { engineType: 'bridge:opencode', enabled: true, available: true, model: 'opencode/default' }
+      ],
+      activeEngineType: 'native',
+      activeModelId: 'gpt-4.1'
+    });
+    const legacyCodex = legacyFiltered.find((item) => item.key === 'bridge:codex');
+    const legacyOpencode = legacyFiltered.find((item) => item.key === 'bridge:opencode');
+    expect(legacyCodex?.models).toEqual([]);
+    expect(legacyCodex?.defaultModel).toBeUndefined();
+    expect(legacyOpencode?.models).toEqual([]);
+    expect(legacyOpencode?.defaultModel).toBeUndefined();
+
+    // 2. P1-3: EngineSwitcherRightPane renders preset authHint (`gemini auth`, `opencode auth login`)
+    const mEn = getMessages('en');
+    const mZh = getMessages('zh-CN');
+    const geminiHtml = renderToStaticMarkup(
+      createElement(EngineSwitcherRightPane, {
+        paneRef: { current: null },
+        locale: 'en',
+        m: mEn,
+        hoveredKey: 'acp:gemini',
+        effectiveEngineType: 'native',
+        effectiveModelId: 'gpt-4.1',
+        previewLocalAgent: {
+          key: 'acp:gemini',
+          id: 'gemini',
+          displayName: 'Gemini CLI',
+          command: 'gemini',
+          status: 'auth_required',
+          ready: false,
+          quotaExhausted: false,
+          models: [],
+          configOptions: []
+        },
+        directGroups: [],
+        remoteItems: [],
+        thinkingCapability: { mode: 'none', efforts: [] },
+        validEffortValue: 'default',
+        availableEffortOptions: ['default'],
+        onKeyDown: vi.fn(),
+        onSelectEngineModel: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onClose: vi.fn()
+      })
+    );
+    expect(geminiHtml).toContain('gemini auth');
+    expect(geminiHtml).not.toContain('gemini login');
+
+    const opencodeHtml = renderToStaticMarkup(
+      createElement(EngineSwitcherRightPane, {
+        paneRef: { current: null },
+        locale: 'zh-CN',
+        m: mZh,
+        hoveredKey: 'acp:opencode',
+        effectiveEngineType: 'native',
+        effectiveModelId: 'gpt-4.1',
+        previewLocalAgent: {
+          key: 'acp:opencode',
+          id: 'opencode',
+          displayName: 'OpenCode',
+          command: 'opencode',
+          status: 'auth_required',
+          ready: false,
+          quotaExhausted: false,
+          models: [],
+          configOptions: []
+        },
+        directGroups: [],
+        remoteItems: [],
+        thinkingCapability: { mode: 'none', efforts: [] },
+        validEffortValue: 'default',
+        availableEffortOptions: ['default'],
+        onKeyDown: vi.fn(),
+        onSelectEngineModel: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onClose: vi.fn()
+      })
+    );
+    expect(opencodeHtml).toContain('opencode auth login');
+    expect(opencodeHtml).not.toContain('opencode login');
+
+    // 3. P1-5: Same-engine in-flight `hydrateAgentHistory` does NOT overwrite newer optimistic `acpConfigOptions`
+    let resolveHistory!: (value: {
+      projectId: string;
+      agentId: string;
+      latestSeq: number;
+      messages: [];
+      inspectorTurns: [];
+      pendingApprovals: [];
+      acpHandleState: AcpSessionHandleState;
+    }) => void;
+    const historyPromise = new Promise<{
+      projectId: string;
+      agentId: string;
+      latestSeq: number;
+      messages: [];
+      inspectorTurns: [];
+      pendingApprovals: [];
+      acpHandleState: AcpSessionHandleState;
+    }>((r) => {
+      resolveHistory = r;
+    });
+    const racedAgent: AgentInstanceSummary = {
+      agentId: 'ag-race-r3',
+      projectId: GENERAL_PROJECT_ID,
+      displayName: 'Codex Thread',
+      engineType: 'acp:codex',
+      modelId: 'gpt-5-codex',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WAITING',
+      createdAt: 100
+    };
+    const fakeClient = {
+      getSessionHistory: vi.fn(() => historyPromise),
+      updateAgentConfig: vi.fn(async () => racedAgent)
+    } as unknown as DaemonGatewayClient;
+    const store = new WorkbenchStore();
+    const internal = store as unknown as {
+      client: DaemonGatewayClient | null;
+      ctx: { hydrateAgentHistory: (projectId: string, agentId: string) => Promise<void> };
+      setState: (
+        updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>
+      ) => void;
+    };
+    internal.client = fakeClient;
+    internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      agents: [racedAgent],
+      activeAgentId: racedAgent.agentId,
+      acpAgents: makeAcpAgents({
+        codex: {
+          enabled: true,
+          available: true,
+          discoveredConfigOptions: [
+            {
+              id: 'reasoning',
+              name: 'Reasoning Effort',
+              category: 'thought_level',
+              description: 'Depth',
+              currentValue: 'low',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' }
+              ]
+            }
+          ]
+        }
+      })
+    }));
+    const inFlightHydrate = internal.ctx.hydrateAgentHistory(GENERAL_PROJECT_ID, racedAgent.agentId);
+    await store.updateAgentConfig(racedAgent.agentId, { acpConfigOptions: { reasoning: 'high' } });
+    resolveHistory({
+      projectId: GENERAL_PROJECT_ID,
+      agentId: racedAgent.agentId,
+      latestSeq: 1,
+      messages: [],
+      inspectorTurns: [],
+      pendingApprovals: [],
+      acpHandleState: {
+        engineType: 'acp:codex',
+        warm: true,
+        configOptions: [
+          {
+            id: 'reasoning',
+            name: 'Reasoning Effort',
+            currentValue: 'low',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' }
+            ]
+          }
+        ]
+      }
+    });
+    await inFlightHydrate;
+    const finalReasoning = store
+      .getSnapshot()
+      .acpHandleStateByAgent[racedAgent.agentId]?.configOptions?.find((o) => o.id === 'reasoning');
+    expect(finalReasoning?.currentValue).toBe('high');
+
+    // 4. P2-2: mergeOptimisticAcpConfigOptions upgrading a 1-item stub preserves discovered name/category/description
+    const upgradedHandles = mergeOptimisticAcpConfigOptions({
+      prevHandles: {
+        'ag-stub': {
+          engineType: 'acp:codex',
+          warm: false,
+          configOptions: [
+            { id: 'reasoning', name: 'reasoning', currentValue: 'low', options: [{ value: 'low', name: 'low' }] }
+          ]
+        }
+      },
+      acpAgents: store.getSnapshot().acpAgents,
+      agentId: 'ag-stub',
+      engineType: 'acp:codex',
+      patchOptions: { reasoning: 'high' }
+    });
+    const upgraded = upgradedHandles['ag-stub']?.configOptions?.find((o) => o.id === 'reasoning');
+    expect(upgraded?.name).toBe('Reasoning Effort');
+    expect(upgraded?.category).toBe('thought_level');
+    expect(upgraded?.description).toBe('Depth');
+    expect(upgraded?.currentValue).toBe('high');
+    expect(upgraded?.options).toHaveLength(2);
+
+    // 5. P2-1: scanLocalAcpAgents preserves draft acpConfigOptions on same engine and clears on engine switch
+    internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'demo',
+      activeAgentId: '',
+      activeMainView: 'chat',
+      acpAgents: makeAcpAgents({ codex: { enabled: true, available: true } }),
+      lastSelectedEngine: { engineType: 'acp:codex', modelId: 'gpt-5-codex' },
+      newChatDraft: {
+        projectId: null,
+        baseBranch: null,
+        isolationMode: 'shared_tree',
+        engineType: 'acp:codex',
+        modelId: 'gpt-5-codex',
+        reasoningEffort: 'default',
+        acpConfigOptions: { reasoning: 'high' }
+      }
+    }));
+    await store.scanLocalAcpAgents({ persistAutoProbe: false });
+    expect(store.getSnapshot().newChatDraft?.engineType).toBe('acp:codex');
+    expect(store.getSnapshot().newChatDraft?.acpConfigOptions).toEqual({ reasoning: 'high' });
+
+    internal.setState((prev) => ({
+      ...prev,
+      acpAgents: makeAcpAgents({ 'claude-code': { enabled: true, available: true }, codex: { enabled: false, available: false } }),
+      lastSelectedEngine: { engineType: 'acp:claude-code', modelId: 'claude-sonnet-4-6' }
+    }));
+    await store.scanLocalAcpAgents({ persistAutoProbe: false });
+    expect(store.getSnapshot().newChatDraft?.engineType).toBe('acp:claude-code');
+    expect(store.getSnapshot().newChatDraft?.acpConfigOptions).toBeUndefined();
+    store.dispose();
+
+    // 6. P1-6: Case-insensitive user-facing copy sweep across live-sync-slice, providers-fetch-models, rpc-transport, sse-stream
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const auditedFiles = [
+      'state/slices/live-sync-slice.ts',
+      'state/slices/providers-fetch-models.ts',
+      'services/daemon/rpc-transport.ts',
+      'services/daemon/sse-stream.ts'
+    ];
+    for (const rel of auditedFiles) {
+      const src = readFileSync(resolve(srcRoot, rel), 'utf8');
+      const userFacingStrings = [
+        ...src.matchAll(/(?:statusBanner:\s*|throw new Error\(|throw await buildDaemonHttpError\([^,]+,\s*|throw new DaemonRpcError\([^,]+,\s*|reason:\s*)([`'"])([\s\S]*?)\1/g)
+      ].map((match) => match[2] ?? '');
+      for (const literal of userFacingStrings) {
+        expect(literal, `${rel}: "${literal}"`).not.toMatch(/daemon|sweet[- ]?spot/i);
+      }
+    }
+    const sseSrc = readFileSync(resolve(srcRoot, 'services/daemon/sse-stream.ts'), 'utf8');
+    expect(sseSrc).not.toMatch(/Daemon SSE|from daemon/i);
+    const rpcSrc = readFileSync(resolve(srcRoot, 'services/daemon/rpc-transport.ts'), 'utf8');
+    expect(rpcSrc).not.toMatch(/Daemon RPC|from daemon/i);
   });
 });
