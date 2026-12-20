@@ -23,6 +23,7 @@ import { StageOverlays } from './components/chat-stage/StageOverlays';
 import { ProjectSettingsDialog } from './components/ProjectSettingsDialog';
 import {
   buildOrderedLocalAgentItems,
+  formatCompactModelLabel,
   formatUnifiedSwitcherTriggerLabel,
   groupDirectModelsByProvider
 } from './components/chat/composer/engine-switcher-model';
@@ -42,7 +43,10 @@ import { DaemonGatewayClient } from './services/daemon-client';
 import { createDemoWorkbenchSnapshot } from './state/demo-fixtures';
 import { defaultAcpAgentDescriptors } from './state/helpers/provider-defaults';
 import { persistedItemsToChatMessages } from './state/helpers/message-hydration';
-import { mergeOptimisticAcpConfigOptions } from './state/slices/acp-scan-ops';
+import {
+  mergeOptimisticAcpConfigOptions,
+  runPostBootstrapConvergence
+} from './state/slices/acp-scan-ops';
 import { deriveAcpAgentHealth } from './state/slices/acp-slice';
 import { sanitizeDraftState } from './state/snapshot/sanitizers';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
@@ -3035,8 +3039,10 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       const m2P = new Promise<{ agent: AcpAgentDescriptor }>((res) => { resolveM2 = res; });
       let resolveStaleList!: (v: { agents: AcpAgentDescriptor[] }) => void;
       const staleListP = new Promise<{ agents: AcpAgentDescriptor[] }>((res) => { resolveStaleList = res; });
-      const r18ListSpy = vi.fn(async () => ({ agents: [...makeAcpAgents(), fifoCustomB] }))
-        .mockImplementationOnce(async () => staleListP);
+      let m2Settled = false;
+      const r18ListSpy = vi.fn(async () => ({
+        agents: m2Settled ? [...makeAcpAgents(), fifoCustomB] : makeAcpAgents()
+      })).mockImplementationOnce(async () => staleListP);
 
       r18Internal.setState((prev) => ({
         ...prev,
@@ -3067,17 +3073,163 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
           r18Store.configureAcpAgent({ id: 'bad-fail', presetId: 'custom', command: 'bad-cli', enabled: true })
         ).rejects.toThrow(/EPERM/);
       }
-      // M3 bumped epoch (invalidating staleListP) and flushed pendingConvergentAcpRefresh -> refresh #2 launched
+      // M3 bumped epoch (invalidating staleListP) and flushed pendingConvergentAcpRefresh -> refresh #2 launched (converging M1)
       expect(r18ListSpy).toHaveBeenCalledTimes(2);
       resolveStaleList({ agents: [...makeAcpAgents(), fifoCustomA] });
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
       expect(r18Store.getSnapshot().acpAgents.some((a) => a.id === 'custom-a')).toBe(false);
-      expect(r18Store.getSnapshot().acpAgents.some((a) => a.id === 'custom-b')).toBe(true);
+      // Now settle M2 -> superseded M2 triggers refresh #3 returning `[builtin, custom-b]`
+      m2Settled = true;
       resolveM2({ agent: fifoCustomB });
       await m2Call;
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(r18ListSpy).toHaveBeenCalledTimes(3);
+      expect(r18Store.getSnapshot().acpAgents.some((a) => a.id === 'custom-a')).toBe(false);
+      expect(r18Store.getSnapshot().acpAgents.some((a) => a.id === 'custom-b')).toBe(true);
       r18Store.dispose();
     }
+
+    // 16. R19 P0-2 + P1-2 + P2-1: Prototype-key immunity across Desktop UI/state helpers, Option B `probeNow: true` convergent refresh on epoch mismatch, and `computeThreadHandoffDisplay` inheriting `prevModel` for same-engine messages lacking `modelId`
+    // 16a. Prototype keys (`constructor`, `toString`, `valueOf`) never crash or return Function across Desktop helpers
+    const protoStore = new WorkbenchStore();
+    for (const pk of ['constructor', 'toString', 'valueOf'] as const) {
+      expect(formatCompactModelLabel(pk)).toBe(pk);
+      const triggerMeta = formatUnifiedSwitcherTriggerLabel({
+        locale: 'en',
+        effectiveEngineType: 'native',
+        effectiveModelId: pk,
+        localAgents: [],
+        acpAgents: makeAcpAgents(),
+        enabledModels: [],
+        models: []
+      });
+      expect(typeof triggerMeta.label).toBe('string');
+      expect(triggerMeta.label).toBe(pk);
+      const handoffProto = computeThreadHandoffDisplay({
+        messages: [
+          {
+            id: `m-proto-${pk}`,
+            projectId: 'p-proto',
+            agentId: 'ag-proto',
+            role: 'assistant',
+            kind: 'chat',
+            turn: 1,
+            text: 'hi',
+            originEngineType: 'native',
+            modelId: pk,
+            createdAt: 100
+          }
+        ],
+        locale: 'en',
+        activeAgentEngineType: 'native',
+        activeAgentModelId: pk,
+        enabledModels: [],
+        models: []
+      });
+      expect(handoffProto.attributionLabelByMsgId.get(`m-proto-${pk}`)).toBe(pk);
+      const orderedProto = buildOrderedLocalAgentItems({
+        locale: 'en',
+        acpAgents: [
+          {
+            ...freshCustomDesc,
+            id: pk,
+            engineType: `acp:custom:${pk}` as AcpAgentDescriptor['engineType'],
+            displayName: pk
+          }
+        ],
+        acpHealthById: {},
+        enabledBridges: [],
+        activeEngineType: 'native',
+        activeModelId: 'gpt-5'
+      });
+      expect(orderedProto.find((item) => item.id === pk)?.status).toBe('available');
+      const groupedProto = groupDirectModelsByProvider(
+        [makeDirectModel({ provider: 'openai-compat', providerId: pk, modelId: 'm1', displayName: 'M1' })],
+        'en'
+      );
+      expect(groupedProto[0]?.label).toBe(pk.toLowerCase());
+      expect(protoStore.getAcpAgentHealth(pk)).toBeUndefined();
+    }
+    protoStore.dispose();
+
+    // 16b. P1-2: `runPostBootstrapConvergence` & `refreshAcpAgents({ probeNow: true })` trigger convergent `listAcpAgents({ probeNow: false })` when epoch advances mid-probe
+    for (const probeTrigger of ['post_bootstrap', 'refresh_probe_now'] as const) {
+      const p12Store = new WorkbenchStore();
+      const p12Internal = p12Store as unknown as {
+        setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+        client: unknown;
+        ctx: Parameters<typeof runPostBootstrapConvergence>[0];
+      };
+      const probedDsh: AcpAgentDescriptor = {
+        ...makeAcpAgents().find((a) => a.id === 'dsh')!,
+        enabled: true,
+        available: true,
+        healthStatus: 'ready',
+        discoveredModels: [{ modelId: 'deepseek-v3.2', name: 'DeepSeek V3.2' }]
+      };
+      const customX: AcpAgentDescriptor = {
+        ...freshCustomDesc,
+        id: 'custom-x',
+        engineType: 'acp:custom:custom-x',
+        displayName: 'Custom X'
+      };
+      const convergedAgents = [...makeAcpAgents().map((a) => (a.id === 'dsh' ? probedDsh : a)), customX];
+      let resolveProbeList!: (v: { agents: AcpAgentDescriptor[] }) => void;
+      const probeListP = new Promise<{ agents: AcpAgentDescriptor[] }>((res) => { resolveProbeList = res; });
+      const p12ListSpy = vi.fn(async (params?: { probeNow?: boolean }) =>
+        params?.probeNow ? probeListP : { agents: convergedAgents }
+      );
+      p12Internal.setState((prev) => ({ ...prev, connectionMode: 'live', acpAgents: makeAcpAgents() }));
+      p12Internal.client = {
+        listAcpAgents: p12ListSpy,
+        configureAcpAgent: vi.fn(async () => ({ agent: customX }))
+      };
+
+      const pendingProbe =
+        probeTrigger === 'post_bootstrap'
+          ? (runPostBootstrapConvergence(p12Internal.ctx, {
+              autoProbeLocalAcpOnBoot: true,
+              cloudAutoSync: false,
+              syncNow: async () => {}
+            }),
+            Promise.resolve())
+          : p12Store.refreshAcpAgents({ probeNow: true });
+      await p12Store.configureAcpAgent({ id: 'custom-x', presetId: 'custom', command: 'x-cli', enabled: true });
+      resolveProbeList({ agents: makeAcpAgents().map((a) => (a.id === 'dsh' ? probedDsh : a)) });
+      await pendingProbe;
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(p12ListSpy).toHaveBeenCalledWith({ probeNow: true });
+      expect(p12ListSpy).toHaveBeenCalledWith({ probeNow: false });
+      expect(p12Store.getSnapshot().acpAgents.some((a) => a.id === 'custom-x')).toBe(true);
+      expect(p12Store.getSnapshot().acpAgents.find((a) => a.id === 'dsh')?.discoveredModels?.[0]?.modelId).toBe(
+        'deepseek-v3.2'
+      );
+      p12Store.dispose();
+    }
+
+    // 16c. P2-1: `computeThreadHandoffDisplay` inherits `prevModel` for older same-engine assistant messages lacking `modelId` (no phantom model-switch divider when active Composer model changed!)
+    const legacyHandoff = computeThreadHandoffDisplay({
+      messages: [
+        { id: 'u1', projectId: 'p1', agentId: 'a1', role: 'user', kind: 'chat', turn: 1, text: 'q1', createdAt: 10 },
+        { id: 'as1', projectId: 'p1', agentId: 'a1', role: 'assistant', kind: 'chat', turn: 1, text: 'ans1', originEngineType: 'native', modelId: 'gpt-4.1', createdAt: 11 },
+        { id: 'u2', projectId: 'p1', agentId: 'a1', role: 'user', kind: 'chat', turn: 2, text: 'q2', createdAt: 12 },
+        { id: 'as2', projectId: 'p1', agentId: 'a1', role: 'assistant', kind: 'chat', turn: 2, text: 'ans2', originEngineType: 'native', createdAt: 13 }
+      ],
+      locale: 'en',
+      activeAgentEngineType: 'native',
+      activeAgentModelId: 'gpt-5',
+      enabledModels: directModels,
+      models: []
+    });
+    expect(legacyHandoff.dividerBeforeMsgId.size).toBe(0);
+    expect(legacyHandoff.attributionLabelByMsgId.get('as2')).toBe(
+      legacyHandoff.attributionLabelByMsgId.get('as1')
+    );
   });
 });

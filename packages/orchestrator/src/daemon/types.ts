@@ -154,7 +154,9 @@ const PROVIDER_ACCOUNT_LABELS: Readonly<Record<string, string>> = {
 };
 
 export function formatProviderAccountLabel(accountId: string): string {
-  return PROVIDER_ACCOUNT_LABELS[accountId] ?? accountId;
+  return Object.hasOwn(PROVIDER_ACCOUNT_LABELS, accountId)
+    ? PROVIDER_ACCOUNT_LABELS[accountId]!
+    : accountId;
 }
 
 export function parsePort(raw: string | undefined): number {

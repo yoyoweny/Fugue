@@ -7,6 +7,7 @@ import { CANONICAL_ACCOUNTS, type VaultData } from './types.js';
 import { normalizeProviderId } from './validators.js';
 import {
   buildAccountStatus,
+  ownRecordValue,
   resolveRawCredentialFromVault,
   type VaultEnv
 } from './vault-resolver.js';
@@ -46,7 +47,7 @@ export function resolveRawCredentialByAccountIdFromVault(
   if (!normalizedId) {
     return undefined;
   }
-  const directAccount = vault.accounts[normalizedId];
+  const directAccount = ownRecordValue(vault.accounts, normalizedId);
   if (directAccount) {
     return {
       apiKey: directAccount.apiKey,

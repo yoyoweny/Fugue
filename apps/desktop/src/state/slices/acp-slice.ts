@@ -43,7 +43,9 @@ export function getAcpAgentHealth(
     return undefined;
   }
   const state = ctx.getState();
-  const direct = state.acpHealthById[clean];
+  const direct = Object.hasOwn(state.acpHealthById, clean)
+    ? state.acpHealthById[clean]
+    : undefined;
   if (direct) {
     return direct;
   }
@@ -59,7 +61,9 @@ export async function refreshAcpAgents(
   if (state.connectionMode === 'live' && client) {
     const startEpoch = ctx.getAcpMutationEpoch();
     const res = await client.listAcpAgents(params);
-    if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== startEpoch) {
+    if (ctx.isDisposed()) return ctx.getState().acpAgents;
+    if (ctx.getAcpMutationEpoch() !== startEpoch) {
+      if (params?.probeNow === true) scheduleConvergentAcpRefresh(ctx);
       return ctx.getState().acpAgents;
     }
     const next =

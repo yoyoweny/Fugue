@@ -221,7 +221,7 @@ export function createNodeIpcBrowserBridgeDriver(options?: {
     unsubscribe();
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error('Daemon shutting down.'));
+      entry.reject(new Error('Local engine shutting down.'));
     }
     pending.clear();
   };

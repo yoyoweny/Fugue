@@ -274,7 +274,10 @@ export function persistAgentAcpConfigOptions(
     return {
       ...base,
       options: base.options.map((choice) => ({ ...choice })),
-      currentValue: acpConfigOptions[opt.id] ?? opt.currentValue ?? base.currentValue
+      currentValue:
+        (Object.hasOwn(acpConfigOptions, opt.id) ? acpConfigOptions[opt.id] : undefined) ??
+        opt.currentValue ??
+        base.currentValue
     };
   });
   const existingIds = new Set(mergedOptions.map((opt) => opt.id));

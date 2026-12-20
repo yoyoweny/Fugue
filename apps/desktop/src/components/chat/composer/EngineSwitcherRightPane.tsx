@@ -189,7 +189,7 @@ export function EngineSwitcherRightPane({
                     {previewLocalAgent.configOptions.map((opt) => {
                       const currentVal =
                         effectiveEngineType === previewLocalAgent.key
-                          ? (activeAcpConfigOptions?.[opt.id] ?? opt.currentValue)
+                          ? ((activeAcpConfigOptions && Object.hasOwn(activeAcpConfigOptions, opt.id) ? activeAcpConfigOptions[opt.id] : undefined) ?? opt.currentValue)
                           : opt.currentValue;
                       const targetModelId =
                         previewLocalAgent.defaultModel ||

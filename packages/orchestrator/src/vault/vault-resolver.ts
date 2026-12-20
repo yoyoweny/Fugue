@@ -24,27 +24,34 @@ import {
 
 export type VaultEnv = Readonly<Record<string, string | undefined>>;
 
+export function ownRecordValue<T>(
+  record: Readonly<Record<string, T>> | undefined,
+  key: string
+): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 export function locateVaultEntryForMutation(
   data: VaultData,
   provider: ProviderFamily,
   providerId: string | undefined
 ): { credential: Credential; fromLegacy: boolean } | undefined {
   if (providerId && provider === 'openai-compat') {
-    const direct = data.accounts[providerId];
+    const direct = ownRecordValue(data.accounts, providerId);
     if (direct) {
       return { credential: direct, fromLegacy: false };
     }
-    const legacy = data.families['openai-compat'];
+    const legacy = ownRecordValue(data.families, 'openai-compat');
     if (legacy && legacyOpenAiCompatMatchesAccount(legacy, providerId, undefined, true)) {
       return { credential: legacy, fromLegacy: true };
     }
     return undefined;
   }
   if (providerId) {
-    const direct = data.accounts[providerId] ?? data.families[provider];
+    const direct = ownRecordValue(data.accounts, providerId) ?? ownRecordValue(data.families, provider);
     return direct ? { credential: direct, fromLegacy: false } : undefined;
   }
-  const familyEntry = data.families[provider];
+  const familyEntry = ownRecordValue(data.families, provider);
   return familyEntry ? { credential: familyEntry, fromLegacy: false } : undefined;
 }
 
@@ -56,14 +63,14 @@ export function lookupAccountVaultEntryWithOrigin(
   strictDisplay = false
 ): { credential: Credential; fromLegacy: boolean } | undefined {
   if (provider === 'anthropic' || provider === 'gemini') {
-    const direct = vault.accounts[accountId] ?? vault.families[provider];
+    const direct = ownRecordValue(vault.accounts, accountId) ?? ownRecordValue(vault.families, provider);
     return direct ? { credential: direct, fromLegacy: false } : undefined;
   }
-  const direct = vault.accounts[accountId];
+  const direct = ownRecordValue(vault.accounts, accountId);
   if (direct) {
     return { credential: direct, fromLegacy: direct.isLegacy === true };
   }
-  const legacy = vault.families['openai-compat'];
+  const legacy = ownRecordValue(vault.families, 'openai-compat');
   if (legacy && legacyOpenAiCompatMatchesAccount(legacy, accountId, modelBaseUrl, strictDisplay)) {
     return { credential: legacy, fromLegacy: true };
   }
@@ -88,7 +95,7 @@ export function envKey(
   if (provider === 'gemini') return env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim();
 
   // Only family-level lookups scan all dialects. Models retain the daemon's OpenAI fallback.
-  const specific = dialect ? DIALECT_KEYS[dialect] : undefined;
+  const specific = dialect ? ownRecordValue(DIALECT_KEYS, dialect) : undefined;
   const names = dialect
     ? [...(specific ? [specific] : []), 'OPENAI_API_KEY']
     : ['OPENAI_API_KEY', ...Object.values(DIALECT_KEYS)];
@@ -127,7 +134,7 @@ export function envKeyForAccount(
     );
   }
   if (dialect) {
-    const specific = DIALECT_KEYS[dialect];
+    const specific = ownRecordValue(DIALECT_KEYS, dialect);
     if (specific && env[specific]?.trim()) {
       return env[specific]?.trim();
     }
@@ -141,7 +148,7 @@ export function buildProviderStatus(
   vaultState: ProviderVaultState,
   provider: ProviderFamily
 ): ProviderCredentialStatus {
-  const saved = vault.families[provider];
+  const saved = ownRecordValue(vault.families, provider);
   const key = saved?.apiKey ?? envKey(env, provider);
   const nonHealthyState =
     vaultState === 'locked' || vaultState === 'corrupt' ? { vaultState } : {};
@@ -214,7 +221,7 @@ export function resolveFamilyAuth(
   provider: ProviderFamily,
   dialect?: ModelProfile['dialect']
 ): ResolvedProviderAuth | undefined {
-  const saved = vault.families[provider];
+  const saved = ownRecordValue(vault.families, provider);
   const key = saved?.apiKey ?? envKey(env, provider, dialect);
   if (!key) return undefined;
   return {
@@ -269,7 +276,7 @@ export function resolveRawCredentialFromVault(
     return undefined;
   }
 
-  const saved = vault.families[verified];
+  const saved = ownRecordValue(vault.families, verified);
   const apiKey = saved?.apiKey ?? envKey(env, verified);
   if (!apiKey) {
     return undefined;
@@ -312,10 +319,10 @@ export function exportSyncCredentialsFromVault(vault: VaultData): {
     };
   }
   for (const provider of PROVIDERS) {
-    const fam = vault.families[provider];
-    if (fam && !accounts[provider]) {
+    const fam = ownRecordValue(vault.families, provider);
+    if (fam && !Object.hasOwn(accounts, provider)) {
       const canonicalId = provider === 'openai-compat' ? 'openai' : provider;
-      if (!accounts[canonicalId]) {
+      if (!Object.hasOwn(accounts, canonicalId)) {
         accounts[canonicalId] = {
           provider,
           apiKey: fam.apiKey,

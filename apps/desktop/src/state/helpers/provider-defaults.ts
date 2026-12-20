@@ -141,7 +141,7 @@ export function defaultAcpAgentDescriptors(): AcpAgentDescriptor[] {
       presetId: 'opencode',
       id: 'opencode',
       displayName: 'OpenCode',
-      description: 'Connect your local OpenCode agent directly over ACP.',
+      description: 'Connect your local OpenCode CLI agent directly with no API key.',
       enabled: false,
       available: false,
       command: 'opencode',

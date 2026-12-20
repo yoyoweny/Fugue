@@ -112,7 +112,7 @@ export function formatCompactModelLabel(modelId: string): string {
     'deepseek-reasoner': 'DeepSeek R1',
     'deepseek-chat': 'DeepSeek V3'
   };
-  return known[clean] ?? clean;
+  return Object.hasOwn(known, clean) ? known[clean]! : clean;
 }
 
 /**
@@ -166,8 +166,8 @@ export function buildOrderedLocalAgentItems(params: {
 
     const id = desc?.id ?? preset?.id ?? engineType;
     const health =
-      acpHealthById?.[id] ??
-      acpHealthById?.[engineType] ??
+      (acpHealthById && Object.hasOwn(acpHealthById, id) ? acpHealthById[id] : undefined) ??
+      (acpHealthById && Object.hasOwn(acpHealthById, engineType) ? acpHealthById[engineType] : undefined) ??
       (desc ? deriveAcpAgentHealth(desc) : undefined);
     const status: AcpPresetHealthStatus = health?.status ?? (desc?.available ? 'available' : 'disabled');
     const ready = Boolean(desc?.enabled && desc?.available);
@@ -279,7 +279,9 @@ export function groupDirectModelsByProvider(
   }
 
   return order.map((groupId) => {
-    const meta = PROVIDER_GROUP_LABELS[groupId];
+    const meta = Object.hasOwn(PROVIDER_GROUP_LABELS, groupId)
+      ? PROVIDER_GROUP_LABELS[groupId]
+      : undefined;
     return {
       groupId,
       label: meta ? (locale === 'zh-CN' ? meta.zh : meta.en) : groupId,

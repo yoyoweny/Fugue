@@ -8,7 +8,7 @@ import {
   validateAndNormalizeBaseUrl,
   validateCredential
 } from './validators.js';
-import { locateVaultEntryForMutation } from './vault-resolver.js';
+import { locateVaultEntryForMutation, ownRecordValue } from './vault-resolver.js';
 
 export function applySetCredential(
   draft: VaultData,
@@ -18,7 +18,7 @@ export function applySetCredential(
 ): boolean {
   if (providerId && provider === 'openai-compat') {
     draft.accounts[providerId] = { provider, ...credential };
-    const legacy = draft.families['openai-compat'];
+    const legacy = ownRecordValue(draft.families, 'openai-compat');
     if (
       legacy &&
       (legacyOpenAiCompatMatchesAccount(legacy, providerId, undefined, true) ||
@@ -30,7 +30,7 @@ export function applySetCredential(
     draft.families[provider] = credential;
     if (providerId && providerId !== provider) {
       draft.accounts[providerId] = { provider, ...credential };
-    } else if (providerId === provider && draft.accounts[providerId]) {
+    } else if (providerId === provider && Object.hasOwn(draft.accounts, providerId)) {
       draft.accounts[providerId] = { provider, ...credential };
     }
   }
@@ -68,7 +68,7 @@ export function applyUpdateAccountBaseUrl(
     }
   } else {
     draft.families[verifiedProvider] = updated;
-    if (normalizedId && (normalizedId !== verifiedProvider || draft.accounts[normalizedId])) {
+    if (normalizedId && (normalizedId !== verifiedProvider || Object.hasOwn(draft.accounts, normalizedId))) {
       draft.accounts[normalizedId] = { provider: verifiedProvider, ...updated };
     }
   }
@@ -98,10 +98,10 @@ export function applyMarkAccountVerified(
       delete draft.families['openai-compat'];
     }
   } else {
-    if (draft.families[verifiedProvider]) {
+    if (Object.hasOwn(draft.families, verifiedProvider)) {
       draft.families[verifiedProvider] = updated;
     }
-    if (normalizedId && draft.accounts[normalizedId]) {
+    if (normalizedId && Object.hasOwn(draft.accounts, normalizedId)) {
       draft.accounts[normalizedId] = { provider: verifiedProvider, ...updated };
     }
   }
@@ -134,10 +134,10 @@ export function applyMarkAccountInvalid(
       draft.accounts[normalizedId] = { provider: verifiedProvider, ...updated };
     }
   } else {
-    if (draft.families[verifiedProvider]) {
+    if (Object.hasOwn(draft.families, verifiedProvider)) {
       draft.families[verifiedProvider] = updated;
     }
-    if (normalizedId && draft.accounts[normalizedId]) {
+    if (normalizedId && Object.hasOwn(draft.accounts, normalizedId)) {
       draft.accounts[normalizedId] = { provider: verifiedProvider, ...updated };
     }
   }
@@ -184,7 +184,7 @@ export function applyImportSyncCredentials(
       const rec = entry as Record<string, unknown>;
       const provider = requireProvider(rec.provider ?? 'openai-compat');
       const cred = validateCredential(rec, provider, true);
-      const existing = draft.accounts[accountId];
+      const existing = ownRecordValue(draft.accounts, accountId);
       if (
         !existing ||
         existing.apiKey !== cred.apiKey ||

@@ -159,10 +159,10 @@ export function McpSettingsPanel({
 
   return (
     <div className="flex flex-col gap-9">
-      {/* Group 1: Configured Servers */}
+      {/* Group 1: Configured Extensions */}
       <div className="flex flex-col">
         <div className={FLAT_SECTION_HEADING_CLASS}>
-          {zh ? '已配置服务' : 'Configured Servers'}
+          {zh ? '已配置扩展工具' : 'Configured Extensions'}
         </div>
         <div>
           {effectiveMcpServers.length === 0 ? (

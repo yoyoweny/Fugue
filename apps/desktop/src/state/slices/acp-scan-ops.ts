@@ -81,7 +81,9 @@ export function mergeOptimisticAcpConfigOptions(params: {
 }): Record<string, AcpSessionHandleState> {
   const { prevHandles, acpAgents, agentId, engineType, patchOptions } = params;
   const currentHandle =
-    prevHandles[agentId]?.engineType === engineType ? prevHandles[agentId] : undefined;
+    Object.hasOwn(prevHandles, agentId) && prevHandles[agentId]?.engineType === engineType
+      ? prevHandles[agentId]
+      : undefined;
   const descriptor = acpAgents.find((a) => a.engineType === engineType);
   const discoveredById = new Map(
     (descriptor?.discoveredConfigOptions ?? []).map((opt) => [opt.id, opt])
@@ -97,7 +99,7 @@ export function mergeOptimisticAcpConfigOptions(params: {
     return {
       ...base,
       options: base.options.map((c) => ({ ...c })),
-      currentValue: patchOptions[opt.id] ?? opt.currentValue ?? base.currentValue
+      currentValue: (Object.hasOwn(patchOptions, opt.id) ? patchOptions[opt.id] : undefined) ?? opt.currentValue ?? base.currentValue
     };
   });
   const seenIds = new Set(mergedOpts.map((opt) => opt.id));
@@ -182,14 +184,12 @@ export function runPostBootstrapConvergence(
     void client
       .listAcpAgents({ probeNow: true })
       .then((refreshed) => {
-        if (
-          ctx.isDisposed() ||
-          ctx.getAcpMutationEpoch() !== startEpoch ||
-          !Array.isArray(refreshed?.agents) ||
-          refreshed.agents.length === 0
-        ) {
+        if (ctx.isDisposed()) return;
+        if (ctx.getAcpMutationEpoch() !== startEpoch) {
+          scheduleConvergentAcpRefresh(ctx);
           return;
         }
+        if (!Array.isArray(refreshed?.agents) || refreshed.agents.length === 0) return;
         ctx.setState((prev) => ({
           ...prev,
           acpAgents: refreshed.agents,

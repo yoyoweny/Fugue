@@ -30,7 +30,7 @@ function toMcpServerConfig(
     const command = item.command?.trim() ?? '';
     if (command.length === 0) {
       throw new OrchestratorValidationError(
-        `MCP stdio server "${item.name}" requires a non-empty command.`
+        `Extension (MCP) "${item.name}" requires a non-empty command.`
       );
     }
     return {
@@ -48,7 +48,7 @@ function toMcpServerConfig(
   const url = item.url?.trim() ?? '';
   if (url.length === 0) {
     throw new OrchestratorValidationError(
-      `MCP HTTP server "${item.name}" requires a non-empty url.`
+      `Extension (MCP) "${item.name}" requires a non-empty url.`
     );
   }
   return {

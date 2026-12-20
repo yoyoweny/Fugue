@@ -26,7 +26,9 @@ export function resolveAcpHealth(options: {
   const { acpHealthById, id, presetId, engineType, displayName, command, descriptor } = options;
 
   if (acpHealthById) {
-    const direct = acpHealthById[id] ?? acpHealthById[engineType];
+    const direct =
+      (Object.hasOwn(acpHealthById, id) ? acpHealthById[id] : undefined) ??
+      (Object.hasOwn(acpHealthById, engineType) ? acpHealthById[engineType] : undefined);
     if (direct) {
       return direct;
     }

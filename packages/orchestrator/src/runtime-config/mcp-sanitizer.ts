@@ -58,14 +58,14 @@ export function sanitizeMcpServerConfigInput(
 ): McpServerConfigItem {
   const name = typeof input.name === 'string' ? input.name.trim() : '';
   if (name.length === 0) {
-    throw new OrchestratorValidationError('MCP server "name" must be a non-empty string.');
+    throw new OrchestratorValidationError('Extension (MCP) "name" must be a non-empty string.');
   }
   if (
     typeof input.transport !== 'string' ||
     !VALID_MCP_TRANSPORTS.has(input.transport as McpServerTransport)
   ) {
     throw new OrchestratorValidationError(
-      `MCP server "transport" must be stdio|http, got "${String(input.transport)}".`
+      `Extension (MCP) "transport" must be stdio|http, got "${String(input.transport)}".`
     );
   }
   const transport = input.transport as McpServerTransport;
@@ -76,7 +76,7 @@ export function sanitizeMcpServerConfigInput(
   const id = rawId && rawId.length > 0 ? rawId : generateMcpServerId(name);
   if (!/^[a-zA-Z0-9._-]+$/.test(id)) {
     throw new OrchestratorValidationError(
-      `MCP server "id" contains unsupported characters: "${id}".`
+      `Extension (MCP) "id" contains unsupported characters: "${id}".`
     );
   }
   const enabled = typeof input.enabled === 'boolean' ? input.enabled : true;
@@ -85,7 +85,7 @@ export function sanitizeMcpServerConfigInput(
     const command = typeof input.command === 'string' ? input.command.trim() : '';
     if (command.length === 0) {
       throw new OrchestratorValidationError(
-        'MCP stdio server requires a non-empty "command" string.'
+        'Extension (MCP) stdio transport requires a non-empty "command" string.'
       );
     }
     const args = Array.isArray(input.args)
@@ -106,17 +106,17 @@ export function sanitizeMcpServerConfigInput(
 
   const rawUrl = typeof input.url === 'string' ? input.url.trim() : '';
   if (rawUrl.length === 0) {
-    throw new OrchestratorValidationError('MCP http server requires a non-empty "url" string.');
+    throw new OrchestratorValidationError('Extension (MCP) HTTP transport requires a non-empty "url" string.');
   }
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(rawUrl);
   } catch {
-    throw new OrchestratorValidationError(`Invalid MCP http server URL: "${rawUrl}".`);
+    throw new OrchestratorValidationError(`Invalid Extension (MCP) HTTP URL: "${rawUrl}".`);
   }
   if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
     throw new OrchestratorValidationError(
-      `MCP http server URL must use http:// or https://, got "${parsedUrl.protocol}".`
+      `Extension (MCP) HTTP URL must use http:// or https://, got "${parsedUrl.protocol}".`
     );
   }
   const headers = sanitizeMcpHeaders(input.headers);

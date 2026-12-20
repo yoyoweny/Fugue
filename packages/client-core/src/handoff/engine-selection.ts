@@ -72,7 +72,9 @@ export function getEngineDisplayName(engineType?: MessageOriginEngineType): stri
   if (!engineType) {
     return 'Direct API';
   }
-  const known = ENGINE_DISPLAY_NAMES[engineType];
+  const known = Object.hasOwn(ENGINE_DISPLAY_NAMES, engineType)
+    ? ENGINE_DISPLAY_NAMES[engineType]
+    : undefined;
   if (known) {
     return known;
   }

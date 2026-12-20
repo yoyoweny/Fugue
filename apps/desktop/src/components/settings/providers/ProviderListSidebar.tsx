@@ -108,7 +108,10 @@ export function ProviderListSidebar({
               const badge = getAcpHealthBadgeMeta(health, locale);
               const showBadge =
                 health.status !== 'disabled' ||
-                Boolean(acpHealthById?.[preset.id] || acpHealthById?.[preset.engineType]);
+                Boolean(
+                  (acpHealthById && Object.hasOwn(acpHealthById, preset.id) && acpHealthById[preset.id]) ||
+                    (acpHealthById && Object.hasOwn(acpHealthById, preset.engineType) && acpHealthById[preset.engineType])
+                );
 
               return (
                 <button

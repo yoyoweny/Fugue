@@ -156,7 +156,10 @@ export async function applyIncomingLwwItem(
     if (deleted) {
       delete meta.itemDigests[composite];
     } else {
-      const exported = ctx.providerVault.exportSyncCredentials().accounts[normalizedItemKey];
+      const exportedAccounts = ctx.providerVault.exportSyncCredentials().accounts;
+      const exported = Object.hasOwn(exportedAccounts, normalizedItemKey)
+        ? exportedAccounts[normalizedItemKey]
+        : undefined;
       meta.itemDigests[composite] = computePayloadDigest(exported ?? payload);
     }
     ctx.onProviderCredentialSynced?.(normalizedItemKey, deleted);
@@ -233,7 +236,8 @@ async function applyRemoteProviderItem(
   } catch {
     return false;
   }
-  return Boolean(ctx.providerVault.exportSyncCredentials().accounts[accountId]);
+  const exportedAccounts = ctx.providerVault.exportSyncCredentials().accounts;
+  return Object.hasOwn(exportedAccounts, accountId) && Boolean(exportedAccounts[accountId]);
 }
 
 async function applyRemoteModelItem(

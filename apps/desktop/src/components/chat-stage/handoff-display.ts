@@ -138,7 +138,13 @@ export function computeThreadHandoffDisplay(params: {
         : msg.modelId && msg.modelId.startsWith('acp:')
           ? (msg.modelId as AgentEngineType)
           : (prevEngine ?? activeAgentEngineType ?? 'native');
-    const resolvedModelId = (msg.modelId ?? activeAgentModelId ?? '').trim();
+    const sameEngineAsPrev = prevEngine !== undefined && prevEngine === inferredEngine;
+    const resolvedModelId = (
+      msg.modelId ??
+      (sameEngineAsPrev ? prevModel : undefined) ??
+      activeAgentModelId ??
+      ''
+    ).trim();
 
     const attribution = formatDiffAttributionLabel({
       engine: inferredEngine,

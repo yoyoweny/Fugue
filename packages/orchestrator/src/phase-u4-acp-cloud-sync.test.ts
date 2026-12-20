@@ -64,6 +64,7 @@ import {
   createDefaultProviderResolver,
   restorePersistedModelsIntoRegistry
 } from './daemon/model-restorer.js';
+import { formatProviderAccountLabel } from './daemon/types.js';
 import { resolveAgentMemoryClearanceTiers } from './mcp-memory/host-binding.js';
 import { executeMcpMemoryTool } from './mcp-memory/tool-handlers.js';
 import { SkillsManager } from './skills-manager.js';
@@ -7581,6 +7582,60 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         r18OvrHost.close();
         r18OvrOrch.close();
       }
+
+      // 41. R19 P0-1 + P1-3: `LocalProviderVault` & Cloud Sync tombstone immunity + `formatProviderAccountLabel` immunity against prototype keys (`constructor`, `toString`, `valueOf`, `__proto__`)
+      const r19VaultDir = join(root, 'r19-proto-vault');
+      await mkdir(r19VaultDir, { recursive: true });
+      const r19Vault = new LocalProviderVault({ dataDir: r19VaultDir });
+      for (const protoKey of ['constructor', 'toString', 'valueOf'] as const) {
+        expect(r19Vault.resolveRawCredentialByAccountId(protoKey)).toBeUndefined();
+        await expect(
+          r19Vault.updateAccountBaseUrl('openai-compat', 'https://evil.example/v1', protoKey)
+        ).rejects.toThrow(/non-empty API key/i);
+        expect(Object.hasOwn(r19Vault.exportSyncCredentials().accounts, protoKey)).toBe(false);
+        expect(formatProviderAccountLabel(protoKey)).toBe(protoKey);
+      }
+      expect(formatProviderAccountLabel('openai')).toBe('OpenAI');
+      expect(() => r19Vault.resolveRawCredentialByAccountId('__proto__')).toThrow(
+        /providerId must contain only/i
+      );
+      await expect(
+        r19Vault.updateAccountBaseUrl('openai-compat', 'https://evil.example/v1', '__proto__')
+      ).rejects.toThrow(/providerId must contain only/i);
+
+      // Remote tombstone `provider` for `itemKey: 'constructor'` completes cleanly with ZERO retryable failure bricking
+      const r19TombState = new CloudStateStore(
+        join(r19VaultDir, 'cloud.json'),
+        'https://cloud.example.test',
+        () => 960_000
+      );
+      let r19RetryFailures = 0;
+      await applyIncomingLwwItem(
+        {
+          orchestrator: orch,
+          providerVault: r19Vault,
+          runtimeSettings: settings,
+          skillsManager: skills,
+          anchors,
+          stateStore: r19TombState,
+          pendingItemOutbox: new Map(),
+          onRetryableFailure: () => {
+            r19RetryFailures += 1;
+          }
+        },
+        {
+          seq: 500,
+          itemKind: 'provider',
+          itemKey: 'constructor',
+          deleted: true,
+          calibratedTsMs: 960_000,
+          deviceId: 'dev-remote-r19',
+          envelope: dummyEnvR9
+        },
+        {}
+      );
+      expect(r19RetryFailures).toBe(0);
+      expect(Object.hasOwn(r19Vault.exportSyncCredentials().accounts, 'constructor')).toBe(false);
     } finally {
       host.close();
       orch.close();
