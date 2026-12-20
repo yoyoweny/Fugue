@@ -141,10 +141,24 @@ export class CloudHttpClient {
     }
   }
 
+  private resolveRotatedOrFallback(session: CloudAuthSession, startEpoch: number): CloudAuthSession {
+    const live = this.safeGetCloudSession();
+    if (
+      !this.isClosedFn?.() &&
+      (!this.getAuthEpochFn || this.getAuthEpochFn() === startEpoch) &&
+      live &&
+      live.user?.userId === session.user?.userId &&
+      live.refreshToken !== session.refreshToken
+    ) {
+      return live;
+    }
+    return session;
+  }
+
   async tryRefreshSession(session: CloudAuthSession): Promise<CloudAuthSession> {
     const startEpoch = this.getAuthEpochFn?.() ?? 0;
     if (!this.isRefreshStillValid(session, startEpoch)) {
-      return session;
+      return this.resolveRotatedOrFallback(session, startEpoch);
     }
     try {
       const res = await this.fetchImpl(`${normalizeServerUrl(session.serverUrl)}/v1/auth/refresh`, {
@@ -159,18 +173,20 @@ export class CloudHttpClient {
         })
       });
       if (!res.ok || !this.isRefreshStillValid(session, startEpoch)) {
-        return session;
+        return this.resolveRotatedOrFallback(session, startEpoch);
       }
       const next = extractCloudAuthSession(await res.json(), session.serverUrl);
       if (!this.isRefreshStillValid(session, startEpoch)) {
-        return session;
+        return this.resolveRotatedOrFallback(session, startEpoch);
       }
       await this.providerVault.setCloudSession(next, {
         shouldProceed: () => this.isRefreshStillValid(session, startEpoch)
       });
-      return this.isRefreshStillValid(next, startEpoch) ? next : session;
+      return this.isRefreshStillValid(next, startEpoch)
+        ? next
+        : this.resolveRotatedOrFallback(session, startEpoch);
     } catch {
-      return session;
+      return this.resolveRotatedOrFallback(session, startEpoch);
     }
   }
 
@@ -284,13 +300,21 @@ export class CloudHttpClient {
     }
 
     const json = (await res.json()) as T;
-    if (isRecord(json) && typeof json.serverTimeMs === 'number') {
+    if (
+      isRecord(json) &&
+      typeof json.serverTimeMs === 'number' &&
+      !this.isClosedFn?.() &&
+      (!this.getAuthEpochFn || this.getAuthEpochFn() === startEpoch)
+    ) {
       this.stateStore.updateClockOffsetFromServerTime(json.serverTimeMs, t0 + (t1 - t0) / 2);
     }
     return json;
   }
 
   async calibrateClock(serverUrl?: string): Promise<number> {
+    const startEpoch = this.getAuthEpochFn?.() ?? 0;
+    const isStillCurrent = (): boolean =>
+      !this.isClosedFn?.() && (!this.getAuthEpochFn || this.getAuthEpochFn() === startEpoch);
     const t0 = this.nowFn();
     try {
       const res = await this.requestJson<CloudClockSyncResponse>({
@@ -300,14 +324,15 @@ export class CloudHttpClient {
         authenticated: Boolean(this.safeGetCloudSession())
       });
       const t1 = this.nowFn();
-      if (isRecord(res) && typeof res.serverTimeMs === 'number' && !this.isClosedFn?.()) {
+      if (isRecord(res) && typeof res.serverTimeMs === 'number' && isStillCurrent()) {
         const midpoint = t0 + (t1 - t0) / 2;
         this.stateStore.updateClockOffsetFromServerTime(res.serverTimeMs, midpoint);
         await this.stateStore.persistMetadata(
           (draft) => {
+            if (!isStillCurrent()) return;
             draft.clockOffsetMs = this.stateStore.getClockOffsetMs();
           },
-          { shouldProceed: () => !this.isClosedFn?.() }
+          { shouldProceed: isStillCurrent }
         );
       }
     } catch {

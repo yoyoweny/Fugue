@@ -1156,7 +1156,8 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       // Lone surrogate check (\uD800-\uDFFF unpaired)
       expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(planStr)).toBe(false);
 
-      // P1-5: Empty plan local clear emits deleted: true tombstone
+      // P1-5: Empty plan local clear (after prior plan was ACKed by server) emits deleted: true tombstone
+      cloudStateA.current.itemDigests[`conversation_plan:plan:${conv.agentId}`] = stagedPlan!.digest;
       storeA.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, {
         agentId: conv.agentId,
         steps: [],
@@ -11794,21 +11795,22 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         expect(r31ObsConn.getPendingOutboxCount()).toBe(0);
         expect(obsStateStore.current.itemDigests).toEqual({});
 
-        // Also test `clearOutboxOnLogin()` invalidates unpushed `itemDigests` so re-login + unlock pushes them!
+        // Also verify `clearOutboxOnLogin()` clears pending outbox WITHOUT wiping server-ACKed `itemDigests`
+        // (and since staging never mutates `itemDigests` before ACK, re-login + unlock pushes all unpushed changes cleanly!).
         const r31ObsEngine = (r31ObsConn as unknown as {
           syncEngine: { outbox: DeltaOutboxBuffers; clearOutboxOnLogin(): void };
         }).syncEngine;
         const planComp = `conversation_plan:plan:${r31ObsAgent.agentId}`;
-        obsStateStore.current.itemDigests[planComp] = 'stale-unpushed-digest';
         r31ObsEngine.outbox.pendingItemOutbox.set(planComp, {
           itemKind: 'conversation_plan',
           itemKey: `plan:${r31ObsAgent.agentId}`,
           calibratedTsMs: 1_362_210,
           deviceId: obsStateStore.getDeviceId(),
-          digest: 'stale-unpushed-digest',
+          digest: 'unpushed-plan-digest',
           payload: { conversationId: r31ObsAgent.agentId, plan: { updatedAt: 1_362_200, steps: [] } }
         });
         r31ObsEngine.clearOutboxOnLogin();
+        expect(r31ObsEngine.outbox.pendingItemOutbox.size).toBe(0);
         expect(obsStateStore.current.itemDigests[planComp]).toBeUndefined();
 
         // Log back in and unlock -> offline conversation_meta, conversation_state, conversation_plan & offline message ALL get pushed!

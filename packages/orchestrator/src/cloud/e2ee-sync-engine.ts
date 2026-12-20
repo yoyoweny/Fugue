@@ -54,12 +54,11 @@ export class CloudE2eeSyncEngine {
 
   constructor(deps: CloudE2eeSyncEngineDeps) { this.deps = deps; }
 
-  getUnlockedE2ee(): UnlockedE2eeState | undefined { return this.pendingUnlock ? undefined : this.unlockedE2ee; }
-  isUnlocked(): boolean { return !this.pendingUnlock && Boolean(this.unlockedE2ee); }
+  getUnlockedE2ee(): UnlockedE2eeState | undefined { return this.pendingUnlock ? undefined : this.getActiveE2ee(); }
+  isUnlocked(): boolean { return !this.pendingUnlock && Boolean(this.getActiveE2ee()); }
   clearUnlockedOnClose(): void { this.unlockedE2ee = undefined; this.unlockedAuthEpoch = undefined; this.unlockedUserId = undefined; this.pendingUnlock = false; }
   resetDeltaSupport(): void { this.deltaEndpointSupported = undefined; }
   clearOutboxOnLogin(): void {
-    for (const composite of this.outbox.pendingItemOutbox.keys()) delete this.deps.stateStore.current.itemDigests[composite];
     this.outbox.pendingItemOutbox.clear(); this.outbox.pendingEventOutbox.length = 0; this.outbox.pendingOutboxEventIds.clear();
   }
   clearOnLogout(): void { this.clearUnlockedOnClose(); this.clearOutboxOnLogin(); }
@@ -174,14 +173,14 @@ export class CloudE2eeSyncEngine {
   async syncNow(): Promise<CloudSyncNowRpcResult> {
     this.assertNotClosed();
     if (!this.deps.httpClient.safeGetCloudSession()) throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Sign in before syncing.');
-    if (!this.unlockedE2ee) throw new OrchestratorValidationError('E2EE_LOCKED: Unlock E2EE sync with your passphrase first.');
+    if (!this.getActiveE2ee()) throw new OrchestratorValidationError('E2EE_LOCKED: Unlock E2EE sync with your passphrase first.');
     return this.runSerializedSync(() => this.executeSyncNowUnlocked());
   }
 
   private async executeSyncNowUnlocked(): Promise<CloudSyncNowRpcResult> {
     this.assertNotClosed();
     if (!this.deps.httpClient.safeGetCloudSession()) throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Sign in before syncing.');
-    if (!this.unlockedE2ee) throw new OrchestratorValidationError('E2EE_LOCKED: Unlock E2EE sync with your passphrase first.');
+    if (!this.getActiveE2ee()) throw new OrchestratorValidationError('E2EE_LOCKED: Unlock E2EE sync with your passphrase first.');
     try {
       await this.deps.httpClient.calibrateClock();
       this.assertActiveSync();
@@ -255,11 +254,13 @@ export class CloudE2eeSyncEngine {
       this.deltaEndpointSupported = true;
       const items = Array.isArray(pullRes.items) ? pullRes.items : [];
       const events = Array.isArray(pullRes.events) ? pullRes.events : [];
-      const { hasRetryableFailure } = await this.applyBatch(items, events);
+      const { hasRetryableFailure, hasRetryableProviderFailure } = await this.applyBatch(items, events);
       this.assertActiveSync();
       if (hasRetryableFailure) {
         await this.persistDeltaSyncMetadata().catch(() => undefined);
-        const msg = 'CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED: Provider vault could not persist synced credential; sync cursor held for retry.';
+        const msg = hasRetryableProviderFailure
+          ? 'CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED: Provider vault could not persist synced credential; sync cursor held for retry.'
+          : 'CLOUD_SYNC_RETRYABLE_WRITE_FAILED: Local storage could not persist synced item; sync cursor held for retry.';
         this.deps.setLastError(msg);
         throw new Error(msg);
       }
@@ -271,7 +272,7 @@ export class CloudE2eeSyncEngine {
     }
   }
 
-  private async applyBatch(items: readonly CloudSyncItemRecord[], events: readonly CloudSyncEventRecord[]): Promise<{ hasRetryableFailure: boolean }> {
+  private async applyBatch(items: readonly CloudSyncItemRecord[], events: readonly CloudSyncEventRecord[]): Promise<{ hasRetryableFailure: boolean; hasRetryableProviderFailure: boolean }> {
     return decryptAndApplyDeltaBatch({
       isClosed: this.deps.isClosed,
       getUnlockedE2ee: () => this.getActiveE2ee(),
@@ -369,10 +370,12 @@ export class CloudE2eeSyncEngine {
         await this.persistDeltaSyncMetadata();
         return;
       }
-      const { hasRetryableFailure } = await this.applyBatch(items, events);
+      const { hasRetryableFailure, hasRetryableProviderFailure } = await this.applyBatch(items, events);
       if (!this.getActiveE2ee()) return;
       if (hasRetryableFailure) {
-        this.deps.setLastError('CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED');
+        this.deps.setLastError(
+          hasRetryableProviderFailure ? 'CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED' : 'CLOUD_SYNC_RETRYABLE_WRITE_FAILED'
+        );
         await this.persistDeltaSyncMetadata();
         return;
       }

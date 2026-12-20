@@ -31,6 +31,7 @@ export interface CloudAuthClientDeps {
   setLastError: (err: string | undefined) => void;
   resetDeltaSupport: () => void;
   clearOutboxOnLogin?: () => void;
+  onSameAccountRelogin?: () => void;
   onAccountSwitched?: () => void;
   refreshRemoteDevicesBestEffort: () => Promise<void>;
   removeRemoteDeviceLocally: (deviceId: string) => void;
@@ -104,6 +105,12 @@ export class CloudAuthClient {
     startEpoch: number
   ): Promise<CloudConnectionStatus> {
     this.assertAttemptActive(myAttempt, startEpoch);
+    const vaultState = this.deps.providerVault.getVaultState();
+    if (vaultState === 'locked' || vaultState === 'corrupt') {
+      throw new OrchestratorValidationError(
+        `VAULT_${vaultState.toUpperCase()}: Local provider vault is ${vaultState}; cannot persist cloud session.`
+      );
+    }
     const session = extractCloudAuthSession(raw, serverUrl);
     const commitEpoch = this.deps.bumpAuthEpoch ? this.deps.bumpAuthEpoch() : startEpoch;
     const shouldProceed = () => this.isAttemptActive(myAttempt, commitEpoch);
@@ -119,6 +126,8 @@ export class CloudAuthClient {
       this.deps.onAccountSwitched?.();
       await this.deps.stateStore.resetAccountSyncState({ shouldProceed });
       this.assertAttemptActive(myAttempt, commitEpoch);
+    } else if (this.deps.onSameAccountRelogin) {
+      this.deps.onSameAccountRelogin();
     } else {
       this.deps.clearOutboxOnLogin?.();
     }

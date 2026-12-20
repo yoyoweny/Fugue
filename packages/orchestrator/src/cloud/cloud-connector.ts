@@ -143,6 +143,7 @@ export class CloudConnector {
       },
       resetDeltaSupport: () => this.syncEngine.resetDeltaSupport(),
       clearOutboxOnLogin: () => this.syncEngine.clearOutboxOnLogin(),
+      onSameAccountRelogin: () => { this.relayTunnel.clearDemandAndDisconnect(); this.syncEngine.clearOnLogout(); },
       onAccountSwitched: () => {
         this.relayTunnel.clearDemandAndDisconnect();
         this.syncEngine.clearOnLogout();
@@ -166,22 +167,17 @@ export class CloudConnector {
       this.syncEngine.observeLocalEvent(envelope);
     });
 
-    const existingSession = this.httpClient.safeGetCloudSession();
+    const vaultState = options.providerVault.getVaultState();
+    const vaultReadable = vaultState === 'ready' || vaultState === 'uninitialized';
+    const existingSession = vaultReadable ? this.httpClient.safeGetCloudSession() : undefined;
     const persistedUserId = this.stateStore.current.lastAccountUserId;
     const hasSplitBrainState =
-      (existingSession !== undefined &&
-        persistedUserId !== undefined &&
-        persistedUserId !== existingSession.user.userId) ||
-      (existingSession === undefined && this.stateStore.hasAccountSyncData());
-    if (hasSplitBrainState) {
-      void this.stateStore.resetAccountSyncState().catch(() => undefined);
-    }
+      vaultReadable &&
+      ((existingSession !== undefined && persistedUserId !== undefined && persistedUserId !== existingSession.user.userId) ||
+        (existingSession === undefined && this.stateStore.hasAccountSyncData()));
+    if (hasSplitBrainState) void this.stateStore.resetAccountSyncState().catch(() => undefined);
     if (existingSession && this.stateStore.isHostRelayEnabled()) {
-      queueMicrotask(() => {
-        if (!this.closed) {
-          void this.relayTunnel.ensureRelayConnected().catch(() => undefined);
-        }
-      });
+      queueMicrotask(() => { if (!this.closed) void this.relayTunnel.ensureRelayConnected().catch(() => undefined); });
     }
   }
 
@@ -339,7 +335,8 @@ export class CloudConnector {
           if (
             !this.closed &&
             this.authEpoch === startEpoch &&
-            this.httpClient.safeGetCloudSession()?.user.userId === startUserId
+            this.httpClient.safeGetCloudSession()?.user.userId === startUserId &&
+            this.stateStore.isHostRelayEnabled()
           ) {
             this.lastError = err instanceof Error ? err.message : String(err);
           }
@@ -347,18 +344,17 @@ export class CloudConnector {
         if (
           !this.closed &&
           this.authEpoch === startEpoch &&
-          this.httpClient.safeGetCloudSession()?.user.userId === startUserId
+          this.httpClient.safeGetCloudSession()?.user.userId === startUserId &&
+          this.stateStore.isHostRelayEnabled()
         ) {
           await this.relayTunnel.sendRelayHello();
         }
-      } else if (this.relayTunnel.isConnected() || this.relayTunnel.isConnecting()) {
-        if (this.relayTunnel.hasClientDemand() || this.syncEngine.isUnlocked()) {
-          if (this.relayTunnel.isConnected()) {
-            await this.relayTunnel.sendRelayHello();
-          }
-        } else {
-          this.relayTunnel.disconnectRelay();
+      } else if (this.relayTunnel.hasClientDemand() || this.syncEngine.isUnlocked()) {
+        if (this.relayTunnel.isConnected()) {
+          await this.relayTunnel.sendRelayHello();
         }
+      } else {
+        this.relayTunnel.disconnectRelay();
       }
     } else if (!this.stateStore.isHostRelayEnabled()) {
       this.relayTunnel.disconnectRelay();

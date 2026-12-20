@@ -173,6 +173,14 @@ export function canApplyConversationMetaRecord(
   return true;
 }
 
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && (
+    err.message.includes('CLOUD_CLOSED') ||
+    err.message.includes('E2EE_LOCKED') ||
+    err.message.includes('CLOUD_AUTH_ABORTED')
+  );
+}
+
 export async function applyRemoteConversationMetaItem(
   ctx: Pick<
     DeltaApplyEventsContext,
@@ -181,95 +189,64 @@ export async function applyRemoteConversationMetaItem(
   itemKey: string,
   payload: unknown,
   deleted: boolean
-): Promise<void> {
+): Promise<{ applied: boolean; retryable?: boolean }> {
   ctx.assertActive?.();
-  if (!canApplyConversationMetaRecord(ctx.orchestrator, itemKey, payload, deleted)) return;
+  if (!canApplyConversationMetaRecord(ctx.orchestrator, itemKey, payload, deleted)) return { applied: false };
   const conversationId = itemKey.trim();
-  if (deleted) {
-    await deleteSyncedStandaloneAgent(ctx, conversationId);
-    return;
-  }
-  if (!isRecord(payload)) return;
-  const convMeta = payload as unknown as SyncedConversationMetaPayload;
-  const title =
-    typeof convMeta.title === 'string' && convMeta.title.trim().length > 0
-      ? convMeta.title.trim()
-      : 'Synced Chat';
-  const modelId =
-    typeof convMeta.modelId === 'string' && convMeta.modelId.trim().length > 0
-      ? convMeta.modelId.trim()
-      : 'gpt-4.1';
-  const rawEngine = typeof convMeta.engineType === 'string' ? convMeta.engineType.trim() : '';
-  const validIncomingEngine =
-    rawEngine.length > 0 && isValidAgentEngineType(rawEngine)
-      ? (rawEngine as AgentInstanceSummary['engineType'])
-      : undefined;
-  const normalizedEffort =
-    typeof convMeta.reasoningEffort === 'string'
-      ? normalizeReasoningEffort(convMeta.reasoningEffort)
-      : undefined;
-
-  const existing = ctx.orchestrator.store.getAgent(conversationId);
-  if (!existing) {
-    await ctx.orchestrator
-      .createAgent({
-        agentId: conversationId,
-        projectId: GENERAL_WORKSPACE_PROJECT_ID,
-        displayName: title,
-        engineType: validIncomingEngine ?? 'native',
-        modelId,
-        isolationMode: 'shared_tree',
-        lifecycleState: 'WAITING',
-        ...(normalizedEffort !== undefined ? { reasoningEffort: normalizedEffort } : {})
-      })
-      .catch(() => undefined);
-    ctx.assertActive?.();
-    if (convMeta.archived === true) {
-      ctx.orchestrator.store.updateAgentConfig(
-        { agentId: conversationId, archived: true },
-        typeof convMeta.updatedAtMs === 'number' && Number.isFinite(convMeta.updatedAtMs)
-          ? convMeta.updatedAtMs
-          : ctx.stateStore.calibratedNowMs()
-      );
-    }
-  } else if (existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
-    const prevModelId = existing.modelId;
-    const alignedEngine =
-      validIncomingEngine ??
-      (existing.engineType !== 'native' && modelId !== existing.modelId
-        ? 'native'
-        : existing.engineType);
-    const effectiveEffort = normalizedEffort ?? 'default';
-    ctx.orchestrator.store.updateAgentConfig(
-      {
-        agentId: conversationId,
-        displayName: title,
-        engineType: alignedEngine,
-        modelId,
-        reasoningEffort: effectiveEffort,
-        ...(typeof convMeta.archived === 'boolean' ? { archived: convMeta.archived } : {})
-      },
-      typeof convMeta.updatedAtMs === 'number' && Number.isFinite(convMeta.updatedAtMs)
-        ? convMeta.updatedAtMs
-        : ctx.stateStore.calibratedNowMs()
-    );
-    const effortChanged =
-      effectiveEffort !== (existing.reasoningEffort ?? 'default');
-    if (prevModelId !== modelId || existing.engineType !== alignedEngine || effortChanged) {
+  try {
+    if (deleted) {
+      await deleteSyncedStandaloneAgent(ctx, conversationId);
       ctx.assertActive?.();
-      await ctx.onStandaloneAgentConfigSynced?.({
-        agentId: conversationId,
-        prevModelId,
-        nextModelId: modelId,
-        reasoningEffort: effectiveEffort
+      return { applied: true };
+    }
+    if (!isRecord(payload)) return { applied: false };
+    const convMeta = payload as unknown as SyncedConversationMetaPayload;
+    const title = typeof convMeta.title === 'string' && convMeta.title.trim().length > 0 ? convMeta.title.trim() : 'Synced Chat';
+    const modelId = typeof convMeta.modelId === 'string' && convMeta.modelId.trim().length > 0 ? convMeta.modelId.trim() : 'gpt-4.1';
+    const rawEngine = typeof convMeta.engineType === 'string' ? convMeta.engineType.trim() : '';
+    const validIncomingEngine = rawEngine.length > 0 && isValidAgentEngineType(rawEngine) ? (rawEngine as AgentInstanceSummary['engineType']) : undefined;
+    const normalizedEffort = typeof convMeta.reasoningEffort === 'string' ? normalizeReasoningEffort(convMeta.reasoningEffort) : undefined;
+
+    const existing = ctx.orchestrator.store.getAgent(conversationId);
+    if (!existing) {
+      const created = await ctx.orchestrator.createAgent({
+        agentId: conversationId, projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: title,
+        engineType: validIncomingEngine ?? 'native', modelId, isolationMode: 'shared_tree', lifecycleState: 'WAITING',
+        ...(normalizedEffort !== undefined ? { reasoningEffort: normalizedEffort } : {})
       });
       ctx.assertActive?.();
+      if (!created) return { applied: false, retryable: true };
+      if (convMeta.archived === true) {
+        ctx.orchestrator.store.updateAgentConfig(
+          { agentId: conversationId, archived: true },
+          typeof convMeta.updatedAtMs === 'number' && Number.isFinite(convMeta.updatedAtMs) ? convMeta.updatedAtMs : ctx.stateStore.calibratedNowMs()
+        );
+      }
+    } else if (existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
+      const prevModelId = existing.modelId;
+      const alignedEngine = validIncomingEngine ?? (existing.engineType !== 'native' && modelId !== existing.modelId ? 'native' : existing.engineType);
+      const effectiveEffort = normalizedEffort ?? 'default';
+      ctx.orchestrator.store.updateAgentConfig(
+        {
+          agentId: conversationId, displayName: title, engineType: alignedEngine, modelId, reasoningEffort: effectiveEffort,
+          ...(typeof convMeta.archived === 'boolean' ? { archived: convMeta.archived } : {})
+        },
+        typeof convMeta.updatedAtMs === 'number' && Number.isFinite(convMeta.updatedAtMs) ? convMeta.updatedAtMs : ctx.stateStore.calibratedNowMs()
+      );
+      const effortChanged = effectiveEffort !== (existing.reasoningEffort ?? 'default');
+      if (prevModelId !== modelId || existing.engineType !== alignedEngine || effortChanged) {
+        ctx.assertActive?.();
+        await ctx.onStandaloneAgentConfigSynced?.({ agentId: conversationId, prevModelId, nextModelId: modelId, reasoningEffort: effectiveEffort });
+        ctx.assertActive?.();
+      }
     }
-  }
 
-  const liveMeta = ctx.stateStore.current;
-  if (!liveMeta.syncedConversationIds.includes(conversationId)) {
-    liveMeta.syncedConversationIds.push(conversationId);
+    const liveMeta = ctx.stateStore.current;
+    if (!liveMeta.syncedConversationIds.includes(conversationId)) liveMeta.syncedConversationIds.push(conversationId);
+    return { applied: true };
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    return { applied: false, retryable: true };
   }
 }
 
@@ -316,7 +293,7 @@ export async function applyIncomingConversationEvent(
     agent = await ctx.orchestrator.createAgent({
       agentId: conversationId, projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: fallbackTitle,
       engineType: 'native', modelId, isolationMode: 'shared_tree', lifecycleState: 'WAITING'
-    }).catch(() => undefined);
+    });
     ctx.assertActive?.();
   }
   if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;

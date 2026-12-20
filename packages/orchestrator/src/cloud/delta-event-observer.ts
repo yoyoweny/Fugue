@@ -178,9 +178,6 @@ export function observeLocalStandaloneConversationEvent(
         if (metaPayload) {
           stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_meta', freshAgent.agentId, { ...metaPayload, updatedAtMs: ts }, { explicitTsMs: ts });
         }
-        if (!ctx.stateStore.current.syncedConversationIds.includes(freshAgent.agentId)) {
-          ctx.stateStore.current.syncedConversationIds.push(freshAgent.agentId);
-        }
         const deviceId = ctx.stateStore.getDeviceId();
         const userSyncPayload: SyncedConversationMessagePayload = {
           messageId: payload.messageId, conversationId: freshAgent.agentId, role: 'user',
@@ -229,7 +226,10 @@ export function observeLocalStandaloneConversationEvent(
           const audit = auditConversationForCloudSync(allMsgs, clearance);
           const sanitizedPlan = sanitizePlanForCloudWithAudit(payload.plan, audit, workspaceRoot, clearance);
           stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: agent.agentId, plan: sanitizedPlan });
-        } else if (ctx.stateStore.current.itemDigests[planComposite] !== undefined) {
+        } else if (
+          ctx.stateStore.current.itemDigests[planComposite] !== undefined ||
+          (ctx.outbox.pendingItemOutbox.get(planComposite) !== undefined && !ctx.outbox.pendingItemOutbox.get(planComposite)?.deleted)
+        ) {
           stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: agent.agentId, deleted: true }, { deleted: true });
         }
         ctx.flushRealtimeOutboxIfUnlocked();
@@ -326,7 +326,6 @@ export function observeLocalStandaloneConversationEvent(
             if (metaPayload) {
               stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_meta', agent.agentId, { ...metaPayload, updatedAtMs: ts }, { explicitTsMs: ts });
             }
-            if (!ctx.stateStore.current.syncedConversationIds.includes(agent.agentId)) ctx.stateStore.current.syncedConversationIds.push(agent.agentId);
             const deviceId = ctx.stateStore.getDeviceId();
             for (const item of toStageUsers) {
               const eventTs = ctx.stateStore.nextCalibratedTimestampMs();
@@ -370,7 +369,10 @@ export function observeLocalStandaloneConversationEvent(
           if (rawPlan && rawPlan.steps.length > 0) {
             const sanitizedPlan = sanitizePlanForCloudWithAudit(rawPlan, audit, workspaceRoot, clearance);
             stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: agent.agentId, plan: sanitizedPlan });
-          } else if (ctx.stateStore.current.itemDigests[planComposite] !== undefined) {
+          } else if (
+            ctx.stateStore.current.itemDigests[planComposite] !== undefined ||
+            (ctx.outbox.pendingItemOutbox.get(planComposite) !== undefined && !ctx.outbox.pendingItemOutbox.get(planComposite)?.deleted)
+          ) {
             stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: agent.agentId, deleted: true }, { deleted: true });
           }
           ctx.flushRealtimeOutboxIfUnlocked();

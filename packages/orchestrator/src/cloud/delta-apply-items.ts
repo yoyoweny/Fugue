@@ -54,6 +54,38 @@ export interface DeltaApplyItemsContext {
   onRetryableFailure?: (itemKind: CloudSyncItemKind, itemKey: string) => void;
 }
 
+type RemoteItemApplyOutcome =
+  | { applied: true; digestOverride?: string }
+  | { applied: false; retryable: boolean };
+
+function isCloudAbortError(err: unknown): boolean {
+  return err instanceof Error && (
+    err.message.includes('CLOUD_CLOSED') ||
+    err.message.includes('E2EE_LOCKED') ||
+    err.message.includes('CLOUD_AUTH_ABORTED')
+  );
+}
+
+function commitRemoteLwwMetadata(
+  ctx: DeltaApplyItemsContext,
+  composite: string,
+  incomingStamp: LwwVersionStamp,
+  deleted: boolean,
+  digest: string,
+  pendingLocal: PendingOutboxItemEntry | undefined
+): void {
+  if (pendingLocal && ctx.pendingItemOutbox.get(composite) === pendingLocal) {
+    ctx.pendingItemOutbox.delete(composite);
+  }
+  const liveMeta = ctx.stateStore.current;
+  const latestStamp = Object.hasOwn(liveMeta.itemVersions, composite) ? liveMeta.itemVersions[composite] : undefined;
+  if (!latestStamp || compareLwwTimestamps(incomingStamp, latestStamp) > 0) {
+    liveMeta.itemVersions[composite] = incomingStamp;
+    if (deleted) delete liveMeta.itemDigests[composite];
+    else liveMeta.itemDigests[composite] = digest;
+  }
+}
+
 const IMPLEMENTED_REMOTE_ITEM_KINDS = new Set<CloudSyncItemKind>([
   'provider',
   'model',
@@ -136,15 +168,16 @@ export async function applyIncomingLwwItem(
   // so cross-granularity whole/section/tombstone clocks stay monotonic and never poison each other.
   if (record.itemKind === 'conversation_state') {
     if (record.deviceId === meta.deviceId) {
-      if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
-      meta.itemVersions[composite] = incomingStamp;
-      if (deleted) delete meta.itemDigests[composite];
-      else meta.itemDigests[composite] = computePayloadDigest(payload);
+      commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(payload), pendingLocal);
       return;
     }
-    await applyRemoteConversationStateItem(ctx, normalizedItemKey, payload, deleted, incomingStamp);
+    const stateRes = await applyRemoteConversationStateItem(ctx, normalizedItemKey, payload, deleted, incomingStamp);
     ctx.assertActive?.();
-    if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
+    if (!stateRes.applied) {
+      if (stateRes.retryable) ctx.onRetryableFailure?.('conversation_state', normalizedItemKey);
+      return;
+    }
+    if (pendingLocal && ctx.pendingItemOutbox.get(composite) === pendingLocal) ctx.pendingItemOutbox.delete(composite);
     return;
   }
 
@@ -152,65 +185,53 @@ export async function applyIncomingLwwItem(
   if (record.itemKind === 'provider' && record.deviceId !== meta.deviceId) {
     const applied = await applyRemoteProviderItem(ctx, normalizedItemKey, payload, deleted);
     ctx.assertActive?.();
-    if (!applied) {
-      ctx.onRetryableFailure?.('provider', normalizedItemKey);
-      return;
-    }
-    if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
-    const liveMeta = ctx.stateStore.current;
-    liveMeta.itemVersions[composite] = incomingStamp;
-    if (deleted) {
-      delete liveMeta.itemDigests[composite];
-    } else {
-      const exportedAccounts = ctx.providerVault.exportSyncCredentials().accounts;
-      const exported = Object.hasOwn(exportedAccounts, normalizedItemKey)
-        ? exportedAccounts[normalizedItemKey]
-        : undefined;
-      liveMeta.itemDigests[composite] = computePayloadDigest(exported ?? payload);
-    }
+    if (!applied) { ctx.onRetryableFailure?.('provider', normalizedItemKey); return; }
+    const exportedAccounts = deleted ? undefined : ctx.providerVault.exportSyncCredentials().accounts;
+    const exported = exportedAccounts && Object.hasOwn(exportedAccounts, normalizedItemKey) ? exportedAccounts[normalizedItemKey] : undefined;
+    commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(exported ?? payload), pendingLocal);
     ctx.onProviderCredentialSynced?.(normalizedItemKey, deleted);
     return;
   }
 
   if (record.deviceId === meta.deviceId) {
-    if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
-    meta.itemVersions[composite] = incomingStamp;
-    if (deleted) delete meta.itemDigests[composite];
-    else meta.itemDigests[composite] = computePayloadDigest(payload);
+    commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(payload), pendingLocal);
     return;
   }
 
   // Commit non-provider LWW metadata ONLY AFTER async local write & `assertActive()` succeed
-  // so mid-write `logout()`/`close()` never leaves phantom LWW stamps that drop records on retry.
-  let digestOverride: string | undefined;
+  // so storage failures or mid-write `logout()`/`close()` never leave phantom LWW stamps or drop outbox edits.
+  let outcome: RemoteItemApplyOutcome = { applied: false, retryable: false };
   if (record.itemKind === 'model') {
-    digestOverride = await applyRemoteModelItem(ctx, normalizedItemKey, payload, deleted, normalizedModel, modelScope);
+    outcome = await applyRemoteModelItem(ctx, normalizedItemKey, payload, deleted, normalizedModel, modelScope);
   } else if (record.itemKind === 'skill') {
-    digestOverride = await applyRemoteSkillItem(ctx, normalizedItemKey, payload, deleted);
+    outcome = await applyRemoteSkillItem(ctx, normalizedItemKey, payload, deleted);
   } else if (record.itemKind === 'memory') {
-    digestOverride = await applyRemoteMemoryItem(ctx, payload, deleted);
+    outcome = await applyRemoteMemoryItem(ctx, payload, deleted);
   } else if (record.itemKind === 'preference') {
-    digestOverride = await applyRemotePreferenceItem(ctx, normalizedItemKey, payload, deleted);
+    outcome = await applyRemotePreferenceItem(ctx, normalizedItemKey, payload, deleted);
   } else if (record.itemKind === 'conversation_meta') {
-    await applyRemoteConversationMetaItem(ctx, normalizedItemKey, payload, deleted);
+    const metaRes = await applyRemoteConversationMetaItem(ctx, normalizedItemKey, payload, deleted);
     ctx.assertActive?.();
-    if (!deleted) {
-      const refreshed = captureConversationMetaPayload(ctx.orchestrator, normalizedItemKey);
-      if (refreshed) digestOverride = computePayloadDigest(refreshed);
+    if (metaRes.applied) {
+      const refreshed = deleted ? undefined : captureConversationMetaPayload(ctx.orchestrator, normalizedItemKey);
+      outcome = { applied: true, ...(refreshed ? { digestOverride: computePayloadDigest(refreshed) } : {}) };
+    } else {
+      outcome = { applied: false, retryable: Boolean(metaRes.retryable) };
     }
   } else if (record.itemKind === 'conversation_plan') {
-    await applyRemoteConversationPlanItem(ctx, normalizedItemKey, payload, deleted);
+    const planRes = await applyRemoteConversationPlanItem(ctx, normalizedItemKey, payload, deleted);
     ctx.assertActive?.();
-    const existingPlanDigest = ctx.stateStore.current.itemDigests[composite];
-    if (!deleted && existingPlanDigest) digestOverride = existingPlanDigest;
+    outcome = planRes.applied
+      ? { applied: true, ...(planRes.digestOverride ? { digestOverride: planRes.digestOverride } : {}) }
+      : { applied: false, retryable: Boolean(planRes.retryable) };
   }
 
   ctx.assertActive?.();
-  if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
-  const liveMeta = ctx.stateStore.current;
-  liveMeta.itemVersions[composite] = incomingStamp;
-  if (deleted) delete liveMeta.itemDigests[composite];
-  else liveMeta.itemDigests[composite] = digestOverride ?? computePayloadDigest(payload);
+  if (!outcome.applied) {
+    if (outcome.retryable) ctx.onRetryableFailure?.(record.itemKind, normalizedItemKey);
+    return;
+  }
+  commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, outcome.digestOverride ?? computePayloadDigest(payload), pendingLocal);
 }
 
 async function applyRemoteProviderItem(
@@ -225,27 +246,18 @@ async function applyRemoteProviderItem(
   const accountId = normalizeProviderId(itemKey);
   if (!accountId) return false;
   const vaultWriteOptions = ctx.assertActive
-    ? {
-        shouldProceed: () => {
-          try {
-            ctx.assertActive!();
-            return true;
-          } catch {
-            return false;
-          }
-        }
-      }
+    ? { shouldProceed: () => { try { ctx.assertActive!(); return true; } catch { return false; } } }
     : undefined;
   if (deleted) {
     const existing = ctx.providerVault.resolveRawCredentialByAccountId(accountId);
     if (existing) {
-      try { await ctx.providerVault.clearCredential(existing.provider, accountId, vaultWriteOptions); } catch { return false; }
+      try { await ctx.providerVault.clearCredential(existing.provider, accountId, vaultWriteOptions); } catch (err) { if (isCloudAbortError(err)) throw err; return false; }
       ctx.assertActive?.();
     }
     return true;
   }
   if (!isRecord(payload) || typeof payload.apiKey !== 'string' || !payload.apiKey.trim()) return false;
-  try { await ctx.providerVault.importSyncCredentials({ accounts: { [accountId]: payload } }, vaultWriteOptions); } catch { return false; }
+  try { await ctx.providerVault.importSyncCredentials({ accounts: { [accountId]: payload } }, vaultWriteOptions); } catch (err) { if (isCloudAbortError(err)) throw err; return false; }
   ctx.assertActive?.();
   const exportedAccounts = ctx.providerVault.exportSyncCredentials().accounts;
   return Object.hasOwn(exportedAccounts, accountId) && Boolean(exportedAccounts[accountId]);
@@ -258,40 +270,35 @@ async function applyRemoteModelItem(
   deleted: boolean,
   normalizedModel?: ProviderModelConfigItem,
   modelScope?: ResolvedModelDeletionScope
-): Promise<string | undefined> {
-  if (!ctx.runtimeSettings) return undefined;
+): Promise<RemoteItemApplyOutcome> {
+  if (!ctx.runtimeSettings) return { applied: false, retryable: false };
   ctx.assertActive?.();
-  if (deleted) {
-    if (!modelScope) return undefined;
-    await ctx.runtimeSettings
-      .removeConfiguredModel(modelScope.modelId, {
+  try {
+    if (deleted) {
+      if (!modelScope) return { applied: false, retryable: false };
+      const scopeObj = {
         ...(modelScope.providerId !== undefined ? { providerId: modelScope.providerId } : {}),
         ...(modelScope.provider !== undefined ? { provider: modelScope.provider } : {}),
         ...(modelScope.dialect !== undefined ? { dialect: modelScope.dialect } : {}),
         ...(modelScope.baseUrl !== undefined ? { baseUrl: modelScope.baseUrl } : {})
-      })
-      .catch(() => undefined);
+      };
+      await ctx.runtimeSettings.removeConfiguredModel(modelScope.modelId, scopeObj);
+      ctx.assertActive?.();
+      await ctx.onModelConfigSynced?.({ modelId: modelScope.modelId, ...scopeObj } as ProviderModelConfigItem, true);
+      ctx.assertActive?.();
+      return { applied: true };
+    }
+    if (!normalizedModel) return { applied: false, retryable: false };
+    const saved = await ctx.runtimeSettings.upsertConfiguredModel(normalizedModel);
     ctx.assertActive?.();
-    const scopedDeletePayload = {
-      modelId: modelScope.modelId,
-      ...(modelScope.providerId !== undefined ? { providerId: modelScope.providerId } : {}),
-      ...(modelScope.provider !== undefined ? { provider: modelScope.provider } : {}),
-      ...(modelScope.dialect !== undefined ? { dialect: modelScope.dialect } : {}),
-      ...(modelScope.baseUrl !== undefined ? { baseUrl: modelScope.baseUrl } : {})
-    } as ProviderModelConfigItem;
-    await ctx.onModelConfigSynced?.(scopedDeletePayload, true);
-    ctx.assertActive?.();
-    return undefined;
-  }
-  if (!normalizedModel) return undefined;
-  const saved = await ctx.runtimeSettings.upsertConfiguredModel(normalizedModel).catch(() => undefined);
-  ctx.assertActive?.();
-  if (saved) {
+    if (!saved) return { applied: false, retryable: true };
     await ctx.onModelConfigSynced?.(saved, false);
     ctx.assertActive?.();
-    return computePayloadDigest(saved);
+    return { applied: true, digestOverride: computePayloadDigest(saved) };
+  } catch (err) {
+    if (isCloudAbortError(err)) throw err;
+    return { applied: false, retryable: true };
   }
-  return undefined;
 }
 
 async function applyRemoteSkillItem(
@@ -299,56 +306,57 @@ async function applyRemoteSkillItem(
   itemKey: string,
   payload: unknown,
   deleted: boolean
-): Promise<string | undefined> {
-  if (!ctx.skillsManager) return undefined;
+): Promise<RemoteItemApplyOutcome> {
+  if (!ctx.skillsManager) return { applied: false, retryable: false };
   ctx.assertActive?.();
-  if (deleted) {
-    const listed = await ctx.skillsManager.listSkills({ scope: 'global' }).catch(() => undefined);
-    ctx.assertActive?.();
-    const target = listed?.skills.find((s) => s.slug === itemKey || s.id === itemKey);
-    if (target) await ctx.skillsManager.deleteSkill({ id: target.id }).catch(() => undefined);
-    ctx.assertActive?.();
-    return undefined;
-  }
-  if (!isRecord(payload) || typeof payload.name !== 'string' || typeof payload.content !== 'string') return undefined;
-  const saved = await ctx.skillsManager
-    .upsertSkill({
-      slug: itemKey,
-      name: payload.name,
+  try {
+    if (deleted) {
+      const listed = await ctx.skillsManager.listSkills({ scope: 'global' });
+      ctx.assertActive?.();
+      const target = listed.skills.find((s) => s.slug === itemKey || s.id === itemKey);
+      if (target) { await ctx.skillsManager.deleteSkill({ id: target.id }); ctx.assertActive?.(); }
+      return { applied: true };
+    }
+    if (!isRecord(payload) || typeof payload.name !== 'string' || typeof payload.content !== 'string') return { applied: false, retryable: false };
+    const saved = await ctx.skillsManager.upsertSkill({
+      slug: itemKey, name: payload.name,
       ...(typeof payload.description === 'string' ? { description: payload.description } : {}),
       scope: 'global',
       ...(typeof payload.enabled === 'boolean' ? { enabled: payload.enabled } : {}),
       content: payload.content
-    })
-    .catch(() => undefined);
-  ctx.assertActive?.();
-  if (saved?.skill) {
-    return computePayloadDigest({
-      slug: saved.skill.slug, name: saved.skill.name, description: saved.skill.description,
-      enabled: saved.skill.enabled, content: saved.skill.content
     });
+    ctx.assertActive?.();
+    if (!saved?.skill) return { applied: false, retryable: true };
+    return {
+      applied: true,
+      digestOverride: computePayloadDigest({
+        slug: saved.skill.slug, name: saved.skill.name, description: saved.skill.description,
+        enabled: saved.skill.enabled, content: saved.skill.content
+      })
+    };
+  } catch (err) {
+    if (isCloudAbortError(err)) throw err;
+    return { applied: false, retryable: true };
   }
-  return undefined;
 }
 
 async function applyRemoteMemoryItem(
   ctx: DeltaApplyItemsContext,
   payload: unknown,
   deleted: boolean
-): Promise<string | undefined> {
-  if (!ctx.skillsManager) return undefined;
+): Promise<RemoteItemApplyOutcome> {
+  if (!ctx.skillsManager) return { applied: false, retryable: false };
   ctx.assertActive?.();
-  const content = deleted
-    ? ''
-    : typeof payload === 'string'
-      ? payload
-      : isRecord(payload) && typeof payload.content === 'string'
-        ? payload.content
-        : undefined;
-  if (content === undefined) return undefined;
-  await ctx.skillsManager.updateMemory({ scope: 'global', content }).catch(() => undefined);
-  ctx.assertActive?.();
-  return computePayloadDigest({ content });
+  const content = deleted ? '' : typeof payload === 'string' ? payload : isRecord(payload) && typeof payload.content === 'string' ? payload.content : undefined;
+  if (content === undefined) return { applied: false, retryable: false };
+  try {
+    await ctx.skillsManager.updateMemory({ scope: 'global', content });
+    ctx.assertActive?.();
+    return { applied: true, digestOverride: computePayloadDigest({ content }) };
+  } catch (err) {
+    if (isCloudAbortError(err)) throw err;
+    return { applied: false, retryable: true };
+  }
 }
 
 async function applyRemotePreferenceItem(
@@ -356,32 +364,34 @@ async function applyRemotePreferenceItem(
   itemKey: string,
   payload: unknown,
   deleted: boolean
-): Promise<string | undefined> {
-  if (!ctx.runtimeSettings || deleted) return undefined;
+): Promise<RemoteItemApplyOutcome> {
+  if (!ctx.runtimeSettings || deleted) return { applied: false, retryable: false };
   ctx.assertActive?.();
   const strict = extractStrictPreferencePatch(itemKey, payload);
-  if (!strict) return undefined;
-
-  if (strict.subKey === 'general' && strict.generalPatch) {
-    const updated = await ctx.runtimeSettings.updateGeneralPreferences(strict.generalPatch).catch(() => undefined);
-    ctx.assertActive?.();
-    return updated ? computePayloadDigest({ generalPreferences: updated }) : undefined;
-  }
-  if (strict.subKey === 'permissions' && strict.permissionPatch) {
-    const updated = await ctx.runtimeSettings.updatePermissionPolicy(strict.permissionPatch).catch(() => undefined);
-    ctx.assertActive?.();
-    return updated ? computePayloadDigest({ permissionPolicy: updated }) : undefined;
-  }
-  if (strict.subKey === 'embedding' && strict.embeddingPatch) {
-    const emb = strict.embeddingPatch;
-    const updated = await ctx.runtimeSettings
-      .updateEmbeddingConfig({
+  if (!strict) return { applied: false, retryable: false };
+  try {
+    if (strict.subKey === 'general' && strict.generalPatch) {
+      const updated = await ctx.runtimeSettings.updateGeneralPreferences(strict.generalPatch);
+      ctx.assertActive?.();
+      return updated ? { applied: true, digestOverride: computePayloadDigest({ generalPreferences: updated }) } : { applied: false, retryable: true };
+    }
+    if (strict.subKey === 'permissions' && strict.permissionPatch) {
+      const updated = await ctx.runtimeSettings.updatePermissionPolicy(strict.permissionPatch);
+      ctx.assertActive?.();
+      return updated ? { applied: true, digestOverride: computePayloadDigest({ permissionPolicy: updated }) } : { applied: false, retryable: true };
+    }
+    if (strict.subKey === 'embedding' && strict.embeddingPatch) {
+      const emb = strict.embeddingPatch;
+      const updated = await ctx.runtimeSettings.updateEmbeddingConfig({
         mode: emb.mode, baseUrl: emb.baseUrl ?? null, model: emb.model ?? null,
         credentialProviderId: emb.credentialProviderId ?? null, dimensions: emb.dimensions ?? null
-      })
-      .catch(() => undefined);
-    ctx.assertActive?.();
-    return updated ? computePayloadDigest({ embeddingConfig: updated }) : undefined;
+      });
+      ctx.assertActive?.();
+      return updated ? { applied: true, digestOverride: computePayloadDigest({ embeddingConfig: updated }) } : { applied: false, retryable: true };
+    }
+    return { applied: false, retryable: false };
+  } catch (err) {
+    if (isCloudAbortError(err)) throw err;
+    return { applied: false, retryable: true };
   }
-  return undefined;
 }

@@ -20,7 +20,7 @@ import {
 } from './e2ee-helpers.js';
 import type { CloudHttpClient } from './http-client.js';
 import type { CloudStateStore } from './state-store.js';
-import { itemCompositeKey, type UnlockedE2eeState } from './types.js';
+import { itemCompositeKey, type LwwVersionStamp, type UnlockedE2eeState } from './types.js';
 
 export interface DeltaBatchContext {
   isClosed?: () => boolean;
@@ -34,7 +34,7 @@ export async function decryptAndApplyDeltaBatch(
   ctx: DeltaBatchContext,
   items: readonly CloudSyncItemRecord[],
   events: readonly CloudSyncEventRecord[]
-): Promise<{ hasRetryableFailure: boolean }> {
+): Promise<{ hasRetryableFailure: boolean; hasRetryableProviderFailure: boolean }> {
   const hasWork = items.length > 0 || events.length > 0;
   if (ctx.isClosed?.()) {
     throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud sync engine is closed.');
@@ -44,10 +44,10 @@ export async function decryptAndApplyDeltaBatch(
     if (hasWork) {
       throw new OrchestratorValidationError('E2EE_LOCKED: Cloud sync locked during delta apply.');
     }
-    return { hasRetryableFailure: false };
+    return { hasRetryableFailure: false, hasRetryableProviderFailure: false };
   }
   if (!hasWork) {
-    return { hasRetryableFailure: false };
+    return { hasRetryableFailure: false, hasRetryableProviderFailure: false };
   }
 
   const assertActive = (): void => {
@@ -131,11 +131,13 @@ export async function decryptAndApplyDeltaBatch(
   );
 
   let hasRetryableFailure = false;
+  let hasRetryableProviderFailure = false;
   const trackedItemsCtx: DeltaApplyItemsContext = {
     ...ctx.applyItemsCtx,
     assertActive,
     onRetryableFailure: (itemKind, itemKey) => {
       hasRetryableFailure = true;
+      if (itemKind === 'provider') hasRetryableProviderFailure = true;
       ctx.applyItemsCtx.onRetryableFailure?.(itemKind, itemKey);
     }
   };
@@ -175,7 +177,7 @@ export async function decryptAndApplyDeltaBatch(
     await applyIncomingLwwItem(trackedItemsCtx, record, payload);
     assertActive();
   }
-  return { hasRetryableFailure };
+  return { hasRetryableFailure, hasRetryableProviderFailure };
 }
 
 export interface DeltaOutboxFlushContext {
@@ -262,22 +264,44 @@ export async function flushDeltaOutboxBatch(
   ctx.markDeltaSupported();
 
   const liveMeta = ctx.stateStore.current;
-  const ackedItemKeys = new Set<string>();
+  const ackByComposite = new Map<string, NonNullable<CloudDeltaPushResponse['itemAcks']>[number]>();
   let sawLwwRejection = false;
   for (const ack of res.itemAcks ?? []) {
     const composite = itemCompositeKey(ack.itemKind, ack.itemKey);
-    ackedItemKeys.add(composite);
-    if (ack.applied) {
-      liveMeta.itemVersions[composite] = {
-        calibratedTsMs: ack.winnerTsMs,
-        deviceId: ack.winnerDeviceId
-      };
-    } else {
+    ackByComposite.set(composite, ack);
+    if (!ack.applied) {
       sawLwwRejection = true;
     }
   }
   for (const [composite, pushed] of itemEntries) {
-    if (ackedItemKeys.size === 0 || ackedItemKeys.has(composite)) {
+    const ack = ackByComposite.get(composite);
+    const wasApplied = ackByComposite.size === 0 ? true : ack?.applied === true;
+    if (wasApplied) {
+      const ackStamp: LwwVersionStamp = ack
+        ? { calibratedTsMs: ack.winnerTsMs, deviceId: ack.winnerDeviceId }
+        : { calibratedTsMs: pushed.calibratedTsMs, deviceId: pushed.deviceId };
+      const prevStamp = Object.hasOwn(liveMeta.itemVersions, composite)
+        ? liveMeta.itemVersions[composite]
+        : undefined;
+      if (!prevStamp || compareLwwTimestamps(ackStamp, prevStamp) >= 0) {
+        liveMeta.itemVersions[composite] = ackStamp;
+        if (pushed.deleted) {
+          delete liveMeta.itemDigests[composite];
+        } else {
+          liveMeta.itemDigests[composite] = pushed.digest;
+        }
+      }
+      if (pushed.itemKind === 'conversation_meta') {
+        if (pushed.deleted) {
+          liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter(
+            (id) => id !== pushed.itemKey
+          );
+        } else if (!liveMeta.syncedConversationIds.includes(pushed.itemKey)) {
+          liveMeta.syncedConversationIds.push(pushed.itemKey);
+        }
+      }
+    }
+    if (ackByComposite.size === 0 || ackByComposite.has(composite)) {
       const current = pendingItemOutbox.get(composite);
       if (current === pushed) {
         pendingItemOutbox.delete(composite);
@@ -289,6 +313,18 @@ export async function flushDeltaOutboxBatch(
   for (const pushedEvent of eventEntries) {
     if (ackedEventIds.size === 0 || ackedEventIds.has(pushedEvent.eventId)) {
       ctx.stateStore.markEventAppliedInMemory(pushedEvent.eventId);
+      if (pushedEvent.eventType === 'conversation.deleted') {
+        liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter(
+          (id) => id !== pushedEvent.conversationId
+        );
+      } else if (
+        pushedEvent.eventType === 'message.user' ||
+        pushedEvent.eventType === 'message.assistant_result'
+      ) {
+        if (!liveMeta.syncedConversationIds.includes(pushedEvent.conversationId)) {
+          liveMeta.syncedConversationIds.push(pushedEvent.conversationId);
+        }
+      }
       pendingOutboxEventIds.delete(pushedEvent.eventId);
       const idx = pendingEventOutbox.indexOf(pushedEvent);
       if (idx >= 0) {

@@ -202,7 +202,22 @@ export async function applyDomainSnapshot(
   if (domain === 'providers_and_models') {
     if (isRecord(rawPayload.credentials)) {
       ctx.assertActive?.();
-      await ctx.providerVault.importSyncCredentials(rawPayload.credentials as { accounts?: Record<string, unknown> });
+      const vaultWriteOptions = ctx.assertActive
+        ? {
+            shouldProceed: () => {
+              try {
+                ctx.assertActive!();
+                return true;
+              } catch {
+                return false;
+              }
+            }
+          }
+        : undefined;
+      await ctx.providerVault.importSyncCredentials(
+        rawPayload.credentials as { accounts?: Record<string, unknown> },
+        vaultWriteOptions
+      );
       ctx.assertActive?.();
       ctx.onProviderCredentialSynced?.('*', false);
     }

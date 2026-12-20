@@ -161,6 +161,14 @@ export function shouldAcceptConversationStateTimestamp(
   return true;
 }
 
+function isStatePlanAbortError(err: unknown): boolean {
+  return err instanceof Error && (
+    err.message.includes('CLOUD_CLOSED') ||
+    err.message.includes('E2EE_LOCKED') ||
+    err.message.includes('CLOUD_AUTH_ABORTED')
+  );
+}
+
 export async function applyRemoteConversationStateItem(
   ctx: {
     orchestrator: LocalWorkspaceOrchestrator;
@@ -173,16 +181,16 @@ export async function applyRemoteConversationStateItem(
   payload: unknown,
   deleted: boolean,
   incomingStamp?: LwwVersionStamp
-): Promise<void> {
+): Promise<{ applied: boolean; retryable?: boolean }> {
   ctx.assertActive?.();
-  if (!ctx.anchors?.saveStateCard) return;
+  if (!ctx.anchors?.saveStateCard) return { applied: false };
   const generalProj = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
-  if (!generalProj) return;
+  if (!generalProj) return { applied: false };
   const parsedKey = parseConversationStateItemKey(itemKey);
-  if (!parsedKey) return;
+  if (!parsedKey) return { applied: false };
   const { conversationId, section } = parsedKey;
   const existingAgent = ctx.orchestrator.store.getAgent(conversationId);
-  if (existingAgent && existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
+  if (existingAgent && existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return { applied: false };
 
   const wholeComposite = itemCompositeKey('conversation_state', `card:${conversationId}`);
   const stamp: LwwVersionStamp = incomingStamp ?? {
@@ -191,6 +199,7 @@ export async function applyRemoteConversationStateItem(
   };
 
   try {
+    let applied = false;
     await withStateCardLock(GENERAL_WORKSPACE_PROJECT_ID, conversationId, async () => {
       ctx.assertActive?.();
       if (deleted && !section) {
@@ -216,22 +225,25 @@ export async function applyRemoteConversationStateItem(
           await ctx.anchors!.saveStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId, persistedNormalized);
           ctx.assertActive?.();
         } else if (ctx.anchors?.deleteStateCard) {
-          await ctx.anchors.deleteStateCard(GENERAL_WORKSPACE_PROJECT_ID, conversationId).catch(() => undefined);
+          await ctx.anchors.deleteStateCard(GENERAL_WORKSPACE_PROJECT_ID, conversationId);
           ctx.assertActive?.();
         }
         const postMeta = ctx.stateStore.current;
         for (const sec of clearedSections) {
           const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
-          postMeta.itemVersions[secKey] = stamp;
-          delete postMeta.itemDigests[secKey];
+          const prevSec = postMeta.itemVersions[secKey];
+          if (!prevSec || compareLwwTimestamps(stamp, prevSec) > 0) {
+            postMeta.itemVersions[secKey] = stamp;
+            delete postMeta.itemDigests[secKey];
+          }
         }
         const prevWhole = postMeta.itemVersions[wholeComposite];
-        if (!prevWhole || compareLwwTimestamps(stamp, prevWhole) > 0) postMeta.itemVersions[wholeComposite] = stamp;
-        if (persistedNormalized) {
-          postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: persistedNormalized });
-        } else {
-          delete postMeta.itemDigests[wholeComposite];
+        if (!prevWhole || compareLwwTimestamps(stamp, prevWhole) > 0) {
+          postMeta.itemVersions[wholeComposite] = stamp;
+          if (persistedNormalized) postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: persistedNormalized });
+          else delete postMeta.itemDigests[wholeComposite];
         }
+        applied = true;
         return;
       }
 
@@ -292,22 +304,33 @@ export async function applyRemoteConversationStateItem(
       ctx.assertActive?.();
 
       const postMeta = ctx.stateStore.current;
-      postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
       if (section) {
         const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${section}`);
-        postMeta.itemVersions[secKey] = stamp;
-        postMeta.itemDigests[secKey] = computePayloadDigest({ conversationId, value: getCardSectionValue(normalized, section) });
+        const prevSec = postMeta.itemVersions[secKey];
+        if (!prevSec || compareLwwTimestamps(stamp, prevSec) > 0) {
+          postMeta.itemVersions[secKey] = stamp;
+          postMeta.itemDigests[secKey] = computePayloadDigest({ conversationId, value: getCardSectionValue(normalized, section) });
+          postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
+        }
       } else {
         for (const sec of updatedWholeSections) {
-          postMeta.itemVersions[itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`)] = stamp;
+          const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
+          const prevSec = postMeta.itemVersions[secKey];
+          if (!prevSec || compareLwwTimestamps(stamp, prevSec) > 0) postMeta.itemVersions[secKey] = stamp;
         }
         const prevWholeStamp = postMeta.itemVersions[wholeComposite];
-        if (!prevWholeStamp || compareLwwTimestamps(stamp, prevWholeStamp) > 0) postMeta.itemVersions[wholeComposite] = stamp;
+        if (!prevWholeStamp || compareLwwTimestamps(stamp, prevWholeStamp) > 0) {
+          postMeta.itemVersions[wholeComposite] = stamp;
+          postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
+        }
       }
+      applied = true;
     });
+    return { applied };
   } catch (err) {
-    if (err instanceof Error && (err.message.includes('CLOUD_CLOSED') || err.message.includes('E2EE_LOCKED'))) throw err;
-    console.warn(`[cloud-sync] Skipped malformed conversation_state for "${itemKey}":`, err instanceof Error ? err.message : String(err));
+    if (isStatePlanAbortError(err)) throw err;
+    console.warn(`[cloud-sync] Failed persisting conversation_state for "${itemKey}":`, err instanceof Error ? err.message : String(err));
+    return { applied: false, retryable: true };
   }
 }
 
@@ -321,28 +344,26 @@ export async function applyRemoteConversationPlanItem(
   itemKey: string,
   payload: unknown,
   deleted: boolean
-): Promise<void> {
+): Promise<{ applied: boolean; digestOverride?: string; retryable?: boolean }> {
   ctx.assertActive?.();
   const generalProj = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
-  if (!generalProj) return;
+  if (!generalProj) return { applied: false };
   const conversationId = parseConversationPlanItemKey(itemKey);
-  if (!conversationId) return;
+  if (!conversationId) return { applied: false };
   const existingAgent = ctx.orchestrator.store.getAgent(conversationId);
-  if (!existingAgent || existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
+  if (!existingAgent || existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return { applied: false };
 
   try {
-    const composite = itemCompositeKey('conversation_plan', `plan:${conversationId}`);
     if (deleted) {
       ctx.orchestrator.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, {
         agentId: conversationId, steps: [], updatedAt: ctx.stateStore.calibratedNowMs()
       });
-      delete ctx.stateStore.current.itemDigests[composite];
-      return;
+      return { applied: true };
     }
 
-    if (!isRecord(payload)) return;
+    if (!isRecord(payload)) return { applied: false };
     const candidate = 'plan' in payload && isRecord(payload.plan) ? payload.plan : payload;
-    if (!Array.isArray(candidate.steps)) return;
+    if (!Array.isArray(candidate.steps)) return { applied: false };
 
     const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
     ctx.assertActive?.();
@@ -360,9 +381,10 @@ export async function applyRemoteConversationPlanItem(
       clearance
     );
     ctx.orchestrator.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, normalized);
-    ctx.stateStore.current.itemDigests[composite] = computePayloadDigest({ conversationId, plan: normalized });
+    return { applied: true, digestOverride: computePayloadDigest({ conversationId, plan: normalized }) };
   } catch (err) {
-    if (err instanceof Error && (err.message.includes('CLOUD_CLOSED') || err.message.includes('E2EE_LOCKED'))) throw err;
-    console.warn(`[cloud-sync] Skipped malformed conversation_plan for "${itemKey}":`, err instanceof Error ? err.message : String(err));
+    if (isStatePlanAbortError(err)) throw err;
+    console.warn(`[cloud-sync] Failed persisting conversation_plan for "${itemKey}":`, err instanceof Error ? err.message : String(err));
+    return { applied: false, retryable: true };
   }
 }
