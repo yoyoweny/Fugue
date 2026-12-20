@@ -1,5 +1,6 @@
 import {
   ALL_CLOUD_SYNC_DOMAINS,
+  compareCloudLwwTimestamps,
   type CloudDeltaPullResponse,
   type CloudDeltaPushEventAck,
   type CloudDeltaPushItemAck,
@@ -16,11 +17,11 @@ import {
 import {
   asNumber,
   asString,
+  assertValidSyncDomain,
   assertValidSyncEventType,
   assertValidSyncItemKind,
+  mergeDeltaPage,
   toEnvelope,
-  toSyncEventRecord,
-  toSyncItemRecord,
   type SqliteContext,
   type SqlRow
 } from './sqlite-helpers.js';
@@ -38,6 +39,9 @@ export class SyncRepo {
   ): CloudSyncPullResponse {
     const targetDomains =
       domains && domains.length > 0 ? domains : ALL_CLOUD_SYNC_DOMAINS;
+    for (const domain of targetDomains) {
+      assertValidSyncDomain(domain);
+    }
     const placeholders = targetDomains.map(() => '?').join(', ');
     const params: string[] = [userId, ...targetDomains];
     const rows = this.ctx.db
@@ -61,6 +65,7 @@ export class SyncRepo {
     request: CloudSyncPushRequest,
     now: number
   ): CloudSyncPushResponse & { storedEnvelope?: E2eeEncryptedEnvelope } {
+    assertValidSyncDomain(request.domain);
     return this.ctx.withTransaction(() => {
       const existingRow = this.ctx.db
         .prepare(
@@ -209,13 +214,14 @@ export class SyncRepo {
             }
           : undefined;
 
-        const shouldAccept =
-          !existing ||
-          item.calibratedTsMs > existing.calibratedTsMs ||
-          (item.calibratedTsMs === existing.calibratedTsMs &&
-            item.deviceId >= existing.deviceId);
+        const cmp = existing
+          ? compareCloudLwwTimestamps(
+              { calibratedTsMs: item.calibratedTsMs, deviceId: item.deviceId },
+              existing
+            )
+          : 1;
 
-        if (shouldAccept) {
+        if (cmp > 0) {
           const nextSeq = this.allocateNextSeq(userId);
           upsertItemStmt.run(
             userId,
@@ -244,14 +250,25 @@ export class SyncRepo {
             envelope: item.envelope,
             seq: nextSeq
           });
+        } else if (cmp === 0 && existing) {
+          // Idempotent retry of the exact same (calibratedTsMs, deviceId):
+          // acknowledge cleanly without allocating a duplicate seq or re-broadcasting sync.delta.
+          itemAcks.push({
+            itemKind: item.itemKind,
+            itemKey: item.itemKey,
+            applied: true,
+            seq: existing.seq,
+            winnerTsMs: existing.calibratedTsMs,
+            winnerDeviceId: existing.deviceId
+          });
         } else {
           itemAcks.push({
             itemKind: item.itemKind,
             itemKey: item.itemKey,
             applied: false,
-            seq: existing.seq,
-            winnerTsMs: existing.calibratedTsMs,
-            winnerDeviceId: existing.deviceId
+            seq: existing!.seq,
+            winnerTsMs: existing!.calibratedTsMs,
+            winnerDeviceId: existing!.deviceId
           });
         }
       }
@@ -356,38 +373,14 @@ export class SyncRepo {
       )
       .all(userId, afterSeq, fetchLimit) as SqlRow[];
 
-    type MergedDeltaEntry =
-      | { kind: 'item'; seq: number; record: CloudSyncItemRecord }
-      | { kind: 'event'; seq: number; record: CloudSyncEventRecord };
-
-    const merged: MergedDeltaEntry[] = [];
-    for (const row of itemRows) {
-      const record = toSyncItemRecord(row);
-      merged.push({ kind: 'item', seq: record.seq, record });
-    }
-    for (const row of eventRows) {
-      const record = toSyncEventRecord(row);
-      merged.push({ kind: 'event', seq: record.seq, record });
-    }
-    merged.sort((a, b) => a.seq - b.seq);
-
-    const hasMore = merged.length > limit;
-    const page = hasMore ? merged.slice(0, limit) : merged;
-
-    const items: CloudSyncItemRecord[] = [];
-    const events: CloudSyncEventRecord[] = [];
-    for (const entry of page) {
-      if (entry.kind === 'item') {
-        items.push(entry.record);
-      } else {
-        events.push(entry.record);
-      }
-    }
-
-    const lastEntry = page[page.length - 1];
+    const { items, events, hasMore, lastSeq } = mergeDeltaPage(
+      itemRows,
+      eventRows,
+      limit
+    );
     const latestSeq = hasMore
-      ? (lastEntry ? lastEntry.seq : afterSeq)
-      : Math.max(this.getLatestSeq(userId), lastEntry ? lastEntry.seq : 0);
+      ? (lastSeq ?? afterSeq)
+      : Math.max(this.getLatestSeq(userId), lastSeq ?? 0);
 
     return {
       serverTimeMs,

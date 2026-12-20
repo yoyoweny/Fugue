@@ -5,9 +5,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ALL_CLOUD_SYNC_EVENT_TYPES,
   ALL_CLOUD_SYNC_ITEM_KINDS,
+  compareCloudLwwTimestamps,
   type CloudAuthSession,
   type CloudDeltaPullResponse,
   type CloudDeltaPushResponse,
+  type CloudSyncDomain,
   type CloudSyncItemKind,
   type E2eeEncryptedEnvelope,
   type SyncedConversationMessagePayload,
@@ -470,5 +472,138 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
 
     macWs.close();
     winWs.close();
+  });
+
+  it('uses compareCloudLwwTimestamps for mixed-case ties, makes equal-version item retries idempotent, and rejects invalid store domains', async () => {
+    const { srv, baseUrl, session } = await bootAuthedServer();
+    const key = randomBytes(32);
+    const headers = {
+      Authorization: `Bearer ${session.accessToken}`,
+      'Content-Type': 'application/json'
+    };
+
+    const wsBase = baseUrl.replace(/^http:/, 'ws:') + '/v1/relay';
+    const observerWs = await connectWsClient(wsBase, session.accessToken);
+    observerWs.sendJson({
+      type: 'relay.hello',
+      deviceId: 'observer-ipad',
+      name: 'Observer iPad',
+      platform: 'ios',
+      isHostNode: false,
+      activeRunCount: 0,
+      engines: []
+    });
+    await observerWs.waitForFrame((f) => f.type === 'relay.presence');
+
+    // Initial write from 'Z-win' at ts=5000 (seq = 1)
+    const firstPush = (await (
+      await fetch(`${baseUrl}/v1/delta/push`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          deviceId: 'Z-win',
+          clientSentAtMs: 5000,
+          items: [
+            {
+              itemKind: 'conversation_state',
+              itemKey: 'card:tie:goal',
+              calibratedTsMs: 5000,
+              deviceId: 'Z-win',
+              envelope: encryptJson(key, { winner: 'Z-win' }, 'Z-win', 5000)
+            }
+          ]
+        })
+      })
+    ).json()) as CloudDeltaPushResponse;
+    expect(firstPush.latestSeq).toBe(1);
+    await observerWs.waitForFrame((f) => f.type === 'sync.delta' && f.latestSeq === 1);
+
+    // Mixed-case tie at ts=5000 from 'a-mac': UTF-16 code unit 'a' (97) > 'Z' (90),
+    // matching compareCloudLwwTimestamps directly.
+    expect(
+      compareCloudLwwTimestamps(
+        { calibratedTsMs: 5000, deviceId: 'a-mac' },
+        { calibratedTsMs: 5000, deviceId: 'Z-win' }
+      )
+    ).toBeGreaterThan(0);
+
+    const tiePush = (await (
+      await fetch(`${baseUrl}/v1/delta/push`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          deviceId: 'a-mac',
+          clientSentAtMs: 5000,
+          items: [
+            {
+              itemKind: 'conversation_state',
+              itemKey: 'card:tie:goal',
+              calibratedTsMs: 5000,
+              deviceId: 'a-mac',
+              envelope: encryptJson(key, { winner: 'a-mac' }, 'a-mac', 5000)
+            }
+          ]
+        })
+      })
+    ).json()) as CloudDeltaPushResponse;
+    expect(tiePush.latestSeq).toBe(2);
+    expect(tiePush.itemAcks[0]).toEqual({
+      itemKind: 'conversation_state',
+      itemKey: 'card:tie:goal',
+      applied: true,
+      seq: 2,
+      winnerTsMs: 5000,
+      winnerDeviceId: 'a-mac'
+    });
+    await observerWs.waitForFrame((f) => f.type === 'sync.delta' && f.latestSeq === 2);
+
+    // Exact same (calibratedTsMs=5000, deviceId='a-mac') retry after dropped ack:
+    // must ack applied:true with existing seq=2, allocate 0 new seq, and broadcast 0 redundant WS frames.
+    const countBeforeRetry = observerWs.frames.filter((f) => f.type === 'sync.delta').length;
+    const retryPush = (await (
+      await fetch(`${baseUrl}/v1/delta/push`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          deviceId: 'a-mac',
+          clientSentAtMs: 5001,
+          items: [
+            {
+              itemKind: 'conversation_state',
+              itemKey: 'card:tie:goal',
+              calibratedTsMs: 5000,
+              deviceId: 'a-mac',
+              envelope: encryptJson(key, { winner: 'a-mac' }, 'a-mac', 5000)
+            }
+          ]
+        })
+      })
+    ).json()) as CloudDeltaPushResponse;
+    expect(retryPush.latestSeq).toBe(2);
+    expect(retryPush.itemAcks[0]).toEqual({
+      itemKind: 'conversation_state',
+      itemKey: 'card:tie:goal',
+      applied: true,
+      seq: 2,
+      winnerTsMs: 5000,
+      winnerDeviceId: 'a-mac'
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    const countAfterRetry = observerWs.frames.filter((f) => f.type === 'sync.delta').length;
+    expect(countAfterRetry).toBe(countBeforeRetry);
+
+    // Direct store-layer domain validation check (P2-3)
+    expect(() =>
+      srv.store.pushSyncEnvelope(
+        session.user.userId,
+        {
+          domain: 'invalid_domain' as CloudSyncDomain,
+          envelope: encryptJson(key, { bad: true }, 'a-mac', 5000)
+        },
+        5000
+      )
+    ).toThrow(/invalid_domain|sync domain/i);
+
+    observerWs.close();
   });
 });

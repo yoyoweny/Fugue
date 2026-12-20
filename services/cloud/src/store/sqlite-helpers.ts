@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
   ALL_CLOUD_DEVICE_PLATFORMS,
+  ALL_CLOUD_SYNC_DOMAINS,
   ALL_CLOUD_SYNC_EVENT_TYPES,
   ALL_CLOUD_SYNC_ITEM_KINDS,
   type CloudAuthProvider,
@@ -22,6 +23,17 @@ export const PUSH_PLATFORM_SET = new Set<string>(['ios', 'android', 'harmonyos']
 export const PUSH_PROVIDER_SET = new Set<string>(['apns', 'fcm', 'expo', 'pushkit']);
 const ALLOWED_ITEM_KINDS = new Set<string>(ALL_CLOUD_SYNC_ITEM_KINDS);
 const ALLOWED_EVENT_TYPES = new Set<string>(ALL_CLOUD_SYNC_EVENT_TYPES);
+const ALLOWED_SYNC_DOMAINS = new Set<string>(ALL_CLOUD_SYNC_DOMAINS);
+
+export function assertValidSyncDomain(domain: unknown): void {
+  if (typeof domain !== 'string' || !ALLOWED_SYNC_DOMAINS.has(domain)) {
+    throw new CloudHttpError(
+      400,
+      'invalid_sync_domain',
+      `Disallowed or unknown sync domain: ${String(domain)}`
+    );
+  }
+}
 
 export function assertValidSyncItemKind(itemKind: unknown): void {
   if (typeof itemKind !== 'string' || !ALLOWED_ITEM_KINDS.has(itemKind)) {
@@ -228,4 +240,51 @@ export function defaultDisplayNameFromEmail(email: string): string {
     return email.slice(0, atIndex);
   }
   return 'Fugue User';
+}
+
+export function mergeDeltaPage(
+  itemRows: SqlRow[],
+  eventRows: SqlRow[],
+  limit: number
+): {
+  items: CloudSyncItemRecord[];
+  events: CloudSyncEventRecord[];
+  hasMore: boolean;
+  lastSeq?: number;
+} {
+  type MergedDeltaEntry =
+    | { kind: 'item'; seq: number; record: CloudSyncItemRecord }
+    | { kind: 'event'; seq: number; record: CloudSyncEventRecord };
+
+  const merged: MergedDeltaEntry[] = [];
+  for (const row of itemRows) {
+    const record = toSyncItemRecord(row);
+    merged.push({ kind: 'item', seq: record.seq, record });
+  }
+  for (const row of eventRows) {
+    const record = toSyncEventRecord(row);
+    merged.push({ kind: 'event', seq: record.seq, record });
+  }
+  merged.sort((a, b) => a.seq - b.seq);
+
+  const hasMore = merged.length > limit;
+  const page = hasMore ? merged.slice(0, limit) : merged;
+
+  const items: CloudSyncItemRecord[] = [];
+  const events: CloudSyncEventRecord[] = [];
+  for (const entry of page) {
+    if (entry.kind === 'item') {
+      items.push(entry.record);
+    } else {
+      events.push(entry.record);
+    }
+  }
+
+  const lastEntry = page[page.length - 1];
+  return {
+    items,
+    events,
+    hasMore,
+    ...(lastEntry ? { lastSeq: lastEntry.seq } : {})
+  };
 }
