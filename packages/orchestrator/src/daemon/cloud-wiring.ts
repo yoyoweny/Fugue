@@ -108,9 +108,10 @@ export function createDaemonCloudConnector(params: {
         params.sessionHost.clearAgentModelProfile(agentId);
         await params.sessionHost.onAgentModelChanged(agentId, prevModelId, nextModelId);
       }
-      if (reasoningEffort !== undefined) {
-        params.sessionHost.setAgentReasoningEffort(agentId, reasoningEffort);
-      }
+      params.sessionHost.setAgentReasoningEffort(
+        agentId,
+        reasoningEffort === 'default' ? undefined : reasoningEffort
+      );
     },
     onModelConfigSynced: async (item, deleted) => {
       if (deleted) {

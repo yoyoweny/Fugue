@@ -1,25 +1,11 @@
-import {
-  ACP_BRIDGE_CAPABILITIES,
-  diagnoseAcpAgentHealth,
-  getAcpPresetSpec,
-  type AcpHealthDiagnostic
-} from '@fugue/bridges';
+import { ACP_BRIDGE_CAPABILITIES, diagnoseAcpAgentHealth, getAcpPresetSpec, type AcpHealthDiagnostic } from '@fugue/bridges';
 import type {
-  AcpAgentDescriptor,
-  AcpAgentHealthStatus,
-  AcpConfigureAgentRpcParams,
-  AcpListAgentsRpcParams,
-  AcpProbeAgentsRpcParams,
-  AcpProbeAgentsRpcResult,
-  AcpRemoveCustomAgentRpcResult
+  AcpAgentDescriptor, AcpAgentHealthStatus, AcpConfigureAgentRpcParams,
+  AcpListAgentsRpcParams, AcpProbeAgentsRpcParams, AcpProbeAgentsRpcResult, AcpRemoveCustomAgentRpcResult
 } from '@fugue/protocol';
 import type { GatewayAcpController } from '../gateway.js';
-import {
-  buildUpsertedAcpAgent,
-  resolveCanonicalAcpAgentId,
-  type RuntimeSettingsStore,
-  type StoredAcpAgentConfig
-} from '../runtime-config.js';
+import { OrchestratorValidationError } from '../orchestrator.js';
+import { buildUpsertedAcpAgent, resolveCanonicalAcpAgentId, type RuntimeSettingsStore, type StoredAcpAgentConfig } from '../runtime-config.js';
 import type { AgentSessionHost } from '../session-host.js';
 import { toAcpBridgeMetadata } from './bridge-configurator.js';
 import type { DaemonAcpBridgeFactory } from './types.js';
@@ -30,9 +16,7 @@ function mergeProcessEnv(overrides?: Record<string, string>): NodeJS.ProcessEnv 
   for (const [k, v] of Object.entries(overrides)) {
     if (k.toLowerCase() === 'path') {
       for (const existingKey of Object.keys(merged)) {
-        if (existingKey.toLowerCase() === 'path' && existingKey !== k) {
-          delete merged[existingKey];
-        }
+        if (existingKey.toLowerCase() === 'path' && existingKey !== k) delete merged[existingKey];
       }
     }
     merged[k] = v;
@@ -312,19 +296,14 @@ export function createDaemonAcpController(deps: {
       return { agents: liveDescriptors, probedAt: (deps.now ?? Date.now)() };
     },
     configureAgent: async (params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> => {
-      const validated = buildUpsertedAcpAgent(params, (id) =>
-        deps.runtimeSettings.getStoredAcpAgent(id)
-      );
+      const validated = buildUpsertedAcpAgent(params, (id) => deps.runtimeSettings.getStoredAcpAgent(id));
       let configGen = bumpProbeGen(validated.id);
       cachedDiagnostics.delete(validated.engineType);
       let saved: StoredAcpAgentConfig;
       try {
         saved = await deps.runtimeSettings.upsertStoredAcpAgent(params);
       } catch (err) {
-        if (
-          getProbeGen(validated.id) === configGen &&
-          !deps.runtimeSettings.getStoredAcpAgent(validated.id)
-        ) {
+        if (getProbeGen(validated.id) === configGen && !deps.runtimeSettings.getStoredAcpAgent(validated.id)) {
           cachedDiagnostics.delete(validated.engineType);
           await deps.sessionHost.unregisterBridge(validated.engineType).catch(() => undefined);
           deps.onCapabilitiesChanged();
@@ -332,11 +311,18 @@ export function createDaemonAcpController(deps: {
         throw err;
       }
       if (saved.id !== validated.id) configGen = bumpProbeGen(saved.id);
+      const throwIfRemoved = (): void => {
+        if (isRemovingAgent(saved.id) || !deps.runtimeSettings.getStoredAcpAgent(saved.id)) {
+          deps.onCapabilitiesChanged();
+          throw new OrchestratorValidationError(`ACP agent "${saved.id}" was concurrently removed.`);
+        }
+      };
       const abortIfStale = async (): Promise<AcpAgentDescriptor | undefined> => {
         if (!isProbeStale(saved.id, configGen)) return undefined;
         const latest = await resolveStaleDescriptor(saved.id);
         deps.onCapabilitiesChanged();
-        return latest ?? toAcpAgentDescriptor(saved, false);
+        if (!latest) throw new OrchestratorValidationError(`ACP agent "${saved.id}" was concurrently removed.`);
+        return latest;
       };
       const staleBeforeApply = await abortIfStale();
       if (staleBeforeApply) return staleBeforeApply;
@@ -345,6 +331,7 @@ export function createDaemonAcpController(deps: {
         await deps.sessionHost.unregisterBridge(saved.engineType);
         const staleAfterUnreg = await abortIfStale();
         if (staleAfterUnreg) return staleAfterUnreg;
+        throwIfRemoved();
         const descriptor = await toAcpAgentDescriptor(saved, false);
         deps.onCapabilitiesChanged();
         return descriptor;
@@ -357,10 +344,16 @@ export function createDaemonAcpController(deps: {
       deps.sessionHost.registerBridge(bridgeInstance, toAcpBridgeMetadata(saved));
       deps.sessionHost.setBridgeFallbackModelId(saved.engineType, saved.fallbackModelId ?? null);
       if (params.probeNow !== false) {
-        const descriptor = (await probeAndPersist(saved, configGen)) ?? (await toAcpAgentDescriptor(saved, false));
+        const probed = await probeAndPersist(saved, configGen);
+        if (probed) { deps.onCapabilitiesChanged(); return probed; }
+        const staleAfterProbe = await abortIfStale();
+        if (staleAfterProbe) return staleAfterProbe;
+        throwIfRemoved();
+        const descriptor = await toAcpAgentDescriptor(saved, false);
         deps.onCapabilitiesChanged();
         return descriptor;
       }
+      throwIfRemoved();
       const descriptor = await toAcpAgentDescriptor(saved, false);
       deps.onCapabilitiesChanged();
       return descriptor;

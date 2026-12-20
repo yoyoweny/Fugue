@@ -120,18 +120,20 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
   const { orchestrator, providerVault, runtimeSettings, skillsManager, stateStore, outbox } = ctx;
   const meta = stateStore.current;
 
-  // 1. Providers
-  const exportedCreds = providerVault.exportSyncCredentials();
-  const currentProviderKeys = new Set<string>();
-  for (const [accountId, cred] of Object.entries(exportedCreds.accounts)) {
-    currentProviderKeys.add(accountId);
-    stageItemIfChanged(stateStore, outbox, 'provider', accountId, cred);
-  }
-  for (const composite of Object.keys(meta.itemDigests)) {
-    if (composite.startsWith('provider:')) {
-      const key = composite.slice('provider:'.length);
-      if (!currentProviderKeys.has(key)) {
-        stageItemIfChanged(stateStore, outbox, 'provider', key, { deleted: true }, { deleted: true });
+  // 1. Providers (skip diffing/tombstones when vault is locked or corrupt to prevent wiping cloud credentials)
+  if (providerVault.getVaultState() === 'ready') {
+    const exportedCreds = providerVault.exportSyncCredentials();
+    const currentProviderKeys = new Set<string>();
+    for (const [accountId, cred] of Object.entries(exportedCreds.accounts)) {
+      currentProviderKeys.add(accountId);
+      stageItemIfChanged(stateStore, outbox, 'provider', accountId, cred);
+    }
+    for (const composite of Object.keys(meta.itemDigests)) {
+      if (composite.startsWith('provider:')) {
+        const key = composite.slice('provider:'.length);
+        if (!currentProviderKeys.has(key)) {
+          stageItemIfChanged(stateStore, outbox, 'provider', key, { deleted: true }, { deleted: true });
+        }
       }
     }
   }

@@ -17,7 +17,7 @@ export { deriveAcpAgentHealth, deriveAcpHealthMap };
 const BUILTIN_ACP_PRESET_IDS = new Set(['dsh', 'claude-code', 'codex', 'gemini', 'opencode']);
 
 function normalizePreviewAcpId(raw: string): string {
-  return raw
+  const stripped = raw
     .trim()
     .replace(/^acp:custom:/i, '')
     .replace(/^acp:/i, '')
@@ -25,6 +25,7 @@ function normalizePreviewAcpId(raw: string): string {
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48);
+  return stripped && /^[a-z0-9]/.test(stripped) ? stripped : '';
 }
 
 function formatBridgeDisplayName(engineType: string): string {
@@ -79,19 +80,53 @@ export async function configureAcpAgent(
   ctx: WorkbenchStoreContext,
   params: AcpConfigureAgentRpcParams
 ): Promise<AcpAgentDescriptor> {
-  ctx.bumpAcpMutationEpoch();
+  const myEpoch = ctx.bumpAcpMutationEpoch();
   const state = ctx.getState();
   const client = ctx.getClient();
   let updated: AcpAgentDescriptor;
 
   if (state.connectionMode === 'live' && client) {
-    const res = await client.configureAcpAgent(params);
-    updated = res.agent;
+    try {
+      const res = await client.configureAcpAgent(params);
+      updated = res.agent;
+    } catch (err) {
+      if (ctx.getAcpMutationEpoch() !== myEpoch) {
+        const existingLatest = ctx.getState().acpAgents.find((a) => a.id === params.id);
+        if (existingLatest) return existingLatest;
+        return {
+          id: params.id,
+          presetId: params.presetId ?? 'custom',
+          engineType: (`acp:custom:${params.id}`) as Exclude<AgentEngineType, 'native'>,
+          displayName: params.displayName?.trim() || params.id,
+          enabled: false,
+          available: false,
+          command: params.command?.trim() || params.id,
+          args: params.args ?? [],
+          capabilities: {
+            supportsInteractiveApproval: true,
+            supportsSessionHistory: true,
+            supportsMidRunModelSwitch: true,
+            supportsTokenUsage: true
+          }
+        };
+      }
+      throw err;
+    }
+    if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== myEpoch) {
+      return updated;
+    }
   } else {
     const rawId = params.id.trim();
     const normId = normalizePreviewAcpId(rawId);
     if (!normId) {
       throw new Error(`Invalid custom ACP agent id "${params.id}".`);
+    }
+    if (
+      params.presetId !== undefined &&
+      params.presetId !== 'custom' &&
+      !BUILTIN_ACP_PRESET_IDS.has(params.presetId)
+    ) {
+      throw new Error(`Unknown built-in ACP preset "${params.presetId}".`);
     }
     const isExplicitCustom = params.presetId === 'custom' || /^acp:custom:/i.test(rawId);
     if (isExplicitCustom && BUILTIN_ACP_PRESET_IDS.has(normId)) {
@@ -184,7 +219,7 @@ export async function configureAcpAgent(
 export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: string): Promise<boolean> {
   const cleanId = id.trim();
   if (!cleanId) return false;
-  ctx.bumpAcpMutationEpoch();
+  const myEpoch = ctx.bumpAcpMutationEpoch();
   const normId = normalizePreviewAcpId(cleanId);
   const state = ctx.getState();
   const client = ctx.getClient();
@@ -194,6 +229,7 @@ export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: strin
     const res = await client.removeCustomAcpAgent({ id: cleanId });
     if (!res.ok) return false;
     if (typeof res.id === 'string' && res.id.trim().length > 0) resolvedId = res.id.trim();
+    if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== myEpoch) return true;
   }
   ctx.bumpAcpMutationEpoch();
   let removed = false;

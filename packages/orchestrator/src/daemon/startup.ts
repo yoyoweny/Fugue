@@ -139,13 +139,13 @@ export async function startLocalDaemonFromEnv(
         .listMcpServers()
         .some((item) => item.name.trim().toLowerCase() === candidate.name.trim().toLowerCase());
       if (exists) {
-        return { imported: false, detail: 'MCP server with same name already configured.' };
+        return { imported: false, detail: 'Extension (MCP) with same name already configured.' };
       }
       const saved = await runtimeSettings.upsertMcpServer(candidate);
       mcpRuntime.recordDisabledServerStatus(saved.id);
       return {
         imported: true,
-        detail: 'Imported (disabled by default; enable in MCP Settings).'
+        detail: 'Imported (disabled by default; enable in Extensions Settings).'
       };
     }
   });

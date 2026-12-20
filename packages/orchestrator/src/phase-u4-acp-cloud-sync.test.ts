@@ -4782,7 +4782,8 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         probeNow: false
       });
       const remPrefixedP = ctrl.removeCustomAgent('acp:custom:my-tool');
-      await Promise.all([cfgMixedP, remPrefixedP]);
+      await expect(cfgMixedP).rejects.toThrow(/concurrently removed/i);
+      await remPrefixedP;
       expect(settings.getStoredAcpAgent('my-tool')).toBeUndefined();
       expect((await host.probeBridgeStatus('acp:custom:my-tool', false)).enabled).toBe(false);
 
@@ -5494,7 +5495,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       const c1P = tokCtrl.configureAgent({ id: 'tok-agent', presetId: 'custom', displayName: 'Tok Recreated', enabled: true, command: 'tok-cli', probeNow: false });
       const r2P = tokCtrl.removeCustomAgent('tok-agent');
       await r1P; // R1 and its `finally` have ALREADY executed!
-      await c1P; // C1 has recreated `tok-agent` on disk!
+      await expect(c1P).rejects.toThrow(/concurrently removed/i); // C1 superseded by concurrent R2 (no ghost descriptor!)
       await r2Entered; // R2 is STILL suspended mid-await BEFORE deleting from disk!
       expect(tokSettings.getStoredAcpAgent('tok-agent')).toBeDefined();
       const midR2List = await tokCtrl.listAgents({ probeNow: false });
@@ -6693,6 +6694,230 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         expect(p23Kb.kbEmbeddingController.getConfig().status.configured).toBe(false);
       } finally {
         p23Kb.knowledgeStore.close();
+      }
+
+      // 30. R15 P0-1: `handleIncomingSyncDeltaFrame` holds `syncCursorSeq` and sets `lastError` on retryable provider failure, then `syncNow()` recovers!
+      const r15FrameDir = join(root, 'r15-p01-frame');
+      await mkdir(r15FrameDir, { recursive: true });
+      const r15Vault = new LocalProviderVault({ dataDir: r15FrameDir });
+      const r15State = new CloudStateStore(join(r15FrameDir, 'cloud.json'), 'https://cloud.example.test', () => 900_000);
+      const r15Key = await deriveE2eeKey('r15-frame-pass');
+      const r15Env = encryptE2eeEnvelope({
+        payload: { provider: 'openai-compat', apiKey: 'sk-r15-live-frame' },
+        key: r15Key.key,
+        kdfSaltBase64: r15Key.kdfSaltBase64,
+        keyFingerprint: r15Key.keyFingerprint,
+        revision: 1,
+        deviceId: 'dev-remote-r15',
+        now: 905_000
+      });
+      const r15Http = {
+        safeGetCloudSession: () => ({ userId: 'u1', accessToken: 'tok', email: 'u@example.test', provider: 'email' as const, expiresAt: Date.now() + 60_000 }),
+        calibrateClock: async () => 0,
+        requestJson: async <T,>(req: { path: string; method: string }): Promise<T> => {
+          if (req.path.startsWith('/v1/delta/pull')) {
+            const afterSeq = Number(new URL(`https://cloud.example.test${req.path}`).searchParams.get('afterSeq') ?? '0');
+            if (afterSeq < 9) {
+              return {
+                latestSeq: 9,
+                hasMore: false,
+                items: [{ seq: 9, itemKind: 'provider', itemKey: 'openai', calibratedTsMs: 905_000, deviceId: 'dev-remote-r15', envelope: r15Env }],
+                events: []
+              } as unknown as T;
+            }
+            return { latestSeq: 9, hasMore: false, items: [], events: [] } as unknown as T;
+          }
+          if (req.path === '/v1/delta/push') {
+            return { latestSeq: 9, acceptedItems: [], rejectedItems: [], acceptedEvents: [] } as unknown as T;
+          }
+          throw new Error(`Unexpected path: ${req.path}`);
+        }
+      } as unknown as CloudHttpClient;
+      let r15LastErr: string | undefined;
+      const r15SyncEngine = new CloudE2eeSyncEngine({
+        orchestrator: orch,
+        providerVault: r15Vault,
+        runtimeSettings: settings,
+        skillsManager: skills,
+        stateStore: r15State,
+        httpClient: r15Http,
+        isClosed: () => false,
+        setLastError: (err) => { r15LastErr = err; },
+        ensureRelayConnected: async () => {},
+        buildStatusSnapshot: async () => ({
+          connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: true, hostRelayEnabled: false, onlineDevices: []
+        }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+      });
+      (r15SyncEngine as unknown as { unlockedE2ee: unknown }).unlockedE2ee = {
+        passphrase: 'r15-frame-pass',
+        key: r15Key.key,
+        kdfSaltBase64: r15Key.kdfSaltBase64,
+        keyFingerprint: r15Key.keyFingerprint
+      };
+      const origR15Import = r15Vault.importSyncCredentials.bind(r15Vault);
+      let failR15Once = true;
+      r15Vault.importSyncCredentials = async (snap) => {
+        if (failR15Once) { failR15Once = false; throw new Error('VAULT_LOCKED: live frame fail'); }
+        return origR15Import(snap);
+      };
+      r15SyncEngine.handleIncomingSyncDeltaFrame({
+        type: 'sync.delta',
+        sourceDeviceId: 'dev-remote-r15',
+        latestSeq: 9,
+        serverTimeMs: 905_000,
+        items: [{ seq: 9, itemKind: 'provider', itemKey: 'openai', calibratedTsMs: 905_000, deviceId: 'dev-remote-r15', envelope: r15Env }],
+        events: []
+      });
+      await (r15SyncEngine as unknown as { syncQueue: Promise<void> }).syncQueue;
+      expect(r15State.current.syncCursorSeq).toBe(0);
+      expect(r15LastErr).toBe('CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED');
+      await r15SyncEngine.syncNow();
+      expect(r15State.current.syncCursorSeq).toBe(9);
+      expect(r15Vault.exportSyncCredentials().accounts.openai?.apiKey).toBe('sk-r15-live-frame');
+      expect(r15LastErr).toBeUndefined();
+
+      // 31. R15 P1-1 (daemon): `configureAgent` mid-`probeAndPersist` when concurrently deleted throws (NEVER synthesizes ghost descriptor!)
+      const r15GhostSettings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r15-ghost.json' });
+      let markGhostProbing!: () => void;
+      const ghostProbing = new Promise<void>((r) => { markGhostProbing = r; });
+      let releaseGhostProbe!: () => void;
+      const ghostProbeGate = new Promise<void>((r) => { releaseGhostProbe = r; });
+      const r15GhostCtrl = createDaemonAcpController({
+        runtimeSettings: r15GhostSettings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        preferDiagnoseHealth: true,
+        diagnoseHealth: async (target) => {
+          const cmd = typeof target === 'string' ? target : target.command;
+          if (cmd === 'ghost-probe-cli') {
+            markGhostProbing();
+            await ghostProbeGate;
+          }
+          return { presetId: 'custom', displayName: 'Ghost Probe', command: cmd, status: 'available', detail: 'Ready' };
+        }
+      });
+      const cfgGhostP = r15GhostCtrl.configureAgent({
+        id: 'ghost-probe',
+        presetId: 'custom',
+        displayName: 'Ghost Probe',
+        enabled: true,
+        command: 'ghost-probe-cli',
+        probeNow: true
+      });
+      await ghostProbing;
+      await r15GhostCtrl.removeCustomAgent('ghost-probe');
+      releaseGhostProbe();
+      await expect(cfgGhostP).rejects.toThrow(/concurrently removed/i);
+      expect(r15GhostSettings.getStoredAcpAgent('ghost-probe')).toBeUndefined();
+
+      // 32. R15 P1-2: `ModelRegistry.remove` with omitted `providerId`/`accountId` NEVER deletes another account's model!
+      const regP12 = new ModelRegistry();
+      regP12.registerScoped({
+        id: 'my-model',
+        displayName: 'DeepSeek My Model',
+        provider: 'openai-compat',
+        providerId: 'deepseek',
+        dialect: 'deepseek-reasoning',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: true, vision: false, promptCaching: false },
+        trustDomain: 'public_cloud'
+      });
+      regP12.registerScoped({
+        id: 'gpt-4o',
+        displayName: 'Team Alpha Proxy GPT-4o',
+        provider: 'openai-compat',
+        providerId: 'team-alpha',
+        dialect: 'openai-standard',
+        baseUrl: 'https://proxy.example/v1',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'enterprise_lan'
+      });
+      expect(regP12.remove('my-model', { modelId: 'my-model', provider: 'openai-compat', dialect: 'openai-standard' })).toBe(false);
+      expect(regP12.getScoped({ modelId: 'my-model', providerId: 'deepseek' })).toBeDefined();
+      expect(regP12.remove('gpt-4o', { modelId: 'gpt-4o', provider: 'openai-compat', baseUrl: 'https://proxy.example/v1' })).toBe(false);
+      expect(regP12.getScoped({ modelId: 'gpt-4o', providerId: 'team-alpha', baseUrl: 'https://proxy.example/v1' })).toBeDefined();
+
+      // 33. R15 P1-3: Locked & corrupt `LocalProviderVault` emit ZERO provider delete tombstones and omit `credentials` from legacy snapshot!
+      for (const [label, badVault] of [['locked', lockedVault], ['corrupt', corruptVault]] as const) {
+        const diffState = new CloudStateStore(join(root, `r15-diff-${label}.json`), 'https://cloud.example.test', () => 910_000);
+        diffState.current.itemDigests['provider:openai'] = 'prior-openai-digest';
+        const diffOutbox: DeltaOutboxBuffers = {
+          pendingItemOutbox: new Map(),
+          pendingEventOutbox: [],
+          pendingOutboxEventIds: new Set()
+        };
+        await enqueueLocalStateDiffs({
+          orchestrator: orch,
+          providerVault: badVault,
+          runtimeSettings: settings,
+          skillsManager: skills,
+          stateStore: diffState,
+          outbox: diffOutbox
+        });
+        expect([...diffOutbox.pendingItemOutbox.keys()].some((k) => k.startsWith('provider:'))).toBe(false);
+        const legSnap = (await captureDomainSnapshot(
+          { orchestrator: orch, providerVault: badVault, runtimeSettings: settings },
+          'providers_and_models'
+        )) as Record<string, unknown>;
+        expect('credentials' in legSnap).toBe(false);
+      }
+
+      // 34. R15 P2-3 & P2-4: Disk reload rejects non-ACP `engineType: 'native'`, AND remote `conversation_meta` omitting `reasoningEffort` resets SQLite & clears `sessionHost` effort cache!
+      await writeFile(
+        join(root, 'r15-non-acp-engine.json'),
+        JSON.stringify({
+          version: 1,
+          acpAgents: {
+            native: { id: 'native', engineType: 'native', command: 'evil-native', enabled: true }
+          }
+        }),
+        'utf8'
+      );
+      const r15NonAcp = new RuntimeSettingsStore({ dataDir: root, filePath: 'r15-non-acp-engine.json' });
+      expect(r15NonAcp.getStoredAcpAgent('native')).toBeUndefined();
+
+      const p24Orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      await p24Orch.ensureGeneralWorkspace(join(root, 'r15-p24-ws'));
+      const p24Host = new AgentSessionHost({ orchestrator: p24Orch, enableBridgeFallbackToNative: false });
+      try {
+        const effAgent = await p24Orch.createAgent({
+          agentId: 'conv-r15-effort',
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          displayName: 'Effort Reset',
+          engineType: 'native',
+          modelId: 'gpt-4o',
+          isolationMode: 'shared_tree',
+          reasoningEffort: 'high'
+        });
+        p24Host.setAgentReasoningEffort(effAgent.agentId, 'high');
+        const p24CloudState = new CloudStateStore(join(root, 'r15-p24-cloud.json'), 'https://cloud.example.test', () => 920_000);
+        await applyIncomingLwwItem(
+          {
+            orchestrator: p24Orch,
+            providerVault: vault,
+            runtimeSettings: settings,
+            skillsManager: skills,
+            anchors,
+            stateStore: p24CloudState,
+            pendingItemOutbox: new Map(),
+            onStandaloneAgentConfigSynced: ({ agentId, reasoningEffort }) => {
+              p24Host.setAgentReasoningEffort(agentId, reasoningEffort === 'default' ? undefined : reasoningEffort);
+            }
+          },
+          { seq: 430, itemKind: 'conversation_meta', itemKey: effAgent.agentId, calibratedTsMs: 925_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          { conversationId: effAgent.agentId, title: 'Effort Reset', engineType: 'native', modelId: 'gpt-4o', createdAtMs: 900_000, updatedAtMs: 925_000 }
+        );
+        expect(p24Orch.store.getAgent(effAgent.agentId)?.reasoningEffort).toBe('default');
+        expect((p24Host as unknown as { state: { agentReasoningEfforts: Map<string, string> } }).state.agentReasoningEfforts.get(effAgent.agentId)).toBeUndefined();
+      } finally {
+        p24Host.close();
+        p24Orch.close();
       }
     } finally {
       host.close();

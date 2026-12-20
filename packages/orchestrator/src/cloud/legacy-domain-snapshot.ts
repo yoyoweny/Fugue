@@ -126,12 +126,11 @@ export async function captureDomainSnapshot(
   domain: CloudSyncDomain
 ): Promise<unknown> {
   if (domain === 'providers_and_models') {
+    const vaultReady = ctx.providerVault.getVaultState() === 'ready';
     return {
-      credentials: ctx.providerVault.exportSyncCredentials(),
+      ...(vaultReady ? { credentials: ctx.providerVault.exportSyncCredentials() } : {}),
       configuredModels: ctx.runtimeSettings?.listConfiguredModels() ?? [],
-      ...(ctx.runtimeSettings
-        ? { embeddingConfig: ctx.runtimeSettings.getEmbeddingConfig() }
-        : {})
+      ...(ctx.runtimeSettings ? { embeddingConfig: ctx.runtimeSettings.getEmbeddingConfig() } : {})
     };
   }
 

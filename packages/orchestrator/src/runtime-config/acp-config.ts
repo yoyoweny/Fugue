@@ -86,6 +86,7 @@ export function normalizeStoredAcpAgent(
   const rawKey = typeof expectedKey === 'string' ? expectedKey.trim() : '';
   if (obj.presetId !== undefined && typeof obj.presetId !== 'string') return undefined;
   if (rawPresetId && rawPresetId !== 'custom' && !getAcpPresetSpec(rawPresetId)) return undefined;
+  if (rawEngine && !isAcpEngineType(rawEngine)) return undefined;
 
   const isExplicitCustom =
     rawPresetId === 'custom' ||

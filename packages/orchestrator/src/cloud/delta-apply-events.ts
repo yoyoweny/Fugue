@@ -235,25 +235,28 @@ export async function applyRemoteConversationMetaItem(
       (existing.engineType !== 'native' && modelId !== existing.modelId
         ? 'native'
         : existing.engineType);
+    const effectiveEffort = normalizedEffort ?? 'default';
     ctx.orchestrator.store.updateAgentConfig(
       {
         agentId: conversationId,
         displayName: title,
         engineType: alignedEngine,
         modelId,
-        ...(normalizedEffort !== undefined ? { reasoningEffort: normalizedEffort } : {}),
+        reasoningEffort: effectiveEffort,
         ...(typeof convMeta.archived === 'boolean' ? { archived: convMeta.archived } : {})
       },
       typeof convMeta.updatedAtMs === 'number' && Number.isFinite(convMeta.updatedAtMs)
         ? convMeta.updatedAtMs
         : ctx.stateStore.calibratedNowMs()
     );
-    if (prevModelId !== modelId || existing.engineType !== alignedEngine || normalizedEffort !== existing.reasoningEffort) {
+    const effortChanged =
+      effectiveEffort !== (existing.reasoningEffort ?? 'default');
+    if (prevModelId !== modelId || existing.engineType !== alignedEngine || effortChanged) {
       await ctx.onStandaloneAgentConfigSynced?.({
         agentId: conversationId,
         prevModelId,
         nextModelId: modelId,
-        ...(normalizedEffort !== undefined ? { reasoningEffort: normalizedEffort } : {})
+        reasoningEffort: effectiveEffort
       });
     }
   }

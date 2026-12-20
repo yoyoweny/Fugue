@@ -294,17 +294,11 @@ export function handleRunAndTurnEnvelope(
         if (agentForTelemetry && agentForTelemetry.engineType !== 'native') {
           const liveClient = ctx.getClient();
           if (liveClient && ctx.getState().connectionMode === 'live') {
-            void liveClient
-              .listAcpAgents({ probeNow: false })
-              .then((res) => {
-                if (ctx.isDisposed() || !Array.isArray(res?.agents) || res.agents.length === 0) return;
-                ctx.setState((prev) => ({
-                  ...prev,
-                  acpAgents: res.agents,
-                  acpHealthById: deriveAcpHealthMap(res.agents)
-                }));
-              })
-              .catch(() => undefined);
+            const startAcpEpoch = ctx.getAcpMutationEpoch();
+            void liveClient.listAcpAgents({ probeNow: false }).then((res) => {
+              if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== startAcpEpoch || !Array.isArray(res?.agents) || res.agents.length === 0) return;
+              ctx.setState((prev) => ({ ...prev, acpAgents: res.agents, acpHealthById: deriveAcpHealthMap(res.agents) }));
+            }).catch(() => undefined);
           }
         }
       }

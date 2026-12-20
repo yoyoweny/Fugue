@@ -202,6 +202,7 @@ export function buildOrderedLocalAgentItems(params: {
           ]
         : discoveredOpts;
 
+    const effectiveDefaultModel = desc?.defaultModel ?? liveMatch?.currentModelId;
     items.push({
       key: engineType,
       id,
@@ -214,7 +215,7 @@ export function buildOrderedLocalAgentItems(params: {
       status,
       ready,
       quotaExhausted: Boolean(desc?.quotaExhausted || health?.quotaExhausted),
-      ...(desc?.defaultModel ? { defaultModel: desc.defaultModel } : {}),
+      ...(effectiveDefaultModel ? { defaultModel: effectiveDefaultModel } : {}),
       models,
       configOptions
     });

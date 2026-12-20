@@ -87,16 +87,11 @@ export class CloudE2eeSyncEngine {
     this.outbox.pendingOutboxEventIds.clear();
   }
 
-  getPendingOutboxCount(): number {
-    return this.outbox.pendingItemOutbox.size + this.outbox.pendingEventOutbox.length;
-  }
+  getPendingOutboxCount(): number { return this.outbox.pendingItemOutbox.size + this.outbox.pendingEventOutbox.length; }
 
   private runSerializedSync<T>(task: () => Promise<T>): Promise<T> {
     const next = this.syncQueue.catch(() => undefined).then(task);
-    this.syncQueue = next.then(
-      () => undefined,
-      () => undefined
-    );
+    this.syncQueue = next.then(() => undefined, () => undefined);
     return next;
   }
 
@@ -368,12 +363,8 @@ export class CloudE2eeSyncEngine {
   }
 
   handleIncomingSyncDeltaFrame(frame: Extract<CloudRelayFrame, { type: 'sync.delta' }>): void {
-    if (typeof frame.serverTimeMs === 'number') {
-      this.deps.stateStore.updateClockOffsetFromServerTime(frame.serverTimeMs);
-    }
-    if (!this.unlockedE2ee) {
-      return;
-    }
+    if (typeof frame.serverTimeMs === 'number') this.deps.stateStore.updateClockOffsetFromServerTime(frame.serverTimeMs);
+    if (!this.unlockedE2ee) return;
     void this.runSerializedSync(async () => {
       const meta = this.deps.stateStore.current;
       const items = Array.isArray(frame.items) ? frame.items : [];
@@ -382,19 +373,25 @@ export class CloudE2eeSyncEngine {
         (s): s is number => typeof s === 'number' && Number.isSafeInteger(s)
       );
       const minIncomingSeq = allSeqs.length > 0 ? Math.min(...allSeqs) : undefined;
-
-      await this.applyBatch(items, events);
-
+      const { hasRetryableFailure } = await this.applyBatch(items, events);
+      if (hasRetryableFailure) {
+        this.deps.setLastError('CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED');
+        await this.persistDeltaSyncMetadata();
+        return;
+      }
       if (
         (minIncomingSeq !== undefined && minIncomingSeq > meta.syncCursorSeq + 1) ||
         (allSeqs.length === 0 && frame.latestSeq > meta.syncCursorSeq)
       ) {
-        await this.pullAndApplyDeltasInternal().catch(() => undefined);
+        await this.pullAndApplyDeltasInternal().catch((err) => {
+          this.deps.setLastError(err instanceof Error ? err.message : String(err));
+        });
       } else if (typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq) {
         meta.syncCursorSeq = frame.latestSeq;
       }
-
       await this.persistDeltaSyncMetadata();
-    }).catch(() => undefined);
+    }).catch((err) => {
+      this.deps.setLastError(err instanceof Error ? err.message : String(err));
+    });
   }
 }

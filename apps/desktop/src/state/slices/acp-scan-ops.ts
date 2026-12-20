@@ -220,7 +220,7 @@ export async function scanLocalAcpAgents(
     );
   }
 
-  ctx.bumpAcpMutationEpoch();
+  const myEpoch = ctx.bumpAcpMutationEpoch();
   ctx.setState((prev) => ({
     ...prev,
     acpScanning: true
@@ -302,20 +302,25 @@ export async function scanLocalAcpAgents(
         : {})
     };
 
-    ctx.bumpAcpMutationEpoch();
+    const superseded = ctx.getAcpMutationEpoch() !== myEpoch;
+    if (!superseded) {
+      ctx.bumpAcpMutationEpoch();
+    }
     ctx.setState((prev) => {
       const nextGeneralPrefs = persistAutoProbe
         ? { ...prev.generalPreferences, autoProbeLocalAcpOnBoot: true }
         : prev.generalPreferences;
       const shouldEnterDraft =
-        Boolean(picked) && !prev.activeAgentId && prev.activeMainView === 'chat';
+        !superseded && Boolean(picked) && !prev.activeAgentId && prev.activeMainView === 'chat';
       const pickedModelId = picked ? picked.modelId?.trim() || picked.engineType : undefined;
       const preserveDraftAcpOpts =
         prev.newChatDraft?.engineType === picked?.engineType &&
         prev.newChatDraft?.acpConfigOptions !== undefined
           ? { acpConfigOptions: prev.newChatDraft.acpConfigOptions }
           : {};
-      const nextDraft = shouldEnterDraft && picked && pickedModelId
+      const nextDraft = superseded
+        ? prev.newChatDraft
+        : shouldEnterDraft && picked && pickedModelId
         ? {
             projectId: prev.newChatDraft?.projectId ?? null,
             baseBranch: prev.newChatDraft?.baseBranch ?? null,
@@ -345,17 +350,29 @@ export async function scanLocalAcpAgents(
 
       return {
         ...prev,
-        acpAgents: nextAgents,
-        acpHealthById: healthMap,
+        ...(superseded
+          ? {}
+          : {
+              acpAgents: nextAgents,
+              acpHealthById: healthMap
+            }),
         acpScanning: false,
         acpScanSummary: summary,
         generalPreferences: nextGeneralPrefs,
-        ...(picked && pickedModelId
+        ...(!superseded && picked && pickedModelId
           ? { lastSelectedEngine: { engineType: picked.engineType, modelId: pickedModelId } }
           : {}),
         newChatDraft: nextDraft
       };
     });
+
+    if (superseded && prevState.connectionMode === 'live' && client && !ctx.isDisposed()) {
+      const refreshEpoch = ctx.getAcpMutationEpoch();
+      void client.listAcpAgents({ probeNow: false }).then((refreshed) => {
+        if (ctx.isDisposed() || ctx.getAcpMutationEpoch() !== refreshEpoch || !Array.isArray(refreshed?.agents) || refreshed.agents.length === 0) return;
+        ctx.setState((prev) => ({ ...prev, acpAgents: refreshed.agents, acpHealthById: deriveAcpHealthMap(refreshed.agents) }));
+      }).catch(() => undefined);
+    }
 
     ctx.scheduleWorkspaceSnapshotPersist();
     return summary;

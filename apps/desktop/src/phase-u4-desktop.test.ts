@@ -2592,5 +2592,178 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       })
     );
     expect(dshRightHtml).toMatch(/data-testid="switcher-model-deepseek-v3\.2"[^>]*bg-\[var\(--surface-active\)\]/);
+
+    // 12. R15 P1-1 + P2-1 + P2-2: `acpMutationEpoch` covers `refreshRuntimeSettings`, `stream-run-handlers`, concurrent `configureAcpAgent` vs `removeCustomAcpAgent`, and concurrent `scanLocalAcpAgents`; preview validates presetId & leading char; `liveMatch.currentModelId` drives defaultModel checkmark!
+    let resolveRtAcp!: (v: { agents: AcpAgentDescriptor[] }) => void;
+    const rtAcpPromise = new Promise<{ agents: AcpAgentDescriptor[] }>((res) => { resolveRtAcp = res; });
+    let resolveRunAcp!: (v: { agents: AcpAgentDescriptor[] }) => void;
+    const runAcpPromise = new Promise<{ agents: AcpAgentDescriptor[] }>((res) => { resolveRunAcp = res; });
+    let resolveLateCfg!: (v: { agent: AcpAgentDescriptor }) => void;
+    const lateCfgPromise = new Promise<{ agent: AcpAgentDescriptor }>((res) => { resolveLateCfg = res; });
+    let resolveScanProbe!: (v: { agents: AcpAgentDescriptor[]; probedAt: number }) => void;
+    const scanProbePromise = new Promise<{ agents: AcpAgentDescriptor[]; probedAt: number }>((res) => { resolveScanProbe = res; });
+
+    const r15Store = new WorkbenchStore();
+    const r15Internal = r15Store as unknown as {
+      setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      client: unknown;
+      ingestEnvelope: (env: unknown) => void;
+    };
+    const r15CustomA: AcpAgentDescriptor = { ...freshCustomDesc, id: 'rt-custom', engineType: 'acp:custom:rt-custom', displayName: 'RT Custom' };
+    const r15CustomB: AcpAgentDescriptor = { ...freshCustomDesc, id: 'race-del', engineType: 'acp:custom:race-del', displayName: 'Race Del' };
+    const r15CustomC: AcpAgentDescriptor = { ...freshCustomDesc, id: 'mid-scan', engineType: 'acp:custom:mid-scan', displayName: 'Mid Scan' };
+
+    // 12a. `refreshRuntimeSettings` stale `listAcpAgents` dropped after concurrent `configureAcpAgent`
+    r15Internal.setState((prev) => ({ ...prev, connectionMode: 'live', acpAgents: makeAcpAgents() }));
+    r15Internal.client = {
+      listProviderCredentials: vi.fn(async () => ({ credentials: [], accounts: [], vaultState: 'ready' })),
+      listBridgeStatus: vi.fn(async () => ({ bridges: [] })),
+      listAcpAgents: vi.fn(async () => rtAcpPromise),
+      getCloudStatus: vi.fn(async () => undefined),
+      listModelProfiles: vi.fn(async () => ({ models: [] })),
+      listConfiguredModels: vi.fn(async () => ({ models: [] })),
+      getPermissionPolicy: vi.fn(async () => undefined),
+      getGeneralPreferences: vi.fn(async () => undefined),
+      listMcpServers: vi.fn(async () => undefined),
+      configureAcpAgent: vi.fn(async () => ({ agent: r15CustomA }))
+    };
+    const rtP = r15Store.refreshRuntimeSettings();
+    await r15Store.configureAcpAgent({ id: 'rt-custom', presetId: 'custom', command: 'rt-cli', enabled: true });
+    resolveRtAcp({ agents: makeAcpAgents() });
+    await rtP;
+    expect(r15Store.getSnapshot().acpAgents.some((a) => a.id === 'rt-custom')).toBe(true);
+
+    // 12b. Concurrent `configureAcpAgent` racing with `removeCustomAcpAgent` never resurrects deleted custom agent (and swallows superseded error cleanly)
+    r15Internal.setState((prev) => ({ ...prev, connectionMode: 'live', acpAgents: [...makeAcpAgents(), r15CustomB] }));
+    let rejectSupersededCfg!: (e: Error) => void;
+    const supersededRejectP = new Promise<{ agent: AcpAgentDescriptor }>((_, rej) => { rejectSupersededCfg = rej; });
+    r15Internal.client = {
+      configureAcpAgent: vi.fn()
+        .mockImplementationOnce(async () => lateCfgPromise)
+        .mockImplementationOnce(async () => supersededRejectP),
+      removeCustomAcpAgent: vi.fn(async () => ({ ok: true, id: 'race-del' }))
+    };
+    const lateCfgCall = r15Store.configureAcpAgent({ id: 'race-del', presetId: 'custom', command: 'race-cli', enabled: true });
+    expect(await r15Store.removeCustomAcpAgent('race-del')).toBe(true);
+    resolveLateCfg({ agent: r15CustomB });
+    await lateCfgCall;
+    expect(r15Store.getSnapshot().acpAgents.some((a) => a.id === 'race-del')).toBe(false);
+    // Also verify superseded throwing `configureAcpAgent` resolves without throwing or resurrecting
+    const errCfgCall = r15Store.configureAcpAgent({ id: 'race-del', presetId: 'custom', command: 'race-cli', enabled: true });
+    await r15Store.removeCustomAcpAgent('race-del');
+    rejectSupersededCfg(new Error('ACP agent "race-del" was concurrently removed.'));
+    await expect(errCfgCall).resolves.toBeDefined();
+    expect(r15Store.getSnapshot().acpAgents.some((a) => a.id === 'race-del')).toBe(false);
+
+    // 12c. Concurrent `scanLocalAcpAgents` preserves `mid-scan` added during `probeAcpAgents`
+    r15Internal.setState((prev) => ({ ...prev, connectionMode: 'live', acpAgents: makeAcpAgents(), acpScanning: false }));
+    r15Internal.client = {
+      probeAcpAgents: vi.fn(async () => scanProbePromise),
+      configureAcpAgent: vi.fn(async () => ({ agent: r15CustomC })),
+      listAcpAgents: vi.fn(async () => ({ agents: [...makeAcpAgents(), r15CustomC] }))
+    };
+    const scanP = r15Store.scanLocalAcpAgents();
+    await r15Store.configureAcpAgent({ id: 'mid-scan', presetId: 'custom', command: 'mid-cli', enabled: true });
+    resolveScanProbe({ agents: makeAcpAgents(), probedAt: Date.now() });
+    await scanP;
+    expect(r15Store.getSnapshot().acpAgents.some((a) => a.id === 'mid-scan')).toBe(true);
+    expect(r15Store.getSnapshot().acpScanning).toBe(false);
+
+    // 12d. `stream-run-handlers` post-run `listAcpAgents` dropped when concurrent `removeCustomAcpAgent` removes agent
+    r15Internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpAgents: [...makeAcpAgents(), r15CustomB],
+      agents: [
+        {
+          agentId: 'ag-r15-stream',
+          projectId: 'proj-r15',
+          displayName: 'ACP Run',
+          engineType: 'acp:dsh',
+          modelId: 'deepseek-v3.2',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WORKING',
+          createdAt: 100
+        }
+      ]
+    }));
+    r15Internal.client = {
+      listAcpAgents: vi.fn(async () => runAcpPromise),
+      removeCustomAcpAgent: vi.fn(async () => ({ ok: true, id: 'race-del' })),
+      getSessionHistory: vi.fn(async () => ({ messages: [] })),
+      getWorkspaceGitDiff: vi.fn(async () => ({ files: [], totalAdded: 0, totalDeleted: 0 }))
+    };
+    r15Internal.ingestEnvelope({
+      seq: 50,
+      projectId: 'proj-r15',
+      agentId: 'ag-r15-stream',
+      type: 'run.completed',
+      timestamp: Date.now(),
+      payload: { runId: 'run-r15', status: 'completed' }
+    });
+    await r15Store.removeCustomAcpAgent('race-del');
+    resolveRunAcp({ agents: [...makeAcpAgents(), r15CustomB] });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(r15Store.getSnapshot().acpAgents.some((a) => a.id === 'race-del')).toBe(false);
+
+    // 12e. P2-1: Preview mode rejects invalid `presetId: 'bogus'` & leading-underscore custom IDs
+    r15Internal.setState((prev) => ({ ...prev, connectionMode: 'demo' }));
+    r15Internal.client = undefined;
+    await expect(
+      r15Store.configureAcpAgent({ id: 'bogus', presetId: 'bogus' as AcpAgentDescriptor['presetId'], command: 'x', enabled: true })
+    ).rejects.toThrow(/Unknown built-in ACP preset/i);
+    await expect(
+      r15Store.configureAcpAgent({ id: '_leading-underscore', presetId: 'custom', command: 'x', enabled: true })
+    ).rejects.toThrow(/Invalid custom ACP agent id/i);
+    r15Store.dispose();
+
+    // 12f. P2-2: `buildOrderedLocalAgentItems` falls back to `liveMatch.currentModelId` when static `defaultModel` is absent, highlighting it in `EngineSwitcherRightPane` under generic alias `'acp:dsh'`
+    const dshNoStaticDefault = makeAcpAgents().map((a) => {
+      if (a.id !== 'dsh') return a;
+      const { defaultModel: _omit, ...rest } = a;
+      return { ...rest, enabled: true, available: true, healthStatus: 'ready' as const };
+    });
+    const orderedLiveDefault = buildOrderedLocalAgentItems({
+      locale: 'en',
+      acpAgents: dshNoStaticDefault,
+      enabledBridges: [],
+      acpHandleState: {
+        engineType: 'acp:dsh',
+        warm: true,
+        currentModelId: 'deepseek-v3.2',
+        availableModels: [
+          { modelId: 'deepseek-v3.2', name: 'DeepSeek V3.2' },
+          { modelId: 'deepseek-r1', name: 'DeepSeek R1' }
+        ],
+        configOptions: []
+      },
+      activeEngineType: 'acp:dsh',
+      activeModelId: 'acp:dsh'
+    });
+    const liveDshItem = orderedLiveDefault.find((i) => i.key === 'acp:dsh');
+    expect(liveDshItem?.defaultModel).toBe('deepseek-v3.2');
+    const liveDshRightHtml = renderToStaticMarkup(
+      createElement(EngineSwitcherRightPane, {
+        paneRef: { current: null },
+        locale: 'en',
+        m: getMessages('en'),
+        hoveredKey: 'acp:dsh',
+        effectiveEngineType: 'acp:dsh',
+        effectiveModelId: 'acp:dsh',
+        previewLocalAgent: liveDshItem,
+        directGroups: [],
+        remoteItems: [],
+        activeRemoteTarget: null,
+        thinkingCapability: { mode: 'none', efforts: [] },
+        validEffortValue: 'default',
+        availableEffortOptions: [],
+        onSelectEngineModel: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onClose: vi.fn(),
+        onKeyDown: vi.fn()
+      })
+    );
+    expect(liveDshRightHtml).toMatch(/data-testid="switcher-model-deepseek-v3\.2"[^>]*bg-\[var\(--surface-active\)\]/);
   });
 });

@@ -95,7 +95,7 @@ export async function setProviderCredential(
     await refreshRuntimeSettings(ctx);
     ctx.setState((prev) => ({
       ...prev,
-      statusBanner: `Saved ${accountId} API credential to local 0o600 vault.`
+      statusBanner: `Saved ${accountId} API credential to local encrypted storage.`
     }));
     return;
   }
@@ -204,7 +204,7 @@ export async function clearProviderCredential(
     await refreshRuntimeSettings(ctx);
     ctx.setState((prev) => ({
       ...prev,
-      statusBanner: `Cleared ${cleanProviderId ?? provider} credential from local vault.`
+      statusBanner: `Cleared ${cleanProviderId ?? provider} credential from local encrypted storage.`
     }));
     return;
   }
@@ -256,6 +256,7 @@ export async function refreshRuntimeSettings(ctx: WorkbenchStoreContext): Promis
   if (state.connectionMode !== 'live' || !client) {
     return;
   }
+  const startAcpEpoch = ctx.getAcpMutationEpoch();
   const [
     credRes,
     bridgeRes,
@@ -277,6 +278,7 @@ export async function refreshRuntimeSettings(ctx: WorkbenchStoreContext): Promis
     client.getGeneralPreferences().catch(() => undefined),
     client.listMcpServers().catch(() => undefined)
   ]);
+  if (ctx.isDisposed()) return;
 
   ctx.setState((prev) => {
     const providerCredentials = credRes?.credentials ?? prev.providerCredentials;
@@ -292,8 +294,11 @@ export async function refreshRuntimeSettings(ctx: WorkbenchStoreContext): Promis
         'ready')
       : prev.vaultState;
     const vaultError = credRes ? credRes.vaultError : prev.vaultError;
+    const acpFresh = ctx.getAcpMutationEpoch() === startAcpEpoch;
     const nextAcpAgents =
-      Array.isArray(acpRes?.agents) && acpRes.agents.length > 0 ? acpRes.agents : prev.acpAgents;
+      acpFresh && Array.isArray(acpRes?.agents) && acpRes.agents.length > 0
+        ? acpRes.agents
+        : prev.acpAgents;
     return {
       ...prev,
       providerCredentials,
