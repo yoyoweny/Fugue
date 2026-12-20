@@ -1,28 +1,13 @@
 import {
-  ALL_CLOUD_SYNC_DOMAINS,
-  type CanonicalMessage,
-  type CloudConnectionStatus,
-  type CloudDeltaPullResponse,
-  type CloudRelayFrame,
-  type CloudSyncEventRecord,
-  type CloudSyncItemRecord,
-  type CloudSyncNowRpcResult,
-  type CloudUnlockSyncRpcParams,
-  type CloudUnlockSyncRpcResult,
-  type EventEnvelope,
-  type ProviderModelConfigItem
+  ALL_CLOUD_SYNC_DOMAINS, type CanonicalMessage, type CloudConnectionStatus, type CloudDeltaPullResponse,
+  type CloudRelayFrame, type CloudSyncEventRecord, type CloudSyncItemRecord, type CloudSyncNowRpcResult,
+  type CloudUnlockSyncRpcParams, type CloudUnlockSyncRpcResult, type EventEnvelope, type ProviderModelConfigItem
 } from '@fugue/protocol';
-import {
-  OrchestratorValidationError,
-  type LocalWorkspaceOrchestrator
-} from '../orchestrator.js';
+import { OrchestratorValidationError, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
-import {
-  observeLocalStandaloneConversationEvent,
-  type ActiveStandaloneRunEntry
-} from './delta-event-observer.js';
+import { observeLocalStandaloneConversationEvent, type ActiveStandaloneRunEntry } from './delta-event-observer.js';
 import { enqueueLocalStateDiffs, type DeltaOutboxBuffers } from './delta-local-diff.js';
 import { decryptAndApplyDeltaBatch, flushDeltaOutboxBatch } from './delta-transport.js';
 import { deriveE2eeKey } from './e2ee-helpers.js';
@@ -30,11 +15,8 @@ import type { CloudHttpClient } from './http-client.js';
 import { runLegacyDomainSync } from './legacy-domain-sync.js';
 import type { CloudStateStore } from './state-store.js';
 import {
-  CloudHttpStatusError,
-  type CloudKnowledgeClearanceReader,
-  type CloudStateCardAnchorAccess,
-  type StandaloneAgentConfigSyncEvent,
-  type UnlockedE2eeState
+  CloudHttpStatusError, type CloudKnowledgeClearanceReader, type CloudStateCardAnchorAccess,
+  type StandaloneAgentConfigSyncEvent, type UnlockedE2eeState
 } from './types.js';
 
 export interface CloudE2eeSyncEngineDeps {
@@ -116,6 +98,14 @@ export class CloudE2eeSyncEngine {
     });
   }
 
+  private assertNotClosed(): void {
+    if (this.deps.isClosed()) {
+      this.unlockedE2ee = undefined;
+      this.pendingUnlock = false;
+      throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud sync engine is closed.');
+    }
+  }
+
   private clearUnlockedOnPassphraseMismatch(err: unknown): boolean {
     if (err instanceof Error && err.message.includes('E2EE_PASSPHRASE_MISMATCH')) {
       this.unlockedE2ee = undefined;
@@ -125,14 +115,17 @@ export class CloudE2eeSyncEngine {
   }
 
   async unlockSync(params: CloudUnlockSyncRpcParams): Promise<CloudUnlockSyncRpcResult> {
+    this.assertNotClosed();
     if (!this.deps.httpClient.safeGetCloudSession()) {
       throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Sign in before unlocking E2EE sync.');
     }
     return this.runSerializedSync(async () => {
+      this.assertNotClosed();
       if (!this.deps.httpClient.safeGetCloudSession()) {
         throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Sign in before unlocking E2EE sync.');
       }
       const derived = await deriveE2eeKey(params.passphrase, this.deps.stateStore.current.kdfSaltBase64);
+      this.assertNotClosed();
       this.pendingUnlock = true;
       this.unlockedE2ee = {
         passphrase: params.passphrase,
@@ -142,6 +135,7 @@ export class CloudE2eeSyncEngine {
       };
       try {
         const synced = await this.executeSyncNowUnlocked();
+        this.assertNotClosed();
         this.pendingUnlock = false;
         void this.deps.ensureRelayConnected().catch(() => undefined);
         return synced;
@@ -154,6 +148,7 @@ export class CloudE2eeSyncEngine {
   }
 
   async syncNow(): Promise<CloudSyncNowRpcResult> {
+    this.assertNotClosed();
     if (!this.deps.httpClient.safeGetCloudSession()) {
       throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Sign in before syncing.');
     }
@@ -164,6 +159,7 @@ export class CloudE2eeSyncEngine {
   }
 
   private async executeSyncNowUnlocked(): Promise<CloudSyncNowRpcResult> {
+    this.assertNotClosed();
     if (!this.deps.httpClient.safeGetCloudSession()) {
       throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Sign in before syncing.');
     }
@@ -172,6 +168,7 @@ export class CloudE2eeSyncEngine {
     }
     try {
       await this.deps.httpClient.calibrateClock();
+      this.assertNotClosed();
 
       if (this.deltaEndpointSupported !== false) {
         try {
@@ -195,9 +192,9 @@ export class CloudE2eeSyncEngine {
           onModelConfigSynced: this.deps.onModelConfigSynced, onProviderCredentialSynced: this.deps.onProviderCredentialSynced
         },
         outbox: this.outbox, getUnlockedE2ee: () => this.unlockedE2ee,
-        setUnlockedE2ee: (state) => { this.unlockedE2ee = state; },
+        setUnlockedE2ee: (state) => { if (!this.deps.isClosed() && this.unlockedE2ee) this.unlockedE2ee = state; },
         setLastError: this.deps.setLastError,
-        buildStatusSnapshot: async () => { this.pendingUnlock = false; return this.deps.buildStatusSnapshot(); }
+        buildStatusSnapshot: async () => { this.assertNotClosed(); this.pendingUnlock = false; return this.deps.buildStatusSnapshot(); }
       });
     } catch (err) {
       this.clearUnlockedOnPassphraseMismatch(err);
@@ -222,7 +219,9 @@ export class CloudE2eeSyncEngine {
     await this.pullAndApplyDeltasInternal();
 
     this.deltaEndpointSupported = true;
+    this.assertNotClosed();
     await this.persistDeltaSyncMetadata();
+    this.assertNotClosed();
     this.pendingUnlock = false;
     this.deps.setLastError(undefined);
 
@@ -264,7 +263,7 @@ export class CloudE2eeSyncEngine {
     return decryptAndApplyDeltaBatch(
       {
         getUnlockedE2ee: () => this.unlockedE2ee,
-        setUnlockedE2ee: (state) => { this.unlockedE2ee = state; },
+        setUnlockedE2ee: (state) => { if (!this.deps.isClosed() && this.unlockedE2ee) this.unlockedE2ee = state; },
         applyItemsCtx: {
           orchestrator: this.deps.orchestrator, providerVault: this.deps.providerVault,
           runtimeSettings: this.deps.runtimeSettings, skillsManager: this.deps.skillsManager,

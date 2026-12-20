@@ -32,6 +32,9 @@ export async function createKbCollection(
       ...(input.projectId ? { projectId: input.projectId } : {}),
       defaultTier: input.defaultTier
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return created;
+    }
   } else {
     created = {
       collectionId: generateClientId('col'),
@@ -110,7 +113,12 @@ export async function ingestKbDocument(
   ctx: WorkbenchStoreContext,
   input: IngestKbDocumentInput
 ): Promise<KnowledgeDocumentMeta> {
+  const initialClient = ctx.getClient();
+  const wasInitiallyLive = ctx.getState().connectionMode === 'live' && Boolean(initialClient);
   const resolvedCollectionId = await resolveOrCreateCollectionId(ctx, input);
+  if (ctx.isDisposed() || (wasInitiallyLive && ctx.getClient() !== initialClient)) {
+    throw new Error('Workbench store disposed or reconnected during knowledge ingestion.');
+  }
   let ingested: KnowledgeDocumentMeta;
   let refreshedCollectionDocs: KnowledgeDocumentMeta[] | undefined;
 
@@ -128,9 +136,15 @@ export async function ingestKbDocument(
       content: input.content,
       ...(input.changeSummary ? { changeSummary: input.changeSummary } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return ingested;
+    }
     refreshedCollectionDocs = await client
       .listKbDocuments({ collectionId: resolvedCollectionId })
       .catch(() => undefined);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return ingested;
+    }
   } else {
     ingested = {
       docId: generateClientId('doc'),
@@ -180,7 +194,12 @@ export async function ingestKbFile(
   ctx: WorkbenchStoreContext,
   input: IngestKbFileInput
 ): Promise<KbIngestFileRpcResult> {
+  const initialClient = ctx.getClient();
+  const wasInitiallyLive = ctx.getState().connectionMode === 'live' && Boolean(initialClient);
   const resolvedCollectionId = await resolveOrCreateCollectionId(ctx, input);
+  if (ctx.isDisposed() || (wasInitiallyLive && ctx.getClient() !== initialClient)) {
+    throw new Error('Workbench store disposed or reconnected during knowledge ingestion.');
+  }
   let result: KbIngestFileRpcResult;
   let refreshedCollectionDocs: KnowledgeDocumentMeta[] | undefined;
 
@@ -200,9 +219,15 @@ export async function ingestKbFile(
       lineageId: input.lineageId,
       ...(input.changeSummary ? { changeSummary: input.changeSummary } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return result;
+    }
     refreshedCollectionDocs = await client
       .listKbDocuments({ collectionId: resolvedCollectionId })
       .catch(() => undefined);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return result;
+    }
   } else {
     const demoDoc: KnowledgeDocumentMeta = {
       docId: generateClientId('doc'),

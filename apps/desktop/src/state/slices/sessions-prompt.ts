@@ -27,6 +27,9 @@ export async function sendPrompt(
   text: string,
   options?: SendPromptOptions
 ): Promise<void> {
+  if (ctx.isDisposed()) {
+    return;
+  }
   const prompt = text.trim();
   const clonedAttachments = cloneAttachments(options?.attachments);
   const clonedFileAttachments = cloneFileAttachments(options?.fileAttachments);
@@ -40,7 +43,12 @@ export async function sendPrompt(
 
   let targetAgentId = options?.agentId?.trim() || ctx.getState().activeAgentId;
   if (!targetAgentId) {
+    const initialClient = ctx.getClient();
+    const wasInitiallyLive = ctx.getState().connectionMode === 'live' && Boolean(initialClient);
     await ctx.createStandaloneChat();
+    if (ctx.isDisposed() || (wasInitiallyLive && ctx.getClient() !== initialClient)) {
+      return;
+    }
     targetAgentId = ctx.getState().activeAgentId;
   }
 
@@ -56,10 +64,15 @@ export async function sendPrompt(
     (clonedAttachments && clonedAttachments.length > 0) ||
     (clonedFileAttachments && clonedFileAttachments.length > 0);
   if (activeChoices.length > 0 && prompt.length > 0 && !hasAnyAttachments) {
+    const choiceClient = ctx.getClient();
+    const choiceWasLive = connectionMode === 'live' && Boolean(choiceClient);
     await ctx.submitUserChoice(targetAgentId, resolveInteractionScopedKey(activeChoices[0]!), {
       selectedOptionIds: [],
       customText: prompt
     });
+    if (ctx.isDisposed() || (choiceWasLive && ctx.getClient() !== choiceClient)) {
+      return;
+    }
     ctx.setState((prev) => ({
       ...prev,
       draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${targetAgentId}`),
@@ -208,6 +221,10 @@ export async function sendPrompt(
           ? { fileAttachments: clonedFileAttachments }
           : {})
       });
+      if (ctx.isDisposed() || ctx.getClient() !== client) {
+        ctx.promptByRunId.delete(runId);
+        return;
+      }
       if (sendResult && !sendResult.accepted) {
         ctx.promptByRunId.delete(runId);
         const detail = 'A previous turn is still running for this conversation.';
@@ -227,6 +244,9 @@ export async function sendPrompt(
       }
     } catch (err) {
       ctx.promptByRunId.delete(runId);
+      if (ctx.isDisposed() || ctx.getClient() !== client) {
+        return;
+      }
       const detail = err instanceof Error ? err.message : String(err);
       const classified = classifyRunError(detail);
       if (isMidRunSteer) {

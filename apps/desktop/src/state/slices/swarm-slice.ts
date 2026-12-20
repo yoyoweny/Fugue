@@ -61,6 +61,9 @@ export async function refreshSwarmSession(
         projectId: agent.projectId,
         agentId: agent.agentId
       });
+      if (ctx.isDisposed() || ctx.getClient() !== client) {
+        return res.swarm;
+      }
       ctx.setState((prev) => ({
         ...prev,
         swarmSessionsByAgent: res.swarm
@@ -95,6 +98,9 @@ export async function stopSwarm(ctx: WorkbenchStoreContext, agentId?: string): P
       projectId,
       coordinatorAgentId: targetAgentId
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
     ctx.setState((prev) => {
       const current = ownRecordGet(prev.swarmSessionsByAgent, targetAgentId);
       const nextSwarm =
@@ -174,6 +180,9 @@ export async function loadSwarmWorkerMessages(
       workerAgentId: cleanWorkerId
     });
     const mapped = persistedItemsToChatMessages(res.messages);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return mapped;
+    }
     ctx.setState((prev) => ({
       ...prev,
       swarmWorkerMessagesByAgent: withOwnRecordValue(
@@ -207,6 +216,9 @@ export async function postHumanBoardMessage(
       mentions,
       content: trimmed
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
     ctx.setState((prev) => ({
       ...prev,
       boardMessages: [

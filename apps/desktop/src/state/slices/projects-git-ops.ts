@@ -34,6 +34,9 @@ export async function gitDiscardWorkspace(
       ...(paths && paths.length > 0 ? { paths } : {}),
       ...(filePath ? { filePath } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     await ctx.refreshWorkspaceDiff(cleanAgentId, { immediate: true });
     return res;
   }
@@ -62,6 +65,9 @@ export async function gitCommitWorkspace(
       message: cleanMessage,
       ...(paths && paths.length > 0 ? { paths } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     await ctx.refreshWorkspaceDiff(cleanAgentId, { immediate: true });
     return res;
   }
@@ -129,6 +135,13 @@ export async function revertDiffHunk(
   ctx: WorkbenchStoreContext,
   input: RevertDiffHunkInput
 ): Promise<WorkspaceRevertDiffHunkRpcResult> {
+  if (ctx.isDisposed()) {
+    return {
+      ok: false,
+      filePath: input.filePath.trim(),
+      error: 'Workbench store is disposed.'
+    };
+  }
   const state = ctx.getState();
   const cleanFilePath = input.filePath.trim();
   const resolvedAgentId = input.agentId?.trim() || state.activeAgentId || undefined;
@@ -159,6 +172,9 @@ export async function revertDiffHunk(
   let result: WorkspaceRevertDiffHunkRpcResult;
   if (state.connectionMode === 'live' && client) {
     result = await callRevertDiffHunk(client, rpcParams);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return result;
+    }
   } else {
     result = {
       ok: true,
@@ -168,7 +184,7 @@ export async function revertDiffHunk(
     };
   }
 
-  if (result.ok) {
+  if (result.ok && !ctx.isDisposed()) {
     trackDiffHunkAction('revert');
     clearDiffUndoTimer(ctx);
     const createdAt = Date.now();
@@ -230,6 +246,9 @@ export async function undoLastDiffRevert(
   let result: WorkspaceRevertDiffHunkRpcResult;
   if (state.connectionMode === 'live' && client) {
     result = await callRevertDiffHunk(client, rpcParams);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return result;
+    }
   } else {
     result = {
       ok: true,
@@ -237,7 +256,7 @@ export async function undoLastDiffRevert(
     };
   }
 
-  if (result.ok) {
+  if (result.ok && !ctx.isDisposed()) {
     ctx.setState((prev) => ({
       ...prev,
       diffUndoToast: null

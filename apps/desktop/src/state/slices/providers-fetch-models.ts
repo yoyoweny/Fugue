@@ -47,6 +47,9 @@ export async function fetchProviderModels(
       ...(cleanKey ? { apiKey: cleanKey } : {}),
       ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return { ...result, providerId: result.providerId?.trim().toLowerCase() || accountId };
+    }
     const [configuredRes, profileRes, credList] = await Promise.all([
       client.listConfiguredModels().catch(() => undefined),
       client.listModelProfiles().catch(() => undefined),
@@ -54,6 +57,9 @@ export async function fetchProviderModels(
         ? client.listProviderCredentials().catch(() => undefined)
         : Promise.resolve(undefined)
     ]);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return { ...result, providerId: result.providerId?.trim().toLowerCase() || accountId };
+    }
     liveConfiguredModels = configuredRes?.models;
     liveModels = profileRes?.models;
     if (credList) {
@@ -206,7 +212,13 @@ export async function removeModelConfig(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     await client.removeModelConfig({ modelId: cleanModelId });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
     await ctx.refreshRuntimeSettings();
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
     ctx.setState((prev) => ({
       ...prev,
       configuredModels: prev.configuredModels.filter((item) => item.modelId !== cleanModelId),
@@ -251,11 +263,17 @@ export async function updateModelSweetSpot(
         modelId,
         effectiveContextLimit: clamped
       });
+      if (ctx.isDisposed() || ctx.getClient() !== client) {
+        return;
+      }
       ctx.setState((prev) => ({
         ...prev,
         models: prev.models.map((m) => (m.id === modelId ? updated : m))
       }));
     } catch (err) {
+      if (ctx.isDisposed() || ctx.getClient() !== client) {
+        return;
+      }
       ctx.setState((prev) => ({
         ...prev,
         statusBanner: `Smart context update rejected: ${err instanceof Error ? err.message : String(err)}`

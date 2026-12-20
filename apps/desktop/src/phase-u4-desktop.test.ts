@@ -4534,6 +4534,177 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     resolveAgentCfg1({ ...p23StandaloneAgent, displayName: 'Stale Daemon 1 Name' });
     await inFlightCfg1;
     expect(cfgStore.getSnapshot().agents[0]?.displayName).toBe('Fresh Daemon 2 Name');
+
+    // 24. R27 P1-1 + P1-3 + P2-2: `updateAgentConfig` stale ERROR rollback across client swap, mid-flight `dispose()` / `client1 -> client2` guards on `createStandaloneChat`, `submitDraftPrompt`, `revertDiffHunk`, `fetchProviderModels`, `loadCitationExcerpt` (0 `localStorage` writes, 0 leaked `diffUndoTimer`, 0 follow-up RPCs), and friendly `createAgent` banner!
+    const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const memStorage = new Map<string, string>();
+    const setItemSpy = vi.fn((k: string, v: string) => { memStorage.set(k, v); });
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem: (k: string) => memStorage.get(k) ?? null,
+        setItem: setItemSpy,
+        removeItem: (k: string) => { memStorage.delete(k); },
+        clear: () => { memStorage.clear(); },
+        key: (i: number) => Array.from(memStorage.keys())[i] ?? null,
+        get length() { return memStorage.size; }
+      }
+    });
+    try {
+      // 24a: `updateAgentConfig` stale ERROR rollback across `client1 -> client2` swap MUST NOT revert `client2`'s fresh state or write `localStorage`
+      let rejectCfgErr!: (e: Error) => void;
+      const cfgErrP = new Promise<AgentInstanceSummary>((_res, rej) => { rejectCfgErr = rej; });
+      cfgInternal.setState((prev) => ({
+        ...prev,
+        agents: [{ ...p23StandaloneAgent, displayName: 'Old Name', reasoningEffort: 'low' }],
+        reasoningEffortByAgent: { [p23StandaloneAgent.agentId]: 'low' },
+        lastSelectedEngine: { engineType: 'native', modelId: 'gpt-4.1' }
+      }));
+      cfgInternal.client = { updateAgentConfig: vi.fn(() => cfgErrP) };
+      const inFlightCfgErr = cfgStore.updateAgentConfig(p23StandaloneAgent.agentId, {
+        displayName: 'Optimistic Fail',
+        reasoningEffort: 'high',
+        modelId: 'gpt-5'
+      });
+      // Swap to client2 and set fresh daemon-2 state
+      cfgInternal.client = { updateAgentConfig: vi.fn() };
+      cfgInternal.setState((prev) => ({
+        ...prev,
+        agents: [{ ...p23StandaloneAgent, displayName: 'Daemon 2 Fresh', reasoningEffort: 'xhigh', modelId: 'claude-sonnet-4-5' }],
+        reasoningEffortByAgent: { [p23StandaloneAgent.agentId]: 'xhigh' },
+        lastSelectedEngine: { engineType: 'native', modelId: 'gpt-5' }
+      }));
+      setItemSpy.mockClear();
+      rejectCfgErr(new Error('stale-client1-update-failed'));
+      await expect(inFlightCfgErr).rejects.toThrow('stale-client1-update-failed');
+      expect(cfgStore.getSnapshot().agents[0]?.displayName).toBe('Daemon 2 Fresh');
+      expect(cfgStore.getSnapshot().reasoningEffortByAgent[p23StandaloneAgent.agentId]).toBe('xhigh');
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      // 24b: `createStandaloneChat`, `submitDraftPrompt`, `revertDiffHunk`, `fetchProviderModels`, `loadCitationExcerpt` mid-flight `dispose()` -> 0 `localStorage` writes, 0 leaked `diffUndoTimer`, 0 follow-up RPCs, 0 state mutations
+      let resolveStandalone!: (v: AgentInstanceSummary) => void;
+      const standaloneP = new Promise<AgentInstanceSummary>((res) => { resolveStandalone = res; });
+      let resolveDraftCreate!: (v: AgentInstanceSummary) => void;
+      const draftCreateP = new Promise<AgentInstanceSummary>((res) => { resolveDraftCreate = res; });
+      let resolveRevert!: (v: { ok: boolean; filePath: string; undoToken: string; undoText: string }) => void;
+      const revertP = new Promise<{ ok: boolean; filePath: string; undoToken: string; undoText: string }>((res) => { resolveRevert = res; });
+      let resolveFetchModels!: (v: { provider: 'openai-compat'; providerId: string; models: []; source: 'remote' }) => void;
+      const fetchModelsP = new Promise<{ provider: 'openai-compat'; providerId: string; models: []; source: 'remote' }>((res) => { resolveFetchModels = res; });
+      let resolveSearchKb!: (v: Array<{ citation: { docId: string; sectionId: string; sectionPath: string; startLine: number; endLine: number }; content: string; score: number }>) => void;
+      const searchKbP = new Promise<Array<{ citation: { docId: string; sectionId: string; sectionPath: string; startLine: number; endLine: number }; content: string; score: number }>>((res) => { resolveSearchKb = res; });
+
+      const r27UpdateCfgSpy = vi.fn(async () => p23StandaloneAgent);
+      const r27SendPromptSpy = vi.fn(async () => ({ accepted: true, runId: 'run-never' }));
+      const r27ListCfgModelsSpy = vi.fn(async () => ({ models: [] }));
+      const r27ListProfilesSpy = vi.fn(async () => ({ models: [] }));
+      const r27ReadKbSectionSpy = vi.fn(async () => ({ docId: 'doc-r27', sectionId: 'sec_0', sectionPath: 'sec', content: 'line1' }));
+      const r27GitDiffSpy = vi.fn(async () => ({ isGitRepo: true, branch: 'main', files: [] }));
+
+      const r27Store = new WorkbenchStore();
+      const r27Internal = r27Store as unknown as {
+        setState: (u: (p: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+        client: unknown;
+        diffUndoTimer?: ReturnType<typeof setTimeout>;
+      };
+      const r27ProjAgent: AgentInstanceSummary = {
+        agentId: 'ag-r27-proj',
+        projectId: 'proj-r27',
+        displayName: 'Proj Agent',
+        engineType: 'native',
+        modelId: 'gpt-4.1',
+        isolationMode: 'shared_tree',
+        lifecycleState: 'WAITING',
+        createdAt: 100
+      };
+      r27Internal.setState((prev) => ({
+        ...prev,
+        connectionMode: 'live',
+        activeProjectId: 'proj-r27',
+        activeAgentId: r27ProjAgent.agentId,
+        agents: [r27ProjAgent],
+        newChatDraft: {
+          projectId: null,
+          baseBranch: null,
+          isolationMode: 'shared_tree',
+          engineType: 'acp:codex',
+          modelId: 'gpt-5-codex',
+          reasoningEffort: 'high',
+          acpConfigOptions: { mode: 'code' }
+        }
+      }));
+      let standaloneCalls = 0;
+      r27Internal.client = {
+        createStandaloneChat: vi.fn(() => {
+          standaloneCalls += 1;
+          return standaloneCalls === 1 ? standaloneP : draftCreateP;
+        }),
+        updateAgentConfig: r27UpdateCfgSpy,
+        sendSessionPrompt: r27SendPromptSpy,
+        revertWorkspaceDiffHunk: vi.fn(() => revertP),
+        getWorkspaceGitDiff: r27GitDiffSpy,
+        fetchProviderModels: vi.fn(() => fetchModelsP),
+        listConfiguredModels: r27ListCfgModelsSpy,
+        listModelProfiles: r27ListProfilesSpy,
+        listProviderCredentials: vi.fn(async () => ({ credentials: [], accounts: [] })),
+        searchKb: vi.fn(() => searchKbP),
+        readKbSection: r27ReadKbSectionSpy
+      };
+
+      const pStandalone = r27Store.createStandaloneChat({ displayName: 'Late Standalone', reasoningEffort: 'high' });
+      const pDraft = r27Store.submitDraftPrompt('Hello before dispose');
+      const pRevert = r27Store.revertDiffHunk({
+        projectId: 'proj-r27',
+        agentId: r27ProjAgent.agentId,
+        filePath: 'src/index.ts',
+        hunk: { header: '@@ -1,1 +1,1 @@', oldStart: 1, oldCount: 1, newStart: 1, newCount: 1, lines: ['-a', '+b'] }
+      });
+      const pFetch = r27Store.fetchProviderModels('openai-compat', 'sk-test');
+      const pCite = r27Store.loadCitationExcerpt('doc-r27', 1, 5);
+
+      const r27Listener = vi.fn();
+      r27Store.subscribe(r27Listener);
+      setItemSpy.mockClear();
+      r27Store.dispose();
+      const r27Frozen = r27Store.getSnapshot();
+
+      resolveStandalone({ ...p23StandaloneAgent, agentId: 'chat-stale-1' });
+      resolveDraftCreate({ ...p23StandaloneAgent, agentId: 'chat-stale-2', engineType: 'acp:codex' });
+      resolveRevert({ ok: true, filePath: 'src/index.ts', undoToken: 'undo-stale', undoText: 'old' });
+      resolveFetchModels({ provider: 'openai-compat', providerId: 'openai', models: [], source: 'remote' });
+      resolveSearchKb([{ citation: { docId: 'doc-r27', sectionId: 'sec_0', sectionPath: 'sec', startLine: 1, endLine: 5 }, content: 'excerpt', score: 1 }]);
+      await Promise.allSettled([pStandalone, pDraft, pRevert, pFetch, pCite]);
+      await Promise.resolve();
+
+      expect(r27Listener).not.toHaveBeenCalled();
+      expect(r27Store.getSnapshot()).toBe(r27Frozen);
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(r27Internal.diffUndoTimer).toBeUndefined();
+      expect(r27UpdateCfgSpy).not.toHaveBeenCalled();
+      expect(r27SendPromptSpy).not.toHaveBeenCalled();
+      expect(r27ListCfgModelsSpy).not.toHaveBeenCalled();
+      expect(r27ListProfilesSpy).not.toHaveBeenCalled();
+      expect(r27ReadKbSectionSpy).not.toHaveBeenCalled();
+      expect(r27GitDiffSpy).not.toHaveBeenCalled();
+
+      // 24c (P2-2): `createAgent` statusBanner renders friendly engine label (`Codex`), not raw `acp:codex`
+      const bannerStore = new WorkbenchStore();
+      await bannerStore.createAgent({
+        projectId: 'proj-r27',
+        displayName: 'Build Helper',
+        engineType: 'acp:codex',
+        modelId: 'gpt-5-codex'
+      });
+      expect(bannerStore.getSnapshot().statusBanner).toContain('Codex');
+      expect(bannerStore.getSnapshot().statusBanner).not.toContain('acp:codex');
+      bannerStore.dispose();
+    } finally {
+      if (prevStorageDesc) {
+        Object.defineProperty(globalThis, 'localStorage', prevStorageDesc);
+      } else {
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      }
+    }
     cfgStore.dispose();
   });
 });

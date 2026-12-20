@@ -26,6 +26,9 @@ export async function refreshKbEmbeddingConfig(
       raw && typeof raw === 'object' && raw.config && raw.status
         ? raw
         : defaultKbEmbeddingResult();
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     ctx.setState((prev) => ({
       ...prev,
       kbEmbeddingConfig: res.config,
@@ -47,6 +50,9 @@ export async function updateKbEmbeddingConfig(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     const res = await client.updateKbEmbeddingConfig(params);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     ctx.setState((prev) => ({
       ...prev,
       kbEmbeddingConfig: res.config,
@@ -109,6 +115,9 @@ export async function deleteKbDocument(ctx: WorkbenchStoreContext, docId: string
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     await client.deleteKbDocument({ docId: cleanDocId });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
   }
   ctx.setState((prev) => ({
     ...prev,
@@ -145,6 +154,9 @@ export async function loadCitationExcerpt(
       topK: 12
     })
     .catch(() => []);
+  if (ctx.isDisposed() || ctx.getClient() !== client) {
+    return undefined;
+  }
 
   const docHits = searchHits.filter((hit) => hit.citation.docId === docId);
   const overlappingHit =
@@ -161,7 +173,13 @@ export async function loadCitationExcerpt(
 
   let excerpt: KnowledgeDocumentExcerpt | undefined;
   for (const sectionId of candidateSectionIds) {
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return undefined;
+    }
     const section = await client.readKbSection({ docId, sectionId, projectId }).catch(() => null);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return undefined;
+    }
     if (section && section.content) {
       const rawLines = section.content.replace(/\r\n/g, '\n').split('\n');
       const maybeStartLine = (section as { startLine?: number }).startLine;
@@ -196,7 +214,7 @@ export async function loadCitationExcerpt(
     };
   }
 
-  if (excerpt) {
+  if (excerpt && !ctx.isDisposed() && ctx.getClient() === client) {
     const resolvedExcerpt = excerpt;
     ctx.setState((prev) => ({
       ...prev,
@@ -220,6 +238,9 @@ export async function refreshProjectKnowledge(
       client.listKbCollections({ scope: 'global' }).catch(() => []),
       client.listKbCollections({ projectId }).catch(() => [])
     ]);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
     const incomingColsMap = new Map<string, KnowledgeCollection>();
     for (const col of [...globalCols, ...projectCols]) {
       incomingColsMap.set(col.collectionId, col);
@@ -230,6 +251,9 @@ export async function refreshProjectKnowledge(
         client.listKbDocuments({ collectionId: c.collectionId }).catch(() => [])
       )
     );
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
     const incomingDocs = docLists.flat();
 
     ctx.setState((prev) => {

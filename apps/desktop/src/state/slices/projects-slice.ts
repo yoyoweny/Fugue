@@ -48,14 +48,21 @@ export function selectProject(ctx: WorkbenchStoreContext, projectId: string): vo
     }
   }
 
-  if (ctx.getClient() && ctx.getState().connectionMode === 'live') {
+  const client = ctx.getClient();
+  if (client && ctx.getState().connectionMode === 'live') {
     void (async () => {
       await ctx.refreshLiveProject(projectId);
+      if (ctx.isDisposed() || ctx.getClient() !== client) {
+        return;
+      }
       const afterRefresh = ctx.getState();
       const targetAgentId =
         afterRefresh.activeProjectId === projectId ? afterRefresh.activeAgentId : nextAgentId;
       if (targetAgentId) {
         await ctx.hydrateAgentHistory(projectId, targetAgentId);
+        if (ctx.isDisposed() || ctx.getClient() !== client) {
+          return;
+        }
       }
       const latest = ctx.getState();
       const currentAgent = latest.agents.find((a) => a.agentId === latest.activeAgentId);
@@ -96,6 +103,9 @@ export async function registerProject(
   let created: ProjectWorkspace;
   if (state.connectionMode === 'live' && client) {
     created = await client.registerProject(cleanName, cleanRoot);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return created;
+    }
   } else {
     created = {
       projectId: `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -122,7 +132,11 @@ export async function registerProject(
   }
 
   if (ctx.getState().connectionMode === 'live' && ctx.getClient()) {
+    const activeClient = ctx.getClient();
     await ctx.refreshLiveProject(created.projectId);
+    if (ctx.isDisposed() || ctx.getClient() !== activeClient) {
+      return created;
+    }
     ctx.connectProjectStream(created.projectId);
   }
 
@@ -155,7 +169,12 @@ export async function addProjectWorkspace(
 
   const derivedName = name?.trim() || extractFolderBasename(trimmedRoot);
   const previousDraft = options?.bindToDraft ? ctx.getState().newChatDraft : null;
+  const client = ctx.getClient();
+  const wasLive = ctx.getState().connectionMode === 'live' && Boolean(client);
   const registered = await registerProject(ctx, derivedName, trimmedRoot);
+  if (ctx.isDisposed() || (wasLive && ctx.getClient() !== client)) {
+    return registered;
+  }
   if (options?.bindToDraft && previousDraft) {
     ctx.setState((prev) => ({
       ...prev,
@@ -190,6 +209,9 @@ export async function renameProject(
   let updated: ProjectWorkspace;
   if (state.connectionMode === 'live' && client) {
     updated = await client.renameProject({ projectId: cleanProjectId, name: cleanName });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return updated;
+    }
   } else {
     updated = { ...existing, name: cleanName };
   }
@@ -207,6 +229,9 @@ export async function openProjectWithDefaultAgent(
   workspaceRoot: string,
   name?: string
 ): Promise<void> {
+  if (ctx.isDisposed()) {
+    return;
+  }
   const trimmedRoot = workspaceRoot.trim();
   if (!trimmedRoot) {
     throw new Error('Workspace folder path is required.');
@@ -216,12 +241,14 @@ export async function openProjectWithDefaultAgent(
   const existingProject = ctx
     .getState()
     .projects.find((project) => normalizeWorkspacePath(project.workspaceRoot) === normalizedTarget);
+  const client = ctx.getClient();
+  const wasLive = ctx.getState().connectionMode === 'live' && Boolean(client);
 
   let projectId: string;
   if (existingProject) {
     projectId = existingProject.projectId;
     selectProject(ctx, projectId);
-    if (ctx.getClient() && ctx.getState().connectionMode === 'live') {
+    if (client && ctx.getState().connectionMode === 'live') {
       await ctx.refreshLiveProject(projectId);
     }
   } else {
@@ -229,10 +256,16 @@ export async function openProjectWithDefaultAgent(
     const registered = await registerProject(ctx, derivedName, trimmedRoot);
     projectId = registered.projectId;
   }
+  if (ctx.isDisposed() || (wasLive && ctx.getClient() !== client)) {
+    return;
+  }
 
   const projectAgents = ctx.getState().agents.filter((agent) => agent.projectId === projectId);
   if (projectAgents.length === 0) {
     await ctx.createNewChat(projectId);
+    if (ctx.isDisposed() || (wasLive && ctx.getClient() !== client)) {
+      return;
+    }
   }
 
   ctx.setState((prev) => ({
@@ -247,6 +280,9 @@ export async function inspectProjectGit(
   projectId: string,
   force = false
 ): Promise<ProjectInspectGitRpcResult | undefined> {
+  if (ctx.isDisposed()) {
+    return undefined;
+  }
   const cleanProjectId = projectId.trim();
   if (!cleanProjectId || cleanProjectId === GENERAL_PROJECT_ID) {
     return undefined;
@@ -262,11 +298,12 @@ export async function inspectProjectGit(
     projectGitLoadingById: withOwnRecordValue(prev.projectGitLoadingById, cleanProjectId, true)
   }));
 
+  const state = ctx.getState();
+  const client = ctx.getClient();
+  const isLiveRpc = state.connectionMode === 'live' && Boolean(client);
   let result: ProjectInspectGitRpcResult;
   try {
-    const state = ctx.getState();
-    const client = ctx.getClient();
-    if (state.connectionMode === 'live' && client) {
+    if (isLiveRpc && client) {
       result = await client.inspectProjectGit(cleanProjectId);
     } else {
       const project = state.projects.find((p) => p.projectId === cleanProjectId);
@@ -313,6 +350,10 @@ export async function inspectProjectGit(
       isGitRepo: false,
       branches: []
     };
+  }
+
+  if (ctx.isDisposed() || (isLiveRpc && ctx.getClient() !== client)) {
+    return result;
   }
 
   ctx.setState((prev) => {

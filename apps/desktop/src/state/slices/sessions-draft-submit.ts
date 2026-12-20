@@ -26,6 +26,9 @@ export async function submitDraftPrompt(
     fileAttachments?: readonly ChatFileAttachment[];
   }
 ): Promise<void> {
+  if (ctx.isDisposed()) {
+    return;
+  }
   const prompt = text.trim();
   const clonedAttachments = cloneAttachments(options?.attachments);
   const clonedFileAttachments = cloneFileAttachments(options?.fileAttachments);
@@ -61,11 +64,16 @@ export async function submitDraftPrompt(
     swarmMode: Boolean(draft.swarmMode)
   };
 
+  const initialClient = ctx.getClient();
+  const wasInitiallyLive = ctx.getState().connectionMode === 'live' && Boolean(initialClient);
   let gitInfo = draftSnapshot.projectId
     ? ownRecordGet(ctx.getState().projectGitById, draftSnapshot.projectId)
     : undefined;
   if (draftSnapshot.projectId && !gitInfo) {
     gitInfo = await ctx.inspectProjectGit(draftSnapshot.projectId);
+    if (ctx.isDisposed() || (wasInitiallyLive && ctx.getClient() !== initialClient)) {
+      return;
+    }
   }
 
   const title =
@@ -88,6 +96,7 @@ export async function submitDraftPrompt(
 
   const currentState = ctx.getState();
   const client = ctx.getClient();
+  const isLiveRpc = currentState.connectionMode === 'live' && Boolean(client);
   const defaults = ctx.resolveDefaultAgentSpec();
   const engineType = draftSnapshot.engineType ?? defaults.engineType;
   const modelId = draftSnapshot.modelId.trim() || defaults.modelId;
@@ -165,6 +174,10 @@ export async function submitDraftPrompt(
     }
   }
 
+  if (ctx.isDisposed() || (isLiveRpc && ctx.getClient() !== client)) {
+    return;
+  }
+
   const nextEffortMap: Record<string, ReasoningEffortLevel> = {
     ...ctx.getState().reasoningEffortByAgent,
     [created.agentId]: draftSnapshot.reasoningEffort
@@ -175,7 +188,7 @@ export async function submitDraftPrompt(
     draftSnapshot.acpConfigOptions &&
     Object.keys(draftSnapshot.acpConfigOptions).length > 0 &&
     created.engineType !== 'native' &&
-    currentState.connectionMode === 'live' &&
+    isLiveRpc &&
     client
   ) {
     await client
@@ -185,6 +198,9 @@ export async function submitDraftPrompt(
         acpConfigOptions: draftSnapshot.acpConfigOptions
       })
       .catch(() => undefined);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
   }
 
   ctx.setState((prev) => {
@@ -253,6 +269,9 @@ export async function submitDraftPrompt(
       : omitRecordKey(prev.remoteTargetByKey, draftComposerKey)
   }));
 
+  if (ctx.isDisposed() || (isLiveRpc && ctx.getClient() !== client)) {
+    return;
+  }
   await ctx.sendPrompt(prompt, {
     agentId: created.agentId,
     projectId: created.projectId,

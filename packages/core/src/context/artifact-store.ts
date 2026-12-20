@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ToolResultContentBlock } from '@fugue/protocol';
@@ -76,17 +76,8 @@ export function extractToolTargetHint(
 ): string {
   if (args) {
     const candidateKeys = [
-      'path',
-      'filePath',
-      'file_path',
-      'command',
-      'pattern',
-      'query',
-      'url',
-      'docId',
-      'collectionId',
-      'artifactId',
-      'subPath'
+      'path', 'filePath', 'file_path', 'command', 'pattern', 'query', 'url',
+      'docId', 'collectionId', 'artifactId', 'subPath'
     ] as const;
     for (const key of candidateKeys) {
       const value = args[key];
@@ -205,12 +196,7 @@ export function persistContentAddressedArtifact(
   const payloadBytes = Buffer.byteLength(params.content, 'utf8');
 
   if (payloadBytes > safeMaxBytes) {
-    return {
-      artifactId,
-      artifactPath,
-      persisted: false,
-      reason: `payload_exceeds_budget (${payloadBytes} bytes > ${safeMaxBytes} bytes)`
-    };
+    return { artifactId, artifactPath, persisted: false, reason: `payload_exceeds_budget (${payloadBytes} bytes > ${safeMaxBytes} bytes)` };
   }
 
   try {
@@ -239,20 +225,33 @@ export function persistContentAddressedArtifact(
     }
 
     if (!alreadyMatches) {
-      const tmpPath = `${artifactPath}.tmp.${process.pid}.${Date.now()}`;
+      const writeAtomicOnce = (): void => {
+        const tmpPath = `${artifactPath}.tmp.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}`;
+        try {
+          fs.writeFileSync(tmpPath, params.content, { encoding: 'utf8', flag: 'wx' });
+          if (readLstat(artifactPath)?.isSymbolicLink()) {
+            try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+            throw new Error('symlink_artifact_rejected');
+          }
+          fs.renameSync(tmpPath, artifactPath);
+        } catch (err) {
+          try { if (readLstat(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+          throw err;
+        }
+      };
       try {
-        fs.writeFileSync(tmpPath, params.content, { encoding: 'utf8', flag: 'wx' });
-        if (readLstat(artifactPath)?.isSymbolicLink()) {
-          try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+        writeAtomicOnce();
+      } catch (firstErr) {
+        if (firstErr instanceof Error && firstErr.message === 'symlink_artifact_rejected') {
           return { artifactId, artifactPath, persisted: false, reason: 'symlink_artifact_rejected' };
         }
-        fs.renameSync(tmpPath, artifactPath);
-      } catch {
-        try { if (readLstat(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-        if (readLstat(artifactPath)?.isSymbolicLink()) {
+        const retryLstat = readLstat(artifactPath);
+        if (retryLstat?.isSymbolicLink()) {
           return { artifactId, artifactPath, persisted: false, reason: 'symlink_artifact_rejected' };
         }
-        fs.writeFileSync(artifactPath, params.content, 'utf8');
+        if (!(retryLstat?.isFile() && fs.readFileSync(artifactPath, 'utf8') === params.content)) {
+          writeAtomicOnce();
+        }
       }
     }
 

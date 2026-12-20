@@ -289,6 +289,9 @@ export class WorkbenchStoreBase {
     prompt: string,
     runId: string
   ): void {
+    if (this.disposed) {
+      return;
+    }
     runDemoStreamingTurn(
       {
         getAgents: () => this.state.agents,

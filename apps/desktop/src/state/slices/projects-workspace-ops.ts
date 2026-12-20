@@ -59,7 +59,11 @@ async function executeRefreshWorkspaceDiff(
         projectId: agent.projectId,
         agentId: agent.agentId
       });
-      if (ctx.isDisposed() || !ctx.getState().agents.some((a) => a.agentId === agentId)) {
+      if (
+        ctx.isDisposed() ||
+        ctx.getClient() !== client ||
+        !ctx.getState().agents.some((a) => a.agentId === agentId)
+      ) {
         return null;
       }
       ctx.setState((prev) => ({
@@ -194,6 +198,9 @@ export async function loadWorkspaceTree(
       ...(cleanSubPath ? { subPath: cleanSubPath } : {}),
       ...(depth !== undefined ? { depth } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return result.entries;
+    }
     if (isRootQuery) {
       ctx.setState((prev) => ({
         ...prev,
@@ -283,6 +290,9 @@ export async function runWorkspaceCommand(
       command,
       ...(timeoutMs !== undefined ? { timeoutMs } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return result;
+    }
     void ctx.refreshWorkspaceDiff(agentId);
     return result;
   }

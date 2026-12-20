@@ -16,6 +16,7 @@ export interface PendingRemoteRpcEntry {
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  encrypted?: boolean;
 }
 
 export interface RelayFrameHandlerContext {
@@ -171,6 +172,14 @@ export async function handleIncomingRelayFrame(
       );
       return;
     }
+    if (pending.encrypted) {
+      pending.reject(
+        new OrchestratorValidationError(
+          'E2EE_REQUIRED: remote host returned an unencrypted response to an encrypted request.'
+        )
+      );
+      return;
+    }
     pending.resolve(frame.result);
     return;
   }
@@ -183,8 +192,11 @@ export async function handleIncomingRelayFrame(
       return;
     }
     const unlocked = ctx.getUnlockedE2ee();
-    let envelope = frame.envelope;
-    if (!envelope && frame.encryptedPayload && unlocked) {
+    let envelope: EventEnvelope | undefined;
+    if (frame.encryptedPayload) {
+      if (!unlocked) {
+        return;
+      }
       try {
         const decrypted = await decryptE2eeEnvelope<
           EventEnvelope | { envelope?: EventEnvelope }
@@ -204,6 +216,10 @@ export async function handleIncomingRelayFrame(
       } catch {
         return;
       }
+    } else if (!unlocked) {
+      envelope = frame.envelope;
+    } else {
+      return;
     }
     if (envelope) {
       ctx.onRemoteRelayEvent?.(frame.sourceDeviceId, envelope);

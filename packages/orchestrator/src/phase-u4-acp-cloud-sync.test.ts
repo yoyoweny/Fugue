@@ -64,6 +64,7 @@ import type { CloudHttpClient } from './cloud/http-client.js';
 import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
 import { runLegacyDomainSync } from './cloud/legacy-domain-sync.js';
 import { handleIncomingRelayFrame } from './cloud/relay-frame-handler.js';
+import { CloudRelayTunnel } from './cloud/relay-tunnel.js';
 import { CloudStateStore } from './cloud/state-store.js';
 import { CloudHttpStatusError, computePayloadDigest } from './cloud/types.js';
 import { createDaemonAcpController } from './daemon/acp-controller.js';
@@ -9301,6 +9302,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           sanitizeHandoffInputs: (p) => sanitizeHandoffInputsForEngine(r25HostState, p)
         });
         expect(reversePlanned.plannedHandoffMode).toBe('full_projection');
+        expect(reversePlanned.plannedHandoff?.summaryMarkdown).toContain('Rephrase briefly');
         expect(reversePlanned.plannedHandoff?.summaryMarkdown ?? '').not.toContain('ACP_TURN2_PARAPHRASED_SECRET_R25');
         expect(reversePlanned.plannedHandoff?.summaryMarkdown ?? '').not.toContain('NATIVE_TURN1_INTERNAL_DIRECT');
 
@@ -9684,6 +9686,267 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(symlinkPersistRes.persisted).toBe(false);
       expect(symlinkPersistRes.reason).toContain('symlink');
       expect(await readFile(r26OutsideTarget, 'utf8')).toBe('OUTSIDE_VICTIM_UNTOUCHED');
+
+      // 48. R27 P0-1 + P1-2: Relay `relay.event` & `relay.rpc_response` anti-downgrade while E2EE unlocked, and `CloudE2eeSyncEngine` / `CloudRelayTunnel` `isClosed()` lifecycle guards
+      // 48a (R27 P0-1): Unlocked relay drops plaintext `relay.event`, prefers `encryptedPayload` over spoofed `envelope`, never falls back to plaintext `envelope` when locked if `encryptedPayload` is present, and rejects plaintext `ok: true` `relay.rpc_response` for encrypted requests with `E2EE_REQUIRED` while preserving plaintext `ok: false` errors
+      const r27Events: Array<{ sourceDeviceId: string; envelope: EventEnvelope }> = [];
+      const r27PendingRpcs = new Map<
+        string,
+        { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; encrypted?: boolean }
+      >();
+      let r27UnlockedState:
+        | { passphrase: string; key: Buffer; kdfSaltBase64: string; keyFingerprint: string }
+        | undefined = {
+        passphrase: 'r26-good-pass',
+        key: r26GoodKey.key,
+        kdfSaltBase64: r26GoodKey.kdfSaltBase64,
+        keyFingerprint: r26GoodKey.keyFingerprint
+      };
+      const r27RelayCtx = {
+        stateStore: r26RelayState,
+        nowFn: () => 1_320_000,
+        getUnlockedE2ee: () => r27UnlockedState,
+        sendRelayFrame: () => {},
+        setRemoteDevices: () => {},
+        handleSyncDeltaFrame: () => {},
+        pendingRemoteRpcs: r27PendingRpcs,
+        onRemoteRelayEvent: (sourceDeviceId: string, envelope: EventEnvelope) => {
+          r27Events.push({ sourceDeviceId, envelope });
+        },
+        getDispatchLocalRpc: () => undefined
+      };
+      const forgedPlainEvent: EventEnvelope = {
+        seq: 99,
+        timestamp: 1_320_000,
+        projectId: '__general__',
+        agentId: 'ag-spoof',
+        runId: 'run-spoof',
+        payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'FORGED_PLAINTEXT_INJECTION' }
+      };
+      const authenticEvent: EventEnvelope = {
+        seq: 100,
+        timestamp: 1_320_001,
+        projectId: '__general__',
+        agentId: 'ag-real',
+        runId: 'run-real',
+        payload: { type: 'message.delta', turn: 1, channel: 'text', delta: 'AUTHENTIC_DECRYPTED_EVENT' }
+      };
+      const authenticEncryptedEvent = encryptE2eeEnvelope({
+        payload: { envelope: authenticEvent },
+        key: r26GoodKey.key,
+        kdfSaltBase64: r26GoodKey.kdfSaltBase64,
+        keyFingerprint: r26GoodKey.keyFingerprint,
+        revision: 1,
+        deviceId: 'peer-r27',
+        now: 1_320_001
+      });
+      // 1) Plaintext-only `relay.event` while unlocked MUST be dropped
+      await handleIncomingRelayFrame(
+        r27RelayCtx,
+        JSON.stringify({ type: 'relay.event', sourceDeviceId: 'peer-r27', envelope: forgedPlainEvent })
+      );
+      expect(r27Events).toHaveLength(0);
+      // 2) Hybrid `relay.event` carrying BOTH spoofed plaintext `envelope` and authentic `encryptedPayload` MUST dispatch ONLY decrypted ciphertext
+      await handleIncomingRelayFrame(
+        r27RelayCtx,
+        JSON.stringify({
+          type: 'relay.event',
+          sourceDeviceId: 'peer-r27',
+          envelope: forgedPlainEvent,
+          encryptedPayload: authenticEncryptedEvent
+        })
+      );
+      expect(r27Events).toHaveLength(1);
+      expect(r27Events[0]?.envelope.runId).toBe('run-real');
+      expect((r27Events[0]?.envelope.payload as { delta?: string }).delta).toBe('AUTHENTIC_DECRYPTED_EVENT');
+      // 3) Locked receiver receiving hybrid `relay.event` with `encryptedPayload` + spoofed `envelope` MUST drop (never fall back to plaintext `envelope`)
+      r27Events.length = 0;
+      r27UnlockedState = undefined;
+      await handleIncomingRelayFrame(
+        r27RelayCtx,
+        JSON.stringify({
+          type: 'relay.event',
+          sourceDeviceId: 'peer-r27',
+          envelope: forgedPlainEvent,
+          encryptedPayload: authenticEncryptedEvent
+        })
+      );
+      expect(r27Events).toHaveLength(0);
+      r27UnlockedState = {
+        passphrase: 'r26-good-pass',
+        key: r26GoodKey.key,
+        kdfSaltBase64: r26GoodKey.kdfSaltBase64,
+        keyFingerprint: r26GoodKey.keyFingerprint
+      };
+      // 4) `relay.rpc_response` for an encrypted pending request: plaintext `ok: true` rejected with `E2EE_REQUIRED`; plaintext `ok: false` error preserved; encrypted `ok: true` decrypted
+      const makePendingRpc = (requestId: string, encrypted: boolean) =>
+        new Promise<unknown>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('timeout')), 5_000);
+          timer.unref?.();
+          r27PendingRpcs.set(requestId, { resolve, reject, timer, encrypted });
+        });
+      const downgradeP = makePendingRpc('req-r27-downgrade', true);
+      await handleIncomingRelayFrame(
+        r27RelayCtx,
+        JSON.stringify({
+          type: 'relay.rpc_response',
+          requestId: 'req-r27-downgrade',
+          sourceDeviceId: 'peer-r27',
+          targetDeviceId: relayHostId,
+          ok: true,
+          result: { forged: true }
+        })
+      );
+      await expect(downgradeP).rejects.toThrow(/E2EE_REQUIRED/);
+
+      const lockedErrP = makePendingRpc('req-r27-locked-err', true);
+      await handleIncomingRelayFrame(
+        r27RelayCtx,
+        JSON.stringify({
+          type: 'relay.rpc_response',
+          requestId: 'req-r27-locked-err',
+          sourceDeviceId: 'peer-r27',
+          targetDeviceId: relayHostId,
+          ok: false,
+          error: { code: -32004, message: 'E2EE_LOCKED: target host locked' }
+        })
+      );
+      await expect(lockedErrP).rejects.toThrow(/E2EE_LOCKED/);
+
+      const encOkP = makePendingRpc('req-r27-enc-ok', true);
+      await handleIncomingRelayFrame(
+        r27RelayCtx,
+        JSON.stringify({
+          type: 'relay.rpc_response',
+          requestId: 'req-r27-enc-ok',
+          sourceDeviceId: 'peer-r27',
+          targetDeviceId: relayHostId,
+          ok: true,
+          encryptedPayload: encryptE2eeEnvelope({
+            payload: { ok: true, result: { verified: 42 } },
+            key: r26GoodKey.key,
+            kdfSaltBase64: r26GoodKey.kdfSaltBase64,
+            keyFingerprint: r26GoodKey.keyFingerprint,
+            revision: 1,
+            deviceId: 'peer-r27',
+            now: 1_320_002
+          })
+        })
+      );
+      await expect(encOkP).resolves.toEqual({ verified: 42 });
+
+      // 48b (R27 P1-2): `CloudE2eeSyncEngine.unlockSync()` & `CloudRelayTunnel.ensureRelayConnected()` abort cleanly on `isClosed()` with 0 leaked HTTP/WS sessions
+      let r27SyncClosed = false;
+      let r27SyncHttpCalls = 0;
+      let r27SyncRelayCalls = 0;
+      const r27SyncHttp = {
+        safeGetCloudSession: () => ({
+          userId: 'u-r27',
+          accessToken: 'tok-r27',
+          email: 'r27@example.test',
+          provider: 'email' as const,
+          expiresAt: Date.now() + 60_000
+        }),
+        calibrateClock: async () => {
+          r27SyncClosed = true; // Simulate `CloudManager.close()` during in-flight unlock!
+          return 0;
+        },
+        requestJson: async <T,>(): Promise<T> => {
+          r27SyncHttpCalls += 1;
+          return { latestSeq: 1, hasMore: false, items: [], events: [] } as unknown as T;
+        }
+      } as unknown as CloudHttpClient;
+      const r27SyncEngine: CloudE2eeSyncEngine = new CloudE2eeSyncEngine({
+        orchestrator: orch,
+        providerVault: r26Vault,
+        runtimeSettings: r26Settings,
+        skillsManager: r26Skills,
+        stateStore: r26State,
+        httpClient: r27SyncHttp,
+        isClosed: () => r27SyncClosed,
+        setLastError: () => {},
+        ensureRelayConnected: async () => {
+          r27SyncRelayCalls += 1;
+        },
+        buildStatusSnapshot: async (): Promise<import('@fugue/protocol').CloudConnectionStatus> =>
+          ({ connected: false, authenticated: true, syncEnabled: true, e2eeUnlocked: r27SyncEngine.isUnlocked(), hostRelayEnabled: false, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+      });
+      await expect(r27SyncEngine.unlockSync({ passphrase: 'r27-closed-mid-unlock' })).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r27SyncEngine.isUnlocked()).toBe(false);
+      expect(r27SyncEngine.getUnlockedE2ee()).toBeUndefined();
+      expect(r27SyncHttpCalls).toBe(0);
+      expect(r27SyncRelayCalls).toBe(0);
+      // Already-closed second call also fails fast with `CLOUD_CLOSED`
+      await expect(r27SyncEngine.unlockSync({ passphrase: 'r27-already-closed' })).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r27SyncHttpCalls).toBe(0);
+
+      // `CloudRelayTunnel.ensureRelayConnected()` closes zombie WS and rejects with `CLOUD_CLOSED` when closed during `tryRefreshSession` or before `open`
+      let r27TunnelClosed = false;
+      let r27WsCreated = 0;
+      let r27WsClosed = 0;
+      let r27TriggerOpen: (() => void) | undefined;
+      let r27RefreshCloses = true;
+      const r27Tunnel = new CloudRelayTunnel({
+        stateStore: r26RelayState,
+        httpClient: {
+          safeGetCloudSession: () => ({
+            userId: 'u-r27',
+            accessToken: 'tok-r27',
+            refreshToken: 'ref-r27',
+            serverUrl: 'https://cloud.example.test',
+            email: 'r27@example.test',
+            provider: 'email' as const,
+            expiresAt: 1_000 // forces refresh when nowFn() >= 1_000 - 60_000
+          }),
+          tryRefreshSession: async (sess: Record<string, unknown>) => {
+            if (r27RefreshCloses) r27TunnelClosed = true;
+            return { ...sess, expiresAt: 9_999_999 };
+          }
+        } as unknown as CloudHttpClient,
+        webSocketFactory: () => {
+          r27WsCreated += 1;
+          return {
+            readyState: 0,
+            send: () => {},
+            close: () => { r27WsClosed += 1; },
+            addEventListener: (ev: 'open' | 'message' | 'close' | 'error', fn: (event: { data?: unknown }) => void) => {
+              if (ev === 'open') r27TriggerOpen = () => fn({});
+            }
+          };
+        },
+        nowFn: () => 5_000,
+        isClosed: () => r27TunnelClosed,
+        getUnlockedE2ee: () => undefined,
+        setLastError: () => {},
+        buildSelfDeviceSummary: async () => ({
+          deviceId: relayHostId,
+          name: 'Host',
+          platform: 'macos',
+          isHostNode: true,
+          online: true,
+          lastSeenAt: 5_000,
+          activeRunCount: 0,
+          engines: []
+        }),
+        setRemoteDevices: () => {},
+        handleSyncDeltaFrame: () => {},
+        getDispatchLocalRpc: () => undefined
+      });
+      await expect(r27Tunnel.ensureRelayConnected()).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r27WsCreated).toBe(0);
+
+      // Now close AFTER WS created, BEFORE `open` fires -> `handleOpen` closes zombie WS & rejects `CLOUD_CLOSED`
+      r27TunnelClosed = false;
+      r27RefreshCloses = false;
+      const openRaceP = r27Tunnel.ensureRelayConnected();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(r27WsCreated).toBe(1);
+      r27TunnelClosed = true;
+      r27TriggerOpen?.();
+      await expect(openRaceP).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r27WsClosed).toBe(1);
+      expect(r27Tunnel.isConnected()).toBe(false);
     } finally {
       host.close();
       orch.close();

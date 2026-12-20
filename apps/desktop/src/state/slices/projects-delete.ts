@@ -40,6 +40,9 @@ export async function deleteProject(
   projectId: string,
   worktreeAction?: WorktreeDeleteAction
 ): Promise<void> {
+  if (ctx.isDisposed()) {
+    return;
+  }
   const cleanProjectId = projectId.trim();
   const state = ctx.getState();
   const target = state.projects.find((p) => p.projectId === cleanProjectId);
@@ -53,6 +56,9 @@ export async function deleteProject(
       projectId: cleanProjectId,
       ...(worktreeAction !== undefined ? { worktreeAction } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
   }
 
   const removedAgentIds = new Set(
@@ -221,8 +227,12 @@ export async function deleteProject(
   });
 
   if (ctx.getClient() && ctx.getState().connectionMode === 'live') {
+    const activeClient = ctx.getClient();
     if (nextFocusAgent && !ctx.hydratedAgents.has(nextFocusAgent.agentId)) {
       await ctx.hydrateAgentHistory(nextFocusAgent.projectId, nextFocusAgent.agentId);
+      if (ctx.isDisposed() || ctx.getClient() !== activeClient) {
+        return;
+      }
     }
     ctx.connectProjectStream(nextStreamProjectId);
   }

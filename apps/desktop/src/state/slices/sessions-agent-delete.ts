@@ -48,6 +48,9 @@ export async function deleteAgent(
   agentId: string,
   worktreeAction?: WorktreeDeleteAction
 ): Promise<void> {
+  if (ctx.isDisposed()) {
+    return;
+  }
   const state = ctx.getState();
   const target = state.agents.find((agent) => agent.agentId === agentId);
   if (!target) {
@@ -57,6 +60,9 @@ export async function deleteAgent(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     await client.deleteAgent(agentId, worktreeAction);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
   }
 
   const nativeResources = collectAgentNativeResources(state.workbenchTabsByAgent, [agentId]);
@@ -150,8 +156,12 @@ export async function deleteAgent(
   });
 
   if (ctx.getClient() && ctx.getState().connectionMode === 'live') {
+    const activeClient = ctx.getClient();
     if (nextFocusedAgent && !ctx.hydratedAgents.has(nextFocusedAgent.agentId)) {
       await ctx.hydrateAgentHistory(nextFocusedAgent.projectId, nextFocusedAgent.agentId);
+      if (ctx.isDisposed() || ctx.getClient() !== activeClient) {
+        return;
+      }
     }
     if (ctx.getActiveStreamProjectId() !== nextStreamProjectId) {
       ctx.connectProjectStream(nextStreamProjectId);

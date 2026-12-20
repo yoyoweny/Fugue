@@ -5,23 +5,12 @@ import {
   type AgentUpdateConfigRpcParams,
   type ReasoningEffortLevel
 } from '@fugue/protocol';
+import { formatEngineLabel } from '../../i18n';
 import { trackEngineSelected } from '../../services/desktop-diagnostics';
 import { omitRecordKey, ownRecordGet, STORAGE_KEYS, withOwnRecordValue, writeStoredValue } from '../helpers/preferences-storage';
-import {
-  beginAgentConfigMutation,
-  bumpAgentConfigMutationEpoch,
-  endAgentConfigMutation,
-  mergeOptimisticAcpConfigOptions,
-  runSerializedAgentConfigUpdate
-} from './acp-scan-ops';
+import { beginAgentConfigMutation, bumpAgentConfigMutationEpoch, endAgentConfigMutation, mergeOptimisticAcpConfigOptions, runSerializedAgentConfigUpdate } from './acp-scan-ops';
 import type { WorkbenchStoreContext } from './context';
-import {
-  GENERAL_PROJECT_ID,
-  type CreateNewChatOptions,
-  type CreateStandaloneChatOptions,
-  type CreateWorkbenchAgentInput,
-  type UpdateAgentConfigPatch
-} from './types';
+import { GENERAL_PROJECT_ID, type CreateNewChatOptions, type CreateStandaloneChatOptions, type CreateWorkbenchAgentInput, type UpdateAgentConfigPatch } from './types';
 
 export { deleteAgent, inspectDeleteAgentSafety } from './sessions-agent-delete';
 
@@ -53,6 +42,7 @@ export async function createAgent(
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
       ...(input.permissionMode ? { permissionMode: input.permissionMode } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) return created;
   } else {
     const slug =
       cleanName
@@ -86,7 +76,7 @@ export async function createAgent(
     newChatDraft: null,
     activeMainView: 'chat',
     activeTab: 'chat',
-    statusBanner: `Created ${created.displayName} (${created.engineType} · ${created.modelId}).`
+    statusBanner: `Created ${created.displayName} (${formatEngineLabel(created.engineType, 'en')} · ${created.modelId}).`
   }));
 
   return created;
@@ -96,6 +86,7 @@ export async function createStandaloneChat(
   ctx: WorkbenchStoreContext,
   options?: CreateStandaloneChatOptions
 ): Promise<void> {
+  if (ctx.isDisposed()) return;
   const defaults = ctx.resolveDefaultAgentSpec();
   const displayName = options?.displayName?.trim() || ctx.getDefaultChatTitle();
   const engineType = options?.engineType ?? defaults.engineType;
@@ -115,6 +106,7 @@ export async function createStandaloneChat(
       reasoningEffort,
       ...(permissionMode !== undefined ? { permissionMode } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) return;
   } else {
     created = {
       agentId: `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -170,6 +162,7 @@ export async function createNewChat(
   projectId?: string,
   options?: CreateNewChatOptions
 ): Promise<void> {
+  if (ctx.isDisposed()) return;
   const targetProjectId = projectId ?? ctx.getState().activeProjectId;
   if (!targetProjectId || targetProjectId === GENERAL_PROJECT_ID) {
     await createStandaloneChat(ctx, {
@@ -188,6 +181,8 @@ export async function createNewChat(
   const modelId = options?.modelId?.trim() || defaults.modelId;
   const reasoningEffort: ReasoningEffortLevel =
     normalizeReasoningEffort(options?.reasoningEffort) ?? 'default';
+  const client = ctx.getClient();
+  const wasLive = ctx.getState().connectionMode === 'live' && Boolean(client);
 
   const created = await createAgent(ctx, {
     projectId: targetProjectId,
@@ -199,6 +194,7 @@ export async function createNewChat(
     reasoningEffort,
     ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {})
   });
+  if (ctx.isDisposed() || (wasLive && ctx.getClient() !== client)) return;
 
   const nextEffortMap: Record<string, ReasoningEffortLevel> = {
     ...ctx.getState().reasoningEffortByAgent,
@@ -227,6 +223,7 @@ export async function updateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
 }
 
 async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: string, patch: UpdateAgentConfigPatch): Promise<void> {
+  if (ctx.isDisposed()) return;
   const state = ctx.getState();
   const existing = state.agents.find((agent) => agent.agentId === agentId);
   if (!existing) return;
@@ -362,16 +359,20 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
     } finally {
       endAgentConfigMutation(agentId);
     }
-    if (shouldHydrateAfterSwitch) {
+    if (shouldHydrateAfterSwitch && !ctx.isDisposed() && ctx.getClient() === client) {
       void ctx.hydrateAgentHistory(shouldHydrateAfterSwitch.projectId, shouldHydrateAfterSwitch.agentId).catch(() => undefined);
     }
   }
 }
 
 export async function archiveAgent(ctx: WorkbenchStoreContext, agentId: string, archived: boolean): Promise<void> {
+  if (ctx.isDisposed()) return;
   const cleanId = agentId.trim();
   if (!cleanId) return;
+  const client = ctx.getClient();
+  const wasLive = ctx.getState().connectionMode === 'live' && Boolean(client);
   await updateAgentConfig(ctx, cleanId, { archived });
+  if (ctx.isDisposed() || (wasLive && ctx.getClient() !== client)) return;
   if (archived) {
     ctx.setState((prev) => {
       const nextUnread = prev.unreadAgentIds.filter((id) => id !== cleanId);

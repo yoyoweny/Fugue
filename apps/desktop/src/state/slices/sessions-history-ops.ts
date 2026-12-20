@@ -25,6 +25,9 @@ export async function rewindToMessage(
   currentUnsentDraft?: string,
   options?: { restoreFiles?: boolean }
 ): Promise<SessionRewindToMessageRpcResult | null> {
+  if (ctx.isDisposed()) {
+    return null;
+  }
   const cleanAgentId = agentId.trim();
   const cleanMessageId = messageId.trim();
   if (!cleanAgentId || !cleanMessageId) {
@@ -38,7 +41,12 @@ export async function rewindToMessage(
   }
 
   if (agent.lifecycleState === 'WORKING' || ownRecordGet(state.agentActivityById, cleanAgentId)) {
+    const initialClient = ctx.getClient();
+    const wasInitiallyLive = state.connectionMode === 'live' && Boolean(initialClient);
     await ctx.abortActiveRun(cleanAgentId);
+    if (ctx.isDisposed() || (wasInitiallyLive && ctx.getClient() !== initialClient)) {
+      return null;
+    }
   }
 
   ctx.batcher.flushNow();
@@ -55,6 +63,9 @@ export async function rewindToMessage(
       projectId: agent.projectId,
       ...(options?.restoreFiles ? { restoreFiles: true } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return result;
+    }
     rewoundMessages = persistedItemsToChatMessages(result.remainingMessages);
   } else {
     const currentAgentMessages =
@@ -163,6 +174,9 @@ export async function forkAgent(
         displayName?: string;
       }
 ): Promise<AgentInstanceSummary | null> {
+  if (ctx.isDisposed()) {
+    return null;
+  }
   const cleanAgentId = agentId.trim();
   if (!cleanAgentId) {
     return null;
@@ -212,6 +226,9 @@ export async function forkAgent(
       ...(displayName ? { displayName } : {})
     };
     const forked = await client.forkAgent(rpcParams);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return forked;
+    }
     const nextEffortMap = mergeReasoningEffortsFromAgents(
       ctx.getState().reasoningEffortByAgent,
       [forked]
@@ -233,6 +250,9 @@ export async function forkAgent(
     }));
 
     await ctx.hydrateAgentHistory(forked.projectId, forked.agentId);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return forked;
+    }
     if (ctx.getActiveStreamProjectId() !== forked.projectId) {
       ctx.connectProjectStream(forked.projectId);
     }

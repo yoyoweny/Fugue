@@ -9,6 +9,9 @@ export async function sendSideChatPrompt(
   agentId: string,
   prompt: string
 ): Promise<void> {
+  if (ctx.isDisposed()) {
+    return;
+  }
   const trimmed = prompt.trim();
   const state = ctx.getState();
   if (!trimmed || ownRecordGet(state.sideChatBusyByAgent, agentId)) {
@@ -40,9 +43,10 @@ export async function sendSideChatPrompt(
     sideChatBusyByAgent: withOwnRecordValue(prev.sideChatBusyByAgent, agentId, true)
   }));
 
+  const client = ctx.getClient();
+  const isLiveRpc = ctx.getState().connectionMode === 'live' && Boolean(client);
   try {
-    const client = ctx.getClient();
-    if (ctx.getState().connectionMode === 'live' && client) {
+    if (isLiveRpc && client) {
       const effort =
         ownRecordGet(ctx.getState().reasoningEffortByAgent, agentId) ?? agent.reasoningEffort;
       const res = await client.runSideChat({
@@ -53,6 +57,9 @@ export async function sendSideChatPrompt(
         modelId: agent.modelId,
         ...(effort !== undefined ? { reasoningEffort: effort } : {})
       });
+      if (ctx.isDisposed() || ctx.getClient() !== client) {
+        return;
+      }
       const assistantTurn: SideChatTurn = {
         id: generateClientId('side-a'),
         role: 'assistant',
@@ -85,6 +92,9 @@ export async function sendSideChatPrompt(
       }));
     }
   } catch (err) {
+    if (ctx.isDisposed() || (isLiveRpc && ctx.getClient() !== client)) {
+      return;
+    }
     const detail = err instanceof Error ? err.message : String(err);
     const errorTurn: SideChatTurn = {
       id: generateClientId('side-err'),
@@ -100,10 +110,12 @@ export async function sendSideChatPrompt(
       ])
     }));
   } finally {
-    ctx.setState((prev) => ({
-      ...prev,
-      sideChatBusyByAgent: withOwnRecordValue(prev.sideChatBusyByAgent, agentId, false)
-    }));
+    if (!ctx.isDisposed() && (!isLiveRpc || ctx.getClient() === client)) {
+      ctx.setState((prev) => ({
+        ...prev,
+        sideChatBusyByAgent: withOwnRecordValue(prev.sideChatBusyByAgent, agentId, false)
+      }));
+    }
   }
 }
 

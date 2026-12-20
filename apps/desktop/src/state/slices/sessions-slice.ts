@@ -120,12 +120,19 @@ export function selectAgent(ctx: WorkbenchStoreContext, agentId: string): void {
     void ctx.refreshWorkspaceDiff(agentId);
   }
 
-  if (ctx.getClient() && ctx.getState().connectionMode === 'live') {
+  const client = ctx.getClient();
+  if (client && ctx.getState().connectionMode === 'live') {
     void (async () => {
       if (agent.projectId !== GENERAL_PROJECT_ID && agent.projectId !== prevProjectId) {
         await ctx.refreshLiveProject(agent.projectId);
+        if (ctx.isDisposed() || ctx.getClient() !== client) {
+          return;
+        }
       }
       await ctx.hydrateAgentHistory(agent.projectId, agentId);
+      if (ctx.isDisposed() || ctx.getClient() !== client) {
+        return;
+      }
       void ctx.refreshSwarmSession(agentId).catch(() => undefined);
       if (ctx.getState().activeAgentId === agentId) {
         ctx.connectProjectStream(agent.projectId);
@@ -262,6 +269,9 @@ export async function abortActiveRun(ctx: WorkbenchStoreContext, agentId: string
     } catch {
       // Optimistic stop already restored UI responsiveness cleanly.
     }
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
     void ctx.hydrateAgentHistory(agent.projectId, agentId).catch(() => undefined);
   }
 }
@@ -325,6 +335,9 @@ export async function compactSession(
       agentId: cleanAgentId,
       ...(cleanFocus ? { focus: cleanFocus } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     ctx.setState((prev) => ({
       ...prev,
       statusBanner: res.compacted

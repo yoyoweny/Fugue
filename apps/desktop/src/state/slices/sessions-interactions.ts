@@ -39,6 +39,9 @@ export async function resolveToolApproval(
       ...(rememberForSession ? { rememberForSession: true } : {}),
       ...(trimmedDirScope ? { allowDirectoryScope: trimmedDirScope } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
   }
 
   ctx.setState((prev) => ({
@@ -115,6 +118,9 @@ export async function submitUserChoice(
       ...(customText !== undefined ? { customText } : {}),
       ...(cancelled ? { cancelled: true } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
   }
 
   const resolved: ResolvedUserChoice = {

@@ -23,6 +23,9 @@ export async function loadSkills(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     const res = await client.listSkills(cleanProjectId ? { projectId: cleanProjectId } : {});
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     ctx.setState((prev) => ({
       ...prev,
       skills: res.skills,
@@ -86,6 +89,9 @@ export async function upsertSkill(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     const res = await client.upsertSkill(params);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res.skill;
+    }
     const summary: SkillSummary = {
       id: res.skill.id,
       slug: res.skill.slug,
@@ -156,6 +162,9 @@ export async function toggleSkill(
       enabled,
       ...(cleanProjectId ? { projectId: cleanProjectId } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res.skill;
+    }
     ctx.setState((prev) => ({
       ...prev,
       skills: prev.skills.map((s) => (s.id === id ? res.skill : s))
@@ -179,6 +188,9 @@ export async function deleteSkill(
       id,
       ...(cleanProjectId ? { projectId: cleanProjectId } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     if (res.ok) {
       ctx.setState((prev) => ({
         ...prev,
@@ -202,9 +214,18 @@ export async function importExternalSkills(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     const res = await client.importExternalSkills(params);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     await loadSkills(ctx, params.projectId);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     if (res.importedMcpServers > 0) {
       const mcpRes = await client.listMcpServers().catch(() => null);
+      if (ctx.isDisposed() || ctx.getClient() !== client) {
+        return res;
+      }
       if (mcpRes) {
         ctx.setState((prev) => ({
           ...prev,
@@ -233,6 +254,9 @@ export async function updateMemory(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     const res = await client.updateMemory(params);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return res;
+    }
     ctx.setState((prev) =>
       res.scope === 'global'
         ? {

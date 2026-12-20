@@ -23,6 +23,9 @@ export async function updateModelConfig(
 
   if (state.connectionMode === 'live' && client) {
     const rpcSaved = await client.updateModelConfig(params);
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
     const resolvedProviderId = inferProviderAccountId({
       provider: rpcSaved.provider,
       providerId: rpcSaved.providerId ?? params.providerId,
