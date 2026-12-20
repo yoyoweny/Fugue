@@ -502,5 +502,42 @@ describe('@fugue/client-core cross-engine handoff & projection engine', () => {
     expect(scrubPersonalPathsInText(`Error: "${SAMPLE_MAC_HOME} failed to start"`)).toBe(
       'Error: "~ failed to start"'
     );
+
+    // P1-1 (Round 5): Colon-prefixed paths scrub cleanly while ~, ), ] prefixes stay untouched
+    expect(scrubPersonalPathsInText(`PATH=/usr/local/bin:${SAMPLE_MAC_HOME}/.local/bin`)).toBe(
+      'PATH=/usr/local/bin:.local/bin'
+    );
+    expect(scrubPersonalPathsInText(`docker -v /data:${sampleLinuxHome}/data`)).toBe(
+      'docker -v /data:data'
+    );
+    expect(scrubPersonalPathsInText(`error:${SAMPLE_MAC_HOME}/repo/a.ts:12`)).toBe(
+      'error:repo/a.ts:12'
+    );
+    expect(scrubPersonalPathsInText('~/users/auth/login.ts')).toBe('~/users/auth/login.ts');
+    expect(scrubPersonalPathsInText('app/(auth)/users/page.tsx')).toBe('app/(auth)/users/page.tsx');
+    expect(scrubPersonalPathsInText('app/[tenant]/home/dashboard/page.tsx')).toBe(
+      'app/[tenant]/home/dashboard/page.tsx'
+    );
+
+    // P1-2 (Round 5): workspaceRoot boundary (/private prefix, short /app root, .bak sibling)
+    expect(scrubPersonalPathsInText(`See /private${SAMPLE_MAC_REPO}/src/a.ts`, SAMPLE_MAC_REPO)).toBe(
+      'See src/a.ts'
+    );
+    expect(scrubPersonalPathsInText('packages/app/src/index.ts', '/app')).toBe(
+      'packages/app/src/index.ts'
+    );
+    expect(scrubPersonalPathsInText('https://api.example.com/app/users/123', '/app')).toBe(
+      'https://api.example.com/app/users/123'
+    );
+    expect(scrubPersonalPathsInText('See /app/src/index.ts', '/app')).toBe('See src/index.ts');
+    expect(
+      scrubPersonalPathsInText(`See ${SAMPLE_MAC_HOME}/repo.bak`, `${SAMPLE_MAC_HOME}/repo`)
+    ).toBe('See repo.bak');
+
+    // P2-2 (Round 5): Trailing punctuation after home slash + //?/ extended prefix
+    const extSlashWin = ['//?', 'C:', 'Users', 'Alice', 'repo', 'src', 'a.ts'].join('/');
+    expect(scrubPersonalPathsInText(`See ${SAMPLE_MAC_HOME}/.`)).toBe('See ~.');
+    expect(scrubPersonalPathsInText(`See "${extSlashWin}"`)).toBe('See "repo/src/a.ts"');
+    expect(scrubPersonalPathsInText('See //?/D:/work/a.ts')).toBe('See work/a.ts');
   });
 });

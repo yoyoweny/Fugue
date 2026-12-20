@@ -15,7 +15,7 @@ import { isInternalSystemUserPromptText, splitUserBlocksAndFileAttachments } fro
 const MUTATING_TOOL_NAME_RE =
   /write|edit|patch|create|update|delete|remove|rename|move|replace|apply|insert|append/i;
 const FILE_DIFF_MARKER_RE =
-  /\[file\.diff\s*\|\s*path=([^\]|\n]+?)(?:\s*\|\s*\+(\d+)\/-(\d+))?\]/g;
+  /^\[file\.diff\s*\|\s*path=([^|\n]+?)(?:\s*\|\s*\+(\d+)\/-(\d+))?\]\r?$/gm;
 const UNIFIED_DIFF_PLUS_FILE_RE = /^\+\+\+\s+(?:b\/)?(.+)$/gm;
 const ENGINE_SWITCH_ENTRY_RE =
   /^\[Engine Switch @ turn (\d+)\]\s+([^\s]+)\s+->\s+([^\s(]+)(?:\s*\(model=([^)]+)\))?$/;

@@ -35,6 +35,7 @@ import {
   updateDeterministicStateCard,
   type SessionBridge
 } from './session-host.js';
+import { buildBridgeToolResultBlock } from './session/bridge-tool-result.js';
 import { extractDeterministicSignals } from './session/state-card-signals.js';
 import { AUTO_RESUME_PROMPT_PREFIX, OrchestratorStore } from './store.js';
 
@@ -1362,6 +1363,97 @@ rl.on('line', (line) => {
       });
       const snapMsgs = store.listAgentMessages('conv_snap_nan');
       expect(snapMsgs.map((m) => m.turnIndex)).toEqual([1, 1, 2]);
+
+      // P1-3 (Round 5): Full-line FILE_DIFF_MARKER_RE captures [id] dynamic routes and ignores unanchored diff-body markers
+      const r5Signals = extractDeterministicSignals({
+        workspaceRoot: generalWs,
+        sinceTurn: 0,
+        prevRuledOut: [],
+        messages: [
+          {
+            id: 'r5_a1',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 1,
+            blocks: [{ type: 'tool_call', callId: 'c_r5', toolName: 'apply_patch', args: {} }]
+          },
+          {
+            id: 'r5_t1',
+            role: 'tool',
+            turnIndex: 1,
+            createdAt: 2,
+            blocks: [
+              {
+                type: 'tool_result',
+                callId: 'c_r5',
+                toolName: 'apply_patch',
+                isError: false,
+                content: [
+                  '[file.diff | path=app/users/[id]/page.tsx | +3/-1]',
+                  '--- app/users/[id]/page.tsx',
+                  '+++ app/users/[id]/page.tsx',
+                  '+const hint = "[file.diff | path=src/fake.ts | +9/-9]";',
+                  '+[file.diff | path=src/fake2.ts | +5/-5]'
+                ].join('\n')
+              }
+            ]
+          }
+        ]
+      });
+      const r5Paths = r5Signals.modifiedFiles.map((f) => f.path);
+      expect(r5Paths).toEqual(['app/users/[id]/page.tsx']);
+      expect(r5Signals.modifiedFiles[0]?.changeSummary).toContain('+3/-1');
+
+      // P2-1 (Round 5): Non-finite record.calibratedTsMs falls back cleanly to calibratedNowMs()
+      await applyIncomingConversationEvent(
+        { orchestrator, stateStore: cloudState },
+        {
+          seq: 55,
+          eventId: 'ev_nan_ts',
+          conversationId: 'conv_nan_ts',
+          eventType: 'message.user',
+          calibratedTsMs: Number.NaN,
+          deviceId: 'remote_r5',
+          envelope: dummyEnv(2_000)
+        },
+        {
+          messageId: 'ev_nan_ts',
+          conversationId: 'conv_nan_ts',
+          role: 'user',
+          text: 'NaN timestamp fallback',
+          modelId: 'deepseek-chat',
+          calibratedTsMs: Number.NaN,
+          sourceDeviceId: 'remote_r5'
+        }
+      );
+      const nanTsMsg = store.listAgentMessages('conv_nan_ts')[0];
+      expect(Number.isFinite(nanTsMsg?.createdAt) && (nanTsMsg?.createdAt ?? 0) > 0).toBe(true);
+
+      // P2-3 (Round 5): Archival-failure inline fallback still preserves compactDiffTrailers for StateCard
+      const blockerFile = path.join(tmpDir, 'not-a-dir');
+      await fs.writeFile(blockerFile, 'block', 'utf8');
+      const fallbackBlock = buildBridgeToolResultBlock({
+        call: { callId: 'c_fb', toolName: 'apply_patch', args: {} },
+        result: {
+          callId: 'c_fb',
+          toolName: 'apply_patch',
+          ok: true,
+          outputPreview: 'large output',
+          fullOutput: 'X'.repeat(5_000),
+          fileDiffs: [
+            {
+              path: 'src/fallback-a.ts',
+              diff: '--- src/fallback-a.ts\n+++ src/fallback-a.ts\n-old\n+new1\n+new2'
+            }
+          ]
+        },
+        engineType: 'acp:dsh',
+        terminalStatus: 'completed',
+        workspaceRoot: generalWs,
+        artifactDir: blockerFile
+      });
+      expect(fallbackBlock.archivedArtifactPath).toBeUndefined();
+      expect(fallbackBlock.content).toContain('[file.diff | path=src/fallback-a.ts | +2/-1]');
     } finally {
       store.close();
       await fs.rm(tmpDir, { recursive: true, force: true });

@@ -16,7 +16,7 @@ const UNC_SHARE_PREFIX_RE = /^\/\/[^/]+\/[^/]+(?:\/|$)/;
 const FREE_TEXT_FILE_URI_RE = /file:\/\/(?:localhost)?\/[^\s"'`<>|)\],;]+/gi;
 const FREE_TEXT_QUOTED_PATH_RE = /(["'`])([^\r\n"'`]+)\1/g;
 const QUOTED_PATH_PREFIX_RE =
-  /^(?:file:\/\/(?:localhost)?\/|\\\\[?.]\\|\\\\[^\\/\s]+\\[^\\/\s]+|[A-Za-z]:[\\/]|\/(?:private\/)?Users\/|\/home\/)/i;
+  /^(?:file:\/\/(?:localhost)?\/|\\\\[?.]\\|\/\/[?.]\/|\\\\[^\\/\s]+\\[^\\/\s]+|[A-Za-z]:[\\/]|\/(?:private\/)?Users\/|\/home\/)/i;
 const QUOTED_MULTI_PATH_OR_URL_RE =
   /(?:https?:\/\/|;|\s(?:[A-Za-z]:[\\/]|\\\\[?.]\\|file:\/\/|\/(?:private\/)?Users\/|\/home\/))/i;
 const QUOTED_BARE_HOME_WITH_SPACE_RE =
@@ -31,17 +31,18 @@ const WIN_CONNECTOR_GUARD =
 const WIN_USER_SEG = `(?:${WIN_SEG_CHAR}+(?: ${WIN_CONNECTOR_GUARD}${WIN_SEG_CHAR}+)?)`;
 const WIN_CHILD_PATTERN = `(?:${WIN_SEG_CHAR}+(?: ${WIN_CONNECTOR_GUARD}${WIN_SEG_CHAR}+){0,2}[\\\\/]+)*[^\\s"'` + '`' + `<>|)\\],;]*`;
 const FREE_TEXT_WIN_USER_WITH_CHILD_RE = new RegExp(
-  `(?:\\\\\\\\[?.]\\\\|\\/{2}[?.]\\/)?[A-Za-z]:[\\\\/]+Users[\\\\/]+${WIN_USER_SEG}[\\\\/]+(${WIN_CHILD_PATTERN})`,
+  `(?<![A-Za-z0-9._/\\\\-])(?:\\\\\\\\[?.]\\\\|\\/{2}[?.]\\/)?[A-Za-z]:[\\\\/]+Users[\\\\/]+${WIN_USER_SEG}[\\\\/]+(${WIN_CHILD_PATTERN})`,
   'gi'
 );
 const FREE_TEXT_WIN_USER_BARE_RE =
-  /(?:\\\\[?.]\\|\/\/[?.]\/)?[A-Za-z]:[\\/]+Users[\\/]+[^\s\\/:;,?!*"'`<>|()[\]{}]+/gi;
+  /(?<![A-Za-z0-9._/\\-])(?:\\\\[?.]\\|\/\/[?.]\/)?[A-Za-z]:[\\/]+Users[\\/]+[^\s\\/:;,?!*"'`<>|()[\]{}]+/gi;
 const FREE_TEXT_WIN_DRIVE_PATH_RE =
-  /(?:\\\\[?.]\\)?\b[A-Za-z]:[\\/]+([^\s"'`<>|)\],;]*)/g;
+  /(?<![A-Za-z0-9._/\\-])(?:\\\\[?.]\\|\/\/[?.]\/)?[A-Za-z]:[\\/]+([^\s"'`<>|)\],;]*)/g;
+const POSIX_PATH_LEFT_BOUNDARY = '(?<![A-Za-z0-9._/\\\\-~)\\]])';
 const FREE_TEXT_POSIX_USER_WITH_CHILD_RE =
-  /(?<![A-Za-z0-9._:/\\-])(?:\/(?:private\/)?Users\/[^/\s"'`<>|]+\/|\/home\/[^/\s"'`<>|]+\/)([^\s"'`<>|)\],;]*)/gi;
+  /(?<![A-Za-z0-9._/\\-~)\]])(?:\/(?:private\/)?Users\/[^/\s"'`<>|]+\/|\/home\/[^/\s"'`<>|]+\/)([^\s"'`<>|)\],;]*)/gi;
 const FREE_TEXT_POSIX_USER_BARE_RE =
-  /(?<![A-Za-z0-9._:/\\-])(?:\/(?:private\/)?Users\/[^/\s"'`<>|)\],;]+|\/home\/[^/\s"'`<>|)\],;]+)/gi;
+  /(?<![A-Za-z0-9._/\\-~)\]])(?:\/(?:private\/)?Users\/[^/\s"'`<>|)\],;]+|\/home\/[^/\s"'`<>|)\],;]+)/gi;
 
 function isQuotedSinglePathCandidate(trimmed: string): boolean {
   if (!QUOTED_PATH_PREFIX_RE.test(trimmed) || QUOTED_MULTI_PATH_OR_URL_RE.test(trimmed)) {
@@ -285,6 +286,15 @@ function normalizeInlinePosixRemainder(remainder: string): string {
   return `${posix}${trailing}`;
 }
 
+function normalizeInlineUserChildRemainder(remainder: string): string {
+  const { core, trailing } = splitTrailingSentencePunct(remainder);
+  if (!core) {
+    return `~${trailing}`;
+  }
+  const posix = core.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/^\/+/, '');
+  return posix ? `${posix}${trailing}` : `~${trailing}`;
+}
+
 /**
  * Removes `file://` URIs, workspace-root absolute prefixes, extended/UNC prefixes,
  * and personal OS home/drive prefixes (including bare home dirs and Windows usernames
@@ -312,28 +322,45 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
     const rootPosix = toRawPosixPath(workspaceRoot);
     if (rootPosix.length > 1) {
       const rootWin = rootPosix.replace(/\//g, '\\');
-      const escapedPosix = rootPosix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const strippedPrivatePosix = rootPosix.replace(/^\/private(?=\/Users\/)/i, '');
+      const escapedPosixCore = strippedPrivatePosix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedPosix = /^\/Users\//i.test(strippedPrivatePosix)
+        ? `(?:\\/private)?${escapedPosixCore}`
+        : escapedPosixCore;
       const escapedWin = rootWin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const isWinRoot = WIN_DRIVE_PREFIX_RE.test(rootPosix);
       const flags = isWinRoot ? 'gi' : 'g';
       const childPat = isWinRoot ? WIN_CHILD_PATTERN : '[^\\s"\'`<>|)\\],;]*';
+      const rootTerminator = '(?=$|[\\s"\'`<>|)\\],;]|[.:!?](?=$|[\\s"\'`<>|)\\],;]))';
       result = result.replace(
-        new RegExp(`(?:\\\\\\\\[?.]\\\\|\\/{2}[?.]\\/)?${escapedPosix}[\\\\/](${childPat})`, flags),
+        new RegExp(
+          `${POSIX_PATH_LEFT_BOUNDARY}(?:\\\\\\\\[?.]\\\\|\\/{2}[?.]\\/)?${escapedPosix}[\\\\/](${childPat})`,
+          flags
+        ),
         (_m, rest: string) => normalizeInlinePosixRemainder(rest)
       );
-      if (escapedWin !== escapedPosix) {
+      if (escapedWin !== escapedPosixCore) {
         result = result.replace(
-          new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}[\\\\/](${WIN_CHILD_PATTERN})`, flags),
+          new RegExp(
+            `${POSIX_PATH_LEFT_BOUNDARY}(?:\\\\\\\\[?.]\\\\)?${escapedWin}[\\\\/](${WIN_CHILD_PATTERN})`,
+            flags
+          ),
           (_m, rest: string) => normalizeInlinePosixRemainder(rest)
         );
       }
       result = result.replace(
-        new RegExp(`(?:\\\\\\\\[?.]\\\\|\\/{2}[?.]\\/)?${escapedPosix}(?=$|[\\s"'` + '`' + `<>|)\\],;.:!?])`, flags),
+        new RegExp(
+          `${POSIX_PATH_LEFT_BOUNDARY}(?:\\\\\\\\[?.]\\\\|\\/{2}[?.]\\/)?${escapedPosix}${rootTerminator}`,
+          flags
+        ),
         '.'
       );
-      if (escapedWin !== escapedPosix) {
+      if (escapedWin !== escapedPosixCore) {
         result = result.replace(
-          new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}(?=$|[\\s"'` + '`' + `<>|)\\],;.:!?])`, flags),
+          new RegExp(
+            `${POSIX_PATH_LEFT_BOUNDARY}(?:\\\\\\\\[?.]\\\\)?${escapedWin}${rootTerminator}`,
+            flags
+          ),
           '.'
         );
       }
@@ -351,7 +378,7 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
     return `${rel === '.' ? '~' : rel}${trailing}`;
   });
   result = result.replace(FREE_TEXT_WIN_USER_WITH_CHILD_RE, (_m, rest: string) =>
-    rest ? normalizeInlinePosixRemainder(rest) : '~'
+    normalizeInlineUserChildRemainder(rest)
   );
   result = result.replace(FREE_TEXT_WIN_USER_BARE_RE, (match) => {
     const { trailing } = splitTrailingSentencePunct(match);
@@ -361,7 +388,7 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
     normalizeInlinePosixRemainder(rest)
   );
   result = result.replace(FREE_TEXT_POSIX_USER_WITH_CHILD_RE, (_m, rest: string) =>
-    rest ? normalizeInlinePosixRemainder(rest) : '~'
+    normalizeInlineUserChildRemainder(rest)
   );
   result = result.replace(FREE_TEXT_POSIX_USER_BARE_RE, (match) => {
     const { trailing } = splitTrailingSentencePunct(match);

@@ -121,13 +121,17 @@ export function buildBridgeToolResultBlock(params: {
         archivedArtifactPath: clue.artifactPath
       };
     }
+    const inlineFallback = buildInlineTruncatedToolFallback(
+      baseBlock,
+      BRIDGE_TOOL_ARCHIVE_BYTE_THRESHOLD,
+      clue.warning ?? 'artifact_write_failed'
+    );
     return {
       ...baseBlock,
-      content: buildInlineTruncatedToolFallback(
-        baseBlock,
-        BRIDGE_TOOL_ARCHIVE_BYTE_THRESHOLD,
-        clue.warning ?? 'artifact_write_failed'
-      )
+      content:
+        compactDiffTrailers.length > 0
+          ? `${inlineFallback}\n${compactDiffTrailers.join('\n')}`
+          : inlineFallback
     };
   }
 

@@ -75,11 +75,14 @@ function mergeConversationMessageSorted(
   }
   groups.push([incoming]);
 
+  const safeCreatedAt = (ts: number): number => (Number.isFinite(ts) ? ts : 0);
   groups.sort((groupA, groupB) => {
     const a = groupA[0]!;
     const b = groupB[0]!;
-    if (a.createdAt !== b.createdAt) {
-      return a.createdAt - b.createdAt;
+    const tsA = safeCreatedAt(a.createdAt);
+    const tsB = safeCreatedAt(b.createdAt);
+    if (tsA !== tsB) {
+      return tsA - tsB;
     }
     const rankDiff = MESSAGE_ROLE_SORT_RANK[a.role] - MESSAGE_ROLE_SORT_RANK[b.role];
     if (rankDiff !== 0) {
@@ -194,7 +197,7 @@ export async function applyRemoteConversationMetaItem(
     if (convMeta.archived === true) {
       ctx.orchestrator.store.updateAgentConfig(
         { agentId: conversationId, archived: true },
-        typeof convMeta.updatedAtMs === 'number'
+        typeof convMeta.updatedAtMs === 'number' && Number.isFinite(convMeta.updatedAtMs)
           ? convMeta.updatedAtMs
           : ctx.stateStore.calibratedNowMs()
       );
@@ -207,7 +210,7 @@ export async function applyRemoteConversationMetaItem(
         modelId,
         ...(typeof convMeta.archived === 'boolean' ? { archived: convMeta.archived } : {})
       },
-      typeof convMeta.updatedAtMs === 'number'
+      typeof convMeta.updatedAtMs === 'number' && Number.isFinite(convMeta.updatedAtMs)
         ? convMeta.updatedAtMs
         : ctx.stateStore.calibratedNowMs()
     );
@@ -265,7 +268,9 @@ export async function applyIncomingConversationEvent(
   const tsMs =
     typeof msgPayload.calibratedTsMs === 'number' && Number.isFinite(msgPayload.calibratedTsMs)
       ? msgPayload.calibratedTsMs
-      : record.calibratedTsMs;
+      : typeof record.calibratedTsMs === 'number' && Number.isFinite(record.calibratedTsMs)
+        ? record.calibratedTsMs
+        : ctx.stateStore.calibratedNowMs();
   const modelId =
     typeof msgPayload.modelId === 'string' && msgPayload.modelId.trim()
       ? msgPayload.modelId.trim()
