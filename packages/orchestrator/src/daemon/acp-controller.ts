@@ -52,15 +52,29 @@ export function createDaemonAcpController(deps: {
   const preferDiagnoseHealth = deps.preferDiagnoseHealth ?? true;
   const cachedDiagnostics = new Map<string, AcpHealthDiagnostic>();
   const probeGenerationById = new Map<string, number>();
-  const removingAgentCounts = new Map<string, number>();
-  const isRemovingAgent = (id: string): boolean => (removingAgentCounts.get(id) ?? 0) > 0;
-  const incRemoving = (id: string): void => { removingAgentCounts.set(id, (removingAgentCounts.get(id) ?? 0) + 1); };
-  const decRemoving = (id: string): void => {
-    const next = (removingAgentCounts.get(id) ?? 0) - 1;
-    if (next > 0) removingAgentCounts.set(id, next); else removingAgentCounts.delete(id);
-  };
+  const activeRemovalsById = new Map<string, Set<{ token: symbol; gen: number }>>();
   const getProbeGen = (id: string): number => probeGenerationById.get(id) ?? 0;
   const bumpProbeGen = (id: string): number => { const next = getProbeGen(id) + 1; probeGenerationById.set(id, next); return next; };
+  const isRemovingAgent = (id: string): boolean => {
+    const set = activeRemovalsById.get(id);
+    if (!set || set.size === 0) return false;
+    const currentGen = getProbeGen(id);
+    for (const entry of set) if (entry.gen >= currentGen) return true;
+    return false;
+  };
+  const registerRemovalToken = (id: string, gen: number): { token: symbol; gen: number } => {
+    const entry = { token: Symbol(id), gen };
+    const set = activeRemovalsById.get(id) ?? new Set();
+    set.add(entry);
+    activeRemovalsById.set(id, set);
+    return entry;
+  };
+  const clearRemovalToken = (id: string, entry: { token: symbol; gen: number }): void => {
+    const set = activeRemovalsById.get(id);
+    if (!set) return;
+    set.delete(entry);
+    if (set.size === 0) activeRemovalsById.delete(id);
+  };
 
   const toAcpAgentDescriptor = async (
     cfg: StoredAcpAgentConfig,
@@ -131,18 +145,10 @@ export function createDaemonAcpController(deps: {
     };
   };
 
-  const withProbeState = (
-    cfg: StoredAcpAgentConfig,
-    status: StoredAcpAgentConfig['lastKnownStatus'],
-    detail?: string
-  ): StoredAcpAgentConfig => {
+  const withProbeState = (cfg: StoredAcpAgentConfig, status: StoredAcpAgentConfig['lastKnownStatus'], detail?: string): StoredAcpAgentConfig => {
     const { lastKnownDetail: _staleDetail, ...rest } = cfg;
     const cleanDetail = detail?.trim() || undefined;
-    return {
-      ...rest,
-      ...(status !== undefined ? { lastKnownStatus: status } : {}),
-      ...(cleanDetail !== undefined ? { lastKnownDetail: cleanDetail } : {})
-    };
+    return { ...rest, ...(status !== undefined ? { lastKnownStatus: status } : {}), ...(cleanDetail !== undefined ? { lastKnownDetail: cleanDetail } : {}) };
   };
 
   const resolveStaleDescriptor = async (id: string): Promise<AcpAgentDescriptor | undefined> => {
@@ -153,10 +159,7 @@ export function createDaemonAcpController(deps: {
   const isProbeStale = (id: string, gen: number): boolean =>
     isRemovingAgent(id) || getProbeGen(id) !== gen || !deps.runtimeSettings.getStoredAcpAgent(id);
 
-  const diagnoseAndPersist = async (
-    cfg: StoredAcpAgentConfig,
-    gen = getProbeGen(cfg.id)
-  ): Promise<AcpAgentDescriptor | undefined> => {
+  const diagnoseAndPersist = async (cfg: StoredAcpAgentConfig, gen = getProbeGen(cfg.id)): Promise<AcpAgentDescriptor | undefined> => {
     const diag = await diagnoseHealth(
       { presetId: cfg.presetId, displayName: cfg.displayName, command: cfg.command },
       { probe: true, ...(cfg.env ? { env: mergeProcessEnv(cfg.env) } : {}) }
@@ -174,27 +177,15 @@ export function createDaemonAcpController(deps: {
     deps.sessionHost.setBridgeKnownAvailability(cfg.engineType, isReady);
     const descriptor = await toAcpAgentDescriptor(withProbeState(cfg, persistedStatus, cleanDetail), false);
     if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
-    return {
-      ...descriptor,
-      available: isReady,
-      healthStatus: persistedStatus,
-      ...(cleanDetail ? { detail: cleanDetail } : {})
-    };
+    return { ...descriptor, available: isReady, healthStatus: persistedStatus, ...(cleanDetail ? { detail: cleanDetail } : {}) };
   };
 
-  const probeAndPersist = async (
-    cfg: StoredAcpAgentConfig,
-    gen = getProbeGen(cfg.id)
-  ): Promise<AcpAgentDescriptor | undefined> => {
+  const probeAndPersist = async (cfg: StoredAcpAgentConfig, gen = getProbeGen(cfg.id)): Promise<AcpAgentDescriptor | undefined> => {
     cachedDiagnostics.delete(cfg.engineType);
-    if (preferDiagnoseHealth || cfg.lastKnownStatus === 'auth_required') {
-      return diagnoseAndPersist(cfg, gen);
-    }
+    if (preferDiagnoseHealth || cfg.lastKnownStatus === 'auth_required') return diagnoseAndPersist(cfg, gen);
     const liveBridge = await deps.sessionHost.probeBridgeStatus(cfg.engineType, true);
     if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
-    if (!liveBridge.available) {
-      return diagnoseAndPersist(cfg, gen);
-    }
+    if (!liveBridge.available) return diagnoseAndPersist(cfg, gen);
     const cleanDetail = liveBridge.detail?.trim() || undefined;
     await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, 'ready', cleanDetail);
     if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
@@ -300,7 +291,9 @@ export function createDaemonAcpController(deps: {
           ? persistedStatus === 'auth_required' || persistedStatus === 'missing_binary'
             ? persistedStatus
             : 'disabled'
-          : persistedStatus;
+          : persistedStatus === 'ready'
+            ? 'error'
+            : persistedStatus;
         descriptors.push({
           ...desc, available: false, healthStatus: effectiveHealthStatus,
           ...(diag.detail ? { detail: diag.detail } : {})
@@ -318,18 +311,17 @@ export function createDaemonAcpController(deps: {
     },
     configureAgent: async (params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> => {
       const preBumpId = resolveCanonicalAcpAgentId(params.id, params.presetId);
+      const isExplicitCustomBuiltin =
+        Boolean(preBumpId && getAcpPresetSpec(preBumpId)) &&
+        (params.presetId === 'custom' || /^acp:custom:/i.test(params.id.trim()));
       const existingBefore = preBumpId ? deps.runtimeSettings.getStoredAcpAgent(preBumpId) : undefined;
       let configGen = 0;
-      if (preBumpId) {
-        removingAgentCounts.delete(preBumpId);
+      if (preBumpId && !isExplicitCustomBuiltin) {
         configGen = bumpProbeGen(preBumpId);
       }
-      if (existingBefore) cachedDiagnostics.delete(existingBefore.engineType);
+      if (existingBefore && !isExplicitCustomBuiltin) cachedDiagnostics.delete(existingBefore.engineType);
       const saved = await deps.runtimeSettings.upsertStoredAcpAgent(params);
-      if (saved.id !== preBumpId) {
-        removingAgentCounts.delete(saved.id);
-        configGen = bumpProbeGen(saved.id);
-      }
+      if (saved.id !== preBumpId) configGen = bumpProbeGen(saved.id);
       const abortIfStale = async (): Promise<AcpAgentDescriptor | undefined> => {
         if (!isProbeStale(saved.id, configGen)) return undefined;
         const latest = await resolveStaleDescriptor(saved.id);
@@ -369,12 +361,21 @@ export function createDaemonAcpController(deps: {
       const isBuiltInPreset = Boolean(preBumpId && getAcpPresetSpec(preBumpId));
       const isRemovableCustom = !isBuiltInPreset && (!existingBefore || existingBefore.presetId === 'custom');
       let removeGen = 0;
-      if (preBumpId && isRemovableCustom) { incRemoving(preBumpId); removeGen = bumpProbeGen(preBumpId); }
+      let removalToken: { token: symbol; gen: number } | undefined;
+      if (preBumpId && isRemovableCustom) {
+        removeGen = bumpProbeGen(preBumpId);
+        removalToken = registerRemovalToken(preBumpId, removeGen);
+      }
       if (existingBefore && isRemovableCustom) cachedDiagnostics.delete(existingBefore.engineType);
       try {
         const removed = await deps.runtimeSettings.removeCustomAcpAgent(id);
         if (removed.id !== preBumpId) removeGen = bumpProbeGen(removed.id);
-        const targetEngine = removed.engineType ?? existingBefore?.engineType;
+        const targetEngine =
+          removed.engineType ??
+          existingBefore?.engineType ??
+          (isRemovableCustom
+            ? (`acp:custom:${removed.id}` as Exclude<AcpAgentDescriptor['engineType'], 'native'>)
+            : undefined);
         if (targetEngine && getProbeGen(removed.id) === removeGen && !deps.runtimeSettings.getStoredAcpAgent(removed.id)) {
           cachedDiagnostics.delete(targetEngine);
           await deps.sessionHost.unregisterBridge(targetEngine);
@@ -382,7 +383,7 @@ export function createDaemonAcpController(deps: {
         deps.onCapabilitiesChanged();
         return { ok: removed.removed, id: removed.id };
       } finally {
-        if (preBumpId && isRemovableCustom) decRemoving(preBumpId);
+        if (preBumpId && removalToken) clearRemovalToken(preBumpId, removalToken);
       }
     }
   };

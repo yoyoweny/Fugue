@@ -33,7 +33,7 @@ export interface SystemCloudRpcRegistrationContext {
   skillsManager?: SkillsManager;
   cloudConnector?: CloudConnector;
   sessionHost?: GatewaySessionController;
-  invalidateShareCrossEngineMemory?: () => Promise<void>;
+  waitPendingShareMemoryInvalidation?: () => Promise<void>;
   syncLanListener: () => Promise<void>;
 }
 
@@ -206,8 +206,8 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
       flippedShareOff = prev.shareCrossEngineMemory !== false && next.shareCrossEngineMemory === false;
     });
     if (flippedShareOff) {
-      if (ctx.invalidateShareCrossEngineMemory) {
-        await ctx.invalidateShareCrossEngineMemory();
+      if (ctx.waitPendingShareMemoryInvalidation) {
+        await ctx.waitPendingShareMemoryInvalidation();
       } else {
         await ctx.sessionHost?.invalidateShareCrossEngineMemory?.();
       }

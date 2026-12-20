@@ -288,29 +288,20 @@ export async function configureAcpAgent(
   return updated;
 }
 
-export async function removeCustomAcpAgent(
-  ctx: WorkbenchStoreContext,
-  id: string
-): Promise<boolean> {
+export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: string): Promise<boolean> {
   const cleanId = id.trim();
-  if (!cleanId) {
-    return false;
-  }
+  if (!cleanId) return false;
   const state = ctx.getState();
   const client = ctx.getClient();
+  let resolvedId = cleanId;
   if (state.connectionMode === 'live' && client) {
     const res = await client.removeCustomAcpAgent({ id: cleanId });
-    if (!res.ok) {
-      return false;
-    }
+    if (!res.ok) return false;
+    if (typeof res.id === 'string' && res.id.trim().length > 0) resolvedId = res.id.trim();
   }
   ctx.setState((prev) => {
-    const nextAcpAgents = prev.acpAgents.filter((a) => a.id !== cleanId || a.presetId !== 'custom');
-    return {
-      ...prev,
-      acpAgents: nextAcpAgents,
-      acpHealthById: deriveAcpHealthMap(nextAcpAgents)
-    };
+    const nextAcpAgents = prev.acpAgents.filter((a) => (a.id !== resolvedId && a.id !== cleanId) || a.presetId !== 'custom');
+    return { ...prev, acpAgents: nextAcpAgents, acpHealthById: deriveAcpHealthMap(nextAcpAgents) };
   });
   return true;
 }

@@ -139,12 +139,12 @@ export class RuntimeSettingsStore {
   async removeCustomAcpAgent(idOrEngineType: string): Promise<{ removed: boolean; id: string; engineType?: Exclude<AgentEngineType, 'native'> }> {
     const trimmed = idOrEngineType.trim();
     if (!trimmed) throw new OrchestratorValidationError('ACP agent "id" must be non-empty.');
-    if (getAcpPresetSpec(trimmed)) {
+    const id = sanitizeAcpCustomId(trimmed);
+    if (getAcpPresetSpec(trimmed) || getAcpPresetSpec(id)) {
       throw new OrchestratorValidationError(
-        `Built-in ACP preset "${trimmed}" cannot be deleted; disable it with acp.configureAgent({ enabled: false }) instead.`
+        `Built-in ACP preset "${id}" cannot be deleted; disable it with acp.configureAgent({ enabled: false }) instead.`
       );
     }
-    const id = sanitizeAcpCustomId(trimmed);
     let removedEngine: Exclude<AgentEngineType, 'native'> | undefined;
     await this.mutate((draft) => {
       const map = draft.acpAgents ?? {};

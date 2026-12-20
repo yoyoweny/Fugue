@@ -18,6 +18,7 @@ import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import { isTurnAdvancingUserMessage } from './delta-apply-events.js';
+import { validateStrictRemoteModelConfig } from './delta-apply-items-validation.js';
 import {
   auditConversationForCloudSync,
   sanitizeRemoteHandoffSummary
@@ -229,9 +230,10 @@ export async function applyDomainSnapshot(
     }
     if (ctx.runtimeSettings && Array.isArray(rawPayload.configuredModels)) {
       for (const item of rawPayload.configuredModels) {
-        if (isRecord(item) && typeof item.modelId === 'string') {
+        const normalizedModel = validateStrictRemoteModelConfig(item);
+        if (normalizedModel) {
           const saved = await ctx.runtimeSettings
-            .upsertConfiguredModel(item as unknown as ProviderModelConfigItem)
+            .upsertConfiguredModel(normalizedModel)
             .catch(() => undefined);
           if (saved) {
             ctx.onModelConfigSynced?.(saved, false);

@@ -2144,5 +2144,82 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(rbStore.getSnapshot().reasoningEffortByAgent[agentA.agentId]).toBe('low');
     expect(rbStore.getSnapshot().reasoningEffortByAgent[agentB.agentId]).toBe('xhigh');
     rbStore.dispose();
+
+    // 7. R9 P2-2 & P2-3: `removeCustomAcpAgent` filters using server-returned canonical `res.id`,
+    // and failed `updateAgentConfig` rollback does NOT clobber newer `lastSelectedEngine` switched elsewhere
+    const r9Store = new WorkbenchStore();
+    const r9Internal = r9Store as unknown as {
+      setState: (
+        updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>
+      ) => void;
+      client: {
+        removeCustomAcpAgent: ReturnType<typeof vi.fn>;
+        updateAgentConfig: ReturnType<typeof vi.fn>;
+      } | null;
+    };
+    const customDesc: AcpAgentDescriptor = {
+      id: 'my-tool',
+      presetId: 'custom',
+      engineType: 'acp:custom:my-tool',
+      displayName: 'My Tool',
+      enabled: true,
+      available: true,
+      command: 'my-tool',
+      args: [],
+      capabilities: {
+        supportsInteractiveApproval: true,
+        supportsSessionHistory: false,
+        supportsMidRunModelSwitch: false,
+        supportsTokenUsage: true
+      }
+    };
+    let rejectEngineSwitch!: (err: Error) => void;
+    r9Internal.client = {
+      removeCustomAcpAgent: vi.fn().mockResolvedValue({ ok: true, id: 'my-tool' }),
+      updateAgentConfig: vi.fn((params: { agentId: string; engineType?: string; modelId?: string }) => {
+        if (params.agentId === agentA.agentId) {
+          return new Promise<AgentInstanceSummary>((_resolve, reject) => {
+            rejectEngineSwitch = reject;
+          });
+        }
+        return Promise.resolve({
+          ...agentB,
+          engineType: (params.engineType ?? agentB.engineType) as AgentInstanceSummary['engineType'],
+          modelId: params.modelId ?? agentB.modelId
+        });
+      })
+    };
+    r9Internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpAgents: [...makeAcpAgents(), customDesc],
+      agents: [agentA, agentB],
+      activeAgentId: agentA.agentId,
+      lastSelectedEngine: { engineType: 'native', modelId: 'gpt-5' }
+    }));
+    const removedCustom = await r9Store.removeCustomAcpAgent('acp:custom:my-tool');
+    expect(removedCustom).toBe(true);
+    expect(r9Store.getSnapshot().acpAgents.some((a) => a.id === 'my-tool')).toBe(false);
+
+    const failingSwitchA = r9Store.updateAgentConfig(agentA.agentId, {
+      engineType: 'acp:codex',
+      modelId: 'gpt-5-codex'
+    });
+    await r9Store.updateAgentConfig(agentB.agentId, {
+      engineType: 'acp:claude-code',
+      modelId: 'claude-sonnet-4-5'
+    });
+    expect(r9Store.getSnapshot().lastSelectedEngine).toEqual({
+      engineType: 'acp:claude-code',
+      modelId: 'claude-sonnet-4-5'
+    });
+    rejectEngineSwitch(new Error('switch failed'));
+    await expect(failingSwitchA).rejects.toThrow('switch failed');
+    // Newer Agent B switch MUST be preserved (not overwritten back to native/gpt-5!)
+    expect(r9Store.getSnapshot().lastSelectedEngine).toEqual({
+      engineType: 'acp:claude-code',
+      modelId: 'claude-sonnet-4-5'
+    });
+    r9Store.dispose();
   });
 });

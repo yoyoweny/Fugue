@@ -339,6 +339,7 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
     } catch (err) {
       if (updateConfigSeqByAgent.get(agentId) === reqSeq && !ctx.isDisposed()) {
         let rolledBackEffortMap: Record<string, ReasoningEffortLevel> | undefined;
+        let rolledBackLastEngine = false;
         ctx.setState((prev) => {
           const restoredHandles = { ...prev.acpHandleStateByAgent };
           if (prevHandleState) restoredHandles[agentId] = prevHandleState; else delete restoredHandles[agentId];
@@ -349,20 +350,16 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
             else delete restoredEffort[agentId];
             rolledBackEffortMap = restoredEffort;
           }
-          const nextState = {
-            ...prev,
-            agents: prev.agents.map((a) => (a.agentId === agentId ? existing : a)),
-            acpHandleStateByAgent: restoredHandles,
-            reasoningEffortByAgent: restoredEffort
-          };
-          if (nextLastEngine !== undefined) {
+          const nextState = { ...prev, agents: prev.agents.map((a) => (a.agentId === agentId ? existing : a)), acpHandleStateByAgent: restoredHandles, reasoningEffortByAgent: restoredEffort };
+          if (nextLastEngine && prev.lastSelectedEngine?.engineType === nextLastEngine.engineType && prev.lastSelectedEngine?.modelId === nextLastEngine.modelId) {
+            rolledBackLastEngine = true;
             if (prevLastSelectedEngine !== undefined) nextState.lastSelectedEngine = prevLastSelectedEngine;
             else delete nextState.lastSelectedEngine;
           }
           return nextState;
         });
         if (rolledBackEffortMap !== undefined) writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(rolledBackEffortMap));
-        if (nextLastEngine !== undefined) ctx.scheduleWorkspaceSnapshotPersist();
+        if (rolledBackLastEngine) ctx.scheduleWorkspaceSnapshotPersist();
       }
       throw err;
     } finally {

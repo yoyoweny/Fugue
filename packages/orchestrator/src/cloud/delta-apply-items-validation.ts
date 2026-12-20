@@ -5,11 +5,14 @@ import {
   type ExecutionPermissionPolicy,
   type GeneralUserPreferences,
   type ProviderDialect,
-  type ProviderFamily
+  type ProviderFamily,
+  type ProviderModelConfigItem
 } from '@fugue/protocol';
-import { normalizeProviderId } from '../provider-vault.js';
+import { sanitizeEmbeddingConfigInput } from '../runtime-config/mcp-sanitizer.js';
+import { normalizeModelConfig } from '../runtime-config/model-config.js';
 import type { ConfiguredModelLookupScope, RuntimeSettingsStore } from '../runtime-config.js';
-import type { SkillsManager } from '../skills-manager.js';
+import { sanitizeSkillSlug, type SkillsManager } from '../skills-manager.js';
+import { normalizeProviderId, requireProvider, validateCredential } from '../vault/validators.js';
 import {
   parseConversationPlanItemKey,
   parseConversationStateItemKey
@@ -24,6 +27,7 @@ export interface ResolvedModelDeletionScope extends ConfiguredModelLookupScope {
 
 export interface NormalizedRemoteItemTarget {
   normalizedItemKey: string;
+  normalizedModel?: ProviderModelConfigItem;
   modelScope?: ResolvedModelDeletionScope;
 }
 
@@ -35,6 +39,38 @@ export interface StrictPreferencePatch {
 }
 
 const VALID_PREFERENCE_SUB_KEYS = new Set<string>(['general', 'permissions', 'embedding']);
+const GENERAL_PREF_KEYS = new Set<string>([
+  'customInstructions',
+  'defaultExpandThinking',
+  'desktopNotifications',
+  'swarmMaxWorkers',
+  'updateChannel',
+  'anonymousDiagnosticsEnabled',
+  'autoProbeLocalAcpOnBoot',
+  'shareCrossEngineMemory'
+]);
+const PERMISSION_POLICY_KEYS = new Set<string>([
+  'mode',
+  'workspaceWritePolicy',
+  'allowSafeReadOnlyShell',
+  'allowedCommandPrefixes',
+  'deniedCommandPatterns'
+]);
+const EMBEDDING_CONFIG_KEYS = new Set<string>([
+  'mode',
+  'baseUrl',
+  'model',
+  'credentialProviderId',
+  'dimensions'
+]);
+
+function safeNormalizeProviderId(rawKey: string): string | undefined {
+  try {
+    return normalizeProviderId(rawKey);
+  } catch {
+    return undefined;
+  }
+}
 
 function parseScopedModelKey(rawKey: string): {
   scopedKey: string;
@@ -78,41 +114,74 @@ function buildPayloadModelScope(payload: Record<string, unknown>): {
   };
 }
 
+export function validateStrictRemoteModelConfig(payload: unknown): ProviderModelConfigItem | null {
+  if (!isRecord(payload)) return null;
+  if (
+    payload.supportedReasoningEfforts !== undefined &&
+    !Array.isArray(payload.supportedReasoningEfforts)
+  ) {
+    return null;
+  }
+  const normalized = normalizeModelConfig(payload);
+  return normalized ?? null;
+}
+
 export function extractStrictPreferencePatch(
   subKey: string,
   payload: unknown
 ): StrictPreferencePatch | null {
   if (!VALID_PREFERENCE_SUB_KEYS.has(subKey) || !isRecord(payload)) return null;
+  const topKeys = Object.keys(payload);
+  if (topKeys.length === 0) return null;
+
   if (subKey === 'general') {
-    if ('permissionPolicy' in payload || 'embeddingConfig' in payload) return null;
+    let rawGeneral: Record<string, unknown>;
     if ('generalPreferences' in payload) {
-      if (!isRecord(payload.generalPreferences)) return null;
-      return {
-        subKey: 'general',
-        generalPatch: payload.generalPreferences as Partial<GeneralUserPreferences>
-      };
+      if (topKeys.length !== 1 || !isRecord(payload.generalPreferences)) return null;
+      rawGeneral = payload.generalPreferences;
+    } else {
+      rawGeneral = payload;
     }
-    return { subKey: 'general', generalPatch: payload as Partial<GeneralUserPreferences> };
+    const keys = Object.keys(rawGeneral);
+    if (keys.length === 0 || !keys.every((k) => GENERAL_PREF_KEYS.has(k))) return null;
+    return {
+      subKey: 'general',
+      generalPatch: rawGeneral as Partial<GeneralUserPreferences>
+    };
   }
+
   if (subKey === 'permissions') {
-    if ('generalPreferences' in payload || 'embeddingConfig' in payload) return null;
+    let rawPerm: Record<string, unknown>;
     if ('permissionPolicy' in payload) {
-      if (!isRecord(payload.permissionPolicy)) return null;
-      return {
-        subKey: 'permissions',
-        permissionPatch: payload.permissionPolicy as Partial<ExecutionPermissionPolicy>
-      };
+      if (topKeys.length !== 1 || !isRecord(payload.permissionPolicy)) return null;
+      rawPerm = payload.permissionPolicy;
+    } else {
+      rawPerm = payload;
     }
-    return { subKey: 'permissions', permissionPatch: payload as Partial<ExecutionPermissionPolicy> };
+    const keys = Object.keys(rawPerm);
+    if (keys.length === 0 || !keys.every((k) => PERMISSION_POLICY_KEYS.has(k))) return null;
+    return {
+      subKey: 'permissions',
+      permissionPatch: rawPerm as Partial<ExecutionPermissionPolicy>
+    };
   }
+
   // subKey === 'embedding'
-  if ('generalPreferences' in payload || 'permissionPolicy' in payload) return null;
-  const rawEmb = 'embeddingConfig' in payload ? payload.embeddingConfig : payload;
-  if (!isRecord(rawEmb) || typeof rawEmb.mode !== 'string' || !rawEmb.mode.trim()) return null;
-  return {
-    subKey: 'embedding',
-    embeddingPatch: rawEmb as unknown as EmbeddingProviderConfig
-  };
+  let rawEmb: Record<string, unknown>;
+  if ('embeddingConfig' in payload) {
+    if (topKeys.length !== 1 || !isRecord(payload.embeddingConfig)) return null;
+    rawEmb = payload.embeddingConfig;
+  } else {
+    rawEmb = payload;
+  }
+  const embKeys = Object.keys(rawEmb);
+  if (embKeys.length === 0 || !embKeys.every((k) => EMBEDDING_CONFIG_KEYS.has(k))) return null;
+  try {
+    const sanitized = sanitizeEmbeddingConfigInput(rawEmb, true);
+    return { subKey: 'embedding', embeddingPatch: sanitized };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -147,15 +216,21 @@ export function resolveAndValidateRemoteItemTarget(params: {
     };
   }
   if (itemKind === 'provider') {
-    const accountId = normalizeProviderId(rawKey);
+    const accountId = safeNormalizeProviderId(rawKey);
     if (!accountId) return null;
-    if (!deleted && (!isRecord(payload) || typeof payload.apiKey !== 'string' || !payload.apiKey.trim())) {
-      return null;
+    if (!deleted) {
+      if (!isRecord(payload)) return null;
+      try {
+        const provider = requireProvider(payload.provider ?? 'openai-compat');
+        validateCredential(payload, provider, true);
+      } catch {
+        return null;
+      }
     }
     return { normalizedItemKey: accountId };
   }
   if (itemKind === 'memory') {
-    if (!skillsManager) return null;
+    if (!skillsManager || rawKey !== 'global') return null;
     if (!deleted) {
       const valid =
         typeof payload === 'string' || (isRecord(payload) && typeof payload.content === 'string');
@@ -171,7 +246,7 @@ export function resolveAndValidateRemoteItemTarget(params: {
   if (itemKind === 'skill') {
     if (!skillsManager) return null;
     const slug = rawKey.trim();
-    if (!slug) return null;
+    if (!slug || slug !== sanitizeSkillSlug(slug)) return null;
     if (!deleted) {
       if (
         !isRecord(payload) ||
@@ -191,15 +266,31 @@ export function resolveAndValidateRemoteItemTarget(params: {
     if (!runtimeSettings) return null;
     const parsedRaw = parseScopedModelKey(rawKey);
     if (!deleted) {
-      if (!isRecord(payload)) return null;
-      const fromPayload = buildPayloadModelScope(payload);
-      if (!fromPayload) return null;
+      const normalizedModel = validateStrictRemoteModelConfig(payload);
+      if (!normalizedModel) return null;
+      const scopedKey = buildScopedModelKey({
+        modelId: normalizedModel.modelId,
+        providerId: normalizedModel.providerId,
+        provider: normalizedModel.provider,
+        dialect: normalizedModel.dialect,
+        baseUrl: normalizedModel.baseUrl
+      });
       if (parsedRaw) {
-        if (parsedRaw.scopedKey !== fromPayload.scopedKey) return null;
-      } else if (rawKey.trim() !== fromPayload.scope.modelId) {
+        if (parsedRaw.scopedKey !== scopedKey) return null;
+      } else if (rawKey.trim() !== normalizedModel.modelId) {
         return null;
       }
-      return { normalizedItemKey: fromPayload.scopedKey, modelScope: fromPayload.scope };
+      return {
+        normalizedItemKey: scopedKey,
+        normalizedModel,
+        modelScope: {
+          modelId: normalizedModel.modelId,
+          ...(normalizedModel.providerId !== undefined ? { providerId: normalizedModel.providerId } : {}),
+          provider: normalizedModel.provider,
+          dialect: normalizedModel.dialect,
+          ...(normalizedModel.baseUrl !== undefined ? { baseUrl: normalizedModel.baseUrl } : {})
+        }
+      };
     }
     if (parsedRaw) {
       if (isRecord(payload)) {

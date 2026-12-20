@@ -77,7 +77,7 @@ export async function applyIncomingLwwItem(
   });
   if (!resolved) return;
 
-  const { normalizedItemKey, modelScope } = resolved;
+  const { normalizedItemKey, normalizedModel, modelScope } = resolved;
   if (
     record.itemKind === 'conversation_meta' &&
     !canApplyConversationMetaRecord(ctx.orchestrator, normalizedItemKey, payload, deleted)
@@ -156,7 +156,7 @@ export async function applyIncomingLwwItem(
     return;
   }
   if (record.itemKind === 'model') {
-    await applyRemoteModelItem(ctx, normalizedItemKey, payload, deleted, modelScope);
+    await applyRemoteModelItem(ctx, normalizedItemKey, payload, deleted, normalizedModel, modelScope);
     return;
   }
   if (record.itemKind === 'skill') {
@@ -217,6 +217,7 @@ async function applyRemoteModelItem(
   itemKey: string,
   payload: unknown,
   deleted: boolean,
+  normalizedModel?: ProviderModelConfigItem,
   modelScope?: ResolvedModelDeletionScope
 ): Promise<void> {
   if (!ctx.runtimeSettings) return;
@@ -230,14 +231,16 @@ async function applyRemoteModelItem(
         ...(modelScope.baseUrl !== undefined ? { baseUrl: modelScope.baseUrl } : {})
       })
       .catch(() => undefined);
-    if (isRecord(payload) && typeof payload.modelId === 'string') {
-      ctx.onModelConfigSynced?.(payload as unknown as ProviderModelConfigItem, true);
-    }
+    const bareModelPayload: ProviderModelConfigItem = {
+      ...(isRecord(payload) ? (payload as unknown as ProviderModelConfigItem) : ({} as ProviderModelConfigItem)),
+      modelId: modelScope.modelId
+    };
+    ctx.onModelConfigSynced?.(bareModelPayload, true);
     return;
   }
-  if (!isRecord(payload) || typeof payload.modelId !== 'string') return;
+  if (!normalizedModel) return;
   const saved = await ctx.runtimeSettings
-    .upsertConfiguredModel(payload as unknown as ProviderModelConfigItem)
+    .upsertConfiguredModel(normalizedModel)
     .catch(() => undefined);
   if (saved) {
     ctx.stateStore.current.itemDigests[itemCompositeKey('model', itemKey)] =
@@ -264,7 +267,7 @@ async function applyRemoteSkillItem(
   if (!isRecord(payload) || typeof payload.name !== 'string' || typeof payload.content !== 'string') {
     return;
   }
-  await ctx.skillsManager
+  const saved = await ctx.skillsManager
     .upsertSkill({
       slug: itemKey,
       name: payload.name,
@@ -274,6 +277,15 @@ async function applyRemoteSkillItem(
       content: payload.content
     })
     .catch(() => undefined);
+  if (saved?.skill) {
+    ctx.stateStore.current.itemDigests[itemCompositeKey('skill', itemKey)] = computePayloadDigest({
+      slug: saved.skill.slug,
+      name: saved.skill.name,
+      description: saved.skill.description,
+      enabled: saved.skill.enabled,
+      content: saved.skill.content
+    });
+  }
 }
 
 async function applyRemoteMemoryItem(

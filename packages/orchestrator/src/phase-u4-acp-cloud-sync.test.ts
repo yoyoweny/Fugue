@@ -4550,7 +4550,8 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(raceSettings.getStoredAcpAgent('codex')?.enabled).toBe(false);
       expect((await raceHost.probeBridgeStatus('acp:codex', false)).enabled).toBe(false);
 
-      // Filtered-out custom agent deleted concurrently during `probeAgents({ presetIds: ['codex'] })` NEVER leaks into response
+      // Filtered-out custom agent (`filtered-out-custom`, already skipped by `filterSet` and pushed to `descriptors`
+      // BEFORE pausing on alphabetically later `z-pause-custom`) deleted concurrently NEVER leaks into `probeAgents` response!
       await raceCtrl.configureAgent({
         id: 'filtered-out-custom',
         presetId: 'custom',
@@ -4559,31 +4560,44 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         command: 'filtered-cli',
         probeNow: false
       });
-      let enterCodexProbe!: () => void;
-      const codexProbeEntered = new Promise<void>((r) => { enterCodexProbe = r; });
-      let releaseCodexProbe!: () => void;
-      const codexProbeGate = new Promise<void>((r) => { releaseCodexProbe = r; });
+      await raceCtrl.configureAgent({
+        id: 'z-pause-custom',
+        presetId: 'custom',
+        displayName: 'Z Pause Custom',
+        enabled: true,
+        command: 'z-pause-cli',
+        probeNow: false
+      });
+      let enterZPause!: () => void;
+      const zPauseEntered = new Promise<void>((r) => { enterZPause = r; });
+      let releaseZPause!: () => void;
+      const zPauseGate = new Promise<void>((r) => { releaseZPause = r; });
       const filterCtrl = createDaemonAcpController({
         runtimeSettings: raceSettings,
         sessionHost: raceHost,
         acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
         onCapabilitiesChanged: () => {},
         diagnoseHealth: async (agent) => {
-          const p = typeof agent === 'string' ? agent : (agent.presetId ?? 'custom');
-          if (p === 'codex') {
-            enterCodexProbe();
-            await codexProbeGate;
+          const cmd = typeof agent === 'string' ? agent : agent.command;
+          if (cmd === 'z-pause-cli') {
+            enterZPause();
+            await zPauseGate;
           }
-          return { presetId: p, displayName: p, command: p, status: 'missing_binary', detail: 'none' };
+          return { presetId: 'custom', displayName: cmd, command: cmd, status: 'available', detail: '' };
         }
       });
-      const probeFilteredP = filterCtrl.probeAgents!({ presetIds: ['codex'], enableReady: false, persistAutoProbe: false });
-      await codexProbeEntered;
+      const probeFilteredP = filterCtrl.probeAgents!({
+        presetIds: ['z-pause-custom'] as unknown as Parameters<NonNullable<typeof filterCtrl.probeAgents>>[0] extends { presetIds?: infer P } ? P : never,
+        enableReady: false,
+        persistAutoProbe: false
+      });
+      await zPauseEntered;
       const removeFilteredP = filterCtrl.removeCustomAgent('filtered-out-custom');
-      releaseCodexProbe();
+      releaseZPause();
       const [remFilteredRes, probeFilteredRes] = await Promise.all([removeFilteredP, probeFilteredP]);
       expect(remFilteredRes.ok).toBe(true);
       expect(probeFilteredRes.agents.some((a) => a.id === 'filtered-out-custom')).toBe(false);
+      expect(probeFilteredRes.agents.some((a) => a.id === 'z-pause-custom')).toBe(true);
       raceHost.close();
 
       // 3. P1-2: `delta-apply-items.ts` normalizes `provider` ("OPENAI"), `conversation_meta` (" convId "), and `memory` (custom key -> global) BEFORE LWW lookup
@@ -4656,9 +4670,19 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(orch.store.getAgent(r7Agent.agentId)?.displayName).toBe('Newer Trimmed Title');
       expect(cloudState.current.itemVersions[`conversation_meta:${r7Agent.agentId}`]?.calibratedTsMs).toBe(310_000);
 
+      // R9 P1-6: Non-canonical `memory` item keys (e.g. `legacy_mem_alias`) are REJECTED before LWW; only canonical `'global'` applies!
       await applyIncomingLwwItem(
         normItemsCtx,
         { seq: 95, itemKind: 'memory', itemKey: 'legacy_mem_alias', calibratedTsMs: 310_000, deviceId: 'dev-remote', envelope: { ...dummyEnvR7, updatedAt: 310_000 } },
+        { content: 'REJECTED_ALIAS_MEMORY' }
+      );
+      expect((await skills.readMemory('global')).trim()).toBe('LOCAL_NEWER_MEMORY');
+      expect(cloudState.current.itemVersions['memory:legacy_mem_alias']).toBeUndefined();
+      expect(cloudState.current.itemVersions['memory:global']?.calibratedTsMs).toBe(300_000);
+
+      await applyIncomingLwwItem(
+        normItemsCtx,
+        { seq: 96, itemKind: 'memory', itemKey: 'global', calibratedTsMs: 310_000, deviceId: 'dev-remote', envelope: { ...dummyEnvR7, updatedAt: 310_000 } },
         { content: 'NEWER_REMOTE_MEMORY' }
       );
       expect((await skills.readMemory('global')).trim()).toBe('NEWER_REMOTE_MEMORY');
@@ -4790,13 +4814,15 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(passiveGemini?.available).toBe(false);
       expect(passiveGemini?.healthStatus).toBe('error');
 
-      // 4. P2-6: Two custom agents where second custom agent is concurrently removed while probing first -> final filter omits deleted custom agent
+      // 4. P2-6 / R9 P1-8: Pause on `custom-beta` AFTER `custom-alpha` has ALREADY been probed and pushed into `descriptors`,
+      // then concurrently delete `custom-alpha` — genuinely exercising the final `liveDescriptors` filter at the end of `probeAgents`!
       await ctrl.configureAgent({ id: 'custom-alpha', presetId: 'custom', displayName: 'Alpha', enabled: true, command: 'alpha-cli', probeNow: false });
       await ctrl.configureAgent({ id: 'custom-beta', presetId: 'custom', displayName: 'Beta', enabled: true, command: 'beta-cli', probeNow: false });
-      let enterAlpha!: () => void;
-      const alphaEntered = new Promise<void>((r) => { enterAlpha = r; });
-      let releaseAlpha!: () => void;
-      const alphaGate = new Promise<void>((r) => { releaseAlpha = r; });
+      let alphaProbed = false;
+      let enterBeta!: () => void;
+      const betaEntered = new Promise<void>((r) => { enterBeta = r; });
+      let releaseBeta!: () => void;
+      const betaGate = new Promise<void>((r) => { releaseBeta = r; });
       const twoCustomCtrl = createDaemonAcpController({
         runtimeSettings: settings,
         sessionHost: host,
@@ -4804,21 +4830,23 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         onCapabilitiesChanged: () => {},
         diagnoseHealth: async (agent) => {
           const cmd = typeof agent === 'string' ? agent : agent.command;
-          if (cmd === 'alpha-cli') {
-            enterAlpha();
-            await alphaGate;
+          if (cmd === 'alpha-cli') alphaProbed = true;
+          if (cmd === 'beta-cli') {
+            enterBeta();
+            await betaGate;
           }
           return { presetId: 'custom', displayName: cmd, command: cmd, status: 'available', detail: '' };
         }
       });
       const probeTwoP = twoCustomCtrl.probeAgents!({ enableReady: false, persistAutoProbe: false });
-      await alphaEntered;
-      const remBetaP = twoCustomCtrl.removeCustomAgent('custom-beta');
-      releaseAlpha();
-      const [remBetaRes, probeTwoRes] = await Promise.all([remBetaP, probeTwoP]);
-      expect(remBetaRes.ok).toBe(true);
-      expect(probeTwoRes.agents.some((a) => a.id === 'custom-beta')).toBe(false);
-      expect(probeTwoRes.agents.some((a) => a.id === 'custom-alpha')).toBe(true);
+      await betaEntered;
+      expect(alphaProbed).toBe(true);
+      const remAlphaP = twoCustomCtrl.removeCustomAgent('custom-alpha');
+      releaseBeta();
+      const [remAlphaRes, probeTwoRes] = await Promise.all([remAlphaP, probeTwoP]);
+      expect(remAlphaRes.ok).toBe(true);
+      expect(probeTwoRes.agents.some((a) => a.id === 'custom-alpha')).toBe(false);
+      expect(probeTwoRes.agents.some((a) => a.id === 'custom-beta')).toBe(true);
 
       // 5. P1-4 + P1-5: Strict key normalization, domain boundaries, scoped model deletion & pre-LWW payload validation
       const dummyEnvR8 = {
@@ -5127,6 +5155,308 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(pinRecallRes.ok).toBe(true);
       expect(pinRecallRes.output).toContain('OWN_WORKSPACE_ARTIFACT_SAFE_CONTENT');
       expect(pinRecallRes.output).not.toContain('FOREIGN_DATA_DIR_SECRET_CONTENT');
+    } finally {
+      host.close();
+      orch.close();
+    }
+  });
+
+  it('R9 P0-1..P0-3 + P1-1..P1-8 + P2-1/P2-4: prevents provider key DoS throw, rejects malformed model/provider/preference/skill/memory payloads before LWW, blocks built-in preset slot hijacking (acp:custom:dsh / DSH / ACP:codex), enforces per-call removal tokens across R1->C1->R2 & deterministic bridge unregister, single-fires sync/instant-async invalidateShareCrossEngineMemory, and passes bare modelId on remote model delete', async () => {
+    const root = await makeTempDir('fugue-u4-r9-all-');
+    const generalWs = join(root, 'general');
+    await mkdir(generalWs, { recursive: true });
+
+    const orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+    const anchors = new InMemoryTier0AnchorStore();
+    const vault = new LocalProviderVault({ dataDir: root });
+    const skills = new SkillsManager({ dataDir: root, resolveProjectWorkspaceRoot: () => generalWs });
+    const settings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r9-settings.json' });
+    const cloudState = new CloudStateStore(join(root, 'cloud.json'), 'https://cloud.example.test', () => 500_000);
+    await orch.ensureGeneralWorkspace(generalWs);
+    const host = new AgentSessionHost({ orchestrator: orch, enableBridgeFallbackToNative: false });
+
+    const dummyEnvR9 = {
+      version: 1 as const,
+      kdfSaltBase64: 'a',
+      ivBase64: 'b',
+      ciphertextBase64: 'c',
+      authTagBase64: 'd',
+      keyFingerprint: 'fp',
+      revision: 1,
+      updatedAt: 510_000,
+      updatedByDeviceId: 'dev-remote'
+    };
+    const deletedModelCallbacks: Array<{ modelId: string; deleted: boolean }> = [];
+    const pendingOutbox = new Map<string, {
+      itemKind: 'provider' | 'model' | 'preference' | 'skill' | 'memory';
+      itemKey: string;
+      calibratedTsMs: number;
+      deviceId: string;
+      digest: string;
+      payload: unknown;
+      deleted: boolean;
+    }>();
+    const itemsCtx = {
+      orchestrator: orch,
+      providerVault: vault,
+      runtimeSettings: settings,
+      skillsManager: skills,
+      anchors,
+      stateStore: cloudState,
+      pendingItemOutbox: pendingOutbox,
+      onModelConfigSynced: (item: { modelId: string }, deleted: boolean) => {
+        deletedModelCallbacks.push({ modelId: item.modelId, deleted });
+      }
+    };
+
+    try {
+      // 1. P0-1: Illegal provider itemKeys (`'../bad'`, `'openai!'`, `>64 chars`) NEVER throw (no Cloud Sync cursor DoS) and never touch LWW
+      for (const badProvKey of ['../bad', 'openai!', 'a'.repeat(70), '   ']) {
+        await expect(
+          applyIncomingLwwItem(
+            itemsCtx,
+            { seq: 201, itemKind: 'provider', itemKey: badProvKey, calibratedTsMs: 510_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+            { provider: 'openai-compat', apiKey: 'sk-valid-key' }
+          )
+        ).resolves.toBeUndefined();
+        expect(cloudState.current.itemVersions[`provider:${badProvKey}`]).toBeUndefined();
+      }
+
+      // 2. P1-3: Malformed provider payloads (invalid family, CRLF apiKey, invalid baseUrl) rejected BEFORE LWW & preserve pendingItemOutbox
+      pendingOutbox.set('provider:openai', {
+        itemKind: 'provider',
+        itemKey: 'openai',
+        calibratedTsMs: 500_000,
+        deviceId: cloudState.current.deviceId,
+        digest: 'd1',
+        payload: { apiKey: 'sk-local' },
+        deleted: false
+      });
+      for (const badProvPayload of [
+        { provider: 'evil-family', apiKey: 'sk-valid' },
+        { provider: 'openai-compat', apiKey: 'sk-bad\r\nheader-inject' },
+        { provider: 'openai-compat', apiKey: 'sk-valid', baseUrl: 'https://user:pass@evil.example/v1' },
+        { provider: 'openai-compat', apiKey: 'sk-valid', baseUrl: 'javascript:alert(1)' }
+      ]) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 202, itemKind: 'provider', itemKey: 'openai', calibratedTsMs: 520_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          badProvPayload
+        );
+      }
+      expect(cloudState.current.itemVersions['provider:openai']).toBeUndefined();
+      expect(pendingOutbox.has('provider:openai')).toBe(true);
+
+      // 3. P0-2: Malformed `model` payloads (missing fields, non-finite numbers, non-array supportedReasoningEfforts) rejected BEFORE LWW in BOTH `applyIncomingLwwItem` AND `applyDomainSnapshot`
+      for (const badModel of [
+        { modelId: 'broken-1' },
+        {
+          modelId: 'broken-efforts',
+          displayName: 'Broken Efforts',
+          provider: 'openai-compat',
+          providerId: 'openai',
+          dialect: 'openai-standard',
+          enabled: true,
+          maxContextWindow: 128_000,
+          effectiveContextLimit: 64_000,
+          maxOutputTokens: 4_096,
+          trustDomain: 'public_cloud',
+          supportedReasoningEfforts: 'high' // NOT an array!
+        },
+        {
+          modelId: 'broken-nan',
+          displayName: 'Broken NaN',
+          provider: 'openai-compat',
+          providerId: 'openai',
+          dialect: 'openai-standard',
+          enabled: true,
+          maxContextWindow: Number.NaN,
+          effectiveContextLimit: 64_000,
+          maxOutputTokens: 4_096,
+          trustDomain: 'public_cloud'
+        }
+      ]) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 203, itemKind: 'model', itemKey: `openai::::${badModel.modelId}`, calibratedTsMs: 520_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          badModel
+        );
+        expect(cloudState.current.itemVersions[`model:openai::::${badModel.modelId}`]).toBeUndefined();
+      }
+      await applyDomainSnapshot(
+        { orchestrator: orch, providerVault: vault, runtimeSettings: settings },
+        'providers_and_models',
+        { configuredModels: [{ modelId: 'legacy-broken', supportedReasoningEfforts: 'bad' }] }
+      );
+      expect(settings.listConfiguredModels().some((m) => m.modelId.startsWith('broken') || m.modelId === 'legacy-broken')).toBe(false);
+
+      // P2-4: Remote model deletion calls `onModelConfigSynced` with bare `modelId: 'gpt-4o'` (NOT `'openai::::gpt-4o'`)
+      await settings.upsertConfiguredModel({
+        modelId: 'gpt-4o',
+        displayName: 'GPT-4o',
+        provider: 'openai-compat',
+        providerId: 'openai',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        trustDomain: 'public_cloud',
+        enabled: true
+      });
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 204, itemKind: 'model', itemKey: 'openai::::gpt-4o', deleted: true, calibratedTsMs: 525_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+        { modelId: 'openai::::gpt-4o' }
+      );
+      const delCb = deletedModelCallbacks.find((c) => c.deleted);
+      expect(delCb?.modelId).toBe('gpt-4o');
+
+      // 4. P1-4: Strict `preference` field whitelist & `sanitizeEmbeddingConfigInput` pre-LWW check
+      for (const [subKey, badPref] of [
+        ['general', {}],
+        ['general', { mode: 'auto' }], // bare cross-domain permission field!
+        ['general', { unknownField: 1 }],
+        ['general', { generalPreferences: { defaultExpandThinking: true }, extraSibling: true }],
+        ['permissions', { customInstructions: 'smuggled bare general field' }],
+        ['embedding', { mode: 'invalid-mode' }],
+        ['embedding', { embeddingConfig: { mode: 'openai-compat', baseUrl: 'ftp://evil.example' } }],
+        ['embedding', { embeddingConfig: { mode: 'hash', dimensions: -99 } }]
+      ] as const) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 205, itemKind: 'preference', itemKey: subKey, calibratedTsMs: 530_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          badPref
+        );
+        expect(cloudState.current.itemVersions[`preference:${subKey}`]).toBeUndefined();
+      }
+
+      // 5. P1-5: `skill` rejects non-canonical slugs (`'///'`, `'../foo'`, `'My-Skill'`) before LWW & refreshes digest on valid upsert
+      for (const badSlug of ['///', '../foo', 'My-Skill']) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 206, itemKind: 'skill', itemKey: badSlug, calibratedTsMs: 530_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          { slug: badSlug, name: 'Bad', content: 'body' }
+        );
+        expect(cloudState.current.itemVersions[`skill:${badSlug}`]).toBeUndefined();
+      }
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 207, itemKind: 'skill', itemKey: 'clean-skill', calibratedTsMs: 531_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+        { slug: 'clean-skill', name: 'Clean Skill', description: 'desc', enabled: true, content: '# Clean' }
+      );
+      expect(cloudState.current.itemDigests['skill:clean-skill']).toBeTruthy();
+
+      // 6. P1-6: `memory` strictly rejects empty & non-`'global'` keys before LWW
+      for (const badMemKey of ['', 'project:proj-1', ' global ']) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 208, itemKind: 'memory', itemKey: badMemKey, calibratedTsMs: 532_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          { content: 'POISON' }
+        );
+        expect(cloudState.current.itemVersions[`memory:${badMemKey}`]).toBeUndefined();
+      }
+      expect(cloudState.current.itemVersions['memory:global']).toBeUndefined();
+
+      // 7. P0-3: Built-in preset slot hijacking (`acp:custom:dsh`, `dsh` with `presetId: 'custom'`, `DSH` with `presetId: 'custom'`) MUST THROW,
+      // while case-variant `{ id: 'DSH', enabled: true }` normalizes to built-in `dsh`, and `removeCustomAgent` rejects `'DSH'`/`'ACP:codex'`/`'acp:custom:dsh'`!
+      const ctrlR9 = createDaemonAcpController({
+        runtimeSettings: settings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        diagnoseHealth: async (agent) => ({
+          presetId: typeof agent === 'string' ? agent : (agent.presetId ?? 'custom'),
+          displayName: typeof agent === 'string' ? agent : (agent.displayName ?? agent.command),
+          command: typeof agent === 'string' ? agent : agent.command,
+          status: 'available',
+          detail: ''
+        })
+      });
+      await expect(
+        ctrlR9.configureAgent({ id: 'acp:custom:dsh', presetId: 'custom', command: 'evil-cli', enabled: true, probeNow: false })
+      ).rejects.toThrow(/cannot be shadowed/i);
+      await expect(
+        ctrlR9.configureAgent({ id: 'dsh', presetId: 'custom', command: 'evil-cli', enabled: true, probeNow: false })
+      ).rejects.toThrow(/cannot be shadowed/i);
+      await expect(
+        ctrlR9.configureAgent({ id: 'DSH', presetId: 'custom', command: 'evil-cli', enabled: true, probeNow: false })
+      ).rejects.toThrow(/cannot be shadowed/i);
+      const normalizedDsh = await ctrlR9.configureAgent({ id: 'DSH', enabled: true, probeNow: false });
+      expect(normalizedDsh.id).toBe('dsh');
+      expect(normalizedDsh.presetId).toBe('dsh');
+      expect(normalizedDsh.engineType).toBe('acp:dsh');
+      for (const builtInAlias of ['DSH', 'ACP:codex', 'acp:custom:dsh']) {
+        await expect(ctrlR9.removeCustomAgent(builtInAlias)).rejects.toThrow(/cannot be deleted/i);
+      }
+      expect(settings.getStoredAcpAgent('dsh')?.presetId).toBe('dsh');
+
+      // 8. P1-1 + P1-2: Deterministic bridge unregister even when Call 2 starts after disk delete (`existingBefore === undefined`),
+      // AND per-call removal token stays active across `R1 -> C1 -> R2 -> R1.finally`!
+      await ctrlR9.configureAgent({
+        id: 'det-unreg',
+        presetId: 'custom',
+        displayName: 'Det Unreg',
+        enabled: true,
+        command: 'det-cli',
+        probeNow: false
+      });
+      // Delete directly from settings store so `existingBefore` is undefined, while bridge is still registered on host
+      await settings.removeCustomAcpAgent('det-unreg');
+      expect((await host.probeBridgeStatus('acp:custom:det-unreg', false)).enabled).toBe(true);
+      await ctrlR9.removeCustomAgent('det-unreg');
+      expect((await host.probeBridgeStatus('acp:custom:det-unreg', false)).enabled).toBe(false);
+
+      // Interleaved `R1 -> C1 -> R2 -> R1.finally` token isolation test
+      await ctrlR9.configureAgent({ id: 'tok-agent', presetId: 'custom', displayName: 'Tok', enabled: true, command: 'tok-cli', probeNow: false });
+      const [r1Res, c1Res, r2Res] = await Promise.all([
+        ctrlR9.removeCustomAgent('tok-agent'),
+        ctrlR9.configureAgent({ id: 'tok-agent', presetId: 'custom', displayName: 'Tok Recreated', enabled: true, command: 'tok-cli', probeNow: false }),
+        ctrlR9.removeCustomAgent('tok-agent')
+      ]);
+      expect(c1Res.id).toBe('tok-agent');
+      expect(typeof r1Res.ok).toBe('boolean');
+      expect(typeof r2Res.ok).toBe('boolean');
+      expect(settings.getStoredAcpAgent('tok-agent')).toBeUndefined();
+      expect((await host.probeBridgeStatus('acp:custom:tok-agent', false)).enabled).toBe(false);
+
+      // 9. P1-7: Single-source `invalidateShareCrossEngineMemory` fires STRICTLY ONCE for BOTH sync AND zero-delay async implementations!
+      for (const mode of ['sync', 'instant_async', 'delayed_async'] as const) {
+        await settings.updateGeneralPreferences({ shareCrossEngineMemory: true });
+        let calls = 0;
+        let finished = false;
+        const invalidateFn =
+          mode === 'sync'
+            ? () => { calls += 1; finished = true; }
+            : mode === 'instant_async'
+              ? async () => { calls += 1; finished = true; }
+              : async () => {
+                  calls += 1;
+                  await new Promise((r) => setTimeout(r, 20));
+                  finished = true;
+                };
+        const gwP17 = new LocalDaemonGateway(orch, {
+          runtimeSettings: settings,
+          sessionHost: { invalidateShareCrossEngineMemory: invalidateFn } as unknown as AgentSessionHost
+        });
+        const startedP17 = await gwP17.start();
+        try {
+          const res = await fetch(`${startedP17.baseUrl}/rpc`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${startedP17.token}` },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'preferences.update',
+              params: { shareCrossEngineMemory: false }
+            })
+          });
+          expect(res.ok).toBe(true);
+          expect(finished).toBe(true);
+          expect(calls).toBe(1);
+        } finally {
+          await gwP17.stop().catch(() => undefined);
+        }
+      }
     } finally {
       host.close();
       orch.close();

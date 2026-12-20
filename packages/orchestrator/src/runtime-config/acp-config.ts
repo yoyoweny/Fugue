@@ -57,13 +57,16 @@ export function sanitizeAcpCustomId(raw: string): string {
 
 export function resolveCanonicalAcpAgentId(rawId?: string, presetId?: string): string | undefined {
   const trimmedId = typeof rawId === 'string' ? rawId.trim() : '';
-  const preset =
-    (presetId && presetId !== 'custom' ? getAcpPresetSpec(presetId) : undefined) ??
-    (trimmedId ? getAcpPresetSpec(trimmedId) : undefined);
-  if (preset) return preset.id;
+  const presetFromParam =
+    presetId && presetId !== 'custom' ? getAcpPresetSpec(presetId) : undefined;
+  if (presetFromParam) return presetFromParam.id;
   if (!trimmedId) return undefined;
+  const directPreset = getAcpPresetSpec(trimmedId);
+  if (directPreset) return directPreset.id;
   try {
-    return sanitizeAcpCustomId(trimmedId);
+    const sanitized = sanitizeAcpCustomId(trimmedId);
+    const sanitizedPreset = getAcpPresetSpec(sanitized);
+    return sanitizedPreset ? sanitizedPreset.id : sanitized;
   } catch {
     return undefined;
   }
@@ -187,11 +190,23 @@ export function buildUpsertedAcpAgent(
   if (!rawId) {
     throw new OrchestratorValidationError('ACP agent "id" must be non-empty.');
   }
-  const preset =
+  const isExplicitCustom = params.presetId === 'custom' || /^acp:custom:/i.test(rawId);
+  const directPreset =
     (params.presetId && params.presetId !== 'custom'
       ? getAcpPresetSpec(params.presetId)
       : undefined) ?? getAcpPresetSpec(rawId);
-  const id = preset ? preset.id : sanitizeAcpCustomId(rawId);
+  if (isExplicitCustom) {
+    const sanitized = sanitizeAcpCustomId(rawId);
+    if (directPreset || getAcpPresetSpec(sanitized)) {
+      throw new OrchestratorValidationError(
+        `Built-in ACP preset "${sanitized}" cannot be shadowed as a custom agent.`
+      );
+    }
+  }
+  const sanitizedFallback = directPreset ? undefined : sanitizeAcpCustomId(rawId);
+  const preset =
+    directPreset ?? (sanitizedFallback ? getAcpPresetSpec(sanitizedFallback) : undefined);
+  const id = preset ? preset.id : sanitizedFallback!;
   const existing = existingLookup(id);
   const engineType: Exclude<AgentEngineType, 'native'> = preset
     ? preset.engineType
