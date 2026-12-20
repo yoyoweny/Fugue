@@ -106,7 +106,7 @@ export class LocalProviderVault {
     if (this.vaultState === 'locked') {
       throw new OrchestratorValidationError(
         this.vaultError ??
-          'VAULT_LOCKED: Provider vault is locked (missing FUGUE_VAULT_KEY). Unlock OS Keychain and restart daemon before saving credentials.'
+          'VAULT_LOCKED: Provider vault is locked (missing FUGUE_VAULT_KEY). Unlock OS Keychain and restart local engine before saving credentials.'
       );
     }
     if (this.vaultState === 'corrupt') {

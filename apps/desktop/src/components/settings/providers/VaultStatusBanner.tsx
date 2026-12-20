@@ -29,7 +29,8 @@ export function VaultStatusBanner({
     ? vaultError
         .trim()
         .replace(/\bVAULT_(?:LOCKED|CORRUPT)\s*:\s*/gi, '')
-        .replace(/\bdaemon\b/gi, 'background service')
+        .replace(/\bdaemon\b/gi, 'local engine')
+        .replace(/守护进程/g, '本地引擎')
         .trim() || undefined
     : undefined;
 

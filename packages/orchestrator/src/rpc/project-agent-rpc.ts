@@ -275,7 +275,7 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
         );
         if (!safety.safeToDelete) {
           throw new OrchestratorValidationError(
-            `WORKTREE_DIRTY:${JSON.stringify(safety)} — Refusing to delete dirty git worktree "${existingAgent.worktreePath}" (${summarizeWorktreeUnsafety(safety)}). Pass worktreeAction: "keep" to preserve worktree files & branch on disk, or "discard" to permanently delete them.`
+            `WORKTREE_DIRTY:${JSON.stringify(safety)} — Refusing to delete dirty isolated branch workspace "${existingAgent.worktreePath}" (${summarizeWorktreeUnsafety(safety)}). Choose "keep" to preserve branch files on disk, or "discard" to permanently delete them.`
           );
         }
         await ctx.sessionHost?.cleanupAgentSession?.(agentId);
@@ -291,7 +291,7 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);
             throw new OrchestratorValidationError(
-              `WORKTREE_DIRTY:${JSON.stringify({ ...safety, safeToDelete: false, uninspectable: true })} — Refusing to force-delete worktree "${existingAgent.worktreePath}": ${detail}`
+              `WORKTREE_DIRTY:${JSON.stringify({ ...safety, safeToDelete: false, uninspectable: true })} — Refusing to force-delete isolated branch workspace "${existingAgent.worktreePath}": ${detail}`
             );
           }
         }

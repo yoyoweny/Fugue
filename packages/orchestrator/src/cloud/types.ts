@@ -213,7 +213,7 @@ export interface CloudConnectorOptions {
   /** Optional callback invoked BEFORE deleting a remotely-deleted standalone agent (evicts warm ACP processes). */
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
   /** Optional callback invoked when remote `sync.delta` upserts or removes a configured model profile. */
-  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
+  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
   /** Optional HTTP fetch override for deterministic offline unit/E2E tests. */
   fetchImpl?: CloudFetchLike;
   /** Optional WebSocket factory override for deterministic offline unit/E2E tests. */

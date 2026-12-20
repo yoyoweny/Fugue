@@ -1,11 +1,20 @@
 import {
   buildScopedModelKey,
+  normalizeExplicitReasoningEffort,
   validateSweetSpotConfig,
   type ProviderDialect,
   type ProviderFamily,
-  type ProviderModelConfigItem
+  type ProviderModelConfigItem,
+  type ThinkingMetadataSource,
+  type ThinkingSupportMode
 } from '@fugue/protocol';
 import { normalizeModelConfig } from '../runtime-config/model-config.js';
+import {
+  VALID_DIALECTS,
+  VALID_PROVIDERS,
+  VALID_THINKING_METADATA_SOURCES,
+  VALID_THINKING_SUPPORT
+} from '../runtime-config/types.js';
 import type { ConfiguredModelLookupScope } from '../runtime-config.js';
 import { normalizeProviderId, validateAndNormalizeBaseUrl } from '../vault/validators.js';
 import { isRecord } from './types.js';
@@ -68,16 +77,29 @@ export function buildPayloadModelScope(payload: Record<string, unknown>): {
     providerId = safeNormalizeProviderId(payload.providerId);
     if (!providerId) return null;
   }
-  const provider = typeof payload.provider === 'string' ? (payload.provider as ProviderFamily) : undefined;
-  const dialect = typeof payload.dialect === 'string' ? (payload.dialect as ProviderDialect) : undefined;
+  let provider: ProviderFamily | undefined;
+  if (payload.provider !== undefined) {
+    if (typeof payload.provider !== 'string' || !VALID_PROVIDERS.has(payload.provider as ProviderFamily)) {
+      return null;
+    }
+    provider = payload.provider as ProviderFamily;
+  }
+  let dialect: ProviderDialect | undefined;
+  if (payload.dialect !== undefined) {
+    if (typeof payload.dialect !== 'string' || !VALID_DIALECTS.has(payload.dialect as ProviderDialect)) {
+      return null;
+    }
+    dialect = payload.dialect as ProviderDialect;
+  }
   let baseUrl: string | undefined;
   if (payload.baseUrl !== undefined) {
-    if (typeof payload.baseUrl !== 'string' || payload.baseUrl.includes('::')) return null;
-    const trimmedUrl = payload.baseUrl.trim();
-    if (trimmedUrl.length > 0) {
-      if (!isValidStrictRemoteBaseUrl(trimmedUrl, provider ?? 'openai-compat')) return null;
-      baseUrl = trimmedUrl;
+    if (typeof payload.baseUrl !== 'string' || !isValidStrictRemoteBaseUrl(payload.baseUrl, provider ?? 'openai-compat')) {
+      return null;
     }
+    baseUrl = payload.baseUrl.trim();
+  }
+  if (providerId === undefined && provider === undefined && baseUrl === undefined) {
+    return null;
   }
   const scopedKey = buildScopedModelKey({ modelId, providerId, provider, dialect, baseUrl });
   return {
@@ -94,9 +116,33 @@ export function buildPayloadModelScope(payload: Record<string, unknown>): {
 
 export function validateStrictRemoteModelConfig(payload: unknown): ProviderModelConfigItem | null {
   if (!isRecord(payload)) return null;
+  if (payload.effectiveContextLimitCustomized !== undefined && typeof payload.effectiveContextLimitCustomized !== 'boolean') {
+    return null;
+  }
+  if (
+    payload.thinkingSupport !== undefined &&
+    (typeof payload.thinkingSupport !== 'string' ||
+      !VALID_THINKING_SUPPORT.has(payload.thinkingSupport as ThinkingSupportMode))
+  ) {
+    return null;
+  }
+  if (
+    payload.defaultReasoningEffort !== undefined &&
+    normalizeExplicitReasoningEffort(payload.defaultReasoningEffort) === undefined
+  ) {
+    return null;
+  }
   if (
     payload.supportedReasoningEfforts !== undefined &&
-    !Array.isArray(payload.supportedReasoningEfforts)
+    (!Array.isArray(payload.supportedReasoningEfforts) ||
+      !payload.supportedReasoningEfforts.every((effort) => normalizeExplicitReasoningEffort(effort) !== undefined))
+  ) {
+    return null;
+  }
+  if (
+    payload.thinkingMetadataSource !== undefined &&
+    (typeof payload.thinkingMetadataSource !== 'string' ||
+      !VALID_THINKING_METADATA_SOURCES.has(payload.thinkingMetadataSource as ThinkingMetadataSource))
   ) {
     return null;
   }

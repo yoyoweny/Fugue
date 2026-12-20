@@ -42,7 +42,7 @@ export interface LegacyDomainSnapshotContext {
   activeStandaloneRunText?: ReadonlyMap<string, { agentId: string; text: string }>;
   isAgentRunActive?: (agentId: string) => boolean;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
-  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
+  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
 }
 
 const VALID_MESSAGE_ROLES = new Set<CanonicalMessage['role']>(['system', 'user', 'assistant', 'tool']);
@@ -238,7 +238,7 @@ export async function applyDomainSnapshot(
             .upsertConfiguredModel(normalizedModel)
             .catch(() => undefined);
           if (saved) {
-            ctx.onModelConfigSynced?.(saved, false);
+            await ctx.onModelConfigSynced?.(saved, false);
           }
         }
       }

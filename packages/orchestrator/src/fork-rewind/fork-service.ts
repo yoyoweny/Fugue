@@ -202,7 +202,7 @@ export async function executeForkAgent(
     const worktreeManager = deps.getWorktreeManager();
     if (!worktreeManager) {
       throw new OrchestratorValidationError(
-        'Cannot fork git_worktree agent without a configured GitWorktreeManager. Pass isolationMode="shared_tree" explicitly to share the primary workspace.'
+        'Cannot fork into an isolated branch workspace because branch isolation is not configured. Switch to the shared workspace to continue.'
       );
     }
 
@@ -213,7 +213,7 @@ export async function executeForkAgent(
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         throw new OrchestratorValidationError(
-          `Cannot fork git_worktree from source worktree "${source.worktreePath}" (${detail}). Pass isolationMode="shared_tree" explicitly if you want to fall back to the shared workspace.`
+          `Cannot fork isolated branch workspace from "${source.worktreePath}" (${detail}). Switch to the shared workspace if you want to continue without branch isolation.`
         );
       }
     }

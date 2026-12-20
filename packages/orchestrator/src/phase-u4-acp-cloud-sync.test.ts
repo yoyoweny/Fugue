@@ -29,6 +29,7 @@ import {
   type SessionGetHistoryRpcResult
 } from '@fugue/protocol';
 import { FileTier0AnchorStore } from '@fugue/trace';
+import { ModelRegistry } from '@fugue/providers';
 import { applyIncomingLwwItem } from './cloud/delta-apply-items.js';
 import {
   applyIncomingConversationEvent,
@@ -50,11 +51,13 @@ import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domai
 import { CloudStateStore } from './cloud/state-store.js';
 import { computePayloadDigest } from './cloud/types.js';
 import { createDaemonAcpController } from './daemon/acp-controller.js';
+import { createDaemonCloudConnector } from './daemon/cloud-wiring.js';
 import {
   createKnowledgeEmbeddingRuntime,
   resolveConfiguredEmbeddingProvider
 } from './daemon/embedding-resolver.js';
 import { createDefaultProviderResolver } from './daemon/model-restorer.js';
+import { resolveAgentMemoryClearanceTiers } from './mcp-memory/host-binding.js';
 import { executeMcpMemoryTool } from './mcp-memory/tool-handlers.js';
 import { SkillsManager } from './skills-manager.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
@@ -6032,6 +6035,253 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           }
         )
       ).toThrow(/Open Settings → Models & Engines →/);
+
+      // 22. R13 P0-1: Real `ModelRegistry` + `createDaemonCloudConnector` + `resolveAgentMemoryClearanceTiers` verifies remote model deletion removes `private_local` override, restores `public_cloud`, AND awaits `invalidateModelClearance`!
+      const p01Dir = join(root, 'r13-p01');
+      await mkdir(p01Dir, { recursive: true });
+      const p01Orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      const p01Pool = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
+      const p01Registry = new ModelRegistry();
+      const p01Settings = new RuntimeSettingsStore({ dataDir: p01Dir, filePath: 'runtime-settings.json' });
+      const p01Vault = new LocalProviderVault({ dataDir: p01Dir });
+      const p01Skills = new SkillsManager({ dataDir: p01Dir, resolveProjectWorkspaceRoot: () => p01Dir });
+      const p01Host = new AgentSessionHost({
+        orchestrator: p01Orch,
+        acpProcessPool: p01Pool,
+        modelRegistry: p01Registry,
+        enableBridgeFallbackToNative: false
+      });
+      const p01Connector = createDaemonCloudConnector({
+        dataDir: p01Dir,
+        appVersion: '0.8.0-test',
+        safeDaemonEnv: {},
+        overrides: {},
+        orchestrator: p01Orch,
+        providerVault: p01Vault,
+        runtimeSettings: p01Settings,
+        skillsManager: p01Skills,
+        modelRegistry: p01Registry,
+        resourceGovernor: new AdaptiveResourceGovernor(),
+        acpController: createDaemonAcpController({
+          runtimeSettings: p01Settings,
+          sessionHost: p01Host,
+          acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+          onCapabilitiesChanged: () => {}
+        }),
+        sessionHost: p01Host,
+        getGateway: () => undefined
+      });
+      try {
+        const wiredOnModelConfigSynced = (
+          p01Connector as unknown as {
+            syncEngine: {
+              deps: {
+                onModelConfigSynced?: (item: import('@fugue/protocol').ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
+              };
+            };
+          }
+        ).syncEngine.deps.onModelConfigSynced;
+        expect(wiredOnModelConfigSynced).toBeDefined();
+
+        const p01Proj = await p01Orch.registerProject('R13 P0-1', p01Dir);
+        const p01Agent = await p01Orch.createAgent({
+          projectId: p01Proj.projectId,
+          displayName: 'Clearance Agent',
+          engineType: 'acp:claude-code',
+          modelId: 'gpt-4o',
+          isolationMode: 'shared_tree'
+        });
+        const p01CloudState = new CloudStateStore(join(p01Dir, 'cloud.json'), 'https://cloud.example.test', () => 700_000);
+        const p01ItemsCtx = {
+          orchestrator: p01Orch,
+          providerVault: p01Vault,
+          runtimeSettings: p01Settings,
+          skillsManager: p01Skills,
+          anchors,
+          stateStore: p01CloudState,
+          pendingItemOutbox: new Map(),
+          onModelConfigSynced: wiredOnModelConfigSynced
+        };
+
+        // Baseline: built-in `gpt-4o` is `public_cloud` -> `['public', 'internal']` (NO `confidential`)
+        expect(p01Registry.get('gpt-4o')?.trustDomain).toBe('public_cloud');
+        const hostStateR13 = (p01Host as unknown as { state: Parameters<typeof resolveAgentMemoryClearanceTiers>[0] }).state;
+        expect(resolveAgentMemoryClearanceTiers(hostStateR13, p01Proj.projectId, p01Agent.agentId, 'native')).toEqual(['public', 'internal']);
+
+        // Remote upsert overrides built-in `gpt-4o` (`openai::https://api.openai.com/v1::gpt-4o`) as `private_local` AND adds a custom `private_local` model
+        await applyIncomingLwwItem(
+          p01ItemsCtx,
+          { seq: 301, itemKind: 'model', itemKey: 'openai::https://api.openai.com/v1::gpt-4o', calibratedTsMs: 710_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          {
+            modelId: 'gpt-4o',
+            displayName: 'Private Local GPT-4o',
+            provider: 'openai-compat',
+            providerId: 'openai',
+            baseUrl: 'https://api.openai.com/v1',
+            dialect: 'openai-standard',
+            trustDomain: 'private_local',
+            maxContextWindow: 128_000,
+            effectiveContextLimit: 64_000,
+            maxOutputTokens: 4_096,
+            enabled: true
+          }
+        );
+        await applyIncomingLwwItem(
+          p01ItemsCtx,
+          { seq: 302, itemKind: 'model', itemKey: 'ollama::http://127.0.0.1:11434/v1::local-secret', calibratedTsMs: 710_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          {
+            modelId: 'local-secret',
+            displayName: 'Local Secret',
+            provider: 'openai-compat',
+            providerId: 'ollama',
+            baseUrl: 'http://127.0.0.1:11434/v1',
+            dialect: 'openai-standard',
+            trustDomain: 'private_local',
+            maxContextWindow: 64_000,
+            effectiveContextLimit: 32_000,
+            maxOutputTokens: 4_096,
+            enabled: true
+          }
+        );
+        const p01CustomAgent = await p01Orch.createAgent({
+          projectId: p01Proj.projectId,
+          displayName: 'Custom Secret Agent',
+          engineType: 'native',
+          modelId: 'local-secret',
+          isolationMode: 'shared_tree'
+        });
+        expect(p01Registry.get('gpt-4o')?.trustDomain).toBe('private_local');
+        expect(resolveAgentMemoryClearanceTiers(hostStateR13, p01Proj.projectId, p01Agent.agentId, 'native')).toEqual([
+          'public',
+          'internal',
+          'confidential'
+        ]);
+        expect(resolveAgentMemoryClearanceTiers(hostStateR13, p01Proj.projectId, p01CustomAgent.agentId, 'native')).toEqual([
+          'public',
+          'internal',
+          'confidential'
+        ]);
+        expect(p01Registry.listScoped().filter((p) => p.id === 'local-secret')).toHaveLength(1);
+
+        // Capture in-flight ACP spawn epoch BEFORE remote delete tombstone arrives
+        const epochBeforeModelDelete = p01Pool.captureSpawnEpoch(p01Agent.agentId, 'acp:claude-code');
+        await applyIncomingLwwItem(
+          p01ItemsCtx,
+          { seq: 303, itemKind: 'model', itemKey: 'openai::https://api.openai.com/v1::gpt-4o', deleted: true, calibratedTsMs: 720_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          { modelId: 'gpt-4o', providerId: 'openai', baseUrl: 'https://api.openai.com/v1' }
+        );
+        await applyIncomingLwwItem(
+          p01ItemsCtx,
+          { seq: 304, itemKind: 'model', itemKey: 'ollama::http://127.0.0.1:11434/v1::local-secret', deleted: true, calibratedTsMs: 720_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          { modelId: 'local-secret', providerId: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1' }
+        );
+        // Immediately restored to built-in `public_cloud`, clearance downgraded back to `['public', 'internal']` (no `confidential`), custom model removed, AND in-flight epoch already stale (awaited!)
+        expect(p01Registry.get('gpt-4o')?.trustDomain).toBe('public_cloud');
+        expect(resolveAgentMemoryClearanceTiers(hostStateR13, p01Proj.projectId, p01Agent.agentId, 'native')).toEqual(['public', 'internal']);
+        expect(resolveAgentMemoryClearanceTiers(hostStateR13, p01Proj.projectId, p01CustomAgent.agentId, 'native')).toEqual(['public', 'internal']);
+        expect(p01Pool.isSpawnEpochStale(p01Agent.agentId, 'acp:claude-code', epochBeforeModelDelete)).toBe(true);
+        expect(p01Registry.listScoped().filter((p) => p.id === 'local-secret')).toHaveLength(0);
+      } finally {
+        await p01Connector.close();
+        p01Host.close();
+        p01Orch.close();
+        await p01Pool.dispose();
+      }
+
+      // 23. R13 P1-1: Malformed `model` deletion tombstones (`provider: 'bogus'`, `dialect: 'bogus'`, `baseUrl: ''`, non-string `modelId`/`providerId`/`baseUrl`, unscoped with no explicit scope) rejected BEFORE LWW!
+      await settings.upsertConfiguredModel({
+        modelId: 'keep-real-model',
+        displayName: 'Keep Real Model',
+        provider: 'openai-compat',
+        providerId: 'openai',
+        dialect: 'openai-standard',
+        trustDomain: 'public_cloud',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        enabled: true
+      });
+      const badTombstones: Array<{ key: string; payload: unknown }> = [
+        { key: 'keep-real-model', payload: { modelId: 'keep-real-model', provider: 'bogus' } },
+        { key: 'keep-real-model', payload: { modelId: 'keep-real-model', dialect: 'bogus' } },
+        { key: 'keep-real-model', payload: { modelId: 'keep-real-model', baseUrl: '' } },
+        { key: 'keep-real-model', payload: { modelId: 'keep-real-model', dialect: 'openai-standard' } },
+        {
+          key: 'openai::::keep-real-model',
+          payload: { modelId: 123, providerId: ['../bad'], baseUrl: { evil: 'javascript:alert(1)' } }
+        },
+        {
+          key: 'openai::::keep-real-model',
+          payload: { providerId: ['../bad'], baseUrl: { evil: 'javascript:alert(1)' } }
+        },
+        {
+          key: 'openai::::keep-real-model',
+          payload: { modelId: 'keep-real-model', provider: 'bogus' }
+        },
+        {
+          key: 'openai::::keep-real-model',
+          payload: { modelId: 'keep-real-model', dialect: 'bogus' }
+        },
+        {
+          key: 'openai::::keep-real-model',
+          payload: { modelId: 'keep-real-model', baseUrl: '' }
+        }
+      ];
+      for (const badTomb of badTombstones) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 310, itemKind: 'model', itemKey: badTomb.key, deleted: true, calibratedTsMs: 730_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          badTomb.payload
+        );
+      }
+      expect(cloudState.current.itemVersions['model:openai::::keep-real-model']).toBeUndefined();
+      expect(cloudState.current.itemVersions['model:keep-real-model']).toBeUndefined();
+      expect(settings.listConfiguredModels().some((m) => m.modelId === 'keep-real-model')).toBe(true);
+
+      // 24. R13 P2-2: Remote `model` upserts with invalid optional thinking/customization fields rejected BEFORE LWW!
+      for (const [idx, badOptPatch] of [
+        { thinkingSupport: 'magic' },
+        { effectiveContextLimitCustomized: 'yes' },
+        { defaultReasoningEffort: 'turbo' },
+        { supportedReasoningEfforts: ['high', 'bogus'] },
+        { thinkingMetadataSource: 'crystal-ball' }
+      ].entries()) {
+        const mid = `bad-opt-model-${idx}`;
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 315 + idx, itemKind: 'model', itemKey: `openai::::${mid}`, calibratedTsMs: 740_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          {
+            ...baseValidModel,
+            modelId: mid,
+            ...badOptPatch
+          }
+        );
+        expect(cloudState.current.itemVersions[`model:openai::::${mid}`]).toBeUndefined();
+        expect(settings.listConfiguredModels().some((m) => m.modelId === mid)).toBe(false);
+      }
+
+      // 25. R13 P2-3: Remote `provider` write failure (locked/failing vault) MUST NOT advance `itemVersions`/`itemDigests` or drop `pendingItemOutbox`!
+      const failingVault = new LocalProviderVault({ dataDir: join(root, 'r13-fail-vault') });
+      failingVault.importSyncCredentials = async () => {
+        throw new Error('VAULT_LOCKED: simulated disk write failure');
+      };
+      pendingOutbox.set('provider:anthropic', {
+        itemKind: 'provider',
+        itemKey: 'anthropic',
+        calibratedTsMs: 700_000,
+        deviceId: cloudState.current.deviceId,
+        digest: 'local-anth-digest',
+        payload: { provider: 'anthropic', apiKey: 'sk-local-anth' },
+        deleted: false
+      });
+      await applyIncomingLwwItem(
+        { ...itemsCtx, providerVault: failingVault },
+        { seq: 325, itemKind: 'provider', itemKey: 'anthropic', calibratedTsMs: 750_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+        { provider: 'anthropic', apiKey: 'sk-remote-anth-newer' }
+      );
+      expect(cloudState.current.itemVersions['provider:anthropic']).toBeUndefined();
+      expect(cloudState.current.itemDigests['provider:anthropic']).toBeUndefined();
+      expect(pendingOutbox.has('provider:anthropic')).toBe(true);
     } finally {
       host.close();
       orch.close();

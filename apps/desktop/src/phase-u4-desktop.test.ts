@@ -2470,7 +2470,7 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(onSelectAcpReturn).toHaveBeenCalledTimes(1);
     expect(onSelectAcpReturn).toHaveBeenCalledWith('acp:claude-code', 'claude-opus-4-1');
 
-    // 10. R12 P2-3: `VaultStatusBanner` strips `VAULT_LOCKED:` / `VAULT_CORRUPT:` / `daemon` from `title` tooltip & visible copy
+    // 10. R12/R13 P2-3/P2-1: `VaultStatusBanner` strips `VAULT_LOCKED:` / `VAULT_CORRUPT:` / `daemon` / `守护进程` from `title` tooltip & visible copy
     const bannerHtml = renderToStaticMarkup(
       createElement(VaultStatusBanner, {
         locale: 'en',
@@ -2481,6 +2481,17 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     );
     expect(bannerHtml).not.toMatch(/VAULT_LOCKED:|VAULT_CORRUPT:/i);
     expect(bannerHtml).not.toMatch(/\bdaemon\b/i);
-    expect(bannerHtml).toContain('title="Keyring unavailable while background service starts"');
+    expect(bannerHtml).toContain('title="Keyring unavailable while local engine starts"');
+    const bannerZhHtml = renderToStaticMarkup(
+      createElement(VaultStatusBanner, {
+        locale: 'zh-CN',
+        vaultState: 'locked',
+        vaultError: 'VAULT_LOCKED: 守护进程无法解锁密钥环',
+        restartingDaemon: false
+      })
+    );
+    expect(bannerZhHtml).not.toContain('守护进程');
+    expect(bannerZhHtml).not.toMatch(/VAULT_LOCKED:/i);
+    expect(bannerZhHtml).toContain('title="本地引擎无法解锁密钥环"');
   });
 });

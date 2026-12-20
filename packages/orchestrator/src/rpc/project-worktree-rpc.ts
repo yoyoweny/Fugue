@@ -31,7 +31,7 @@ export interface ProjectRpcRegistrationContext {
 export function summarizeWorktreeUnsafety(safety: AgentInspectDeleteSafetyRpcResult): string {
   const parts: string[] = [];
   if (safety.uninspectable) {
-    parts.push('worktree directory or Git metadata could not be inspected safely');
+    parts.push('isolated branch workspace directory or Git metadata could not be inspected safely');
   }
   if (safety.dirtyFiles.length > 0) {
     const preview = safety.dirtyFiles.slice(0, 5).join(', ');
@@ -125,8 +125,8 @@ export async function provisionAgentGitWorktree(params: {
   ) {
     const verb =
       params.actionLabel === 'enable'
-        ? 'Cannot enable git_worktree isolation'
-        : 'Cannot switch agent to git_worktree isolation';
+        ? 'Cannot enable isolated branch workspace'
+        : 'Cannot switch agent to isolated branch workspace';
     throw new OrchestratorValidationError(
       `${verb}: workspace must be a Git repository root with at least one commit.`
     );
@@ -156,7 +156,7 @@ export async function provisionAgentGitWorktree(params: {
     }
     const detail = err instanceof Error ? err.message : String(err);
     throw new OrchestratorValidationError(
-      `Failed to provision git_worktree isolation: ${detail}`
+      `Failed to provision isolated branch workspace: ${detail}`
     );
   }
 }
@@ -182,7 +182,7 @@ export async function detachAgentWorktreeForSharedTree(params: {
     if (safety.hasUncommittedChanges || safety.unmergedCommitCount > 0) {
       const reasons: string[] = [];
       if (safety.uninspectable) {
-        reasons.push('worktree directory could not be inspected cleanly');
+        reasons.push('isolated branch workspace directory could not be inspected cleanly');
       }
       if (safety.dirtyFiles.length > 0) {
         const preview = safety.dirtyFiles.slice(0, 5).join(', ');
@@ -197,7 +197,7 @@ export async function detachAgentWorktreeForSharedTree(params: {
         );
       }
       throw new OrchestratorValidationError(
-        `Refusing to remove dirty isolated branch workspace "${agent.worktreePath}" when switching to shared workspace (${reasons.join('; ')}). Commit, merge, or stash your changes first, or retry with forceWorktreeRemoval: true to discard them.`
+        `Refusing to remove dirty isolated branch workspace "${agent.worktreePath}" when switching to shared workspace (${reasons.join('; ')}). Commit, merge, or stash your changes first, or confirm discarding local changes to proceed.`
       );
     }
   }

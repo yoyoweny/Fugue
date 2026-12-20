@@ -273,14 +273,25 @@ export function resolveAndValidateRemoteItemTarget(params: {
       };
     }
     if (parsedRaw) {
+      let resolvedScope: ResolvedModelDeletionScope = {
+        modelId: parsedRaw.modelId,
+        providerId: parsedRaw.accountId,
+        ...(parsedRaw.baseUrl ? { baseUrl: parsedRaw.baseUrl } : {})
+      };
       if (isRecord(payload)) {
+        if (payload.modelId !== undefined && typeof payload.modelId !== 'string') return null;
         const hasPayloadScope =
-          typeof payload.providerId === 'string' ||
-          typeof payload.provider === 'string' ||
-          typeof payload.baseUrl === 'string';
+          payload.providerId !== undefined ||
+          payload.provider !== undefined ||
+          payload.dialect !== undefined ||
+          payload.baseUrl !== undefined;
         if (hasPayloadScope) {
-          const fromPayload = buildPayloadModelScope(payload);
+          const fromPayload = buildPayloadModelScope({
+            ...payload,
+            ...(payload.modelId === undefined ? { modelId: parsedRaw.modelId } : {})
+          });
           if (!fromPayload || fromPayload.scopedKey !== parsedRaw.scopedKey) return null;
+          resolvedScope = fromPayload.scope;
         } else if (
           typeof payload.modelId === 'string' &&
           payload.modelId.trim() !== parsedRaw.scopedKey &&
@@ -288,21 +299,21 @@ export function resolveAndValidateRemoteItemTarget(params: {
         ) {
           return null;
         }
+      } else if (payload !== null && payload !== undefined) {
+        return null;
       }
       return {
         normalizedItemKey: parsedRaw.scopedKey,
-        modelScope: {
-          modelId: parsedRaw.modelId,
-          providerId: parsedRaw.accountId,
-          baseUrl: parsedRaw.baseUrl
-        }
+        modelScope: resolvedScope
       };
     }
     if (isRecord(payload)) {
+      if (payload.modelId !== undefined && typeof payload.modelId !== 'string') return null;
       const hasPayloadScope =
-        typeof payload.providerId === 'string' ||
-        typeof payload.provider === 'string' ||
-        typeof payload.baseUrl === 'string';
+        payload.providerId !== undefined ||
+        payload.provider !== undefined ||
+        payload.dialect !== undefined ||
+        payload.baseUrl !== undefined;
       const fromPayload = hasPayloadScope ? buildPayloadModelScope(payload) : null;
       if (fromPayload && rawKey.trim() === fromPayload.scope.modelId) {
         return { normalizedItemKey: fromPayload.scopedKey, modelScope: fromPayload.scope };

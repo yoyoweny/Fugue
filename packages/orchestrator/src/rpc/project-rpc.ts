@@ -109,7 +109,7 @@ export function registerProjectAndAgentRpcMethods(ctx: ProjectRpcRegistrationCon
           .map((item) => `${item.agentId} (${summarizeWorktreeUnsafety(item)})`)
           .join(' | ');
         throw new OrchestratorValidationError(
-          `WORKTREE_DIRTY:${JSON.stringify(payload)} — Project "${project.name}" has ${unsafeAgents.length} dirty/unmerged git worktree(s): ${summary}. Pass worktreeAction: "keep" to preserve worktrees on disk or "discard" to permanently remove them.`
+          `WORKTREE_DIRTY:${JSON.stringify(payload)} — Project "${project.name}" has ${unsafeAgents.length} dirty/unmerged isolated branch workspace(s): ${summary}. Choose "keep" to preserve them on disk or "discard" to permanently remove them.`
         );
       }
 

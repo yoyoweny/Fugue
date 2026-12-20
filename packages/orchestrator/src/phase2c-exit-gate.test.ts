@@ -728,7 +728,7 @@ describe('Phase 2C Real-Loopback Exit Gate Integration Suite', () => {
     );
     expect('error' in blockedSwitch).toBe(true);
     if ('error' in blockedSwitch) {
-      expect(blockedSwitch.error.message).toMatch(/dirty git worktree|forceWorktreeRemoval/i);
+      expect(blockedSwitch.error.message).toMatch(/dirty isolated branch workspace|forceWorktreeRemoval/i);
     }
     expect(await pathExists(worktreePath)).toBe(true);
     expect(daemon.store.getAgent(agent.agentId)?.isolationMode).toBe('git_worktree');

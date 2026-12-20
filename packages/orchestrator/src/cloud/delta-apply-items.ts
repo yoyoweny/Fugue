@@ -46,7 +46,7 @@ export interface DeltaApplyItemsContext {
   stateStore: CloudStateStore;
   pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
   onStandaloneAgentDeleted?: (agentId: string) => void | Promise<void>;
-  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
+  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
 }
 
 const IMPLEMENTED_REMOTE_ITEM_KINDS = new Set<CloudSyncItemKind>([
@@ -124,12 +124,12 @@ export async function applyIncomingLwwItem(
     if (compareLwwTimestamps(incomingStamp, pendingStamp) <= 0) {
       return;
     }
-    ctx.pendingItemOutbox.delete(composite);
   }
 
   // For `conversation_state`, delegate LWW metadata updates to `applyRemoteConversationStateItem`
   // so cross-granularity whole/section/tombstone clocks stay monotonic and never poison each other.
   if (record.itemKind === 'conversation_state') {
+    if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
     if (record.deviceId === meta.deviceId) {
       meta.itemVersions[composite] = incomingStamp;
       if (deleted) delete meta.itemDigests[composite];
@@ -140,6 +140,22 @@ export async function applyIncomingLwwItem(
     return;
   }
 
+  // For remote `provider` writes/deletes, persist to vault BEFORE advancing LWW clock or draining outbox.
+  if (record.itemKind === 'provider' && record.deviceId !== meta.deviceId) {
+    const applied = await applyRemoteProviderItem(ctx, normalizedItemKey, payload, deleted);
+    if (!applied) return;
+    if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
+    meta.itemVersions[composite] = incomingStamp;
+    if (deleted) {
+      delete meta.itemDigests[composite];
+    } else {
+      const exported = ctx.providerVault.exportSyncCredentials().accounts[normalizedItemKey];
+      meta.itemDigests[composite] = computePayloadDigest(exported ?? payload);
+    }
+    return;
+  }
+
+  if (pendingLocal) ctx.pendingItemOutbox.delete(composite);
   meta.itemVersions[composite] = incomingStamp;
   if (deleted) {
     delete meta.itemDigests[composite];
@@ -151,10 +167,6 @@ export async function applyIncomingLwwItem(
     return;
   }
 
-  if (record.itemKind === 'provider') {
-    await applyRemoteProviderItem(ctx, normalizedItemKey, payload, deleted);
-    return;
-  }
   if (record.itemKind === 'model') {
     await applyRemoteModelItem(ctx, normalizedItemKey, payload, deleted, normalizedModel, modelScope);
     return;
@@ -191,31 +203,33 @@ async function applyRemoteProviderItem(
   itemKey: string,
   payload: unknown,
   deleted: boolean
-): Promise<void> {
+): Promise<boolean> {
   const accountId = normalizeProviderId(itemKey);
-  if (!accountId) return;
+  if (!accountId) return false;
   if (deleted) {
     const existing = ctx.providerVault.resolveRawCredentialByAccountId(accountId);
     if (existing) {
-      await ctx.providerVault.clearCredential(existing.provider, accountId).catch(() => undefined);
+      try {
+        await ctx.providerVault.clearCredential(existing.provider, accountId);
+      } catch {
+        return false;
+      }
     }
-    return;
+    return true;
   }
-  if (!isRecord(payload) || typeof payload.apiKey !== 'string' || !payload.apiKey.trim()) return;
-  await ctx.providerVault
-    .importSyncCredentials({ accounts: { [accountId]: payload } })
-    .catch(() => undefined);
-  const exported = ctx.providerVault.exportSyncCredentials().accounts[accountId];
-  if (exported) {
-    ctx.stateStore.current.itemDigests[itemCompositeKey('provider', accountId)] =
-      computePayloadDigest(exported);
+  if (!isRecord(payload) || typeof payload.apiKey !== 'string' || !payload.apiKey.trim()) return false;
+  try {
+    await ctx.providerVault.importSyncCredentials({ accounts: { [accountId]: payload } });
+  } catch {
+    return false;
   }
+  return Boolean(ctx.providerVault.exportSyncCredentials().accounts[accountId]);
 }
 
 async function applyRemoteModelItem(
   ctx: DeltaApplyItemsContext,
   itemKey: string,
-  payload: unknown,
+  _payload: unknown,
   deleted: boolean,
   normalizedModel?: ProviderModelConfigItem,
   modelScope?: ResolvedModelDeletionScope
@@ -231,11 +245,14 @@ async function applyRemoteModelItem(
         ...(modelScope.baseUrl !== undefined ? { baseUrl: modelScope.baseUrl } : {})
       })
       .catch(() => undefined);
-    const bareModelPayload: ProviderModelConfigItem = {
-      ...(isRecord(payload) ? (payload as unknown as ProviderModelConfigItem) : ({} as ProviderModelConfigItem)),
-      modelId: modelScope.modelId
-    };
-    ctx.onModelConfigSynced?.(bareModelPayload, true);
+    const scopedDeletePayload = {
+      modelId: modelScope.modelId,
+      ...(modelScope.providerId !== undefined ? { providerId: modelScope.providerId } : {}),
+      ...(modelScope.provider !== undefined ? { provider: modelScope.provider } : {}),
+      ...(modelScope.dialect !== undefined ? { dialect: modelScope.dialect } : {}),
+      ...(modelScope.baseUrl !== undefined ? { baseUrl: modelScope.baseUrl } : {})
+    } as ProviderModelConfigItem;
+    await ctx.onModelConfigSynced?.(scopedDeletePayload, true);
     return;
   }
   if (!normalizedModel) return;
@@ -245,7 +262,7 @@ async function applyRemoteModelItem(
   if (saved) {
     ctx.stateStore.current.itemDigests[itemCompositeKey('model', itemKey)] =
       computePayloadDigest(saved);
-    ctx.onModelConfigSynced?.(saved, false);
+    await ctx.onModelConfigSynced?.(saved, false);
   }
 }
 

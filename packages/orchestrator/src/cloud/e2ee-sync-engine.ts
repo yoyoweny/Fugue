@@ -52,7 +52,7 @@ export interface CloudE2eeSyncEngineDeps {
   buildStatusSnapshot: () => Promise<CloudConnectionStatus>;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
-  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
+  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
 }
 
 export class CloudE2eeSyncEngine {

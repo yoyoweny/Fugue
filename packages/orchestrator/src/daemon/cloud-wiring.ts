@@ -98,13 +98,29 @@ export function createDaemonCloudConnector(params: {
     onStandaloneAgentDeleted: async (agentId: string) => {
       await params.sessionHost.cleanupAgentSession(agentId);
     },
-    onModelConfigSynced: (item, deleted) => {
+    onModelConfigSynced: async (item, deleted) => {
       if (deleted) {
-        void params.sessionHost.invalidateModelClearance(item.modelId);
+        const cleanBaseUrl = typeof item.baseUrl === 'string' ? item.baseUrl.trim() : '';
+        const hasScope =
+          item.providerId !== undefined ||
+          item.provider !== undefined ||
+          item.dialect !== undefined ||
+          cleanBaseUrl.length > 0;
+        const scopeObj = hasScope
+          ? {
+              modelId: item.modelId,
+              ...(item.providerId !== undefined ? { providerId: item.providerId } : {}),
+              ...(item.provider !== undefined ? { provider: item.provider } : {}),
+              ...(item.dialect !== undefined ? { dialect: item.dialect } : {}),
+              ...(cleanBaseUrl.length > 0 ? { baseUrl: cleanBaseUrl } : {})
+            }
+          : undefined;
+        params.modelRegistry.remove(item.modelId, scopeObj);
+        await params.sessionHost.invalidateModelClearance(item.modelId);
         return;
       }
       registerSyncedModelConfigInRegistry(params.modelRegistry, item);
-      void params.sessionHost.invalidateModelClearance(item.modelId);
+      await params.sessionHost.invalidateModelClearance(item.modelId);
     },
     ...(params.overrides.cloudFetchImpl !== undefined
       ? { fetchImpl: params.overrides.cloudFetchImpl }
