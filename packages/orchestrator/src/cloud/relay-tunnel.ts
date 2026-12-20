@@ -279,7 +279,9 @@ export class CloudRelayTunnel {
             clearTimeout(connectTimeout);
             reject(new Error('Cloud WebSocket relay connection failed or closed during handshake.'));
           }
-          this.scheduleRelayReconnect();
+          if (this.relayConnectEpoch === connectEpoch) {
+            this.scheduleRelayReconnect();
+          }
         };
 
         if (typeof ws.addEventListener === 'function') {

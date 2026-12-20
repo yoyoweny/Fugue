@@ -292,12 +292,12 @@ export async function applyIncomingConversationEvent(
     if (typeof rawPayload.conversationId !== 'string' || rawPayload.conversationId.trim() !== conversationId) return;
   }
   if (record.eventType === 'conversation.deleted') {
-    if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
     await deleteSyncedStandaloneAgent(ctx, conversationId);
+    ctx.assertActive?.();
+    ctx.stateStore.markEventAppliedInMemory(record.eventId);
     return;
   }
   if ((record.eventType !== 'message.user' && record.eventType !== 'message.assistant_result') || !isRecord(rawPayload)) return;
-  if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
   const msgPayload = rawPayload as unknown as SyncedConversationMessagePayload;
   const messageId = typeof msgPayload.messageId === 'string' && msgPayload.messageId.trim() ? msgPayload.messageId.trim() : record.eventId;
   const role: 'user' | 'assistant' = record.eventType === 'message.user' ? 'user' : 'assistant';
@@ -320,56 +320,34 @@ export async function applyIncomingConversationEvent(
     ctx.assertActive?.();
   }
   if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
+  if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
   const liveMeta = ctx.stateStore.current;
   if (!liveMeta.syncedConversationIds.includes(conversationId)) liveMeta.syncedConversationIds.push(conversationId);
 
   const currentMessages = ctx.orchestrator.store.listAgentMessages(conversationId);
   if (currentMessages.some((m) => m.id === messageId)) return;
 
-  const rawOriginEngine =
-    typeof msgPayload.originEngineType === 'string' ? msgPayload.originEngineType.trim() : undefined;
+  const rawOriginEngine = typeof msgPayload.originEngineType === 'string' ? msgPayload.originEngineType.trim() : undefined;
   const originEngineType: MessageOriginEngineType | undefined =
-    rawOriginEngine === 'direct' ||
-    (rawOriginEngine !== undefined && isValidAgentEngineType(rawOriginEngine))
-      ? (rawOriginEngine as MessageOriginEngineType)
-      : undefined;
+    rawOriginEngine === 'direct' || (rawOriginEngine !== undefined && isValidAgentEngineType(rawOriginEngine))
+      ? (rawOriginEngine as MessageOriginEngineType) : undefined;
   const originModelId =
     typeof msgPayload.originModelId === 'string' && msgPayload.originModelId.trim().length > 0
-      ? msgPayload.originModelId.trim()
-      : role === 'assistant'
-        ? modelId
-        : undefined;
-
+      ? msgPayload.originModelId.trim() : role === 'assistant' ? modelId : undefined;
   const handoffSummary = sanitizeRemoteHandoffSummary(msgPayload.handoffSummary);
-
   const newCanonical: CanonicalMessage = {
-    id: messageId,
-    role,
-    turnIndex: currentMessages.length + 1,
-    blocks: [{ type: 'text', text }],
-    createdAt: tsMs,
+    id: messageId, role, turnIndex: currentMessages.length + 1, blocks: [{ type: 'text', text }], createdAt: tsMs,
     ...(originEngineType !== undefined ? { originEngineType } : {}),
     ...(originModelId !== undefined ? { originModelId } : {}),
     ...(handoffSummary !== undefined ? { handoffSummary } : {})
   };
-
   const merged = mergeConversationMessageSorted(currentMessages, newCanonical);
   const insertedTurn = merged.find((m) => m.id === messageId)?.turnIndex ?? merged.length;
   const existingHandles = ctx.orchestrator.store.listAgentEngineHandles(conversationId);
   if (existingHandles.some((h) => h.lastSyncedTurn > 0 && insertedTurn <= h.lastSyncedTurn)) {
-    ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(
-      conversationId,
-      0,
-      ctx.stateStore.calibratedNowMs()
-    );
+    ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(conversationId, 0, ctx.stateStore.calibratedNowMs());
   }
-
-  ctx.orchestrator.store.replaceAgentMessages({
-    projectId: GENERAL_WORKSPACE_PROJECT_ID,
-    agentId: conversationId,
-    messages: merged,
-    modelId: agent.modelId
-  });
+  ctx.orchestrator.store.replaceAgentMessages({ projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: conversationId, messages: merged, modelId: agent.modelId });
   ctx.onStandaloneSessionSynced?.(conversationId, merged);
 
   const remoteRunId = `${REMOTE_SYNC_EVENT_RUN_PREFIX}${record.eventId}`;

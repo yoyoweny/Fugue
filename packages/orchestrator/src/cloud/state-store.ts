@@ -138,6 +138,9 @@ export function loadCloudMetadataSync(
           : fallbackName,
       serverUrl,
       hostRelayEnabled: parsed.hostRelayEnabled === true,
+      ...(typeof parsed.lastAccountUserId === 'string' && parsed.lastAccountUserId.trim()
+        ? { lastAccountUserId: parsed.lastAccountUserId.trim() }
+        : {}),
       ...(typeof parsed.kdfSaltBase64 === 'string' && parsed.kdfSaltBase64.trim()
         ? { kdfSaltBase64: parsed.kdfSaltBase64.trim() }
         : {}),
@@ -267,6 +270,37 @@ export class CloudStateStore {
     return true;
   }
 
+  private syncAppliedEventIdSetFromMeta(): void {
+    this.appliedEventIdSet.clear();
+    for (const id of this.meta.appliedEventIds) {
+      this.appliedEventIdSet.add(id);
+    }
+  }
+
+  private clearAccountSyncFields(target: PersistedCloudMetadata): void {
+    delete target.lastAccountUserId;
+    delete target.kdfSaltBase64;
+    delete target.keyFingerprint;
+    delete target.lastSyncedAt;
+    target.domainRevisions = {};
+    target.syncCursorSeq = 0;
+    target.itemVersions = {};
+    target.itemDigests = {};
+    target.syncedConversationIds = [];
+    target.appliedEventIds = [];
+  }
+
+  async resetAccountSyncState(options?: { shouldProceed?: () => boolean }): Promise<void> {
+    if (options?.shouldProceed && !options.shouldProceed()) {
+      return;
+    }
+    this.clearAccountSyncFields(this.meta);
+    this.appliedEventIdSet.clear();
+    await this.persistMetadata((draft) => {
+      this.clearAccountSyncFields(draft);
+    }, options);
+  }
+
   async persistMetadata(
     updater: (draft: PersistedCloudMetadata) => void,
     options?: { shouldProceed?: () => boolean }
@@ -304,6 +338,7 @@ export class CloudStateStore {
         if (this.meta.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
           this.meta.appliedEventIds = this.meta.appliedEventIds.slice(-MAX_APPLIED_EVENT_IDS);
         }
+        this.syncAppliedEventIdSetFromMeta();
         await chmod(this.filePath, 0o600);
       } finally {
         await rm(tmp, { force: true }).catch(() => undefined);

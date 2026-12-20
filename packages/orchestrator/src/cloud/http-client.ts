@@ -165,8 +165,10 @@ export class CloudHttpClient {
       if (!this.isRefreshStillValid(session, startEpoch)) {
         return session;
       }
-      await this.providerVault.setCloudSession(next);
-      return next;
+      await this.providerVault.setCloudSession(next, {
+        shouldProceed: () => this.isRefreshStillValid(session, startEpoch)
+      });
+      return this.isRefreshStillValid(next, startEpoch) ? next : session;
     } catch {
       return session;
     }

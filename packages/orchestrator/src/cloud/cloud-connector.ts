@@ -1,29 +1,12 @@
 import path from 'node:path';
 import type {
-  CloudAuthProvider,
-  CloudCompleteOAuthRpcParams,
-  CloudCompleteOAuthRpcResult,
-  CloudConnectionStatus,
-  CloudCreatePairTokenRpcResult,
-  CloudDeviceSummary,
-  CloudGetStatusRpcResult,
-  CloudLanPairingInfo,
-  CloudLogoutRpcResult,
-  CloudProxyRemoteRpcParams,
-  CloudProxyRemoteRpcResult,
-  CloudRequestEmailCodeRpcParams,
-  CloudRequestEmailCodeRpcResult,
-  CloudRevokeDeviceRpcParams,
-  CloudRevokeDeviceRpcResult,
-  CloudSetHostRelayRpcParams,
-  CloudSetHostRelayRpcResult,
-  CloudStartOAuthRpcParams,
-  CloudStartOAuthRpcResult,
-  CloudSyncNowRpcResult,
-  CloudUnlockSyncRpcParams,
-  CloudUnlockSyncRpcResult,
-  CloudVerifyEmailRpcParams,
-  CloudVerifyEmailRpcResult
+  CloudAuthProvider, CloudCompleteOAuthRpcParams, CloudCompleteOAuthRpcResult, CloudConnectionStatus,
+  CloudCreatePairTokenRpcResult, CloudDeviceSummary, CloudGetStatusRpcResult, CloudLanPairingInfo,
+  CloudLogoutRpcResult, CloudProxyRemoteRpcParams, CloudProxyRemoteRpcResult, CloudRequestEmailCodeRpcParams,
+  CloudRequestEmailCodeRpcResult, CloudRevokeDeviceRpcParams, CloudRevokeDeviceRpcResult,
+  CloudSetHostRelayRpcParams, CloudSetHostRelayRpcResult, CloudStartOAuthRpcParams, CloudStartOAuthRpcResult,
+  CloudSyncNowRpcResult, CloudUnlockSyncRpcParams, CloudUnlockSyncRpcResult,
+  CloudVerifyEmailRpcParams, CloudVerifyEmailRpcResult
 } from '@fugue/protocol';
 import { CloudAuthClient } from './auth-client.js';
 import { CloudE2eeSyncEngine } from './e2ee-sync-engine.js';
@@ -31,12 +14,8 @@ import { CloudHttpClient } from './http-client.js';
 import { CloudRelayTunnel } from './relay-tunnel.js';
 import { CloudStateStore } from './state-store.js';
 import {
-  DEFAULT_OAUTH_PROVIDERS,
-  detectHostPlatform,
-  normalizeServerUrl,
-  resolveDefaultCloudServerUrl,
-  type CloudConnectorOptions,
-  type RelayWebSocketLike
+  DEFAULT_OAUTH_PROVIDERS, detectHostPlatform, normalizeServerUrl,
+  resolveDefaultCloudServerUrl, type CloudConnectorOptions, type RelayWebSocketLike
 } from './types.js';
 
 /**
@@ -112,6 +91,7 @@ export class CloudConnector {
       stateStore: this.stateStore,
       httpClient: this.httpClient,
       isClosed: () => this.closed,
+      getAuthEpoch: () => this.authEpoch,
       setLastError: (err) => {
         this.lastError = err;
       },
@@ -139,7 +119,9 @@ export class CloudConnector {
       },
       buildSelfDeviceSummary: () => this.buildSelfDeviceSummary(),
       setRemoteDevices: (devices) => {
-        this.remoteDevices = devices;
+        if (!this.closed && this.httpClient.safeGetCloudSession()) {
+          this.remoteDevices = devices;
+        }
       },
       handleSyncDeltaFrame: (frame) => this.syncEngine.handleIncomingSyncDeltaFrame(frame),
       onRemoteRelayEvent: options.onRemoteRelayEvent,
@@ -159,6 +141,12 @@ export class CloudConnector {
         this.lastError = err;
       },
       resetDeltaSupport: () => this.syncEngine.resetDeltaSupport(),
+      clearOutboxOnLogin: () => this.syncEngine.clearOutboxOnLogin(),
+      onAccountSwitched: () => {
+        this.relayTunnel.clearDemandAndDisconnect();
+        this.syncEngine.clearOnLogout();
+        this.remoteDevices = [];
+      },
       refreshRemoteDevicesBestEffort: () => this.refreshRemoteDevicesBestEffort(),
       removeRemoteDeviceLocally: (deviceId) => {
         this.remoteDevices = this.remoteDevices.filter((dev) => dev.deviceId !== deviceId);
@@ -188,45 +176,15 @@ export class CloudConnector {
     }
   }
 
-  setLocalRpcDispatcher(
-    dispatcher: (method: string, params: Record<string, unknown>) => Promise<unknown>
-  ): void {
-    this.dispatchLocalRpcFn = dispatcher;
-  }
-
-  setLanPairingInfoProvider(
-    provider: (deviceName: string) => CloudLanPairingInfo | undefined
-  ): void {
-    this.getLanPairingInfoFn = provider;
-  }
-
-  getDeviceId(): string {
-    return this.stateStore.getDeviceId();
-  }
-
-  getDeviceName(): string {
-    return this.stateStore.getDeviceName();
-  }
-
-  isHostRelayEnabled(): boolean {
-    return this.stateStore.isHostRelayEnabled();
-  }
-
-  getClockOffsetMs(): number {
-    return this.stateStore.getClockOffsetMs();
-  }
-
-  calibratedNowMs(): number {
-    return this.stateStore.calibratedNowMs();
-  }
-
-  async calibrateClock(serverUrl?: string): Promise<number> {
-    return this.httpClient.calibrateClock(serverUrl);
-  }
-
-  getPendingOutboxCount(): number {
-    return this.syncEngine.getPendingOutboxCount();
-  }
+  setLocalRpcDispatcher(dispatcher: (method: string, params: Record<string, unknown>) => Promise<unknown>): void { this.dispatchLocalRpcFn = dispatcher; }
+  setLanPairingInfoProvider(provider: (deviceName: string) => CloudLanPairingInfo | undefined): void { this.getLanPairingInfoFn = provider; }
+  getDeviceId(): string { return this.stateStore.getDeviceId(); }
+  getDeviceName(): string { return this.stateStore.getDeviceName(); }
+  isHostRelayEnabled(): boolean { return this.stateStore.isHostRelayEnabled(); }
+  getClockOffsetMs(): number { return this.stateStore.getClockOffsetMs(); }
+  calibratedNowMs(): number { return this.stateStore.calibratedNowMs(); }
+  async calibrateClock(serverUrl?: string): Promise<number> { return this.httpClient.calibrateClock(serverUrl); }
+  getPendingOutboxCount(): number { return this.syncEngine.getPendingOutboxCount(); }
 
   private async buildSelfDeviceSummary(): Promise<CloudDeviceSummary> {
     const engines = (await this.getDeviceEnginesFn?.()) ?? [];
@@ -286,7 +244,18 @@ export class CloudConnector {
   }
 
   private async refreshRemoteDevicesBestEffort(): Promise<void> {
+    if (this.closed) return;
+    const startEpoch = this.authEpoch;
+    const startUserId = this.httpClient.safeGetCloudSession()?.user.userId;
+    if (!startUserId) return;
     const fetched = await this.httpClient.fetchRemoteDevicesBestEffort();
+    if (
+      this.closed ||
+      this.authEpoch !== startEpoch ||
+      this.httpClient.safeGetCloudSession()?.user.userId !== startUserId
+    ) {
+      return;
+    }
     if (fetched) {
       this.remoteDevices = fetched;
     }
@@ -352,13 +321,27 @@ export class CloudConnector {
       }
     });
 
+    const startEpoch = this.authEpoch;
     const session = this.httpClient.safeGetCloudSession();
-    if (session) {
+    const startUserId = session?.user.userId;
+    if (session && !this.closed) {
       if (this.stateStore.isHostRelayEnabled()) {
         await this.relayTunnel.ensureRelayConnected().catch((err) => {
-          this.lastError = err instanceof Error ? err.message : String(err);
+          if (
+            !this.closed &&
+            this.authEpoch === startEpoch &&
+            this.httpClient.safeGetCloudSession()?.user.userId === startUserId
+          ) {
+            this.lastError = err instanceof Error ? err.message : String(err);
+          }
         });
-        await this.relayTunnel.sendRelayHello();
+        if (
+          !this.closed &&
+          this.authEpoch === startEpoch &&
+          this.httpClient.safeGetCloudSession()?.user.userId === startUserId
+        ) {
+          await this.relayTunnel.sendRelayHello();
+        }
       } else if (this.relayTunnel.isConnected()) {
         if (this.relayTunnel.hasClientDemand() || this.syncEngine.isUnlocked()) {
           await this.relayTunnel.sendRelayHello();

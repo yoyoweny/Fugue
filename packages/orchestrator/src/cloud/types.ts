@@ -142,6 +142,7 @@ export interface PersistedCloudMetadata {
   deviceName: string;
   serverUrl: string;
   hostRelayEnabled: boolean;
+  lastAccountUserId?: string;
   kdfSaltBase64?: string;
   keyFingerprint?: string;
   lastSyncedAt?: number;

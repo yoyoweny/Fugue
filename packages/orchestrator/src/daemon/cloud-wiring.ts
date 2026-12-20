@@ -105,7 +105,7 @@ export function createDaemonCloudConnector(params: {
     },
     onStandaloneAgentConfigSynced: async ({ agentId, prevModelId, nextModelId, reasoningEffort }) => {
       if (prevModelId !== nextModelId) {
-        params.sessionHost.clearAgentModelProfile(agentId);
+        await params.sessionHost.clearAgentModelProfile(agentId);
         await params.sessionHost.onAgentModelChanged(agentId, prevModelId, nextModelId);
       }
       params.sessionHost.setAgentReasoningEffort(

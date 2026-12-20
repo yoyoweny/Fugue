@@ -47,6 +47,7 @@ export interface DeltaLocalDiffContext {
   isAgentRunActive?: (agentId: string) => boolean;
   stateStore: CloudStateStore;
   outbox: DeltaOutboxBuffers;
+  assertActive?: () => void;
 }
 
 export function stageItemIfChanged(
@@ -117,6 +118,7 @@ export function stageConversationEvent(
 }
 
 export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promise<void> {
+  ctx.assertActive?.();
   const { orchestrator, providerVault, runtimeSettings, skillsManager, stateStore, outbox } = ctx;
 
   // 1. Providers (skip diffing/tombstones when vault is locked or corrupt to prevent wiping cloud credentials)
@@ -173,13 +175,17 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
 
   // 4. Skills & Memory
   if (skillsManager) {
+    ctx.assertActive?.();
     const listed = await skillsManager.listSkills({ scope: 'global' });
+    ctx.assertActive?.();
     const currentSkillKeys = new Set<string>();
     for (const summary of listed.skills) {
+      ctx.assertActive?.();
       const detail = await skillsManager
         .getSkill({ id: summary.id })
         .then((r) => r.skill)
         .catch(() => undefined);
+      ctx.assertActive?.();
       if (detail) {
         currentSkillKeys.add(detail.slug);
         stageItemIfChanged(stateStore, outbox, 'skill', detail.slug, {
@@ -191,6 +197,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         });
       }
     }
+    ctx.assertActive?.();
     for (const composite of Object.keys(stateStore.current.itemDigests)) {
       if (composite.startsWith('skill:')) {
         const slug = composite.slice('skill:'.length);
@@ -206,11 +213,14 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
   }
 
   // 5. Standalone Conversations, StateCards, Plans & Stripped Messages (`__general__`)
+  ctx.assertActive?.();
   const generalWorkspaceRoot = orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)?.workspaceRoot;
   const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
+  ctx.assertActive?.();
   const standaloneAgents = orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
   const activeConvIds = new Set<string>();
   for (const agent of standaloneAgents) {
+    ctx.assertActive?.();
     activeConvIds.add(agent.agentId);
     if (!stateStore.current.syncedConversationIds.includes(agent.agentId)) {
       stateStore.current.syncedConversationIds.push(agent.agentId);
@@ -243,6 +253,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         agent.agentId,
         () => ctx.anchors!.loadStateCard!(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId)
       ).catch(() => undefined);
+      ctx.assertActive?.();
       if (rawCard) {
         const sanitizedCard = sanitizeStateCardForCloudWithAudit(
           rawCard,

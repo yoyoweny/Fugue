@@ -199,30 +199,38 @@ export async function applyRemoteConversationStateItem(
         const curMeta = ctx.stateStore.current;
         let merged = existing ?? emptyAnchoredStateCard();
         let keptNewerSection = false;
+        const clearedSections: StateCardSectionName[] = [];
         for (const sec of ALL_STATE_CARD_SECTIONS) {
           const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
           const secStamp = curMeta.itemVersions[secKey];
           if (secStamp && compareLwwTimestamps(stamp, secStamp) <= 0) { keptNewerSection = true; continue; }
           merged = clearCardSection(merged, sec);
           if (sec === 'focus') delete merged.topicCue;
-          curMeta.itemVersions[secKey] = stamp;
-          delete curMeta.itemDigests[secKey];
+          clearedSections.push(sec);
         }
-        const prevWhole = curMeta.itemVersions[wholeComposite];
-        if (!prevWhole || compareLwwTimestamps(stamp, prevWhole) > 0) curMeta.itemVersions[wholeComposite] = stamp;
+        let persistedNormalized: AnchoredStateCard | undefined;
         if (keptNewerSection && existing) {
           const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
           ctx.assertActive?.();
-          const normalized = sanitizeStateCardForCloudSync(merged, generalProj.workspaceRoot, clearance);
-          await ctx.anchors!.saveStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId, normalized);
+          persistedNormalized = sanitizeStateCardForCloudSync(merged, generalProj.workspaceRoot, clearance);
+          await ctx.anchors!.saveStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId, persistedNormalized);
           ctx.assertActive?.();
-          ctx.stateStore.current.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
+        } else if (ctx.anchors?.deleteStateCard) {
+          await ctx.anchors.deleteStateCard(GENERAL_WORKSPACE_PROJECT_ID, conversationId).catch(() => undefined);
+          ctx.assertActive?.();
+        }
+        const postMeta = ctx.stateStore.current;
+        for (const sec of clearedSections) {
+          const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
+          postMeta.itemVersions[secKey] = stamp;
+          delete postMeta.itemDigests[secKey];
+        }
+        const prevWhole = postMeta.itemVersions[wholeComposite];
+        if (!prevWhole || compareLwwTimestamps(stamp, prevWhole) > 0) postMeta.itemVersions[wholeComposite] = stamp;
+        if (persistedNormalized) {
+          postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: persistedNormalized });
         } else {
-          if (ctx.anchors?.deleteStateCard) {
-            await ctx.anchors.deleteStateCard(GENERAL_WORKSPACE_PROJECT_ID, conversationId).catch(() => undefined);
-            ctx.assertActive?.();
-          }
-          delete ctx.stateStore.current.itemDigests[wholeComposite];
+          delete postMeta.itemDigests[wholeComposite];
         }
         return;
       }

@@ -59,6 +59,7 @@ import {
   encryptE2eeEnvelope,
   stripCanonicalMessagesForSync
 } from './cloud/e2ee-helpers.js';
+import { CloudConnector } from './cloud/cloud-connector.js';
 import { CloudE2eeSyncEngine } from './cloud/e2ee-sync-engine.js';
 import { CloudHttpClient } from './cloud/http-client.js';
 import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
@@ -6539,6 +6540,8 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         });
         p11Host.setAgentReasoningEffort(saR14.agentId, 'high');
         let warmTerminated = false;
+        let resolveWarmExit!: () => void;
+        const warmWaitExit = new Promise<void>((r) => { resolveWarmExit = r; });
         p11Pool.registerActive({
           agentId: saR14.agentId,
           engineType: 'acp:claude-code',
@@ -6546,8 +6549,8 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           launcherKey: 'claude-code',
           transport: {
             setIncomingHandler: () => {},
-            terminateGracefully: () => { warmTerminated = true; },
-            waitExit: Promise.resolve(),
+            terminateGracefully: () => { warmTerminated = true; resolveWarmExit(); },
+            waitExit: warmWaitExit,
             isExited: () => warmTerminated
           } as unknown as Parameters<AcpProcessPool['registerActive']>[0]['transport']
         });
@@ -9992,9 +9995,9 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
                 events: []
               } as unknown as T;
             }
-            // logoutOnPull
+            // logoutOnPull: use real atomic `resetAccountSyncState()` instead of manual field resets
             r28Engine.clearOnLogout();
-            await r28State.persistMetadata((d) => { d.syncCursorSeq = 0; });
+            await r28State.resetAccountSyncState();
             return {
               latestSeq: 55,
               hasMore: false,
@@ -10660,12 +10663,8 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(persistedRaceJson.itemVersions['preference:general']?.calibratedTsMs).toBe(1_342_100);
       expect(persistedRaceJson.itemDigests['preference:general']).toBeTruthy();
 
-      // 50d (P1-3): Queued `persistDeltaSyncMetadata()` blocked behind a logout metadata reset is skipped cleanly & never overwrites cleared `cloud-state.json`!
-      const clearMetaP = r29RaceState.persistMetadata((d) => {
-        d.syncCursorSeq = 0;
-        delete d.kdfSaltBase64;
-        delete d.keyFingerprint;
-      });
+      // 50d (P1-3): Queued `persistDeltaSyncMetadata()` blocked behind real `resetAccountSyncState()` is skipped cleanly & never overwrites cleared `cloud-state.json`!
+      const clearMetaP = r29RaceState.resetAccountSyncState();
       const queuedSyncPersistP = (r29RaceEngine as unknown as { persistDeltaSyncMetadata(): Promise<void> }).persistDeltaSyncMetadata();
       // Immediately log out BEFORE the queued `persistDeltaSyncMetadata` executes!
       r29RaceEngine.clearOnLogout();
@@ -10797,6 +10796,683 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(r29LegSettings.getGeneralPreferences().customInstructions).not.toBe('NEVER_APPLY_SECOND_DOMAIN');
       expect(r29LegPostCount).toBe(0);
       expect(r29LegState.current.lastSyncedAt).toBeUndefined();
+
+      // ────────────────────────────────────────────────────────────────────────
+      // 51. Phase U4 Blind Audit Round 30 Closure (P0-1, P1-1..P1-6, P2-1..P2-2)
+      // ────────────────────────────────────────────────────────────────────────
+      const makeSessionPayload = (userId: string, email: string, tokenSuffix: string) => ({
+        accessToken: `tok-${tokenSuffix}`,
+        refreshToken: `ref-${tokenSuffix}`,
+        expiresAt: 9_999_999_999_000,
+        user: {
+          userId,
+          email,
+          displayName: `User ${userId}`,
+          providers: ['email' as const],
+          createdAt: 1_350_000
+        }
+      });
+
+      // 51a (P0-1): `LocalProviderVault.clearCloudSession()` ALWAYS serializes through `mutateVault` AND `setCloudSession` obeys `shouldProceed` -> zero session resurrection in memory OR on disk!
+      const r30VaultDir = join(root, 'r30-vault-race');
+      await mkdir(r30VaultDir, { recursive: true });
+      const r30Vault = new LocalProviderVault({ dataDir: r30VaultDir });
+      // Case 1: `setCloudSession` queued behind an active vault write; `clearCloudSession()` called while `this.vault.cloudSession` is still `undefined` must NOT short-circuit and MUST clear the session after `setCloudSession`!
+      const r30SlowCredP = r30Vault.setCredential({ provider: 'openai-compat', apiKey: 'sk-r30-slow-blocker' });
+      const r30SetSessP = r30Vault.setCloudSession({
+        ...makeSessionPayload('u-r30-race', 'race@example.test', 'race1'),
+        serverUrl: 'https://cloud.example.test'
+      });
+      expect(r30Vault.getCloudSession()).toBeUndefined(); // Still undefined synchronously!
+      const r30ClearSessP = r30Vault.clearCloudSession();
+      await Promise.all([r30SlowCredP, r30SetSessP, r30ClearSessP]);
+      expect(r30Vault.getCloudSession()).toBeUndefined();
+      expect(new LocalProviderVault({ dataDir: r30VaultDir }).getCloudSession()).toBeUndefined();
+
+      // Case 2: `setCloudSession` with `shouldProceed` flipping false mid-queue skips writing completely
+      let r30AllowWrite = true;
+      const r30SlowCred2P = r30Vault.setCredential({ provider: 'anthropic', apiKey: 'sk-ant-r30-blocker2' });
+      const r30GuardedSetP = r30Vault.setCloudSession(
+        {
+          ...makeSessionPayload('u-r30-aborted', 'aborted@example.test', 'aborted'),
+          serverUrl: 'https://cloud.example.test'
+        },
+        { shouldProceed: () => r30AllowWrite }
+      );
+      r30AllowWrite = false;
+      await Promise.all([r30SlowCred2P, r30GuardedSetP]);
+      expect(r30Vault.getCloudSession()).toBeUndefined();
+      expect(new LocalProviderVault({ dataDir: r30VaultDir }).getCloudSession()).toBeUndefined();
+
+      // Case 3: Real `CloudConnector.verifyEmail()` racing against `connector.logout()` -> rejects `CLOUD_AUTH_ABORTED` and persists ZERO cloudSession to disk!
+      const r30RaceConnDir = join(root, 'r30-conn-login-logout');
+      await mkdir(r30RaceConnDir, { recursive: true });
+      const r30RaceVault = new LocalProviderVault({ dataDir: r30RaceConnDir });
+      let resolveR30Verify!: (res: { ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }) => void;
+      const r30VerifyDeferred = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }>((res) => { resolveR30Verify = res; });
+      const r30RaceConn = new CloudConnector({
+        dataDir: r30RaceConnDir,
+        orchestrator: orch,
+        providerVault: r30RaceVault,
+        defaultServerUrl: 'https://cloud.example.test',
+        now: () => 1_350_100,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/v1/auth/email/verify')) return r30VerifyDeferred;
+          return { ok: true, status: 200, json: async () => ({ serverTimeMs: 1_350_100, devices: [] }), text: async () => '{}' };
+        }
+      });
+      const r30InFlightVerify = r30RaceConn.verifyEmail({ email: 'race@example.test', code: '123456' });
+      const r30LogoutDuringVerify = r30RaceConn.logout();
+      resolveR30Verify({
+        ok: true,
+        status: 200,
+        json: async () => makeSessionPayload('u-r30-never', 'race@example.test', 'never'),
+        text: async () => '{}'
+      });
+      await expect(r30InFlightVerify).rejects.toThrow(/CLOUD_AUTH_ABORTED/);
+      await r30LogoutDuringVerify;
+      expect(r30RaceVault.getCloudSession()).toBeUndefined();
+      expect(new LocalProviderVault({ dataDir: r30RaceConnDir }).getCloudSession()).toBeUndefined();
+      r30RaceConn.close();
+
+      // 51b (P1-1 & P2-2): Real `CloudConnector.logout()` atomically wipes ALL account-scoped metadata on disk & in memory;
+      // direct Account A -> Account B switch WITHOUT `logout()` also wipes Account A's cursor/salt/outbox so Account B pulls from `afterSeq=0`!
+      const r30SwitchDir = join(root, 'r30-account-switch');
+      await mkdir(r30SwitchDir, { recursive: true });
+      const r30SwitchVault = new LocalProviderVault({ dataDir: r30SwitchDir });
+      const r30SwitchSettings = new RuntimeSettingsStore({ dataDir: r30SwitchDir, filePath: 'settings.json' });
+      const r30SwitchStatePath = join(r30SwitchDir, 'cloud-state.json');
+      const r30KeyA = await deriveE2eeKey('r30-pass-A');
+      const r30KeyB = await deriveE2eeKey('r30-pass-B');
+      const r30PulledAfterSeqs: Array<{ userId: string; afterSeq: string }> = [];
+      let r30ActiveServerUser = 'u-r30-A';
+      const r30SwitchConn = new CloudConnector({
+        dataDir: r30SwitchDir,
+        orchestrator: orch,
+        providerVault: r30SwitchVault,
+        runtimeSettings: r30SwitchSettings,
+        defaultServerUrl: 'https://cloud.example.test',
+        now: () => 1_351_000,
+        webSocketFactory: () => ({ readyState: 3, send: () => {}, close: () => {} }),
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith('/v1/auth/email/verify')) {
+            const parsed = JSON.parse(String(init?.body ?? '{}')) as { email?: string };
+            const isB = parsed.email?.includes('userb');
+            r30ActiveServerUser = isB ? 'u-r30-B' : 'u-r30-A';
+            return {
+              ok: true,
+              status: 200,
+              json: async () => makeSessionPayload(r30ActiveServerUser, parsed.email ?? 'usera@example.test', r30ActiveServerUser),
+              text: async () => '{}'
+            };
+          }
+          if (url.endsWith('/v1/health') || url.endsWith('/v1/time')) {
+            return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 1_351_000 }), text: async () => '{}' };
+          }
+          if (url.endsWith('/v1/devices')) {
+            return { ok: true, status: 200, json: async () => ({ devices: [] }), text: async () => '{}' };
+          }
+          if (url.endsWith('/v1/auth/logout')) {
+            return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '{}' };
+          }
+          if (url.includes('/v1/delta/pull')) {
+            const afterSeq = new URL(url).searchParams.get('afterSeq') ?? '0';
+            r30PulledAfterSeqs.push({ userId: r30ActiveServerUser, afterSeq });
+            if (r30ActiveServerUser === 'u-r30-A' && afterSeq === '0') {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  latestSeq: 500,
+                  hasMore: false,
+                  items: [
+                    {
+                      seq: 499,
+                      itemKind: 'preference',
+                      itemKey: 'general',
+                      calibratedTsMs: 1_351_100,
+                      deviceId: 'dev-remote-A',
+                      envelope: encryptE2eeEnvelope({
+                        payload: { generalPreferences: { customInstructions: 'ACCOUNT_A_PREF' } },
+                        key: r30KeyA.key,
+                        kdfSaltBase64: r30KeyA.kdfSaltBase64,
+                        keyFingerprint: r30KeyA.keyFingerprint,
+                        revision: 1,
+                        deviceId: 'dev-remote-A',
+                        now: 1_351_100
+                      })
+                    }
+                  ],
+                  events: [
+                    {
+                      seq: 500,
+                      eventId: 'evt-r30-A-1',
+                      conversationId: 'conv-r30-A',
+                      eventType: 'conversation.deleted',
+                      calibratedTsMs: 1_351_200,
+                      deviceId: 'dev-remote-A',
+                      envelope: encryptE2eeEnvelope({
+                        payload: { conversationId: 'conv-r30-A', calibratedTsMs: 1_351_200 },
+                        key: r30KeyA.key,
+                        kdfSaltBase64: r30KeyA.kdfSaltBase64,
+                        keyFingerprint: r30KeyA.keyFingerprint,
+                        revision: 1,
+                        deviceId: 'dev-remote-A',
+                        now: 1_351_200
+                      })
+                    }
+                  ]
+                }),
+                text: async () => '{}'
+              };
+            }
+            if (r30ActiveServerUser === 'u-r30-B' && afterSeq === '0') {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  latestSeq: 7,
+                  hasMore: false,
+                  items: [
+                    {
+                      seq: 7,
+                      itemKind: 'preference',
+                      itemKey: 'general',
+                      calibratedTsMs: 1_351_500,
+                      deviceId: 'dev-remote-B',
+                      envelope: encryptE2eeEnvelope({
+                        payload: { generalPreferences: { customInstructions: 'ACCOUNT_B_PREF' } },
+                        key: r30KeyB.key,
+                        kdfSaltBase64: r30KeyB.kdfSaltBase64,
+                        keyFingerprint: r30KeyB.keyFingerprint,
+                        revision: 1,
+                        deviceId: 'dev-remote-B',
+                        now: 1_351_500
+                      })
+                    }
+                  ],
+                  events: []
+                }),
+                text: async () => '{}'
+              };
+            }
+            return { ok: true, status: 200, json: async () => ({ latestSeq: Number(afterSeq), hasMore: false, items: [], events: [] }), text: async () => '{}' };
+          }
+          if (url.endsWith('/v1/delta/push')) {
+            return { ok: true, status: 200, json: async () => ({ latestSeq: 500, itemAcks: [], eventAcks: [] }), text: async () => '{}' };
+          }
+          throw new Error(`Unexpected R30 URL: ${url}`);
+        }
+      });
+
+      await r30SwitchConn.verifyEmail({ email: 'usera@example.test', code: '111111' });
+      const unlockARes = await r30SwitchConn.unlockSync({ passphrase: 'r30-pass-A' });
+      expect(unlockARes.status.syncCursorSeq).toBe(500);
+      expect(r30SwitchSettings.getGeneralPreferences().customInstructions).toBe('ACCOUNT_A_PREF');
+      const diskBeforeLogout = JSON.parse(await readFile(r30SwitchStatePath, 'utf8'));
+      expect(diskBeforeLogout.lastAccountUserId).toBe('u-r30-A');
+      expect(diskBeforeLogout.syncCursorSeq).toBe(500);
+      expect(diskBeforeLogout.appliedEventIds).toContain('evt-r30-A-1');
+      expect(Object.keys(diskBeforeLogout.itemVersions).length).toBeGreaterThan(0);
+
+      // Real `logout()` clears ALL account-scoped metadata in memory AND on disk!
+      const logoutARes = await r30SwitchConn.logout();
+      expect(logoutARes.status.loggedIn).toBe(false);
+      expect(logoutARes.status.syncCursorSeq).toBe(0);
+      expect(logoutARes.status.keyFingerprint).toBeUndefined();
+      expect(logoutARes.status.lastSyncedAt).toBeUndefined();
+      const diskAfterLogout = JSON.parse(await readFile(r30SwitchStatePath, 'utf8'));
+      expect(diskAfterLogout.lastAccountUserId).toBeUndefined();
+      expect(diskAfterLogout.syncCursorSeq).toBe(0);
+      expect(diskAfterLogout.kdfSaltBase64).toBeUndefined();
+      expect(diskAfterLogout.keyFingerprint).toBeUndefined();
+      expect(diskAfterLogout.lastSyncedAt).toBeUndefined();
+      expect(diskAfterLogout.domainRevisions).toEqual({});
+      expect(diskAfterLogout.itemVersions).toEqual({});
+      expect(diskAfterLogout.itemDigests).toEqual({});
+      expect(diskAfterLogout.syncedConversationIds).toEqual([]);
+      expect(diskAfterLogout.appliedEventIds).toEqual([]);
+
+      // Direct switch Account A -> Account B WITHOUT `logout()` also wipes Account A state & outbox!
+      await r30SwitchConn.verifyEmail({ email: 'usera@example.test', code: '111111' });
+      await r30SwitchConn.unlockSync({ passphrase: 'r30-pass-A' });
+      expect((await r30SwitchConn.getStatus()).status.syncCursorSeq).toBe(500);
+      r30PulledAfterSeqs.length = 0;
+      await r30SwitchConn.verifyEmail({ email: 'userb@example.test', code: '222222' });
+      const postSwitchDisk = JSON.parse(await readFile(r30SwitchStatePath, 'utf8'));
+      expect(postSwitchDisk.lastAccountUserId).toBe('u-r30-B');
+      expect(postSwitchDisk.syncCursorSeq).toBe(0);
+      expect(postSwitchDisk.kdfSaltBase64).toBeUndefined();
+      expect(postSwitchDisk.appliedEventIds).toEqual([]);
+      const unlockBRes = await r30SwitchConn.unlockSync({ passphrase: 'r30-pass-B' });
+      expect(r30PulledAfterSeqs[0]).toEqual({ userId: 'u-r30-B', afterSeq: '0' });
+      expect(unlockBRes.status.syncCursorSeq).toBe(7);
+      expect(r30SwitchSettings.getGeneralPreferences().customInstructions).toBe('ACCOUNT_B_PREF');
+      r30SwitchConn.close();
+
+      // P2-2: `CloudStateStore.persistMetadata` always re-syncs `appliedEventIdSet` with `meta.appliedEventIds`
+      const r30P22Store = new CloudStateStore(join(r30SwitchDir, 'p22-state.json'), 'https://cloud.example.test', () => 1_351_900);
+      r30P22Store.markEventAppliedInMemory('evt-p22-1');
+      expect(r30P22Store.hasAppliedEventId('evt-p22-1')).toBe(true);
+      await r30P22Store.persistMetadata((draft) => {
+        draft.appliedEventIds = ['evt-p22-2'];
+      });
+      expect(r30P22Store.hasAppliedEventId('evt-p22-1')).toBe(false);
+      expect(r30P22Store.hasAppliedEventId('evt-p22-2')).toBe(true);
+
+      // 51c (P1-2): Post-write commit guards for non-provider items, conversation events & whole-card tombstones!
+      const r30P12Dir = join(root, 'r30-p12-post-write');
+      await mkdir(r30P12Dir, { recursive: true });
+      const r30P12Vault = new LocalProviderVault({ dataDir: r30P12Dir });
+      const r30P12Settings = new RuntimeSettingsStore({ dataDir: r30P12Dir, filePath: 'settings.json' });
+      const r30P12State = new CloudStateStore(join(r30P12Dir, 'cloud-state.json'), 'https://cloud.example.test', () => 1_352_000);
+      const r30P12Key = await deriveE2eeKey('r30-p12-pass');
+      const encP12 = (payload: unknown, ts: number) =>
+        encryptE2eeEnvelope({
+          payload,
+          key: r30P12Key.key,
+          kdfSaltBase64: r30P12Key.kdfSaltBase64,
+          keyFingerprint: r30P12Key.keyFingerprint,
+          revision: 1,
+          deviceId: 'dev-remote-p12',
+          now: ts
+        });
+
+      // 51c-1: Non-provider item (`preference:general`) closed mid-`updateGeneralPreferences` does NOT pollute `itemVersions` or `itemDigests`
+      let r30P12Closed = false;
+      const origUpdatePref = r30P12Settings.updateGeneralPreferences.bind(r30P12Settings);
+      r30P12Settings.updateGeneralPreferences = async (patch) => {
+        const res = await origUpdatePref(patch);
+        r30P12Closed = true;
+        return res;
+      };
+      await expect(
+        decryptAndApplyDeltaBatch(
+          {
+            isClosed: () => r30P12Closed,
+            getUnlockedE2ee: () => ({ passphrase: 'r30-p12-pass', ...r30P12Key }),
+            setUnlockedE2ee: () => {},
+            applyItemsCtx: { orchestrator: orch, providerVault: r30P12Vault, runtimeSettings: r30P12Settings, stateStore: r30P12State, pendingItemOutbox: new Map() },
+            applyEventsCtx: { orchestrator: orch, stateStore: r30P12State }
+          },
+          [{ seq: 1, itemKind: 'preference', itemKey: 'general', calibratedTsMs: 1_352_100, deviceId: 'dev-remote-p12', envelope: encP12({ generalPreferences: { customInstructions: 'MID_WRITE_CLOSE' } }, 1_352_100) }],
+          []
+        )
+      ).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r30P12State.current.itemVersions['preference:general']).toBeUndefined();
+      expect(r30P12State.current.itemDigests['preference:general']).toBeUndefined();
+
+      // 51c-2: Conversation event (`message.user` creating new agent) closed mid-`createAgent` does NOT mark `eventId` applied
+      r30P12Closed = false;
+      const r30EvtOrch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      try {
+        await r30EvtOrch.ensureGeneralWorkspace(generalWs);
+        const origCreateAgent = r30EvtOrch.createAgent.bind(r30EvtOrch);
+        r30EvtOrch.createAgent = async (params) => {
+          const created = await origCreateAgent(params);
+          r30P12Closed = true;
+          return created;
+        };
+        await expect(
+          decryptAndApplyDeltaBatch(
+            {
+              isClosed: () => r30P12Closed,
+              getUnlockedE2ee: () => ({ passphrase: 'r30-p12-pass', ...r30P12Key }),
+              setUnlockedE2ee: () => {},
+              applyItemsCtx: { orchestrator: r30EvtOrch, providerVault: r30P12Vault, stateStore: r30P12State, pendingItemOutbox: new Map() },
+              applyEventsCtx: { orchestrator: r30EvtOrch, stateStore: r30P12State }
+            },
+            [],
+            [{
+              seq: 2,
+              eventId: 'evt-r30-p12-uncommitted',
+              conversationId: 'conv-r30-p12-new',
+              eventType: 'message.user',
+              calibratedTsMs: 1_352_200,
+              deviceId: 'dev-remote-p12',
+              envelope: encP12({ messageId: 'evt-r30-p12-uncommitted', conversationId: 'conv-r30-p12-new', role: 'user', text: 'hi', calibratedTsMs: 1_352_200 }, 1_352_200)
+            }]
+          )
+        ).rejects.toThrow(/CLOUD_CLOSED/);
+        expect(r30P12State.hasAppliedEventId('evt-r30-p12-uncommitted')).toBe(false);
+        expect(r30P12State.current.appliedEventIds).not.toContain('evt-r30-p12-uncommitted');
+
+        // 51c-3: Whole-card tombstone closed mid-`deleteStateCard` leaves section & whole-card `itemVersions` unmutated
+        r30P12Closed = false;
+        const r30CardAgent = await origCreateAgent({ projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: 'CardTomb', modelId: 'gpt-4.1', engineType: 'native' });
+        const r30SectionKey = `conversation_state:card:${r30CardAgent.agentId}:focus`;
+        r30P12State.current.itemVersions[r30SectionKey] = { calibratedTsMs: 1_352_050, deviceId: 'dev-local' };
+        await expect(
+          decryptAndApplyDeltaBatch(
+            {
+              isClosed: () => r30P12Closed,
+              getUnlockedE2ee: () => ({ passphrase: 'r30-p12-pass', ...r30P12Key }),
+              setUnlockedE2ee: () => {},
+              applyItemsCtx: {
+                orchestrator: r30EvtOrch,
+                providerVault: r30P12Vault,
+                stateStore: r30P12State,
+                pendingItemOutbox: new Map(),
+                anchors: {
+                  loadStateCard: async () => undefined,
+                  saveStateCard: async () => {},
+                  deleteStateCard: async () => { r30P12Closed = true; }
+                }
+              },
+              applyEventsCtx: { orchestrator: r30EvtOrch, stateStore: r30P12State }
+            },
+            [{
+              seq: 3,
+              itemKind: 'conversation_state',
+              itemKey: `card:${r30CardAgent.agentId}`,
+              calibratedTsMs: 1_352_300,
+              deviceId: 'dev-remote-p12',
+              deleted: true,
+              envelope: encP12({ conversationId: r30CardAgent.agentId, deleted: true }, 1_352_300)
+            }],
+            []
+          )
+        ).rejects.toThrow(/CLOUD_CLOSED/);
+        expect(r30P12State.current.itemVersions[r30SectionKey]?.calibratedTsMs).toBe(1_352_050);
+        expect(r30P12State.current.itemVersions[`conversation_state:card:${r30CardAgent.agentId}`]).toBeUndefined();
+      } finally {
+        r30EvtOrch.close();
+      }
+
+      // 51d (P1-3): `enqueueLocalStateDiffs()` checks `assertActive` after `listSkills` and after `withStateCardLock` -> aborts cleanly with 0 stale outbox writes!
+      const r30P13Dir = join(root, 'r30-p13-diff-abort');
+      await mkdir(r30P13Dir, { recursive: true });
+      const r30P13Vault = new LocalProviderVault({ dataDir: r30P13Dir });
+      const r30P13State = new CloudStateStore(join(r30P13Dir, 'cloud-state.json'), 'https://cloud.example.test', () => 1_353_000);
+      const r30P13Skills = new SkillsManager({ dataDir: r30P13Dir, resolveProjectWorkspaceRoot: () => generalWs });
+      const r30P13Outbox: DeltaOutboxBuffers = { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() };
+      let r30P13Active = true;
+      const origListSkills = r30P13Skills.listSkills.bind(r30P13Skills);
+      r30P13Skills.listSkills = async (params) => {
+        const res = await origListSkills(params);
+        r30P13Active = false;
+        r30P13Outbox.pendingItemOutbox.clear();
+        await r30P13State.resetAccountSyncState();
+        return res;
+      };
+      await expect(
+        enqueueLocalStateDiffs({
+          orchestrator: orch,
+          providerVault: r30P13Vault,
+          skillsManager: r30P13Skills,
+          stateStore: r30P13State,
+          outbox: r30P13Outbox,
+          assertActive: () => {
+            if (!r30P13Active) throw new Error('CLOUD_AUTH_ABORTED');
+          }
+        })
+      ).rejects.toThrow(/CLOUD_AUTH_ABORTED/);
+      expect(r30P13Outbox.pendingItemOutbox.size).toBe(0);
+      expect(r30P13State.current.itemDigests['memory:global']).toBeUndefined();
+
+      // Also verify abort after `withStateCardLock` (`anchors.loadStateCard`)!
+      const r30P13Orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      try {
+        await r30P13Orch.ensureGeneralWorkspace(generalWs);
+        await r30P13Orch.createAgent({ projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: 'DiffCard', modelId: 'gpt-4.1', engineType: 'native' });
+        const r30P13Outbox2: DeltaOutboxBuffers = { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() };
+        let r30P13CardActive = true;
+        await expect(
+          enqueueLocalStateDiffs({
+            orchestrator: r30P13Orch,
+            providerVault: r30P13Vault,
+            anchors: {
+              loadStateCard: async () => {
+                r30P13CardActive = false;
+                r30P13Outbox2.pendingItemOutbox.clear();
+                await r30P13State.resetAccountSyncState();
+                return { version: 1, projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: 'a', updatedAt: 1_353_000, goal: 'should-not-stage' } as unknown as AnchoredStateCard;
+              }
+            },
+            stateStore: r30P13State,
+            outbox: r30P13Outbox2,
+            assertActive: () => {
+              if (!r30P13CardActive) throw new Error('CLOUD_AUTH_ABORTED');
+            }
+          })
+        ).rejects.toThrow(/CLOUD_AUTH_ABORTED/);
+        expect(r30P13Outbox2.pendingItemOutbox.size).toBe(0);
+      } finally {
+        r30P13Orch.close();
+      }
+
+      // 51e (P1-4): `CloudE2eeSyncEngine.unlockSync()` aborts with `CLOUD_AUTH_ABORTED` & rolls back if `authEpoch` or `userId` switches during `calibrateClock` OR during `buildStatusSnapshot`!
+      const r30P14Dir = join(root, 'r30-p14-unlock-epoch');
+      await mkdir(r30P14Dir, { recursive: true });
+      const r30P14Vault = new LocalProviderVault({ dataDir: r30P14Dir });
+      const r30P14State = new CloudStateStore(join(r30P14Dir, 'cloud-state.json'), 'https://cloud.example.test', () => 1_354_000);
+      let r30P14Epoch = 1;
+      let r30P14SessionUser = 'u-r30-A';
+      let r30P14FlipInSnapshot = false;
+      let r30P14FlipInCalibrate = true;
+      let r30P14RelayConnectCalls = 0;
+      const r30P14Engine: CloudE2eeSyncEngine = new CloudE2eeSyncEngine({
+        orchestrator: orch,
+        providerVault: r30P14Vault,
+        stateStore: r30P14State,
+        httpClient: {
+          safeGetCloudSession: () => ({ user: { userId: r30P14SessionUser } }),
+          calibrateClock: async () => {
+            if (r30P14FlipInCalibrate) {
+              r30P14Epoch += 1;
+              r30P14SessionUser = 'u-r30-B';
+            }
+            return 0;
+          },
+          requestJson: async <T,>(req: { path: string }): Promise<T> => {
+            if (req.path.startsWith('/v1/delta/pull')) {
+              return { latestSeq: 1, hasMore: false, items: [], events: [] } as unknown as T;
+            }
+            return { latestSeq: 1, itemAcks: [], eventAcks: [] } as unknown as T;
+          }
+        } as unknown as CloudHttpClient,
+        isClosed: () => false,
+        getAuthEpoch: () => r30P14Epoch,
+        setLastError: () => {},
+        ensureRelayConnected: async () => { r30P14RelayConnectCalls += 1; },
+        buildStatusSnapshot: async () => {
+          if (r30P14FlipInSnapshot) {
+            r30P14Epoch += 1;
+            r30P14SessionUser = 'u-r30-C';
+          }
+          return { connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: r30P14Engine.isUnlocked(), hostRelayEnabled: false, onlineDevices: [] } as unknown as import('@fugue/protocol').CloudConnectionStatus;
+        }
+      });
+      await expect(r30P14Engine.unlockSync({ passphrase: 'r30-unlock-pass' })).rejects.toThrow(/CLOUD_AUTH_ABORTED/);
+      expect(r30P14Engine.isUnlocked()).toBe(false);
+      expect(r30P14Engine.getUnlockedE2ee()).toBeUndefined();
+      expect(r30P14RelayConnectCalls).toBe(0);
+
+      // Now flip epoch & userId specifically during `buildStatusSnapshot()` (at the very end of `syncNowViaDeltaEngine`)!
+      r30P14FlipInCalibrate = false;
+      r30P14FlipInSnapshot = true;
+      await expect(r30P14Engine.unlockSync({ passphrase: 'r30-unlock-pass' })).rejects.toThrow(/CLOUD_AUTH_ABORTED/);
+      expect(r30P14Engine.isUnlocked()).toBe(false);
+      expect(r30P14Engine.getUnlockedE2ee()).toBeUndefined();
+      expect(r30P14RelayConnectCalls).toBe(0);
+
+      // 51f (P1-5): `createDaemonCloudConnector` awaits `clearAgentModelProfile` strictly BEFORE `onAgentModelChanged`!
+      const r30P15Dir = join(root, 'r30-p15-wiring');
+      await mkdir(r30P15Dir, { recursive: true });
+      const r30P15Order: string[] = [];
+      let releaseClearProfile!: () => void;
+      const clearProfileGate = new Promise<void>((res) => { releaseClearProfile = res; });
+      const r30P15Conn = createDaemonCloudConnector({
+        dataDir: r30P15Dir,
+        appVersion: '0.8.0-test',
+        safeDaemonEnv: {},
+        overrides: {},
+        orchestrator: orch,
+        providerVault: new LocalProviderVault({ dataDir: r30P15Dir }),
+        runtimeSettings: new RuntimeSettingsStore({ dataDir: r30P15Dir, filePath: 'settings.json' }),
+        skillsManager: new SkillsManager({ dataDir: r30P15Dir, resolveProjectWorkspaceRoot: () => generalWs }),
+        modelRegistry: new ModelRegistry(),
+        resourceGovernor: new AdaptiveResourceGovernor(),
+        acpController: { listAgents: async () => [] } as unknown as import('./gateway.js').GatewayAcpController,
+        sessionHost: {
+          anchors: undefined,
+          isAgentRunning: () => false,
+          reloadAgentMessagesFromStore: () => {},
+          cleanupAgentSession: async () => {},
+          clearAgentModelProfile: async () => {
+            r30P15Order.push('clear:start');
+            await clearProfileGate;
+            r30P15Order.push('clear:end');
+          },
+          onAgentModelChanged: async () => {
+            r30P15Order.push('changed');
+          },
+          setAgentReasoningEffort: () => {},
+          invalidateModelClearance: async () => {}
+        } as unknown as AgentSessionHost,
+        getGateway: () => undefined
+      });
+      const r30P15OnConfig = (r30P15Conn as unknown as {
+        syncEngine: { deps: { onStandaloneAgentConfigSynced?: (ev: { agentId: string; prevModelId?: string; nextModelId?: string; reasoningEffort?: string }) => Promise<void> } };
+      }).syncEngine.deps.onStandaloneAgentConfigSynced;
+      expect(r30P15OnConfig).toBeDefined();
+      const r30P15ConfigCall = r30P15OnConfig!({ agentId: 'a-p15', prevModelId: 'model-old', nextModelId: 'model-new', reasoningEffort: 'high' });
+      await Promise.resolve();
+      expect(r30P15Order).toEqual(['clear:start']);
+      releaseClearProfile();
+      await r30P15ConfigCall;
+      expect(r30P15Order).toEqual(['clear:start', 'clear:end', 'changed']);
+      r30P15Conn.close();
+
+      // 51g (P1-6 & P2-1): `refreshRemoteDevicesBestEffort()` & `setHostRelay()` epoch/userId guards + `CloudRelayTunnel` `disconnectRelay()` epoch guard!
+      const r30P16Dir = join(root, 'r30-p16-connector-guards');
+      await mkdir(r30P16Dir, { recursive: true });
+      const r30P16Vault = new LocalProviderVault({ dataDir: r30P16Dir });
+      let resolveStaleDevicesA!: (res: { ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }) => void;
+      const staleDevicesADeferred = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }>((res) => { resolveStaleDevicesA = res; });
+      let r30P16DevicesCall = 0;
+      let r30P16WsCloseTrigger: (() => void) | undefined;
+      const r30P16Conn = new CloudConnector({
+        dataDir: r30P16Dir,
+        orchestrator: orch,
+        providerVault: r30P16Vault,
+        defaultServerUrl: 'https://cloud.example.test',
+        now: () => 1_355_000,
+        webSocketFactory: () => {
+          const fakeWs: import('./cloud/types.js').RelayWebSocketLike = {
+            readyState: 0,
+            send: () => {},
+            close: () => {}
+          };
+          r30P16WsCloseTrigger = () => { fakeWs.onerror?.({}); };
+          return fakeWs;
+        },
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith('/v1/auth/email/verify')) {
+            const parsed = JSON.parse(String(init?.body ?? '{}')) as { email?: string };
+            const uid = parsed.email?.includes('userb') ? 'u-p16-B' : 'u-p16-A';
+            return { ok: true, status: 200, json: async () => makeSessionPayload(uid, parsed.email ?? 'a@example.test', uid), text: async () => '{}' };
+          }
+          if (url.endsWith('/v1/devices')) {
+            r30P16DevicesCall += 1;
+            if (r30P16DevicesCall === 2) {
+              // 2nd call is `getStatus()` for Account A -> hold open while switching to Account B!
+              return staleDevicesADeferred;
+            }
+            if (r30P16DevicesCall >= 3) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  devices: [{ deviceId: 'dev-B-only', name: 'Device B', platform: 'macos', isHostNode: false, online: true, lastSeenAt: 1_355_000, activeRunCount: 0, engines: [] }]
+                }),
+                text: async () => '{}'
+              };
+            }
+            return { ok: true, status: 200, json: async () => ({ devices: [] }), text: async () => '{}' };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 1_355_000 }), text: async () => '{}' };
+        }
+      });
+
+      await r30P16Conn.verifyEmail({ email: 'usera@example.test', code: '111111' });
+      const r30StaleStatusP = r30P16Conn.getStatus(); // Fires 2nd `/v1/devices` (held open)
+      await r30P16Conn.logout();
+      await r30P16Conn.verifyEmail({ email: 'userb@example.test', code: '222222' });
+      // Now resolve Account A's stale `/v1/devices` with a device that MUST NEVER leak into Account B!
+      resolveStaleDevicesA({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          devices: [{ deviceId: 'dev-A-LEAK', name: 'Leak A', platform: 'linux', isHostNode: false, online: true, lastSeenAt: 1_355_000, activeRunCount: 0, engines: [] }]
+        }),
+        text: async () => '{}'
+      });
+      await r30StaleStatusP;
+      const statusB = await r30P16Conn.getStatus();
+      expect(statusB.status.devices.some((d) => d.deviceId === 'dev-A-LEAK')).toBe(false);
+      expect(statusB.status.devices.some((d) => d.deviceId === 'dev-B-only')).toBe(true);
+
+      // `setHostRelay({ enabled: true })` encountering `logout()` before WS handshake rejects must NOT leak stale `lastError`!
+      const r30HostRelayP = r30P16Conn.setHostRelay({ enabled: true });
+      await Promise.resolve();
+      await Promise.resolve();
+      const r30LogoutRelayP = r30P16Conn.logout();
+      r30P16WsCloseTrigger?.();
+      await Promise.all([r30HostRelayP, r30LogoutRelayP]);
+      expect((await r30P16Conn.getStatus()).status.error).toBeUndefined();
+      r30P16Conn.close();
+
+      // P2-1: `CloudRelayTunnel.disconnectRelay()` bumps `relayConnectEpoch` BEFORE `ws.close()` so synchronous `onclose` schedules ZERO reconnect timers even if session/hostRelay are still truthy!
+      const r30P21State = new CloudStateStore(join(r30P16Dir, 'p21-state.json'), 'https://cloud.example.test', () => 1_355_500);
+      await r30P21State.persistMetadata((d) => { d.hostRelayEnabled = true; });
+      const r30P21Tunnel = new CloudRelayTunnel({
+        stateStore: r30P21State,
+        httpClient: {
+          safeGetCloudSession: () => ({
+            ...makeSessionPayload('u-p21', 'p21@example.test', 'p21'),
+            serverUrl: 'https://cloud.example.test'
+          }),
+          getValidCloudSession: async () => ({
+            ...makeSessionPayload('u-p21', 'p21@example.test', 'p21'),
+            serverUrl: 'https://cloud.example.test'
+          })
+        } as unknown as CloudHttpClient,
+        webSocketFactory: () => {
+          const syncCloseWs: import('./cloud/types.js').RelayWebSocketLike = {
+            readyState: 1,
+            send: () => {},
+            close: () => { syncCloseWs.onclose?.({}); }
+          };
+          queueMicrotask(() => { syncCloseWs.onopen?.({}); });
+          return syncCloseWs;
+        },
+        nowFn: () => 1_355_500,
+        isClosed: () => false,
+        getUnlockedE2ee: () => undefined,
+        setLastError: () => {},
+        buildSelfDeviceSummary: async () => ({
+          deviceId: r30P21State.getDeviceId(),
+          name: 'P21 Host',
+          platform: 'macos',
+          isHostNode: true,
+          online: true,
+          lastSeenAt: 1_355_500,
+          activeRunCount: 0,
+          engines: []
+        }),
+        setRemoteDevices: () => {},
+        handleSyncDeltaFrame: () => {},
+        getDispatchLocalRpc: () => undefined
+      });
+      await r30P21Tunnel.ensureRelayConnected();
+      expect(r30P21Tunnel.isConnected()).toBe(true);
+      r30P21Tunnel.disconnectRelay();
+      expect(r30P21Tunnel.isConnected()).toBe(false);
+      expect((r30P21Tunnel as unknown as { reconnectTimer?: unknown }).reconnectTimer).toBeUndefined();
     } finally {
       host.close();
       orch.close();

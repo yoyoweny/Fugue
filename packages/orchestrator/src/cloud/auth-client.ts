@@ -30,6 +30,8 @@ export interface CloudAuthClientDeps {
   bumpAuthEpoch?: () => void;
   setLastError: (err: string | undefined) => void;
   resetDeltaSupport: () => void;
+  clearOutboxOnLogin?: () => void;
+  onAccountSwitched?: () => void;
   refreshRemoteDevicesBestEffort: () => Promise<void>;
   removeRemoteDeviceLocally: (deviceId: string) => void;
   ensureRelayConnected: () => Promise<void>;
@@ -83,6 +85,60 @@ export class CloudAuthClient {
     };
   }
 
+  private isAuthFlowActive(startEpoch: number): boolean {
+    if (this.deps.isClosed?.()) return false;
+    return !this.deps.getAuthEpoch || this.deps.getAuthEpoch() === startEpoch;
+  }
+
+  private async establishAuthenticatedSession(
+    raw: unknown,
+    serverUrl: string,
+    startEpoch: number
+  ): Promise<CloudConnectionStatus> {
+    this.assertAuthActive(startEpoch);
+    const session = extractCloudAuthSession(raw, serverUrl);
+    const prevUserId =
+      this.deps.httpClient.safeGetCloudSession()?.user.userId ??
+      this.deps.stateStore.current.lastAccountUserId;
+    const switchedAccount = prevUserId !== undefined && prevUserId !== session.user.userId;
+    const shouldProceed = () => this.isAuthFlowActive(startEpoch);
+
+    await this.deps.providerVault.setCloudSession(session, { shouldProceed });
+    this.assertAuthActive(startEpoch);
+    this.deps.resetDeltaSupport();
+    if (switchedAccount) {
+      this.deps.onAccountSwitched?.();
+      await this.deps.stateStore.resetAccountSyncState({ shouldProceed });
+      this.assertAuthActive(startEpoch);
+    } else {
+      this.deps.clearOutboxOnLogin?.();
+    }
+    await this.deps.stateStore.persistMetadata(
+      (draft) => {
+        draft.serverUrl = serverUrl;
+        draft.lastAccountUserId = session.user.userId;
+      },
+      { shouldProceed }
+    );
+    this.assertAuthActive(startEpoch);
+    this.deps.setLastError(undefined);
+    await this.deps.httpClient.calibrateClock(serverUrl);
+    this.assertAuthActive(startEpoch);
+    await this.deps.refreshRemoteDevicesBestEffort();
+    this.assertAuthActive(startEpoch);
+    if (this.deps.stateStore.isHostRelayEnabled()) {
+      await this.deps.ensureRelayConnected().catch((err) => {
+        if (this.isAuthFlowActive(startEpoch)) {
+          this.deps.setLastError(err instanceof Error ? err.message : String(err));
+        }
+      });
+      this.assertAuthActive(startEpoch);
+    }
+    const status = await this.deps.buildStatusSnapshot();
+    this.assertAuthActive(startEpoch);
+    return status;
+  }
+
   async verifyEmail(params: CloudVerifyEmailRpcParams): Promise<CloudVerifyEmailRpcResult> {
     const startEpoch = this.deps.getAuthEpoch?.() ?? 0;
     this.assertAuthActive(startEpoch);
@@ -108,38 +164,7 @@ export class CloudAuthClient {
         platform: detectHostPlatform()
       }
     });
-    this.assertAuthActive(startEpoch);
-    const session = extractCloudAuthSession(raw, serverUrl);
-    await this.deps.providerVault.setCloudSession(session);
-    this.assertAuthActive(startEpoch);
-    this.deps.resetDeltaSupport();
-    await this.deps.stateStore.persistMetadata(
-      (draft) => {
-        draft.serverUrl = serverUrl;
-      },
-      {
-        shouldProceed: () =>
-          !this.deps.isClosed?.() &&
-          (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === startEpoch)
-      }
-    );
-    this.assertAuthActive(startEpoch);
-    this.deps.setLastError(undefined);
-    await this.deps.httpClient.calibrateClock(serverUrl);
-    this.assertAuthActive(startEpoch);
-    await this.deps.refreshRemoteDevicesBestEffort();
-    this.assertAuthActive(startEpoch);
-    if (this.deps.stateStore.isHostRelayEnabled()) {
-      await this.deps.ensureRelayConnected().catch((err) => {
-        if (!this.deps.isClosed?.() && (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === startEpoch)) {
-          this.deps.setLastError(err instanceof Error ? err.message : String(err));
-        }
-      });
-      this.assertAuthActive(startEpoch);
-    }
-    return {
-      status: await this.deps.buildStatusSnapshot()
-    };
+    return { status: await this.establishAuthenticatedSession(raw, serverUrl, startEpoch) };
   }
 
   async startOAuth(params: CloudStartOAuthRpcParams): Promise<CloudStartOAuthRpcResult> {
@@ -204,38 +229,7 @@ export class CloudAuthClient {
         platform: detectHostPlatform()
       }
     });
-    this.assertAuthActive(startEpoch);
-    const session = extractCloudAuthSession(raw, serverUrl);
-    await this.deps.providerVault.setCloudSession(session);
-    this.assertAuthActive(startEpoch);
-    this.deps.resetDeltaSupport();
-    await this.deps.stateStore.persistMetadata(
-      (draft) => {
-        draft.serverUrl = serverUrl;
-      },
-      {
-        shouldProceed: () =>
-          !this.deps.isClosed?.() &&
-          (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === startEpoch)
-      }
-    );
-    this.assertAuthActive(startEpoch);
-    this.deps.setLastError(undefined);
-    await this.deps.httpClient.calibrateClock(serverUrl);
-    this.assertAuthActive(startEpoch);
-    await this.deps.refreshRemoteDevicesBestEffort();
-    this.assertAuthActive(startEpoch);
-    if (this.deps.stateStore.isHostRelayEnabled()) {
-      await this.deps.ensureRelayConnected().catch((err) => {
-        if (!this.deps.isClosed?.() && (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === startEpoch)) {
-          this.deps.setLastError(err instanceof Error ? err.message : String(err));
-        }
-      });
-      this.assertAuthActive(startEpoch);
-    }
-    return {
-      status: await this.deps.buildStatusSnapshot()
-    };
+    return { status: await this.establishAuthenticatedSession(raw, serverUrl, startEpoch) };
   }
 
   async createPairToken(): Promise<CloudCreatePairTokenRpcResult> {
@@ -314,6 +308,11 @@ export class CloudAuthClient {
     this.deps.onLogoutReset();
     this.deps.setLastError(undefined);
     await this.deps.providerVault.clearCloudSession().catch(() => undefined);
+    await this.deps.stateStore
+      .resetAccountSyncState({
+        shouldProceed: () => !this.deps.httpClient.safeGetCloudSession()
+      })
+      .catch(() => undefined);
     if (existing && !this.deps.isClosed?.()) {
       await this.deps.httpClient
         .requestJson<unknown>({

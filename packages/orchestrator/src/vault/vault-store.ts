@@ -300,21 +300,24 @@ export class LocalProviderVault {
     return this.vault.cloudSession ? cloneCloudSession(this.vault.cloudSession) : undefined;
   }
 
-  async setCloudSession(session: CloudAuthSession): Promise<void> {
+  async setCloudSession(
+    session: CloudAuthSession,
+    options?: { shouldProceed?: () => boolean }
+  ): Promise<void> {
     const validated = validateCloudSession(session);
     if (!validated) {
       throw new OrchestratorValidationError('Invalid CloudAuthSession payload.');
     }
-    await this.mutateVault((draft) => {
-      draft.cloudSession = cloneCloudSession(validated);
-      return true;
-    });
+    await this.mutateVault(
+      (draft) => {
+        draft.cloudSession = cloneCloudSession(validated);
+        return true;
+      },
+      options
+    );
   }
 
   async clearCloudSession(): Promise<void> {
-    if (!this.vault.cloudSession) {
-      return;
-    }
     await this.mutateVault((draft) => {
       if (!draft.cloudSession) {
         return false;
@@ -346,14 +349,23 @@ export class LocalProviderVault {
     await this.mutateVault((draft) => applyImportSyncCredentials(draft, rawAccounts));
   }
 
-  private mutateVault(updater: (draft: VaultData) => boolean): Promise<void> {
+  private mutateVault(
+    updater: (draft: VaultData) => boolean,
+    options?: { shouldProceed?: () => boolean }
+  ): Promise<void> {
     this.assertVaultWritable();
     // Serialize read/modify/write across concurrent RPCs, including recovery after a failed write.
     const write = this.pending.then(async () => {
+      if (options?.shouldProceed && !options.shouldProceed()) {
+        return;
+      }
       this.assertVaultWritable();
       const next = cloneVaultData(this.vault);
       const changed = updater(next);
       if (!changed) {
+        return;
+      }
+      if (options?.shouldProceed && !options.shouldProceed()) {
         return;
       }
 
@@ -365,6 +377,9 @@ export class LocalProviderVault {
           flag: 'wx'
         });
         await chmod(temp, 0o600);
+        if (options?.shouldProceed && !options.shouldProceed()) {
+          return;
+        }
         await rename(temp, this.filePath);
         this.vault = next;
         this.vaultState = 'ready';
