@@ -116,7 +116,7 @@ export function deriveWorkbenchTabTitle(
       case 'swarm':
         return '蜂群';
       case 'inspector':
-        return '透视';
+        return '运行详情';
     }
   }
   switch (spec.kind) {
@@ -137,7 +137,7 @@ export function deriveWorkbenchTabTitle(
     case 'swarm':
       return 'Swarm';
     case 'inspector':
-      return 'Inspector';
+      return 'Run Details';
   }
 }
 

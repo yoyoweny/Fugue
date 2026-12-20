@@ -189,16 +189,25 @@ export class ModelRegistry {
       }
     }
 
+    const builtin = this.builtinDefaults.get(trimmed);
+    if (builtin) {
+      const builtinKey = buildScopedModelKey({
+        modelId: builtin.id,
+        providerId: builtin.providerId,
+        provider: builtin.provider,
+        dialect: builtin.dialect,
+        baseUrl: builtin.baseUrl
+      });
+      if (!this.scopedProfiles.has(builtinKey)) {
+        this.scopedProfiles.set(builtinKey, cloneModelProfile(builtin));
+      }
+    }
+
     const remaining = [...this.scopedProfiles.values()].filter((p) => p.id === trimmed);
     if (remaining.length > 0) {
       this.syncUnscopedProfileForId(trimmed);
-    } else {
-      const builtin = this.builtinDefaults.get(trimmed);
-      if (builtin) {
-        this.register(builtin);
-      } else if (this.profiles.delete(trimmed)) {
-        removed = true;
-      }
+    } else if (this.profiles.delete(trimmed)) {
+      removed = true;
     }
     return removed;
   }

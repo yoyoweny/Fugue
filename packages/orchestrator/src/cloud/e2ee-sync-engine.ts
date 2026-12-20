@@ -95,12 +95,12 @@ export class CloudE2eeSyncEngine {
     return next;
   }
 
-  private async persistDeltaSyncMetadata(options?: { includeKeyMeta?: boolean }): Promise<void> {
+  private async persistDeltaSyncMetadata(): Promise<void> {
     const meta = this.deps.stateStore.current;
     const syncedAt = this.deps.stateStore.calibratedNowMs();
     const activeE2ee = this.unlockedE2ee;
     await this.deps.stateStore.persistMetadata((draft) => {
-      if (options?.includeKeyMeta && activeE2ee) {
+      if (activeE2ee) {
         draft.kdfSaltBase64 = activeE2ee.kdfSaltBase64;
         draft.keyFingerprint = activeE2ee.keyFingerprint;
       }
@@ -210,7 +210,7 @@ export class CloudE2eeSyncEngine {
     await this.pullAndApplyDeltasInternal();
 
     this.deltaEndpointSupported = true;
-    await this.persistDeltaSyncMetadata({ includeKeyMeta: true });
+    await this.persistDeltaSyncMetadata();
     this.deps.setLastError(undefined);
 
     return {
@@ -239,7 +239,7 @@ export class CloudE2eeSyncEngine {
 
       const { hasRetryableFailure } = await this.applyBatch(items, events);
       if (hasRetryableFailure) {
-        await this.persistDeltaSyncMetadata({ includeKeyMeta: true }).catch(() => undefined);
+        await this.persistDeltaSyncMetadata().catch(() => undefined);
         const msg = 'CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED: Provider vault could not persist synced credential; sync cursor held for retry.';
         this.deps.setLastError(msg);
         throw new Error(msg);
@@ -370,23 +370,23 @@ export class CloudE2eeSyncEngine {
       const isEmptyHigherSeq = uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq;
       if (hasLeadingOrInternalGap || isEmptyHigherSeq) {
         await this.pullAndApplyDeltasInternal().catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
-        await this.persistDeltaSyncMetadata({ includeKeyMeta: true });
+        await this.persistDeltaSyncMetadata();
         return;
       }
       const { hasRetryableFailure } = await this.applyBatch(items, events);
       if (hasRetryableFailure) {
         this.deps.setLastError('CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED');
-        await this.persistDeltaSyncMetadata({ includeKeyMeta: true });
+        await this.persistDeltaSyncMetadata();
         return;
       }
       if (maxSeq !== undefined && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq && maxSeq < frame.latestSeq) {
         if (maxSeq > meta.syncCursorSeq) meta.syncCursorSeq = maxSeq;
-        await this.persistDeltaSyncMetadata({ includeKeyMeta: true });
+        await this.persistDeltaSyncMetadata();
         await this.pullAndApplyDeltasInternal().catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
       } else if (typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq) {
         meta.syncCursorSeq = frame.latestSeq;
       }
-      await this.persistDeltaSyncMetadata({ includeKeyMeta: true });
+      await this.persistDeltaSyncMetadata();
     }).catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
   }
 }

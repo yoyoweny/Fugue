@@ -34,9 +34,17 @@ import { syncCloudNow } from './cloud-sync-slice';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID } from './types';
 
+const connectionGenerationByCtx = new WeakMap<WorkbenchStoreContext, number>();
+function nextConnectionGeneration(ctx: WorkbenchStoreContext): number {
+  const next = (connectionGenerationByCtx.get(ctx) ?? 0) + 1;
+  connectionGenerationByCtx.set(ctx, next);
+  return next;
+}
+
 export async function bootstrap(ctx: WorkbenchStoreContext): Promise<void> {
   ctx.setDisposed(false);
   ctx.resetConnectionTransport();
+  const gen = nextConnectionGeneration(ctx);
   ctx.setState((prev) => ({
     ...prev,
     connectionMode: 'connecting',
@@ -46,25 +54,18 @@ export async function bootstrap(ctx: WorkbenchStoreContext): Promise<void> {
   const updaterInitPromise = ctx.initUpdaterOnBootstrap();
 
   const resolved = await resolveDaemonConnection();
+  if (ctx.isDisposed() || connectionGenerationByCtx.get(ctx) !== gen) return;
   if (resolved.mode === 'demo') {
     await updaterInitPromise;
-    ctx.setState((prev) => ({
-      ...prev,
-      connectionMode: 'demo',
-      connectionNote: resolved.reason,
-      streamStatus: 'closed'
-    }));
+    if (ctx.isDisposed() || connectionGenerationByCtx.get(ctx) !== gen) return;
+    ctx.setState((prev) => ({ ...prev, connectionMode: 'demo', connectionNote: resolved.reason, streamStatus: 'closed' }));
     return;
   }
 
   if (resolved.mode === 'error') {
     await updaterInitPromise;
-    ctx.setState((prev) => ({
-      ...prev,
-      connectionMode: 'error',
-      connectionNote: resolved.reason,
-      streamStatus: 'error'
-    }));
+    if (ctx.isDisposed() || connectionGenerationByCtx.get(ctx) !== gen) return;
+    ctx.setState((prev) => ({ ...prev, connectionMode: 'error', connectionNote: resolved.reason, streamStatus: 'error' }));
     return;
   }
 
@@ -80,6 +81,7 @@ export async function bootstrap(ctx: WorkbenchStoreContext): Promise<void> {
 
 export async function restartDaemon(ctx: WorkbenchStoreContext): Promise<void> {
   ctx.resetConnectionTransport();
+  const gen = nextConnectionGeneration(ctx);
   ctx.setState((prev) => ({
     ...prev,
     connectionMode: 'connecting',
@@ -87,23 +89,14 @@ export async function restartDaemon(ctx: WorkbenchStoreContext): Promise<void> {
   }));
 
   const resolved = await restartDaemonConnection();
+  if (ctx.isDisposed() || connectionGenerationByCtx.get(ctx) !== gen) return;
   if (resolved.mode === 'demo') {
-    ctx.setState((prev) => ({
-      ...prev,
-      connectionMode: 'demo',
-      connectionNote: resolved.reason,
-      streamStatus: 'closed'
-    }));
+    ctx.setState((prev) => ({ ...prev, connectionMode: 'demo', connectionNote: resolved.reason, streamStatus: 'closed' }));
     return;
   }
 
   if (resolved.mode === 'error') {
-    ctx.setState((prev) => ({
-      ...prev,
-      connectionMode: 'error',
-      connectionNote: resolved.reason,
-      streamStatus: 'error'
-    }));
+    ctx.setState((prev) => ({ ...prev, connectionMode: 'error', connectionNote: resolved.reason, streamStatus: 'error' }));
     return;
   }
 
@@ -120,11 +113,14 @@ export async function hydrateLiveSession(
   connection: DaemonConnectionInfo,
   source: 'desktop-ipc' | 'env'
 ): Promise<void> {
+  if (ctx.isDisposed()) return;
   ctx.setClient(client);
   ctx.setLiveSessionBootstrappedAt(Date.now());
+  const isStale = () => ctx.isDisposed() || ctx.getClient() !== client;
 
   try {
     await client.ping();
+    if (isStale()) return;
     const currentState = ctx.getState();
     const [
       rawProjects,
@@ -145,26 +141,20 @@ export async function hydrateLiveSession(
       client.listAgents(GENERAL_PROJECT_ID).catch(() => []),
       client.listModelProfiles().catch(() => ({ models: currentState.models })),
       client.listConfiguredModels().catch(() => ({ models: [] })),
-      client
-        .listProviderCredentials()
-        .catch((): ProviderListCredentialsRpcResult => ({
-          credentials: defaultProviderCredentials(),
-          accounts: defaultProviderAccounts()
-        })),
+      client.listProviderCredentials().catch(
+        (): ProviderListCredentialsRpcResult => ({ credentials: defaultProviderCredentials(), accounts: defaultProviderAccounts() })
+      ),
       client.listBridgeStatus().catch(() => ({ bridges: defaultDisabledBridgeStatuses() })),
       // Option A zero-unsolicited-probe: never spawn local CLI probes on initial boot hydration.
       client.listAcpAgents({ probeNow: false }).catch(() => ({ agents: defaultAcpAgentDescriptors() })),
       client.getCloudStatus().catch(() => ({ status: defaultCloudConnectionStatus() })),
       client.listKbCollections({ scope: 'global' }).catch(() => []),
-      client
-        .getPermissionPolicy()
-        .catch(() => ({ policy: clonePermissionPolicy(currentState.permissionPolicy) })),
-      client
-        .getGeneralPreferences()
-        .catch(() => ({ preferences: cloneGeneralPreferences(currentState.generalPreferences) })),
+      client.getPermissionPolicy().catch(() => ({ policy: clonePermissionPolicy(currentState.permissionPolicy) })),
+      client.getGeneralPreferences().catch(() => ({ preferences: cloneGeneralPreferences(currentState.generalPreferences) })),
       client.listMcpServers().catch(() => ({ servers: [], statuses: [] })),
       client.getKbEmbeddingConfig().catch(() => defaultKbEmbeddingResult())
     ]);
+    if (isStale()) return;
 
     const projects = rawProjects.filter((p) => p.projectId !== GENERAL_PROJECT_ID);
     const seededProjectCursors: Record<string, number> = {};
@@ -228,6 +218,7 @@ export async function hydrateLiveSession(
       projects.length > 0
         ? await Promise.all(projects.map((p) => client.listAgents(p.projectId).catch(() => [])))
         : [];
+    if (isStale()) return;
     const allAgents = [...standaloneAgents, ...projectAgentsLists.flat()];
     const restored = resolveRestoredSessionTarget(
       readWorkspaceSnapshot(ctx.snapshotStorage),
@@ -255,6 +246,7 @@ export async function hydrateLiveSession(
         client.listCollabGroups(targetProjectForAux.projectId).catch(() => []),
         client.listKbCollections({ projectId: targetProjectForAux.projectId }).catch(() => [])
       ]);
+      if (isStale()) return;
       collabGroups = groups;
       const mergedMap = new Map<string, KnowledgeCollection>();
       for (const col of [...globalKbCollections, ...projectKbCols]) {
@@ -266,11 +258,10 @@ export async function hydrateLiveSession(
         Promise.all(collabGroups.map((g) => client.listCollabMembers(g.groupId).catch(() => []))),
         Promise.all(collabGroups.map((g) => client.listGroupTasks(g.groupId).catch(() => []))),
         Promise.all(
-          collabGroups.map((g) =>
-            client.listBoardMessages({ groupId: g.groupId, limit: 100 }).catch(() => [])
-          )
+          collabGroups.map((g) => client.listBoardMessages({ groupId: g.groupId, limit: 100 }).catch(() => []))
         )
       ]);
+      if (isStale()) return;
       collabMembers = memberLists.flat();
       tasks = taskLists.flat();
       boardMessages = boardLists.flat();
@@ -279,6 +270,7 @@ export async function hydrateLiveSession(
     const kbDocLists = await Promise.all(
       kbCollections.map((c) => client.listKbDocuments({ collectionId: c.collectionId }).catch(() => []))
     );
+    if (isStale()) return;
 
     const initialStreamProjectId =
       restoredAgent?.projectId ?? targetProjectForAux?.projectId ?? GENERAL_PROJECT_ID;
@@ -363,18 +355,22 @@ export async function hydrateLiveSession(
 
     if (restoredAgent) {
       await ctx.hydrateAgentHistory(restoredAgent.projectId, restoredAgent.agentId);
+      if (isStale()) return;
       void ctx.refreshSwarmSession(restoredAgent.agentId).catch(() => undefined);
       if (restoredAgent.projectId !== GENERAL_PROJECT_ID) {
         void ctx.refreshWorkspaceDiff(restoredAgent.agentId);
       }
     }
+    if (isStale()) return;
     ctx.connectProjectStream(initialStreamProjectId);
+    const latestState = ctx.getState();
     runPostBootstrapConvergence(ctx, {
-      autoProbeLocalAcpOnBoot: generalPreferences.autoProbeLocalAcpOnBoot === true,
-      cloudAutoSync: Boolean(cloudStatus.loggedIn && cloudStatus.e2eeUnlocked),
+      autoProbeLocalAcpOnBoot: latestState.generalPreferences.autoProbeLocalAcpOnBoot === true,
+      cloudAutoSync: Boolean(latestState.cloudStatus.loggedIn && latestState.cloudStatus.e2eeUnlocked),
       syncNow: () => syncCloudNow(ctx)
     });
   } catch (err) {
+    if (isStale()) return;
     const detail = err instanceof Error ? err.message : String(err);
     ctx.setClient(undefined);
     if (source === 'desktop-ipc' || isDesktopShell()) {

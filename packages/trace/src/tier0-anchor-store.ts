@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { readFile, realpath, rm, stat } from 'node:fs/promises';
+import { lstat, readFile, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   AnchoredStateCard,
@@ -166,18 +166,52 @@ export class FileTier0AnchorStore implements Tier0AnchorStore {
   }
 
   async loadProjectRules(workspaceRoot: string): Promise<string | undefined> {
-    if (!workspaceRoot || workspaceRoot.trim().length === 0) {
+    if (!workspaceRoot || workspaceRoot.trim().length === 0 || workspaceRoot.includes('\0')) {
       return undefined;
     }
-    const rulesPath = path.join(path.resolve(workspaceRoot), PROJECT_RULES_FILENAME);
+    let canonicalRoot: string;
     try {
-      return await readFile(rulesPath, 'utf8');
+      canonicalRoot = await realpath(path.resolve(workspaceRoot));
     } catch (err) {
-      if (isEnoentError(err)) {
+      if (isErrnoWithCode(err, ['ENOENT', 'ENOTDIR'])) {
         return undefined;
       }
       throw err;
     }
+    const rulesPath = path.join(canonicalRoot, PROJECT_RULES_FILENAME);
+    try {
+      await lstat(rulesPath);
+    } catch (err) {
+      if (isErrnoWithCode(err, ['ENOENT', 'ENOTDIR'])) {
+        return undefined;
+      }
+      throw err;
+    }
+    const canonicalRulesPath = await resolveCanonicalPath(rulesPath);
+    if (!isInsideRoot(canonicalRoot, canonicalRulesPath)) {
+      throw new Error(
+        `Sandbox violation: "${rulesPath}" symlink resolves outside workspaceRoot "${canonicalRoot}".`
+      );
+    }
+    let realRulesFile: string;
+    try {
+      realRulesFile = await realpath(rulesPath);
+    } catch (err) {
+      if (isErrnoWithCode(err, ['ENOENT', 'ENOTDIR'])) {
+        return undefined;
+      }
+      throw err;
+    }
+    if (!isInsideRoot(canonicalRoot, realRulesFile)) {
+      throw new Error(
+        `Sandbox violation: "${rulesPath}" symlink resolves outside workspaceRoot "${canonicalRoot}".`
+      );
+    }
+    const fileStat = await stat(realRulesFile);
+    if (!fileStat.isFile()) {
+      return undefined;
+    }
+    return await readFile(realRulesFile, 'utf8');
   }
 
   /**

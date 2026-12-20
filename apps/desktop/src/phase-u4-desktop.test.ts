@@ -50,7 +50,7 @@ import { VaultStatusBanner } from './components/settings/providers/VaultStatusBa
 import { SettingsDialog } from './components/SettingsDialog';
 import { BUILT_IN_ACP_PRESETS } from './components/settings/shared';
 import { SkillsSettingsPanel } from './components/settings/SkillsSettingsPanel';
-import { formatTrustDomainOption, getMessages } from './i18n';
+import { formatAccessTier, formatTrustDomainOption, getMessages } from './i18n';
 import { DaemonGatewayClient } from './services/daemon-client';
 import { createDemoWorkbenchSnapshot } from './state/demo-fixtures';
 import { defaultAcpAgentDescriptors } from './state/helpers/provider-defaults';
@@ -82,6 +82,7 @@ import {
   sanitizeWorkbenchTabsMap
 } from './state/snapshot/sanitizers';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
+import { deriveWorkbenchTabTitle } from './state/workbench-tabs-state';
 import type { ChatTurnMessage } from './state/workbench-types';
 import {
   readWorkspaceSnapshot,
@@ -4006,5 +4007,197 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       models: []
     });
     expect(undefEngineHandoff.attributionLabelByMsgId.get('ue-a1')).toBe('Codex');
+
+    // 21. R24 P1-1 + P2-1 + P1-3 + P2-3: `formatAccessTier('confidential')` reflects local/LAN clearance, `deriveWorkbenchTabTitle('inspector')` aligns with `m.rightPanel.tabs.inspector`, `resetConnectionTransport()` bumps `acpMutationEpoch` to reject pre-restart `refreshAcpAgents`, `hydrateLiveSession()` enforces `isDisposed()` / `getClient() !== client` across every await with zero SSE/probe leaks, and `autoProbeLocalAcpOnBoot` reads latest post-await state!
+    // 21a. P1-1 & P2-1 copy alignment
+    expect(formatAccessTier('confidential', 'zh-CN')).toBe('机密 · 仅本地/内网模型');
+    expect(formatAccessTier('confidential', 'en')).toBe('Confidential (local / LAN only)');
+    expect(deriveWorkbenchTabTitle({ kind: 'inspector' }, true)).toBe('运行详情');
+    expect(deriveWorkbenchTabTitle({ kind: 'inspector' }, false)).toBe('Run Details');
+
+    // 21b. P1-3a: `resetConnectionTransport()` (called by `restartDaemon()`) increments `acpMutationEpoch` so pre-restart in-flight `refreshAcpAgents` NEVER overwrites post-restart `acpAgents`
+    let resolvePreRestartAcp!: (val: { agents: AcpAgentDescriptor[] }) => void;
+    const preRestartAcpP = new Promise<{ agents: AcpAgentDescriptor[] }>((res) => {
+      resolvePreRestartAcp = res;
+    });
+    const stalePreRestartDesc: AcpAgentDescriptor = {
+      ...freshCustomDesc,
+      id: 'stale-pre-restart',
+      engineType: 'acp:custom:stale-pre-restart',
+      displayName: 'Stale Pre-Restart'
+    };
+    const postRestartDesc: AcpAgentDescriptor = {
+      ...freshCustomDesc,
+      id: 'post-restart-fresh',
+      engineType: 'acp:custom:post-restart-fresh',
+      displayName: 'Post Restart Fresh'
+    };
+    const r24EpochStore = new WorkbenchStore();
+    const r24EpochInternal = r24EpochStore as unknown as {
+      setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      resetConnectionTransport: () => void;
+      acpMutationEpoch: number;
+      client: unknown;
+    };
+    r24EpochInternal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpAgents: makeAcpAgents()
+    }));
+    r24EpochInternal.client = {
+      listAcpAgents: vi.fn(async () => preRestartAcpP)
+    };
+    const epochBeforeReset = r24EpochInternal.acpMutationEpoch;
+    const inFlightPreRestartRefresh = r24EpochStore.refreshAcpAgents({ probeNow: false });
+    r24EpochInternal.resetConnectionTransport();
+    expect(r24EpochInternal.acpMutationEpoch).toBeGreaterThan(epochBeforeReset);
+    expect(r24EpochInternal.client).toBeUndefined();
+    r24EpochInternal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpAgents: [postRestartDesc]
+    }));
+    resolvePreRestartAcp({ agents: [stalePreRestartDesc] });
+    await inFlightPreRestartRefresh;
+    expect(r24EpochStore.getSnapshot().acpAgents.some((a) => a.id === 'post-restart-fresh')).toBe(true);
+    expect(r24EpochStore.getSnapshot().acpAgents.some((a) => a.id === 'stale-pre-restart')).toBe(false);
+    r24EpochStore.dispose();
+
+    // 21c. P1-3b: `hydrateLiveSession()` mid-flight `dispose()` and swapped `client` cause ZERO `connectProjectStream` / probe / error-state leaks, AND P2-3 reads latest `autoProbeLocalAcpOnBoot` post-`hydrateAgentHistory`!
+    const makeHydrateMockClient = (opts: {
+      listProjects: () => Promise<Array<{ projectId: string; name: string; workspaceRoot: string; createdAt: number; lastEventSeq?: number }>>;
+      autoProbeOnBoot?: boolean;
+      acpAgents?: AcpAgentDescriptor[];
+      standaloneAgents?: AgentInstanceSummary[];
+      onGetHistory?: () => Promise<{ messages: []; diffs: []; inspectorTurns: []; compactions: []; approvals: []; plan: null }>;
+    }) => {
+      const subscribeAllEvents = vi.fn(() => ({ close: vi.fn() }));
+      const listAcpAgents = vi.fn(async () => ({ agents: opts.acpAgents ?? makeAcpAgents() }));
+      const client = {
+        ping: vi.fn(async () => ({ ok: true })),
+        listProjects: vi.fn(opts.listProjects),
+        listAgents: vi.fn(async (pid: string) => (pid === GENERAL_PROJECT_ID ? (opts.standaloneAgents ?? []) : [])),
+        listModelProfiles: vi.fn(async () => ({ models: [] })),
+        listConfiguredModels: vi.fn(async () => ({ models: [] })),
+        listProviderCredentials: vi.fn(async () => ({ credentials: [], accounts: [] })),
+        listBridgeStatus: vi.fn(async () => ({ bridges: [] })),
+        listAcpAgents,
+        getCloudStatus: vi.fn(async () => ({
+          status: { loggedIn: false, e2eeUnlocked: false, devices: [], availableOAuthProviders: [] }
+        })),
+        listKbCollections: vi.fn(async () => []),
+        listKbDocuments: vi.fn(async () => []),
+        getPermissionPolicy: vi.fn(async () => ({ policy: DEFAULT_EXECUTION_PERMISSION_POLICY })),
+        getGeneralPreferences: vi.fn(async () => ({
+          preferences: { ...DEFAULT_GENERAL_USER_PREFERENCES, autoProbeLocalAcpOnBoot: opts.autoProbeOnBoot === true }
+        })),
+        listMcpServers: vi.fn(async () => ({ servers: [], statuses: [] })),
+        getKbEmbeddingConfig: vi.fn(async () => null),
+        getSessionHistory: vi.fn(
+          opts.onGetHistory ?? (async () => ({ messages: [], diffs: [], inspectorTurns: [], compactions: [], approvals: [], plan: null }))
+        ),
+        getSwarmStatus: vi.fn(async () => ({ session: null })),
+        subscribeAllEvents
+      } as unknown as DaemonGatewayClient;
+      return { client, subscribeAllEvents, listAcpAgents };
+    };
+
+    // Subcase 1: `dispose()` mid-`hydrateLiveSession()` -> 0 `subscribeAllEvents`, 0 `probeNow: true`, never sets `'live'`
+    let resolveDisposeProjects!: (val: []) => void;
+    const disposeProjectsP = new Promise<[]>((res) => { resolveDisposeProjects = res; });
+    const disposeMock = makeHydrateMockClient({ listProjects: () => disposeProjectsP, autoProbeOnBoot: true });
+    const disposeStore = new WorkbenchStore();
+    const disposeHydrateP = (
+      disposeStore as unknown as {
+        hydrateLiveSession: (c: DaemonGatewayClient, info: { baseUrl: string; port: number; daemonToken: string }, src: 'env') => Promise<void>;
+      }
+    ).hydrateLiveSession(disposeMock.client, { baseUrl: 'http://127.0.0.1:4101', port: 4101, daemonToken: 't1' }, 'env');
+    await Promise.resolve();
+    disposeStore.dispose();
+    resolveDisposeProjects([]);
+    await disposeHydrateP;
+    expect(disposeMock.subscribeAllEvents).not.toHaveBeenCalled();
+    expect(disposeMock.listAcpAgents).not.toHaveBeenCalledWith({ probeNow: true });
+    expect(disposeStore.getSnapshot().connectionMode).not.toBe('live');
+
+    // Subcase 2: Swapping to a newer `client2` mid-`hydrateLiveSession(client1)` (and a failing `client3`) leaks 0 SSE subscriptions and preserves `client2` state
+    let resolveClient1Projects!: (val: []) => void;
+    const client1ProjectsP = new Promise<[]>((res) => { resolveClient1Projects = res; });
+    let rejectClient3Projects!: (err: Error) => void;
+    const client3ProjectsP = new Promise<[]>((_res, rej) => { rejectClient3Projects = rej; });
+    const c1Mock = makeHydrateMockClient({
+      listProjects: () => client1ProjectsP,
+      autoProbeOnBoot: true,
+      acpAgents: [stalePreRestartDesc]
+    });
+    const c3Mock = makeHydrateMockClient({
+      listProjects: () => client3ProjectsP
+    });
+    const c2Mock = makeHydrateMockClient({
+      listProjects: async () => [],
+      autoProbeOnBoot: false,
+      acpAgents: [postRestartDesc]
+    });
+    const swapStore = new WorkbenchStore();
+    const runHydrate = (c: DaemonGatewayClient, port: number) =>
+      (
+        swapStore as unknown as {
+          hydrateLiveSession: (cl: DaemonGatewayClient, info: { baseUrl: string; port: number; daemonToken: string }, src: 'env') => Promise<void>;
+        }
+      ).hydrateLiveSession(c, { baseUrl: `http://127.0.0.1:${port}`, port, daemonToken: `t${port}` }, 'env');
+    const h1 = runHydrate(c1Mock.client, 4111);
+    const h3 = runHydrate(c3Mock.client, 4113);
+    await Promise.resolve();
+    await runHydrate(c2Mock.client, 4112);
+    expect(c2Mock.subscribeAllEvents).toHaveBeenCalledTimes(1);
+    expect(swapStore.getSnapshot().connectionMode).toBe('live');
+    expect(swapStore.getSnapshot().acpAgents.some((a) => a.id === 'post-restart-fresh')).toBe(true);
+    resolveClient1Projects([]);
+    rejectClient3Projects(new Error('old daemon died'));
+    await Promise.all([h1, h3]);
+    expect(c1Mock.subscribeAllEvents).not.toHaveBeenCalled();
+    expect(c1Mock.listAcpAgents).not.toHaveBeenCalledWith({ probeNow: true });
+    expect(c3Mock.subscribeAllEvents).not.toHaveBeenCalled();
+    expect(swapStore.getSnapshot().connectionMode).toBe('live');
+    expect(swapStore.getSnapshot().acpAgents.some((a) => a.id === 'post-restart-fresh')).toBe(true);
+    expect(swapStore.getSnapshot().acpAgents.some((a) => a.id === 'stale-pre-restart')).toBe(false);
+    swapStore.dispose();
+
+    // Subcase 3 (P2-3): `autoProbeLocalAcpOnBoot` reads latest `ctx.getState().generalPreferences` after `hydrateAgentHistory`
+    const p23Store = new WorkbenchStore();
+    const p23StandaloneAgent: AgentInstanceSummary = {
+      agentId: 'ag-p23-restore',
+      projectId: GENERAL_PROJECT_ID,
+      displayName: 'P23 Restored',
+      engineType: 'native',
+      modelId: 'gpt-4.1',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WAITING',
+      createdAt: 100
+    };
+    const p23Mock = makeHydrateMockClient({
+      listProjects: async () => [],
+      autoProbeOnBoot: false,
+      standaloneAgents: [p23StandaloneAgent],
+      onGetHistory: async () => {
+        (
+          p23Store as unknown as {
+            setState: (u: (p: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+          }
+        ).setState((prev) => ({
+          ...prev,
+          generalPreferences: { ...prev.generalPreferences, autoProbeLocalAcpOnBoot: true }
+        }));
+        return { messages: [], diffs: [], inspectorTurns: [], compactions: [], approvals: [], plan: null };
+      }
+    });
+    await (
+      p23Store as unknown as {
+        hydrateLiveSession: (cl: DaemonGatewayClient, info: { baseUrl: string; port: number; daemonToken: string }, src: 'env') => Promise<void>;
+      }
+    ).hydrateLiveSession(p23Mock.client, { baseUrl: 'http://127.0.0.1:4123', port: 4123, daemonToken: 't23' }, 'env');
+    await Promise.resolve();
+    expect(p23Mock.listAcpAgents).toHaveBeenCalledWith({ probeNow: true });
+    p23Store.dispose();
   });
 });

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -8794,6 +8794,240 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         r20Host.close();
         r20Orch.close();
       }
+
+      // 45. R24 P0-1 + P1-2 + P2-2: ModelRegistry.remove restores built-in public_cloud floor even with colliding private_local custom profile, CloudE2eeSyncEngine persists rotated KDF salt to cloud.json across live frames & LWW-rejected notifyLocalMutation, and FileTier0AnchorStore.loadProjectRules blocks escaping symlinks!
+      // 45a (R24 P0-1): Built-in `public_cloud` restored when removing official override alongside custom `private_local` same-ID profile
+      const builtinGpt4oNoUrl: ModelProfile = {
+        id: 'gpt-4o',
+        displayName: 'OpenAI GPT-4o',
+        provider: 'openai-compat',
+        providerId: 'openai',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 128_000,
+        maxOutputTokens: 16_384,
+        capabilities: { tools: true, thinking: false, vision: true, promptCaching: true },
+        trustDomain: 'public_cloud'
+      };
+      const regR24NoUrl = new ModelRegistry([builtinGpt4oNoUrl]);
+      regR24NoUrl.registerScoped({
+        ...builtinGpt4oNoUrl,
+        displayName: 'Local Ollama GPT-4o',
+        providerId: 'custom',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        trustDomain: 'private_local'
+      });
+      regR24NoUrl.register({
+        ...builtinGpt4oNoUrl,
+        effectiveContextLimit: 64_000,
+        trustDomain: 'public_cloud'
+      });
+      expect(
+        regR24NoUrl.remove('gpt-4o', { modelId: 'gpt-4o', providerId: 'openai', provider: 'openai-compat' })
+      ).toBe(true);
+      expect(regR24NoUrl.listById('gpt-4o').some((p) => p.trustDomain === 'public_cloud')).toBe(true);
+      expect(regR24NoUrl.get('gpt-4o')?.trustDomain).toBe('public_cloud');
+      expect(regR24NoUrl.get('gpt-4o')?.effectiveContextLimit).toBe(128_000);
+
+      const r24ClearanceOrch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      const r24ClearanceHost = new AgentSessionHost({
+        orchestrator: r24ClearanceOrch,
+        modelRegistry: regR24NoUrl,
+        enableBridgeFallbackToNative: false
+      });
+      try {
+        await r24ClearanceOrch.ensureGeneralWorkspace(generalWs);
+        const r24Gpt4oAgent = await r24ClearanceOrch.createAgent({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          displayName: 'R24 GPT-4o Clearance Guard',
+          engineType: 'native',
+          modelId: 'gpt-4o'
+        });
+        const hostStateR24 = (r24ClearanceHost as unknown as { state: Parameters<typeof resolveAgentMemoryClearanceTiers>[0] }).state;
+        const tiersAfterRemove = resolveAgentMemoryClearanceTiers(
+          hostStateR24,
+          GENERAL_WORKSPACE_PROJECT_ID,
+          r24Gpt4oAgent.agentId,
+          'native'
+        );
+        expect(tiersAfterRemove).toEqual(['public', 'internal']);
+        expect(tiersAfterRemove).not.toContain('confidential');
+      } finally {
+        r24ClearanceHost.close();
+        r24ClearanceOrch.close();
+      }
+
+      // Default `BUILTIN_MODEL_PROFILES` (`openai::https://api.openai.com/v1::gpt-4o`) also restores `public_cloud` floor when custom `private_local` `gpt-4o` remains
+      const regR24Default = new ModelRegistry();
+      regR24Default.registerScoped({
+        ...builtinGpt4oNoUrl,
+        providerId: 'custom',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        trustDomain: 'private_local'
+      });
+      regR24Default.register({
+        ...builtinGpt4oNoUrl,
+        baseUrl: 'https://api.openai.com/v1',
+        trustDomain: 'private_local'
+      });
+      expect(
+        regR24Default.remove('gpt-4o', {
+          modelId: 'gpt-4o',
+          providerId: 'openai',
+          provider: 'openai-compat',
+          baseUrl: 'https://api.openai.com/v1'
+        })
+      ).toBe(true);
+      expect(regR24Default.get('gpt-4o')?.trustDomain).toBe('public_cloud');
+      expect(regR24Default.listById('gpt-4o').some((p) => p.trustDomain === 'public_cloud')).toBe(true);
+
+      // 45b (R24 P1-2): Rotated remote KDF salt persists to `cloud.json` on disk via BOTH `handleIncomingSyncDeltaFrame` AND LWW-rejected `notifyLocalMutation()`!
+      const r24CloudDir = join(root, 'r24-cloud-salt');
+      await mkdir(r24CloudDir, { recursive: true });
+      const r24CloudJsonPath = join(r24CloudDir, 'cloud.json');
+      const r24Vault = new LocalProviderVault({ dataDir: r24CloudDir });
+      const r24Settings = new RuntimeSettingsStore({ dataDir: r24CloudDir, filePath: 'settings.json' });
+      const r24Skills = new SkillsManager({ dataDir: r24CloudDir, resolveProjectWorkspaceRoot: () => generalWs });
+      const r24CloudState = new CloudStateStore(r24CloudJsonPath, 'https://cloud.example.test', () => 1_200_000);
+      const r24Key0 = await deriveE2eeKey('r24-salt-pass');
+      const r24Key1 = await deriveE2eeKey('r24-salt-pass');
+      const r24Key2 = await deriveE2eeKey('r24-salt-pass');
+      expect(r24Key1.kdfSaltBase64).not.toBe(r24Key0.kdfSaltBase64);
+      expect(r24Key2.kdfSaltBase64).not.toBe(r24Key1.kdfSaltBase64);
+      await r24CloudState.persistMetadata((draft) => {
+        draft.kdfSaltBase64 = r24Key0.kdfSaltBase64;
+        draft.keyFingerprint = r24Key0.keyFingerprint;
+        draft.syncCursorSeq = 10;
+      });
+      const r24FrameEnv = encryptE2eeEnvelope({
+        payload: { provider: 'openai-compat', apiKey: 'sk-r24-rotated-1' },
+        key: r24Key1.key,
+        kdfSaltBase64: r24Key1.kdfSaltBase64,
+        keyFingerprint: r24Key1.keyFingerprint,
+        revision: 1,
+        deviceId: 'dev-remote-r24',
+        now: 1_201_000
+      });
+      const r24LwwPullEnv = encryptE2eeEnvelope({
+        payload: { provider: 'openai-compat', apiKey: 'sk-r24-rotated-2' },
+        key: r24Key2.key,
+        kdfSaltBase64: r24Key2.kdfSaltBase64,
+        keyFingerprint: r24Key2.keyFingerprint,
+        revision: 2,
+        deviceId: 'dev-remote-r24',
+        now: 1_250_000
+      });
+      let r24PullCount = 0;
+      const r24Http = {
+        safeGetCloudSession: () => ({
+          userId: 'u-r24',
+          accessToken: 'tok-r24',
+          email: 'r24@example.test',
+          provider: 'email' as const,
+          expiresAt: Date.now() + 60_000
+        }),
+        calibrateClock: async () => 0,
+        requestJson: async <T,>(req: { path: string; method: string }): Promise<T> => {
+          if (req.path === '/v1/delta/push') {
+            return {
+              latestSeq: 12,
+              itemAcks: [
+                {
+                  itemKind: 'provider',
+                  itemKey: 'openai',
+                  applied: false,
+                  winnerTsMs: 1_250_000,
+                  winnerDeviceId: 'dev-remote-r24'
+                }
+              ],
+              eventAcks: []
+            } as unknown as T;
+          }
+          if (req.path.startsWith('/v1/delta/pull')) {
+            r24PullCount += 1;
+            const afterSeq = Number(new URL(`https://cloud.example.test${req.path}`).searchParams.get('afterSeq') ?? '0');
+            if (afterSeq < 12) {
+              return {
+                latestSeq: 12,
+                hasMore: false,
+                items: [{ seq: 12, itemKind: 'provider', itemKey: 'openai', calibratedTsMs: 1_250_000, deviceId: 'dev-remote-r24', envelope: r24LwwPullEnv }],
+                events: []
+              } as unknown as T;
+            }
+            return { latestSeq: 12, hasMore: false, items: [], events: [] } as unknown as T;
+          }
+          throw new Error(`Unexpected path: ${req.path}`);
+        }
+      } as unknown as CloudHttpClient;
+      const r24SyncEngine = new CloudE2eeSyncEngine({
+        orchestrator: orch,
+        providerVault: r24Vault,
+        runtimeSettings: r24Settings,
+        skillsManager: r24Skills,
+        stateStore: r24CloudState,
+        httpClient: r24Http,
+        isClosed: () => false,
+        setLastError: () => {},
+        ensureRelayConnected: async () => {},
+        buildStatusSnapshot: async () =>
+          ({ connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: true, hostRelayEnabled: false, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+      });
+      (r24SyncEngine as unknown as { unlockedE2ee: unknown }).unlockedE2ee = {
+        passphrase: 'r24-salt-pass',
+        key: r24Key0.key,
+        kdfSaltBase64: r24Key0.kdfSaltBase64,
+        keyFingerprint: r24Key0.keyFingerprint
+      };
+      // Part 1: `handleIncomingSyncDeltaFrame` adopts rotated salt 1 and persists immediately to `cloud.json`
+      r24SyncEngine.handleIncomingSyncDeltaFrame({
+        type: 'sync.delta',
+        sourceDeviceId: 'dev-remote-r24',
+        latestSeq: 11,
+        serverTimeMs: 1_201_000,
+        items: [{ seq: 11, itemKind: 'provider', itemKey: 'openai', calibratedTsMs: 1_201_000, deviceId: 'dev-remote-r24', envelope: r24FrameEnv }],
+        events: []
+      });
+      await (r24SyncEngine as unknown as { syncQueue: Promise<void> }).syncQueue;
+      const persistedAfterFrame = JSON.parse(await readFile(r24CloudJsonPath, 'utf8')) as {
+        kdfSaltBase64?: string;
+        keyFingerprint?: string;
+      };
+      expect(persistedAfterFrame.kdfSaltBase64).toBe(r24Key1.kdfSaltBase64);
+      expect(persistedAfterFrame.keyFingerprint).toBe(r24Key1.keyFingerprint);
+
+      // Part 2: LWW-rejection-triggered `notifyLocalMutation()` pulls rotated salt 2 and persists immediately to `cloud.json`
+      await r24Vault.setCredential({ provider: 'openai-compat', providerId: 'openai', apiKey: 'sk-r24-local-conflict' });
+      r24SyncEngine.notifyLocalMutation();
+      await (r24SyncEngine as unknown as { syncQueue: Promise<void> }).syncQueue;
+      expect(r24PullCount).toBeGreaterThanOrEqual(1);
+      const persistedAfterLww = JSON.parse(await readFile(r24CloudJsonPath, 'utf8')) as {
+        kdfSaltBase64?: string;
+        keyFingerprint?: string;
+      };
+      expect(persistedAfterLww.kdfSaltBase64).toBe(r24Key2.kdfSaltBase64);
+      expect(persistedAfterLww.keyFingerprint).toBe(r24Key2.keyFingerprint);
+      expect(r24Vault.exportSyncCredentials().accounts.openai?.apiKey).toBe('sk-r24-rotated-2');
+
+      // 45c (R24 P2-2): `FileTier0AnchorStore.loadProjectRules()` rejects symlinks escaping `workspaceRoot` (both existing target & dangling target) while allowing in-workspace rules
+      const r24RuleBase = join(root, 'r24-rules-anchors');
+      const r24RuleWs = join(root, 'r24-rules-ws');
+      const r24RuleOut = join(root, 'r24-rules-outside');
+      await mkdir(join(r24RuleWs, 'docs'), { recursive: true });
+      await mkdir(r24RuleOut, { recursive: true });
+      const outsideSecretFile = join(r24RuleOut, 'outside-secret.md');
+      await writeFile(outsideSecretFile, 'TOP_SECRET_OUTSIDE_R24', 'utf8');
+      const r24AnchorStore = new FileTier0AnchorStore(r24RuleBase);
+      const wsAgentsMd = join(r24RuleWs, 'AGENTS.md');
+      await symlink(outsideSecretFile, wsAgentsMd);
+      await expect(r24AnchorStore.loadProjectRules(r24RuleWs)).rejects.toThrow(/outside workspaceRoot/i);
+      await rm(wsAgentsMd, { force: true });
+      await symlink(join(r24RuleOut, 'dangling-secret.md'), wsAgentsMd);
+      await expect(r24AnchorStore.loadProjectRules(r24RuleWs)).rejects.toThrow(/outside workspaceRoot/i);
+      await rm(wsAgentsMd, { force: true });
+      const internalRulesTarget = join(r24RuleWs, 'docs', 'RULES.md');
+      await writeFile(internalRulesTarget, 'SAFE_INTERNAL_RULES_R24', 'utf8');
+      await symlink(internalRulesTarget, wsAgentsMd);
+      await expect(r24AnchorStore.loadProjectRules(r24RuleWs)).resolves.toBe('SAFE_INTERNAL_RULES_R24');
     } finally {
       host.close();
       orch.close();

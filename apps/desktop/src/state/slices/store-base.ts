@@ -226,6 +226,7 @@ export class WorkbenchStoreBase {
       flushWorkspaceSnapshot(this.ctx);
     }
     this.disposed = true;
+    this.acpMutationEpoch += 1;
     if (this.snapshotSaveTimer !== undefined) {
       clearTimeout(this.snapshotSaveTimer);
       this.snapshotSaveTimer = undefined;
@@ -250,6 +251,8 @@ export class WorkbenchStoreBase {
   }
 
   protected resetConnectionTransport(): void {
+    this.acpMutationEpoch += 1;
+    this.client = undefined;
     clearPendingDiffRefresh(this.ctx);
     this.batcher.reset();
     this.activeSubscription?.close();

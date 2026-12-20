@@ -186,7 +186,7 @@ export function formatAccessTier(tier: AccessClearanceTier, locale: EffectiveLoc
   if (locale === 'zh-CN') {
     switch (tier) {
       case 'confidential':
-        return '机密 · 仅本地模型';
+        return '机密 · 仅本地/内网模型';
       case 'internal':
         return '内部';
       case 'public':
@@ -196,7 +196,7 @@ export function formatAccessTier(tier: AccessClearanceTier, locale: EffectiveLoc
   }
   switch (tier) {
     case 'confidential':
-      return 'Confidential (local only)';
+      return 'Confidential (local / LAN only)';
     case 'internal':
       return 'Internal';
     case 'public':
