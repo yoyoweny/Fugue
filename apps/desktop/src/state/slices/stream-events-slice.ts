@@ -19,7 +19,10 @@ import type {
   InspectorTurnTelemetry,
   PendingToolApproval
 } from '../workbench-types';
-import { getAgentConfigMutationEpoch } from './acp-scan-ops';
+import {
+  getAgentConfigMutationEpoch,
+  hasInFlightAgentConfigMutation
+} from './acp-scan-ops';
 import type { WorkbenchStoreContext } from './context';
 import { handleInteractionAndAuxEnvelope } from './stream-interaction-handlers';
 import { handleRunAndTurnEnvelope } from './stream-run-handlers';
@@ -36,6 +39,7 @@ export async function hydrateAgentHistory(
   }
 
   const startConfigEpoch = getAgentConfigMutationEpoch(agentId);
+  const startedDuringConfigMutation = hasInFlightAgentConfigMutation(agentId);
   try {
     const history = await client.getSessionHistory({ projectId, agentId });
     const hydratedMessages = persistedItemsToChatMessages(history.messages);
@@ -123,6 +127,8 @@ export async function hydrateAgentHistory(
             }
           : {}),
         ...(history.acpHandleState &&
+        !startedDuringConfigMutation &&
+        !hasInFlightAgentConfigMutation(agentId) &&
         getAgentConfigMutationEpoch(agentId) === startConfigEpoch &&
         (!prev.agents.some((a) => a.agentId === agentId) ||
           prev.agents.find((a) => a.agentId === agentId)?.engineType ===

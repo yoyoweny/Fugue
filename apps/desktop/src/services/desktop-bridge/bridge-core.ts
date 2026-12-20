@@ -71,5 +71,5 @@ export async function invokeLegacyTestIpc<T>(
   ) {
     return window.__TAURI_INTERNALS__.invoke<T>(command, args);
   }
-  throw new Error(`Desktop IPC bridge unavailable for command "${command}".`);
+  throw new Error(`Desktop runtime channel unavailable for command "${command}".`);
 }

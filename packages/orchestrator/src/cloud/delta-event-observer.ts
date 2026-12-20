@@ -28,6 +28,18 @@ import {
   type CloudStateCardAnchorAccess
 } from './types.js';
 
+export interface DeferredStandaloneUserMessage {
+  messageId: string;
+  text: string;
+  attachmentsMeta?: NonNullable<SyncedConversationMessagePayload['attachmentsMeta']>;
+}
+
+export interface ActiveStandaloneRunEntry {
+  agentId: string;
+  text: string;
+  deferredUsers?: DeferredStandaloneUserMessage[];
+}
+
 export interface DeltaEventObserverContext {
   isClosed: () => boolean;
   orchestrator: LocalWorkspaceOrchestrator;
@@ -35,7 +47,7 @@ export interface DeltaEventObserverContext {
   knowledge?: CloudKnowledgeClearanceReader;
   stateStore: CloudStateStore;
   outbox: DeltaOutboxBuffers;
-  activeStandaloneRunText: Map<string, { agentId: string; text: string }>;
+  activeStandaloneRunText: Map<string, ActiveStandaloneRunEntry>;
   flushRealtimeOutboxIfUnlocked: () => void;
 }
 
@@ -67,29 +79,48 @@ export function observeLocalStandaloneConversationEvent(
   }
 
   if (payload.type === 'message.user') {
-    if (payload.source === 'wakeup' || isInternalSystemUserPromptText(payload.text)) {
-      return;
-    }
+    if (
+      payload.source === 'wakeup' ||
+      payload.localFailedRollback === true ||
+      isInternalSystemUserPromptText(payload.text)
+    ) return;
     const agent = ctx.orchestrator.store.getAgent(envelope.agentId);
-    if (!agent) {
-      return;
-    }
-    const ts = ctx.stateStore.nextCalibratedTimestampMs();
-    const attachmentsMeta: NonNullable<SyncedConversationMessagePayload['attachmentsMeta']> = [];
-    for (const img of payload.attachments ?? []) {
-      attachmentsMeta.push({
+    if (!agent) return;
+    const attachmentsMeta: NonNullable<SyncedConversationMessagePayload['attachmentsMeta']> = [
+      ...(payload.attachments ?? []).map((img) => ({
         id: img.id ?? randomUUID(),
         ...(img.fileName ? { fileName: img.fileName } : {}),
         mimeType: img.mimeType
-      });
-    }
-    for (const file of payload.fileAttachments ?? []) {
-      attachmentsMeta.push({
+      })),
+      ...(payload.fileAttachments ?? []).map((file) => ({
         id: file.id ?? randomUUID(),
         fileName: file.fileName,
         ...(file.mimeType ? { mimeType: file.mimeType } : {})
-      });
+      }))
+    ];
+
+    // P0-2: Defer mid-run `message.user` (initial active run prompt or ACP/Native `inbox-steerer`
+    // interjection) until `run.finished` after all `tool_result`s persist, so incomplete DB state
+    // never leaks confidential/internal KB follow-ups or aborted/failed prompts.
+    const activeRunEntry =
+      ctx.activeStandaloneRunText.get(envelope.runId) ??
+      [...ctx.activeStandaloneRunText.values()].find((entry) => entry.agentId === agent.agentId);
+    if (activeRunEntry || agent.lifecycleState === 'WORKING') {
+      const targetEntry = activeRunEntry ?? { agentId: agent.agentId, text: '' };
+      if (!activeRunEntry) {
+        ctx.activeStandaloneRunText.set(envelope.runId, targetEntry);
+      }
+      targetEntry.deferredUsers = targetEntry.deferredUsers ?? [];
+      if (!targetEntry.deferredUsers.some((u) => u.messageId === payload.messageId)) {
+        targetEntry.deferredUsers.push({
+          messageId: payload.messageId,
+          text: payload.text,
+          ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
+        });
+      }
+      return;
     }
+    const ts = ctx.stateStore.nextCalibratedTimestampMs();
 
     // P0-1: Always audit real-time user prompts against public-only Cloud clearance & prior turn taint
     // BEFORE staging into outbox or marking synced.
@@ -105,34 +136,21 @@ export function observeLocalStandaloneConversationEvent(
         const metaPayload = captureConversationMetaPayload(ctx.orchestrator, freshAgent);
         if (metaPayload) {
           stageItemIfChanged(
-            ctx.stateStore,
-            ctx.outbox,
-            'conversation_meta',
-            freshAgent.agentId,
-            { ...metaPayload, updatedAtMs: ts },
-            { explicitTsMs: ts }
+            ctx.stateStore, ctx.outbox, 'conversation_meta', freshAgent.agentId,
+            { ...metaPayload, updatedAtMs: ts }, { explicitTsMs: ts }
           );
         }
         if (!meta.syncedConversationIds.includes(freshAgent.agentId)) {
           meta.syncedConversationIds.push(freshAgent.agentId);
         }
         const userSyncPayload: SyncedConversationMessagePayload = {
-          messageId: payload.messageId,
-          conversationId: freshAgent.agentId,
-          role: 'user',
-          text: safeText,
-          modelId: freshAgent.modelId,
-          calibratedTsMs: ts,
-          sourceDeviceId: meta.deviceId,
+          messageId: payload.messageId, conversationId: freshAgent.agentId, role: 'user',
+          text: safeText, modelId: freshAgent.modelId, calibratedTsMs: ts, sourceDeviceId: meta.deviceId,
           ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
         };
         stageConversationEvent(ctx.stateStore, ctx.outbox, {
-          eventId: payload.messageId,
-          conversationId: freshAgent.agentId,
-          eventType: 'message.user',
-          calibratedTsMs: ts,
-          deviceId: meta.deviceId,
-          payload: userSyncPayload
+          eventId: payload.messageId, conversationId: freshAgent.agentId,
+          eventType: 'message.user', calibratedTsMs: ts, deviceId: meta.deviceId, payload: userSyncPayload
         });
         ctx.flushRealtimeOutboxIfUnlocked();
       })
@@ -223,19 +241,48 @@ export function observeLocalStandaloneConversationEvent(
           allWithMeta.map((entry) => entry.message),
           clearance
         );
+        const deferredUsers = tracked?.deferredUsers ?? [];
+        const deferredById = new Map(deferredUsers.map((u) => [u.messageId, u]));
         const runSanitizedMessages = allWithMeta
           .map((entry, idx) => ({ entry, sanitized: audit.sanitizedMessages[idx]! }))
           .filter(
             ({ entry }) =>
               entry.runId === envelope.runId ||
-              entry.message.id.startsWith(`${envelope.runId}_msg_`)
+              entry.message.id.startsWith(`${envelope.runId}_msg_`) ||
+              deferredById.has(entry.message.id)
           )
           .map(({ sanitized }) => sanitized);
-        const strippedRunAssistants = stripCanonicalMessagesForSync(runSanitizedMessages).filter(
-          (m) => m.role === 'assistant'
-        );
+        const strippedRunMessages = stripCanonicalMessagesForSync(runSanitizedMessages);
+        const persistedMessageIds = new Set(strippedRunMessages.map((m) => m.messageId));
+        const toStageUsers = strippedRunMessages
+          .filter((m) => m.role === 'user' && !ctx.stateStore.hasAppliedEventId(m.messageId))
+          .map((m) => ({
+            messageId: m.messageId,
+            text: m.text,
+            ...(deferredById.get(m.messageId)?.attachmentsMeta
+              ? { attachmentsMeta: deferredById.get(m.messageId)!.attachmentsMeta }
+              : {})
+          }));
+        for (const deferred of deferredUsers) {
+          if (
+            !persistedMessageIds.has(deferred.messageId) &&
+            !ctx.stateStore.hasAppliedEventId(deferred.messageId)
+          ) {
+            const safeText = sanitizeStandaloneUserTextForCloud(
+              deferred.text,
+              allWithMeta.map((e) => e.message),
+              clearance
+            );
+            toStageUsers.push({
+              messageId: deferred.messageId,
+              text: safeText,
+              ...(deferred.attachmentsMeta ? { attachmentsMeta: deferred.attachmentsMeta } : {})
+            });
+          }
+        }
+        const strippedRunAssistants = strippedRunMessages.filter((m) => m.role === 'assistant');
 
-        const toStage =
+        const toStageAssistants =
           strippedRunAssistants.length > 0
             ? strippedRunAssistants.map((m) => ({
                 messageId: m.messageId,
@@ -258,7 +305,7 @@ export function observeLocalStandaloneConversationEvent(
                 ]
               : [];
 
-        if (toStage.length > 0) {
+        if (toStageUsers.length > 0 || toStageAssistants.length > 0) {
           const ts = ctx.stateStore.nextCalibratedTimestampMs();
           const metaPayload = captureConversationMetaPayload(ctx.orchestrator, agent);
           if (metaPayload) {
@@ -267,7 +314,24 @@ export function observeLocalStandaloneConversationEvent(
               { ...metaPayload, updatedAtMs: ts }, { explicitTsMs: ts }
             );
           }
-          for (const item of toStage) {
+          if (!meta.syncedConversationIds.includes(agent.agentId)) {
+            meta.syncedConversationIds.push(agent.agentId);
+          }
+          for (const item of toStageUsers) {
+            const eventTs = ctx.stateStore.nextCalibratedTimestampMs();
+            const userSyncPayload: SyncedConversationMessagePayload = {
+              messageId: item.messageId, conversationId: agent.agentId, role: 'user',
+              text: item.text, modelId: agent.modelId,
+              calibratedTsMs: eventTs, sourceDeviceId: meta.deviceId,
+              ...(item.attachmentsMeta ? { attachmentsMeta: item.attachmentsMeta } : {})
+            };
+            stageConversationEvent(ctx.stateStore, ctx.outbox, {
+              eventId: item.messageId, conversationId: agent.agentId,
+              eventType: 'message.user', calibratedTsMs: eventTs,
+              deviceId: meta.deviceId, payload: userSyncPayload
+            });
+          }
+          for (const item of toStageAssistants) {
             const eventTs = ctx.stateStore.nextCalibratedTimestampMs();
             const assistantSyncPayload: SyncedConversationMessagePayload = {
               messageId: item.messageId, conversationId: agent.agentId, role: 'assistant',

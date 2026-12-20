@@ -107,17 +107,23 @@ export function createIncrementalMessageUpdater(params: {
 
   const annotateMessage = (m: CanonicalMessage, compacted: boolean): CanonicalMessage => {
     const summary = buildHandoffSummary(compacted);
+    const isTrackedHandoff = attachedHandoffMsgId === m.id;
     const attachHandoff =
-      m.role === 'assistant' && !attachedHandoffMsgId && m.handoffSummary === undefined && summary !== undefined;
+      m.role === 'assistant' &&
+      (!attachedHandoffMsgId || isTrackedHandoff) &&
+      m.handoffSummary === undefined &&
+      summary !== undefined;
     if (attachHandoff) {
       attachedHandoffMsgId = m.id;
       if (summary.handoffMode === 'full_projection') upgradedCompactedHandoff = true;
     }
+    const priorTracked = isTrackedHandoff ? session.messages.find((msg) => msg.id === m.id) : undefined;
+    const resolvedHandoff = attachHandoff ? summary : (m.handoffSummary ?? priorTracked?.handoffSummary);
     return {
       ...m,
       ...(m.role === 'assistant' && m.originEngineType === undefined ? { originEngineType: 'native' as const } : {}),
       ...(m.role === 'assistant' && m.originModelId === undefined ? { originModelId: model.id } : {}),
-      ...(attachHandoff ? { handoffSummary: summary } : {}),
+      ...(resolvedHandoff !== undefined ? { handoffSummary: resolvedHandoff } : {}),
       blocks: m.blocks.map(cloneCanonicalBlock)
     };
   };

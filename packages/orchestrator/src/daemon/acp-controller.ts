@@ -38,10 +38,12 @@ export function createDaemonAcpController(deps: {
   sessionHost: AgentSessionHost;
   acpBridgeFactory: DaemonAcpBridgeFactory;
   diagnoseHealth?: typeof diagnoseAcpAgentHealth;
+  preferDiagnoseHealth?: boolean;
   now?: () => number;
   onCapabilitiesChanged: () => void;
 }): GatewayAcpController {
   const diagnoseHealth = deps.diagnoseHealth ?? diagnoseAcpAgentHealth;
+  const preferDiagnoseHealth = deps.preferDiagnoseHealth ?? true;
   const cachedDiagnostics = new Map<string, AcpHealthDiagnostic>();
 
   const toAcpAgentDescriptor = async (
@@ -133,6 +135,21 @@ export function createDaemonAcpController(deps: {
     };
   };
 
+  const probeAndPersist = async (cfg: StoredAcpAgentConfig): Promise<AcpAgentDescriptor> => {
+    cachedDiagnostics.delete(cfg.engineType);
+    if (preferDiagnoseHealth || cfg.lastKnownStatus === 'auth_required') {
+      return diagnoseAndPersist(cfg);
+    }
+    const liveBridge = await deps.sessionHost.probeBridgeStatus(cfg.engineType, true);
+    if (!liveBridge.available) {
+      return diagnoseAndPersist(cfg);
+    }
+    const cleanDetail = liveBridge.detail?.trim() || undefined;
+    await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, 'ready', cleanDetail);
+    deps.sessionHost.setBridgeKnownAvailability(cfg.engineType, true);
+    return toAcpAgentDescriptor(withProbeState(cfg, 'ready', cleanDetail), false);
+  };
+
   return {
     listAgents: async (params?: AcpListAgentsRpcParams): Promise<AcpAgentDescriptor[]> => {
       const stored = deps.runtimeSettings.listStoredAcpAgents();
@@ -142,21 +159,7 @@ export function createDaemonAcpController(deps: {
       const shouldProbe =
         params?.probeNow === true || (params?.probeNow !== false && autoProbe);
       return Promise.all(
-        stored.map(async (cfg) => {
-          if (!cfg.enabled || !shouldProbe) {
-            return toAcpAgentDescriptor(cfg, false);
-          }
-          cachedDiagnostics.delete(cfg.engineType);
-          const needsFullDiagnose =
-            deps.diagnoseHealth !== undefined ||
-            cfg.lastKnownStatus === 'auth_required' ||
-            cfg.lastKnownStatus === 'missing_binary' ||
-            cfg.lastKnownStatus === 'error';
-          if (needsFullDiagnose) {
-            return diagnoseAndPersist(cfg);
-          }
-          return toAcpAgentDescriptor(cfg, true);
-        })
+        stored.map((cfg) => (cfg.enabled && shouldProbe ? probeAndPersist(cfg) : toAcpAgentDescriptor(cfg, false)))
       );
     },
     probeAgents: async (params?: AcpProbeAgentsRpcParams): Promise<AcpProbeAgentsRpcResult> => {
@@ -275,22 +278,7 @@ export function createDaemonAcpController(deps: {
       deps.sessionHost.registerBridge(bridgeInstance, toAcpBridgeMetadata(saved));
       deps.sessionHost.setBridgeFallbackModelId(saved.engineType, saved.fallbackModelId ?? null);
       if (params.probeNow !== false) {
-        const liveBridge = await deps.sessionHost.probeBridgeStatus(saved.engineType, true);
-        const shouldDiagnose =
-          deps.diagnoseHealth !== undefined ||
-          !liveBridge.available ||
-          saved.lastKnownStatus === 'auth_required';
-        if (shouldDiagnose) {
-          const descriptor = await diagnoseAndPersist(saved);
-          deps.onCapabilitiesChanged();
-          return descriptor;
-        }
-        await deps.runtimeSettings.recordStoredAcpAgentProbe(saved.id, 'ready', liveBridge.detail);
-        deps.sessionHost.setBridgeKnownAvailability(saved.engineType, true);
-        const descriptor = await toAcpAgentDescriptor(
-          withProbeState(saved, 'ready', liveBridge.detail),
-          false
-        );
+        const descriptor = await probeAndPersist(saved);
         deps.onCapabilitiesChanged();
         return descriptor;
       }

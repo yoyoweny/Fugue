@@ -14,7 +14,13 @@ import type { AcpPresetHealthView } from './types';
 const MISSING_BINARY_REGEX =
   /not found|enoent|no such file|missing.*binary|command not found|not installed|cannot find|executable.*not/i;
 const AUTH_REQUIRED_REGEX =
-  /auth|login|logged out|unauthenticated|unauthorized|sign in|api key|credential|token.*expired|\b401\b|\b403\b|not authenticated/i;
+  /\b(auth[_ -]?required|not logged in|logged out|unauthenticated|unauthorized|sign in|login required|not authenticated|401|403)\b|run\s+`?[^`\n]*\b(?:login|auth)\b`?|(?:missing|invalid|expired)\s+(?:api\s*key|credential|token)|token\s+expired/i;
+
+function formatBridgeDisplayName(engineType: string): string {
+  if (engineType === 'bridge:codex') return 'Codex';
+  if (engineType === 'bridge:opencode') return 'OpenCode';
+  return engineType;
+}
 
 function buildMissingBinaryGuidance(agent: AcpAgentDescriptor): string {
   switch (agent.presetId) {
@@ -60,7 +66,8 @@ export function deriveAcpAgentHealth(agent: AcpAgentDescriptor): AcpPresetHealth
   };
 
   if (!agent.enabled) {
-    if (AUTH_REQUIRED_REGEX.test(detail)) {
+    const isBenignDetail = detail.length === 0 || /^disabled\b/i.test(detail);
+    if (!isBenignDetail && AUTH_REQUIRED_REGEX.test(detail)) {
       return {
         ...base,
         status: 'auth_required',
@@ -69,7 +76,7 @@ export function deriveAcpAgentHealth(agent: AcpAgentDescriptor): AcpPresetHealth
         guidance: buildAuthGuidance(agent)
       };
     }
-    if (MISSING_BINARY_REGEX.test(detail)) {
+    if (!isBenignDetail && MISSING_BINARY_REGEX.test(detail)) {
       return {
         ...base,
         status: 'missing_binary',
@@ -336,6 +343,7 @@ export async function configureBridge(
       };
     } else {
       const probeNow = params.probeNow !== false;
+      const reqLabel = formatBridgeDisplayName(params.engineType);
       updated = {
         engineType: params.engineType,
         enabled: true,
@@ -346,8 +354,8 @@ export async function configureBridge(
         ...(fallbackModelId ? { fallbackModelId } : {}),
         quotaExhausted: false,
         detail: probeNow
-          ? `Opt-in ${params.engineType} enabled and verified.`
-          : `Opt-in ${params.engineType} enabled (probe skipped).`
+          ? `Opt-in ${reqLabel} enabled and verified.`
+          : `Opt-in ${reqLabel} enabled (probe skipped).`
       };
     }
   }
@@ -357,12 +365,13 @@ export async function configureBridge(
     const nextBridges = exists
       ? prev.bridgeStatuses.map((b) => (b.engineType === updated.engineType ? updated : b))
       : [...prev.bridgeStatuses, updated];
+    const displayLabel = formatBridgeDisplayName(updated.engineType);
     return {
       ...prev,
       bridgeStatuses: nextBridges,
       statusBanner: updated.enabled
-        ? `Enabled ${updated.engineType} (${updated.available ? 'available' : 'unavailable'}).`
-        : `Disabled ${updated.engineType}.`
+        ? `Enabled ${displayLabel} (${updated.available ? 'available' : 'unavailable'}).`
+        : `Disabled ${displayLabel}.`
     };
   });
 

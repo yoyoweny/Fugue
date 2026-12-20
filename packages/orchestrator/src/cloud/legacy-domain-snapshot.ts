@@ -1,11 +1,12 @@
-import type {
-  AgentInstanceSummary,
-  CanonicalMessage,
-  CloudSyncDomain,
-  EmbeddingProviderConfig,
-  ExecutionPermissionPolicy,
-  GeneralUserPreferences,
-  ProviderModelConfigItem
+import {
+  isValidAgentEngineType,
+  type AgentInstanceSummary,
+  type CanonicalMessage,
+  type CloudSyncDomain,
+  type EmbeddingProviderConfig,
+  type ExecutionPermissionPolicy,
+  type GeneralUserPreferences,
+  type ProviderModelConfigItem
 } from '@fugue/protocol';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
@@ -15,14 +16,22 @@ import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import { isTurnAdvancingUserMessage } from './delta-apply-events.js';
+import { auditConversationForCloudSync } from './delta-clearance.js';
+import { isSafeCloudPathSegment, loadCloudClearanceMaps } from './delta-state-plan-validation.js';
 import { stripCanonicalMessagesForSync } from './e2ee-helpers.js';
-import { isRecord, type StandaloneSyncedAgentRecord } from './types.js';
+import {
+  isRecord,
+  type CloudKnowledgeClearanceReader,
+  type StandaloneSyncedAgentRecord
+} from './types.js';
 
 export interface LegacyDomainSnapshotContext {
   orchestrator: LocalWorkspaceOrchestrator;
   providerVault: LocalProviderVault;
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
+  knowledge?: CloudKnowledgeClearanceReader;
+  activeStandaloneRunText?: ReadonlyMap<string, { agentId: string; text: string }>;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
 }
@@ -76,11 +85,22 @@ export async function captureDomainSnapshot(
   }
 
   // domain === 'standalone_sessions'
+  const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
   const standaloneAgents = ctx.orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
-  const sessions: StandaloneSyncedAgentRecord[] = standaloneAgents.map((agent) => {
-    const stripped = stripCanonicalMessagesForSync(
-      ctx.orchestrator.store.listAgentMessages(agent.agentId)
+  const sessions: StandaloneSyncedAgentRecord[] = [];
+  for (const agent of standaloneAgents) {
+    const hasActiveRun =
+      agent.lifecycleState === 'WORKING' ||
+      (ctx.activeStandaloneRunText !== undefined &&
+        [...ctx.activeStandaloneRunText.values()].some((entry) => entry.agentId === agent.agentId));
+    if (hasActiveRun) {
+      continue;
+    }
+    const audit = auditConversationForCloudSync(
+      ctx.orchestrator.store.listAgentMessages(agent.agentId),
+      clearance
     );
+    const stripped = stripCanonicalMessagesForSync(audit.sanitizedMessages);
     let turnCursor = 0;
     const cleanMessages: CanonicalMessage[] = stripped.map((entry) => {
       if (entry.role === 'user') {
@@ -100,11 +120,11 @@ export async function captureDomainSnapshot(
         ...(entry.originModelId !== undefined ? { originModelId: entry.originModelId } : {})
       };
     });
-    return {
+    sessions.push({
       agent,
       messages: cleanMessages
-    };
-  });
+    });
+  }
   return { sessions };
 }
 
@@ -217,22 +237,25 @@ export async function applyDomainSnapshot(
       }
       const remoteAgent = entry.agent as unknown as AgentInstanceSummary;
       const remoteMessages = entry.messages as CanonicalMessage[];
+      const cleanAgentId = typeof remoteAgent.agentId === 'string' ? remoteAgent.agentId.trim() : '';
+      const rawEngineType =
+        typeof remoteAgent.engineType === 'string' ? remoteAgent.engineType.trim() : 'native';
       if (
-        typeof remoteAgent.agentId !== 'string' ||
-        !remoteAgent.agentId.trim() ||
+        !isSafeCloudPathSegment(cleanAgentId) ||
+        !isValidAgentEngineType(rawEngineType) ||
         typeof remoteAgent.displayName !== 'string' ||
         typeof remoteAgent.modelId !== 'string'
       ) {
         continue;
       }
-      const existing = ctx.orchestrator.store.getAgent(remoteAgent.agentId);
+      const existing = ctx.orchestrator.store.getAgent(cleanAgentId);
       if (!existing) {
         await ctx.orchestrator
           .createAgent({
-            agentId: remoteAgent.agentId,
+            agentId: cleanAgentId,
             projectId: GENERAL_WORKSPACE_PROJECT_ID,
             displayName: remoteAgent.displayName,
-            engineType: remoteAgent.engineType ?? 'native',
+            engineType: rawEngineType,
             modelId: remoteAgent.modelId,
             isolationMode: 'shared_tree',
             lifecycleState: 'WAITING',
@@ -246,14 +269,14 @@ export async function applyDomainSnapshot(
           .catch(() => undefined);
         if (remoteAgent.archivedAt !== undefined) {
           ctx.orchestrator.store.updateAgentConfig(
-            { agentId: remoteAgent.agentId, archived: true },
+            { agentId: cleanAgentId, archived: true },
             remoteAgent.archivedAt
           );
         }
       }
-      const localMessages = ctx.orchestrator.store.listAgentMessages(remoteAgent.agentId);
+      const localMessages = ctx.orchestrator.store.listAgentMessages(cleanAgentId);
       if (
-        ctx.orchestrator.store.getAgent(remoteAgent.agentId) &&
+        ctx.orchestrator.store.getAgent(cleanAgentId) &&
         remoteMessages.length > localMessages.length
       ) {
         const normalizedRemote: CanonicalMessage[] = remoteMessages.some(
@@ -273,12 +296,12 @@ export async function applyDomainSnapshot(
           : remoteMessages;
         ctx.orchestrator.store.replaceAgentMessages({
           projectId: GENERAL_WORKSPACE_PROJECT_ID,
-          agentId: remoteAgent.agentId,
+          agentId: cleanAgentId,
           messages: normalizedRemote,
           modelId: remoteAgent.modelId
         });
-        ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(remoteAgent.agentId, 0, Date.now());
-        ctx.onStandaloneSessionSynced?.(remoteAgent.agentId, normalizedRemote);
+        ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(cleanAgentId, 0, Date.now());
+        ctx.onStandaloneSessionSynced?.(cleanAgentId, normalizedRemote);
       }
     }
   }

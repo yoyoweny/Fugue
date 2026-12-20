@@ -19,7 +19,10 @@ import {
 import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
-import { observeLocalStandaloneConversationEvent } from './delta-event-observer.js';
+import {
+  observeLocalStandaloneConversationEvent,
+  type ActiveStandaloneRunEntry
+} from './delta-event-observer.js';
 import { enqueueLocalStateDiffs, type DeltaOutboxBuffers } from './delta-local-diff.js';
 import { decryptAndApplyDeltaBatch, flushDeltaOutboxBatch } from './delta-transport.js';
 import { deriveE2eeKey } from './e2ee-helpers.js';
@@ -62,7 +65,7 @@ export class CloudE2eeSyncEngine {
     pendingEventOutbox: [],
     pendingOutboxEventIds: new Set()
   };
-  private readonly activeStandaloneRunText = new Map<string, { agentId: string; text: string }>();
+  private readonly activeStandaloneRunText = new Map<string, ActiveStandaloneRunEntry>();
 
   constructor(deps: CloudE2eeSyncEngineDeps) {
     this.deps = deps;
@@ -181,6 +184,8 @@ export class CloudE2eeSyncEngine {
           providerVault: this.deps.providerVault,
           runtimeSettings: this.deps.runtimeSettings,
           skillsManager: this.deps.skillsManager,
+          knowledge: this.deps.knowledge,
+          activeStandaloneRunText: this.activeStandaloneRunText,
           onStandaloneSessionSynced: this.deps.onStandaloneSessionSynced,
           onModelConfigSynced: this.deps.onModelConfigSynced
         },
@@ -203,6 +208,7 @@ export class CloudE2eeSyncEngine {
       skillsManager: this.deps.skillsManager,
       anchors: this.deps.anchors,
       knowledge: this.deps.knowledge,
+      activeStandaloneRunText: this.activeStandaloneRunText,
       stateStore: this.deps.stateStore,
       outbox: this.outbox
     };

@@ -5,7 +5,6 @@ import {
   type CanonicalMessage,
   type CloudSyncEventRecord,
   type MessageOriginEngineType,
-  type ReasoningEffortLevel,
   type SyncedConversationMessagePayload,
   type SyncedConversationMetaPayload
 } from '@fugue/protocol';
@@ -17,6 +16,7 @@ import {
   isInternalSystemUserPromptText,
   splitUserBlocksAndFileAttachments
 } from '../store.js';
+import { sanitizeRemoteHandoffSummary } from './delta-clearance.js';
 import { isSafeCloudPathSegment } from './delta-state-plan-validation.js';
 import type { CloudStateStore } from './state-store.js';
 import { isRecord, REMOTE_SYNC_EVENT_RUN_PREFIX } from './types.js';
@@ -153,12 +153,17 @@ export function captureConversationMetaPayload(
   };
 }
 
-export function canApplyConversationMetaRecord(itemKey: string, payload: unknown): boolean {
+export function canApplyConversationMetaRecord(
+  orchestrator: LocalWorkspaceOrchestrator,
+  itemKey: string,
+  payload: unknown,
+  deleted = false
+): boolean {
+  if (!orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) return false;
   const cleanKey = itemKey.trim();
-  if (!isSafeCloudPathSegment(cleanKey)) return false;
-  if (isRecord(payload) && typeof payload.conversationId === 'string') {
-    const payloadId = payload.conversationId.trim();
-    if (payloadId.length > 0 && payloadId !== cleanKey) return false;
+  if (!isSafeCloudPathSegment(cleanKey) || (!deleted && !isRecord(payload))) return false;
+  if (isRecord(payload) && 'conversationId' in payload && payload.conversationId !== undefined) {
+    if (typeof payload.conversationId !== 'string' || payload.conversationId.trim() !== cleanKey) return false;
   }
   return true;
 }
@@ -169,8 +174,7 @@ export async function applyRemoteConversationMetaItem(
   payload: unknown,
   deleted: boolean
 ): Promise<void> {
-  if (!ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) return;
-  if (!canApplyConversationMetaRecord(itemKey, payload)) return;
+  if (!canApplyConversationMetaRecord(ctx.orchestrator, itemKey, payload, deleted)) return;
   const conversationId = itemKey.trim();
   const stateMeta = ctx.stateStore.current;
   if (deleted) {
@@ -250,29 +254,39 @@ export async function applyIncomingConversationEvent(
   record: CloudSyncEventRecord,
   rawPayload: unknown
 ): Promise<void> {
-  if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
+  if (ctx.stateStore.hasAppliedEventId(record.eventId)) return;
   const meta = ctx.stateStore.current;
-  if (record.deviceId === meta.deviceId) return;
+  if (record.deviceId === meta.deviceId) {
+    ctx.stateStore.markEventAppliedInMemory(record.eventId);
+    return;
+  }
   const generalProject = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
   if (!generalProject) return;
   const conversationId = record.conversationId.trim();
   if (!isSafeCloudPathSegment(conversationId)) return;
-  if (isRecord(rawPayload) && typeof rawPayload.conversationId === 'string') {
-    const payloadConvId = rawPayload.conversationId.trim();
-    if (payloadConvId.length > 0 && payloadConvId !== conversationId) return;
+  if (isRecord(rawPayload) && 'conversationId' in rawPayload && rawPayload.conversationId !== undefined) {
+    if (typeof rawPayload.conversationId !== 'string' || rawPayload.conversationId.trim() !== conversationId) {
+      return;
+    }
   }
   if (record.eventType === 'conversation.deleted') {
+    if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
     await deleteSyncedStandaloneAgent(ctx, conversationId);
     return;
   }
-  if (!isRecord(rawPayload)) return;
+  if (
+    (record.eventType !== 'message.user' && record.eventType !== 'message.assistant_result') ||
+    !isRecord(rawPayload)
+  ) {
+    return;
+  }
+  if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
   const msgPayload = rawPayload as unknown as SyncedConversationMessagePayload;
   const messageId =
     typeof msgPayload.messageId === 'string' && msgPayload.messageId.trim()
       ? msgPayload.messageId.trim()
       : record.eventId;
-  const role: 'user' | 'assistant' =
-    record.eventType === 'message.user' || msgPayload.role === 'user' ? 'user' : 'assistant';
+  const role: 'user' | 'assistant' = record.eventType === 'message.user' ? 'user' : 'assistant';
   const text = typeof msgPayload.text === 'string' ? msgPayload.text : '';
   const tsMs =
     typeof msgPayload.calibratedTsMs === 'number' && Number.isFinite(msgPayload.calibratedTsMs)
@@ -326,12 +340,7 @@ export async function applyIncomingConversationEvent(
         ? modelId
         : undefined;
 
-  const handoffSummary =
-    isRecord(msgPayload.handoffSummary) &&
-    typeof msgPayload.handoffSummary.syncedTurnCount === 'number' &&
-    typeof msgPayload.handoffSummary.handoffMode === 'string'
-      ? msgPayload.handoffSummary
-      : undefined;
+  const handoffSummary = sanitizeRemoteHandoffSummary(msgPayload.handoffSummary);
 
   const newCanonical: CanonicalMessage = {
     id: messageId,

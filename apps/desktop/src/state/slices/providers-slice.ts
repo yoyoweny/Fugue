@@ -130,7 +130,7 @@ export async function setProviderCredential(
       ...prev,
       providerCredentials: nextCreds,
       providerAccounts: nextAccounts,
-      statusBanner: `Updated ${accountId} credential (${maskedHint}) in demo state.`
+      statusBanner: `Updated ${accountId} credential (${maskedHint}) in preview mode.`
     };
   });
 }
@@ -245,7 +245,7 @@ export async function clearProviderCredential(
       ...prev,
       providerCredentials: nextCreds,
       providerAccounts: nextAccounts,
-      statusBanner: `Cleared ${cleanProviderId ?? provider} credential in demo state.`
+      statusBanner: `Cleared ${cleanProviderId ?? provider} credential in preview mode.`
     };
   });
 }

@@ -8,7 +8,9 @@ import {
 import { trackEngineSelected } from '../../services/desktop-diagnostics';
 import { STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
 import {
+  beginAgentConfigMutation,
   bumpAgentConfigMutationEpoch,
+  endAgentConfigMutation,
   mergeOptimisticAcpConfigOptions,
   runSerializedAgentConfigUpdate
 } from './acp-scan-ops';
@@ -213,44 +215,30 @@ export async function createNewChat(
   }));
 }
 
-export async function renameAgent(
-  ctx: WorkbenchStoreContext,
-  agentId: string,
-  displayName: string
-): Promise<void> {
+export async function renameAgent(ctx: WorkbenchStoreContext, agentId: string, displayName: string): Promise<void> {
   const cleanName = displayName.trim();
-  if (!cleanName) {
-    return;
-  }
-  await updateAgentConfig(ctx, agentId, { displayName: cleanName });
+  if (cleanName) await updateAgentConfig(ctx, agentId, { displayName: cleanName });
 }
 
 const updateConfigSeqByAgent = new Map<string, number>();
 
-export async function updateAgentConfig(
-  ctx: WorkbenchStoreContext,
-  agentId: string,
-  patch: UpdateAgentConfigPatch
-): Promise<void> {
+export async function updateAgentConfig(ctx: WorkbenchStoreContext, agentId: string, patch: UpdateAgentConfigPatch): Promise<void> {
   return runSerializedAgentConfigUpdate(agentId, () => executeUpdateAgentConfig(ctx, agentId, patch));
 }
 
-async function executeUpdateAgentConfig(
-  ctx: WorkbenchStoreContext,
-  agentId: string,
-  patch: UpdateAgentConfigPatch
-): Promise<void> {
+async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: string, patch: UpdateAgentConfigPatch): Promise<void> {
   const state = ctx.getState();
   const existing = state.agents.find((agent) => agent.agentId === agentId);
-  if (!existing) {
-    return;
-  }
+  if (!existing) return;
   const prevEffortMap = state.reasoningEffortByAgent;
   const prevHandleState = state.acpHandleStateByAgent[agentId];
   const prevLastSelectedEngine = state.lastSelectedEngine;
   const reqSeq = (updateConfigSeqByAgent.get(agentId) ?? 0) + 1;
   updateConfigSeqByAgent.set(agentId, reqSeq);
-  bumpAgentConfigMutationEpoch(agentId);
+  const client = ctx.getClient();
+  const isLiveRpc = state.connectionMode === 'live' && Boolean(client);
+  if (isLiveRpc) beginAgentConfigMutation(agentId);
+  else bumpAgentConfigMutationEpoch(agentId);
 
   const cleanName = patch.displayName?.trim();
   const cleanModelId = patch.modelId?.trim();
@@ -315,8 +303,7 @@ async function executeUpdateAgentConfig(
     ctx.scheduleWorkspaceSnapshotPersist();
   }
 
-  const client = ctx.getClient();
-  if (state.connectionMode === 'live' && client) {
+  if (isLiveRpc && client) {
     const rpcParams: AgentUpdateConfigRpcParams = {
       agentId,
       ...(cleanName ? { displayName: cleanName } : {}),
@@ -328,21 +315,17 @@ async function executeUpdateAgentConfig(
       ...(patch.acpConfigOptions !== undefined ? { acpConfigOptions: patch.acpConfigOptions } : {}),
       ...(patch.archived !== undefined ? { archived: patch.archived } : {})
     };
+    let shouldHydrateAfterSwitch: AgentInstanceSummary | undefined;
     try {
       const updated = await client.updateAgentConfig(rpcParams);
-      if (updateConfigSeqByAgent.get(agentId) !== reqSeq || ctx.isDisposed()) {
-        return;
-      }
+      if (updateConfigSeqByAgent.get(agentId) !== reqSeq || ctx.isDisposed()) return;
       ctx.setState((prev) => ({
         ...prev,
         agents: prev.agents.map((agent) => (agent.agentId === agentId ? updated : agent))
       }));
-      if (switchedEngine && updated.engineType !== 'native') {
-        void ctx.hydrateAgentHistory(updated.projectId, updated.agentId).catch(() => undefined);
-      }
+      if (switchedEngine && updated.engineType !== 'native') shouldHydrateAfterSwitch = updated;
     } catch (err) {
       if (updateConfigSeqByAgent.get(agentId) === reqSeq && !ctx.isDisposed()) {
-        bumpAgentConfigMutationEpoch(agentId);
         if (patch.reasoningEffort !== undefined) {
           writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(prevEffortMap));
         }
@@ -365,6 +348,11 @@ async function executeUpdateAgentConfig(
         if (nextLastEngine !== undefined) ctx.scheduleWorkspaceSnapshotPersist();
       }
       throw err;
+    } finally {
+      endAgentConfigMutation(agentId);
+    }
+    if (shouldHydrateAfterSwitch) {
+      void ctx.hydrateAgentHistory(shouldHydrateAfterSwitch.projectId, shouldHydrateAfterSwitch.agentId).catch(() => undefined);
     }
   }
 }

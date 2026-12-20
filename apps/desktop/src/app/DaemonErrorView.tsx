@@ -37,9 +37,14 @@ export function DaemonErrorView({
               role="alert"
               className="max-h-[200px] w-full overflow-auto rounded-xl bg-[var(--surface-code)] p-3.5 text-left font-mono text-[11.5px] leading-relaxed text-[var(--ink-secondary)] whitespace-pre-wrap break-words"
             >
-              {connectionNote.replace(/\bdaemon\b/gi, (match) =>
-                match[0] === 'D' ? 'Local engine' : 'local engine'
-              )}
+              {connectionNote
+                .replace(/\bdaemon\b/gi, (match) =>
+                  match[0] === 'D' ? 'Local engine' : 'local engine'
+                )
+                .replace(/守护进程/g, '本地引擎')
+                .replace(/\bbridge\b/gi, (match) => (match[0] === 'B' ? 'Connector' : 'connector'))
+                .replace(/\bworktree\b/gi, (match) => (match[0] === 'W' ? 'Workspace' : 'workspace'))
+                .replace(/\bfallback\b/gi, (match) => (match[0] === 'F' ? 'Backup' : 'backup'))}
             </pre>
           )}
           <button

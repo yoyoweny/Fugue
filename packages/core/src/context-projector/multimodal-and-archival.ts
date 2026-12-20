@@ -41,9 +41,13 @@ export function buildUserContentBlocks(
   }
   if (fileAttachments) {
     for (const file of fileAttachments) {
-      const attrs: string[] = [`name="${file.fileName}"`, `format="${file.format}"`];
+      const safeName = file.fileName.replace(/"/g, "'");
+      const attrs: string[] = [`name="${safeName}"`, `format="${file.format}"`];
+      if (file.id) {
+        attrs.push(`id="${file.id.replace(/"/g, "'")}"`);
+      }
       if (file.mimeType !== undefined && file.mimeType.length > 0) {
-        attrs.push(`mimeType="${file.mimeType}"`);
+        attrs.push(`mimeType="${file.mimeType.replace(/"/g, "'")}"`);
       }
       if (file.truncated) {
         attrs.push('truncated="true"');

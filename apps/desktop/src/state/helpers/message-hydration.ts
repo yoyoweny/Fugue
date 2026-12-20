@@ -211,10 +211,10 @@ export function persistedItemsToChatMessages(items: readonly PersistedChatItem[]
     if (
       prevBubble &&
       base.role === 'assistant' &&
-      !base.kind &&
+      (!base.kind || base.kind === 'chat') &&
       !base.fallbackNotice &&
       prevBubble.role === 'assistant' &&
-      !prevBubble.kind &&
+      (!prevBubble.kind || prevBubble.kind === 'chat') &&
       !prevBubble.fallbackNotice &&
       prevBubble.runId !== undefined &&
       prevBubble.runId === base.runId &&

@@ -43,7 +43,11 @@ export {
 
 export function classifyBridgeFailure(detail: string): BridgeFailure {
   for (const reason of ['quota_exhausted', 'rate_limited', 'unavailable'] as const) {
-    if (detail.startsWith(`[BRIDGE_FALLBACK:${reason}]`)) return { reason, detail };
+    const prefix = `[BRIDGE_FALLBACK:${reason}]`;
+    if (detail.startsWith(prefix)) {
+      const cleanDetail = detail.slice(prefix.length).trim() || detail;
+      return { reason, detail: cleanDetail };
+    }
   }
   return { reason: classifyBridgeFailureReason(detail), detail };
 }

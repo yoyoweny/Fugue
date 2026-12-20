@@ -153,6 +153,7 @@ export function createSessionHostCoordinator(
           getSkillsManager: () => state.skillsManager,
           getBrowserDriver: () => state.browserDriver,
           getExtraTools: state.getExtraTools,
+          getGeneralPreferences: state.getGeneralPreferences,
           getOrCreateSession
         },
         project,

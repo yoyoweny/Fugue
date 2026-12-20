@@ -266,11 +266,15 @@ export async function applyRemoteConversationStateItem(
           ...(typeof incomingCard.coveredThroughTurn === 'number' &&
           incomingCard.coveredThroughTurn > (existing.coveredThroughTurn ?? 0)
             ? { coveredThroughTurn: incomingCard.coveredThroughTurn }
-            : {}),
-          ...(canUpdateTopicCue && typeof incomingCard.topicCue === 'string'
-            ? { topicCue: incomingCard.topicCue }
             : {})
         };
+        if (canUpdateTopicCue) {
+          if (typeof incomingCard.topicCue === 'string' && incomingCard.topicCue.trim().length > 0) {
+            mergedRaw.topicCue = incomingCard.topicCue;
+          } else {
+            delete mergedRaw.topicCue;
+          }
+        }
         for (const sec of ALL_STATE_CARD_SECTIONS) {
           const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
           const secStamp = meta.itemVersions[secKey];

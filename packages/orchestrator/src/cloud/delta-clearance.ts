@@ -1,10 +1,15 @@
 import { truncateCharsSafe } from '@fugue/client-core';
-import type {
-  AccessClearanceTier,
-  AgentPlanSnapshot,
-  AnchoredStateCard,
-  CanonicalMessage
+import {
+  isValidAgentEngineType,
+  type AccessClearanceTier,
+  type AgentPlanSnapshot,
+  type AnchoredStateCard,
+  type CanonicalMessage,
+  type CrossEngineHandoffMode,
+  type MessageOriginEngineType,
+  type PersistedHandoffSummary
 } from '@fugue/protocol';
+import { isRecord } from './types.js';
 import {
   CLEARANCE_RANK,
   detectExceedingClearanceTier,
@@ -26,6 +31,7 @@ const CLOUD_ALLOWED_SET = new Set<AccessClearanceTier>(CLOUD_ALLOWED_TIERS);
 export interface CloudConversationClearanceAudit {
   sanitizedMessages: CanonicalMessage[];
   firstTaintedTurn?: number;
+  firstTaintedMsgIndex?: number;
   highestTaintedTier?: AccessClearanceTier;
 }
 
@@ -49,9 +55,11 @@ export function auditConversationForCloudSync(
   clearance: CloudClearanceMaps
 ): CloudConversationClearanceAudit {
   let firstTaintedTurn: number | undefined;
+  let firstTaintedMsgIndex: number | undefined;
   let highestTaintedTier: AccessClearanceTier | undefined;
 
-  for (const msg of messages) {
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]!;
     for (const block of msg.blocks) {
       let tier: AccessClearanceTier | undefined;
       if (block.type === 'tool_result') {
@@ -85,6 +93,9 @@ export function auditConversationForCloudSync(
       }
       if (tier) {
         highestTaintedTier = higherTier(highestTaintedTier, tier);
+        if (firstTaintedMsgIndex === undefined) {
+          firstTaintedMsgIndex = i;
+        }
         if (firstTaintedTurn === undefined || msg.turnIndex < firstTaintedTurn) {
           firstTaintedTurn = msg.turnIndex;
         }
@@ -100,20 +111,21 @@ export function auditConversationForCloudSync(
     lineageClearances: clearance.lineageClearances
   }).messages;
 
-  if (firstTaintedTurn === undefined || highestTaintedTier === undefined) {
+  if (
+    firstTaintedTurn === undefined ||
+    firstTaintedMsgIndex === undefined ||
+    highestTaintedTier === undefined
+  ) {
     return { sanitizedMessages: baseSanitized };
   }
 
   const taintTier = highestTaintedTier;
   const redactText = `[REDACTED: requires "${taintTier}" clearance]`;
-  const sanitizedMessages: CanonicalMessage[] = baseSanitized.map((msg) => {
-    if (msg.turnIndex < firstTaintedTurn!) {
-      return msg;
-    }
-    // Preserve untainted Turn `firstTaintedTurn` user prompt (already checked by `baseSanitized`),
-    // while redacting ALL non-user blocks on `firstTaintedTurn` and ALL roles/blocks on subsequent turns
-    // (`msg.turnIndex > firstTaintedTurn`) so paraphrased follow-ups, tool args, paths, and errors cannot escape.
-    if (msg.role === 'user' && msg.turnIndex === firstTaintedTurn) {
+  const sanitizedMessages: CanonicalMessage[] = baseSanitized.map((msg, idx) => {
+    // Only messages strictly preceding the first tainting message index (`idx < firstTaintedMsgIndex`)
+    // remain unredacted (already direct-leak checked by `baseSanitized`). Any message at or after
+    // `firstTaintedMsgIndex`—including same-turn trailing steered `user` prompts—is fully redacted.
+    if (idx < firstTaintedMsgIndex! && msg.turnIndex <= firstTaintedTurn!) {
       return msg;
     }
     return {
@@ -147,7 +159,7 @@ export function auditConversationForCloudSync(
     };
   });
 
-  return { sanitizedMessages, firstTaintedTurn, highestTaintedTier: taintTier };
+  return { sanitizedMessages, firstTaintedTurn, firstTaintedMsgIndex, highestTaintedTier: taintTier };
 }
 
 export function sanitizeStandaloneUserTextForCloud(
@@ -221,4 +233,47 @@ export function sanitizePlanForCloudWithAudit(
     }))
   };
   return sanitizePlanForCloudSync(redactedPlan, workspaceRoot, clearance);
+}
+
+const VALID_HANDOFF_MODES = new Set<CrossEngineHandoffMode>([
+  'reuse_warm',
+  'delta_catchup',
+  'full_projection'
+]);
+
+export function sanitizeRemoteHandoffSummary(raw: unknown): PersistedHandoffSummary | undefined {
+  if (!isRecord(raw)) return undefined;
+  if (
+    typeof raw.syncedTurnCount !== 'number' ||
+    !Number.isInteger(raw.syncedTurnCount) ||
+    raw.syncedTurnCount < 0 ||
+    raw.syncedTurnCount > 100_000
+  ) {
+    return undefined;
+  }
+  if (
+    typeof raw.handoffMode !== 'string' ||
+    !VALID_HANDOFF_MODES.has(raw.handoffMode as CrossEngineHandoffMode)
+  ) {
+    return undefined;
+  }
+  let fromEngineType: MessageOriginEngineType | undefined;
+  if (raw.fromEngineType !== undefined) {
+    if (typeof raw.fromEngineType !== 'string') return undefined;
+    const clean = raw.fromEngineType.trim();
+    if (clean !== 'direct' && !isValidAgentEngineType(clean)) return undefined;
+    fromEngineType = clean as MessageOriginEngineType;
+  }
+  let fromModelId: string | undefined;
+  if (raw.fromModelId !== undefined) {
+    if (typeof raw.fromModelId !== 'string') return undefined;
+    const clean = raw.fromModelId.trim().slice(0, 160);
+    if (clean.length > 0) fromModelId = clean;
+  }
+  return {
+    syncedTurnCount: raw.syncedTurnCount,
+    handoffMode: raw.handoffMode as CrossEngineHandoffMode,
+    ...(fromEngineType !== undefined ? { fromEngineType } : {}),
+    ...(fromModelId !== undefined ? { fromModelId } : {})
+  };
 }

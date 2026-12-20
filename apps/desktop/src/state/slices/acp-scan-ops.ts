@@ -12,6 +12,7 @@ import { GENERAL_PROJECT_ID, type AcpScanSummary } from './types';
 
 const agentConfigQueueByAgent = new Map<string, Promise<void>>();
 const configMutationEpochByAgent = new Map<string, number>();
+const inFlightConfigUpdateCountByAgent = new Map<string, number>();
 
 export function bumpAgentConfigMutationEpoch(agentId: string): number {
   const next = (configMutationEpochByAgent.get(agentId) ?? 0) + 1;
@@ -21,6 +22,25 @@ export function bumpAgentConfigMutationEpoch(agentId: string): number {
 
 export function getAgentConfigMutationEpoch(agentId: string): number {
   return configMutationEpochByAgent.get(agentId) ?? 0;
+}
+
+export function beginAgentConfigMutation(agentId: string): number {
+  inFlightConfigUpdateCountByAgent.set(
+    agentId,
+    (inFlightConfigUpdateCountByAgent.get(agentId) ?? 0) + 1
+  );
+  return bumpAgentConfigMutationEpoch(agentId);
+}
+
+export function endAgentConfigMutation(agentId: string): void {
+  const nextCount = (inFlightConfigUpdateCountByAgent.get(agentId) ?? 1) - 1;
+  if (nextCount <= 0) inFlightConfigUpdateCountByAgent.delete(agentId);
+  else inFlightConfigUpdateCountByAgent.set(agentId, nextCount);
+  bumpAgentConfigMutationEpoch(agentId);
+}
+
+export function hasInFlightAgentConfigMutation(agentId: string): boolean {
+  return (inFlightConfigUpdateCountByAgent.get(agentId) ?? 0) > 0;
 }
 
 export async function runSerializedAgentConfigUpdate(
@@ -295,6 +315,12 @@ export async function scanLocalAcpAgents(
             engineType: picked.engineType,
             modelId: pickedModelId,
             reasoningEffort: prev.newChatDraft?.reasoningEffort ?? ('default' as const),
+            ...(prev.newChatDraft?.permissionMode !== undefined
+              ? { permissionMode: prev.newChatDraft.permissionMode }
+              : {}),
+            ...(prev.newChatDraft?.swarmMode !== undefined
+              ? { swarmMode: prev.newChatDraft.swarmMode }
+              : {}),
             ...preserveDraftAcpOpts
           }
         : prev.newChatDraft && picked && pickedModelId

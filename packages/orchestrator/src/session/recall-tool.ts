@@ -23,6 +23,7 @@ export function createRecallSessionHistoryTool(deps: {
   getMessages: () => readonly CanonicalMessage[];
   getArtifactDirs: () => readonly string[];
   isArtifactBlocked?: (artifactId: string) => AccessClearanceTier | undefined;
+  isArtifactIsolated?: (artifactId: string) => boolean;
 }): SandboxedTool {
   return {
     definition: {
@@ -66,6 +67,12 @@ export function createRecallSessionHistoryTool(deps: {
     async execute(args: Record<string, unknown>) {
       const rawArtifactId = typeof args['artifactId'] === 'string' ? args['artifactId'].trim() : '';
       if (rawArtifactId.length > 0) {
+        if (deps.isArtifactIsolated?.(rawArtifactId)) {
+          return {
+            ok: false,
+            output: `[ISOLATED: Archived artifact "${rawArtifactId}" belongs to another engine and cannot be recalled while cross-engine memory sharing is disabled.]`
+          };
+        }
         const blockedTier = deps.isArtifactBlocked?.(rawArtifactId);
         if (blockedTier) {
           return {

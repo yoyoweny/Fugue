@@ -5,6 +5,8 @@ import type {
   AccessClearanceTier,
   AgentInstanceSummary,
   AgentPlanSnapshot,
+  CanonicalMessage,
+  GeneralUserPreferences,
   ModelProfile,
   ProjectWorkspace,
   SandboxedTool,
@@ -46,6 +48,7 @@ export interface ToolAssemblyDeps {
   readonly getSkillsManager: () => SkillsManager | undefined;
   readonly getBrowserDriver: () => BrowserBridgeDriver | undefined;
   readonly getExtraTools?: () => SandboxedTool[];
+  readonly getGeneralPreferences?: () => GeneralUserPreferences;
   readonly getOrCreateSession: (agentId: string) => AgentSessionState;
 }
 
@@ -121,6 +124,50 @@ export async function buildToolsForAgent(
       : [];
 
   const effectiveWorkspaceRoot = resolveEffectiveWorkspaceRoot(project, agent);
+  const getVisibleRecallMessages = (): CanonicalMessage[] => {
+    const shareCrossEngineMemory = deps.getGeneralPreferences?.().shareCrossEngineMemory !== false;
+    let candidateMessages = session.messages;
+    if (!shareCrossEngineMemory) {
+      const foreignTurns = new Set<number>();
+      for (const msg of session.messages) {
+        const origin = msg.originEngineType;
+        if (origin && origin !== 'native' && origin !== 'direct') {
+          foreignTurns.add(msg.turnIndex);
+        }
+      }
+      if (foreignTurns.size > 0) {
+        candidateMessages = session.messages.filter((msg) => !foreignTurns.has(msg.turnIndex));
+      }
+    }
+    return sanitizeMessagesForModelClearance({
+      messages: candidateMessages,
+      allowedTiers,
+      activeModelId: model.id,
+      docClearances: session.observedDocClearance,
+      lineageClearances: session.observedLineageClearance
+    }).messages;
+  };
+  const isForeignEngineArtifact = (artifactId: string): boolean => {
+    if (deps.getGeneralPreferences?.().shareCrossEngineMemory !== false) return false;
+    const foreignTurns = new Set<number>();
+    for (const msg of session.messages) {
+      const origin = msg.originEngineType;
+      if (origin && origin !== 'native' && origin !== 'direct') {
+        foreignTurns.add(msg.turnIndex);
+      }
+    }
+    if (foreignTurns.size === 0) return false;
+    return session.messages.some(
+      (msg) =>
+        foreignTurns.has(msg.turnIndex) &&
+        msg.blocks.some(
+          (b) =>
+            b.type === 'tool_result' &&
+            ((b.archivedArtifactPath !== undefined && b.archivedArtifactPath.includes(artifactId)) ||
+              b.content.includes(`artifact=${artifactId}`))
+        )
+    );
+  };
   const includeRecallTool =
     !isGeneralChat ||
     session.messages.length >= 6 ||
@@ -128,14 +175,8 @@ export async function buildToolsForAgent(
   const recallTools: SandboxedTool[] = includeRecallTool
     ? [
         createRecallSessionHistoryTool({
-          getMessages: () =>
-            sanitizeMessagesForModelClearance({
-              messages: session.messages,
-              allowedTiers,
-              activeModelId: model.id,
-              docClearances: session.observedDocClearance,
-              lineageClearances: session.observedLineageClearance
-            }).messages,
+          getMessages: getVisibleRecallMessages,
+          isArtifactIsolated: isForeignEngineArtifact,
           isArtifactBlocked: (artifactId) =>
             sanitizeMessagesForModelClearance({
               messages: session.messages,

@@ -113,22 +113,26 @@ export class RuntimeSettingsStore {
   }
 
   async upsertStoredAcpAgent(params: AcpConfigureAgentRpcParams): Promise<StoredAcpAgentConfig> {
-    const next = buildUpsertedAcpAgent(params, (id) => this.getStoredAcpAgent(id));
+    let saved!: StoredAcpAgentConfig;
     await this.mutate((draft) => {
       draft.acpAgents = draft.acpAgents ?? {};
-      draft.acpAgents[next.id] = cloneAcpAgentConfig(next);
+      const merged = listMergedAcpAgents(draft.acpAgents);
+      saved = buildUpsertedAcpAgent(params, (id) => merged.find((i) => i.id === id || i.engineType === id));
+      draft.acpAgents[saved.id] = cloneAcpAgentConfig(saved);
     });
-    return cloneAcpAgentConfig(next);
+    return cloneAcpAgentConfig(saved);
   }
   async recordStoredAcpAgentProbe(id: string, status: StoredAcpAgentConfig['lastKnownStatus'], detail?: string): Promise<void> {
-    const base = this.getStoredAcpAgent(id);
-    if (!base) return;
+    const trimmed = id.trim();
+    if (!trimmed) return;
     const cleanDetail = detail?.trim().slice(0, 400) || undefined;
     await this.mutate((draft) => {
       draft.acpAgents = draft.acpAgents ?? {};
-      const next: StoredAcpAgentConfig = { ...cloneAcpAgentConfig(base), ...(status ? { lastKnownStatus: status } : {}) };
+      const current = listMergedAcpAgents(draft.acpAgents).find((i) => i.id === trimmed || i.engineType === trimmed);
+      if (!current) return;
+      const next: StoredAcpAgentConfig = { ...cloneAcpAgentConfig(current), ...(status ? { lastKnownStatus: status } : {}) };
       if (cleanDetail) next.lastKnownDetail = cleanDetail; else delete next.lastKnownDetail;
-      draft.acpAgents[base.id] = next;
+      draft.acpAgents[current.id] = next;
     });
   }
 

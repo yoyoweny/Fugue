@@ -29,6 +29,8 @@ export type AgentEventPayload =
       source?: 'user' | 'wakeup';
       attachments?: readonly ChatImageAttachment[];
       fileAttachments?: readonly ChatFileAttachment[];
+      /** True when emitted for local failed-run display after SQLite session rollback (never sync to Cloud). */
+      localFailedRollback?: boolean;
     }
   | {
       type: 'turn.llm_request';

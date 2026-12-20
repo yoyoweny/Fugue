@@ -220,6 +220,8 @@ export async function startLocalDaemonFromEnv(
 
   const acpController = createDaemonAcpController({
     runtimeSettings, sessionHost, acpBridgeFactory,
+    preferDiagnoseHealth:
+      overrides.acpDiagnoseHealthImpl !== undefined || overrides.acpBridgeFactory === undefined,
     ...(overrides.acpDiagnoseHealthImpl ? { diagnoseHealth: overrides.acpDiagnoseHealthImpl } : {}),
     ...(overrides.now ? { now: overrides.now } : {}),
     onCapabilitiesChanged: notifyCapabilitiesChanged

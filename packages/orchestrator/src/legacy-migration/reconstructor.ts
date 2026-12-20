@@ -34,9 +34,10 @@ export function reconstructLegacyChatItemsFromEvents(params: {
     const bucket = runsById.get(runId);
     if (!bucket) continue;
     const hasAssistant = bucket.assistantTurnOrder.length > 0;
+    const hasToolSteps = (toolStepsByRunId.get(runId)?.length ?? 0) > 0;
     const isLastRun = i === runOrder.length - 1;
 
-    if (!hasAssistant && lastSucceededRunIndex > i) {
+    if (!hasAssistant && !hasToolSteps && (lastSucceededRunIndex > i || !isLastRun)) {
       continue;
     }
 
@@ -51,6 +52,12 @@ export function reconstructLegacyChatItemsFromEvents(params: {
         kind: 'chat',
         turn: displayTurn,
         text: bucket.userMessage.text,
+        ...(bucket.userMessage.attachments && bucket.userMessage.attachments.length > 0
+          ? { attachments: [...bucket.userMessage.attachments] }
+          : {}),
+        ...(bucket.userMessage.fileAttachments && bucket.userMessage.fileAttachments.length > 0
+          ? { fileAttachments: [...bucket.userMessage.fileAttachments] }
+          : {}),
         createdAt: bucket.userMessage.createdAt
       });
     }
@@ -65,7 +72,7 @@ export function reconstructLegacyChatItemsFromEvents(params: {
           role: 'system',
           kind: 'bridge_fallback',
           turn: displayTurn,
-          text: `Automatic fallback from ${fb.payload.fromEngine} to native model ${fb.payload.toModelId} (${fb.payload.reason}): ${fb.payload.detail}`,
+          text: `Switched model from ${fb.payload.fromEngine} to ${fb.payload.toModelId} (${fb.payload.reason}): ${fb.payload.detail}`,
           fallbackNotice: {
             fromEngine: fb.payload.fromEngine,
             toModelId: fb.payload.toModelId,

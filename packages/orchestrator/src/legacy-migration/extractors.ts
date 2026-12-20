@@ -1,4 +1,4 @@
-import type { EventEnvelope } from '@fugue/protocol';
+import type { ChatFileAttachment, ChatImageAttachment, EventEnvelope } from '@fugue/protocol';
 
 export type SqlRow = Record<string, unknown>;
 
@@ -107,7 +107,13 @@ export function extractLastUserPromptFromRequestSnapshot(
 export interface LegacyRunBucket {
   runId: string;
   modelId?: string;
-  userMessage?: { id: string; text: string; createdAt: number };
+  userMessage?: {
+    id: string;
+    text: string;
+    createdAt: number;
+    attachments?: readonly ChatImageAttachment[];
+    fileAttachments?: readonly ChatFileAttachment[];
+  };
   assistantTurns: Map<number, { thinking: string; text: string; createdAt: number }>;
   assistantTurnOrder: number[];
   fallbackEvents: EventEnvelope[];
@@ -145,7 +151,13 @@ export function groupLegacyRunsFromEvents(agentEvents: readonly EventEnvelope[])
       bucket.userMessage = {
         id: payload.messageId,
         text: payload.text,
-        createdAt: env.timestamp
+        createdAt: env.timestamp,
+        ...(payload.attachments && payload.attachments.length > 0
+          ? { attachments: payload.attachments.map((a) => ({ ...a })) }
+          : {}),
+        ...(payload.fileAttachments && payload.fileAttachments.length > 0
+          ? { fileAttachments: payload.fileAttachments.map((f) => ({ ...f })) }
+          : {})
       };
     } else if (payload.type === 'turn.llm_request') {
       if (payload.modelId) {

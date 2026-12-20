@@ -307,6 +307,7 @@ export async function recordRunFailureFallback(params: {
             turn,
             text: launchParams.prompt,
             source: recordedSource,
+            localFailedRollback: true,
             ...(launchParams.attachments && launchParams.attachments.length > 0
               ? { attachments: launchParams.attachments.map((a) => ({ ...a })) }
               : {}),

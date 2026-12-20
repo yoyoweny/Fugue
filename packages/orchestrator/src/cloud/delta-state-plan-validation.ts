@@ -212,6 +212,11 @@ export function isValidRemoteConversationStatePayload(
 ): boolean {
   const parsedKey = parseConversationStateItemKey(itemKey);
   if (!parsedKey) return false;
+  if (isRecord(payload) && 'conversationId' in payload && payload.conversationId !== undefined) {
+    if (typeof payload.conversationId !== 'string' || payload.conversationId.trim() !== parsedKey.conversationId) {
+      return false;
+    }
+  }
   if (deleted) return true;
   if (!isRecord(payload)) return false;
   if (parsedKey.section) {
@@ -250,11 +255,22 @@ export function isValidRemoteConversationPlanPayload(
   payload: unknown,
   deleted: boolean
 ): boolean {
-  if (!parseConversationPlanItemKey(itemKey)) return false;
+  const parsedConvId = parseConversationPlanItemKey(itemKey);
+  if (!parsedConvId) return false;
+  if (isRecord(payload) && 'conversationId' in payload && payload.conversationId !== undefined) {
+    if (typeof payload.conversationId !== 'string' || payload.conversationId.trim() !== parsedConvId) {
+      return false;
+    }
+  }
   if (deleted) return true;
   if (!isRecord(payload)) return false;
   const candidate = 'plan' in payload ? payload.plan : payload;
   if (!isRecord(candidate) || !Array.isArray(candidate.steps)) return false;
+  if ('agentId' in candidate && candidate.agentId !== undefined) {
+    if (typeof candidate.agentId !== 'string' || candidate.agentId.trim() !== parsedConvId) {
+      return false;
+    }
+  }
   if ('title' in candidate && candidate.title !== undefined && typeof candidate.title !== 'string') {
     return false;
   }

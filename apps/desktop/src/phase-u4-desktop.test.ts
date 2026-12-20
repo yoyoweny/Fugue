@@ -39,6 +39,7 @@ import { getMessages } from './i18n';
 import { DaemonGatewayClient } from './services/daemon-client';
 import { createDemoWorkbenchSnapshot } from './state/demo-fixtures';
 import { defaultAcpAgentDescriptors } from './state/helpers/provider-defaults';
+import { persistedItemsToChatMessages } from './state/helpers/message-hydration';
 import { mergeOptimisticAcpConfigOptions } from './state/slices/acp-scan-ops';
 import { deriveAcpAgentHealth } from './state/slices/acp-slice';
 import { sanitizeDraftState } from './state/snapshot/sanitizers';
@@ -1586,5 +1587,221 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(sseSrc).not.toMatch(/Daemon SSE|from daemon/i);
     const rpcSrc = readFileSync(resolve(srcRoot, 'services/daemon/rpc-transport.ts'), 'utf8');
     expect(rpcSrc).not.toMatch(/Daemon RPC|from daemon/i);
+  });
+
+  it('R4 P1-3/P1-5/P1-6 + P2-2/P2-4: guards hydrateAgentHistory started during in-flight updateAgentConfig RPC, runs live probeAcpAgents preserving draft permission/swarm modes, merges kind=chat zero-text assistant bubbles, narrows AUTH_REQUIRED_REGEX, and sweeps remaining engineering jargon', async () => {
+    // 1. P1-3: hydrateAgentHistory started WHILE updateAgentConfig RPC is in flight does NOT overwrite optimistic acpConfigOptions
+    let resolveUpdate!: (agent: AgentInstanceSummary) => void;
+    const updatePromiseRpc = new Promise<AgentInstanceSummary>((r) => {
+      resolveUpdate = r;
+    });
+    let resolveMidHydrate!: (value: {
+      projectId: string;
+      agentId: string;
+      latestSeq: number;
+      messages: [];
+      inspectorTurns: [];
+      pendingApprovals: [];
+      acpHandleState: AcpSessionHandleState;
+    }) => void;
+    const midHydrateRpc = new Promise<{
+      projectId: string;
+      agentId: string;
+      latestSeq: number;
+      messages: [];
+      inspectorTurns: [];
+      pendingApprovals: [];
+      acpHandleState: AcpSessionHandleState;
+    }>((r) => {
+      resolveMidHydrate = r;
+    });
+    const inFlightAgent: AgentInstanceSummary = {
+      agentId: 'ag-inflight-r4',
+      projectId: GENERAL_PROJECT_ID,
+      displayName: 'Inflight Codex',
+      engineType: 'acp:codex',
+      modelId: 'gpt-5-codex',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WAITING',
+      createdAt: 200
+    };
+    const probeAcpAgentsMock = vi.fn(async () => ({
+      agents: makeAcpAgents({ codex: { enabled: true, available: true } }),
+      probedAt: 12_345
+    }));
+    const liveClient = {
+      getSessionHistory: vi.fn(() => midHydrateRpc),
+      updateAgentConfig: vi.fn(() => updatePromiseRpc),
+      probeAcpAgents: probeAcpAgentsMock
+    } as unknown as DaemonGatewayClient;
+    const store = new WorkbenchStore();
+    const internal = store as unknown as {
+      client: DaemonGatewayClient | null;
+      ctx: { hydrateAgentHistory: (projectId: string, agentId: string) => Promise<void> };
+      setState: (
+        updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>
+      ) => void;
+    };
+    internal.client = liveClient;
+    internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      agents: [inFlightAgent],
+      activeAgentId: inFlightAgent.agentId,
+      acpAgents: makeAcpAgents({
+        codex: {
+          enabled: true,
+          available: true,
+          discoveredConfigOptions: [
+            {
+              id: 'reasoning',
+              name: 'Reasoning Effort',
+              currentValue: 'low',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' }
+              ]
+            }
+          ]
+        }
+      })
+    }));
+    // Start updateAgentConfig (RPC now in flight), THEN start hydrateAgentHistory during the RPC window!
+    const updateCall = store.updateAgentConfig(inFlightAgent.agentId, {
+      acpConfigOptions: { reasoning: 'high' }
+    });
+    const hydrateDuringRpc = internal.ctx.hydrateAgentHistory(GENERAL_PROJECT_ID, inFlightAgent.agentId);
+    resolveUpdate(inFlightAgent);
+    await updateCall;
+    resolveMidHydrate({
+      projectId: GENERAL_PROJECT_ID,
+      agentId: inFlightAgent.agentId,
+      latestSeq: 2,
+      messages: [],
+      inspectorTurns: [],
+      pendingApprovals: [],
+      acpHandleState: {
+        engineType: 'acp:codex',
+        warm: true,
+        configOptions: [
+          {
+            id: 'reasoning',
+            name: 'Reasoning Effort',
+            currentValue: 'low',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' }
+            ]
+          }
+        ]
+      }
+    });
+    await hydrateDuringRpc;
+    expect(
+      store
+        .getSnapshot()
+        .acpHandleStateByAgent[inFlightAgent.agentId]?.configOptions?.find((o) => o.id === 'reasoning')
+        ?.currentValue
+    ).toBe('high');
+
+    // 2. P1-10 + P2-4: Live `scanLocalAcpAgents` calls real `probeAcpAgents` RPC & preserves draft permissionMode/swarmMode
+    internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      activeAgentId: '',
+      activeMainView: 'chat',
+      newChatDraft: {
+        projectId: null,
+        baseBranch: null,
+        isolationMode: 'shared_tree',
+        engineType: 'native',
+        modelId: 'gpt-4.1',
+        reasoningEffort: 'default',
+        permissionMode: 'auto',
+        swarmMode: true
+      }
+    }));
+    await store.scanLocalAcpAgents({ persistAutoProbe: false });
+    expect(probeAcpAgentsMock).toHaveBeenCalledTimes(1);
+    expect(store.getSnapshot().newChatDraft?.engineType).toBe('acp:codex');
+    expect(store.getSnapshot().newChatDraft?.permissionMode).toBe('auto');
+    expect(store.getSnapshot().newChatDraft?.swarmMode).toBe(true);
+    store.dispose();
+
+    // 3. P1-5: persistedItemsToChatMessages merges consecutive kind='chat' zero-text assistant turns
+    const hydrated = persistedItemsToChatMessages([
+      {
+        id: 'a-step-1',
+        projectId: GENERAL_PROJECT_ID,
+        agentId: 'ag-merge',
+        runId: 'run-merge-1',
+        role: 'assistant',
+        kind: 'chat',
+        turn: 1,
+        text: '',
+        thinking: 'Checking files',
+        toolSteps: [{ callId: 'tc-1', toolName: 'read_file', args: { path: 'a.ts' }, status: 'completed', ok: true, startedAt: 1 }],
+        handoffSummary: { syncedTurnCount: 2, fromEngineType: 'acp:codex', handoffMode: 'delta_catchup' },
+        createdAt: 100
+      },
+      {
+        id: 'a-step-2',
+        projectId: GENERAL_PROJECT_ID,
+        agentId: 'ag-merge',
+        runId: 'run-merge-1',
+        role: 'assistant',
+        kind: 'chat',
+        turn: 1,
+        text: 'Final merged answer',
+        createdAt: 101
+      }
+    ]);
+    expect(hydrated).toHaveLength(1);
+    expect(hydrated[0]?.text).toBe('Final merged answer');
+    expect(hydrated[0]?.toolSteps).toHaveLength(1);
+    expect(hydrated[0]?.handoffSummary?.handoffMode).toBe('delta_catchup');
+    expect(hydrated[0]?.lastMessageId).toBe('a-step-2');
+
+    // 4. P2-2: Narrowed AUTH_REQUIRED_REGEX does not misclassify disabled agents with benign paths/auth status
+    const disabledBenignPath = makeAcpAgents({
+      codex: { enabled: false, available: false, detail: 'Configured at /opt/auth/bin/codex' }
+    }).find((a) => a.id === 'codex')!;
+    expect(deriveAcpAgentHealth(disabledBenignPath).status).toBe('disabled');
+    const disabledAuthed = makeAcpAgents({
+      codex: { enabled: false, available: false, detail: 'Authenticated as alice@example.com' }
+    }).find((a) => a.id === 'codex')!;
+    expect(deriveAcpAgentHealth(disabledAuthed).status).toBe('disabled');
+
+    // 5. P1-6: Expanded §2.3 forbidden-term sweep across DaemonErrorView & runtime/slice files
+    const mZh = getMessages('zh-CN');
+    const errHtml = renderToStaticMarkup(
+      createElement(DaemonErrorView, {
+        locale: 'zh-CN',
+        m: mZh,
+        connectionNote: '守护进程 daemon bridge worktree fallback error',
+        restarting: false,
+        onRestart: vi.fn()
+      })
+    );
+    expect(errHtml).not.toMatch(/守护进程|daemon|bridge|worktree|fallback/i);
+
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const bridgeCoreSrc = readFileSync(resolve(srcRoot, 'services/desktop-bridge/bridge-core.ts'), 'utf8');
+    expect(bridgeCoreSrc).not.toContain('Desktop IPC bridge');
+    const providersSliceSrc = readFileSync(resolve(srcRoot, 'state/slices/providers-slice.ts'), 'utf8');
+    expect(providersSliceSrc).not.toContain('in demo state.');
+    const acpSliceSrc = readFileSync(resolve(srcRoot, 'state/slices/acp-slice.ts'), 'utf8');
+    expect(acpSliceSrc).not.toContain('Opt-in ${params.engineType}');
+    expect(acpSliceSrc).not.toContain('Enabled ${updated.engineType}');
+    const bridgeHelpersSrc = readFileSync(
+      resolve(srcRoot, '../../../packages/orchestrator/src/session/bridge-helpers.ts'),
+      'utf8'
+    );
+    expect(bridgeHelpersSrc).toContain('detail.slice(prefix.length)');
+    const reconstructorSrc = readFileSync(
+      resolve(srcRoot, '../../../packages/orchestrator/src/legacy-migration/reconstructor.ts'),
+      'utf8'
+    );
+    expect(reconstructorSrc).not.toContain('Automatic fallback from');
   });
 });

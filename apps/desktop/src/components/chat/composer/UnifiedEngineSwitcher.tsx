@@ -122,35 +122,30 @@ export function UnifiedEngineSwitcher({
   useEffect(() => {
     if (!open) return;
     setHoveredKey(initialHoverKey);
-    if (typeof window !== 'undefined' && triggerRef.current) {
+    const updatePosition = () => {
+      if (typeof window === 'undefined' || !triggerRef.current) return;
       const rect = triggerRef.current.getBoundingClientRect();
       const vw = window.innerWidth;
       const popoverW = Math.min(388, Math.max(0, vw - 24));
-      const clampedLeft = Math.min(Math.max(12, rect.left), Math.max(12, vw - popoverW - 12));
-      setShiftX(Math.round(clampedLeft - rect.left));
-    }
+      setShiftX(Math.round(Math.min(Math.max(12, rect.left), Math.max(12, vw - popoverW - 12)) - rect.left));
+    };
+    updatePosition();
+    if (typeof window === 'undefined') return undefined;
+    window.addEventListener('resize', updatePosition);
+    return () => window.removeEventListener('resize', updatePosition);
   }, [open, initialHoverKey]);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (ev: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(ev.target as Node)) {
-        setOpen(false);
-      }
+      if (rootRef.current && !rootRef.current.contains(ev.target as Node)) setOpen(false);
     };
     const onKeyDown = (ev: globalThis.KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
+      if (ev.key === 'Escape') { ev.preventDefault(); setOpen(false); triggerRef.current?.focus(); }
     };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
+    return () => { document.removeEventListener('mousedown', onPointerDown); document.removeEventListener('keydown', onKeyDown); };
   }, [open]);
 
   const triggerMeta = useMemo(

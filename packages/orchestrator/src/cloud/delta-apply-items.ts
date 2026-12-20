@@ -68,7 +68,7 @@ export async function applyIncomingLwwItem(
   }
   if (
     record.itemKind === 'conversation_meta' &&
-    !canApplyConversationMetaRecord(record.itemKey, payload)
+    !canApplyConversationMetaRecord(ctx.orchestrator, record.itemKey, payload, Boolean(record.deleted))
   ) {
     return;
   }
@@ -102,12 +102,6 @@ export async function applyIncomingLwwItem(
     deviceId: record.deviceId
   };
 
-  if (
-    record.itemKind === 'conversation_meta' &&
-    !canApplyConversationMetaRecord(record.itemKey, payload)
-  ) {
-    return;
-  }
   if (
     record.itemKind === 'conversation_state' &&
     !shouldAcceptConversationStateTimestamp(ctx.stateStore, record.itemKey, incomingStamp)
