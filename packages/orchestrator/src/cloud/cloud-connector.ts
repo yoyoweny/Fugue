@@ -175,7 +175,11 @@ export class CloudConnector {
       vaultReadable &&
       ((existingSession !== undefined && persistedUserId !== undefined && persistedUserId !== existingSession.user.userId) ||
         (existingSession === undefined && this.stateStore.hasAccountSyncData()));
-    if (hasSplitBrainState) void this.stateStore.resetAccountSyncState().catch(() => undefined);
+    if (hasSplitBrainState) {
+      void this.stateStore
+        .resetAccountSyncState({ shouldProceed: () => !this.closed && this.authEpoch === 0 })
+        .catch(() => undefined);
+    }
     if (existingSession && this.stateStore.isHostRelayEnabled()) {
       queueMicrotask(() => { if (!this.closed) void this.relayTunnel.ensureRelayConnected().catch(() => undefined); });
     }

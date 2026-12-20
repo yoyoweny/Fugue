@@ -17,7 +17,9 @@ import {
   sanitizePlanForCloudWithAudit,
   sanitizeStateCardForCloudWithAudit
 } from './delta-clearance.js';
+import { scrubDeletedOutboxEntries } from './delta-outbox-scrub.js';
 import { loadCloudClearanceMaps } from './delta-state-plan.js';
+import { ALL_STATE_CARD_SECTIONS, parseConversationStateItemKey } from './delta-state-plan-validation.js';
 import { compareLwwTimestamps, stripCanonicalMessagesForSync } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
 import {
@@ -76,9 +78,20 @@ export function stageItemIfChanged(
   const calibratedTsMs = options?.explicitTsMs ?? stateStore.nextCalibratedTimestampMs();
   const stamp: LwwVersionStamp = { calibratedTsMs, deviceId: meta.deviceId };
   let floorStamp = ackedStamp;
-  if (pending) {
-    const pendingStamp: LwwVersionStamp = { calibratedTsMs: pending.calibratedTsMs, deviceId: pending.deviceId };
-    if (!floorStamp || compareLwwTimestamps(pendingStamp, floorStamp) > 0) floorStamp = pendingStamp;
+  const raiseFloor = (candidate: LwwVersionStamp | undefined): void => {
+    if (candidate && (!floorStamp || compareLwwTimestamps(candidate, floorStamp) > 0)) floorStamp = candidate;
+  };
+  if (pending) raiseFloor({ calibratedTsMs: pending.calibratedTsMs, deviceId: pending.deviceId });
+  if (itemKind === 'conversation_state') {
+    const parsed = parseConversationStateItemKey(itemKey);
+    if (parsed && !parsed.section) {
+      for (const sec of ALL_STATE_CARD_SECTIONS) {
+        const secComposite = itemCompositeKey('conversation_state', `card:${parsed.conversationId}:${sec}`);
+        raiseFloor(Object.hasOwn(meta.itemVersions, secComposite) ? meta.itemVersions[secComposite] : undefined);
+        const pendingSec = outbox.pendingItemOutbox.get(secComposite);
+        if (pendingSec) raiseFloor({ calibratedTsMs: pendingSec.calibratedTsMs, deviceId: pendingSec.deviceId });
+      }
+    }
   }
   if (floorStamp && compareLwwTimestamps(stamp, floorStamp) <= 0) {
     stamp.calibratedTsMs = floorStamp.calibratedTsMs + 1;
@@ -305,38 +318,13 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
     }
   }
 
-  const liveMeta = stateStore.current;
-  const syncedConvSet = new Set(liveMeta.syncedConversationIds);
-  for (let i = outbox.pendingEventOutbox.length - 1; i >= 0; i -= 1) {
-    const ev = outbox.pendingEventOutbox[i]!;
-    if (ev.eventType !== 'conversation.deleted' && !activeConvIds.has(ev.conversationId)) {
-      outbox.pendingEventOutbox.splice(i, 1);
-      outbox.pendingOutboxEventIds.delete(ev.eventId);
-    }
-  }
-  const ackedDeletedConvIds = new Set<string>(
-    liveMeta.syncedConversationIds.filter((id) => !activeConvIds.has(id))
-  );
-  for (const [composite, entry] of [...outbox.pendingItemOutbox.entries()]) {
-    let convId: string | undefined;
-    if (entry.itemKind === 'conversation_meta') convId = entry.itemKey;
-    else if (entry.itemKind === 'conversation_state') {
-      const raw = entry.itemKey.startsWith('card:') ? entry.itemKey.slice('card:'.length) : entry.itemKey;
-      convId = raw.split(':')[0];
-    } else if (entry.itemKind === 'conversation_plan') {
-      convId = entry.itemKey.startsWith('plan:') ? entry.itemKey.slice('plan:'.length) : entry.itemKey;
-    }
-    if (!convId || activeConvIds.has(convId)) continue;
-    const wasAcked =
-      syncedConvSet.has(convId) ||
-      Object.hasOwn(liveMeta.itemDigests, composite) ||
-      Object.hasOwn(liveMeta.itemVersions, composite);
-    if (!wasAcked) {
-      outbox.pendingItemOutbox.delete(composite);
-    } else {
-      ackedDeletedConvIds.add(convId);
-    }
-  }
+  const { ackedDeletedConvIds } = scrubDeletedOutboxEntries({
+    orchestrator,
+    stateStore,
+    outbox,
+    isAgentRunActive: ctx.isAgentRunActive,
+    activeStandaloneRunText: ctx.activeStandaloneRunText
+  });
 
   const deviceId = stateStore.getDeviceId();
   for (const prevConvId of ackedDeletedConvIds) {

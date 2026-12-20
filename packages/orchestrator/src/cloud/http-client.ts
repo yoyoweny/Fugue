@@ -226,6 +226,8 @@ export class CloudHttpClient {
   }): Promise<T> {
     const startEpoch = this.getAuthEpochFn?.() ?? 0;
     const session = this.safeGetCloudSession();
+    let activeSession = session;
+    let proactivelyRefreshed = false;
     const baseUrl = normalizeServerUrl(
       params.serverUrl ?? session?.serverUrl ?? this.stateStore.current.serverUrl,
       this.stateStore.current.serverUrl
@@ -233,30 +235,22 @@ export class CloudHttpClient {
     let accessToken = params.bearerToken ?? session?.accessToken;
 
     if (params.authenticated) {
-      if (this.isClosedFn?.()) {
-        throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
-      }
-      if (!session) {
-        throw new OrchestratorValidationError(
-          'CLOUD_UNAUTHENTICATED: Sign in to Fugue Cloud first.'
-        );
-      }
-      if (this.nowFn() >= session.expiresAt - 60_000 && session.refreshToken) {
-        const refreshed = await this.tryRefreshSession(session);
-        if (this.isClosedFn?.()) {
-          throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
-        }
+      if (this.isClosedFn?.()) throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
+      if (!activeSession) throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Sign in to Fugue Cloud first.');
+      if (this.nowFn() >= activeSession.expiresAt - 60_000 && activeSession.refreshToken) {
+        const refreshed = await this.tryRefreshSession(activeSession);
+        if (this.isClosedFn?.()) throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
         const currentAfterRefresh = this.safeGetCloudSession();
         if (
           (this.getAuthEpochFn && this.getAuthEpochFn() !== startEpoch) ||
           !currentAfterRefresh ||
-          currentAfterRefresh.user?.userId !== session.user?.userId
+          currentAfterRefresh.user?.userId !== activeSession.user?.userId
         ) {
-          throw new OrchestratorValidationError(
-            'CLOUD_UNAUTHENTICATED: Cloud session ended during token refresh.'
-          );
+          throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Cloud session ended during token refresh.');
         }
+        activeSession = refreshed;
         accessToken = refreshed.accessToken;
+        proactivelyRefreshed = true;
       }
     }
 
@@ -273,33 +267,28 @@ export class CloudHttpClient {
 
     const t0 = this.nowFn();
     let res = await doFetch(params.authenticated || params.bearerToken ? accessToken : undefined);
-    if (res.status === 401 && params.authenticated && session?.refreshToken) {
-      if (this.isClosedFn?.()) {
-        throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
-      }
+    const canRetry401Refresh =
+      Boolean(activeSession?.refreshToken) &&
+      (!proactivelyRefreshed || activeSession?.refreshToken !== session?.refreshToken);
+    if (res.status === 401 && params.authenticated && activeSession && canRetry401Refresh) {
+      if (this.isClosedFn?.()) throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
       const currentBefore401Refresh = this.safeGetCloudSession();
       if (
         (this.getAuthEpochFn && this.getAuthEpochFn() !== startEpoch) ||
         !currentBefore401Refresh ||
-        currentBefore401Refresh.user?.userId !== session.user?.userId
+        currentBefore401Refresh.user?.userId !== activeSession.user?.userId
       ) {
-        throw new OrchestratorValidationError(
-          'CLOUD_UNAUTHENTICATED: Cloud session changed before 401 token refresh.'
-        );
+        throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Cloud session changed before 401 token refresh.');
       }
-      const refreshed = await this.tryRefreshSession(session);
-      if (this.isClosedFn?.()) {
-        throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
-      }
+      const refreshed = await this.tryRefreshSession(activeSession);
+      if (this.isClosedFn?.()) throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
       const currentAfter401Refresh = this.safeGetCloudSession();
       if (
         (this.getAuthEpochFn && this.getAuthEpochFn() !== startEpoch) ||
         !currentAfter401Refresh ||
-        currentAfter401Refresh.user?.userId !== session.user?.userId
+        currentAfter401Refresh.user?.userId !== activeSession.user?.userId
       ) {
-        throw new OrchestratorValidationError(
-          'CLOUD_UNAUTHENTICATED: Cloud session ended during token refresh.'
-        );
+        throw new OrchestratorValidationError('CLOUD_UNAUTHENTICATED: Cloud session ended during token refresh.');
       }
       res = await doFetch(refreshed.accessToken);
     }

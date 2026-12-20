@@ -84,7 +84,6 @@ export async function decryptAndApplyDeltaBatch(
       kdfSaltBase64: dec.kdfSaltBase64,
       keyFingerprint: dec.keyFingerprint
     };
-    ctx.setUnlockedE2ee(unlocked);
     decryptedItems.push({ record, payload: dec.payload });
   }
 
@@ -111,11 +110,11 @@ export async function decryptAndApplyDeltaBatch(
       kdfSaltBase64: dec.kdfSaltBase64,
       keyFingerprint: dec.keyFingerprint
     };
-    ctx.setUnlockedE2ee(unlocked);
     decryptedEvents.push({ record, payload: dec.payload });
   }
 
   assertActive();
+  ctx.setUnlockedE2ee(unlocked);
 
   // Pass 2: Apply non-conversation & `conversation_meta` items first so standalone threads exist
   // before events, `conversation_state`, and `conversation_plan` arrive in out-of-order batches.

@@ -72,9 +72,10 @@ export class CloudAuthClient {
       throw new OrchestratorValidationError('A valid email address is required.');
     }
     const serverUrl = normalizeServerUrl(params.serverUrl, this.deps.stateStore.current.serverUrl);
-    await this.deps.stateStore.persistMetadata((draft) => {
-      draft.serverUrl = serverUrl;
-    });
+    await this.deps.stateStore.persistMetadata(
+      (draft) => { draft.serverUrl = serverUrl; },
+      { shouldProceed: () => !this.deps.isClosed?.() }
+    );
     const res = await this.deps.httpClient.requestJson<Record<string, unknown>>({
       serverUrl,
       path: '/v1/auth/email/request-code',
@@ -200,9 +201,10 @@ export class CloudAuthClient {
       );
     }
     const serverUrl = normalizeServerUrl(params.serverUrl, this.deps.stateStore.current.serverUrl);
-    await this.deps.stateStore.persistMetadata((draft) => {
-      draft.serverUrl = serverUrl;
-    });
+    await this.deps.stateStore.persistMetadata(
+      (draft) => { draft.serverUrl = serverUrl; },
+      { shouldProceed: () => !this.deps.isClosed?.() }
+    );
     const res = await this.deps.httpClient.requestJson<Record<string, unknown>>({
       serverUrl,
       path: '/v1/auth/oauth/start',
@@ -353,15 +355,14 @@ export class CloudAuthClient {
       : (this.deps.getAuthEpoch?.() ?? 0);
     this.deps.onLogoutReset();
     this.deps.setLastError(undefined);
+    const canCommitLogout = () =>
+      !this.deps.isClosed?.() &&
+      (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === logoutEpoch);
     const clearVaultP = this.deps.providerVault
-      .clearCloudSession({
-        shouldProceed: () =>
-          !this.deps.isClosed?.() &&
-          (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === logoutEpoch)
-      })
+      .clearCloudSession({ shouldProceed: canCommitLogout })
       .catch(() => undefined);
     const resetStateP = this.deps.stateStore
-      .resetAccountSyncState({ shouldProceed: () => !this.deps.isClosed?.() })
+      .resetAccountSyncState({ shouldProceed: canCommitLogout })
       .catch(() => undefined);
     await Promise.all([clearVaultP, resetStateP]);
     if (existing && !this.deps.isClosed?.()) {

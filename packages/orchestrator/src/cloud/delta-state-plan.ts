@@ -281,12 +281,13 @@ export async function applyRemoteConversationStateItem(
 
       const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
       ctx.assertActive?.();
-      const preMergeSanitized = section && loadedExisting
+      const preMergeSanitized = loadedExisting
         ? sanitizeStateCardForCloudSync(loadedExisting, generalProj.workspaceRoot, clearance)
         : undefined;
-      const existingMatchedAck = section
-        ? (prevWholeAckDigest !== undefined && preMergeSanitized !== undefined && computePayloadDigest({ conversationId, card: preMergeSanitized }) === prevWholeAckDigest)
-        : false;
+      const existingMatchedAck =
+        prevWholeAckDigest !== undefined &&
+        preMergeSanitized !== undefined &&
+        computePayloadDigest({ conversationId, card: preMergeSanitized }) === prevWholeAckDigest;
       const normalized = sanitizeStateCardForCloudSync(mergedRaw, generalProj.workspaceRoot, clearance);
       await ctx.anchors!.saveStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId, normalized);
       ctx.assertActive?.();
@@ -311,7 +312,10 @@ export async function applyRemoteConversationStateItem(
         const prevWholeStamp = postMeta.itemVersions[wholeComposite];
         if (!prevWholeStamp || compareLwwTimestamps(stamp, prevWholeStamp) > 0) {
           postMeta.itemVersions[wholeComposite] = stamp;
-          postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
+          const overwroteAllSections = updatedWholeSections.length === ALL_STATE_CARD_SECTIONS.length;
+          if (overwroteAllSections || (existingMatchedAck && !ctx.pendingItemOutbox?.has(wholeComposite))) {
+            postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
+          }
         }
       }
       applied = true;

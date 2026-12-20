@@ -312,14 +312,17 @@ export class CloudStateStore {
     }
     this.clearAccountSyncFields(this.meta);
     this.appliedEventIdSet.clear();
-    await this.persistMetadata((draft) => {
-      this.clearAccountSyncFields(draft);
-    }, options);
+    await this.persistMetadata(
+      (draft) => {
+        this.clearAccountSyncFields(draft);
+      },
+      { ...options, skipPostRenameMemoryApply: true }
+    );
   }
 
   async persistMetadata(
     updater: (draft: PersistedCloudMetadata) => void,
-    options?: { shouldProceed?: () => boolean }
+    options?: { shouldProceed?: () => boolean; skipPostRenameMemoryApply?: boolean }
   ): Promise<void> {
     const write = this.metaWriteQueue.then(async () => {
       if (options?.shouldProceed && !options.shouldProceed()) {
@@ -350,7 +353,7 @@ export class CloudStateStore {
           return;
         }
         await rename(tmp, this.filePath);
-        if (!options?.shouldProceed || options.shouldProceed()) {
+        if (!options?.skipPostRenameMemoryApply && (!options?.shouldProceed || options.shouldProceed())) {
           updater(this.meta);
           if (this.meta.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
             this.meta.appliedEventIds = this.meta.appliedEventIds.slice(-MAX_APPLIED_EVENT_IDS);
