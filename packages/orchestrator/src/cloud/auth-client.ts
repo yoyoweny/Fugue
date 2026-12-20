@@ -27,7 +27,7 @@ export interface CloudAuthClientDeps {
   httpClient: CloudHttpClient;
   isClosed?: () => boolean;
   getAuthEpoch?: () => number;
-  bumpAuthEpoch?: () => void;
+  bumpAuthEpoch?: () => number;
   setLastError: (err: string | undefined) => void;
   resetDeltaSupport: () => void;
   clearOutboxOnLogin?: () => void;
@@ -41,16 +41,22 @@ export interface CloudAuthClientDeps {
 
 export class CloudAuthClient {
   private readonly deps: CloudAuthClientDeps;
+  private loginAttemptSeq = 0;
 
   constructor(deps: CloudAuthClientDeps) {
     this.deps = deps;
   }
 
-  private assertAuthActive(startEpoch: number): void {
+  private assertAttemptActive(myAttempt: number, expectedEpoch?: number): void {
     if (this.deps.isClosed?.()) {
       throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud auth client is closed.');
     }
-    if (this.deps.getAuthEpoch && this.deps.getAuthEpoch() !== startEpoch) {
+    if (this.loginAttemptSeq !== myAttempt) {
+      throw new OrchestratorValidationError(
+        'CLOUD_AUTH_ABORTED: Authentication superseded by newer login or logout.'
+      );
+    }
+    if (expectedEpoch !== undefined && this.deps.getAuthEpoch && this.deps.getAuthEpoch() !== expectedEpoch) {
       throw new OrchestratorValidationError(
         'CLOUD_AUTH_ABORTED: Authentication superseded by logout or shutdown.'
       );
@@ -85,34 +91,40 @@ export class CloudAuthClient {
     };
   }
 
-  private isAuthFlowActive(startEpoch: number): boolean {
+  private isAttemptActive(myAttempt: number, expectedEpoch: number): boolean {
     if (this.deps.isClosed?.()) return false;
-    return !this.deps.getAuthEpoch || this.deps.getAuthEpoch() === startEpoch;
+    if (this.loginAttemptSeq !== myAttempt) return false;
+    return !this.deps.getAuthEpoch || this.deps.getAuthEpoch() === expectedEpoch;
   }
 
   private async establishAuthenticatedSession(
     raw: unknown,
     serverUrl: string,
+    myAttempt: number,
     startEpoch: number
   ): Promise<CloudConnectionStatus> {
-    this.assertAuthActive(startEpoch);
+    this.assertAttemptActive(myAttempt, startEpoch);
     const session = extractCloudAuthSession(raw, serverUrl);
-    const prevUserId =
-      this.deps.httpClient.safeGetCloudSession()?.user.userId ??
-      this.deps.stateStore.current.lastAccountUserId;
-    const switchedAccount = prevUserId !== undefined && prevUserId !== session.user.userId;
-    const shouldProceed = () => this.isAuthFlowActive(startEpoch);
+    const commitEpoch = this.deps.bumpAuthEpoch ? this.deps.bumpAuthEpoch() : startEpoch;
+    const shouldProceed = () => this.isAttemptActive(myAttempt, commitEpoch);
 
-    await this.deps.providerVault.setCloudSession(session, { shouldProceed });
-    this.assertAuthActive(startEpoch);
+    const prevSession = this.deps.httpClient.safeGetCloudSession();
+    const prevUserId = prevSession?.user.userId ?? this.deps.stateStore.current.lastAccountUserId;
+    const needsAccountReset =
+      (prevUserId !== undefined && prevUserId !== session.user.userId) ||
+      (!prevSession && this.deps.stateStore.hasAccountSyncData());
+
     this.deps.resetDeltaSupport();
-    if (switchedAccount) {
+    if (needsAccountReset) {
       this.deps.onAccountSwitched?.();
       await this.deps.stateStore.resetAccountSyncState({ shouldProceed });
-      this.assertAuthActive(startEpoch);
+      this.assertAttemptActive(myAttempt, commitEpoch);
     } else {
       this.deps.clearOutboxOnLogin?.();
     }
+
+    await this.deps.providerVault.setCloudSession(session, { shouldProceed });
+    this.assertAttemptActive(myAttempt, commitEpoch);
     await this.deps.stateStore.persistMetadata(
       (draft) => {
         draft.serverUrl = serverUrl;
@@ -120,28 +132,29 @@ export class CloudAuthClient {
       },
       { shouldProceed }
     );
-    this.assertAuthActive(startEpoch);
+    this.assertAttemptActive(myAttempt, commitEpoch);
     this.deps.setLastError(undefined);
     await this.deps.httpClient.calibrateClock(serverUrl);
-    this.assertAuthActive(startEpoch);
+    this.assertAttemptActive(myAttempt, commitEpoch);
     await this.deps.refreshRemoteDevicesBestEffort();
-    this.assertAuthActive(startEpoch);
+    this.assertAttemptActive(myAttempt, commitEpoch);
     if (this.deps.stateStore.isHostRelayEnabled()) {
       await this.deps.ensureRelayConnected().catch((err) => {
-        if (this.isAuthFlowActive(startEpoch)) {
+        if (this.isAttemptActive(myAttempt, commitEpoch)) {
           this.deps.setLastError(err instanceof Error ? err.message : String(err));
         }
       });
-      this.assertAuthActive(startEpoch);
+      this.assertAttemptActive(myAttempt, commitEpoch);
     }
     const status = await this.deps.buildStatusSnapshot();
-    this.assertAuthActive(startEpoch);
+    this.assertAttemptActive(myAttempt, commitEpoch);
     return status;
   }
 
   async verifyEmail(params: CloudVerifyEmailRpcParams): Promise<CloudVerifyEmailRpcResult> {
+    const myAttempt = ++this.loginAttemptSeq;
     const startEpoch = this.deps.getAuthEpoch?.() ?? 0;
-    this.assertAuthActive(startEpoch);
+    this.assertAttemptActive(myAttempt, startEpoch);
     const email = params.email.trim().toLowerCase();
     if (!email || !email.includes('@')) {
       throw new OrchestratorValidationError('A valid email address is required.');
@@ -164,7 +177,7 @@ export class CloudAuthClient {
         platform: detectHostPlatform()
       }
     });
-    return { status: await this.establishAuthenticatedSession(raw, serverUrl, startEpoch) };
+    return { status: await this.establishAuthenticatedSession(raw, serverUrl, myAttempt, startEpoch) };
   }
 
   async startOAuth(params: CloudStartOAuthRpcParams): Promise<CloudStartOAuthRpcResult> {
@@ -199,8 +212,9 @@ export class CloudAuthClient {
   }
 
   async completeOAuth(params: CloudCompleteOAuthRpcParams): Promise<CloudCompleteOAuthRpcResult> {
+    const myAttempt = ++this.loginAttemptSeq;
     const startEpoch = this.deps.getAuthEpoch?.() ?? 0;
-    this.assertAuthActive(startEpoch);
+    this.assertAttemptActive(myAttempt, startEpoch);
     if (
       params.provider !== 'github' &&
       params.provider !== 'google' &&
@@ -229,7 +243,7 @@ export class CloudAuthClient {
         platform: detectHostPlatform()
       }
     });
-    return { status: await this.establishAuthenticatedSession(raw, serverUrl, startEpoch) };
+    return { status: await this.establishAuthenticatedSession(raw, serverUrl, myAttempt, startEpoch) };
   }
 
   async createPairToken(): Promise<CloudCreatePairTokenRpcResult> {
@@ -279,6 +293,8 @@ export class CloudAuthClient {
   }
 
   async revokeDevice(params: CloudRevokeDeviceRpcParams): Promise<CloudRevokeDeviceRpcResult> {
+    const startEpoch = this.deps.getAuthEpoch?.() ?? 0;
+    const startUserId = this.deps.httpClient.safeGetCloudSession()?.user.userId;
     const targetDeviceId = params.targetDeviceId.trim();
     if (!targetDeviceId) {
       throw new OrchestratorValidationError('targetDeviceId is required.');
@@ -293,9 +309,18 @@ export class CloudAuthClient {
       method: 'DELETE',
       authenticated: true
     });
-    this.deps.removeRemoteDeviceLocally(targetDeviceId);
-    await this.deps.refreshRemoteDevicesBestEffort();
-    this.deps.setLastError(undefined);
+    const isSameSession = () =>
+      !this.deps.isClosed?.() &&
+      (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === startEpoch) &&
+      startUserId !== undefined &&
+      this.deps.httpClient.safeGetCloudSession()?.user.userId === startUserId;
+    if (isSameSession()) {
+      this.deps.removeRemoteDeviceLocally(targetDeviceId);
+      await this.deps.refreshRemoteDevicesBestEffort();
+      if (isSameSession()) {
+        this.deps.setLastError(undefined);
+      }
+    }
     return {
       ok: true,
       status: await this.deps.buildStatusSnapshot()
@@ -303,16 +328,13 @@ export class CloudAuthClient {
   }
 
   async logout(): Promise<CloudLogoutRpcResult> {
+    this.loginAttemptSeq += 1;
     const existing = this.deps.httpClient.safeGetCloudSession();
     this.deps.bumpAuthEpoch?.();
     this.deps.onLogoutReset();
     this.deps.setLastError(undefined);
     await this.deps.providerVault.clearCloudSession().catch(() => undefined);
-    await this.deps.stateStore
-      .resetAccountSyncState({
-        shouldProceed: () => !this.deps.httpClient.safeGetCloudSession()
-      })
-      .catch(() => undefined);
+    await this.deps.stateStore.resetAccountSyncState().catch(() => undefined);
     if (existing && !this.deps.isClosed?.()) {
       await this.deps.httpClient
         .requestJson<unknown>({

@@ -290,6 +290,22 @@ export class CloudStateStore {
     target.appliedEventIds = [];
   }
 
+  hasAccountSyncData(): boolean {
+    const m = this.meta;
+    return (
+      m.syncCursorSeq > 0 ||
+      m.lastAccountUserId !== undefined ||
+      m.kdfSaltBase64 !== undefined ||
+      m.keyFingerprint !== undefined ||
+      m.lastSyncedAt !== undefined ||
+      Object.keys(m.domainRevisions).length > 0 ||
+      Object.keys(m.itemVersions).length > 0 ||
+      Object.keys(m.itemDigests).length > 0 ||
+      m.syncedConversationIds.length > 0 ||
+      m.appliedEventIds.length > 0
+    );
+  }
+
   async resetAccountSyncState(options?: { shouldProceed?: () => boolean }): Promise<void> {
     if (options?.shouldProceed && !options.shouldProceed()) {
       return;
@@ -334,11 +350,13 @@ export class CloudStateStore {
           return;
         }
         await rename(tmp, this.filePath);
-        updater(this.meta);
-        if (this.meta.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
-          this.meta.appliedEventIds = this.meta.appliedEventIds.slice(-MAX_APPLIED_EVENT_IDS);
+        if (!options?.shouldProceed || options.shouldProceed()) {
+          updater(this.meta);
+          if (this.meta.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
+            this.meta.appliedEventIds = this.meta.appliedEventIds.slice(-MAX_APPLIED_EVENT_IDS);
+          }
+          this.syncAppliedEventIdSetFromMeta();
         }
-        this.syncAppliedEventIdSetFromMeta();
         await chmod(this.filePath, 0o600);
       } finally {
         await rm(tmp, { force: true }).catch(() => undefined);

@@ -226,6 +226,7 @@ export async function runLegacyDomainSync(
 
   await ctx.stateStore.persistMetadata(
     (draft) => {
+      if (!canPersist()) return;
       draft.kdfSaltBase64 = unlocked.kdfSaltBase64;
       draft.keyFingerprint = unlocked.keyFingerprint;
       draft.lastSyncedAt = ctx.stateStore.calibratedNowMs();

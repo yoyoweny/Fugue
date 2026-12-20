@@ -136,6 +136,7 @@ export class CloudConnector {
       getAuthEpoch: () => this.authEpoch,
       bumpAuthEpoch: () => {
         this.authEpoch += 1;
+        return this.authEpoch;
       },
       setLastError: (err) => {
         this.lastError = err;
@@ -153,7 +154,6 @@ export class CloudConnector {
       },
       ensureRelayConnected: () => this.relayTunnel.ensureRelayConnected(),
       onLogoutReset: () => {
-        this.authEpoch += 1;
         this.relayTunnel.clearDemandAndDisconnect();
         this.syncEngine.clearOnLogout();
         this.remoteDevices = [];
@@ -167,6 +167,15 @@ export class CloudConnector {
     });
 
     const existingSession = this.httpClient.safeGetCloudSession();
+    const persistedUserId = this.stateStore.current.lastAccountUserId;
+    const hasSplitBrainState =
+      (existingSession !== undefined &&
+        persistedUserId !== undefined &&
+        persistedUserId !== existingSession.user.userId) ||
+      (existingSession === undefined && this.stateStore.hasAccountSyncData());
+    if (hasSplitBrainState) {
+      void this.stateStore.resetAccountSyncState().catch(() => undefined);
+    }
     if (existingSession && this.stateStore.isHostRelayEnabled()) {
       queueMicrotask(() => {
         if (!this.closed) {
@@ -342,9 +351,11 @@ export class CloudConnector {
         ) {
           await this.relayTunnel.sendRelayHello();
         }
-      } else if (this.relayTunnel.isConnected()) {
+      } else if (this.relayTunnel.isConnected() || this.relayTunnel.isConnecting()) {
         if (this.relayTunnel.hasClientDemand() || this.syncEngine.isUnlocked()) {
-          await this.relayTunnel.sendRelayHello();
+          if (this.relayTunnel.isConnected()) {
+            await this.relayTunnel.sendRelayHello();
+          }
         } else {
           this.relayTunnel.disconnectRelay();
         }

@@ -204,9 +204,11 @@ export class CloudHttpClient {
         if (this.isClosedFn?.()) {
           throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
         }
+        const currentAfterRefresh = this.safeGetCloudSession();
         if (
           (this.getAuthEpochFn && this.getAuthEpochFn() !== startEpoch) ||
-          !this.safeGetCloudSession()
+          !currentAfterRefresh ||
+          currentAfterRefresh.user?.userId !== session.user?.userId
         ) {
           throw new OrchestratorValidationError(
             'CLOUD_UNAUTHENTICATED: Cloud session ended during token refresh.'
@@ -230,13 +232,28 @@ export class CloudHttpClient {
     const t0 = this.nowFn();
     let res = await doFetch(params.authenticated || params.bearerToken ? accessToken : undefined);
     if (res.status === 401 && params.authenticated && session?.refreshToken) {
+      if (this.isClosedFn?.()) {
+        throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
+      }
+      const currentBefore401Refresh = this.safeGetCloudSession();
+      if (
+        (this.getAuthEpochFn && this.getAuthEpochFn() !== startEpoch) ||
+        !currentBefore401Refresh ||
+        currentBefore401Refresh.user?.userId !== session.user?.userId
+      ) {
+        throw new OrchestratorValidationError(
+          'CLOUD_UNAUTHENTICATED: Cloud session changed before 401 token refresh.'
+        );
+      }
       const refreshed = await this.tryRefreshSession(session);
       if (this.isClosedFn?.()) {
         throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud HTTP client is closed.');
       }
+      const currentAfter401Refresh = this.safeGetCloudSession();
       if (
         (this.getAuthEpochFn && this.getAuthEpochFn() !== startEpoch) ||
-        !this.safeGetCloudSession()
+        !currentAfter401Refresh ||
+        currentAfter401Refresh.user?.userId !== session.user?.userId
       ) {
         throw new OrchestratorValidationError(
           'CLOUD_UNAUTHENTICATED: Cloud session ended during token refresh.'

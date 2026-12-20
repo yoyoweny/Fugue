@@ -58,13 +58,11 @@ export class CloudE2eeSyncEngine {
   isUnlocked(): boolean { return !this.pendingUnlock && Boolean(this.unlockedE2ee); }
   clearUnlockedOnClose(): void { this.unlockedE2ee = undefined; this.unlockedAuthEpoch = undefined; this.unlockedUserId = undefined; this.pendingUnlock = false; }
   resetDeltaSupport(): void { this.deltaEndpointSupported = undefined; }
-  clearOutboxOnLogin(): void { this.outbox.pendingItemOutbox.clear(); this.outbox.pendingEventOutbox.length = 0; this.outbox.pendingOutboxEventIds.clear(); }
-
-  clearOnLogout(): void {
-    this.unlockedE2ee = undefined; this.unlockedAuthEpoch = undefined; this.unlockedUserId = undefined; this.pendingUnlock = false;
-    this.clearOutboxOnLogin();
+  clearOutboxOnLogin(): void {
+    for (const composite of this.outbox.pendingItemOutbox.keys()) delete this.deps.stateStore.current.itemDigests[composite];
+    this.outbox.pendingItemOutbox.clear(); this.outbox.pendingEventOutbox.length = 0; this.outbox.pendingOutboxEventIds.clear();
   }
-
+  clearOnLogout(): void { this.clearUnlockedOnClose(); this.clearOutboxOnLogin(); }
   getPendingOutboxCount(): number { return this.outbox.pendingItemOutbox.size + this.outbox.pendingEventOutbox.length; }
 
   private getSessionUserId(): string | undefined {
@@ -98,6 +96,8 @@ export class CloudE2eeSyncEngine {
       (draft) => {
         const activeE2ee = this.getActiveE2ee();
         if (!activeE2ee) return;
+        const uid = this.getSessionUserId();
+        if (uid) draft.lastAccountUserId = uid;
         draft.kdfSaltBase64 = activeE2ee.kdfSaltBase64;
         draft.keyFingerprint = activeE2ee.keyFingerprint;
         draft.lastSyncedAt = this.deps.stateStore.calibratedNowMs();
@@ -320,10 +320,15 @@ export class CloudE2eeSyncEngine {
 
   observeLocalEvent(envelope: EventEnvelope): void {
     observeLocalStandaloneConversationEvent({
-      isClosed: this.deps.isClosed, orchestrator: this.deps.orchestrator, anchors: this.deps.anchors,
-      knowledge: this.deps.knowledge, stateStore: this.deps.stateStore, outbox: this.outbox,
-      activeStandaloneRunText: this.activeStandaloneRunText, isAgentRunActive: this.deps.isAgentRunActive,
-      flushRealtimeOutboxIfUnlocked: () => this.flushRealtimeOutboxIfUnlocked()
+      isClosed: this.deps.isClosed,
+      getSyncScope: () => {
+        if (this.pendingUnlock || !this.getActiveE2ee()) return undefined;
+        const userId = this.getSessionUserId();
+        return userId ? { authEpoch: this.deps.getAuthEpoch?.() ?? 0, userId } : undefined;
+      },
+      orchestrator: this.deps.orchestrator, anchors: this.deps.anchors, knowledge: this.deps.knowledge,
+      stateStore: this.deps.stateStore, outbox: this.outbox, activeStandaloneRunText: this.activeStandaloneRunText,
+      isAgentRunActive: this.deps.isAgentRunActive, flushRealtimeOutboxIfUnlocked: () => this.flushRealtimeOutboxIfUnlocked()
     }, envelope);
   }
 

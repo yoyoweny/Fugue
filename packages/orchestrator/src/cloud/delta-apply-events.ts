@@ -320,12 +320,15 @@ export async function applyIncomingConversationEvent(
     ctx.assertActive?.();
   }
   if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
-  if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
-  const liveMeta = ctx.stateStore.current;
-  if (!liveMeta.syncedConversationIds.includes(conversationId)) liveMeta.syncedConversationIds.push(conversationId);
+  if (ctx.stateStore.hasAppliedEventId(record.eventId)) return;
 
   const currentMessages = ctx.orchestrator.store.listAgentMessages(conversationId);
-  if (currentMessages.some((m) => m.id === messageId)) return;
+  if (currentMessages.some((m) => m.id === messageId)) {
+    const liveMeta = ctx.stateStore.current;
+    if (!liveMeta.syncedConversationIds.includes(conversationId)) liveMeta.syncedConversationIds.push(conversationId);
+    ctx.stateStore.markEventAppliedInMemory(record.eventId);
+    return;
+  }
 
   const rawOriginEngine = typeof msgPayload.originEngineType === 'string' ? msgPayload.originEngineType.trim() : undefined;
   const originEngineType: MessageOriginEngineType | undefined =
@@ -348,6 +351,9 @@ export async function applyIncomingConversationEvent(
     ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(conversationId, 0, ctx.stateStore.calibratedNowMs());
   }
   ctx.orchestrator.store.replaceAgentMessages({ projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: conversationId, messages: merged, modelId: agent.modelId });
+  const liveMeta = ctx.stateStore.current;
+  if (!liveMeta.syncedConversationIds.includes(conversationId)) liveMeta.syncedConversationIds.push(conversationId);
+  if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
   ctx.onStandaloneSessionSynced?.(conversationId, merged);
 
   const remoteRunId = `${REMOTE_SYNC_EVENT_RUN_PREFIX}${record.eventId}`;

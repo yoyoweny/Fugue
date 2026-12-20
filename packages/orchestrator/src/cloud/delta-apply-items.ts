@@ -224,16 +224,28 @@ async function applyRemoteProviderItem(
   if (vaultState === 'locked' || vaultState === 'corrupt') return false;
   const accountId = normalizeProviderId(itemKey);
   if (!accountId) return false;
+  const vaultWriteOptions = ctx.assertActive
+    ? {
+        shouldProceed: () => {
+          try {
+            ctx.assertActive!();
+            return true;
+          } catch {
+            return false;
+          }
+        }
+      }
+    : undefined;
   if (deleted) {
     const existing = ctx.providerVault.resolveRawCredentialByAccountId(accountId);
     if (existing) {
-      try { await ctx.providerVault.clearCredential(existing.provider, accountId); } catch { return false; }
+      try { await ctx.providerVault.clearCredential(existing.provider, accountId, vaultWriteOptions); } catch { return false; }
       ctx.assertActive?.();
     }
     return true;
   }
   if (!isRecord(payload) || typeof payload.apiKey !== 'string' || !payload.apiKey.trim()) return false;
-  try { await ctx.providerVault.importSyncCredentials({ accounts: { [accountId]: payload } }); } catch { return false; }
+  try { await ctx.providerVault.importSyncCredentials({ accounts: { [accountId]: payload } }, vaultWriteOptions); } catch { return false; }
   ctx.assertActive?.();
   const exportedAccounts = ctx.providerVault.exportSyncCredentials().accounts;
   return Object.hasOwn(exportedAccounts, accountId) && Boolean(exportedAccounts[accountId]);

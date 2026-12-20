@@ -33,27 +33,18 @@ export class CloudRelayTunnel {
   private relayConnected = false;
   private relayConnectPromise: Promise<void> | undefined;
   private relayConnectEpoch = 0;
+  private disconnectEpoch = 0;
+  private cancelPendingHandshake: (() => void) | undefined;
   private clientRelayDemand = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private reconnectAttempts = 0;
   private readonly pendingRemoteRpcs = new Map<string, PendingRemoteRpcEntry>();
 
-  constructor(deps: CloudRelayTunnelDeps) {
-    this.deps = deps;
-  }
-
-  isConnected(): boolean {
-    return this.relayConnected;
-  }
-
-  hasClientDemand(): boolean {
-    return this.clientRelayDemand;
-  }
-
-  clearDemandAndDisconnect(): void {
-    this.clientRelayDemand = false;
-    this.disconnectRelay();
-  }
+  constructor(deps: CloudRelayTunnelDeps) { this.deps = deps; }
+  isConnected(): boolean { return this.relayConnected; }
+  isConnecting(): boolean { return Boolean(this.relayConnectPromise || this.relaySocket); }
+  hasClientDemand(): boolean { return this.clientRelayDemand; }
+  clearDemandAndDisconnect(): void { this.clientRelayDemand = false; this.disconnectRelay(); }
 
   shouldMaintainRelay(): boolean {
     return (
@@ -170,10 +161,12 @@ export class CloudRelayTunnel {
         this.deps.nowFn() >= session.expiresAt - 60_000 && session.refreshToken
           ? await this.deps.httpClient.tryRefreshSession(session)
           : session;
+      const currentSession = this.deps.httpClient.safeGetCloudSession();
       if (
         this.deps.isClosed() ||
         this.relayConnectEpoch !== connectEpoch ||
-        !this.deps.httpClient.safeGetCloudSession()
+        !currentSession ||
+        currentSession.user?.userId !== session.user?.userId
       ) {
         throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.');
       }
@@ -204,23 +197,34 @@ export class CloudRelayTunnel {
           try { prevSocket.close(1000, 'Replaced by new relay socket'); } catch { /* ignore */ }
         }
         this.relaySocket = ws;
+        const clearHandshake = (): void => {
+          clearTimeout(connectTimeout);
+          if (this.cancelPendingHandshake === cancelHandshake) this.cancelPendingHandshake = undefined;
+        };
+        const cancelHandshake = (): void => {
+          if (settled) return;
+          settled = true;
+          clearHandshake();
+          if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
+          try { ws.close(1000, 'Relay disconnected'); } catch { /* ignore */ }
+          reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel disconnected during handshake.'));
+        };
         const connectTimeout = setTimeout(() => {
           if (settled) return;
           settled = true;
+          clearHandshake();
           if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
           try { ws.close(); } catch { /* ignore */ }
           reject(new Error('Timed out connecting to Fugue Cloud /v1/relay WebSocket.'));
         }, 10_000);
         connectTimeout.unref?.();
+        this.cancelPendingHandshake = cancelHandshake;
 
         const handleOpen = (): void => {
           if (this.deps.isClosed() || this.relaySocket !== ws) {
             if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
             try { ws.close(1000, 'Relay closed'); } catch { /* ignore */ }
-            if (!settled) {
-              settled = true; clearTimeout(connectTimeout);
-              reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.'));
-            }
+            if (!settled) { settled = true; clearHandshake(); reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.')); }
             return;
           }
           this.relayConnected = true;
@@ -232,7 +236,7 @@ export class CloudRelayTunnel {
             .finally(() => {
               if (settled) return;
               settled = true;
-              clearTimeout(connectTimeout);
+              clearHandshake();
               if (this.deps.isClosed() || this.relaySocket !== ws) {
                 if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
                 try { ws.close(1000, 'Relay closed'); } catch { /* ignore */ }
@@ -274,32 +278,19 @@ export class CloudRelayTunnel {
 
         const handleCloseOrError = (): void => {
           if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
-          if (!settled) {
-            settled = true;
-            clearTimeout(connectTimeout);
-            reject(new Error('Cloud WebSocket relay connection failed or closed during handshake.'));
-          }
-          if (this.relayConnectEpoch === connectEpoch) {
-            this.scheduleRelayReconnect();
-          }
+          if (!settled) { settled = true; clearHandshake(); reject(new Error('Cloud WebSocket relay connection failed or closed during handshake.')); }
+          if (this.relayConnectEpoch === connectEpoch) this.scheduleRelayReconnect();
         };
 
         if (typeof ws.addEventListener === 'function') {
-          ws.addEventListener('open', handleOpen);
-          ws.addEventListener('message', handleMessage);
-          ws.addEventListener('close', handleCloseOrError);
-          ws.addEventListener('error', handleCloseOrError);
+          ws.addEventListener('open', handleOpen); ws.addEventListener('message', handleMessage);
+          ws.addEventListener('close', handleCloseOrError); ws.addEventListener('error', handleCloseOrError);
         } else {
-          ws.onopen = handleOpen;
-          ws.onmessage = handleMessage;
-          ws.onclose = handleCloseOrError;
-          ws.onerror = handleCloseOrError;
+          ws.onopen = handleOpen; ws.onmessage = handleMessage; ws.onclose = handleCloseOrError; ws.onerror = handleCloseOrError;
         }
       });
     })().finally(() => {
-      if (this.relayConnectEpoch === connectEpoch) {
-        this.relayConnectPromise = undefined;
-      }
+      if (this.relayConnectEpoch === connectEpoch) this.relayConnectPromise = undefined;
     });
 
     this.relayConnectPromise = connectPromise;
@@ -307,40 +298,35 @@ export class CloudRelayTunnel {
   }
 
   private scheduleRelayReconnect(): void {
-    if (!this.shouldMaintainRelay() || this.reconnectTimer) {
-      return;
-    }
+    if (!this.shouldMaintainRelay() || this.reconnectTimer) return;
     const baseDelay = Math.min(30_000, 1_000 * Math.pow(2, Math.min(5, this.reconnectAttempts)));
     const jitter = Math.floor(Math.random() * 400);
     this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
-      if (!this.shouldMaintainRelay()) {
-        return;
-      }
+      if (!this.shouldMaintainRelay()) return;
+      const startDisconnectEpoch = this.disconnectEpoch;
       void this.ensureRelayConnected().catch(() => {
-        this.scheduleRelayReconnect();
+        if (!this.deps.isClosed() && this.disconnectEpoch === startDisconnectEpoch) this.scheduleRelayReconnect();
       });
     }, baseDelay + jitter);
     this.reconnectTimer.unref?.();
   }
 
   disconnectRelay(): void {
+    this.disconnectEpoch += 1;
     this.relayConnectEpoch += 1;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }
+    const cancelHandshake = this.cancelPendingHandshake;
+    this.cancelPendingHandshake = undefined;
     const ws = this.relaySocket;
     this.relaySocket = undefined;
     this.relayConnected = false;
     this.relayConnectPromise = undefined;
-    if (ws) {
-      try {
-        ws.close(1000, 'Relay disabled');
-      } catch {
-        // Ignore close errors.
-      }
+    if (cancelHandshake) {
+      cancelHandshake();
+    } else if (ws) {
+      try { ws.close(1000, 'Relay disabled'); } catch { /* ignore */ }
     }
     for (const pending of this.pendingRemoteRpcs.values()) {
       clearTimeout(pending.timer);

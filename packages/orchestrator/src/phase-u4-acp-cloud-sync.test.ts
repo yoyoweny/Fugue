@@ -11353,7 +11353,8 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       let resolveStaleDevicesA!: (res: { ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }) => void;
       const staleDevicesADeferred = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }>((res) => { resolveStaleDevicesA = res; });
       let r30P16DevicesCall = 0;
-      let r30P16WsCloseTrigger: (() => void) | undefined;
+      let resolveR30WsCreated!: () => void;
+      const r30WsCreatedP = new Promise<void>((res) => { resolveR30WsCreated = res; });
       const r30P16Conn = new CloudConnector({
         dataDir: r30P16Dir,
         orchestrator: orch,
@@ -11361,13 +11362,12 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         defaultServerUrl: 'https://cloud.example.test',
         now: () => 1_355_000,
         webSocketFactory: () => {
-          const fakeWs: import('./cloud/types.js').RelayWebSocketLike = {
+          resolveR30WsCreated();
+          return {
             readyState: 0,
             send: () => {},
             close: () => {}
           };
-          r30P16WsCloseTrigger = () => { fakeWs.onerror?.({}); };
-          return fakeWs;
         },
         fetchImpl: async (input, init) => {
           const url = String(input);
@@ -11416,12 +11416,10 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(statusB.status.devices.some((d) => d.deviceId === 'dev-A-LEAK')).toBe(false);
       expect(statusB.status.devices.some((d) => d.deviceId === 'dev-B-only')).toBe(true);
 
-      // `setHostRelay({ enabled: true })` encountering `logout()` before WS handshake rejects must NOT leak stale `lastError`!
+      // `setHostRelay({ enabled: true })` encountering `logout()` mid-handshake cancels immediately (no manual WS trigger!) and must NOT leak stale `lastError`!
       const r30HostRelayP = r30P16Conn.setHostRelay({ enabled: true });
-      await Promise.resolve();
-      await Promise.resolve();
+      await r30WsCreatedP;
       const r30LogoutRelayP = r30P16Conn.logout();
-      r30P16WsCloseTrigger?.();
       await Promise.all([r30HostRelayP, r30LogoutRelayP]);
       expect((await r30P16Conn.getStatus()).status.error).toBeUndefined();
       r30P16Conn.close();
@@ -11475,6 +11473,609 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect((r30P21Tunnel as unknown as { reconnectTimer?: unknown }).reconnectTimer).toBeUndefined();
     } finally {
       host.close();
+      orch.close();
+    }
+  });
+
+  it('R31 P0-1..P0-2 + P1-1..P1-2 + P2-1..P2-4: closes concurrent login resurrection, direct-switch authEpoch & state-before-vault ordering, split-brain constructor self-heal, observer scope & digest cleanup, post-rename FIFO persistMetadata, relay handshake cancel & disconnectEpoch, vault shouldProceed, revokeDevice & post-replaceAgentMessages appliedEvent', async () => {
+    const root = await makeTempDir('fugue-r31-');
+    const generalWs = join(root, 'general');
+    await mkdir(generalWs, { recursive: true });
+    const orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+    await orch.ensureGeneralWorkspace(generalWs);
+    const stubFetch: import('./cloud/types.js').CloudFetchLike = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, serverTimeMs: 1_360_000, devices: [] }),
+      text: async () => '{}'
+    });
+    const makeSessionPayload = (userId: string, email: string, tokenSuffix: string) => ({
+      accessToken: `tok-${tokenSuffix}`,
+      refreshToken: `ref-${tokenSuffix}`,
+      expiresAt: 9_999_999_999_000,
+      user: {
+        userId,
+        email,
+        displayName: `User ${userId}`,
+        providers: ['email' as const],
+        createdAt: 1_360_000
+      }
+    });
+    try {
+      // ────────────────────────────────────────────────────────────────────────
+      // 52. Phase U4 Blind Audit Round 31 Closure (2 P0 + 2 P1 + 4 P2)
+      // ────────────────────────────────────────────────────────────────────────
+
+      // 52a (P0-1): Concurrent slow `verifyEmail(A)` vs fast `completeOAuth(B)` -> slow A rejects `CLOUD_AUTH_ABORTED` and NEVER resurrects A in vault or stateStore!
+      const r31ConcDir = join(root, 'r31-concurrent-login');
+      await mkdir(r31ConcDir, { recursive: true });
+      const r31ConcVault = new LocalProviderVault({ dataDir: r31ConcDir });
+      let resolveSlowLoginA!: (res: { ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }) => void;
+      const slowLoginADeferred = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }>((res) => { resolveSlowLoginA = res; });
+      const r31ConcConn = new CloudConnector({
+        dataDir: r31ConcDir,
+        orchestrator: orch,
+        providerVault: r31ConcVault,
+        defaultServerUrl: 'https://cloud.example.test',
+        now: () => 1_360_000,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/v1/auth/email/verify')) return slowLoginADeferred;
+          if (url.endsWith('/v1/auth/oauth/complete')) {
+            return { ok: true, status: 200, json: async () => makeSessionPayload('u-r31-B', 'userb@example.test', 'r31B'), text: async () => '{}' };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 1_360_000, devices: [] }), text: async () => '{}' };
+        }
+      });
+      const slowVerifyAP = r31ConcConn.verifyEmail({ email: 'usera@example.test', code: '111111' });
+      const fastOAuthBP = r31ConcConn.completeOAuth({ provider: 'github', code: 'gh-code-B' });
+      await fastOAuthBP;
+      expect(r31ConcVault.getCloudSession()?.user.userId).toBe('u-r31-B');
+      resolveSlowLoginA({
+        ok: true,
+        status: 200,
+        json: async () => makeSessionPayload('u-r31-A', 'usera@example.test', 'r31A'),
+        text: async () => '{}'
+      });
+      await expect(slowVerifyAP).rejects.toThrow(/CLOUD_AUTH_ABORTED/);
+      expect(r31ConcVault.getCloudSession()?.user.userId).toBe('u-r31-B');
+      expect(new LocalProviderVault({ dataDir: r31ConcDir }).getCloudSession()?.user.userId).toBe('u-r31-B');
+      expect(JSON.parse(await readFile(join(r31ConcDir, 'cloud-state.json'), 'utf8')).lastAccountUserId).toBe('u-r31-B');
+      r31ConcConn.close();
+
+      // 52b (P0-1): Direct Account A -> Account B switch bumps `authEpoch`, aborts A's in-flight `requestJson` / `tryRefreshSession` with ZERO retry using A's token, AND resets `stateStore` BEFORE writing vault!
+      const r31SwitchDir = join(root, 'r31-direct-switch-epoch');
+      await mkdir(r31SwitchDir, { recursive: true });
+      const r31SwitchVault = new LocalProviderVault({ dataDir: r31SwitchDir });
+      let resolveRefreshA!: (res: { ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }) => void;
+      const refreshADeferred = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }>((res) => { resolveRefreshA = res; });
+      const r31AuthHeadersSeen: Array<{ path: string; auth?: string }> = [];
+      let r31SwitchNowMs = 1_361_000;
+      const r31SwitchConn = new CloudConnector({
+        dataDir: r31SwitchDir,
+        orchestrator: orch,
+        providerVault: r31SwitchVault,
+        defaultServerUrl: 'https://cloud.example.test',
+        now: () => r31SwitchNowMs,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const headers = (init?.headers ?? {}) as Record<string, string>;
+          if (url.endsWith('/v1/auth/email/verify')) {
+            const parsed = JSON.parse(String(init?.body ?? '{}')) as { email?: string };
+            const isB = parsed.email?.includes('userb');
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ...makeSessionPayload(isB ? 'u-r31-B' : 'u-r31-A', parsed.email ?? 'usera@example.test', isB ? 'B' : 'A'),
+                expiresAt: isB ? 9_999_999_999_000 : 1_361_000 + 300_000
+              }),
+              text: async () => '{}'
+            };
+          }
+          if (url.endsWith('/v1/auth/refresh')) return refreshADeferred;
+          if (url.endsWith('/v1/delta/pull')) {
+            r31AuthHeadersSeen.push({ path: '/v1/delta/pull', auth: headers.Authorization });
+            return { ok: true, status: 200, json: async () => ({ latestSeq: 1, hasMore: false, items: [], events: [] }), text: async () => '{}' };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: r31SwitchNowMs, devices: [] }), text: async () => '{}' };
+        }
+      });
+      await r31SwitchConn.verifyEmail({ email: 'usera@example.test', code: '111111' });
+      r31SwitchNowMs = 1_361_000 + 290_000; // Advance clock so Account A's next `requestJson` triggers `tryRefreshSession`!
+      const r31ConnInternals = r31SwitchConn as unknown as {
+        authEpoch: number;
+        httpClient: CloudHttpClient;
+        stateStore: CloudStateStore;
+      };
+      const epochAfterA = r31ConnInternals.authEpoch;
+      const orderOnSwitch: string[] = [];
+      const origResetState = r31ConnInternals.stateStore.resetAccountSyncState.bind(r31ConnInternals.stateStore);
+      r31ConnInternals.stateStore.resetAccountSyncState = async (opts) => {
+        orderOnSwitch.push('resetAccountSyncState');
+        return origResetState(opts);
+      };
+      const origSetCloudSess = r31SwitchVault.setCloudSession.bind(r31SwitchVault);
+      r31SwitchVault.setCloudSession = async (sess, opts) => {
+        orderOnSwitch.push('setCloudSession');
+        return origSetCloudSess(sess, opts);
+      };
+      // Start Account A's authenticated request -> enters `tryRefreshSession` and awaits `refreshADeferred`
+      const inFlightReqA = r31ConnInternals.httpClient.requestJson({ path: '/v1/delta/pull', method: 'GET', authenticated: true });
+      await Promise.resolve();
+      // Directly switch to Account B WITHOUT `logout()`!
+      await r31SwitchConn.verifyEmail({ email: 'userb@example.test', code: '222222' });
+      expect(r31ConnInternals.authEpoch).toBeGreaterThan(epochAfterA);
+      expect(orderOnSwitch).toEqual(['resetAccountSyncState', 'setCloudSession']);
+      // Now resolve Account A's stale refresh -> must reject `CLOUD_UNAUTHENTICATED` and NEVER hit `/v1/delta/pull` with A's token!
+      resolveRefreshA({
+        ok: true,
+        status: 200,
+        json: async () => makeSessionPayload('u-r31-A', 'usera@example.test', 'A-refreshed-STALE'),
+        text: async () => '{}'
+      });
+      await expect(inFlightReqA).rejects.toThrow(/CLOUD_UNAUTHENTICATED/);
+      expect(r31AuthHeadersSeen).toEqual([]);
+      expect(r31SwitchVault.getCloudSession()?.user.userId).toBe('u-r31-B');
+      r31SwitchConn.close();
+
+      // 52c (P0-1): Constructor split-brain self-heal (Vault=B vs StateStore=A, Vault=none vs dirty StateStore, and legacy upgrade Vault=A with undefined `lastAccountUserId`)
+      const r31HealDir1 = join(root, 'r31-heal-mismatch');
+      await mkdir(r31HealDir1, { recursive: true });
+      const r31HealVault1 = new LocalProviderVault({ dataDir: r31HealDir1 });
+      await r31HealVault1.setCloudSession({ ...makeSessionPayload('u-heal-B', 'b@example.test', 'hB'), serverUrl: 'https://cloud.example.test' });
+      await writeFile(
+        join(r31HealDir1, 'cloud-state.json'),
+        JSON.stringify({
+          version: 2, deviceId: 'dev-h1', deviceName: 'Heal1', serverUrl: 'https://cloud.example.test',
+          hostRelayEnabled: false, lastAccountUserId: 'u-heal-A', kdfSaltBase64: 'salt-A',
+          keyFingerprint: 'fp-A', lastSyncedAt: 123, domainRevisions: { preferences: 2 },
+          syncCursorSeq: 777, clockOffsetMs: 0, itemVersions: { 'preference:general': { calibratedTsMs: 100, deviceId: 'd' } },
+          itemDigests: { 'preference:general': 'dig' }, syncedConversationIds: ['c1'], appliedEventIds: ['evt-split-A']
+        }),
+        'utf8'
+      );
+      const r31HealConn1 = new CloudConnector({ dataDir: r31HealDir1, orchestrator: orch, providerVault: r31HealVault1, defaultServerUrl: 'https://cloud.example.test', fetchImpl: stubFetch });
+      expect((await r31HealConn1.getStatus()).status.syncCursorSeq).toBe(0);
+      await (r31HealConn1 as unknown as { stateStore: { persistMetadata: (fn: (d: unknown) => void) => Promise<void> } }).stateStore.persistMetadata(() => {});
+      const healedDisk1 = JSON.parse(await readFile(join(r31HealDir1, 'cloud-state.json'), 'utf8'));
+      expect(healedDisk1.syncCursorSeq).toBe(0);
+      expect(healedDisk1.lastAccountUserId).toBeUndefined();
+      expect(healedDisk1.kdfSaltBase64).toBeUndefined();
+      expect(healedDisk1.appliedEventIds).toEqual([]);
+      r31HealConn1.close();
+
+      // Case 2: Logged-out vault (`undefined`) + dirty `cloud-state.json` -> self-heals to zero!
+      const r31HealDir2 = join(root, 'r31-heal-loggedout');
+      await mkdir(r31HealDir2, { recursive: true });
+      const r31HealVault2 = new LocalProviderVault({ dataDir: r31HealDir2 });
+      await writeFile(
+        join(r31HealDir2, 'cloud-state.json'),
+        JSON.stringify({
+          version: 2, deviceId: 'dev-h2', deviceName: 'Heal2', serverUrl: 'https://cloud.example.test',
+          hostRelayEnabled: false, kdfSaltBase64: 'salt-orphan', syncCursorSeq: 333, clockOffsetMs: 0,
+          domainRevisions: {}, itemVersions: {}, itemDigests: {}, syncedConversationIds: [], appliedEventIds: ['evt-orphan']
+        }),
+        'utf8'
+      );
+      const r31HealConn2 = new CloudConnector({ dataDir: r31HealDir2, orchestrator: orch, providerVault: r31HealVault2, defaultServerUrl: 'https://cloud.example.test', fetchImpl: stubFetch });
+      expect((await r31HealConn2.getStatus()).status.syncCursorSeq).toBe(0);
+      await (r31HealConn2 as unknown as { stateStore: { persistMetadata: (fn: (d: unknown) => void) => Promise<void> } }).stateStore.persistMetadata(() => {});
+      const healedDisk2 = JSON.parse(await readFile(join(r31HealDir2, 'cloud-state.json'), 'utf8'));
+      expect(healedDisk2.syncCursorSeq).toBe(0);
+      expect(healedDisk2.kdfSaltBase64).toBeUndefined();
+      expect(healedDisk2.appliedEventIds).toEqual([]);
+      r31HealConn2.close();
+
+      // Case 3: Legacy upgrade (Vault=A, `lastAccountUserId === undefined`, `syncCursorSeq === 444`) -> NOT falsely wiped!
+      const r31HealDir3 = join(root, 'r31-heal-legacy-ok');
+      await mkdir(r31HealDir3, { recursive: true });
+      const r31HealVault3 = new LocalProviderVault({ dataDir: r31HealDir3 });
+      await r31HealVault3.setCloudSession({ ...makeSessionPayload('u-legacy-A', 'legacy@example.test', 'legA'), serverUrl: 'https://cloud.example.test' });
+      await writeFile(
+        join(r31HealDir3, 'cloud-state.json'),
+        JSON.stringify({
+          version: 2, deviceId: 'dev-h3', deviceName: 'Heal3', serverUrl: 'https://cloud.example.test',
+          hostRelayEnabled: false, kdfSaltBase64: 'salt-leg', syncCursorSeq: 444, clockOffsetMs: 0,
+          domainRevisions: {}, itemVersions: {}, itemDigests: {}, syncedConversationIds: [], appliedEventIds: []
+        }),
+        'utf8'
+      );
+      const r31HealConn3 = new CloudConnector({ dataDir: r31HealDir3, orchestrator: orch, providerVault: r31HealVault3, defaultServerUrl: 'https://cloud.example.test', fetchImpl: stubFetch });
+      expect((await r31HealConn3.getStatus()).status.syncCursorSeq).toBe(444);
+      r31HealConn3.close();
+
+      // 52d (P0-2): `observeLocalStandaloneConversationEvent` mid-`await` logout guard + logged-out zero pollution + `clearOutboxOnLogin` digest invalidation -> offline changes push completely after unlock!
+      const r31ObsDir = join(root, 'r31-observer-scope');
+      await mkdir(r31ObsDir, { recursive: true });
+      const r31ObsOrch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      try {
+        await r31ObsOrch.ensureGeneralWorkspace(generalWs);
+        const r31ObsAgent = await r31ObsOrch.createAgent({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          displayName: 'Observer Scope Chat',
+          engineType: 'native',
+          modelId: 'gpt-4.1'
+        });
+        const r31ObsVault = new LocalProviderVault({ dataDir: r31ObsDir });
+        let releaseKnowledgeGate!: () => void;
+        let knowledgeGateP: Promise<void> | undefined;
+        const r31PushedItemKeys: string[] = [];
+        const r31PushedEventIds: string[] = [];
+        const r31ObsConn = new CloudConnector({
+          dataDir: r31ObsDir,
+          orchestrator: r31ObsOrch,
+          providerVault: r31ObsVault,
+          anchors: {
+            loadStateCard: async () => ({
+              compactionGeneration: 1,
+              coveredThroughTurn: 1,
+              slot1_goalAndHardConstraintsRef: ['Offline Goal'],
+              slot2_architecturalConsensus: [],
+              slot3_modifiedFilesLedger: [],
+              slot4_ruledOutHypothesesAndFixes: [],
+              slot5_keyUserDirectivesVerbatim: [],
+              slot6_currentActiveFocus: 'Offline Focus',
+              slot7_pendingNextSteps: []
+            })
+          },
+          knowledge: {
+            listCollections: async () => {
+              if (knowledgeGateP) await knowledgeGateP;
+              return [];
+            }
+          },
+          defaultServerUrl: 'https://cloud.example.test',
+          now: () => 1_362_000,
+          webSocketFactory: () => ({ readyState: 3, send: () => {}, close: () => {} }),
+          fetchImpl: async (input, init) => {
+            const url = String(input);
+            if (url.endsWith('/v1/auth/email/verify')) {
+              return { ok: true, status: 200, json: async () => makeSessionPayload('u-r31-obs', 'obs@example.test', 'obs'), text: async () => '{}' };
+            }
+            if (url.includes('/v1/delta/pull')) {
+              return { ok: true, status: 200, json: async () => ({ latestSeq: 1, hasMore: false, items: [], events: [] }), text: async () => '{}' };
+            }
+            if (url.endsWith('/v1/delta/push')) {
+              const body = JSON.parse(String(init?.body ?? '{}')) as {
+                items?: Array<{ itemKind: string; itemKey: string }>;
+                events?: Array<{ eventId: string }>;
+              };
+              for (const it of body.items ?? []) r31PushedItemKeys.push(`${it.itemKind}:${it.itemKey}`);
+              for (const ev of body.events ?? []) r31PushedEventIds.push(ev.eventId);
+              return { ok: true, status: 200, json: async () => ({ latestSeq: 2, itemAcks: [], eventAcks: [] }), text: async () => '{}' };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 1_362_000, devices: [] }), text: async () => '{}' };
+          }
+        });
+        await r31ObsConn.verifyEmail({ email: 'obs@example.test', code: '111111' });
+        await r31ObsConn.unlockSync({ passphrase: 'r31-obs-pass' });
+        // Pause `loadCloudClearanceMaps` during `message.user` event, then call `logout()` before releasing!
+        knowledgeGateP = new Promise<void>((res) => { releaseKnowledgeGate = res; });
+        r31ObsOrch.recordEvent({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: r31ObsAgent.agentId,
+          runId: 'run-r31-mid-logout',
+          timestamp: 1_362_100,
+          payload: { type: 'message.user', turn: 1, messageId: 'msg-r31-mid-logout', text: 'must not resurrect', source: 'user' }
+        });
+        await r31ObsConn.logout();
+        releaseKnowledgeGate();
+        knowledgeGateP = undefined;
+        await new Promise((r) => setTimeout(r, 15));
+        const obsStateStore = (r31ObsConn as unknown as { stateStore: CloudStateStore }).stateStore;
+        expect(r31ObsConn.getPendingOutboxCount()).toBe(0);
+        expect(obsStateStore.current.syncedConversationIds).toEqual([]);
+        expect(obsStateStore.current.itemDigests).toEqual({});
+
+        // While logged out, persist a real local standalone message + plan and emit `plan.updated` / `run.finished` -> zero pollution while logged out!
+        r31ObsOrch.store.replaceAgentMessages({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: r31ObsAgent.agentId,
+          modelId: 'gpt-4.1',
+          messages: [{ id: 'msg-r31-offline-1', role: 'user', turnIndex: 1, blocks: [{ type: 'text', text: 'offline msg' }], createdAt: 1_362_200 }]
+        });
+        const r31OfflinePlan = {
+          agentId: r31ObsAgent.agentId,
+          title: 'Offline Plan',
+          awaitingApproval: false,
+          updatedAt: 1_362_200,
+          steps: [{ id: 's1', title: 'Offline Step', status: 'in_progress' as const }]
+        };
+        r31ObsOrch.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, r31OfflinePlan);
+        r31ObsOrch.recordEvent({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: r31ObsAgent.agentId,
+          runId: 'run-r31-offline',
+          timestamp: 1_362_200,
+          payload: { type: 'plan.updated', plan: r31OfflinePlan }
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        expect(r31ObsConn.getPendingOutboxCount()).toBe(0);
+        expect(obsStateStore.current.itemDigests).toEqual({});
+
+        // Also test `clearOutboxOnLogin()` invalidates unpushed `itemDigests` so re-login + unlock pushes them!
+        const r31ObsEngine = (r31ObsConn as unknown as {
+          syncEngine: { outbox: DeltaOutboxBuffers; clearOutboxOnLogin(): void };
+        }).syncEngine;
+        const planComp = `conversation_plan:plan:${r31ObsAgent.agentId}`;
+        obsStateStore.current.itemDigests[planComp] = 'stale-unpushed-digest';
+        r31ObsEngine.outbox.pendingItemOutbox.set(planComp, {
+          itemKind: 'conversation_plan',
+          itemKey: `plan:${r31ObsAgent.agentId}`,
+          calibratedTsMs: 1_362_210,
+          deviceId: obsStateStore.getDeviceId(),
+          digest: 'stale-unpushed-digest',
+          payload: { conversationId: r31ObsAgent.agentId, plan: { updatedAt: 1_362_200, steps: [] } }
+        });
+        r31ObsEngine.clearOutboxOnLogin();
+        expect(obsStateStore.current.itemDigests[planComp]).toBeUndefined();
+
+        // Log back in and unlock -> offline conversation_meta, conversation_state, conversation_plan & offline message ALL get pushed!
+        r31PushedItemKeys.length = 0;
+        r31PushedEventIds.length = 0;
+        await r31ObsConn.verifyEmail({ email: 'obs@example.test', code: '111111' });
+        await r31ObsConn.unlockSync({ passphrase: 'r31-obs-pass' });
+        expect(r31PushedItemKeys).toContain(`conversation_meta:${r31ObsAgent.agentId}`);
+        expect(r31PushedItemKeys).toContain(`conversation_state:card:${r31ObsAgent.agentId}`);
+        expect(r31PushedItemKeys).toContain(planComp);
+        expect(r31PushedEventIds).toContain('msg-r31-offline-1');
+        r31ObsConn.close();
+      } finally {
+        r31ObsOrch.close();
+      }
+
+      // 52e (P1-1): `CloudStateStore.persistMetadata()` post-`rename` `shouldProceed` check + unconditional FIFO `logout()` reset followed immediately by Account B login!
+      const r31MetaDir = join(root, 'r31-p11-post-rename');
+      await mkdir(r31MetaDir, { recursive: true });
+      const r31MetaPath = join(r31MetaDir, 'cloud-state.json');
+      const r31MetaStore = new CloudStateStore(r31MetaPath, 'https://cloud.example.test', () => 1_363_000);
+      let shouldProceedCalls = 0;
+      // Return true for pre-rename checks (calls 1..3), false on post-rename check (call 4) simulating `logout()` arriving during `rename()`!
+      const stalePersistAP = r31MetaStore.persistMetadata(
+        (d) => {
+          d.lastAccountUserId = 'u-stale-A';
+          d.syncCursorSeq = 999;
+          d.kdfSaltBase64 = 'salt-stale-A';
+          d.appliedEventIds = ['evt-stale-A'];
+        },
+        {
+          shouldProceed: () => {
+            shouldProceedCalls += 1;
+            return shouldProceedCalls <= 3;
+          }
+        }
+      );
+      const fifoLogoutResetP = r31MetaStore.resetAccountSyncState();
+      const loginBPersistP = r31MetaStore.persistMetadata((d) => {
+        d.lastAccountUserId = 'u-fresh-B';
+      });
+      await Promise.all([stalePersistAP, fifoLogoutResetP, loginBPersistP]);
+      expect(shouldProceedCalls).toBe(4);
+      expect(r31MetaStore.current.lastAccountUserId).toBe('u-fresh-B');
+      expect(r31MetaStore.current.syncCursorSeq).toBe(0);
+      expect(r31MetaStore.current.kdfSaltBase64).toBeUndefined();
+      expect(r31MetaStore.hasAppliedEventId('evt-stale-A')).toBe(false);
+      const r31MetaDisk = JSON.parse(await readFile(r31MetaPath, 'utf8'));
+      expect(r31MetaDisk.lastAccountUserId).toBe('u-fresh-B');
+      expect(r31MetaDisk.syncCursorSeq).toBe(0);
+      expect(r31MetaDisk.kdfSaltBase64).toBeUndefined();
+      expect(r31MetaDisk.appliedEventIds).toEqual([]);
+
+      // 52f (P1-2 & P2-3): `CloudRelayTunnel` hanging handshake cancels IMMEDIATELY on `disconnectRelay()` / `setHostRelay(false)` with ZERO manual WS trigger, ZERO timer leak & ZERO post-disconnect reconnect!
+      const r31RelayDir = join(root, 'r31-p12-relay');
+      await mkdir(r31RelayDir, { recursive: true });
+      const r31RelayState = new CloudStateStore(join(r31RelayDir, 'cloud-state.json'), 'https://cloud.example.test', () => 1_364_000);
+      await r31RelayState.persistMetadata((d) => { d.hostRelayEnabled = true; });
+      let r31HangingWsCloses = 0;
+      const r31RelayTunnel = new CloudRelayTunnel({
+        stateStore: r31RelayState,
+        httpClient: {
+          safeGetCloudSession: () => ({ ...makeSessionPayload('u-r31-rel', 'rel@example.test', 'rel'), serverUrl: 'https://cloud.example.test' }),
+          tryRefreshSession: async (s: unknown) => s
+        } as unknown as CloudHttpClient,
+        webSocketFactory: () => ({
+          readyState: 0,
+          send: () => {},
+          close: () => { r31HangingWsCloses += 1; }
+        }),
+        nowFn: () => 1_364_000,
+        isClosed: () => false,
+        getUnlockedE2ee: () => undefined,
+        setLastError: () => {},
+        buildSelfDeviceSummary: async () => ({
+          deviceId: r31RelayState.getDeviceId(), name: 'R31 Host', platform: 'macos',
+          isHostNode: true, online: true, lastSeenAt: 1_364_000, activeRunCount: 0, engines: []
+        }),
+        setRemoteDevices: () => {},
+        handleSyncDeltaFrame: () => {},
+        getDispatchLocalRpc: () => undefined
+      });
+      const hangingConnectP = r31RelayTunnel.ensureRelayConnected();
+      await Promise.resolve();
+      expect(r31RelayTunnel.isConnecting()).toBe(true);
+      r31RelayTunnel.disconnectRelay();
+      await expect(hangingConnectP).rejects.toThrow(/CLOUD_CLOSED/);
+      expect(r31HangingWsCloses).toBe(1);
+      expect(r31RelayTunnel.isConnecting()).toBe(false);
+      expect((r31RelayTunnel as unknown as { cancelPendingHandshake?: unknown }).cancelPendingHandshake).toBeUndefined();
+      expect((r31RelayTunnel as unknown as { reconnectTimer?: unknown }).reconnectTimer).toBeUndefined();
+
+      // Reconnect timer callback racing `disconnectRelay()` schedules ZERO new reconnect timers even while session & hostRelay stay enabled!
+      let triggerReconnectEnsureReject!: (err: Error) => void;
+      const origEnsure = r31RelayTunnel.ensureRelayConnected.bind(r31RelayTunnel);
+      (r31RelayTunnel as unknown as { ensureRelayConnected: () => Promise<void> }).ensureRelayConnected = () =>
+        new Promise<void>((_res, rej) => { triggerReconnectEnsureReject = rej; });
+      const origSetTimeout = globalThis.setTimeout;
+      let capturedReconnectCb: (() => void) | undefined;
+      (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void) => {
+        capturedReconnectCb = fn;
+        return { unref: () => {} } as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout;
+      try {
+        (r31RelayTunnel as unknown as { scheduleRelayReconnect: () => void }).scheduleRelayReconnect();
+        expect(capturedReconnectCb).toBeDefined();
+        capturedReconnectCb!(); // Starts reconnect `ensureRelayConnected()`
+        r31RelayTunnel.disconnectRelay(); // Bumps `disconnectEpoch` while reconnect attempt is in flight!
+        triggerReconnectEnsureReject(new Error('network fail'));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect((r31RelayTunnel as unknown as { reconnectTimer?: unknown }).reconnectTimer).toBeUndefined();
+      } finally {
+        (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout;
+        (r31RelayTunnel as unknown as { ensureRelayConnected: () => Promise<void> }).ensureRelayConnected = origEnsure;
+      }
+
+      // P2-3: `CloudConnector.setHostRelay({ enabled: false })` aborts an in-flight connecting socket immediately!
+      const r31P23Dir = join(root, 'r31-p23-set-host-relay');
+      await mkdir(r31P23Dir, { recursive: true });
+      const r31P23Vault = new LocalProviderVault({ dataDir: r31P23Dir });
+      let r31P23WsClosed = 0;
+      let resolveR31P23WsCreated!: () => void;
+      const r31P23WsCreatedP = new Promise<void>((res) => { resolveR31P23WsCreated = res; });
+      const r31P23Conn = new CloudConnector({
+        dataDir: r31P23Dir,
+        orchestrator: orch,
+        providerVault: r31P23Vault,
+        defaultServerUrl: 'https://cloud.example.test',
+        now: () => 1_364_500,
+        webSocketFactory: () => {
+          resolveR31P23WsCreated();
+          return {
+            readyState: 0,
+            send: () => {},
+            close: () => { r31P23WsClosed += 1; }
+          };
+        },
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/v1/auth/email/verify')) {
+            return { ok: true, status: 200, json: async () => makeSessionPayload('u-p23', 'p23@example.test', 'p23'), text: async () => '{}' };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 1_364_500, devices: [] }), text: async () => '{}' };
+        }
+      });
+      await r31P23Conn.verifyEmail({ email: 'p23@example.test', code: '111111' });
+      const enableRelayP = r31P23Conn.setHostRelay({ enabled: true });
+      await r31P23WsCreatedP;
+      await r31P23Conn.setHostRelay({ enabled: false });
+      await enableRelayP;
+      expect(r31P23WsClosed).toBe(1);
+      expect((r31P23Conn as unknown as { relayTunnel: CloudRelayTunnel }).relayTunnel.isConnecting()).toBe(false);
+      r31P23Conn.close();
+
+      // 52g (P2-1, P2-2, P2-4): Vault `importSyncCredentials`/`clearCredential` `shouldProceed`, `revokeDevice` session-switch guard, single `logout()` `authEpoch` bump, and post-`replaceAgentMessages` `markEventAppliedInMemory`!
+      // P2-1
+      const r31P21Dir = join(root, 'r31-p21-vault-guard');
+      await mkdir(r31P21Dir, { recursive: true });
+      const r31P21Vault = new LocalProviderVault({ dataDir: r31P21Dir });
+      await r31P21Vault.setCredential({ provider: 'openai-compat', providerId: 'openai', apiKey: 'sk-keep-original' });
+      let allowVaultSync = true;
+      const slowBlockerP = r31P21Vault.setCredential({ provider: 'anthropic', apiKey: 'sk-ant-blocker' });
+      const skippedImportP = r31P21Vault.importSyncCredentials(
+        { accounts: { openai: { provider: 'openai-compat', apiKey: 'sk-STALE-OVERWRITE' } } },
+        { shouldProceed: () => allowVaultSync }
+      );
+      const skippedClearP = r31P21Vault.clearCredential('openai-compat', 'openai', { shouldProceed: () => allowVaultSync });
+      allowVaultSync = false;
+      await Promise.all([slowBlockerP, skippedImportP, skippedClearP]);
+      expect(r31P21Vault.exportSyncCredentials().accounts.openai?.apiKey).toBe('sk-keep-original');
+      expect(new LocalProviderVault({ dataDir: r31P21Dir }).exportSyncCredentials().accounts.openai?.apiKey).toBe('sk-keep-original');
+
+      // P2-2 & P2-4 (single `authEpoch` increment on `logout()`)
+      const r31P22Dir = join(root, 'r31-p22-revoke-guard');
+      await mkdir(r31P22Dir, { recursive: true });
+      const r31P22Vault = new LocalProviderVault({ dataDir: r31P22Dir });
+      let resolveRevokeDelete!: (res: { ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }) => void;
+      const revokeDeleteDeferred = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }>((res) => { resolveRevokeDelete = res; });
+      const r31P22Conn = new CloudConnector({
+        dataDir: r31P22Dir,
+        orchestrator: orch,
+        providerVault: r31P22Vault,
+        defaultServerUrl: 'https://cloud.example.test',
+        now: () => 1_365_000,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith('/v1/auth/email/verify')) {
+            const parsed = JSON.parse(String(init?.body ?? '{}')) as { email?: string };
+            const uid = parsed.email?.includes('userb') ? 'u-p22-B' : 'u-p22-A';
+            return { ok: true, status: 200, json: async () => makeSessionPayload(uid, parsed.email ?? 'a@example.test', uid), text: async () => '{}' };
+          }
+          if (url.includes('/v1/devices/dev-shared') && init?.method === 'DELETE') {
+            return revokeDeleteDeferred;
+          }
+          if (url.endsWith('/v1/devices')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                devices: [{ deviceId: 'dev-shared', name: 'Shared Name', platform: 'macos', isHostNode: false, online: true, lastSeenAt: 1_365_000, activeRunCount: 0, engines: [] }]
+              }),
+              text: async () => '{}'
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 1_365_000 }), text: async () => '{}' };
+        }
+      });
+      await r31P22Conn.verifyEmail({ email: 'usera@example.test', code: '111111' });
+      const inFlightRevokeAP = r31P22Conn.revokeDevice({ targetDeviceId: 'dev-shared' });
+      await Promise.resolve();
+      // Switch to Account B and set a `lastError` on Account B
+      await r31P22Conn.verifyEmail({ email: 'userb@example.test', code: '222222' });
+      (r31P22Conn as unknown as { lastError?: string }).lastError = 'ACCOUNT_B_ERROR';
+      resolveRevokeDelete({ ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '{}' });
+      await inFlightRevokeAP;
+      const p22StatusB = await r31P22Conn.getStatus();
+      expect(p22StatusB.status.devices.some((d) => d.deviceId === 'dev-shared')).toBe(true);
+      expect(p22StatusB.status.error).toBe('ACCOUNT_B_ERROR');
+
+      // Single `authEpoch` increment on `logout()` (P2-4)
+      const epochBeforeLogout = (r31P22Conn as unknown as { authEpoch: number }).authEpoch;
+      await r31P22Conn.logout();
+      expect((r31P22Conn as unknown as { authEpoch: number }).authEpoch).toBe(epochBeforeLogout + 1);
+      r31P22Conn.close();
+
+      // P2-4: `applyIncomingConversationEvent` does NOT mark `eventId` applied if `replaceAgentMessages` throws!
+      const r31P24Orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      try {
+        await r31P24Orch.ensureGeneralWorkspace(generalWs);
+        const r31P24Agent = await r31P24Orch.createAgent({
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          displayName: 'Replace Throw Test',
+          engineType: 'native',
+          modelId: 'gpt-4.1'
+        });
+        const r31P24State = new CloudStateStore(join(r31P22Dir, 'p24-state.json'), 'https://cloud.example.test', () => 1_365_500);
+        const r31P24Key = await deriveE2eeKey('r31-p24-pass');
+        r31P24Orch.store.replaceAgentMessages = () => { throw new Error('SQLITE_BUSY_SIMULATED'); };
+        await expect(
+          applyIncomingConversationEvent(
+            { orchestrator: r31P24Orch, stateStore: r31P24State },
+            {
+              seq: 1,
+              eventId: 'evt-p24-throw',
+              conversationId: r31P24Agent.agentId,
+              eventType: 'message.user',
+              calibratedTsMs: 1_365_500,
+              deviceId: 'dev-remote',
+              envelope: encryptE2eeEnvelope({
+                payload: { messageId: 'evt-p24-throw', conversationId: r31P24Agent.agentId, role: 'user', text: 'retry me', calibratedTsMs: 1_365_500 },
+                key: r31P24Key.key,
+                kdfSaltBase64: r31P24Key.kdfSaltBase64,
+                keyFingerprint: r31P24Key.keyFingerprint,
+                revision: 1,
+                deviceId: 'dev-remote',
+                now: 1_365_500
+              })
+            },
+            { messageId: 'evt-p24-throw', conversationId: r31P24Agent.agentId, role: 'user', text: 'retry me', calibratedTsMs: 1_365_500 }
+          )
+        ).rejects.toThrow(/SQLITE_BUSY_SIMULATED/);
+        expect(r31P24State.hasAppliedEventId('evt-p24-throw')).toBe(false);
+      } finally {
+        r31P24Orch.close();
+      }
+    } finally {
       orch.close();
     }
   });

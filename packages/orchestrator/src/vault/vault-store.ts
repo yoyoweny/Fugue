@@ -247,17 +247,14 @@ export class LocalProviderVault {
 
   async clearCredential(
     provider: ProviderFamily,
-    providerId?: string
+    providerId?: string,
+    options?: { shouldProceed?: () => boolean }
   ): Promise<{ ok: true; provider: ProviderFamily; providerId?: string }> {
     this.assertVaultWritable();
     const verifiedProvider = requireProvider(provider);
     const normalizedId = normalizeProviderId(providerId);
-    await this.mutateVault((draft) => applyClearCredential(draft, verifiedProvider, normalizedId));
-    return {
-      ok: true,
-      provider: verifiedProvider,
-      ...(normalizedId ? { providerId: normalizedId } : {})
-    };
+    await this.mutateVault((draft) => applyClearCredential(draft, verifiedProvider, normalizedId), options);
+    return { ok: true, provider: verifiedProvider, ...(normalizedId ? { providerId: normalizedId } : {}) };
   }
 
   resolveAuth(provider: ProviderFamily, providerId?: string): ResolvedProviderAuth | undefined {
@@ -341,12 +338,13 @@ export class LocalProviderVault {
     return exportSyncCredentialsFromVault(this.vault);
   }
 
-  async importSyncCredentials(snapshot: { accounts?: Record<string, unknown> }): Promise<void> {
-    if (!snapshot.accounts || typeof snapshot.accounts !== 'object') {
-      return;
-    }
+  async importSyncCredentials(
+    snapshot: { accounts?: Record<string, unknown> },
+    options?: { shouldProceed?: () => boolean }
+  ): Promise<void> {
+    if (!snapshot.accounts || typeof snapshot.accounts !== 'object') return;
     const rawAccounts = snapshot.accounts;
-    await this.mutateVault((draft) => applyImportSyncCredentials(draft, rawAccounts));
+    await this.mutateVault((draft) => applyImportSyncCredentials(draft, rawAccounts), options);
   }
 
   private mutateVault(
