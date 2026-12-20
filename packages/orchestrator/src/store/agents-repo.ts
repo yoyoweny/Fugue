@@ -159,21 +159,52 @@ export class AgentsRepo {
       worktreeBranch?: string | null;
     }
   ): AgentInstanceSummary | undefined {
-    this.conn
-      .prepare(
-        `UPDATE agents
-            SET isolation_mode = ?,
-                worktree_path = ?,
-                worktree_branch = ?
-          WHERE agent_id = ?`
-      )
-      .run(
-        params.isolationMode,
-        params.worktreePath ?? null,
-        params.worktreeBranch ?? null,
-        agentId
-      );
-    return this.getAgent(agentId);
+    return this.conn.withTransaction(() => {
+      const existing = this.getAgent(agentId);
+      if (!existing) {
+        return undefined;
+      }
+      this.conn
+        .prepare(
+          `UPDATE agents
+              SET isolation_mode = ?,
+                  worktree_path = ?,
+                  worktree_branch = ?
+            WHERE agent_id = ?`
+        )
+        .run(
+          params.isolationMode,
+          params.worktreePath ?? null,
+          params.worktreeBranch ?? null,
+          agentId
+        );
+
+      let effectiveCwd: string | null = null;
+      if (params.isolationMode === 'git_worktree' && params.worktreePath) {
+        effectiveCwd = params.worktreePath;
+      } else {
+        const projRow = this.conn
+          .prepare('SELECT workspace_root FROM projects WHERE project_id = ?')
+          .get(existing.projectId) as SqlRow | undefined;
+        if (projRow && typeof projRow.workspace_root === 'string') {
+          effectiveCwd = projRow.workspace_root;
+        }
+      }
+
+      // Atomically invalidate stale ACP session handles & sync cwd to the new effective workspace root.
+      this.conn
+        .prepare(
+          `UPDATE session_engine_handles
+              SET acp_session_id = NULL,
+                  last_synced_turn = 0,
+                  cwd = COALESCE(?, cwd),
+                  updated_at = ?
+            WHERE agent_id = ?`
+        )
+        .run(effectiveCwd, Date.now(), agentId);
+
+      return this.getAgent(agentId);
+    });
   }
 
   updateAgentConfig(

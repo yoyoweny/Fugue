@@ -196,9 +196,9 @@ export class EngineHandlesRepo {
   }
 
   /**
-   * Invalidates any engine handle whose synced turn watermark exceeds `maxValidTurn`
-   * (or clears active `acp_session_id` on full rewind to turn 0), forcing a fresh
-   * `full_projection` while preserving non-session preferences like model/config options.
+   * Invalidates any engine handle whose synced turn watermark exceeds `maxValidTurn`,
+   * has an active `acp_session_id` at watermark 0, or on full rewind to turn 0,
+   * forcing a fresh `full_projection` while preserving model/config preferences.
    */
   invalidateAfterTurn(agentId: string, maxValidTurn: number, now = Date.now()): number {
     const safeTurn = Math.max(0, Math.floor(maxValidTurn));
@@ -209,7 +209,11 @@ export class EngineHandlesRepo {
                 last_synced_turn = 0,
                 updated_at = ?
           WHERE agent_id = ?
-            AND (last_synced_turn > ? OR (? <= 0 AND acp_session_id IS NOT NULL))`
+            AND (
+              last_synced_turn > ?
+              OR (? <= 0 AND acp_session_id IS NOT NULL)
+              OR (acp_session_id IS NOT NULL AND last_synced_turn = 0)
+            )`
       )
       .run(now, agentId, safeTurn, safeTurn);
     return Number(res.changes ?? 0);

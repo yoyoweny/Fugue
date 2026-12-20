@@ -88,6 +88,21 @@ export function validateStateCard(raw: unknown): AnchoredStateCard {
     throw new Error('Corrupted state-card.json: invalid AnchoredStateCard schema');
   }
 
+  const rawCoveredThroughTurn = obj['coveredThroughTurn'];
+  if (
+    rawCoveredThroughTurn !== undefined &&
+    (typeof rawCoveredThroughTurn !== 'number' ||
+      !Number.isInteger(rawCoveredThroughTurn) ||
+      rawCoveredThroughTurn < 0)
+  ) {
+    throw new Error('Corrupted state-card.json: invalid coveredThroughTurn');
+  }
+
+  const rawTopicCue = obj['topicCue'];
+  if (rawTopicCue !== undefined && typeof rawTopicCue !== 'string') {
+    throw new Error('Corrupted state-card.json: invalid topicCue');
+  }
+
   return {
     compactionGeneration: obj['compactionGeneration'],
     slot1_goalAndHardConstraintsRef: [...obj['slot1_goalAndHardConstraintsRef']],
@@ -97,6 +112,8 @@ export function validateStateCard(raw: unknown): AnchoredStateCard {
       obj['slot4_ruledOutHypothesesAndFixes'].map(validateRuledOutEntry),
     slot5_keyUserDirectivesVerbatim: [...obj['slot5_keyUserDirectivesVerbatim']],
     slot6_currentActiveFocus: obj['slot6_currentActiveFocus'],
-    slot7_pendingNextSteps: [...obj['slot7_pendingNextSteps']]
+    slot7_pendingNextSteps: [...obj['slot7_pendingNextSteps']],
+    ...(rawCoveredThroughTurn !== undefined ? { coveredThroughTurn: rawCoveredThroughTurn } : {}),
+    ...(rawTopicCue !== undefined ? { topicCue: rawTopicCue } : {})
   };
 }

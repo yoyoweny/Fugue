@@ -502,18 +502,37 @@ describe('@fugue/trace FileTier0AnchorStore', () => {
     await expect(store.loadStateCard('proj_beta', 'sess_01')).resolves.toBeUndefined();
     await expect(store.loadStateCard('proj_alpha', 'sess_02')).resolves.toBeUndefined();
 
-    // Incremental update atomically replaces generation 1 -> 2
+    // Incremental update atomically replaces generation 1 -> 2 and preserves coveredThroughTurn + topicCue
     const cardGen2: AnchoredStateCard = {
       ...cardGen1,
       compactionGeneration: 2,
-      slot6_currentActiveFocus: 'Ready for Stage 2 remote acceptance.'
+      slot6_currentActiveFocus: 'Ready for Stage 2 remote acceptance.',
+      coveredThroughTurn: 7,
+      topicCue: 'Prompt cache stability'
     };
     await store.saveStateCard('proj_alpha', 'sess_01', cardGen2);
-    await expect(store.loadStateCard('proj_alpha', 'sess_01')).resolves.toEqual(cardGen2);
+    const reloadedGen2 = await store.loadStateCard('proj_alpha', 'sess_01');
+    expect(reloadedGen2).toEqual(cardGen2);
+    expect(reloadedGen2?.coveredThroughTurn).toBe(7);
+    expect(reloadedGen2?.topicCue).toBe('Prompt cache stability');
 
     // Rejects path-traversal projectId / sessionId
     expect(() => store.getStateCardPath('../escape', 'sess_01')).toThrow(Error);
     expect(() => store.getStateCardPath('proj_alpha', '../escape')).toThrow(Error);
+
+    // Rejects invalid optional coveredThroughTurn / topicCue types on disk
+    await writeFile(cardPath, JSON.stringify({ ...cardGen2, coveredThroughTurn: -1 }), 'utf8');
+    await expect(store.loadStateCard('proj_alpha', 'sess_01')).rejects.toThrow(
+      /invalid coveredThroughTurn/i
+    );
+    await writeFile(cardPath, JSON.stringify({ ...cardGen2, coveredThroughTurn: 1.5 }), 'utf8');
+    await expect(store.loadStateCard('proj_alpha', 'sess_01')).rejects.toThrow(
+      /invalid coveredThroughTurn/i
+    );
+    await writeFile(cardPath, JSON.stringify({ ...cardGen2, topicCue: 42 }), 'utf8');
+    await expect(store.loadStateCard('proj_alpha', 'sess_01')).rejects.toThrow(
+      /invalid topicCue/i
+    );
 
     // Rejects corrupted schema on disk
     await writeFile(cardPath, '{"compactionGeneration": "bad"}\n', 'utf8');

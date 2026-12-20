@@ -24,6 +24,7 @@ import {
 } from '../orchestrator.js';
 import { healInterruptedToolCalls } from '../store.js';
 import type { SwarmEngine } from '../swarm-engine.js';
+import { withStateCardLock } from './deterministic-state-card.js';
 import { cloneCanonicalMessages } from './message-helpers.js';
 import type { AgentSessionState } from './types.js';
 
@@ -223,22 +224,24 @@ export async function cleanupAgentSessionState(params: {
 
   const projectId = agent?.projectId ?? activeRun?.projectId;
   if (projectId) {
-    await params.anchors.clearCollabGroupSnapshot?.(projectId, trimmed).catch(() => {});
-    const anchorExt = params.anchors as Tier0AnchorStore & {
-      clearGoalAnchor?(projectId: string, sessionId: string): Promise<void>;
-      clearStateCard?(projectId: string, sessionId: string): Promise<void>;
-      getGoalAnchorPath?(projectId: string, sessionId: string): string;
-      getStateCardPath?(projectId: string, sessionId: string): string;
-    };
-    if (anchorExt.clearGoalAnchor) {
-      await anchorExt.clearGoalAnchor(projectId, trimmed).catch(() => {});
-    } else if (anchorExt.getGoalAnchorPath) {
-      await rm(anchorExt.getGoalAnchorPath(projectId, trimmed), { force: true }).catch(() => {});
-    }
-    if (anchorExt.clearStateCard) {
-      await anchorExt.clearStateCard(projectId, trimmed).catch(() => {});
-    } else if (anchorExt.getStateCardPath) {
-      await rm(anchorExt.getStateCardPath(projectId, trimmed), { force: true }).catch(() => {});
-    }
+    await withStateCardLock(projectId, trimmed, async () => {
+      await params.anchors.clearCollabGroupSnapshot?.(projectId, trimmed).catch(() => {});
+      const anchorExt = params.anchors as Tier0AnchorStore & {
+        clearGoalAnchor?(projectId: string, sessionId: string): Promise<void>;
+        clearStateCard?(projectId: string, sessionId: string): Promise<void>;
+        getGoalAnchorPath?(projectId: string, sessionId: string): string;
+        getStateCardPath?(projectId: string, sessionId: string): string;
+      };
+      if (anchorExt.clearGoalAnchor) {
+        await anchorExt.clearGoalAnchor(projectId, trimmed).catch(() => {});
+      } else if (anchorExt.getGoalAnchorPath) {
+        await rm(anchorExt.getGoalAnchorPath(projectId, trimmed), { force: true }).catch(() => {});
+      }
+      if (anchorExt.clearStateCard) {
+        await anchorExt.clearStateCard(projectId, trimmed).catch(() => {});
+      } else if (anchorExt.getStateCardPath) {
+        await rm(anchorExt.getStateCardPath(projectId, trimmed), { force: true }).catch(() => {});
+      }
+    });
   }
 }

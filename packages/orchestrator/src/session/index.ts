@@ -1,5 +1,6 @@
 export {
   updateDeterministicStateCard,
+  withStateCardLock,
   type DeterministicStateCardUpdateParams,
   type DeterministicStateCardUpdateResult
 } from './deterministic-state-card.js';

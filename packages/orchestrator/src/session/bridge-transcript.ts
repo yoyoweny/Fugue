@@ -1,9 +1,4 @@
 import path from 'node:path';
-import { normalizeRepoRelativePosixPath } from '@fugue/client-core';
-import {
-  buildInlineTruncatedToolFallback,
-  buildStructuredToolClueStub
-} from '@fugue/core';
 import type {
   CanonicalMessage,
   ContentBlock,
@@ -12,51 +7,59 @@ import type {
   ToolResultContentBlock
 } from '@fugue/protocol';
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
+import {
+  buildBridgeToolResultBlock,
+  type BridgeTerminalStatus,
+  type RecordedBridgeFileDiff,
+  type RecordedBridgeToolCall,
+  type RecordedBridgeToolResult
+} from './bridge-tool-result.js';
 import { cloneCanonicalMessages } from './message-helpers.js';
 import type { BridgedAgentEngineType, RunContext } from './types.js';
 
-export const BRIDGE_TOOL_ARCHIVE_BYTE_THRESHOLD = 4 * 1024;
+export type {
+  BridgeTerminalStatus,
+  RecordedBridgeFileDiff,
+  RecordedBridgeToolCall,
+  RecordedBridgeToolResult
+};
 
-export interface RecordedBridgeToolCall {
-  callId: string;
-  toolName: string;
-  args: Record<string, unknown>;
-}
-
-export interface RecordedBridgeToolResult {
-  callId: string;
-  toolName: string;
-  ok: boolean;
-  outputPreview: string;
-  archivedArtifactPath?: string;
-  filePath?: string;
-  diffPreview?: string;
-}
-
-/**
- * Chronologically accumulates structured ACP/bridge streaming output (thinking, text,
- * tool calls, tool results, and file diffs) so turns persist losslessly into canonical
- * `session_messages` and stay 100% Direct-API compliant across engine switches.
- */
-export interface BridgeTranscriptAccumulator {
-  thinkingBeforeTools: string;
-  textBeforeTools: string;
-  thinkingAfterTools: string;
-  textAfterTools: string;
+export interface BridgeTranscriptRound {
+  thinking: string;
+  text: string;
   readonly toolOrder: string[];
   readonly toolCalls: Map<string, RecordedBridgeToolCall>;
   readonly toolResults: Map<string, RecordedBridgeToolResult>;
+  completedToolCount: number;
+}
+
+/**
+ * Multi-round chronological accumulator for ACP/bridge streaming output (thinking, text,
+ * tool calls, tool results, and multi-file diffs). Separates interleaved rounds cleanly so
+ * canonical `session_messages` preserve exact causal order and strict Direct-API pairing.
+ */
+export interface BridgeTranscriptAccumulator {
+  readonly rounds: BridgeTranscriptRound[];
+  readonly callIdToRoundIndex: Map<string, number>;
+  totalToolCalls: number;
+}
+
+function createEmptyRound(): BridgeTranscriptRound {
+  return {
+    thinking: '',
+    text: '',
+    toolOrder: [],
+    toolCalls: new Map(),
+    toolResults: new Map(),
+    completedToolCount: 0
+  };
 }
 
 export function createBridgeTranscriptAccumulator(): BridgeTranscriptAccumulator {
   return {
-    thinkingBeforeTools: '',
-    textBeforeTools: '',
-    thinkingAfterTools: '',
-    textAfterTools: '',
-    toolOrder: [],
-    toolCalls: new Map(),
-    toolResults: new Map()
+    rounds: [createEmptyRound()],
+    callIdToRoundIndex: new Map(),
+    totalToolCalls: 0
   };
 }
 
@@ -64,131 +67,95 @@ export function recordBridgeTranscriptEvent(
   acc: BridgeTranscriptAccumulator,
   payload: EventEnvelope['payload']
 ): void {
+  let current = acc.rounds[acc.rounds.length - 1]!;
+
   if (payload.type === 'message.delta') {
-    const hasTools = acc.toolOrder.length > 0;
+    if (current.toolOrder.length > 0) {
+      current = createEmptyRound();
+      acc.rounds.push(current);
+    }
     if (payload.channel === 'thinking') {
-      if (hasTools) acc.thinkingAfterTools += payload.delta;
-      else acc.thinkingBeforeTools += payload.delta;
+      current.thinking += payload.delta;
     } else if (payload.channel === 'text') {
-      if (hasTools) acc.textAfterTools += payload.delta;
-      else acc.textBeforeTools += payload.delta;
+      current.text += payload.delta;
     }
     return;
   }
 
   if (payload.type === 'tool.started') {
-    if (!acc.toolCalls.has(payload.callId)) {
-      acc.toolOrder.push(payload.callId);
+    const existingIdx = acc.callIdToRoundIndex.get(payload.callId);
+    if (existingIdx !== undefined) {
+      acc.rounds[existingIdx]!.toolCalls.set(payload.callId, {
+        callId: payload.callId,
+        toolName: payload.toolName,
+        args: { ...payload.args }
+      });
+      return;
     }
-    acc.toolCalls.set(payload.callId, {
+    if (
+      current.toolOrder.length > 0 &&
+      current.completedToolCount >= current.toolOrder.length
+    ) {
+      current = createEmptyRound();
+      acc.rounds.push(current);
+    }
+    const targetIdx = acc.rounds.length - 1;
+    current.toolOrder.push(payload.callId);
+    current.toolCalls.set(payload.callId, {
       callId: payload.callId,
       toolName: payload.toolName,
       args: { ...payload.args }
     });
+    acc.callIdToRoundIndex.set(payload.callId, targetIdx);
+    acc.totalToolCalls += 1;
     return;
   }
 
   if (payload.type === 'tool.finished') {
-    if (!acc.toolCalls.has(payload.callId)) {
-      acc.toolOrder.push(payload.callId);
-      acc.toolCalls.set(payload.callId, {
+    let roundIdx = acc.callIdToRoundIndex.get(payload.callId);
+    if (roundIdx === undefined) {
+      roundIdx = acc.rounds.length - 1;
+      current.toolOrder.push(payload.callId);
+      current.toolCalls.set(payload.callId, {
         callId: payload.callId,
         toolName: payload.toolName,
         args: {}
       });
+      acc.callIdToRoundIndex.set(payload.callId, roundIdx);
+      acc.totalToolCalls += 1;
     }
-    acc.toolResults.set(payload.callId, {
+    const targetRound = acc.rounds[roundIdx]!;
+    const alreadyHadResult = targetRound.toolResults.has(payload.callId);
+    targetRound.toolResults.set(payload.callId, {
       callId: payload.callId,
       toolName: payload.toolName,
       ok: payload.ok,
       outputPreview: payload.outputPreview,
+      ...(payload.fullOutput !== undefined ? { fullOutput: payload.fullOutput } : {}),
       ...(payload.archivedArtifactPath !== undefined
         ? { archivedArtifactPath: payload.archivedArtifactPath }
         : {}),
       ...(payload.filePath !== undefined ? { filePath: payload.filePath } : {}),
-      ...(payload.diffPreview !== undefined ? { diffPreview: payload.diffPreview } : {})
+      ...(payload.diffPreview !== undefined ? { diffPreview: payload.diffPreview } : {}),
+      ...(payload.fileDiffs !== undefined && payload.fileDiffs.length > 0
+        ? { fileDiffs: payload.fileDiffs.map((d) => ({ ...d })) }
+        : {})
     });
-  }
-}
-
-export function hasSubstantiveBridgeAssistantOutput(acc: BridgeTranscriptAccumulator): boolean {
-  return Boolean(
-    acc.textBeforeTools.trim() ||
-      acc.thinkingBeforeTools.trim() ||
-      acc.textAfterTools.trim() ||
-      acc.thinkingAfterTools.trim()
-  );
-}
-
-function buildBridgeToolResultBlock(params: {
-  call: RecordedBridgeToolCall;
-  result?: RecordedBridgeToolResult;
-  engineType: BridgedAgentEngineType;
-  bridgeFinalStatus: 'completed' | 'aborted' | 'failed';
-  workspaceRoot: string;
-  artifactDir: string;
-}): ToolResultContentBlock {
-  const { call, result, engineType, bridgeFinalStatus, workspaceRoot, artifactDir } = params;
-  if (!result) {
-    // Orphan tool_call synthesis guard: guarantees valid assistant[tool_call] -> tool[tool_result]
-    // pairing on abort/failure/timeout so switching to Direct API never triggers HTTP 400.
-    return {
-      type: 'tool_result',
-      callId: call.callId,
-      toolName: call.toolName,
-      content: `[ACP tool call interrupted (${bridgeFinalStatus}): no completion result received from ${engineType}]`,
-      isError: true
-    };
-  }
-
-  const parts: string[] = [];
-  if (result.outputPreview.length > 0) {
-    parts.push(result.outputPreview);
-  }
-  if (result.filePath || result.diffPreview) {
-    const normalizedPath = result.filePath
-      ? normalizeRepoRelativePosixPath(result.filePath, workspaceRoot)
-      : undefined;
-    const header = normalizedPath ? `[file.diff | path=${normalizedPath}]` : '[file.diff]';
-    parts.push(result.diffPreview ? `${header}\n${result.diffPreview}` : header);
-  }
-  const rawContent = parts.join('\n').trim() || (result.ok ? 'ok' : 'Tool failed');
-
-  const baseBlock: ToolResultContentBlock = {
-    type: 'tool_result',
-    callId: call.callId,
-    toolName: result.toolName || call.toolName,
-    content: rawContent,
-    isError: !result.ok,
-    ...(result.archivedArtifactPath !== undefined
-      ? { archivedArtifactPath: result.archivedArtifactPath }
-      : {})
-  };
-
-  if (Buffer.byteLength(rawContent, 'utf8') > BRIDGE_TOOL_ARCHIVE_BYTE_THRESHOLD) {
-    const clue = buildStructuredToolClueStub({
-      block: baseBlock,
-      artifactDir,
-      toolArgs: call.args
-    });
-    if (clue.persisted) {
-      return {
-        ...baseBlock,
-        content: clue.stub,
-        archivedArtifactPath: clue.artifactPath
-      };
+    if (!alreadyHadResult) {
+      targetRound.completedToolCount += 1;
     }
-    return {
-      ...baseBlock,
-      content: buildInlineTruncatedToolFallback(
-        baseBlock,
-        BRIDGE_TOOL_ARCHIVE_BYTE_THRESHOLD,
-        clue.warning ?? 'artifact_write_failed'
-      )
-    };
   }
+}
 
-  return baseBlock;
+/**
+ * Returns true once the bridge has produced substantive assistant output OR executed at
+ * least one tool call, preventing `bridge.fallback` from wiping executed side effects.
+ */
+export function hasSubstantiveBridgeAssistantOutput(acc: BridgeTranscriptAccumulator): boolean {
+  if (acc.totalToolCalls > 0) {
+    return true;
+  }
+  return acc.rounds.some((r) => r.text.trim().length > 0 || r.thinking.trim().length > 0);
 }
 
 export function finalizeBridgeSessionTranscript(params: {
@@ -199,10 +166,8 @@ export function finalizeBridgeSessionTranscript(params: {
   userMessage: CanonicalMessage;
   transcript: BridgeTranscriptAccumulator;
   artifactDir?: string;
-  finished: boolean;
-  endedPaused: boolean;
+  terminalStatus: BridgeTerminalStatus;
   nativeCompleted: boolean;
-  bridgeFinalStatus: 'completed' | 'aborted' | 'failed';
   bridgeTokensDelta: number;
   nowFn: () => number;
 }): { previousEngineType?: RunContext['session']['lastEngineType']; persisted: boolean } {
@@ -213,105 +178,88 @@ export function finalizeBridgeSessionTranscript(params: {
     baseTurn,
     userMessage,
     transcript,
-    finished,
-    endedPaused,
+    terminalStatus,
     nativeCompleted,
-    bridgeFinalStatus,
     bridgeTokensDelta,
     nowFn
   } = params;
-  const { project, agent, session, runId, controller, effectiveWorkspaceRoot } = context;
+  const { project, agent, session, runId, effectiveWorkspaceRoot } = context;
   const priorLen = context.priorCanonicalMessages.length;
   const artifactDir = params.artifactDir ?? path.join(effectiveWorkspaceRoot, '.trace', 'artifacts');
   const previousEngineType = session.lastEngineType;
 
+  const nonEmptyRounds = transcript.rounds.filter(
+    (r) => r.toolOrder.length > 0 || r.thinking.length > 0 || r.text.length > 0
+  );
   const generatedMessages: CanonicalMessage[] = [];
-  const createdAt = nowFn();
+  let timestampCursor = nowFn();
 
-  if (transcript.toolOrder.length > 0) {
-    const preToolBlocks: ContentBlock[] = [];
-    if (transcript.thinkingBeforeTools.length > 0) {
-      preToolBlocks.push({ type: 'thinking', thinking: transcript.thinkingBeforeTools });
+  const totalToolRounds = nonEmptyRounds.filter((r) => r.toolOrder.length > 0).length;
+  for (let i = 0; i < nonEmptyRounds.length; i += 1) {
+    const round = nonEmptyRounds[i]!;
+    const isLastRound = i === nonEmptyRounds.length - 1;
+    const assistantBlocks: ContentBlock[] = [];
+    if (round.thinking.length > 0) {
+      assistantBlocks.push({ type: 'thinking', thinking: round.thinking });
     }
-    if (transcript.textBeforeTools.length > 0) {
-      preToolBlocks.push({ type: 'text', text: transcript.textBeforeTools });
-    }
-    const toolResultBlocks: ToolResultContentBlock[] = [];
-    for (const callId of transcript.toolOrder) {
-      const call = transcript.toolCalls.get(callId);
-      if (!call) continue;
-      const toolCallBlock: ToolCallContentBlock = {
-        type: 'tool_call',
-        callId: call.callId,
-        toolName: call.toolName,
-        args: { ...call.args }
-      };
-      preToolBlocks.push(toolCallBlock);
-      toolResultBlocks.push(
-        buildBridgeToolResultBlock({
-          call,
-          result: transcript.toolResults.get(callId),
-          engineType,
-          bridgeFinalStatus,
-          workspaceRoot: effectiveWorkspaceRoot,
-          artifactDir
-        })
-      );
+    if (round.text.length > 0) {
+      assistantBlocks.push({ type: 'text', text: round.text });
     }
 
-    const hasTrailing =
-      transcript.thinkingAfterTools.length > 0 || transcript.textAfterTools.length > 0;
-    generatedMessages.push({
-      id: hasTrailing ? `${runId}_msg_assistant_${baseTurn}_tools` : `${runId}_msg_assistant_${baseTurn}`,
-      role: 'assistant',
-      turnIndex: baseTurn,
-      blocks: preToolBlocks,
-      createdAt,
-      originEngineType: engineType,
-      ...(agent.modelId ? { originModelId: agent.modelId } : {})
-    });
-    generatedMessages.push({
-      id: `${runId}_msg_tool_${baseTurn}`,
-      role: 'tool',
-      turnIndex: baseTurn,
-      blocks: toolResultBlocks,
-      createdAt: createdAt + 1,
-      originEngineType: engineType
-    });
-
-    if (hasTrailing) {
-      const trailingBlocks: ContentBlock[] = [];
-      if (transcript.thinkingAfterTools.length > 0) {
-        trailingBlocks.push({ type: 'thinking', thinking: transcript.thinkingAfterTools });
+    if (round.toolOrder.length > 0) {
+      const toolResultBlocks: ToolResultContentBlock[] = [];
+      for (const callId of round.toolOrder) {
+        const call = round.toolCalls.get(callId);
+        if (!call) continue;
+        const toolCallBlock: ToolCallContentBlock = {
+          type: 'tool_call',
+          callId: call.callId,
+          toolName: call.toolName,
+          args: { ...call.args }
+        };
+        assistantBlocks.push(toolCallBlock);
+        toolResultBlocks.push(
+          buildBridgeToolResultBlock({
+            call,
+            result: round.toolResults.get(callId),
+            engineType,
+            terminalStatus,
+            workspaceRoot: effectiveWorkspaceRoot,
+            artifactDir
+          })
+        );
       }
-      if (transcript.textAfterTools.length > 0) {
-        trailingBlocks.push({ type: 'text', text: transcript.textAfterTools });
-      }
+
       generatedMessages.push({
-        id: `${runId}_msg_assistant_${baseTurn}`,
+        id:
+          isLastRound && nonEmptyRounds.length === 1
+            ? `${runId}_msg_assistant_${baseTurn}`
+            : `${runId}_msg_assistant_${baseTurn}_r${i}`,
         role: 'assistant',
         turnIndex: baseTurn,
-        blocks: trailingBlocks,
-        createdAt: createdAt + 2,
+        blocks: assistantBlocks,
+        createdAt: timestampCursor++,
         originEngineType: engineType,
         ...(agent.modelId ? { originModelId: agent.modelId } : {})
       });
-    }
-  } else {
-    const blocks: ContentBlock[] = [];
-    if (transcript.thinkingBeforeTools.length > 0) {
-      blocks.push({ type: 'thinking', thinking: transcript.thinkingBeforeTools });
-    }
-    if (transcript.textBeforeTools.length > 0) {
-      blocks.push({ type: 'text', text: transcript.textBeforeTools });
-    }
-    if (blocks.length > 0) {
       generatedMessages.push({
-        id: `${runId}_msg_assistant_${baseTurn}`,
+        id:
+          totalToolRounds === 1
+            ? `${runId}_msg_tool_${baseTurn}`
+            : `${runId}_msg_tool_${baseTurn}_r${i}`,
+        role: 'tool',
+        turnIndex: baseTurn,
+        blocks: toolResultBlocks,
+        createdAt: timestampCursor++,
+        originEngineType: engineType
+      });
+    } else if (assistantBlocks.length > 0) {
+      generatedMessages.push({
+        id: isLastRound ? `${runId}_msg_assistant_${baseTurn}` : `${runId}_msg_assistant_${baseTurn}_r${i}`,
         role: 'assistant',
         turnIndex: baseTurn,
-        blocks,
-        createdAt,
+        blocks: assistantBlocks,
+        createdAt: timestampCursor++,
         originEngineType: engineType,
         ...(agent.modelId ? { originModelId: agent.modelId } : {})
       });
@@ -349,7 +297,7 @@ export function finalizeBridgeSessionTranscript(params: {
     }
   }
 
-  if (finished && bridgeFinalStatus === 'completed') {
+  if (terminalStatus === 'completed') {
     session.lastEngineType = engineType;
   }
   if (session.activeRun && !nativeCompleted) {
@@ -357,15 +305,9 @@ export function finalizeBridgeSessionTranscript(params: {
       projectId: project.projectId,
       agentId: agent.agentId,
       runId,
-      status: endedPaused
-        ? 'paused'
-        : finished
-          ? bridgeFinalStatus
-          : controller.signal.aborted
-            ? 'aborted'
-            : 'failed',
+      status: terminalStatus,
       tokensDelta: bridgeTokensDelta,
-      turnsDelta: finished && bridgeFinalStatus === 'completed' ? 1 : 0
+      turnsDelta: terminalStatus === 'completed' ? 1 : 0
     };
   }
 

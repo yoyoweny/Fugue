@@ -77,6 +77,10 @@ export type AgentEventPayload =
       /** Optional unified diff & target path metadata for Layer 1 multi-agent Diff Review. */
       filePath?: string;
       diffPreview?: string;
+      /** Optional untruncated tool output for bridge transcript archival (stripped before event_log/SSE persistence). */
+      fullOutput?: string;
+      /** Optional multi-file diff list aggregated from ACP tool updates (stripped before event_log/SSE persistence). */
+      fileDiffs?: Array<{ path: string; diff: string }>;
     }
   | { type: 'context.archived'; archivedCallIds: string[]; reclaimedChars: number }
   | {

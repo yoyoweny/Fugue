@@ -22,7 +22,8 @@ import {
   finalizeBridgeSessionTranscript,
   hasSubstantiveBridgeAssistantOutput,
   recordBridgeTranscriptEvent,
-  streamBridgePrompt
+  streamBridgePrompt,
+  type BridgeTerminalStatus
 } from './bridge-helpers.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
 import { updateDeterministicStateCard } from './deterministic-state-card.js';
@@ -230,6 +231,14 @@ export async function executeBridgeRun(
         }
 
         recordBridgeTranscriptEvent(transcript, payload);
+        let persistedPayload: EventEnvelope['payload'] = payload;
+        if (
+          payload.type === 'tool.finished' &&
+          (payload.fullOutput !== undefined || payload.fileDiffs !== undefined)
+        ) {
+          const { fullOutput: _full, fileDiffs: _diffs, ...bounded } = payload;
+          persistedPayload = bounded;
+        }
         if (payload.type === 'tool.approval_required') {
           deps.interactions.ensurePendingApprovalEntry(
             {
@@ -258,7 +267,7 @@ export async function executeBridgeRun(
           endedPaused = true;
           await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'PAUSED');
         }
-        await record(payload, env.timestamp, env.groupId);
+        await record(persistedPayload, env.timestamp, env.groupId);
         if (payload.type === 'run.finished') {
           finished = true;
           bridgeFinalStatus = payload.status;
@@ -272,7 +281,7 @@ export async function executeBridgeRun(
       }
     }
 
-    if (!finished && controller.signal.aborted) {
+    if (!finished && !endedPaused && controller.signal.aborted) {
       retry = undefined;
       endedPaused = false;
       bridgeFinalStatus = 'aborted';
@@ -281,6 +290,16 @@ export async function executeBridgeRun(
         type: 'run.finished',
         status: 'aborted',
         totalUsage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }
+      });
+    } else if (!finished && !endedPaused && !retry) {
+      // Unexpected bridge stream EOF without a terminal `run.finished` or `run.paused`.
+      bridgeFinalStatus = 'failed';
+      if (recordedEvents.length > 0) await ensureUserMessageRecorded();
+      await record({
+        type: 'run.finished',
+        status: 'failed',
+        totalUsage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
+        error: `Bridge (${engineType}) stream ended unexpectedly without a terminal run.finished event.`
       });
     }
     if (retry) {
@@ -311,6 +330,13 @@ export async function executeBridgeRun(
       emittedBridgeApprovalResolutions
     );
     if (!retry) {
+      const effectiveTerminalStatus: BridgeTerminalStatus = endedPaused
+        ? 'paused'
+        : finished
+          ? bridgeFinalStatus
+          : controller.signal.aborted
+            ? 'aborted'
+            : 'failed';
       const { previousEngineType } = finalizeBridgeSessionTranscript({
         orchestrator: deps.orchestrator,
         context,
@@ -321,14 +347,12 @@ export async function executeBridgeRun(
         ...(deps.kernelOptions?.artifactDir !== undefined
           ? { artifactDir: deps.kernelOptions.artifactDir }
           : {}),
-        finished,
-        endedPaused,
+        terminalStatus: effectiveTerminalStatus,
         nativeCompleted,
-        bridgeFinalStatus,
         bridgeTokensDelta,
         nowFn: deps.nowFn
       });
-      if (finished && bridgeFinalStatus === 'completed' && session.messages.length > 0) {
+      if (effectiveTerminalStatus === 'completed' && session.messages.length > 0) {
         const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
         await updateDeterministicStateCard({
           projectId: project.projectId,

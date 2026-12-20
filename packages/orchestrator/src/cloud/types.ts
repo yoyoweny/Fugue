@@ -11,6 +11,7 @@ import {
   type CloudSyncDomain,
   type CloudSyncItemKind,
   type EventEnvelope,
+  type MessageOriginEngineType,
   type ProviderModelConfigItem
 } from '@fugue/protocol';
 import {
@@ -77,6 +78,8 @@ export interface StrippedSyncTranscriptEntry {
   role: 'user' | 'assistant';
   text: string;
   createdAtMs: number;
+  originEngineType?: MessageOriginEngineType;
+  originModelId?: string;
 }
 
 export interface RelayWebSocketLike {

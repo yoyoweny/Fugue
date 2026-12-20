@@ -215,12 +215,18 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         Number.isFinite(entry.createdAtMs) && entry.createdAtMs > 0
           ? entry.createdAtMs
           : stateStore.nextCalibratedTimestampMs();
+      const originEngineType =
+        entry.originEngineType ?? (entry.role === 'assistant' ? agent.engineType : undefined);
+      const originModelId =
+        entry.originModelId ?? (entry.role === 'assistant' ? agent.modelId : undefined);
       const msgPayload: SyncedConversationMessagePayload = {
         messageId: entry.messageId,
         conversationId: agent.agentId,
         role: entry.role,
         text: entry.text,
-        modelId: agent.modelId,
+        modelId: originModelId ?? agent.modelId,
+        ...(originEngineType !== undefined ? { originEngineType } : {}),
+        ...(originModelId !== undefined ? { originModelId } : {}),
         calibratedTsMs,
         sourceDeviceId: meta.deviceId
       };

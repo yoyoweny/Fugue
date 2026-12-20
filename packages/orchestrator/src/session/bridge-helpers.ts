@@ -21,11 +21,18 @@ import type {
 
 export {
   BRIDGE_TOOL_ARCHIVE_BYTE_THRESHOLD,
+  buildBridgeToolResultBlock
+} from './bridge-tool-result.js';
+
+export {
   createBridgeTranscriptAccumulator,
   finalizeBridgeSessionTranscript,
   hasSubstantiveBridgeAssistantOutput,
   recordBridgeTranscriptEvent,
+  type BridgeTerminalStatus,
   type BridgeTranscriptAccumulator,
+  type BridgeTranscriptRound,
+  type RecordedBridgeFileDiff,
   type RecordedBridgeToolCall,
   type RecordedBridgeToolResult
 } from './bridge-transcript.js';

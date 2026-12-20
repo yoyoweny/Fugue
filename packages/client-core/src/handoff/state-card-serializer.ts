@@ -6,6 +6,7 @@ import type {
 import {
   normalizeRepoRelativePosixPath,
   scrubPersonalPathsInText,
+  truncateCharsSafe,
   truncateUtf8ToBytes,
   utf8ByteLength
 } from './path-normalizer.js';
@@ -344,7 +345,7 @@ export function formatStateCardMarkdown(
   }
   const rendered = lines.join('\n');
   if (options.maxChars !== undefined && rendered.length > options.maxChars) {
-    return `${rendered.slice(0, Math.max(64, options.maxChars - 16)).trimEnd()}\n... [truncated]`;
+    return `${truncateCharsSafe(rendered, Math.max(64, options.maxChars - 16), '')}\n... [truncated]`;
   }
   return rendered;
 }

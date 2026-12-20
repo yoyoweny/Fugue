@@ -1,6 +1,7 @@
 export {
   normalizeRepoRelativePosixPath,
   scrubPersonalPathsInText,
+  truncateCharsSafe,
   truncateUtf8ToBytes,
   utf8ByteLength
 } from './path-normalizer.js';
@@ -18,6 +19,7 @@ export {
   computeHandoffTokenBudget,
   estimateHandoffTokens,
   formatCrossEngineHandoffPrompt,
+  truncateToTokenBudget,
   type DeltaCatchupHandoffParams,
   type FullProjectionHandoffParams,
   type HandoffTokenBudget

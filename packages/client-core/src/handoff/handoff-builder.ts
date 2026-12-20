@@ -4,27 +4,21 @@ import type {
   CanonicalMessage,
   CrossEngineContextHandoff
 } from '@fugue/protocol';
-import { scrubPersonalPathsInText } from './path-normalizer.js';
+import {
+  computeHandoffTokenBudget,
+  estimateHandoffTokens,
+  truncateToTokenBudget,
+  type HandoffTokenBudget
+} from './budget-helpers.js';
+import { scrubPersonalPathsInText, truncateCharsSafe } from './path-normalizer.js';
 import { formatStateCardMarkdown, normalizeAnchoredStateCard } from './state-card-serializer.js';
 
-const DEFAULT_EFFECTIVE_CONTEXT_TOKENS = 128_000;
-const MIN_HANDOFF_TOKENS = 1_200;
-const MAX_HANDOFF_TOKENS = 16_000;
-const HANDOFF_CONTEXT_RATIO = 0.08;
-const STATE_CARD_BUDGET_RATIO = 0.3;
-const MIN_STATE_CARD_TOKENS = 400;
-const MAX_STATE_CARD_TOKENS = 4_096;
-
-export interface HandoffTokenBudget {
-  effectiveContextTokens: number;
-  totalTokens: number;
-  stateCardTokens: number;
-  recentTurnsTokens: number;
-  totalChars: number;
-  stateCardChars: number;
-  recentTurnsChars: number;
-  maxRecentTurns: number;
-}
+export {
+  computeHandoffTokenBudget,
+  estimateHandoffTokens,
+  truncateToTokenBudget,
+  type HandoffTokenBudget
+};
 
 export interface FullProjectionHandoffParams {
   messages: readonly CanonicalMessage[];
@@ -48,55 +42,6 @@ export interface DeltaCatchupHandoffParams {
   memoryMcpMounted?: boolean;
 }
 
-/**
- * Bilingual conservative token estimator (ASCII ~4 chars/token, CJK/non-ASCII ~1.4 chars/token).
- */
-export function estimateHandoffTokens(text: string): number {
-  if (!text) {
-    return 0;
-  }
-  let units = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    units += text.charCodeAt(i) <= 0x7f ? 0.25 : 0.7;
-  }
-  return Math.max(1, Math.ceil(units));
-}
-
-/**
- * Computes a dynamic cross-engine handoff budget scaled to the target engine's
- * effective context window so small windows stay compact while large windows
- * retain richer recent continuity.
- */
-export function computeHandoffTokenBudget(effectiveContextTokens?: number): HandoffTokenBudget {
-  const effective =
-    typeof effectiveContextTokens === 'number' &&
-    Number.isFinite(effectiveContextTokens) &&
-    effectiveContextTokens > 0
-      ? Math.floor(effectiveContextTokens)
-      : DEFAULT_EFFECTIVE_CONTEXT_TOKENS;
-
-  const scaledTotal = Math.round(effective * HANDOFF_CONTEXT_RATIO);
-  const totalTokens = Math.min(MAX_HANDOFF_TOKENS, Math.max(MIN_HANDOFF_TOKENS, scaledTotal));
-  const stateCardTokens = Math.min(
-    MAX_STATE_CARD_TOKENS,
-    Math.max(MIN_STATE_CARD_TOKENS, Math.round(totalTokens * STATE_CARD_BUDGET_RATIO))
-  );
-  const recentTurnsTokens = Math.max(400, totalTokens - stateCardTokens);
-  const maxRecentTurns =
-    effective <= 32_768 ? 4 : effective <= 65_536 ? 8 : effective <= 131_072 ? 12 : 16;
-
-  return {
-    effectiveContextTokens: effective,
-    totalTokens,
-    stateCardTokens,
-    recentTurnsTokens,
-    totalChars: totalTokens * 4,
-    stateCardChars: stateCardTokens * 4,
-    recentTurnsChars: recentTurnsTokens * 4,
-    maxRecentTurns
-  };
-}
-
 function isInternalSystemPromptMessage(msg: CanonicalMessage): boolean {
   if (msg.role !== 'user') {
     return false;
@@ -113,23 +58,19 @@ function isInternalSystemPromptMessage(msg: CanonicalMessage): boolean {
   return false;
 }
 
-function truncateText(text: string, maxChars: number): string {
-  if (text.length <= maxChars) {
-    return text;
-  }
-  return `${text.slice(0, Math.max(24, maxChars - 3)).trimEnd()}...`;
-}
-
 function summarizeMessageForProjection(
   msg: CanonicalMessage,
-  perMessageCharCap: number,
+  perMessageTokenCap: number,
   workspaceRoot?: string
 ): string {
   const parts: string[] = [];
   for (const block of msg.blocks) {
     if (block.type === 'text' && block.text.trim().length > 0) {
       parts.push(
-        truncateText(scrubPersonalPathsInText(block.text.trim(), workspaceRoot), perMessageCharCap)
+        truncateToTokenBudget(
+          scrubPersonalPathsInText(block.text.trim(), workspaceRoot),
+          perMessageTokenCap
+        )
       );
     } else if (block.type === 'tool_call') {
       const targetArg =
@@ -141,13 +82,13 @@ function summarizeMessageForProjection(
               ? block.args['command']
               : undefined;
       const targetHint = targetArg
-        ? `(${truncateText(scrubPersonalPathsInText(targetArg, workspaceRoot), 80)})`
+        ? `(${truncateCharsSafe(scrubPersonalPathsInText(targetArg, workspaceRoot), 80)})`
         : '';
       parts.push(`[tool_call ${block.toolName}${targetHint}]`);
     } else if (block.type === 'tool_result') {
       const status = block.isError ? 'error' : 'ok';
       const cleaned = scrubPersonalPathsInText(block.content.trim(), workspaceRoot);
-      parts.push(`[tool_result ${block.toolName} (${status}): ${truncateText(cleaned, 220)}]`);
+      parts.push(`[tool_result ${block.toolName} (${status}): ${truncateToTokenBudget(cleaned, 60)}]`);
     } else if (block.type === 'image') {
       parts.push(`[image: ${block.fileName ?? block.mimeType}]`);
     }
@@ -158,11 +99,12 @@ function summarizeMessageForProjection(
 interface TurnRenderGroup {
   turnIndex: number;
   rendered: string;
+  tokens: number;
 }
 
 function groupMessagesByTurn(
   messages: readonly CanonicalMessage[],
-  perMessageCharCap: number,
+  perMessageTokenCap: number,
   workspaceRoot?: string
 ): TurnRenderGroup[] {
   const groups: TurnRenderGroup[] = [];
@@ -176,7 +118,7 @@ function groupMessagesByTurn(
     if (msg.role !== 'user' && msg.role !== 'assistant' && msg.role !== 'tool') {
       continue;
     }
-    const body = summarizeMessageForProjection(msg, perMessageCharCap, workspaceRoot);
+    const body = summarizeMessageForProjection(msg, perMessageTokenCap, workspaceRoot);
     if (!body) {
       continue;
     }
@@ -198,7 +140,8 @@ function groupMessagesByTurn(
   for (const turnIndex of turnOrder) {
     const lines = byTurn.get(turnIndex);
     if (lines && lines.length > 0) {
-      groups.push({ turnIndex, rendered: lines.join('\n') });
+      const rendered = lines.join('\n');
+      groups.push({ turnIndex, rendered, tokens: estimateHandoffTokens(rendered) });
     }
   }
   return groups;
@@ -207,30 +150,32 @@ function groupMessagesByTurn(
 function fitRecentTurnGroups(
   groups: readonly TurnRenderGroup[],
   maxTurns: number,
-  maxChars: number
+  maxTokens: number
 ): TurnRenderGroup[] {
   if (groups.length === 0) {
     return [];
   }
   const bounded = groups.slice(-Math.max(1, maxTurns));
   const selected: TurnRenderGroup[] = [];
-  let usedChars = 0;
+  let usedTokens = 0;
 
   for (let i = bounded.length - 1; i >= 0; i -= 1) {
     const group = bounded[i]!;
-    const cost = group.rendered.length + 2;
-    if (selected.length > 0 && usedChars + cost > maxChars) {
+    const cost = group.tokens + 2;
+    if (selected.length > 0 && usedTokens + cost > maxTokens) {
       break;
     }
-    if (selected.length === 0 && group.rendered.length > maxChars) {
+    if (selected.length === 0 && group.tokens > maxTokens) {
+      const trimmed = truncateToTokenBudget(group.rendered, Math.max(48, maxTokens));
       selected.push({
         turnIndex: group.turnIndex,
-        rendered: truncateText(group.rendered, Math.max(120, maxChars))
+        rendered: trimmed,
+        tokens: estimateHandoffTokens(trimmed)
       });
       break;
     }
     selected.push(group);
-    usedChars += cost;
+    usedTokens += cost;
   }
 
   selected.reverse();
@@ -239,7 +184,7 @@ function fitRecentTurnGroups(
 
 /**
  * Builds a `full_projection` cross-engine handoff (normalized Tier-0/1 StateCard +
- * budget-fitted recent turns) for cold starts or stateless transports.
+ * token-budget-fitted recent turns) for cold starts or stateless transports.
  */
 export function buildFullProjectionHandoff(
   params: FullProjectionHandoffParams
@@ -251,9 +196,12 @@ export function buildFullProjectionHandoff(
       ? normalizeAnchoredStateCard(params.stateCard, { workspaceRoot: params.workspaceRoot })
       : undefined;
 
-  const perMessageCap = Math.min(1_200, Math.max(320, Math.floor(budget.recentTurnsChars / maxTurns)));
-  const allGroups = groupMessagesByTurn(params.messages, perMessageCap, params.workspaceRoot);
-  const fittedGroups = fitRecentTurnGroups(allGroups, maxTurns, budget.recentTurnsChars);
+  const perMessageTokenCap = Math.min(
+    360,
+    Math.max(80, Math.floor(budget.recentTurnsTokens / maxTurns))
+  );
+  const allGroups = groupMessagesByTurn(params.messages, perMessageTokenCap, params.workspaceRoot);
+  const fittedGroups = fitRecentTurnGroups(allGroups, maxTurns, budget.recentTurnsTokens);
 
   if (fittedGroups.length === 0 && normalizedCard === undefined) {
     return {
@@ -277,7 +225,8 @@ export function buildFullProjectionHandoff(
     );
   }
   if (normalizedCard !== undefined) {
-    const cardMd = formatStateCardMarkdown(normalizedCard, { maxChars: budget.stateCardChars });
+    const rawCardMd = formatStateCardMarkdown(normalizedCard, { maxChars: budget.stateCardChars });
+    const cardMd = truncateToTokenBudget(rawCardMd, budget.stateCardTokens, '\n... [truncated]');
     if (cardMd.length > 0) {
       sections.push(cardMd);
     }
@@ -289,8 +238,8 @@ export function buildFullProjectionHandoff(
   }
 
   let markdown = sections.join('\n\n');
-  if (markdown.length > budget.totalChars) {
-    markdown = `${markdown.slice(0, Math.max(200, budget.totalChars - 24)).trimEnd()}\n... [handoff truncated]`;
+  if (estimateHandoffTokens(markdown) > budget.totalTokens) {
+    markdown = truncateToTokenBudget(markdown, budget.totalTokens, '\n... [handoff truncated]');
   }
 
   const fromTurn = fittedGroups[0]?.turnIndex;
@@ -320,11 +269,14 @@ export function buildFullProjectionHandoff(
 export function buildDeltaCatchupHandoff(
   params: DeltaCatchupHandoffParams
 ): CrossEngineContextHandoff {
-  const lastSyncedTurn = Math.max(0, Math.floor(params.lastSyncedTurn));
+  const lastSyncedTurn =
+    typeof params.lastSyncedTurn === 'number' && Number.isFinite(params.lastSyncedTurn)
+      ? Math.max(0, Math.floor(params.lastSyncedTurn))
+      : 0;
   const deltaMessages = params.messages.filter((msg) => msg.turnIndex > lastSyncedTurn);
   const budget = computeHandoffTokenBudget(params.effectiveContextTokens);
-  const perMessageCap = Math.min(1_200, Math.max(320, Math.floor(budget.recentTurnsChars / 4)));
-  const deltaGroups = groupMessagesByTurn(deltaMessages, perMessageCap, params.workspaceRoot);
+  const perMessageTokenCap = Math.min(360, Math.max(80, Math.floor(budget.recentTurnsTokens / 4)));
+  const deltaGroups = groupMessagesByTurn(deltaMessages, perMessageTokenCap, params.workspaceRoot);
 
   if (deltaGroups.length === 0) {
     return {
@@ -343,7 +295,7 @@ export function buildDeltaCatchupHandoff(
     };
   }
 
-  const fitted = fitRecentTurnGroups(deltaGroups, budget.maxRecentTurns, budget.recentTurnsChars);
+  const fitted = fitRecentTurnGroups(deltaGroups, budget.maxRecentTurns, budget.recentTurnsTokens);
   const fromTurn = fitted[0]!.turnIndex;
   const toTurn = fitted[fitted.length - 1]!.turnIndex;
   const normalizedCard =
@@ -365,8 +317,8 @@ export function buildDeltaCatchupHandoff(
   sections.push(fitted.map((g) => g.rendered).join('\n\n'));
 
   let markdown = sections.join('\n\n');
-  if (markdown.length > budget.totalChars) {
-    markdown = `${markdown.slice(0, Math.max(200, budget.totalChars - 24)).trimEnd()}\n... [delta truncated]`;
+  if (estimateHandoffTokens(markdown) > budget.totalTokens) {
+    markdown = truncateToTokenBudget(markdown, budget.totalTokens, '\n... [delta truncated]');
   }
 
   return {

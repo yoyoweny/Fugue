@@ -179,6 +179,29 @@ export interface CloudClockSyncResponse {
   serverTimeMs: number;
 }
 
+export interface CloudLwwVersionStamp {
+  calibratedTsMs: number;
+  deviceId: string;
+}
+
+/**
+ * Locale-independent deterministic LWW total order across `(calibratedTsMs, deviceId)`
+ * using UTF-16 code-unit order so Cloud Server, Desktop, Daemon, and Mobile always
+ * select the exact same winner regardless of host OS locale / ICU collation.
+ */
+export function compareCloudLwwTimestamps(
+  a: CloudLwwVersionStamp,
+  b: CloudLwwVersionStamp
+): number {
+  if (a.calibratedTsMs !== b.calibratedTsMs) {
+    return a.calibratedTsMs - b.calibratedTsMs;
+  }
+  if (a.deviceId === b.deviceId) {
+    return 0;
+  }
+  return a.deviceId > b.deviceId ? 1 : -1;
+}
+
 export type CloudSyncItemKind =
   | 'provider'
   | 'model'

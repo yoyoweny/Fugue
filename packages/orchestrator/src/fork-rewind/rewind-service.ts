@@ -12,6 +12,7 @@ import {
   OrchestratorValidationError
 } from '../orchestrator.js';
 import { splitUserBlocksAndFileAttachments } from '../store.js';
+import { withStateCardLock } from '../session/deterministic-state-card.js';
 import type { ForkRewindServiceDeps } from './types.js';
 
 /**
@@ -165,28 +166,30 @@ export async function executeRewindToMessage(
   session.pendingSteeringOptions = undefined;
   session.projectionCache.clearSession(agent.agentId);
 
-  const anchorExt = anchors as Tier0AnchorStore & {
-    clearGoalAnchor?(projectId: string, sessionId: string): Promise<void>;
-    clearStateCard?(projectId: string, sessionId: string): Promise<void>;
-    getGoalAnchorPath?(projectId: string, sessionId: string): string;
-    getStateCardPath?(projectId: string, sessionId: string): string;
-  };
-  if (anchorExt.clearStateCard) {
-    await anchorExt.clearStateCard(agent.projectId, agent.agentId).catch(() => {});
-  } else if (anchorExt.getStateCardPath) {
-    await rm(anchorExt.getStateCardPath(agent.projectId, agent.agentId), { force: true }).catch(
-      () => {}
-    );
-  }
-  if (remainingCanonical.length === 0) {
-    if (anchorExt.clearGoalAnchor) {
-      await anchorExt.clearGoalAnchor(agent.projectId, agent.agentId).catch(() => {});
-    } else if (anchorExt.getGoalAnchorPath) {
-      await rm(anchorExt.getGoalAnchorPath(agent.projectId, agent.agentId), {
-        force: true
-      }).catch(() => {});
+  await withStateCardLock(agent.projectId, agent.agentId, async () => {
+    const anchorExt = anchors as Tier0AnchorStore & {
+      clearGoalAnchor?(projectId: string, sessionId: string): Promise<void>;
+      clearStateCard?(projectId: string, sessionId: string): Promise<void>;
+      getGoalAnchorPath?(projectId: string, sessionId: string): string;
+      getStateCardPath?(projectId: string, sessionId: string): string;
+    };
+    if (anchorExt.clearStateCard) {
+      await anchorExt.clearStateCard(agent.projectId, agent.agentId).catch(() => {});
+    } else if (anchorExt.getStateCardPath) {
+      await rm(anchorExt.getStateCardPath(agent.projectId, agent.agentId), { force: true }).catch(
+        () => {}
+      );
     }
-  }
+    if (remainingCanonical.length === 0) {
+      if (anchorExt.clearGoalAnchor) {
+        await anchorExt.clearGoalAnchor(agent.projectId, agent.agentId).catch(() => {});
+      } else if (anchorExt.getGoalAnchorPath) {
+        await rm(anchorExt.getGoalAnchorPath(agent.projectId, agent.agentId), {
+          force: true
+        }).catch(() => {});
+      }
+    }
+  });
 
   await orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING');
 

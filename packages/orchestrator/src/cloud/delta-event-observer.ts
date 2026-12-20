@@ -154,12 +154,16 @@ export function observeLocalStandaloneConversationEvent(
           { explicitTsMs: ts }
         );
       }
+      const originEngineType = lastAssistant?.originEngineType ?? agent.engineType;
+      const originModelId = lastAssistant?.originModelId ?? agent.modelId;
       const assistantSyncPayload: SyncedConversationMessagePayload = {
         messageId,
         conversationId: agent.agentId,
         role: 'assistant',
         text: cleanText,
-        modelId: agent.modelId,
+        modelId: originModelId,
+        originEngineType,
+        originModelId,
         calibratedTsMs: ts,
         sourceDeviceId: meta.deviceId
       };

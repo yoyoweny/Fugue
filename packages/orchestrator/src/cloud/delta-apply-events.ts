@@ -1,10 +1,12 @@
-import type {
-  AgentInstanceSummary,
-  CanonicalMessage,
-  CloudSyncEventRecord,
-  ReasoningEffortLevel,
-  SyncedConversationMessagePayload,
-  SyncedConversationMetaPayload
+import {
+  isValidAgentEngineType,
+  type AgentInstanceSummary,
+  type CanonicalMessage,
+  type CloudSyncEventRecord,
+  type MessageOriginEngineType,
+  type ReasoningEffortLevel,
+  type SyncedConversationMessagePayload,
+  type SyncedConversationMetaPayload
 } from '@fugue/protocol';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
@@ -206,12 +208,28 @@ export async function applyIncomingConversationEvent(
     return;
   }
 
+  const rawOriginEngine =
+    typeof msgPayload.originEngineType === 'string' ? msgPayload.originEngineType.trim() : undefined;
+  const originEngineType: MessageOriginEngineType | undefined =
+    rawOriginEngine === 'direct' ||
+    (rawOriginEngine !== undefined && isValidAgentEngineType(rawOriginEngine))
+      ? (rawOriginEngine as MessageOriginEngineType)
+      : undefined;
+  const originModelId =
+    typeof msgPayload.originModelId === 'string' && msgPayload.originModelId.trim().length > 0
+      ? msgPayload.originModelId.trim()
+      : role === 'assistant'
+        ? modelId
+        : undefined;
+
   const newCanonical: CanonicalMessage = {
     id: messageId,
     role,
     turnIndex: currentMessages.length,
     blocks: [{ type: 'text', text }],
-    createdAt: tsMs
+    createdAt: tsMs,
+    ...(originEngineType !== undefined ? { originEngineType } : {}),
+    ...(originModelId !== undefined ? { originModelId } : {})
   };
 
   const merged = [...currentMessages, newCanonical]
@@ -222,7 +240,10 @@ export async function applyIncomingConversationEvent(
       if (a.role !== b.role) {
         return a.role === 'user' ? -1 : 1;
       }
-      return a.id.localeCompare(b.id);
+      if (a.id === b.id) {
+        return 0;
+      }
+      return a.id > b.id ? 1 : -1;
     })
     .map((msg, idx) => ({
       ...msg,

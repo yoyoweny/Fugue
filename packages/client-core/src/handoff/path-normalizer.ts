@@ -1,20 +1,55 @@
 /**
- * Pure-TS UTF-8 byte length & repo-relative POSIX path normalization helpers.
- * Zero Node/external dependencies so Desktop, Daemon, and Mobile (RN Hermes) share
- * identical deterministic normalization and byte-budget invariants.
+ * Pure-TS UTF-8 byte length, surrogate-safe truncation, and repo-relative POSIX path
+ * normalization helpers. Zero Node/external dependencies so Desktop, Daemon, and
+ * Mobile (RN Hermes) share identical deterministic normalization and budget invariants.
  */
 
-const FILE_URI_PREFIX_RE = /^file:\/\//i;
+const FILE_URI_PREFIX_RE = /^file:\/\/(?:localhost)?/i;
+const WIN_EXTENDED_UNC_PREFIX_RE = /^\/\/[?.]\/UNC\/[^/]+\/[^/]+(?:\/|$)/i;
 const WIN_EXTENDED_PREFIX_RE = /^\/\/[?.]\//;
 const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:\//;
-const WIN_USER_HOME_RE = /^[A-Za-z]:\/Users\/[^/]+\//i;
-const MAC_USER_HOME_RE = /^\/(?:private\/)?Users\/[^/]+\//i;
-const LINUX_USER_HOME_RE = /^\/home\/[^/]+\//i;
-const UNC_SHARE_PREFIX_RE = /^\/\/[^/]+\/[^/]+\//;
+const WIN_USER_HOME_RE = /^[A-Za-z]:\/Users\/[^/]+(?:\/|$)/i;
+const MAC_USER_HOME_RE = /^\/(?:private\/)?Users\/[^/]+(?:\/|$)/i;
+const LINUX_USER_HOME_RE = /^\/home\/[^/]+(?:\/|$)/i;
+const UNC_SHARE_PREFIX_RE = /^\/\/[^/]+\/[^/]+(?:\/|$)/;
 
-const INLINE_PERSONAL_PATH_RE =
-  /(?:\/(?:private\/)?Users\/[^/\s"'`<>|]+\/|\/home\/[^/\s"'`<>|]+\/|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`<>|]+[\\/]+)/gi;
-const INLINE_WIN_DRIVE_RE = /\b[A-Za-z]:[\\/]+/g;
+const FREE_TEXT_FILE_URI_RE = /file:\/\/(?:localhost)?\/[^\s"'`<>|)\],;]+/gi;
+const FREE_TEXT_WIN_EXT_UNC_RE = /\\\\[?.]\\UNC\\[^\\/\s"'`<>|]+\\[^\\/\s"'`<>|]+(?:\\[^\s"'`<>|)\],;]*)?/gi;
+const FREE_TEXT_UNC_RE = /(?<!:)\\\\[^\\/\s"'`<>|.?][^\\/\s"'`<>|]*\\[^\\/\s"'`<>|]+(?:\\[^\s"'`<>|)\],;]*)?/g;
+const FREE_TEXT_WIN_USER_WITH_CHILD_RE =
+  /(?:\\\\[?.]\\)?[A-Za-z]:[\\/]+Users[\\/]+[^\\/\r\n"'`<>|]+[\\/]+([^\s"'`<>|)\],;]*)/gi;
+const FREE_TEXT_WIN_USER_BARE_RE =
+  /(?:\\\\[?.]\\)?[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`<>|)\],;]+/gi;
+const FREE_TEXT_WIN_DRIVE_PATH_RE =
+  /(?:\\\\[?.]\\)?\b[A-Za-z]:[\\/]+([^\s"'`<>|)\],;]*)/g;
+const FREE_TEXT_POSIX_USER_WITH_CHILD_RE =
+  /(?:\/(?:private\/)?Users\/[^/\s"'`<>|]+\/|\/home\/[^/\s"'`<>|]+\/)([^\s"'`<>|)\],;]*)/gi;
+const FREE_TEXT_POSIX_USER_BARE_RE =
+  /(?:\/(?:private\/)?Users\/[^/\s"'`<>|)\],;]+|\/home\/[^/\s"'`<>|)\],;]+)/gi;
+
+function decodeUriSafe(value: string): string {
+  if (!value.includes('%')) {
+    return value;
+  }
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value.replace(/%20/gi, ' ');
+  }
+}
+
+function splitTrailingSentencePunct(raw: string): { core: string; trailing: string } {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1];
+    if (ch === '.' || ch === ',' || ch === ';' || ch === ':' || ch === '!' || ch === '?') {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return { core: raw.slice(0, end), trailing: raw.slice(end) };
+}
 
 /**
  * Computes exact UTF-8 byte length for any JS string (including astral surrogate pairs)
@@ -41,6 +76,28 @@ export function utf8ByteLength(text: string): number {
     }
   }
   return bytes;
+}
+
+/**
+ * Surrogate-safe UTF-16 code-unit truncation that never splits a high/low surrogate pair.
+ */
+export function truncateCharsSafe(text: string, maxChars: number, suffix = '...'): string {
+  const safeMax = Math.max(0, Math.floor(maxChars));
+  if (text.length <= safeMax) {
+    return text;
+  }
+  if (safeMax === 0) {
+    return '';
+  }
+  const effectiveSuffix = suffix.length < safeMax ? suffix : '';
+  let cut = safeMax - effectiveSuffix.length;
+  if (cut > 0 && cut < text.length) {
+    const prevCode = text.charCodeAt(cut - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return `${text.slice(0, Math.max(0, cut)).trimEnd()}${effectiveSuffix}`;
 }
 
 /**
@@ -94,13 +151,16 @@ function toRawPosixPath(input: string): string {
     s = s.slice(1, -1).trim();
   }
   if (FILE_URI_PREFIX_RE.test(s)) {
-    s = s.replace(FILE_URI_PREFIX_RE, '');
-    // `file:///C:/foo` -> `C:/foo`
+    s = decodeUriSafe(s.replace(FILE_URI_PREFIX_RE, ''));
+    // `file:///C:/foo` or `file://localhost/C:/foo` -> `C:/foo`
     if (/^\/[A-Za-z]:[\\/]/.test(s)) {
       s = s.slice(1);
     }
   }
   s = s.replace(/\\/g, '/');
+  if (WIN_EXTENDED_UNC_PREFIX_RE.test(s)) {
+    return s;
+  }
   s = s.replace(WIN_EXTENDED_PREFIX_RE, '');
   if (!UNC_SHARE_PREFIX_RE.test(s)) {
     s = s.replace(/\/{2,}/g, '/');
@@ -130,9 +190,9 @@ function collapseRelativePosixSegments(relPath: string): string {
 }
 
 /**
- * Normalizes any file reference (macOS, Linux, Windows backslash/drive, `file://` URI,
- * or relative path) into a clean repo-relative POSIX path without personal home directories
- * or Windows drive prefixes.
+ * Normalizes any file reference (macOS, Linux, Windows backslash/drive, `\\?\` extended,
+ * UNC `\\server\share`, `file://(localhost)?/` URI with `%20`, or relative path) into a
+ * clean repo-relative POSIX path without personal home directories or Windows drive prefixes.
  */
 export function normalizeRepoRelativePosixPath(rawPath: string, workspaceRoot?: string): string {
   const normalized = toRawPosixPath(rawPath);
@@ -157,7 +217,9 @@ export function normalizeRepoRelativePosixPath(rawPath: string, workspaceRoot?: 
     }
   }
 
-  if (WIN_USER_HOME_RE.test(candidate)) {
+  if (WIN_EXTENDED_UNC_PREFIX_RE.test(candidate)) {
+    candidate = candidate.replace(WIN_EXTENDED_UNC_PREFIX_RE, '');
+  } else if (WIN_USER_HOME_RE.test(candidate)) {
     candidate = candidate.replace(WIN_USER_HOME_RE, '');
   } else if (WIN_DRIVE_PREFIX_RE.test(candidate)) {
     candidate = candidate.replace(WIN_DRIVE_PREFIX_RE, '');
@@ -175,15 +237,30 @@ export function normalizeRepoRelativePosixPath(rawPath: string, workspaceRoot?: 
   return collapseRelativePosixSegments(candidate);
 }
 
+function normalizeInlinePosixRemainder(remainder: string): string {
+  const { core, trailing } = splitTrailingSentencePunct(remainder);
+  if (!core) {
+    return trailing;
+  }
+  const posix = core.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/^\/+/, '');
+  return `${posix}${trailing}`;
+}
+
 /**
- * Removes workspace-root absolute prefixes and personal OS home/drive prefixes from
- * free-form text fields before persisting into portable StateCards or cross-engine handoffs.
+ * Removes `file://` URIs, workspace-root absolute prefixes, extended/UNC prefixes,
+ * and personal OS home/drive prefixes (including bare home dirs and Windows usernames
+ * with spaces) from free-form text, normalizing scrubbed relative paths to POSIX `/`.
  */
 export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): string {
   if (!text) {
     return '';
   }
-  let result = text;
+  let result = text.replace(FREE_TEXT_FILE_URI_RE, (match) => {
+    const { core, trailing } = splitTrailingSentencePunct(match);
+    const rel = normalizeRepoRelativePosixPath(core, workspaceRoot);
+    return `${rel === '.' ? '~' : rel}${trailing}`;
+  });
+
   if (workspaceRoot && workspaceRoot.trim().length > 0) {
     const rootPosix = toRawPosixPath(workspaceRoot);
     if (rootPosix.length > 1) {
@@ -191,13 +268,49 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
       const escapedPosix = rootPosix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const escapedWin = rootWin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const flags = WIN_DRIVE_PREFIX_RE.test(rootPosix) ? 'gi' : 'g';
-      result = result.replace(new RegExp(`${escapedPosix}[\\\\/]`, flags), '');
+      result = result.replace(
+        new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedPosix}[\\\\/]([^\\s"'` + '`' + `<>|)\\],;]*)`, flags),
+        (_m, rest: string) => normalizeInlinePosixRemainder(rest)
+      );
       if (escapedWin !== escapedPosix) {
-        result = result.replace(new RegExp(`${escapedWin}[\\\\/]`, flags), '');
+        result = result.replace(
+          new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}[\\\\/]([^\\s"'` + '`' + `<>|)\\],;]*)`, flags),
+          (_m, rest: string) => normalizeInlinePosixRemainder(rest)
+        );
+      }
+      result = result.replace(new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedPosix}(?=$|[\\s"'` + '`' + `<>|)\\],;.:!?])`, flags), '.');
+      if (escapedWin !== escapedPosix) {
+        result = result.replace(new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}(?=$|[\\s"'` + '`' + `<>|)\\],;.:!?])`, flags), '.');
       }
     }
   }
-  result = result.replace(INLINE_PERSONAL_PATH_RE, '');
-  result = result.replace(INLINE_WIN_DRIVE_RE, '');
+
+  result = result.replace(FREE_TEXT_WIN_EXT_UNC_RE, (match) => {
+    const { core, trailing } = splitTrailingSentencePunct(match);
+    const rel = normalizeRepoRelativePosixPath(core, workspaceRoot);
+    return `${rel === '.' ? '~' : rel}${trailing}`;
+  });
+  result = result.replace(FREE_TEXT_UNC_RE, (match) => {
+    const { core, trailing } = splitTrailingSentencePunct(match);
+    const rel = normalizeRepoRelativePosixPath(core, workspaceRoot);
+    return `${rel === '.' ? '~' : rel}${trailing}`;
+  });
+  result = result.replace(FREE_TEXT_WIN_USER_WITH_CHILD_RE, (_m, rest: string) =>
+    rest ? normalizeInlinePosixRemainder(rest) : '~'
+  );
+  result = result.replace(FREE_TEXT_WIN_USER_BARE_RE, (match) => {
+    const { trailing } = splitTrailingSentencePunct(match);
+    return `~${trailing}`;
+  });
+  result = result.replace(FREE_TEXT_WIN_DRIVE_PATH_RE, (_m, rest: string) =>
+    normalizeInlinePosixRemainder(rest)
+  );
+  result = result.replace(FREE_TEXT_POSIX_USER_WITH_CHILD_RE, (_m, rest: string) =>
+    rest ? normalizeInlinePosixRemainder(rest) : '~'
+  );
+  result = result.replace(FREE_TEXT_POSIX_USER_BARE_RE, (match) => {
+    const { trailing } = splitTrailingSentencePunct(match);
+    return `~${trailing}`;
+  });
   return result;
 }

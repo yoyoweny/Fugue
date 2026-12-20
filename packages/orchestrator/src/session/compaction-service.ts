@@ -24,7 +24,7 @@ import {
   OrchestratorValidationError,
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
-import { updateDeterministicStateCard } from './deterministic-state-card.js';
+import { updateDeterministicStateCard, withStateCardLock } from './deterministic-state-card.js';
 import { cloneCanonicalMessages } from './message-helpers.js';
 import { assertAgentInProject, resolveEffectiveWorkspaceRoot } from './session-state.js';
 import type {
@@ -143,8 +143,19 @@ export async function compactAgentSession(
 
     session.projectionCache.clearSession(agent.agentId);
 
+    const compactedCard = updated.stateCard;
+    if (!compactedCard) {
+      return {
+        ok: true,
+        compacted: false,
+        beforeTokens,
+        afterTokens: beforeTokens,
+        detail: 'No state card changes to compact.'
+      };
+    }
+
     const retainedTail = canonicalMessages.slice(-Math.min(2, canonicalMessages.length));
-    const afterSystem = formatStateCardMarkdown(updated.stateCard);
+    const afterSystem = formatStateCardMarkdown(compactedCard);
     const afterTokens = estimator.estimateMessages(retainedTail, afterSystem, []);
 
     const recorded = deps.orchestrator.recordEvent({
@@ -156,7 +167,7 @@ export async function compactAgentSession(
         type: 'context.compacted',
         beforeTokens,
         afterTokens,
-        stateCard: cloneAnchoredStateCard(updated.stateCard),
+        stateCard: cloneAnchoredStateCard(compactedCard),
         ...(priorCardSnapshot !== undefined ? { previousStateCard: priorCardSnapshot } : {})
       }
     });
@@ -192,28 +203,30 @@ export async function compactAgentSession(
       : undefined;
 
   const customInstructions = deps.getGeneralPreferences?.().customInstructions?.trim();
-  const result = await kernel.compactSessionNow({
-    projectId: project.projectId,
-    agentId: agent.agentId,
-    runId: compactRunId,
-    sessionId: agent.agentId,
-    workspaceRoot: effectiveWorkspaceRoot,
-    model,
-    messages: cloneCanonicalMessages(session.messages),
-    ...(params.focus?.trim() ? { focusInstruction: params.focus.trim() } : {}),
-    ...(customInstructions ? { customInstructions } : {}),
-    ...(splitCollab?.groupId !== undefined ? { groupId: splitCollab.groupId } : {}),
-    ...(splitCollab?.staticTopology !== undefined
-      ? { collabStaticTopology: splitCollab.staticTopology }
-      : {}),
-    ...(splitCollab?.dynamicSnapshot !== undefined
-      ? { collabGroupSnapshot: splitCollab.dynamicSnapshot }
-      : {}),
-    ...(deps.knowledge !== undefined ? { knowledgeAllowedTiers: allowedTiers } : {}),
-    tokenEstimator: deps.getTokenEstimatorForModel(model.id),
-    projectionCache: session.projectionCache,
-    seq: deps.orchestrator.getLatestEventSeq(project.projectId)
-  });
+  const result = await withStateCardLock(project.projectId, agent.agentId, () =>
+    kernel.compactSessionNow({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: compactRunId,
+      sessionId: agent.agentId,
+      workspaceRoot: effectiveWorkspaceRoot,
+      model,
+      messages: cloneCanonicalMessages(session.messages),
+      ...(params.focus?.trim() ? { focusInstruction: params.focus.trim() } : {}),
+      ...(customInstructions ? { customInstructions } : {}),
+      ...(splitCollab?.groupId !== undefined ? { groupId: splitCollab.groupId } : {}),
+      ...(splitCollab?.staticTopology !== undefined
+        ? { collabStaticTopology: splitCollab.staticTopology }
+        : {}),
+      ...(splitCollab?.dynamicSnapshot !== undefined
+        ? { collabGroupSnapshot: splitCollab.dynamicSnapshot }
+        : {}),
+      ...(deps.knowledge !== undefined ? { knowledgeAllowedTiers: allowedTiers } : {}),
+      tokenEstimator: deps.getTokenEstimatorForModel(model.id),
+      projectionCache: session.projectionCache,
+      seq: deps.orchestrator.getLatestEventSeq(project.projectId)
+    })
+  );
 
   if (result.compacted) {
     const recorded = deps.orchestrator.recordEvent({

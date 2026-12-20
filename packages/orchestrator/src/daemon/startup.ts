@@ -160,6 +160,9 @@ export async function startLocalDaemonFromEnv(
     trace,
     modelRegistry,
     resourceGovernor,
+    kernelOptions: {
+      artifactDir: path.join(dataDir, 'artifacts')
+    },
     baseTools: () => createCoreToolSet(),
     generalTools: () => createGeneralPurposeTools(),
     getExtraTools: () => mcpRuntime.getTools(),

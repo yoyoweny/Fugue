@@ -167,7 +167,11 @@ export function handleAcpSessionUpdate(
           outputPreview: extracted.preview,
           durationMs: meta ? Math.max(0, Date.now() - meta.startMs) : 0,
           ...(extracted.filePath !== undefined ? { filePath: extracted.filePath } : {}),
-          ...(extracted.diffPreview !== undefined ? { diffPreview: extracted.diffPreview } : {})
+          ...(extracted.diffPreview !== undefined ? { diffPreview: extracted.diffPreview } : {}),
+          ...(extracted.fullOutput.length > extracted.preview.length
+            ? { fullOutput: extracted.fullOutput }
+            : {}),
+          ...(extracted.fileDiffs.length > 0 ? { fileDiffs: extracted.fileDiffs } : {})
         })
       );
     }

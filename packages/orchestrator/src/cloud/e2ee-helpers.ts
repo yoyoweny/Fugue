@@ -1,5 +1,9 @@
 import { createCipheriv, createDecipheriv, pbkdf2, randomBytes } from 'node:crypto';
-import type { CanonicalMessage, E2eeEncryptedEnvelope } from '@fugue/protocol';
+import {
+  compareCloudLwwTimestamps,
+  type CanonicalMessage,
+  type E2eeEncryptedEnvelope
+} from '@fugue/protocol';
 import { OrchestratorValidationError } from '../orchestrator.js';
 import { isInternalSystemUserPromptText } from '../store.js';
 import {
@@ -12,13 +16,10 @@ import {
 
 /**
  * Deterministic Last-Write-Wins (LWW) total order across `(calibratedTsMs, deviceId)`.
- * Returns `> 0` when `a` is strictly newer than `b`, `< 0` when older, and `0` when equal.
+ * Delegates to the shared locale-independent code-unit comparator in `@fugue/protocol`.
  */
 export function compareLwwTimestamps(a: LwwVersionStamp, b: LwwVersionStamp): number {
-  if (a.calibratedTsMs !== b.calibratedTsMs) {
-    return a.calibratedTsMs - b.calibratedTsMs;
-  }
-  return a.deviceId.localeCompare(b.deviceId);
+  return compareCloudLwwTimestamps(a, b);
 }
 
 /**
@@ -71,7 +72,11 @@ export function stripCanonicalMessagesForSync(
         messageId: chosen.id,
         role: 'assistant',
         text: cleanText,
-        createdAtMs: chosen.createdAt
+        createdAtMs: chosen.createdAt,
+        ...(chosen.originEngineType !== undefined
+          ? { originEngineType: chosen.originEngineType }
+          : {}),
+        ...(chosen.originModelId !== undefined ? { originModelId: chosen.originModelId } : {})
       });
     }
   };
@@ -99,7 +104,8 @@ export function stripCanonicalMessagesForSync(
         messageId: msg.id,
         role: 'user',
         text: userText,
-        createdAtMs: msg.createdAt
+        createdAtMs: msg.createdAt,
+        ...(msg.originEngineType !== undefined ? { originEngineType: msg.originEngineType } : {})
       });
       continue;
     }

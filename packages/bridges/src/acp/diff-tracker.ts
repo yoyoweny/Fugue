@@ -94,13 +94,24 @@ export function extractAcpTextFromBlock(block: AcpContentBlock | unknown): strin
   return '';
 }
 
-export function extractToolOutputPreview(update: Record<string, unknown>): {
+export const MAX_ACP_FULL_OUTPUT_CHARS = 2 * 1024 * 1024;
+
+export interface ExtractedAcpFileDiff {
+  path: string;
+  diff: string;
+}
+
+export interface ExtractedAcpToolOutput {
   preview: string;
+  fullOutput: string;
   filePath?: string;
   diffPreview?: string;
-} {
+  fileDiffs: ExtractedAcpFileDiff[];
+}
+
+export function extractToolOutputPreview(update: Record<string, unknown>): ExtractedAcpToolOutput {
   let filePath: string | undefined;
-  let diffPreview: string | undefined;
+  const fileDiffs: ExtractedAcpFileDiff[] = [];
   const textParts: string[] = [];
 
   if (Array.isArray(update['locations'])) {
@@ -114,14 +125,20 @@ export function extractToolOutputPreview(update: Record<string, unknown>): {
     for (const item of update['content']) {
       if (!isRecord(item)) continue;
       if (item['type'] === 'diff' && typeof item['path'] === 'string') {
-        filePath = filePath ?? item['path'];
+        const diffPath = item['path'];
+        filePath = filePath ?? diffPath;
         const oldText = typeof item['oldText'] === 'string' ? item['oldText'] : '';
         const newText = typeof item['newText'] === 'string' ? item['newText'] : '';
         if (oldText.length > 0 || newText.length > 0) {
-          diffPreview = truncatePreview(
-            `--- ${item['path']}\n+++ ${item['path']}\n-${oldText}\n+${newText}`,
-            1_600
-          );
+          const oldLines = oldText.length > 0 ? oldText.split(/\r?\n/).map((l) => `-${l}`).join('\n') : '';
+          const newLines = newText.length > 0 ? newText.split(/\r?\n/).map((l) => `+${l}`).join('\n') : '';
+          const body = [oldLines, newLines].filter((s) => s.length > 0).join('\n');
+          fileDiffs.push({
+            path: diffPath,
+            diff: `--- ${diffPath}\n+++ ${diffPath}\n${body}`
+          });
+        } else {
+          fileDiffs.push({ path: diffPath, diff: '' });
         }
       } else if (item['type'] === 'content' && item['content'] !== undefined) {
         const t = extractAcpTextFromBlock(item['content']);
@@ -145,8 +162,19 @@ export function extractToolOutputPreview(update: Record<string, unknown>): {
     }
   }
 
+  const joined = textParts.join('\n');
+  const fullOutput =
+    joined.length > MAX_ACP_FULL_OUTPUT_CHARS
+      ? joined.slice(0, MAX_ACP_FULL_OUTPUT_CHARS)
+      : joined;
+  const nonEmptyDiffs = fileDiffs.map((d) => d.diff).filter((d) => d.length > 0);
+  const diffPreview =
+    nonEmptyDiffs.length > 0 ? truncatePreview(nonEmptyDiffs.join('\n\n'), 1_600) : undefined;
+
   return {
-    preview: truncatePreview(textParts.join('\n'), 400),
+    preview: truncatePreview(fullOutput, 400),
+    fullOutput,
+    fileDiffs,
     ...(filePath !== undefined ? { filePath } : {}),
     ...(diffPreview !== undefined ? { diffPreview } : {})
   };

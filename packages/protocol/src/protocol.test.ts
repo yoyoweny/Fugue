@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   clampSwarmMaxWorkers,
+  compareCloudLwwTimestamps,
   computeDefaultEffectiveContextLimit,
   computeRrfScore,
   computeTriggerThreshold,
@@ -1076,5 +1077,26 @@ describe('@fugue/protocol core invariants', () => {
     expect(prefs.autoProbeLocalAcpOnBoot).toBe(false);
     expect(prefs.shareCrossEngineMemory).toBe(true);
     expect(agentPatch.acpConfigOptions?.thought_level).toBe('high');
+
+    // Deterministic locale-independent UTF-16 code-unit LWW comparator (P1-5)
+    expect(
+      compareCloudLwwTimestamps(
+        { calibratedTsMs: 200, deviceId: 'dev_a' },
+        { calibratedTsMs: 100, deviceId: 'dev_z' }
+      )
+    ).toBeGreaterThan(0);
+    // In UTF-16 code-unit order, 'B' (66) < 'a' (97), unlike localeCompare where 'a' < 'B'
+    expect(
+      compareCloudLwwTimestamps(
+        { calibratedTsMs: 100, deviceId: 'dev_a' },
+        { calibratedTsMs: 100, deviceId: 'dev_B' }
+      )
+    ).toBeGreaterThan(0);
+    expect(
+      compareCloudLwwTimestamps(
+        { calibratedTsMs: 100, deviceId: 'dev_same' },
+        { calibratedTsMs: 100, deviceId: 'dev_same' }
+      )
+    ).toBe(0);
   });
 });

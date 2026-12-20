@@ -7,12 +7,16 @@ import {
   buildFullProjectionHandoff,
   buildPersistedHandoffSummary,
   computeHandoffTokenBudget,
+  estimateHandoffTokens,
   formatCrossEngineHandoffPrompt,
   formatEngineAttribution,
   normalizeAnchoredStateCard,
   normalizeRepoRelativePosixPath,
   pickDefaultReadyEngine,
+  scrubPersonalPathsInText,
   serializeStateCardJson,
+  truncateCharsSafe,
+  truncateToTokenBudget,
   utf8ByteLength
 } from './index.js';
 
@@ -302,5 +306,97 @@ describe('@fugue/client-core cross-engine handoff & projection engine', () => {
       'DeepSeek Harness · deepseek-reasoner'
     );
     expect(formatEngineAttribution('native', 'gpt-4.1')).toBe('gpt-4.1');
+  });
+
+  it('handles adversarial file://localhost/%20, bare home dirs, spaces in Windows users, UNC/extended paths, surrogate-safe & CJK token budgets, and NaN watermarks', () => {
+    const winSpaceUser = ['C:', 'Users', 'John Doe', 'my repo', 'src', 'app.ts'].join('\\');
+    const winSpaceRoot = ['C:', 'Users', 'John Doe', 'my repo'].join('\\');
+    const winExtended = `\\\\?\\${winSpaceUser}`;
+    const winUnc = ['\\\\filesrv', 'team', 'repo', 'src', 'net.ts'].join('\\');
+    const winExtUnc = ['\\\\?\\UNC', 'filesrv', 'team', 'repo', 'src', 'net.ts'].join('\\');
+    const fileLocalhostMac = `file://localhost${SAMPLE_MAC_HOME}/my%20repo/src/a%20b.ts`;
+    const fileLocalhostWin = 'file://localhost/C:/Users/John%20Doe/my%20repo/src/app.ts';
+    const bareWinHome = ['C:', 'Users', 'Alice'].join('\\');
+    const bareLinuxHome = ['', 'home', 'bob'].join('/');
+
+    expect(normalizeRepoRelativePosixPath(fileLocalhostMac, `${SAMPLE_MAC_HOME}/my repo`)).toBe(
+      'src/a b.ts'
+    );
+    expect(normalizeRepoRelativePosixPath(fileLocalhostWin, winSpaceRoot)).toBe('src/app.ts');
+    expect(normalizeRepoRelativePosixPath(winExtended, winSpaceRoot)).toBe('src/app.ts');
+    expect(normalizeRepoRelativePosixPath(winSpaceUser)).toBe('my repo/src/app.ts');
+    expect(normalizeRepoRelativePosixPath(winUnc)).toBe('repo/src/net.ts');
+    expect(normalizeRepoRelativePosixPath(winExtUnc)).toBe('repo/src/net.ts');
+    expect(normalizeRepoRelativePosixPath(SAMPLE_MAC_HOME)).toBe('.');
+    expect(normalizeRepoRelativePosixPath(bareLinuxHome)).toBe('.');
+    expect(normalizeRepoRelativePosixPath(bareWinHome)).toBe('.');
+
+    // Free-text scrubbing across all adversarial OS path forms + POSIX slash normalization
+    const dirtyFreeText = [
+      `See ${fileLocalhostMac},`,
+      `root ${winSpaceUser}`,
+      `ext ${winExtended}`,
+      `unc ${winUnc}`,
+      `bare1 ${SAMPLE_MAC_HOME}.`,
+      `bare2 ${bareLinuxHome}`,
+      `bare3 ${bareWinHome}!`
+    ].join(' ');
+    const scrubbed = scrubPersonalPathsInText(dirtyFreeText, winSpaceRoot);
+    expect(scrubbed).not.toContain(SAMPLE_MAC_HOME);
+    expect(scrubbed).not.toContain(bareLinuxHome);
+    expect(scrubbed).not.toContain('John Doe');
+    expect(scrubbed).not.toContain('filesrv');
+    expect(scrubbed).not.toContain('C:\\');
+    expect(scrubbed).toContain('my repo/src/a b.ts');
+    expect(scrubbed).toContain('src/app.ts');
+    expect(scrubbed).toContain('repo/src/net.ts');
+
+    // Surrogate-safe truncation never produces lone UTF-16 surrogates
+    const hasLoneSurrogate = (s: string): boolean => {
+      for (let i = 0; i < s.length; i += 1) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+          if (n < 0xdc00 || n > 0xdfff) return true;
+          i += 1;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const emojiStr = '🚀'.repeat(20);
+    for (let limit = 1; limit <= 12; limit += 1) {
+      expect(hasLoneSurrogate(truncateCharsSafe(emojiStr, limit, ''))).toBe(false);
+      expect(hasLoneSurrogate(truncateToTokenBudget(emojiStr, limit, ''))).toBe(false);
+    }
+
+    // Pure-CJK handoff strictly respects token budget (zero 2.8x overshoot)
+    const cjkMessages: CanonicalMessage[] = Array.from({ length: 10 }, (_, idx) => ({
+      id: `cjk_${idx}`,
+      role: idx % 2 === 0 ? 'user' : 'assistant',
+      turnIndex: Math.floor(idx / 2) + 1,
+      createdAt: idx * 10,
+      blocks: [{ type: 'text', text: `第${idx + 1}轮中文架构讨论：${'赋格跨引擎记忆一致性校验'.repeat(60)}` }]
+    }));
+    const smallBudget = computeHandoffTokenBudget(16_000);
+    const cjkHandoff = buildFullProjectionHandoff({
+      messages: cjkMessages,
+      targetEngine: 'acp:dsh',
+      effectiveContextTokens: 16_000
+    });
+    expect(estimateHandoffTokens(cjkHandoff.summaryMarkdown)).toBeLessThanOrEqual(
+      smallBudget.totalTokens
+    );
+    expect(hasLoneSurrogate(cjkHandoff.summaryMarkdown)).toBe(false);
+
+    // NaN lastSyncedTurn safely treated as 0 instead of silently returning reuse_warm
+    const nanDelta = buildDeltaCatchupHandoff({
+      messages: makeTurnMessages(2, 20),
+      targetEngine: 'acp:dsh',
+      lastSyncedTurn: Number.NaN
+    });
+    expect(nanDelta.handoffMode).toBe('delta_catchup');
+    expect(nanDelta.recentTurnCount).toBe(2);
   });
 });

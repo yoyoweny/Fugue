@@ -68,6 +68,7 @@ export {
   createRecallSessionHistoryTool,
   reconcileReasoningEffortForModel,
   updateDeterministicStateCard,
+  withStateCardLock,
   type AgentRunSummary,
   type AgentRuntimeFactory,
   type AgentRuntimeFactoryContext,
