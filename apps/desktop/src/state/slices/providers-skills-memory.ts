@@ -9,6 +9,7 @@ import type {
   SkillsUpsertRpcParams,
   SkillSummary
 } from '@fugue/protocol';
+import { ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID } from './types';
 
@@ -29,18 +30,20 @@ export async function loadSkills(
       ...(res.globalMemoryPath ? { globalMemoryPath: res.globalMemoryPath } : {}),
       ...(cleanProjectId && res.projectMemory !== undefined
         ? {
-            projectMemoryByProjectId: {
-              ...prev.projectMemoryByProjectId,
-              [cleanProjectId]: res.projectMemory
-            }
+            projectMemoryByProjectId: withOwnRecordValue(
+              prev.projectMemoryByProjectId,
+              cleanProjectId,
+              res.projectMemory
+            )
           }
         : {}),
       ...(cleanProjectId && res.projectMemoryPath
         ? {
-            projectMemoryPathByProjectId: {
-              ...prev.projectMemoryPathByProjectId,
-              [cleanProjectId]: res.projectMemoryPath
-            }
+            projectMemoryPathByProjectId: withOwnRecordValue(
+              prev.projectMemoryPathByProjectId,
+              cleanProjectId,
+              res.projectMemoryPath
+            )
           }
         : {})
     }));
@@ -50,7 +53,7 @@ export async function loadSkills(
     skills: state.skills,
     globalMemory: state.globalMemory,
     ...(cleanProjectId
-      ? { projectMemory: state.projectMemoryByProjectId[cleanProjectId] ?? '' }
+      ? { projectMemory: ownRecordGet(state.projectMemoryByProjectId, cleanProjectId) ?? '' }
       : {})
   };
 }
@@ -240,14 +243,16 @@ export async function updateMemory(
         : params.projectId
           ? {
               ...prev,
-              projectMemoryByProjectId: {
-                ...prev.projectMemoryByProjectId,
-                [params.projectId]: res.content
-              },
-              projectMemoryPathByProjectId: {
-                ...prev.projectMemoryPathByProjectId,
-                [params.projectId]: res.filePath
-              }
+              projectMemoryByProjectId: withOwnRecordValue(
+                prev.projectMemoryByProjectId,
+                params.projectId,
+                res.content
+              ),
+              projectMemoryPathByProjectId: withOwnRecordValue(
+                prev.projectMemoryPathByProjectId,
+                params.projectId,
+                res.filePath
+              )
             }
           : prev
     );
@@ -257,7 +262,7 @@ export async function updateMemory(
     params.content !== undefined
       ? params.content
       : params.appendRule
-        ? `${(params.scope === 'global' ? state.globalMemory : (state.projectMemoryByProjectId[params.projectId ?? ''] ?? '')).trim()}\n- ${params.appendRule.trim()}`.trim()
+        ? `${(params.scope === 'global' ? state.globalMemory : (ownRecordGet(state.projectMemoryByProjectId, params.projectId ?? '') ?? '')).trim()}\n- ${params.appendRule.trim()}`.trim()
         : '';
   ctx.setState((prev) =>
     params.scope === 'global'
@@ -265,10 +270,11 @@ export async function updateMemory(
       : params.projectId
         ? {
             ...prev,
-            projectMemoryByProjectId: {
-              ...prev.projectMemoryByProjectId,
-              [params.projectId]: nextContent
-            }
+            projectMemoryByProjectId: withOwnRecordValue(
+              prev.projectMemoryByProjectId,
+              params.projectId,
+              nextContent
+            )
           }
         : prev
   );

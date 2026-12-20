@@ -3,6 +3,7 @@ import type { ProjectWorkspace, UpdateChannel } from '@fugue/protocol';
 import type { SettingsSection } from '../components/SettingsDialog';
 import type { EffectiveLocale } from '../i18n';
 import { revealDataDir } from '../services/updater-client';
+import { ownRecordGet } from '../state/helpers/preferences-storage';
 import {
   useWorkbenchSelector,
   type LocalePreference,
@@ -78,9 +79,11 @@ export function SettingsDialogHost({
       skills: state.skills,
       globalMemory: state.globalMemory,
       globalMemoryPath: state.globalMemoryPath,
-      projectMemory: activeProject ? state.projectMemoryByProjectId[activeProject.projectId] : undefined,
+      projectMemory: activeProject
+        ? ownRecordGet(state.projectMemoryByProjectId, activeProject.projectId)
+        : undefined,
       projectMemoryPath: activeProject
-        ? state.projectMemoryPathByProjectId[activeProject.projectId]
+        ? ownRecordGet(state.projectMemoryPathByProjectId, activeProject.projectId)
         : undefined,
       providerCredentials: state.providerCredentials,
       providerAccounts: state.providerAccounts,

@@ -6,6 +6,7 @@ import {
 } from '@fugue/protocol';
 import { clampSweetSpot } from '../helpers/interaction-and-utils';
 import { syncModelProfileFromConfig } from '../helpers/model-capabilities';
+import { ownRecordGet } from '../helpers/preferences-storage';
 import {
   defaultDialectForProvider,
   inferTrustDomainFromBaseUrl
@@ -36,7 +37,7 @@ export async function updateModelConfig(
     const normalizedParamAccount = params.providerId?.trim().toLowerCase();
     const fetchedFallback =
       (normalizedParamAccount
-        ? state.fetchedModelsByAccount[normalizedParamAccount]?.find(
+        ? ownRecordGet(state.fetchedModelsByAccount, normalizedParamAccount)?.find(
             (item) => item.id === params.modelId
           )
         : undefined) ??

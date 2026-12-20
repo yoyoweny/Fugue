@@ -10,6 +10,7 @@ import {
   type ProviderFetchedModelItem,
   type ProviderModelConfigItem
 } from '@fugue/protocol';
+import { ownRecordGet } from '../../../state/helpers/preferences-storage';
 import {
   inferManualDialect,
   inferTrustDomainFromBaseUrl,
@@ -38,8 +39,8 @@ export function mergeProviderModelsList(options: {
   const merged = new Map<string, ProviderModelConfigItem>();
   const fetched =
     fetchedModelsByAccount !== undefined
-      ? (fetchedModelsByAccount[activePreset.id] ?? [])
-      : (fetchedModelsByProvider[activePreset.family] ?? []).filter(
+      ? (ownRecordGet(fetchedModelsByAccount, activePreset.id) ?? [])
+      : (ownRecordGet(fetchedModelsByProvider, activePreset.family) ?? []).filter(
           (item) =>
             inferProviderAccountId({
               provider: item.provider,

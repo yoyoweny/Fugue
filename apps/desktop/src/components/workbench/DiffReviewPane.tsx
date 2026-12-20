@@ -8,6 +8,7 @@ import type {
   WorkspaceRevertDiffHunkRpcResult
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
+import { ownRecordGet } from '../../state/helpers/preferences-storage';
 import type { DiffUndoToastState } from '../../state/slices/types';
 import { DiffChangedFilesSidebar } from './DiffChangedFilesSidebar';
 import { DiffFileSection } from './DiffFileSection';
@@ -155,7 +156,7 @@ export function DiffReviewPane(props: DiffReviewPaneProps) {
                   canDiscardFile={Boolean(props.onDiscardGitFile)}
                   confirmingDiscard={state.confirmDiscardPath === entry.file.path}
                   discarding={state.discardingPath === entry.file.path}
-                  fileDecisions={state.decisionsByKey[entry.cacheKey] ?? {}}
+                  fileDecisions={ownRecordGet(state.decisionsByKey, entry.cacheKey) ?? {}}
                   revertingHunkId={state.revertingHunkId}
                   reviewComments={state.reviewComments}
                   commentTarget={state.commentTarget}

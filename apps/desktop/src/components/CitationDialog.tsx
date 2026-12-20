@@ -3,6 +3,7 @@ import { BookOpenText, ClockCounterClockwise } from '@phosphor-icons/react';
 import type { KnowledgeDocumentMeta } from '@fugue/protocol';
 import { formatAccessTier, getMessages, type EffectiveLocale } from '../i18n';
 import type { KnowledgeDocumentExcerpt } from '../state/demo-data';
+import { ownRecordGet } from '../state/helpers/preferences-storage';
 import type { ActiveCitationModal } from '../state/workbench-store';
 import { DialogShell } from './ui/DialogShell';
 
@@ -56,7 +57,7 @@ export function CitationDialog({
   const [internalLoading, setInternalLoading] = useState(false);
   const [internalError, setInternalError] = useState<string | null>(null);
 
-  const cachedExcerpt = citation ? excerpts[citation.docId] : undefined;
+  const cachedExcerpt = citation ? ownRecordGet(excerpts, citation.docId) : undefined;
 
   useEffect(() => {
     setFetchedExcerpt(null);

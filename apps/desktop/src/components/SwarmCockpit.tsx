@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowClockwise, Stop, UsersThree } from '@phosphor-icons/react';
 import type { SwarmWorkerStatus } from '@fugue/protocol';
 import { getMessages } from '../i18n';
+import { ownRecordGet } from '../state/helpers/preferences-storage';
 import { SwarmHiveGraph } from './SwarmHiveGraph';
 import { SwarmBoardTab } from './swarm-cockpit/SwarmBoardTab';
 import { SwarmMembersTab } from './swarm-cockpit/SwarmMembersTab';
@@ -84,7 +85,7 @@ export function SwarmCockpit({
       <WorkerTranscriptView
         locale={locale}
         worker={selectedWorker}
-        messages={workerMessagesByAgent[selectedWorker.agentId] ?? []}
+        messages={ownRecordGet(workerMessagesByAgent, selectedWorker.agentId) ?? []}
         loading={loadingWorkerId === selectedWorker.agentId}
         onBack={() => setSelectedWorkerId(null)}
         onRefresh={() => void handleOpenWorker(selectedWorker)}

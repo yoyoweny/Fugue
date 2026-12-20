@@ -91,8 +91,9 @@ export function resolveRunLoopConfig(
   }
   return {
     tokenEstimator: input.tokenEstimator ?? options.tokenEstimator ?? new DynamicTokenEstimator(),
-    projectionCache:
-      input.projectionCache ?? options.projectionCache ?? new SessionProjectionCache(),
+    projectionCache: input.disableSharedStateCard
+      ? new SessionProjectionCache()
+      : (input.projectionCache ?? options.projectionCache ?? new SessionProjectionCache()),
     artifactMaxBytes: options.artifactMaxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES,
     artifactMaxFiles: options.artifactMaxFiles ?? DEFAULT_ARTIFACT_MAX_FILES,
     doomLoop: new DoomLoopDetector(options.doomLoopOptions),

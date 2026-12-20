@@ -7849,12 +7849,14 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
             agentId: r20Agent.agentId
           });
           expect(detRes.ok).toBe(true);
+          expect(detRes.compacted).toBe(true);
           expect((await r20Anchors.loadStateCard(r20Proj.projectId, r20Agent.agentId))?.slot6_currentActiveFocus).toBe(
             'SHARED_CROSS_ENGINE_CARD_999'
           );
           const detEvents = r20Orch.store.listAgentEvents(r20Proj.projectId, r20Agent.agentId);
           const lastCompactEv = [...detEvents].reverse().find((e) => e.payload.type === 'context.compacted');
           const lastCompactJson = JSON.stringify(lastCompactEv?.payload ?? {});
+          expect(lastCompactJson).toContain('Normal public question');
           expect(lastCompactJson).not.toContain('ULTRA_SECRET_LAUNCH_CODE_777');
           expect(lastCompactJson).not.toContain('CODEX_ISOLATED_SECRET_PLAN_888');
         } finally {
@@ -8103,12 +8105,44 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         expect(await hdrReader('linked-dir/secret.txt', hdrWs)).toBeUndefined();
         expect(await hdrReader('../r21-outside-secrets/secret.txt', hdrWs)).toBeUndefined();
 
-        // 43c (P0-3 + P1-4): Monotonic taint redacts subsequent paraphrased assistant turns without docId AND detects `thinking` block taint
-        const r21DocClearances = new Map<string, 'confidential'>([['doc-r21-top', 'confidential']]);
+        // 43c (P0-3 + P1-4 + R22 P0-1/P2-3): Monotonic taint redacts subsequent paraphrased assistant turns AND non-`kb_` `tool_result` + archived artifact across Native, recall_session_history, and MCP, retains highest turn rank, AND detects `thinking` block taint
+        const r21DocClearances = new Map<string, import('@fugue/protocol').AccessClearanceTier>([
+          ['doc-r21-top', 'confidential'],
+          ['doc-r22-int', 'internal']
+        ]);
+        const r22ArtDir = join(r20Dir, 'r22-mono-artifacts');
+        await mkdir(r22ArtDir, { recursive: true });
+        const r22ShellArtPath = join(r22ArtDir, 'art-shell-taint-r22.txt');
+        await writeFile(r22ShellArtPath, 'PARAPHRASED_ARTIFACT_SHELL_SECRET_666\n', 'utf8');
         const multiTurnMsgs: import('@fugue/protocol').CanonicalMessage[] = [
-          { id: 'mt-u1', role: 'user', turnIndex: 1, createdAt: 10, blocks: [{ type: 'text', text: 'Read doc-r21-top' }] },
+          {
+            id: 'mt-u1',
+            role: 'user',
+            turnIndex: 1,
+            createdAt: 10,
+            blocks: [
+              { type: 'text', text: 'Read doc-r21-top' },
+              { type: 'text', text: 'Also check doc-r22-int' }
+            ]
+          },
           { id: 'mt-a1', role: 'assistant', turnIndex: 1, createdAt: 11, blocks: [{ type: 'text', text: 'doc-r21-top says alpha=999' }] },
           { id: 'mt-u2', role: 'user', turnIndex: 2, createdAt: 20, blocks: [{ type: 'text', text: 'Summarize without naming the doc' }] },
+          {
+            id: 'mt-t2',
+            role: 'tool',
+            turnIndex: 2,
+            createdAt: 20,
+            blocks: [
+              {
+                type: 'tool_result',
+                callId: 'c-shell-r22',
+                toolName: 'run_shell',
+                content: 'PARAPHRASED_SHELL_SECRET_555 (artifact=art-shell-taint-r22.txt)',
+                isError: false,
+                archivedArtifactPath: r22ShellArtPath
+              }
+            ]
+          },
           { id: 'mt-a2', role: 'assistant', turnIndex: 2, createdAt: 21, blocks: [{ type: 'text', text: 'PARAPHRASED_REVENUE_987654' }] }
         ];
         const monoSan = sanitizeMessagesForModelClearance({
@@ -8119,9 +8153,91 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           lineageClearances: new Map()
         });
         const monoWire = JSON.stringify(monoSan.messages);
+        const redactedShellBlock = monoSan.messages.find((m) => m.id === 'mt-t2')?.blocks[0];
         expect(monoWire).toContain('Summarize without naming the doc');
+        expect(
+          redactedShellBlock && redactedShellBlock.type === 'tool_result' ? redactedShellBlock.content : ''
+        ).toContain('requires "confidential" clearance');
         expect(monoWire).not.toContain('PARAPHRASED_REVENUE_987654');
+        expect(monoWire).not.toContain('PARAPHRASED_SHELL_SECRET_555');
         expect(monoWire).not.toContain('alpha=999');
+        expect(monoSan.blockedArtifactIds.get('art-shell-taint-r22.txt')).toBe('confidential');
+
+        // Verify `recall_session_history` blocks Turn 2 non-`kb_` `run_shell` output & archived artifact
+        const r22RecallSess = {
+          agentId: r20Agent.agentId,
+          messages: multiTurnMsgs,
+          inbox: [],
+          fileHashTracker: { recordRead: () => {}, isStale: () => false } as unknown as AgentSessionState['fileHashTracker'],
+          sessionAllowRules: new Set<string>(),
+          observedDocClearance: r21DocClearances,
+          observedLineageClearance: new Map(),
+          projectionCache: new SessionProjectionCache()
+        } as unknown as AgentSessionState;
+        const r22RecallTools = await buildToolsForAgent(
+          {
+            orchestrator: r20Orch,
+            peerBridge: {
+              listPeerAgents: () => [],
+              readPeerContext: () => ({ messages: [] }),
+              sendPeerMessage: async () => ({ queued: true })
+            } as unknown as Parameters<typeof buildToolsForAgent>[0]['peerBridge'],
+            resourceGovernor: new AdaptiveResourceGovernor(),
+            trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+            nowFn: () => Date.now(),
+            kernelOptions: { artifactDir: r22ArtDir },
+            getSwarmEngine: () => undefined,
+            getSkillsManager: () => undefined,
+            getBrowserDriver: () => undefined,
+            getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: true }),
+            getOrCreateSession: () => r22RecallSess
+          },
+          r20Proj,
+          r20Agent,
+          r20PublicModel,
+          ['public']
+        );
+        const r22RecallTool = r22RecallTools.find((t) => t.definition.name === 'recall_session_history')!;
+        const r22ToolCtx = {
+          projectId: r20Proj.projectId,
+          agentId: r20Agent.agentId,
+          runId: 'r22-recall-run',
+          workspaceRoot: r21WsDir,
+          artifactDir: r22ArtDir,
+          snapshotDir: r21WsDir
+        };
+        const r22RecallTurns = await r22RecallTool.execute({ startTurn: 2, endTurn: 2 }, r22ToolCtx);
+        expect(r22RecallTurns.output).not.toContain('PARAPHRASED_SHELL_SECRET_555');
+        expect(r22RecallTurns.output).not.toContain('PARAPHRASED_REVENUE_987654');
+        const r22RecallArt = await r22RecallTool.execute({ artifactId: 'art-shell-taint-r22.txt' }, r22ToolCtx);
+        expect(r22RecallArt.ok).toBe(false);
+        expect(r22RecallArt.output).not.toContain('PARAPHRASED_ARTIFACT_SHELL_SECRET_666');
+
+        // Verify MCP `fugue_read_turns` & `fugue_read_artifact` ALSO redact/block Turn 2 non-`kb_` `run_shell` & its archived artifact
+        const r22McpDeps = {
+          orchestrator: r20Orch,
+          getAgentMessages: () => multiTurnMsgs,
+          loadStateCard: async () => undefined,
+          getObservedClearances: () => ({ docClearances: r21DocClearances, lineageClearances: new Map() }),
+          resolveEffectiveClearanceTiers: () => ['public'] as import('@fugue/protocol').AccessClearanceTier[],
+          artifactDir: r22ArtDir
+        };
+        const r22McpScope = {
+          projectId: r20Proj.projectId,
+          agentId: r20Agent.agentId,
+          engineType: 'acp:codex' as const,
+          workspaceRoot: r21WsDir,
+          allowedClearanceTiers: ['public'] as import('@fugue/protocol').AccessClearanceTier[],
+          issuedAt: Date.now(),
+          expiresAt: Date.now() + 60_000
+        };
+        const r22McpTurns = await executeMcpMemoryTool(r22McpDeps, r22McpScope, 'fugue_read_turns', { startTurn: 2, endTurn: 2 });
+        expect(r22McpTurns.isError).not.toBe(true);
+        expect(r22McpTurns.text).not.toContain('PARAPHRASED_SHELL_SECRET_555');
+        expect(r22McpTurns.text).not.toContain('PARAPHRASED_REVENUE_987654');
+        const r22McpArt = await executeMcpMemoryTool(r22McpDeps, r22McpScope, 'fugue_read_artifact', { artifactId: 'art-shell-taint-r22.txt' });
+        expect(r22McpArt.isError).toBe(true);
+        expect(r22McpArt.text).not.toContain('PARAPHRASED_ARTIFACT_SHELL_SECRET_666');
 
         const thinkingTaintMsgs: import('@fugue/protocol').CanonicalMessage[] = [
           {
@@ -8198,10 +8314,15 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           expiresAt: Date.now() + 60_000
         };
         const briefRes = await executeMcpMemoryTool(mcpTaintDeps, mcpTaintScope, 'fugue_get_session_brief', {});
+        expect(briefRes.isError).not.toBe(true);
+        const parsedBriefRes = JSON.parse(briefRes.text) as { stateCard: unknown; activePlan: unknown };
+        expect(parsedBriefRes.stateCard).toBeNull();
+        expect(parsedBriefRes.activePlan).toBeNull();
         expect(briefRes.text).not.toContain('PARAPHRASED_BRIEF_SECRET_R21');
         expect(briefRes.text).not.toContain('PARAPHRASED_PLAN_SECRET_R21');
         expect(briefRes.text).not.toContain('PARAPHRASED_STEP_SECRET_R21');
         const changesRes = await executeMcpMemoryTool(mcpTaintDeps, mcpTaintScope, 'fugue_list_workspace_changes', {});
+        expect(changesRes.isError).not.toBe(true);
         expect(changesRes.text).not.toContain('secret-card-only-file.ts');
 
         // Also exercise `sanitizeHandoffInputsForEngine` directly against a real SessionHostState
@@ -8216,43 +8337,46 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         });
         expect(engineHandoffRes.stateCard).toBeUndefined();
 
-        // 43e (P0-5 + P1-6): Real `NativeRuntimeKernel.runTurnLoop` overflow heal forwards `knowledgeAllowedTiers` into `SessionProjectionCache` AND respects `disableSharedStateCard: true`
+        // 43e (P0-5 + P1-6 + R22 P2-2): Real `NativeRuntimeKernel.runTurnLoop` overflow heal forwards `knowledgeAllowedTiers` into `SessionProjectionCache` AND when `disableSharedStateCard: true` neither writes shared anchors nor reads/writes shared `projectionCache`
         let ovfCalls = 0;
         let ovfSavedCards = 0;
         const ovfCache = new SessionProjectionCache();
-        const ovfKernel = new NativeRuntimeKernel({
-          provider: {
-            family: 'openai-compat',
-            async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
-              ovfCalls += 1;
-              if (ovfCalls === 1) {
-                throw new ContextOverflowError(
-                  'maximum context length exceeded (context_length_exceeded)',
-                  400,
-                  '{"error":{"code":"context_length_exceeded"}}'
-                );
-              }
-              if ((req.systemPrompt ?? '').includes('State Card') || req.messages.some((m) => JSON.stringify(m).includes('AnchoredStateCard'))) {
-                yield {
-                  type: 'text_delta',
-                  delta: '{"slot1_goalAndHardConstraintsRef":["Goal"],"slot2_architecturalConsensus":["Ovf"],"slot3_modifiedFilesLedger":[],"slot4_ruledOutHypothesesAndFixes":[],"slot5_keyUserDirectivesVerbatim":[],"slot6_currentActiveFocus":"Ovf focus","slot7_pendingNextSteps":[]}'
-                };
+        const ovfKernel = new NativeRuntimeKernel(
+          {
+            provider: {
+              family: 'openai-compat',
+              async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+                ovfCalls += 1;
+                if (ovfCalls === 1 || ovfCalls === 4) {
+                  throw new ContextOverflowError(
+                    'maximum context length exceeded (context_length_exceeded)',
+                    400,
+                    '{"error":{"code":"context_length_exceeded"}}'
+                  );
+                }
+                if ((req.systemPrompt ?? '').includes('State Card') || req.messages.some((m) => JSON.stringify(m).includes('AnchoredStateCard'))) {
+                  yield {
+                    type: 'text_delta',
+                    delta: '{"slot1_goalAndHardConstraintsRef":["Goal"],"slot2_architecturalConsensus":["Ovf"],"slot3_modifiedFilesLedger":[],"slot4_ruledOutHypothesesAndFixes":[],"slot5_keyUserDirectivesVerbatim":[],"slot6_currentActiveFocus":"Ovf focus","slot7_pendingNextSteps":[]}'
+                  };
+                  yield { type: 'done', stopReason: 'end_turn' };
+                  return;
+                }
+                yield { type: 'text_delta', delta: 'Recovered after overflow heal!' };
                 yield { type: 'done', stopReason: 'end_turn' };
-                return;
               }
-              yield { type: 'text_delta', delta: 'Recovered after overflow heal!' };
-              yield { type: 'done', stopReason: 'end_turn' };
+            },
+            tools: [],
+            trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+            anchors: {
+              loadGoalAnchor: async () => undefined,
+              saveGoalAnchor: async () => {},
+              loadStateCard: async () => undefined,
+              saveStateCard: async () => { ovfSavedCards += 1; }
             }
           },
-          tools: [],
-          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
-          anchors: {
-            loadGoalAnchor: async () => undefined,
-            saveGoalAnchor: async () => {},
-            loadStateCard: async () => undefined,
-            saveStateCard: async () => { ovfSavedCards += 1; }
-          }
-        });
+          { projectionCache: ovfCache }
+        );
         const ovfPrior: import('@fugue/protocol').CanonicalMessage[] = [
           { id: 'ovf-u1', role: 'user', turnIndex: 1, createdAt: 1, blocks: [{ type: 'text', text: 'A'.repeat(400) }] },
           { id: 'ovf-a1', role: 'assistant', turnIndex: 1, createdAt: 2, blocks: [{ type: 'text', text: 'B'.repeat(400) }] },
@@ -8270,13 +8394,11 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           userPrompt: 'Trigger overflow heal',
           initialMessages: ovfPrior,
           knowledgeAllowedTiers: ['public', 'internal', 'confidential'],
-          projectionCache: ovfCache,
-          disableSharedStateCard: true
+          projectionCache: ovfCache
         })) {
           ovfEvents.push(ev);
         }
         expect(ovfEvents.some((e) => e.payload.type === 'context.healed')).toBe(true);
-        expect(ovfSavedCards).toBe(0);
         expect(
           ovfCache.get(
             'sess-ovf-r21',
@@ -8291,6 +8413,28 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
             computeClearanceCacheScope('private_local', ['public'])
           )
         ).toBeUndefined();
+
+        // R22 P2-2: With `disableSharedStateCard: true`, kernel does NOT fall back to `options.projectionCache`, writes 0 shared anchors, and writes 0 entries to `ovfCache`
+        ovfSavedCards = 0;
+        const ovfIsoEvents: EventEnvelope[] = [];
+        for await (const ev of ovfKernel.runTurnLoop({
+          projectId: 'p-ovf',
+          agentId: 'ag-ovf',
+          runId: 'run-ovf-iso',
+          sessionId: 'sess-ovf-r22-iso',
+          workspaceRoot: r21WsDir,
+          model: r20PrivateModel,
+          userPrompt: 'Trigger isolated overflow heal',
+          initialMessages: ovfPrior,
+          knowledgeAllowedTiers: ['public', 'internal', 'confidential'],
+          projectionCache: ovfCache,
+          disableSharedStateCard: true
+        })) {
+          ovfIsoEvents.push(ev);
+        }
+        expect(ovfIsoEvents.some((e) => e.payload.type === 'context.healed')).toBe(true);
+        expect(ovfSavedCards).toBe(0);
+        expect(ovfCache.hasAny('sess-ovf-r22-iso')).toBe(false);
 
         // 43f (P1-5): Deterministic zero-LLM `/compact` suppresses `activePlan` on tainted sessions (even with `shareCrossEngineMemory: true`)
         r20Orch.store.upsertAgentPlan(r20Proj.projectId, paraphrasedPlan);
@@ -8430,6 +8574,129 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         expect(skillsPostCount).toBe(2);
         expect(conflictFailRes.syncedDomains).not.toContain('skills_and_memory');
         expect(conflictFailState.current.domainRevisions.skills_and_memory).toBeUndefined();
+
+        // R22 P1-4b + P2-1: (i) Fresh `'uninitialized'` vault syncing against EMPTY remote MUST NOT push `providers_and_models`, AND (ii) conflict resolution adopting a different remote KDF salt propagates `unlocked` via `setUnlockedE2ee` & persists winning salt/fingerprint
+        const stillEmptyVault = new LocalProviderVault({ dataDir: join(r20Dir, 'r22-still-empty-vault') });
+        expect(stillEmptyVault.getVaultState()).toBe('uninitialized');
+        const emptyRemoteState = new CloudStateStore(join(r20Dir, 'r22-empty-remote.json'), 'https://cloud.example.test', () => 400);
+        const emptyPushDomains: string[] = [];
+        const winningSaltKey = await deriveE2eeKey('r21-legacy-pass');
+        expect(winningSaltKey.kdfSaltBase64).not.toBe(r21Key.kdfSaltBase64);
+        const winConflictEnv = encryptE2eeEnvelope({
+          payload: { skills: [], globalMemory: 'winning-salt-mem' },
+          key: winningSaltKey.key,
+          kdfSaltBase64: winningSaltKey.kdfSaltBase64,
+          keyFingerprint: winningSaltKey.keyFingerprint,
+          revision: 3,
+          deviceId: 'dev-winner',
+          now: 400
+        });
+        let winSkillsPosts = 0;
+        const emptyRemoteHttp = {
+          requestJson: async <T,>(req: { path: string; method: string; body?: unknown }): Promise<T> => {
+            if (req.path === '/v1/sync' && req.method === 'GET') {
+              return { items: {} } as unknown as T;
+            }
+            if (req.path === '/v1/sync' && req.method === 'POST') {
+              const body = req.body as { domain: string };
+              emptyPushDomains.push(body.domain);
+              if (body.domain === 'skills_and_memory') {
+                winSkillsPosts += 1;
+                if (winSkillsPosts === 1) {
+                  return { ok: false, conflictEnvelope: winConflictEnv } as unknown as T;
+                }
+                return { ok: true, revision: 4 } as unknown as T;
+              }
+              return { ok: true, revision: 1 } as unknown as T;
+            }
+            throw new Error(`Unexpected legacy path: ${req.method} ${req.path}`);
+          }
+        } as unknown as CloudHttpClient;
+        let updatedUnlockedSalt = '';
+        const emptySyncRes = await runLegacyDomainSync({
+          stateStore: emptyRemoteState,
+          httpClient: emptyRemoteHttp,
+          snapshotCtx: { orchestrator: r20Orch, providerVault: stillEmptyVault },
+          outbox: { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() },
+          getUnlockedE2ee: () => ({
+            passphrase: 'r21-legacy-pass',
+            key: r21Key.key,
+            kdfSaltBase64: r21Key.kdfSaltBase64,
+            keyFingerprint: r21Key.keyFingerprint
+          }),
+          setUnlockedE2ee: (next) => { updatedUnlockedSalt = next.kdfSaltBase64; },
+          setLastError: () => {},
+          buildStatusSnapshot: async () => ({ connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: true, hostRelayEnabled: false, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+        });
+        expect(stillEmptyVault.getVaultState()).toBe('uninitialized');
+        expect(emptyPushDomains).not.toContain('providers_and_models');
+        expect(emptySyncRes.syncedDomains).not.toContain('providers_and_models');
+        expect(updatedUnlockedSalt).toBe(winningSaltKey.kdfSaltBase64);
+        expect(emptyRemoteState.current.kdfSaltBase64).toBe(winningSaltKey.kdfSaltBase64);
+        expect(emptyRemoteState.current.keyFingerprint).toBe(winningSaltKey.keyFingerprint);
+
+        // 43h (R22 P1-3): Non-Native (`acp:claude-code`) agent `/compact` under `shareCrossEngineMemory: false` with Native fallback provider configured routes straight to deterministic compaction (zero Native LLM calls, compacts ONLY own ACP turns, never evicts when 0 own turns)
+        const acpIsoAgent = await r20Orch.createAgent({
+          projectId: r20Proj.projectId,
+          displayName: 'R22 ACP Iso Agent',
+          engineType: 'acp:claude-code',
+          modelId: 'acp:claude-code',
+          isolationMode: 'shared_tree'
+        });
+        const acpIsoReqs: InferenceRequest[] = [];
+        const r22AcpIsoHost = new AgentSessionHost({
+          orchestrator: r20Orch,
+          anchors: r20Anchors,
+          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+          resolveModel: () => r20PublicModel,
+          provider: {
+            family: 'openai-compat',
+            async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+              acpIsoReqs.push(req);
+              yield { type: 'text_delta', delta: 'should not be called' };
+              yield { type: 'done', stopReason: 'end_turn' };
+            }
+          },
+          getGeneralPreferences: () => ({
+            ...DEFAULT_GENERAL_USER_PREFERENCES,
+            shareCrossEngineMemory: false
+          })
+        });
+        try {
+          const acpSess = (r22AcpIsoHost as unknown as {
+            coord: { getOrCreateSession: (id: string) => AgentSessionState };
+          }).coord.getOrCreateSession(acpIsoAgent.agentId);
+          // Subcase A: Only Native turns exist -> 0 own ACP turns -> no-op, 0 LLM calls
+          acpSess.messages.push(
+            { id: 'iso-nat-u1', role: 'user', turnIndex: 1, createdAt: 10, originEngineType: 'native', blocks: [{ type: 'text', text: 'NATIVE_ISOLATED_TURN_R22' }] },
+            { id: 'iso-nat-a1', role: 'assistant', turnIndex: 1, createdAt: 11, originEngineType: 'native', blocks: [{ type: 'text', text: 'NATIVE_ISOLATED_REPLY_R22' }] }
+          );
+          const emptyAcpCompact = await r22AcpIsoHost.compactSession({
+            projectId: r20Proj.projectId,
+            agentId: acpIsoAgent.agentId
+          });
+          expect(emptyAcpCompact.compacted).toBe(false);
+          expect(acpIsoReqs).toHaveLength(0);
+
+          // Subcase B: Own `acp:claude-code` turn exists -> deterministic compaction runs on own turns only, 0 Native LLM calls!
+          acpSess.messages.push(
+            { id: 'iso-cl-u2', role: 'user', turnIndex: 2, createdAt: 20, originEngineType: 'acp:claude-code', blocks: [{ type: 'text', text: 'CLAUDE_OWN_TURN_R22' }] },
+            { id: 'iso-cl-a2', role: 'assistant', turnIndex: 2, createdAt: 21, originEngineType: 'acp:claude-code', blocks: [{ type: 'text', text: 'CLAUDE_OWN_REPLY_R22' }] }
+          );
+          const ownAcpCompact = await r22AcpIsoHost.compactSession({
+            projectId: r20Proj.projectId,
+            agentId: acpIsoAgent.agentId
+          });
+          expect(ownAcpCompact.compacted).toBe(true);
+          expect(acpIsoReqs).toHaveLength(0);
+          const acpEvents = r20Orch.store.listAgentEvents(r20Proj.projectId, acpIsoAgent.agentId);
+          const acpCompactEv = [...acpEvents].reverse().find((e) => e.payload.type === 'context.compacted');
+          const acpCompactJson = JSON.stringify(acpCompactEv?.payload ?? {});
+          expect(acpCompactJson).toContain('CLAUDE_OWN_TURN_R22');
+          expect(acpCompactJson).not.toContain('NATIVE_ISOLATED_TURN_R22');
+        } finally {
+          r22AcpIsoHost.close();
+        }
       } finally {
         r20Host.close();
         r20Orch.close();

@@ -128,7 +128,7 @@ export async function applyTier2ProjectionCompaction(params: {
     await params.deps.anchors.saveStateCard?.(params.projectId, params.sessionId, nextCard);
   }
 
-  if (newCoveredPrefixLen > 0 && lastCoveredMsg !== undefined) {
+  if (!params.disableSharedStateCard && newCoveredPrefixLen > 0 && lastCoveredMsg !== undefined) {
     params.projectionCache.set({
       sessionId: params.sessionId,
       effectiveContextLimit: params.model.effectiveContextLimit,
@@ -217,7 +217,9 @@ export async function* prepareTurnContextProjection(params: {
   );
 
   const clearanceScope = computeClearanceCacheScope(params.model.trustDomain, params.knowledgeAllowedTiers);
-  const cached = params.projectionCache.get(params.sessionId, params.model.effectiveContextLimit, clearanceScope);
+  const cached = params.disableSharedStateCard
+    ? undefined
+    : params.projectionCache.get(params.sessionId, params.model.effectiveContextLimit, clearanceScope);
   const cacheValid =
     cached !== undefined &&
     cached.coveredPrefixLen > 0 &&

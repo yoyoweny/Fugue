@@ -144,7 +144,12 @@ export async function runLegacyDomainSync(
     });
 
     if (!pushRes.ok && pushRes.conflictEnvelope) {
-      const conflictDecrypted = await decryptE2eeEnvelope({
+      const conflictDecrypted: {
+        payload: unknown;
+        key: Buffer;
+        kdfSaltBase64: string;
+        keyFingerprint: string;
+      } = await decryptE2eeEnvelope({
         envelope: pushRes.conflictEnvelope,
         passphrase: unlocked.passphrase,
         cachedKey: {
@@ -152,6 +157,13 @@ export async function runLegacyDomainSync(
           kdfSaltBase64: unlocked.kdfSaltBase64
         }
       });
+      unlocked = {
+        passphrase: unlocked.passphrase,
+        key: conflictDecrypted.key,
+        kdfSaltBase64: conflictDecrypted.kdfSaltBase64,
+        keyFingerprint: conflictDecrypted.keyFingerprint
+      };
+      ctx.setUnlockedE2ee(unlocked);
       await applyDomainSnapshot(ctx.snapshotCtx, domain, conflictDecrypted.payload);
       const mergedPayload = await captureDomainSnapshot(ctx.snapshotCtx, domain);
       const retryRev = pushRes.conflictEnvelope.revision + 1;

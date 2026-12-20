@@ -107,7 +107,7 @@ export async function compactAgentSession(
 
   let resolvedModel: ModelProfile | undefined;
   let resolvedProvider: ModelProviderAdapter | undefined;
-  if (deps.provider) {
+  if (deps.provider && (shareCrossEngineMemory || agent.engineType === 'native')) {
     try {
       const model = await deps.resolveModel(agent, deps.getFallbackModelId());
       const provider =

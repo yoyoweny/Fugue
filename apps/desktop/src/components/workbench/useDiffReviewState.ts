@@ -14,6 +14,7 @@ import type {
   WorkspaceRevertDiffHunkRpcResult
 } from '@fugue/protocol';
 import type { EffectiveLocale } from '../../i18n';
+import { ownRecordGet } from '../../state/helpers/preferences-storage';
 import { DIFF_UNDO_TOAST_DURATION_MS, type DiffUndoToastState } from '../../state/slices/types';
 import type { DiffCommentTarget, DiffInlineReviewComment } from './types';
 import { useDiffGitActions } from './useDiffGitActions';
@@ -232,7 +233,7 @@ export function useDiffReviewState({
         const hunks = entry.parsed?.hunks ?? [];
         if (onRevertDiffHunk && hunks.length > 0) {
           for (const hunk of [...hunks].reverse()) {
-            if (decisionsByKey[entry.cacheKey]?.[hunk.id] === 'reverted') continue;
+            if (ownRecordGet(ownRecordGet(decisionsByKey, entry.cacheKey), hunk.id) === 'reverted') continue;
             const res = await onRevertDiffHunk(entry.file.path, buildDiffHunkRevertInput(hunk));
             if (res.ok && machine) {
               machine.revertHunk(hunk.id);

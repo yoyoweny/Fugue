@@ -150,6 +150,10 @@ export function sanitizeMessagesForModelClearance(params: {
 
   const allowedLabel = params.allowedTiers.length > 0 ? params.allowedTiers.join(', ') : 'none';
   const redactedRunTurnIndices = new Map<number, AccessClearanceTier>();
+  const recordTurnTaint = (turnIndex: number, tier: AccessClearanceTier): void => {
+    const prev = redactedRunTurnIndices.get(turnIndex);
+    if (!prev || CLEARANCE_RANK[tier] > CLEARANCE_RANK[prev]) redactedRunTurnIndices.set(turnIndex, tier);
+  };
 
   const recordBlockedArtifact = (block: { content?: string; archivedArtifactPath?: string }, tier: AccessClearanceTier): void => {
     for (const artId of block.content ? extractArtifactIdsFromText(block.content) : []) {
@@ -172,27 +176,27 @@ export function sanitizeMessagesForModelClearance(params: {
           block.content, allowedSet, params.docClearances, params.lineageClearances
         );
         if (tier) {
-          redactedRunTurnIndices.set(msg.turnIndex, tier);
+          recordTurnTaint(msg.turnIndex, tier);
           recordBlockedArtifact(block, tier);
         }
       } else if (block.type === 'tool_call') {
         const tier = detectExceedingClearanceTier(
           JSON.stringify(block.args), allowedSet, params.docClearances, params.lineageClearances
         );
-        if (tier) redactedRunTurnIndices.set(msg.turnIndex, tier);
+        if (tier) recordTurnTaint(msg.turnIndex, tier);
       } else if (block.type === 'text') {
         const tier = detectExceedingClearanceTier(
           block.text, allowedSet, params.docClearances, params.lineageClearances
         );
         if (tier) {
-          redactedRunTurnIndices.set(msg.turnIndex, tier);
+          recordTurnTaint(msg.turnIndex, tier);
           recordBlockedArtifact({ content: block.text }, tier);
         }
       } else if (block.type === 'thinking') {
         const tier = detectExceedingClearanceTier(
           block.thinking, allowedSet, params.docClearances, params.lineageClearances
         );
-        if (tier) redactedRunTurnIndices.set(msg.turnIndex, tier);
+        if (tier) recordTurnTaint(msg.turnIndex, tier);
       }
     }
   }
@@ -229,9 +233,8 @@ export function sanitizeMessagesForModelClearance(params: {
           detectExceedingClearanceTier(
             block.content, allowedSet, params.docClearances, params.lineageClearances
           ) ??
-          (block.toolName.startsWith('kb_') || block.toolName === 'recall_session_history'
-            ? (redactedRunTurnIndices.get(msg.turnIndex) ?? activeTaintedTier)
-            : redactedRunTurnIndices.get(msg.turnIndex));
+          redactedRunTurnIndices.get(msg.turnIndex) ??
+          activeTaintedTier;
         if (exceeded) {
           escalateTaint(exceeded);
           recordBlockedArtifact(block, exceeded);

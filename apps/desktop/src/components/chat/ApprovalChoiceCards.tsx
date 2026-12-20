@@ -14,6 +14,7 @@ import type {
   ProjectWorkspace
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
+import { ownRecordGet } from '../../state/helpers/preferences-storage';
 import type { PendingToolApproval } from '../../state/workbench-types';
 import { resolveInteractionScopedKey } from '../../state/store-helpers';
 import {
@@ -111,9 +112,9 @@ export function ApprovalCardsList({
 
   const key = resolveInteractionScopedKey(approval);
   const feedbackId = `approval-feedback-${key}`;
-  const feedbackValue = feedbackByKey[key] ?? '';
-  const argsOpen = Boolean(argsOpenByKey[key]);
-  const noteOpen = Boolean(noteOpenByKey[key]);
+  const feedbackValue = ownRecordGet(feedbackByKey, key) ?? '';
+  const argsOpen = Boolean(ownRecordGet(argsOpenByKey, key));
+  const noteOpen = Boolean(ownRecordGet(noteOpenByKey, key));
   const lookupAgents = allAgents && allAgents.length > 0 ? allAgents : projectAgents;
   const requesterMeta = resolveApprovalRequesterMeta(
     approval,

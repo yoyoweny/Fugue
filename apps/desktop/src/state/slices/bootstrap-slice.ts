@@ -14,7 +14,8 @@ import { defaultKbEmbeddingResult } from '../helpers/interaction-and-utils';
 import {
   cloneGeneralPreferences,
   clonePermissionPolicy,
-  mergeReasoningEffortsFromAgents
+  mergeReasoningEffortsFromAgents,
+  setOwnRecordValue
 } from '../helpers/preferences-storage';
 import { syncDesktopDiagnosticsEnabled } from '../../services/desktop-diagnostics';
 import {
@@ -171,7 +172,7 @@ export async function hydrateLiveSession(
       const seq = project.lastEventSeq;
       if (typeof seq === 'number' && Number.isFinite(seq) && seq > 0) {
         const cleanSeq = Math.floor(seq);
-        seededProjectCursors[project.projectId] = cleanSeq;
+        setOwnRecordValue(seededProjectCursors, project.projectId, cleanSeq);
         const prevSeq = ctx.latestSeqByProject.get(project.projectId) ?? 0;
         if (cleanSeq > prevSeq) {
           ctx.latestSeqByProject.set(project.projectId, cleanSeq);

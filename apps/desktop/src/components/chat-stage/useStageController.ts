@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { ChatFileAttachment, ChatImageAttachment } from '@fugue/protocol';
 import { getMessages } from '../../i18n';
+import { ownRecordGet } from '../../state/helpers/preferences-storage';
 import type { ArtifactPreviewLanguage } from '../../state/workbench-types';
 import {
   dedupeDiffCards,
@@ -163,7 +164,7 @@ export function useStageController({
   );
   const isWorking = activeAgent?.lifecycleState === 'WORKING';
   const isAwaitingApproval = activeAgent?.lifecycleState === 'AWAITING_APPROVAL';
-  const isSendBlocked = Boolean(submittingByKey[composerKey]);
+  const isSendBlocked = Boolean(ownRecordGet(submittingByKey, composerKey));
   const isComposerLocked = Boolean(isWorking || isSendBlocked);
 
   useEffect(() => {

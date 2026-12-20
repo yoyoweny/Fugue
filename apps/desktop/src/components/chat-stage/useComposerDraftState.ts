@@ -7,6 +7,7 @@ import type {
   SessionExtractFileAttachmentRpcResult
 } from '@fugue/protocol';
 import { pickChatAttachments } from '../../services/desktop-bridge';
+import { ownRecordGet, setOwnRecordValue } from '../../state/helpers/preferences-storage';
 import { inferFormatFromFileName } from '../../state/store-helpers';
 import type { NewChatDraftState, PersistedUnsentAttachments } from '../../state/workbench-store';
 import {
@@ -80,16 +81,16 @@ export function useComposerDraftState({
     if (persistedAttachmentsByKey) {
       for (const [k, v] of Object.entries(persistedAttachmentsByKey)) {
         if (v.files && v.files.length > 0) {
-          seed[k] = v.files;
+          setOwnRecordValue(seed, k, v.files);
         }
       }
     }
     return seed;
   });
 
-  const draft = draftsByKey[composerKey] ?? '';
-  const attachments = attachmentsByKey[composerKey] ?? [];
-  const fileAttachments = fileAttachmentsByKey[composerKey] ?? [];
+  const draft = ownRecordGet(draftsByKey, composerKey) ?? '';
+  const attachments = ownRecordGet(attachmentsByKey, composerKey) ?? [];
+  const fileAttachments = ownRecordGet(fileAttachmentsByKey, composerKey) ?? [];
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -102,10 +103,10 @@ export function useComposerDraftState({
     if (!persistedDraftsByKey) {
       return;
     }
-    const persisted = persistedDraftsByKey[composerKey];
-    if (persisted && !(composerKey in draftsByKey)) {
+    const persisted = ownRecordGet(persistedDraftsByKey, composerKey);
+    if (persisted && !Object.hasOwn(draftsByKey, composerKey)) {
       setDraftsByKey((prev) =>
-        composerKey in prev ? prev : { ...prev, [composerKey]: persisted }
+        Object.hasOwn(prev, composerKey) ? prev : { ...prev, [composerKey]: persisted }
       );
     }
   }, [composerKey, draftsByKey, persistedDraftsByKey]);
@@ -114,18 +115,18 @@ export function useComposerDraftState({
     if (!persistedAttachmentsByKey) {
       return;
     }
-    const persisted = persistedAttachmentsByKey[composerKey];
+    const persisted = ownRecordGet(persistedAttachmentsByKey, composerKey);
     if (!persisted) {
       return;
     }
-    if (persisted.images && persisted.images.length > 0 && !(composerKey in attachmentsByKey)) {
+    if (persisted.images && persisted.images.length > 0 && !Object.hasOwn(attachmentsByKey, composerKey)) {
       setAttachmentsByKey((prev) =>
-        composerKey in prev ? prev : { ...prev, [composerKey]: persisted.images! }
+        Object.hasOwn(prev, composerKey) ? prev : { ...prev, [composerKey]: persisted.images! }
       );
     }
-    if (persisted.files && persisted.files.length > 0 && !(composerKey in fileAttachmentsByKey)) {
+    if (persisted.files && persisted.files.length > 0 && !Object.hasOwn(fileAttachmentsByKey, composerKey)) {
       setFileAttachmentsByKey((prev) =>
-        composerKey in prev ? prev : { ...prev, [composerKey]: persisted.files! }
+        Object.hasOwn(prev, composerKey) ? prev : { ...prev, [composerKey]: persisted.files! }
       );
     }
   }, [attachmentsByKey, composerKey, fileAttachmentsByKey, persistedAttachmentsByKey]);

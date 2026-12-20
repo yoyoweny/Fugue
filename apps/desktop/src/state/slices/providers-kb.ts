@@ -8,7 +8,7 @@ import type {
   KnowledgeDocumentMeta
 } from '@fugue/protocol';
 import { defaultKbEmbeddingResult } from '../helpers/interaction-and-utils';
-import { omitRecordKey } from '../helpers/preferences-storage';
+import { omitRecordKey, ownRecordGet, withOwnRecordValue } from '../helpers/preferences-storage';
 import type { KnowledgeDocumentExcerpt } from '../workbench-types';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID } from './types';
@@ -125,7 +125,7 @@ export async function loadCitationExcerpt(
   endLine: number
 ): Promise<KnowledgeDocumentExcerpt | undefined> {
   const state = ctx.getState();
-  const cached = state.kbExcerpts[docId];
+  const cached = ownRecordGet(state.kbExcerpts, docId);
   if (cached && cached.lines.length > 0) {
     return cached;
   }
@@ -200,10 +200,7 @@ export async function loadCitationExcerpt(
     const resolvedExcerpt = excerpt;
     ctx.setState((prev) => ({
       ...prev,
-      kbExcerpts: {
-        ...prev.kbExcerpts,
-        [docId]: resolvedExcerpt
-      }
+      kbExcerpts: withOwnRecordValue(prev.kbExcerpts, docId, resolvedExcerpt)
     }));
   }
 

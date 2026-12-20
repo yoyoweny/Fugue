@@ -32,10 +32,13 @@ import {
 import { EngineSwitcherRightPane } from './components/chat/composer/EngineSwitcherRightPane';
 import { UnifiedEngineSwitcher } from './components/chat/composer/UnifiedEngineSwitcher';
 import { ChatStage } from './components/ChatStage';
+import { CitationDialog } from './components/CitationDialog';
 import { EmbeddingConfigSection } from './components/knowledge/EmbeddingConfigSection';
 import { AcpEngineDetail } from './components/settings/providers/AcpEngineDetail';
 import { getActionableAcpHint } from './components/settings/providers/acp-health';
+import { mergeProviderModelsList } from './components/settings/providers/model-helpers';
 import { ProvidersSettingsPanel } from './components/settings/ProvidersSettingsPanel';
+import { SwarmCockpit } from './components/SwarmCockpit';
 import { VaultStatusBanner } from './components/settings/providers/VaultStatusBanner';
 import { SettingsDialog } from './components/SettingsDialog';
 import { BUILT_IN_ACP_PRESETS } from './components/settings/shared';
@@ -3603,5 +3606,125 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(Object.getPrototypeOf(reconciledSnap.workbenchTabsByAgent)).toBe(Object.prototype);
     expect(ownRecordGet(reconciledSnap.workbenchTabsByAgent, '__proto__')?.[0]?.id).toBe('tab-1');
     expect(ownRecordGet(reconciledSnap.scrollTopByAgent, '__proto__')).toBe(120);
+
+    // 19. R22 P1-1 + P1-2 + P2-4: `CitationDialog`, `loadCitationExcerpt`, `projectMemoryByProjectId`, `SwarmCockpit`/`workerMessagesByAgent`, and `fetchedModelsByAccount` (`mergeProviderModelsList` & `updateModelConfig`) survive `'constructor'` / `'toString'` / `'__proto__'` with zero crash or prototype pollution!
+    // 19a. P1-1: Real `<CitationDialog>` with `docId = 'constructor'` and empty `excerpts: {}` renders fallback cleanly (does NOT read `Object.prototype.constructor` and crash on `.lines.map`)
+    const ctorCitationEl = (() => {
+      const prevH = reactInternals!.H;
+      reactInternals!.H = {
+        useState: (initial: unknown) => [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}],
+        useEffect: () => {}
+      };
+      try {
+        return CitationDialog({
+          locale: 'en',
+          citation: { docId: 'constructor', startLine: 1, endLine: 3 },
+          documents: [],
+          excerpts: {},
+          onClose: vi.fn()
+        });
+      } finally {
+        reactInternals!.H = prevH;
+      }
+    })();
+    expect(isValidElement(ctorCitationEl)).toBe(true);
+    expect(renderToStaticMarkup((ctorCitationEl as ReactElement<{ headerExtra?: ReactNode }>).props.headerExtra)).toContain(
+      'constructor#L1-L3'
+    );
+    expect(renderToStaticMarkup((ctorCitationEl as ReactElement<{ children?: ReactNode }>).props.children)).not.toContain(
+      'function Object'
+    );
+
+    const r22Store = new WorkbenchStore();
+    expect(await r22Store.loadCitationExcerpt('constructor', 1, 2)).toBeUndefined();
+    expect(await r22Store.loadCitationExcerpt('toString', 1, 2)).toBeUndefined();
+
+    // 19b. P1-2: `loadSkills` & `updateMemory` with `projectId = 'constructor'` / `'__proto__'` safely read/write `projectMemoryByProjectId`
+    const ctorSkills = await r22Store.loadSkills('constructor');
+    expect(ctorSkills?.projectMemory).toBe('');
+    const appendedMem = await r22Store.updateMemory({
+      scope: 'project',
+      projectId: 'constructor',
+      appendRule: 'Always validate own keys'
+    });
+    expect(appendedMem?.content).toContain('Always validate own keys');
+    expect(ownRecordGet(r22Store.getSnapshot().projectMemoryByProjectId, 'constructor')).toContain(
+      'Always validate own keys'
+    );
+    await r22Store.updateMemory({
+      scope: 'project',
+      projectId: '__proto__',
+      content: 'Safe proto project memory'
+    });
+    expect(Object.getPrototypeOf(r22Store.getSnapshot().projectMemoryByProjectId)).toBe(Object.prototype);
+    expect(ownRecordGet(r22Store.getSnapshot().projectMemoryByProjectId, '__proto__')).toBe(
+      'Safe proto project memory'
+    );
+
+    // 19c. P1-2: `mergeProviderModelsList` & `updateModelConfig` with `providerId = 'constructor'` and empty `fetchedModelsByAccount: {}`
+    const mergedCtorModels = mergeProviderModelsList({
+      activePreset: {
+        id: 'constructor',
+        label: 'Constructor Preset',
+        family: 'openai-compat',
+        dialect: 'openai-standard',
+        defaultBaseUrl: 'https://example.test/v1',
+        keyPlaceholder: 'sk-...'
+      } as unknown as Parameters<typeof mergeProviderModelsList>[0]['activePreset'],
+      fetchedModelsByAccount: {},
+      fetchedModelsByProvider: {},
+      configuredModels: [],
+      activeBaseUrlValue: 'https://example.test/v1'
+    });
+    expect(mergedCtorModels).toEqual([]);
+    await r22Store.updateModelConfig({
+      modelId: 'ctor-model',
+      displayName: 'Ctor Model',
+      provider: 'openai-compat',
+      providerId: 'constructor',
+      enabled: true
+    });
+    expect(r22Store.getSnapshot().configuredModels.some((m) => m.modelId === 'ctor-model')).toBe(true);
+
+    // 19d. P1-2: `SwarmCockpit` & `loadSwarmWorkerMessages` with `workerAgentId = 'constructor'` / `'toString'`
+    expect(await r22Store.loadSwarmWorkerMessages('constructor')).toEqual([]);
+    expect(await r22Store.loadSwarmWorkerMessages('toString')).toEqual([]);
+    const swarmCtorHtml = renderToStaticMarkup(
+      createElement(SwarmCockpit, {
+        locale: 'en',
+        swarmSession: {
+          swarmId: 'sw-ctor',
+          groupId: 'grp-ctor',
+          projectId: GENERAL_PROJECT_ID,
+          coordinatorAgentId: 'constructor',
+          title: 'Ctor Swarm',
+          goal: 'Check worker lookup',
+          status: 'active',
+          maxWorkers: 2,
+          workers: [
+            {
+              agentId: 'constructor',
+              name: 'Worker',
+              roleDirective: 'Verify',
+              modelId: 'gpt-5',
+              state: 'working',
+              workspaceMode: 'inherit',
+              tokensUsed: 0,
+              turnsCompleted: 0
+            }
+          ],
+          boardMessages: [],
+          createdAt: 1,
+          updatedAt: 2
+        },
+        workerMessagesByAgent: {},
+        onRefreshSwarm: vi.fn().mockResolvedValue(undefined),
+        onStopSwarm: vi.fn().mockResolvedValue(undefined),
+        onLoadWorkerMessages: vi.fn().mockResolvedValue([]),
+        onOpenCitation: vi.fn()
+      })
+    );
+    expect(swarmCtorHtml).toContain('Ctor Swarm');
+    r22Store.dispose();
   });
 });
