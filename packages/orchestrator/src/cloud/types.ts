@@ -200,6 +200,8 @@ export interface CloudConnectorOptions {
   getDeviceEngines?: () => Promise<CloudDeviceEngineCapability[]> | CloudDeviceEngineCapability[];
   /** Supplies live active run count advertised in `relay.hello`. */
   getActiveRunCount?: () => number;
+  /** Returns true when a local agent has an active in-flight run (including pre-persist before WORKING). */
+  isAgentRunActive?: (agentId: string) => boolean;
   /** Supplies zero-account LAN direct pairing coordinates (`fugue://lan?...`) when gateway is listening. */
   getLanPairingInfo?: (deviceName: string) => CloudLanPairingInfo | undefined;
   /** Executes incoming `relay.rpc_request` frames against local `gateway` RPC handlers. */

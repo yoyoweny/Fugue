@@ -76,7 +76,7 @@ export function resolveConfiguredEmbeddingProvider(
   };
 
   if (config.mode === 'hash') {
-    return buildHashFallback(true, 'Local zero-dependency hash projection.');
+    return buildHashFallback(true, 'Local lightweight offline vector index.');
   }
 
   const buildOpenAiCompat = (
@@ -104,7 +104,7 @@ export function resolveConfiguredEmbeddingProvider(
     if (!apiKey && !allowKeyless) {
       return buildHashFallback(
         false,
-        `Missing API key for OpenAI-compatible embedding endpoint (${baseUrl}); using local hash fallback.`
+        `Missing API key for OpenAI-compatible embedding endpoint (${baseUrl}); using local offline vectors.`
       );
     }
 
@@ -151,7 +151,7 @@ export function resolveConfiguredEmbeddingProvider(
     if (!apiKey) {
       return buildHashFallback(
         false,
-        'Missing Google Gemini API key for embeddings; using local hash fallback.'
+        'Missing Google Gemini API key for embeddings; using local offline vectors.'
       );
     }
 
@@ -222,7 +222,7 @@ export function resolveConfiguredEmbeddingProvider(
 
   return buildHashFallback(
     true,
-    'Auto mode using local hash projection (configure OpenAI-compatible or Gemini for neural embeddings).'
+    'Auto mode using local offline vectors (configure OpenAI-compatible or Gemini for neural embeddings).'
   );
 }
 

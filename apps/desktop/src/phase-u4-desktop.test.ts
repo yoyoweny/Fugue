@@ -1804,4 +1804,104 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     );
     expect(reconstructorSrc).not.toContain('Automatic fallback from');
   });
+
+  it('R5 P1-1/P1-2/P1-5 + P2-2/P2-4: renders clean EmbeddingConfigSection default auto status, strips [BRIDGE_FALLBACK:...] on failed bridge stream, honors explicit ACP healthStatus & semver 0.401.0, preserves minimal/xhigh draft effort, and removes Demo Mode strings', () => {
+    // 1. P1-2: EmbeddingConfigSection rendered with real default `auto` embeddingStatus.detail has zero `projection`/`fallback`
+    const embedHtml = renderToStaticMarkup(
+      createElement(EmbeddingConfigSection, {
+        locale: 'en',
+        embeddingConfig: { mode: 'auto' },
+        embeddingStatus: {
+          activeMode: 'hash',
+          modelId: 'hash-v1',
+          dimensions: 256,
+          configured: true,
+          detail:
+            'Auto mode using local offline vectors (configure OpenAI-compatible or Gemini for neural embeddings).'
+        },
+        providerAccounts: [],
+        onUpdateEmbeddingConfig: vi.fn().mockResolvedValue(undefined)
+      })
+    );
+    expect(embedHtml.toLowerCase()).not.toContain('projection');
+    expect(embedHtml.toLowerCase()).not.toContain('fallback');
+
+    // 2. P1-2: stream-run-handlers defensively strips `[BRIDGE_FALLBACK:...]` from failed bridge `run.finished`
+    const store = new WorkbenchStore();
+    const internal = store as unknown as {
+      setState: (
+        updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>
+      ) => void;
+      ingestEnvelope: (envelope: unknown) => void;
+    };
+    const brAgent: AgentInstanceSummary = {
+      agentId: 'ag-br-r5',
+      projectId: GENERAL_PROJECT_ID,
+      displayName: 'Codex',
+      engineType: 'acp:codex',
+      modelId: 'gpt-5-codex',
+      isolationMode: 'shared_tree',
+      lifecycleState: 'WORKING',
+      createdAt: 100
+    };
+    internal.setState((prev) => ({
+      ...prev,
+      agents: [brAgent],
+      activeAgentId: brAgent.agentId
+    }));
+    internal.ingestEnvelope({
+      seq: 1,
+      timestamp: 500,
+      projectId: GENERAL_PROJECT_ID,
+      agentId: brAgent.agentId,
+      runId: 'run-br-fail-r5',
+      payload: {
+        type: 'run.finished',
+        status: 'failed',
+        totalUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        error: '[BRIDGE_FALLBACK:quota_exhausted] Codex CLI weekly limit reached'
+      }
+    });
+    const errMsg = store.getSnapshot().messages.find((m) => m.kind === 'error');
+    expect(errMsg?.text).toBe('Codex CLI weekly limit reached');
+    expect(errMsg?.text).not.toMatch(/BRIDGE_FALLBACK|bridge/i);
+    expect(store.getSnapshot().statusBanner).not.toMatch(/BRIDGE_FALLBACK|bridge/i);
+    store.dispose();
+
+    // 3. P1-1: `deriveAcpAgentHealth` honors explicit `healthStatus`, catches `requires authentication`, and ignores semver `0.401.0`
+    const explicitAuth = makeAcpAgents({
+      codex: { enabled: true, available: false, healthStatus: 'auth_required', detail: 'Custom message' }
+    }).find((a) => a.id === 'codex')!;
+    expect(deriveAcpAgentHealth(explicitAuth).status).toBe('auth_required');
+
+    const explicitMissing = makeAcpAgents({
+      codex: { enabled: false, available: false, healthStatus: 'missing_binary', detail: '' }
+    }).find((a) => a.id === 'codex')!;
+    expect(deriveAcpAgentHealth(explicitMissing).status).toBe('missing_binary');
+
+    const fallbackRequiresAuth = makeAcpAgents({
+      codex: { enabled: true, available: false, detail: 'Codex requires authentication: please log in' }
+    }).find((a) => a.id === 'codex')!;
+    expect(deriveAcpAgentHealth(fallbackRequiresAuth).status).toBe('auth_required');
+
+    const semverNotAuth = makeAcpAgents({
+      codex: { enabled: true, available: false, detail: 'codex 0.401.0 exited unexpectedly' }
+    }).find((a) => a.id === 'codex')!;
+    expect(deriveAcpAgentHealth(semverNotAuth).status).toBe('error');
+
+    // 4. P2-2: `sanitizeDraftState` preserves `minimal` and `xhigh` reasoningEffort
+    expect(
+      sanitizeDraftState({ engineType: 'native', modelId: 'gpt-5', reasoningEffort: 'minimal' })?.reasoningEffort
+    ).toBe('minimal');
+    expect(
+      sanitizeDraftState({ engineType: 'native', modelId: 'gpt-5', reasoningEffort: 'xhigh' })?.reasoningEffort
+    ).toBe('xhigh');
+
+    // 5. P2-4 + P1-2: Source sweep verifies zero `Demo Mode` / `OpenCode bridge` / `Codex bridge timed out`
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    expect(readFileSync(resolve(srcRoot, 'state/slices/projects-workspace-ops.ts'), 'utf8')).not.toContain('Demo Mode');
+    expect(readFileSync(resolve(srcRoot, 'state/slices/ui-search-and-context.ts'), 'utf8')).not.toContain('Demo Mode');
+    expect(readFileSync(resolve(srcRoot, '../../../packages/bridges/src/codex/bridge.ts'), 'utf8')).not.toContain('Codex bridge timed out');
+    expect(readFileSync(resolve(srcRoot, '../../../packages/bridges/src/opencode/bridge.ts'), 'utf8')).not.toContain('OpenCode bridge');
+  });
 });

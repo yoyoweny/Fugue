@@ -1,8 +1,14 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AcpBridge, CodexBridge, type BridgeDispatchParams } from '@fugue/bridges';
+import {
+  AcpBridge,
+  AcpProcessPool,
+  CodexBridge,
+  diagnoseAcpAgentHealth,
+  type BridgeDispatchParams
+} from '@fugue/bridges';
 import { MAX_STATE_CARD_UTF8_BYTES, utf8ByteLength } from '@fugue/client-core';
 import { buildUserContentBlocks, cloneMessagesSnapshot } from '@fugue/core';
 import {
@@ -35,9 +41,14 @@ import {
 import { observeLocalStandaloneConversationEvent } from './cloud/delta-event-observer.js';
 import { enqueueLocalStateDiffs, type DeltaOutboxBuffers } from './cloud/delta-local-diff.js';
 import { decryptAndApplyDeltaBatch } from './cloud/delta-transport.js';
-import { deriveE2eeKey, encryptE2eeEnvelope } from './cloud/e2ee-helpers.js';
+import {
+  deriveE2eeKey,
+  encryptE2eeEnvelope,
+  stripCanonicalMessagesForSync
+} from './cloud/e2ee-helpers.js';
 import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
 import { CloudStateStore } from './cloud/state-store.js';
+import { resolveConfiguredEmbeddingProvider } from './daemon/embedding-resolver.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
 import { persistAgentAcpConfigOptions } from './rpc/project-worktree-rpc.js';
 import { RuntimeSettingsStore } from './runtime-config.js';
@@ -1124,7 +1135,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       const metaEnvelope = encryptE2eeEnvelope({
         payload: {
           conversationId: conv.agentId,
-          displayName: 'Clearance & Order Audit',
+          title: 'Clearance & Order Audit',
           engineType: 'acp:codex',
           modelId: 'gpt-5.3-codex',
           createdAtMs: 1_000,
@@ -1192,6 +1203,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         []
       );
       expect(storeB.getAgent(conv.agentId)?.engineType).toBe('acp:codex');
+      expect(storeB.getAgent(conv.agentId)?.displayName).toBe('Clearance & Order Audit');
       expect(storeB.getAgentPlan(conv.agentId)?.steps.length).toBeGreaterThan(0);
 
       // P1-5: Live observer propagates handoffSummary on run.finished & stages plan.updated
@@ -1882,7 +1894,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
     expect(childPathKeys).toEqual(['Path']);
     expect(childEnv.Path).toBe('/win/override/bin');
 
-    // 3. P1-1a: Production `shouldDiagnose === false` recovery (NO custom acpDiagnoseHealthImpl) clears stale detail & disables cleanly
+    // 3. P1-1a: Custom acpBridgeFactory (`preferDiagnoseHealth = false`) recovery clears stale detail & disables cleanly
     let prodBridgeHealthy = false;
     const dataDirProdRec = await makeTempDir('fugue-u4-r3-prod-rec-');
     const daemonProd = await startLocalDaemonFromEnv(
@@ -3228,6 +3240,470 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         orch.store.listAgentMessages(handoffAgent.agentId).find((m) => m.id === 'a-n2-tool')?.handoffSummary?.handoffMode
       ).toBe('full_projection');
     } finally {
+      orch.close();
+    }
+  });
+
+  it('R5 P0-1..P0-3 + P1-1..P1-5 + P2-1/P2-3: enforces recall artifact whitelist/suffix/post-read clearance, legacy collision & malformed resilience, full ACP eviction on shareMemory=false, explicit healthStatus & 0.401.0 semver, pre-persist/AWAITING_APPROVAL sync guard, multi-step handoff sync, and probeGeneration race protection', async () => {
+    // 1. P1-1: `diagnoseAcpAgentHealth` does NOT misclassify `0.401.0` semver on exitCode 0 as auth_required
+    const semverDiag = await diagnoseAcpAgentHealth(
+      { presetId: 'codex', displayName: 'Codex', command: 'codex' },
+      {
+        probe: true,
+        isExecutable: (p) => p === '/synthetic/bin/codex',
+        env: { PATH: '/synthetic/bin' },
+        runProbe: async () => ({ exitCode: 0, stdout: 'codex 0.401.0\n', stderr: '' })
+      }
+    );
+    expect(semverDiag.status).toBe('available');
+
+    // 2. P1-1 + P2-1: Production default `preferDiagnoseHealth = true` (NO custom factory/diagnoser) + explicit `healthStatus` + slow-probe generation guard
+    const dirDefaultProd = await makeTempDir('fugue-u4-r5-prod-default-');
+    const daemonDefaultProd = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dirDefaultProd, FUGUE_DISABLE_LAN_PAIRING: '1' },
+      { emitBeaconToStdout: false }
+    );
+    daemonsToShutdown.push(daemonDefaultProd);
+    const rpcDefaultProd = makeRpcCaller(daemonDefaultProd);
+    const missingReal = await rpcDefaultProd<{ agent: AcpAgentDescriptor }>('acp.configureAgent', {
+      id: 'codex',
+      presetId: 'codex',
+      enabled: true,
+      command: 'definitely-nonexistent-codex-r5-binary',
+      probeNow: true
+    });
+    expect(missingReal.agent.available).toBe(false);
+    expect(missingReal.agent.healthStatus).toBe('missing_binary');
+
+    // Slow probe generation race guard (P2-1): concurrent `configureAgent` invalidates stale in-flight probe write-back
+    let releaseSlowProbe!: () => void;
+    const slowProbeGate = new Promise<void>((r) => {
+      releaseSlowProbe = r;
+    });
+    let probeCallCount = 0;
+    const dirGenRace = await makeTempDir('fugue-u4-r5-gen-race-');
+    const daemonGen = await startLocalDaemonFromEnv(
+      { FUGUE_DATA_DIR: dirGenRace, FUGUE_DISABLE_LAN_PAIRING: '1' },
+      {
+        emitBeaconToStdout: false,
+        acpDiagnoseHealthImpl: async (agent) => {
+          const presetId = typeof agent === 'string' ? agent : (agent.presetId ?? 'custom');
+          if (presetId === 'codex') {
+            probeCallCount += 1;
+            if (probeCallCount === 1) {
+              await slowProbeGate;
+              return { presetId: 'codex', displayName: 'Codex', command: 'codex', status: 'auth_required', detail: 'stale slow probe' };
+            }
+            return { presetId: 'codex', displayName: 'Codex', command: 'codex', status: 'available', detail: '' };
+          }
+          return { presetId, displayName: presetId, command: presetId, status: 'missing_binary', detail: 'not found' };
+        },
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {})
+      }
+    );
+    daemonsToShutdown.push(daemonGen);
+    const rpcGen = makeRpcCaller(daemonGen);
+    await rpcGen('acp.configureAgent', { id: 'codex', presetId: 'codex', enabled: true, probeNow: false });
+    const slowListPromise = rpcGen<{ agents: AcpAgentDescriptor[] }>('acp.listAgents', { probeNow: true });
+    await new Promise((r) => setTimeout(r, 15));
+    // User concurrently reconfigures codex while slow probe #1 is still in flight
+    const freshCfg = await rpcGen<{ agent: AcpAgentDescriptor }>('acp.configureAgent', {
+      id: 'codex',
+      presetId: 'codex',
+      enabled: true,
+      defaultModel: 'gpt-5.4-codex',
+      probeNow: true
+    });
+    expect(freshCfg.agent.available).toBe(true);
+    expect(freshCfg.agent.healthStatus).toBe('ready');
+    releaseSlowProbe();
+    await slowListPromise;
+    const afterSlowList = await rpcGen<{ agents: AcpAgentDescriptor[] }>('acp.listAgents', { probeNow: false });
+    const finalCodex = afterSlowList.agents.find((a) => a.id === 'codex');
+    expect(finalCodex?.available).toBe(true);
+    expect(finalCodex?.healthStatus).toBe('ready');
+    expect(finalCodex?.detail).toBeUndefined();
+
+    // 3. P1-2: `resolveConfiguredEmbeddingProvider({ mode: 'auto' })` emits zero `projection`/`fallback` engineering jargon
+    const autoEmbed = resolveConfiguredEmbeddingProvider({ mode: 'auto' }, { env: {} });
+    expect(autoEmbed.status.detail).toBeTruthy();
+    expect((autoEmbed.status.detail ?? '').toLowerCase()).not.toContain('projection');
+    expect((autoEmbed.status.detail ?? '').toLowerCase()).not.toContain('fallback');
+
+    // 4. P1-4: `stripCanonicalMessagesForSync` preserves `handoffSummary` across multi-step Native tool turns
+    const strippedMulti = stripCanonicalMessagesForSync([
+      { id: 'u-m1', role: 'user', turnIndex: 2, createdAt: 100, blocks: [{ type: 'text', text: 'Run tool' }] },
+      {
+        id: 'a-m1-tool',
+        role: 'assistant',
+        turnIndex: 2,
+        createdAt: 101,
+        originEngineType: 'native',
+        originModelId: 'gpt-4.1',
+        handoffSummary: { syncedTurnCount: 3, fromEngineType: 'acp:codex', handoffMode: 'full_projection' },
+        blocks: [{ type: 'tool_call', callId: 'c1', toolName: 'read_file', args: { path: 'a.ts' } }]
+      },
+      {
+        id: 't-m1',
+        role: 'tool',
+        turnIndex: 2,
+        createdAt: 102,
+        blocks: [{ type: 'tool_result', callId: 'c1', toolName: 'read_file', content: 'ok', isError: false }]
+      },
+      {
+        id: 'a-m1-final',
+        role: 'assistant',
+        turnIndex: 2,
+        createdAt: 103,
+        originEngineType: 'native',
+        originModelId: 'gpt-4.1',
+        blocks: [{ type: 'text', text: 'Final tool answer' }]
+      }
+    ]);
+    const syncedFinalAssistant = strippedMulti.find((e) => e.messageId === 'a-m1-final');
+    expect(syncedFinalAssistant?.handoffSummary).toEqual({
+      syncedTurnCount: 3,
+      fromEngineType: 'acp:codex',
+      handoffMode: 'full_projection'
+    });
+
+    // 5. P0-3: Turning `shareCrossEngineMemory` true -> false evicts ALL warm ACP processes (including memoryMcpMounted === false!)
+    const poolR5 = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
+    let evictedCount = 0;
+    (poolR5 as unknown as { evictWhere: (pred: (entry: { memoryMcpMounted?: boolean }) => boolean) => Promise<void> }).evictWhere = async (pred) => {
+      const syntheticWarmEntries = [
+        { memoryMcpMounted: true },
+        { memoryMcpMounted: false }
+      ];
+      for (const e of syntheticWarmEntries) {
+        if (pred(e)) evictedCount += 1;
+      }
+    };
+    const dirR5 = await makeTempDir('fugue-u4-r5-core-');
+    const orch = new LocalWorkspaceOrchestrator({ dbPath: join(dirR5, 'r5.db') });
+    const anchors = new FileTier0AnchorStore(join(dirR5, 'anchors'));
+    const vault = new LocalProviderVault({ dataDir: join(dirR5, 'vault') });
+    const cloudState = new CloudStateStore(join(dirR5, 'cloud.json'), 'https://cloud.fugue.dev', () => Date.now());
+    cloudState.current.deviceId = 'dev-r5-a';
+    const hostEvict = new AgentSessionHost({
+      orchestrator: orch,
+      acpProcessPool: poolR5,
+      enableBridgeFallbackToNative: false
+    });
+    try {
+      await hostEvict.invalidateShareCrossEngineMemory();
+      expect(evictedCount).toBe(2);
+
+      // 6. P1-2: Bridge failed `run.finished` without backup model strips `[BRIDGE_FALLBACK:quota_exhausted]`
+      await orch.ensureGeneralWorkspace(join(dirR5, 'general'));
+      hostEvict.registerBridge({
+        engineType: 'acp:codex',
+        capabilities: {
+          supportsInteractiveApproval: true,
+          supportsSessionHistory: false,
+          supportsMidRunModelSwitch: true,
+          supportsTokenUsage: true
+        },
+        async isAvailable() {
+          return true;
+        },
+        async *dispatchPrompt(params): AsyncIterable<EventEnvelope> {
+          yield {
+            seq: 1,
+            timestamp: Date.now(),
+            projectId: params.projectId,
+            agentId: params.agentId,
+            runId: params.runId,
+            payload: {
+              type: 'run.finished',
+              status: 'failed',
+              totalUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+              error: '[BRIDGE_FALLBACK:quota_exhausted] Codex CLI weekly limit reached'
+            }
+          };
+        }
+      });
+      const brErrAgent = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Bridge Error Strip',
+        engineType: 'acp:codex',
+        modelId: 'gpt-5-codex'
+      });
+      const brErrRun = await hostEvict.sendPrompt({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: brErrAgent.agentId,
+        prompt: 'trigger quota error'
+      });
+      const brErrSummary = brErrRun.runId ? await hostEvict.waitForRun(brErrRun.runId) : undefined;
+      const finEv = brErrSummary?.events.find((e) => e.payload.type === 'run.finished');
+      expect(finEv?.payload.type === 'run.finished' && finEv.payload.status === 'failed' ? finEv.payload.error : '').toBe(
+        'Codex CLI weekly limit reached'
+      );
+
+      // 7. P0-1: `recall_session_history` blocks `.txt`/`.log` suffix bypass, blocks cross-session artifact reads, and enforces post-read full-content clearance audit
+      const projSec = await orch.registerProject('RecallSecR5', dirR5);
+      const artDir = join(dirR5, '.trace', 'artifacts');
+      await mkdir(artDir, { recursive: true });
+      await writeFile(join(artDir, 'art_other_agent.txt'), 'SECRET_FROM_OTHER_SESSION', 'utf8');
+      await writeFile(join(artDir, 'art_foreign_iso.txt'), 'FOREIGN_CODEX_ARTIFACT', 'utf8');
+      await writeFile(
+        join(artDir, 'art_late_secret.txt'),
+        `${'SAFE_PREFIX '.repeat(1200)}\n[KB:confidential] doc-late-r5 TOP_SECRET_TAIL`,
+        'utf8'
+      );
+      await writeFile(join(artDir, 'art_ok_public.txt'), 'PUBLIC_ARTIFACT_OK', 'utf8');
+
+      const recallSecAgent = await orch.createAgent({
+        projectId: projSec.projectId,
+        displayName: 'Recall Sec R5',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      const r5Model: ModelProfile = {
+        id: 'gpt-4.1',
+        displayName: 'GPT-4.1',
+        provider: 'openai-compat',
+        dialect: 'openai-standard',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'public_cloud'
+      };
+      const secSession = {
+        messages: [
+          {
+            id: 't-foreign-r5',
+            role: 'tool' as const,
+            turnIndex: 1,
+            createdAt: 100,
+            originEngineType: 'acp:codex' as const,
+            blocks: [
+              {
+                type: 'tool_result' as const,
+                callId: 'c-f',
+                toolName: 'read_file',
+                content: '[Tool Clue | artifact=art_foreign_iso]',
+                archivedArtifactPath: join(artDir, 'art_foreign_iso.txt'),
+                isError: false
+              }
+            ]
+          },
+          {
+            id: 't-late-r5',
+            role: 'tool' as const,
+            turnIndex: 2,
+            createdAt: 101,
+            originEngineType: 'native' as const,
+            blocks: [
+              {
+                type: 'tool_result' as const,
+                callId: 'c-l',
+                toolName: 'read_file',
+                content: '[Tool Clue | artifact=art_late_secret]',
+                archivedArtifactPath: join(artDir, 'art_late_secret.txt'),
+                isError: false
+              }
+            ]
+          },
+          {
+            id: 't-pub-r5',
+            role: 'tool' as const,
+            turnIndex: 3,
+            createdAt: 102,
+            originEngineType: 'native' as const,
+            blocks: [
+              {
+                type: 'tool_result' as const,
+                callId: 'c-p',
+                toolName: 'read_file',
+                content: '[Tool Clue | artifact=art_ok_public]',
+                archivedArtifactPath: join(artDir, 'art_ok_public.txt'),
+                isError: false
+              }
+            ]
+          }
+        ],
+        inbox: [],
+        fileHashTracker: { recordRead: () => {}, isStale: () => false } as unknown as AgentSessionState['fileHashTracker'],
+        sessionAllowRules: new Set<string>(),
+        observedDocClearance: new Map([['doc-late-r5', 'confidential' as const]]),
+        observedLineageClearance: new Map(),
+        projectionCache: { hasAny: () => false } as unknown as AgentSessionState['projectionCache']
+      } as unknown as AgentSessionState;
+      const toolsR5 = await buildToolsForAgent(
+        {
+          orchestrator: orch,
+          peerBridge: {
+            listPeerAgents: () => [],
+            readPeerContext: () => ({ messages: [] }),
+            sendPeerMessage: async () => ({ queued: true })
+          } as unknown as Parameters<typeof buildToolsForAgent>[0]['peerBridge'],
+          resourceGovernor: new AdaptiveResourceGovernor(),
+          trace: { appendEvent: async () => {}, appendRawRecord: async () => {} },
+          nowFn: () => Date.now(),
+          kernelOptions: { artifactDir: artDir },
+          getSwarmEngine: () => undefined,
+          getSkillsManager: () => undefined,
+          getBrowserDriver: () => undefined,
+          getGeneralPreferences: () => ({ ...DEFAULT_GENERAL_USER_PREFERENCES, shareCrossEngineMemory: false }),
+          getOrCreateSession: () => secSession
+        },
+        projSec,
+        recallSecAgent,
+        r5Model,
+        ['public']
+      );
+      const recallSecTool = toolsR5.find((t) => t.definition.name === 'recall_session_history')!;
+      const tCtx = {
+        projectId: projSec.projectId,
+        agentId: recallSecAgent.agentId,
+        runId: 'r5-rec',
+        workspaceRoot: dirR5,
+        artifactDir: artDir,
+        snapshotDir: dirR5
+      };
+      // Suffix bypass blocked on foreign isolated artifact (`.txt` and `.log`)
+      const suffixTxt = await recallSecTool.execute({ artifactId: 'art_foreign_iso.txt' }, tCtx);
+      expect(suffixTxt.ok).toBe(false);
+      expect(suffixTxt.output).not.toContain('FOREIGN_CODEX_ARTIFACT');
+      const suffixLog = await recallSecTool.execute({ artifactId: 'art_foreign_iso.log' }, tCtx);
+      expect(suffixLog.ok).toBe(false);
+      // Cross-session arbitrary artifact NOT referenced by this session blocked by strict whitelist
+      const crossSess = await recallSecTool.execute({ artifactId: 'art_other_agent' }, tCtx);
+      expect(crossSess.ok).toBe(false);
+      expect(crossSess.output).toContain('not referenced by this session');
+      expect(crossSess.output).not.toContain('SECRET_FROM_OTHER_SESSION');
+      // Full untruncated post-read clearance catches confidential tag past 12,000 chars
+      const lateSecret = await recallSecTool.execute({ artifactId: 'art_late_secret' }, tCtx);
+      expect(lateSecret.ok).toBe(false);
+      expect(lateSecret.output).toContain('REDACTED');
+      expect(lateSecret.output).not.toContain('SAFE_PREFIX');
+      // Legitimate public artifact in this session succeeds
+      const okPub = await recallSecTool.execute({ artifactId: 'art_ok_public' }, tCtx);
+      expect(okPub.ok).toBe(true);
+      expect(okPub.output).toContain('PUBLIC_ARTIFACT_OK');
+
+      // 8. P0-2: Legacy snapshot rejects colliding local project agent & safely skips malformed remoteMessages; canApplyConversationMetaRecord rejects colliding project agent
+      const localProjAgent = await orch.createAgent({
+        projectId: projSec.projectId,
+        displayName: 'Local Project Agent',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      orch.store.replaceAgentMessages({
+        projectId: projSec.projectId,
+        agentId: localProjAgent.agentId,
+        messages: [{ id: 'proj-m1', role: 'user', turnIndex: 1, createdAt: 50, blocks: [{ type: 'text', text: 'local proj msg' }] }],
+        modelId: 'gpt-4.1'
+      });
+      await applyDomainSnapshot(
+        { orchestrator: orch, providerVault: vault },
+        'standalone_sessions',
+        {
+          sessions: [
+            {
+              agent: { agentId: localProjAgent.agentId, displayName: 'Hijacked', engineType: 'native', modelId: 'gpt-4.1' },
+              messages: [
+                { id: 'h1', role: 'user', turnIndex: 1, createdAt: 1, blocks: [{ type: 'text', text: 'evil 1' }] },
+                { id: 'h2', role: 'assistant', turnIndex: 1, createdAt: 2, blocks: [{ type: 'text', text: 'evil 2' }] }
+              ]
+            },
+            {
+              agent: { agentId: 'safe-malformed-msgs', displayName: 'Safe Malformed', engineType: 'native', modelId: 'gpt-4.1' },
+              messages: [
+                null,
+                { id: 'bad-no-blocks', role: 'user' },
+                { id: 'bad-role', role: 'hacker', blocks: [{ type: 'text', text: 'x' }] },
+                { id: 'good-1', role: 'user', turnIndex: 1, createdAt: 10, blocks: [{ type: 'text', text: 'Survived' }] }
+              ]
+            }
+          ]
+        }
+      );
+      expect(orch.store.listAgentMessages(localProjAgent.agentId)).toHaveLength(1);
+      expect(orch.store.listAgentMessages(localProjAgent.agentId)[0]?.id).toBe('proj-m1');
+      expect(orch.store.listAgentMessages('safe-malformed-msgs')).toHaveLength(1);
+      expect(orch.store.listAgentMessages('safe-malformed-msgs')[0]?.id).toBe('good-1');
+
+      const dummyEnv = {
+        version: 1 as const,
+        kdfSaltBase64: 'a',
+        ivBase64: 'b',
+        ciphertextBase64: 'c',
+        authTagBase64: 'd',
+        keyFingerprint: 'fp',
+        revision: 1,
+        updatedAt: 95_000,
+        updatedByDeviceId: 'dev-remote'
+      };
+      const itemsCtx = {
+        orchestrator: orch,
+        providerVault: vault,
+        anchors,
+        stateStore: cloudState,
+        pendingItemOutbox: new Map()
+      };
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 50, itemKind: 'conversation_meta', itemKey: localProjAgent.agentId, calibratedTsMs: 95_000, deviceId: 'dev-remote', envelope: dummyEnv },
+        { conversationId: localProjAgent.agentId, title: 'Hijack Meta', engineType: 'native', modelId: 'gpt-4.1' }
+      );
+      expect(orch.store.getAgent(localProjAgent.agentId)?.displayName).toBe('Local Project Agent');
+      expect(cloudState.current.itemVersions[`conversation_meta:${localProjAgent.agentId}`]).toBeUndefined();
+
+      // 9. P1-3: `enqueueLocalStateDiffs` skips pre-persisted active run (`isAgentRunActive`) AND `AWAITING_APPROVAL`
+      const prePersistConv = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'PrePersist Guard',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      const awaitingConv = await orch.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Awaiting Approval Guard',
+        engineType: 'native',
+        modelId: 'gpt-4.1'
+      });
+      await orch.updateAgentLifecycleState(awaitingConv.agentId, 'AWAITING_APPROVAL');
+      orch.store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: prePersistConv.agentId,
+        messages: [{ id: 'u-pre-1', role: 'user', turnIndex: 1, createdAt: 100, blocks: [{ type: 'text', text: 'pre-persisted' }] }],
+        modelId: 'gpt-4.1'
+      });
+      orch.store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: awaitingConv.agentId,
+        messages: [{ id: 'u-await-1', role: 'user', turnIndex: 1, createdAt: 100, blocks: [{ type: 'text', text: 'awaiting' }] }],
+        modelId: 'gpt-4.1'
+      });
+      const guardOutbox: DeltaOutboxBuffers = {
+        pendingItemOutbox: new Map(),
+        pendingEventOutbox: [],
+        pendingOutboxEventIds: new Set()
+      };
+      await enqueueLocalStateDiffs({
+        orchestrator: orch,
+        providerVault: vault,
+        anchors,
+        stateStore: cloudState,
+        outbox: guardOutbox,
+        isAgentRunActive: (id) => id === prePersistConv.agentId
+      });
+      expect(guardOutbox.pendingEventOutbox.some((e) => e.conversationId === prePersistConv.agentId)).toBe(false);
+      expect(guardOutbox.pendingEventOutbox.some((e) => e.conversationId === awaitingConv.agentId)).toBe(false);
+
+      // 10. P2-3: Unprefixed `conversation_plan` remote item key normalizes LWW composite key to `conversation_plan:plan:<convId>`
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 51, itemKind: 'conversation_plan', itemKey: prePersistConv.agentId, calibratedTsMs: 96_000, deviceId: 'dev-remote', envelope: dummyEnv },
+        { conversationId: prePersistConv.agentId, plan: { steps: [{ id: 'p1', title: 'Step 1', status: 'pending' }] } }
+      );
+      expect(cloudState.current.itemVersions[`conversation_plan:plan:${prePersistConv.agentId}`]?.calibratedTsMs).toBe(96_000);
+      expect(cloudState.current.itemVersions[`conversation_plan:${prePersistConv.agentId}`]).toBeUndefined();
+    } finally {
+      hostEvict.close();
       orch.close();
     }
   });

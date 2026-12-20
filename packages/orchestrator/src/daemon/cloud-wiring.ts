@@ -44,6 +44,7 @@ export function createDaemonCloudConnector(params: {
     appVersion: params.appVersion,
     ...(defaultCloudUrl ? { defaultServerUrl: defaultCloudUrl } : {}),
     getActiveRunCount: () => params.resourceGovernor.getStatus().activeRuns,
+    isAgentRunActive: (agentId: string) => params.sessionHost.isAgentRunning(agentId),
     getDeviceEngines: async (): Promise<CloudDeviceEngineCapability[]> => {
       const capabilities: CloudDeviceEngineCapability[] = [];
       const acpAgents = await params.acpController.listAgents({ probeNow: false });

@@ -43,6 +43,7 @@ export interface CloudE2eeSyncEngineDeps {
   skillsManager?: SkillsManager;
   anchors?: CloudStateCardAnchorAccess;
   knowledge?: CloudKnowledgeClearanceReader;
+  isAgentRunActive?: (agentId: string) => boolean;
   stateStore: CloudStateStore;
   httpClient: CloudHttpClient;
   isClosed: () => boolean;
@@ -71,21 +72,10 @@ export class CloudE2eeSyncEngine {
     this.deps = deps;
   }
 
-  getUnlockedE2ee(): UnlockedE2eeState | undefined {
-    return this.unlockedE2ee;
-  }
-
-  isUnlocked(): boolean {
-    return Boolean(this.unlockedE2ee);
-  }
-
-  clearUnlockedOnClose(): void {
-    this.unlockedE2ee = undefined;
-  }
-
-  resetDeltaSupport(): void {
-    this.deltaEndpointSupported = undefined;
-  }
+  getUnlockedE2ee(): UnlockedE2eeState | undefined { return this.unlockedE2ee; }
+  isUnlocked(): boolean { return Boolean(this.unlockedE2ee); }
+  clearUnlockedOnClose(): void { this.unlockedE2ee = undefined; }
+  resetDeltaSupport(): void { this.deltaEndpointSupported = undefined; }
 
   clearOnLogout(): void {
     this.unlockedE2ee = undefined;
@@ -186,6 +176,7 @@ export class CloudE2eeSyncEngine {
           skillsManager: this.deps.skillsManager,
           knowledge: this.deps.knowledge,
           activeStandaloneRunText: this.activeStandaloneRunText,
+          isAgentRunActive: this.deps.isAgentRunActive,
           onStandaloneSessionSynced: this.deps.onStandaloneSessionSynced,
           onModelConfigSynced: this.deps.onModelConfigSynced
         },
@@ -209,6 +200,7 @@ export class CloudE2eeSyncEngine {
       anchors: this.deps.anchors,
       knowledge: this.deps.knowledge,
       activeStandaloneRunText: this.activeStandaloneRunText,
+      isAgentRunActive: this.deps.isAgentRunActive,
       stateStore: this.deps.stateStore,
       outbox: this.outbox
     };
@@ -336,6 +328,7 @@ export class CloudE2eeSyncEngine {
         stateStore: this.deps.stateStore,
         outbox: this.outbox,
         activeStandaloneRunText: this.activeStandaloneRunText,
+        isAgentRunActive: this.deps.isAgentRunActive,
         flushRealtimeOutboxIfUnlocked: () => this.flushRealtimeOutboxIfUnlocked()
       },
       envelope

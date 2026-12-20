@@ -3,9 +3,11 @@ import {
   type AgentInstanceSummary,
   type CanonicalMessage,
   type CloudSyncDomain,
+  type ContentBlock,
   type EmbeddingProviderConfig,
   type ExecutionPermissionPolicy,
   type GeneralUserPreferences,
+  type MessageOriginEngineType,
   type ProviderModelConfigItem
 } from '@fugue/protocol';
 import {
@@ -16,7 +18,10 @@ import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import { isTurnAdvancingUserMessage } from './delta-apply-events.js';
-import { auditConversationForCloudSync } from './delta-clearance.js';
+import {
+  auditConversationForCloudSync,
+  sanitizeRemoteHandoffSummary
+} from './delta-clearance.js';
 import { isSafeCloudPathSegment, loadCloudClearanceMaps } from './delta-state-plan-validation.js';
 import { stripCanonicalMessagesForSync } from './e2ee-helpers.js';
 import {
@@ -32,8 +37,84 @@ export interface LegacyDomainSnapshotContext {
   skillsManager?: SkillsManager;
   knowledge?: CloudKnowledgeClearanceReader;
   activeStandaloneRunText?: ReadonlyMap<string, { agentId: string; text: string }>;
+  isAgentRunActive?: (agentId: string) => boolean;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
+}
+
+const VALID_MESSAGE_ROLES = new Set<CanonicalMessage['role']>(['system', 'user', 'assistant', 'tool']);
+
+function sanitizeRemoteLegacyMessages(rawMessages: readonly unknown[]): CanonicalMessage[] {
+  const out: CanonicalMessage[] = [];
+  for (const item of rawMessages) {
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const role = typeof item.role === 'string' ? (item.role as CanonicalMessage['role']) : undefined;
+    if (!id || !role || !VALID_MESSAGE_ROLES.has(role) || !Array.isArray(item.blocks)) continue;
+    const blocks: ContentBlock[] = [];
+    for (const b of item.blocks) {
+      if (!isRecord(b) || typeof b.type !== 'string') continue;
+      if (b.type === 'text' && typeof b.text === 'string') {
+        blocks.push({ type: 'text', text: b.text });
+      } else if (b.type === 'thinking' && typeof b.thinking === 'string') {
+        blocks.push({ type: 'thinking', thinking: b.thinking });
+      } else if (
+        b.type === 'tool_call' &&
+        typeof b.callId === 'string' &&
+        typeof b.toolName === 'string' &&
+        isRecord(b.args)
+      ) {
+        blocks.push({
+          type: 'tool_call',
+          callId: b.callId,
+          toolName: b.toolName,
+          args: b.args,
+          ...(typeof b.rawArgumentsJson === 'string' ? { rawArgumentsJson: b.rawArgumentsJson } : {})
+        });
+      } else if (
+        b.type === 'tool_result' &&
+        typeof b.callId === 'string' &&
+        typeof b.toolName === 'string' &&
+        typeof b.content === 'string'
+      ) {
+        blocks.push({
+          type: 'tool_result',
+          callId: b.callId,
+          toolName: b.toolName,
+          content: b.content,
+          isError: Boolean(b.isError)
+        });
+      }
+    }
+    if (blocks.length === 0) continue;
+    const rawOrigin = typeof item.originEngineType === 'string' ? item.originEngineType.trim() : undefined;
+    const originEngineType: MessageOriginEngineType | undefined =
+      rawOrigin === 'direct' || (rawOrigin !== undefined && isValidAgentEngineType(rawOrigin))
+        ? (rawOrigin as MessageOriginEngineType)
+        : undefined;
+    const originModelId =
+      typeof item.originModelId === 'string' && item.originModelId.trim().length > 0
+        ? item.originModelId.trim().slice(0, 160)
+        : undefined;
+    const handoffSummary = sanitizeRemoteHandoffSummary(item.handoffSummary);
+    const turnIndex =
+      typeof item.turnIndex === 'number' && Number.isFinite(item.turnIndex) && item.turnIndex > 0
+        ? Math.floor(item.turnIndex)
+        : 0;
+    const createdAt =
+      typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now();
+    out.push({
+      id,
+      role,
+      turnIndex,
+      blocks,
+      createdAt,
+      ...(originEngineType !== undefined ? { originEngineType } : {}),
+      ...(originModelId !== undefined ? { originModelId } : {}),
+      ...(handoffSummary !== undefined ? { handoffSummary } : {})
+    });
+  }
+  return out;
 }
 
 export async function captureDomainSnapshot(
@@ -91,6 +172,8 @@ export async function captureDomainSnapshot(
   for (const agent of standaloneAgents) {
     const hasActiveRun =
       agent.lifecycleState === 'WORKING' ||
+      agent.lifecycleState === 'AWAITING_APPROVAL' ||
+      ctx.isAgentRunActive?.(agent.agentId) === true ||
       (ctx.activeStandaloneRunText !== undefined &&
         [...ctx.activeStandaloneRunText.values()].some((entry) => entry.agentId === agent.agentId));
     if (hasActiveRun) {
@@ -249,6 +332,9 @@ export async function applyDomainSnapshot(
         continue;
       }
       const existing = ctx.orchestrator.store.getAgent(cleanAgentId);
+      if (existing && existing.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
+        continue;
+      }
       if (!existing) {
         await ctx.orchestrator
           .createAgent({
@@ -274,17 +360,18 @@ export async function applyDomainSnapshot(
           );
         }
       }
+      const sanitizedRemote = sanitizeRemoteLegacyMessages(remoteMessages);
       const localMessages = ctx.orchestrator.store.listAgentMessages(cleanAgentId);
       if (
-        ctx.orchestrator.store.getAgent(cleanAgentId) &&
-        remoteMessages.length > localMessages.length
+        ctx.orchestrator.store.getAgent(cleanAgentId)?.projectId === GENERAL_WORKSPACE_PROJECT_ID &&
+        sanitizedRemote.length > localMessages.length
       ) {
-        const normalizedRemote: CanonicalMessage[] = remoteMessages.some(
+        const normalizedRemote: CanonicalMessage[] = sanitizedRemote.some(
           (m) => !Number.isFinite(m.turnIndex) || m.turnIndex <= 0
         )
           ? (() => {
               let turnCursor = 0;
-              return remoteMessages.map((m) => {
+              return sanitizedRemote.map((m) => {
                 if (isTurnAdvancingUserMessage(m)) {
                   turnCursor += 1;
                 } else if (turnCursor === 0) {
@@ -293,7 +380,7 @@ export async function applyDomainSnapshot(
                 return { ...m, turnIndex: turnCursor };
               });
             })()
-          : remoteMessages;
+          : sanitizedRemote;
         ctx.orchestrator.store.replaceAgentMessages({
           projectId: GENERAL_WORKSPACE_PROJECT_ID,
           agentId: cleanAgentId,

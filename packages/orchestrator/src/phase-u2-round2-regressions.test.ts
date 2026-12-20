@@ -1208,6 +1208,10 @@ describe('Phase U2 Blind-Audit Round 2 Regressions (P0-1..P0-3, P1-4..P1-9, P2-1
       expect(entryAfter.transport.child.pid).toBe(entry.transport.child.pid);
       expect(entryAfter.transport.child.stdout?.listenerCount('data')).toBe(initialStdoutListeners);
       expect(entryAfter.transport.child.stderr?.listenerCount('data')).toBe(initialStderrListeners);
+      const stderrDrainDeadline = Date.now() + 250;
+      while (entryAfter.transport.getStderr().trim().length === 0 && Date.now() < stderrDrainDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
       const stderrLines = entryAfter.transport.getStderr().split('\n').map((s) => s.trim()).filter(Boolean);
       expect(stderrLines.length).toBeGreaterThanOrEqual(1);
       expect(stderrLines.length).toBeLessThanOrEqual(3);

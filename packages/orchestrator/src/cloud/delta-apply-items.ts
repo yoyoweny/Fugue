@@ -20,6 +20,7 @@ import {
   applyRemoteConversationStateItem,
   canApplyConversationPlanRecord,
   canApplyConversationStateRecord,
+  parseConversationPlanItemKey,
   shouldAcceptConversationStateTimestamp
 } from './delta-state-plan.js';
 import { compareLwwTimestamps } from './e2ee-helpers.js';
@@ -96,7 +97,14 @@ export async function applyIncomingLwwItem(
     return;
   }
   const meta = ctx.stateStore.current;
-  const composite = itemCompositeKey(record.itemKind, record.itemKey);
+  const normalizedItemKey =
+    record.itemKind === 'conversation_plan'
+      ? (() => {
+          const parsedConv = parseConversationPlanItemKey(record.itemKey);
+          return parsedConv ? `plan:${parsedConv}` : record.itemKey;
+        })()
+      : record.itemKey;
+  const composite = itemCompositeKey(record.itemKind, normalizedItemKey);
   const incomingStamp: LwwVersionStamp = {
     calibratedTsMs: record.calibratedTsMs,
     deviceId: record.deviceId

@@ -26,6 +26,7 @@ import type { SkillsManager } from '../skills-manager.js';
 import type { SwarmEngine } from '../swarm-engine.js';
 import {
   createClearanceTrackingKnowledgeView,
+  detectExceedingClearanceTier,
   refreshKnownDocClearances,
   sanitizeMessagesForModelClearance
 } from './clearance-guard.js';
@@ -124,21 +125,24 @@ export async function buildToolsForAgent(
       : [];
 
   const effectiveWorkspaceRoot = resolveEffectiveWorkspaceRoot(project, agent);
-  const getVisibleRecallMessages = (): CanonicalMessage[] => {
-    const shareCrossEngineMemory = deps.getGeneralPreferences?.().shareCrossEngineMemory !== false;
-    let candidateMessages = session.messages;
-    if (!shareCrossEngineMemory) {
-      const foreignTurns = new Set<number>();
-      for (const msg of session.messages) {
-        const origin = msg.originEngineType;
-        if (origin && origin !== 'native' && origin !== 'direct') {
-          foreignTurns.add(msg.turnIndex);
-        }
-      }
-      if (foreignTurns.size > 0) {
-        candidateMessages = session.messages.filter((msg) => !foreignTurns.has(msg.turnIndex));
+  const allowedClearanceSet = new Set<AccessClearanceTier>(allowedTiers);
+  const collectForeignTurnIndices = (): Set<number> => {
+    const foreignTurns = new Set<number>();
+    if (deps.getGeneralPreferences?.().shareCrossEngineMemory !== false) return foreignTurns;
+    for (const msg of session.messages) {
+      const origin = msg.originEngineType;
+      if (origin && origin !== 'native' && origin !== 'direct') {
+        foreignTurns.add(msg.turnIndex);
       }
     }
+    return foreignTurns;
+  };
+  const getVisibleRecallMessages = (): CanonicalMessage[] => {
+    const foreignTurns = collectForeignTurnIndices();
+    const candidateMessages =
+      foreignTurns.size > 0
+        ? session.messages.filter((msg) => !foreignTurns.has(msg.turnIndex))
+        : session.messages;
     return sanitizeMessagesForModelClearance({
       messages: candidateMessages,
       allowedTiers,
@@ -148,25 +152,37 @@ export async function buildToolsForAgent(
     }).messages;
   };
   const isForeignEngineArtifact = (artifactId: string): boolean => {
-    if (deps.getGeneralPreferences?.().shareCrossEngineMemory !== false) return false;
-    const foreignTurns = new Set<number>();
-    for (const msg of session.messages) {
-      const origin = msg.originEngineType;
-      if (origin && origin !== 'native' && origin !== 'direct') {
-        foreignTurns.add(msg.turnIndex);
-      }
-    }
+    const foreignTurns = collectForeignTurnIndices();
     if (foreignTurns.size === 0) return false;
+    const stem = artifactId.replace(/\.(txt|log)$/i, '');
     return session.messages.some(
       (msg) =>
         foreignTurns.has(msg.turnIndex) &&
-        msg.blocks.some(
-          (b) =>
-            b.type === 'tool_result' &&
-            ((b.archivedArtifactPath !== undefined && b.archivedArtifactPath.includes(artifactId)) ||
-              b.content.includes(`artifact=${artifactId}`))
-        )
+        msg.blocks.some((b) => {
+          if (b.type !== 'tool_result') return false;
+          if (b.archivedArtifactPath !== undefined) {
+            const base = path.basename(b.archivedArtifactPath);
+            const baseStem = base.replace(/\.(txt|log)$/i, '');
+            if (base === artifactId || baseStem === stem) return true;
+          }
+          return b.content.includes(`artifact=${artifactId}`) || b.content.includes(`artifact=${stem}`);
+        })
     );
+  };
+  const isSessionVisibleArtifactAllowed = (artifactId: string, stem: string): boolean => {
+    const visibleMessages = getVisibleRecallMessages();
+    const allowedIds = new Set<string>();
+    for (const msg of visibleMessages) {
+      for (const block of msg.blocks) {
+        if (block.type === 'tool_result' && block.archivedArtifactPath) {
+          const base = path.basename(block.archivedArtifactPath);
+          const baseStem = base.replace(/\.(txt|log)$/i, '');
+          if (base) allowedIds.add(base);
+          if (baseStem) allowedIds.add(baseStem);
+        }
+      }
+    }
+    return allowedIds.has(artifactId) || allowedIds.has(stem);
   };
   const includeRecallTool =
     !isGeneralChat ||
@@ -177,14 +193,25 @@ export async function buildToolsForAgent(
         createRecallSessionHistoryTool({
           getMessages: getVisibleRecallMessages,
           isArtifactIsolated: isForeignEngineArtifact,
-          isArtifactBlocked: (artifactId) =>
-            sanitizeMessagesForModelClearance({
+          isArtifactAllowed: isSessionVisibleArtifactAllowed,
+          isArtifactBlocked: (artifactId) => {
+            const stem = artifactId.replace(/\.(txt|log)$/i, '');
+            const blocked = sanitizeMessagesForModelClearance({
               messages: session.messages,
               allowedTiers,
               activeModelId: model.id,
               docClearances: session.observedDocClearance,
               lineageClearances: session.observedLineageClearance
-            }).blockedArtifactIds.get(artifactId),
+            }).blockedArtifactIds;
+            return blocked.get(artifactId) ?? blocked.get(stem);
+          },
+          checkArtifactContentClearance: (fullContent) =>
+            detectExceedingClearanceTier(
+              fullContent,
+              allowedClearanceSet,
+              session.observedDocClearance,
+              session.observedLineageClearance
+            ),
           getArtifactDirs: () => {
             const dirs: string[] = [path.join(effectiveWorkspaceRoot, '.trace', 'artifacts')];
             if (deps.kernelOptions?.artifactDir) {

@@ -152,14 +152,14 @@ export function sanitizeMessagesForModelClearance(params: {
   const redactedRunTurnIndices = new Map<number, AccessClearanceTier>();
 
   const recordBlockedArtifact = (block: { content?: string; archivedArtifactPath?: string }, tier: AccessClearanceTier): void => {
-    if (block.content) {
-      for (const artId of extractArtifactIdsFromText(block.content)) {
-        blockedArtifactIds.set(artId, tier);
-      }
+    for (const artId of block.content ? extractArtifactIdsFromText(block.content) : []) {
+      const stem = artId.replace(/\.(txt|log)$/i, '');
+      blockedArtifactIds.set(artId, tier);
+      if (stem) blockedArtifactIds.set(stem, tier);
     }
     if (block.archivedArtifactPath) {
       const base = path.basename(block.archivedArtifactPath);
-      const stem = base.replace(/\.[^.]+$/, '');
+      const stem = base.replace(/\.(txt|log)$/i, '').replace(/\.[^.]+$/, '');
       if (base) blockedArtifactIds.set(base, tier);
       if (stem) blockedArtifactIds.set(stem, tier);
     }

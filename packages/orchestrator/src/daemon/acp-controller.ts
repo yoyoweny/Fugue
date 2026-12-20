@@ -5,6 +5,7 @@ import {
 } from '@fugue/bridges';
 import type {
   AcpAgentDescriptor,
+  AcpAgentHealthStatus,
   AcpConfigureAgentRpcParams,
   AcpListAgentsRpcParams,
   AcpProbeAgentsRpcParams,
@@ -45,6 +46,13 @@ export function createDaemonAcpController(deps: {
   const diagnoseHealth = deps.diagnoseHealth ?? diagnoseAcpAgentHealth;
   const preferDiagnoseHealth = deps.preferDiagnoseHealth ?? true;
   const cachedDiagnostics = new Map<string, AcpHealthDiagnostic>();
+  const probeGenerationById = new Map<string, number>();
+  const getProbeGen = (id: string): number => probeGenerationById.get(id) ?? 0;
+  const bumpProbeGen = (id: string): number => {
+    const next = getProbeGen(id) + 1;
+    probeGenerationById.set(id, next);
+    return next;
+  };
 
   const toAcpAgentDescriptor = async (
     cfg: StoredAcpAgentConfig,
@@ -71,6 +79,19 @@ export function createDaemonAcpController(deps: {
         ? status.available && !knownBlocked
         : !knownBlocked && status.available
       : false;
+    const diagHealth: AcpAgentHealthStatus | undefined =
+      cachedDiag !== undefined
+        ? cachedDiag.status === 'available'
+          ? 'ready'
+          : cachedDiag.status
+        : cfg.lastKnownStatus;
+    const healthStatus: AcpAgentHealthStatus = !effectiveEnabled
+      ? diagHealth === 'auth_required' || diagHealth === 'missing_binary'
+        ? diagHealth
+        : 'disabled'
+      : effectiveAvailable
+        ? 'ready'
+        : (diagHealth ?? 'error');
 
     return {
       engineType: cfg.engineType,
@@ -80,6 +101,7 @@ export function createDaemonAcpController(deps: {
       ...(cfg.description !== undefined ? { description: cfg.description } : {}),
       enabled: effectiveEnabled,
       available: effectiveAvailable,
+      healthStatus,
       command: cfg.command,
       args: [...cfg.args],
       ...(cfg.env !== undefined ? { env: { ...cfg.env } } : {}),
@@ -113,11 +135,15 @@ export function createDaemonAcpController(deps: {
     };
   };
 
-  const diagnoseAndPersist = async (cfg: StoredAcpAgentConfig): Promise<AcpAgentDescriptor> => {
+  const diagnoseAndPersist = async (cfg: StoredAcpAgentConfig, gen = getProbeGen(cfg.id)): Promise<AcpAgentDescriptor> => {
     const diag = await diagnoseHealth(
       { presetId: cfg.presetId, displayName: cfg.displayName, command: cfg.command },
       { probe: true, ...(cfg.env ? { env: mergeProcessEnv(cfg.env) } : {}) }
     );
+    if (getProbeGen(cfg.id) !== gen) {
+      const latest = deps.runtimeSettings.getStoredAcpAgent(cfg.id) ?? cfg;
+      return toAcpAgentDescriptor(latest, false);
+    }
     cachedDiagnostics.set(cfg.engineType, diag);
     const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
     const isReady = diag.status === 'available';
@@ -131,18 +157,24 @@ export function createDaemonAcpController(deps: {
     return {
       ...descriptor,
       available: isReady,
+      healthStatus: persistedStatus,
       ...(cleanDetail ? { detail: cleanDetail } : {})
     };
   };
 
   const probeAndPersist = async (cfg: StoredAcpAgentConfig): Promise<AcpAgentDescriptor> => {
+    const gen = getProbeGen(cfg.id);
     cachedDiagnostics.delete(cfg.engineType);
     if (preferDiagnoseHealth || cfg.lastKnownStatus === 'auth_required') {
-      return diagnoseAndPersist(cfg);
+      return diagnoseAndPersist(cfg, gen);
     }
     const liveBridge = await deps.sessionHost.probeBridgeStatus(cfg.engineType, true);
+    if (getProbeGen(cfg.id) !== gen) {
+      const latest = deps.runtimeSettings.getStoredAcpAgent(cfg.id) ?? cfg;
+      return toAcpAgentDescriptor(latest, false);
+    }
     if (!liveBridge.available) {
-      return diagnoseAndPersist(cfg);
+      return diagnoseAndPersist(cfg, gen);
     }
     const cleanDetail = liveBridge.detail?.trim() || undefined;
     await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, 'ready', cleanDetail);
@@ -179,6 +211,7 @@ export function createDaemonAcpController(deps: {
           continue;
         }
 
+        const probeGen = getProbeGen(cfg.id);
         const diag = await diagnoseHealth(
           {
             presetId: cfg.presetId,
@@ -190,6 +223,11 @@ export function createDaemonAcpController(deps: {
             ...(cfg.env ? { env: mergeProcessEnv(cfg.env) } : {})
           }
         );
+        if (getProbeGen(cfg.id) !== probeGen) {
+          const latest = deps.runtimeSettings.getStoredAcpAgent(cfg.id) ?? cfg;
+          descriptors.push(await toAcpAgentDescriptor(latest, false));
+          continue;
+        }
         cachedDiagnostics.set(cfg.engineType, diag);
         const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
 
@@ -234,6 +272,7 @@ export function createDaemonAcpController(deps: {
           descriptors.push({
             ...desc,
             available: true,
+            healthStatus: 'ready',
             ...(cleanDiagDetail ? { detail: cleanDiagDetail } : {})
           });
           continue;
@@ -248,6 +287,7 @@ export function createDaemonAcpController(deps: {
         descriptors.push({
           ...desc,
           available: false,
+          healthStatus: persistedStatus,
           detail: diag.detail
         });
       }
@@ -265,6 +305,7 @@ export function createDaemonAcpController(deps: {
     },
     configureAgent: async (params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> => {
       const saved = await deps.runtimeSettings.upsertStoredAcpAgent(params);
+      bumpProbeGen(saved.id);
       cachedDiagnostics.delete(saved.engineType);
       if (!saved.enabled) {
         await deps.sessionHost.unregisterBridge(saved.engineType);
@@ -288,6 +329,7 @@ export function createDaemonAcpController(deps: {
     },
     removeCustomAgent: async (id: string): Promise<AcpRemoveCustomAgentRpcResult> => {
       const removed = await deps.runtimeSettings.removeCustomAcpAgent(id);
+      bumpProbeGen(removed.id);
       if (removed.engineType) {
         cachedDiagnostics.delete(removed.engineType);
         await deps.sessionHost.unregisterBridge(removed.engineType);

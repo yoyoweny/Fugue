@@ -48,6 +48,7 @@ export interface DeltaEventObserverContext {
   stateStore: CloudStateStore;
   outbox: DeltaOutboxBuffers;
   activeStandaloneRunText: Map<string, ActiveStandaloneRunEntry>;
+  isAgentRunActive?: (agentId: string) => boolean;
   flushRealtimeOutboxIfUnlocked: () => void;
 }
 
@@ -105,7 +106,12 @@ export function observeLocalStandaloneConversationEvent(
     const activeRunEntry =
       ctx.activeStandaloneRunText.get(envelope.runId) ??
       [...ctx.activeStandaloneRunText.values()].find((entry) => entry.agentId === agent.agentId);
-    if (activeRunEntry || agent.lifecycleState === 'WORKING') {
+    if (
+      activeRunEntry ||
+      agent.lifecycleState === 'WORKING' ||
+      agent.lifecycleState === 'AWAITING_APPROVAL' ||
+      ctx.isAgentRunActive?.(agent.agentId) === true
+    ) {
       const targetEntry = activeRunEntry ?? { agentId: agent.agentId, text: '' };
       if (!activeRunEntry) {
         ctx.activeStandaloneRunText.set(envelope.runId, targetEntry);
@@ -180,10 +186,12 @@ export function observeLocalStandaloneConversationEvent(
     }
     // P0-2: Defer mid-run `plan.updated` pushes until `run.finished` (when all tool_results &
     // StateCard are persisted) so parallel/in-flight `kb_read` + `update_plan` calls cannot leak.
-    const hasActiveRun = [...ctx.activeStandaloneRunText.values()].some(
-      (entry) => entry.agentId === agent.agentId
-    );
-    if (hasActiveRun || agent.lifecycleState === 'WORKING') {
+    const hasActiveRun =
+      agent.lifecycleState === 'WORKING' ||
+      agent.lifecycleState === 'AWAITING_APPROVAL' ||
+      ctx.isAgentRunActive?.(agent.agentId) === true ||
+      [...ctx.activeStandaloneRunText.values()].some((entry) => entry.agentId === agent.agentId);
+    if (hasActiveRun) {
       return;
     }
     const workspaceRoot = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)?.workspaceRoot;

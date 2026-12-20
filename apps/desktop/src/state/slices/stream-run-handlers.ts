@@ -168,11 +168,10 @@ export function handleRunAndTurnEnvelope(
         let nextBanner = prev.statusBanner;
 
         if (payload.status === 'failed') {
-          const detail = payload.error?.trim() || 'Model request failed with an unknown error.';
+          const rawErr = payload.error?.replace(/^\[BRIDGE_FALLBACK:[^\]]+\]\s*/i, '').trim();
+          const detail = rawErr || 'Model request failed with an unknown error.';
           const classified = classifyRunError(detail);
-          if (classified.errorCode === 'auth_rejected') {
-            shouldRefreshAuth = true;
-          }
+          if (classified.errorCode === 'auth_rejected') shouldRefreshAuth = true;
           const failedPrompt =
             trackedPrompt ??
             [...agentMsgs]

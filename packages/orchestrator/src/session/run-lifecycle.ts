@@ -122,16 +122,6 @@ export function launchAgentRun(
     normalizeExecutionPermissionMode(agent.permissionMode) ??
     deps.getPermissionPolicy?.().mode;
 
-  const { priorCanonicalMessages, prePersistedUserMessageId } = prepareAndPrePersistUserTurn({
-    orchestrator: deps.orchestrator,
-    project,
-    agent,
-    session,
-    runId,
-    launchParams: params,
-    nowFn: deps.nowFn
-  });
-
   const activeState: ActiveRunState = {
     runId,
     projectId: project.projectId,
@@ -147,7 +137,27 @@ export function launchAgentRun(
     })
   };
 
+  // Register activeRun BEFORE pre-persisting the user turn into SQLite so Cloud Sync observers
+  // (`isAgentRunActive`) immediately see the active run and never leak unconfirmed pre-persisted prompts.
   session.activeRun = activeState;
+  let preflight: ReturnType<typeof prepareAndPrePersistUserTurn>;
+  try {
+    preflight = prepareAndPrePersistUserTurn({
+      orchestrator: deps.orchestrator,
+      project,
+      agent,
+      session,
+      runId,
+      launchParams: params,
+      nowFn: deps.nowFn
+    });
+  } catch (err) {
+    if (session.activeRun === activeState) {
+      session.activeRun = undefined;
+    }
+    throw err;
+  }
+  const { priorCanonicalMessages, prePersistedUserMessageId } = preflight;
   const releaseRunTrack = deps.resourceGovernor.trackRunStart();
 
   const promise = executeAgentRun(

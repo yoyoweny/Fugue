@@ -144,7 +144,7 @@ export async function extractFileAttachment(
   const format = inferFormatFromFileName(params.fileName);
   const textContent =
     params.contentText ??
-    `[${params.fileName}] (${format.toUpperCase()} preview unavailable in Demo Mode)`;
+    `[${params.fileName}] (${format.toUpperCase()} preview unavailable in offline preview mode)`;
   return {
     attachment: {
       id: generateClientId('file'),

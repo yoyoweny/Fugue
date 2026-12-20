@@ -55,6 +55,9 @@ export function stripCanonicalMessagesForSync(
         }
       }
     }
+    const groupHandoff =
+      chosen?.handoffSummary ??
+      pendingAssistantGroup.find((m) => m.handoffSummary !== undefined)?.handoffSummary;
     pendingAssistantGroup = [];
     if (!chosen) {
       return;
@@ -77,7 +80,7 @@ export function stripCanonicalMessagesForSync(
           ? { originEngineType: chosen.originEngineType }
           : {}),
         ...(chosen.originModelId !== undefined ? { originModelId: chosen.originModelId } : {}),
-        ...(chosen.handoffSummary !== undefined ? { handoffSummary: chosen.handoffSummary } : {})
+        ...(groupHandoff !== undefined ? { handoffSummary: groupHandoff } : {})
       });
     }
   };

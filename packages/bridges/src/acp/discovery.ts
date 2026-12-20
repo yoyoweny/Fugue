@@ -79,9 +79,10 @@ const AUTH_REQUIRED_PATTERNS: readonly RegExp[] = [
   /not\s+logged\s+in/i,
   /login\s+required/i,
   /please\s+(?:log\s*in|sign\s+in|authenticate)/i,
+  /requires\s+authentication/i,
   /\bunauthorized\b/i,
   /\bunauthenticated\b/i,
-  /\b401\b/,
+  /(?:http|status|error)\s*:?\s*(?:401|403)\b/i,
   /api[\s_-]?key\s+(?:is\s+)?(?:not\s+set|missing|required|invalid)/i,
   /(?:missing|invalid|no)\s+(?:api[\s_-]?key|auth(?:entication)?|credentials?)/i,
   /authentication\s+(?:required|failed|error)/i,
@@ -260,7 +261,7 @@ export async function diagnoseAcpAgentHealth(
     .filter((part) => part.trim().length > 0)
     .join('\n');
 
-  if (detectAcpAuthRequiredSignal(combined)) {
+  if (versionProbe.exitCode !== 0 && detectAcpAuthRequiredSignal(combined)) {
     return {
       presetId: target.presetId,
       displayName: target.displayName,

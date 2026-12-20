@@ -190,7 +190,7 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
           type: 'run.finished',
           status: 'failed',
           totalUsage: { ...totalUsage },
-          error: `OpenCode bridge HTTP ${response.status}: ${summary}`
+          error: `OpenCode CLI HTTP ${response.status}: ${summary}`
         });
         return;
       }
@@ -207,7 +207,7 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
             type: 'run.finished',
             status: 'failed',
             totalUsage: { ...totalUsage },
-            error: 'OpenCode bridge received invalid JSON response body'
+            error: 'OpenCode CLI received invalid JSON response body'
           });
           return;
         }
@@ -276,7 +276,7 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
           type: 'run.finished',
           status: 'failed',
           totalUsage: { ...totalUsage },
-          error: `OpenCode bridge timed out after ${this.timeoutMs}ms`
+          error: `OpenCode CLI timed out after ${this.timeoutMs}ms`
         });
         return;
       }
@@ -329,7 +329,7 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
           type: 'run.finished',
           status: 'failed',
           totalUsage: { ...totalUsage },
-          error: `OpenCode bridge timed out after ${this.timeoutMs}ms`
+          error: `OpenCode CLI timed out after ${this.timeoutMs}ms`
         });
         return;
       }
@@ -345,7 +345,7 @@ export class OpenCodeBridge implements ExternalRuntimeBridge {
         type: 'run.finished',
         status: 'failed',
         totalUsage: { ...totalUsage },
-        error: `OpenCode bridge error: ${formatErrorMessage(err)}`
+        error: `OpenCode CLI error: ${formatErrorMessage(err)}`
       });
     } finally {
       abortHandle.cleanup();

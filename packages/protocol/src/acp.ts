@@ -325,6 +325,8 @@ export interface AcpSessionHandleState {
   updatedAt?: number;
 }
 
+export type AcpAgentHealthStatus = 'ready' | 'auth_required' | 'missing_binary' | 'disabled' | 'error';
+
 export interface AcpAgentDescriptor {
   engineType: Exclude<AgentEngineType, 'native'>;
   presetId: AcpPresetId | 'custom';
@@ -333,6 +335,7 @@ export interface AcpAgentDescriptor {
   description?: string;
   enabled: boolean;
   available: boolean;
+  healthStatus?: AcpAgentHealthStatus;
   command: string;
   args: string[];
   env?: Record<string, string>;

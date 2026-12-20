@@ -14,7 +14,7 @@ import type { AcpPresetHealthView } from './types';
 const MISSING_BINARY_REGEX =
   /not found|enoent|no such file|missing.*binary|command not found|not installed|cannot find|executable.*not/i;
 const AUTH_REQUIRED_REGEX =
-  /\b(auth[_ -]?required|not logged in|logged out|unauthenticated|unauthorized|sign in|login required|not authenticated|401|403)\b|run\s+`?[^`\n]*\b(?:login|auth)\b`?|(?:missing|invalid|expired)\s+(?:api\s*key|credential|token)|token\s+expired/i;
+  /\b(auth[_ -]?required|not logged in|logged out|unauthenticated|unauthorized|sign in|please\s+log\s*in|login required|not authenticated|requires authentication|authentication\s+(?:required|failed|error))\b|(?:http|status|error)\s*:?\s*(?:401|403)\b|run\s+`?(?:claude|codex|gemini|opencode|dsh)\s+(?:auth|login)\b`?|api[\s_-]?key\s+(?:is\s+)?(?:not\s+set|missing|required|invalid)|(?:missing|invalid|expired)\s+(?:api[\s_-]?key|credential|token)|token\s+expired|未登录|需要登录|请先登录|认证失败/i;
 
 function formatBridgeDisplayName(engineType: string): string {
   if (engineType === 'bridge:codex') return 'Codex';
@@ -64,6 +64,25 @@ export function deriveAcpAgentHealth(agent: AcpAgentDescriptor): AcpPresetHealth
     command: agent.command,
     quotaExhausted
   };
+
+  if (agent.healthStatus === 'auth_required') {
+    return { ...base, status: 'auth_required', ready: false, detail: detail || 'Authentication required.', guidance: buildAuthGuidance(agent) };
+  }
+  if (agent.healthStatus === 'missing_binary') {
+    return { ...base, status: 'missing_binary', ready: false, detail: detail || `${agent.displayName} binary not found.`, guidance: buildMissingBinaryGuidance(agent) };
+  }
+  if (agent.healthStatus === 'disabled' && !agent.enabled) {
+    return { ...base, status: 'disabled', ready: false, detail: detail || 'Disabled by default (strict opt-in local agent).', guidance: 'Scan or enable this local agent to connect.' };
+  }
+  if (agent.healthStatus === 'ready' && agent.enabled && agent.available) {
+    return {
+      ...base, status: 'available', ready: true, detail: detail || `${agent.displayName} detected and ready.`,
+      ...(quotaExhausted ? { guidance: 'Subscription quota reached; backup model will be used until reset.' } : {})
+    };
+  }
+  if (agent.healthStatus === 'error' && agent.enabled && !agent.available) {
+    return { ...base, status: 'error', ready: false, detail: detail || `${agent.displayName} health probe failed.`, guidance: `Check "${agent.command}" installation or run a re-probe in Settings.` };
+  }
 
   if (!agent.enabled) {
     const isBenignDetail = detail.length === 0 || /^disabled\b/i.test(detail);

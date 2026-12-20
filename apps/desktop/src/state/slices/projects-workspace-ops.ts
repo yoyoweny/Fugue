@@ -253,10 +253,10 @@ export async function readWorkspaceFile(
     });
   }
 
-  const demoContent = `// Demo preview for ${filePath}\nexport const project = '${agent.projectId}';\n`;
+  const previewContent = `// Preview for ${filePath}\nexport const project = '${agent.projectId}';\n`;
   return {
     path: filePath,
-    content: demoContent,
+    content: previewContent,
     lineCount: 2,
     truncated: false,
     binary: false
@@ -289,9 +289,9 @@ export async function runWorkspaceCommand(
 
   const project = state.projects.find((p) => p.projectId === agent.projectId);
   return {
-    cwd: agent.worktreePath ?? project?.workspaceRoot ?? '/workspace/demo',
+    cwd: agent.worktreePath ?? project?.workspaceRoot ?? '/workspace/preview',
     exitCode: 0,
-    stdout: `[Demo Mode] $ ${command}\nCommand executed in demo sandbox.\n`,
+    stdout: `[Preview] $ ${command}\nCommand executed in local preview sandbox.\n`,
     stderr: '',
     durationMs: 12,
     timedOut: false

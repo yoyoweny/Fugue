@@ -290,7 +290,7 @@ export class CodexBridge implements ExternalRuntimeBridge {
           type: 'run.finished',
           status: 'failed',
           totalUsage: { ...totalUsage },
-          error: `Codex bridge timed out after ${this.timeoutMs}ms`
+          error: `Codex CLI timed out after ${this.timeoutMs}ms`
         });
         return;
       }

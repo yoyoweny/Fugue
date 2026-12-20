@@ -24,6 +24,8 @@ export function createRecallSessionHistoryTool(deps: {
   getArtifactDirs: () => readonly string[];
   isArtifactBlocked?: (artifactId: string) => AccessClearanceTier | undefined;
   isArtifactIsolated?: (artifactId: string) => boolean;
+  isArtifactAllowed?: (artifactId: string, stem: string) => boolean;
+  checkArtifactContentClearance?: (fullContent: string) => AccessClearanceTier | undefined;
 }): SandboxedTool {
   return {
     definition: {
@@ -67,30 +69,46 @@ export function createRecallSessionHistoryTool(deps: {
     async execute(args: Record<string, unknown>) {
       const rawArtifactId = typeof args['artifactId'] === 'string' ? args['artifactId'].trim() : '';
       if (rawArtifactId.length > 0) {
-        if (deps.isArtifactIsolated?.(rawArtifactId)) {
+        const stem = rawArtifactId.replace(/\.(txt|log)$/i, '');
+        if (deps.isArtifactIsolated?.(rawArtifactId) || deps.isArtifactIsolated?.(stem)) {
           return {
             ok: false,
             output: `[ISOLATED: Archived artifact "${rawArtifactId}" belongs to another engine and cannot be recalled while cross-engine memory sharing is disabled.]`
           };
         }
-        const blockedTier = deps.isArtifactBlocked?.(rawArtifactId);
+        const blockedTier = deps.isArtifactBlocked?.(rawArtifactId) ?? deps.isArtifactBlocked?.(stem);
         if (blockedTier) {
           return {
             ok: false,
             output: `[REDACTED: Archived artifact "${rawArtifactId}" requires "${blockedTier}" clearance, exceeding the active model's data clearance.]`
           };
         }
-        const artifact = readArtifactById(deps.getArtifactDirs(), rawArtifactId, 12_000);
+        if (deps.isArtifactAllowed && !deps.isArtifactAllowed(rawArtifactId, stem)) {
+          return {
+            ok: false,
+            output: `Archived artifact "${rawArtifactId}" is not referenced by this session.`
+          };
+        }
+        const artifact = readArtifactById(deps.getArtifactDirs(), rawArtifactId, Number.POSITIVE_INFINITY);
         if (!artifact) {
           return {
             ok: false,
             output: `Archived artifact "${rawArtifactId}" was not found (it may have been evicted by the bounded LRU cache). Re-run the original read/search tool to inspect fresh content.`
           };
         }
-        const suffix = artifact.truncated ? '\n... [artifact output truncated at 12,000 chars]' : '';
+        const contentBlockedTier = deps.checkArtifactContentClearance?.(artifact.content);
+        if (contentBlockedTier) {
+          return {
+            ok: false,
+            output: `[REDACTED: Archived artifact "${rawArtifactId}" requires "${contentBlockedTier}" clearance, exceeding the active model's data clearance.]`
+          };
+        }
+        const truncated = artifact.content.length > 12_000;
+        const displayContent = truncated ? artifact.content.slice(0, 12_000) : artifact.content;
+        const suffix = truncated ? '\n... [artifact output truncated at 12,000 chars]' : '';
         return {
           ok: true,
-          output: `[Artifact ${rawArtifactId} | path=${artifact.artifactPath}]\n${artifact.content}${suffix}`
+          output: `[Artifact ${rawArtifactId} | path=${artifact.artifactPath}]\n${displayContent}${suffix}`
         };
       }
 

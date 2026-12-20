@@ -44,6 +44,7 @@ export interface DeltaLocalDiffContext {
   anchors?: CloudStateCardAnchorAccess;
   knowledge?: CloudKnowledgeClearanceReader;
   activeStandaloneRunText?: ReadonlyMap<string, { agentId: string; text: string }>;
+  isAgentRunActive?: (agentId: string) => boolean;
   stateStore: CloudStateStore;
   outbox: DeltaOutboxBuffers;
 }
@@ -218,10 +219,12 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
       stageItemIfChanged(stateStore, outbox, 'conversation_meta', agent.agentId, metaPayload);
     }
 
-    // P0-1: Skip pushing StateCard, Plan, and in-flight messages while a standalone run is active;
-    // `run.finished` will audit & push after all `tool_result`s and StateCard persist durably.
+    // P0-1 + P1-3: Skip pushing StateCard, Plan, and in-flight messages while a standalone run is active
+    // (including pre-persist before WORKING and AWAITING_APPROVAL); `run.finished` audits after durable persist.
     const hasActiveRun =
       agent.lifecycleState === 'WORKING' ||
+      agent.lifecycleState === 'AWAITING_APPROVAL' ||
+      ctx.isAgentRunActive?.(agent.agentId) === true ||
       (ctx.activeStandaloneRunText !== undefined &&
         [...ctx.activeStandaloneRunText.values()].some((entry) => entry.agentId === agent.agentId));
     if (hasActiveRun) {

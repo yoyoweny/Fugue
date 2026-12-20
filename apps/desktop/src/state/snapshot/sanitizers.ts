@@ -180,9 +180,11 @@ export function sanitizeDraftState(raw: unknown): NewChatDraftState | null {
     rec.isolationMode === 'git_worktree' ? 'git_worktree' : 'shared_tree';
   const reasoningEffort =
     rec.reasoningEffort === 'none' ||
+    rec.reasoningEffort === 'minimal' ||
     rec.reasoningEffort === 'low' ||
     rec.reasoningEffort === 'medium' ||
     rec.reasoningEffort === 'high' ||
+    rec.reasoningEffort === 'xhigh' ||
     rec.reasoningEffort === 'max'
       ? rec.reasoningEffort
       : 'default';

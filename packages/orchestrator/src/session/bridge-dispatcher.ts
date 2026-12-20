@@ -268,12 +268,11 @@ export async function executeBridgeRun(
 
         recordBridgeTranscriptEvent(transcript, payload);
         let persistedPayload: EventEnvelope['payload'] = payload;
-        if (
-          payload.type === 'tool.finished' &&
-          (payload.fullOutput !== undefined || payload.fileDiffs !== undefined)
-        ) {
+        if (payload.type === 'tool.finished' && (payload.fullOutput !== undefined || payload.fileDiffs !== undefined)) {
           const { fullOutput: _full, fileDiffs: _diffs, ...bounded } = payload;
           persistedPayload = bounded;
+        } else if (payload.type === 'run.finished' && payload.status === 'failed' && payload.error) {
+          persistedPayload = { ...payload, error: classifyBridgeFailure(payload.error).detail };
         }
         if (payload.type === 'tool.approval_required') {
           deps.interactions.ensurePendingApprovalEntry(

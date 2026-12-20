@@ -29,12 +29,7 @@ const MESSAGE_ROLE_SORT_RANK: Record<CanonicalMessage['role'], number> = {
 };
 
 function isToolResultOnlyMessage(msg: CanonicalMessage): boolean {
-  return (
-    msg.role === 'tool' ||
-    (msg.role === 'user' &&
-      msg.blocks.length > 0 &&
-      msg.blocks.every((block) => block.type === 'tool_result'))
-  );
+  return msg.role === 'tool' || (msg.role === 'user' && msg.blocks.length > 0 && msg.blocks.every((b) => b.type === 'tool_result'));
 }
 
 function hasToolCallBlock(msg: CanonicalMessage): boolean {
@@ -162,6 +157,8 @@ export function canApplyConversationMetaRecord(
   if (!orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) return false;
   const cleanKey = itemKey.trim();
   if (!isSafeCloudPathSegment(cleanKey) || (!deleted && !isRecord(payload))) return false;
+  const existing = orchestrator.store.getAgent(cleanKey);
+  if (existing && existing.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return false;
   if (isRecord(payload) && 'conversationId' in payload && payload.conversationId !== undefined) {
     if (typeof payload.conversationId !== 'string' || payload.conversationId.trim() !== cleanKey) return false;
   }
